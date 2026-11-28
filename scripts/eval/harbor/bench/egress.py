@@ -89,11 +89,16 @@ def pipe(left: socket.socket, right: socket.socket) -> None:
             pass
 
 
-def stop_listening(sock: socket.socket) -> None:
+def stop_listening(sock: socket.socket, stop: Optional[threading.Event] = None,
+                   thread: Optional[threading.Thread] = None) -> None:
+    if stop is not None:
+        stop.set()
     try:
         sock.shutdown(socket.SHUT_RDWR)
     except OSError:
         pass
+    if thread is not None and thread.ident is not None and thread is not threading.current_thread():
+        thread.join()
     try:
         sock.close()
     except OSError:
@@ -173,8 +178,7 @@ class _Listener:
         conn.close()
 
     def close(self):
-        self.closed.set()
-        stop_listening(self.sock)
+        stop_listening(self.sock, stop=self.closed, thread=self.thread)
 
     def __enter__(self):
         return self.start()

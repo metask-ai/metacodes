@@ -37,6 +37,7 @@ from unittest.mock import Mock, call, patch
 from scripts.eval.harbor import cli
 from scripts.eval.harbor.command import BUNDLE_EXECUTABLES, check_bundle
 from scripts.eval.harbor.bench import data, executors, remote, setup, worker
+from scripts.eval.harbor.bench.egress import stop_listening
 from scripts.eval.harbor.bench import node as node_protocol
 from scripts.eval.harbor.viewer import server
 from scripts.eval.harbor.bench.runner import RunManager, atomic_json
@@ -353,6 +354,7 @@ def release_fixture(root, version="9.9.9", corrupt=False):
             pass
     handler = partial(Quiet, directory=str(root / "site"))
     http = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    http.socket.settimeout(0.5)
     threading.Thread(target=http.serve_forever, daemon=True).start()
     return http, digest
 
@@ -1672,17 +1674,23 @@ class SshRunTest(SetupFixture):
             listener = socket.socket()
             listener.bind(("127.0.0.1", 0))
             listener.listen(8)
-            self.addCleanup(listener.close)
+            listener.settimeout(0.1)
+            stop = threading.Event()
 
-            def answer(listener=listener, label=label):
-                while True:
+            def answer(listener=listener, label=label, stop=stop):
+                while not stop.is_set():
                     try:
                         conn, _ = listener.accept()
+                    except socket.timeout:
+                        continue
                     except OSError:
                         return
                     with conn:
                         conn.sendall(label.encode())
-            threading.Thread(target=answer, daemon=True).start()
+            thread = threading.Thread(target=answer, daemon=True)
+            thread.start()
+            from scripts.eval.harbor.bench.egress import stop_listening
+            self.addCleanup(stop_listening, listener, stop=stop, thread=thread)
             tunnels[label] = listener.getsockname()[1]
         return tunnels
 
@@ -1921,13 +1929,16 @@ class DrainTest(unittest.TestCase):
         target = socket.socket()
         target.bind(("127.0.0.1", 0))
         target.listen(8)
-        self.addCleanup(target.close)
+        target.settimeout(0.1)
+        stop = threading.Event()
         answer = threading.Event()
 
         def serve():
-            while True:
+            while not stop.is_set():
                 try:
                     conn, _ = target.accept()
+                except socket.timeout:
+                    continue
                 except OSError:
                     return
                 threading.Thread(target=respond, args=(conn,), daemon=True).start()
@@ -1941,7 +1952,9 @@ class DrainTest(unittest.TestCase):
                 else:
                     conn.recv(1)  # idle until the client closes
 
-        threading.Thread(target=serve, daemon=True).start()
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(egress.stop_listening, target, stop=stop, thread=thread)
         forwarder = egress.Forwarder("127.0.0.1", target.getsockname()).start()
         waiting = socket.create_connection(forwarder.address)
         self.addCleanup(waiting.close)
@@ -2551,11 +2564,15 @@ def echo_server():
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(8)
+    listener.settimeout(0.1)
+    stop = threading.Event()
 
     def serve():
-        while True:
+        while not stop.is_set():
             try:
                 conn, _ = listener.accept()
+            except socket.timeout:
+                continue
             except OSError:
                 return
 
@@ -2567,9 +2584,10 @@ def echo_server():
                             return
                         c.sendall(chunk)
             threading.Thread(target=echo, daemon=True).start()
-    threading.Thread(target=serve, daemon=True).start()
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
     from scripts.eval.harbor.bench.egress import stop_listening
-    return listener.getsockname()[1], partial(stop_listening, listener)
+    return listener.getsockname()[1], partial(stop_listening, listener, stop=stop, thread=thread)
 
 
 def proxy_request(port, head, payload=b""):
@@ -2585,6 +2603,157 @@ def proxy_request(port, head, payload=b""):
         data += chunk
     head_bytes, _, rest = data.partition(b"\r\n\r\n")
     return head_bytes.split(b"\r\n")[0].decode(), sock, rest
+
+
+class ListenerCleanupTest(unittest.TestCase):
+    def assert_stopped_before_close(self, sock, stop=None, thread=None):
+        self.assertIsNotNone(stop)
+        self.assertIsNotNone(thread)
+        join = thread.join
+
+        def joined():
+            join()
+            self.assertTrue(stop.is_set())
+            self.assertFalse(thread.is_alive())
+            self.assertGreaterEqual(sock.fileno(), 0)
+
+        with patch.object(thread, "join", side_effect=joined) as wait:
+            stop_listening(sock, stop=stop, thread=thread)
+            wait.assert_called_once()
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(sock.fileno(), -1)
+
+    def test_listener_close_joins_before_returning_the_descriptor(self):
+        from scripts.eval.harbor.bench import egress
+        listener = egress._Listener("127.0.0.1").start()
+        self.addCleanup(listener.close)
+        with patch.object(egress, "stop_listening", side_effect=self.assert_stopped_before_close):
+            listener.close()
+        replacement = egress._Listener("127.0.0.1").start()
+        self.addCleanup(replacement.close)
+        with socket.create_connection(replacement.address, timeout=2) as conn:
+            self.assertEqual(conn.recv(1), b"")
+
+    def test_stop_listening_handles_absent_unstarted_and_current_threads(self):
+        from scripts.eval.harbor.bench.egress import stop_listening
+        for thread in (None, threading.Thread(), threading.current_thread()):
+            with self.subTest(thread=thread):
+                sock = socket.socket()
+                stop_listening(sock, thread=thread)
+                self.assertEqual(sock.fileno(), -1)
+                stop_listening(sock, thread=thread)
+
+    def test_stop_listening_joins_when_shutdown_cannot_wake_accept(self):
+        from scripts.eval.harbor.bench.egress import stop_listening
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(0.1)
+        stop = threading.Event()
+        accepting = threading.Event()
+
+        def accept():
+            while not stop.is_set():
+                accepting.set()
+                try:
+                    listener.accept()[0].close()
+                except socket.timeout:
+                    pass
+
+        thread = threading.Thread(target=accept, daemon=True)
+        thread.start()
+        self.addCleanup(stop_listening, listener, stop=stop, thread=thread)
+        self.assertTrue(accepting.wait(2))
+        sock = Mock(wraps=listener)
+        sock.shutdown.side_effect = OSError("shutdown unavailable")
+        self.assert_stopped_before_close(sock, stop=stop, thread=thread)
+
+    def test_relay_probe_joins_on_success_failure_and_exception(self):
+        from scripts.eval.harbor.bench import egress
+        for result in (None, subprocess.CompletedProcess([], 1), RuntimeError("probe failed")):
+            with self.subTest(result=result):
+                probe = Mock(dry_run=False)
+                probe.run.side_effect = [result]
+                with patch.object(egress, "stop_listening", side_effect=self.assert_stopped_before_close) as close:
+                    if isinstance(result, Exception):
+                        with self.assertRaises(RuntimeError):
+                            setup.relay_reachable(probe)
+                    else:
+                        self.assertEqual(setup.relay_reachable(probe), result is None)
+                    close.assert_called_once()
+
+    def test_echo_server_joins_and_replacement_keeps_its_connections(self):
+        port, close = echo_server()
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as conn:
+            conn.sendall(b"before")
+            self.assertEqual(conn.recv(6), b"before")
+        self.assert_stopped_before_close(*close.args, **close.keywords)
+        port, close = echo_server()
+        self.addCleanup(close)
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as conn:
+            conn.sendall(b"after")
+            self.assertEqual(conn.recv(5), b"after")
+
+    def test_each_tunnel_joins_its_own_accept_thread(self):
+        from scripts.eval.harbor.bench import egress
+        fixture = SshRunTest()
+        try:
+            with patch.object(egress, "stop_listening", side_effect=self.assert_stopped_before_close) as close:
+                tunnels = fixture.tunnels("first", "second")
+                for label, port in tunnels.items():
+                    with socket.create_connection(("127.0.0.1", port), timeout=2) as conn:
+                        self.assertEqual(conn.recv(16), label.encode())
+                self.assertTrue(fixture.doCleanups())
+                self.assertEqual(close.call_count, 2)
+        finally:
+            fixture.doCleanups()
+
+    def test_release_server_download_keeps_clients_blocking(self):
+        with tempfile.TemporaryDirectory() as root:
+            http, _ = release_fixture(Path(root))
+            self.addCleanup(http.server_close)
+            accepted = []
+            get_request = http.get_request
+
+            def request():
+                conn, address = get_request()
+                accepted.append(conn.gettimeout())
+                return conn, address
+
+            try:
+                with patch.object(http, "get_request", side_effect=request):
+                    url = "http://127.0.0.1:%s/download/9.9.9/metacodes-9.9.9-SHA256SUMS" % http.server_port
+                    with urllib.request.urlopen(url, timeout=2) as response:
+                        self.assertIn(b"metacodes-9.9.9", response.read())
+                self.assertEqual(accepted, [None])
+                self.assertEqual(http.socket.gettimeout(), 0.5)
+            finally:
+                http.shutdown()
+
+    def test_release_server_shutdown_survives_an_empty_accept_queue(self):
+        with tempfile.TemporaryDirectory() as root:
+            http, _ = release_fixture(Path(root))
+            self.addCleanup(http.server_close)
+            emptied = threading.Event()
+            get_request = http.get_request
+
+            def empty_queue():
+                get_request()[0].close()
+                emptied.set()
+                return get_request()
+
+            with patch.object(http, "get_request", side_effect=empty_queue):
+                with socket.create_connection(http.server_address, timeout=2):
+                    self.assertTrue(emptied.wait(2))
+                shutdown = threading.Thread(target=http.shutdown, daemon=True)
+                shutdown.start()
+                shutdown.join(2)
+                stuck = shutdown.is_alive()
+                if stuck:
+                    with socket.create_connection(http.server_address, timeout=2):
+                        pass
+                    shutdown.join(2)
+                self.assertFalse(stuck)
 
 
 class EgressUnitTest(unittest.TestCase):
