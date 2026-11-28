@@ -15,7 +15,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,6 +24,7 @@ from scripts.eval.harbor.bench import data, executors, monitor, monitor_probe
 from scripts.eval.harbor.bench.runner import RunManager, atomic_json
 from scripts.eval.harbor.bench.workbench import Workbench
 from scripts.eval.harbor.viewer import server
+from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
 from scripts.eval.tests.test_bench_setup import SetupFixture
 
 PROC_STAT = ("cpu  28661035 53032 6910150 633554989 405074 0 206397 1915 0 0\n"

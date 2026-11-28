@@ -30,7 +30,7 @@ import unittest
 import urllib.error
 import urllib.request
 from functools import partial
-from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
@@ -41,6 +41,7 @@ from scripts.eval.harbor.bench import node as node_protocol
 from scripts.eval.harbor.viewer import server
 from scripts.eval.harbor.bench.runner import RunManager, atomic_json
 from scripts.eval.harbor.bench.workbench import Workbench
+from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
 from scripts.eval.tests.posix_only import POSIX
 from scripts.eval.tests.test_bench_workbench import (FAKE_HARBOR, RotatingGateway, gaia2_dataset, node_script,
                                                      offline_hugging_face, session_fixture, stop_profiles_and_workers,
@@ -1667,22 +1668,28 @@ class SshRunTest(SetupFixture):
     def tunnels(self, *labels):
         """Stand-ins for the executor ends of `ssh -R` tunnels: each answers
         a connection with its label. {label: port}."""
+        from scripts.eval.harbor.bench.egress import stop_listening
         tunnels = {}
         for label in labels:
             listener = socket.socket()
             listener.bind(("127.0.0.1", 0))
             listener.listen(8)
-            self.addCleanup(listener.close)
+            listener.settimeout(0.5)
+            stop = threading.Event()
 
-            def answer(listener=listener, label=label):
-                while True:
+            def answer(listener=listener, label=label, stop=stop):
+                while not stop.is_set():
                     try:
                         conn, _ = listener.accept()
+                    except socket.timeout:
+                        continue
                     except OSError:
                         return
                     with conn:
                         conn.sendall(label.encode())
-            threading.Thread(target=answer, daemon=True).start()
+            thread = threading.Thread(target=answer, daemon=True)
+            thread.start()
+            self.addCleanup(stop_listening, listener, stop, thread)
             tunnels[label] = listener.getsockname()[1]
         return tunnels
 
@@ -1921,13 +1928,16 @@ class DrainTest(unittest.TestCase):
         target = socket.socket()
         target.bind(("127.0.0.1", 0))
         target.listen(8)
-        self.addCleanup(target.close)
+        target.settimeout(0.5)
+        stop = threading.Event()
         answer = threading.Event()
 
         def serve():
-            while True:
+            while not stop.is_set():
                 try:
                     conn, _ = target.accept()
+                except socket.timeout:
+                    continue
                 except OSError:
                     return
                 threading.Thread(target=respond, args=(conn,), daemon=True).start()
@@ -1941,7 +1951,9 @@ class DrainTest(unittest.TestCase):
                 else:
                     conn.recv(1)  # idle until the client closes
 
-        threading.Thread(target=serve, daemon=True).start()
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(egress.stop_listening, target, stop, thread)
         forwarder = egress.Forwarder("127.0.0.1", target.getsockname()).start()
         waiting = socket.create_connection(forwarder.address)
         self.addCleanup(waiting.close)
@@ -2551,11 +2563,15 @@ def echo_server():
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(8)
+    listener.settimeout(0.5)
+    stop = threading.Event()
 
     def serve():
-        while True:
+        while not stop.is_set():
             try:
                 conn, _ = listener.accept()
+            except socket.timeout:
+                continue
             except OSError:
                 return
 
@@ -2567,9 +2583,10 @@ def echo_server():
                             return
                         c.sendall(chunk)
             threading.Thread(target=echo, daemon=True).start()
-    threading.Thread(target=serve, daemon=True).start()
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
     from scripts.eval.harbor.bench.egress import stop_listening
-    return listener.getsockname()[1], partial(stop_listening, listener)
+    return listener.getsockname()[1], partial(stop_listening, listener, stop, thread)
 
 
 def proxy_request(port, head, payload=b""):
