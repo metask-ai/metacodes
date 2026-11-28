@@ -16,7 +16,7 @@ import threading
 import time
 import unittest
 import venv
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,6 +28,7 @@ from scripts.eval.harbor.viewer import server
 from scripts.eval.harbor.bench import builds, executors
 from scripts.eval.harbor.bench.profiles import bundle_choices
 from scripts.eval.harbor.command import BUNDLE_EXECUTABLES
+from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
 from scripts.eval.tests.posix_only import POSIX
 
 FAKE_DOCKER = """\

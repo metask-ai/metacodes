@@ -449,6 +449,10 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 256
 
+    def server_bind(self):
+        super().server_bind()
+        self.socket.settimeout(0.5)
+
 
 class DownloadCache:
     def __init__(self, directory, routes: Dict[str, str], bind="127.0.0.1", port=0, ttl: float = DEFAULT_TTL):

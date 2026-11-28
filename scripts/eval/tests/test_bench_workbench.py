@@ -19,7 +19,7 @@ import threading
 import time
 import types
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from contextlib import redirect_stderr
 from unittest.mock import patch
@@ -32,6 +32,7 @@ from scripts.eval.harbor.bench.workbench import Workbench
 from scripts.eval.harbor.viewer import server
 from scripts.eval.harbor.bench.account import Account, refresh_lock
 from scripts.eval.harbor.bench.runner import ACTIVE, RunManager, atomic_json
+from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
 from scripts.eval.tests.posix_only import POSIX
 
 FAKE_HARBOR = '''#!{python}
