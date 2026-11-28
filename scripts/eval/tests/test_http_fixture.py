@@ -86,26 +86,28 @@ class BoundedHttpFixtureTest(unittest.TestCase):
         self.assertLess(time.monotonic() - shutdown_start, 2.0)
 
     def test_release_viewer_and_download_cache_servers_bound_accept_timeout(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            rel, _ = release_fixture(root / "release")
-            self.addCleanup(rel.server_close)
-            self.addCleanup(rel.shutdown)
-            self.assertIsNotNone(rel.socket.gettimeout())
-            self.assertGreater(rel.socket.gettimeout(), 0)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
 
-            cfg = root / "workbench.json"
-            cfg.write_text("{}", encoding="utf-8")
-            manager = RunManager(root / "jobs", cfg)
-            viewer = viewer_server.make_server(Workbench(data.Library([manager.jobs_dir]), manager), "127.0.0.1", 0)
-            self.addCleanup(viewer.server_close)
-            self.assertIsNotNone(viewer.socket.gettimeout())
-            self.assertGreater(viewer.socket.gettimeout(), 0)
+        rel, _ = release_fixture(root / "release")
+        self.addCleanup(rel.server_close)
+        self.addCleanup(rel.shutdown)
+        self.assertIsNotNone(rel.socket.gettimeout())
+        self.assertGreater(rel.socket.gettimeout(), 0)
 
-            cache = download_cache.DownloadCache(root / "cache", {})
-            self.addCleanup(cache.server.server_close)
-            self.assertIsNotNone(cache.server.socket.gettimeout())
-            self.assertGreater(cache.server.socket.gettimeout(), 0)
+        cfg = root / "workbench.json"
+        cfg.write_text("{}", encoding="utf-8")
+        manager = RunManager(root / "jobs", cfg)
+        viewer = viewer_server.make_server(Workbench(data.Library([manager.jobs_dir]), manager), "127.0.0.1", 0)
+        self.addCleanup(viewer.server_close)
+        self.assertIsNotNone(viewer.socket.gettimeout())
+        self.assertGreater(viewer.socket.gettimeout(), 0)
+
+        cache = download_cache.DownloadCache(root / "cache", {})
+        self.addCleanup(cache.server.server_close)
+        self.assertIsNotNone(cache.server.socket.gettimeout())
+        self.assertGreater(cache.server.socket.gettimeout(), 0)
 
     def test_stop_listening_joins_accept_thread_before_closing_fd(self):
         from scripts.eval.harbor.bench.egress import stop_listening
