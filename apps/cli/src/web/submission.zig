@@ -20,33 +20,15 @@
 //! TUI has no per-message configuration.
 
 const std = @import("std");
-const sync = @import("metacodes-internal").platform.sync;
 const types = @import("metacodes-internal").types;
 const permission_mode = @import("metacodes-internal").permission.mode;
 
-/// One queued message. Slices are owned by the queue's allocator once popped.
-pub const Submission = struct {
-    /// Prompt text, trimmed and never empty.
-    text: []u8,
-    /// Model for this and later turns, as the client named it (a tier name
-    /// resolves on the driver). null = keep the active model.
-    model: ?[]u8 = null,
-    /// Permission mode for this and later turns. null = keep the active mode.
-    permission_mode: ?types.PermissionMode = null,
-
-    pub fn deinit(self: *Submission, allocator: std.mem.Allocator) void {
-        allocator.free(self.text);
-        if (self.model) |m| allocator.free(m);
-        self.* = undefined;
-    }
-};
-
-/// A parsed message whose slices borrow the request bytes or the parse arena.
-pub const Request = struct {
-    text: []const u8,
-    model: ?[]const u8 = null,
-    permission_mode: ?types.PermissionMode = null,
-};
+const shell_inbox = @import("metacodes-internal").core.session_host.shell_inbox;
+pub const Submission = shell_inbox.Submission;
+pub const Request = shell_inbox.Request;
+pub const SubmissionQueue = shell_inbox.SubmissionQueue;
+pub const PushError = shell_inbox.PushError;
+pub const default_max_queued = shell_inbox.default_max_queued;
 
 pub const ParseError = error{
     /// No text, only whitespace, or a JSON object without a string `text`.
@@ -116,83 +98,6 @@ fn trimmedText(raw: []const u8) ParseError![]const u8 {
     if (text.len == 0) return error.EmptyText;
     return text;
 }
-
-pub const default_max_queued: usize = 64;
-
-pub const PushError = error{ QueueFull, OutOfMemory };
-
-/// FIFO from the transport threads (push) to the session driver (popFront).
-pub const SubmissionQueue = struct {
-    /// Thread-safe: transport threads allocate concurrently.
-    allocator: std.mem.Allocator,
-    items: std.ArrayList(Submission) = .empty,
-    commands: std.ArrayList([]u8) = .empty,
-    max_queued: usize = default_max_queued,
-    mutex: sync.Mutex = .{},
-
-    pub fn init(allocator: std.mem.Allocator) SubmissionQueue {
-        return .{ .allocator = allocator };
-    }
-
-    pub fn deinit(self: *SubmissionQueue) void {
-        for (self.items.items) |*s| s.deinit(self.allocator);
-        self.items.deinit(self.allocator);
-        for (self.commands.items) |line| self.allocator.free(line);
-        self.commands.deinit(self.allocator);
-    }
-
-    pub fn push(self: *SubmissionQueue, request: Request) PushError!void {
-        var owned: Submission = .{
-            .text = try self.allocator.dupe(u8, request.text),
-            .permission_mode = request.permission_mode,
-        };
-        errdefer owned.deinit(self.allocator);
-        if (request.model) |m| owned.model = try self.allocator.dupe(u8, m);
-        _ = self.mutex.lock();
-        defer _ = self.mutex.unlock();
-        if (self.roomLocked() == 0) return error.QueueFull;
-        try self.items.append(self.allocator, owned);
-    }
-
-    pub fn pushCommand(self: *SubmissionQueue, line: []const u8) PushError!void {
-        const owned = try self.allocator.dupe(u8, line);
-        errdefer self.allocator.free(owned);
-        _ = self.mutex.lock();
-        defer _ = self.mutex.unlock();
-        if (self.roomLocked() == 0) return error.QueueFull;
-        try self.commands.append(self.allocator, owned);
-    }
-
-    /// The oldest submission; the caller owns it (`deinit` with this queue's
-    /// allocator). null when empty.
-    pub fn popFront(self: *SubmissionQueue) ?Submission {
-        _ = self.mutex.lock();
-        defer _ = self.mutex.unlock();
-        if (self.items.items.len == 0) return null;
-        return self.items.orderedRemove(0);
-    }
-
-    pub fn popCommand(self: *SubmissionQueue) ?[]u8 {
-        _ = self.mutex.lock();
-        defer _ = self.mutex.unlock();
-        if (self.commands.items.len == 0) return null;
-        return self.commands.orderedRemove(0);
-    }
-
-    pub fn len(self: *SubmissionQueue) usize {
-        _ = self.mutex.lock();
-        defer _ = self.mutex.unlock();
-        return self.queuedLocked();
-    }
-
-    fn queuedLocked(self: *const SubmissionQueue) usize {
-        return self.items.items.len + self.commands.items.len;
-    }
-
-    fn roomLocked(self: *const SubmissionQueue) usize {
-        return self.max_queued -| self.queuedLocked();
-    }
-};
 
 // ============================================================================
 // Tests

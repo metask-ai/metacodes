@@ -15,6 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
@@ -28,6 +29,8 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/base" 91c6629f3058e48c30fca70f0b3f09770331cd32
           (cd "$RUNNER_TEMP/base" && zig build -j2 --prefix "$RUNNER_TEMP/base-bin")
           zig build -j2 --prefix "$RUNNER_TEMP/trial-bin"
+      - name: Run session API parity and the layer gate
+        run: zig build probe-445 layer:check -Dlayer-base=91c6629f3058e48c30fca70f0b3f09770331cd32 -j2 --summary all
       - name: Capture and compare raw model requests on both real HTTP hosts
         run: |
           python3 tests/e2e/host_request_capture.py "$RUNNER_TEMP/base-bin/bin/metacodes" "$RUNNER_TEMP/host-capture" \

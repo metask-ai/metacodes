@@ -5,7 +5,7 @@
 //! **多 session(/s/<id>/*)= U10-C**(WebServer 多 session 化 + rich attach StateSource,下一轮);
 //! 本 MVP 单 session,state_fn 用 trivial "{}"(rich /state 附着待 U10-C)。
 //!
-//! **关停顺序(关键正确性,显式非 defer)**:transport 先停(HTTP 线程不再碰 host)→ 再 reg.shutdownAll
+//! **关停顺序(关键正确性,显式非 defer)**:transport 先停(HTTP 线程不再碰 host)→ 再 reg.close
 //! (driver join + host destroy 释放 journal/inbox)→ 最后 defer 清 wb/config_sink(driver 已 join,安全)。
 //! 顺序错则 UAF:wb.deinit 早于 driver join → driver 用已释放 wb。
 
@@ -13,7 +13,7 @@ const std = @import("std");
 const app_mod = @import("../app.zig");
 const time = @import("metacodes-internal").util.time;
 const log = @import("metacodes-internal").util.log;
-const registry = @import("registry.zig");
+const library = @import("metacodes-internal").core.session_host;
 const app_driver = @import("app_driver.zig");
 const shutdown = @import("metacodes-internal").core.shutdown;
 const web_session = @import("../web/session.zig");
@@ -21,8 +21,7 @@ const WebBackend = @import("../web/backend.zig").WebBackend;
 const server_mod = @import("../web/server.zig");
 const WebServer = server_mod.WebServer;
 
-const SessionRegistry = registry.SessionRegistry;
-const SessionHost = registry.SessionHost;
+const ShellSession = library.ShellSession;
 
 // U11:trivialState 已废——复用 web_session.StateSource(rich /state + /command 入队),
 // 单/多 session daemon 与 --web 同一份快照与命令面。
@@ -35,15 +34,15 @@ pub fn serve(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mo
     // SIGINT → shutdown.request() + app.abort(见 app.onSigint)。serve 主循环 poll shutdown.requested()。
     try app.installSigintHandler();
 
-    var reg = SessionRegistry.init(web_alloc);
-    defer reg.deinit(); // 最后跑:此时 shutdownAll 已清空 map,只释放(空)map
+    var reg = library.SessionHost.initForShell(web_alloc);
+    defer reg.deinit(); // 最后跑:此时 close 已清空 map,只释放(空)map
 
     // ── 单 session 建立(serve owns per-session 资源) ──────────────────────────
     var dctx: app_driver.DriverCtx = undefined; // wb 定址后填(driver 在 start 后才读,happens-before)
-    const host = try SessionHost.create(web_alloc, app.session_id, @ptrCast(&dctx), app_driver.driverFn, null, app_driver.abortFn);
+    const host = try ShellSession.create(web_alloc, app.session_id, @ptrCast(&dctx), app_driver.driverFn, null, app_driver.abortFn);
     // host 建后 journal 就位 → 建 wb 绑 host.journal。
     var wb = WebBackend.init(web_alloc, &host.journal);
-    defer wb.deinit(); // driver 已 join(下方显式 shutdownAll)后才跑,安全
+    defer wb.deinit(); // driver 已 join(下方显式 close)后才跑,安全
     wb.abort = &app.abort;
     wb.usage_totals = &app.usage;
     dctx = .{ .app = app, .wb = &wb };
@@ -59,13 +58,15 @@ pub fn serve(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mo
     // session_lifecycle.created 作 journal 首帧(serve owns lifecycle;closed 在关停显式发)。
     web_session.journalSessionLifecycle(&host.journal, web_alloc, .{ .created = app.session_id.asSlice() });
 
-    try reg.put(host);
-    try host.start(); // driver 线程起,读 dctx(已填)
+    reg.startShell(host) catch |err| {
+        host.destroy();
+        return err;
+    }; // driver 线程起,读 dctx(已填)
     // **Linus NIT 修**:driver 已起后,若下方 WebServer.start 失败(如端口占用)→ error 返回,defer LIFO
     // 会先跑 wb.deinit(defer#2)再 reg.deinit(defer#1 join driver)——顺序倒置(happy-path 的显式顺序
     // 只覆盖成功路径)。errdefer 在此(注册于 wb defer 之后)→ 错误路径**先** join driver 再 wb.deinit,
     // 消除潜在 UAF(今天靠 wb 栈分配侥幸无害,不赌运气)。成功路径不触发(走末尾显式 shutdownAll)。
-    errdefer reg.shutdownAll();
+    errdefer reg.close(host.id) catch unreachable;
 
     // ── transport(复用 WebServer,绑本 session)──────────────────────────────
     // U11(原 U10-C 待补项/task#22):rich /state + /command 都经 web_session.StateSource
@@ -102,7 +103,7 @@ pub fn serve(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mo
     // ② lifecycle.closed(journal 已 close,append 仍记入 seq 供已连 SSE 收尾)。
     web_session.journalSessionLifecycle(&host.journal, web_alloc, .{ .closed = app.session_id.asSlice() });
     // ③ driver join + host destroy(释放 journal/inbox)——**必在 wb.deinit(defer)之前**。
-    reg.shutdownAll();
+    reg.close(host.id) catch unreachable;
     // 返回 → defer:ui_requester=null → setConfigEventSink(null) → wb.deinit → reg.deinit(空 map)。
     std.debug.print("\ndaemon closed.\n", .{});
     return 0;

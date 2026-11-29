@@ -3661,6 +3661,24 @@ pub fn build(b: *std.Build) void {
     integration_suite_mod.addImport("harness", test_harness_mod);
     integration_suite_mod.addImport("cc", test_cc_mod);
     addPlatform(b, integration_suite_mod);
+    const cli_parity = b.createModule(.{
+        .root_source_file = b.path("apps/cli/tests/component/session_api_parity_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    cli_parity.addImport("harness", test_harness_mod);
+    cli_parity.addImport("cc", test_cc_mod);
+    addPlatform(b, cli_parity);
+    const parity_test = b.addTest(.{
+        .name = "cli-session-parity",
+        .root_module = cli_parity,
+        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
+    });
+    const run_parity = b.addRunArtifact(parity_test);
+    run_parity.setEnvironmentVariable("METACODES_KG_AUTOSTART", "0");
+    run_parity.setEnvironmentVariable("METACODES_JEV_URL", "off");
+    b.step("probe-445", "Run the complete CLI session API parity test module").dependOn(&run_parity.step);
     const integration_suite_test = addAggregateSuite(b, "integration-suite", integration_suite_mod, tfilter);
     const aggregate_suite_inputs: AggregateSuiteInputs = .{
         .cli_bin = b.getInstallPath(.bin, exe.out_filename),

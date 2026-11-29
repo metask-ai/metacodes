@@ -505,3 +505,34 @@ test "L2 /edit (issue #432): web/daemon/TUI edit user message n, rerun from it, 
     try std.testing.expectEqual(@as(usize, 3), app.conversation.len());
     try std.testing.expectEqualStrings("q2 once more", messageText(&app.conversation, 2));
 }
+
+test "U11 parity: the library owns the App shell and preserves command and message order" {
+    const a = std.testing.allocator;
+    const library = cc.session_host;
+    var owner = library.SessionHost.initForShell(a);
+    defer owner.deinit();
+    var context: u8 = 0;
+    const Driver = struct {
+        fn run(_: *library.ShellSession, _: *anyopaque) void {}
+    };
+    const shell = try library.ShellSession.create(a, cc.session_id.SessionId.single, &context, Driver.run, null, null);
+    owner.startShell(shell) catch |err| {
+        shell.destroy();
+        return err;
+    };
+    try std.testing.expectError(error.SessionAlreadyOpen, owner.startShell(shell));
+    const ids = try owner.list(a);
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(cc.session_id.SessionId, &.{cc.session_id.SessionId.single}, ids);
+
+    try shell.inbox.push(.{ .text = "before command" });
+    try shell.inbox.pushCommand("/mode acceptEdits");
+    const command = shell.inbox.popCommand() orelse return error.MissingCommand;
+    defer a.free(command);
+    try std.testing.expectEqualStrings("/mode acceptEdits", command);
+    var message = shell.inbox.popFront() orelse return error.MissingMessage;
+    defer message.deinit(a);
+    try std.testing.expectEqualStrings("before command", message.text);
+    try owner.close(cc.session_id.SessionId.single);
+    try std.testing.expectError(error.SessionNotFound, owner.close(cc.session_id.SessionId.single));
+}

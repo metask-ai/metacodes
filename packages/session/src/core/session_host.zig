@@ -746,12 +746,37 @@ const Teammate = struct {
     lease: SessionId,
 };
 
+pub const shell_inbox = @import("shell_inbox.zig");
+pub const ShellSession = @import("shell_session.zig").ShellSession;
+
+const Entry = union(enum) {
+    agent: *HostedSession,
+    shell: *ShellSession,
+
+    fn close(self: Entry) void {
+        switch (self) {
+            .agent => |hosted| {
+                hosted.shutdown();
+                hosted.retire();
+            },
+            .shell => |shell| shell.destroy(),
+        }
+    }
+
+    fn id(self: Entry) SessionId {
+        return switch (self) {
+            .agent => |hosted| hosted.id,
+            .shell => |shell| shell.id,
+        };
+    }
+};
+
 pub const SessionHost = struct {
     gpa: std.mem.Allocator,
-    runtime: *AgentRuntime,
+    runtime: ?*AgentRuntime,
     options: Options,
     mutex: sync.Mutex = .{},
-    sessions: std.AutoHashMapUnmanaged([24]u8, *HostedSession) = .empty,
+    sessions: std.AutoHashMapUnmanaged([24]u8, Entry) = .empty,
     closed: bool = false,
     /// Guards `model_catalog`: every Session's driver resolves model names
     /// through it while a Host thread may replace it.
@@ -763,6 +788,28 @@ pub const SessionHost = struct {
     /// `runtime` is borrowed and must outlive `deinit`.
     pub fn init(gpa: std.mem.Allocator, runtime: *AgentRuntime, options: Options) SessionHost {
         return .{ .gpa = gpa, .runtime = runtime, .options = options };
+    }
+
+    /// A host for caller-owned conversation engines. It allocates no kernel session.
+    pub fn initForShell(gpa: std.mem.Allocator) SessionHost {
+        return .{ .gpa = gpa, .runtime = null, .options = .{} };
+    }
+
+    /// Start a fully wired shell and transfer ownership on success. The caller
+    /// stops transports borrowing its resources before close or deinit.
+    pub fn startShell(self: *SessionHost, shell: *ShellSession) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.closed) return error.HostClosed;
+        if (self.sessions.contains(shell.id.bytes)) return error.SessionAlreadyOpen;
+        if (shell.thread != null) return error.DriverAlreadyStarted;
+        // The caller still has exclusive ownership. Apply the same host queue
+        // limit to the external engine before it becomes visible or starts.
+        if (shell.inbox.len() > self.options.max_queued) return error.QueueFull;
+        shell.inbox.max_queued = self.options.max_queued;
+        try self.sessions.put(self.gpa, shell.id.bytes, .{ .shell = shell });
+        errdefer _ = self.sessions.remove(shell.id.bytes);
+        try shell.start();
     }
 
     /// Replaces the catalog `Options.models` resolves model names against
@@ -825,8 +872,7 @@ pub const SessionHost = struct {
             const key = entry.key_ptr.*;
             _ = self.sessions.remove(key);
             self.mutex.unlock();
-            hosted.shutdown();
-            hosted.retire();
+            hosted.close();
         }
         self.sessions.deinit(self.gpa);
         if (self.model_catalog) |catalog| self.freeCatalog(catalog);
@@ -844,6 +890,7 @@ pub const SessionHost = struct {
     /// lead's driver opens its members, and the lead closes them before it
     /// destroys its own Session.
     fn openSession(self: *SessionHost, spec: OpenSpec, lender: ?*AgentSession) !*HostedSession {
+        const runtime = self.runtime orelse return error.AgentRuntimeRequired;
         // A suspended request lives in the Session's directory.
         if (self.options.ui_request_wait == .@"suspend" and !self.options.transcripts) return error.SuspendRequiresTranscripts;
         // `.re_announce` with no period would announce without ever waiting.
@@ -897,14 +944,14 @@ pub const SessionHost = struct {
         }
 
         const session = if (spec.id) |id|
-            try self.runtime.createRestoredSession(config, .{
+            try runtime.createRestoredSession(config, .{
                 .session_id = id,
                 .last_run_id = 0,
                 .last_compact_id = 0,
                 .conversation = &conversation,
             })
         else
-            try self.runtime.createSession(config);
+            try runtime.createSession(config);
         errdefer session.destroy() catch {};
         if (lender) |lead| try session.inheritPermissions(lead);
         hosted.session = session;
@@ -950,7 +997,7 @@ pub const SessionHost = struct {
         else if (self.sessions.contains(hosted.id.bytes))
             error.SessionAlreadyOpen
         else blk: {
-            self.sessions.put(self.gpa, hosted.id.bytes, hosted) catch |err| break :blk err;
+            self.sessions.put(self.gpa, hosted.id.bytes, .{ .agent = hosted }) catch |err| break :blk err;
             break :blk null;
         };
         self.mutex.unlock();
@@ -963,11 +1010,15 @@ pub const SessionHost = struct {
         return hosted;
     }
 
-    /// A counted reference to an open Session, or null. Pair with `release`.
+    /// A counted reference to a native AgentSession, or null. Pair with `release`.
     pub fn acquire(self: *SessionHost, id: SessionId) ?*HostedSession {
         self.mutex.lock();
         defer self.mutex.unlock();
-        const hosted = self.sessions.get(id.bytes) orelse return null;
+        const entry = self.sessions.get(id.bytes) orelse return null;
+        const hosted = switch (entry) {
+            .agent => |agent| agent,
+            .shell => return null,
+        };
         hosted.mutex.lock();
         defer hosted.mutex.unlock();
         hosted.references += 1;
@@ -985,8 +1036,7 @@ pub const SessionHost = struct {
         const removed = self.sessions.fetchRemove(id.bytes);
         self.mutex.unlock();
         const entry = removed orelse return error.SessionNotFound;
-        entry.value.shutdown();
-        entry.value.retire();
+        entry.value.close();
     }
 
     /// Ids of the open Sessions, owned by `allocator`.
@@ -996,7 +1046,7 @@ pub const SessionHost = struct {
         const ids = try allocator.alloc(SessionId, self.sessions.count());
         var it = self.sessions.valueIterator();
         var index: usize = 0;
-        while (it.next()) |hosted| : (index += 1) ids[index] = hosted.*.id;
+        while (it.next()) |hosted| : (index += 1) ids[index] = hosted.*.id();
         return ids;
     }
 };
@@ -1097,7 +1147,7 @@ pub const HostedSession = struct {
     work_ready: sync.Condition = .{},
     kernel_idle: sync.Condition = .{},
     ui_ready: sync.Condition = .{},
-    queue: std.ArrayList(*Work) = .empty,
+    queue: @import("host_queue.zig").HostQueue(*Work) = .{},
     phase: Phase = .idle,
     closing: bool = false,
     /// Out of the table and shut down; the last reference frees the shell.
@@ -1245,7 +1295,7 @@ pub const HostedSession = struct {
         }
         if (self.roomLocked() == 0) return error.QueueFull;
         try self.ledger.accept(key, digest);
-        self.queue.append(self.gpa, work) catch |err| {
+        self.queue.push(self.gpa, work, self.max_queued, self.reserved) catch |err| {
             self.ledger.forget(key);
             return err;
         };
@@ -1271,15 +1321,14 @@ pub const HostedSession = struct {
         defer self.mutex.unlock();
         if (self.closing) return error.SessionClosed;
         if (self.phase == .poisoned) return error.SessionPoisoned;
-        if (self.roomLocked() == 0) return error.QueueFull;
-        try self.queue.append(self.gpa, work);
+        try self.queue.push(self.gpa, work, self.max_queued, self.reserved);
         self.work_ready.signal();
     }
 
     /// Queue slots still free under `max_queued`, after those the driver
     /// holds (`reserved`). Caller holds `mutex`.
     fn roomLocked(self: *const HostedSession) usize {
-        return self.max_queued -| (self.queue.items.len + self.reserved);
+        return self.queue.available(self.max_queued, self.reserved);
     }
 
     /// Stops the current Run (or the one about to be admitted) and answers a
@@ -1417,12 +1466,12 @@ pub const HostedSession = struct {
             // destroyed, so a live read here cannot race the destroy.
             .permission_mode = if (self.closing) self.final_permission_mode else self.session.permission_ctx.modeValue(),
             .reasoning_effort = self.reasoning_effort,
-            .queued = self.queue.items.len,
+            .queued = self.queue.len(),
             .max_queued = self.max_queued,
             .seq = self.journal.count(),
             .epoch = self.journal.epochHex(),
             .pending_request_id = self.pendingIdLocked(),
-            .queue_waiting = if (self.queue.items.len == 0)
+            .queue_waiting = if (self.queue.len() == 0)
                 .none
             else if (self.pendingIdLocked() != 0)
                 .ui_request
@@ -1469,8 +1518,7 @@ pub const HostedSession = struct {
                 self.work_ready.wait(&self.mutex);
                 continue;
             }
-            if (self.queue.items.len > 0) {
-                const work = self.queue.orderedRemove(0);
+            if (self.queue.pop()) |work| {
                 if (work.item == .submission) {
                     self.phase = .running;
                     self.run_interrupted = false;
@@ -1504,7 +1552,7 @@ pub const HostedSession = struct {
                     self.mutex.lock();
                     self.reserved -= slots;
                     std.debug.assert(fired.items.len <= slots);
-                    for (fired.items) |work| self.queue.append(self.gpa, work) catch {
+                    for (fired.items) |work| self.queue.push(self.gpa, work, self.max_queued, self.reserved) catch {
                         log.warn("session_host", "dropped a cron prompt for {s} (OOM)", .{self.id.asSlice()});
                         self.freeWork(work);
                     };
@@ -1525,7 +1573,7 @@ pub const HostedSession = struct {
                     const mail = self.takeLeadMail();
                     self.mutex.lock();
                     self.reserved -= 1;
-                    if (mail) |work| self.queue.append(self.gpa, work) catch {
+                    if (mail) |work| self.queue.push(self.gpa, work, self.max_queued, self.reserved) catch {
                         log.warn("session_host", "dropped teammate mail for {s} (OOM)", .{self.id.asSlice()});
                         self.freeWork(work);
                     };
@@ -3059,11 +3107,11 @@ pub const HostedSession = struct {
         self.mutex.lock();
         while (self.kernel_users > 0) self.kernel_idle.wait(&self.mutex);
         var queue = self.queue;
-        self.queue = .empty;
+        self.queue = .{};
         const response = self.response;
         self.response = null;
         self.mutex.unlock();
-        for (queue.items) |work| self.freeWork(work);
+        for (queue.entries.items) |work| self.freeWork(work);
         queue.deinit(self.gpa);
         if (response) |json| self.gpa.free(json);
         // A suspended Run outlives the Session (#446): what settled its
