@@ -1,12 +1,9 @@
-//! Bounded session work. The caller holds the session lock throughout
-//! admission, including any idempotency ledger check, and when taking work.
 const std = @import("std");
 
 pub fn available(queued: usize, limit: usize, reserved: usize) usize {
     return (limit -| queued) -| reserved;
 }
 
-/// Ownership of the item transfers only on success.
 pub fn push(comptime T: type, queue: *std.ArrayList(T), allocator: std.mem.Allocator, item: T, limit: usize, reserved: usize) error{ QueueFull, OutOfMemory }!void {
     if (available(queue.items.len, limit, reserved) == 0) return error.QueueFull;
     try queue.append(allocator, item);
@@ -17,8 +14,6 @@ pub fn pop(comptime T: type, queue: *std.ArrayList(T)) ?T {
     return queue.orderedRemove(0);
 }
 
-/// The CLI drains commands before starting a message. When reading a single
-/// lane, keep the arrival order of that lane and every item left behind.
 pub fn popMatching(comptime T: type, queue: *std.ArrayList(T), comptime matches: fn (T) bool) ?T {
     for (queue.items, 0..) |item, i| {
         if (matches(item)) return queue.orderedRemove(i);
