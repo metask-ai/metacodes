@@ -159,73 +159,83 @@ def worker_alive(records, name, record_path=None, stale_after=30, process=None, 
 
 
 def _posix_pgid_processes(pgid):
-    try:
-        done = subprocess.run(["ps", "-e", "-o", "pgid=,stat=,args="], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return []
-    if done.returncode != 0:
-        return []
+    done = subprocess.run(["ps", "-e", "-ww", "-o", "pgid=,stat=,args="], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, errors="replace", timeout=5, check=True)
     found = []
     for line in done.stdout.splitlines():
         parts = line.strip().split(None, 2)
-        if len(parts) != 3:
+        if len(parts) < 2:
             continue
         try:
             group = int(parts[0])
         except ValueError:
             continue
         if group == pgid and not parts[1].startswith("Z"):
-            found.append(parts[2])
+            found.append(parts[2] if len(parts) == 3 else "")
     return found
 
 
-def local_child_running(child_pid, name):
-    if type(child_pid) is not int or child_pid <= 0:
-        return False
-    if os.name == "nt":
+def _stop_windows_child(child_pid, name, timeout):
+    import _winapi
+
+    try:
+        handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, child_pid)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 87:
+            return True, None
+        raise
+    try:
+        if _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0:
+            return True, None
+        query = (f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={child_pid}' -ErrorAction Stop; "
+                 "if (!$p.CommandLine) { exit 1 }; $p.CommandLine.Contains($env:BENCH_ORPHAN_RUN)")
+        owner = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", query],
+                               env={**os.environ, "BENCH_ORPHAN_RUN": name}, stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=timeout, check=True)
+        if owner.stdout.strip() == b"False":
+            return True, None
+        if owner.stdout.strip() != b"True":
+            return False, "无法确认残留本地进程的身份"
+        subprocess.run(["taskkill", "/PID", str(child_pid), "/T", "/F"], stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=timeout, check=True)
+        if _winapi.WaitForSingleObject(handle, int(timeout * 1000)) != _winapi.WAIT_OBJECT_0:
+            return False, "残留本地进程未能终止"
+        return True, None
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+def _stop_posix_child(child_pid, name, timeout):
+    processes = _posix_pgid_processes(child_pid)
+    if not processes:
+        return True, None
+    if not any(name in args for args in processes):
+        return False, "进程组仍在运行，无法确认属于本次评测"
+    for sig, grace in ((signal.SIGINT, timeout), (signal.SIGKILL, 2.0)):
         try:
-            os.kill(child_pid, 0)
-            return True
-        except OSError:
-            return False
-    return any(name in args for args in _posix_pgid_processes(child_pid))
+            os.killpg(child_pid, sig)
+        except ProcessLookupError:
+            return True, None
+        deadline = time.monotonic() + grace
+        while _posix_pgid_processes(child_pid):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.2, remaining))
+        else:
+            return True, None
+    return False, "残留本地进程未能终止"
 
 
 def stop_local_child(child_pid, name, timeout=20.0):
-    if not local_child_running(child_pid, name):
-        return True, None
-    if os.name == "nt":
-        try:
-            os.kill(child_pid, signal.SIGTERM)
-        except OSError:
-            pass
-        return True, None
+    if type(child_pid) is not int or child_pid <= 0:
+        return False, "运行记录的子进程 PID 无效"
     try:
-        os.killpg(child_pid, signal.SIGINT)
-    except ProcessLookupError:
-        return True, None
-    except OSError as exc:
+        if os.name == "nt":
+            return _stop_windows_child(child_pid, name, timeout)
+        return _stop_posix_child(child_pid, name, timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
         return False, str(exc)
-    deadline = time.monotonic() + max(0.2, float(timeout))
-    while time.monotonic() < deadline:
-        if not _posix_pgid_processes(child_pid):
-            return True, None
-        time.sleep(0.2)
-    try:
-        os.killpg(child_pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return True, None
-    except OSError as exc:
-        return False, str(exc)
-    kill_deadline = time.monotonic() + 2.0
-    while time.monotonic() < kill_deadline:
-        if not _posix_pgid_processes(child_pid):
-            return True, None
-        time.sleep(0.1)
-    if _posix_pgid_processes(child_pid):
-        return False, "残留本地进程未能终止"
-    return True, None
 
 
 def settings(path):
@@ -585,32 +595,22 @@ class RunManager:
         except OSError:
             pass
 
-    def _finalize_interrupted(self, name, path, error):
-        current = data.read_json(path)
-        if not isinstance(current, dict) or current.get("status") not in ACTIVE:
-            return
-        if self._worker_alive(name, path, current):
-            return
-        updated = {**current, "status": "interrupted", "finished_at": current.get("finished_at") or now(), "error": error}
-        updated.pop("child_pid", None)
-        updated.pop("stop_pending", None)
-        try:
-            atomic_json(path, updated)
-        except OSError:
-            pass
-
-    def _mark_stop_pending(self, name, path, error):
-        current = data.read_json(path)
-        if not isinstance(current, dict) or current.get("status") not in ACTIVE:
-            return
-        if self._worker_alive(name, path, current):
-            return
-        updated = {**current, "status": "cancelling", "stop_pending": True, "error": error}
-        updated.pop("finished_at", None)
-        try:
-            atomic_json(path, updated)
-        except OSError:
-            pass
+    def _save_reap_result(self, name, path, initial, confirmed, error):
+        from scripts.eval.harbor.store.ingest import root_lock
+        with root_lock(self.jobs_dir):
+            if self._worker_alive(name, path, initial):
+                return
+            current = data.read_json(path)
+            if not isinstance(current, dict) or current.get("status") not in ACTIVE:
+                return
+            if confirmed:
+                current.update(status="interrupted", finished_at=current.get("finished_at") or now(), error=error)
+                current.pop("child_pid", None)
+                current.pop("stop_pending", None)
+            else:
+                current.update(status="cancelling", stop_pending=True, error=error)
+                current.pop("finished_at", None)
+            atomic_json(path, current)
 
     def _start_reap(self, name, path, record):
         with self.reap_lock:
@@ -624,6 +624,11 @@ class RunManager:
 
     def _reap_worker(self, name, path, initial):
         try:
+            if self._worker_alive(name, path, initial):
+                return
+            current = data.read_json(path)
+            if not isinstance(current, dict) or current.get("status") not in ACTIVE:
+                return
             try:
                 (self.records / (name + ".cancel")).touch()
             except OSError:
@@ -638,28 +643,22 @@ class RunManager:
                     confirmed, reason = False, str(exc)
                 else:
                     confirmed, reason = executors.cancel_remote_run(
-                        executor, name, initial.get("remote_spec_path"),
+                        executor, name, current.get("remote_spec_path"),
                         log=lambda msg: self._append_log(name, msg),
-                        binary=initial.get("remote_node"),
+                        binary=current.get("remote_node"),
                         timeout=self.REMOTE_CANCEL_TIMEOUT,
                     )
                 if confirmed:
-                    self._finalize_interrupted(name, path, "执行进程已停止更新，已终止残留远程评测进程，请检查运行日志")
+                    error = "执行进程已停止更新，已终止残留远程评测进程，请检查运行日志"
                 else:
-                    self._mark_stop_pending(
-                        name, path,
-                        f"执行进程已停止更新，未能连接执行机器确认停止远程评测（{reason}）；恢复连接后可再次点击停止",
-                    )
-                return
-            child_pid = initial.get("child_pid")
-            confirmed, reason = stop_local_child(child_pid, name, timeout=self.CHILD_STOP_TIMEOUT)
-            if confirmed:
-                self._finalize_interrupted(name, path, "执行进程已停止更新，已终止残留评测进程，请检查运行日志")
+                    error = f"执行进程已停止更新，未能确认远程评测已停止（{reason}）；请检查执行机器后再次点击停止"
             else:
-                self._mark_stop_pending(
-                    name, path,
-                    f"执行进程已停止更新，残留本地进程未能确认终止（{reason}）；可再次点击停止重试",
-                )
+                confirmed, reason = stop_local_child(current.get("child_pid"), name, timeout=self.CHILD_STOP_TIMEOUT)
+                if confirmed:
+                    error = "执行进程已停止更新，已终止残留评测进程，请检查运行日志"
+                else:
+                    error = f"执行进程已停止更新，残留本地进程未能确认终止（{reason}）；可再次点击停止重试"
+            self._save_reap_result(name, path, current, confirmed, error)
         finally:
             with self.reap_lock:
                 if self.reaping.get(name) is threading.current_thread():
@@ -677,9 +676,9 @@ class RunManager:
         spec = data.read_json(self.records / (name + ".spec"))
         spec = spec if isinstance(spec, dict) else {}
         entry = spec.get("executor") if isinstance(spec.get("executor"), dict) else {}
-        needs_remote = entry.get("kind") == "ssh"
-        needs_local = local_child_running(value.get("child_pid"), name)
-        if needs_remote or needs_local:
+        staging = value.get("worker_pid") and value.get("status") in ("starting", "cancelling") and not value.get("remote_spec_path")
+        needs_remote = entry.get("kind") == "ssh" and not staging
+        if needs_remote or value.get("child_pid") is not None:
             self._start_reap(name, path, value)
             return {**value, "status": "cancelling", "error": value.get("error") or "执行进程已停止更新，正在终止残留评测进程"}
         error = value.get("error") or "执行进程已停止更新，请检查运行日志"
@@ -699,10 +698,11 @@ class RunManager:
             if not isinstance(value, dict) or not data.NAME.fullmatch(value.get("name", "")):
                 continue
             name = value["name"]
-            if self._is_reaping(name):
-                value = {**value, "status": "cancelling", "error": value.get("error") or "执行进程已停止更新，正在终止残留评测进程"}
-            elif value.get("status") in ACTIVE and not self._worker_alive(name, path, value):
-                value = self._reap_or_interrupt(name, path, value)
+            if value.get("status") in ACTIVE and not self._worker_alive(name, path, value):
+                current = data.read_json(path)
+                if isinstance(current, dict) and current.get("name") == name:
+                    value = (self._reap_or_interrupt(name, path, current)
+                             if current.get("status") in ACTIVE else current)
             result.append(value)
         return sorted(result, key=lambda r: r.get("created_at", ""), reverse=True)
 

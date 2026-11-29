@@ -843,7 +843,7 @@ def supervise(spec, argv, env, credential, stop, hung_up, egress=None, cwd=None,
     if run_dir is None:
         control.grace = 0  # nothing can attach: a closed channel stops the run
     elif not control.listen():
-        terminal(run_dir, "error", message="执行机器上建不了重连用的 Unix socket（/tmp/metacodes-bench-<uid>/），"
+        terminal(run_dir, "error", stopped=True, message="执行机器上建不了重连用的 Unix socket（/tmp/metacodes-bench-<uid>/），"
                                            "评测没有启动；请检查 /tmp 是否可写、该目录是否属于当前用户且权限为 700")
         return 2
     threading.Thread(target=control.follow, args=(sys.stdin.buffer, 0), daemon=True).start()
@@ -957,7 +957,7 @@ def run_harbor(spec, argv, env, stop, hung_up, egress, cwd, prepare, finish, run
             prepared = beating("prepare", stop, lambda: prepare(stop))
         except ValueError as exc:
             finishing()
-            terminal(run_dir, "error", message=str(exc))
+            terminal(run_dir, "error", stopped=True, message=str(exc))
             return 2
         if prepared is None or stop.is_set():
             finishing()
@@ -983,7 +983,7 @@ def run_harbor(spec, argv, env, stop, hung_up, egress, cwd, prepare, finish, run
             harbor = Harbor.start(argv, env, cwd, directory)
         except ValueError as exc:
             finishing()
-            terminal(run_dir, "error", message=str(exc))
+            terminal(run_dir, "error", stopped=(directory / HARBOR_EXIT).is_file(), message=str(exc))
             return 2
         emit("started", pid=harbor.pid)
         return follow(harbor, stop, hung_up, run_dir, control, handoff, finishing, spec.get("worker_results"))
@@ -1023,7 +1023,7 @@ def follow(harbor, stop, hung_up, run_dir, control, handoff, finishing, worker_r
     output.join(5)
     finishing()
     if "code" not in ended:
-        terminal(run_dir, "error", message=str(ended.get("error")))
+        terminal(run_dir, "error", stopped=(harbor.directory / HARBOR_EXIT).is_file(), message=str(ended.get("error")))
         return 2
     terminal(run_dir, "exit", code=ended["code"], cancelled=interrupted_at is not None)
     return ended["code"]
@@ -1184,6 +1184,7 @@ def attach(spec_path):
     try:
         conn.connect(attach_socket(run_dir))
     except OSError:
+        conn.close()
         end = run_dir / END_EVENT
         if end.is_file():
             sys.stdout.write(end.read_text(encoding="utf-8"))
@@ -1191,6 +1192,17 @@ def attach(spec_path):
             return 0
         if driver_alive(run_dir):
             return 75  # still starting: no event, the workbench tries again
+        try:
+            receipt = json.loads((run_dir / HARBOR_EXIT).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            receipt = None
+        if isinstance(receipt, dict):
+            if type(receipt.get("code")) is int:
+                emit("exit", code=receipt["code"])
+                return 0
+            if isinstance(receipt.get("error"), str):
+                emit("error", stopped=True, message=receipt["error"])
+                return 0
         emit("error", message="执行机器上这次运行的驱动进程已经不在了（机器重启，或进程被结束），结果只有已经写入作业目录的部分")
         return 3
 

@@ -1859,19 +1859,20 @@ def cancel_remote_run(executor: SshExecutor, name: str, remote_spec_path: Option
                 except OSError:
                     pass
         snapshot = list(events)
-        if any(e.get("event") in ("exit", "error") for e in snapshot):
+        if any((e.get("event") == "exit" and type(e.get("code")) is int)
+               or (e.get("event") == "error" and e.get("stopped") is True)
+               for e in snapshot):
             return True, None
         if handed_off or any(e.get("event") == "handoff" for e in snapshot):
             time.sleep(0.2)
             continue
         code = process.returncode
-        if code in (0, 3):
-            return True, None
         if code == 75:
             time.sleep(0.5)
             continue
         stderr_text = b"".join(stderr_chunks).decode(errors="replace").strip()
-        last_error = stderr_text[-300:] if stderr_text else f"SSH 退出码 {code}"
+        error_event = next((e for e in reversed(snapshot) if e.get("event") == "error"), {})
+        last_error = error_event.get("message") or stderr_text[-300:] or f"没有收到运行的停止回执（SSH 退出码 {code}）"
         break
     return False, last_error or "连接执行机器超时"
 
@@ -1904,7 +1905,7 @@ def _has_archived_mirror(local, store_config, spec):
 
 
 def _sync_run(jobs_dir: Path, name: str, log, timeout: Optional[float], store_config) -> Dict:
-    from scripts.eval.harbor.bench.runner import ACTIVE, RunManager, atomic_json, worker_alive
+    from scripts.eval.harbor.bench.runner import ACTIVE, RunManager, atomic_json, lock_path, worker_alive
     records = Path(jobs_dir) / ".bench-runs"
     record_path, spec_path = records / (name + ".json"), records / (name + ".spec")
     try:
@@ -1914,9 +1915,12 @@ def _sync_run(jobs_dir: Path, name: str, log, timeout: Optional[float], store_co
         raise ValueError("运行不存在：" + name) from None
     if (spec.get("executor") or {}).get("kind") != "ssh":
         raise ValueError(name + " 不是在 SSH 执行机器上运行的，结果已在本机")
-    if record.get("status") in ACTIVE and (
-            record.get("stop_pending") or worker_alive(records, name, record_path, RunManager.STALE_AFTER)):
-        raise ValueError(name + " 仍在运行；它结束时会自己同步结果")
+    if record.get("status") in ACTIVE:
+        if worker_alive(records, name, record_path, RunManager.STALE_AFTER, record=record):
+            raise ValueError(name + " 仍在运行；它结束时会自己同步结果")
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        if record.get("status") in ACTIVE and (record.get("stop_pending") or lock_path(records, name).exists()):
+            raise ValueError(name + " 仍在运行；它结束时会自己同步结果")
     remote = RemoteRun(spec, log=log)
     local = jobs_dir / name
     response = {"name": name, "executor": remote.executor.name}

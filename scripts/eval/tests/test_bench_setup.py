@@ -405,6 +405,34 @@ class HeartbeatTest(unittest.TestCase):
 
 
 class NodeProtocolTest(unittest.TestCase):
+    def test_orphan_stop_needs_a_terminal_receipt_from_the_node(self):
+        relay = executors.SshExecutor(name="relay", host="relay.invalid")
+        for event, code, confirmed in [
+            (None, 0, False), ({"event": "error", "message": "driver gone"}, 3, False),
+            ({"event": "error", "message": "keeper gone"}, 0, False),
+            ({"event": "error", "message": "spawn failed", "stopped": True}, 0, True),
+            ({"event": "exit"}, 0, False), ({"event": "exit", "code": 130}, 0, True),
+        ]:
+            with self.subTest(event=event, code=code):
+                payload = (json.dumps(event) + "\n").encode() if event else b""
+                process = Mock(stdout=io.BytesIO(payload), stderr=io.BytesIO(), stdin=io.BytesIO(), returncode=code)
+                process.poll.return_value = code
+                actual, reason = executors.cancel_remote_run(relay, "run", popen=Mock(return_value=process))
+                self.assertEqual(actual, confirmed)
+                self.assertEqual(reason is None, confirmed)
+
+    @unittest.skipUnless(POSIX, "the node attach protocol uses a Unix socket")
+    def test_attach_after_driver_loss_reports_stop_once_the_keeper_writes_its_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            with patch.object(remote, "attach_socket", return_value=str(run_dir / "gone.sock")), \
+                    patch.object(os, "chdir"), patch.object(remote, "emit") as emit:
+                self.assertEqual(remote.attach(run_dir / "spec.json"), 3)
+                self.assertNotIn("stopped", emit.call_args.kwargs)
+                atomic_json(run_dir / remote.HARBOR_EXIT, {"code": 137})
+                self.assertEqual(remote.attach(run_dir / "spec.json"), 0)
+                emit.assert_called_with("exit", code=137)
+
     def test_a_node_from_before_run_features_is_refused(self):
         relay = executors.SshExecutor(name="relay", host="relay.invalid")
         self.assertGreaterEqual(node_protocol.PROTOCOL, 2)
@@ -1465,7 +1493,7 @@ class SshRunTest(SetupFixture):
             self.assertEqual(current["status"], "cancelling", current)
             self.assertTrue(current.get("stop_pending"))
             self.assertIsNone(current.get("finished_at"))
-            self.assertIn("未能连接执行机器", current.get("error") or "")
+            self.assertIn("ssh: connect refused", current.get("error") or "")
 
             restarted = RunManager(manager.jobs_dir, manager.config_path)
             persisted = next(r for r in restarted.runs() if r["name"] == name)
@@ -1478,7 +1506,7 @@ class SshRunTest(SetupFixture):
             self.assertEqual(profile["status"], "running", profile)
             self.assertEqual(profile["items"][0]["status"], "running")
             self.assertEqual(profile["items"][1]["status"], "pending")
-            self.assertIn("未能连接执行机器", profile["items"][0].get("error") or "")
+            self.assertEqual(profile["items"][0].get("error"), current["error"])
 
             with self.assertRaisesRegex(ValueError, "已有评测正在运行"):
                 manager.launch(self.request())
