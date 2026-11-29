@@ -10,6 +10,89 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Changed
+
+- **The permission dialog shows a call's whole arguments and says what
+  each answer covers.** It cut the arguments to 60 columns; they are now
+  wrapped in full and folded after ten lines or when the screen fills.
+  Tab opens the arguments, Left/Right or Page Up/Page Down moves between
+  pages, and Tab returns to the folded view. On short screens the argument
+  reader uses the space normally occupied by the answers. Previously,
+  `Yes, always` allowed the whole tool and `Don't ask again` denied it.
+  Each answer now names its scope:
+  - `[y] Yes, once`
+  - `[a] Yes, and allow <tool> in this project from now on`: the tool is
+    remembered for the session and written to the repository's
+    `.claude/settings.local.json`, which the next start there reads. It is
+    offered only where that holds: in a git repository, and not after the
+    session moved into a worktree with `EnterWorktree`. Elsewhere the
+    dialog has no `[a]`.
+  - `[n] No`
+  - `[d] No, and deny <tool> for the rest of this session`
+  - A shell command that is hard to undo gets no `[a]` and starts on No. Every
+    part of it counts, read the way the shell splits and unquotes it: through
+    keywords and subshells, `NAME=value` prefixes, wrappers such as `timeout`,
+    `env`, `xargs` and `npx`, `$(…)` and backticks, `sh -c`, `cmd /c`,
+    `powershell -Command` and `eval`, with program names matched in any case
+    and without `.exe`. It is hard to undo when it deletes files (such as
+    `rm`, `rmdir`, `unlink`, `shred`, `truncate`, `rimraf`, `dd` with `of=`,
+    `mkfs`, `find -delete` or `-exec rm`, `Remove-Item`, `del`, `rd`,
+    `Clear-Content`, `format`), discards work (`git clean`, `git rm`,
+    `git restore`, `git reset --hard`, `git checkout` with `--`, `.`, `-f` or
+    a commit and a path, `git switch -f` or `--discard-changes`,
+    `git stash drop` and `clear`, `git branch -D` or `-d -f`,
+    `git worktree remove -f`, `git reflog expire`, `git tag -d`), pushes or
+    publishes (`git push`, `npm`, `pnpm`, `yarn`, `bun`, `cargo`, `poetry` and
+    `uv publish`, `twine upload`, `gem push`, `docker push`, `podman push`),
+    reaches the network (`curl`, `wget`, `ssh`, `scp`, `sftp`, `rsync`, `nc`,
+    `telnet`, `ftp`, `Invoke-WebRequest`, `Invoke-RestMethod`) or raises
+    privileges (`sudo`, `doas`, `su`, `pkexec`, `runas`). Other tools are not
+    judged this way.
+  - A Bash, Read, Grep or Glob call the permission gate refused shows as
+    `Did not run 1 shell command`, `Did not read 1 file`,
+    `Did not search for 1 pattern` or `Did not look for files` rather than
+    as if it ran.
+
+### Fixed
+
+- **A process teammate gets the lead's key and `--base-url`, and the model
+  and effort its Task names.** A teammate started with
+  `--teammate-mode process` resolved its credential again: with a lead that
+  had `--api-key` or `METACODES_API_KEY_FD` it had no key, or read the
+  lead's spent descriptor number. It used the provider's own endpoint
+  instead of the lead's `--base-url`, and it ignored the model and effort
+  the `Task` named. While the lead still sends the key it was started with,
+  and the teammate uses the same provider, channel, and endpoint,
+  the lead now hands the key over on a descriptor the teammate reads and
+  closes before it starts anything else. The teammate checks its own
+  resolved route before using the key and stops if the channel configuration
+  changed its destination. The key is never in the arguments
+  or the environment; the teammate uses it as `--api-key`, ahead of a
+  Metask key in its environment or `.env`, and `METACODES_API_KEY_FD` no
+  longer reaches the teammate's environment. With the key, the lead also
+  passes its `--base-url` when the endpoint it is on came from that flag;
+  without the key it passes none, so a teammate on credentials of its own
+  never sends them to the lead's endpoint. A key longer than 4096 bytes is
+  not handed. The Task's `--model` and `--reasoning-effort` follow the
+  lead's. A Task that names a model is
+  refused when the lead's route names neither a provider nor an endpoint,
+  since the model's name alone would then choose the provider. Process
+  teammates stay POSIX-only.
+
+- **`METACODES_API_KEY_FD` works with a provider named at start.** A start
+  that named its provider with `--provider`, `--offer` or
+  `METACODES_PROVIDER` ignored the key on that descriptor: a named provider
+  looked for its environment variables, saved key or sign-in, and
+  `--provider metask` used the Metask sign-in. It now reads the descriptor
+  once and uses its key as it would `--api-key`. On a provider other than
+  Metask, passing it with `--api-key` or with `METASK_API_KEY` set is
+  refused as ambiguous; on Metask, a key given with `--api-key` or in
+  `METASK_API_KEY` comes first and the descriptor is left unread. A
+  provider that a preset, the directory's
+  preset or the stored default chose keeps its own key and leaves the
+  descriptor unread, and a descriptor the start does not read is closed on
+  exec, so no tool, MCP server or language server it starts inherits it.
+
 ## 0.14.0 — 2026-11-28
 
 ### Added
@@ -530,44 +613,6 @@ status, compatibility boundaries, and entry points are defined by
   without its prompt: the teammate came online and waited until the lead
   sent it a message. The prompt now goes to the teammate's inbox from the
   lead as soon as it is started, the way a message from the lead does.
-
-- **A process teammate gets the lead's key and `--base-url`, and the model
-  and effort its Task names.** A teammate started with
-  `--teammate-mode process` resolved its credential again: with a lead that
-  had `--api-key` or `METACODES_API_KEY_FD` it had no key, or read the
-  lead's spent descriptor number. It used the provider's own endpoint
-  instead of the lead's `--base-url`, and it ignored the model and effort
-  the `Task` named. While the lead still sends the key it was started with,
-  and the teammate uses the same provider, channel, and endpoint,
-  the lead now hands the key over on a descriptor the teammate reads and
-  closes before it starts anything else. The teammate checks its own
-  resolved route before using the key and stops if the channel configuration
-  changed its destination. The key is never in the arguments
-  or the environment; the teammate uses it as `--api-key`, ahead of a
-  Metask key in its environment or `.env`, and `METACODES_API_KEY_FD` no
-  longer reaches the teammate's environment. With the key, the lead also
-  passes its `--base-url` when the endpoint it is on came from that flag;
-  without the key it passes none, so a teammate on credentials of its own
-  never sends them to the lead's endpoint. A key longer than 4096 bytes is
-  not handed. The Task's `--model` and `--reasoning-effort` follow the
-  lead's. A Task that names a model is
-  refused when the lead's route names neither a provider nor an endpoint,
-  since the model's name alone would then choose the provider. Process
-  teammates stay POSIX-only.
-
-- **`METACODES_API_KEY_FD` works with a provider named at start.** A start
-  that named its provider with `--provider`, `--offer` or
-  `METACODES_PROVIDER` ignored the key on that descriptor: a named provider
-  looked for its environment variables, saved key or sign-in, and
-  `--provider metask` used the Metask sign-in. It now reads the descriptor
-  once and uses its key as it would `--api-key`. On a provider other than
-  Metask, passing it with `--api-key` or with `METASK_API_KEY` set is
-  refused as ambiguous; on Metask, a key given with `--api-key` or in
-  `METASK_API_KEY` comes first and the descriptor is left unread. A
-  provider that a preset, the directory's
-  preset or the stored default chose keeps its own key and leaves the
-  descriptor unread, and a descriptor the start does not read is closed on
-  exec, so no tool, MCP server or language server it starts inherits it.
 
 - **A process teammate runs on the lead's route.** A teammate started with
   `--teammate-mode process` chose its route again in its own worktree: it

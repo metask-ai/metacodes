@@ -12,7 +12,9 @@ import concurrent.futures
 import io
 import http.client
 import os
+import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -22,7 +24,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from contextlib import redirect_stderr
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.eval.harbor import cli
 from scripts.eval.harbor.adapters import gaia2_cli
@@ -1142,6 +1144,227 @@ class WorkbenchTest(unittest.TestCase):
         final = wait_run(self.manager, run['name'])
         started = (self.manager.jobs_dir / run['name'] / 'argv.json').exists()
         self.assertEqual((shown, final['status'], final['exit_code'], started), ('cancelling', 'cancelled', None, False))
+
+    def test_live_worker_with_stale_mtime_stays_active_across_restart(self):
+        with patch.dict(os.environ, {'FAKE_BENCH_DELAY': '30'}):
+            run = self.client.request('api/runs', self.request())
+            record_path = self.manager.records / (run['name'] + '.json')
+            wait_status(self.manager, run['name'], 'running')
+            stale = time.time() - 120
+            os.utime(record_path, (stale, stale))
+            restarted = RunManager(self.manager.jobs_dir, self.manager.config_path)
+            shown = next(r for r in restarted.runs() if r['name'] == run['name'])
+            self.assertEqual(shown['status'], 'running')
+            with self.assertRaisesRegex(ValueError, '已有评测正在运行'):
+                restarted.launch(self.request())
+            restarted.cancel(run['name'])
+            self.assertEqual(wait_run(restarted, run['name'])['status'], 'cancelled')
+
+    def test_killed_worker_stops_orphan_local_child_before_marking_interrupted(self):
+        from scripts.eval.harbor.bench.runner import _posix_pgid_processes
+        with patch.dict(os.environ, {'FAKE_BENCH_DELAY': '30'}):
+            run = self.client.request('api/runs', self.request())
+            record_path = self.manager.records / (run['name'] + '.json')
+            deadline = time.monotonic() + 15
+            record = {}
+            while time.monotonic() < deadline:
+                record = json.loads(record_path.read_text(encoding='utf-8'))
+                if record.get('worker_pid') and record.get('child_pid') and (self.manager.jobs_dir / run['name'] / 'argv.json').exists():
+                    break
+                time.sleep(0.1)
+            self.assertTrue(any(run['name'] in args for args in _posix_pgid_processes(record['child_pid'])), record)
+            os.kill(record['worker_pid'], signal.SIGKILL)
+            restarted = RunManager(self.manager.jobs_dir, self.manager.config_path)
+            restarted.CHILD_STOP_TIMEOUT = 1.0
+            deadline = time.monotonic() + 20
+            shown = []
+            final = None
+            while time.monotonic() < deadline:
+                current = next(r for r in restarted.runs() if r['name'] == run['name'])
+                shown.append(current['status'])
+                if current['status'] == 'interrupted':
+                    final = current
+                    break
+                time.sleep(0.1)
+            self.assertIsNotNone(final, shown)
+            self.assertEqual(_posix_pgid_processes(record['child_pid']), [])
+            persisted = json.loads(record_path.read_text(encoding='utf-8'))
+            self.assertEqual(persisted['status'], 'interrupted')
+            self.assertTrue(persisted.get('finished_at'))
+
+    def test_unconfirmed_local_reap_stays_cancelling_until_cancel_confirms(self):
+        from scripts.eval.harbor.bench import runner as runner_mod
+        name = 'bench-20261127-000002-local1'
+        self.manager.records.mkdir(parents=True, exist_ok=True)
+        record_path = self.manager.records / (name + '.json')
+        atomic_json(record_path, {'name': name, 'status': 'running', 'child_pid': 999999,
+                                  'created_at': '2026-11-27T00:00:00+00:00'})
+        stale = time.time() - 120
+        os.utime(record_path, (stale, stale))
+        outcomes = iter([(False, 'EPERM'), (True, None)])
+        with patch.object(runner_mod, 'stop_local_child', side_effect=lambda *_a, **_kw: next(outcomes)):
+            deadline = time.monotonic() + 10
+            current = {}
+            while time.monotonic() < deadline:
+                current = next(r for r in self.manager.runs() if r['name'] == name)
+                if current.get('stop_pending') and not self.manager._is_reaping(name):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(current['status'], 'cancelling')
+            self.assertTrue(current.get('stop_pending'))
+            self.assertIsNone(current.get('finished_at'))
+            with self.assertRaisesRegex(ValueError, '已有评测正在运行'):
+                self.manager.launch(self.request())
+            res = self.manager.cancel(name)
+            self.assertEqual(res['status'], 'cancelling')
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                current = next(r for r in self.manager.runs() if r['name'] == name)
+                if current['status'] == 'interrupted':
+                    break
+                time.sleep(0.05)
+            self.assertEqual(current['status'], 'interrupted')
+            self.assertFalse(current.get('stop_pending'))
+            self.assertTrue(current.get('finished_at'))
+
+
+class OrphanReceiptTest(unittest.TestCase):
+    def setUp(self):
+        from scripts.eval.harbor.bench import runner
+        self.runner = runner
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.manager = RunManager(root / 'jobs', root / 'workbench.json')
+        self.name = 'bench-20261127-000003-race'
+        self.path = self.manager.records / (self.name + '.json')
+        self.running = {'name': self.name, 'status': 'running', 'child_pid': 417}
+        atomic_json(self.path, self.running)
+
+    def test_worker_commits_terminal_receipt_between_snapshot_and_liveness_check(self):
+        lock = self.runner.acquire_worker_lock(self.manager.records, self.name)
+        finished = {'name': self.name, 'status': 'finished', 'exit_code': 0,
+                    'finished_at': '2026-11-27T01:00:00+00:00'}
+        read = data.read_json
+
+        def read_and_finish(path):
+            nonlocal lock
+            value = read(path)
+            if path == self.path and lock is not None:
+                atomic_json(path, finished)
+                self.runner.release_worker_lock(lock)
+                lock = None
+            return value
+
+        try:
+            with patch.object(data, 'read_json', side_effect=read_and_finish):
+                self.assertEqual(self.manager.runs(), [finished])
+        finally:
+            self.runner.release_worker_lock(lock)
+        self.assertEqual(read(self.path), finished)
+        self.assertFalse(self.path.with_suffix('.cancel').exists())
+
+    def wait_for_pending(self):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            receipt = data.read_json(self.path)
+            if receipt.get('stop_pending') and not self.manager._is_reaping(self.name):
+                self.assertEqual(receipt['status'], 'cancelling')
+                self.assertNotIn('finished_at', receipt)
+                return receipt
+            time.sleep(0.02)
+        self.fail(f'expected a retryable receipt, found {receipt}')
+
+    def test_remote_worker_lost_during_staging_has_no_remote_process_to_stop(self):
+        from scripts.eval.harbor.bench import executors
+        self.runner.release_worker_lock(self.runner.acquire_worker_lock(self.manager.records, self.name))
+        atomic_json(self.path.with_suffix('.spec'), {'executor': {'kind': 'ssh'}})
+        atomic_json(self.path, {'name': self.name, 'status': 'starting', 'worker_pid': 417})
+        with patch.object(executors, 'cancel_remote_run') as cancel:
+            self.assertEqual(self.manager.runs()[0]['status'], 'interrupted')
+            cancel.assert_not_called()
+
+    def test_manual_sync_preserves_worker_completion_and_waits_for_orphan_reaping(self):
+        from scripts.eval.harbor.bench import executors
+        finished = {'name': self.name, 'status': 'finished', 'exit_code': 0}
+        lock = self.runner.acquire_worker_lock(self.manager.records, self.name)
+        atomic_json(self.path.with_suffix('.spec'), {'executor': {'kind': 'ssh'}})
+        (self.manager.jobs_dir / self.name).mkdir()
+        alive = self.runner.worker_alive
+
+        def finish_then_check(*args, **kwargs):
+            nonlocal lock
+            atomic_json(self.path, finished)
+            self.runner.release_worker_lock(lock)
+            lock = None
+            return alive(*args, **kwargs)
+
+        try:
+            with patch.object(self.runner, 'worker_alive', side_effect=finish_then_check), \
+                    patch.object(executors, 'RemoteRun'), patch.object(executors, 'JobSync'):
+                self.assertEqual(executors.sync_run(self.manager.jobs_dir, self.name, timeout=1)['status'], 'finished')
+        finally:
+            self.runner.release_worker_lock(lock)
+        self.assertEqual(data.read_json(self.path), finished)
+        atomic_json(self.path, self.running)
+        with self.assertRaisesRegex(ValueError, '仍在运行'):
+            executors.sync_run(self.manager.jobs_dir, self.name)
+        self.path.with_suffix('.lock').unlink()
+        os.utime(self.path, (1, 1))
+        with patch.object(executors, 'RemoteRun'), patch.object(executors, 'JobSync'):
+            self.assertEqual(executors.sync_run(self.manager.jobs_dir, self.name, timeout=1)['status'], 'running')
+
+    @unittest.skipUnless(POSIX, 'POSIX process group inspection')
+    def test_ps_failures_before_and_after_signalling_keep_the_run_retryable(self):
+        self.runner.release_worker_lock(self.runner.acquire_worker_lock(self.manager.records, self.name))
+        members = subprocess.CompletedProcess(['ps'], 0, f'417 S fake-harbor {self.name}\n')
+        outcomes = [subprocess.TimeoutExpired('ps', 5), members, subprocess.CalledProcessError(1, 'ps'),
+                    subprocess.CompletedProcess(['ps'], 0, '417 S anonymous-descendant\n'),
+                    subprocess.CompletedProcess(['ps'], 0, '')]
+        with patch.object(subprocess, 'run', side_effect=outcomes), patch.object(os, 'killpg') as kill:
+            self.manager.runs()
+            self.assertIn('timed out', self.wait_for_pending()['error'])
+            kill.assert_not_called()
+            self.manager.cancel(self.name)
+            self.assertIn('non-zero exit status', self.wait_for_pending()['error'])
+            kill.assert_called_once_with(417, signal.SIGINT)
+            self.manager.cancel(self.name)
+            self.assertIn('无法确认属于本次评测', self.wait_for_pending()['error'])
+            kill.assert_called_once_with(417, signal.SIGINT)
+            self.manager.cancel(self.name)
+            self.assertEqual(wait_run(self.manager, self.name)['status'], 'interrupted')
+
+    def test_windows_denied_stop_or_unsignalled_handle_is_unconfirmed(self):
+        win = Mock(SYNCHRONIZE=0x100000, WAIT_OBJECT_0=0)
+        win.OpenProcess.return_value = 8
+        win.WaitForSingleObject.return_value = 258
+        commands = [subprocess.CompletedProcess([], 0, b'True'), subprocess.CalledProcessError(5, 'taskkill'),
+                    subprocess.CompletedProcess([], 0, b'True'), subprocess.CompletedProcess([], 0)]
+        with patch.dict(sys.modules, {'_winapi': win}), \
+                patch.object(self.runner, 'os', types.SimpleNamespace(name='nt', environ={})), \
+                patch.object(subprocess, 'run', side_effect=commands) as run:
+            win.OpenProcess.side_effect = PermissionError('access denied')
+            self.assertEqual(self.runner.stop_local_child(417, self.name), (False, 'access denied'))
+            run.assert_not_called()
+            win.OpenProcess.side_effect = None
+            confirmed, reason = self.runner.stop_local_child(417, self.name)
+            self.assertFalse(confirmed)
+            self.assertIn('taskkill', reason)
+            self.assertFalse(self.runner.stop_local_child(417, self.name)[0])
+            win.WaitForSingleObject.return_value = win.WAIT_OBJECT_0
+            self.assertEqual(self.runner.stop_local_child(417, self.name), (True, None))
+            self.assertEqual(win.CloseHandle.call_count, 3)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows process handle and process tree')
+    def test_windows_waits_for_an_owned_child_and_preserves_an_unrelated_pid(self):
+        with subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', self.name]) as child:
+            try:
+                self.assertEqual(self.runner.stop_local_child(child.pid, self.name + '-other'), (True, None))
+                self.assertIsNone(child.poll())
+                self.assertEqual(self.runner.stop_local_child(child.pid, self.name), (True, None))
+                self.assertIsNotNone(child.poll())
+            finally:
+                child.kill()
 
 
 @unittest.skipUnless(POSIX, 'fake executable and worker signal test are POSIX')
