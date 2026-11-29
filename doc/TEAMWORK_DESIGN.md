@@ -630,9 +630,11 @@ worktree 里进行。
    seat 数同样受 `max_rounds` 限制。
 2. 在 Manager 的沙箱里做兼容性探测(`--version`、`--help` 含 `manager_required_help_text`)。
    不通过时 seat 为 `failed`,运行以 `failed(manager_unavailable)` 结束,不花钱。
-3. 在 seat 目录建两个 FIFO `mcp.in` / `mcp.out`,控制器以读写方式打开,在运行目录写
-   `manager-relay.sh`。Manager 的 MCP 配置只有一个 stdio 服务 `teamwork`:`/bin/sh
-   manager-relay.sh <mcp.in> <mcp.out>`,中继把 Manager 的请求原样送进 FIFO、把应答送回。
+3. 在 seat 目录建三个 FIFO `mcp.in` / `mcp.out` / `mcp.done`,控制器以读写方式打开前两个、只读打开
+   `mcp.done`,在运行目录写 `manager-relay.sh`。Manager 的 MCP 配置只有一个 stdio 服务 `teamwork`:
+   `/bin/sh manager-relay.sh <mcp.in> <mcp.out> <mcp.done>`,中继把 Manager 的请求原样送进 FIFO、把应答
+   送回。中继在转发任何请求之前打开 `mcp.done` 的写端,交给读 `mcp.out` 的那个 `cat`,自己随即关掉,
+   所以 `mcp.done` 只剩这个 `cat` 一个写端,它退出时控制器读到 EOF。
 4. `Run.holdManager` 写入额度保留(§5),之后才启动 Manager:
    ```
    <command> -p <manager_bootstrap> --output-format stream-json --verbose
@@ -651,13 +653,13 @@ worktree 里进行。
    `requestCompletion`。另一个线程监督 Manager 进程:Manager 退出时触发运行的 abort,服务循环随之
    结束,未结束的运行转为 `cancelled`;运行的 abort(宿主 Ctrl+C、预算触顶、`teamwork_cancel`)
    让服务循环结束,正在跑的 worker 也经同一信号停止,不合回。监督线程不直接看运行的 abort,只看
-   控制器的停止信号:服务循环结束后,控制器先等中继读走 `mcp.out` 里已写出的应答(只读探测描述符上
-   `FIONREAD` 为 0,或 Manager 已退出,至多 `reply_delivery_ms` 即 2 秒;macOS 上读写方式打开的 FIFO
-   描述符 `FIONREAD` 恒为 0,所以另开一个只读的),再发停止信号杀掉 Manager 整个进程组。
-   所以停掉 Manager 之前,中继已从 `mcp.out` 取走全部已写出的应答(`teamwork_cancel` 的应答在内),
-   除非 Manager 已经退出或等满 2 秒。这不等于 Manager 一定收到:`cat` 读出之后、写进中继 stdout
-   之前被停,应答仍会丢(监督线程 0–50 ms 的停止检查只是余量,不是上界);运行中止之后,超过
-   FIFO 缓冲的应答在 `writeFrame` 第一次遇到 EAGAIN 时就被放弃。
+   控制器的停止信号:服务循环结束后,控制器关掉自己的 `mcp.out` 写端,中继读 `mcp.out` 的 `cat` 把
+   剩下的应答全部写进中继 stdout、读到 EOF 后退出,`mcp.done` 随之没有写端;控制器等到 `mcp.done`
+   读出 EOF(或 Manager 已退出,至多 `reply_delivery_ms` 即 2 秒),再发停止信号杀掉 Manager 整个
+   进程组。所以停掉 Manager 之前,控制器写出的每条应答(`teamwork_cancel` 的应答在内)都已由中继
+   写进 Manager 的 stdin,除非 Manager 已经退出或等满 2 秒;只看 `mcp.out` 是否读空不够,`cat` 读出
+   之后、写出之前被停,应答就丢了(#735)。中继从未连上时 `mcp.done` 没有写端,控制器立即停止。
+   运行中止之后,超过 FIFO 缓冲的应答仍在 `writeFrame` 第一次遇到 EAGAIN 时就被放弃。
 6. Manager 结束后由主线程记账:结果事件里有花费按 `harness_reported` 记,否则(被停止、崩溃、
    超时、没有报告)按 `reserved` 记满额度。这笔记账结算保留。
 
@@ -674,7 +676,7 @@ L2(`runtime_test.zig` 的 `teamwork manager L2`,`teamwork_command_test.zig`):假
 自己的 `--mcp-config`,经真实中继发 MCP 请求派活并完成交付;在沙箱里改受保护文件全部失败;
 先请求完成得到 `NotApproved`;切换 Manager harness 决定是否启动 Manager 进程,切换 implementer
 harness 独立生效;预算触顶与宿主取消都会停掉 Manager 与 worker 且不合回;Manager 调
-`teamwork_cancel` 后,即使中继读端慢半秒,也先收到全部应答再被停掉、按 `reserved` 记满额度;崩溃后重开只扣一次
+`teamwork_cancel` 后,即使中继读出这条应答后过半秒才写出,也先收到全部应答再被停掉、按 `reserved` 记满额度;崩溃后重开只扣一次
 保留;控制器关闭 lifeline 后 Manager 的整个进程组消失。`mcp_server_test.zig` 单独覆盖只用外部
 MCP 客户端时的预算边界(`budget.manager` 为 `outside_ledger`,花费只含 worker)。
 

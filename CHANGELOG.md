@@ -93,6 +93,16 @@ status, compatibility boundaries, and entry points are defined by
   descriptor unread, and a descriptor the start does not read is closed on
   exec, so no tool, MCP server or language server it starts inherits it.
 
+- **A launched teamwork Manager gets the reply to its last call before it
+  is stopped** (#735). When a run ended (`teamwork_cancel`, the budget,
+  Ctrl+C), the host stopped a Claude Code Manager as soon as the MCP relay
+  had read the replies out of `mcp.out`, which can be before the relay has
+  written them to the Manager, so the reply to `teamwork_cancel` was now
+  and then lost. The host now closes `mcp.out` and stops the Manager once
+  the relay's reader has written everything and exited (it holds the only
+  writer of a third FIFO, `mcp.done`), the Manager has exited, or 2 seconds
+  have passed.
+
 ## 0.14.0 — 2026-11-28
 
 ### Added
