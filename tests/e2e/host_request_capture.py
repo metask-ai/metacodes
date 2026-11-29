@@ -126,6 +126,7 @@ def compare(bins, dest, root, server):
         for surface in ("serve", "--web"):
             name = surface.lstrip("-")
             bodies = capture(binary, surface, root, dest / label / name, server)
+            print(label, name, [hashlib.sha256(b).hexdigest() for b in bodies], flush=True)
             if label == "baseline":
                 expected[name] = bodies
             elif expected[name] != bodies:
@@ -133,7 +134,6 @@ def compare(bins, dest, root, server):
                     if before != after:
                         offset = next((n for n, pair in enumerate(zip(before, after)) if pair[0] != pair[1]), min(len(before), len(after)))
                         return f"{surface} request {index} differs at byte {offset} (lengths {len(before)} and {len(after)})"
-            print(label, name, [hashlib.sha256(b).hexdigest() for b in bodies], flush=True)
     return None
 
 

@@ -1,7 +1,7 @@
 name: Host migration trial 445
 on:
-  push:
-    branches: [spike/445-host-ci]
+  pull_request:
+    types: [opened, synchronize, reopened]
 permissions:
   contents: read
 concurrency:
@@ -9,6 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   compare:
+    if: github.head_ref == 'spike/445-host-ci' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
