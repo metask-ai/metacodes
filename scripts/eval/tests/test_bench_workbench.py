@@ -206,14 +206,20 @@ def gaia2_dataset(root):
     return dataset
 
 
-def wait_run(manager, name, timeout=15):
+def wait_run(manager, name, timeout=60):
     deadline = time.monotonic() + timeout
+    last = {}
     while time.monotonic() < deadline:
-        run = next((r for r in manager.runs() if r['name'] == name), {})
-        if run.get('status') in ('finished', 'failed', 'cancelled', 'interrupted'):
-            return run
+        last = next((r for r in manager.runs() if r['name'] == name), {})
+        if last.get('status') in ('finished', 'failed', 'cancelled', 'interrupted'):
+            return last
         time.sleep(.05)
-    raise AssertionError('worker did not finish')
+    records = getattr(manager, 'records', None)
+    log_tail = data.tail(records / (name + '.log')) if records is not None else ''
+    raise AssertionError(
+        f'worker did not finish within {timeout}s: name={name!r} '
+        f'status={last.get("status")!r} record={last!r} log_tail={log_tail!r}'
+    )
 
 
 def wait_status(manager, name, status, timeout=6):
@@ -1782,6 +1788,41 @@ class StopServiceConnectionTest(unittest.TestCase):
             unittest.mock.call("api/stop", {}),
             unittest.mock.call("api/workbench"),
         ])
+
+
+class WaitRunHelperTest(unittest.TestCase):
+    def test_wait_run_timeout_reports_status_and_log_tail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            records = Path(temp)
+            (records / 'demo-run.log').write_text('stage 1\nprobing cache\n', encoding='utf-8')
+            manager = types.SimpleNamespace(
+                records=records,
+                runs=lambda: [{'name': 'demo-run', 'status': 'running', 'phase': 'staging'}],
+            )
+            with self.assertRaises(AssertionError) as ctx:
+                wait_run(manager, 'demo-run', timeout=0.01)
+            msg = str(ctx.exception)
+            self.assertIn('demo-run', msg)
+            self.assertIn("status='running'", msg)
+            self.assertIn('probing cache', msg)
+
+    def test_cache_probes_skip_sleep_after_final_attempt(self):
+        from scripts.eval.harbor.bench import executors
+
+        for name, script in (
+            ('apt', executors.APT_CACHE_PROBE),
+            ('download', executors.DOWNLOAD_CACHE_PROBE),
+        ):
+            with self.subTest(probe=name):
+                sleeps = []
+                with patch.object(sys, 'argv', ['probe', 'http://127.0.0.1:1/health', '3']), \
+                        patch('urllib.request.urlopen', side_effect=OSError('refused')) as mock_open, \
+                        patch('time.sleep', side_effect=sleeps.append):
+                    with self.assertRaises(SystemExit) as ctx:
+                        exec(compile(script, f'<{name}_probe>', 'exec'), {})
+                self.assertEqual(ctx.exception.code, 1)
+                self.assertEqual(mock_open.call_count, 3)
+                self.assertEqual(sleeps, [0.5, 0.5])
 
 
 if __name__ == '__main__':

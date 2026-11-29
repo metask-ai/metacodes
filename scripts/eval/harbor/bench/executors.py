@@ -95,12 +95,14 @@ DOWNLOAD_CACHE_KINDS = ("pypi", "conda", "go", "rustup", "npm", "github")
 PYPI_SIMPLE = re.compile(r"/simple/?$")
 APT_CACHE_PROBE = r'''
 import sys, time, urllib.request
-for _ in range(int(sys.argv[2])):
+attempts = int(sys.argv[2])
+for attempt in range(attempts):
     try:
         with urllib.request.urlopen(sys.argv[1], timeout=3) as response:
             sys.exit(0 if response.status == 200 else 1)
     except OSError:
-        time.sleep(0.5)
+        if attempt + 1 < attempts:
+            time.sleep(0.5)
 sys.exit(1)
 '''
 
@@ -113,7 +115,8 @@ def apt_cache_probe(executor: "SshExecutor", attempts: int) -> str:
 
 DOWNLOAD_CACHE_PROBE = r'''
 import sys, time, urllib.request
-for _ in range(int(sys.argv[2])):
+attempts = int(sys.argv[2])
+for attempt in range(attempts):
     try:
         with urllib.request.urlopen(sys.argv[1], timeout=3) as response:
             if response.status != 200:
@@ -121,7 +124,8 @@ for _ in range(int(sys.argv[2])):
             sys.stdout.write(response.read(1 << 20).decode("utf-8", "replace"))
             sys.exit(0)
     except OSError:
-        time.sleep(0.5)
+        if attempt + 1 < attempts:
+            time.sleep(0.5)
 sys.exit(1)
 '''
 
