@@ -217,6 +217,34 @@ class LibraryTest(unittest.TestCase):
         self.assertFalse(row["empty_final"])
         self.assertIsNotNone(rows["running"]["elapsed_s"])
 
+    def test_row_heals_legacy_workbuddy_input_tokens_missing_cache(self):
+        job = self.root / "workbuddy-legacy"
+        trial = _trial(job, "legacy-cache__aaa", reward=1.0)
+        result_path = trial / "result.json"
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        result["agent_result"] = {"n_input_tokens": 120, "n_cache_tokens": 80, "n_output_tokens": 30, "cost_usd": 0.01}
+        _write(result_path, result)
+        _write(
+            trial / "agent" / "metacodes-output.jsonl",
+            json.dumps({
+                "type": "result",
+                "stop_reason": "end_turn",
+                "turns": 2,
+                "tool_calls": 1,
+                "input_tokens": 120,
+                "output_tokens": 30,
+                "cache_read_input_tokens": 80,
+                "cache_creation_input_tokens": 10,
+                "cost_usd": 0.01,
+                "text": "done",
+            }) + "\n",
+        )
+        row = data.trial_row(trial)
+        self.assertEqual(row["input_tokens"], 210.0)
+        self.assertEqual(row["cache_tokens"], 80.0)
+        self.assertEqual(row["total_tokens"], 240.0)
+        self.assertAlmostEqual(row["cache_ratio"], 80.0 / 210.0)
+
     def test_trial_detail_clips_long_content_and_counts_tools(self):
         detail = data.trial_detail(self.library.trial_dir("glm-pilot", "kv-store__aaa"))
         self.assertEqual(detail["tools"], [("Bash", 1)])
@@ -612,6 +640,106 @@ ctx.api = async () => payload;
             ["0.12.0", "verification_final_gate", "requirement_ledger", "test_integrity", "delivery_cadence", "stall_gate"],
             ["0.12.0", "默认功能"],
         ])
+
+    def test_resumed_item_actions_and_pending_row_controls(self):
+        result = self._run_js("""
+const profile = {
+  id: 'prof-1', name: 'Prof', status: 'queued', can_run: true, concurrency: 64,
+  created_at: '2026-11-27T01:00:00Z', last_run_at: '2026-11-27T01:29:00Z',
+  metacodes: { label: '0.12.0' }, models: ['m'], features: [], tasks: [], by_model: [],
+  summary: { counts: { pass: 0, fail: 0, partial: 0, timeout: 0, invalid: 0, running: 0 }, trials: 0, valid: 0,
+             first_passed: 0, first_valid: 0, tasks_solved: 0, tasks_attempted: 0 },
+  items: [
+    { index: 0, submission: 's1', suite: 'frontier-harness-eval-1.1', suite_name: 'FrontierHarness Eval v1.1',
+      category_name: '终端工程', model: 'm', tasks: ['a', 'b', 'c'], attempts: 4, concurrency: 64,
+      status: 'pending', run: null, resumed_runs: ['bench-1'], resume_tasks_count: 1,
+      job: { name: 'bench-1', planned: 12, running: false, wall_s: 60,
+             summary: { trials: 10, counts: { pass: 8, fail: 0, partial: 0, timeout: 0, invalid: 2, running: 0 },
+                        first_pass_rate: 0.8, total_tokens: 1000 } } },
+    { index: 1, submission: 's1', suite: 'terminal-bench-2.1', suite_name: 'Terminal-Bench 2.1',
+      category_name: '终端工程', model: 'm', tasks: ['a'], attempts: 1, status: 'skipped',
+      run: null, resumed_runs: ['bench-2'] },
+    { index: 2, submission: 's1', suite: 'terminal-bench-2.0', suite_name: 'Terminal-Bench 2.0',
+      category_name: '终端工程', model: 'm', tasks: ['a'], attempts: 1, status: 'skipped', run: null },
+  ],
+};
+const itemActions = vm.runInContext('itemActions', ctx);
+const actionLabels = profile.items.map((_, idx) => itemActions(profile, idx).map((btn) => btn.textContent));
+vm.runInContext('state.profileExpanded = true', ctx);
+ctx.api = async () => profile;
+(async () => {
+  const root = await vm.runInContext('renderProfile', ctx)('prof-1');
+  const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+  const rows = walk(root).filter((n) => n.tagName === 'article' && n.className === 'submission')
+    .flatMap((article) => walk(article).filter((n) => n.tagName === 'tbody').flatMap((tb) => tb.children));
+  const firstRowText = rows[0].children.map((td) => td.textContent);
+  const firstRowButtons = walk(rows[0]).filter((n) => n.tagName === 'button').map((b) => b.textContent);
+  console.log(JSON.stringify({ actionLabels, firstRowText, firstRowButtons }));
+})();
+""")
+        self.assertEqual(result["actionLabels"], [["取消"], ["继续", "运行"], ["运行"]])
+        self.assertIn("继续剩余 1 道题", result["firstRowText"][0])
+        self.assertEqual(result["firstRowText"][3], "10 / 12")
+        self.assertEqual(result["firstRowButtons"], ["取消"])
+
+    def test_leaderboard_and_profile_render_pricing_alignment_and_schedule_pills(self):
+        result = self._run_js("""
+const boardPayload = {
+  suite: 'frontier-harness-eval-1.1',
+  suite_name: 'FrontierHarness Eval v1.1',
+  description: 'desc',
+  task_count: 62,
+  ranked_coverage: 0.8,
+  suites: [{ suite: 'frontier-harness-eval-1.1', suite_name: 'FrontierHarness Eval v1.1' }],
+  pricing: { schedule: 'auto', label: '跟随榜单口径', schedules: [] },
+  boards: [{
+    suites: ['frontier-harness-eval-1.1'],
+    title: 'FrontierHarness Eval v1.1 排行榜',
+    model_filter: true,
+    default_model: 'All models',
+    source: { name: 'FH', url: 'https://frontierharness.org/', retrieved: '2026-11-22' },
+    pricing: { schedule: 'auto', default_schedule: 'baseten', effective_schedule: 'baseten', label: 'Baseten 挂牌价', aligned: true },
+    entries: [{ harness: 'ZCode', model: 'DeepSeek-V4.1-Flash-1017', score: 69.0, cost_per_task_usd: 0.153 }],
+    jobs: [{
+      name: 'fh-job', model: 'metask/DeepSeek-V4.1-Flash-1017', score: 0.65, tasks: 62, trials: 62,
+      ranked: true, cost_per_task: 2.2125,
+      costs_by_schedule: { openrouter: 2.205, baseten: 2.2125, recorded: 24.0 },
+    }],
+  }],
+  unranked: [],
+};
+const profilePayload = {
+  id: 'p1', name: 'DeepSeek Profile', status: 'finished', can_run: false,
+  metacodes: { label: '0.12.0' }, features: [], items: [], tasks: [], by_model: [],
+  models: ['metask/DeepSeek-V4.1-Flash-1017'], suites: ['frontier-harness-eval-1.1'],
+  pricing: { schedule: 'openrouter', label: 'OpenRouter 报价', schedules: [] },
+  costs_by_schedule: {
+    openrouter: { label: 'OpenRouter 报价', cost_per_task: 2.205 },
+    baseten: { label: 'Baseten 挂牌价', cost_per_task: 2.2125 },
+    recorded: { label: '运行记录原价', cost_per_task: 24.0 },
+  },
+  summary: {
+    counts: { pass: 1, partial: 0, fail: 0, timeout: 0, invalid: 0, running: 0 },
+    trials: 1, valid: 1, one_shot_pass_rate: 1, first_pass_rate: 1, first_passed: 1, first_valid: 1,
+    solved_rate: 1, tasks_solved: 1, tasks_attempted: 1, cost_per_task: 2.205, cost_per_pass: 2.205,
+    initial_input_tokens_mean: 1000, cache_hit_rate: 0.5,
+  },
+};
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+(async () => {
+  ctx.api = async (url) => url.startsWith('/api/leaderboard') ? boardPayload : profilePayload;
+  const boardRoot = await vm.runInContext('renderLeaderboard', ctx)('frontier-harness-eval-1.1');
+  const pricingBadges = walk(boardRoot).filter((n) => (n.className || '').includes('board-pricing')).map((n) => n.textContent);
+  const profileRoot = await vm.runInContext('renderProfile', ctx)('p1');
+  const pills = walk(profileRoot).filter((n) => (n.className || '').includes('price-pill')).map((n) => n.textContent);
+  console.log(JSON.stringify({ pricingBadges, pills }));
+})();
+""")
+        self.assertEqual(result["pricingBadges"], ["成本口径：Baseten 挂牌价（已对齐榜单）"])
+        self.assertEqual(len(result["pills"]), 3)
+        self.assertIn("OpenRouter 报价", result["pills"][0])
+        self.assertIn("Baseten 挂牌价", result["pills"][1])
+        self.assertIn("运行记录原价", result["pills"][2])
 
     def test_profile_expand_and_filters_redraw_locally_without_refetching(self):
         result = self._run_js("""

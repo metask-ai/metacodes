@@ -30,17 +30,18 @@ import unittest
 import urllib.error
 import urllib.request
 from functools import partial
-from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from scripts.eval.harbor import cli
 from scripts.eval.harbor.command import BUNDLE_EXECUTABLES, check_bundle
-from scripts.eval.harbor.bench import data, executors, remote, setup
+from scripts.eval.harbor.bench import data, executors, remote, setup, worker
 from scripts.eval.harbor.bench import node as node_protocol
 from scripts.eval.harbor.viewer import server
 from scripts.eval.harbor.bench.runner import RunManager, atomic_json
 from scripts.eval.harbor.bench.workbench import Workbench
+from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
 from scripts.eval.tests.posix_only import POSIX
 from scripts.eval.tests.test_bench_workbench import (FAKE_HARBOR, RotatingGateway, gaia2_dataset, node_script,
                                                      offline_hugging_face, session_fixture, stop_profiles_and_workers,
@@ -186,7 +187,7 @@ elif name == "ssh":
                 "FAKE_EGRESS_FETCH", "FAKE_JUDGE_REQUEST", "FAKE_NO_BUILDX", "FAKE_BUILD_DELAY",
                 "FAKE_RM_DELAY", "FAKE_BUILD_BREAKS", "FAKE_DOCKER_INSPECT", "FAKE_DOCKER_PS",
                 "FAKE_DOCKER_BRIDGE", "FAKE_SYSCTL", "FAKE_BENCH_RELEASE_FILE",
-                "FAKE_LATE_TRAFFIC", "FAKE_EGRESS_PROBE_ID"):
+                "FAKE_LATE_TRAFFIC", "FAKE_EGRESS_PROBE_ID", "METACODES_BENCH_HEARTBEAT_INTERVAL"):
         if key in env:
             remote[key] = env[key]
     if " results final " in command or " results summary " in command or " pack " in command:
@@ -355,6 +356,52 @@ def release_fixture(root, version="9.9.9", corrupt=False):
     http = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=http.serve_forever, daemon=True).start()
     return http, digest
+
+
+class HeartbeatTest(unittest.TestCase):
+    def test_interval_defaults_and_environment_overrides(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(remote.heartbeat_interval(), 2.0)
+            for value, expected in (("", 2.0), ("0.3", 0.3), ("4", 4.0), ("0", 2.0),
+                                    ("-1", 2.0), ("invalid", 2.0), ("nan", 2.0), ("inf", 2.0)):
+                with self.subTest(value=value):
+                    os.environ["METACODES_BENCH_HEARTBEAT_INTERVAL"] = value
+                    self.assertEqual(remote.heartbeat_interval(), expected)
+
+    def test_preparation_uses_the_configured_interval(self):
+        done = Mock()
+        done.wait.side_effect = [False, True]
+        with patch.dict(os.environ, METACODES_BENCH_HEARTBEAT_INTERVAL="0.3"), \
+                patch.object(remote.threading, "Event", return_value=done), \
+                patch.object(remote.threading, "Thread") as thread, patch.object(remote, "emit") as emit:
+            thread.side_effect = lambda **kwargs: types.SimpleNamespace(start=kwargs["target"])
+            self.assertEqual(remote.beating("prepare", threading.Event(), lambda: 7), 7)
+        self.assertEqual(done.wait.call_args_list, [call(0.3), call(0.3)])
+        done.set.assert_called_once_with()
+        emit.assert_called_once_with("heartbeat", phase="prepare")
+
+    def test_follow_uses_the_interval_and_adapts_its_polling(self):
+        for interval, polling, expected in ((0.5, 0.125, [10.0, 10.5, 11.0]),
+                                            (2.0, 0.25, [10.0, 12.0])):
+            with self.subTest(interval=interval):
+                clock = [10.0]
+                beats = []
+                harbor = Mock()
+                harbor.result.side_effect = [None] * 10 + [{"code": 0}]
+                finishing = Mock()
+                def sleep(seconds):
+                    clock[0] += seconds
+                with patch.dict(os.environ, METACODES_BENCH_HEARTBEAT_INTERVAL=str(interval)), \
+                        patch.object(remote.time, "monotonic", side_effect=lambda: clock[0]), \
+                        patch.object(remote.time, "sleep", side_effect=sleep) as pause, \
+                        patch.object(remote, "emit", side_effect=lambda *_: beats.append(clock[0])), \
+                        patch.object(remote, "terminal") as terminal:
+                    self.assertEqual(remote.follow(harbor, threading.Event(), threading.Event(), None,
+                                                   types.SimpleNamespace(quiet=False), None, finishing), 0)
+                self.assertEqual(beats, expected)
+                self.assertEqual(pause.call_args_list, [call(polling)] * 10)
+                finishing.assert_called_once_with()
+                terminal.assert_called_once_with(None, "exit", code=0, cancelled=False)
 
 
 class NodeProtocolTest(unittest.TestCase):
@@ -1548,12 +1595,62 @@ class SshRunTest(SetupFixture):
         self.assertEqual(json.loads(end.read_text())["code"], 0)
         self.assertTrue((self.remote_home / ".metacodes-bench/jobs" / run["name"] / "fix-git__fake" / "result.json").exists())
 
+    def test_supervise_remote_records_reconnects_even_when_run_ends_before_next_flush(self):
+        """A reconnect followed immediately by remote exit (within the 2s periodic
+        record flush window) must still be recorded in the final run record."""
+        spec_path = self.root / "quick-reconnect.spec"
+        record_path = spec_path.with_suffix(".json")
+        record = {"status": "starting", "concurrency": 1}
+        spec = {"key_env": "METASK_API_KEY", "remote_spec_path": "runs/quick/spec.json",
+                "executor": {"name": "relay-4090"}}
+        source = types.SimpleNamespace(current=lambda: None, status=lambda: {"kind": "key"})
+
+        class QuickReconnectRemote:
+            def __init__(self):
+                self.reconnects = 0
+                self.summary = {"counts": {"pass": 1}}
+                self.concurrency = 1
+                self.heartbeat_timeout = 60
+                self.final_timeout = 5
+                self.last_event = time.monotonic()
+                self._polls = iter([None, 255, 0])
+                self.process = types.SimpleNamespace(poll=self._poll, returncode=0)
+
+            def _poll(self):
+                code = next(self._polls, 0)
+                if code is not None:
+                    self.process.returncode = code
+                return code
+
+            def start(self, *_a, **_kw): pass
+            def start_sync(self): pass
+            def follow_handoff(self, *_a): pass
+            def retry_tunnel(self, *_a): return False
+
+            def reconnect(self, *_a):
+                if self.reconnects == 0:
+                    self.reconnects += 1
+                    return True
+                return False
+
+            def hang_up(self): pass
+            def close(self): pass
+            def exit_code(self): return 0
+            def final_sync(self, *_a): return True
+
+        worker.supervise_remote(QuickReconnectRemote(), spec, {"METASK_API_KEY": "placeholder"},
+                                spec_path, record_path, record, source)
+        self.assertEqual((record["status"], record["exit_code"]), ("finished", 0), record)
+        self.assertEqual(record["reconnects"], 1, record)
+        self.assertEqual(record["worker_summary"], {"counts": {"pass": 1}}, record)
+
     def test_a_session_silent_before_its_first_event_is_ended_and_attached(self):
         manager, client, _ = self.prepare_remote()
         drops = self.root / "drops"
         drops.write_text("1")
         os.environ.update(FAKE_SSH_DROPS=str(drops), FAKE_SSH_DROP_AFTER="120", FAKE_SSH_DROP_SILENT="1",
-                          FAKE_BENCH_DELAY="6", METACODES_BENCH_HEARTBEAT_TIMEOUT="2")
+                          FAKE_BENCH_DELAY="6", METACODES_BENCH_HEARTBEAT_INTERVAL="0.3",
+                          METACODES_BENCH_HEARTBEAT_TIMEOUT="3")
         run = client.request("api/runs", self.request())
         final, _ = self.watch_until_done(manager, run["name"])
         log = data.tail(manager.records / (run["name"] + ".log"))
@@ -1699,22 +1796,28 @@ class SshRunTest(SetupFixture):
     def tunnels(self, *labels):
         """Stand-ins for the executor ends of `ssh -R` tunnels: each answers
         a connection with its label. {label: port}."""
+        from scripts.eval.harbor.bench.egress import stop_listening
         tunnels = {}
         for label in labels:
             listener = socket.socket()
             listener.bind(("127.0.0.1", 0))
             listener.listen(8)
-            self.addCleanup(listener.close)
+            listener.settimeout(0.5)
+            stop = threading.Event()
 
-            def answer(listener=listener, label=label):
-                while True:
+            def answer(listener=listener, label=label, stop=stop):
+                while not stop.is_set():
                     try:
                         conn, _ = listener.accept()
+                    except socket.timeout:
+                        continue
                     except OSError:
                         return
                     with conn:
                         conn.sendall(label.encode())
-            threading.Thread(target=answer, daemon=True).start()
+            thread = threading.Thread(target=answer, daemon=True)
+            thread.start()
+            self.addCleanup(stop_listening, listener, stop, thread)
             tunnels[label] = listener.getsockname()[1]
         return tunnels
 
@@ -1953,13 +2056,16 @@ class DrainTest(unittest.TestCase):
         target = socket.socket()
         target.bind(("127.0.0.1", 0))
         target.listen(8)
-        self.addCleanup(target.close)
+        target.settimeout(0.5)
+        stop = threading.Event()
         answer = threading.Event()
 
         def serve():
-            while True:
+            while not stop.is_set():
                 try:
                     conn, _ = target.accept()
+                except socket.timeout:
+                    continue
                 except OSError:
                     return
                 threading.Thread(target=respond, args=(conn,), daemon=True).start()
@@ -1973,7 +2079,9 @@ class DrainTest(unittest.TestCase):
                 else:
                     conn.recv(1)  # idle until the client closes
 
-        threading.Thread(target=serve, daemon=True).start()
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(egress.stop_listening, target, stop, thread)
         forwarder = egress.Forwarder("127.0.0.1", target.getsockname()).start()
         waiting = socket.create_connection(forwarder.address)
         self.addCleanup(waiting.close)
@@ -2583,11 +2691,15 @@ def echo_server():
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(8)
+    listener.settimeout(0.5)
+    stop = threading.Event()
 
     def serve():
-        while True:
+        while not stop.is_set():
             try:
                 conn, _ = listener.accept()
+            except socket.timeout:
+                continue
             except OSError:
                 return
 
@@ -2599,9 +2711,10 @@ def echo_server():
                             return
                         c.sendall(chunk)
             threading.Thread(target=echo, daemon=True).start()
-    threading.Thread(target=serve, daemon=True).start()
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
     from scripts.eval.harbor.bench.egress import stop_listening
-    return listener.getsockname()[1], partial(stop_listening, listener)
+    return listener.getsockname()[1], partial(stop_listening, listener, stop, thread)
 
 
 def proxy_request(port, head, payload=b""):
