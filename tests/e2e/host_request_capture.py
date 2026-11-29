@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+from datetime import datetime, timezone
 import hashlib
 import http.client
 import http.server
@@ -119,6 +120,23 @@ def capture(binary, surface, root, output, server):
         return [(output / f"{i}.body").read_bytes() for i in (1, 2)]
 
 
+def compare(bins, dest, root, server):
+    expected = {}
+    for label, binary in bins:
+        for surface in ("serve", "--web"):
+            name = surface.lstrip("-")
+            bodies = capture(binary, surface, root, dest / label / name, server)
+            if label == "baseline":
+                expected[name] = bodies
+            elif expected[name] != bodies:
+                for index, (before, after) in enumerate(zip(expected[name], bodies), 1):
+                    if before != after:
+                        offset = next((n for n, pair in enumerate(zip(before, after)) if pair[0] != pair[1]), min(len(before), len(after)))
+                        return f"{surface} request {index} differs at byte {offset} (lengths {len(before)} and {len(after)})"
+            print(label, name, [hashlib.sha256(b).hexdigest() for b in bodies], flush=True)
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
@@ -138,19 +156,14 @@ def main():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            expected = {}
-            for label, binary in bins:
-                for surface in ("serve", "--web"):
-                    name = surface.lstrip("-")
-                    bodies = capture(binary, surface, root, output / label / name, server)
-                    if label == "baseline":
-                        expected[name] = bodies
-                    elif expected[name] != bodies:
-                        for index, (before, after) in enumerate(zip(expected[name], bodies), 1):
-                            if before != after:
-                                offset = next((n for n, pair in enumerate(zip(before, after)) if pair[0] != pair[1]), min(len(before), len(after)))
-                                raise ValueError(f"{surface} request {index} differs at byte {offset} (lengths {len(before)} and {len(after)})")
-                    print(label, name, [hashlib.sha256(b).hexdigest() for b in bodies])
+            start_date = datetime.now(timezone.utc).date()
+            difference = compare(bins, output, root, server)
+            if difference and datetime.now(timezone.utc).date() != start_date:
+                # Current date is part of the real prompt. Retain both captures
+                # and repeat the entire pair in the new UTC day.
+                difference = compare(bins, output / "after-midnight", root, server)
+            if difference:
+                raise ValueError(difference)
         finally:
             server.shutdown()
             thread.join()
