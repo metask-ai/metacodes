@@ -24,6 +24,7 @@ const reflow = @import("reflow.zig");
 const theme_mod = @import("theme.zig");
 const verbs = @import("verbs.zig");
 const StatusBar = @import("widget/status_bar.zig").StatusBar;
+const thinking_view = @import("widget/thinking.zig");
 const util_time = @import("metacodes-internal").util.time;
 const complete = @import("../complete.zig");
 /// `/` 菜单最多同时显示的行数(超出时按选中项滚动)。
@@ -597,6 +598,12 @@ pub const RenderRegion = struct {
         return ui_mod.suggestionMenuOpen(&self.ui) and !self.menusDismissed(self.editorView());
     }
 
+    pub fn overlayTakesKeys(self: *RenderRegion) bool {
+        self.lock();
+        defer self.unlock();
+        return self.pickerOpenLocked() or self.agentView() != .closed;
+    }
+
     pub fn cancelCtrlXPrefix(self: *RenderRegion) void {
         self.lock();
         defer self.unlock();
@@ -1049,6 +1056,7 @@ pub const RenderRegion = struct {
 
         // -- issue #16 model picker:开着时独占菜单区。旧的 /model 与 /models 菜单
         //    占同一块屏幕位置,同时画会互相盖掉。--
+        const picker_top: u16 = new_rows;
         const picker_rows: u16 = if (self.pickerOpenLocked())
             model_picker_view.render(&app.model_picker, w, self.theme, self.cols)
         else
@@ -1102,15 +1110,16 @@ pub const RenderRegion = struct {
         const body_cursor: usize = if (shell and cursor > 0) cursor - 1 else cursor;
         const loc = RenderRegion.locateCursor(body, body_cursor, &vlines);
         const hint_rows: u16 = if (self.aboveBoxNotice() != null) 1 else 0;
-        const target_row: u16 = task_tab_rows + hint_rows + 1 + @as(u16, @intCast(loc.vline));
-        // 最底行 = new_rows-1(footer + 可能的 agent switcher 行)。光标从最底回输入行。
+        const caret = if (picker_rows > 0) model_picker_view.filterCaret(&app.model_picker, self.cols) else null;
+        const target_row: u16 = if (caret) |c| picker_top + c.row else task_tab_rows + hint_rows + 1 + @as(u16, @intCast(loc.vline));
+        // 最底行 = new_rows-1(footer + 可能的 agent switcher 行)。光标从最底回输入行,model picker 开着时回它的过滤框。
         const footer_row: u16 = new_rows - 1;
         if (footer_row > target_row) {
             w.writeAll(ansi.cursor.up(footer_row - target_row, &nbuf)) catch {};
         }
         w.writeAll(ansi.cursor.column(1, &nbuf)) catch {};
         const prefix_w: u32 = 2;
-        const cursor_col: u16 = @intCast(prefix_w + loc.vcol);
+        const cursor_col: u16 = if (caret) |c| c.col else @intCast(prefix_w + loc.vcol);
         w.writeAll(ansi.cursor.forward(cursor_col, &nbuf)) catch {};
 
         // 4. show + 记不变式
@@ -1309,13 +1318,13 @@ pub const RenderRegion = struct {
         return rows + self.drawMenuPosition(w, selected_idx, entries.len);
     }
 
-    /// `[n/m]` under a list menu longer than its window, naming the keys that
-    /// reach the rest. Nothing for a list that fits. Returns the rows drawn.
+    /// `[n/m]` under a list menu longer than its window. Nothing for a list
+    /// that fits. Returns the rows drawn.
     fn drawMenuPosition(self: *RenderRegion, w: *std.Io.Writer, selected: usize, len: usize) u16 {
         if (len <= complete.MODEL_MENU_MAX_ROWS) return 0;
         const th = self.theme;
         w.writeAll(ansi.clear.line) catch {};
-        w.print("  {s}[{d}/{d}] · PgUp/PgDn page · Home/End{s}", .{ th.dim, selected + 1, len, th.reset }) catch {};
+        w.print("  {s}[{d}/{d}]{s}", .{ th.dim, selected + 1, len, th.reset }) catch {};
         w.writeAll("\r\n") catch {};
         return 1;
     }
@@ -1838,6 +1847,7 @@ pub const RenderRegion = struct {
         app: *const app_mod.App,
         conv: *const Conversation,
         key: input.Key,
+        pasted: bool,
         ed_view: []const u8,
         ed_cursor: usize,
     ) event_mod.Effect {
@@ -1848,7 +1858,7 @@ pub const RenderRegion = struct {
         // dispatch 判"空 buffer + ?"依赖 editor 投影,调前同步 watcher 的 LineEditor 视图。
         self.setGenEditorLocked(ed_view, ed_cursor);
         _ = app;
-        const eff = ui_mod.dispatch(&self.ui, .{ .key = .{ .key = key } });
+        const eff = ui_mod.dispatch(&self.ui, .{ .key = .{ .key = key, .pasted = pasted } });
         self.requestRedrawLocked(eff);
         return eff;
     }
@@ -2004,6 +2014,7 @@ pub const RenderRegion = struct {
         self.hold_paint = true;
         self.flushGenAssistantLocked(); // 助手文本残行(markdown)先 flush
         self.flushLineBuf(); // 再把行缓冲残行(无尾随 \n 的末行)输出,别丢
+        self.endGenThinkingLocked(util_time.nowMs());
         self.hold_paint = false;
         self.paintLocked(.hidden, ""); // 立即边界:攒下的文本写出,区擦掉不重画
         self.eraseRegion(); // 擦掉固定区(若在),光标回文本续接点
@@ -2167,6 +2178,53 @@ pub const RenderRegion = struct {
         self.tbl_rows.clearRetainingCapacity();
         self.in_table = false;
         self.tbl_unconfirmed = false;
+    }
+
+    pub fn writeGenThinking(self: *RenderRegion, text: []const u8, now_ms: i64) void {
+        self.lock();
+        defer self.unlock();
+        if (text.len == 0) return;
+        const g = self.ui.generatingPhase() orelse return;
+        if (g.thinking == null) g.thinking = .{ .start_ms = now_ms };
+        g.thinking.?.append(text);
+        self.region_dirty = true;
+        self.requestPaintLocked();
+    }
+
+    pub fn endGenThinking(self: *RenderRegion, now_ms: i64) void {
+        self.lock();
+        defer self.unlock();
+        self.endGenThinkingLocked(now_ms);
+    }
+
+    fn endGenThinkingLocked(self: *RenderRegion, now_ms: i64) void {
+        const g = self.ui.generatingPhase() orelse return;
+        const live = if (g.thinking) |*l| l else return;
+        const elapsed = now_ms - live.start_ms;
+        g.thinking = null;
+        self.region_dirty = true;
+        self.writeThinkingSummaryLocked(elapsed);
+    }
+
+    pub fn writeThinkingSummary(self: *RenderRegion) void {
+        self.lock();
+        defer self.unlock();
+        self.writeThinkingSummaryLocked(null);
+    }
+
+    fn writeThinkingSummaryLocked(self: *RenderRegion, elapsed_ms: ?i64) void {
+        const held = self.hold_paint;
+        self.hold_paint = true;
+        self.flushGenAssistantLocked();
+        self.flushLineBuf();
+        self.hold_paint = held;
+        var buf: [160]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        const pending = self.pending_scroll.items;
+        const half_line = if (pending.len > 0) pending[pending.len - 1] != '\n' else self.text_pending_newline;
+        if (half_line) w.writeByte('\n') catch return;
+        thinking_view.writeSummary(&w, self.theme, elapsed_ms) catch return;
+        self.emitToScroll(w.buffered());
     }
 
     /// 写助手文本(text_chunk):逐行过 markdown(render.renderLineStreaming)+ 段首 ⏺ / 续行
@@ -2398,7 +2456,7 @@ pub const RenderRegion = struct {
     }
 
     /// 擦掉固定区(R 行),光标回"文本续接点"。
-    /// **不变式**:drawGenRegion 末尾把光标停在 editor 编辑点,并记 anchor(距区顶行数 + 上方各行宽);
+    /// **不变式**:drawGenRegion 末尾把光标停在 editor 编辑点(model picker 开着时停在它的过滤框),并记 anchor(距区顶行数 + 上方各行宽);
     /// 此处先 UP(anchor.climb())+\r 回区顶,再 ED0 一次清到屏底。draw/erase 之间无 print 滚动
     /// → anchor 不失效(只 writeGenText 的 print 滚动,且发生在 erase 之后,区已不在屏)。resize 不滚动
     /// 但会把宽行重排成多行:climb 按终端现在的宽度数(调用方先 observeResize 量过)。
@@ -2436,7 +2494,7 @@ pub const RenderRegion = struct {
     }
 
     /// 画生成期固定区(spinner + 队列预览 + 上框 + ❯editor(多行) + 下框 + footer),文本流末尾下方。
-    /// 前置 region_drawn=false;后置 region_drawn=true,**光标停在 editor 编辑点**(供 IME 候选窗对齐),
+    /// 前置 region_drawn=false;后置 region_drawn=true,**光标停在 editor 编辑点**(model picker 开着时停在它的过滤框;供 IME 候选窗对齐),
     /// 并记 anchor(距区顶行数 + 上方各行宽)供 eraseRegion 回顶。半行文本尾先 \n 封口让区独占整行。
     fn drawGenRegion(self: *RenderRegion, app: *const app_mod.App) void {
         // 固定区的生成形态只属于生成期:离开生成期后不再有它可画(region_drawn 保持 false)。
@@ -2471,6 +2529,8 @@ pub const RenderRegion = struct {
         layoutInput(content, &vlines, inner_w);
 
         var R: u16 = 0;
+
+        if (g.thinking) |*live| R += self.drawThinkingRows(w, live.text());
 
         // -- spinner 行 --(读 g.spinner/tools 单一真相源,不再读旧双写字段)
         w.writeAll(ansi.clear.line) catch {};
@@ -2532,9 +2592,12 @@ pub const RenderRegion = struct {
         w.writeAll("\r\n") catch {};
 
         // -- issue #16 model picker(生成期也可用:改选择只影响下一轮)--
-        if (g.interaction.picker_open) {
-            R += model_picker_view.render(&app.model_picker, w, self.theme, self.cols);
-        }
+        const picker_top: u16 = R;
+        const picker_rows: u16 = if (g.interaction.picker_open)
+            model_picker_view.render(&app.model_picker, w, self.theme, self.cols)
+        else
+            0;
+        R += picker_rows;
 
         // -- footer(末行不 \r\n)或 help 菜单(help_open 时原地展开,对齐输入期 renderFrameInner)--
         if (g.interaction.help_open) {
@@ -2556,17 +2619,18 @@ pub const RenderRegion = struct {
         // 光标在 footer 行末 = 区最后一行(第 R-1 行)。区下方的陈旧尾行已由开头的 ESC[0J 清净
         // (单一机制),不再需要旧的 per-shrink 尾行擦除。
 
-        // -- 光标落在 editor 编辑点(供 IME 候选窗对齐)--
+        // -- 光标落在 editor 编辑点,model picker 开着时落在它的过滤框(供 IME 候选窗对齐)--
         // 编辑点区内行号 = 上边框行号 + 1(❯ 行)+ loc.vline;列 = 2(prefix)+ loc.vcol。
         const loc = RenderRegion.locateCursor(content, g.interaction.editor.cursor, &vlines);
-        const edit_row: u16 = top_border_rownum + 1 + @as(u16, @intCast(loc.vline));
+        const caret = if (picker_rows > 0) model_picker_view.filterCaret(&app.model_picker, self.cols) else null;
+        const edit_row: u16 = if (caret) |c| picker_top + c.row else top_border_rownum + 1 + @as(u16, @intCast(loc.vline));
         const footer_rownum: u16 = R - 1;
         if (footer_rownum > edit_row) {
             w.writeAll(ansi.cursor.up(footer_rownum - edit_row, &nb)) catch {};
         }
         w.writeAll(ansi.cursor.column(1, &nb)) catch {};
         const prefix_w: u32 = 2;
-        const cursor_col: u16 = @intCast(prefix_w + loc.vcol);
+        const cursor_col: u16 = if (caret) |c| c.col else @intCast(prefix_w + loc.vcol);
         w.writeAll(ansi.cursor.forward(cursor_col, &nb)) catch {};
 
         w.writeAll(ansi.cursor.show) catch {};
@@ -2575,6 +2639,20 @@ pub const RenderRegion = struct {
         self.anchor = reflow.Anchor.measure(self.scratch.written()[rows_start..], edit_row, cursor_col, self.cols);
         self.region_drawn = true;
         if (!self.frame_active) self.flushScratch(); // 帧内:由外层 frame 统一 flush(原子帧)
+    }
+
+    fn drawThinkingRows(self: *RenderRegion, w: *std.Io.Writer, text: []const u8) u16 {
+        if (self.cols < 12) return 0;
+        var rows_buf: [thinking_view.live_rows]thinking_view.Row = undefined;
+        const rows = thinking_view.lastRows(text, self.cols - 4, &rows_buf);
+        for (rows, 0..) |row, k| {
+            w.writeAll(ansi.clear.line) catch {};
+            w.print("{s}{s} ", .{ self.theme.dim, if (k == 0) self.theme.icon_thinking else " " }) catch {};
+            thinking_view.writeRow(w, text, row) catch {};
+            w.writeAll(self.theme.reset) catch {};
+            w.writeAll("\r\n") catch {};
+        }
+        return @intCast(rows.len);
     }
 
     /// 执行中 per-toolUse 进度卡(动态区,可刷新):⏺ <Tool> / ⎿ <progress>。对齐 cc 双段卡。

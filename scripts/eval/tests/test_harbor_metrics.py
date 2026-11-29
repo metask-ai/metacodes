@@ -11,13 +11,14 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 from scripts.eval.harbor.profiling import StreamMetrics, TimingRelay, routed_config, usage_values
 from scripts.eval.harbor.bench import data
 from scripts.eval.harbor.bench.workbench import Workbench
 from scripts.eval.harbor.viewer import server
+from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
 from scripts.eval.tests.test_harbor_viewer import _job, _trial, _write
 
 

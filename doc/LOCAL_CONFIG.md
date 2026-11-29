@@ -235,8 +235,11 @@ the default is Metask. To use DeepSeek: /model, or /logout`; for the file's
 preset, `.env configures the preset fast (DeepSeek · deepseek-v4-pro); the
 default is Metask. To use it: /model, or /logout`). `/logout` signs you out of
 Metask and switches the session to what this file chooses, as step 6 does: its
-preset, else its provider (`Switched to DeepSeek (from .env)`); later starts
-use it too.
+preset (`Switched to the preset fast (from .env): DeepSeek ·
+deepseek-v4-pro`), else its provider (`Switched to DeepSeek (from .env)`);
+later starts use it too. A preset whose provider has no key leaves the
+session without a model, and the line says which key it needs and where it
+goes.
 
 `metacodes login status` shows this decision without starting anything: the
 provider a plain start in the current directory uses, the step that decided,
@@ -265,7 +268,7 @@ A file with keys of several providers and neither `METACODES_PRESET` nor
 `METACODES_PROVIDER` chooses none, and metacodes does not guess. The terminal UI opens without a model,
 as in step 7, and says once under its banner which providers the file has
 keys for (`.env has keys for DeepSeek and OpenAI. Choose one with /model;
-Tab there applies it to every future session.`); a message you send gets
+press Tab there for "from now on" to keep it.`); a message you send gets
 the red note, which points to `/model` with the same names. A route you
 choose there is this session's; press Tab first, to "from now on", and it
 is stored as the default of step 4, so later starts use it without

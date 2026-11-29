@@ -51,10 +51,9 @@ pub fn render(picker: *const Picker, w: *std.Io.Writer, th: Theme, cols: usize) 
         rows += drawRow(picker, w, th, layout, row, index == picker.cursor);
     }
     if (end < visible.len or top > 0) {
-        // Only a list longer than its window gets this line, and it is where
-        // the keys that reach the rest are named: a long list that does not
-        // say how to page reads as the whole list. It counts the rows the
-        // cursor can stop on; headings are not choices.
+        // Only a list longer than its window gets this line: a long list
+        // that does not say where the cursor is reads as the whole list. It
+        // counts the rows the cursor can stop on; headings are not choices.
         var position: usize = 0;
         var total: usize = 0;
         for (visible, 0..) |row, index| {
@@ -63,7 +62,7 @@ pub fn render(picker: *const Picker, w: *std.Io.Writer, th: Theme, cols: usize) 
             if (index <= picker.cursor) position = total;
         }
         line(w);
-        w.print("  {s}[{d}/{d}] · PgUp/PgDn page · Home/End{s}{s}", .{
+        w.print("  {s}[{d}/{d}]{s}{s}", .{
             th.dim,
             position,
             total,
@@ -142,10 +141,21 @@ fn noneConfigured(picker: *const Picker) bool {
     return true;
 }
 
+const list_title = "Model";
+const filter_prefix = "  /";
+
+pub const FilterCaret = struct { row: u16, col: u16 };
+
+pub fn filterCaret(picker: *const Picker, cols: usize) ?FilterCaret {
+    if (picker.stage != .list) return null;
+    const col = 2 + list_title.len + filter_prefix.len + term.displayWidth(picker.filter());
+    return .{ .row = 0, .col = @intCast(@min(col, cols -| 1)) };
+}
+
 fn header(picker: *const Picker, w: *std.Io.Writer, th: Theme, cols: usize) u16 {
     line(w);
     const title = switch (picker.stage) {
-        .list => "Model",
+        .list => list_title,
         // By pointer: the slug's bytes are inline, and a copy captured by
         // value would be gone before `title` is printed.
         .setup => if (picker.setup) |*setup| setup.provider.slice() else "Provider",
@@ -158,8 +168,8 @@ fn header(picker: *const Picker, w: *std.Io.Writer, th: Theme, cols: usize) u16 
         used += 1 + state.len;
     };
     if (picker.filter_len > 0 and picker.stage != .setup) {
-        w.print("  {s}/{s}{s}", .{ th.dim, picker.filter(), th.reset }) catch {};
-        used += 3 + picker.filter_len;
+        w.print("{s}{s}{s}{s}{s}", .{ filter_prefix[0..2], th.dim, filter_prefix[2..], picker.filter(), th.reset }) catch {};
+        used += filter_prefix.len + term.displayWidth(picker.filter());
     }
     const status: []const u8 = switch (picker.status) {
         // A stale or failed list must say so on the line the user is reading,
@@ -367,9 +377,29 @@ fn drawRow(picker: *const Picker, w: *std.Io.Writer, th: Theme, layout: Layout, 
             if (route.preferred) w.writeAll("   preferred") catch {};
             w.print("{s}", .{th.reset}) catch {};
         },
+        .more => |more| {
+            paint(w, th, selected, false);
+            w.print("All models{s}{s} · {d} more · enter to {s}{s}", .{
+                th.reset,
+                th.dim,
+                more.hidden,
+                if (more.open) "hide" else "show",
+                th.reset,
+            }) catch {};
+        },
+        .vendor => |vendor| {
+            const name = vendorName(picker.offers.items[vendor.offer_index]);
+            w.print("    {s}{s}{s}", .{ th.dim, clip(name, layout.cols -| 5), th.reset }) catch {};
+        },
     }
     newline(w);
     return 1;
+}
+
+fn vendorName(offer: picker_mod.OfferSummary) []const u8 {
+    if (std.mem.indexOf(u8, offer.display_name, ": ")) |at| return offer.display_name[0..at];
+    const vendor = picker_mod.vendorOf(picker_mod.canonicalKey(offer));
+    return if (vendor.len > 0) vendor else "Other";
 }
 
 /// The controls of the focused route, a line each: the vocabulary after
@@ -989,6 +1019,27 @@ test "a control that declares its default shows it bracketed, with no default sl
     try testing.expect(std.mem.indexOf(u8, text, "Reasoning effort  [none]  low   high   max   ←/→") != null);
 }
 
+test "the filter caret stands after the typed text, counted in columns, and a wide filter leaves the scopes where a narrow one does" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var picker = Picker.init(testing.allocator);
+    defer picker.deinit();
+    const offers = [_]control_plane.OfferSummary{offerOf("metask", "default", "glm-4.6", "anthropic_messages")};
+    try seed(&picker, &offers, null);
+    try testing.expectEqual(FilterCaret{ .row = 0, .col = 10 }, filterCaret(&picker, 80).?);
+    for ("abcd") |byte| _ = picker.onKey(.{ .char = byte });
+    try testing.expectEqual(FilterCaret{ .row = 0, .col = 14 }, filterCaret(&picker, 80).?);
+    const narrow = (try visibleRows(arena, drawAt(&picker, try arena.alloc(u8, 32 * 1024), 80)))[0];
+    for (0..4) |_| _ = picker.onKey(.backspace);
+    for ("中文") |byte| _ = picker.onKey(.{ .char = byte });
+    try testing.expectEqual(FilterCaret{ .row = 0, .col = 14 }, filterCaret(&picker, 80).?);
+    const wide = (try visibleRows(arena, drawAt(&picker, try arena.alloc(u8, 32 * 1024), 80)))[0];
+    try testing.expect(std.mem.indexOf(u8, wide, "Model  /中文") != null);
+    try testing.expectEqual(term.displayWidth(narrow), term.displayWidth(wide));
+    try testing.expectEqual(FilterCaret{ .row = 0, .col = 11 }, filterCaret(&picker, 12).?);
+}
+
 test "a provider with no credential is not drawn, and a filter does not find it (#488)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1149,6 +1200,48 @@ test "a filter keeps the headings, so a match says which route it goes through a
         }
         for (rows) |row| try testing.expect(textWidth(row) < cols);
     }
+}
+
+test "a long OpenRouter list opens on its latest models, folds the rest, and names their vendors once shown" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var picker = Picker.init(testing.allocator);
+    defer picker.deinit();
+    var names: [44][32]u8 = undefined;
+    var offers: [46]control_plane.OfferSummary = undefined;
+    offers[0] = offerOf("openrouter", "auto", "~anthropic/claude-sonnet-latest", "openai_chat");
+    offers[0].display_name = "Anthropic: Claude Sonnet Latest";
+    offers[1] = offerOf("openrouter", "auto", "~z-ai/glm-latest", "openai_chat");
+    offers[1].display_name = "Z.ai: GLM Latest";
+    for (offers[2..], 0..) |*slot, index| {
+        const odd = index % 2 == 1;
+        const id = std.fmt.bufPrint(&names[index], "{s}/model-{d:0>2}", .{ if (odd) "anthropic" else "qwen", index }) catch unreachable;
+        slot.* = offerOf("openrouter", "auto", id, "openai_chat");
+        slot.display_name = try std.fmt.allocPrint(arena, "{s}: Model {d:0>2}", .{ if (odd) "Anthropic" else "Qwen", index });
+    }
+    try seed(&picker, &offers, null);
+    const notes = [_]picker_mod.ProviderNote{picker_mod.ProviderNote.init(ids.Slug.lit("openrouter"), "OpenRouter", .environment)};
+    var ready: [46]bool = undefined;
+    @memset(&ready, true);
+    try picker.setReadiness(&ready, &notes);
+    picker.page_rows = 80;
+
+    const folded = try visibleRows(arena, drawAt(&picker, try arena.alloc(u8, 64 * 1024), 100));
+    try testing.expectEqualStrings("  OpenRouter · key from shell · billed to your OpenRouter account", folded[1]);
+    try testing.expect(std.mem.startsWith(u8, folded[2], "  >  Anthropic: Claude Sonnet Latest"));
+    try testing.expect(std.mem.startsWith(u8, folded[3], "     Z.ai: GLM Latest"));
+    try testing.expectEqualStrings("     All models · 44 more · enter to show", folded[4]);
+    for (folded) |row| try testing.expect(std.mem.indexOf(u8, row, "Model 0") == null);
+
+    _ = picker.onKey(.end);
+    _ = picker.onKey(.enter);
+    const open = try visibleRows(arena, drawAt(&picker, try arena.alloc(u8, 64 * 1024), 100));
+    try testing.expectEqualStrings("  >  All models · 44 more · enter to hide", open[4]);
+    try testing.expectEqualStrings("    Anthropic", open[5]);
+    try testing.expect(std.mem.startsWith(u8, open[6], "     Anthropic: Model 01"));
+    try testing.expectEqualStrings("    Qwen", open[5 + 1 + 22]);
+    for (open) |row| try testing.expect(textWidth(row) < 100);
 }
 
 test "a window scrolled into a group opens with that group's heading, never over the cursor (#600)" {
@@ -1320,7 +1413,7 @@ test "a long list scrolls with a position indicator that counts models, not head
     picker.page_rows = 6;
     _ = picker.onKey(.end);
     const text = try screen(arena, &picker, 120);
-    try testing.expect(std.mem.indexOf(u8, text, "[30/30] · PgUp/PgDn page · Home/End · type to filter") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "[30/30] · type to filter") != null);
     try testing.expect(std.mem.indexOf(u8, text, "m29") != null);
     try testing.expect(std.mem.indexOf(u8, text, "m00") == null);
 }

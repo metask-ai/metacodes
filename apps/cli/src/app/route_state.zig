@@ -174,6 +174,12 @@ pub fn writeReminder(w: *std.Io.Writer, r: Reminder) std.Io.Writer.Error!void {
     try w.print("  How to: {s}\n", .{r.guide_url});
 }
 
+pub fn writeFirstStart(w: *std.Io.Writer, env_path: []const u8, guide_url: []const u8) std.Io.Writer.Error!void {
+    try w.writeAll("To start: /login signs in to Metask");
+    if (env_path.len > 0) try w.print(", or put your own provider key in {s} and restart", .{env_path});
+    try w.print(".\nHow to: {s}\n", .{guide_url});
+}
+
 /// The provider the user named has no credential: say which, and where its
 /// key goes, rather than offering another provider first.
 ///
@@ -245,14 +251,14 @@ fn writeList(w: *std.Io.Writer, items: []const []const u8) std.Io.Writer.Error!v
 /// makes the choice the default of later starts (level 4 of the startup
 /// order), which no longer stop here.
 ///
-///     .env has keys for DeepSeek and OpenAI. Choose one with /model; Tab there applies it to every future session.
+///     .env has keys for DeepSeek and OpenAI. Choose one with /model; press Tab there for "from now on" to keep it.
 pub fn writeUnchosenLocalNotice(w: *std.Io.Writer, providers: []const []const u8) std.Io.Writer.Error!void {
     try w.writeAll(".env has keys for ");
     for (providers, 0..) |name, index| {
         if (index > 0) try w.writeAll(if (index + 1 == providers.len) " and " else ", ");
         try w.writeAll(name);
     }
-    try w.writeAll(". Choose one with /model; Tab there applies it to every future session.");
+    try w.writeAll(". Choose one with /model; press Tab there for \"from now on\" to keep it.");
 }
 
 /// The provider key variables `env` sets among `profiles`' declared aliases,
@@ -287,6 +293,16 @@ fn reminderText(r: Reminder) ![]u8 {
     errdefer out.deinit();
     try writeReminder(&out.writer, r);
     return out.toOwnedSlice();
+}
+
+test "a first start names the sign-in, this install's .env and the guide" {
+    var buffer: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try writeFirstStart(&w, "/home/u/.local/opt/metacodes/state/.env", "https://example.test/guide");
+    try testing.expectEqualStrings(
+        "To start: /login signs in to Metask, or put your own provider key in /home/u/.local/opt/metacodes/state/.env and restart.\nHow to: https://example.test/guide\n",
+        w.buffered(),
+    );
 }
 
 test "the banner names the origin after the model, and says not set when unbound" {
@@ -347,7 +363,7 @@ test "the banner notice for .env keys of several providers names them and where 
     var buffer: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
     try writeUnchosenLocalNotice(&w, &.{ "DeepSeek", "OpenAI" });
-    try testing.expectEqualStrings(".env has keys for DeepSeek and OpenAI. Choose one with /model; Tab there applies it to every future session.", w.buffered());
+    try testing.expectEqualStrings(".env has keys for DeepSeek and OpenAI. Choose one with /model; press Tab there for \"from now on\" to keep it.", w.buffered());
     w = .fixed(&buffer);
     try writeUnchosenLocalNotice(&w, &.{ "DeepSeek", "OpenAI", "Moonshot Kimi" });
     try testing.expect(std.mem.startsWith(u8, w.buffered(), ".env has keys for DeepSeek, OpenAI and Moonshot Kimi. "));

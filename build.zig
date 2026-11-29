@@ -88,7 +88,19 @@ fn addPlatform(b: *std.Build, mod: *std.Build.Module) void {
     mod.addImport("platform", g_platform_mod.?);
 }
 
-const lower_packages = [_][]const u8{ "base", "ai", "kernel", "guard", "coding", "session", "teamwork" };
+const lower_packages = [_][]const u8{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork" };
+const lower_package_deps = [lower_packages.len][]const []const u8{
+    &.{},
+    &.{"base"},
+    &.{"base"},
+    &.{ "base", "ai" },
+    &.{ "base", "ai", "kernel" },
+    &.{ "base", "ai", "guard" },
+    &.{ "base", "ai", "kernel", "guard" },
+    &.{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry" },
+    &.{ "base", "ai", "kernel", "guard", "coding" },
+    &.{ "base", "ai", "kernel", "guard", "coding" },
+};
 const PackageModules = [lower_packages.len]*std.Build.Module;
 var g_package_modules: [2]?PackageModules = .{ null, null };
 
@@ -122,8 +134,10 @@ fn wirePackageFile(
     lower: []const *std.Build.Module,
     evaluation_shadow: bool,
 ) void {
-    for (lower, lower_packages[0..lower.len]) |dependency, name| {
-        mod.addImport(b.fmt("metacodes-{s}", .{name}), dependency);
+    for (lower_package_deps[index]) |dep_name| {
+        const dep_index = packageIndex(dep_name);
+        std.debug.assert(dep_index < lower.len);
+        mod.addImport(b.fmt("metacodes-{s}", .{dep_name}), lower[dep_index]);
     }
     addPlatform(b, mod);
     const name = lower_packages[index];
@@ -142,6 +156,17 @@ fn addPackageFileImports(b: *std.Build, mod: *std.Build.Module, package: []const
 fn addPackages(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) void {
     const modules = packageModules(b, evaluation_shadow);
     for (modules, lower_packages) |dependency, name| {
+        mod.addImport(b.fmt("metacodes-{s}", .{name}), dependency);
+    }
+}
+
+fn addAgentCorePackages(b: *std.Build, mod: *std.Build.Module) void {
+    const modules = packageModules(b, false);
+    for (modules, lower_packages) |dependency, name| {
+        if (std.mem.eql(u8, name, "teamwork") or
+            std.mem.eql(u8, name, "lsp") or
+            std.mem.eql(u8, name, "jev") or
+            std.mem.eql(u8, name, "telemetry")) continue;
         mod.addImport(b.fmt("metacodes-{s}", .{name}), dependency);
     }
 }
@@ -861,7 +886,6 @@ const AgentCoreAbiModuleOptions = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     strip: bool,
-    core_mod: *std.Build.Module,
     types_mod: *std.Build.Module,
     protocol_mod: *std.Build.Module,
 };
@@ -878,7 +902,7 @@ fn createAgentCoreAbiModule(b: *std.Build, options: AgentCoreAbiModuleOptions) *
         .link_libc = true,
     });
     addHl(b, mod);
-    mod.addImport("metacodes-core", options.core_mod);
+    addAgentCorePackages(b, mod);
     mod.addImport("metask_agentcore_types", options.types_mod);
     mod.addImport("metask_agentcore_protocol", options.protocol_mod);
     if (options.target.result.os.tag == .windows)
@@ -1717,7 +1741,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .strip = false,
-        .core_mod = core_mod,
         .types_mod = agentcore_types_mod,
         .protocol_mod = agentcore_protocol_mod,
     });
@@ -1725,7 +1748,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .strip = agentcore_strip,
-        .core_mod = core_mod,
         .types_mod = agentcore_types_mod,
         .protocol_mod = agentcore_protocol_mod,
     });
@@ -2584,21 +2606,6 @@ pub fn build(b: *std.Build) void {
     }
     core_test_step.dependOn(http_status_gate_step);
 
-    // test:lsp —— LSP 子系统(Y2 Step2:被动诊断)隔离测试。
-    // 根在 src/ 层(而非 packages/coding/src/lsp/lsp.zig):service.zig 相对引 ../util/time.zig,
-    // 根在 packages/coding/src/lsp/ 会越出 module path(见 packages/coding/src/lsp_test_root.zig 顶部说明)。
-    // 测试本身也在主套件里跑;`test` 依赖它是为了这份独立编译证明,与 test:provider 同理。
-    const lsp_test_mod = b.createModule(.{
-        .root_source_file = b.path("packages/coding/src/lsp_test_root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    addPackageFileImports(b, lsp_test_mod, "coding");
-    const lsp_test = addRecordedTest(b, .{ .name = "lsp-test", .root_module = lsp_test_mod });
-    const lsp_test_step = b.step("test:lsp", "Test the LSP subsystem in isolation (Y2 Step2)");
-    lsp_test_step.dependOn(&addTestRunArtifact(b, lsp_test).step);
-
     // test:mcp —— #405: the shared MCP client alone, with no CLI, AgentCore or
     // AgentLoop in its graph. Same shape and reason as test:provider below; its
     // tests also run in the main suites, this is the proof of independence.
@@ -2785,6 +2792,8 @@ pub fn build(b: *std.Build) void {
     const product_test_step = b.step("test:product", "Run the built product end to end: evaluation harness, smokes, daemon (part of `test`)");
     const product_runtime_step = b.step("test:product-runtime", "Run product runtime smokes for a change outside the evaluation harness");
     const eval_test_step = b.step("test:eval", "Test the harness evaluation framework");
+    const bench_test_step = b.step("test:bench", "Run the Bench/Harbor Python unit suites");
+    const bench_smoke_step = b.step("test:bench-smoke", "Run the Bench CLI smoke against the built binary");
     product_test_step.dependOn(product_runtime_step);
     product_test_step.dependOn(eval_test_step);
     test_step.dependOn(units_test_step);
@@ -2800,10 +2809,13 @@ pub fn build(b: *std.Build) void {
     units_test_step.dependOn(cli_test_step);
     const package_test_steps = [lower_packages.len]*std.Build.Step{
         b.step("test:base", "Run the base package's inline tests and the platform and release-contract roots (part of `test:units`)"),
+        b.step("test:lsp", "Run the lsp package's inline tests (part of `test:units`)"),
         b.step("test:ai", "Run the ai package's inline tests and the provider root (part of `test:units`)"),
         b.step("test:kernel", "Run the kernel package's tests, fake provider and fake tools only (part of `test:units`)"),
         b.step("test:guard", "Run the guard package's inline tests (part of `test:units`)"),
-        b.step("test:coding", "Run the coding package's inline tests and the MCP and LSP roots (part of `test:units`)"),
+        b.step("test:jev", "Run the jev package's inline tests (part of `test:units`)"),
+        b.step("test:telemetry", "Run the telemetry package's inline tests (part of `test:units`)"),
+        b.step("test:coding", "Run the coding package's inline tests and the MCP root (part of `test:units`)"),
         b.step("test:session", "Run the session package's inline tests (part of `test:units`)"),
         b.step("test:teamwork", "Run the teamwork package's inline tests (part of `test:units`)"),
     };
@@ -2834,7 +2846,6 @@ pub fn build(b: *std.Build) void {
     package_test_steps[packageIndex("ai")].dependOn(provider_test_step);
     package_test_steps[packageIndex("coding")].dependOn(mcp_test_step);
     cli_test_step.dependOn(picker_test_step);
-    package_test_steps[packageIndex("coding")].dependOn(lsp_test_step);
     package_test_steps[packageIndex("base")].dependOn(platform_test_step);
     const tinykg_contract_test_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
@@ -3380,6 +3391,15 @@ pub fn build(b: *std.Build) void {
         eval_test_step.dependOn(&eval_test_cmd.step);
         slot.* = eval_test_cmd;
     }
+    const bench_unit_cmd = b.addSystemCommand(&.{
+        eval_python_exe,
+        "scripts/eval/tests/run_shard.py",
+        "--bench-only",
+        "--jobs",
+        "4",
+        "-v",
+    });
+    bench_test_step.dependOn(&bench_unit_cmd.step);
     const runtime_tests_can_execute_target =
         target.result.os.tag == @import("builtin").os.tag and
         target.result.cpu.arch == @import("builtin").cpu.arch;
@@ -3388,6 +3408,7 @@ pub fn build(b: *std.Build) void {
         bench_cli_smoke.addArtifactArg(exe);
         eval_test_step.dependOn(&bench_cli_smoke.step);
         product_runtime_step.dependOn(&bench_cli_smoke.step);
+        bench_smoke_step.dependOn(&bench_cli_smoke.step);
         if (staged_tinykg) |tinykg| {
             // Native Python cases discover the installed TinyKG by path.  On
             // a clean checkout they must wait for installation; otherwise
@@ -4032,7 +4053,7 @@ pub fn build(b: *std.Build) void {
         // subsystem with no timing/concurrency coupling to the rest of the
         // repository suite, so it does not reintroduce the flakiness the
         // comment above is guarding against.
-        windows_gate_step.dependOn(lsp_test_step);
+        windows_gate_step.dependOn(package_test_steps[packageIndex("lsp")]);
         windows_gate_step.dependOn(&windows_help_cmd.step);
 
         const windows_tty_cmd = b.addSystemCommand(&.{

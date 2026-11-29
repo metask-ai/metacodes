@@ -53,10 +53,10 @@ const util_time = @import("metacodes-base").util.time;
 const util_json = @import("metacodes-base").util.json;
 const log = @import("metacodes-base").util.log;
 const output_semantics = @import("metacodes-guard").core.output_semantics;
-const telemetry = @import("../telemetry/telemetry.zig");
+const telemetry = @import("metacodes-telemetry").telemetry;
 const file_change_mod = @import("metacodes-guard").core.file_change;
 const tool_exec_mod = @import("tool_exec.zig");
-const ui_backend = @import("protocol/ui_backend.zig");
+const ui_backend = @import("metacodes-guard").core.protocol.ui_backend;
 const ui_event = @import("metacodes-guard").core.protocol.ui_event;
 const UiBackend = ui_backend.UiBackend;
 const CoreEvent = ui_event.CoreEvent;
@@ -476,7 +476,7 @@ pub const Options = struct {
     /// 的线程模型白纸黑字要求 `sendRequest`/`sendNotification` 由**单一 caller 线程**串行调用,
     /// 而 subagent 跑在后台线程上;直接透传会让两个线程交错写同一个 server 的 stdin。要放开得先
     /// 给 Client 加发送侧串行化,那是 LSP 子系统的改动,不是加一行 `.lsp = opts.lsp`。
-    lsp: ?*@import("../lsp/service.zig").Service = null,
+    lsp: ?*@import("metacodes-lsp").service.Service = null,
     /// 自动 compact 的 token 阈值。null → 按 input context window 扣输出保留区后动态算。
     auto_compact_threshold: ?usize = null,
     /// Wire-size safety net for image results (they bypass the byte budgets):
@@ -510,7 +510,7 @@ pub const Options = struct {
     kg: ?*@import("../kg/client.zig").KgClient = null,
     /// System-One advisor for memory-plane judgments (enumeration intent here,
     /// memory relations in KgRemember via ToolContext). null = baseline only.
-    jev: ?*@import("../jev/advisor.zig").Advisor = null,
+    jev: ?*@import("metacodes-jev").advisor.Advisor = null,
     kg_projects_dir: []const u8 = "",
     /// 本 agent loop 的对外身份(KG claim 租约)。null = 沿用 session(主 loop:
     /// App.session_id 跨进程唯一且跨 turn 稳定)。subagent spawn 时必须显式 gen——
@@ -1370,6 +1370,46 @@ fn unansweredPromptJson(cause: permission_mod.PromptUnanswered, tool: []const u8
     };
 }
 
+fn legacyToolCategory(registry: ?*const @import("../tools/dynamic.zig").DynRegistry, canonical_name: []const u8) ?permission_mod.ToolCategory {
+    if (registry) |dynamic| {
+        if (dynamic.category(canonical_name)) |category| return category;
+    }
+    return tools_mod.builtinCategory(canonical_name);
+}
+
+test "CLI permission classification uses builtin metadata after dynamic lookup" {
+    var registry = @import("../tools/dynamic.zig").DynRegistry.init(std.testing.allocator);
+    defer registry.deinit();
+    for (tools_mod.registry) |entry| {
+        try std.testing.expectEqual(entry.category, legacyToolCategory(null, entry.name).?);
+        try std.testing.expectEqual(entry.category, legacyToolCategory(&registry, entry.name).?);
+        inline for (@typeInfo(types.PermissionMode).@"enum".fields) |field| {
+            const pc = permission_mod.PermissionContext{
+                .allocator = std.testing.allocator,
+                .mode = std.atomic.Value(types.PermissionMode).init(@enumFromInt(field.value)),
+            };
+            try std.testing.expectEqual(
+                permission_mod.checkPermissionClassified(&pc, entry.name, "{}", null),
+                permission_mod.checkPermissionClassified(&pc, entry.name, "{}", legacyToolCategory(&registry, entry.name)),
+            );
+        }
+    }
+    try std.testing.expectEqual(@as(?permission_mod.ToolCategory, null), legacyToolCategory(&registry, "UnknownTool"));
+    const Probe = struct {
+        fn execute(ctx: *const tools_mod.ToolContext, _: []const u8, _: ?*anyopaque) anyerror![]u8 {
+            return ctx.allocator.dupe(u8, "{}");
+        }
+    };
+    try registry.register("Write", "unclassified dynamic tool", &.{}, Probe.execute, null, false);
+    try std.testing.expectEqual(permission_mod.ToolCategory.write, legacyToolCategory(&registry, "Write").?);
+    try registry.registerBorrowedDefinition(.{
+        .name = "Read",
+        .description = "dynamic override",
+        .input_schema = .{ .type = "object" },
+    }, Probe.execute, null, .execute);
+    try std.testing.expectEqual(permission_mod.ToolCategory.execute, legacyToolCategory(&registry, "Read").?);
+}
+
 /// 一次用户请求的完整 agent 运行：发送当前 conversation 到 API，
 /// 收集事件到 assistant message 里（text 和 tool_use blocks），
 /// 如果有 tool_use 则执行、追加 tool_result 到 conversation，继续下一轮。
@@ -1529,10 +1569,8 @@ const ToolAdmission = struct {
         const not_offered = opts.tool_dispatcher != null and offered_category == null;
         const classified = if (opts.tool_dispatcher != null)
             offered_category orelse .execute
-        else if (opts.dyn_registry) |registry|
-            registry.category(canonical_name)
         else
-            null;
+            legacyToolCategory(opts.dyn_registry, canonical_name);
         var perm_result = permission_mod.checkPermissionClassified(&pc_nohooks, canonical_name, eff_input, classified);
         // A confirmation demanded from outside the chain (sealed `confirm:
         // true`) only tightens: an allow becomes an ask whose prompt skips
@@ -5486,7 +5524,7 @@ const KgEnumerationPending = enum { none, batch, context };
 /// coverage, journal the consultation, and return whether it armed the soft
 /// hint (advisory mode and a positive answer). Every failure arms nothing.
 fn judgeEnumerationIntent(
-    advisor: *@import("../jev/advisor.zig").Advisor,
+    advisor: *@import("metacodes-jev").advisor.Advisor,
     allocator: std.mem.Allocator,
     opts: Options,
     text: []const u8,

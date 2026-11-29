@@ -271,7 +271,9 @@ stored with `login --provider metask`, forgets a stored default that resolves
 to Metask, drops every Metask credential the process holds (nothing is sent
 with one again), and moves a session on Metask to what `.env` chooses at
 level 6 of the startup order, its `METACODES_PRESET` before its provider
-(`Switched to <provider> (from .env)`), or leaves it unbound;
+(`Switched to <provider> (from .env)`, or `Switched to the preset <name>
+(from .env): <provider>` for a preset), or leaves it unbound, naming the key
+a preset's provider lacks;
 `/logout <id>` removes `keys/<id>.json`, and a session that ran on that key
 holds no credential afterwards. Neither runs in the middle of a turn: a
 command typed then waits in the queue until the turn ends.
@@ -293,6 +295,14 @@ the key (`openrouter`) is listed as "browser sign-in" and asks which way: the
 browser on this computer, another device (its page shows a code, typed here
 masked; offered first in an SSH session, and where `--device-code` starts), or
 a key the user already has.
+
+`/status` prints what the session runs on: the model, its provider, the route
+in use (channel and wire) and its endpoint, where the credential comes from,
+the reasoning level, and about how much of the input window the conversation
+fills, counted as the provider's measured prompt tokens of the last request
+plus an estimate of the messages added since (the conversation's own estimate
+when no request has reported usage). A session with no model prints `Model:
+not set — /login, or configure .env` and nothing else.
 
 The picker lists only routes a commit can apply as they are (#488): a route is
 listed when a credential resolves for it now, by the same resolution a commit
@@ -638,12 +648,20 @@ terminal alone or the change failed ([TERMINAL_SETUP.md](TERMINAL_SETUP.md)).
 turning on the Kitty keyboard protocol and xterm modifyOtherKeys in any
 terminal, and from asking the terminal about them at startup
 ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#turning-the-keyboard-protocol-off)).
-On macOS and Linux the interactive TUI reports the mouse (`ESC[?1002h`,
-`ESC[?1006h`) while it reads keys, so dragging with the left button copies
-the text under the drag when the button is released: the TUI sends it as OSC
-52 and, in a local session on macOS, also to `pbcopy`, and the prompt shows
-`Copied to clipboard`. The TUI keeps a copy of the text it printed and asks
-the terminal for the cursor position (`ESC[6n`) to place it on the screen.
+The interactive TUI leaves the mouse to the terminal unless
+`<state root>/config.json` says `"mouse": true` (a missing key, `false` or a
+value that is not a boolean leaves it there). With it, on macOS and Linux the
+TUI reports the mouse (`ESC[?1002h`, `ESC[?1006h`) while it reads keys, so
+dragging with the left button copies the text under the drag when the button
+is released: the TUI sends it as OSC 52 and, in a local session on macOS,
+also to `pbcopy`. The prompt then shows `Copied to clipboard` when `pbcopy`
+took it, `Sent to the terminal's clipboard` when OSC 52 was the only way,
+and, inside a tmux whose `set-clipboard` is not `on` (asked once at start
+with `tmux show-options -sv set-clipboard`), `tmux did not pass it on:
+set-clipboard on`. `METACODES_NO_MOUSE` (any value) keeps mouse reporting
+and drag-to-copy off even then, and GNU screen never gets them. The TUI
+keeps a copy of the text it printed and asks the terminal for the cursor
+position (`ESC[6n`) to place it on the screen.
 Text that other programs printed may not match what the drag covered. While
 the mouse is reported, the wheel no longer scrolls the terminal's scrollback
 and the terminal's own selection needs its modifier key (Shift in most

@@ -229,9 +229,13 @@ pub const TuiBackend = struct {
                     self.continue_assistant = false;
                 } else self.region.beginGenAssistant();
             },
-            .text_chunk => |t| self.region.writeGenAssistantText(t),
-            .thinking_chunk => |t| self.region.writeGenAssistantText(t), // TUI 暂与 text 同渲染(后续可折叠)
+            .text_chunk => |t| {
+                self.region.endGenThinking(util_time.nowMs());
+                self.region.writeGenAssistantText(t);
+            },
+            .thinking_chunk => |t| self.region.writeGenThinking(t, util_time.nowMs()),
             .tool_start => |s| {
+                self.region.endGenThinking(util_time.nowMs());
                 // backend 据 tool_card 分类自决渲染(层泄漏修复:agent_loop 无条件发,不碰 tool_card)。
                 if (tool_card.usesDynamicCard(s.name)) {
                     // WebSearch(progress 卡)+ 类A(Bash/Read/Grep/Glob,执行期动态卡):
@@ -357,6 +361,7 @@ pub const TuiBackend = struct {
                 self.region.writeGenText(s);
             },
             .stream_done => {
+                self.region.endGenThinking(util_time.nowMs());
                 // 结束助手文本行(幂等):半行补 \n,已在行首 no-op。
                 // 旧版无条件 writeGenText("\n") 在文本已以 \n 结尾时多吐空行 → 多批次 tool 卡间冒空行。
                 self.region.endScrollLine();
@@ -702,6 +707,7 @@ pub const TuiBackend = struct {
 
         while (!self.input_stop.load(.acquire)) {
             _ = input.reconcileAfterResume(fd);
+            _ = input.adoptLateKeyboardAnswer(fd);
             // ESC 待决时用短超时(40ms)→ 孤立 ESC 快速兑现为中断;否则常规 100ms tick。
             const timeout_ms: i32 = if (parser.pendingEsc()) 40 else 100;
             const rc = platform_term.waitReadable(fd, timeout_ms); // 可移植 poll
@@ -710,9 +716,9 @@ pub const TuiBackend = struct {
             if (rc <= 0) {
                 // 超时:孤立 ESC 兑现 → 处理(可能中断);否则推进 spinner。
                 if (parser.flushEsc()) |k| {
-                    self.routeKey(snap, k, editor, &paste);
+                    self.routeKey(snap, k, parser.pasting(), editor, &paste);
                     // Alt+] 兑现成 ESC 后,']'(和其后的数字)在 pending 里。
-                    while (parser.drain()) |k2| self.routeKey(snap, k2, editor, &paste);
+                    while (parser.drain()) |k2| self.routeKey(snap, k2, parser.pasting(), editor, &paste);
                 } else {
                     // Ctrl+C 走 SIGINT handler,只能置原子标志;标志只在流事件之间被检查,
                     // 卡在 readv 里的读醒不了。这里代它 shutdown 在飞连接(一次)。
@@ -747,14 +753,14 @@ pub const TuiBackend = struct {
             }
             dead_reads = 0;
 
-            const key = (if (self.region.escapeClosesOverlay()) parser.feedRead(fd, b[0]) else parser.feedEditorRead(fd, b[0])) orelse continue; // 多字节(UTF-8/CSI)攒够再出 Key
-            self.routeKey(snap, key, editor, &paste);
+            const key = (if (self.region.overlayTakesKeys()) parser.feedRead(fd, b[0]) else parser.feedEditorRead(fd, b[0])) orelse continue; // 多字节(UTF-8/CSI)攒够再出 Key
+            self.routeKey(snap, key, parser.pasting(), editor, &paste);
             // ESC + 普通字符:feed 吐 .esc 后第二个键在 pending,排空(否则字符被吞)。
-            while (parser.drain()) |k2| self.routeKey(snap, k2, editor, &paste);
+            while (parser.drain()) |k2| self.routeKey(snap, k2, parser.pasting(), editor, &paste);
         }
     }
 
-    fn routeKey(self: *TuiBackend, snap: InputCtx.Snapshot, key: input.Key, ed: *input.LineEditor, paste: *?ReplyPaste) void {
+    fn routeKey(self: *TuiBackend, snap: InputCtx.Snapshot, key: input.Key, from_paste: bool, ed: *input.LineEditor, paste: *?ReplyPaste) void {
         if (paste.*) |*open| {
             if (key != .paste_end) {
                 if (input.pastedByte(key)) |byte| open.add(byte);
@@ -780,7 +786,7 @@ pub const TuiBackend = struct {
             }
             return;
         }
-        self.handleKey(snap, key, ed);
+        self.handleKey(snap, key, from_paste, ed);
     }
 
     fn pasteIntoPicker(self: *TuiBackend, snap: InputCtx.Snapshot, text: []const u8) void {
@@ -825,9 +831,9 @@ pub const TuiBackend = struct {
     /// 关键:enter/esc 也经 dispatch 先过一遍 → overlay/help 开着时它们被 dispatch 路由消费
     /// (transcript 期 enter 被 dispatchTranscriptKey 忽略,不会误入队;help 期 esc 只关 help)。
     /// esc 优先级:overlay 开→关 overlay;help 开→关 help;都关→中断(先关弹层再中断)。
-    fn handleKey(self: *TuiBackend, snap: InputCtx.Snapshot, key: input.Key, ed: *input.LineEditor) void {
+    fn handleKey(self: *TuiBackend, snap: InputCtx.Snapshot, key: input.Key, pasted: bool, ed: *input.LineEditor) void {
         const app = snap.app orelse return;
-        const eff = self.region.applyGenKey(app, &app.conversation, key, ed.view(), ed.cursor);
+        const eff = self.region.applyGenKey(app, &app.conversation, key, pasted, ed.view(), ed.cursor);
 
         // dispatch 上抛的全局 LoopAction:生成期能执行的(两期共享:cycle_perm_mode/redraw_screen/
         // kill_background)在此处理,IO 体属生成期调用方。dispatch 已 gate 掉生成期无意义的键
@@ -837,6 +843,14 @@ pub const TuiBackend = struct {
             .cycle_perm_mode => {
                 app.cyclePermMode();
                 self.region.redrawGen(app);
+                return;
+            },
+            .suspend_process => {
+                if (@import("builtin").os.tag == .windows) return;
+                self.region.enterExclusiveOverlay();
+                input.stopSelf();
+                _ = input.reconcileAfterResume(snap.fd);
+                self.region.exitExclusiveOverlay(app);
                 return;
             },
             .redraw_screen => {
@@ -908,7 +922,7 @@ pub const TuiBackend = struct {
         // 走到这:dispatch 未消费该键(pass_to_editor,无弹层激活)。按键类型决定生成期语义。
         switch (key) {
             // 只有 Enter 入队,行尾是 `\` 时和输入期一样续行(LineEditor.handle)。Shift+Enter(CSI-u
-            // 13;2u、同批到达的 ESC CR、Windows 带 Shift 的 Enter 记录)落到 else,由 LineEditor 插换行,
+            // 13;2u、Ctrl+Enter、同批到达的 ESC CR、Windows 带 Shift 的 Enter 记录)落到 else,由 LineEditor 插换行,
             // 和输入期一样(#456)。
             .enter => {
                 if ((ed.handle(.enter) catch return) != .commit) {
@@ -927,8 +941,6 @@ pub const TuiBackend = struct {
                 self.region.redrawGen(app);
                 return;
             },
-            // Ctrl+Enter:真 cc 实测无效键(不换行/不提交)→ 生成期同样 no-op,不入队不重画。
-            .ctrl_enter => return,
             .esc => {
                 // 无弹层的 esc → 中断推理。框里已打的字先入队(不丢,中断后自动续发),再 abort。
                 const v = ed.view();
@@ -998,19 +1010,19 @@ test "a paste during a reply reaches an open picker as one event: no key of it, 
     defer if (paste) |*open| open.deinit();
 
     region.ui.interaction().?.picker_open = true;
-    backend.routeKey(snap, .paste_begin, &editor, &paste);
+    backend.routeKey(snap, .paste_begin, false, &editor, &paste);
     try std.testing.expect(paste != null and paste.? == .picker);
-    for ("zai") |byte| backend.routeKey(snap, .{ .char = byte }, &editor, &paste);
-    backend.routeKey(snap, .enter, &editor, &paste);
-    backend.routeKey(snap, .{ .char = 'x' }, &editor, &paste);
+    for ("zai") |byte| backend.routeKey(snap, .{ .char = byte }, false, &editor, &paste);
+    backend.routeKey(snap, .enter, false, &editor, &paste);
+    backend.routeKey(snap, .{ .char = 'x' }, false, &editor, &paste);
     try std.testing.expectEqualStrings("zai", paste.?.picker.text());
     try std.testing.expect(paste.?.picker.ended);
-    backend.routeKey(snap, .paste_end, &editor, &paste);
+    backend.routeKey(snap, .paste_end, false, &editor, &paste);
     try std.testing.expect(paste == null);
     try std.testing.expectEqualStrings("queued draft", editor.view());
 
     region.ui.interaction().?.picker_open = false;
-    backend.routeKey(snap, .paste_begin, &editor, &paste);
+    backend.routeKey(snap, .paste_begin, false, &editor, &paste);
     try std.testing.expect(paste != null and paste.? == .draft);
 }
 
@@ -1027,12 +1039,12 @@ test "a paste during a reply with no picker open goes into the draft whole, its 
     var paste: ?ReplyPaste = null;
     defer if (paste) |*open| open.deinit();
 
-    backend.routeKey(snap, .paste_begin, &editor, &paste);
-    for ("one") |byte| backend.routeKey(snap, .{ .char = byte }, &editor, &paste);
-    backend.routeKey(snap, .enter, &editor, &paste);
-    for ("two") |byte| backend.routeKey(snap, .{ .char = byte }, &editor, &paste);
+    backend.routeKey(snap, .paste_begin, false, &editor, &paste);
+    for ("one") |byte| backend.routeKey(snap, .{ .char = byte }, false, &editor, &paste);
+    backend.routeKey(snap, .enter, false, &editor, &paste);
+    for ("two") |byte| backend.routeKey(snap, .{ .char = byte }, false, &editor, &paste);
     try std.testing.expectEqualStrings("draft: ", editor.view());
-    backend.routeKey(snap, .paste_end, &editor, &paste);
+    backend.routeKey(snap, .paste_end, false, &editor, &paste);
     try std.testing.expect(paste == null);
     try std.testing.expectEqualStrings("draft: one\ntwo", editor.view());
     try std.testing.expectEqual(editor.view().len, editor.cursor);
@@ -1063,9 +1075,9 @@ test "a long paste during a reply is held as a placeholder, and the queued messa
     defer if (paste) |*open| open.deinit();
 
     const text = "l1\nl2\nl3\nl4\nl5";
-    backend.routeKey(snap, .paste_begin, &editor, &paste);
-    for (text) |byte| backend.routeKey(snap, if (byte == '\n') .enter else .{ .char = byte }, &editor, &paste);
-    backend.routeKey(snap, .paste_end, &editor, &paste);
+    backend.routeKey(snap, .paste_begin, false, &editor, &paste);
+    for (text) |byte| backend.routeKey(snap, if (byte == '\n') .enter else .{ .char = byte }, false, &editor, &paste);
+    backend.routeKey(snap, .paste_end, false, &editor, &paste);
     try std.testing.expect(std.mem.startsWith(u8, editor.view(), "[Pasted text #"));
     try std.testing.expect(std.mem.endsWith(u8, editor.view(), " +4 lines]"));
 

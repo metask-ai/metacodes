@@ -10,6 +10,8 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+## 0.14.0 — 2026-11-28
+
 ### Added
 
 - **`METACODES_NO_KEYBOARD_ENHANCEMENT` keeps the TUI's keyboard protocol
@@ -34,6 +36,13 @@ status, compatibility boundaries, and entry points are defined by
   `running` notification that suggests KillShell and a non-interactive re-run;
   like every job notification it carries no output bytes. With the feature
   off, the Bash tool and its jobs behave as before.
+
+- **Ctrl+Z stops metacodes, and `fg` brings it back.** metacodes first hands
+  the terminal back (bracketed paste, the keyboard protocol and mouse
+  reporting off, line editing on) and stops itself, as programs started from
+  a shell do; when it continues it turns its modes on again and draws its
+  prompt again, at the prompt and during a reply. Windows is unchanged.
+
 - **`monitor_events` preview: Monitor pushes events instead of being
   polled.** With `--preview=monitor_events`, each batch of the monitored
   command's stdout lines reaches the model as a `<task-notification>` event at
@@ -46,6 +55,13 @@ status, compatibility boundaries, and entry points are defined by
   notice. Event text is XML-escaped and labelled as command output, not
   instructions. Off by default; with it off Monitor is unchanged
   ([API.md](doc/API.md#preview-features)).
+- **`/status` shows what the session runs on.** The model, its provider,
+  route (channel and wire) and endpoint, where its credential comes from,
+  the reasoning level, and about how much of the context window the
+  conversation fills (the provider's measured prompt tokens of the last
+  request plus an estimate of the messages since); `not set` when the
+  session has no model.
+
 - **Bench has a 监控 page for the execution machine.** It shows the machine's
   CPU, load, memory, disks and network rate, whether Docker Hub, ghcr.io,
   GitHub, PyPI, Hugging Face, astral.sh and every configured mirror answer
@@ -97,16 +113,23 @@ status, compatibility boundaries, and entry points are defined by
   ones the model failed. Turning on 自动重跑无效的题 on a profile queues a
   finished dataset's invalid tasks again, at most two rounds per dataset.
 
-- **Dragging over text in the TUI copies it.** On macOS and Linux the
-  interactive TUI reports the mouse; releasing a left-button drag copies the
-  text under it through OSC 52 (and `pbcopy` in a local macOS session) and
-  the prompt shows `Copied to clipboard`, like Claude Code's fullscreen
-  mode. The wheel no longer scrolls the terminal's scrollback while the TUI
-  runs, at the prompt and during a reply, and the terminal's own selection
-  needs the key that skips mouse reporting: Shift in most terminals, Option
-  in iTerm2, and in VS Code and Cursor on macOS Option once
-  `terminal.integrated.macOptionClickForcesSelection` is on. Apple documents
-  no such key for Terminal; turn mouse reporting off there with ⌘R
+- **Dragging over text in the TUI can copy it.** Put `"mouse": true` in
+  `<state root>/config.json` and, on macOS and Linux, the interactive TUI
+  reports the mouse; releasing a left-button drag copies the text under it
+  through OSC 52 (and `pbcopy` in a local macOS session), like Claude Code's
+  fullscreen mode. The prompt says where it went: `Copied to clipboard` when
+  `pbcopy` took it, `Sent to the terminal's clipboard` when OSC 52 was the
+  only way, and inside a tmux that keeps programs' OSC 52 to itself `tmux did
+  not pass it on: set-clipboard on`. While it is on, the wheel does not
+  scroll the terminal's scrollback, at the prompt or during a reply, and the
+  terminal's own selection needs the key that skips mouse reporting: Shift
+  in most terminals, Option in iTerm2, and in VS Code and Cursor on macOS
+  Option once `terminal.integrated.macOptionClickForcesSelection` is on.
+  Apple documents no such key for Terminal; turn mouse reporting off there
+  with ⌘R. Without the setting the TUI leaves the mouse to the terminal, so
+  the wheel scrolls the scrollback and the terminal's own selection works as
+  before. `METACODES_NO_MOUSE` (any value) keeps mouse reporting off even
+  with the setting, and Windows and GNU screen never turn it on
   ([Terminal setup](doc/TERMINAL_SETUP.md#selecting-text-with-the-mouse)).
 - **File references in replies open with Cmd/Ctrl+click.** The TUI renders a
   Markdown link (`[notes.txt](/abs/notes.txt)`, `[x](src/a.zig:42)`,
@@ -313,6 +336,24 @@ status, compatibility boundaries, and entry points are defined by
   other mistyped name. Web and daemon hosts that send `/vim` through
   `POST /command` are not affected.
 
+- **`/login` marks an unofficial sign-in in its list.** ChatGPT's sign-in
+  said it is unofficial only once it started; its entry in the `/login`
+  list now reads `ChatGPT (Codex) · browser sign-in · unofficial`.
+
+- **`/login` scrolls its provider list.** Past the 12 providers it shows at
+  once, the list said `N more not shown: /login <provider> (…)`, and ↑/↓
+  stopped at the twelfth. ↑/↓ now scroll the rest into view, with `↑ N
+  more` and `↓ N more` for what lies past either end, and Esc from a
+  provider's page returns to it in the list. Only providers past the 64 a
+  dialog holds are still counted under the list.
+
+- **A first start says where to begin.** With nothing set up, the terminal
+  UI showed only `not set — /login, or configure .env` in its banner; the
+  path of this install's `.env` and the guide came only once a message was
+  refused. It now says under the banner, before anything is typed: `To
+  start: /login signs in to Metask, or put your own provider key in
+  <state root>/.env and restart.` and the guide's address.
+
 - **API failure notices are in English.** The line under `API request
   failed` mixed Chinese into an English screen, e.g. `HTTP 429(重试 4 次后放弃):
   …`. It now reads `HTTP 429 (gave up after 4 attempts): …`, and the named
@@ -327,6 +368,12 @@ status, compatibility boundaries, and entry points are defined by
   their tool lists. Use Bash for filename and text searches. The CLI keeps
   CodeMap for source outlines and FindSymbol for locating definitions; both
   load their parameter schemas through ToolSearch when needed.
+
+- **Ctrl+Enter starts a new line, as Shift+Enter does.** In terminals that
+  report it apart from Enter (the Kitty keyboard protocol's `CSI 13;5 u`,
+  xterm's `CSI 27;5;13 ~`) it did nothing; a terminal that sends Enter for it
+  still submits.
+
 - **The lower packages are separate Zig modules under `packages/`.** `base`,
   `ai`, `kernel`, `guard`, `coding`, `session` and `teamwork` moved from
   `src/` to `packages/<package>/src/` and are the named modules
@@ -340,6 +387,14 @@ status, compatibility boundaries, and entry points are defined by
   imports (from 1815), 0 package cycles and 0 wide module roots. Each package
   has its own test step (`zig build test:base` ... `test:teamwork`), and
   `zig build test:lib` runs one sharded binary per package.
+
+- **The TUI folds a model's thinking into one line.** Thinking was printed
+  into the conversation as if it were the answer. It now scrolls, dim, in
+  the live area above the spinner (its last three lines), and when the
+  answer or a tool call starts it leaves one dim line in its place,
+  `✻ Thought for 12s`. A reply that only thinks keeps that line too, and a
+  resumed session shows `✻ Thought`. Ctrl+X Ctrl+O shows the whole thinking;
+  it used to stop after three lines. Line mode and `-p` do not change.
 
 - **Zig source API: tool-result reduction moved out of `Conversation`, and
   the packages no longer form a cycle.** `Conversation.microcompactToolResults`,
@@ -405,6 +460,41 @@ status, compatibility boundaries, and entry points are defined by
   page can change it whether or not it is running, and every dataset queued on
   it runs at it, reruns included. A profile saved earlier keeps its latest
   dataset's value. `bench run` on the CLI still takes `--concurrency`.
+
+- **List hints name only keys a laptop has.** The position line under a
+  long `/model` list or slash menu reads `[12/315] · type to filter` instead
+  of also naming PgUp/PgDn and Home/End, which most laptop keyboards reach
+  only through Fn. The keys still work, and the `?` shortcuts now list them
+  (`pgup / pgdn, home / end in lists`).
+
+- **The banner calls `/model`'s lasting choice by the name the picker uses.**
+  With keys of several providers in `.env` and none named, the notice under
+  the banner (and the `-p` refusal) said "Tab there applies it to every
+  future session", while the picker's header calls that choice "from now
+  on". It now says `press Tab there for "from now on" to keep it`.
+
+- **`/model` lists only the region a stored key works in.** GLM Coding Plan,
+  Kimi, Kimi Code, MiniMax and Qwen each run a China and a Global site, and
+  a key works on the site it was made on. A key `/login` stored records that
+  page, yet the picker listed every model's routes on both sites
+  (`cn-anthropic`, `global-openai`, …), half of which the key cannot use. It
+  now lists only the routes of the key's site; a key from the environment or
+  `.env`, whose site is not known, still lists both.
+
+- **`/model` lists one route per site.** A model a provider serves on its
+  China and Global sites over two wires each (Kimi Code's `cn-responses`,
+  `cn-chat`, `global-responses`, `global-chat`) listed four routes under it.
+  It lists one per site: the route in use there, else the site's first.
+  With the cursor on a site's route, that site's other wires are listed
+  under it, and a second account on a site is still a route of its own.
+
+- **A long OpenRouter list opens on the models you would pick.** `/model`
+  listed all of OpenRouter's 300-odd models in one list. A provider listing
+  more than 40 models that marks its own latest ones (OpenRouter's
+  `~vendor/…-latest` ids, such as `~anthropic/claude-sonnet-latest`) now
+  opens on the model in use and those, with the rest folded under `All
+  models · N more`. Enter there shows them grouped by vendor, and Esc folds
+  them again. Typing still searches every model.
 
 - **Bench profiles replace batches.** A profile (评测配置) is one frozen
   metacodes version with a fixed set of advanced features, and every run
@@ -490,6 +580,17 @@ status, compatibility boundaries, and entry points are defined by
   when it starts the teammate (`--provider`, `--channel`, `--model` and, when
   set, `--reasoning-effort`), including a route it moved to with `/model`.
 
+- **Leaving metacodes puts the window title back.** The TUI cleared the
+  title on exit. It now saves the terminal's title when it starts
+  (`CSI 22;0 t`) and restores it on exit (`CSI 23;0 t`); a terminal without
+  a title stack is left with an empty title as before, and with
+  `METACODES_NO_TERMINAL_TITLE` set the title is not touched at all.
+
+- **A dumb terminal gets the line mode.** With `TERM=dumb` the TUI drew its
+  input box, spinner and window title with control sequences such a terminal
+  prints as text. It now reads a line at a time behind `> `, as when its
+  input is a pipe, and sends no cursor movements, titles or terminal modes.
+
 - **A teammate's report is no longer shown as if the user had typed it.**
   A report the lead's inbox brought in, between turns or while the lead sat
   idle at the prompt, started the lead's next turn as it should, but was
@@ -498,6 +599,17 @@ status, compatibility boundaries, and entry points are defined by
   starts that turn and reaches the model unchanged; only what the user
   queued during a reply is echoed now.
 
+- **Closing `/model` with no model set no longer names one.** Esc or Ctrl+C
+  in the picker of a session that has no model said `kept
+  claude-sonnet-4-20250514`, the placeholder the clients are built with; it
+  says `no model set`.
+
+- **Ctrl+C during a reply closes an open `/model` first.** With the picker
+  open over a running reply, Ctrl+C interrupted the reply and cleared the
+  queued draft while the picker stayed open. It now closes the picker, as it
+  already did at the prompt (#607); the next Ctrl+C interrupts the reply.
+  Ctrl+D is still never taken by the picker.
+
 - **`/login metask` without the TUI moves the session to the new
   sign-in.** With standard input not a terminal, `/login metask` stored a
   second Metask sign-in and revoked the first (#561), but the session went
@@ -505,6 +617,23 @@ status, compatibility boundaries, and entry points are defined by
   new sign-in is for the gateway the session runs on, the session now lets
   go of the sign-in it held and the next turn sends the new one; when it is
   for another gateway, `/login` says so and points to `/model` or a restart.
+
+- **`/model` says how to sign in to ChatGPT.** A route that needs ChatGPT's
+  sign-in, reached without it (a stored default after `/logout
+  chatgpt-codex`), showed `chatgpt-codex not configured` and only the
+  `.env` guide. It now says `Sign in: /login chatgpt-codex`, as it does for
+  Metask and OpenRouter; a custom provider that declares its own OAuth
+  client gets the same pointer.
+
+- **`/logout` names the preset it moves onto, and the key a preset lacks.**
+  Signing out of Metask moves the session to what `.env` chooses; for a
+  preset the line said only `Switched to DeepSeek (from .env) ·
+  deepseek-v4-pro`, and now reads `Switched to the preset fast (from .env):
+  DeepSeek · deepseek-v4-pro`. When the preset's provider has no key the
+  session was left without a model under a generic `/login, or configure
+  .env`; it now says `No model is set up now: the preset fast needs a key
+  for DeepSeek.` and where the key goes (`/login deepseek`, or the variable
+  in this install's `.env`).
 
 - **Choosing a model for every future session in `/model` makes it this
   session's current route too.** The route the session started on stayed
@@ -714,6 +843,15 @@ status, compatibility boundaries, and entry points are defined by
   could finish the agent and then fail on a missing verifier image. The
   summary now also shows how many of the selected tasks are ready.
 
+- **A terminal's late answer turns on the Kitty keyboard protocol over a
+  slow SSH link.** A terminal metacodes cannot name from its environment is
+  asked at startup whether it speaks the protocol, and the answer was
+  awaited for 120 ms. One that came later, over a link with a longer round
+  trip, was ignored: the protocol stayed off for the session, Shift+Enter
+  submitted the prompt and the footer said `\ + ⏎ for newline`. The answer
+  now turns the protocol on when it comes, during startup or at the prompt;
+  the footer follows, and `/exit`, a crash and SIGTSTP turn it off again.
+
 - **Bench no longer shows a negative 用时 for a running job.** Harbor writes a
   job's start and finish times in the executing machine's local time without
   a zone, and the workbench reads them as UTC, so a job running on a node at
@@ -743,6 +881,15 @@ status, compatibility boundaries, and entry points are defined by
   `SSH_CLIENT` or `SSH_TTY` is set the link is now `file://<host>/path` with
   the remote machine's name, as the OSC 8 convention asks, so the terminal
   can tell the file is not local. Local sessions are unchanged.
+
+- **Typing Chinese into the `/model` filter shows it where the filter is.**
+  The picker drew its filter in its header line but left the terminal's
+  cursor in the input box below it, so an input method opened its
+  candidates, and drew the text being composed, down there. While the picker
+  is open the cursor now stands at the end of its filter. The header also
+  counts the filter in columns, so a wide filter no longer pulls the scope
+  labels out of line, and Backspace takes back a whole character instead of
+  one of its bytes.
 
 - **A provider overload is retried like a 503.** HTTP 529 was an unnamed
   status that ended the turn after one attempt; it is now
@@ -775,6 +922,26 @@ status, compatibility boundaries, and entry points are defined by
   abort signal is set, within a quarter of a second, for every provider
   protocol and entry point. An interrupt while the answer is awaited no
   longer prints an error line.
+
+- **A paste without bracketed paste markers is typed as text, not as
+  keys that open or pick from menus.** In a terminal that sends pastes
+  unmarked (GNU screen 4, for one), a paste starting with `?` opened the
+  shortcut panel and lost the `?`, a Tab in it ran completion (and was
+  dropped during a reply), and once its text opened the `/` or `@` menu
+  the next line break in it picked the highlighted command or file:
+  pasting `/he` and a second line ran `/help`, `/c` and a line ran
+  `/clear`. The keys of such a paste, text that arrives together, now go
+  into the input box as a marked paste would: `?` and Tab stay in the
+  text, line breaks break the line, and the Enter that ends a one-line
+  paste sends what was pasted. Keys typed one at a time open the panel,
+  complete and pick from the menus as before.
+
+- **A dialog drawn on a slow terminal no longer takes a key typed while it
+  appeared as its answer.** The permission and AskUserQuestion dialogs
+  started their 400 ms wait before their box was written, so when the
+  terminal took longer than that to show it, a key typed in the meantime
+  answered the dialog. The wait now starts when the box is on screen, and
+  a redraw while the dialog is still waiting starts it again.
 
 - **Signing in over SSH no longer waits forever for a browser that cannot come
   back** (#722). `metacodes login` and `/login` sent the browser back to
@@ -1110,6 +1277,26 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **A default model kept with `/model` from Metask's own list no longer stops
+  the next start.** The models a Metask session's gateway lists are fetched
+  only once the terminal UI has started, so one of them kept for every future
+  session pinned an offer the start did not have yet: the next `metacodes`
+  printed `the stored selection pins offer …, which the current catalog does
+  not offer` and exited. With a Metask session, a start whose stored default
+  is not among the built-in models now fetches the gateway's model list first
+  and runs on the stored default when it is there, as OpenRouter's list is
+  downloaded for an OpenRouter default (#622). Each request of that fetch
+  waits at most 5 s, as the terminal UI's own fetch of the list does (a list
+  in pages gets 5 s a page, and renewing the session's token first is not
+  part of it), and a `401` renews the session once, as a request does. When
+  the list does not have the model, or cannot be fetched, the start stops,
+  says why, and names the ways out: `--provider/--model` (`--provider metask`
+  starts on the Metask sign-in without it), removing `global_selection` from
+  `config.json`, or signing in again when the sign-in has expired.
+  `metacodes login status` no longer calls such a default `set`: it says that
+  no model list on this machine has it and that a start looks for it in
+  Metask's list.
+
 - **A `204` or `304` answer no longer holds a request until the server
   closes the connection** (#579). Zig 0.16's HTTP client reads the body of a
   1xx, 204 or 304 answer, which has none, to the end of the connection, and
@@ -1139,6 +1326,30 @@ status, compatibility boundaries, and entry points are defined by
   the answer; no connection is reused. `zig build test:keep-server-open`, part
   of `gate:static`, refuses a request with `keep_alive = false` that does not
   make that call before it is sent.
+
+### Security
+
+- **Monitor asks before it starts a command.** Monitor runs the shell
+  command it is given in the background, and was permissioned as a read:
+  `default`, `acceptEdits` and `auto` started it without asking. It is now
+  permissioned as executing, so those modes ask before it starts (`-p`,
+  with nobody to ask, refuses it); `dontAsk` and `bypassPermissions` decide
+  it as before. A Monitor command that reads a credential store asks even
+  under an allow rule or in `bypassPermissions`, as a Bash command does. To
+  keep Monitor running without a prompt, allow it:
+  `{"permissions": {"allow": ["Monitor"]}}` in a settings file, or
+  `Monitor(<pattern>)` for the commands that match the pattern. `Bash(...)`
+  rules do not apply to Monitor.
+
+- **EnterWorktree and ExitWorktree ask before they run.** EnterWorktree
+  runs `git worktree add` or makes an existing directory the session's
+  working directory, and ExitWorktree with `remove` runs
+  `git worktree remove`. They were permissioned as reads and are now
+  permissioned as executing: `default`, `acceptEdits` and `auto` ask before
+  they run (`-p` refuses them), and `dontAsk` and `bypassPermissions` decide
+  them as before. Allow them by name
+  (`{"permissions": {"allow": ["EnterWorktree", "ExitWorktree"]}}`) to keep
+  them running without a prompt.
 
 ## 0.13.0 — 2026-11-20
 

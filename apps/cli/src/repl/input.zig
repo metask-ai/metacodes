@@ -9,6 +9,7 @@
 //! 测试策略：LineEditor 全部用 fake keystream 驱动。termios 只做 "不崩" 测试（真 tty 行为难在 CI 里验证）。
 
 const std = @import("std");
+const TerminalEnv = @import("tui/term.zig").TerminalEnv;
 const ppaths = @import("metacodes-internal").platform.paths;
 const pfs = @import("metacodes-internal").platform.fs;
 const platform_term = @import("metacodes-internal").platform.terminal;
@@ -27,7 +28,6 @@ pub const Key = union(enum) {
     char: u8,
     enter,
     shift_enter, // 插入换行而非提交（CSI u: ESC [ 13;2 u）
-    ctrl_enter, // 同上（CSI u: ESC [ 13;5 u）
     backspace,
     ctrl_a,
     ctrl_e,
@@ -59,6 +59,7 @@ pub const Key = union(enum) {
     ctrl_x, // Ctrl+X 前缀(配合 Ctrl+K kill 后台)
     ctrl_g, // 外部编辑器编辑当前 buffer
     ctrl_underscore, // Ctrl+_ / Ctrl+Shift+- (0x1f): undo
+    ctrl_z,
     paste_begin, // 括号粘贴起始 ESC[200~
     paste_end, // 括号粘贴结束 ESC[201~
     mouse: Mouse,
@@ -111,7 +112,7 @@ pub fn pastedByte(key: Key) ?u8 {
 ///   ESC [ 27;<mod>;<num> ~  xterm modifyOtherKeys,与 CSI u 同一张表(decodeModifiedKey)
 ///     - 9;2 = Shift+Tab
 ///     - 13;2 = Shift+Enter
-///     - 13;5 = Ctrl+Enter
+///     - 13;5 = Ctrl+Enter,和 Shift+Enter 一样换行
 ///   ESC [ < b;x;y M/m  SGR 鼠标报告(按下/拖动 M,松开 m)→ .mouse
 ///   ESC [ row;col R   光标位置应答(DSR 6n)→ .cursor_position
 ///   ESC [ M b x y     X10 鼠标报告(GNU screen 没把 SGR 鼠标模式转给外层终端时)→ 整条 .unknown
@@ -129,6 +130,7 @@ pub const KeyParser = struct {
     num2: u32 = 0,
     num3: u32 = 0,
     mouse_field: u8 = 0,
+    kitty_answer: KittyAnswer = .none,
     // 一字节 feed 偶尔需吐多个键(ESC 后紧跟普通字符 = 孤立 ESC + 该字符;`ESC ]` 后不是
     // OSC 应答 = ESC + ']' + 数字 + 下一个键):feed 返回第一个,其余按序暂存这里,
     // 调用方 feed / flushEsc 后须 while(drain())|k| 排空。
@@ -146,6 +148,8 @@ pub const KeyParser = struct {
 
     // ']' + 3 位数字 + 截断它的那个键。
     const queue_capacity = 5;
+
+    const KittyAnswer = enum { none, question_mark, flags };
 
     // csi_skip:一个认不出的 CSI(私有前缀 `?`/`>`/`=`、不成形的 `<` 鼠标报告、四段以上参数、`:` 子参数),
     // 吃到它的终结字节(0x40-0x7E)为止,整条报一个 .unknown。终端应答(DA1 `ESC[?62c`、
@@ -234,6 +238,7 @@ pub const KeyParser = struct {
     /// 不管后面排着什么都不算同批:Esc 之后紧跟的 Enter 记录也已在队列里。终端一次写出的
     /// ESC CR(VS Code 的绑定)经 ConPTY 原样是两个字节,照旧算。
     pub fn feedRead(self: *KeyParser, fd: c_int, b: u8) ?Key {
+        self.burst = .{};
         return self.feedQueued(b, b == 0x1b and !platform_term.lastReadWasKeyRecord() and platform_term.waitReadable(fd, 0) > 0);
     }
 
@@ -248,6 +253,10 @@ pub const KeyParser = struct {
         return key;
     }
 
+    pub fn pasting(self: *const KeyParser) bool {
+        return self.burst.pasting;
+    }
+
     fn feedTimed(self: *KeyParser, b: u8, gap_ms: u64, next: ?NextArrival) ?Key {
         var lookahead: GapLookahead = .{ .next = next };
         return self.feedArrived(b, gap_ms, if (next) |n| n.gap_ms == 0 else false, &lookahead);
@@ -255,7 +264,19 @@ pub const KeyParser = struct {
 
     fn feedArrived(self: *KeyParser, b: u8, gap_ms: u64, more_queued: bool, lookahead: anytype) ?Key {
         const fast = gap_ms <= paste_burst_gap_ms;
-        if (!fast) self.burst.newline_seen = false;
+        if (!fast) {
+            self.burst.newline_seen = false;
+            self.burst.text_only = true;
+        }
+        self.burst.pasting = false;
+        const starts_key = self.state == .normal;
+        const key = self.feedBurstByte(b, fast, more_queued, lookahead) orelse return null;
+        if (breaksPaste(key)) self.burst.text_only = false;
+        self.burst.pasting = starts_key and self.burst.text_only and (fast or (key != .enter and lookahead.queuedAfter()));
+        return if (self.burst.pasting) asPastedText(key) else key;
+    }
+
+    fn feedBurstByte(self: *KeyParser, b: u8, fast: bool, more_queued: bool, lookahead: anytype) ?Key {
         const lf_closes_newline = self.burst.lf_closes_newline;
         self.burst.lf_closes_newline = false;
         const outside_paste_markers = self.state == .normal and !self.in_bracketed_paste;
@@ -275,7 +296,9 @@ pub const KeyParser = struct {
             self.push(.shift_enter);
             return;
         }
-        if (self.feedQueued(b, more_queued)) |key| self.push(key);
+        const key = self.feedQueued(b, more_queued) orelse return;
+        if (breaksPaste(key)) self.burst.text_only = false;
+        self.push(if (self.burst.text_only) asPastedText(key) else key);
     }
 
     fn pasteMarker(self: *KeyParser, marker: Key) Key {
@@ -372,6 +395,7 @@ pub const KeyParser = struct {
                 return .esc;
             },
             .csi_seen => {
+                self.kitty_answer = if (b == '?') .question_mark else .none;
                 if (b >= '0' and b <= '9') {
                     self.num1 = b - '0';
                     self.state = .csi_num1;
@@ -532,9 +556,15 @@ pub const KeyParser = struct {
                 return .unknown;
             },
             .csi_skip => {
-                if (csiParam(b)) return null;
+                if (csiParam(b)) {
+                    if (self.kitty_answer != .none) self.kitty_answer = if (b >= '0' and b <= '9') .flags else .none;
+                    return null;
+                }
                 self.state = .normal;
-                if (b >= 0x40 and b <= 0x7e) return .unknown; // 终结字节:整条认不出的序列
+                if (b >= 0x40 and b <= 0x7e) { // 终结字节:整条认不出的序列
+                    if (b == 'u' and self.kitty_answer == .flags) noteLateKeyboardAnswer();
+                    return .unknown;
+                }
                 // 不是 CSI 的字节,序列到此为止:这个字节是下一个键(ESC 开新序列,控制键照常)。
                 if (b == 0x1b) {
                     self.state = .esc_seen;
@@ -595,6 +625,8 @@ const Burst = struct {
     next_queued: bool = false,
     newline_seen: bool = false,
     lf_closes_newline: bool = false,
+    text_only: bool = true,
+    pasting: bool = false,
 
     fn gapMs(self: Burst, now_ns: util_time.Nanos) u64 {
         const last = self.last_ns orelse return std.math.maxInt(u64);
@@ -602,6 +634,17 @@ const Burst = struct {
         return @intCast(@divTrunc(@max(now_ns - last, 0), std.time.ns_per_ms));
     }
 };
+
+fn breaksPaste(key: Key) bool {
+    return switch (key) {
+        .char, .tab, .enter, .shift_enter, .mouse, .cursor_position, .unknown => false,
+        else => true,
+    };
+}
+
+fn asPastedText(key: Key) Key {
+    return if (key == .tab) .{ .char = '\t' } else key;
+}
 
 const FdLookahead = struct {
     fd: c_int,
@@ -631,6 +674,10 @@ const FdLookahead = struct {
         return self.took_lf;
     }
 
+    fn queuedAfter(self: *const FdLookahead) bool {
+        return self.queued_after or self.carried_byte != null;
+    }
+
     fn carried(self: *const FdLookahead) ?u8 {
         return self.carried_byte;
     }
@@ -654,6 +701,10 @@ const GapLookahead = struct {
 
     fn tookLf(_: *const GapLookahead) bool {
         return false;
+    }
+
+    fn queuedAfter(self: *const GapLookahead) bool {
+        return if (self.next) |next| next.gap_ms == 0 else false;
     }
 
     fn carried(_: *const GapLookahead) ?u8 {
@@ -706,8 +757,7 @@ fn decodeModifiedKey(codepoint: u32, modifier: KeyModifier) Key {
             else => .unknown,
         },
         13 => if (modifier.alt) .shift_enter else switch (modifier) {
-            KeyModifier.shift_only => .shift_enter,
-            KeyModifier.ctrl_only => .ctrl_enter,
+            KeyModifier.shift_only, KeyModifier.ctrl_only => .shift_enter,
             else => .enter,
         },
         // 带修饰的 Esc(Shift/Ctrl+Esc)仍是 Esc:取消、关闭对它的每个使用方都一样
@@ -755,6 +805,7 @@ fn ctrlLetterKey(codepoint: u32) Key {
         108, 76 => .ctrl_l, // 'l' — external edit
         119, 87 => .ctrl_w, // 'w'
         121, 89 => .ctrl_y, // 'y'
+        122, 90 => .ctrl_z,
         95 => .ctrl_underscore, // '_' — undo
         47 => .ctrl_underscore,
         104, 72 => .backspace,
@@ -822,6 +873,7 @@ fn byteToKey(b: u8) Key {
         0x19 => .ctrl_y,
         0x0c => .ctrl_l,
         0x1f => .ctrl_underscore, // Ctrl+_ / Ctrl+Shift+- : undo
+        0x1a => .ctrl_z,
         // 可打印 ASCII：0x20-0x7E
         // UTF-8 多字节：0x80+（首字节 0xC0-0xFF，延续字节 0x80-0xBF）——逐字节作为 .char 透传
         // 终端在显示时会把完整 UTF-8 序列组合成一个字符
@@ -1045,11 +1097,11 @@ pub fn classifyKittyKeyboard(term_program: ?[]const u8, term: ?[]const u8, multi
 }
 
 pub fn insideGnuScreen() bool {
-    return nonEmptyEnv("STY");
+    return TerminalEnv.fromProcess().insideGnuScreen();
 }
 
 pub fn insideTmux() bool {
-    return nonEmptyEnv("TMUX");
+    return TerminalEnv.fromProcess().insideTmux();
 }
 
 fn kittyTerm(term: []const u8) bool {
@@ -1074,39 +1126,70 @@ pub fn keyboardEnhancementOptedOut() bool {
 /// 读真实 env 调 classifyKittyKeyboard。
 pub fn keyboardPolicy() KeyboardPolicy {
     if (keyboardEnhancementOptedOut()) return .disable;
-    const term = envValue("TERM");
-    const multiplexer: Multiplexer = if (nonEmptyEnv("TMUX"))
-        .tmux
-    else if (nonEmptyEnv("STY") or envValue("ZELLIJ") != null or
-        (term != null and (std.mem.startsWith(u8, term.?, "screen") or std.mem.startsWith(u8, term.?, "tmux"))))
-        .other
-    else
-        .none;
-    return classifyKittyKeyboard(terminalProgram(), term, multiplexer);
+    return keyboardPolicyFor(TerminalEnv.fromProcess());
 }
 
-fn terminalProgram() ?[]const u8 {
-    if (envValue("TERM_PROGRAM")) |program| if (program.len > 0) return program;
-    if (envValue("LC_TERMINAL")) |terminal| if (std.mem.eql(u8, terminal, "iTerm2")) return "iTerm.app";
-    return null;
+pub fn keyboardPolicyFor(env: TerminalEnv) KeyboardPolicy {
+    const multiplexer: Multiplexer = switch (env.innerMultiplexer()) {
+        .tmux => .tmux,
+        .none => .none,
+        else => .other,
+    };
+    return classifyKittyKeyboard(env.resolvedTermProgram(), env.term, multiplexer);
 }
 
-/// 启动探测的答案:终端答了 Kitty flags 查询。进程内只在启动时、首次进 raw mode 之前写一次
-/// (app.resolveInteractiveTerminal),此后 enable/restore/提示文案读到的恒是同一个值。
+/// 启动探测的答案:终端答了 Kitty flags 查询。启动时、首次进 raw mode 之前写一次
+/// (app.resolveInteractiveTerminal);探测到期后才到的应答再把它从 false 改成 true 一次
+/// (takeLateKeyboardAnswer),改的地方当场补发 enable,enable/restore/提示文案读到的始终一致。
 var g_kitty_answered = std.atomic.Value(bool).init(false);
 
 pub fn recordKeyboardProbe(kitty_answered: bool) void {
     g_kitty_answered.store(kitty_answered, .release);
 }
 
-/// 发不发 Kitty 协议:策略 + (策略要探测时)启动探测的答案。同进程 env 不变、答案只写一次,
-/// enterRawMode 与 restoreMode 的判定恒一致。
+/// 发不发 Kitty 协议:策略 + (策略要探测时)启动探测的答案。同进程 env 不变,答案至多从 false
+/// 变成 true 一次、变时当场补发 enable,enterRawMode 与 restoreMode 的判定恒一致。
 pub fn shouldEnableKittyKeyboard() bool {
     return switch (keyboardPolicy()) {
         .enable => true,
         .disable => false,
         .probe => g_kitty_answered.load(.acquire),
     };
+}
+
+const LateKeyboardAnswer = enum(u8) { none, awaited, arrived };
+var g_late_keyboard_answer = std.atomic.Value(LateKeyboardAnswer).init(.none);
+
+fn takeProbeKeyboard(keyboard: bg_probe.Keyboard) void {
+    switch (keyboard) {
+        .supported => recordKeyboardProbe(true),
+        .unknown => if (keyboardPolicy() == .probe) g_late_keyboard_answer.store(.awaited, .release),
+        .unsupported => {},
+    }
+}
+
+fn noteLateKeyboardAnswer() void {
+    _ = g_late_keyboard_answer.cmpxchgStrong(.awaited, .arrived, .acq_rel, .acquire);
+}
+
+fn takeLateKeyboardAnswer() bool {
+    if (g_late_keyboard_answer.cmpxchgStrong(.arrived, .none, .acq_rel, .acquire) != null) return false;
+    recordKeyboardProbe(true);
+    return shouldEnableKittyKeyboard();
+}
+
+pub fn adoptLateKeyboardAnswer(fd: c_int) bool {
+    if (!takeLateKeyboardAnswer()) return false;
+    emitLateKeyboardEnable(fd);
+    rescueKeyboardToo();
+    return true;
+}
+
+fn emitLateKeyboardEnable(fd: c_int) void {
+    var unbuffered: [0]u8 = .{};
+    _ = std.debug.lockStderr(&unbuffered);
+    defer std.debug.unlockStderr();
+    _ = pfs.writeAll(fd, kbd_enable_seq);
 }
 
 /// 当前终端的换行方式提示(对齐真 cc getNewlineInstructions,但按 cc-zig 实际能力):
@@ -1121,7 +1204,7 @@ pub fn shouldEnableKittyKeyboard() bool {
 ///   一行时出现,那时用户已经敲过字,所以这条判据不会晚。
 /// - 终端自己把 Shift+Enter 绑成了 ESC CR(/terminal-setup,#386;recordNewlineBinding)→ 也是 shift。
 pub fn newlineHint() []const u8 {
-    const protocol_newline = shouldEnableKittyKeyboard() and !nonEmptyEnv("TMUX");
+    const protocol_newline = shouldEnableKittyKeyboard() and !insideTmux();
     const shift_newline = protocol_newline or platform_term.keyRecordsTypeText() or g_newline_binding.load(.acquire);
     return if (shift_newline) "shift + \xe2\x8f\x8e for newline" else "\\ + \xe2\x8f\x8e for newline";
 }
@@ -1148,15 +1231,18 @@ pub fn recordNewlineBinding(live: bool) void {
 var g_first_raw_entry = std.atomic.Value(bool).init(true);
 
 pub fn enterRawMode(fd: c_int) ?platform_term.SavedMode {
-    // 启动探测到期、应答还在路上时终端一直是安静模式(bg_probe.Late):接管它,返回探测前的
-    // 模式供 restoreMode 复原(当前的安静模式不是要复原的那个)。
-    const original = bg_probe.handOver(fd);
+    // 启动探测到期、应答还在路上时终端一直是安静模式(bg_probe.Late):接管它和这期间到的 Kitty
+    // 应答,返回探测前的模式供 restoreMode 复原(当前的安静模式不是要复原的那个)。
+    const handed = bg_probe.handOver(fd);
+    if (handed) |late| takeProbeKeyboard(late.keyboard);
+    const original = if (handed) |late| late.original else null;
     // 模式切换走可移植 platform/terminal(POSIX termios / Windows console mode)。
     const startup = g_first_raw_entry.swap(false, .acq_rel);
     const orig = (if (startup) platform_term.enterRawKeepingInput(fd) else platform_term.enterRaw(fd)) orelse {
         if (original) |o| platform_term.restoreModeKeepingInput(fd, o);
         return null;
     };
+    _ = takeLateKeyboardAnswer();
     emitEnableSequences(fd);
     armRescue(fd, original orelse orig);
     if (startup) collectStartupInput(fd, startupSettleMs(bg_probe.roundTripMs()));
@@ -1315,6 +1401,13 @@ fn armRescue(fd: c_int, mode: platform_term.SavedMode) void {
     if (@import("builtin").os.tag != .windows and !g_rescue_installed.swap(true, .acq_rel)) rescue_signals.install();
 }
 
+fn rescueKeyboardToo() void {
+    if (!g_rescue_armed.swap(false, .acq_rel)) return;
+    @memcpy(g_rescue_bytes[g_rescue_len..][0..kbd_disable_seq.len], kbd_disable_seq);
+    g_rescue_len += kbd_disable_seq.len;
+    g_rescue_armed.store(true, .release);
+}
+
 fn disarmRescue() void {
     g_rescue_armed.store(false, .release);
 }
@@ -1327,6 +1420,11 @@ pub fn rescueTerminal() void {
     if (!g_rescue_armed.swap(false, .acq_rel)) return;
     _ = pfs.writeAll(g_rescue_fd, g_rescue_bytes[0..g_rescue_len]);
     platform_term.restoreModeKeepingInput(g_rescue_fd, g_rescue_mode);
+}
+
+pub fn stopSelf() void {
+    if (@import("builtin").os.tag == .windows) return;
+    std.posix.raise(.TSTP) catch {};
 }
 
 const rescue_signals = struct {
@@ -1385,7 +1483,7 @@ const rescue_signals = struct {
 };
 
 /// emitEnableSequences 开的转义模式关回去。关 bracketed paste(始终)+ 键盘协议(仅发过 enable
-/// 的——对称 enterRawMode,同进程 env 不变、探测答案只写一次,判定恒一致,不会发了 enable 没
+/// 的——对称 enterRawMode,同进程 env 不变、探测答案变成 true 时当场补发 enable,判定恒一致,不会发了 enable 没
 /// disable;没发过的不发孤立 disable,避免 Apple Terminal honor 它出异常)+ 控制台的
 /// win32-input-mode 与它的 bracketed paste。
 fn emitDisableSequences(fd: c_int) void {
@@ -1576,9 +1674,6 @@ pub const LineEditor = struct {
                 self.cursor += 1;
                 return .redraw;
             },
-            // Ctrl+Enter(CSI-u 13;5u):真 cc v2.1.172 实测**不换行**(整个序列被吞:既不插
-            // \n 也不插字符),只 Shift+Enter 换行。对齐 → no-op。
-            .ctrl_enter => return .none,
             .backspace => {
                 if (self.cursor == 0) return .none;
                 const start = prevCharBoundary(self.buf.items, self.cursor);
@@ -1696,9 +1791,9 @@ pub const LineEditor = struct {
             // Esc is the prompt's double press (`ui.dispatch`: a second Esc
             // clears the draft) or, during a reply, the watcher's interrupt.
             .esc => return .none,
-            // 全局快捷键(↑↓/Tab/Shift+Tab/Ctrl+R/T/O/G/X/L)由 dispatch(ui.zig)拦截,
+            // 全局快捷键(↑↓/Tab/Shift+Tab/Ctrl+R/T/O/G/X/L/Z)由 dispatch(ui.zig)拦截,
             // editor 正常收不到;此处兜底返 .none(防御:vim/边界路径若漏到这不崩)。
-            .up, .down, .tab, .shift_tab, .ctrl_r, .ctrl_t, .ctrl_o, .ctrl_b, .ctrl_g, .ctrl_x, .ctrl_l => return .none,
+            .up, .down, .tab, .shift_tab, .ctrl_r, .ctrl_t, .ctrl_o, .ctrl_b, .ctrl_g, .ctrl_x, .ctrl_l, .ctrl_z => return .none,
             .page_up, .page_down => return .none, // viewing 视口翻页键,editor 不处理(dispatch 拦截)
             .mouse, .cursor_position, .unknown => return .none,
         }
@@ -2138,10 +2233,18 @@ test "KeyParser: Shift+Enter via CSI u" {
     try testing.expect(p.feed('u').? == .shift_enter);
 }
 
-test "KeyParser: Ctrl+Enter via CSI u" {
+test "KeyParser: Ctrl+Z is one key as the legacy byte, CSI u and modifyOtherKeys send it" {
+    var p = KeyParser{};
+    try testing.expectEqual(Key.ctrl_z, p.feed(0x1a).?);
+    try expectSequence("\x1b[122;5u", .ctrl_z);
+    try expectSequence("\x1b[90;5u", .ctrl_z);
+    try expectSequence("\x1b[27;5;122~", .ctrl_z);
+}
+
+test "KeyParser: Ctrl+Enter via CSI u is a new line, as Shift+Enter is" {
     var p = KeyParser{};
     for ([_]u8{ 0x1b, '[', '1', '3', ';', '5' }) |b| try testing.expect(p.feed(b) == null);
-    try testing.expect(p.feed('u').? == .ctrl_enter);
+    try testing.expect(p.feed('u').? == .shift_enter);
 }
 
 test "KeyParser: 无 mod CSI-u 文本键还原(Kitty disambiguate)" {
@@ -2197,15 +2300,6 @@ test "LineEditor: shift_enter inserts newline without commit" {
     try testing.expectEqualStrings("a\nb", ed.view());
     // 真 enter 才 commit
     try testing.expect((try ed.handle(.enter)) == .commit);
-}
-
-test "LineEditor: ctrl_enter is no-op (对齐真 cc:只 shift_enter 换行)" {
-    var ed = LineEditor.init(testing.allocator);
-    defer ed.deinit();
-    _ = try ed.handle(Key{ .char = 'x' });
-    const action = try ed.handle(.ctrl_enter);
-    try testing.expect(action == .none); // 不换行、不提交
-    try testing.expectEqualStrings("x", ed.view()); // 缓冲不变,无 \n
 }
 
 test "LineEditor: no-op actions (esc / unknown)" {
@@ -2352,7 +2446,7 @@ test "KeyParser: modifyOtherKeys CSI 27;mod;key~ decodes through the CSI u table
     try expectSequence("\x1b[27;2;9~", .shift_tab);
     try expectSequence("\x1b[27;1;9~", .tab);
     try expectSequence("\x1b[27;2;13~", .shift_enter);
-    try expectSequence("\x1b[27;5;13~", .ctrl_enter);
+    try expectSequence("\x1b[27;5;13~", .shift_enter);
     try expectSequence("\x1b[27;1;13~", .enter);
     try expectSequence("\x1b[27;5;27~", .esc);
     try expectSequence("\x1b[27;5;99~", .ctrl_c);
@@ -2397,7 +2491,7 @@ test "KeyParser: Enter with the Alt bit is Shift+Enter in CSI u and modifyOtherK
     try testing.expect(p.feedQueued(0x1b, true) == null);
     try testing.expectEqual(Key.shift_enter, p.feedQueued('\r', false).?);
     try expectBothEncodings(13, 2, .shift_enter);
-    try expectBothEncodings(13, 5, .ctrl_enter);
+    try expectBothEncodings(13, 5, .shift_enter);
     try expectBothEncodings(13, 1, .enter);
     try expectBothEncodings(13, 6, .enter);
     try expectBothEncodings(13, 9, .enter);
@@ -3038,6 +3132,100 @@ test "rescueTerminal writes the off sequences once, only while armed" {
     try testing.expectEqualStrings(paste_only, buf[0..paste_only.len]);
 }
 
+fn unknownTerminalForTest() ![7]SavedEnv {
+    return .{
+        try SavedEnv.set("TERM", "xterm-256color"),
+        try SavedEnv.set("TERM_PROGRAM", null),
+        try SavedEnv.set("LC_TERMINAL", null),
+        try SavedEnv.set("TMUX", null),
+        try SavedEnv.set("STY", null),
+        try SavedEnv.set("ZELLIJ", null),
+        try SavedEnv.set(no_keyboard_enhancement_env, null),
+    };
+}
+
+test "takeProbeKeyboard: an answer in by the hand-over counts, an open question is awaited, a definite no is final" {
+    const was_answered = g_kitty_answered.load(.acquire);
+    defer recordKeyboardProbe(was_answered);
+    defer g_late_keyboard_answer.store(.none, .release);
+    const envs = try unknownTerminalForTest();
+    defer for (envs) |saved| saved.restore();
+    try testing.expectEqual(KeyboardPolicy.probe, keyboardPolicy());
+
+    recordKeyboardProbe(false);
+    takeProbeKeyboard(.unsupported);
+    try testing.expectEqual(LateKeyboardAnswer.none, g_late_keyboard_answer.load(.acquire));
+    try testing.expect(!takeLateKeyboardAnswer());
+    try testing.expect(!shouldEnableKittyKeyboard());
+
+    takeProbeKeyboard(.unknown);
+    try testing.expectEqual(LateKeyboardAnswer.awaited, g_late_keyboard_answer.load(.acquire));
+    try testing.expect(!takeLateKeyboardAnswer());
+    noteLateKeyboardAnswer();
+    try testing.expect(takeLateKeyboardAnswer());
+    try testing.expect(shouldEnableKittyKeyboard());
+    try testing.expect(!takeLateKeyboardAnswer());
+
+    recordKeyboardProbe(false);
+    takeProbeKeyboard(.supported);
+    try testing.expect(shouldEnableKittyKeyboard());
+
+    recordKeyboardProbe(false);
+    ppaths.setEnv("TERM_PROGRAM", "Apple_Terminal");
+    takeProbeKeyboard(.unknown);
+    try testing.expectEqual(LateKeyboardAnswer.none, g_late_keyboard_answer.load(.acquire));
+}
+
+test "adoptLateKeyboardAnswer: a late Kitty answer turns the protocol on once, with its crash rescue and the newline hint" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const was_installed = g_rescue_installed.swap(true, .acq_rel);
+    defer g_rescue_installed.store(was_installed, .release);
+    const was_mouse = mouseSelectionOn();
+    defer recordMouseSelection(was_mouse);
+    const was_answered = g_kitty_answered.load(.acquire);
+    defer recordKeyboardProbe(was_answered);
+    const was_binding = g_newline_binding.load(.acquire);
+    defer recordNewlineBinding(was_binding);
+    defer g_late_keyboard_answer.store(.none, .release);
+    defer disarmRescue();
+    const envs = try unknownTerminalForTest();
+    defer for (envs) |saved| saved.restore();
+    var fds: [2]std.c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    var buf: [128]u8 = undefined;
+    const shift = "shift + \xe2\x8f\x8e for newline";
+    const backslash = "\\ + \xe2\x8f\x8e for newline";
+    const typed_text = platform_term.keyRecordsTypeText();
+
+    recordMouseSelection(false);
+    recordNewlineBinding(false);
+    recordKeyboardProbe(false);
+    takeProbeKeyboard(.unknown);
+    armRescue(fds[1], std.mem.zeroes(platform_term.SavedMode));
+    try testing.expect(!adoptLateKeyboardAnswer(fds[1]));
+    try testing.expect(!shouldEnableKittyKeyboard());
+    if (!typed_text) try testing.expectEqualStrings(backslash, newlineHint());
+
+    var parser = KeyParser{};
+    for ("\x1b[?1u") |b| _ = parser.feed(b);
+    try testing.expect(adoptLateKeyboardAnswer(fds[1]));
+    try testing.expectEqual(@as(isize, kbd_enable_seq.len), std.c.read(fds[0], &buf, buf.len));
+    try testing.expectEqualStrings(kbd_enable_seq, buf[0..kbd_enable_seq.len]);
+    try testing.expect(shouldEnableKittyKeyboard());
+    try testing.expectEqualStrings(shift, newlineHint());
+
+    for ("\x1b[?1u") |b| _ = parser.feed(b);
+    try testing.expect(!adoptLateKeyboardAnswer(fds[1]));
+    try testing.expectEqual(@as(c_int, 0), platform_term.waitReadable(fds[0], 0));
+
+    rescueTerminal();
+    const off = "\x1b[?2004l" ++ kbd_disable_seq;
+    try testing.expectEqual(@as(isize, off.len), std.c.read(fds[0], &buf, buf.len));
+    try testing.expectEqualStrings(off, buf[0..off.len]);
+}
+
 test "shouldEnableKittyKeyboard: 要探测的终端只在答了 Kitty flags 时才发,提示文案跟着走" {
     const saved = g_kitty_answered.load(.acquire);
     defer recordKeyboardProbe(saved);
@@ -3273,6 +3461,11 @@ test "KeyParser: a stream of legacy, CSI u and modifyOtherKeys keys decodes the 
 const TimedWrite = struct { bytes: []const u8, after_ms: u64 };
 
 fn parseTimed(writes: []const TimedWrite, out: []Key) []Key {
+    var pasted: [1024]bool = undefined;
+    return out[0..parseTimedPasted(writes, out, &pasted)];
+}
+
+fn parseTimedPasted(writes: []const TimedWrite, out: []Key, pasted: []bool) usize {
     var bytes: [1024]u8 = undefined;
     var gaps: [1024]u64 = undefined;
     var total: usize = 0;
@@ -3297,18 +3490,29 @@ fn parseTimed(writes: []const TimedWrite, out: []Key) []Key {
         } else null;
         if (p.feedTimed(b, gaps[i], next)) |k| {
             out[n] = k;
+            pasted[n] = p.pasting();
             n += 1;
         }
         while (p.drain()) |k| {
             out[n] = k;
+            pasted[n] = p.pasting();
             n += 1;
         }
     }
     if (p.flushEsc()) |k| {
         out[n] = k;
+        pasted[n] = p.pasting();
         n += 1;
     }
-    return out[0..n];
+    return n;
+}
+
+fn expectPasted(writes: []const TimedWrite, keys: []const Key, pasted: []const bool) !void {
+    var key_buf: [64]Key = undefined;
+    var pasted_buf: [64]bool = undefined;
+    const n = parseTimedPasted(writes, &key_buf, &pasted_buf);
+    try testing.expectEqualSlices(Key, keys, key_buf[0..n]);
+    try testing.expectEqualSlices(bool, pasted, pasted_buf[0..n]);
 }
 
 fn typedText(keys: []const Key, out: []u8) []const u8 {
@@ -3398,6 +3602,30 @@ test "paste burst: a bracketed paste ends the burst before it, so an Enter right
     try testing.expectEqualSlices(Key, &.{ .{ .char = 'a' }, .shift_enter, .{ .char = 'b' }, .shift_enter, .paste_begin, .{ .char = 'x' }, .paste_end, .enter }, keys);
 }
 
+test "paste burst: every key of a paste says it was pasted, and a Tab in it is a tab character" {
+    try expectPasted(&.{.{ .bytes = "?a\tb\r", .after_ms = 1000 }}, &.{ .{ .char = '?' }, .{ .char = 'a' }, .{ .char = '\t' }, .{ .char = 'b' }, .enter }, &.{ true, true, true, true, true });
+    try expectPasted(&.{.{ .bytes = "\tx\r\ty", .after_ms = 1000 }}, &.{ .{ .char = '\t' }, .{ .char = 'x' }, .shift_enter, .{ .char = '\t' }, .{ .char = 'y' } }, &.{ true, true, true, true, true });
+    try expectPasted(&.{ .{ .bytes = "/he", .after_ms = 1000 }, .{ .bytes = "\r", .after_ms = 4 } }, &.{ .{ .char = '/' }, .{ .char = 'h' }, .{ .char = 'e' }, .enter }, &.{ true, true, true, true });
+}
+
+test "paste burst: `?`, Tab and Enter typed one at a time are keys" {
+    try expectPasted(&.{ .{ .bytes = "?", .after_ms = 1000 }, .{ .bytes = "\t", .after_ms = 200 }, .{ .bytes = "\r", .after_ms = 150 } }, &.{ .{ .char = '?' }, .tab, .enter }, &.{ false, false, false });
+    try expectPasted(&.{ .{ .bytes = "/he", .after_ms = 1000 }, .{ .bytes = "\r", .after_ms = 11 } }, &.{ .{ .char = '/' }, .{ .char = 'h' }, .{ .char = 'e' }, .enter }, &.{ true, true, true, false });
+    try expectPasted(&.{.{ .bytes = "\r\n", .after_ms = 1000 }}, &.{.enter}, &.{false});
+}
+
+test "paste burst: a key that comes as an escape sequence is a key, however close together its bytes are" {
+    try expectPasted(&.{ .{ .bytes = "@R", .after_ms = 1000 }, .{ .bytes = "\x1b[105;5u", .after_ms = 300 } }, &.{ .{ .char = '@' }, .{ .char = 'R' }, .tab }, &.{ true, true, false });
+    try expectPasted(&.{ .{ .bytes = "@R", .after_ms = 1000 }, .{ .bytes = "\x1b[27;5;105~", .after_ms = 300 } }, &.{ .{ .char = '@' }, .{ .char = 'R' }, .tab }, &.{ true, true, false });
+    try expectPasted(&.{ .{ .bytes = "ab", .after_ms = 1000 }, .{ .bytes = "\x1b[13;2u", .after_ms = 4 } }, &.{ .{ .char = 'a' }, .{ .char = 'b' }, .shift_enter }, &.{ true, true, false });
+}
+
+test "paste burst: a key no paste holds turns the rest of its burst back into keys, as a script sends them" {
+    try expectPasted(&.{.{ .bytes = "/mo\x1b[B\r", .after_ms = 1000 }}, &.{ .{ .char = '/' }, .{ .char = 'm' }, .{ .char = 'o' }, .down, .enter }, &.{ true, true, true, false, false });
+    try expectPasted(&.{.{ .bytes = "\x1b[Bx\t", .after_ms = 1000 }}, &.{ .down, .{ .char = 'x' }, .tab }, &.{ false, false, false });
+    try expectPasted(&.{ .{ .bytes = "\x1b[B", .after_ms = 1000 }, .{ .bytes = "?x", .after_ms = 50 } }, &.{ .down, .{ .char = '?' }, .{ .char = 'x' } }, &.{ false, true, true });
+}
+
 test "paste burst: splitting a write into back-to-back writes anywhere never changes the keys" {
     const writes = [_]TimedWrite{
         .{ .bytes = "h", .after_ms = 1000 },                        .{ .bytes = "i", .after_ms = 90 },                                .{ .bytes = "\r", .after_ms = 150 },
@@ -3406,6 +3634,7 @@ test "paste burst: splitting a write into back-to-back writes anywhere never cha
         .{ .bytes = "\r", .after_ms = 150 },                        .{ .bytes = "\x1b[200~pasted\rtext\x1b[201~", .after_ms = 1000 }, .{ .bytes = "\r", .after_ms = 5 },
         .{ .bytes = "\x1b[A", .after_ms = 1000 },                   .{ .bytes = "\r", .after_ms = 50 },                               .{ .bytes = "\x1b\r", .after_ms = 1000 },
         .{ .bytes = "abc", .after_ms = 1000 },                      .{ .bytes = "\rdef", .after_ms = 40 },                            .{ .bytes = "\r", .after_ms = 300 },
+        .{ .bytes = "\tindented\r\tcode", .after_ms = 1000 },       .{ .bytes = "\t", .after_ms = 200 },
     };
     var expected_buf: [256]Key = undefined;
     const expected = parseTimed(&writes, &expected_buf);
@@ -3623,6 +3852,73 @@ test "feedRead: a paste mixing CR, LF and CR LF reads at the prompt as the timed
     }
 }
 
+fn readPastedKeys(fd: c_int, parser: *KeyParser, keys: []Key, pasted: []bool) !void {
+    for (keys, pasted) |*key, *was_pasted| {
+        key.* = try readEditorKey(fd, parser);
+        was_pasted.* = parser.pasting();
+    }
+}
+
+test "feedEditorRead: a paste read at the prompt says it is one, its Tabs as tab characters; the same keys typed one by one are keys" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fds: [2]std.c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    var parser = KeyParser{};
+    var keys: [8]Key = undefined;
+    var pasted: [8]bool = undefined;
+    try testing.expect(pfs.writeAll(fds[1], "?a\tb\r"));
+    try readPastedKeys(fds[0], &parser, keys[0..5], pasted[0..5]);
+    try testing.expectEqualSlices(Key, &.{ .{ .char = '?' }, .{ .char = 'a' }, .{ .char = '\t' }, .{ .char = 'b' }, .enter }, keys[0..5]);
+    try testing.expectEqualSlices(bool, &.{ true, true, true, true, true }, pasted[0..5]);
+
+    try testing.expect(pfs.writeAll(fds[1], "x\r\ty"));
+    try readPastedKeys(fds[0], &parser, keys[0..4], pasted[0..4]);
+    try testing.expectEqualSlices(Key, &.{ .{ .char = 'x' }, .shift_enter, .{ .char = '\t' }, .{ .char = 'y' } }, keys[0..4]);
+    try testing.expectEqualSlices(bool, &.{ true, true, true, true }, pasted[0..4]);
+
+    for ([_][]const u8{ "?", "\t", "\r" }, [_]Key{ .{ .char = '?' }, .tab, .enter }) |typed, key| {
+        @import("metacodes-internal").platform.sync.sleepMs(60);
+        try testing.expect(pfs.writeAll(fds[1], typed));
+        try testing.expectEqual(key, try readEditorKey(fds[0], &parser));
+        try testing.expect(!parser.pasting());
+    }
+}
+
+test "feedEditorRead: a key no paste holds turns the rest of its burst back into keys" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fds: [2]std.c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    var parser = KeyParser{};
+    var keys: [5]Key = undefined;
+    var pasted: [5]bool = undefined;
+    try testing.expect(pfs.writeAll(fds[1], "/mo\x1b[B\r"));
+    try readPastedKeys(fds[0], &parser, &keys, &pasted);
+    try testing.expectEqualSlices(Key, &.{ .{ .char = '/' }, .{ .char = 'm' }, .{ .char = 'o' }, .down, .enter }, &keys);
+    try testing.expectEqualSlices(bool, &.{ true, true, true, false, false }, &pasted);
+}
+
+test "feedEditorRead: bytes read for an overlay end the editor's burst, so the next key typed is a key" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fds: [2]std.c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    var parser = KeyParser{};
+    try testing.expect(pfs.writeAll(fds[1], "ab"));
+    try testing.expectEqual(Key{ .char = 'a' }, try readEditorKey(fds[0], &parser));
+    var b: [1]u8 = undefined;
+    try testing.expectEqual(@as(isize, 1), platform_term.readInput(fds[0], &b));
+    try testing.expectEqual(Key{ .char = 'b' }, parser.feedRead(fds[0], b[0]).?);
+    @import("metacodes-internal").platform.sync.sleepMs(30);
+    try testing.expect(pfs.writeAll(fds[1], "?"));
+    try testing.expectEqual(Key{ .char = '?' }, try readEditorKey(fds[0], &parser));
+    try testing.expect(!parser.pasting());
+}
+
 /// `stream` read the way platform/terminal.zig reads a console that sends
 /// win32-input-mode key records, then parsed like parseAll.
 fn parseRecords(stream: []const u8, out: []Key) []Key {
@@ -3731,6 +4027,26 @@ test "KeyParser: 迟到的背景色应答(OSC 11,BEL 或 ST 结尾)整条吃掉,
     try testing.expectEqual(@as(u8, 'b'), keys[2].char);
     try testing.expect(keys[3] == .unknown);
     try testing.expectEqual(@as(u8, 'c'), keys[4].char);
+}
+
+test "KeyParser: a Kitty flags answer is one unknown key, and is noted only while the probe's question is open" {
+    defer g_late_keyboard_answer.store(.none, .release);
+    var buf: [16]Key = undefined;
+    g_late_keyboard_answer.store(.none, .release);
+    _ = parseAll("\x1b[?1u", &buf);
+    try testing.expectEqual(LateKeyboardAnswer.none, g_late_keyboard_answer.load(.acquire));
+
+    g_late_keyboard_answer.store(.awaited, .release);
+    for ([_][]const u8{ "\x1b[?u", "\x1b[?1;2u", "\x1b[?1:2u", "\x1b[>1u", "\x1b[?62;22c", "\x1b[?1\x1b[1:2u" }) |not_an_answer| {
+        _ = parseAll(not_an_answer, &buf);
+        try testing.expectEqual(LateKeyboardAnswer.awaited, g_late_keyboard_answer.load(.acquire));
+    }
+    const keys = parseAll("a\x1b[?31ub", &buf);
+    try testing.expectEqual(@as(usize, 3), keys.len);
+    try testing.expectEqual(@as(u8, 'a'), keys[0].char);
+    try testing.expect(keys[1] == .unknown);
+    try testing.expectEqual(@as(u8, 'b'), keys[2].char);
+    try testing.expectEqual(LateKeyboardAnswer.arrived, g_late_keyboard_answer.load(.acquire));
 }
 
 test "KeyParser: Alt+] 后面不是 OSC 应答 → 还是 Esc、']' 和后面那几个键" {

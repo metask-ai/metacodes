@@ -43,7 +43,7 @@ pub const Frame = struct {
 /// 纯状态转移。改 state + 返回 Effect(副作用描述)。绝不碰 IO。
 pub fn dispatch(state: *UiState, ev: Event) Effect {
     switch (ev) {
-        .key => |k| return dispatchKey(state, k.key, k.now_ms),
+        .key => |k| return dispatchKey(state, k.key, k.now_ms, k.pasted),
         .spinner_tick => {
             const g = state.generatingPhase() orelse return .{};
             g.spinner.frame +%= 1;
@@ -118,7 +118,7 @@ pub fn dispatch(state: *UiState, ev: Event) Effect {
     }
 }
 
-fn dispatchKey(state: *UiState, key: input.Key, now_ms: i64) Effect {
+fn dispatchKey(state: *UiState, key: input.Key, now_ms: i64, pasted: bool) Effect {
     // 按键只属于交互阶段:idle 时没有输入框,也没有能接收它的 widget。
     const ix = state.interaction() orelse return .{};
     // Ctrl+X Ctrl+K 序列(Emacs 双键前缀,杀后台任务)。arming 在 UiState,dispatch 统一处理。
@@ -138,13 +138,14 @@ fn dispatchKey(state: *UiState, key: input.Key, now_ms: i64) Effect {
     if (was_x_armed and key == .ctrl_o) {
         return .{ .action = .open_transcript };
     }
+    if (key == .ctrl_z) return .{ .action = .suspend_process };
     // (was_x_armed 但下个键非 Ctrl+K:armed 已清,该键照常走下面分发,如 Ctrl+K 单按=kill-line)
 
     // ── issue #16: model picker 开着时,键盘属于它 ──────────────────────────
     // 对键模态(普通字符是它的过滤器),对会话不模态:草稿不动、生成不停。
-    // 输入期的 Ctrl+C 不管 picker 停在哪一步都直接关掉它(#607),再按才回到提示符的双击退出;
-    // Ctrl+D 和生成期的 Ctrl+C 不拦——用户永远有一条不依赖本状态机的退出路径。
-    if (ix.picker_open and key == .ctrl_c and state.phase == .input) {
+    // Ctrl+C 不管 picker 停在哪一步都直接关掉它(#607):输入期再按才回到提示符的双击退出,
+    // 生成期再按才打断回复。Ctrl+D 不拦——用户永远有一条不依赖本状态机的退出路径。
+    if (ix.picker_open and key == .ctrl_c) {
         return .{ .action = .picker_key, .picker_key = .cancel };
     }
     if (ix.picker_open and key != .ctrl_c and key != .ctrl_d) {
@@ -173,7 +174,7 @@ fn dispatchKey(state: *UiState, key: input.Key, now_ms: i64) Effect {
     if (ix.picker_open and key == .ctrl_d and ix.editor.view.len > 0) return .{ .redraw_region = false };
 
     // `?` 帮助(非模态,对齐 cc onChange):空 editor 打 `?` → toggle help_open,`?` 不进 editor。
-    if (key == .char and key.char == '?' and ix.editor.view.len == 0) {
+    if (!pasted and key == .char and key.char == '?' and ix.editor.view.len == 0) {
         ix.help_open = !ix.help_open;
         return .{ .redraw_region = true };
     }
@@ -239,7 +240,7 @@ fn dispatchKey(state: *UiState, key: input.Key, now_ms: i64) Effect {
             p.menu_dismissal.dismiss(view);
             return .{ .redraw_region = true };
         }
-        if (!menus_dismissed) {
+        if (!menus_dismissed and !(pasted and key == .enter)) {
             // ── /models 两级账号 API key / model 菜单导航。必须先于普通 slash 菜单。
             if (complete.modelsMenuOpen(view)) {
                 switch (key) {
@@ -449,7 +450,11 @@ pub fn exitHint(state: *const UiState) ?[]const u8 {
 pub fn aboveBoxNotice(state: *const UiState) ?[]const u8 {
     const p = state.inputPhaseConst() orelse return null;
     if (p.press.kind == .clear_input) return "Esc again to clear";
-    if (p.copied) return "Copied to clipboard";
+    if (p.copied) |notice| return switch (notice) {
+        .system_clipboard => "Copied to clipboard",
+        .terminal_clipboard => "Sent to the terminal's clipboard",
+        .tmux_dropped => "tmux did not pass it on: set-clipboard on",
+    };
     if (p.paste_hint) return "Ctrl+Y to paste deleted text";
     return null;
 }
@@ -497,6 +502,7 @@ pub const SHORTCUTS = [_][]const u8{
     "ctrl + g to edit in $EDITOR",
     "ctrl + x ctrl + o for transcript",
     "ctrl + b to run a reply in background",
+    "pgup / pgdn, home / end in lists",
 };
 
 const SHORTCUT_GAP: usize = 2;
@@ -645,6 +651,48 @@ fn press(state: *UiState, k: input.Key) Effect {
     return dispatch(state, .{ .key = .{ .key = k } });
 }
 
+fn paste(state: *UiState, k: input.Key) Effect {
+    return dispatch(state, .{ .key = .{ .key = k, .pasted = true } });
+}
+
+test "a pasted `?` on an empty prompt goes into the draft and leaves the shortcut panel shut, at the prompt and during a reply" {
+    var prompt = UiState.in(.{ .input = .{} });
+    try testing.expectEqual(event.LoopAction.pass_to_editor, paste(&prompt, .{ .char = '?' }).action);
+    try testing.expect(!prompt.interaction().?.help_open);
+    _ = press(&prompt, .{ .char = '?' });
+    try testing.expect(prompt.interaction().?.help_open);
+
+    var replying = UiState.in(.{ .generating = .{} });
+    try testing.expectEqual(event.LoopAction.pass_to_editor, paste(&replying, .{ .char = '?' }).action);
+    try testing.expect(!replying.interaction().?.help_open);
+}
+
+test "a pasted `?` closes a shortcut panel the user opened and goes into the draft" {
+    var state = UiState.in(.{ .input = .{} });
+    _ = press(&state, .{ .char = '?' });
+    const pasted = paste(&state, .{ .char = '?' });
+    try testing.expectEqual(event.LoopAction.pass_to_editor, pasted.action);
+    try testing.expect(pasted.redraw_region);
+    try testing.expect(!state.interaction().?.help_open);
+}
+
+test "a pasted Enter sends the draft as written, never the command or file the `/` or `@` menu highlights" {
+    var state = UiState.in(.{ .input = .{} });
+    const ix = state.interaction().?;
+    ix.editor = .{ .view = "/he", .cursor = 3 };
+    try testing.expectEqual(event.LoopAction.slash_select, press(&state, .enter).action);
+    try testing.expectEqual(event.LoopAction.pass_to_editor, paste(&state, .enter).action);
+    try testing.expectEqual(event.LoopAction.slash_complete, press(&state, .tab).action);
+
+    ix.editor = .{ .view = "see @src", .cursor = 8 };
+    try testing.expectEqual(event.LoopAction.at_select, press(&state, .enter).action);
+    try testing.expectEqual(event.LoopAction.pass_to_editor, paste(&state, .enter).action);
+
+    ix.editor = .{ .view = "/models", .cursor = 7 };
+    try testing.expectEqual(event.LoopAction.models_select, press(&state, .enter).action);
+    try testing.expectEqual(event.LoopAction.pass_to_editor, paste(&state, .enter).action);
+}
+
 test "issue #16: Ctrl+O opens the picker and Ctrl+X Ctrl+O still opens the transcript" {
     var state = UiState.in(.{ .input = .{} });
     try testing.expectEqual(event.LoopAction.open_model_picker, press(&state, .ctrl_o).action);
@@ -698,13 +746,21 @@ test "Ctrl+R in an open picker is the picker's: it fetches again a list that did
 test "issue #16: an open picker never traps the session" {
     var state = UiState.in(.{ .input = .{} });
     state.interaction().?.picker_open = true;
-    // Ctrl+D, and Ctrl+C during a reply, keep their normal meaning, so there
-    // is always a way out that does not depend on the picker's own state machine.
     try testing.expect(press(&state, .ctrl_d).action != .picker_key);
     var replying = UiState.in(.{ .generating = .{} });
     replying.interaction().?.picker_open = true;
-    try testing.expect(press(&replying, .ctrl_c).action != .picker_key);
     try testing.expect(press(&replying, .ctrl_d).action != .picker_key);
+}
+
+test "Ctrl+C during a reply closes an open picker first; the next Ctrl+C interrupts the reply" {
+    var replying = UiState.in(.{ .generating = .{} });
+    const ix = replying.interaction().?;
+    ix.picker_open = true;
+    const closed = press(&replying, .ctrl_c);
+    try testing.expectEqual(event.LoopAction.picker_key, closed.action);
+    try testing.expect(closed.picker_key == .cancel);
+    ix.picker_open = false;
+    try testing.expect(press(&replying, .ctrl_c).action != .picker_key);
 }
 
 test "Ctrl+C at the prompt closes an open picker and keeps the draft; the next Ctrl+C arms the exit (#607)" {
@@ -762,6 +818,13 @@ test "issue #16: `?` help lists both the picker and its replacement binding" {
     try testing.expect(found_transcript);
 }
 
+test "`?` help names the paging keys the list hints leave out" {
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    _ = try renderHelpLines(&w, @import("theme.zig").monochrome, 120);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "pgup / pgdn, home / end in lists") != null);
+}
+
 test "shortcut grid: three columns when they fit, fewer on a narrow terminal" {
     try testing.expectEqual(@as(usize, 3), shortcutColumns(120));
     try testing.expectEqual(@as(usize, 2), shortcutColumns(80));
@@ -775,4 +838,25 @@ test "shortcut grid: three columns when they fit, fewer on a narrow terminal" {
         var it = std.mem.splitSequence(u8, w.buffered(), "\r\n");
         while (it.next()) |line| try testing.expect(term.displayWidth(line) <= cols);
     }
+}
+
+test "the notice above the box after a copy says where the text went" {
+    var state = UiState.in(.{ .input = .{} });
+    const p = state.inputPhase().?;
+    try testing.expect(aboveBoxNotice(&state) == null);
+    p.copied = .system_clipboard;
+    try testing.expectEqualStrings("Copied to clipboard", aboveBoxNotice(&state).?);
+    p.copied = .terminal_clipboard;
+    try testing.expectEqualStrings("Sent to the terminal's clipboard", aboveBoxNotice(&state).?);
+    p.copied = .tmux_dropped;
+    try testing.expectEqualStrings("tmux did not pass it on: set-clipboard on", aboveBoxNotice(&state).?);
+}
+
+test "Ctrl+Z asks to suspend the process at the prompt, during a reply and over an open picker" {
+    var prompt = UiState.in(.{ .input = .{} });
+    try testing.expectEqual(event.LoopAction.suspend_process, press(&prompt, .ctrl_z).action);
+    prompt.interaction().?.picker_open = true;
+    try testing.expectEqual(event.LoopAction.suspend_process, press(&prompt, .ctrl_z).action);
+    var replying = UiState.in(.{ .generating = .{} });
+    try testing.expectEqual(event.LoopAction.suspend_process, press(&replying, .ctrl_z).action);
 }
