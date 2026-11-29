@@ -3670,12 +3670,12 @@ pub fn build(b: *std.Build) void {
     cli_parity.addImport("harness", test_harness_mod);
     cli_parity.addImport("cc", test_cc_mod);
     addPlatform(b, cli_parity);
-    const parity_test = b.addTest(.{
+    const parity_test = addRecordedTest(b, .{
         .name = "cli-session-parity",
         .root_module = cli_parity,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
-    const run_parity = b.addRunArtifact(parity_test);
+    const run_parity = addTestRunArtifact(b, parity_test);
     run_parity.setEnvironmentVariable("METACODES_KG_AUTOSTART", "0");
     run_parity.setEnvironmentVariable("METACODES_JEV_URL", "off");
     b.step("probe-445", "Run the complete CLI session API parity test module").dependOn(&run_parity.step);

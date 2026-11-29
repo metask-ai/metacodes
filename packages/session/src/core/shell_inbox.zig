@@ -1,6 +1,7 @@
 //! Input owned by a host that drives an external conversation engine.
 //! The transport parses its wire format before enqueuing a borrowed Request.
 const std = @import("std");
+const host_queue = @import("host_queue.zig");
 const sync = @import("platform").sync;
 const types = @import("metacodes-ai").types;
 
@@ -48,7 +49,7 @@ pub const SubmissionQueue = struct {
     };
     /// Thread-safe: transport threads allocate concurrently.
     allocator: std.mem.Allocator,
-    queue: @import("host_queue.zig").HostQueue(Item) = .{},
+    queue: std.ArrayList(Item) = .empty,
     max_queued: usize = default_max_queued,
     mutex: sync.Mutex = .{},
 
@@ -57,7 +58,7 @@ pub const SubmissionQueue = struct {
     }
 
     pub fn deinit(self: *SubmissionQueue) void {
-        for (self.queue.entries.items) |*item| switch (item.*) {
+        for (self.queue.items) |*item| switch (item.*) {
             .message => |*message| message.deinit(self.allocator),
             .command => |line| self.allocator.free(line),
         };
@@ -73,7 +74,7 @@ pub const SubmissionQueue = struct {
         if (request.model) |m| owned.model = try self.allocator.dupe(u8, m);
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        try self.queue.push(self.allocator, .{ .message = owned }, self.max_queued, 0);
+        try host_queue.push(Item, &self.queue, self.allocator, .{ .message = owned }, self.max_queued, 0);
     }
 
     pub fn pushCommand(self: *SubmissionQueue, line: []const u8) PushError!void {
@@ -81,7 +82,7 @@ pub const SubmissionQueue = struct {
         errdefer self.allocator.free(owned);
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        try self.queue.push(self.allocator, .{ .command = owned }, self.max_queued, 0);
+        try host_queue.push(Item, &self.queue, self.allocator, .{ .command = owned }, self.max_queued, 0);
     }
 
     /// The oldest submission; the caller owns it (`deinit` with this queue's
@@ -89,20 +90,20 @@ pub const SubmissionQueue = struct {
     pub fn popFront(self: *SubmissionQueue) ?Submission {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        const item = self.queue.popMatching(Item.isMessage) orelse return null;
+        const item = host_queue.popMatching(Item, &self.queue, Item.isMessage) orelse return null;
         return item.message;
     }
 
     pub fn popCommand(self: *SubmissionQueue) ?[]u8 {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        const item = self.queue.popMatching(Item.isCommand) orelse return null;
+        const item = host_queue.popMatching(Item, &self.queue, Item.isCommand) orelse return null;
         return item.command;
     }
 
     pub fn len(self: *SubmissionQueue) usize {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        return self.queue.len();
+        return self.queue.items.len;
     }
 };

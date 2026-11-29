@@ -4479,7 +4479,7 @@ metacodes-core.session_host.shell_inbox.default_max_queued: const usize = 64
 metacodes-core.session_host.shell_inbox.PushError: const = error{ QueueFull, OutOfMemory }
 metacodes-core.session_host.shell_inbox.SubmissionQueue: struct
 metacodes-core.session_host.shell_inbox.SubmissionQueue.allocator: std.mem.Allocator
-metacodes-core.session_host.shell_inbox.SubmissionQueue.queue: @import("host_queue.zig").HostQueue(Item) = .{}
+metacodes-core.session_host.shell_inbox.SubmissionQueue.queue: std.ArrayList(Item) = .empty
 metacodes-core.session_host.shell_inbox.SubmissionQueue.max_queued: usize = default_max_queued
 metacodes-core.session_host.shell_inbox.SubmissionQueue.mutex: sync.Mutex = .{}
 metacodes-core.session_host.shell_inbox.SubmissionQueue.init: fn init(allocator: std.mem.Allocator) SubmissionQueue
@@ -4515,6 +4515,8 @@ metacodes-core.session_host.SessionHost.options: Options
 metacodes-core.session_host.SessionHost.mutex: sync.Mutex = .{}
 metacodes-core.session_host.SessionHost.sessions: std.AutoHashMapUnmanaged([24]u8, Entry) = .empty
 metacodes-core.session_host.SessionHost.closed: bool = false
+metacodes-core.session_host.SessionHost.joining: usize = 0
+metacodes-core.session_host.SessionHost.joined: sync.Condition = .{}
 metacodes-core.session_host.SessionHost.models_mutex: sync.Mutex = .{}
 metacodes-core.session_host.SessionHost.model_catalog: ?[]CatalogModel = null
 metacodes-core.session_host.SessionHost.init: fn init(gpa: std.mem.Allocator, runtime: *AgentRuntime, options: Options) SessionHost
@@ -4539,7 +4541,7 @@ metacodes-core.session_host.HostedSession.mutex: sync.Mutex = .{}
 metacodes-core.session_host.HostedSession.work_ready: sync.Condition = .{}
 metacodes-core.session_host.HostedSession.kernel_idle: sync.Condition = .{}
 metacodes-core.session_host.HostedSession.ui_ready: sync.Condition = .{}
-metacodes-core.session_host.HostedSession.queue: @import("host_queue.zig").HostQueue(*Work) = .{}
+metacodes-core.session_host.HostedSession.queue: std.ArrayList(*Work) = .empty
 metacodes-core.session_host.HostedSession.phase: Phase = .idle
 metacodes-core.session_host.HostedSession.closing: bool = false
 metacodes-core.session_host.HostedSession.retired: bool = false

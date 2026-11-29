@@ -536,3 +536,48 @@ test "U11 parity: the library owns the App shell and preserves command and messa
     try owner.close(cc.session_id.SessionId.single);
     try std.testing.expectError(error.SessionNotFound, owner.close(cc.session_id.SessionId.single));
 }
+
+test "U11 parity: shell ID remains reserved during close and becomes reusable after the join" {
+    const a = std.testing.allocator;
+    const library = cc.session_host;
+    const id = cc.session_id.SessionId.single;
+    var owner = library.SessionHost.initForShell(a);
+    defer owner.deinit();
+    const Context = struct {
+        owner: *library.SessionHost,
+        next: *library.ShellSession,
+        replacement_owned_by_host: bool = false,
+        refused: bool = false,
+
+        fn run(shell: *library.ShellSession, _: *anyopaque) void {
+            while (!shell.stopRequested()) {
+                std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+            }
+        }
+
+        fn abort(raw: *anyopaque, _: cc.abort.Reason) void {
+            const state: *@This() = @ptrCast(@alignCast(raw));
+            state.owner.startShell(state.next) catch |err| {
+                state.refused = err == error.SessionAlreadyOpen;
+                return;
+            };
+            state.replacement_owned_by_host = true;
+        }
+    };
+    var context: Context = undefined;
+    const next = try library.ShellSession.create(a, id, &context, Context.run, null, null);
+    context = .{ .owner = &owner, .next = next };
+    defer if (!context.replacement_owned_by_host) next.destroy();
+
+    const previous = try library.ShellSession.create(a, id, &context, Context.run, null, Context.abort);
+    owner.startShell(previous) catch |err| {
+        previous.abort_fn = null;
+        previous.destroy();
+        return err;
+    };
+    try owner.close(id);
+    try std.testing.expect(context.refused);
+    try owner.startShell(next);
+    context.replacement_owned_by_host = true;
+    try owner.close(id);
+}
