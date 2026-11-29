@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import errno
 import json
 import concurrent.futures
 import io
@@ -1246,6 +1247,66 @@ class OrphanReceiptTest(unittest.TestCase):
         self.path = self.manager.records / (self.name + '.json')
         self.running = {'name': self.name, 'status': 'running', 'child_pid': 417}
         atomic_json(self.path, self.running)
+
+    def concurrent_lock_probes(self):
+        start = threading.Barrier(4, timeout=5)
+
+        def probe(_):
+            start.wait()
+            return [self.runner.worker_lock_held(self.manager.records, self.name) for _ in range(20)]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            return [held for results in pool.map(probe, range(4)) for held in results]
+
+    def test_concurrent_worker_lock_probes_preserve_liveness(self):
+        lock = self.runner.acquire_worker_lock(self.manager.records, self.name)
+        try:
+            self.assertEqual(self.concurrent_lock_probes(), [True] * 80)
+        finally:
+            self.runner.release_worker_lock(lock)
+        fstat = os.fstat
+
+        def slow_fstat(fd):
+            time.sleep(0.001)
+            return fstat(fd)
+
+        with patch.object(self.runner.os, 'fstat', side_effect=slow_fstat):
+            self.assertEqual(self.concurrent_lock_probes(), [False] * 80)
+
+    def test_missing_and_empty_worker_locks_have_unknown_liveness(self):
+        self.assertIsNone(self.runner.worker_lock_held(self.manager.records, self.name))
+        self.path.with_suffix('.lock').touch()
+        self.assertIsNone(self.runner.worker_lock_held(self.manager.records, self.name))
+
+    def test_windows_concurrent_worker_lock_probes_are_serialized(self):
+        self.path.with_suffix('.lock').write_bytes(b'417\n')
+        byte_lock = threading.Lock()
+        win = types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2)
+
+        def locking(fd, mode, length):
+            self.assertEqual(length, 1)
+            if mode == win.LK_UNLCK:
+                byte_lock.release()
+            elif not byte_lock.acquire(blocking=False):
+                raise OSError(errno.EACCES, 'lock held')
+
+        def slow_fstat(fd):
+            time.sleep(0.001)
+            return os.fstat(fd)
+
+        win.locking = locking
+        windows_os = types.SimpleNamespace(name='nt', O_RDWR=os.O_RDWR, open=os.open,
+                                          close=os.close, lseek=os.lseek, SEEK_SET=os.SEEK_SET,
+                                          fstat=slow_fstat)
+        with patch.dict(sys.modules, {'msvcrt': win}), patch.object(self.runner, 'os', windows_os):
+            self.assertEqual(self.concurrent_lock_probes(), [False] * 80)
+            byte_lock.acquire()
+            try:
+                self.assertEqual(self.concurrent_lock_probes(), [True] * 80)
+            finally:
+                byte_lock.release()
+            self.path.with_suffix('.lock').write_bytes(b'')
+            self.assertIsNone(self.runner.worker_lock_held(self.manager.records, self.name))
 
     def test_worker_commits_terminal_receipt_between_snapshot_and_liveness_check(self):
         lock = self.runner.acquire_worker_lock(self.manager.records, self.name)

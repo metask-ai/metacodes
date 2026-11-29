@@ -35,6 +35,7 @@ TASK = suites.TASK
 ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
 ACTIVE = {"queued", "starting", "running", "cancelling"}
 DEFAULT_CONCURRENCY = 10  # a new profile's, until its page changes it
+_worker_probe_lock = threading.Lock()
 
 
 def now():
@@ -109,23 +110,24 @@ def worker_lock_held(records, name):
     try:
         if os.name == "nt":
             import msvcrt
-            os.lseek(fd, 0, os.SEEK_SET)
-            try:
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                    return True
-                return None
-            size = os.fstat(fd).st_size
-            try:
+            with _worker_probe_lock:
                 os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            except OSError:
-                pass
-            return None if size == 0 else False
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                except OSError as exc:
+                    if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        return True
+                    return None
+                size = os.fstat(fd).st_size
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+                return None if size == 0 else False
         import fcntl
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError as exc:
             if isinstance(exc, BlockingIOError) or exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
                 return True
