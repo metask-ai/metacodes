@@ -15,8 +15,18 @@ from typing import Any, Dict, Optional
 from scripts.eval.harbor import suites
 from scripts.eval.harbor.suites import leaderboards
 from scripts.eval.harbor.bench import builds, data, executors, monitor, prices, results
-from scripts.eval.harbor.bench.profiles import (ITEM_DONE, PROFILE_ACTIVE, ProfileManager, current_runs, forget_item_run,
-                                                 item_runs, public as public_profile, runs_of)
+from scripts.eval.harbor.bench.profiles import (
+    ITEM_DONE,
+    PROFILE_ACTIVE,
+    ProfileManager,
+    authoritative_map,
+    current_runs,
+    forget_profile_run,
+    item_runs,
+    public as public_profile,
+    runs_of,
+    submission_labels,
+)
 from scripts.eval.harbor.bench.runner import ACTIVE, atomic_json, runtime_env, settings
 from scripts.eval.harbor.bench.setup import LoginManager, SetupManager
 from scripts.eval.harbor.store import config as store_config
@@ -177,7 +187,7 @@ def _run_order_key(item, name, item_pos, run_pos, views):
     return (0, started, item_pos, run_pos)
 
 
-def _merge_run(item, name, is_last, views, latest, history=None):
+def _merge_run(item, name, is_last, views, latest, history=None, pinned=None):
     view = views.get(name)
     if view is None:
         return
@@ -193,6 +203,11 @@ def _merge_run(item, name, is_last, views, latest, history=None):
     by_task.update(view.get("task_summaries") or {})
     for task, rows in by_task.items():
         key = (item["suite"], item.get("model"), task)
+        if pinned is not None and name != pinned:
+            previous = history.setdefault(key, [])
+            if name not in previous:
+                previous.append(name)
+            continue
         invalid = rows["counts"]["invalid"] == rows["trials"] if isinstance(rows, dict) else all(
             row["status"] == "invalid" for row in rows)
         if key in latest and stopped and invalid:
@@ -241,6 +256,7 @@ def _item_job(item, views):
 
 
 def latest_results(record, views):
+    auth = authoritative_map(record)
     entries = []
     for item_pos, item in enumerate(record.get("items") or []):
         names = item_runs(item)
@@ -250,7 +266,7 @@ def latest_results(record, views):
     entries.sort(key=lambda entry: entry[0])
     latest, history = {}, {}
     for _, item, name, is_last in entries:
-        _merge_run(item, name, is_last, views, latest, history)
+        _merge_run(item, name, is_last, views, latest, history, auth.get((item["suite"], item.get("model") or "")))
     return latest, history
 
 
@@ -258,6 +274,8 @@ def _profile_lookup(records):
     by_id, by_job = {}, {}
     for record in records:
         pub = public_profile(record)
+        labels = submission_labels(pub)
+        auth = authoritative_map(pub)
         meta = {
             "profile": pub["id"],
             "profile_name": pub.get("name") or pub.get("default_name") or pub["id"],
@@ -266,8 +284,15 @@ def _profile_lookup(records):
         }
         by_id[pub["id"]] = meta
         for item in pub.get("items") or []:
-            for run_name in item_runs(item):
-                by_job[run_name] = meta
+            for run in item_runs(item):
+                by_job[run] = {
+                    **meta,
+                    "submission": item.get("submission"),
+                    "submission_label": labels.get(item.get("submission")),
+                    "item_index": item.get("index"),
+                    "profile_item_model": item.get("model"),
+                    "authoritative": auth.get((item["suite"], item.get("model") or "")) == run,
+                }
     return by_id, by_job
 
 
@@ -539,6 +564,12 @@ class Workbench:
         done, planned = 0, 0
         for item in value["items"]:
             job = _item_job(item, views)
+            if item.get("resumed_runs") or item.get("previous_runs"):
+                item["result_jobs"] = [
+                    {**{k: view.get(k) for k in ("name", "planned", "running", "started_at")},
+                     "summary": {"first_pass_rate": view["summary"].get("first_pass_rate")}}
+                    for name in item_runs(item) if (view := views.get(name)) is not None
+                ]
             waiting = item["status"] in ("pending", "running")
             if waiting:
                 planned += len(item.get("tasks") or []) * int(item.get("attempts") or 1)
@@ -643,6 +674,23 @@ class Workbench:
             for view in (self.job_view(name, True, runs, aggregate=True, price=prices.RECORDED) for name in sorted(names))
             if view and view.get("suite") == suite_id and not view["running"]
         ]
+        records = self.profile_records()
+        by_id, by_job = _profile_lookup(records)
+        auth_runs = {}
+        for record in records:
+            for (auth_suite, model_key), run in authoritative_map(record).items():
+                if auth_suite == suite_id:
+                    auth_runs[(record["id"], model_key)] = run
+        filtered_views = []
+        for view in base_views:
+            meta = by_job.get(view["name"]) or by_id.get(view.get("profile"))
+            if meta:
+                model_key = (meta["profile_item_model"] or "") if "profile_item_model" in meta else (view.get("model") or "")
+                pinned = auth_runs.get((meta["profile"], model_key))
+                if pinned is not None and view["name"] != pinned:
+                    continue
+            filtered_views.append(view)
+        base_views = filtered_views
         by_schedule = {
             entry["id"]: [
                 _reprice_view(view, runs.get(view["name"]), entry["id"], openrouter_models)
@@ -650,7 +698,6 @@ class Workbench:
             ]
             for entry in prices.SCHEDULES
         }
-        by_id, by_job = _profile_lookup(self.profile_records())
         boards, ranked_anywhere, ranked_profiles = [], set(), set()
         for board in (b for b in published if suite_id in b["suites"]):
             board_pricing = board.get("pricing") if isinstance(board.get("pricing"), dict) else {}
@@ -803,6 +850,7 @@ class Workbench:
             for name, view in base_full.items()
         }
         value = self.profile_summary(record, full)
+        auth = authoritative_map(record)
         value["pricing"] = {
             "schedule": schedule,
             "label": prices.SCHEDULE_LABELS[schedule],
@@ -810,14 +858,21 @@ class Workbench:
         }
         value["costs_by_schedule"] = self._profile_costs_by_schedule(record, base_full, receipts, openrouter_models)
         latest, history = latest_results(record, full)
-        tasks = [{**task_group(task, rows, item, job), "history": history.get(key, [])}
+        labels = submission_labels(value)
+        tasks = [{**task_group(task, rows, item, job),
+                  "submission": item.get("submission"),
+                  "submission_label": labels.get(item.get("submission")),
+                  "authoritative": (item["suite"], item.get("model") or "") in auth,
+                  "history": history.get(key, [])}
                  for key, (item, job, rows) in latest.items() for task in [key[2]]]
         for item in value["items"]:
             item["local_run"] = item.get("run") in local_names
+            if (item["suite"], item.get("model") or "") in auth:
+                continue
             if item["status"] in ("pending", "running") and item.get("run") not in full:
                 tasks += [{"task": t, "job": None, "suite": item["suite"], "suite_name": item.get("suite_name"),
                            "model": item.get("model"), "attempts": [], "first_status": None, "passed": 0,
-                           "valid": 0, "history": []}
+                           "valid": 0, "authoritative": False, "history": []}
                           for t in item.get("tasks") or [] if (item["suite"], item.get("model"), t) not in latest]
         value["tasks"] = sorted(tasks, key=lambda t: (t["suite"], t["model"] or "", t["task"]))
         return value
@@ -907,6 +962,22 @@ class Workbench:
             raise ValueError(READ_ONLY)
         return self.profiles.set_auto_rerun(profile, enabled)
 
+    def set_profile_authoritative(self, profile, suite, model, run) -> Dict[str, Any]:
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        self.library.maybe_sync()
+        if self.profiles.get(profile) is None and any(r["id"] == profile for r in self.profile_records()):
+            raise ValueError(f"评测配置 {profile} 来自共用数据库里的其他 jobs 目录，请在那个 jobs 目录的工作台设置权威评测")
+
+        def check_run(name):
+            view = self.job_view(name, with_rows=False, aggregate=True)
+            if view is None:
+                raise ValueError("找不到该评测的结果数据，无法设为权威")
+            if view.get("running"):
+                raise ValueError("请等这个评测结束后再设为权威")
+
+        return self.profiles.set_authoritative(profile, suite, model, run, check_run=check_run)
+
     def rename_profile(self, profile, name) -> Dict[str, Any]:
         if not self.manager:
             raise ValueError(READ_ONLY)
@@ -954,11 +1025,7 @@ class Workbench:
 
     def _forget_run(self, name, worker_jobs) -> None:
         for record in self.profiles.records():
-            changed = False
-            for item in record["items"]:
-                if forget_item_run(item, name):
-                    changed = True
-            if changed:
+            if forget_profile_run(record, name):
                 self.profiles.save(record)
         self._remove_run_files([name], worker_jobs)
 
