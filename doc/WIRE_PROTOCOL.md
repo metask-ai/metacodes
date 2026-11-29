@@ -319,6 +319,9 @@ open again:
 {"v":1,"type":"ui_request","id":1,"kind":"ask_question","request":{...}}
 ```
 
+SessionHost checks the effective permission mode and model before announcing
+an outstanding request on reopen. A mismatch, or a legacy pending record
+missing these settings, refuses the reopen and preserves the request.
 The resumed Run keeps the suspended Run's `trace_id` and turn limit. An open
 that finds the suspended call already answered in the Session's transcript
 (the resumed Run was written, then the Host stopped) does not announce the

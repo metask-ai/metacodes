@@ -1915,7 +1915,14 @@ UI requests on a long-lived Session (#446; the wire side is
   waits, and a team lead does not read its inbox, so a teammate's reply
   waits there, unread, and becomes the lead's next Run after the resumed Run
   and the queue. The resumed Run keeps the suspended Run's `trace_id`, turn
-  limit and `stream_retry_budget`. A question's answers reach the model as
+  limit and `stream_retry_budget`. Reopening a Session with an outstanding
+  suspended call requires its effective permission mode and model at suspension.
+  A mismatch makes `open(.resume)` return `SuspendedPermissionModeMismatch`
+  or `SuspendedModelMismatch` before the driver starts. The request and any
+  recorded answer remain available when reopened with matching settings.
+  Older pending records without these settings return `SuspendedRunConfigMissing`.
+  A fresh Session under a new id can take new work in that case. An already
+  consumed request does not constrain a reopen. A question's answers reach the model as
   AskUserQuestion's result; a custom UI's `result` is the tool's result as
   is (the kernel's suspension convention); a cancelled or expired request is
   the call failing with `InputAborted`. Request ids are kept too, so none is

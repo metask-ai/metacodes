@@ -218,9 +218,12 @@ test "L2 #446 SessionHost suspend mode: a question open across a restart is answ
     const announcement = blk: {
         var host = SessionHost.init(a, runtime, .{ .ui_request_wait = .@"suspend", .max_turns = 1 });
         defer host.deinit();
-        const hosted = try host.open(.{ .config = config });
+        var initial = config;
+        initial.permission_mode = .default;
+        const hosted = try host.open(.{ .config = initial });
         defer host.release(hosted);
         id = hosted.id;
+        try hosted.command(.{ .set_permission_mode = .accept_edits });
         try hosted.submit(.{ .text = "ask before writing", .trace_id = "t-446" });
         try waitFor(&hosted.journal, "\"stop_reason\":\"suspended\"", 1);
         try expectSnapshot(hosted, .suspended, 1, 0, .none);
@@ -897,7 +900,7 @@ test "L2 #446 SessionHost suspend mode: the transcript is the witness; a recorde
     defer a.free(url);
     const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &TOOLS });
     defer runtime.destroy() catch unreachable;
-    const config = baseConfig(url, dirs.workspace, dirs.home);
+    var config = baseConfig(url, dirs.workspace, dirs.home);
 
     var id: cc.session_id.SessionId = undefined;
     {
@@ -906,7 +909,7 @@ test "L2 #446 SessionHost suspend mode: the transcript is the witness; a recorde
         const hosted = try host.open(.{ .config = config });
         defer host.release(hosted);
         id = hosted.id;
-        try hosted.submit(.{ .text = "ask me" });
+        try hosted.submit(.{ .text = "ask me", .permission_mode = .accept_edits });
         try waitFor(&hosted.journal, "\"stop_reason\":\"suspended\"", 1);
     }
     const dir = try sessionDirOf(a, config, id);
@@ -918,6 +921,14 @@ test "L2 #446 SessionHost suspend mode: the transcript is the witness; a recorde
     // stopped before the resumed Run was written.
     state.suspended.?.settled = .{ .outcome = .answered, .answer = "{\"answers\":[\"Wait\"]}", .by = "carol" };
     try cc.ui_request_store.store(a, dir, state);
+
+    {
+        var host = SessionHost.init(a, runtime, .{ .ui_request_wait = .@"suspend" });
+        defer host.deinit();
+        try std.testing.expectError(error.SuspendedPermissionModeMismatch, host.open(.{ .config = config, .id = id, .mode = .@"resume" }));
+    }
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    config.permission_mode = .accept_edits;
 
     // The next open applies it, once.
     {
@@ -1335,4 +1346,50 @@ test "L2 #446 SessionHost expiry: a permission prompt the interrupt expiry ends 
     try std.testing.expect(std.mem.indexOf(u8, next, "\\\"recoverable\\\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, next, "an interrupt or a close cancelled") == null);
     try std.testing.expect(std.mem.indexOf(u8, next, "user declined") == null);
+}
+
+test "L2 #475 reopen checks pending settings and preserves the original request on refusal" {
+    const a = std.testing.allocator;
+    var dirs: Dirs = undefined;
+    try dirs.init();
+    defer dirs.tmp.cleanup();
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &TOOLS });
+    defer runtime.destroy() catch unreachable;
+    var config = baseConfig("http://127.0.0.1", dirs.workspace, dirs.home);
+    var host = SessionHost.init(a, runtime, .{ .ui_request_wait = .@"suspend" });
+    defer host.deinit();
+    const id = cc.session_id.gen();
+    const dir_path = try sessionDirOf(a, config, id);
+    defer a.free(dir_path);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, dir_path);
+    var dir = try std.Io.Dir.cwd().openDir(std.testing.io, dir_path, .{});
+    defer dir.close(std.testing.io);
+    const pending_turn =
+        \\{"role":"assistant","blocks":[{"type":"tool_use","id":"tu_q","name":"Timeline","input":"{}"}]}
+    ;
+    try dir.writeFile(std.testing.io, .{ .sub_path = "transcript.jsonl", .data = pending_turn ++ "\n" });
+    const legacy =
+        \\{"v":1,"next_id":2,"suspended":{"kind":"answer","id":1,"tool_use_id":"tu_q","tool_name":"Timeline","max_turns":1,"announcement":"{\"v\":1,\"type\":\"ui_request\",\"id\":1,\"kind\":\"custom\",\"request\":{\"kind\":\"test\",\"payload_json\":\"{}\"}}"}}
+    ;
+    try dir.writeFile(std.testing.io, .{ .sub_path = cc.ui_request_store.FILE_NAME, .data = legacy });
+    try std.testing.expectError(error.SuspendedRunConfigMissing, host.open(.{ .config = config, .id = id, .mode = .@"resume" }));
+    const preserved = try readFileIn(a, dir_path, cc.ui_request_store.FILE_NAME);
+    defer a.free(preserved);
+    try std.testing.expectEqualStrings(legacy, preserved);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var state = (try cc.ui_request_store.load(arena.allocator(), dir_path)).?;
+    state.v = cc.ui_request_store.VERSION;
+    state.suspended.?.run_config = .{ .model = config.model, .permission_mode = .default };
+    try cc.ui_request_store.store(a, dir_path, state);
+    config.permission_mode = .accept_edits;
+    try std.testing.expectError(error.SuspendedPermissionModeMismatch, host.open(.{ .config = config, .id = id, .mode = .@"resume" }));
+    config.permission_mode = .default;
+    config.model = "other-model";
+    try std.testing.expectError(error.SuspendedModelMismatch, host.open(.{ .config = config, .id = id, .mode = .@"resume" }));
+    config.model = state.suspended.?.run_config.?.model;
+    const hosted = try host.open(.{ .config = config, .id = id, .mode = .@"resume" });
+    defer host.release(hosted);
+    try expectSnapshot(hosted, .suspended, 1, 0, .none);
 }

@@ -938,7 +938,7 @@ pub const SessionHost = struct {
             .expiry = self.options.ui_request_expiry,
         };
         hosted.store_dir = if (hosted.writer) |*writer| writer.dir else null;
-        hosted.restoreRequests(spec.mode, &conversation);
+        try hosted.restoreRequests(spec.mode, &conversation);
         errdefer hosted.dropRequests();
         hosted.driver = try @import("platform").thread.spawn(.full, HostedSession.driverMain, .{hosted});
         // The caller's reference, taken before the Session becomes visible.
@@ -1052,6 +1052,7 @@ const Suspension = struct {
     completed: []const agent_loop.SuspendInfo.CompletedResult,
     /// The suspended Run's own settings, which the Run resuming it keeps.
     settings: RunSettings,
+    run_config: ui_request_store.RunConfig,
     /// Wall-clock milliseconds at which the request expires unanswered.
     /// Driver-only.
     expires_at_ms: ?i64,
@@ -2505,7 +2506,7 @@ pub const HostedSession = struct {
     }
 
     fn buildSuspension(self: *HostedSession, request_id: u64, announcement: []const u8, info: agent_loop.SuspendInfo, settings: RunSettings) !*Suspension {
-        const suspension = try self.newSuspension(request_id, settings.max_turns);
+        const suspension = try self.newSuspension(request_id, settings.max_turns, .{ .model = self.model, .permission_mode = self.session.permission_ctx.effectiveMode() });
         errdefer self.destroySuspension(suspension);
         const a = suspension.arena.allocator();
         suspension.announcement = try a.dupe(u8, announcement);
@@ -2568,10 +2569,15 @@ pub const HostedSession = struct {
         };
     }
 
-    fn newSuspension(self: *HostedSession, request_id: u64, max_turns: u32) error{OutOfMemory}!*Suspension {
+    fn newSuspension(self: *HostedSession, request_id: u64, max_turns: u32, config: ui_request_store.RunConfig) error{OutOfMemory}!*Suspension {
         const suspension = try self.gpa.create(Suspension);
+        errdefer self.gpa.destroy(suspension);
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer arena.deinit();
+        const model = try arena.allocator().dupe(u8, config.model);
         suspension.* = .{
-            .arena = std.heap.ArenaAllocator.init(self.gpa),
+            .arena = arena,
+            .run_config = .{ .permission_mode = config.permission_mode, .model = model },
             .request_id = request_id,
             .announcement = "",
             .request = .{ .custom = .{ .kind = "", .payload_json = "" } },
@@ -2630,7 +2636,7 @@ pub const HostedSession = struct {
     fn requestStateLocked(self: *HostedSession, a: std.mem.Allocator) error{OutOfMemory}!ui_request_store.State {
         self.mutex.lock();
         defer self.mutex.unlock();
-        const held = self.suspension orelse self.resuming orelse return .{ .next_id = self.next_request_id };
+        const held = self.suspension orelse self.resuming orelse return .{ .v = 1, .next_id = self.next_request_id };
         const completed = try a.alloc(ui_request_store.Result, held.completed.len);
         for (held.completed, completed) |result, *copy| copy.* = .{
             .tool_use_id = result.tool_use_id,
@@ -2644,6 +2650,7 @@ pub const HostedSession = struct {
             .tool_use_id = held.tool_use_id,
             .tool_name = held.tool_name,
             .completed = completed,
+            .run_config = held.run_config,
             .trace_id = held.settings.trace_id,
             .max_turns = held.settings.max_turns,
             .stream_retry_budget = held.settings.stream_retry_budget,
@@ -2669,7 +2676,7 @@ pub const HostedSession = struct {
     /// under its id, and a settlement it had is applied once the driver
     /// starts. A fresh open drops it with the conversation it belonged to. A
     /// file this version cannot read is left in place (logged).
-    fn restoreRequests(self: *HostedSession, mode: OpenMode, conversation: *const Conversation) void {
+    fn restoreRequests(self: *HostedSession, mode: OpenMode, conversation: *const Conversation) !void {
         const dir = self.store_dir orelse return;
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
@@ -2694,6 +2701,10 @@ pub const HostedSession = struct {
                 self.journal.append(suspension.announcement);
                 return;
             } else |err| {
+                switch (err) {
+                    error.SuspendedRunConfigMissing, error.SuspendedPermissionModeMismatch, error.SuspendedModelMismatch => return err,
+                    else => {},
+                }
                 // Out of memory may pass; anything else will not.
                 if (err == error.OutOfMemory) {
                     log.err("session_host", "suspended request {d} of {s} not restored, the file is left in place: {s}", .{ record.id, self.id.asSlice(), @errorName(err) });
@@ -2709,7 +2720,10 @@ pub const HostedSession = struct {
     }
 
     fn restoreSuspension(self: *HostedSession, record: ui_request_store.Suspended) !*Suspension {
-        const suspension = try self.newSuspension(record.id, record.max_turns);
+        const config = record.run_config orelse return error.SuspendedRunConfigMissing;
+        if (config.permission_mode != self.session.permission_ctx.effectiveMode()) return error.SuspendedPermissionModeMismatch;
+        if (!std.mem.eql(u8, config.model, self.model)) return error.SuspendedModelMismatch;
+        const suspension = try self.newSuspension(record.id, record.max_turns, config);
         errdefer self.destroySuspension(suspension);
         const a = suspension.arena.allocator();
         suspension.announcement = try a.dupe(u8, record.announcement);
