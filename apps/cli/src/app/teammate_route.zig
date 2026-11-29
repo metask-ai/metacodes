@@ -5,6 +5,19 @@ const ModelOffer = @import("metacodes-internal").provider.offer.ModelOffer;
 const pfs = @import("metacodes-internal").platform.fs;
 const max_handed_key_bytes = @import("metacodes-internal").swarm.teammate_process.max_handed_key_bytes;
 
+pub const KeyRoute = [64]u8;
+
+pub fn keyRoute(provider: ?[]const u8, channel: ?[]const u8, endpoint: ?[]const u8) ?KeyRoute {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    for ([_]?[]const u8{ provider, channel, endpoint }) |part| {
+        const bytes = part orelse return null;
+        if (bytes.len == 0) return null;
+        hash.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, bytes.len)));
+        hash.update(bytes);
+    }
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+}
+
 pub const Route = struct {
     provider: ?[]const u8 = null,
     channel: ?[]const u8 = null,

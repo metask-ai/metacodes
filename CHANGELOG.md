@@ -538,9 +538,11 @@ status, compatibility boundaries, and entry points are defined by
   lead's spent descriptor number. It used the provider's own endpoint
   instead of the lead's `--base-url`, and it ignored the model and effort
   the `Task` named. While the lead still sends the key it was started with,
-  and the teammate's route names the provider that key was started for,
+  and the teammate uses the same provider, channel, and endpoint,
   the lead now hands the key over on a descriptor the teammate reads and
-  closes before it starts anything else. The key is never in the arguments
+  closes before it starts anything else. The teammate checks its own
+  resolved route before using the key and stops if the channel configuration
+  changed its destination. The key is never in the arguments
   or the environment; the teammate uses it as `--api-key`, ahead of a
   Metask key in its environment or `.env`, and `METACODES_API_KEY_FD` no
   longer reaches the teammate's environment. With the key, the lead also

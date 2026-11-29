@@ -595,7 +595,19 @@ const AppLead = struct {
         for (args) |arg| try argv.append(arena, (try arena.dupeZ(u8, arg)).ptr);
         var config = cc.parseArgsForTest(argv.items, arena);
         config.state_root = real.home;
-        config.resolved_provider_id = config.provider_profile;
+        const host = try cc.provider_host.Host.create(arena);
+        defer host.destroy();
+        var store = try cc.provider_config_store.Store.initHome(arena, real.home);
+        defer store.deinit();
+        host.adoptDurableState(&store);
+        const outcome = try cc.provider_startup.resolve(arena, &host.registry, .{
+            .provider = config.provider_profile,
+            .channel = config.provider_channel,
+            .model = config.model,
+            .base_url = config.base_url,
+        });
+        if (outcome == .failure) return error.LeadRouteNotResolved;
+        cc.applyStartupOutcome(&config, arena, outcome);
         self.app = try cc.app_module.App.initWithOptions(std.testing.allocator, self.io_rt.io(), config, api_key, options);
         errdefer self.app.deinit();
         var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
@@ -748,6 +760,7 @@ test "L2: a process teammate gets the lead's command-line --base-url and start k
     var config = cc.parseArgsForTest(&.{ "metacodes", "--provider", "metask", "--base-url", url, "--model", "flag-model" }, arena);
     config.state_root = home;
     config.resolved_provider_id = "metask";
+    config.resolved_channel_id = "primary";
     const app = try cc.app_module.App.initWithOptions(std.testing.allocator, io_runtime.io(), config, "sk-start-key", .{
         .command_line_base_url = url,
         .handed_key = "sk-start-key",
@@ -771,8 +784,23 @@ test "L2: a process teammate gets the lead's command-line --base-url and start k
     try std.testing.expect(app.teammateKey() == null);
 
     app.api_key = "sk-start-key";
+    try std.testing.expect(app.teammateKey() == null);
     app.api_client.base_url = start_base_url;
     try std.testing.expectEqualStrings("sk-start-key", app.teammateKey() orelse return error.TestExpectedEqual);
+
+    app.live_route = .{ .provider = .lit("metask"), .channel = .lit("other-region"), .oauth = false };
+    try std.testing.expect(app.teammateKey() == null);
+    args.clearRetainingCapacity();
+    try app.appendTeammateRouteArgs(arena, &args);
+    const channel = for (args.items, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--channel")) break args.items[i + 1];
+    } else return error.MissingChannel;
+    try std.testing.expectEqualStrings("other-region", channel);
+    for (args.items) |arg| {
+        try std.testing.expect(!std.mem.eql(u8, arg, "--teammate-key-route"));
+        try std.testing.expect(!std.mem.eql(u8, arg, "--base-url"));
+    }
+    app.live_route = null;
 
     const started_on = app.config.resolved_provider_id;
     defer app.config.resolved_provider_id = started_on;
@@ -811,6 +839,7 @@ test "L2: a start key longer than a teammate's descriptor takes is not handed, a
     var config = cc.parseArgsForTest(&.{ "metacodes", "--provider", "metask", "--base-url", url, "--model", "flag-model" }, arena);
     config.state_root = home;
     config.resolved_provider_id = "metask";
+    config.resolved_channel_id = "primary";
     const app = try cc.app_module.App.initWithOptions(std.testing.allocator, io_runtime.io(), config, &long_key, .{
         .command_line_base_url = url,
         .handed_key = &long_key,
@@ -1003,24 +1032,73 @@ test "L2: a start whose provider a preset names leaves METACODES_API_KEY_FD unre
     try std.testing.expect(std.mem.indexOf(u8, request.raw, "sk-descriptor-key") == null);
 }
 
-test "L2: a lead on a named provider hands its teammate the key it started with, and the teammate sends it" {
+fn writeRegionalProvider(a: std.mem.Allocator, home: []const u8, port: u16, west_path: []const u8) !void {
+    const config = try std.fmt.allocPrint(a,
+        \\{{"custom_providers":{{"prov-x":{{"display_name":"Prov X","credential_kinds":["api_key"],
+        \\"channels":[{{"id":"east","base_url":"http://127.0.0.1:{d}/east","protocol":"anthropic_messages"}},
+        \\{{"id":"west","base_url":"http://127.0.0.1:{d}/{s}","protocol":"anthropic_messages"}}],
+        \\"models":[{{"request_model_id":"x-model","display_name":"X model"}}]}}}}}}
+    , .{ port, port, west_path });
+    _ = try writeFile(a, home, "config.json", config);
+}
+
+test "L2: a lead on an explicit channel hands its teammate a key on that channel before opening the picker" {
     var buf: [256]u8 = undefined;
     var real: RealTeammate = undefined;
     try real.start(&buf, "cc-zig-sw6-named-provider", null, "sk-ambient-metask-key");
     defer real.stop();
-    try writeNamedProvider(real.arena_state.allocator(), real.home, real.server.port);
+    try writeRegionalProvider(real.arena_state.allocator(), real.home, real.server.port, "west");
     var lead: AppLead = undefined;
-    try lead.start(&real, &.{ "metacodes", "--provider", "prov-x", "--model", "x-model" }, "sk-start-key", .{
+    try lead.start(&real, &.{ "metacodes", "--provider", "prov-x", "--channel", "west", "--model", "x-model" }, "sk-start-key", .{
         .route_state = .{ .bound = .flag },
         .handed_key = "sk-start-key",
     });
     defer lead.stop();
+    try std.testing.expect(lead.app.provider_host == null);
     try lead.spawn(&real, .{});
+    try std.testing.expect(g_key_handed);
     try std.testing.expect(!g_key_in_argv);
 
     const request = try real.firstRequest();
     errdefer std.debug.print("teammate request:\n{s}\n", .{request.raw});
-    try std.testing.expect(std.mem.startsWith(u8, request.raw, "POST /x/v1/messages"));
+    try std.testing.expect(std.mem.startsWith(u8, request.raw, "POST /west/v1/messages"));
     try std.testing.expect(std.mem.indexOf(u8, headersOf(request), "sk-start-key") != null);
     try std.testing.expect(std.mem.indexOf(u8, request.raw, "sk-ambient-metask-key") == null);
+}
+
+test "L2: a teammate refuses a handed key if its resolved channel endpoint changed since the lead started" {
+    var buf: [256]u8 = undefined;
+    var real: RealTeammate = undefined;
+    try real.start(&buf, "cc-zig-sw6-changed-endpoint", null, null);
+    defer real.stop();
+    const a = real.arena_state.allocator();
+    try writeRegionalProvider(a, real.home, real.server.port, "west");
+    var lead: AppLead = undefined;
+    try lead.start(&real, &.{ "metacodes", "--provider", "prov-x", "--channel", "west", "--model", "x-model" }, "fixture-key", .{
+        .route_state = .{ .bound = .flag },
+        .handed_key = "fixture-key",
+    });
+    defer lead.stop();
+    const key = lead.app.teammateKey() orelse return error.MissingFixtureKey;
+    const key_path = try writeFile(a, real.home, "key", key);
+    var flags: std.ArrayList([]const u8) = .empty;
+    try lead.app.appendTeammateRouteArgs(a, &flags);
+    try writeRegionalProvider(a, real.home, real.server.port, "replacement");
+    const child = try tp.buildTeammateArgv(a, g_cli_exe, .{
+        .name = "worker",
+        .team = "proj",
+        .state_root = real.home,
+        .parent_session = lead.app.session_id.asSlice(),
+        .lease_id = test_session.asSlice(),
+        .extra_flags = flags.items,
+        .handed_key = key,
+    });
+    var argv: std.ArrayList(?[*:0]const u8) = .empty;
+    try argv.appendSlice(a, &.{ "/bin/sh", "-c", "exec \"$@\" 3<\"$0\"", (try a.dupeZ(u8, key_path)).ptr });
+    try argv.appendSlice(a, child);
+    const out = try cc.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 15_000, null, cc.tools_common.MAX_SPAWN_CAPTURE_BYTES, real.home);
+    errdefer std.debug.print("teammate startup: {s}\n", .{out.stderr});
+    try std.testing.expectEqual(@as(i32, 2), out.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, out.stderr, "the teammate route differs") != null);
+    try std.testing.expectEqual(@as(usize, 0), real.server.requestCount());
 }

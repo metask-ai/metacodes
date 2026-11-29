@@ -427,9 +427,12 @@ pub const MetaskKeyRoute = struct {
 };
 
 pub const App = struct {
+    const HandedKey = struct { secret: []const u8, route: teammate_route.KeyRoute };
+
     /// Which provider's credential the live clients carry (`App.live_route`).
     pub const LiveRoute = struct {
         provider: provider_ids_mod.Slug,
+        channel: ?provider_ids_mod.Slug = null,
         /// The credential is that provider's OAuth access token: the one thing
         /// the turn-boundary refresh may replace (`refreshRouteCredential`).
         oauth: bool,
@@ -498,9 +501,8 @@ pub const App = struct {
     /// Borrowed from the host.
     startup_notice: ?[]const u8 = null,
     command_name: []const u8 = "",
-    command_line_endpoint: ?CommandLineEndpoint = null,
-    handed_key: ?[]const u8 = null,
-    handed_key_owner: ?provider_ids_mod.Slug = null,
+    command_line_base_url: ?[]u8 = null,
+    handed_key: ?HandedKey = null,
     /// Cross-UI picker state. Present whether or not it is on screen, so a
     /// reopened picker does not have to refetch the catalog.
     model_picker: model_picker_mod.Picker = undefined,
@@ -839,22 +841,6 @@ pub const App = struct {
         handed_key: ?[]const u8 = null,
     };
 
-    pub const CommandLineEndpoint = struct {
-        base_url: []u8,
-        endpoint: []u8,
-
-        fn init(allocator: std.mem.Allocator, base_url: []const u8, endpoint: []const u8) error{OutOfMemory}!CommandLineEndpoint {
-            const url = try allocator.dupe(u8, base_url);
-            errdefer allocator.free(url);
-            return .{ .base_url = url, .endpoint = try allocator.dupe(u8, endpoint) };
-        }
-
-        fn deinit(self: CommandLineEndpoint, allocator: std.mem.Allocator) void {
-            allocator.free(self.base_url);
-            allocator.free(self.endpoint);
-        }
-    };
-
     pub const LocalRoute = presets_mod.LocalRoute;
 
     pub fn init(
@@ -926,8 +912,6 @@ pub const App = struct {
             .local_route = options.local_route,
             .startup_notice = options.startup_notice,
             .command_name = options.command_name,
-            .handed_key = options.handed_key,
-            .handed_key_owner = if (options.handed_key != null) startProvider(config) else null,
             .openrouter_background = options.models_cache and std.c.getenv("METACODES_NO_PROBE") == null,
             // 本会话身份(路由 + transcript 目录)。`--session <id>` 显式指定(subprocess resume 复用
             // 挂起 session 的目录,task#20);否则 gen 新的。非法/非 24-char id 回退 gen。
@@ -1364,8 +1348,11 @@ pub const App = struct {
         };
         app.user_context = app.buildUserContext();
 
-        if (options.command_line_base_url) |url| {
-            app.command_line_endpoint = CommandLineEndpoint.init(allocator, url, app.api_client.base_url) catch null;
+        if (options.handed_key) |key| {
+            if (teammate_route.keyRoute(config.resolved_provider_id, config.resolved_channel_id, config.base_url)) |route| {
+                app.handed_key = .{ .secret = key, .route = route };
+                if (options.command_line_base_url) |url| app.command_line_base_url = allocator.dupe(u8, url) catch null;
+            }
         }
 
         // The process OTLP exporter lives while any App does; the last
@@ -1480,7 +1467,14 @@ pub const App = struct {
 
     pub fn appendTeammateRouteArgs(app: *App, arena: std.mem.Allocator, out: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
         if (app.unbound() != null) return;
-        try teammate_route.appendArgs(out, arena, app.teammateRoute());
+        var route = app.leadRoute();
+        if (app.keyForRoute(route)) |key| {
+            route.base_url = app.command_line_base_url;
+            if (app.config.provider_kind == .openai and app.config.openai_protocol_explicit)
+                try out.appendSlice(arena, &.{ "--openai-protocol", @tagName(app.config.openai_protocol) });
+            try out.appendSlice(arena, &.{ "--teammate-key-route", try arena.dupe(u8, &key.route) });
+        }
+        try teammate_route.appendArgs(out, arena, route);
     }
 
     fn appendTeammateArgs(ctx: *anyopaque, arena: std.mem.Allocator, out: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
@@ -1494,32 +1488,39 @@ pub const App = struct {
     }
 
     pub fn teammateKey(app: *App) ?[]const u8 {
+        if (app.unbound() != null) return null;
+        const key = app.keyForRoute(app.leadRoute()) orelse return null;
+        return key.secret;
+    }
+
+    fn keyForRoute(app: *const App, route: teammate_route.Route) ?HandedKey {
         const handed = app.handed_key orelse return null;
-        if (handed.len == 0 or handed.len > @import("metacodes-internal").swarm.teammate_process.max_handed_key_bytes) return null;
-        if (app.unbound() != null or !std.mem.eql(u8, app.api_key, handed)) return null;
-        const owner = app.handed_key_owner orelse return null;
-        const named = app.leadRoute().provider orelse return null;
-        return if (owner.eqlText(named)) handed else null;
-    }
-
-    fn teammateBaseUrl(app: *const App) ?[]const u8 {
-        const kept = app.command_line_endpoint orelse return null;
-        return if (std.mem.eql(u8, app.api_client.base_url, kept.endpoint)) kept.base_url else null;
-    }
-
-    fn teammateRoute(app: *App) teammate_route.Route {
-        var route = app.leadRoute();
-        if (app.teammateKey() != null) route.base_url = app.teammateBaseUrl();
-        return route;
+        if (handed.secret.len == 0 or handed.secret.len > @import("metacodes-internal").swarm.teammate_process.max_handed_key_bytes) return null;
+        if (!std.mem.eql(u8, app.api_key, handed.secret)) return null;
+        const endpoint = switch (app.config.provider_kind) {
+            .anthropic => app.api_client.base_url,
+            .openai => if (app.openai_client) |*client| client.base_url else null,
+            .gemini => if (app.gemini_client) |*client| client.base_url else null,
+            .bedrock => if (app.bedrock_client) |*client| client.base_url else null,
+        };
+        const current = teammate_route.keyRoute(route.provider, route.channel, endpoint) orelse return null;
+        return if (std.mem.eql(u8, &current, &handed.route)) handed else null;
     }
 
     fn leadRoute(app: *App) teammate_route.Route {
         const effort = app.config.reasoning_effort;
         var route: teammate_route.Route = .{
             .provider = app.config.resolved_provider_id orelse app.config.provider_profile,
+            .channel = app.config.resolved_channel_id orelse app.config.provider_channel,
             .model = app.activeModel(),
             .reasoning_effort = effort,
         };
+        if (app.live_route) |*live| {
+            route.provider = live.provider.slice();
+            route.channel = if (live.channel) |*id| id.slice() else null;
+            return route;
+        }
+        if (route.channel != null) return route;
         if (app.provider_host) |host| {
             if (host.kernel.currentOfferId()) |current| {
                 const found = host.kernel.catalogSnapshot().find(current) orelse
@@ -2589,8 +2590,8 @@ pub const App = struct {
         const allocator = app.allocator;
         const state_root_default = app.state_root_default;
         defer if (state_root_default) |owned| allocator.free(owned);
-        const command_line_endpoint = app.command_line_endpoint;
-        defer if (command_line_endpoint) |kept| kept.deinit(allocator);
+        const command_line_base_url = app.command_line_base_url;
+        defer if (command_line_base_url) |url| allocator.free(url);
         // Every background worker stops (and is joined) before anything it
         // shares is freed; a host may already have done this (idempotent).
         app.stopBackgroundWork();
@@ -4105,6 +4106,7 @@ pub const App = struct {
         // OAuth token when the binding chose it, nothing otherwise.
         app.live_route = .{
             .provider = binding.provider_id,
+            .channel = binding.channel_id,
             .oauth = if (oauth_token) |token| std.mem.eql(u8, binding.secret, token) else false,
         };
         // The `/models` key list is the Metask account's: off the Metask route
