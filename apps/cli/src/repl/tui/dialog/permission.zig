@@ -86,6 +86,7 @@ const box_edges = 4;
 pub const View = struct {
     selected: usize = 0,
     expanded: bool = false,
+    first_line: usize = 0,
     always_offered: bool = true,
     rows: u16 = 24,
     cols: u16 = 80,
@@ -101,55 +102,82 @@ pub fn frameRows(frame: []const u8, cols: u16) usize {
 
 /// 渲染权限对话框为字符串。caller free。
 pub fn render(alloc: std.mem.Allocator, th: Theme, tool_name: []const u8, args: []const u8, view: View) ![]u8 {
+    return (try renderPage(alloc, th, tool_name, args, view)).bytes;
+}
+
+const Page = struct {
+    bytes: []u8,
+    first: usize,
+    count: usize,
+    arguments_only: bool,
+    has_hidden_lines: bool,
+};
+
+fn renderPage(alloc: std.mem.Allocator, th: Theme, tool_name: []const u8, args: []const u8, view: View) !Page {
     const width = contentWidth(view.cols);
-    const arg_lines = try layout.wrapLines(alloc, args, width);
+    const arg_lines = try layout.wrapLines(alloc, args, @min(width, @max(view.cols, 1)));
     defer alloc.free(arg_lines);
     const limit = @max(@as(usize, view.rows) -| 1, 1);
     const unfolded = if (view.expanded) arg_lines.len else @min(arg_lines.len, max_folded_arg_lines);
-    var shown = unfolded;
+    var shown = @min(unfolded, limit);
+    var arguments_only = false;
     while (true) {
-        const frame = try renderShowing(alloc, th, tool_name, arg_lines, .{ .shown = shown, .cut_by_screen = shown < unfolded }, view, width);
+        const first = if (view.expanded) @min(view.first_line, arg_lines.len - shown) else 0;
+        const frame = try renderShowing(alloc, th, tool_name, arg_lines[first..][0..shown], first, arg_lines.len, view, width, arguments_only);
         const height = frameRows(frame, view.cols);
-        if (shown == 0 or height <= limit) return frame;
+        if (view.expanded and !arguments_only and shown == 0 and arg_lines.len > 0) {
+            alloc.free(frame);
+            arguments_only = true;
+            shown = @min(unfolded, limit);
+            continue;
+        }
+        if (shown == 0 and (height > limit or arguments_only)) {
+            alloc.free(frame);
+            const hint = if (view.expanded) "Resize to read arguments\n" else "Resize or tab to read\n";
+            return .{ .bytes = try alloc.dupe(u8, hint), .first = 0, .count = 0, .arguments_only = true, .has_hidden_lines = arg_lines.len > 0 };
+        }
+        if (height <= limit) return .{ .bytes = frame, .first = first, .count = shown, .arguments_only = arguments_only, .has_hidden_lines = shown < arg_lines.len };
         alloc.free(frame);
         shown -|= @max(height - limit, 1);
     }
 }
 
-const Shown = struct { shown: usize, cut_by_screen: bool };
-
-fn renderShowing(alloc: std.mem.Allocator, th: Theme, tool_name: []const u8, arg_lines: []const []const u8, fit: Shown, view: View, width: usize) ![]u8 {
+fn renderShowing(alloc: std.mem.Allocator, th: Theme, tool_name: []const u8, lines: []const []const u8, first: usize, total: usize, view: View, width: usize, arguments_only: bool) ![]u8 {
     var content: std.ArrayList(u8) = .empty;
     defer content.deinit(alloc);
 
-    try content.appendSlice(alloc, th.role_tool);
-    try content.appendSlice(alloc, tool_name);
-    try content.appendSlice(alloc, th.reset);
-    try content.append(alloc, '\n');
+    if (!arguments_only) {
+        try content.appendSlice(alloc, th.role_tool);
+        try content.appendSlice(alloc, tool_name);
+        try content.appendSlice(alloc, th.reset);
+        try content.append(alloc, '\n');
+    }
 
-    for (arg_lines[0..fit.shown]) |line| {
+    for (lines) |line| {
         try content.appendSlice(alloc, th.dim);
         try content.appendSlice(alloc, line);
         try content.appendSlice(alloc, th.reset);
         try content.append(alloc, '\n');
     }
-    const hidden = arg_lines.len - fit.shown;
-    const foldable = arg_lines.len > max_folded_arg_lines;
-    if (hidden > 0 or (view.expanded and foldable)) {
+    const hidden = total - lines.len;
+    if (hidden > 0 or view.expanded) {
         try content.appendSlice(alloc, th.dim);
-        if (fit.cut_by_screen) {
-            try content.print(alloc, "… {d} more {s}", .{ hidden, lineWord(hidden) });
-            if (view.expanded and foldable) try content.appendSlice(alloc, " · tab to show less");
+        if (arguments_only) {
+            try content.appendSlice(alloc, if (view.cols >= 19) "←/→ page · tab back" else "←/→ Tab");
+        } else if (view.expanded and hidden > 0) {
+            try content.print(alloc, "{d}–{d}/{d} · ←/→ page · tab to show less", .{ first + @intFromBool(lines.len > 0), first + lines.len, total });
+        } else if (!view.expanded and lines.len < @min(total, max_folded_arg_lines)) {
+            try content.print(alloc, "… {d} more {s} · tab to read", .{ hidden, lineWord(hidden) });
         } else if (!view.expanded) {
-            try content.print(alloc, "tab to show all {d} {s}", .{ arg_lines.len, lineWord(arg_lines.len) });
+            try content.print(alloc, "tab to show all {d} {s}", .{ total, lineWord(total) });
         } else {
             try content.appendSlice(alloc, "tab to show less");
         }
         try content.appendSlice(alloc, th.reset);
         try content.append(alloc, '\n');
     }
+    if (arguments_only) return try content.toOwnedSlice(alloc);
     try content.append(alloc, '\n');
-
     const opts = optionsFor(view.always_offered);
     for (opts, 0..) |opt, i| {
         var label_buf: [192]u8 = undefined;
@@ -228,7 +256,7 @@ fn answerLoop(alloc: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, 
     const reflows = term.reflowFromEnv();
     var parser = input_mod.KeyParser{};
     var gate = answer_gate.Gate.init(timing);
-    while (true) {
+    prompt: while (true) {
         const size = term.getSize(out_fd);
         const cols: u16 = if (size) |known| known.cols else 80;
         view.rows = if (size) |known| known.rows else 24;
@@ -239,12 +267,17 @@ fn answerLoop(alloc: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, 
             writeAll(out_fd, "\r");
             writeAll(out_fd, ansi.clear.to_end_of_screen);
         }
-        const frame = render(alloc, th, tool_name, args, view) catch return .deny_once;
-        defer alloc.free(frame);
-        writeAll(out_fd, frame);
-        drawn = reflow.Anchor.atEnd(frame, cols);
+        const page = renderPage(alloc, th, tool_name, args, view) catch return .deny_once;
+        defer alloc.free(page.bytes);
+        writeAll(out_fd, page.bytes);
+        drawn = reflow.Anchor.atEnd(page.bytes, cols);
         gate.shown(util_time.nowNs());
 
+        if (@import("builtin").os.tag == .windows and parser.queued_len == 0) {
+            while (platform_term.waitReadable(in_fd, 100) == 0) {
+                if (!std.meta.eql(size, term.getSize(out_fd))) continue :prompt;
+            }
+        }
         const key = switch (input_mod.readKey(in_fd, &parser)) {
             .key => |key| key,
             .interrupted => continue,
@@ -260,9 +293,33 @@ fn answerLoop(alloc: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, 
             .mouse, .cursor_position => continue,
             else => {},
         }
+        if (!std.meta.eql(size, term.getSize(out_fd))) {
+            gate.close(util_time.nowNs());
+            continue;
+        }
         if (!gate.admits(util_time.nowNs())) continue;
         if (gate.pasteFollows(in_fd, &parser)) {
             if (skipUnmarkedPaste(in_fd, &parser, &gate)) |choice| return choice;
+            gate.close(util_time.nowNs());
+            continue;
+        }
+        switch (key) {
+            .left, .page_up => if (view.expanded) {
+                view.first_line = page.first -| page.count;
+                continue;
+            },
+            .right, .page_down => if (view.expanded) {
+                view.first_line = page.first + page.count;
+                continue;
+            },
+            .tab => {
+                view.expanded = !view.expanded and page.has_hidden_lines;
+                view.first_line = 0;
+                continue;
+            },
+            else => {},
+        }
+        if (page.arguments_only) {
             gate.close(util_time.nowNs());
             continue;
         }
@@ -278,7 +335,6 @@ fn answerLoop(alloc: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, 
             .enter => return choices[view.selected].choice,
             .up => view.selected = if (view.selected == 0) choices.len - 1 else view.selected - 1,
             .down => view.selected = (view.selected + 1) % choices.len,
-            .tab => view.expanded = !view.expanded,
             else => {},
         }
     }
@@ -404,12 +460,18 @@ test "render: more than ten lines of arguments fold behind a tab hint, and expan
     defer testing.allocator.free(short_screen);
     try capture.expectContains(short_screen, "13-");
     try testing.expect(std.mem.indexOf(u8, short_screen, "14-") == null);
-    try capture.expectContains(short_screen, "… 11 more lines · tab to show less");
+    try capture.expectContains(short_screen, "1–14/25 · ←/→ page · tab to show less");
+
+    const tail = try render(testing.allocator, th, "Bash", args, .{ .rows = 24, .expanded = true, .first_line = 14 });
+    defer testing.allocator.free(tail);
+    try capture.expectContains(tail, "11-");
+    try capture.expectContains(tail, "24-");
+    try capture.expectContains(tail, "12–25/25");
 
     var one_buf: [40 * 12]u8 = undefined;
     const one_hidden = try render(testing.allocator, th, "Bash", argsOfLines(&one_buf, 11), .{ .rows = 20, .expanded = true });
     defer testing.allocator.free(one_hidden);
-    try capture.expectContains(one_hidden, "… 1 more line · tab to show less");
+    try capture.expectContains(one_hidden, "1–10/11");
 }
 
 test "render: the whole frame, wrapped rows included, fits in a short or narrow terminal and says what it left out" {
@@ -431,7 +493,7 @@ test "render: the whole frame, wrapped rows included, fits in a short or narrow 
             try testing.expect(frameRows(s, c.cols) <= c.rows - 1);
             var lines = std.mem.splitScalar(u8, s, '\n');
             while (lines.next()) |line| try testing.expect(term.displayWidth(line) <= c.cols);
-            try testing.expect(std.mem.indexOf(u8, s, " more line") != null or std.mem.indexOf(u8, s, "tab to show all 25 lines") != null);
+            try testing.expect(std.mem.indexOf(u8, s, "tab") != null);
         }
     }
 
@@ -440,7 +502,29 @@ test "render: the whole frame, wrapped rows included, fits in a short or narrow 
     try capture.expectContains(short, "04-");
     try testing.expect(std.mem.indexOf(u8, short, "05-") == null);
     try capture.expectContains(short, "… 20 more lines");
-    try testing.expect(std.mem.indexOf(u8, short, "tab to show") == null);
+    try capture.expectContains(short, "tab to read");
+}
+
+test "a short screen can page through the arguments alone and never offers an unseen answer" {
+    var buf: [60 * 30]u8 = undefined;
+    const args = argsOfLines(&buf, 25);
+    var view: View = .{ .rows = 3, .cols = 80, .expanded = true };
+    for (0..25) |i| {
+        const page = try renderPage(testing.allocator, theme_mod.monochrome, "Write", args, view);
+        defer testing.allocator.free(page.bytes);
+        try testing.expect(page.arguments_only);
+        try testing.expectEqual(i, page.first);
+        try testing.expectEqual(@as(usize, 1), page.count);
+        try testing.expect(frameRows(page.bytes, view.cols) <= view.rows - 1);
+        try capture.expectContains(page.bytes, args[i * 41 ..][0..40]);
+        view.first_line = page.first + page.count;
+    }
+    view.rows = 2;
+    const tiny = try renderPage(testing.allocator, theme_mod.monochrome, "Write", args, view);
+    defer testing.allocator.free(tiny.bytes);
+    try testing.expect(tiny.arguments_only);
+    try testing.expectEqual(@as(usize, 0), tiny.count);
+    try capture.expectContains(tiny.bytes, "Resize to read arguments");
 }
 
 test "render: an answer too long for the box wraps between words, splits a word longer than a row, and keeps its highlight on every row" {

@@ -46,7 +46,7 @@ def _repository(prefix):
     return path
 
 
-def _answer_dialog(bin_path, tool, tool_input, marker, keys, cwd=None, env=None):
+def _answer_dialog(bin_path, tool, tool_input, marker, keys, cwd=None, env=None, resizes=None):
     turns = [
         slow_text_then_tooluse(n_chunks=1, delay=0.1, tool=tool, tool_input=tool_input),
         slow_text_then_end(n_chunks=1, delay=0.1),
@@ -61,9 +61,10 @@ def _answer_dialog(bin_path, tool, tool_input, marker, keys, cwd=None, env=None)
             cwd=cwd or _repository("cc-tty-dialog-keys-project-"),
             startup_drain=0.8,
             per_key_drain=0.05,
+            resizes=resizes,
         )
         requests = list(srv.requests)
-    a = TTYAssert(raw)
+    a = TTYAssert(raw, resizes=resizes)
     if marker.encode() not in raw:
         a._fail(f"the dialog never showed {marker!r}")
     result = _tool_result(requests[1]) if len(requests) >= 2 else None
@@ -111,6 +112,29 @@ def test_permission_dialog_refuses_on_ctrl_c_sent_as_csi_u(bin_path):
 
 def test_permission_dialog_down_down_enter_still_picks_no(bin_path):
     _expect_refused(bin_path, ["key:down", "key:down", "key:enter"])
+
+
+def test_permission_arguments_can_be_paged_to_the_end_before_answering(bin_path):
+    project = _repository("cc-tty-dialog-pages-")
+    target = os.path.join(project, "answer.txt")
+    content = "".join(f"ARG{i:03d}".ljust(64, ".") for i in range(25)) + "ARGUMENT-TAIL"
+    resizes = []
+    a, result = _answer_dialog(
+        bin_path, "Write", json.dumps({"content": content, "file_path": target}), "Permission required",
+        ["key:down", "key:down", "key:tab", "key:right", "key:right", wait_for("ARGUMENT-TAIL", 5),
+         "resize:2x80", wait_for("Resize to read arguments", 5), "type:y", "strictsleep:0.5",
+         "resize:25x80", "strictsleep:0.5", "raw:\\x1b[5~", "raw:\\x1b[5~", wait_for("ARG000", 5), "resize:24x80",
+         "key:tab", "key:enter"], cwd=project, env={"TERM": "xterm-256color"}, resizes=resizes)
+    for i, rows, marker in ((1, 24, "ARGUMENT-TAIL"), (3, 25, "ARG000")):
+        offset = resizes[i][0]
+        screen = TTYAssert(a.raw[:offset], rows=rows, cols=80, resizes=resizes[:i]).final
+        if any(screen.find_row(s) is None for s in (marker, "Permission required", "[y] Yes, once", "[d] No")):
+            a._fail(f"the open permission dialog did not show {marker!r} with its answers:\n{screen.render_ascii()}")
+    tiny = TTYAssert(a.raw[:resizes[2][0]], rows=2, cols=80, resizes=resizes[:2]).final
+    if tiny.find_row("Resize to read arguments") is None:
+        a._fail(f"the terminal could not fit the argument reader:\n{tiny.render_ascii()}")
+    if os.path.exists(target) or result is None or not result.get("is_error") or "declined" not in _result_text(result):
+        a._fail(f"paging or resizing changed the selected No answer: tool_result={result!r}")
 
 
 def test_permission_dialog_down_down_enter_with_caps_lock_on_picks_no(bin_path):
