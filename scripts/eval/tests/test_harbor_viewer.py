@@ -321,6 +321,38 @@ class LeaderboardTest(unittest.TestCase):
     def test_a_suite_without_a_published_board_is_not_found(self):
         self.assertIsNone(self.workbench.leaderboard("aime"))
 
+    def test_missing_authoritative_result_stays_selected_until_its_data_arrives(self):
+        suite = "terminal-bench-2.1"
+        record = {"id": "prof-imported", "status": "queued", "authoritative": {suite: {"m": "missing"}},
+                  "items": [{"suite": suite, "model": "m", "status": "finished", "run": "full",
+                             "previous_runs": ["missing"], "tasks": ["task0"]},
+                            {"suite": suite, "model": "m", "status": "pending", "tasks": ["waiting"]}]}
+        _write(self.root / ".bench-profiles" / "prof-imported.json", record)
+        wb = self.workbench
+        wb.library.sync()
+        for price in ("recorded", "baseten", "openrouter"):
+            with self.subTest(price=price):
+                detail = wb.profile("prof-imported", price=price)
+                card = wb.jobs(price=price)["profiles"][0]
+                self.assertEqual(detail["tasks"], [])
+                for value in (detail, card):
+                    self.assertEqual(value["authoritative"], record["authoritative"])
+                    self.assertEqual(value["summary"]["trials"], 0)
+                    self.assertEqual(value["by_model"], [])
+                    self.assertTrue(all(not cost["cost_usd"] for cost in value["costs_by_schedule"].values()))
+                board = wb.leaderboard(suite, price=price)
+                self.assertEqual({j["name"] for b in board["boards"] for j in b["jobs"]}, {"sample"})
+                self.assertEqual([j["name"] for j in board["unranked"]], ["sample"])
+        job = _job(self.root, "missing", "m", planned=1)
+        _trial(job, "task0__imported", reward=0.5)
+        wb.library.sync()
+        detail = wb.profile("prof-imported")
+        self.assertEqual([(t["job"], t["history"]) for t in detail["tasks"]], [("missing", ["full"])])
+        self.assertEqual(detail["summary"]["cost_usd"], 0.01)
+        self.assertTrue(wb.job("missing")["authoritative"])
+        board = wb.leaderboard(suite)
+        self.assertEqual({j["name"] for b in board["boards"] for j in b["jobs"]}, {"sample", "missing"})
+
     def test_an_invalid_trial_counts_zero_even_with_a_reward(self):
         job = _job(self.root, "rewarded-crash", "m", planned=2)
         _trial(job, "task0__eee", reward=1.0, exception="NonZeroAgentExitCodeError", stop="api_error")
@@ -522,6 +554,7 @@ class FakeNode {{
   }}
   replaceChildren(...items) {{ this.children = []; this.append(...items); }}
   setAttribute(k, v) {{ this.attrs[k] = v; if (k === 'value') this._value = v; if (k === 'selected') this.selected = true; if (k === 'checked') this.checked = true; }}
+  removeAttribute(k) {{ delete this.attrs[k]; delete this[k]; }}
   addEventListener(type, fn) {{ (this._listeners[type] = this._listeners[type] || []).push(fn); }}
   dispatch(type) {{ for (const fn of this._listeners[type] || []) fn({{ target: this, currentTarget: this, stopPropagation() {{}} }}); }}
   get value() {{
@@ -716,6 +749,35 @@ console.log(JSON.stringify({ href: link.href, labelsA }));
         self.assertEqual(result["href"], "#/compare/a-auth,b-x")
         self.assertTrue(any("★ 权威" in label and "a-auth" in label for label in result["labelsA"]))
 
+    def test_missing_historical_pin_has_no_comparison_default(self):
+        result = self._run_js("""
+const pinned = { id: 'a', can_run: true, authoritative: { fh: { m: 'old' } }, items: [
+  { suite: 'fh', model: 'm', status: 'finished', previous_runs: ['old'], run: 'new', submission: 's',
+    result_jobs: [{ name: 'new', planned: 3 }], job: { name: 'new', planned: 3 } },
+] };
+const other = { id: 'b', items: [{ suite: 'fh', model: 'm', job: { name: 'peer', planned: 1 } }] };
+const dock = vm.runInContext('multiProfileCompareDock', ctx);
+const panel = vm.runInContext('authoritativePanel', ctx);
+const groups = vm.runInContext('groupedItems', ctx)(pinned);
+const walk = (n) => [n, ...(n.children || []).flatMap(walk)];
+const source = walk(panel(pinned, groups, false)).find((n) => n.tagName === 'select');
+const before = walk(dock([pinned, other]));
+const link = before.find((n) => n.tagName === 'a');
+const select = before.filter((n) => n.tagName === 'select')[1];
+const missing = [link.href || '', select.value, source.value, source.textContent];
+select.value = 'new';
+select.dispatch('change');
+const explicit = link.href;
+vm.runInContext('state.comparisons.clear()', ctx);
+pinned.items[0].result_jobs.push({ name: 'old', planned: 1 });
+const after = walk(dock([pinned, other])).find((n) => n.tagName === 'a').href;
+console.log(JSON.stringify({ missing, explicit, after }));
+""")
+        self.assertEqual(result["missing"][:3], ["", "", "old"])
+        self.assertIn("结果暂不可用", result["missing"][3])
+        self.assertEqual(result["explicit"], "#/compare/new,peer")
+        self.assertEqual(result["after"], "#/compare/old,peer")
+
     def test_same_profile_compare_shows_job_labels_and_authoritative_override(self):
         result = self._run_js("""
 const jobs = {
@@ -797,6 +859,47 @@ setTimeout(() => {
             "url": "/api/profile/authoritative",
             "payload": {"id": "prof-a", "suite": "terminal-bench-2.1", "model": "m", "run": "run-1"},
         }])
+
+    def test_resumed_item_actions_and_pending_row_controls(self):
+        result = self._run_js("""
+const profile = {
+  id: 'prof-1', name: 'Prof', status: 'queued', can_run: true, concurrency: 64,
+  created_at: '2026-11-27T01:00:00Z', last_run_at: '2026-11-27T01:29:00Z',
+  metacodes: { label: '0.12.0' }, models: ['m'], features: [], tasks: [], by_model: [],
+  summary: { counts: { pass: 0, fail: 0, partial: 0, timeout: 0, invalid: 0, running: 0 }, trials: 0, valid: 0,
+             first_passed: 0, first_valid: 0, tasks_solved: 0, tasks_attempted: 0 },
+  items: [
+    { index: 0, submission: 's1', suite: 'frontier-harness-eval-1.1', suite_name: 'FrontierHarness Eval v1.1',
+      category_name: '终端工程', model: 'm', tasks: ['a', 'b', 'c'], attempts: 4, concurrency: 64,
+      status: 'pending', run: null, resumed_runs: ['bench-1'], resume_tasks_count: 1,
+      job: { name: 'bench-1', planned: 12, running: false, wall_s: 60,
+             summary: { trials: 10, counts: { pass: 8, fail: 0, partial: 0, timeout: 0, invalid: 2, running: 0 },
+                        first_pass_rate: 0.8, total_tokens: 1000 } } },
+    { index: 1, submission: 's1', suite: 'terminal-bench-2.1', suite_name: 'Terminal-Bench 2.1',
+      category_name: '终端工程', model: 'm', tasks: ['a'], attempts: 1, status: 'skipped',
+      run: null, resumed_runs: ['bench-2'] },
+    { index: 2, submission: 's1', suite: 'terminal-bench-2.0', suite_name: 'Terminal-Bench 2.0',
+      category_name: '终端工程', model: 'm', tasks: ['a'], attempts: 1, status: 'skipped', run: null },
+  ],
+};
+const itemActions = vm.runInContext('itemActions', ctx);
+const actionLabels = profile.items.map((_, idx) => itemActions(profile, idx).map((btn) => btn.textContent));
+vm.runInContext('state.profileExpanded = true', ctx);
+ctx.api = async () => profile;
+(async () => {
+  const root = await vm.runInContext('renderProfile', ctx)('prof-1');
+  const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+  const rows = walk(root).filter((n) => n.tagName === 'article' && n.className === 'submission')
+    .flatMap((article) => walk(article).filter((n) => n.tagName === 'tbody').flatMap((tb) => tb.children));
+  const firstRowText = rows[0].children.map((td) => td.textContent);
+  const firstRowButtons = walk(rows[0]).filter((n) => n.tagName === 'button').map((b) => b.textContent);
+  console.log(JSON.stringify({ actionLabels, firstRowText, firstRowButtons }));
+})();
+""")
+        self.assertEqual(result["actionLabels"], [["取消"], ["继续", "运行"], ["运行"]])
+        self.assertIn("继续剩余 1 道题", result["firstRowText"][0])
+        self.assertEqual(result["firstRowText"][3], "10 / 12")
+        self.assertEqual(result["firstRowButtons"], ["取消"])
 
     def test_leaderboard_and_profile_render_pricing_alignment_and_schedule_pills(self):
         result = self._run_js("""

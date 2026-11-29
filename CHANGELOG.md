@@ -10,6 +10,8 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+## 0.14.0 — 2026-11-28
+
 ### Added
 
 - **`METACODES_NO_KEYBOARD_ENHANCEMENT` keeps the TUI's keyboard protocol
@@ -34,13 +36,6 @@ status, compatibility boundaries, and entry points are defined by
   `running` notification that suggests KillShell and a non-interactive re-run;
   like every job notification it carries no output bytes. With the feature
   off, the Bash tool and its jobs behave as before.
-
-- **Mouse reporting can be turned off.** Set `METACODES_NO_MOUSE` (to any
-  value) or put `"mouse": false` in `<state root>/config.json` and the TUI
-  leaves mouse reporting off: the wheel scrolls the terminal's scrollback,
-  the terminal's own selection works without a key held, and dragging no
-  longer copies through metacodes
-  ([Terminal setup](doc/TERMINAL_SETUP.md#selecting-text-with-the-mouse)).
 
 - **Ctrl+Z stops metacodes, and `fg` brings it back.** metacodes first hands
   the terminal back (bracketed paste, the keyboard protocol and mouse
@@ -118,19 +113,23 @@ status, compatibility boundaries, and entry points are defined by
   ones the model failed. Turning on 自动重跑无效的题 on a profile queues a
   finished dataset's invalid tasks again, at most two rounds per dataset.
 
-- **Dragging over text in the TUI copies it.** On macOS and Linux the
-  interactive TUI reports the mouse; releasing a left-button drag copies the
-  text under it through OSC 52 (and `pbcopy` in a local macOS session), like
-  Claude Code's fullscreen mode. The prompt says where it went: `Copied to
-  clipboard` when `pbcopy` took it, `Sent to the terminal's clipboard` when
-  OSC 52 was the only way, and inside a tmux that keeps programs' OSC 52 to
-  itself `tmux did not pass it on: set-clipboard on`. The wheel no longer
-  scrolls the terminal's scrollback while the TUI
-  runs, at the prompt and during a reply, and the terminal's own selection
-  needs the key that skips mouse reporting: Shift in most terminals, Option
-  in iTerm2, and in VS Code and Cursor on macOS Option once
-  `terminal.integrated.macOptionClickForcesSelection` is on. Apple documents
-  no such key for Terminal; turn mouse reporting off there with ⌘R
+- **Dragging over text in the TUI can copy it.** Put `"mouse": true` in
+  `<state root>/config.json` and, on macOS and Linux, the interactive TUI
+  reports the mouse; releasing a left-button drag copies the text under it
+  through OSC 52 (and `pbcopy` in a local macOS session), like Claude Code's
+  fullscreen mode. The prompt says where it went: `Copied to clipboard` when
+  `pbcopy` took it, `Sent to the terminal's clipboard` when OSC 52 was the
+  only way, and inside a tmux that keeps programs' OSC 52 to itself `tmux did
+  not pass it on: set-clipboard on`. While it is on, the wheel does not
+  scroll the terminal's scrollback, at the prompt or during a reply, and the
+  terminal's own selection needs the key that skips mouse reporting: Shift
+  in most terminals, Option in iTerm2, and in VS Code and Cursor on macOS
+  Option once `terminal.integrated.macOptionClickForcesSelection` is on.
+  Apple documents no such key for Terminal; turn mouse reporting off there
+  with ⌘R. Without the setting the TUI leaves the mouse to the terminal, so
+  the wheel scrolls the scrollback and the terminal's own selection works as
+  before. `METACODES_NO_MOUSE` (any value) keeps mouse reporting off even
+  with the setting, and Windows and GNU screen never turn it on
   ([Terminal setup](doc/TERMINAL_SETUP.md#selecting-text-with-the-mouse)).
 - **File references in replies open with Cmd/Ctrl+click.** The TUI renders a
   Markdown link (`[notes.txt](/abs/notes.txt)`, `[x](src/a.zig:42)`,
@@ -1237,6 +1236,26 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **A default model kept with `/model` from Metask's own list no longer stops
+  the next start.** The models a Metask session's gateway lists are fetched
+  only once the terminal UI has started, so one of them kept for every future
+  session pinned an offer the start did not have yet: the next `metacodes`
+  printed `the stored selection pins offer …, which the current catalog does
+  not offer` and exited. With a Metask session, a start whose stored default
+  is not among the built-in models now fetches the gateway's model list first
+  and runs on the stored default when it is there, as OpenRouter's list is
+  downloaded for an OpenRouter default (#622). Each request of that fetch
+  waits at most 5 s, as the terminal UI's own fetch of the list does (a list
+  in pages gets 5 s a page, and renewing the session's token first is not
+  part of it), and a `401` renews the session once, as a request does. When
+  the list does not have the model, or cannot be fetched, the start stops,
+  says why, and names the ways out: `--provider/--model` (`--provider metask`
+  starts on the Metask sign-in without it), removing `global_selection` from
+  `config.json`, or signing in again when the sign-in has expired.
+  `metacodes login status` no longer calls such a default `set`: it says that
+  no model list on this machine has it and that a start looks for it in
+  Metask's list.
+
 - **A `204` or `304` answer no longer holds a request until the server
   closes the connection** (#579). Zig 0.16's HTTP client reads the body of a
   1xx, 204 or 304 answer, which has none, to the end of the connection, and
@@ -1266,6 +1285,30 @@ status, compatibility boundaries, and entry points are defined by
   the answer; no connection is reused. `zig build test:keep-server-open`, part
   of `gate:static`, refuses a request with `keep_alive = false` that does not
   make that call before it is sent.
+
+### Security
+
+- **Monitor asks before it starts a command.** Monitor runs the shell
+  command it is given in the background, and was permissioned as a read:
+  `default`, `acceptEdits` and `auto` started it without asking. It is now
+  permissioned as executing, so those modes ask before it starts (`-p`,
+  with nobody to ask, refuses it); `dontAsk` and `bypassPermissions` decide
+  it as before. A Monitor command that reads a credential store asks even
+  under an allow rule or in `bypassPermissions`, as a Bash command does. To
+  keep Monitor running without a prompt, allow it:
+  `{"permissions": {"allow": ["Monitor"]}}` in a settings file, or
+  `Monitor(<pattern>)` for the commands that match the pattern. `Bash(...)`
+  rules do not apply to Monitor.
+
+- **EnterWorktree and ExitWorktree ask before they run.** EnterWorktree
+  runs `git worktree add` or makes an existing directory the session's
+  working directory, and ExitWorktree with `remove` runs
+  `git worktree remove`. They were permissioned as reads and are now
+  permissioned as executing: `default`, `acceptEdits` and `auto` ask before
+  they run (`-p` refuses them), and `dontAsk` and `bypassPermissions` decide
+  them as before. Allow them by name
+  (`{"permissions": {"allow": ["EnterWorktree", "ExitWorktree"]}}`) to keep
+  them running without a prompt.
 
 ## 0.13.0 — 2026-11-20
 

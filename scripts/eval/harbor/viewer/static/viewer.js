@@ -396,8 +396,10 @@ const ITEM_ACTIONS = {
 };
 function itemActions(b, index) {
   const item = b.items[index];
+  const hasProgress = Boolean(item.run || item.resumed_runs?.length);
   const names = item.status === 'pending' ? ['cancel'] : item.status === 'running' ? ['stop']
-    : ['cancelled', 'interrupted', 'failed'].includes(item.status) && item.run ? ['resume', 'run'] : ['run'];
+    : (['cancelled', 'interrupted', 'failed'].includes(item.status) && hasProgress)
+      || (item.status === 'skipped' && item.resumed_runs?.length) ? ['resume', 'run'] : ['run'];
   return names.map((name) => h('button', { type: 'button', class: 'button',
     title: { resume: '只运行还没跑完的题', run: '把这个评测集的题全部再运行一次' }[name] || null,
     onclick: async (event) => {
@@ -443,31 +445,45 @@ async function setAuthoritative(profileId, suite, model, run, control) {
   }
 }
 
+function* profileResults(profile, groups = groupedItems(profile)) {
+  for (const group of groups) {
+    for (const { item } of group.entries) {
+      const pinned = profile.authoritative?.[item.suite]?.[item.model || '']
+        || (item.authoritative ? item.run || item.job?.name : null);
+      const jobs = item.result_jobs ?? (item.job ? [item.job] : []);
+      for (const job of jobs) {
+        yield { item, group, job, pinned, authoritative: job.name === pinned };
+      }
+      if (pinned && !jobs.some((j) => j.name === pinned)
+          && (item.run === pinned || item.resumed_runs?.includes(pinned) || item.previous_runs?.includes(pinned))) {
+        yield { item, group, job: null, pinned, authoritative: true };
+      }
+    }
+  }
+}
+
 function comparisonPicker(profiles, crossProfile) {
   const bySuite = new Map();
   for (const profile of profiles) {
-    for (const group of groupedItems(profile)) {
-      for (const { item } of group.entries) {
-        if (!item.job) continue;
-        if (!bySuite.has(item.suite)) bySuite.set(item.suite, []);
-        const rate = item.job.summary?.first_pass_rate;
-        bySuite.get(item.suite).push({
-          run: item.job.name,
-          suite: item.suite_name || item.suite,
-          owner: crossProfile ? profile.id : item.job.name,
-          authoritative: Boolean(item.authoritative),
-          startedAt: item.job.started_at || item.started_at || '',
-          label: [
-            item.authoritative ? '★ 权威' : null,
-            crossProfile ? profileName(profile) : null,
-            group.label,
-            item.model,
-            item.tasks?.length ? `${item.tasks.length} 题` : null,
-            rate !== null && rate !== undefined ? pct(rate) : null,
-            item.run,
-          ].filter(Boolean).join(' · '),
-        });
-      }
+    for (const { item, group, job, pinned, authoritative } of profileResults(profile)) {
+      if (!job) continue;
+      if (!bySuite.has(item.suite)) bySuite.set(item.suite, []);
+      const rate = job.summary?.first_pass_rate;
+      bySuite.get(item.suite).push({
+        run: job.name,
+        suite: item.suite_name || item.suite,
+        owner: crossProfile ? profile.id : job.name,
+        pinned, authoritative,
+        label: [
+          authoritative ? '★ 权威' : null,
+          crossProfile ? profileName(profile) : null,
+          group.label,
+          item.model,
+          job.planned ? `${job.planned} trial` : null,
+          rate !== null && rate !== undefined ? pct(rate) : null,
+          job.name,
+        ].filter(Boolean).join(' · '),
+      });
     }
   }
   const choices = [...bySuite].filter(([, entries]) => new Set(entries.map((e) => e.owner)).size > 1);
@@ -485,15 +501,17 @@ function comparisonPicker(profiles, crossProfile) {
     const saved = picked.runsBySuite?.[suite.value];
     const valid = Array.isArray(saved) ? saved.filter((r) => entries.some((e) => e.run === r)) : [];
     if (valid.length >= 2) return new Set(valid);
-    const auth = entries.find((e) => e.authoritative);
-    const defaults = auth ? [auth, ...entries.filter((e) => e.run !== auth.run)].slice(0, 2) : entries.slice(0, 2);
+    const available = new Set(entries.map((e) => e.run));
+    const candidates = entries.filter((e) => !e.pinned || available.has(e.pinned));
+    const auth = candidates.find((e) => e.authoritative);
+    const defaults = auth ? [auth, ...candidates.filter((e) => e.run !== auth.run)].slice(0, 2) : candidates.slice(0, 2);
     return new Set(defaults.map((e) => e.run));
   }
 
-  function updateLink(entries, chosenSet) {
+  function updateLink(entries, chosenSet, remember = false) {
     const ordered = [...entries].reverse().filter((e) => chosenSet.has(e.run)).map((e) => e.run);
     picked.suite = suite.value;
-    picked.runsBySuite = { ...(picked.runsBySuite || {}), [suite.value]: ordered };
+    if (remember) picked.runsBySuite = { ...(picked.runsBySuite || {}), [suite.value]: ordered };
     state.comparisons.set(key, picked);
     const prefix = crossProfile ? '#/compare/' : profileHref(profiles[0]) + '/compare/';
     if (ordered.length >= 2) {
@@ -519,7 +537,7 @@ function comparisonPicker(profiles, crossProfile) {
         onchange: () => {
           if (box.checked) chosenSet.add(e.run);
           else chosenSet.delete(e.run);
-          updateLink(entries, chosenSet);
+          updateLink(entries, chosenSet, true);
         },
       });
       return h('label', { class: 'cmp-run-opt' }, box, h('span', { class: 'mono', text: e.label }));
@@ -537,35 +555,33 @@ function comparisonPicker(profiles, crossProfile) {
 function profileSuiteEntries(chosen) {
   const bySuite = new Map();
   for (const p of chosen) {
-    for (const group of groupedItems(p)) {
-      for (const { item } of group.entries) {
-        if (!item.job) continue;
-        if (!bySuite.has(item.suite)) bySuite.set(item.suite, { suiteName: item.suite_name || item.suite, byProfile: new Map() });
-        const bucket = bySuite.get(item.suite).byProfile;
-        if (!bucket.has(p.id)) bucket.set(p.id, []);
-        const tasksCount = item.tasks?.length || item.job.planned || 0;
-        bucket.get(p.id).push({
-          run: item.job.name,
-          model: item.model || '',
-          tasks: tasksCount,
-          authoritative: Boolean(item.authoritative),
-          startedAt: item.job.started_at || item.started_at || '',
-          label: [item.authoritative ? '★ 权威' : null, group.label, item.model || '—', tasksCount ? `${tasksCount} 题` : null, item.job.name].filter(Boolean).join(' · '),
-        });
-      }
+    for (const { item, group, job, pinned, authoritative } of profileResults(p)) {
+      if (!job) continue;
+      if (!bySuite.has(item.suite)) bySuite.set(item.suite, { suiteName: item.suite_name || item.suite, byProfile: new Map() });
+      const bucket = bySuite.get(item.suite).byProfile;
+      if (!bucket.has(p.id)) bucket.set(p.id, []);
+      const tasksCount = item.result_jobs ? Math.ceil((job.planned || 0) / (item.attempts || 1)) : item.tasks?.length || job.planned || 0;
+      bucket.get(p.id).push({
+        run: job.name,
+        model: item.model || '',
+        tasks: tasksCount,
+        pinned, authoritative,
+        startedAt: job.started_at || item.started_at || '',
+        label: [authoritative ? '★ 权威' : null, group.label, item.model || '—', tasksCount ? `${tasksCount} 题` : null, job.name].filter(Boolean).join(' · '),
+      });
     }
   }
   return [...bySuite.entries()].filter(([, v]) => chosen.every((p) => (v.byProfile.get(p.id) || []).length > 0));
 }
 
 function bestJobEntry(entries, model) {
-  const pool = model !== null ? entries.filter((e) => e.model === model) : entries;
+  const pool = entries.filter((e) => (model === null || e.model === model) && (!e.pinned || e.authoritative));
   return [...pool].sort((a, b) => Number(Boolean(b.authoritative)) - Number(Boolean(a.authoritative))
     || b.tasks - a.tasks || String(b.startedAt).localeCompare(String(a.startedAt)))[0];
 }
 
 function pickDefaultProfileJobs(chosen, byProfile, saved) {
-  const sets = chosen.map((p) => new Set(byProfile.get(p.id).map((e) => e.model)));
+  const sets = chosen.map((p) => new Set(byProfile.get(p.id).filter((e) => !e.pinned || e.authoritative).map((e) => e.model)));
   const sharedModels = [...sets[0]].filter((m) => sets.every((s) => s.has(m)));
   let preferredModel = null;
   if (sharedModels.length) {
@@ -579,7 +595,7 @@ function pickDefaultProfileJobs(chosen, byProfile, saved) {
     const entries = byProfile.get(p.id);
     const kept = saved?.[p.id];
     if (kept && entries.some((e) => e.run === kept)) result[p.id] = kept;
-    else result[p.id] = bestJobEntry(entries, preferredModel).run;
+    else result[p.id] = bestJobEntry(entries, preferredModel)?.run || '';
   }
   return result;
 }
@@ -606,15 +622,23 @@ function multiProfileCompareDock(chosen, onChange = render) {
   const picksBox = h('div', { class: 'compare-dock-picks' });
   const selects = new Map();
 
-  function syncHref() {
+  function syncHref(event) {
     const sid = suiteSelect.value;
     const saved = picked.jobsBySuite?.[sid] || {};
-    for (const [pid, sel] of selects) saved[pid] = sel.value;
+    for (const [pid, sel] of selects) {
+      if (sel === event?.currentTarget) saved[pid] = sel.value;
+    }
     picked.suite = sid;
     picked.jobsBySuite = { ...(picked.jobsBySuite || {}), [sid]: saved };
     state.comparisons.set(key, picked);
-    const jobs = chosen.map((p) => saved[p.id]).filter(Boolean);
-    go.href = '#/compare/' + jobs.map(encodeURIComponent).join(',');
+    const jobs = chosen.map((p) => selects.get(p.id).value);
+    if (jobs.every(Boolean)) {
+      go.href = '#/compare/' + jobs.map(encodeURIComponent).join(',');
+      go.removeAttribute('aria-disabled');
+    } else {
+      go.removeAttribute('href');
+      go.setAttribute('aria-disabled', 'true');
+    }
   }
 
   function drawPicks() {
@@ -625,6 +649,7 @@ function multiProfileCompareDock(chosen, onChange = render) {
     picksBox.replaceChildren(...chosen.map((p, i) => {
       const entries = byProfile.get(p.id);
       const sel = h('select', { 'aria-label': `${profileName(p)} 参与对比的作业`, onchange: syncHref },
+        !defaults[p.id] ? h('option', { value: '', selected: true, text: '指定的权威结果暂不可用' }) : null,
         entries.map((e) => h('option', { value: e.run, selected: e.run === defaults[p.id], text: e.label })));
       selects.set(p.id, sel);
       return h('label', { class: 'compare-dock-pick' },
@@ -773,28 +798,28 @@ function attemptStrip(t, href) {
 
 function authoritativePanel(b, groups, showModel) {
   const buckets = new Map();
-  for (const group of groups) {
-    for (const { item } of group.entries) {
-      if (!item.job || item.job.running || item.status === 'running') continue;
-      const key = `${item.suite}\0${item.model || ''}`;
-      if (!buckets.has(key)) {
-        buckets.set(key, {
-          suite: item.suite,
-          suiteName: item.suite_name || item.suite,
-          model: item.model || '',
-          entries: [],
-        });
-      }
-      const list = buckets.get(key).entries;
-      if (!list.some((e) => e.run === item.job.name)) {
-        list.push({
-          run: item.job.name,
-          groupLabel: group.label,
-          tasks: item.tasks?.length || item.job.planned || 0,
-          rate: item.job.summary?.first_pass_rate,
-          authoritative: Boolean(item.authoritative),
-        });
-      }
+  for (const { item, group, job, pinned, authoritative } of profileResults(b, groups)) {
+    if (job && (job.running || (item.run === job.name && ['pending', 'running'].includes(item.status)))) continue;
+    const key = `${item.suite}\0${item.model || ''}`;
+    if (!buckets.has(key)) {
+      buckets.set(key, {
+        suite: item.suite,
+        suiteName: item.suite_name || item.suite,
+        model: item.model || '',
+        entries: [],
+      });
+    }
+    const list = buckets.get(key).entries;
+    const run = job?.name || pinned;
+    if (!list.some((e) => e.run === run)) {
+      list.push({
+        run,
+        groupLabel: group.label,
+        planned: job?.planned,
+        rate: job?.summary?.first_pass_rate,
+        unavailable: !job,
+        authoritative,
+      });
     }
   }
   const relevant = [...buckets.values()].filter((bucket) => bucket.entries.length >= 2 || bucket.entries.some((e) => e.authoritative));
@@ -804,7 +829,8 @@ function authoritativePanel(b, groups, showModel) {
     const optionText = (e) => [
       e.authoritative ? '★ 权威' : null,
       e.groupLabel,
-      e.tasks ? `${e.tasks} 题` : null,
+      e.unavailable ? '结果暂不可用' : null,
+      e.planned ? `${e.planned} trial` : null,
       e.rate !== null && e.rate !== undefined ? `首次满分 ${pct(e.rate)}` : null,
       e.run,
     ].filter(Boolean).join(' · ');
@@ -816,11 +842,12 @@ function authoritativePanel(b, groups, showModel) {
       },
       h('option', { value: '', selected: !pinned, text: '自动（按最新运行合并）' }),
       ...bucket.entries.map((e) => h('option', { value: e.run, selected: e.authoritative, text: optionText(e) })))
-      : (pinned ? h('span', { class: 'tag pos', text: `★ 权威 · ${pinned.groupLabel} · ${pinned.run}` }) : h('span', { class: 'muted', text: '自动（按最新运行合并）' }));
-    const compareRuns = [...bucket.entries].reverse().map((e) => encodeURIComponent(e.run)).join(',');
-    const compareBtn = bucket.entries.length >= 2
-      ? h('a', { class: 'button sm accent', href: `${profileHref(b)}/compare/${compareRuns}`, text: `对比作业 (${bucket.entries.length}) →` })
-      : h('span', { class: 'faint', text: '仅 1 份结果' });
+      : (pinned ? h('span', { class: 'tag pos', text: optionText(pinned) }) : h('span', { class: 'muted', text: '自动（按最新运行合并）' }));
+    const available = bucket.entries.filter((e) => !e.unavailable);
+    const compareRuns = [...available].reverse().map((e) => encodeURIComponent(e.run)).join(',');
+    const compareBtn = available.length >= 2
+      ? h('a', { class: 'button sm accent', href: `${profileHref(b)}/compare/${compareRuns}`, text: `对比作业 (${available.length}) →` })
+      : h('span', { class: 'faint', text: available.length ? '仅 1 份结果' : '暂无结果' });
     return h('tr', {},
       h('td', {}, h('strong', { text: bucket.suiteName }), pinned ? h('span', { class: 'tag pos', style: 'margin-left:6px', text: '已指定权威' }) : null),
       showModel ? h('td', { class: 'mono muted', text: bucket.model || '—' }) : null,
@@ -849,9 +876,9 @@ async function renderProfile(id) {
 
   const suitesPresent = [...new Map(b.tasks.map((t) => [t.suite, t.suite_name || t.suite]))];
   const modelsPresent = [...new Set(b.tasks.map((t) => t.model).filter(Boolean))];
-  const authCount = new Set(b.items.filter((i) => i.authoritative).map((i) => `${i.suite}\0${i.model || ''}`)).size;
+  const authCount = Object.values(b.authoritative || {}).reduce((n, models) => n + Object.keys(models).length, 0);
   const groups = groupedItems(b);
-  const authPanel = authoritativePanel(b, groups, modelsPresent.length > 1);
+  const authPanel = authoritativePanel(b, groups, b.models?.length > 1 || modelsPresent.length > 1);
   const runningItem = b.items.find((i) => i.status === 'running');
   const latestGroup = groups[0];
   const pendingItems = b.items.filter((i) => i.status === 'pending').length;
@@ -984,7 +1011,9 @@ async function renderProfile(id) {
       const itemRow = (item, index) => {
         const j = item.job; const js = j?.summary;
         const href = item.local_run ? '#/run/' + encodeURIComponent(item.run) : j ? '#/job/' + encodeURIComponent(j.name) : null;
-        const canPin = Boolean(b.can_run && j && !j.running && item.status !== 'running');
+        const finishedJob = j && !j.running && !['pending', 'running'].includes(item.status);
+        const canPin = b.can_run && finishedJob && !item.resumed_runs?.length;
+        const pinned = item.authoritative && !item.resumed_runs?.length;
         const authBtn = canPin ? h('button', {
           type: 'button',
           class: item.authoritative ? 'button' : 'button accent',
@@ -994,11 +1023,12 @@ async function renderProfile(id) {
             setAuthoritative(b.id, item.suite, item.model ?? null, item.authoritative ? null : j.name, e.currentTarget);
           },
         }, item.authoritative ? '取消权威' : '设为权威') : null;
-        return h('tr', { class: [href ? 'link' : null, item.authoritative ? 'ours' : null].filter(Boolean).join(' ') || null, onclick: href ? () => { location.hash = href; } : null },
+        return h('tr', { class: [href ? 'link' : null, pinned ? 'ours' : null].filter(Boolean).join(' ') || null, onclick: href ? () => { location.hash = href; } : null },
           h('td', {}, href ? link(href, item.suite_name || item.suite) : h('span', { text: item.suite_name || item.suite }),
-            item.authoritative ? h('span', { class: 'tag pos', style: 'margin-left:6px', text: '权威' }) : null,
+            pinned ? h('span', { class: 'tag pos', style: 'margin-left:6px', text: '权威' }) : null,
             h('span', { class: 'sub', text: [item.category_name, `${(item.tasks || []).length} 道题`,
               item.concurrency ? `并发 ${item.concurrency}` : null,
+              item.resume_tasks_count && ['pending', 'running'].includes(item.status) ? `继续剩余 ${item.resume_tasks_count} 道题` : null,
               item.auto_rerun ? `自动重跑无效的题 第 ${item.auto_rerun} 轮` : null,
               skippedFeatures(b, item).length ? `本次未开启 ${skippedFeatures(b, item).join(', ')}` : null].filter(Boolean).join(' · ') })),
           h('td', { text: item.model || '—' }),
@@ -1009,7 +1039,7 @@ async function renderProfile(id) {
           h('td', { class: 'num', text: js ? pct(js.first_pass_rate) : '—' }),
           h('td', { class: 'num', text: js ? compact(js.total_tokens) : '—' }),
           h('td', { class: 'num', text: j ? dur(j.wall_s) : '—' }),
-          b.can_run ? h('td', { class: 'pinned' }, h('div', { class: 'row-actions' }, authBtn, itemActions(b, index), j && !j.running && item.status !== 'running' ? h('button', { class: 'button', onclick: (e) => { e.stopPropagation(); deleteJob(j, e.currentTarget); } }, '删除结果') : null)) : null);
+          b.can_run ? h('td', { class: 'pinned' }, h('div', { class: 'row-actions' }, authBtn, itemActions(b, index), finishedJob ? h('button', { class: 'button', onclick: (e) => { e.stopPropagation(); deleteJob(j, e.currentTarget); } }, '删除结果') : null)) : null);
       };
       const itemHeads = ['评测集', '模型', '状态', '完成', '结局分布', '首次满分率', '总 Token', '用时', ...(b.can_run ? ['操作'] : [])];
       const itemTable = (rows, empty) => h('div', { class: 'table-scroll' }, h('table', {},
@@ -2212,7 +2242,7 @@ async function renderCompare(names, profileId) {
         ? h('td', { class: 'num' }, h('button', {
           type: 'button',
           class: j.authoritative ? 'button sm' : 'button sm accent',
-          onclick: (e) => setAuthoritative(j.profile, j.suite, j.profile_item_model ?? j.model ?? null, j.authoritative ? null : j.name, e.currentTarget),
+          onclick: (e) => setAuthoritative(j.profile, j.suite, 'profile_item_model' in j ? j.profile_item_model : j.model, j.authoritative ? null : j.name, e.currentTarget),
         }, j.authoritative ? '取消权威' : '设为权威'))
         : (canOverride ? h('td', { class: 'num' }, dash()) : null);
       return h('tr', { class: !isBase && i === jobs.length - 1 ? 'ours' : null },

@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from scripts.eval.harbor.store import ingest
 from scripts.eval.harbor.store.backend import Store
 from scripts.eval.harbor.bench import data
+from scripts.eval.harbor.bench.profiles import forget_profile_run
 
 HIDDEN_WORKER_JOBS = ".hidden-worker-jobs"
 
@@ -233,24 +234,7 @@ class StoreLibrary:
                                     (str(jobs_dir / ingest.PROFILES_DIR),))
                 for profile, record_json in profiles:
                     record = json.loads(record_json)
-                    items = [item for item in record.get("items") or [] if item.get("run") == job]
-                    for item in items:
-                        item["run"] = None
-                    changed = bool(items)
-                    auth = record.get("authoritative")
-                    if isinstance(auth, dict):
-                        for suite in list(auth):
-                            per_model = auth.get(suite)
-                            if not isinstance(per_model, dict):
-                                continue
-                            for model_key in [k for k, v in per_model.items() if v == job]:
-                                per_model.pop(model_key, None)
-                                changed = True
-                            if not per_model:
-                                auth.pop(suite, None)
-                        if not auth:
-                            record.pop("authoritative", None)
-                    if changed:
+                    if forget_profile_run(record, job):
                         tx.execute("UPDATE profiles SET record_json = ? WHERE id = ?", (ingest._json(record), profile))
 
     def _owned_sources(self, owners, label: str):

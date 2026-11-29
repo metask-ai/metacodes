@@ -16,10 +16,13 @@ from scripts.eval.harbor import suites
 from scripts.eval.harbor.suites import leaderboards
 from scripts.eval.harbor.bench import builds, data, executors, monitor, prices, results
 from scripts.eval.harbor.bench.profiles import (
+    ITEM_DONE,
     PROFILE_ACTIVE,
     ProfileManager,
     authoritative_map,
-    prune_authoritative,
+    current_runs,
+    forget_profile_run,
+    item_runs,
     public as public_profile,
     runs_of,
     submission_labels,
@@ -176,61 +179,94 @@ def task_group(task, rows, item, job):
     return group
 
 
-def _item_tasks(view):
+def _run_order_key(item, name, item_pos, run_pos, views):
+    seqs = item.get("run_seqs")
+    if isinstance(seqs, dict) and type(seqs.get(name)) is int:
+        return (1, seqs[name], item_pos, run_pos)
+    started = (views.get(name) or {}).get("started_at") or ""
+    return (0, started, item_pos, run_pos)
+
+
+def _merge_run(item, name, is_last, views, latest, history=None, pinned=None):
+    view = views.get(name)
+    if view is None:
+        return
+    resumed = set(item.get("resumed_runs") or ())
+    statuses = item.get("run_statuses") or {}
+    recorded = item["status"] if is_last else statuses.get(name)
+    stopped = (recorded in ("cancelled", "interrupted", "failed", "skipped")
+               or view.get("execution_status") in ("cancelled", "interrupted", "failed")
+               or (not is_last and name in resumed))
     by_task = {}
     for row in view.get("rows") or []:
         by_task.setdefault(row["task"], []).append(row)
     by_task.update(view.get("task_summaries") or {})
-    return by_task
-
-
-def _active_authoritative(record, views):
-    auth = authoritative_map(record)
-    active = {}
-    for (suite, model_key), run in auth.items():
-        if run not in views:
+    for task, rows in by_task.items():
+        key = (item["suite"], item.get("model"), task)
+        if pinned is not None and name != pinned:
+            previous = history.setdefault(key, [])
+            if name not in previous:
+                previous.append(name)
             continue
-        chosen = next((item for item in reversed(record.get("items") or [])
-                       if item.get("suite") == suite and (item.get("model") or "") == model_key
-                       and item.get("run") == run), None)
-        if chosen is not None:
-            active[(suite, model_key)] = (chosen, run)
-    return active
+        invalid = rows["counts"]["invalid"] == rows["trials"] if isinstance(rows, dict) else all(
+            row["status"] == "invalid" for row in rows)
+        if key in latest and stopped and invalid:
+            continue
+        if key in latest and history is not None:
+            history.setdefault(key, []).append(latest[key][1])
+        latest[key] = (item, view["name"], rows)
+
+
+def _merge_item_runs(item, names, views, latest, history=None):
+    for index, name in enumerate(names):
+        is_last = index == len(names) - 1 and name == item.get("run")
+        _merge_run(item, name, is_last, views, latest, history)
+
+
+def _item_job(item, views):
+    names = current_runs(item)
+    active_views = [views[name] for name in names if name in views]
+    if not active_views:
+        return None
+    if not item.get("resumed_runs") and len(active_views) == 1:
+        view = active_views[0]
+        job = {k: view.get(k) for k in ("name", "planned", "running", "wall_s", "started_at",
+                                        "finished_at", "dataset", "execution_status")}
+        job["summary"] = {k: v for k, v in view["summary"].items() if k != "ttft_samples_ms"}
+        return job
+    merged = {}
+    _merge_item_runs(item, names, views, merged)
+    summary = group_summary({key: group for key, (_, _, group) in merged.items()})
+    summary = {k: v for k, v in summary.items() if k not in ("ttft_samples_ms", "ttft_histogram")}
+    last = active_views[-1]
+    wall_values = [v["wall_s"] for v in active_views if v.get("wall_s") is not None]
+    planned = len(item.get("tasks") or []) * int(item.get("attempts") or 1)
+    active = item["status"] in ("pending", "running")
+    return {
+        "name": last["name"],
+        "planned": planned or last.get("planned"),
+        "running": any(v.get("running") for v in active_views),
+        "wall_s": sum(wall_values) if wall_values else None,
+        "started_at": active_views[0].get("started_at"),
+        "finished_at": None if active else last.get("finished_at"),
+        "dataset": last.get("dataset"),
+        "execution_status": None if active else last.get("execution_status"),
+        "summary": summary,
+    }
 
 
 def latest_results(record, views):
-    active_auth = _active_authoritative(record, views)
+    auth = authoritative_map(record)
+    entries = []
+    for item_pos, item in enumerate(record.get("items") or []):
+        names = item_runs(item)
+        for run_pos, name in enumerate(names):
+            is_last = run_pos == len(names) - 1 and name == item.get("run")
+            entries.append((_run_order_key(item, name, item_pos, run_pos, views), item, name, is_last))
+    entries.sort(key=lambda entry: entry[0])
     latest, history = {}, {}
-    for (suite, _model_key), (chosen, run) in active_auth.items():
-        view = views[run]
-        for task, rows in _item_tasks(view).items():
-            latest[(suite, chosen.get("model"), task)] = (chosen, view["name"], rows)
-    for item in record.get("items") or []:
-        view = views.get(item.get("run")) if item.get("run") else None
-        if view is None:
-            continue
-        suite_model = (item["suite"], item.get("model") or "")
-        by_task = _item_tasks(view)
-        if suite_model in active_auth:
-            if view["name"] == active_auth[suite_model][1]:
-                continue
-            for task in by_task:
-                key = (item["suite"], item.get("model"), task)
-                if key in latest:
-                    prev = history.setdefault(key, [])
-                    if view["name"] not in prev:
-                        prev.append(view["name"])
-            continue
-        stopped = item["status"] in ("cancelled", "interrupted", "failed")
-        for task, rows in by_task.items():
-            key = (item["suite"], item.get("model"), task)
-            invalid = rows["counts"]["invalid"] == rows["trials"] if isinstance(rows, dict) else all(
-                row["status"] == "invalid" for row in rows)
-            if key in latest and stopped and invalid:
-                continue
-            if key in latest:
-                history.setdefault(key, []).append(latest[key][1])
-            latest[key] = (item, view["name"], rows)
+    for _, item, name, is_last in entries:
+        _merge_run(item, name, is_last, views, latest, history, auth.get((item["suite"], item.get("model") or "")))
     return latest, history
 
 
@@ -248,8 +284,7 @@ def _profile_lookup(records):
         }
         by_id[pub["id"]] = meta
         for item in pub.get("items") or []:
-            run = item.get("run")
-            if run:
+            for run in item_runs(item):
                 by_job[run] = {
                     **meta,
                     "submission": item.get("submission"),
@@ -489,23 +524,24 @@ class Workbench:
         if isinstance(judge, dict) and isinstance(judge.get("model"), str):
             # Which LLM judge scored the run (model id and route, no secret).
             view["judge"] = {"model": judge["model"], "via": judge.get("via")}
-        if run and run["status"] in {"failed", "cancelled", "interrupted"} and view["running"]:
-            # Harbor may be interrupted before it writes a final result.
-            # Preserve those files, and display the durable worker outcome.
-            view["running"] = False
+        if run and run["status"] in {"failed", "cancelled", "interrupted"}:
             view["execution_status"] = run["status"]
-            for row in view.get("rows", []):
-                if row["status"] == "running":
-                    row.update(status="invalid", cause="execution: " + run["status"])
-            if "rows" in view:
-                view["summary"] = data.summarize(view["rows"])
-            else:
-                view["summary"] = results.stopped_summary(view["summary"])
-                view["task_summaries"] = {t: results.stopped_summary(g) for t, g in view["task_summaries"].items()}
-            started, finished = data.parse_time(view.get("started_at")), data.parse_time(run.get("finished_at"))
-            if finished:
-                view["finished_at"] = finished.isoformat()
-                view["wall_s"] = (finished - started).total_seconds() if started else None
+            if view["running"]:
+                # Harbor may be interrupted before it writes a final result.
+                # Preserve those files, and display the durable worker outcome.
+                view["running"] = False
+                for row in view.get("rows", []):
+                    if row["status"] == "running":
+                        row.update(status="invalid", cause="execution: " + run["status"])
+                if "rows" in view:
+                    view["summary"] = data.summarize(view["rows"])
+                else:
+                    view["summary"] = results.stopped_summary(view["summary"])
+                    view["task_summaries"] = {t: results.stopped_summary(g) for t, g in view["task_summaries"].items()}
+                started, finished = data.parse_time(view.get("started_at")), data.parse_time(run.get("finished_at"))
+                if finished:
+                    view["finished_at"] = finished.isoformat()
+                    view["wall_s"] = (finished - started).total_seconds() if started else None
         view["profile"] = (run or {}).get("profile")
         view["metacodes"] = (run or {}).get("metacodes")
         if price != prices.RECORDED:
@@ -524,28 +560,32 @@ class Workbench:
         return sorted(found.values(), key=lambda r: r.get("created_at") or "", reverse=True)
 
     def profile_summary(self, record, views) -> Dict[str, Any]:
-        """A profile's card: its record, each queued dataset's job, and the
-        summary of every task's latest result. `views` carry their rows."""
         value = public_profile(record)
         done, planned = 0, 0
         for item in value["items"]:
-            view = views.get(item.get("run")) if item.get("run") else None
+            job = _item_job(item, views)
+            if item.get("resumed_runs") or item.get("previous_runs"):
+                item["result_jobs"] = [
+                    {**{k: view.get(k) for k in ("name", "planned", "running", "started_at")},
+                     "summary": {"first_pass_rate": view["summary"].get("first_pass_rate")}}
+                    for name in item_runs(item) if (view := views.get(name)) is not None
+                ]
             waiting = item["status"] in ("pending", "running")
             if waiting:
                 planned += len(item.get("tasks") or []) * int(item.get("attempts") or 1)
-            if view is not None:
+            if job is not None:
                 if waiting:
-                    done += view["summary"]["trials"] - view["summary"]["counts"]["running"]
-                item["job"] = {k: view.get(k) for k in ("name", "planned", "running", "wall_s", "started_at",
-                                                        "finished_at", "dataset", "execution_status")}
-                item["job"]["summary"] = {k: v for k, v in view["summary"].items() if k != "ttft_samples_ms"}
+                    done += job["summary"]["trials"] - job["summary"]["counts"]["running"]
+                item["job"] = job
         latest, _ = latest_results(record, views)
         value["summary"] = group_summary({key: group for key, (_, _, group) in latest.items()})
         value["by_model"], value["common_tasks"] = model_comparison(latest)
         value["progress"] = {"done": done, "planned": planned} if planned else None
         value["models"] = sorted({i.get("model") for i in value["items"] if i.get("model")})
         value["suites"] = sorted({i["suite"] for i in value["items"]})
-        value["last_run_at"] = max((i.get("started_at") or "" for i in value["items"]), default="") or None
+        run_starts = [views[n].get("started_at") or "" for item in record.get("items") or []
+                      for n in item_runs(item) if n in views]
+        value["last_run_at"] = max([*(i.get("started_at") or "" for i in value["items"]), *run_starts], default="") or None
         return value
 
     def _profile_costs_by_schedule(self, record, base_views, receipts, openrouter_models):
@@ -636,11 +676,10 @@ class Workbench:
         ]
         records = self.profile_records()
         by_id, by_job = _profile_lookup(records)
-        view_names = {view["name"] for view in base_views}
         auth_runs = {}
         for record in records:
             for (auth_suite, model_key), run in authoritative_map(record).items():
-                if auth_suite == suite_id and run in view_names:
+                if auth_suite == suite_id:
                     auth_runs[(record["id"], model_key)] = run
         filtered_views = []
         for view in base_views:
@@ -801,15 +840,17 @@ class Workbench:
         openrouter_models = self._openrouter_models()
         base_full = {}
         for item in record["items"]:
-            view = self.job_view(item["run"], runs=receipts, price=prices.RECORDED) if item.get("run") else None
-            if view is not None:
-                base_full[view["name"]] = view
+            for run_name in item_runs(item):
+                if run_name not in base_full:
+                    view = self.job_view(run_name, runs=receipts, price=prices.RECORDED)
+                    if view is not None:
+                        base_full[view["name"]] = view
         full = {
             name: _reprice_view(view, receipts.get(name), schedule, openrouter_models)
             for name, view in base_full.items()
         }
         value = self.profile_summary(record, full)
-        active_auth = _active_authoritative(record, full)
+        auth = authoritative_map(record)
         value["pricing"] = {
             "schedule": schedule,
             "label": prices.SCHEDULE_LABELS[schedule],
@@ -821,12 +862,12 @@ class Workbench:
         tasks = [{**task_group(task, rows, item, job),
                   "submission": item.get("submission"),
                   "submission_label": labels.get(item.get("submission")),
-                  "authoritative": (item["suite"], item.get("model") or "") in active_auth,
+                  "authoritative": (item["suite"], item.get("model") or "") in auth,
                   "history": history.get(key, [])}
                  for key, (item, job, rows) in latest.items() for task in [key[2]]]
         for item in value["items"]:
             item["local_run"] = item.get("run") in local_names
-            if (item["suite"], item.get("model") or "") in active_auth:
+            if (item["suite"], item.get("model") or "") in auth:
                 continue
             if item["status"] in ("pending", "running") and item.get("run") not in full:
                 tasks += [{"task": t, "job": None, "suite": item["suite"], "suite_name": item.get("suite_name"),
@@ -873,10 +914,30 @@ class Workbench:
             raise ValueError(READ_ONLY)
         return self.profiles.submission_action(profile, submission, action)
 
+    def _unfinished_tasks(self, item):
+        tasks = list(item.get("tasks") or [])
+        attempts = int(item.get("attempts") or 1)
+        names = current_runs(item)
+        if not names:
+            return tasks
+        self.library.maybe_sync()
+        runs = self.runs()
+        views = {}
+        for name in names:
+            view = self.job_view(name, runs=runs, aggregate=True)
+            if view is not None:
+                views[name] = view
+        latest = {}
+        _merge_item_runs(item, names, views, latest)
+        finished = {}
+        for (_, _, task), (_, _, rows) in latest.items():
+            if isinstance(rows, dict):
+                finished[task] = rows.get("valid", 0)
+            else:
+                finished[task] = sum(1 for row in rows if row["status"] not in ("running", "invalid"))
+        return [t for t in tasks if finished.get(t, 0) < attempts]
+
     def profile_item(self, profile, index, action) -> Dict[str, Any]:
-        """Act on one queued dataset: `cancel` a waiting one, `stop` the running
-        one, `resume` a stopped one with the tasks it has not finished, `run`
-        an ended one again with all its tasks."""
         if not self.manager:
             raise ValueError(READ_ONLY)
         if action == "cancel":
@@ -886,15 +947,10 @@ class Workbench:
         if action not in ("resume", "run"):
             raise ValueError("action 只能是 cancel、stop、resume 或 run")
         _, item = self.profiles.record_item(profile, index)
-        tasks = item.get("tasks") or []
-        if action == "resume":
-            view = self.job_view(item["run"]) if item.get("run") else None
-            finished = {}
-            for row in view["rows"] if view else []:
-                if row["status"] not in ("running", "invalid"):
-                    finished[row["task"]] = finished.get(row["task"], 0) + 1
-            tasks = [t for t in tasks if finished.get(t, 0) < (item.get("attempts") or 1)]
-        return self.profiles.requeue_item(profile, index, tasks)
+        if item["status"] not in ITEM_DONE:
+            raise ValueError("这个评测集还在等待或运行")
+        tasks = self._unfinished_tasks(item) if action == "resume" else list(item.get("tasks") or [])
+        return self.profiles.requeue_item(profile, index, tasks, resume=action == "resume")
 
     def set_profile_concurrency(self, profile, concurrency) -> Dict[str, Any]:
         if not self.manager:
@@ -969,11 +1025,7 @@ class Workbench:
 
     def _forget_run(self, name, worker_jobs) -> None:
         for record in self.profiles.records():
-            items = [item for item in record["items"] if item.get("run") == name]
-            for item in items:
-                item["run"] = None
-            pruned = prune_authoritative(record)
-            if items or pruned:
+            if forget_profile_run(record, name):
                 self.profiles.save(record)
         self._remove_run_files([name], worker_jobs)
 

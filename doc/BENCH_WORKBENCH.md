@@ -1454,8 +1454,12 @@ its original evaluations together (`POST /api/profile/submission` with `id`,
 `submission` and `action` of `cancel`, `run` or `delete`). Deleting an ended submission removes
 its evaluations and retries from the profile and preserves stored run results.
 Item controls use the evaluation’s returned `index` across deletions. Rerunning a whole job
-creates a new job on its recorded executor. A single evaluation retry and an
-automatic retry stay in the original job. For older records, the workbench
+creates a new job on its recorded executor. Resuming (`resume`) or rerunning (`run`) an ended
+evaluation updates that evaluation row in place in its original job rather than appending a new
+row: `resume` keeps the earlier run's finished tasks on that row and runs only the unfinished
+ones, while `run` resets the row to run all of its tasks again while keeping prior runs in task
+history. The row keeps its index and original job, and waits behind datasets already queued.
+Automatic invalid-task retries stay in the original job. For older records, the workbench
 groups evaluations by their original queue timestamp and assigns automatic
 retries to their source submission when the recorded history identifies it.
 
@@ -1505,7 +1509,10 @@ panel, job queue rows, or same-profile 作业对比台). While an authoritative 
 set for `(suite, model)`, the profile's summary metrics, overview card, task
 list, model comparison, cross-profile comparison default and public leaderboard
 all use that run's results exclusively; other runs of the same suite stay
-available for job-to-job comparison and task history. Deleting that run or its
+available for job-to-job comparison and task history. An in-place rerun or
+resume keeps the selection on the original run. If its results have not been
+imported, that suite and model contributes no results until the data arrives
+or the selection is changed or cleared. Deleting that run or its
 submission clears the authoritative selection automatically. 创建作业 and 重跑无效的题 use one model: the
 page's model filter, else the last run's. The profile page's 创建作业 opens the launch
 page on that profile with its datasets, tasks and last parameters, and

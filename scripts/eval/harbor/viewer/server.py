@@ -312,6 +312,9 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         # bind can stall on DNS before the CLI's readiness deadline, even
         # though this service only needs the configured address and port.
         socketserver.TCPServer.server_bind(self)
+        # Bound accept() so an aborted connection between select() and accept()
+        # on Linux cannot block serve_forever() / shutdown() indefinitely.
+        self.socket.settimeout(0.5)
         self.server_name, self.server_port = self.server_address[:2]
 
 
