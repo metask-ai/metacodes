@@ -216,6 +216,8 @@ pub const Config = struct {
     teammate_parent_session: []const u8 = "",
     teammate_lease_id: []const u8 = "",
     teammate_cwd: []const u8 = "",
+    teammate_key_fd: ?c_int = null,
+    teammate_key_route: ?[]const u8 = null,
     /// SW6:lead 用 `--teammate-mode process` 让 Task(name) spawn 进程外 teammate(fork+exec +
     /// worktree 隔离)而非进程内线程。默认 false(进程内,SW1)。
     teammate_out_of_process: bool = false,
@@ -422,6 +424,7 @@ pub const Config = struct {
     /// the user-supplied alias — a second lookup that failed would fall back to
     /// the Metask credential path and leak a credential across providers.
     resolved_provider_id: ?[]const u8 = null,
+    resolved_channel_id: ?@import("provider/ids.zig").Slug = null,
     /// Provider-declared authentication for the resolved route. Null keeps the
     /// historical `authorization: Bearer <key>` transport behaviour.
     auth_scheme: ?@import("provider/credential.zig").AuthScheme = null,

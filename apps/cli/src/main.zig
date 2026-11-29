@@ -23,6 +23,7 @@ const provider_oauth_mod = @import("metacodes-internal").provider.oauth;
 const provider_ids_mod = @import("metacodes-internal").provider.ids;
 const version_info = @import("metacodes-internal").version_info;
 const invocation = @import("app/invocation.zig");
+const teammate_route_mod = @import("app/teammate_route.zig");
 pub const doctor = @import("metacodes-internal").core.doctor; // pub: component tests build the report by hand
 pub const app_state_env = @import("app/state_env.zig"); // pub: component tests read the template and the parser
 const state_env_mod = app_state_env;
@@ -881,6 +882,30 @@ pub fn storedDefaultOn(
     return if (providerSignInStored(arena, config.state_root, profile)) .{ .usable = usable } else .{ .lacks_credential = label };
 }
 
+pub fn baseUrlFollowsFlag(final: ?[]const u8, flag: ?[]const u8) bool {
+    const url = final orelse return false;
+    const base = metaskEndpointBase(flag orelse return false);
+    if (base.len == 0 or !std.mem.startsWith(u8, url, base)) return false;
+    return url.len == base.len or url[base.len] == '/';
+}
+
+test "baseUrlFollowsFlag: an endpoint built from --base-url follows it, another provider's endpoint does not" {
+    try std.testing.expect(baseUrlFollowsFlag("https://relay.example/v1", "https://relay.example/v1"));
+    try std.testing.expect(baseUrlFollowsFlag("https://relay.example/v1/messages", "https://relay.example/v1/"));
+    try std.testing.expect(baseUrlFollowsFlag("https://relay.example", "https://relay.example/v1/messages"));
+    try std.testing.expect(!baseUrlFollowsFlag("https://api.provider-p.example/v1/messages", "https://relay.example"));
+    try std.testing.expect(!baseUrlFollowsFlag("https://relay.example.evil/v1", "https://relay.example"));
+    try std.testing.expect(!baseUrlFollowsFlag(null, "https://relay.example"));
+    try std.testing.expect(!baseUrlFollowsFlag("https://relay.example", null));
+}
+
+fn keepRuntimeKeyFdFromChildren() void {
+    const raw = std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) orelse return;
+    const fd = std.fmt.parseInt(pfs.Fd, std.mem.span(raw), 10) catch return;
+    if (fd < 3) return;
+    pfs.makeCloseOnExec(fd) catch {};
+}
+
 fn storedPin(arena: std.mem.Allocator, target: provider_selection.SelectionTarget) ![]const u8 {
     return switch (target) {
         .pinned_offer => |pin| std.fmt.allocPrint(arena, "offer {s}", .{&pin.offer_id.render()}),
@@ -1095,6 +1120,19 @@ fn metaskEndpointBase(endpoint: []const u8) []const u8 {
     return url;
 }
 
+fn applyMetaskWire(config: *types.Config, allocator: std.mem.Allocator) !void {
+    const name = config.provider_profile orelse return;
+    if (!std.ascii.eqlIgnoreCase(name, "metask") or !config.openai_protocol_explicit) return;
+    const current = config.base_url orelse {
+        std.debug.print("error: Metask gateway route has no endpoint; run `{s} login --provider metask`\n", .{invokedCommand(allocator)});
+        std.process.exit(2);
+    };
+    const origin = app_mod.MetaskKeyRoute.gatewayOriginOf(current) orelse current;
+    config.base_url = try std.fmt.allocPrint(allocator, "{s}/v1/chat/completions", .{origin});
+    allocator.free(current);
+    config.provider_kind = .openai;
+}
+
 fn startupMetaskGateway(allocator: std.mem.Allocator, session: *const provider_oauth_mod.Session) !?[]const u8 {
     const stored = if (session.tokens) |tokens| tokens.gateway_url orelse "" else null;
     return metask_oauth_mod.modelGateway(stored) catch |err| {
@@ -1202,7 +1240,7 @@ fn nonEmptyEnv(name: [*:0]const u8) ?[]const u8 {
     return if (value.len == 0) null else value;
 }
 
-fn applyStartupOutcome(
+pub fn applyStartupOutcome(
     config: *types.Config,
     allocator: std.mem.Allocator,
     outcome: provider_startup.Outcome,
@@ -1229,6 +1267,7 @@ fn applyStartupOutcome(
             const rendered = route.offer_id.render();
             config.selected_offer_id = allocator.dupe(u8, &rendered) catch null;
             config.resolved_provider_id = allocator.dupe(u8, route.provider_id.slice()) catch null;
+            config.resolved_channel_id = route.channel_id;
             // A stored selection names no provider on the command line, so the
             // credential scope has to come from the route itself. Without this
             // the session would fall back to the Metask credential path for a
@@ -1393,6 +1432,7 @@ pub fn main(init: std.process.Init) !void {
         printHelp();
         std.process.exit(0);
     }
+    keepRuntimeKeyFdFromChildren();
     started_as = firstArgument(init, allocator);
 
     // `--state-dir` as argv[1] is a global option: it precedes, and applies
@@ -1468,6 +1508,30 @@ pub fn main(init: std.process.Init) !void {
             };
         }
     }
+    var teammate_key: ?[]u8 = null;
+    defer if (teammate_key) |key| std.crypto.secureZero(u8, key);
+    if ((config.teammate_key_fd != null) != (config.teammate_key_route != null)) {
+        std.debug.print("error: a teammate key requires its descriptor and route together\n", .{});
+        std.process.exit(2);
+    }
+    if (config.teammate_key_fd) |fd| {
+        if (config.teammate_name.len == 0) {
+            std.debug.print("error: --teammate-key-fd is only for a teammate process\n", .{});
+            std.process.exit(2);
+        }
+        if (config.api_key != null or std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null) {
+            std.debug.print("error: --teammate-key-fd cannot be combined with --api-key or METACODES_API_KEY_FD\n", .{});
+            std.process.exit(2);
+        }
+        teammate_key = teammate_route_mod.takeHandedKey(allocator, fd) catch |err| {
+            std.debug.print("error: the key handed on --teammate-key-fd cannot be used: {s}\n", .{@errorName(err)});
+            std.process.exit(2);
+        };
+        if (config.provider_profile == null or config.provider_channel == null) {
+            std.debug.print("error: a teammate key requires a named provider and channel\n", .{});
+            std.process.exit(2);
+        }
+    }
 
     if (config.show_version) {
         // `--json` is the headless output flag; with `--version` it selects the
@@ -1517,6 +1581,7 @@ pub fn main(init: std.process.Init) !void {
     log.initFromEnv();
     if (config.verbose) log.enableVerbose();
 
+    const command_line_base_url = config.base_url;
     // --- env fallback:base_url / record_dir(CLI flag 优先,env 兜底)---
     if (config.base_url == null) {
         if (std.c.getenv("METACODES_BASE_URL")) |c| config.base_url = std.mem.span(c);
@@ -1593,7 +1658,7 @@ pub fn main(init: std.process.Init) !void {
     const local_metask_key = localSignInKey(allocator, &local_config, &preset_facts);
     const startup_facts = startupFacts(allocator, config, &local_config, local_metask_key, &preset_facts);
     const startup_decision = startup_order.decide(startup_facts);
-    const metask_legacy_requested = startup_facts.metask_key_requested;
+    const metask_legacy_requested = startup_facts.metask_key_requested or teammate_key != null;
     // Level 4 (#485): a stored default counts only while its provider has a
     // credential; one that lacks it is passed over for the levels below, and
     // the start says so once (`skipped_default_notice`).
@@ -1706,6 +1771,16 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
 
+    if (teammate_key) |key| {
+        try applyMetaskWire(&config, allocator);
+        const actual = teammate_route_mod.startupKeyRoute(&config);
+        if (actual == null or !std.mem.eql(u8, &actual.?, config.teammate_key_route.?)) {
+            std.debug.print("error: the teammate route differs from the route that owns its key\n", .{});
+            std.process.exit(2);
+        }
+        config.api_key = key;
+    }
+
     // --- 预置应答队列(Stage 3):--answers-file 优先,METACODES_ANSWERS env 兜底 ---
     if (config.answers_file) |p| {
         answer_queue.loadFromFile(allocator, p) catch |e|
@@ -1753,6 +1828,9 @@ pub fn main(init: std.process.Init) !void {
     // session authoritative even if that ambient alias is present.
     const metask_legacy_explicit = metask_legacy_requested;
     var provider_secret: ?[]u8 = null;
+    var start_key_from_flag = false;
+    var runtime_fd_credential: ?auth.ResolvedCredential = null;
+    defer if (runtime_fd_credential) |*credential| credential.deinit(allocator);
     var metask_oauth_selected = false;
     // Same handling as `ResolvedCredential.deinit`: zero the bytes before
     // returning them to the allocator so key material does not linger in freed
@@ -1774,8 +1852,9 @@ pub fn main(init: std.process.Init) !void {
         .unreadable = preset_facts.unreadable,
     } } else null;
     const resolves_credential = !introspection_only and unbound == null;
+    const runtime_key_named = startup_decision == .named and std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null;
     if (resolves_credential and metask_scope and config.provider_profile != null and
-        std.ascii.eqlIgnoreCase(config.provider_profile.?, "metask") and !metask_legacy_explicit)
+        std.ascii.eqlIgnoreCase(config.provider_profile.?, "metask") and !metask_legacy_explicit and !runtime_key_named)
     {
         var browser_key = false;
         const session = try loadStartupMetask(&startup_metask, init.gpa, config.state_root);
@@ -1811,15 +1890,25 @@ pub fn main(init: std.process.Init) !void {
         metask_oauth_selected = provider_secret != null and !browser_key;
         if (metask_oauth_selected) config.metask_session_gateway = try allocator.dupe(u8, session.tokens.?.gateway_url orelse "");
     } else if (resolves_credential and metask_scope and metask_legacy_explicit) {
-        provider_secret = resolveProviderScopedSecret(allocator, config, "metask") catch |err| return err;
+        const scoped = resolveProviderScopedCredential(allocator, config, "metask") catch |err| return err;
+        provider_secret = scoped.secret;
+        start_key_from_flag = scoped.origin == .flag;
     } else if (resolves_credential and !metask_scope) {
         // Level 1 (and 2 to 4 and 6, which name their provider the same way): a
         // provider without a key opens the TUI unbound, naming the key it
         // needs (#485, 第十节第 3 条); `-p` and the rest stop with its help.
         const report: CredentialReport = if (may_open_unbound) .quiet else .print_help;
+        if (runtime_key_named) {
+            runtime_fd_credential = auth.resolveRuntimeCredential(allocator, config.state_root, config.api_key, config.auth_precedence) catch |err| {
+                std.debug.print("error: the key passed on METACODES_API_KEY_FD cannot be used: {s}\n", .{@errorName(err)});
+                return err;
+            };
+            config.api_key = runtime_fd_credential.?.bearer_token;
+        }
         if (resolveProviderScopedCredentialReporting(allocator, config, config.provider_profile.?, report)) |scoped| {
             provider_secret = scoped.secret;
             credential_origin = scoped.origin;
+            start_key_from_flag = scoped.origin == .flag;
         } else |err| {
             if (!may_open_unbound or err != error.MissingCredentials) {
                 // Any other refusal (conflicting variables) still stops the
@@ -1842,16 +1931,7 @@ pub fn main(init: std.process.Init) !void {
     // asks for the OpenAI Chat wire, switch the transport to the authenticated
     // catalog's chat endpoint; App.init will then construct OpenAIClient and
     // catalog ingestion below can pin the dynamic OpenAI offer.
-    if (config.provider_profile) |profile_name| if (std.ascii.eqlIgnoreCase(profile_name, "metask") and config.openai_protocol_explicit) {
-        const current = config.base_url orelse {
-            std.debug.print("error: Metask gateway route has no endpoint; run `{s} login --provider metask`\n", .{invokedCommand(allocator)});
-            std.process.exit(2);
-        };
-        const origin = app_mod.MetaskKeyRoute.gatewayOriginOf(current) orelse current;
-        config.base_url = try std.fmt.allocPrint(allocator, "{s}/v1/chat/completions", .{origin});
-        allocator.free(current);
-        config.provider_kind = .openai;
-    };
+    if (teammate_key == null) try applyMetaskWire(&config, allocator);
 
     // Level 7 of the startup order (#484): with no credential at all, the
     // interactive TUI opens unbound — no model, nothing sent, a reminder of
@@ -1872,6 +1952,7 @@ pub fn main(init: std.process.Init) !void {
         };
     }
     defer if (resolved_credential) |*credential| credential.deinit(allocator);
+    if (resolved_credential) |credential| start_key_from_flag = credential.source == .cli_api_key or credential.source == .fd_api_key;
     config.metask_oauth_selected = metask_oauth_selected;
 
     // The stored Metask login carries a Metask model and reasoning effort;
@@ -1976,6 +2057,8 @@ pub fn main(init: std.process.Init) !void {
         .local_route = local_route,
         .startup_notice = startup_notice,
         .command_name = invokedCommand(allocator),
+        .command_line_base_url = if (baseUrlFollowsFlag(config.base_url, command_line_base_url)) command_line_base_url else null,
+        .handed_key = if (start_key_from_flag and unbound == null) api_key else null,
     };
     if (interactive_tui) {
         const variant = app_mod.resolveInteractiveTerminal(allocator, config.no_theme, config.state_root);
@@ -5447,6 +5530,21 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             if (args.next()) |v| config.teammate_lease_id = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--teammate-cwd")) {
             if (args.next()) |v| config.teammate_cwd = allocator.dupe(u8, v) catch v;
+        } else if (std.mem.eql(u8, arg, "--teammate-key-fd")) {
+            const v = args.next() orelse {
+                setParseError(config, allocator, "missing value for --teammate-key-fd", .{});
+                return;
+            };
+            config.teammate_key_fd = std.fmt.parseInt(c_int, v, 10) catch {
+                setParseError(config, allocator, "invalid value '{s}' for --teammate-key-fd", .{v});
+                return;
+            };
+        } else if (std.mem.eql(u8, arg, "--teammate-key-route")) {
+            const v = args.next() orelse {
+                setParseError(config, allocator, "missing value for --teammate-key-route", .{});
+                return;
+            };
+            config.teammate_key_route = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--teammate-mode")) {
             const v = args.next() orelse {
                 setParseError(config, allocator, "missing value for --teammate-mode", .{});
