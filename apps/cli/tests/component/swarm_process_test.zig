@@ -760,7 +760,7 @@ test "L2: a process teammate gets the lead's command-line --base-url and start k
     var config = cc.parseArgsForTest(&.{ "metacodes", "--provider", "metask", "--base-url", url, "--model", "flag-model" }, arena);
     config.state_root = home;
     config.resolved_provider_id = "metask";
-    config.resolved_channel_id = "primary";
+    config.resolved_channel_id = .lit("primary");
     const app = try cc.app_module.App.initWithOptions(std.testing.allocator, io_runtime.io(), config, "sk-start-key", .{
         .command_line_base_url = url,
         .handed_key = "sk-start-key",
@@ -839,7 +839,7 @@ test "L2: a start key longer than a teammate's descriptor takes is not handed, a
     var config = cc.parseArgsForTest(&.{ "metacodes", "--provider", "metask", "--base-url", url, "--model", "flag-model" }, arena);
     config.state_root = home;
     config.resolved_provider_id = "metask";
-    config.resolved_channel_id = "primary";
+    config.resolved_channel_id = .lit("primary");
     const app = try cc.app_module.App.initWithOptions(std.testing.allocator, io_runtime.io(), config, &long_key, .{
         .command_line_base_url = url,
         .handed_key = &long_key,

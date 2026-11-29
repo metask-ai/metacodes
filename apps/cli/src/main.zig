@@ -1267,7 +1267,7 @@ pub fn applyStartupOutcome(
             const rendered = route.offer_id.render();
             config.selected_offer_id = allocator.dupe(u8, &rendered) catch null;
             config.resolved_provider_id = allocator.dupe(u8, route.provider_id.slice()) catch null;
-            config.resolved_channel_id = allocator.dupe(u8, route.channel_id.slice()) catch null;
+            config.resolved_channel_id = route.channel_id;
             // A stored selection names no provider on the command line, so the
             // credential scope has to come from the route itself. Without this
             // the session would fall back to the Metask credential path for a
@@ -1773,7 +1773,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (teammate_key) |key| {
         try applyMetaskWire(&config, allocator);
-        const actual = teammate_route_mod.keyRoute(config.resolved_provider_id, config.resolved_channel_id, config.base_url);
+        const actual = teammate_route_mod.startupKeyRoute(&config);
         if (actual == null or !std.mem.eql(u8, &actual.?, config.teammate_key_route.?)) {
             std.debug.print("error: the teammate route differs from the route that owns its key\n", .{});
             std.process.exit(2);

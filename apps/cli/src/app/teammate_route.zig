@@ -7,6 +7,11 @@ const max_handed_key_bytes = @import("metacodes-internal").swarm.teammate_proces
 
 pub const KeyRoute = [64]u8;
 
+pub fn startupKeyRoute(config: *const @import("metacodes-internal").types.Config) ?KeyRoute {
+    const channel = config.resolved_channel_id orelse return null;
+    return keyRoute(config.resolved_provider_id, channel.slice(), config.base_url);
+}
+
 pub fn keyRoute(provider: ?[]const u8, channel: ?[]const u8, endpoint: ?[]const u8) ?KeyRoute {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     for ([_]?[]const u8{ provider, channel, endpoint }) |part| {

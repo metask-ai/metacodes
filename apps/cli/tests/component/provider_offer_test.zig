@@ -866,6 +866,7 @@ test "L2: a globally committed selection routes the next process, model inferenc
     }
 
     try std.testing.expectEqualStrings("glm-5.3", config.model);
+    try std.testing.expect(config.resolved_channel_id.?.eql(target.channel_id));
     try std.testing.expectEqualStrings(target.endpoint_ref, config.base_url.?);
     try std.testing.expectEqual(cc.types_mod.ProviderKind.openai, config.provider_kind);
     // Credential scope has to follow the restored route, or the session would

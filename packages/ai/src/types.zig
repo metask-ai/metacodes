@@ -424,7 +424,7 @@ pub const Config = struct {
     /// the user-supplied alias — a second lookup that failed would fall back to
     /// the Metask credential path and leak a credential across providers.
     resolved_provider_id: ?[]const u8 = null,
-    resolved_channel_id: ?[]const u8 = null,
+    resolved_channel_id: ?@import("provider/ids.zig").Slug = null,
     /// Provider-declared authentication for the resolved route. Null keeps the
     /// historical `authorization: Bearer <key>` transport behaviour.
     auth_scheme: ?@import("provider/credential.zig").AuthScheme = null,

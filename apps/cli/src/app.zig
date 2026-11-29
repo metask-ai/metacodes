@@ -1349,7 +1349,7 @@ pub const App = struct {
         app.user_context = app.buildUserContext();
 
         if (options.handed_key) |key| {
-            if (teammate_route.keyRoute(config.resolved_provider_id, config.resolved_channel_id, config.base_url)) |route| {
+            if (teammate_route.startupKeyRoute(&config)) |route| {
                 app.handed_key = .{ .secret = key, .route = route };
                 if (options.command_line_base_url) |url| app.command_line_base_url = allocator.dupe(u8, url) catch null;
             }
@@ -1511,7 +1511,7 @@ pub const App = struct {
         const effort = app.config.reasoning_effort;
         var route: teammate_route.Route = .{
             .provider = app.config.resolved_provider_id orelse app.config.provider_profile,
-            .channel = app.config.resolved_channel_id orelse app.config.provider_channel,
+            .channel = if (app.config.resolved_channel_id) |*channel| channel.slice() else app.config.provider_channel,
             .model = app.activeModel(),
             .reasoning_effort = effort,
         };
