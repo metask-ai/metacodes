@@ -7832,9 +7832,18 @@ metacodes-core.api_stream.UsageReport.input_tokens: u64 = 0
 metacodes-core.api_stream.UsageReport.output_tokens: u64 = 0
 metacodes-core.api_stream.UsageReport.cache_read_input_tokens: u64 = 0
 metacodes-core.api_stream.UsageReport.cache_creation_input_tokens: u64 = 0
+metacodes-core.api_stream.UsagePatch: struct
+metacodes-core.api_stream.UsagePatch.input_tokens: ?u64 = null
+metacodes-core.api_stream.UsagePatch.output_tokens: ?u64 = null
+metacodes-core.api_stream.UsagePatch.cache_read_input_tokens: ?u64 = null
+metacodes-core.api_stream.UsagePatch.cache_creation_input_tokens: ?u64 = null
 metacodes-core.api_stream.UsageReportCursor: struct
 metacodes-core.api_stream.UsageReportCursor.seen: UsageReport = .{}
-metacodes-core.api_stream.UsageReportCursor.increment: fn increment(self: *UsageReportCursor, report: UsageReport) UsageDelta
+metacodes-core.api_stream.UsageReportCursor.reported: bool = false
+metacodes-core.api_stream.UsageReportCursor.emitted: bool = false
+metacodes-core.api_stream.UsageReportCursor.record: fn record(self: *UsageReportCursor, report: UsageReport) void
+metacodes-core.api_stream.UsageReportCursor.merge: fn merge(self: *UsageReportCursor, patch: UsagePatch) void
+metacodes-core.api_stream.UsageReportCursor.finish: fn finish(self: *UsageReportCursor) ?UsageDelta
 metacodes-core.api_stream.StopReason: enum
 metacodes-core.api_stream.StopReason.unknown
 metacodes-core.api_stream.StopReason.end_turn
@@ -7891,6 +7900,7 @@ metacodes-core.api_stream.EventIterator.credential: ?model_error.SecretPrint = n
 metacodes-core.api_stream.EventIterator.last_stop_reason: StopReason = .unknown
 metacodes-core.api_stream.EventIterator.stop_reported: bool = false
 metacodes-core.api_stream.EventIterator.usage_reports: UsageReportCursor = .{}
+metacodes-core.api_stream.EventIterator.pending_done: bool = false
 metacodes-core.api_stream.EventIterator.pending_tool: ?PendingTool = null
 metacodes-core.api_stream.EventIterator.tool_call_started: bool = false
 metacodes-core.api_stream.EventIterator.line_overflow: std.ArrayList(u8) = .empty
@@ -9698,6 +9708,7 @@ metacodes-core.tools.RuntimeDependency: enum
 metacodes-core.tools.RuntimeDependency.ripgrep
 metacodes-core.tools.ToolEntry: struct
 metacodes-core.tools.ToolEntry.name: []const u8
+metacodes-core.tools.ToolEntry.category: permission_category.ToolCategory
 metacodes-core.tools.ToolEntry.description: []const u8
 metacodes-core.tools.ToolEntry.describe_fn: ?DescribeFn = null
 metacodes-core.tools.ToolEntry.input_schema: json.InputSchema
@@ -9712,8 +9723,9 @@ metacodes-core.tools.ToolEntry.preview_feature: ?@import("preview.zig").Feature 
 metacodes-core.tools.ToolEntry.runtime_dependency: ?RuntimeDependency = null
 metacodes-core.tools.ToolEntry.run: fn run(self: *const ToolEntry, ctx: *const ToolContext, args: []const u8) anyerror!ToolResultBody
 metacodes-core.tools.ToolEntry.previewAllowed: fn previewAllowed(self: *const ToolEntry, features: @import("preview.zig").Features) bool
-metacodes-core.tools.registry: const []const ToolEntry = <43076 bytes, sha256 830c538fc02f>
+metacodes-core.tools.registry: const []const ToolEntry = <43910 bytes, sha256 1eac0f98ec37>
 metacodes-core.tools.displayName: fn displayName(name: []const u8) []const u8
+metacodes-core.tools.builtinCategory: fn builtinCategory(name: []const u8) ?permission_category.ToolCategory
 metacodes-core.tools.getTool: fn getTool(name: []const u8) ?*const ToolEntry
 metacodes-core.tools.toolSchemaJson: fn toolSchemaJson(allocator: std.mem.Allocator, name: []const u8) ![]u8
 metacodes-core.tools.toToolDefinitions: fn toToolDefinitions(allocator: std.mem.Allocator) ![]json.ToolDefinition

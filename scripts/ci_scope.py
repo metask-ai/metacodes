@@ -18,7 +18,16 @@ Scopes, narrowest first:
   manifest run; suites and TTY do not. Independent doc_references and
   release_docs outputs select protocol path/pin validation and the real
   documents-only release copy/verification steps, respectively.
-- `eval`: every changed path is documentation or the Python evaluation
+- `bench`: every changed path is documentation or a Bench platform file
+  (`scripts/eval/harbor/**`, `scripts/eval/tests/test_bench_*.py`,
+  `scripts/eval/tests/test_harbor_*.py`, `scripts/eval/bench_cli_smoke.py`,
+  `scripts/eval/bench_ui_smoke.py`, `scripts/bench_assets.zig`). Only the
+  Bench/Harbor Python unit suites, lint and basic doc/version checks run;
+  when Bench runtime code, embedded asset wiring or the CLI smoke changes,
+  `bench_smoke=true` also builds `metacodes` and runs `bench_cli_smoke.py`
+  on POSIX. Unrelated unit, integration, product, release, Lean, TTY and
+  SDK suites are skipped.
+- `eval`: every changed path is documentation, Bench or the Python evaluation
   harness (`scripts/eval/**`, `evals/**`). The gates run in full, since
   `zig build test` runs the harness's suites and smokes against the built
   binary; the TTY suites, which drive the interactive binary and read
@@ -78,14 +87,37 @@ DIFF_EVENTS = ("pull_request", "merge_group", "local")
 # same manifest as build.zig, including licence files outside the doc tree.
 RELEASE_DOCS = ("README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md")
 PROTOCOL = "evals/plugin-v1/protocol.json"
+BENCH_PREFIXES = ("scripts/eval/harbor/",)
+BENCH_FILES = (
+    "scripts/bench_assets.zig",
+    "scripts/eval/bench_cli_smoke.py",
+    "scripts/eval/bench_ui_smoke.py",
+)
+BENCH_TEST_PREFIXES = ("test_bench_", "test_harbor_")
+BENCH_NO_SMOKE_PREFIXES = ("scripts/eval/harbor/viewer/static/",)
+BENCH_NO_SMOKE_FILES = ("scripts/eval/bench_ui_smoke.py",)
 EVAL_PREFIXES = ("scripts/eval/", "evals/")
 LAYERS = "layers.zon"
 LAYER_BASELINE = "layer_baseline.zon"
 BUILD = "build.zig"
 SCRIPT_TESTS = "scripts/tests/"
 TTY_TESTS = "tests/tty/"
+TTY_DOMAINS = "tests/tty/domains.json"
 TESTS_PACKAGE = "tests"
 TEST_PACKAGES = ("testing", TESTS_PACKAGE)
+CLI_NO_TTY_PREFIXES = ("apps/cli/src/web/", "apps/cli/src/daemon/", "apps/cli/src/app/bench_cli.zig")
+CLI_PROVIDER_TTY_FILES = (
+    "apps/cli/src/repl/model_picker.zig",
+    "apps/cli/src/repl/model_picker_view.zig",
+    "apps/cli/src/repl/next_step.zig",
+)
+AGENTCORE_SDK_PREFIXES = ("sdk/python/", "sdk/node/", "sdk/rust/")
+AGENTCORE_SDK_FILES = (
+    "sdk/metask/agentcore.h",
+    "sdk/zig/protocol.zig",
+    "sdk/zig/root.zig",
+    "sdk/zig/build.zig",
+)
 TEST_STEP = re.compile(r'\bb\.step\(\s*"(test:[\w-]+)"')
 BUILD_SCRIPT_SUITE = re.compile(r'"(scripts\.tests\.test_\w+)"')
 MIGRATION_LABEL = "migration"
@@ -98,6 +130,30 @@ def is_docs(path: str, release_sources: Sequence[str] = RELEASE_DOCS) -> bool:
     if path.startswith("doc/"):
         return True
     return "/" not in path and path.endswith(".md")
+
+
+def is_bench_test(path: str) -> bool:
+    prefix = "scripts/eval/tests/"
+    if not path.startswith(prefix):
+        return False
+    name = path[len(prefix):]
+    return "/" not in name and name.startswith(BENCH_TEST_PREFIXES) and name.endswith(".py")
+
+
+def is_bench(path: str) -> bool:
+    return path.startswith(BENCH_PREFIXES) or path in BENCH_FILES or is_bench_test(path)
+
+
+def bench_needs_smoke(status: str, path: str) -> bool:
+    if is_bench_test(path):
+        return False
+    if path.startswith(BENCH_PREFIXES) and path.endswith(".md"):
+        return False
+    if status == "D":
+        return True
+    if path.startswith(BENCH_NO_SMOKE_PREFIXES) or path in BENCH_NO_SMOKE_FILES:
+        return False
+    return True
 
 
 def is_eval(path: str) -> bool:
@@ -183,7 +239,11 @@ class Layout:
         owner = self.owner(path)
         if owner in TEST_PACKAGES:
             return self.owner(path, among=self.products)
-        return owner if owner in self.products else None
+        if owner in self.products:
+            return owner
+        if "agentcore" in self.products and (path.startswith(AGENTCORE_SDK_PREFIXES) or path in AGENTCORE_SDK_FILES):
+            return "agentcore"
+        return None
 
     @property
     def products(self) -> Tuple[str, ...]:
@@ -240,9 +300,11 @@ def load_layout(read: Callable[[str], str]) -> Layout:
 
 def path_kind(path: str, layout: Optional[Layout], release_sources: Sequence[str] = RELEASE_DOCS,
               document_protocol: bool = False) -> str:
-    """docs, eval, script-test, tty-test, suite-test, package or full."""
+    """docs, bench, eval, script-test, tty-test, suite-test, package or full."""
     if is_docs(path, release_sources) or (path == PROTOCOL and document_protocol):
         return "docs"
+    if is_bench(path):
+        return "bench"
     if is_eval(path):
         return "eval"
     if path.startswith(SCRIPT_TESTS):
@@ -268,7 +330,10 @@ def classify(paths: Sequence[str], deleted: Sequence[str] = (), *,
     kinds = {path: path_kind(path, layout, release_sources, document_protocol) for path in paths}
     if all(kind == "docs" for kind in kinds.values()):
         return "docs", f"docs scope: only documents or their protocol paths changed ({_shown(paths)}); references and release documents are checked independently"
-    outside = [path for path in paths if kinds[path] not in ("docs", "eval")]
+    outside_bench = [path for path in paths if kinds[path] not in ("docs", "bench")]
+    if not outside_bench:
+        return "bench", f"bench scope: only bench platform files and documentation changed ({_shown(paths)}); unrelated suites and TTY are skipped"
+    outside = [path for path in paths if kinds[path] not in ("docs", "bench", "eval")]
     if not outside:
         return "eval", "eval scope: only documentation and the evaluation harness changed; the TTY suites are skipped"
     unknown = [path for path in outside if kinds[path] == "full"]
@@ -292,47 +357,180 @@ def classify(paths: Sequence[str], deleted: Sequence[str] = (), *,
 
 
 @dataclass(frozen=True)
+class TtyDomains:
+    domains: Dict[str, Tuple[str, ...]]
+    by_module: Dict[str, Tuple[str, ...]]
+
+
+def load_tty_domains(read: Callable[[str], str]) -> TtyDomains:
+    data = json.loads(read(TTY_DOMAINS))
+    if not isinstance(data, dict) or data.get("schema") != "metacodes.tty-domains/v1":
+        raise ValueError(f"invalid tty domains schema in {TTY_DOMAINS}")
+    raw = data.get("domains")
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"invalid tty domains mapping in {TTY_DOMAINS}")
+    domains: Dict[str, Tuple[str, ...]] = {}
+    by_module: Dict[str, List[str]] = {}
+    for name, modules in raw.items():
+        if not isinstance(name, str) or not name or not isinstance(modules, list) or not modules:
+            raise ValueError(f"invalid tty domain entry: {name!r}")
+        if not all(isinstance(mod, str) and mod.startswith("test_") for mod in modules):
+            raise ValueError(f"invalid module name in tty domain {name!r}")
+        if len(modules) != len(set(modules)):
+            raise ValueError(f"duplicate module in tty domain {name!r}")
+        domains[name] = tuple(modules)
+        for mod in modules:
+            by_module.setdefault(mod, []).append(name)
+    return TtyDomains(
+        domains=domains,
+        by_module={mod: tuple(sorted(names)) for mod, names in by_module.items()},
+    )
+
+
+def read_optional_tty_domains(root: Path, rev: Optional[str]) -> Optional[TtyDomains]:
+    if rev is None:
+        if not (root / TTY_DOMAINS).is_file():
+            return None
+    else:
+        listed = git_bytes(root, "ls-tree", "--name-only", rev, "--", TTY_DOMAINS).decode("utf-8").strip()
+        if not listed:
+            return None
+    return load_tty_domains(tree_reader(root, rev))
+
+
+@dataclass(frozen=True)
 class Selection:
     """What a scope runs. `package_tests`, when set, replaces `test:units`."""
     suites: bool
     tty: bool
     units: bool
     product: bool
+    sdk: bool = True
+    integration: bool = True
+    release: bool = True
     packages: Tuple[str, ...] = ()
     package_tests: Tuple[str, ...] = ()
     script_tests: Tuple[str, ...] = ()
+    tty_domains: Tuple[str, ...] = ()
     offline_eval: bool = True
+    bench_tests: bool = False
+    bench_smoke: bool = False
 
     @property
     def complete(self) -> bool:
         """Every Zig and script suite of `zig build test` runs, so the run's
         test IDs are comparable with a full run's (scripts/test_ids.py)."""
-        return self.units and self.product and self.offline_eval and not self.package_tests
+        return (self.units and self.integration and self.product
+                and self.release and self.offline_eval and not self.package_tests)
+
+
+def path_tty_domains(
+    status: str,
+    path: str,
+    kind: str,
+    layout: Layout,
+    tty_domains: Optional[TtyDomains],
+) -> Optional[Tuple[str, ...]]:
+    if kind in ("docs", "script-test", "bench"):
+        return ()
+    if kind == "tty-test":
+        if status != "D" and tty_domains is not None:
+            rest = path[len(TTY_TESTS + "cases/"):]
+            if "/" not in rest and rest.startswith("test_") and rest.endswith(".py"):
+                stem = rest[:-3]
+                if stem in tty_domains.by_module:
+                    return tty_domains.by_module[stem]
+        return None
+    if kind in ("suite-test", "eval"):
+        return None
+    if kind == "package":
+        package = layout.package(path)
+        if package == "agentcore":
+            return ()
+        if package == "cli" and path.startswith(CLI_NO_TTY_PREFIXES):
+            return ()
+        if package in ("lsp", "jev", "telemetry"):
+            return ("smoke",)
+        if package == "teamwork" or path == "apps/cli/src/repl/teamwork.zig":
+            return ("smoke", "teamwork")
+        if package == "coding" and path.startswith("packages/coding/src/mcp/"):
+            return ("mcp", "smoke")
+        if package == "coding" and path.startswith("packages/coding/src/kg/"):
+            return ("kg", "smoke")
+        if package == "cli" and path in CLI_PROVIDER_TTY_FILES:
+            return ("provider", "smoke")
+        return None
+    return None
+
+
+def _resolve_tty(
+    changes: Sequence["Change"],
+    kinds: Dict[str, str],
+    layout: Layout,
+    tty_domains: Optional[TtyDomains],
+) -> Tuple[bool, Tuple[str, ...]]:
+    if not changes:
+        return True, ()
+    selected = set()
+    full_tty = False
+    for status, path in changes:
+        domains = path_tty_domains(status, path, kinds[path], layout, tty_domains)
+        if domains is None:
+            full_tty = True
+            break
+        selected.update(domains)
+    if full_tty:
+        return True, ()
+    if not selected:
+        return False, ()
+    if tty_domains is not None and selected.issubset(tty_domains.domains):
+        return True, tuple(sorted(selected))
+    return True, ()
 
 
 def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout] = None,
-           release_sources: Sequence[str] = RELEASE_DOCS) -> Selection:
+           release_sources: Sequence[str] = RELEASE_DOCS,
+           tty_domains: Optional[TtyDomains] = None) -> Selection:
     if scope == "docs":
-        return Selection(suites=False, tty=False, units=False, product=False, offline_eval=False)
+        return Selection(suites=False, tty=False, sdk=False, units=False,
+                         integration=False, product=False, release=False, offline_eval=False)
+    if scope == "bench":
+        smoke = (
+            any(bench_needs_smoke(status, path) for status, path in changes if is_bench(path))
+            if changes else True
+        )
+        return Selection(suites=False, tty=False, sdk=False, units=False,
+                         integration=False, product=False, release=False,
+                         offline_eval=False, bench_tests=True, bench_smoke=smoke)
     if scope == "eval":
-        return Selection(suites=True, tty=False, units=True, product=True)
+        return Selection(suites=True, tty=False, sdk=False, units=True,
+                         integration=True, product=True, release=True)
     if scope not in ("tests", "packages") or layout is None:
-        return Selection(suites=True, tty=True, units=True, product=True, packages=layout.products if layout else ())
+        return Selection(suites=True, tty=True, sdk=True, units=True,
+                         integration=True, product=True, release=True,
+                         packages=layout.products if layout else ())
     kinds = {path: path_kind(path, layout, release_sources) for _, path in changes}
     modules = {"scripts.tests." + PurePosixPath(path).stem
                for status, path in changes if status != "D" and kinds[path] == "script-test"}
     # A shared fixture under tests/ can feed the TTY cases as well as the Zig
     # suites; a script suite build.zig names runs in test:units on every
     # platform, Windows included, so it keeps test:units.
-    suites = any(kind in ("suite-test", "eval") for kind in kinds.values())
+    suites = any(kind in ("suite-test", "eval", "bench") for kind in kinds.values())
     units = suites or bool(modules & layout.build_suites)
     if scope == "tests":
-        tty = any(kind in ("tty-test", "suite-test") for kind in kinds.values())
-        chosen = Selection(suites=True, tty=tty, units=units, product=suites)
+        tty_changes = [(status, path) for status, path in changes if kinds[path] in ("tty-test", "suite-test")]
+        tty, selected_domains = _resolve_tty(tty_changes, kinds, layout, tty_domains) if tty_changes else (False, ())
+        chosen = Selection(suites=True, tty=tty, tty_domains=selected_domains, sdk=suites, units=units,
+                           integration=units, product=suites, release=suites)
     else:
         affected = layout.affected(sorted({layout.package(path) for path, kind in kinds.items() if kind == "package"}))
         package_tests = () if units else tuple(f"test:{package}" for package in affected)
-        chosen = Selection(suites=True, tty=True, units=True, product=True, packages=affected, package_tests=package_tests)
+        cli_affected = suites or ("cli" in affected) or ("cli" not in layout.products)
+        sdk_affected = suites or ("agentcore" in affected) or ("agentcore" not in layout.products)
+        tty, selected_domains = _resolve_tty(changes, kinds, layout, tty_domains)
+        chosen = Selection(suites=True, tty=tty, tty_domains=selected_domains, sdk=sdk_affected, units=True,
+                           integration=cli_affected, product=cli_affected, release=cli_affected,
+                           packages=affected, package_tests=package_tests)
     offline_eval = chosen.product and any(
         kind not in ("docs", "script-test", "tty-test") and not path.startswith(("apps/cli/src/repl/tui/", "apps/cli/tests/"))
         for path, kind in kinds.items()
@@ -387,7 +585,7 @@ def protocol_documents_only(before: dict, after: dict, release_sources: Sequence
 
 
 def document_checks(scope: str, changes: Sequence[Change], inputs: DocumentInputs) -> Tuple[bool, bool]:
-    if scope != "docs":
+    if scope not in ("docs", "bench"):
         return True, True
     paths = {path for _, path in changes}
     return (PROTOCOL in paths or bool(paths & inputs.protocol_paths), bool(paths & inputs.release_sources))
@@ -447,7 +645,9 @@ def decide(
         document_protocol = (PROTOCOL in paths and protocol_change is not None
                              and all(path == PROTOCOL or is_docs(path, release_sources) for path in paths)
                              and protocol_change(base, candidate))
-        needs_layout = layout is not None and any(not (is_docs(path, release_sources) or is_eval(path)) for path in paths)
+        needs_layout = layout is not None and any(
+            not (is_docs(path, release_sources) or is_bench(path) or is_eval(path)) for path in paths
+        )
         scope, reason = classify(paths, [path for status, path in found if status == "D"],
                                  document_protocol=document_protocol, release_sources=release_sources,
                                  layout=layout() if needs_layout else None)
@@ -474,6 +674,7 @@ def write_summary(destination: str, event: str, base: str, candidate: str,
 
     chosen = selection or select(scope)
     units = ("Run: " + " ".join(chosen.package_tests) + " instead of test:units") if chosen.units and chosen.package_tests else run(chosen.units)
+    tty_label = ("Run (domains: " + ", ".join(chosen.tty_domains) + ")") if chosen.tty and chosen.tty_domains else run(chosen.tty)
     lines = ["### CI change attribution", "", f"Scope: **{scope}**", "", cell(reason), "",
              f"Event: {cell(event)}; base: {cell(base or '(none)')}; candidate: {cell(candidate)}", "",
              f"Packages: {cell(', '.join(chosen.packages) or '(none)')}", "",
@@ -482,11 +683,16 @@ def write_summary(destination: str, event: str, base: str, candidate: str,
              f"| Protocol document references and pins | {run(doc_references)} |",
              f"| Release documents, licences and notices | {run(release_docs)} |",
              f"| Build, unit, integration, product, release | {run(chosen.suites)} |",
-             f"| Unit and integration suites | {units if chosen.suites else 'Skip'} |",
+             f"| Unit suite | {units if chosen.suites else 'Skip'} |",
+             f"| Integration suite | {run(chosen.suites and chosen.integration)} |",
              f"| Product suite | {run(chosen.suites and chosen.product)} |",
+             f"| Release layout | {run(chosen.suites and chosen.release)} |",
              f"| Offline evaluation | {run(chosen.offline_eval)} |",
+             f"| Bench unit suites | {run(chosen.bench_tests)} |",
+             f"| Bench CLI smoke | {run(chosen.bench_smoke)} |",
              f"| Changed script suites | {cell(' '.join(chosen.script_tests)) or 'None'} |",
-             f"| TTY and SDK | {run(chosen.tty)} |"]
+             f"| TTY | {tty_label} |",
+             f"| SDK bindings | {run(chosen.sdk)} |"]
     lines.extend(["", "| Status | Changed path | Path scope |", "|---|---|---|"])
     for status, path in changes[:200]:
         path_scope, _ = classify([path], [path] if status not in ("A", "M") else [],
@@ -512,6 +718,11 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
     every changed script suite, which CI runs on a checks-leg step of its own
     when build.zig does not. The rest of the AGENTS.md checklist runs on its
     own."""
+    if selection.bench_tests:
+        commands = [[sys.executable, "scripts/eval/tests/run_shard.py", "--bench-only", "--jobs", "4", "-v"]]
+        if selection.bench_smoke and not windows:
+            commands.append([zig, "build", "test:bench-smoke"])
+        return commands
     if not selection.suites:
         return []
     unittest = [[sys.executable, "-m", "unittest", *scripts]] if scripts else []
@@ -520,6 +731,7 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
     steps = []
     if selection.units:
         steps.extend(list(selection.package_tests) or ["test:units"])
+    if selection.integration:
         steps.append("test:integration")
     if selection.product:
         steps.append("test:product" if selection.offline_eval else "test:product-runtime")
@@ -529,12 +741,19 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
         commands.append([zig, "build", "windows:tty", "-Dtarget=x86_64-windows-gnu"])
     elif selection.tty:
         commands.append([zig, "build", "dev", "test:harness"])
-        commands.append([sys.executable, "tests/tty/run_tty_tests.py", "--bin", "zig-out/bin/metacodes-debug"])
+        tty_cmd = [sys.executable, "tests/tty/run_tty_tests.py", "--bin", "zig-out/bin/metacodes-debug"]
+        if selection.tty_domains:
+            tty_cmd.extend(["--domains", ",".join(selection.tty_domains)])
+        commands.append(tty_cmd)
     return commands
 
 
 def run_local(root: Path, scope: str, selection: Selection, zig: str, scripts: Sequence[str] = ()) -> int:
     env = dict(os.environ, TTY_SKIP_MODEL="1")
+    if selection.tty_domains:
+        env["TTY_DOMAINS"] = ",".join(selection.tty_domains)
+    else:
+        env.pop("TTY_DOMAINS", None)
     for command in local_commands(scope, selection, zig, windows=os.name == "nt", scripts=scripts):
         print("+ " + " ".join(command), flush=True)
         status = subprocess.run(command, cwd=str(root), env=env, check=False).returncode
@@ -590,7 +809,7 @@ def replay_report(rows: Sequence[Tuple[str, str, str, Tuple[str, ...], str]], ti
     if not rows:
         return "\n".join(lines + ["No commits in the window.", ""])
     lines.extend(["| Scope | Commits | Share |", "|---|---|---|"])
-    for scope in ("docs", "eval", "tests", "packages", "full") + tuple(
+    for scope in ("docs", "bench", "eval", "tests", "packages", "full") + tuple(
             extra for extra in ("fast-path", "unknown") if counts[extra]):
         lines.append(f"| {scope} | {counts[scope]} | {100 * counts[scope] / len(rows):.0f}% |")
     lines.extend(["", "| Commit | PR | Scope | Packages | Reason |", "|---|---|---|---|---|"])
@@ -769,7 +988,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         inputs = DocumentInputs(frozenset(RELEASE_DOCS), frozenset())
         doc_references, release_docs = True, True
     try:
-        selection = select(scope, observed, layouts[-1] if layouts else None, inputs.release_sources)
+        tty_domains = read_optional_tty_domains(root, candidate) if scope in ("tests", "packages") else None
+        selection = select(scope, observed, layouts[-1] if layouts else None, inputs.release_sources, tty_domains)
     except Exception as exc:
         scope, reason = "full", f"full scope: the test selection failed: {exc}"
         selection = select(scope)
@@ -783,8 +1003,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         with open(args.github_output, "a", encoding="utf-8") as handle:
             handle.write(
                 f"scope={scope}\nsuites={flag(selection.suites)}\ntty={flag(selection.tty)}\n"
-                f"units={flag(selection.units)}\nproduct={flag(selection.product)}\n"
+                f"tty_domains={','.join(selection.tty_domains)}\n"
+                f"sdk={flag(selection.sdk)}\n"
+                f"units={flag(selection.units)}\nintegration={flag(selection.integration)}\n"
+                f"product={flag(selection.product)}\nrelease={flag(selection.release)}\n"
                 f"offline_eval={flag(selection.offline_eval)}\n"
+                f"bench_tests={flag(selection.bench_tests)}\n"
+                f"bench_smoke={flag(selection.bench_smoke)}\n"
                 f"packages={','.join(selection.packages)}\npackage_tests={' '.join(selection.package_tests)}\n"
                 f"script_tests={' '.join(selection.script_tests)}\ncomplete={flag(selection.complete)}\n"
                 f"reason={reason}\n"
