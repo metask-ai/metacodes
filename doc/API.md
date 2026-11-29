@@ -1312,6 +1312,11 @@ its context, the provider credentials, and `workspace_root` alive until the Sess
 is destroyed. Use `RuntimeHost.replace` for a staged generation change; do not
 mutate a live Session's tool catalog directly.
 
+When a restore reads its conversation from mutable storage, Zig hosts can supply
+`RestoredSessionState.read_after_register`. The callback loads the caller-owned
+conversation once the runtime holds its ID, before team membership is published.
+A read error releases the ID and fails the open.
+
 ### Session configuration classes
 
 Each setting belongs to the Session that was configured with it, and changes
@@ -1918,7 +1923,7 @@ UI requests on a long-lived Session (#446; the wire side is
   limit and `stream_retry_budget`. Reopening a Session with an outstanding
   suspended call requires its effective permission mode and model at suspension.
   A mismatch makes `open(.resume)` return `SuspendedPermissionModeMismatch`
-  or `SuspendedModelMismatch` before the driver starts. The request and any
+  or `SuspendedModelMismatch` before the driver starts or a member joins its team. The request and any
   recorded answer remain available when reopened with matching settings.
   Older pending records without these settings return `SuspendedRunConfigMissing`.
   A fresh Session under a new id can take new work in that case. An already

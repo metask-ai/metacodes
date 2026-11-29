@@ -1356,6 +1356,7 @@ test "L2 #475 reopen checks pending settings and preserves the original request 
     const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &TOOLS });
     defer runtime.destroy() catch unreachable;
     var config = baseConfig("http://127.0.0.1", dirs.workspace, dirs.home);
+    config.workspace.state_root = dirs.home;
     var host = SessionHost.init(a, runtime, .{ .ui_request_wait = .@"suspend" });
     defer host.deinit();
     const id = cc.session_id.gen();
@@ -1384,11 +1385,30 @@ test "L2 #475 reopen checks pending settings and preserves the original request 
     state.suspended.?.run_config = .{ .model = config.model, .permission_mode = .default };
     try cc.ui_request_store.store(a, dir_path, state);
     config.permission_mode = .accept_edits;
+    {
+        var other = SessionHost.init(a, runtime, .{ .transcripts = false });
+        defer other.deinit();
+        const existing = try other.open(.{ .config = config, .id = id });
+        defer other.release(existing);
+        try std.testing.expectError(error.SessionAlreadyOpen, host.open(.{ .config = config, .id = id, .mode = .@"resume" }));
+    }
+    var team_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const team_file = cc.swarm_team.configPath(dirs.home, "crew", &team_buf);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, std.fs.path.dirname(team_file).?);
+    try cc.swarm_team.save(a, &.{ .allocator = a, .name = "crew", .lead_agent_id = "team-lead@crew" }, team_file);
+    const lease = cc.session_id.gen();
+    config.team = .{ .role = .member, .team_name = "crew", .member_name = "solver", .lead_session_id = id.asSlice(), .member_lease = lease.asSlice() };
+    try std.testing.expectError(error.SuspendedPermissionModeMismatch, host.open(.{ .config = config, .id = id, .mode = .@"resume" }));
+    var roster = cc.swarm_team.load(a, team_file) orelse return error.MissingRoster;
+    defer roster.deinit();
+    try std.testing.expect(roster.findMember("solver") == null);
+    config.team = null;
     try std.testing.expectError(error.SuspendedPermissionModeMismatch, host.open(.{ .config = config, .id = id, .mode = .@"resume" }));
     config.permission_mode = .default;
     config.model = "other-model";
     try std.testing.expectError(error.SuspendedModelMismatch, host.open(.{ .config = config, .id = id, .mode = .@"resume" }));
     config.model = state.suspended.?.run_config.?.model;
+    config.permission_mode = .prompt;
     const hosted = try host.open(.{ .config = config, .id = id, .mode = .@"resume" });
     defer host.release(hosted);
     try expectSnapshot(hosted, .suspended, 1, 0, .none);
