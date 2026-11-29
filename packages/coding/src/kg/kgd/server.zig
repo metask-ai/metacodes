@@ -987,3 +987,40 @@ test "KgdServer: a timeout outside the daemon's range falls back to the default"
     defer parsed.deinit();
     try testing.expectEqual(@as(u64, 35_000), timeoutOf(parsed.value.object));
 }
+
+test "KgdServer: sendAll gives up at its deadline when the peer never reads" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const listener = try net.listenLoopback(0, 4);
+    defer net.closeSocket(listener.sock);
+    const client = try net.connectLoopback(listener.port);
+    defer net.closeSocket(client);
+    const conn = net.acceptConn(listener.sock) orelse return error.AcceptFailed;
+    defer net.closeSocket(conn);
+
+    const payload = try testing.allocator.alloc(u8, 64 * 1024 * 1024);
+    defer testing.allocator.free(payload);
+    @memset(payload, 0x5a);
+
+    var done = std.atomic.Value(bool).init(false);
+    var expired = std.atomic.Value(bool).init(false);
+    const Watchdog = struct {
+        fn run(sock: net.Socket, finished: *std.atomic.Value(bool), timed_out: *std.atomic.Value(bool)) void {
+            for (0..500) |_| {
+                if (finished.load(.acquire)) return;
+                @import("platform").sync.sleepMs(10);
+            }
+            timed_out.store(true, .release);
+            net.shutdownSocket(sock);
+        }
+    };
+    const watchdog = try std.Thread.spawn(.{}, Watchdog.run, .{ client, &done, &expired });
+    defer {
+        done.store(true, .release);
+        watchdog.join();
+    }
+
+    const deadline = time.nowMs() + 200;
+    sendAll(client, payload, deadline);
+    try testing.expect(time.nowMs() >= deadline);
+    try testing.expect(!expired.load(.acquire));
+}
