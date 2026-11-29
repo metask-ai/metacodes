@@ -15,12 +15,14 @@ const util_time = @import("metacodes-base").util.time;
 pub const relay_file = "manager-relay.sh";
 pub const channel_in = "mcp.in";
 pub const channel_out = "mcp.out";
+pub const channel_done = "mcp.done";
 pub const reply_delivery_ms = 2000;
 
 pub const relay_script =
-    \\exec 3>>"$1" 4<"$2"
-    \\cat <&4 &
+    \\exec 3>>"$1" 4<"$2" 5>"$3"
+    \\cat <&4 6>&5 &
     \\reader=$!
+    \\exec 5>&-
     \\cat >&3
     \\kill "$reader" 2>/dev/null
     \\
@@ -87,7 +89,7 @@ fn driveLaunched(run: *runtime.Run, options: claude_code.Options) !void {
     var server = mcp_server.Server.init(run.gpa, run);
     const served = server.serveFds(channel.input, channel.output);
     if (!run.abort.isAborted()) run.abort.abort(.host_failure);
-    channel.awaitRelayRead(&supervised.exited);
+    channel.awaitRelayDelivery(&supervised.exited);
     supervised.stop.abort(run.abort.reason());
     watcher.join();
     if (ended.stop == .spawn_failed) harness_log.print("could not start the manager\n", .{});
@@ -138,31 +140,39 @@ fn resultOf(launch: *const claude_code.ManagerLaunch, ended: claude_code.Manager
 const Channel = struct {
     input_path: [:0]const u8,
     output_path: [:0]const u8,
+    done_path: [:0]const u8,
     input: pfs.Fd = pfs.invalid_fd,
     output: pfs.Fd = pfs.invalid_fd,
-    output_probe: pfs.Fd = pfs.invalid_fd,
+    done: pfs.Fd = pfs.invalid_fd,
 
     fn open(arena: std.mem.Allocator, seat_dir: []const u8) !Channel {
         var self: Channel = .{
             .input_path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ seat_dir, channel_in }, 0),
             .output_path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ seat_dir, channel_out }, 0),
+            .done_path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ seat_dir, channel_done }, 0),
         };
         errdefer self.close();
-        if (pfs.makeFifo(self.input_path.ptr, 0o600) != 0 or pfs.makeFifo(self.output_path.ptr, 0o600) != 0) return error.ChannelFailed;
+        for ([_][:0]const u8{ self.input_path, self.output_path, self.done_path }) |path| {
+            if (pfs.makeFifo(path.ptr, 0o600) != 0) return error.ChannelFailed;
+        }
         self.input = pfs.open(self.input_path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NOFOLLOW = true }, 0);
         if (self.input < 0) return error.ChannelFailed;
         self.output = pfs.open(self.output_path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0);
         if (self.output < 0) return error.ChannelFailed;
-        self.output_probe = pfs.open(self.output_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0);
-        if (self.output_probe < 0) return error.ChannelFailed;
+        self.done = pfs.open(self.done_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0);
+        if (self.done < 0) return error.ChannelFailed;
         return self;
     }
 
-    fn awaitRelayRead(self: *const Channel, manager_exited: *const std.atomic.Value(bool)) void {
+    fn awaitRelayDelivery(self: *Channel, manager_exited: *const std.atomic.Value(bool)) void {
+        if (self.output >= 0) pfs.close(self.output);
+        self.output = pfs.invalid_fd;
         const deadline = util_time.nowMs() + reply_delivery_ms;
+        var byte: [1]u8 = undefined;
         while (!manager_exited.load(.acquire) and util_time.nowMs() < deadline) {
-            const unread = pfs.unreadBytes(self.output_probe) orelse return;
-            if (unread == 0) return;
+            const n = pfs.read(self.done, &byte);
+            if (n == 0) return;
+            if (n < 0 and !pfs.lastErrnoIs(.AGAIN) and !pfs.lastErrnoIs(.INTR)) return;
             util_time.sleepMs(5);
         }
     }
@@ -170,12 +180,13 @@ const Channel = struct {
     fn close(self: *Channel) void {
         if (self.input >= 0) pfs.close(self.input);
         if (self.output >= 0) pfs.close(self.output);
-        if (self.output_probe >= 0) pfs.close(self.output_probe);
+        if (self.done >= 0) pfs.close(self.done);
         self.input = pfs.invalid_fd;
         self.output = pfs.invalid_fd;
-        self.output_probe = pfs.invalid_fd;
+        self.done = pfs.invalid_fd;
         pfs.unlinkPath(self.input_path.ptr) catch {};
         pfs.unlinkPath(self.output_path.ptr) catch {};
+        pfs.unlinkPath(self.done_path.ptr) catch {};
     }
 };
 
@@ -186,7 +197,7 @@ fn mcpConfig(arena: std.mem.Allocator, run: *const runtime.Run, channel: *const 
     try std.json.Stringify.value(.{ .mcpServers = .{ .teamwork = .{
         .type = "stdio",
         .command = "/bin/sh",
-        .args = .{ relay, channel.input_path, channel.output_path },
+        .args = .{ relay, channel.input_path, channel.output_path, channel.done_path },
     } } }, .{}, &out.writer);
     return out.written();
 }

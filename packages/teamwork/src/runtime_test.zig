@@ -2063,7 +2063,7 @@ const FakeManager = struct {
             \\  if [ "$prev" = "--mcp-config" ]; then cfg="$a"; fi
             \\  prev="$a"
             \\done
-            \\set -- $(printf '%s' "$cfg" | sed 's/.*"args":\["\([^"]*\)","\([^"]*\)","\([^"]*\)"\].*/\1 \2 \3/')
+            \\set -- $(printf '%s' "$cfg" | sed 's/.*"args":\[//; s/].*//; s/[",]/ /g')
             \\: > responses
             \\
         , .{ run_root, fx.repo() });
@@ -2073,7 +2073,7 @@ const FakeManager = struct {
                 for (requests) |line| try text.print(a, "{s}\n", .{line});
                 try text.print(a, "REQUESTS\n  while [ \"$(wc -l < responses)\" -lt {d} ]; do sleep 0.05; done\n", .{replies});
                 if (ending == .runs_until_stopped) try text.appendSlice(a, "  sleep 10\n");
-                try text.appendSlice(a, "} | /bin/sh \"$1\" \"$2\" \"$3\" > responses\n");
+                try text.appendSlice(a, "} | /bin/sh \"$@\" > responses\n");
                 try text.appendSlice(a, "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"total_cost_usd\":0.3}'\nexit 0\n");
             },
             .hangs => try text.appendSlice(a, "touch ready\nsleep 300\n"),

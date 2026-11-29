@@ -452,7 +452,7 @@ test "teamwork command: run launches a configured Claude Code manager on the run
         \\  if [ "$prev" = '--mcp-config' ]; then cfg="$arg"; fi
         \\  prev="$arg"
         \\done
-        \\set -- $(printf '%s' "$cfg" | sed 's/.*"args":\["\([^"]*\)","\([^"]*\)","\([^"]*\)"\].*/\1 \2 \3/')
+        \\set -- $(printf '%s' "$cfg" | sed 's/.*"args":\[//; s/].*//; s/[",]/ /g')
         \\: > responses
         \\{
         \\  echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture-manager","version":"1"}}}'
@@ -461,7 +461,7 @@ test "teamwork command: run launches a configured Claude Code manager on the run
         \\  echo '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"teamwork_cancel"}}'
         \\  while [ "$(wc -l < responses)" -lt 3 ]; do sleep 0.05; done
         \\  sleep 10
-        \\} | PATH="$(dirname "$0")/slow-relay-reader:$PATH" /bin/sh "$1" "$2" "$3" > responses
+        \\} | PATH="$(dirname "$0")/slow-relay-reader:$PATH" /bin/sh "$@" > responses
         \\echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.2}'
         \\
     ;
@@ -469,7 +469,14 @@ test "teamwork command: run launches a configured Claude Code manager on the run
     const binary = try std.fmt.allocPrintSentinel(a, "{s}/manager-fixture", .{c.root}, 0);
     try testing.expectEqual(@as(c_int, 0), pfs.chmod(binary, 0o755));
     try c.tmp.dir.createDirPath(testing.io, "slow-relay-reader");
-    try c.write("slow-relay-reader/cat", "#!/bin/sh\n[ -f /dev/stdout ] && sleep 0.5\nexec /bin/cat \"$@\"\n");
+    try c.write("slow-relay-reader/cat",
+        \\#!/bin/sh
+        \\while IFS= read -r line; do
+        \\  case "$line" in *'"id":3,"result":'*) sleep 0.5 ;; esac
+        \\  printf '%s\n' "$line"
+        \\done
+        \\
+    );
     const slow_cat = try std.fmt.allocPrintSentinel(a, "{s}/slow-relay-reader/cat", .{c.root}, 0);
     try testing.expectEqual(@as(c_int, 0), pfs.chmod(slow_cat, 0o755));
     try c.write("state/config.json", try std.fmt.allocPrint(a,
