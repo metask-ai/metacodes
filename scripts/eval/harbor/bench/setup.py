@@ -407,21 +407,28 @@ def relay_reachable(s: Setup):
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
+    listener.settimeout(0.5)
     port = listener.getsockname()[1]
+    stop = threading.Event()
 
     def accept():
-        try:
-            listener.accept()[0].close()
-        except OSError:
-            pass
-    threading.Thread(target=accept, daemon=True).start()
+        while not stop.is_set():
+            try:
+                listener.accept()[0].close()
+                return
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+    thread = threading.Thread(target=accept, daemon=True)
+    thread.start()
     try:
         done = s.run(["docker", "run", "--rm", PROBE_IMAGE, "nc", "-z", "-w", "5", COLIMA_HOST, str(port)],
                      mutate=True, timeout=300)
         return done is None or done.returncode == 0
     finally:
         from scripts.eval.harbor.bench.egress import stop_listening
-        stop_listening(listener)
+        stop_listening(listener, stop, thread)
 
 
 def step_docker_macos(s: Setup):

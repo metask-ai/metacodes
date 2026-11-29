@@ -591,16 +591,15 @@ class ProfileManager:
                 else:
                     item.pop("previous_runs", None)
                 item.pop("resumed_runs", None)
+            record["concurrency"] = profile_concurrency(record)
             for key in ("waiting", "auto_rerun", "auto_rerun_error", "cancel_requested", "concurrency"):
                 item.pop(key, None)
             request = {key: value for key, value in item["request"].items() if key != "concurrency"}
             request["tasks"] = list(tasks)
             item.update(request=request, status="pending", run=None, error=None, started_at=None, finished_at=None)
-            if not item.get("queued_at"):
-                item["queued_at"] = now()
+            item["queued_at"] = now()
             if record["status"] not in PROFILE_ACTIVE:
                 record.update(status="queued", cancel_requested=False, finished_at=None)
-            record["concurrency"] = profile_concurrency(record)
             self.save(record)
         self.wake()
         return public(record)
@@ -675,7 +674,8 @@ class ProfileManager:
             record.update(status="cancelled", finished_at=now())
             self.save(record)
             return
-        pending = next((i for i in items if i["status"] == "pending"), None)
+        pending = min((i for i in items if i["status"] == "pending"),
+                      key=lambda i: i.get("queued_at") or "", default=None)
         if pending is None:
             record.update(status="finished", finished_at=now())
             self.save(record)

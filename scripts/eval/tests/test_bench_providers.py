@@ -16,7 +16,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from functools import partial
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,6 +27,7 @@ from scripts.eval.harbor.viewer import server
 from scripts.eval.harbor.bench.providers import Providers, echoed, normalize_base_url, reply_text
 from scripts.eval.harbor.bench.runner import RunManager, atomic_json
 from scripts.eval.harbor.bench.workbench import Workbench
+from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
 from scripts.eval.tests.posix_only import POSIX
 from scripts.eval.tests.test_bench_workbench import fixture, offline_hugging_face, stop_profiles_and_workers, wait_run
 
