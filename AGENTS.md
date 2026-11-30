@@ -204,7 +204,7 @@ all ([doc/API.md](doc/API.md#preview-features)). When you add a preview feature:
 ## Bench workbench
 
 - Bench code reads a task's `task.toml` and compose files only through the
-  shared task reader in `scripts/eval/harbor/bench/`. Pre-pull, egress, the
+  shared task reader in `bench/harbor/bench/`. Pre-pull, egress, the
   ghcr mirror and container mirrors must agree on which images and services a
   task has, so a new form or field is added there with a test, never as
   another regex or parser beside it.

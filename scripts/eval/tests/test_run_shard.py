@@ -14,9 +14,8 @@ import unittest
 from pathlib import Path
 
 from scripts.eval.tests.run_shard import (
-    filter_modules,
+    discover,
     group_modules,
-    is_bench_module,
     module_group,
     module_name,
     parse_shard,
@@ -25,8 +24,10 @@ from scripts.eval.tests.run_shard import (
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+BENCH_TESTS = ROOT / "bench" / "tests"
 # The modules that share the live checkout's plugin-v1 pinned inputs.
-PLUGIN_V1 = {"test_plugin_frozen_run", "test_plugin_pair_analysis", "test_plugin_pair_runner", "test_plugin_release_gate"}
+PLUGIN_V1 = {"scripts.eval.tests." + name for name in (
+    "test_plugin_frozen_run", "test_plugin_pair_analysis", "test_plugin_pair_runner", "test_plugin_release_gate")}
 
 
 def _module_name(suite) -> str:
@@ -59,9 +60,10 @@ class RunShardTest(unittest.TestCase):
             self.assertEqual(sum(1 for shard in shards if "b1" in shard and "b2" in shard and "b3" in shard), 1)
 
     def test_the_suite_s_shards_run_every_module_once_and_keep_plugin_v1_together(self) -> None:
-        modules = list(unittest.defaultTestLoader.discover(str(HERE)))
+        modules = discover()
         names = [_module_name(module) for module in modules]
-        self.assertIn("test_run_shard", names)
+        self.assertIn("scripts.eval.tests.test_run_shard", names)
+        self.assertIn("bench.tests.test_bench_workbench", names)
         groups = group_modules(modules, module_group)
         for count in (2, 3):
             with self.subTest(count=count):
@@ -81,24 +83,17 @@ class RunShardTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertIsNone(parse_shard(bad))
 
-    def test_bench_only_filters_exactly_the_bench_and_harbor_modules(self) -> None:
-        modules = list(unittest.defaultTestLoader.discover(str(HERE)))
-        filtered = filter_modules(modules, bench_only=True)
-        names = [module_name(module) for module in filtered]
-        self.assertTrue(names)
-        self.assertTrue(all(is_bench_module(name) for name in names), names)
-        self.assertIn("test_bench_workbench", names)
-        self.assertIn("test_harbor_viewer", names)
-        self.assertNotIn("test_run_shard", names)
-        self.assertNotIn("test_workbuddy_adapter", names)
-        on_disk = sorted(p.stem for p in HERE.glob("test_*.py") if is_bench_module(p.stem))
+    def test_bench_only_runs_exactly_the_bench_suite(self) -> None:
+        names = [module_name(module) for module in discover(bench_only=True)]
+        on_disk = sorted("bench.tests." + p.stem for p in BENCH_TESTS.glob("test_*.py"))
+        self.assertTrue(on_disk)
         self.assertEqual(sorted(names), on_disk)
 
-    def test_failed_bench_module_import_is_preserved_by_bench_filter(self) -> None:
-        loader = unittest.TestLoader()
-        broken = loader.loadTestsFromName("test_bench_nonexistent_module_for_shard_filter")
-        self.assertEqual(module_name(broken), "test_bench_nonexistent_module_for_shard_filter")
-        self.assertEqual(filter_modules([broken], bench_only=True), [broken])
+    def test_the_full_suite_runs_the_eval_and_bench_modules(self) -> None:
+        names = sorted(module_name(module) for module in discover())
+        on_disk = sorted(["scripts.eval.tests." + p.stem for p in HERE.glob("test_*.py")]
+                         + ["bench.tests." + p.stem for p in BENCH_TESTS.glob("test_*.py")])
+        self.assertEqual(names, on_disk)
 
     def test_the_watchdog_ends_a_hung_shard_and_names_where_it_hung(self) -> None:
         hung = textwrap.dedent(

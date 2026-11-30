@@ -3,8 +3,18 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("metacodes-internal").platform;
-const assets = @import("bench_assets");
+const bench_assets = @import("bench_assets");
+const workbuddy_assets = @import("workbuddy_assets");
 const version = @import("metacodes-internal").version;
+
+const Asset = struct { path: []const u8, bytes: []const u8 };
+
+const assets = blk: {
+    var files: [workbuddy_assets.files.len + bench_assets.files.len]Asset = undefined;
+    for (workbuddy_assets.files, 0..) |file, index| files[index] = .{ .path = file.path, .bytes = file.bytes };
+    for (bench_assets.files, workbuddy_assets.files.len..) |file, index| files[index] = .{ .path = file.path, .bytes = file.bytes };
+    break :blk files;
+};
 
 fn environmentValue(entries: []const [:0]const u8, key: []const u8) ?[]const u8 {
     for (entries) |entry| {
@@ -32,7 +42,7 @@ fn pythonPath(arena: std.mem.Allocator) ![:0]const u8 {
 
 fn extract(arena: std.mem.Allocator, io: std.Io, state_root: []const u8) ![]const u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    for (assets.files) |file| {
+    for (assets) |file| {
         hash.update(file.path);
         hash.update(file.bytes);
     }
@@ -43,7 +53,7 @@ fn extract(arena: std.mem.Allocator, io: std.Io, state_root: []const u8) ![]cons
     var nonce: [8]u8 = undefined;
     if (!platform.rng.randomBytes(&nonce)) return error.RandomUnavailable;
     const nonce_hex = std.fmt.bytesToHex(nonce, .lower);
-    for (assets.files) |file| {
+    for (assets) |file| {
         const path = try std.fs.path.join(arena, &.{ root, file.path });
         // Never truncate a module a running worker may be importing.
         if (std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(file.bytes.len + 1))) |existing| {
@@ -71,7 +81,7 @@ pub fn run(args: *std.process.Args.Iterator, gpa: std.mem.Allocator, io: std.Io,
         return 1;
     };
     var argv: std.ArrayList(?[*:0]const u8) = .empty;
-    const bootstrap = "import sys; sys.path.insert(0, sys.argv.pop(1)); from scripts.eval.harbor.cli import main; sys.exit(main())";
+    const bootstrap = "import sys; sys.path.insert(0, sys.argv.pop(1)); from bench.harbor.cli import main; sys.exit(main())";
     for ([_][]const u8{ python, "-c", bootstrap, root, "--state-root", state_root, "--metacodes-version", version.semver }) |arg| {
         const z = arena.dupeZ(u8, arg) catch return 1;
         argv.append(arena, z.ptr) catch return 1;
