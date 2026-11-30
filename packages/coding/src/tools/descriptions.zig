@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const PromptContext = @import("prompt_context.zig").PromptContext;
+const shell_mod = @import("metacodes-guard").core.shell;
 
 // ============================================================================
 // Read — cc/src/tools/FileReadTool/prompt.ts renderPromptTemplate
@@ -115,17 +116,29 @@ pub fn describeCodeMap(allocator: std.mem.Allocator, ctx: *const PromptContext) 
     });
 }
 
+const WindowsShell = enum { pwsh7, windows_powershell, cmd };
+
+fn windowsShell(shell: shell_mod.Shell) WindowsShell {
+    if (shell.kind != .powershell) return .cmd;
+    return if (shell.isPowerShell7()) .pwsh7 else .windows_powershell;
+}
+
 pub fn describeBash(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8 {
-    const windows = @import("builtin").os.tag == .windows;
+    const windows: ?WindowsShell = if (@import("builtin").os.tag == .windows) windowsShell(shell_mod.detectDefault()) else null;
+    return describeBashFor(allocator, ctx, windows);
+}
+
+fn describeBashFor(allocator: std.mem.Allocator, ctx: *const PromptContext, windows: ?WindowsShell) anyerror![]u8 {
     const readonly = ctx.isReadonlyAgent();
     var text: std.Io.Writer.Allocating = .init(allocator);
     defer text.deinit();
     const out = &text.writer;
 
-    try out.writeAll(if (windows)
-        "Run a Windows shell command. Use PowerShell syntax when PowerShell is installed; the fallback shell is cmd.exe."
-    else
-        "Run a shell command through /bin/sh. Use portable shell syntax, or invoke a specific interpreter when the task requires it.");
+    try out.writeAll(if (windows) |shell| switch (shell) {
+        .pwsh7 => "Run a command in PowerShell 7 (pwsh.exe) on Windows. Write PowerShell syntax: POSIX tools and syntax such as grep, sed, head, `find -name`, `export` and `2>/dev/null` fail or behave differently here.",
+        .windows_powershell => "Run a command in Windows PowerShell 5.1 (powershell.exe) on Windows. Write PowerShell syntax: POSIX tools and syntax such as grep, sed, head, `find -name`, `export` and `2>/dev/null` fail or behave differently here, and `&&` and `||` are not supported.",
+        .cmd => "Run a command in cmd.exe on Windows; PowerShell is not installed. Write cmd syntax: PowerShell cmdlets and POSIX tools such as grep, sed and head are not available.",
+    } else "Run a shell command through /bin/sh. Use portable shell syntax, or invoke a specific interpreter when the task requires it.");
     try out.writeAll(
         \\
         \\Each call starts a fresh process in the session working directory. A directory change, variable assignment or shell option lasts only for that call. Supply the directory to the command when possible, e.g. `git -C "project with spaces" status --short`.
@@ -133,10 +146,16 @@ pub fn describeBash(allocator: std.mem.Allocator, ctx: *const PromptContext) any
         \\# Choosing a tool
     );
     try out.writeAll("\nFind files with `rg --files -g \"*.zig\"` and literal text with `rg -n -F -- \"text\" src`. Scope searches to the project or a relevant subdirectory.");
-    try out.writeAll(if (windows)
-        " In PowerShell, Get-ChildItem can list matching files and Select-String with -SimpleMatch can search known files when rg is unavailable."
-    else
-        " If rg is unavailable, list files with `find src -type f -name '*.zig'` and search text with `grep -rnF -- 'text' src`.");
+    if (windows) |shell| {
+        try out.writeAll(" rg may be missing from PATH, and a missing rg also exits with 1, the same code as no match: when stderr says rg is not recognized,");
+        try out.writeAll(switch (shell) {
+            .pwsh7, .windows_powershell => " list files with `Get-ChildItem -Recurse -File -Filter *.zig src` and search text with `Get-ChildItem -Recurse -File src | Select-String -SimpleMatch -Pattern 'text'`.",
+            .cmd => " list files with `dir /s /b src\\*.zig` and search text with `findstr /s /n /l /c:\"text\" src\\*`.",
+        });
+        try out.writeAll(" No Windows shell command is recognized as read-only, so each call may need the user's approval: combine related searches into one call instead of many small ones.");
+    } else {
+        try out.writeAll(" If rg is unavailable, list files with `find src -type f -name '*.zig'` and search text with `grep -rnF -- 'text' src`.");
+    }
     if (ctx.hasTool("Read")) try out.writeAll(" Use Read to inspect the matching lines.");
     if (!readonly and ctx.hasTool("Edit")) try out.writeAll(" Use Edit for targeted replacements.");
     if (!readonly and ctx.hasTool("Write")) try out.writeAll(" Use Write to create files.");
@@ -148,10 +167,10 @@ pub fn describeBash(allocator: std.mem.Allocator, ctx: *const PromptContext) any
         \\Pass the command in `command`. Give the user a short description of its purpose, such as "Run the parser regression tests". Quote paths with spaces. Before creating files in an unfamiliar directory, verify the parent and destination.
         \\Run independent inspections in parallel. Keep dependent operations in order: a successful build must finish before an install that consumes its output. If a prerequisite fails, inspect the error before continuing.
     );
-    try out.writeAll(if (windows)
-        "\nIn PowerShell, use -LiteralPath for exact paths and check $LASTEXITCODE after a native executable before running a dependent step. Use a single shell for file operations; verify the resolved target before recursive deletion."
-    else
-        "\nUse `&&` when the next command requires the previous one to succeed. For independent checks, separate calls preserve each exit status.");
+    try out.writeAll(if (windows) |shell| switch (shell) {
+        .pwsh7, .windows_powershell => "\nUse -LiteralPath for exact paths and check $LASTEXITCODE after a native executable before running a dependent step. Use a single shell for file operations; verify the resolved target before recursive deletion.",
+        .cmd => "\nUse `&&` when the next command requires the previous one to succeed. Use a single shell for file operations; verify the resolved target before recursive deletion.",
+    } else "\nUse `&&` when the next command requires the previous one to succeed. For independent checks, separate calls preserve each exit status.");
     try out.writeAll(
         \\
         \\
@@ -261,4 +280,27 @@ test "describeBash includes Git section only when include_git and not readonly a
     defer a.free(d3);
     try std.testing.expect(std.mem.indexOf(u8, d3, "Committing changes with git") == null);
     try std.testing.expect(std.mem.indexOf(u8, d3, "read-only agent") != null);
+}
+
+test "describeBash names the Windows shell it runs and its search fallback" {
+    const a = std.testing.allocator;
+    const ctx = PromptContext{};
+    const cases = [_]struct { shell: WindowsShell, name: []const u8, search: []const u8 }{
+        .{ .shell = .pwsh7, .name = "PowerShell 7 (pwsh.exe)", .search = "Select-String -SimpleMatch" },
+        .{ .shell = .windows_powershell, .name = "Windows PowerShell 5.1 (powershell.exe)", .search = "Select-String -SimpleMatch" },
+        .{ .shell = .cmd, .name = "cmd.exe", .search = "findstr /s /n /l" },
+    };
+    for (cases) |case| {
+        const d = try describeBashFor(a, &ctx, case.shell);
+        defer a.free(d);
+        try std.testing.expect(std.mem.indexOf(u8, d, case.name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, d, case.search) != null);
+        try std.testing.expect(std.mem.indexOf(u8, d, "not recognized") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d, "each call may need the user's approval") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d, "/bin/sh") == null);
+        try std.testing.expect(std.mem.indexOf(u8, d, "grep -rnF") == null);
+    }
+    const pwsh = try describeBashFor(a, &ctx, .windows_powershell);
+    defer a.free(pwsh);
+    try std.testing.expect(std.mem.indexOf(u8, pwsh, "`&&` and `||` are not supported") != null);
 }

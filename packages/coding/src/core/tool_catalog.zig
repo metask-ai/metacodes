@@ -734,7 +734,7 @@ test "Selection redescribes builtin tool descriptions via describe_fn (缺陷 A)
     try std.testing.expect(bash_desc.len > 0);
     try std.testing.expect(!std.mem.eql(u8, bash_desc, tools.getTool("Bash").?.description));
     if (@import("builtin").os.tag == .windows) {
-        try std.testing.expect(std.mem.indexOf(u8, bash_desc, "PowerShell") != null);
+        try std.testing.expect(std.mem.indexOf(u8, bash_desc, "on Windows") != null);
     } else {
         try std.testing.expect(std.mem.indexOf(u8, bash_desc, "/bin/sh") != null);
     }

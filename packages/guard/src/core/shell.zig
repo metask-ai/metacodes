@@ -29,6 +29,10 @@ pub const Shell = struct {
             .cmd => "cmd",
         };
     }
+
+    pub fn isPowerShell7(self: Shell) bool {
+        return self.kind == .powershell and std.mem.eql(u8, std.mem.span(self.path), PWSH7);
+    }
 };
 
 // Windows 系统自带 shell 固定路径。powershell.exe(Windows PowerShell 5.1)Win10+ 必有;
@@ -108,6 +112,12 @@ test "detectDefault: POSIX 返回 /bin/sh" {
     const s = detectDefault();
     try testing.expectEqual(ShellType.sh, s.kind);
     try testing.expectEqualStrings("/bin/sh", std.mem.span(s.path));
+}
+
+test "isPowerShell7 only for the pwsh.exe path" {
+    try testing.expect((Shell{ .kind = .powershell, .path = PWSH7 }).isPowerShell7());
+    try testing.expect(!(Shell{ .kind = .powershell, .path = WINPS }).isPowerShell7());
+    try testing.expect(!(Shell{ .kind = .cmd, .path = WINCMD }).isPowerShell7());
 }
 
 test "deriveExecArgs: sh 走 -c" {
