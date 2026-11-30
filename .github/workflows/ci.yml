@@ -599,7 +599,7 @@ jobs:
       - name: Bench CLI smoke
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES == 'false' && env.BENCH_SMOKE == 'true'
         run: |
-          zig fmt --check scripts/bench_assets.zig
+          zig fmt --check bench/assets.zig scripts/workbuddy_assets.zig
           zig build test:bench-smoke -j"$ZIG_BUILD_JOBS" --summary all
       - name: ReleaseSafe core gate
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PACKAGE_TESTS == ''

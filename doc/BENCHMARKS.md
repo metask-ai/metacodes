@@ -253,7 +253,7 @@ compared because the judges differ. No stronger claim is made.
 
 ### Upstream Harbor benchmarks (Terminal-Bench, DeepSWE)
 
-[scripts/eval/harbor/README.md](../scripts/eval/harbor/README.md) runs a
+[bench/harbor/README.md](../bench/harbor/README.md) runs a
 metacodes Linux release as an installed agent of upstream Harbor (0.26), the
 runner behind Terminal-Bench 2.x and later, DeepSWE and the Harbor Hub
 datasets. Each trial gets its own state dir and an exclusive TinyKG store.
@@ -261,7 +261,7 @@ The adapter produces ATIF trajectories and Harbor's token counters.
 
 | Stage | Status |
 |---|---|
-| Zero-cost smoke (`python3 -m scripts.eval.harbor.smoke`): real `harbor run`, scripted endpoint, `ubuntu:22.04` task | **Passed** 2026-11-16 with the 0.12.0 release: reward 1.0, one Bash call in the trajectory |
+| Zero-cost smoke (`python3 -m bench.harbor.smoke`): real `harbor run`, scripted endpoint, `ubuntu:22.04` task | **Passed** 2026-11-16 with the 0.12.0 release: reward 1.0, one Bash call in the trajectory |
 | Paid pilot: Terminal-Bench 2.1, first 5 tasks, 1 attempt, `qwen/qwen3.8-max`, 0.12.0 | **Adapter check only** (2026-11-16, US$1.04 nominal): 2 of 2 valid trials reward 1.0; 3 invalid (see below) |
 | Paid pilot: the same 5 tasks, 1 attempt, GLM-5.3-Flash through an OpenAI-compatible gateway (`custom_providers`), 0.12.0, 5 concurrent | **Adapter check only** (2026-11-16): 2 of 4 graded trials reward 1.0 (`kv-store-grpc`, `pypi-server`); `schemelike-metacircular-eval` and `write-compressor` 0; `torch-tensor-parallelism` invalid (the agent finished, the task's verifier timed out); 1.05 M input tokens (92% cache reads), 34 k output |
 | Terminal-Bench / DeepSWE score | Not run |

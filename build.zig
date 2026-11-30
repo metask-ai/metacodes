@@ -78,7 +78,8 @@ fn addHlWithProjectHarnessActuation(
 ) void {
     mod.addImport("hl", hlModule(b));
     mod.addImport("code_runtime", codeModule(b));
-    mod.addImport("bench_assets", b.createModule(.{ .root_source_file = b.path("scripts/bench_assets.zig") }));
+    mod.addImport("bench_assets", b.createModule(.{ .root_source_file = b.path("bench/assets.zig") }));
+    mod.addImport("workbuddy_assets", b.createModule(.{ .root_source_file = b.path("scripts/workbuddy_assets.zig") }));
     addPlatform(b, mod); // platform 底座与 hl 同套模块（凡编译 app 代码者都需要）
     addProjectHarnessOptions(b, mod, evaluation_shadow);
 }
@@ -195,6 +196,7 @@ fn addAppInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool
     const internal = addInternal(b, mod, evaluation_shadow);
     addHlWithProjectHarnessActuation(b, internal, evaluation_shadow);
     mod.addImport("bench_assets", internal.import_table.get("bench_assets").?);
+    mod.addImport("workbuddy_assets", internal.import_table.get("workbuddy_assets").?);
 }
 
 pub fn addTestRunArtifact(

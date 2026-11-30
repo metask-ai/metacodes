@@ -170,12 +170,14 @@ class ClassifyTest(unittest.TestCase):
 
     def test_the_bench_platform_is_the_bench_scope(self) -> None:
         for paths in (
-            ["scripts/eval/harbor/viewer/static/viewer.js"],
-            ["scripts/eval/harbor/viewer/static/viewer.css", "scripts/eval/tests/test_harbor_viewer.py"],
-            ["scripts/eval/harbor/bench/profiles.py", "scripts/eval/tests/test_bench_profiles.py"],
-            ["scripts/bench_assets.zig", "scripts/eval/harbor/cli.py", "doc/BENCH_WORKBENCH.md"],
-            ["scripts/eval/bench_cli_smoke.py"],
-            ["scripts/eval/bench_ui_smoke.py"],
+            ["bench/harbor/viewer/static/viewer.js"],
+            ["bench/harbor/viewer/static/viewer.css", "bench/tests/test_harbor_viewer.py"],
+            ["bench/harbor/bench/profiles.py", "bench/tests/test_bench_profiles.py"],
+            ["bench/assets.zig", "bench/harbor/cli.py", "bench/BENCH_WORKBENCH.md"],
+            ["scripts/workbuddy_assets.zig"],
+            ["bench/tests/fixtures/harbor_adapters/humaneval.jsonl"],
+            ["bench/bench_cli_smoke.py"],
+            ["bench/bench_ui_smoke.py"],
         ):
             with self.subTest(paths=paths):
                 self.assertEqual(ci_scope.classify(paths)[0], "bench")
@@ -183,16 +185,17 @@ class ClassifyTest(unittest.TestCase):
             with self.subTest(non_bench_eval=path):
                 self.assertEqual(ci_scope.classify([path])[0], "eval")
         self.assertEqual(
-            ci_scope.classify(["scripts/eval/harbor/cli.py", "scripts/eval/chained_runner.py"])[0],
+            ci_scope.classify(["bench/harbor/cli.py", "scripts/eval/chained_runner.py"])[0],
             "eval",
         )
 
     def test_bench_smoke_selection_splits_static_and_runtime_changes(self) -> None:
         for changes in (
-            [("M", "scripts/eval/harbor/viewer/static/viewer.js"), ("M", "scripts/eval/tests/test_harbor_viewer.py")],
-            [("M", "scripts/eval/harbor/viewer/static/viewer.css"), ("M", "scripts/eval/bench_ui_smoke.py")],
-            [("M", "scripts/eval/harbor/viewer/README.md"), ("D", "scripts/eval/tests/test_bench_old.py")],
-            [("M", "scripts/eval/tests/test_bench_profiles.py"), ("M", "doc/BENCH_WORKBENCH.md")],
+            [("M", "bench/harbor/viewer/static/viewer.js"), ("M", "bench/tests/test_harbor_viewer.py")],
+            [("M", "bench/harbor/viewer/static/viewer.css"), ("M", "bench/bench_ui_smoke.py")],
+            [("M", "bench/harbor/viewer/README.md"), ("D", "bench/tests/test_bench_old.py")],
+            [("M", "bench/tests/test_bench_profiles.py"), ("M", "bench/BENCH_WORKBENCH.md")],
+            [("A", "bench/tests/fixtures/harbor_adapters/new.json")],
         ):
             with self.subTest(no_smoke=changes):
                 chosen = ci_scope.select("bench", changes)
@@ -205,12 +208,13 @@ class ClassifyTest(unittest.TestCase):
                     [[sys.executable, "scripts/eval/tests/run_shard.py", "--bench-only", "--jobs", "4", "-v"]],
                 )
         for changes in (
-            [("M", "scripts/eval/harbor/cli.py")],
-            [("M", "scripts/eval/harbor/bench/profiles.py"), ("M", "scripts/eval/tests/test_bench_profiles.py")],
-            [("M", "scripts/eval/harbor/suites/leaderboards.json")],
-            [("M", "scripts/bench_assets.zig")],
-            [("M", "scripts/eval/bench_cli_smoke.py")],
-            [("D", "scripts/eval/harbor/viewer/static/viewer.js")],
+            [("M", "bench/harbor/cli.py")],
+            [("M", "bench/harbor/bench/profiles.py"), ("M", "bench/tests/test_bench_profiles.py")],
+            [("M", "bench/harbor/suites/leaderboards.json")],
+            [("M", "bench/assets.zig")],
+            [("M", "scripts/workbuddy_assets.zig")],
+            [("M", "bench/bench_cli_smoke.py")],
+            [("D", "bench/harbor/viewer/static/viewer.js")],
         ):
             with self.subTest(with_smoke=changes):
                 chosen = ci_scope.select("bench", changes)
@@ -438,7 +442,7 @@ class CiChangeTest(unittest.TestCase):
         self.assertEqual((tty.tty, tty.tty_domains, tty.units), (True, (), False))
         every = ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH)], requirement=ci_scope.Requirement(frozenset(ci_scope.GATE_LEGS)))
         self.assertTrue(every.complete)
-        bench = ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH), ("M", "scripts/eval/harbor/cli.py")],
+        bench = ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH), ("M", "bench/harbor/cli.py")],
                                 requirement=ci_scope.Requirement(frozenset({"checks"})))
         self.assertEqual((bench.product, bench.offline_eval), (True, True))
         unknown = ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH)])
@@ -700,10 +704,10 @@ class MainTest(unittest.TestCase):
         self.assertIn("changed type", got["reason"])
 
     def test_a_bench_change_emits_bench_outputs_and_splits_smoke(self) -> None:
-        (self.repo / "scripts/eval/harbor/viewer/static").mkdir(parents=True)
-        (self.repo / "scripts/eval/tests").mkdir(parents=True)
-        (self.repo / "scripts/eval/harbor/viewer/static/viewer.js").write_text("console.log(1);\n", encoding="utf-8")
-        (self.repo / "scripts/eval/tests/test_harbor_viewer.py").write_text("pass\n", encoding="utf-8")
+        (self.repo / "bench/harbor/viewer/static").mkdir(parents=True)
+        (self.repo / "bench/tests").mkdir(parents=True)
+        (self.repo / "bench/harbor/viewer/static/viewer.js").write_text("console.log(1);\n", encoding="utf-8")
+        (self.repo / "bench/tests/test_harbor_viewer.py").write_text("pass\n", encoding="utf-8")
         self.commit("bench viewer")
         static_out = self.run_main("pull_request", "HEAD^1")
         self.assertEqual(
@@ -715,7 +719,7 @@ class MainTest(unittest.TestCase):
         self.assertIn("| Bench unit suites | Run |", summary)
         self.assertIn("| Bench CLI smoke | Skip |", summary)
 
-        (self.repo / "scripts/bench_assets.zig").write_text("pub const files = .{};\n", encoding="utf-8")
+        (self.repo / "bench/assets.zig").write_text("pub const files = .{};\n", encoding="utf-8")
         self.commit("bench assets")
         assets_out = self.run_main("pull_request", "HEAD^1")
         self.assertEqual(
@@ -1065,7 +1069,7 @@ class LayoutTest(unittest.TestCase):
             ([("M", "apps/cli/src/web/server.zig")], "packages", False, ()),
             ([("M", "apps/cli/src/daemon/serve.zig")], "packages", False, ()),
             ([("M", "apps/cli/src/app/bench_cli.zig")], "packages", False, ()),
-            ([("M", "apps/cli/src/app/bench_cli.zig"), ("M", "scripts/eval/harbor/cli.py")], "packages", False, ()),
+            ([("M", "apps/cli/src/app/bench_cli.zig"), ("M", "bench/harbor/cli.py")], "packages", False, ()),
             ([("M", "apps/cli/src/repl/tui/theme.zig")], "packages", True, ()),
             ([("M", "packages/coding/src/core/agent_loop.zig")], "packages", True, ()),
             ([("M", "packages/ai/src/root.zig")], "packages", True, ()),
@@ -1593,7 +1597,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotIn("ReleaseSafe core gate", checks_tier_b)
         self.assertNotIn("Contract snapshots", checks_tier_b)
         self.assertNotIn(step_label(zig), checks_tier_b)
-        # Tier A (bench runtime / bench_assets.zig / bench_cli_smoke.py): adds Zig + Bench CLI smoke on product leg only.
+        # Tier A (bench runtime / asset lists / bench_cli_smoke.py): adds Zig + Bench CLI smoke on product leg only.
         product_tier_a = {step_label(s) for s in posix_steps if selected(s, "true", "true", product=True)}
         self.assertIn("Bench unit suites", product_tier_a)
         self.assertIn("Bench CLI smoke", product_tier_a)
@@ -2020,7 +2024,7 @@ class AgentCoreWorkflowTest(unittest.TestCase):
         self.assertIsNotNone(pattern)
         paths = ["build.zig", *(path.relative_to(ROOT).as_posix() for path in sorted((ROOT / "build").rglob("*")) if path.is_file()),
                  "build/new_domain.zig", "build/nested/new_domain.zig"]
-        for path in paths + ["doc/README.md", "scripts/eval/harbor/runner.py", "build.zig.orig"]:
+        for path in paths + ["doc/README.md", "bench/harbor/runner.py", "build.zig.orig"]:
             with self.subTest(path=path):
                 self.assertEqual(bool(re.search(pattern.group(1), path)), path in paths)
 

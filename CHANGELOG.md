@@ -22,6 +22,15 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **The Bench platform moved to `bench/`.** Its runtime, page, store,
+  suites, harness adapters, tests and documentation were under
+  `scripts/eval/harbor`, `scripts/eval/tests` and `doc/`; they are now
+  `bench/harbor`, `bench/tests` and
+  [bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md), and Python entry
+  points are `python3 -m bench.harbor.<module>`. `metacodes bench`, its
+  state directory and stored results are unchanged. A node now loads its
+  agents from `bench.harbor`, so SSH executors need
+  `metacodes bench setup --executor <name>` (node protocol 12).
 - **Built-in tools keep the provider prompt cache for the whole session.**
   CodeMap, FindSymbol, BashOutput, KillShell, Monitor, the Cron tools,
   the Task tools and FormalAuditTask were deferred behind ToolSearch.
