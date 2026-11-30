@@ -419,7 +419,7 @@ pub const CheckRun = union(enum) {
 };
 
 /// Runs the host-pinned check command the way the Bash tool runs a command:
-/// wrapped by the session's sandbox when one is enabled, through the platform
+/// wrapped by the session's sandbox when one is enabled, through the Bash tool's
 /// shell, with the workspace as the working directory. Only ever given a
 /// `config.CheckCommand`, never a string from a seat.
 pub const CheckRunner = struct {
@@ -463,7 +463,7 @@ pub const CheckRunner = struct {
             };
             break :blk if (wrap) |w| w.command else check.text;
         };
-        const shell = shell_mod.detectDefault();
+        const shell = shell_mod.detectBashTool();
         const cmd_z = try shell_mod.wrapCommand(gpa, shell, command);
         defer gpa.free(cmd_z);
         var argv: [6]?[*:0]const u8 = undefined;
