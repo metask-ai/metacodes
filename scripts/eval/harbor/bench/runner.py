@@ -840,7 +840,8 @@ class RunManager:
         auto_concurrency = request.get("auto_concurrency", False)
         if type(auto_concurrency) is not bool:
             raise ValueError("auto_concurrency 必须是 true 或 false")
-        auto_concurrency = auto_concurrency and suite.runner != suites.WORKBUDDY
+        from scripts.eval.harbor.bench.profiles import dataset_auto
+        auto_concurrency = dataset_auto(suite.id, auto_concurrency)
         max_tokens = request.get("max_tokens")
         if max_tokens is not None and (type(max_tokens) is not int or not 1024 <= max_tokens <= MAX_OUTPUT_TOKENS):
             raise ValueError(f"max_tokens 必须是 1024–{MAX_OUTPUT_TOKENS} 的整数")

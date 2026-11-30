@@ -22,6 +22,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Built-in tools keep the provider prompt cache for the whole session.**
+  CodeMap, FindSymbol, BashOutput, KillShell, Monitor, the Cron tools,
+  the Task tools and FormalAuditTask were deferred behind ToolSearch.
+  Loading one added it to the request's tool list, so every later byte of
+  the prompt missed the provider's prefix cache: on DeepSeek bench runs the
+  cache read fell from about 20k tokens to 2k at each activation. They now
+  send their schemas from the first request. ToolSearch stays in the tool
+  list for MCP tools even before a server connects, so a server connecting
+  or leaving mid-session no longer changes the tool list either.
+
 - **The permission dialog shows a call's whole arguments and says what
   each answer covers.** It cut the arguments to 60 columns; they are now
   wrapped in full and folded after ten lines or when the screen fills.
@@ -64,6 +74,12 @@ status, compatibility boundaries, and entry points are defined by
     as if it ran.
 
 ### Fixed
+
+- **Bench labels match the selected harness and dataset.** Profile, job,
+  leaderboard and model comparison views use the server's version label,
+  so Claude Code, Codex and Pi versions have no extra `v` prefix. A
+  WorkBuddy dataset shows fixed concurrency even when its profile enables
+  automatic concurrency for Harbor datasets.
 
 - AgentCore checks the local context limit before sampling even when there
   is no older history to compact or compaction would save too little. At

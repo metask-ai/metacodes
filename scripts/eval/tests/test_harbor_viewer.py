@@ -601,6 +601,24 @@ vm.runInContext(fs.readFileSync({json.dumps(str(self.VIEWER_JS))}, 'utf8'), ctx)
         proc = subprocess.run([node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=True)
         return json.loads(proc.stdout)
 
+    def test_version_labels_are_displayed_as_supplied_by_the_server(self):
+        result = self._run_js("""
+const label = vm.runInContext('versionLabel', ctx);
+const description = vm.runInContext('jobSub', ctx);
+const versions = ['v0.14.0', 'Claude Code 2.1.187', 'Codex CLI 0.115.0', 'Pi 0.85.1'];
+process.stdout.write(JSON.stringify(versions.map(profile_version_label => ({
+  label: label({ profile_version_label }),
+  description: description({ profile_version_label }),
+}))));
+""")
+        self.assertEqual([row['label'] for row in result],
+                         ['v0.14.0', 'Claude Code 2.1.187', 'Codex CLI 0.115.0', 'Pi 0.85.1'])
+        for row in result:
+            self.assertIn(row['label'], row['description'])
+        source = self.VIEWER_JS.read_text(encoding='utf-8')
+        self.assertNotRegex(source, r"['\"]v['\"]\s*\+\s*[\w?.]+profile_version\b")
+        self.assertNotRegex(source, r'v\$\{[\w?.]+profile_version\}')
+
     def test_cross_profile_compare_dock_prefers_same_model_full_run_and_lists_all_jobs(self):
         result = self._run_js("""
 const chosen = [
@@ -644,7 +662,7 @@ console.log(JSON.stringify({ defaultHref, switchedHref, optionsA }));
         result = self._run_js("""
 const jobs = {
   'job-a': {
-    name: 'job-a', model: 'm', profile_name: 'Profile A', profile_version: '0.12.0', profile_features: [],
+    name: 'job-a', model: 'm', profile_name: 'Profile A', profile_version_label: 'v0.12.0', profile_features: [],
     running: false, suite_name: 'FH',
     summary: { cost_per_task: 0.0155, cost_per_pass: 0.0155, tasks_solved: 2, tasks_attempted: 2,
                total_tokens: 2000, token_trials: 2, cache_hit_rate: 0.5 },
@@ -693,7 +711,7 @@ const payload = {
     {
       id: 'prof-gates', name: 'profile-0.12.0-111110000', status: 'finished',
       created_at: '2026-11-27T01:00:00Z', last_run_at: '2026-11-27T01:29:00Z',
-      metacodes: { label: '0.12.0' },
+      metacodes: { label: '0.12.0' }, profile_version_label: 'v0.12.0',
       models: ['metask/DeepSeek-V4.1-Flash-1017'],
       features: ['verification_final_gate', 'requirement_ledger', 'test_integrity', 'delivery_cadence', 'stall_gate'],
       items: [],
@@ -702,7 +720,7 @@ const payload = {
     {
       id: 'prof-plain', name: 'profile-0.12.0-plain', status: 'finished',
       created_at: '2026-11-26T01:00:00Z', last_run_at: '2026-11-26T01:29:00Z',
-      metacodes: { label: '0.12.0' },
+      metacodes: { label: '0.12.0' }, profile_version_label: 'v0.12.0',
       models: ['metask/DeepSeek-V4.1-Flash-1017'],
       features: [],
       items: [],
@@ -720,8 +738,8 @@ ctx.api = async () => payload;
 })();
 """)
         self.assertEqual(result["tagsByCard"], [
-            ["0.12.0", "verification_final_gate", "requirement_ledger", "test_integrity", "delivery_cadence", "stall_gate"],
-            ["0.12.0", "默认功能"],
+            ["v0.12.0", "verification_final_gate", "requirement_ledger", "test_integrity", "delivery_cadence", "stall_gate"],
+            ["v0.12.0", "默认功能"],
         ])
 
     def test_cross_profile_compare_dock_prefers_authoritative_run(self):
@@ -871,7 +889,7 @@ setTimeout(() => {
 const profile = {
   id: 'prof-1', name: 'Prof', status: 'queued', can_run: true, concurrency: 64,
   created_at: '2026-11-27T01:00:00Z', last_run_at: '2026-11-27T01:29:00Z',
-  metacodes: { label: '0.12.0' }, models: ['m'], features: [], tasks: [], by_model: [],
+  metacodes: { label: '0.12.0' }, profile_version_label: 'v0.12.0', models: ['m'], features: [], tasks: [], by_model: [],
   summary: { counts: { pass: 0, fail: 0, partial: 0, timeout: 0, invalid: 0, running: 0 }, trials: 0, valid: 0,
              first_passed: 0, first_valid: 0, tasks_solved: 0, tasks_attempted: 0 },
   items: [
@@ -935,7 +953,7 @@ const boardPayload = {
 };
 const profilePayload = {
   id: 'p1', name: 'DeepSeek Profile', status: 'finished', can_run: false,
-  metacodes: { label: '0.12.0' }, features: [], items: [], tasks: [], by_model: [],
+  metacodes: { label: '0.12.0' }, profile_version_label: 'v0.12.0', features: [], items: [], tasks: [], by_model: [],
   models: ['metask/DeepSeek-V4.1-Flash-1017'], suites: ['frontier-harness-eval-1.1'],
   pricing: { schedule: 'openrouter', label: 'OpenRouter 报价', schedules: [] },
   costs_by_schedule: {
@@ -981,7 +999,7 @@ const profile = {
   id: 'prof-live', name: 'profile-0.12.0', status: 'running', can_run: true,
   concurrency: 32, auto_rerun_invalid: false,
   created_at: '2026-11-27T01:00:00Z', last_run_at: '2026-11-27T02:00:00Z',
-  metacodes: { label: '0.12.0' }, features: ['stall_gate'],
+  metacodes: { label: '0.12.0' }, profile_version_label: 'v0.12.0', features: ['stall_gate'],
   models: ['model-a', 'model-b'],
   summary,
   by_model: [

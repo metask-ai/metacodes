@@ -801,7 +801,6 @@ fn emitProgress(backend: *const UiBackend, sess: @import("metacodes-kernel").ses
 const EffectiveToolSet = struct {
     policy_filtered: ?[]json_mod.ToolDefinition = null,
     filtered_pool: ?[]json_mod.ToolDefinition = null,
-    discovery_filtered: ?[]json_mod.ToolDefinition = null,
     deferred_filtered: ?[]json_mod.ToolDefinition = null,
     cap_filtered: ?[]json_mod.ToolDefinition = null,
     defs: []const json_mod.ToolDefinition = &.{},
@@ -809,7 +808,6 @@ const EffectiveToolSet = struct {
     fn deinit(self: *EffectiveToolSet, allocator: std.mem.Allocator) void {
         if (self.policy_filtered) |pf| allocator.free(pf);
         if (self.filtered_pool) |fp| allocator.free(fp);
-        if (self.discovery_filtered) |df| allocator.free(df);
         if (self.deferred_filtered) |df| allocator.free(df);
         if (self.cap_filtered) |cf| allocator.free(cf);
         self.* = .{};
@@ -905,51 +903,28 @@ fn buildEffectiveToolSet(
     const skill_filtered = if (out.filtered_pool) |fp| fp else policy_filtered;
     out.defs = skill_filtered;
 
-    // ToolSearch is useful only while at least one deferred schema remains in
-    // the policy/Skill-visible catalog. Reapply the same invariant used by
-    // tools.toToolDefinitionsFull after later runtime filtering, otherwise the
-    // model receives a discovery tool that can only return NoToolMatch.
-    const discovery_filtered = blk: {
-        var has_deferred = false;
-        var has_tool_search = false;
-        for (skill_filtered) |definition| {
-            has_deferred = has_deferred or definition.deferred;
-            has_tool_search = has_tool_search or std.mem.eql(u8, definition.name, "ToolSearch");
-        }
-        if (has_deferred or !has_tool_search) break :blk skill_filtered;
-        var keep: std.ArrayList(json_mod.ToolDefinition) = .empty;
-        errdefer keep.deinit(allocator);
-        for (skill_filtered) |definition| {
-            if (std.mem.eql(u8, definition.name, "ToolSearch")) continue;
-            try keep.append(allocator, definition);
-        }
-        out.discovery_filtered = try keep.toOwnedSlice(allocator);
-        break :blk out.discovery_filtered.?;
-    };
-    out.defs = discovery_filtered;
-
     const effective_tool_defs = blk: {
-        const acts = activated_tools orelse break :blk discovery_filtered;
+        const acts = activated_tools orelse break :blk skill_filtered;
         var has_deferred = false;
-        for (discovery_filtered) |d| {
+        for (skill_filtered) |d| {
             if (d.deferred) {
                 has_deferred = true;
                 break;
             }
         }
-        if (!has_deferred) break :blk discovery_filtered;
+        if (!has_deferred) break :blk skill_filtered;
 
         var keep: std.ArrayList(json_mod.ToolDefinition) = .empty;
-        for (discovery_filtered) |d| {
+        for (skill_filtered) |d| {
             if (d.deferred and !acts.contains(d.name)) continue;
             keep.append(allocator, d) catch {
                 keep.deinit(allocator);
-                break :blk discovery_filtered;
+                break :blk skill_filtered;
             };
         }
         out.deferred_filtered = keep.toOwnedSlice(allocator) catch {
             keep.deinit(allocator);
-            break :blk discovery_filtered;
+            break :blk skill_filtered;
         };
         break :blk out.deferred_filtered.?;
     };
@@ -2957,9 +2932,7 @@ const TurnDriver = struct {
         // Deferred catalog sees policy + active-skill filtering, but intentionally
         // precedes activation filtering: unactivated deferred tools are exactly
         // the tools the catalog exists to advertise.
-        const deferred_catalog_defs = if (effective_tools.discovery_filtered) |defs|
-            defs
-        else if (effective_tools.filtered_pool) |defs|
+        const deferred_catalog_defs = if (effective_tools.filtered_pool) |defs|
             defs
         else if (effective_tools.policy_filtered) |defs|
             defs

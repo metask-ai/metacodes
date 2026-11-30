@@ -598,7 +598,7 @@ test "L2 KG governance: freshness and contradiction contract enters the actual A
     try std.testing.expect(std.mem.indexOf(u8, tools_field, "successful response contains the bounded task_packet") != null);
     try std.testing.expect(std.mem.indexOf(u8, tools_field, "\"name\":\"Write\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, tools_field, "\"name\":\"ToolSearch\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, tools_field, "\"name\":\"FormalAuditTask\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tools_field, "\"name\":\"FormalAuditTask\"") != null);
 }
 
 test "L2 KG governance: lexical query plan binds variants and measures information gain" {
