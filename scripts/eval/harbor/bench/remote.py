@@ -962,9 +962,10 @@ def run_harbor(spec, argv, env, stop, hung_up, egress, cwd, prepare, finish, run
     if prepare is not None:
         try:
             prepared = beating("prepare", stop, lambda: prepare(stop))
-        except ValueError as exc:
+        except Exception as exc:
             finishing()
-            terminal(run_dir, "error", stopped=True, message=str(exc))
+            reason = str(exc) if isinstance(exc, ValueError) else f"准备评测时出错：{type(exc).__name__}: {exc}"
+            terminal(run_dir, "error", stopped=True, message=reason)
             return 2
         if prepared is None or stop.is_set():
             finishing()
