@@ -40,26 +40,38 @@ const GIT_BASH_INSTALLS = [_][:0]const u8{
     "C:\\Program Files (x86)\\Git\\bin\\bash.exe",
 };
 
-// 检测结果缓存:一个进程内 shell 不变,避免每条 Bash 命令重复探测。并发工具线程会并发调
-// detectDefault:快路径读 atomic 标志(release/acquire),首次检测在锁内只做一次,
-// git_bash_path_buf 写完后不再改动。
+// 检测结果缓存:一个进程内 shell 不变,避免每条命令重复探测。并发工具线程会并发读:快路径读
+// atomic 标志(release/acquire),首次检测在锁内只做一次,git_bash_path_buf 写完后不再改动。
 var cache_done = std.atomic.Value(bool).init(false);
 var cache_mutex: platform.sync.Mutex = .{};
-var cached_shell: Shell = undefined;
+var cached: Detected = undefined;
 var git_bash_path_buf: [std.fs.max_path_bytes]u8 = undefined;
 
+pub const Detected = struct {
+    system: Shell,
+    bash_tool: Shell,
+};
+
 pub fn detectDefault() Shell {
-    if (cache_done.load(.acquire)) return cached_shell;
+    return detected().system;
+}
+
+pub fn detectBashTool() Shell {
+    return detected().bash_tool;
+}
+
+fn detected() Detected {
+    if (cache_done.load(.acquire)) return cached;
     cache_mutex.lock();
     defer cache_mutex.unlock();
     if (!cache_done.load(.monotonic)) {
-        cached_shell = detectUncached();
+        cached = detectUncached();
         cache_done.store(true, .release);
     }
-    return cached_shell;
+    return cached;
 }
 
-fn detectUncached() Shell {
+fn detectUncached() Detected {
     if (is_windows) {
         var git_exe_buf: [platform.exe_lookup.max_exe_path_bytes]u8 = undefined;
         return selectWindows(.{
@@ -68,7 +80,8 @@ fn detectUncached() Shell {
             .exists = fileExists,
         }, &git_bash_path_buf);
     }
-    return .{ .kind = .sh, .path = "/bin/sh" };
+    const sh: Shell = .{ .kind = .sh, .path = "/bin/sh" };
+    return .{ .system = sh, .bash_tool = sh };
 }
 
 pub const WindowsInstall = struct {
@@ -77,11 +90,15 @@ pub const WindowsInstall = struct {
     exists: *const fn ([:0]const u8) bool,
 };
 
-pub fn selectWindows(install: WindowsInstall, path_buf: []u8) Shell {
-    if (gitBashPath(install, path_buf)) |path| return .{ .kind = .bash, .path = path.ptr };
-    if (install.exists(PWSH7)) return .{ .kind = .powershell, .path = PWSH7 };
-    if (install.exists(WINPS)) return .{ .kind = .powershell, .path = WINPS };
-    return .{ .kind = .cmd, .path = WINCMD };
+pub fn selectWindows(install: WindowsInstall, path_buf: []u8) Detected {
+    const system: Shell = if (install.exists(PWSH7))
+        .{ .kind = .powershell, .path = PWSH7 }
+    else if (install.exists(WINPS))
+        .{ .kind = .powershell, .path = WINPS }
+    else
+        .{ .kind = .cmd, .path = WINCMD };
+    const bash_tool: Shell = if (gitBashPath(install, path_buf)) |path| .{ .kind = .bash, .path = path.ptr } else system;
+    return .{ .system = system, .bash_tool = bash_tool };
 }
 
 fn gitBashPath(install: WindowsInstall, path_buf: []u8) ?[:0]const u8 {
@@ -107,6 +124,8 @@ fn bashBesideGit(git_exe: []const u8, path_buf: []u8) ?[:0]const u8 {
     return std.fmt.bufPrintZ(path_buf, "{s}\\bin\\bash.exe", .{install_dir}) catch null;
 }
 
+const git_tools_path = "export PATH=\"/mingw64/bin:/usr/bin:$PATH\"; ";
+
 /// 把命令拼成 exec argv(复刻 codex derive_exec_args)。写进 out(尾部 null 填充);
 /// 调用方把整个 out[0..] 传给 spawn(spawn 遇 null 即停,多余槽位无害)。out 至少 [6]。
 /// - Sh/Bash:`[sh, "-c", cmd, null, ...]`
@@ -125,12 +144,15 @@ pub fn deriveExecArgs(shell: Shell, command_z: [*:0]const u8, out: *[6]?[*:0]con
 /// 为 shell 准备最终要跑的命令串(caller free)。PowerShell:前置强制 UTF-8 输出编码——
 /// Windows PowerShell 5.1 默认按控制台 OEM 代码页/UTF-16 输出,原样喂给 JSON(按 UTF-8 编码)
 /// 会对非 ASCII(CJK/带音符文件名/框线字符)产生乱码或 stringify 失败(Linus finding 2)。
-/// cmd:chcp 65001 切 UTF-8 代码页。sh/bash:原样(已 UTF-8)。
+/// cmd:chcp 65001 切 UTF-8 代码页。sh:原样(已 UTF-8)。bash(只在 Windows 检测到 Git Bash 时出现):
+/// 前置 Git 的 /mingw64/bin 和 /usr/bin,不论选中哪个 bash.exe,命令名都先解析到 GNU 工具,
+/// 与 bash_readonly 的只读判定一致,不会落到 Windows 自带的 sort/find。
 pub fn wrapCommand(allocator: std.mem.Allocator, shell: Shell, command: []const u8) ![:0]u8 {
     return switch (shell.kind) {
         .powershell => std.fmt.allocPrintSentinel(allocator, "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; {s}", .{command}, 0),
         .cmd => std.fmt.allocPrintSentinel(allocator, "chcp 65001>nul & {s}", .{command}, 0),
-        .sh, .bash => allocator.dupeZ(u8, command),
+        .sh => allocator.dupeZ(u8, command),
+        .bash => std.fmt.allocPrintSentinel(allocator, git_tools_path ++ "{s}", .{command}, 0),
     };
 }
 
@@ -155,7 +177,7 @@ test "detectDefault: POSIX 返回 /bin/sh" {
 
 fn expectSelected(kind: ShellType, path: []const u8, install: WindowsInstall) !void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const s = selectWindows(install, &buf);
+    const s = selectWindows(install, &buf).bash_tool;
     try testing.expectEqual(kind, s.kind);
     try testing.expectEqualStrings(path, std.mem.span(s.path));
 }
@@ -171,7 +193,7 @@ fn installedOnly(comptime installed: []const []const u8) *const fn ([:0]const u8
     }.exists;
 }
 
-test "selectWindows: Git Bash comes before PowerShell and cmd" {
+test "selectWindows: the Bash tool takes Git Bash before PowerShell and cmd" {
     const everything = installedOnly(&.{ "D:\\tools\\bash.exe", GIT_BASH_INSTALLS[0], GIT_BASH_INSTALLS[1], "D:\\Git\\bin\\bash.exe", PWSH7, WINPS });
     try expectSelected(.bash, "D:\\tools\\bash.exe", .{ .git_bash_env = "D:\\tools\\bash.exe", .git_exe = "D:\\Git\\cmd\\git.exe", .exists = everything });
     try expectSelected(.bash, GIT_BASH_INSTALLS[0], .{ .git_bash_env = null, .git_exe = "D:\\Git\\cmd\\git.exe", .exists = everything });
@@ -189,6 +211,15 @@ test "selectWindows: git.exe outside an absolute install never names a bash" {
     const exists = installedOnly(&.{ "bin\\bash.exe", "\\bin\\bash.exe", PWSH7 });
     try expectSelected(.powershell, PWSH7, .{ .git_bash_env = null, .git_exe = "cmd\\git.exe", .exists = exists });
     try expectSelected(.powershell, PWSH7, .{ .git_bash_env = null, .git_exe = "D:\\Git\\cmd\\git.exe", .exists = exists });
+}
+
+test "selectWindows: the system shell for hooks and checks never becomes Git Bash" {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const with_pwsh = selectWindows(.{ .git_bash_env = null, .git_exe = null, .exists = installedOnly(&.{ GIT_BASH_INSTALLS[0], PWSH7 }) }, &buf);
+    try testing.expectEqual(ShellType.bash, with_pwsh.bash_tool.kind);
+    try testing.expectEqualStrings(PWSH7, std.mem.span(with_pwsh.system.path));
+    const cmd_only = selectWindows(.{ .git_bash_env = null, .git_exe = null, .exists = installedOnly(&.{GIT_BASH_INSTALLS[0]}) }, &buf);
+    try testing.expectEqual(ShellType.cmd, cmd_only.system.kind);
 }
 
 test "selectWindows: without Git Bash the order stays pwsh7, Windows PowerShell, cmd" {
@@ -225,6 +256,14 @@ test "deriveExecArgs: cmd 走 /c" {
     try testing.expectEqualStrings("/c", std.mem.span(argv[1].?));
     try testing.expectEqualStrings("dir", std.mem.span(argv[2].?));
     try testing.expect(argv[3] == null);
+}
+
+test "wrapCommand: Git Bash resolves command names to Git's GNU tools first" {
+    const a = testing.allocator;
+    const bash = Shell{ .kind = .bash, .path = "D:\\tools\\usr\\bin\\bash.exe" };
+    const w = try wrapCommand(a, bash, "sort //O out.txt in.txt");
+    defer a.free(w);
+    try testing.expectEqualStrings("export PATH=\"/mingw64/bin:/usr/bin:$PATH\"; sort //O out.txt in.txt", w);
 }
 
 test "wrapCommand: powershell 前置 UTF-8 编码;sh 原样" {

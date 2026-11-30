@@ -647,7 +647,7 @@ fn describeSpawnFailure(ctx: *const ToolContext, err: anyerror, cwd: ?[]const u8
     var code_buf: [32]u8 = undefined;
     const cause: []const u8 = if (failure) |f| f.describeCode(&code_buf) else "cause not reported";
     if (err == error.ChildExecFailed) {
-        common.setErrorDetail(ctx.error_detail, ctx.allocator, "the {s} shell could not be started ({s}); the command never ran. This is a host problem, not a problem with the command: a different command will fail the same way until the shell is available again.", .{ shell_mod.detectDefault().name(), cause });
+        common.setErrorDetail(ctx.error_detail, ctx.allocator, "the {s} shell could not be started ({s}); the command never ran. This is a host problem, not a problem with the command: a different command will fail the same way until the shell is available again.", .{ shell_mod.detectBashTool().name(), cause });
         return error.ChildExecFailed;
     }
     const dir = cwd orelse ".";
@@ -884,7 +884,7 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
 
     // 可移植 shell(复刻 codex):POSIX /bin/sh -c;Windows Git Bash 优先,否则原生 PowerShell/cmd。
     // wrapCommand:PowerShell 前置 UTF-8 输出编码(否则非 ASCII 输出乱码/stringify 失败)。
-    const shell = shell_mod.detectDefault();
+    const shell = shell_mod.detectBashTool();
     const cmd_z = try shell_mod.wrapCommand(allocator, shell, command);
     defer allocator.free(cmd_z);
     var argv: [6]?[*:0]const u8 = undefined;

@@ -58,7 +58,7 @@ pub const Dialect = enum {
 };
 
 pub fn hostDialect() Dialect {
-    return dialectOf(shell.detectDefault().kind);
+    return dialectOf(shell.detectBashTool().kind);
 }
 
 pub fn dialectOf(kind: shell.ShellType) Dialect {

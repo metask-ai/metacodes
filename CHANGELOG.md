@@ -23,12 +23,13 @@ status, compatibility boundaries, and entry points are defined by
 ### Changed
 
 - **Windows runs Bash through Git Bash when it is installed.** Bash,
-  background jobs, hooks and skill `!` lines used PowerShell or cmd, which
-  the read-only classifier cannot read, so every search asked for
-  approval. With Git Bash (`METACODES_GIT_BASH_PATH`, the standard install
-  directories, or the install of the `git.exe` on `PATH`) read-only
-  commands such as `rg -n foo src` run without a prompt and the Bash
-  description asks for bash syntax. Without Git Bash nothing changes.
+  background jobs and Monitor used PowerShell or cmd, which the read-only
+  classifier cannot read, so every search asked for approval. With Git Bash
+  (`METACODES_GIT_BASH_PATH`, the standard install directories, or the
+  install of the `git.exe` on `PATH`) they run with Git's tools first on
+  `PATH`, read-only commands such as `rg -n foo src` run without a prompt,
+  and the Bash description asks for bash syntax. Hooks, check commands and
+  skill `!` lines keep PowerShell or cmd. Without Git Bash nothing changes.
 
 - **The Bench platform moved to `bench/`.** Its runtime, page, store,
   suites, harness adapters, tests and documentation were under

@@ -16,7 +16,7 @@ const is_windows = builtin.os.tag == .windows;
 /// null 设备路径（丢弃写入的目标，如子进程 stderr 重定向）。
 pub const null_device: [*:0]const u8 = if (is_windows) "NUL" else "/dev/null";
 
-// shell 选择在 core/shell.zig(Windows:Git Bash 优先,否则系统自带 PowerShell/cmd)。
+// shell 选择在 core/shell.zig(Windows 系统自带 PowerShell/cmd;Bash 工具装了 Git Bash 时用 Git Bash)。
 
 fn envNonEmpty(name: [*:0]const u8) ?[]const u8 {
     const v = std.c.getenv(name) orelse return null;

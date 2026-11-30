@@ -851,7 +851,7 @@ fn utf8Prefix(text: []const u8, cap: usize) []const u8 {
 /// exit 2 → block;exit 0 → 看 stdout decision;其它 → proceed(非阻塞错误)。
 /// stdout JSON 可含 updatedInput(改写工具输入)/ additionalContext(注入模型的补充上下文)。
 fn runOneHookFull(alloc: std.mem.Allocator, cmd: []const u8, stdin_json: []const u8, timeout_ms: i64, abort: ?*const AbortSignal, capture_reason: bool) OneHookResult {
-    // 可移植 shell(与 Bash 工具同款 core/shell 检测:POSIX sh -c / Windows Git Bash 或 PowerShell/cmd)。
+    // 可移植 shell(core/shell 的系统 shell:POSIX sh -c / Windows PowerShell/cmd)。
     // 硬编码 /bin/sh 在 Windows 无此文件 → 所有 hook 静默 fail-open(实测 openai P0.2 红)。
     const sys_shell = shell_mod.detectDefault();
     const cmd_z = shell_mod.wrapCommand(alloc, sys_shell, cmd) catch return .{};

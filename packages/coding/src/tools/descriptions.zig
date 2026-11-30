@@ -120,7 +120,7 @@ pub const BashHost = enum { posix_sh, git_bash, windows_shell };
 
 fn hostBash() BashHost {
     if (@import("builtin").os.tag != .windows) return .posix_sh;
-    return switch (shell_mod.detectDefault().kind) {
+    return switch (shell_mod.detectBashTool().kind) {
         .sh, .bash => .git_bash,
         .powershell, .cmd => .windows_shell,
     };

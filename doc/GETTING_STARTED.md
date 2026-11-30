@@ -299,14 +299,16 @@ Apple Terminal and in VS Code (and its forks) it binds Shift+Enter in the
 terminal's own settings, after a backup, and `/terminal-setup restore` undoes
 it ([Terminal setup](TERMINAL_SETUP.md)).
 
-On Windows, Bash, background jobs, hooks and skill `!` lines run through
-Git Bash when it is installed: the absolute `bash.exe` path in
-`METACODES_GIT_BASH_PATH`, then `C:\Program Files\Git\bin\bash.exe` (or
-the `Program Files (x86)` one), then the `bin\bash.exe` of the Git install
-whose `git.exe` is on `PATH`. Read-only commands such as `rg -n foo src` then
-run without a prompt, as on macOS and Linux. Without Git Bash they run
-through PowerShell 7, Windows PowerShell or cmd, and every command asks.
-metacodes picks the shell once per process.
+On Windows, Bash, background jobs and Monitor run through Git Bash when it
+is installed: the absolute `bash.exe` path in `METACODES_GIT_BASH_PATH`,
+then `C:\Program Files\Git\bin\bash.exe` (or the `Program Files (x86)`
+one), then the `bin\bash.exe` of the Git install whose `git.exe` is on
+`PATH`. Each command runs with Git's `/mingw64/bin` and `/usr/bin` first on
+`PATH`, and read-only commands such as `rg -n foo src` run without a
+prompt, as on macOS and Linux. Without Git Bash they run through PowerShell
+7, Windows PowerShell or cmd, and every command asks. Hooks, check commands
+and skill `!` lines keep PowerShell or cmd either way. metacodes picks the
+shells once per process.
 
 `metacodes --help` lists every flag. Embedding the runtime in your own process
 (Zig module or the AgentCore C ABI) starts at [API.md](API.md).
