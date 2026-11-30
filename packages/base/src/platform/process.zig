@@ -1986,7 +1986,9 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
     spawn_locked = false;
     const tree: WindowsProc = .{ .process = pi.hProcess, .job = if (created != .FALSE) jobContaining(pi.hProcess) else null };
     defer if (tree.job) |job| win.CloseHandle(job);
-    const resumed = created != .FALSE and ResumeThread(pi.hThread) != std.math.maxInt(win.DWORD);
+    // A descendant can keep the output pipes open after the shell dies.
+    // Keep the child suspended unless cancellation can stop the whole job.
+    const resumed = tree.job != null and ResumeThread(pi.hThread) != std.math.maxInt(win.DWORD);
     if (in_rd != null) {
         // 写 stdin_data 后关 write 端（发 EOF）。created 失败也要关 in_wr。
         if (resumed) {
@@ -2557,6 +2559,24 @@ test "capture: stdin larger than a pipe buffer reaches the child" {
     if (r.exit_code != 0) std.debug.print("exit {d}, stderr: {s}\n", .{ r.exit_code, r.stderr });
     try std.testing.expectEqual(@as(i32, 0), r.exit_code);
     try std.testing.expect(!r.timed_out);
+}
+
+test "Windows capture refuses to run the command when job assignment fails" {
+    if (!is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = cwd_buf[0..try tmp.dir.realPath(std.testing.io, &cwd_buf)];
+    const argv: []const ?[*:0]const u8 = &.{ "cmd.exe", "/d", "/c", "echo started>started.txt", null };
+
+    test_refuse_job_assignment = true;
+    defer test_refuse_job_assignment = false;
+    try std.testing.expectError(error.SpawnFailed, capture(argv, std.testing.allocator, .{
+        .cwd = cwd,
+        .stdin_data = "input",
+        .timeout_ms = 5000,
+    }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "started.txt", .{}));
 }
 
 test "capture: a timeout stops the child that still holds stdout, not only the shell" {
