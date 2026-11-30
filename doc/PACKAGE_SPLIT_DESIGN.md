@@ -13,16 +13,21 @@ All numbers are for main at `3bc16966` and its last 100 first-parent merges.
 
 ## 1. Summary
 
-- The import graph has three clean cuts: a `rules` package (the rule engine,
-  13 files) and a `context` package (compaction and the tool-result data
-  plane, 10 files), both below `coding`, and a `tui` package (43 `repl`
-  files that import nothing else of the cli) below `cli`. Everything else in
-  `coding/core` is reachable from `agent_loop.zig` and pulls in 179 of
-  coding's 228 files, so it cannot be cut without changing code.
-- Replayed over the last 100 merges, all three cuts together lower the
-  inline tests a `packages`-scope merge selects from 2173 to 2115 on average
-  (-2.7%). No merge changes scope. The affected set grows from 4.0 to 5.4
-  packages, because there are more packages to count.
+- Only 23 of the 87 files in `coding/core` (31,362 lines) import
+  `agent_loop.zig` directly or not; they have to stay with it. The other 64
+  have closures that never reach the loop, so they can move below `coding`
+  together with those closures without changing code. Four of those groups are coherent enough to be
+  packages: `rules` (the rule engine, 13 files), `context` (compaction and
+  the tool-result data plane, 10 files) and `jobs` (the background job,
+  cron and monitor registries, 4 files), all below `coding`, and in the cli
+  a `tui` package (43 `repl` files that import nothing else of the cli)
+  below `cli`.
+- Replayed over the last 100 merges, the four cuts together lower the
+  inline tests a `packages`-scope merge selects from 2173 to 2104 on average
+  (-3.2%). No merge changes scope. The affected set grows from 4.0 to 5.7
+  packages, because there are more packages to count. The upper bound, every
+  coding file whose closure avoids `agent_loop.zig` (72 files, 45,460 lines)
+  in one package below `coding` plus `tui`, gives 2082 (-4.2%).
 - The suites that set a run's length are not the unit tests. On #931 (a
   `packages`-scope change) `Gates (Linux) / units` took 4.6 minutes, while
   `product` took 18.0 (Linux) and 23.2 (macOS) and the TTY shards 13.6–14.5.
@@ -49,7 +54,8 @@ modules, 93 files) and `1ec3109b` (lsp, jev and telemetry out of coding,
 10 files). Without them, feature work touched `coding/core` 18 times in 9
 merges, most
 often `agent_loop.zig` (7), `tool_exec.zig` (3) and `tool_catalog.zig` (3).
-Those files are at the centre of the graph (§3), not in a separable corner.
+Those files import the loop or are imported by it in a cycle (§3.5), so no
+cut can take them out of `coding`.
 
 `cli/repl` is where feature work lands: 19 of the 35 `packages`-scope merges
 changed only `cli`, almost all of them TUI fixes. The 43 files of the `tui`
@@ -92,7 +98,7 @@ They import only `base`, `ai`, `kernel`, `guard`, `platform` and the
 which stays in `coding`. The preparatory change moves the four constants into
 the `rules` package and has `self_evolution.zig` read them from there.
 
-Stays in `coding`: `project_rule_evolution.zig` (it needs `kg/client.zig`),
+Stays in `coding` for this cut: `project_rule_evolution.zig` (it needs `kg/client.zig`),
 `self_evolution.zig`, `learning_*.zig`. Inside `coding`, the importers are
 `self_evolution.zig`, `learning_end_of_run.zig`, `project_rule_evolution.zig`,
 `kg/reserved_types.zig`, `kg/ontology_rule_snapshot_adapter.zig`, `tools/agent.zig`,
@@ -142,21 +148,39 @@ cli does, so `tui` depends on `facade`. It lives in `apps/tui/` (a relative
 import cannot leave its package's directory, and `packages/` holds only
 packages below `facade`).
 
-### 3.4 Not cut
+### 3.4 `jobs`: background job, cron and monitor registries, below `coding`
 
-- **Jobs** (`job_registry`, `agent_job_registry`, `cron_registry`,
-  `job_notification`, `monitor_stream`): they import `agent_loop.zig`,
-  whose closure is 179 files of `coding`.
-- **Gates** (`check_gate`, `stall_gate`, `obligation_gate`, `verdict`,
-  `verification_progress`, `isolated_verifier`, `test_integrity`, ...):
-  they import `tool_exec.zig` and `agent_loop.zig`, and `agent_loop.zig`
-  imports them, so they form a cycle with the loop.
-- **Learning and self-evolution**: `agent_loop.zig` imports
-  `learning_turn.zig`, and `host_check.zig` and `learning_turn.zig` import
-  each other.
+Files (3,665 lines, 75 inline tests), all in `packages/coding/src/core/`:
+`job_registry.zig`, `cron_registry.zig`, `job_notification.zig`,
+`monitor_stream.zig`. Their closure is the four files themselves and
+imports only `base`, `kernel`, `guard` and `platform`, so no preparatory
+change is needed. Their importers in `coding` are `agent_loop.zig`,
+`subagent.zig`, `root.zig` and the tools `bash`, `bash_output`, `context`,
+`cron`, `kill_shell` and `monitor`.
 
-Splitting any of these means inverting a dependency (a hook or an
-interface), which changes code rather than moving it.
+`agent_job_registry.zig` stays in `coding`: its closure reaches
+`agent_loop.zig`.
+The four files saw 6 file changes in 3 merges, 4 of them in the `c3e2f406`
+refactor.
+
+### 3.5 What has to stay in `coding`
+
+The 23 files of `coding/core` whose closure reaches `agent_loop.zig`:
+`agent_loop`, `tool_exec`, `tool_catalog`, `system_prompt`, `subagent`,
+`agent_job_registry`, `mcp_session`, `stream_prefetch`, `command_file_changes`,
+`file_reference`, `tool_changes`, `skill_changes`, `check_gate`,
+`stall_gate`, `delivery_cadence`, `verification_progress`,
+`isolated_verifier`, `test_integrity`, `evaluation_backend`, `host_check`,
+`host_injection_meter`, `learning_turn` and `learning_end_of_run`. Moving
+any of them out needs an inverted dependency (a hook or an interface),
+which changes code rather than moving it.
+
+The other 38 files can move as well, but they form no domain of their own
+beyond the four cuts above: small helpers (`usage`, `cognitive_mode`,
+`tee_backend`, ...), `memory/`, `protocol/wire`, `doctor`, `transcript`,
+`verdict`, and `self_evolution` and `obligation_gate`, whose closure also
+takes the `rules` cut and `kg/client.zig` (25 files, 21,638 lines).
+They are covered by the upper bound in §5.
 
 ## 4. Wiring
 
@@ -165,22 +189,37 @@ interface), which changes code rather than moving it.
 ```zon
 .{ .name = "rules", .paths = .{"packages/rules/"}, .allowed_dependencies = .{ "base", "ai", "kernel", "guard" }, .root = "packages/rules/src/root.zig" },
 .{ .name = "context", .paths = .{"packages/context/"}, .allowed_dependencies = .{ "base", "ai", "kernel", "guard" }, .root = "packages/context/src/root.zig" },
-.{ .name = "coding", ..., .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "rules", "context" } },
-.{ .name = "tui", .paths = .{"apps/tui/"}, .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "rules", "context", "coding", "session", "teamwork", "facade" }, .root = "apps/tui/src/root.zig" },
+.{ .name = "jobs", .paths = .{"packages/jobs/"}, .allowed_dependencies = .{ "base", "kernel", "guard" }, .root = "packages/jobs/src/root.zig" },
+.{ .name = "coding", ..., .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "rules", "context", "jobs" } },
+.{ .name = "facade", ..., .allowed_dependencies = .{ ..., "rules", "context", "jobs" } },
+.{ .name = "agentcore", ..., .allowed_dependencies = .{ ..., "rules", "context", "jobs" } },
+.{ .name = "tui", .paths = .{"apps/tui/"}, .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "rules", "context", "jobs", "coding", "session", "teamwork", "facade" }, .root = "apps/tui/src/root.zig" },
 .{ .name = "cli", ..., .allowed_dependencies = .{ ..., "facade", "tui" } },
 ```
 
-`rules` and `context` go after `telemetry`. `tui` goes after `agentcore`
-and before `cli`. `testing` and `tests` add the new packages to their lists.
+`rules`, `context` and `jobs` go after `telemetry`. `tui` goes after
+`agentcore` and before `cli`. `testing` and `tests` add the new packages to
+their lists.
+
+`facade` and `agentcore` need the new names even though no file of theirs
+imports the new packages: `build.zig` wires their modules automatically.
+`addPackages` gives the `facade` module (and every other module that calls
+it) every entry of `lower_packages`, and `addAgentCorePackages` gives
+`agentcore` every entry except `teamwork`, `lsp`, `jev` and `telemetry`.
+`layer:check` holds `build.zig` module imports to `allowed_dependencies`, so
+each split PR adds its package to both lists in the same change as it adds
+it to `lower_packages`. The alternative, adding it to
+`addAgentCorePackages`'s skip list, would also be a wiring change and is
+not proposed.
 
 `build.zig`:
 
-- `rules` and `context` join `lower_packages` and `lower_package_deps`
-  before `coding`, which picks up both modules through `packageModules`.
-  Each gets a `test:rules` / `test:context` step built with
+- `rules`, `context` and `jobs` join `lower_packages` and
+  `lower_package_deps` before `coding`, which picks up the modules through
+  `packageModules`. Each gets a `test:<package>` step built with
   `addRecordedTest` and wired into `test:units` like the other package
-  steps. `rules` also wires `project_harness_build_options`, and both wire
-  `platform`.
+  steps. `rules` also wires `project_harness_build_options`, and all three
+  wire `platform`.
 - `tui` gets a `metacodes-tui` module importing `metacodes-internal`, a
   `test:tui` step for its inline tests, and `test:units` depends on it.
   `test:cli` keeps `apps/cli/tests` and the remaining inline tests.
@@ -206,15 +245,18 @@ and summed over the affected packages of each `packages`-scope merge.
 | now | 35 | 35 | 4.03 | 2173 |
 | + `rules` | 35 | 35 | 4.26 | 2170 |
 | + `rules`, `context` | 35 | 35 | 4.49 | 2154 |
+| + `jobs` | 35 | 35 | 4.26 | 2162 |
 | + `tui` | 35 | 35 | 4.97 | 2134 |
-| + all three | 35 | 35 | 5.43 | 2115 |
+| + all four | 35 | 35 | 5.66 | 2104 |
+| upper bound: one package of the 72 coding files whose closure avoids `agent_loop.zig` | 35 | 35 | 4.29 | 2121 |
+| upper bound + `tui` | 35 | 35 | 5.23 | 2082 |
 
 Why the gain is small:
 
 - A split only saves the tests of the side that does not depend on the
-  change. `rules` and `context` sit below `coding`, so they are skipped only
-  when `coding` changes and they don't, and they hold 135 of coding's 1726
-  inline tests. A change to them still runs everything above, as it does
+  change. `rules`, `context` and `jobs` sit below `coding`, so they are
+  skipped only when `coding` changes and they don't, and they hold 210 of
+  coding's 1726 inline tests. Even the upper bound moves only 456. A change to them still runs everything above, as it does
   today.
 - `tui` sits below `cli`, so a TUI change still runs every `cli` test.
   Only a change that leaves the `tui` files alone skips their 687 tests,
@@ -232,7 +274,8 @@ dependency direction, behaviour unchanged:
 1. Preparation for `rules`: move the four bounds (§3.1). Ordinary PR.
 2. `rules` (§3.1), `migration` label.
 3. `context` (§3.2), `migration` label.
-4. `tui` (§3.3), `migration` label.
+4. `jobs` (§3.4), `migration` label.
+5. `tui` (§3.3), `migration` label.
 
 Every split PR:
 
@@ -257,5 +300,5 @@ compared with the "now" row.
    then of inline tests by file (§1, last bullet).
 2. Split `rules` only (steps 1–2 of §6), for the boundary, accepting a
    test-selection gain close to zero.
-3. Split all three (§6), accepting a gain of about 3% of the inline tests
+3. Split all four (§6), accepting a gain of about 3% of the inline tests
    and none on the suites that set a run's length.
