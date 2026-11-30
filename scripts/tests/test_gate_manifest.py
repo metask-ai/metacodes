@@ -13,6 +13,11 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def build_source():
+    paths = [ROOT / "build.zig", *sorted((ROOT / "build").glob("*.zig"))]
+    return "".join(path.read_text(encoding="utf-8") for path in paths)
+
+
 def checklist_commands():
     text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
     block = re.search(r"Before submitting:\s*\n\s*```sh\n(.*?)\n```", text, re.S)
@@ -243,7 +248,7 @@ class GateManifestTest(unittest.TestCase):
         named by a ci.yml step or a build.zig command (the `test` graph runs on
         every pull request), unless it is listed above."""
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        build = (ROOT / "build.zig").read_text(encoding="utf-8")
+        build = build_source()
         for path in sorted((ROOT / "scripts" / "tests").glob("test_*.py")):
             module = "scripts.tests." + path.stem
             with self.subTest(suite=path.stem):
@@ -285,7 +290,7 @@ class GateManifestTest(unittest.TestCase):
         checklist runs it first: the build runner has no fail-fast, so inside
         `gate:pr` a failed guard surfaces only at the end (#587)."""
         self.assertEqual(checklist_commands()[0], "zig build gate:static")
-        build = (ROOT / "build.zig").read_text(encoding="utf-8")
+        build = build_source()
         self.assertIn('const gate_static_step = b.step("gate:static",', build)
         deps = set(re.findall(r"\bgate_static_step\.dependOn\(&?([\w.]+?)(?:\.step)?\)", build))
         self.assertTrue({"gate_fmt", "http_status_gate_run", "subsystem_boundary_run", "layer_run", "gate_diff_check"} <= deps, deps)
@@ -307,7 +312,7 @@ class GateManifestTest(unittest.TestCase):
         self.assertEqual(len(runs), 1, "ci.yml runs zig build test:contract exactly once")
         condition = lines[runs[0] - 1].strip()
         self.assertTrue(condition.startswith("if: matrix.checks && runner.os == 'Linux'"), condition)
-        build = (ROOT / "build.zig").read_text(encoding="utf-8")
+        build = build_source()
         self.assertIn('b.step("test:contract",', build)
         self.assertIn('b.option(bool, "update-contract",', build)
         for step in ("gate_static_step", "units_test_step", "contract_step"):
@@ -326,7 +331,7 @@ class GateManifestTest(unittest.TestCase):
         self.assertIn("name: Test IDs (Linux)\n    needs: [release-fast-path, scope, gates-linux, migration-baseline, migration-replay]", workflow)
         self.assertIn("python3 scripts/test_ids.py collect --raw", workflow)
         self.assertIn("python3 scripts/test_ids.py ci-compare --head", workflow)
-        build = (ROOT / "build.zig").read_text(encoding="utf-8")
+        build = build_source()
         self.assertIn("gate_static_step.dependOn(&test_ids_check_cmd.step);", build)
         self.assertIn("units_test_step.dependOn(&test_ids_test_cmd.step);", build)
         self.assertIn('@import("test_id_record.zig")', (ROOT / "scripts" / "sharded_test_runner.zig").read_text(encoding="utf-8"))
@@ -345,7 +350,7 @@ class GateManifestTest(unittest.TestCase):
         """The checklist's suite is `test:affected`: scripts/ci_scope.py's
         decision for the working tree against origin/main, run locally."""
         self.assertIn("zig build test:affected", checklist_commands())
-        build = (ROOT / "build.zig").read_text(encoding="utf-8")
+        build = build_source()
         self.assertIn('b.step("test:affected",', build)
         command = re.search(r"const affected_cmd = b\.addSystemCommand\(&\.\{(.*?)\}\);", build, re.S).group(1)
         words = re.findall(r'"([^"]*)"', command)
@@ -356,7 +361,7 @@ class GateManifestTest(unittest.TestCase):
         self.assertIn("gate_pr_step.dependOn(test_step);", build)
 
     def test_the_test_step_is_exactly_its_three_parts(self):
-        build = (ROOT / "build.zig").read_text(encoding="utf-8")
+        build = build_source()
         self.assertIn('const units_test_step = b.step("test:units",', build)
         self.assertIn('const integration_test_step = b.step("test:integration",', build)
         self.assertIn('const product_test_step = b.step("test:product",', build)

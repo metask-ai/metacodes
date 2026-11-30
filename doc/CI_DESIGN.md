@@ -63,6 +63,7 @@ inputs; moving into a code/input tree takes the wider scope.
 | `eval` | documentation, Bench, `scripts/eval/**` or `evals/**` | All three gates in full; the TTY jobs report success without running |
 | `tests` | one of the above or a test under `scripts/tests/test_*.py` or in the `tests` package | TTY cases run TTY. Shared TTY helpers and other shared test fixtures run units, integration, product and TTY. Script suites named by `build.zig` keep `test:units` on every platform. Other changed script suites run by name. |
 | `packages` | one of the above, a file of a product package in `layers.zon`, or an AgentCore SDK binding file (`sdk/python/**`, `sdk/node/**`, `sdk/rust/**`, `sdk/metask/agentcore.h`, `sdk/zig/{protocol,root,build}.zig`), when every affected package is trusted (below) | The affected packages' `test:<package>` steps in place of `test:units` (skipping the ReleaseSafe core gate and native platform modules) plus contract snapshots. `SDK bindings` runs only when `agentcore` is affected; `test:integration`, `test:product`, CLI `release` steps and TTY run only when `cli` is affected (or a TTY test case changed). |
+| `ci` | one of the above, `.github/workflows/ci.yml`, `scripts/ci_scope.py` or a `build/<domain>.zig` file, when every changed CI file's affected jobs are known (below) | What the other paths select, plus the gate legs and jobs the CI files affect |
 | `full` | anything else | Everything |
 
 Manual and scheduled runs are always `full`, and so are a pull request
@@ -114,9 +115,42 @@ product package above `base` narrows to its affected closure under the
 stays in `full` scope so the native platform spawn suite (`METACODES_PROC_TEST`)
 and ReleaseSafe core gate continue to run.
 
+### CI files
+
+Every CI file runs the Linux checks leg, which tests the workflow and the
+scope decision; a CI file whose effect is not known takes the full scope.
+
+- **`build/<domain>.zig`.** `build.zig` keeps the options, the module wiring
+  and the aggregate steps; each file under `build/` adds one domain's steps
+  and is listed in `BUILD_DOMAINS` with the legs that run them:
+  `agentcore.zig` units, release and SDK bindings; `checks.zig` (source
+  guards and script suites) and `docs.zig` units; `eval.zig` product;
+  `release.zig` units and release. A file not listed, a removed one and
+  `build.zig` itself take the full scope.
+- **`.github/workflows/ci.yml`.** The job blocks of the base and candidate
+  are compared, without comments and blank lines. A changed step of a gate
+  job runs the legs on which its `if:` can hold (`matrix.checks`, ...);
+  a step without one, or a change to the job's own settings, runs every leg.
+  A job sharing the steps through a YAML anchor counts as changed with them.
+  The TTY jobs and their result jobs run TTY, `sdk-bindings` the SDK
+  bindings, `merged-scopes` (nightly only) nothing more. Triggers,
+  environment, permissions, an added or removed job, and the release fast
+  path, scope, runner plan, migration, test-ID and full-evidence jobs take
+  the full scope.
+- **`scripts/ci_scope.py`.** Its own tests run on the checks leg, and
+  **Change scope replay** (`replay=true`) recomputes the decision for main's
+  last 100 merges with the candidate's rules
+  (`ci_scope.py replay --max-count 100 --ref HEAD^1 --rules HEAD --fail-on-error`):
+  the job summary shows how the new rules judge them, and a decision that
+  fails on one of them fails the step.
+
+The legs are one set of flags for all three platforms, so a Linux step's
+leg also runs on macOS and Windows.
+
 `build.zig`, `build.zig.zon`, `layers.zon`, `layer_baseline.zon`, the
-`testing` package (`tests/_harness/`, `tests/helpers/`), `.github/`,
-`scripts/` outside `scripts/eval/` and the test modules, `vendor/`, the
+`testing` package (`tests/_harness/`, `tests/helpers/`), `.github/` other
+than `ci.yml`, `scripts/` outside `scripts/eval/`, the test modules and
+`ci_scope.py`, `vendor/`, the
 toolchain and release manifests, and anything unowned take the full scope.
 So does a release, which changes `build.zig.zon`.
 

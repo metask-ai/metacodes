@@ -5,6 +5,7 @@
     .minimum_zig_version = "0.16.0",
     .paths = .{
         "build.zig",
+        "build",
         "build.zig.zon",
         "src",
         "apps",
