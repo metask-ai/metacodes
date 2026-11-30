@@ -441,16 +441,19 @@ class ProfileManager:
             self.save(record)
         return {"id": record["id"], "name": name}
 
-    def set_concurrency(self, profile: Any, concurrency: Any) -> Dict[str, Any]:
+    def set_concurrency(self, profile: Any, concurrency: Any, auto: Any = False) -> Dict[str, Any]:
         if type(concurrency) is not int or concurrency < 1:
             raise ValueError("concurrency 必须是正整数")
+        if type(auto) is not bool:
+            raise ValueError("auto 必须是 true 或 false")
         with self.lock:
             record = self.get(profile)
             if record is None:
                 raise ValueError("评测配置不存在")
             record["concurrency"] = concurrency
+            record["auto_concurrency"] = auto
             self.save(record)
-            result = {"id": record["id"], "concurrency": concurrency}
+            result = {"id": record["id"], "concurrency": concurrency, "auto_concurrency": auto}
             item = next((i for i in record["items"] if i["status"] == "running"), None)
             if item is None:
                 return result
@@ -462,7 +465,7 @@ class ProfileManager:
                     return {**result, "run": run["name"],
                             "warning": f"Profile 并发数已保存。正在运行的 WorkBuddy 保持并发 {run['concurrency']}。"}
                 applied = dataset_concurrency(item["suite"], concurrency)
-                self.runs.set_concurrency(run["name"], applied)
+                self.runs.set_concurrency(run["name"], applied, auto)
             except (ValueError, OSError) as exc:
                 return {**result, "run": item.get("run"), "warning": f"Profile 并发数已保存，当前运行调整失败：{exc}"}
             item["concurrency"] = applied
@@ -744,7 +747,8 @@ class ProfileManager:
             record["concurrency"] = profile_concurrency(record)
             concurrency = immediate_concurrency if immediate_concurrency is not None else dataset_concurrency(
                 pending["suite"], record["concurrency"])
-            request = {**pending["request"], "concurrency": concurrency}
+            request = {**pending["request"], "concurrency": concurrency,
+                       "auto_concurrency": record.get("auto_concurrency") is True}
             features = pending.get("features")
             if features is None:
                 features = run_features(record.get("features") or [], request.get("suite", suites.DEFAULT_SUITE))
@@ -998,6 +1002,7 @@ def public(record: Dict[str, Any]) -> Dict[str, Any]:
     value = restore_submissions(json.loads(json.dumps(record)))
     value["default_name"] = default_name(record)
     value["concurrency"] = profile_concurrency(record)
+    value["auto_concurrency"] = record.get("auto_concurrency") is True
     auth = authoritative_map(value)
     labels = submission_labels(value)
     value["authoritative"] = authoritative_dict(auth)
