@@ -158,7 +158,8 @@ for attempt in range(attempts):
         time.sleep(0.5)
 done = subprocess.run(["docker", "network", "inspect", network, "-f", "{{(index .IPAM.Config 0).Gateway}}"],
                       capture_output=True, text=True)
-print(json.dumps({"ca": stats.get("ca"), "bundle": bundle, "host": done.stdout.strip() if done.returncode == 0 else None}))
+print(json.dumps({"ca": stats.get("ca"), "bundle": bundle, "address": stats.get("address"),
+                  "host": done.stdout.strip() if done.returncode == 0 else None}))
 '''
 
 
@@ -170,8 +171,9 @@ def gateway_probe(executor: "SshExecutor", attempts: int) -> str:
 def gateway_route(text: str) -> Optional[Dict[str, str]]:
     try:
         found = json.loads(text)
-        route = {key: found[key] for key in ("ca", "bundle", "host")}
+        route = {key: found[key] for key in ("ca", "bundle", "host", "address")}
         ipaddress.ip_address(route["host"])
+        ipaddress.ip_address(route["address"])
     except (ValueError, KeyError, TypeError):
         return None
     if not all(isinstance(route[key], str) and "BEGIN CERTIFICATE" in route[key] for key in ("ca", "bundle")):
@@ -190,6 +192,7 @@ def gateway_overlay(overlay: Optional[Dict], route: Dict[str, str], services: Co
                            **{name: direct for name in ("NO_PROXY", "no_proxy")},
                            **{name: TRUST_BUNDLE for name in GATEWAY_CA_ENV}}
     main["networks"] = ["default", GATEWAY_NAME]
+    main["dns"] = [route["address"]]
     main["configs"] = list(main.get("configs") or []) + [
         {"source": "metacodes_gateway_ca", "target": GATEWAY_CA},
         {"source": "metacodes_gateway_bundle", "target": TRUST_BUNDLE}]
@@ -1498,8 +1501,14 @@ class RemoteRun:
         return route
 
     def task_patterns(self) -> List[str]:
-        args = list(self.spec.get("dataset_args") or [])
-        return [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-i"]
+        registry = self.spec.get("registry_download")
+        if registry:
+            patterns = list(registry.get("filters") or [])
+        else:
+            args = list(self.spec.get("dataset_args") or [])
+            patterns = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-i"]
+            patterns += self.spec.get("task_filters") or ["terminal-bench/" + task for task in self.spec.get("tasks") or []]
+        return [pattern.rsplit("/", 1)[-1] for pattern in patterns]
 
     def selected_tasks(self, local: Path) -> List[Path]:
         from scripts.eval.harbor.bench.egress import selected_tasks

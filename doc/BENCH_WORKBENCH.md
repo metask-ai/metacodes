@@ -1211,6 +1211,8 @@ executor, which answers from its cache and fetches what it does not have.
 
 ```text
 task container (main) --HTTP(S)_PROXY--> metacodes-gateway:3128 (squid)
+   a client that reads no proxy variable: every name resolves to the gateway,
+     :443 is handed to squid as CONNECT <server name>, :80 is squid itself
    cached domain: TLS terminated, cache hit or fetch once and keep
    any other host: CONNECT passed through, bytes untouched
    model requests: direct to the relay on the gateway network's host address
@@ -1226,6 +1228,19 @@ task container (main) --HTTP(S)_PROXY--> metacodes-gateway:3128 (squid)
   `metacodes-gateway` to `main`, so `main` reaches its sidecars and the
   gateway and nothing else; sidecars reach only each other. No root and
   no iptables rule is needed; Docker's own isolation does it.
+- **Clients that ignore the proxy variables** (aiohttp's default session,
+  `curl --noproxy`, Go or Rust binaries built without proxy support) are
+  steered by name. `main` gets `dns: [<gateway address>]` (the gateway's
+  fixed address on the network, the subnet's `.2`); Docker's embedded
+  resolver still answers the task's own service and container names and
+  passes every other name to the gateway, which answers it with its own
+  address (IPv4 only, no AAAA). A TLS connection to that address on 443 is
+  read up to its ClientHello and handed to squid as
+  `CONNECT <server name>:443`, so it is decrypted and cached or passed
+  through exactly like a proxied one; plain HTTP on 80 reaches squid in
+  accelerator mode, which forwards by `Host` and caches. A client that does
+  not use the proxy has no way out on other ports (`git://`, SSH), to an IP
+  literal, or with TLS that sends no server name.
 - **Model traffic stays direct.** The run's relay listens on the gateway
   network's host address (its gateway IP, for example `10.231.0.1`) instead
   of `metrics_bind`; that address is in `NO_PROXY`, as are the compose
@@ -1238,8 +1253,9 @@ task container (main) --HTTP(S)_PROXY--> metacodes-gateway:3128 (squid)
   `huggingface.co` and `*.hf.co`, `registry.npmjs.org`,
   `registry.yarnpkg.com`, `proxy.golang.org`, `sum.golang.org`,
   `dl.google.com`, `repo.anaconda.com`, `conda.anaconda.org`,
-  `static.rust-lang.org`, `index.crates.io`, `static.crates.io` and
-  `astral.sh`. Every other HTTPS host is spliced: the client talks TLS with
+  `static.rust-lang.org`, `index.crates.io`, `static.crates.io`,
+  `astral.sh` with its subdomains (`releases.astral.sh` serves uv) and
+  CRAN's `cloud.r-project.org`. Every other HTTPS host is spliced: the client talks TLS with
   the real server through the gateway. Plain HTTP (apt's Debian and Ubuntu
   sources) is cached as it passes.
 - **What stays.** Package files (`.whl`, `.tar.gz`, `.tgz`, `.deb`,
@@ -1273,8 +1289,9 @@ task container (main) --HTTP(S)_PROXY--> metacodes-gateway:3128 (squid)
   gateway's `/_stats` and `/bundle.pem` and the network's host address over
   SSH. The run keeps the old path (download cache, apt cache, direct
   egress) and the run log says why when the gateway does not answer, when
-  the dataset is not on the workbench machine, or when a selected task sets
-  its own networking (`network_mode` other than `public` or
+  the dataset is not on the workbench machine, or when a task the run
+  selects (its `task_filters`, or the registry download's filters, matched
+  on the task's directory name) sets its own networking (`network_mode` other than `public` or
   `allow_internet = false` anywhere in `task.toml`, or `network_mode` /
   `networks` on a compose service): Harbor enforces those with its own
   egress sidecar, which a gateway network on `main` would bypass.

@@ -1401,12 +1401,12 @@ print(json.dumps(result))
 '''
 
 
-def gateway_image(domains: List[str]):
+def gateway_image(domains: List[str], address: str):
     script = GATEWAY_SCRIPT.read_text(encoding="utf-8")
     if GATEWAY_HEREDOC in script:
         raise Failed("gateway.py 含有 Dockerfile 的结束标记，无法构建网关镜像")
     dockerfile = GATEWAY_DOCKERFILE.format(heredoc=GATEWAY_HEREDOC, script=script.rstrip("\n"))
-    digest = hashlib.sha256((dockerfile + json.dumps(domains)).encode()).hexdigest()[:16]
+    digest = hashlib.sha256((dockerfile + json.dumps([domains, address])).encode()).hexdigest()[:16]
     return dockerfile, digest
 
 
@@ -1453,8 +1453,12 @@ def step_gateway(s: Setup):
         raise Skip("未开启 gateway")
     name = executors.GATEWAY_NAME
     domains = s.executor.gateway_domains()
-    dockerfile, digest = gateway_image(domains)
     subnet = ensure_gateway_network(s)
+    try:
+        address = str(ipaddress.ip_network(subnet)[2])
+    except (ValueError, IndexError):
+        raise Failed(f"Docker 网络 {name} 的网段 {subnet} 无法识别；确认没有容器在用后运行 docker network rm {name} 再重试") from None
+    dockerfile, digest = gateway_image(domains, address)
     url = s.executor.gateway_url
     running = s.out("docker inspect -f " + shlex.quote("{{index .Config.Labels \"" + GATEWAY_LABEL + "\"}} "
                                                       "{{.State.Running}} {{if index .NetworkSettings.Networks \""
@@ -1464,11 +1468,11 @@ def step_gateway(s: Setup):
         mirror = dict(s.executor.container_mirrors).get("apt", "")
         s.sh(f"docker build -q -t {name} --build-arg APT_MIRROR={shlex.quote(mirror.rstrip('/'))} -",
              mutate=True, input=dockerfile, check=True, timeout=3600)
-        extra = " ".join("--cache " + shlex.quote(domain) for domain in domains)
+        extra = " ".join(["--address " + address] + ["--cache " + shlex.quote(domain) for domain in domains])
         s.sh(f"docker rm -f {name} >/dev/null 2>&1; docker run -d --name {name} --restart unless-stopped "
              f"--label {GATEWAY_LABEL}={digest} "
              f"-p {s.executor.metrics_bind}:{executors.GATEWAY_STATS_PORT}:{executors.GATEWAY_STATS_PORT} "
-             f"-v {name}:{GATEWAY_STATE} {name} {extra} && docker network connect {name} {name}",
+             f"-v {name}:{GATEWAY_STATE} {name} {extra} && docker network connect --ip {address} {name} {name}",
              mutate=True, check=True)
     if s.dry_run:
         return "planned", f"将在 Docker 网络 {name}（{subnet}，internal）上启动缓存网关，统计在 {url}"

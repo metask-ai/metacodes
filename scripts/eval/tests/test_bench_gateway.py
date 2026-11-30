@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import io
 import json
+import socket
+import struct
+import threading
 import subprocess
 import tempfile
 import unittest
@@ -16,7 +19,7 @@ from scripts.eval.tests.posix_only import requires_posix_exec
 
 CA = "-----BEGIN CERTIFICATE-----\nZ2F0ZXdheQ==\n-----END CERTIFICATE-----\n"
 ROUTE = {"ca": CA, "bundle": "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n" + CA,
-         "host": "10.231.0.1"}
+         "host": "10.231.0.1", "address": "10.231.0.2"}
 
 
 class GatewayScriptTest(unittest.TestCase):
@@ -61,11 +64,66 @@ class GatewayScriptTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             gateway.unique_domains(["bad domain"])
         conf = gateway.squid_conf(Path("/state"), Path("/conf"), 1024, 3128, 3130)
-        for line in ("ssl_bump bump cached", "ssl_bump splice all", 'acl cached ssl::server_name "/conf/cached-domains"',
+        for line in ("ssl_bump bump cached", "http_port 80 accel vhost allow-direct", "ssl_bump splice all", 'acl cached ssl::server_name "/conf/cached-domains"',
                      "cache_dir aufs /state/cache 1024 16 256", "store_id_access allow signed",
                      "access_log tcp://127.0.0.1:3130 logformat=metacodes on-error=drop buffer-size=64KB",
                      "http_access deny all"):
             self.assertIn(line, conf.splitlines())
+
+
+def client_hello(name: str) -> bytes:
+    server_name = name.encode()
+    sni = struct.pack("!HBH", len(server_name) + 3, 0, len(server_name)) + server_name
+    extensions = struct.pack("!HH", 0x000b, 2) + b"\x01\x00" + struct.pack("!HH", 0, len(sni)) + sni
+    body = (b"\x03\x03" + b"\x00" * 32 + b"\x00" + struct.pack("!H", 2) + b"\x13\x01" + b"\x01\x00"
+            + struct.pack("!H", len(extensions)) + extensions)
+    handshake = b"\x01" + struct.pack("!I", len(body))[1:] + body
+    return b"\x16\x03\x01" + struct.pack("!H", len(handshake)) + handshake
+
+
+class SteeringTest(unittest.TestCase):
+    def test_every_name_resolves_to_the_gateway_and_only_ipv4_addresses_are_answered(self):
+        name = b"\x04pypi\x03org\x00"
+        for kind, count in ((1, 1), (28, 0)):
+            answer = gateway.dns_answer(struct.pack("!HHHHHH", 7, 0x0100, 1, 0, 0, 0) + name + struct.pack("!HH", kind, 1),
+                                        socket.inet_aton("10.231.0.2"))
+            ident, flags, _, answers = struct.unpack("!HHHH", answer[:8])
+            self.assertEqual((ident, flags & 0x8000, flags & 0x000f, answers), (7, 0x8000, 0, count))
+            self.assertEqual(answer.endswith(socket.inet_aton("10.231.0.2")), bool(count))
+        self.assertIsNone(gateway.dns_answer(b"\x00", socket.inet_aton("10.231.0.2")))
+
+    def test_a_tls_connection_without_a_proxy_reaches_squid_as_a_connect_for_its_server_name(self):
+        hello = client_hello("files.pythonhosted.org")
+        self.assertEqual((gateway.hello_size(hello), gateway.hello_name(hello)), (len(hello), "files.pythonhosted.org"))
+        self.assertEqual((gateway.hello_size(b"GET / HTTP/1.1"), gateway.hello_name(hello[:20])), (0, None))
+        squid = socket.create_server(("127.0.0.1", 0))
+        seen = {}
+
+        def answer():
+            conn, _ = squid.accept()
+            with conn:
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    head += conn.recv(4096)
+                seen["head"] = head.split(b"\r\n")[0]
+                conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                received = b""
+                while len(received) < len(hello) + 4:
+                    received += conn.recv(4096)
+                seen["bytes"] = received
+                conn.sendall(b"pong")
+        threading.Thread(target=answer, daemon=True).start()
+        client, server = socket.socketpair()
+        worker = threading.Thread(target=gateway.tunnel, args=(server, squid.getsockname()[1]), daemon=True)
+        worker.start()
+        client.sendall(hello[:10])
+        client.sendall(hello[10:] + b"ping")
+        self.assertEqual(client.recv(4), b"pong")
+        client.close()
+        worker.join(5)
+        squid.close()
+        self.assertEqual(seen["head"], b"CONNECT files.pythonhosted.org:443 HTTP/1.1")
+        self.assertEqual(seen["bytes"], hello + b"ping")
 
 
 class TaskNetworkingTest(unittest.TestCase):
@@ -103,6 +161,7 @@ class GatewayOverlayTest(unittest.TestCase):
     def test_a_probe_answer_is_used_only_when_complete(self):
         self.assertEqual(executors.gateway_route(json.dumps(ROUTE)), ROUTE)
         for broken in ({**ROUTE, "host": None}, {**ROUTE, "host": "gateway"}, {**ROUTE, "ca": ""},
+                       {**ROUTE, "address": None},
                        {"ca": CA, "bundle": CA}):
             self.assertIsNone(executors.gateway_route(json.dumps(broken)), broken)
         self.assertIsNone(executors.gateway_route("not json"))
@@ -124,13 +183,13 @@ class GatewayOverlayTest(unittest.TestCase):
 
 
 class GatewayRunTest(unittest.TestCase):
-    def stage(self, dataset: Path, answer: str, code=0):
+    def stage(self, dataset: Path, answer: str, code=0, **shape):
         relay = executors.parse({"name": "relay", "kind": "ssh", "host": "h", "gateway": True, "download_cache": True,
                                  "container_mirrors": {"apt": "http://mirrors.aliyun.com", "go": "https://goproxy.cn"}})
         spec = {"name": "r", "executor": relay.spec(), "runner": "harbor-local", "model": "metask/glm-5",
                 "key_env": "METASK_API_KEY", "attempts": 1, "concurrency": 1, "tasks": ["t"],
-                "dataset_args": ["-p", str(dataset), "-i", "web-*"], "local_dataset": str(dataset),
-                "harness": {"name": "claude-code", "version": "2.1.187"}}
+                "dataset_args": ["-p", str(dataset)], "task_filters": ["web-1"], "local_dataset": str(dataset),
+                "harness": {"name": "claude-code", "version": "2.1.187"}, **shape}
         probes, logged = [], []
 
         def runner(argv, **_kwargs):
@@ -138,7 +197,8 @@ class GatewayRunTest(unittest.TestCase):
             return subprocess.CompletedProcess(argv, code if "metacodes-gateway" in argv[-1] else 1, answer, "")
         run = executors.RemoteRun(spec, runner=runner, log=logged.append)
         with patch.object(executors, "resolve_node", return_value="node"), \
-                patch.object(executors, "ship_dataset", return_value="/remote/dataset"):
+                patch.object(executors, "ship_dataset", return_value="/remote/dataset"), \
+                patch.object(executors, "registry_dataset", return_value=dataset):
             run.stage()
         return run, probes, logged
 
@@ -159,10 +219,24 @@ class GatewayRunTest(unittest.TestCase):
         main = run.overlay["services"]["main"]
         self.assertEqual(main["environment"]["GOPROXY"], "https://goproxy.cn,direct")
         self.assertEqual(main["environment"]["NO_PROXY"], "localhost,127.0.0.1,::1,10.231.0.1,main,api")
+        self.assertEqual(main["dns"], ["10.231.0.2"])
         self.assertEqual(run.overlay["networks"]["default"], {"internal": True})
         self.assertNotIn("metacodes_apt_cache", run.overlay["configs"])
         self.assertEqual(run.remote_spec(upstream="https://gw.example")["relay"]["bind"], "10.231.0.1")
         self.assertTrue(any("只能经 metacodes-gateway:3128 出网" in line for line in logged), logged)
+
+    def test_only_the_tasks_the_launch_selects_decide_whether_the_gateway_is_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.task(root, "web-1")
+            self.task(root, "restricted", toml='[environment]\nallow_internet = false\n')
+            run, _, _ = self.stage(root, json.dumps(ROUTE))
+            self.assertEqual(run.overlay["networks"]["default"], {"internal": True})
+            registry, _, _ = self.stage(root, json.dumps(ROUTE), task_filters=None,
+                                        registry_download={"ref": "r", "cache": tmp, "filters": ["web-1"]})
+            self.assertEqual(registry.task_patterns(), ["web-1"])
+            prefixed, _, _ = self.stage(root, json.dumps(ROUTE), task_filters=["terminal-bench/restricted"])
+            self.assertNotIn("networks", prefixed.overlay or {})
 
     def test_a_run_keeps_direct_egress_when_a_task_owns_its_network_or_the_gateway_is_down(self):
         with tempfile.TemporaryDirectory() as tmp:
