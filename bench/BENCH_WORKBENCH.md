@@ -1374,13 +1374,34 @@ The cost is recomputed from the trial's tokens at the run's OpenRouter price
 (none without one), not the harness's own estimate. Harbor writes the
 trajectory to `agent/trajectory.json` (ATIF), which the trial page reads as
 it does metacodes'; turns and tool calls come from it. On an SSH executor no
-bundle is shipped, and the node needs protocol 11.
+bundle is shipped, and the node needs protocol 12.
 
 To compare traces, select a metacodes profile and a harness profile in the
-Profiles list and open 逐题对比; each task row's 轨迹对比 link opens the
-baseline's and the candidate's trials side by side
-(`#/trace/<job>/<trial>/<job>/<trial>`), with their step and tool spans,
-tool counts, tokens, cost and time.
+Profiles list and open 逐题对比; in each task row, every column after the
+baseline has a 轨迹对比 link that opens the baseline's trial and that
+column's side by side (`#/trace/<job>/<trial>/<job>/<trial>`), with their
+step and tool spans, tool counts, tokens, cost and time.
+
+The Harness picker takes several choices at once: any number of metacodes
+versions and the other harnesses, each with its fixed version, up to 8. One
+submission then queues the same suites, tasks, models and attempts on one
+profile per choice (`POST /api/profiles/run` with `targets`, a list of
+`{"bundle": <id>}` and `{"harness": {"name", "version"}}`; `features` apply
+to the metacodes versions; `profile`, `bundle`, `harness` and `name` are
+refused with it, as are two choices of the same profile). Every item of
+those profiles carries the submission's id, and the answer is
+`{"submission", "profiles", "url"}` with `url` the batch page
+`#/batch/<submission>` (`GET /api/batch?id=<submission>`: the profiles, and
+for each suite and model every profile's runs in the submission, in the
+order the profile launched them, `finished` once none is pending or
+running). A profile's runs are one column of 逐题对比: `GET /api/job` with
+the run names joined by `~` picks each task's result among them as the
+profile page does (the latest launched run that ran it, unless that run was
+stopped with only invalid results), each row naming its own `job`, and
+summarizes those rows.
+The batch page links each suite and model to 逐题对比 over all of its
+harnesses, and the job queue on each member profile links
+back to it (同批多 harness 对比; `batches` in `GET /api/profile`).
 
 #### Teamwork
 

@@ -38,6 +38,8 @@ from bench.harbor.store.library import HIDDEN_WORKER_JOBS, StoreLibrary
 
 RUNTIME_ROOT = Path(__file__).resolve().parents[3]
 READ_ONLY = "当前服务为只读模式"
+RUN_JOIN = "~"
+MAX_JOINED_RUNS = 16
 READ_ONLY_CATALOG = {"service": "metacodes-bench", "schema_version": 1, "ready": False,
                      "reasons": [READ_ONLY], "runs": []}
 RANKED_COVERAGE = 0.8
@@ -270,6 +272,17 @@ def latest_results(record, views):
     for _, item, name, is_last in entries:
         _merge_run(item, name, is_last, views, latest, history, auth.get((item["suite"], item.get("model") or "")))
     return latest, history
+
+
+def batch_run(entry):
+    active = [status for status in entry["statuses"] if status in ("pending", "running")]
+    runs = []
+    for _, name in sorted(entry["runs"]):
+        if name not in runs:
+            runs.append(name)
+    return {"profile": entry["profile"], "runs": runs,
+            "run": RUN_JOIN.join(runs[-MAX_JOINED_RUNS:]) or None,
+            "status": active[0] if active else entry["statuses"][-1]}
 
 
 def _profile_lookup(records):
@@ -756,6 +769,8 @@ class Workbench:
                 "ranked_coverage": RANKED_COVERAGE, "boards": boards, "unranked": unranked}
 
     def job(self, name, price=None) -> Optional[Dict[str, Any]]:
+        if isinstance(name, str) and RUN_JOIN in name:
+            return self.joined_job(name.split(RUN_JOIN), price)
         schedule = prices.parse_schedule(price)
         self.library.maybe_sync()
         receipts = self.result_records()
@@ -780,6 +795,25 @@ class Workbench:
         }
         by_id, by_job = _profile_lookup(self.profile_records())
         return _attach_profile(view, by_id, by_job)
+
+    def joined_job(self, names, price=None) -> Optional[Dict[str, Any]]:
+        if not 2 <= len(names) <= MAX_JOINED_RUNS or len(set(names)) != len(names):
+            return None
+        views = {name: self.job(name, price) for name in names}
+        if any(view is None for view in views.values()):
+            return None
+        wanted = set(names)
+        record = next((r for r in self.profile_records()
+                       if wanted <= {run for item in r.get("items") or [] for run in item_runs(item)}), None)
+        if record is None:
+            return None
+        items = [item for item in record["items"] if wanted & set(item_runs(item))]
+        latest, _ = latest_results({**record, "items": items, "authoritative": {}}, views)
+        rows = [{**row, "job": name} for _, name, group in latest.values() for row in group]
+        value = {**views[names[-1]], "name": RUN_JOIN.join(names), "runs": names, "rows": rows,
+                 "summary": data.summarize(rows), "running": any(view.get("running") for view in views.values())}
+        value.pop("costs_by_schedule", None)
+        return value
 
     def trial(self, job, trial, price=None) -> Optional[Dict[str, Any]]:
         schedule = prices.parse_schedule(price)
@@ -836,7 +870,8 @@ class Workbench:
         """A profile with every task's latest attempts and earlier runs."""
         schedule = prices.parse_schedule(price)
         self.library.maybe_sync()
-        record = next((r for r in self.profile_records() if r["id"] == profile), None)
+        records = self.profile_records()
+        record = next((r for r in records if r["id"] == profile), None)
         if record is None:
             return None
         runs = self.runs()
@@ -880,6 +915,9 @@ class Workbench:
                            "valid": 0, "mean_reward": None, "authoritative": False, "history": []}
                           for t in item.get("tasks") or [] if (item["suite"], item.get("model"), t) not in latest]
         value["tasks"] = sorted(tasks, key=lambda t: (t["suite"], t["model"] or "", t["task"]))
+        shared = {item.get("submission") for other in records if other["id"] != record["id"]
+                  for item in other.get("items") or []}
+        value["batches"] = sorted(shared & {item.get("submission") for item in value["items"]} - {None})
         return value
 
     def run(self, name, *, worker_log=False) -> Optional[Dict[str, Any]]:
@@ -907,7 +945,37 @@ class Workbench:
     def queue_profile(self, request) -> Dict[str, Any]:
         if not self.manager:
             raise ValueError(READ_ONLY)
+        if isinstance(request, dict) and "targets" in request:
+            queued = self.profiles.queue_targets(request)
+            return {"submission": queued["submission"], "profiles": [public_profile(r) for r in queued["profiles"]],
+                    "url": "/#/batch/" + queued["submission"]}
         return public_profile(self.profiles.queue(request))
+
+    def batch(self, submission) -> Optional[Dict[str, Any]]:
+        if not isinstance(submission, str) or not data.NAME.fullmatch(submission):
+            return None
+        members = [r for r in self.profile_records()
+                   if any(item.get("submission") == submission for item in r.get("items") or [])]
+        if not members:
+            return None
+        profiles, groups = [], {}
+        for record in sorted(members, key=lambda r: r.get("created_at") or ""):
+            value = public_profile(record)
+            profiles.append({key: value.get(key) for key in ("id", "name", "default_name", "profile_version_label",
+                                                              "harness", "features", "status")})
+            for item_pos, item in enumerate(record["items"]):
+                if item.get("submission") != submission:
+                    continue
+                group = groups.setdefault((item["suite"], item.get("model") or ""), {
+                    "suite": item["suite"], "suite_name": item.get("suite_name"), "model": item.get("model"), "runs": {}})
+                entry = group["runs"].setdefault(record["id"], {"profile": record["id"], "runs": [], "statuses": []})
+                entry["runs"] += [(_run_order_key(item, name, item_pos, run_pos, {}), name)
+                                  for run_pos, name in enumerate(item_runs(item))]
+                entry["statuses"].append(item["status"])
+        groups = [{**group, "runs": [batch_run(group["runs"][p["id"]]) for p in profiles if p["id"] in group["runs"]]}
+                  for group in groups.values()]
+        return {"id": submission, "profiles": profiles, "groups": groups,
+                "finished": all(run["status"] in ITEM_DONE for group in groups for run in group["runs"])}
 
     def cancel_profile(self, profile) -> Dict[str, Any]:
         if not self.manager:

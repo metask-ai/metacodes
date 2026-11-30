@@ -12,6 +12,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **One Bench submission can evaluate several harnesses.** The 创建作业
+  form's Harness picker is now multi-select: several metacodes versions plus
+  Claude Code, Codex CLI and Pi, each pinned to a version. The same tasks,
+  models and attempts are queued on one profile per harness as a single
+  batch. The batch page (`#/batch/<id>`) opens 逐题对比 over all of them per
+  suite and model, and every column of the compare matrix links its trial's
+  trajectory to the baseline's (轨迹对比).
 - **Bench profiles can run Claude Code, Codex CLI or Pi.** The 创建作业 form's
   Harness picker runs Harbor's own agent at a fixed version on the same
   tasks and models, through the same credential relay, as a profile of its
