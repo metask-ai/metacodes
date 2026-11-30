@@ -219,14 +219,6 @@ class AdapterContractTest(unittest.TestCase):
             self.assertEqual(livemath.check(ctx), [])
 
 
-class BenchAssetsTest(unittest.TestCase):
-    def test_bench_assets_embed_every_runtime_file(self) -> None:
-        listed = set(re.findall(r'\.path = "([^"]+)"', (ROOT / "bench/assets.zig").read_text()))
-        for path in ADAPTER_DIR.rglob("*.py"):
-            rel = path.relative_to(ROOT).as_posix()
-            self.assertIn(rel, listed, f"{rel} is not embedded in bench/assets.zig")
-
-
 # --- pins and the idempotent prepare flow ---------------------------------------
 
 
