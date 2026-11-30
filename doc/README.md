@@ -104,6 +104,9 @@ Run `zig build gate:pr` to execute the single AGENTS.md pre-submit checklist.
 - [CI design](CI_DESIGN.md) — required checks, the change scope that skips
   suites a change cannot affect, and the merge queue that tests a batch of
   PRs once.
+- [Package split proposal](PACKAGE_SPLIT_DESIGN.md) — the cuts the import
+  graph allows in `coding/core` and `cli/repl`, and what a replay of the
+  last 100 merges says they would save in test selection.
 - [The VM pools](VM_POOLS.md) — the single-use VMs on the Mac Studio and
   on AIPC designed for CI's macOS and Windows gates, not in use (the macOS
   gates run on a host runner): security model, host controller, setup and
