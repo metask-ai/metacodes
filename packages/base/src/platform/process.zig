@@ -1934,7 +1934,7 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
 
     var pi = std.mem.zeroes(win.PROCESS.INFORMATION);
     const cwd_ptr: ?win.LPCWSTR = if (cwd_w) |w| w.ptr else null;
-    const process_result = createProcessWithHandleList(cmdline.ptr, .{}, cwd_ptr, &si, &pi, inherit_handles[0..inherit_count]) catch {
+    const process_result = createProcessWithHandleList(cmdline.ptr, .{ .create_suspended = true }, cwd_ptr, &si, &pi, inherit_handles[0..inherit_count]) catch {
         win.CloseHandle(out_rd);
         win.CloseHandle(out_wr);
         if (err_rd) |h| win.CloseHandle(h);
@@ -1972,6 +1972,17 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
         if (err_rd) |h| win.CloseHandle(h);
         return windowsSpawnFailure(create_error, opts.cwd);
     }
+    const tree: WindowsProc = .{ .process = pi.hProcess, .job = jobContaining(pi.hProcess) };
+    defer if (tree.job) |job| win.CloseHandle(job);
+    if (ResumeThread(pi.hThread) == std.math.maxInt(win.DWORD)) {
+        terminate(tree);
+        _ = WaitForSingleObject(pi.hProcess, 2000);
+        win.CloseHandle(out_rd);
+        if (err_rd) |h| win.CloseHandle(h);
+        win.CloseHandle(pi.hProcess);
+        win.CloseHandle(pi.hThread);
+        return error.SpawnFailed;
+    }
 
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -2006,17 +2017,17 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
         // reader 读满 max_bytes → kill 子进程(否则它继续写、pipe 满、阻塞在 write,主循环
         // 无 timeout 时永挂)。cap 命中=Ok 返部分(非 aborted/timed_out),对齐 POSIX。
         if (capped.load(.acquire)) {
-            _ = TerminateProcess(pi.hProcess, 1);
+            terminate(tree);
             break;
         }
         if (opts.abort_poll) |poll| if (poll(opts.abort_ctx)) {
-            _ = TerminateProcess(pi.hProcess, 1);
+            terminate(tree);
             aborted = true;
             break;
         };
         const elapsed = nowMs() - start;
         if (opts.timeout_ms > 0 and elapsed >= @as(i64, @intCast(opts.timeout_ms))) {
-            _ = TerminateProcess(pi.hProcess, 1);
+            terminate(tree);
             timed_out = true;
             break;
         }
@@ -2497,6 +2508,18 @@ test "capture 超时返 error.Timeout（有缓冲输出，验不 double-free）"
     else
         &.{ "/bin/sh", "-c", "echo before; sleep 10", null };
     try std.testing.expectError(error.Timeout, capture(argv, a, .{ .timeout_ms = 400 }));
+}
+
+test "capture: a timeout stops the child that still holds stdout, not only the shell" {
+    if (!procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const argv: []const ?[*:0]const u8 = if (is_windows)
+        &.{ "cmd.exe", "/c", "ping -n 30 127.0.0.1", null }
+    else
+        &.{ "/bin/sh", "-c", "sleep 30; :", null };
+    const t0 = nowMs();
+    try std.testing.expectError(error.Timeout, capture(argv, a, .{ .timeout_ms = 400 }));
+    try std.testing.expect(nowMs() - t0 < 5000);
 }
 
 test "spawnPipes 双向 echo（写 stdin 读回 stdout）" {
