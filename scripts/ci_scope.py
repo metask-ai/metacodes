@@ -809,9 +809,10 @@ def load_tty_coverage(read: Callable[[str], str], tree_cases: FrozenSet[str],
     for path, modules in files.items():
         if not isinstance(modules, list) or not modules or not set(modules) <= set(cases):
             raise ValueError(f"invalid tty coverage entry: {path!r}")
+    measured = frozenset(module for modules in files.values() for module in modules) - frozenset(failed)
     return TtyCoverage(
         files={path: frozenset(modules) & tree_cases for path, modules in files.items()},
-        always=(tree_cases - frozenset(cases)) | (tree_cases & frozenset(failed)),
+        always=tree_cases - measured,
     )
 
 

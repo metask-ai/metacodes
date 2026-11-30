@@ -209,8 +209,9 @@ the `tty-coverage-map` artifact, and a pull request commits the refreshed map.
 A changed `.zig` file of a product package that the map lists runs the case
 files that ran it, as `tty_cases=` (`run_tty_tests.py --cases`, `TTY_CASES`).
 The domain rules above still apply, and the TTY run includes their cases too.
-Case files that the map does not list, or that failed during collection,
-run every time. A changed package file the map does not list (new, deleted,
+Case files the map does not list, that failed during collection, or that
+recorded no source file (they run no binary, skip offline, or start it with a
+cleared environment that drops the recording directory) run every time. A changed package file the map does not list (new, deleted,
 not Zig, or run by no case, such as a file that only declares types or
 constants), a map older than 14 days at the candidate commit
 (`TTY_COVERAGE_MAX_AGE_DAYS`), a missing map, or one that does not parse

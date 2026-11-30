@@ -1031,15 +1031,18 @@ class LayoutTest(unittest.TestCase):
         def run(command, cwd, env, check):
             seen.append(env.get("TTY_SKIP_MODEL"))
             seen_domains.append(env.get("TTY_DOMAINS"))
+            seen_cases.append(env.get("TTY_CASES"))
             return subprocess.CompletedProcess(command, 0)
 
+        seen_cases = []
         tty = ci_scope.select("tests", [("M", "tests/tty/cases/a.py")], fixture_layout())
-        with mock.patch.dict(os.environ, {"TTY_SKIP_MODEL": "", "TTY_DOMAINS": "stale"}), \
+        with mock.patch.dict(os.environ, {"TTY_SKIP_MODEL": "", "TTY_DOMAINS": "stale", "TTY_CASES": "stale"}), \
                 mock.patch.object(ci_scope.subprocess, "run", run), redirect_stdout(io.StringIO()):
             self.assertEqual(ci_scope.run_local(ROOT, "tests", tty, "zig"), 0)
         self.assertTrue(seen)
         self.assertEqual(set(seen), {"1"})
         self.assertEqual(set(seen_domains), {None})
+        self.assertEqual(set(seen_cases), {None})
 
         domains = ci_scope.load_tty_domains(ci_scope.tree_reader(ROOT, None))
         narrow = ci_scope.select("tests", [("M", "tests/tty/cases/test_kg_startup.py")], fixture_layout(), tty_domains=domains)
@@ -1121,7 +1124,8 @@ class TtyCoverageTest(unittest.TestCase):
         self.assertEqual(self.chosen([("M", self.AGENT_LOOP), ("M", self.THEME)], coverage),
                          (True, (), ("test_a", "test_b", "test_c")))
         self.assertEqual(self.chosen([("M", "packages/lsp/src/client.zig")],
-                                     self.coverage({"packages/lsp/src/client.zig": ["test_b"]})),
+                                     self.coverage({"packages/lsp/src/client.zig": ["test_b"],
+                                                    self.AGENT_LOOP: ["test_a"], self.THEME: ["test_c"]})),
                          (True, ("smoke",), ("test_b",)))
 
     def test_what_the_map_cannot_place_runs_every_case(self) -> None:
@@ -1141,6 +1145,9 @@ class TtyCoverageTest(unittest.TestCase):
         self.assertEqual(self.chosen([("M", self.THEME)], added), (True, (), ("test_c", "test_new")))
         failed = self.coverage(failed=["test_a"])
         self.assertEqual(self.chosen([("M", self.THEME)], failed), (True, (), ("test_a", "test_c")))
+        unrecorded = self.coverage(cases=("test_a", "test_b", "test_c", "test_d"),
+                                   tree=self.CASES | {"test_d"})
+        self.assertEqual(self.chosen([("M", self.THEME)], unrecorded), (True, (), ("test_c", "test_d")))
         removed = self.coverage(tree=frozenset({"test_a", "test_c"}))
         self.assertEqual(self.chosen([("M", self.AGENT_LOOP)], removed), (True, (), ("test_a",)))
         self.assertEqual(self.chosen([("M", self.AGENT_LOOP)], self.coverage(tree=frozenset({"test_c"}))),
@@ -1173,6 +1180,9 @@ class TtyCoverageTest(unittest.TestCase):
         domains = ci_scope.load_tty_domains(ci_scope.tree_reader(ROOT, None))
         layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
         self.assertTrue(coverage.files)
+        recorded = {case for cases in coverage.files.values() for case in cases}
+        self.assertTrue({"test_mcp_login", "test_tmux_wide_chars", "test_line_mode_login"} <= coverage.always)
+        self.assertEqual(coverage.always, tree - recorded | {"test_line_mode_login"})
         for path, cases in coverage.files.items():
             if ci_scope.path_kind(path, layout) != "package":
                 continue
@@ -1911,7 +1921,9 @@ class WorkflowTest(unittest.TestCase):
                 self.assertEqual(shards, list(range(1, len(shards) + 1)))
                 self.assertEqual(spec["env"]["TTY_SHARD"], "${{ matrix.shard }}/${{ strategy.job-total }}")
                 self.assertEqual(spec["env"]["TTY_DOMAINS"], "${{ needs.scope.outputs.tty_domains }}")
+                self.assertEqual(spec["env"]["TTY_CASES"], "${{ needs.scope.outputs.tty_cases }}")
         self.assertEqual(self.jobs["scope"]["outputs"]["tty_domains"], "${{ steps.decide.outputs.tty_domains }}")
+        self.assertEqual(self.jobs["scope"]["outputs"]["tty_cases"], "${{ steps.decide.outputs.tty_cases }}")
 
     def test_every_gate_job_hands_the_skipped_suite_tests_to_the_runner(self) -> None:
         self.assertEqual(self.jobs["scope"]["outputs"]["skip_tests"], "${{ steps.decide.outputs.skip_tests }}")
