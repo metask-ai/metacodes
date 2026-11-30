@@ -48,6 +48,12 @@ Scopes, narrowest first:
   product, TTY and the contract snapshots still run. A test kept inside a
   product package's directory (`apps/cli/tests/`, in the `tests` package of
   layers.zon) is that package's change: its `test:<package>` runs it.
+  Within those steps each package's inline test binary runs only the tests
+  of the files whose imports reach a changed file, directly or through
+  another package's re-exports (scripts/zig_imports.py; `test_selection`,
+  read by build.zig as METACODES_TEST_SELECTION). It runs all of them when
+  the graph has an error, a changed file is a module root, or a changed file
+  is neither Zig nor embedded by Zig.
 - `full`: anything else, every manual run, an empty diff, a `migration`
   pull request (its test IDs are compared on a complete run), a package with
   a baseline entry or without its test step anywhere in the affected set,
@@ -57,8 +63,8 @@ ci.yml: `ci_scope.py --event "$GITHUB_EVENT_NAME" --base <rev> --candidate
 HEAD --github-output "$GITHUB_OUTPUT"`, with the base `HEAD^1` on a pull
 request (the merge commit's base) and the group's `base_sha` in a merge
 queue. It writes scope, suites, tty, units, product, packages,
-package_tests, script_tests, complete, doc_references, release_docs and
-reason outputs. It always exits 0: a doubt is the full scope, never a red
+package_tests, test_selection, script_tests, complete, doc_references,
+release_docs and reason outputs. It always exits 0: a doubt is the full scope, never a red
 job. `--event local --run` (`zig build test:affected`) applies the same
 decision to the working tree against origin/main and runs what it selects;
 `merged` reports the scope each merged pull request's CI run recorded
@@ -76,9 +82,11 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import zig_imports
 
 ROOT = Path(__file__).resolve().parents[1]
 # Manual and unknown events always run in full.
@@ -121,6 +129,10 @@ AGENTCORE_SDK_FILES = (
 TEST_STEP = re.compile(r'\bb\.step\(\s*"(test:[\w-]+)"')
 BUILD_SCRIPT_SUITE = re.compile(r'"(scripts\.tests\.test_\w+)"')
 MIGRATION_LABEL = "migration"
+CLI_TEST_ROOT = "apps/cli/src/main.zig"
+GRAPH_PREFIXES = ("packages/", "apps/cli/src/", "src/", "sdk/zig/", "lib/highlight-zig/src/")
+GRAPH_FILES = ("scripts/bench_assets.zig",)
+TEST_SELECTION_ENV = "METACODES_TEST_SELECTION"
 SHOWN = 5
 
 
@@ -221,6 +233,7 @@ class Layout:
     violations: Dict[str, int]
     test_steps: frozenset
     build_suites: frozenset = frozenset()
+    roots: Dict[str, str] = field(default_factory=dict)
 
     def owner(self, path: str, among: Optional[Sequence[str]] = None) -> Optional[str]:
         best, best_len = None, -1
@@ -280,6 +293,7 @@ def load_layout(read: Callable[[str], str]) -> Layout:
         violations={},
         test_steps=frozenset(TEST_STEP.findall(build)),
         build_suites=frozenset(BUILD_SCRIPT_SUITE.findall(build)),
+        roots={package["name"]: package["root"] for package in packages if "root" in package},
     )
     violations: Counter = Counter()
 
@@ -415,6 +429,12 @@ class Selection:
     offline_eval: bool = True
     bench_tests: bool = False
     bench_smoke: bool = False
+    inline_tests: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
+    inline_note: str = ""
+
+    @property
+    def test_selection(self) -> str:
+        return " ".join(f"{package}={','.join(namespaces)}" for package, namespaces in self.inline_tests)
 
     @property
     def complete(self) -> bool:
@@ -490,7 +510,8 @@ def _resolve_tty(
 
 def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout] = None,
            release_sources: Sequence[str] = RELEASE_DOCS,
-           tty_domains: Optional[TtyDomains] = None) -> Selection:
+           tty_domains: Optional[TtyDomains] = None,
+           graph: Optional[Callable[[], zig_imports.Graph]] = None) -> Selection:
     if scope == "docs":
         return Selection(suites=False, tty=False, sdk=False, units=False,
                          integration=False, product=False, release=False, offline_eval=False)
@@ -528,9 +549,11 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
         cli_affected = suites or ("cli" in affected) or ("cli" not in layout.products)
         sdk_affected = suites or ("agentcore" in affected) or ("agentcore" not in layout.products)
         tty, selected_domains = _resolve_tty(changes, kinds, layout, tty_domains)
+        inline, note = (inline_tests(changes, layout, affected, graph) if package_tests and graph is not None
+                        else ((), ""))
         chosen = Selection(suites=True, tty=tty, tty_domains=selected_domains, sdk=sdk_affected, units=True,
                            integration=cli_affected, product=cli_affected, release=cli_affected,
-                           packages=affected, package_tests=package_tests)
+                           packages=affected, package_tests=package_tests, inline_tests=inline, inline_note=note)
     offline_eval = chosen.product and any(
         kind not in ("docs", "script-test", "tty-test") and not path.startswith(("apps/cli/src/repl/tui/", "apps/cli/tests/"))
         for path, kind in kinds.items()
@@ -542,6 +565,73 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
 
 
 Change = Tuple[str, str]  # (git status letter, path)
+
+
+def inline_roots(layout: Layout) -> Dict[str, str]:
+    roots = dict(layout.roots)
+    if "cli" in layout.products:
+        roots["cli"] = CLI_TEST_ROOT
+    return roots
+
+
+def import_modules(layout: Layout) -> Dict[str, str]:
+    modules = dict(zig_imports.NAMED_MODULES)
+    modules.update({f"metacodes-{package}": root for package, root in layout.roots.items()})
+    return modules
+
+
+def graph_sources(paths: Iterable[str]) -> List[str]:
+    return sorted(path for path in paths
+                  if path.endswith(".zig") and (path.startswith(GRAPH_PREFIXES) or path in GRAPH_FILES))
+
+
+def in_namespaces(namespaces: Sequence[str], namespace: str) -> bool:
+    return any(namespace == chosen or namespace.startswith(chosen + ".") for chosen in namespaces)
+
+
+def inline_tests(changes: Sequence["Change"], layout: Layout, affected: Sequence[str],
+                 graph: Callable[[], zig_imports.Graph]) -> Tuple[Tuple[Tuple[str, Tuple[str, ...]], ...], str]:
+    try:
+        found = graph()
+    except Exception as exc:
+        return (), f"whole packages: the import graph could not be read: {exc}"
+    if found.errors:
+        return (), f"whole packages: {found.errors[0]}"
+    changed = [path for _, path in changes if path_kind(path, layout) == "package"]
+    module_roots = set(import_modules(layout).values())
+    embedded = found.embedded()
+    for path in changed:
+        if path in module_roots:
+            return (), f"whole packages: {path} is a module root, whose re-exports other files resolve through"
+        if not path.endswith(".zig") and path not in embedded:
+            return (), f"whole packages: {path} is neither a Zig source nor a file a Zig source embeds"
+    reached = found.reverse_closure(changed)
+    groups = []
+    for package in affected:
+        root = inline_roots(layout).get(package)
+        if root is None or root not in found.files:
+            continue
+        tested = {path for path in found.module_files(root) if found.tests.get(path)}
+        chosen = tested & reached
+        if chosen != tested:
+            groups.append((package, tuple(sorted(zig_imports.module_namespace(root, path) for path in chosen))))
+    listed = ", ".join(f"{package} ({len(namespaces)} files)" for package, namespaces in groups)
+    return tuple(groups), (f"inline tests by file: {listed}" if groups else "whole packages: every tested file reaches a change")
+
+
+def inline_test_counts(graph: zig_imports.Graph, layout: Layout, selection: Selection) -> Tuple[int, int]:
+    whole = chosen = 0
+    groups = dict(selection.inline_tests)
+    for package in selection.packages:
+        root = inline_roots(layout).get(package)
+        if root is None or root not in graph.files:
+            continue
+        for path in graph.module_files(root):
+            count = graph.tests.get(path, 0)
+            whole += count
+            if package not in groups or in_namespaces(groups[package], zig_imports.module_namespace(root, path)):
+                chosen += count
+    return whole, chosen
 
 
 @dataclass(frozen=True)
@@ -619,6 +709,35 @@ def tree_reader(root: Path, rev: Optional[str]) -> Callable[[str], str]:
     return lambda path: git_bytes(root, "show", f"{rev}:{path}").decode("utf-8")
 
 
+def read_blobs(root: Path, rev: str, paths: Sequence[str]) -> Dict[str, str]:
+    specs = "".join(f"{rev}:{path}\n" for path in paths).encode("utf-8")
+    proc = subprocess.run(["git", "cat-file", "--batch"], cwd=str(root), input=specs, capture_output=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git cat-file failed: {proc.stderr.decode('utf-8', 'replace').strip()}")
+    out, offset, blobs = proc.stdout, 0, {}
+    for path in paths:
+        end = out.index(b"\n", offset)
+        header = out[offset:end].split()
+        if len(header) != 3:
+            raise RuntimeError(f"{rev}:{path} is missing")
+        size = int(header[2])
+        blobs[path] = out[end + 1:end + 1 + size].decode("utf-8")
+        offset = end + 2 + size
+    return blobs
+
+
+def load_graph(root: Path, rev: Optional[str], layout: Layout) -> zig_imports.Graph:
+    if rev is None:
+        listed = git_bytes(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").decode("utf-8")
+        paths = [path for path in graph_sources(listed.split("\0")) if (root / path).is_file()]
+        read = tree_reader(root, None)
+    else:
+        listed = git_bytes(root, "ls-tree", "-r", "-z", "--name-only", rev).decode("utf-8")
+        paths = graph_sources(listed.split("\0"))
+        read = read_blobs(root, rev, paths).__getitem__
+    return zig_imports.build_graph(read, paths, import_modules(layout))
+
+
 def decide(
     event: str,
     base: str,
@@ -674,6 +793,8 @@ def write_summary(destination: str, event: str, base: str, candidate: str,
 
     chosen = selection or select(scope)
     units = ("Run: " + " ".join(chosen.package_tests) + " instead of test:units") if chosen.units and chosen.package_tests else run(chosen.units)
+    if chosen.units and chosen.inline_note:
+        units += "; " + cell(chosen.inline_note)
     tty_label = ("Run (domains: " + ", ".join(chosen.tty_domains) + ")") if chosen.tty and chosen.tty_domains else run(chosen.tty)
     lines = ["### CI change attribution", "", f"Scope: **{scope}**", "", cell(reason), "",
              f"Event: {cell(event)}; base: {cell(base or '(none)')}; candidate: {cell(candidate)}", "",
@@ -750,6 +871,7 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
 
 def run_local(root: Path, scope: str, selection: Selection, zig: str, scripts: Sequence[str] = ()) -> int:
     env = dict(os.environ, TTY_SKIP_MODEL="1")
+    env[TEST_SELECTION_ENV] = selection.test_selection
     if selection.tty_domains:
         env["TTY_DOMAINS"] = ",".join(selection.tty_domains)
     else:
@@ -817,6 +939,40 @@ def replay_report(rows: Sequence[Tuple[str, str, str, Tuple[str, ...], str]], ti
         match = SUBJECT_PR.search(subject)
         pr = f"#{match.group(1)}" if match else cell(subject[:60])
         lines.append(f"| `{commit[:12]}` | {pr} | {scope} | {', '.join(packages) or '-'} | {cell(reason)} |")
+    return "\n".join(lines) + "\n"
+
+
+def replay_inline(root: Path, rows: Sequence[Tuple[str, str, str, Tuple[str, ...], str]], rules: Optional[str],
+                  cleared: bool) -> List[Tuple[str, str, int, int, str]]:
+    found = []
+    for commit, subject, scope, _, _ in rows:
+        if scope != "packages":
+            continue
+        layout = load_layout(tree_reader(root, rules or commit))
+        layout = layout.cleared() if cleared else layout
+        graph = load_graph(root, commit, layout)
+        selection = select(scope, changed_paths(root, f"{commit}^1", commit), layout, graph=lambda: graph)
+        whole, chosen = inline_test_counts(graph, layout, selection)
+        found.append((commit, subject, whole, chosen, selection.inline_note))
+    return found
+
+
+def inline_report(rows: Sequence[Tuple[str, str, int, int, str]], title: str) -> str:
+    def cell(value: str) -> str:
+        return html.escape(value, quote=False).replace("|", "&#124;")
+
+    lines = [f"### {title}", ""]
+    if not rows:
+        return "\n".join(lines + ["No packages-scope commits in the window.", ""])
+    whole = sum(row[2] for row in rows)
+    chosen = sum(row[3] for row in rows)
+    lines.extend([f"{len(rows)} packages-scope commits: {whole} inline tests by whole package, {chosen} by file "
+                  f"({100 * (whole - chosen) / whole if whole else 0:.0f}% fewer).", "",
+                  "| Commit | PR | Whole packages | By file | Selection |", "|---|---|---|---|---|"])
+    for commit, subject, whole_count, chosen_count, note in rows:
+        match = SUBJECT_PR.search(subject)
+        pr = f"#{match.group(1)}" if match else cell(subject[:60])
+        lines.append(f"| `{commit[:12]}` | {pr} | {whole_count} | {chosen_count} | {cell(note)} |")
     return "\n".join(lines) + "\n"
 
 
@@ -915,6 +1071,8 @@ def replay_main(argv: Sequence[str]) -> int:
     parser.add_argument("--rules", help="read layers.zon, layer_baseline.zon and build.zig at this revision instead of at each commit")
     parser.add_argument("--assume-cleared", action="store_true",
                         help="as if every package had left the baseline and had its test step")
+    parser.add_argument("--inline-tests", action="store_true",
+                        help="also count the inline tests each packages-scope commit selects by whole package and by file")
     parser.add_argument("--github-summary", default=os.environ.get("GITHUB_STEP_SUMMARY"))
     parser.add_argument("--repo-root", default=str(ROOT))
     args = parser.parse_args(argv)
@@ -925,7 +1083,11 @@ def replay_main(argv: Sequence[str]) -> int:
     except Exception:
         release_sources = RELEASE_DOCS
     title = "Change scope of the merged commits" + (" (every package cleared)" if args.assume_cleared else "")
-    report = replay_report(replay(root, commits, args.rules, args.assume_cleared, release_sources), title)
+    rows = replay(root, commits, args.rules, args.assume_cleared, release_sources)
+    report = replay_report(rows, title)
+    if args.inline_tests:
+        report += "\n" + inline_report(replay_inline(root, rows, args.rules, args.assume_cleared),
+                                       "Inline tests of the packages-scope commits")
     print(report, end="")
     if args.github_summary:
         with open(args.github_summary, "a", encoding="utf-8") as handle:
@@ -989,7 +1151,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         doc_references, release_docs = True, True
     try:
         tty_domains = read_optional_tty_domains(root, candidate) if scope in ("tests", "packages") else None
-        selection = select(scope, observed, layouts[-1] if layouts else None, inputs.release_sources, tty_domains)
+        layout_now = layouts[-1] if layouts else None
+        selection = select(scope, observed, layout_now, inputs.release_sources, tty_domains,
+                           (lambda: load_graph(root, candidate, layout_now)) if layout_now else None)
     except Exception as exc:
         scope, reason = "full", f"full scope: the test selection failed: {exc}"
         selection = select(scope)
@@ -1011,6 +1175,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"bench_tests={flag(selection.bench_tests)}\n"
                 f"bench_smoke={flag(selection.bench_smoke)}\n"
                 f"packages={','.join(selection.packages)}\npackage_tests={' '.join(selection.package_tests)}\n"
+                f"test_selection={selection.test_selection}\n"
                 f"script_tests={' '.join(selection.script_tests)}\ncomplete={flag(selection.complete)}\n"
                 f"reason={reason}\n"
                 f"doc_references={flag(doc_references)}\n"

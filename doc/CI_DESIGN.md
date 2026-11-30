@@ -114,6 +114,37 @@ product package above `base` narrows to its affected closure under the
 stays in `full` scope so the native platform spawn suite (`METACODES_PROC_TEST`)
 and ReleaseSafe core gate continue to run.
 
+Inside those steps the inline tests are chosen by file. The scope job reads
+the import graph of the candidate's Zig sources (`scripts/zig_imports.py`):
+an edge runs from a file to each file it imports relatively, to the file a
+named module's member chain resolves to through the module root's
+re-exports (`@import("metacodes-internal").core.agent_loop` is
+`packages/coding/src/core/agent_loop.zig`), to the module root for a bare
+named import or a chain that names no file, and to each file it
+`@embedFile`s. For every affected package with an inline test binary (the
+lower packages, rooted at `packages/<package>/src/root.zig`, and `cli`,
+rooted at `apps/cli/src/main.zig`) it keeps the files of that module whose
+edges reach a changed file, directly or not, and writes their test
+namespaces (the path below the root's directory, `core/agent_loop.zig` is
+`core.agent_loop`) as `test_selection=<package>=<namespace>,... ...`. The
+legs pass it to `zig build` as `METACODES_TEST_SELECTION`; `build.zig` hands
+each package's group to that package's inline binary only, as
+`METACODES_TEST_NAMESPACES`, and `scripts/recording_test_runner.zig` runs
+the tests whose names start with one of them. The step's other binaries
+(the platform, provider and MCP roots, `apps/cli/tests`, the picker) and
+every other suite are unchanged, and a package with no group, because every
+tested file of it reaches the change, runs all of its inline tests. Every
+package does when the graph has an error (an import it cannot resolve, a
+named module it does not know, an `@embedFile` whose path is not a literal),
+when a changed file is a module root (`root.zig`, `src/internal.zig`,
+`src/lib.zig`, `platform.zig`, ...: other files resolve their imports
+through its re-exports, so a retargeted entry changes what they use without
+changing them), or when a changed file is neither a Zig source nor a file
+one embeds. `zig build test:affected` sets the same variable. Replayed over
+the 100 merges before `327dd775`
+(`scripts/ci_scope.py replay --max-count 100 --inline-tests`), the 31
+`packages`-scope merges select 43761 inline tests instead of 60135 (-27%).
+
 `build.zig`, `build.zig.zon`, `layers.zon`, `layer_baseline.zon`, the
 `testing` package (`tests/_harness/`, `tests/helpers/`), `.github/`,
 `scripts/` outside `scripts/eval/` and the test modules, `vendor/`, the

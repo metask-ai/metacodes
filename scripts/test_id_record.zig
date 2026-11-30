@@ -17,6 +17,7 @@ pub const Record = struct {
     }
 
     pub fn close(record: *Record, io: std.Io) void {
+        record.writer.interface.flush() catch @panic("failed to write a test ID");
         record.file.close(io);
     }
 };

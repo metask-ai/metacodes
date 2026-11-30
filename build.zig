@@ -212,6 +212,18 @@ fn addTestRunArtifact(
     return run;
 }
 
+fn selectInlineTests(b: *std.Build, run: *std.Build.Step.Run, package: []const u8) void {
+    const selection = b.graph.environ_map.get("METACODES_TEST_SELECTION") orelse return;
+    var groups = std.mem.tokenizeScalar(u8, selection, ' ');
+    while (groups.next()) |group| {
+        const separator = std.mem.indexOfScalar(u8, group, '=') orelse continue;
+        if (std.mem.eql(u8, group[0..separator], package)) {
+            run.setEnvironmentVariable("METACODES_TEST_NAMESPACES", group[separator + 1 ..]);
+            return;
+        }
+    }
+}
+
 fn addRecordedTest(b: *std.Build, options: std.Build.TestOptions) *std.Build.Step.Compile {
     var recorded = options;
     recorded.test_runner = .{ .path = b.path("scripts/recording_test_runner.zig"), .mode = .server };
@@ -3321,6 +3333,7 @@ pub fn build(b: *std.Build) void {
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
     const test_run = addTestRunArtifact(b, test_obj);
+    selectInlineTests(b, test_run, "cli");
     wireTinyKgTestInput(test_run, staged_tinykg);
     wireTinyKgdTestInput(test_run, staged_tinykgd);
     wireLeanKernelTestInputs(test_run, staged_lean_kernels);
@@ -3339,6 +3352,7 @@ pub fn build(b: *std.Build) void {
             .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
         });
         const package_test_run = addTestRunArtifact(b, package_test);
+        selectInlineTests(b, package_test_run, name);
         wireTinyKgTestInput(package_test_run, staged_tinykg);
         wireTinyKgdTestInput(package_test_run, staged_tinykgd);
         wireLeanKernelTestInputs(package_test_run, staged_lean_kernels);

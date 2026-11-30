@@ -133,6 +133,7 @@ jobs:
       bench_smoke: ${{ steps.decide.outputs.bench_smoke }}
       packages: ${{ steps.decide.outputs.packages }}
       package_tests: ${{ steps.decide.outputs.package_tests }}
+      test_selection: ${{ steps.decide.outputs.test_selection }}
       script_tests: ${{ steps.decide.outputs.script_tests }}
       complete: ${{ steps.decide.outputs.complete }}
     steps:
@@ -248,7 +249,8 @@ jobs:
       # The suites a tests or packages scope selects (scripts/ci_scope.py):
       # 'false' skips a suite step, PACKAGE_TESTS replaces test:units and
       # skips the other whole-package unit runs (the ReleaseSafe core gate,
-      # the native platform modules).
+      # the native platform modules), and METACODES_TEST_SELECTION narrows
+      # their inline test binaries to the files that reach the change.
       UNITS: ${{ needs.scope.outputs.units }}
       INTEGRATION: ${{ needs.scope.outputs.integration }}
       PRODUCT: ${{ needs.scope.outputs.product }}
@@ -257,6 +259,7 @@ jobs:
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
+      METACODES_TEST_SELECTION: ${{ needs.scope.outputs.test_selection }}
       SCRIPT_TESTS: ${{ needs.scope.outputs.script_tests }}
       COMPLETE: ${{ needs.scope.outputs.complete }}
       # The suite steps' build runner jobs; see "Offline test suite" below.
@@ -803,7 +806,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_release_fast_path -v
       - name: Change scope unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
-        run: python3 -m unittest scripts.tests.test_ci_scope -v
+        run: python3 -m unittest scripts.tests.test_ci_scope scripts.tests.test_zig_imports -v
       # A tests scope may skip test:units, which runs some of these suites.
       - name: Changed script unit suites
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.SCRIPT_TESTS != ''
@@ -888,6 +891,7 @@ jobs:
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
+      METACODES_TEST_SELECTION: ${{ needs.scope.outputs.test_selection }}
       SCRIPT_TESTS: ${{ needs.scope.outputs.script_tests }}
       COMPLETE: ${{ needs.scope.outputs.complete }}
       # Two per core, as on Linux, would overlap more LLVM builds than the
@@ -932,6 +936,7 @@ jobs:
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
+      METACODES_TEST_SELECTION: ${{ needs.scope.outputs.test_selection }}
       SCRIPT_TESTS: ${{ needs.scope.outputs.script_tests }}
       COMPLETE: ${{ needs.scope.outputs.complete }}
       # .github/runner-pools.json, sized to the runner.
@@ -1206,6 +1211,7 @@ jobs:
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
+      METACODES_TEST_SELECTION: ${{ needs.scope.outputs.test_selection }}
       # As in `gates-linux`.
       ZIG_BUILD_JOBS: "8"
     steps: &windows-gates-steps
@@ -1500,6 +1506,7 @@ jobs:
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
+      METACODES_TEST_SELECTION: ${{ needs.scope.outputs.test_selection }}
       # .github/runner-pools.json, sized to the runner.
       ZIG_BUILD_JOBS: ${{ needs.runner-plan.outputs.windows_zig_build_jobs }}
     steps: *windows-gates-steps
