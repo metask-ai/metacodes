@@ -10,6 +10,10 @@ Install the idempotent overlay:
 python3 -m scripts.eval.workbuddy.install_overlay /path/to/workbuddy-bench
 ```
 
+The overlay excludes Python bytecode (`.pyc`, `.pyo`) and `__pycache__`
+directories. Importing source modules does not change the installed file list
+or content digest, so checkout and embedded-runtime installations agree.
+
 The installed-adapter tests (`scripts/eval/tests/test_workbuddy_adapter.py`)
 run the overlay inside a real pinned checkout and skip without one. Provision
 one (git, python3 and uv; it fetches the commit and the packages `uv.lock` pins)

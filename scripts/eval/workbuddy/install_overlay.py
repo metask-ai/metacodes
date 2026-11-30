@@ -667,8 +667,11 @@ def _overlay_sources() -> List[Tuple[Path, bytes]]:
         (_MODEL_PATH, (root.parent / "model.py").read_bytes()),
     ]
     for source in sorted(overlay.rglob("*")):
+        relative = source.relative_to(overlay)
+        if "__pycache__" in relative.parts or source.suffix in (".pyc", ".pyo"):
+            continue
         if source.is_file():
-            rows.append((source.relative_to(overlay), source.read_bytes()))
+            rows.append((relative, source.read_bytes()))
     return rows
 
 
