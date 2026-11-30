@@ -882,6 +882,20 @@ class ExecutorConfigTest(unittest.TestCase):
                 self.assertEqual(any("没有响应" in line for line in logged), not apt)
 
 
+    def test_a_harness_run_ships_no_bundle_and_names_harbors_agent_on_the_node(self):
+        relay = executors.parse({"name": "relay", "kind": "ssh", "host": "h"})
+        spec = {"name": "r", "executor": relay.spec(), "runner": "harbor-registry", "model": "metask/glm-5",
+                "key_env": "METASK_API_KEY", "attempts": 1, "concurrency": 1, "tasks": ["t"], "dataset_args": ["-d", "x"],
+                "harness": {"name": "claude-code", "version": "2.1.187"}}
+        run = executors.RemoteRun(spec, runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "", ""),
+                                  log=lambda _t: None)
+        with patch.object(executors, "resolve_node", return_value="node"), \
+                patch.object(executors, "ship_bundle", side_effect=AssertionError("shipped a bundle")):
+            run.stage()
+        argv = run.remote_spec(upstream="https://gw.example")["argv"]
+        self.assertEqual(argv[argv.index("-a") + 1], "scripts.eval.harbor.harnesses:ClaudeCodeHarness")
+        self.assertFalse([a for a in argv if a.startswith("bundle=")])
+
 class ExecutorEntryTest(SetupFixture):
     def test_rejected_executor_changes_leave_config_and_backups_untouched(self):
         for cached in ({"download_cache": True}, {"container_mirrors": {"apt": "http://deb.debian.org/debian"}}):

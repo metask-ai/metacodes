@@ -1341,10 +1341,12 @@ class RemoteRun:
 
     def stage(self) -> None:
         """Ship the bundle and the run's dataset. A WorkBuddy run needs only
-        the bundle: the node runs its own WorkBuddy checkout."""
+        the bundle: the node runs its own WorkBuddy checkout. Another
+        harness installs itself in each task container and needs no bundle."""
         self.node = resolve_node(self.executor, self.runner)
-        self.bundle = ship_bundle(self.executor, Path(self.spec["bundle"]), log=self.log,
-                                  runner=self.runner, popen=self.popen)
+        if not self.spec.get("harness"):
+            self.bundle = ship_bundle(self.executor, Path(self.spec["bundle"]), log=self.log,
+                                      runner=self.runner, popen=self.popen)
         if self.spec.get("runner") == "workbuddy":
             return
         registry = self.spec.get("registry_download")

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from scripts.eval.harbor import suites
+from scripts.eval.harbor.command import harness_view
 from scripts.eval.harbor.suites import leaderboards
 from scripts.eval.harbor.bench import builds, data, executors, monitor, prices, results
 from scripts.eval.harbor.bench.profiles import (
@@ -279,7 +280,8 @@ def _profile_lookup(records):
         meta = {
             "profile": pub["id"],
             "profile_name": pub.get("name") or pub.get("default_name") or pub["id"],
-            "profile_version": (pub.get("metacodes") or {}).get("label"),
+            "profile_version": (pub.get("harness") or pub.get("metacodes") or {}).get("label"),
+            "profile_harness": (pub.get("harness") or {}).get("name"),
             "profile_features": list(pub.get("features") or []),
         }
         by_id[pub["id"]] = meta
@@ -544,6 +546,7 @@ class Workbench:
                     view["wall_s"] = (finished - started).total_seconds() if started else None
         view["profile"] = (run or {}).get("profile")
         view["metacodes"] = (run or {}).get("metacodes")
+        view["harness"] = harness_view((run or {}).get("harness"))
         if price != prices.RECORDED:
             models = self._openrouter_models() if openrouter_models is None else openrouter_models
             view = _reprice_view(view, run, price, models)

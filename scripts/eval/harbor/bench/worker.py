@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from scripts.eval.harbor import live_concurrency
+from scripts.eval.harbor.command import HARNESSES, split_model
 from scripts.eval.harbor.bench.runner import acquire_worker_lock, atomic_json, now, release_worker_lock, runtime_env
 from scripts.eval.harbor.bench.account import Account
 from scripts.eval.harbor.profiling import (JUDGE_TOKEN_ENV, TimingRelay, auth_for, judge_argv, placeholder,
@@ -21,24 +22,33 @@ from scripts.eval.harbor.store.ingest import WorkerSync
 from scripts.eval.harbor.bench.executors import RemoteRun, signal_group, tunnel_unbound
 
 
-def command(spec):
-    # Specs written before suites carried only the Terminal-Bench 2.1 ref.
-    dataset_args = spec.get("dataset_args") or ["-d", spec["dataset"]]
-    argv = [spec["harbor"], "run", *dataset_args,
-            "-a", "scripts.eval.harbor.metacodes_agent:MetacodesAgent", "-m", spec["model"],
-            "--ak", "bundle=" + spec["bundle"], "--ae", spec["key_env"] + "=${" + spec["key_env"] + "}",
-            "-k", str(spec["attempts"]), "-n", str(spec["concurrency"]),
-            "--max-retries", "0", "-o", spec["jobs_dir"], "--job-name", spec["name"], "-y"]
+def agent_args(spec):
+    harness = spec.get("harness")
+    if harness:
+        return ["-a", HARNESSES[harness["name"]]["agent"], "-m", split_model(spec["model"])[1],
+                "--ak", "version=" + harness["version"], "--ak", "model_api_key_name=" + spec["key_env"]]
+    argv = ["-a", "scripts.eval.harbor.metacodes_agent:MetacodesAgent", "-m", spec["model"],
+            "--ak", "bundle=" + spec["bundle"]]
     if spec.get("provider_config"):
         argv += ["--ak", "config=" + spec["provider_config"]]
     if spec.get("auth_mode") == "metask" and spec.get("account_gateway"):
         argv += ["--ak", "account_gateway=" + spec["account_gateway"]]
-    if spec.get("reasoning_effort"):
-        argv += ["--ak", "reasoning_effort=" + spec["reasoning_effort"]]
     if spec.get("max_tokens"):
         argv += ["--ak", "max_tokens=" + str(spec["max_tokens"])]
     if spec.get("features"):
         argv += ["--ak", "features=" + ",".join(spec["features"])]
+    return argv
+
+
+def command(spec):
+    # Specs written before suites carried only the Terminal-Bench 2.1 ref.
+    dataset_args = spec.get("dataset_args") or ["-d", spec["dataset"]]
+    argv = [spec["harbor"], "run", *dataset_args, *agent_args(spec),
+            "--ae", spec["key_env"] + "=${" + spec["key_env"] + "}",
+            "-k", str(spec["attempts"]), "-n", str(spec["concurrency"]),
+            "--max-retries", "0", "-o", spec["jobs_dir"], "--job-name", spec["name"], "-y"]
+    if spec.get("reasoning_effort"):
+        argv += ["--ak", "reasoning_effort=" + spec["reasoning_effort"]]
     if spec.get("model_price"):
         price = {k: v for k, v in spec["model_price"].items() if k in ("input", "output", "cached_input", "cache_write")}
         argv += ["--ak", "model_price=" + json.dumps(price, separators=(",", ":"))]

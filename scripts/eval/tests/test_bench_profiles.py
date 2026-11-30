@@ -20,6 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.eval.harbor import cli, profiling, suites
+from scripts.eval.harbor import command as cmd
 from scripts.eval.harbor.store.backend import Store
 from scripts.eval.harbor.store import config as store_config
 from scripts.eval.harbor.store import ingest
@@ -135,6 +136,9 @@ class LoginStatusTest(unittest.TestCase):
             self.assertIsNone(status["verification_uri"])
             self.assertIsNone(status["user_code"])
             self.assertFalse(status["running"])
+
+
+HARNESS = {'name': 'claude-code', 'version': '2.1.187'}
 
 
 @unittest.skipUnless(POSIX, 'fake executable and worker signal test are POSIX')
@@ -1655,9 +1659,93 @@ class ProfileTest(unittest.TestCase):
         same = self.client.request('api/store', {'action': 'apply', 'store': {'backend': 'sqlite', 'path': str(target)}})
         self.assertTrue(same['unchanged'])
 
+    def offer_anthropic_messages(self):
+        native = json.loads((self.root / 'provider.json').read_text())
+        native['custom_providers']['tokenjoy']['channels'].append(
+            {'id': 'anthropic', 'protocol': 'anthropic_messages', 'base_url': 'https://tokenjoy.invalid'})
+        atomic_json(self.root / 'provider.json', native)
+
+    def harness_request(self, **override):
+        return self.request(**{'harness': HARNESS, 'items': [{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}], **override})
+
+    def test_another_harness_profile_runs_harbors_agent_through_the_relay_without_a_bundle(self):
+        self.offer_anthropic_messages()
+        created = self.client.request('api/profiles/run', self.harness_request())
+        self.assertEqual(created['id'], profiles.harness_profile_id(HARNESS))
+        self.assertEqual(created['harness'], {**HARNESS, 'label': 'Claude Code 2.1.187'})
+        self.assertNotIn('metacodes', created)
+        self.assertFalse((self.root / 'bundles' / 'frozen').exists())
+        record = self.wait_profile(created['id'])
+        self.assertEqual([i['status'] for i in record['items']], ['finished'])
+        run = next(r for r in self.manager.runs() if r['name'] == record['items'][0]['run'])
+        self.assertEqual(run['harness'], HARNESS)
+        self.assertNotIn('metacodes', run)
+        argv = json.loads((self.manager.jobs_dir / run['name'] / 'argv.json').read_text())
+        self.assertEqual(argv[argv.index('-a') + 1], 'scripts.eval.harbor.harnesses:ClaudeCodeHarness')
+        self.assertEqual(argv[argv.index('-m') + 1], 'test-model')
+        self.assertIn('version=2.1.187', argv)
+        self.assertIn('model_api_key_name=TOKENJOY_API_KEY', argv)
+        self.assertFalse([a for a in argv if a.startswith(('bundle=', 'features=', 'config=', 'max_tokens='))])
+        self.assertTrue(any(a.startswith('metrics_proxy=https://127.0.0.1:') for a in argv))
+        job = self.client.request('api/job?name=' + run['name'])
+        self.assertEqual((job['profile_version'], job['profile_harness']), ('Claude Code 2.1.187', 'claude-code'))
+        self.assertEqual(job['harness']['label'], 'Claude Code 2.1.187')
+        again = self.client.request('api/profiles/run', {'profile': created['id'], 'model': 'tokenjoy/test-model',
+                                                         'items': [{'suite': 'terminal-bench-2.0', 'tasks': ['fix-git']}]})
+        self.assertEqual(again['id'], created['id'])
+        record = self.wait_profile(created['id'])
+        second = json.loads((self.manager.jobs_dir / record['items'][1]['run'] / 'argv.json').read_text())
+        self.assertIn('version=2.1.187', second)
+
+    def test_another_harness_is_refused_what_it_cannot_honour(self):
+        with self.assertRaisesRegex(ValueError, 'anthropic_messages'):
+            self.client.request('api/profiles/run', self.harness_request())
+        self.offer_anthropic_messages()
+        for override, message in (({'features': ['execute_code']}, '高级功能'), ({'bundle': 'x'}, '高级功能'),
+                                  ({'max_tokens': 4096}, 'max_tokens'),
+                                  ({'harness': {'name': 'claude-code', 'version': 'latest'}}, '固定版本'),
+                                  ({'harness': {'name': 'aider', 'version': '1.0'}}, '未知的 harness'),
+                                  ({'items': [{'suite': 'workbuddy-code', 'tasks': ['x']}]}, 'Harbor 评测集')):
+            with self.subTest(override=override), self.assertRaisesRegex(ValueError, message):
+                self.client.request('api/profiles/run', self.harness_request(**override))
+        self.assertEqual(self.manager.profiles.records(), [])
+        native = json.loads((self.root / 'provider.json').read_text())
+        native['custom_providers']['tokenjoy']['auth'] = {'kind': 'api_key_header', 'header': 'x-api-key'}
+        self.assertIn('Bearer', profiling.harness_problem('claude-code', native, 'tokenjoy'))
+        self.assertIsNone(profiling.harness_problem('codex', {'custom_providers': {'p': {
+            'channels': [{'protocol': 'openai_responses', 'base_url': 'https://h.example/v1'}]}}}, 'p'))
+
+    def test_turns_and_tool_calls_of_another_harness_come_from_its_trajectory(self):
+        trial = self.root / 'job' / 'fix-git__cc'
+        _write(trial / 'result.json', {'task_name': 'fix-git', 'verifier_result': {'rewards': {'reward': 1.0}}})
+        _write(trial / 'agent' / 'trajectory.json', {'steps': [
+            {'step_id': 1, 'source': 'user', 'message': 'task'},
+            {'step_id': 2, 'source': 'agent', 'message': '', 'tool_calls': [
+                {'tool_call_id': 'a', 'function_name': 'Bash', 'arguments': {}},
+                {'tool_call_id': 'b', 'function_name': 'Read', 'arguments': {}}]},
+            {'step_id': 3, 'source': 'agent', 'message': 'done'}]})
+        row = data.trial_row(trial)
+        self.assertEqual((row['turns'], row['tool_calls']), (2, 2))
 
 
 class TeamworkRunTest(unittest.TestCase):
+    def test_a_harness_command_names_harbors_agent_and_keeps_the_relay_and_price(self):
+        from scripts.eval.harbor.bench.worker import command
+        spec = {"harbor": "harbor", "dataset": "d", "model": "metask/glm-5", "key_env": "METASK_API_KEY", "attempts": 1,
+                "concurrency": 1, "jobs_dir": "/j", "name": "run", "tasks": ["t"], "auth_mode": "metask",
+                "account_gateway": "https://gw.example", "harness": {"name": "codex", "version": "0.130.0"},
+                "metrics_proxy": "https://172.17.0.1:9", "metrics_ca": "/ca.pem", "reasoning_effort": "high",
+                "model_price": {"input": 1, "output": 2}}
+        argv = command(spec)
+        self.assertEqual(argv[argv.index("-a") + 1], "scripts.eval.harbor.harnesses:CodexHarness")
+        self.assertEqual(argv[argv.index("-m") + 1], "glm-5")
+        for value in ("version=0.130.0", "model_api_key_name=METASK_API_KEY", "metrics_proxy=https://172.17.0.1:9",
+                      "metrics_ca=/ca.pem", "reasoning_effort=high", 'model_price={"input":1,"output":2}'):
+            self.assertIn(value, argv)
+        self.assertFalse([a for a in argv if a.startswith(("bundle=", "account_gateway="))])
+        self.assertEqual(cmd.relay_base_url("https://172.17.0.1:9/", "fix-git__a", "codex"), "https://172.17.0.1:9/fix-git__a/v1")
+        self.assertEqual(cmd.relay_base_url("https://172.17.0.1:9", "fix-git__a", "claude-code"), "https://172.17.0.1:9/fix-git__a")
+
     def test_the_harbor_command_gives_teamwork_its_longer_agent_timeout(self):
         from scripts.eval.harbor.bench.worker import command
         spec = {"harbor": "harbor", "dataset": "d", "model": "m", "bundle": "/b", "key_env": "K", "attempts": 1, "concurrency": 1,
