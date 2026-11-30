@@ -111,6 +111,8 @@ fn spawnFailureError(failure: SpawnFailure) CaptureError {
 
 /// abort 轮询回调：返 true=应中止。tick 回调：周期报告 elapsed_ms + 命令 label。
 pub const CaptureOpts = struct {
+    /// Windows callers that need to stop descendants must contain the process before resuming it.
+    tree_stop: TreeStop = .best_effort,
     timeout_ms: u64 = 0,
     max_bytes: usize = 16 << 20,
     /// false → 子进程 stderr 丢弃（→/dev/null / NUL），结果 stderr 为空。
@@ -1988,7 +1990,8 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
     defer if (tree.job) |job| win.CloseHandle(job);
     // A descendant can keep the output pipes open after the shell dies.
     // Keep the child suspended unless cancellation can stop the whole job.
-    const resumed = tree.job != null and ResumeThread(pi.hThread) != std.math.maxInt(win.DWORD);
+    const resumed = created != .FALSE and (tree.job != null or opts.tree_stop == .best_effort) and
+        ResumeThread(pi.hThread) != std.math.maxInt(win.DWORD);
     if (in_rd != null) {
         // 写 stdin_data 后关 write 端（发 EOF）。created 失败也要关 in_wr。
         if (resumed) {
@@ -2573,6 +2576,7 @@ test "Windows capture refuses to run the command when job assignment fails" {
     defer test_refuse_job_assignment = false;
     try std.testing.expectError(error.SpawnFailed, capture(argv, std.testing.allocator, .{
         .cwd = cwd,
+        .tree_stop = .required,
         .stdin_data = "input",
         .timeout_ms = 5000,
     }));

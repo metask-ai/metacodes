@@ -1009,7 +1009,6 @@ test "parse: no hooks → empty set" {
 }
 
 test "runPreToolUse: exit 2 blocks" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX 专属测试脚手架(spawn 命令/shell hook/系统文件/Seatbelt)
     const alloc = testing.allocator;
     // 一个 matcher=Bash 的 hook,命令 exit 2 → block
     const cmds = [_][]const u8{"exit 2"};
@@ -1029,9 +1028,17 @@ test "runPreToolUse: exit 0 proceeds" {
 }
 
 test "runPreToolUse: stdout decision=block blocks even on exit 0" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX 专属测试脚手架(spawn 命令/shell hook/系统文件/Seatbelt)
     const alloc = testing.allocator;
-    const cmds = [_][]const u8{"echo '{\"decision\":\"block\"}'; exit 0"};
+    const windows = @import("builtin").os.tag == .windows;
+    if (windows) process.test_refuse_job_assignment = true;
+    defer if (windows) {
+        process.test_refuse_job_assignment = false;
+    };
+    const cmds = [_][]const u8{switch (shell_mod.detectDefault().kind) {
+        .powershell => "@{decision='block'} | ConvertTo-Json -Compress",
+        .cmd => return error.SkipZigTest,
+        else => "echo '{\"decision\":\"block\"}'; exit 0",
+    }};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     try testing.expect(runPreToolUse(&set, alloc, "Bash", "{}") == .block);

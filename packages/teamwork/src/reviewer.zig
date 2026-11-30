@@ -33,7 +33,6 @@ const swarm_team = @import("metacodes-coding").swarm.team;
 const observation = @import("metacodes-guard").tools.observation;
 const common = @import("metacodes-guard").tools.common;
 const controller_git = @import("metacodes-base").util.controller_git;
-const shell_mod = @import("metacodes-guard").core.shell;
 const sandbox_config = @import("metacodes-guard").sandbox.config;
 const sandbox_exec = @import("metacodes-guard").sandbox.exec;
 const types = @import("types.zig");
@@ -463,12 +462,7 @@ pub const CheckRunner = struct {
             };
             break :blk if (wrap) |w| w.command else check.text;
         };
-        const shell = shell_mod.detectBashTool();
-        const cmd_z = try shell_mod.wrapCommand(gpa, shell, command);
-        defer gpa.free(cmd_z);
-        var argv: [6]?[*:0]const u8 = undefined;
-        shell_mod.deriveExecArgs(shell, cmd_z.ptr, &argv);
-        const out = common.spawnCaptureWithStderrTimed(argv[0..], gpa, abort, self.timeout_ms, null, self.max_output_bytes, workspace) catch |err| switch (err) {
+        const out = common.captureBashCommand(command, gpa, abort, self.timeout_ms, null, self.max_output_bytes, workspace) catch |err| switch (err) {
             error.Aborted => return error.Aborted,
             error.OutOfMemory => return error.OutOfMemory,
             error.Timeout => return .{ .unavailable = .timed_out },

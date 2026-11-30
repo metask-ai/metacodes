@@ -884,13 +884,8 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
 
     // 可移植 shell(复刻 codex):POSIX /bin/sh -c;Windows Git Bash 优先,否则原生 PowerShell/cmd。
     // wrapCommand:PowerShell 前置 UTF-8 输出编码(否则非 ASCII 输出乱码/stringify 失败)。
-    const shell = shell_mod.detectBashTool();
-    const cmd_z = try shell_mod.wrapCommand(allocator, shell, command);
-    defer allocator.free(cmd_z);
-    var argv: [6]?[*:0]const u8 = undefined;
-    shell_mod.deriveExecArgs(shell, cmd_z.ptr, &argv);
     const cwd_opt: ?[]const u8 = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else null;
-    const out = common.spawnCaptureWithStderrTimed(argv[0..], allocator, ctx.abort, timeout_ms, ctx.spawn_tick_fn, common.MAX_SPAWN_CAPTURE_BYTES, cwd_opt) catch |e| return describeSpawnFailure(ctx, e, cwd_opt);
+    const out = common.captureBashCommand(command, allocator, ctx.abort, timeout_ms, ctx.spawn_tick_fn, common.MAX_SPAWN_CAPTURE_BYTES, cwd_opt) catch |e| return describeSpawnFailure(ctx, e, cwd_opt);
     defer allocator.free(out.stdout);
     defer allocator.free(out.stderr);
 

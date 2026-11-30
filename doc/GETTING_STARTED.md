@@ -311,6 +311,10 @@ prompt, as on macOS and Linux. Without Git Bash they run through PowerShell
 model reruns a failed check there. Hooks and skill `!` lines keep PowerShell
 or cmd either way. metacodes picks the shells once per process.
 
+When capturing Git Bash output through pipes, metacodes uses a Windows Job
+Object so cancellation can stop both the shell and its command. A host that
+refuses this assignment gets a spawn error before the command runs.
+
 `metacodes --help` lists every flag. Embedding the runtime in your own process
 (Zig module or the AgentCore C ABI) starts at [API.md](API.md).
 

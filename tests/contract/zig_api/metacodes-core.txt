@@ -9860,6 +9860,7 @@ metacodes-core.tool_args.SpoolSpawnOut.deinit: fn deinit(self: *SpoolSpawnOut) v
 metacodes-core.tool_args.spawnCaptureToSpoolTimed: fn spawnCaptureToSpoolTimed( argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, artifact_root: []const u8, abort: ?*const AbortSignal, timeout_ms: u64, tick_fn: ?*const fn (elapsed_ms: u64, argv0: []const u8) void, max_bytes: usize, stderr_max_bytes: usize, cwd: ?[]const u8, ) !SpoolSpawnOut
 metacodes-core.tool_args.MAX_SPAWN_CAPTURE_BYTES: const usize = 16 * 1024 * 1024
 metacodes-core.tool_args.spawnCaptureWithStderrTimed: fn spawnCaptureWithStderrTimed( argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, abort: ?*const AbortSignal, timeout_ms: u64, tick_fn: ?*const fn (elapsed_ms: u64, argv0: []const u8) void, max_bytes: usize, cwd: ?[]const u8, ) !SpawnOut
+metacodes-core.tool_args.captureBashCommand: fn captureBashCommand( command: []const u8, allocator: std.mem.Allocator, abort: ?*const AbortSignal, timeout_ms: u64, tick_fn: ?*const fn (elapsed_ms: u64, argv0: []const u8) void, max_bytes: usize, cwd: ?[]const u8, ) !SpawnOut
 metacodes-core.read_artifact: file
 metacodes-core.read_artifact.Request: struct
 metacodes-core.read_artifact.Request.artifact_id: ?[]u8

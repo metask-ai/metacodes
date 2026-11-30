@@ -446,6 +446,47 @@ pub fn spawnCaptureWithStderrTimed(
     /// 缺陷 B 修复:子进程 cwd(null=继承父进程 cwd)。
     cwd: ?[]const u8,
 ) !SpawnOut {
+    return captureTimed(argv, allocator, abort, timeout_ms, tick_fn, max_bytes, cwd, .best_effort);
+}
+
+/// Capture a command in the shell selected for the Bash tool. Git Bash can
+/// leave its command holding stdout after the shell exits on Windows.
+pub fn captureBashCommand(
+    command: []const u8,
+    allocator: std.mem.Allocator,
+    abort: ?*const AbortSignal,
+    timeout_ms: u64,
+    tick_fn: ?*const fn (elapsed_ms: u64, argv0: []const u8) void,
+    max_bytes: usize,
+    cwd: ?[]const u8,
+) !SpawnOut {
+    const shell_mod = @import("../core/shell.zig");
+    const shell = shell_mod.detectBashTool();
+    const cmd_z = try shell_mod.wrapCommand(allocator, shell, command);
+    defer allocator.free(cmd_z);
+    var argv: [6]?[*:0]const u8 = undefined;
+    shell_mod.deriveExecArgs(shell, cmd_z.ptr, &argv);
+    return captureTimed(&argv, allocator, abort, timeout_ms, tick_fn, max_bytes, cwd, if (shell.kind == .bash) .required else .best_effort);
+}
+
+test "captureBashCommand requires a job when Windows selects Git Bash" {
+    if (@import("builtin").os.tag != .windows or @import("../core/shell.zig").detectBashTool().kind != .bash)
+        return error.SkipZigTest;
+    process.test_refuse_job_assignment = true;
+    defer process.test_refuse_job_assignment = false;
+    try std.testing.expectError(error.SpawnError, captureBashCommand("echo ok", std.testing.allocator, null, 5000, null, 4096, null));
+}
+
+fn captureTimed(
+    argv: []const ?[*:0]const u8,
+    allocator: std.mem.Allocator,
+    abort: ?*const AbortSignal,
+    timeout_ms: u64,
+    tick_fn: ?*const fn (elapsed_ms: u64, argv0: []const u8) void,
+    max_bytes: usize,
+    cwd: ?[]const u8,
+    tree_stop: process.TreeStop,
+) !SpawnOut {
     logSpawnArgv(argv, timeout_ms);
     // 委托可移植 platform/process.zig(POSIX fork+poll / Windows CreateProcessW+reader线程)。
     // AbortSignal / tick_fn 包成 opaque 回调(process 层不依赖 util/abort)。行为对齐:
@@ -465,6 +506,7 @@ pub fn spawnCaptureWithStderrTimed(
     };
     var tick_bridge: ?TickBridge = if (tick_fn) |tf| .{ .f = tf } else null;
     const r = captureWithSpawnRetry(argv, allocator, .{
+        .tree_stop = tree_stop,
         .timeout_ms = timeout_ms,
         .max_bytes = if (max_bytes == 0) std.math.maxInt(usize) else max_bytes,
         .want_stderr = true,
