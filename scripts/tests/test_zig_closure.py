@@ -249,6 +249,17 @@ class InlineModuleTest(unittest.TestCase):
         self.assertEqual([kind for kind, text in zig_closure.tokenize("0..9 1.5 0x1f") if kind == "number"],
                          ["number", "number", "number", "number"])
 
+    def test_the_files_a_root_s_test_block_always_analyses(self) -> None:
+        files = {
+            "m/root.zig": ('pub const ns = struct { pub const a = @import("a.zig"); };\n'
+                           'pub const b = @import("b.zig");\npub const lazy = struct { pub const c = @import("c.zig"); };\n'
+                           'fn later() void { _ = @import("d.zig"); }\n'
+                           'test { std.testing.refAllDecls(@This()); std.testing.refAllDecls(ns); _ = &@import("e.zig"); }\n'),
+            **{f"m/{name}.zig": 'test "x" {}\n' for name in "abcde"},
+        }
+        graph = zig_closure.Graph({path: path for path in files}, files.__getitem__, ROOTS)
+        self.assertEqual(graph.eager_files("m/root.zig"), {"m/a.zig", "m/b.zig", "m/e.zig"})
+
     def test_an_alias_declared_after_its_use_is_still_a_dependency(self) -> None:
         files = {"m/root.zig": 'test { _ = helper.end(); }\nconst helper = @import("helper.zig");\n',
                  "m/helper.zig": "pub fn end() usize { return 1; }\n"}

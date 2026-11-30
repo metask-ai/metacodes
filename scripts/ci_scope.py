@@ -436,7 +436,7 @@ class InlineModule:
     binary: FrozenSet[str]
     tests: Dict[str, int]
     closures: Dict[str, zig_closure.Closure]
-    added: Optional[FrozenSet[str]] = None
+    eager: FrozenSet[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -445,6 +445,7 @@ class SuiteGraph:
     binary: zig_closure.Closure
     new_tests: Optional[frozenset] = None
     inline: Tuple[InlineModule, ...] = ()
+    closure: Optional[Callable[[str], zig_closure.Closure]] = None
 
 
 def inline_roots(layout: Layout) -> Tuple[Tuple[str, str], ...]:
@@ -460,42 +461,36 @@ def in_namespaces(namespaces: Sequence[str], namespace: str) -> bool:
     return any(namespace == chosen or namespace.startswith(chosen + ".") for chosen in namespaces)
 
 
-def inline_module(graph: zig_closure.Graph, files: Dict[str, str], package: str, root: str,
-                  base: Optional[zig_closure.Graph], base_files: Dict[str, str]) -> InlineModule:
+def inline_module(graph: zig_closure.Graph, files: Dict[str, str], package: str, root: str) -> InlineModule:
     directory = posixpath.dirname(root) + "/"
     tests = {path: graph.tests(path) for path in files if path.startswith(directory) and path.endswith(".zig")}
     tests = {path: count for path, count in tests.items() if count}
-    binary = graph.module_files(root)
-    added = None
-    if base is not None:
-        added = binary - (base.module_files(root) if root in base_files else frozenset())
-    return InlineModule(package, root, binary, tests, {path: graph.closure(path) for path in tests}, added)
+    return InlineModule(package, root, graph.module_files(root), tests, {path: graph.closure(path) for path in tests},
+                        frozenset(path for path in graph.eager_files(root) | {root} if not graph.nested_tests(path)))
 
 
 def suite_graph(files: Dict[str, str], read: Callable[[str], str], layout: Layout,
                 parsed: Optional[Dict[str, zig_closure.Parsed]] = None,
-                base_read: Optional[Callable[[str], Optional[str]]] = None,
-                base_sources: Optional[Tuple[Dict[str, str], Callable[[str], str]]] = None) -> SuiteGraph:
+                base_read: Optional[Callable[[str], Optional[str]]] = None) -> SuiteGraph:
     modules = dict(TEST_MODULES)
     modules.update({f"metacodes-{package}": root for package, root in layout.roots})
-    roots = zig_closure.Roots(modules, TEST_BINARIES, TEST_ENVIRONMENT, TEST_SOURCES)
-    graph = zig_closure.Graph(files, read, roots, parsed)
-    base_files = base_sources[0] if base_sources else {}
-    base = zig_closure.Graph(base_files, base_sources[1], roots, parsed) if base_sources else None
+    graph = zig_closure.Graph(files, read, zig_closure.Roots(modules, TEST_BINARIES, TEST_ENVIRONMENT, TEST_SOURCES),
+                              parsed)
     texts = {root: read(root) for root in SUITE_ROOTS if root in files}
     suites = {test: graph.closure(test) for root, text in texts.items() for test in zig_closure.inventory(root, text)}
     new_tests: Optional[frozenset] = None
     if base_read is not None and all(zig_closure.inventory_only(text) for text in texts.values()):
         before = {test for root in texts for test in zig_closure.inventory(root, base_read(root) or "")}
         new_tests = frozenset(set(suites) - before)
-    inline = tuple(inline_module(graph, files, package, root, base, base_files)
-                   for package, root in inline_roots(layout) if root in files)
-    return SuiteGraph(suites=suites, binary=graph.closure(TTY_BINARY), new_tests=new_tests, inline=inline)
+    inline = tuple(inline_module(graph, files, package, root) for package, root in inline_roots(layout) if root in files)
+    return SuiteGraph(suites=suites, binary=graph.closure(TTY_BINARY), new_tests=new_tests, inline=inline,
+                      closure=graph.closure)
 
 
 def inline_tests(changes: Sequence["Change"], layout: Layout, affected: Sequence[str],
                  graph: SuiteGraph) -> Tuple[Tuple[Tuple[str, Tuple[str, ...]], ...], str]:
     changed = {path for _, path in changes if path_kind(path, layout) == "package"}
+    present = {path for status, path in changes if status != "D" and path in changed and path.endswith(".zig")}
     read = {path for module in graph.inline for found in module.closures.values() for path in found.files}
     package_roots = {root for _, root in layout.roots}
     for path in sorted(changed):
@@ -503,16 +498,21 @@ def inline_tests(changes: Sequence["Change"], layout: Layout, affected: Sequence
             return (), f"whole packages: the package root {path} changed"
         if not path.endswith(".zig") and path not in read:
             return (), f"whole packages: {path} is neither a Zig source nor a file a Zig source reads"
-    if any(module.added is None for module in graph.inline):
-        return (), "whole packages: the base tree's test binaries are unknown"
+    if graph.closure is None:
+        return (), "whole packages: the import closures are unknown"
     modules = {module.package: module for module in graph.inline}
     groups = []
     for package in affected:
         module = modules.get(package)
         if module is None:
             continue
+        reached = [graph.closure(path) for path in sorted(present) if path in module.binary or path in module.closures]
+        if any(found.unknown for found in reached):
+            continue
+        eager = frozenset() if module.root in changed else module.eager
+        brought = {path for found in reached for path in found.files} - eager
         chosen = {path for path, found in module.closures.items()
-                  if found.unknown or found.files & changed or path in module.added}
+                  if found.unknown or found.files & changed or path in brought}
         if chosen != set(module.closures):
             groups.append((package, tuple(sorted(module_namespace(module.root, path) for path in chosen))))
     listed = ", ".join(f"{package} ({len(namespaces)} files)" for package, namespaces in groups)
@@ -1056,8 +1056,7 @@ def tests_run(root: Path, commit: str, scope: str, observed: Sequence[Change], l
     tty_domains = read_optional_tty_domains(root, commit)
     narrowed = scope in ("tests", "packages")
     found = layout() if narrowed else None
-    graph = (suite_graph(files, read, found, parsed, optional_reader(root, f"{commit}^1"),
-                         tree_sources(root, f"{commit}^1", parsed)) if narrowed else None)
+    graph = suite_graph(files, read, found, parsed, optional_reader(root, f"{commit}^1")) if narrowed else None
     chosen = select(scope, observed, found, release_sources, tty_domains if narrowed else None,
                     graph if closures else None)
     inline_total, inline_tests = inline_test_counts(graph, chosen) if graph else (0, 0)
@@ -1312,8 +1311,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     graph: Optional[SuiteGraph] = None
     if scope in ("tests", "packages") and layouts:
         try:
-            graph = suite_graph(*tree_sources(root, candidate), layouts[-1], base_read=optional_reader(root, base),
-                                base_sources=tree_sources(root, base))
+            graph = suite_graph(*tree_sources(root, candidate), layouts[-1], base_read=optional_reader(root, base))
         except Exception as exc:
             print(f"test closures unavailable, every suite test runs: {exc}", file=sys.stderr)
     try:

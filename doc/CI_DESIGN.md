@@ -166,9 +166,14 @@ The same closures narrow the inline tests inside the `test:<package>` steps
 of a `packages` scope. Every affected package with an inline test binary
 (the lower packages, rooted at `packages/<package>/src/root.zig`, and
 `cli`, rooted at `apps/cli/src/main.zig`) runs only the tests of its files
-whose closure reaches a changed file or is incomplete, and of the files the
-change brings into the binary (the files the root reaches by relative
-imports, compared with the base tree): a change to
+whose closure reaches a changed file or is incomplete, and of the files a
+changed file's own closure reaches, since Zig finds a file's tests only when
+it analyses the file and a change can be the first code to reach it (a new
+`_ = @import`, or a first call into a function that imports it). Files the
+root's test block always analyses (re-exports of namespaces it passes to
+`refAllDecls`, `_ = @import(...)` lines) are exempt from that second rule
+unless they hold tests in a nested container or the root itself changed: a
+change to
 `packages/coding/src/core/agent_loop.zig` runs the tests of the files that
 import it, directly or through a re-export such as
 `@import("metacodes-internal").core.agent_loop`, and no others. A changed
@@ -187,8 +192,8 @@ roots, `apps/cli/tests`, the picker) run as before. A changed path that is
 neither Zig nor read by a Zig source (a C source, a README) runs every
 inline test, and so does a scope that runs `test:units`. `zig build
 test:affected` sets the same variable. Over the 100 merges up to
-`327dd775`, `ci_scope.py replay --tests` selects 43297 of the 60135 inline
-tests the 31 `packages`-scope merges ran (`--without-closures`), and 11604
+`327dd775`, `ci_scope.py replay --tests` selects 44933 of the 60135 inline
+tests the 31 `packages`-scope merges ran (`--without-closures`), and 13240
 of 20193 for the 19 that changed only `cli`.
 
 ### Running the selection

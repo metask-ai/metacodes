@@ -47,6 +47,7 @@ class Parsed:
     embeds: List[str]
     tests: int = 0
     declared: List[Ref] = field(default_factory=list)
+    nested_tests: int = 0
 
 
 def tokenize(text: str) -> List[Token]:
@@ -115,6 +116,8 @@ def parse(text: str) -> Parsed:
             parsed.strings.append(text_[1:-1])
         if kind == "ident" and text_ == "test":
             parsed.tests += 1
+            if len(scopes) > 1:
+                parsed.nested_tests += 1
         if text_ == "{":
             scopes.append(opening)
             opening = None
@@ -299,6 +302,60 @@ class Graph:
                         found.add(target)
                         pending.append(target)
         return frozenset(found)
+
+    def nested_tests(self, path: str) -> int:
+        return self._parse(path).nested_tests if path in self._files and path.endswith(".zig") else 0
+
+    def eager_files(self, root: str) -> FrozenSet[str]:
+        tokens = tokenize(self._read(root))
+        table = self._parse(root).table
+        base = posixpath.dirname(root)
+        found: Set[str] = set()
+
+        def add(spec: str) -> None:
+            if spec.endswith(".zig"):
+                found.add(posixpath.normpath(posixpath.join(base, spec)))
+
+        index = 0
+        while index < len(tokens):
+            if tokens[index][1] != "test":
+                index += 1
+                continue
+            start = index + 1
+            while start < len(tokens) and tokens[start][1] != "{":
+                start += 1
+            depth, index = 0, start
+            while index < len(tokens):
+                text = tokens[index][1]
+                if text == "{":
+                    depth += 1
+                elif text == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                elif (text == "_" and index + 2 < len(tokens) and tokens[index + 1][1] == "="):
+                    value = index + 3 if tokens[index + 2][1] == "&" else index + 2
+                    spec = _string_argument(tokens, value, "@import") if value < len(tokens) else None
+                    if spec is not None and value + 4 < len(tokens) and tokens[value + 4][1] == ";":
+                        add(spec)
+                elif text == "refAllDecls" and index + 1 < len(tokens) and tokens[index + 1][1] == "(":
+                    names: List[str] = []
+                    cursor = index + 2
+                    if tokens[cursor][1] != "@This":
+                        while cursor < len(tokens) and tokens[cursor][0] in ("ident", "quoted"):
+                            names.append(tokens[cursor][1])
+                            if tokens[cursor + 1][1] != ".":
+                                break
+                            cursor += 2
+                    node: object = table
+                    for name in names:
+                        node = node.members.get(name) if isinstance(node, Namespace) else None
+                    if isinstance(node, Namespace):
+                        for member in node.members.values():
+                            if isinstance(member, Ref):
+                                add(member.spec)
+                index += 1
+        return frozenset(found & set(self._files))
 
     def closure(self, start: str) -> Closure:
         files: Set[str] = set()

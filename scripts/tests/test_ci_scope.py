@@ -1975,10 +1975,8 @@ def inline_layout() -> "ci_scope.Layout":
     return ci_scope.load_layout(files.__getitem__)
 
 
-def inline_graph(sources=INLINE_SOURCES, base=INLINE_SOURCES) -> "ci_scope.SuiteGraph":
-    return ci_scope.suite_graph({path: path for path in sources}, sources.__getitem__, inline_layout(),
-                                base_sources=({path: "base:" + path for path in base},
-                                              lambda path: base[path]) if base is not None else None)
+def inline_graph(sources=INLINE_SOURCES) -> "ci_scope.SuiteGraph":
+    return ci_scope.suite_graph({path: path for path in sources}, sources.__getitem__, inline_layout())
 
 
 INLINE_USES = {
@@ -2004,12 +2002,12 @@ INLINE_THROUGH = {
 
 
 class InlineTestsTest(unittest.TestCase):
-    def chosen(self, *paths: str, sources=INLINE_SOURCES, base=INLINE_SOURCES) -> "ci_scope.Selection":
+    def chosen(self, *paths: str, sources=INLINE_SOURCES) -> "ci_scope.Selection":
         layout = inline_layout()
         changes = [("M", path) for path in paths]
         scope, reason = ci_scope.classify(list(paths), layout=layout)
         self.assertEqual(scope, "packages", reason)
-        return ci_scope.select(scope, changes, layout, graph=inline_graph(sources, base))
+        return ci_scope.select(scope, changes, layout, graph=inline_graph(sources))
 
     def test_a_change_selects_the_files_that_reach_it_in_every_affected_package(self) -> None:
         chosen = self.chosen("packages/low/src/util/a.zig")
@@ -2032,20 +2030,43 @@ class InlineTestsTest(unittest.TestCase):
         self.assertEqual((chosen.inline_tests, chosen.test_selection), ((), ""))
         self.assertIn("package root packages/low/src/root.zig", chosen.inline_note)
 
-    def test_a_file_a_change_brings_into_the_binary_is_selected(self) -> None:
+    def test_a_file_a_change_imports_is_selected(self) -> None:
         orphan = 'test "orphan" { try @import("std").testing.expect(false); }\n'
-        base = {**INLINE_SOURCES, "apps/cli/src/orphan.zig": orphan}
-        sources = {**base, "apps/cli/src/other.zig": 'test "other" {}\ntest { _ = @import("orphan.zig"); }\n'}
-        chosen = self.chosen("apps/cli/src/other.zig", sources=sources, base=base)
+        sources = {**INLINE_SOURCES, "apps/cli/src/orphan.zig": orphan,
+                   "apps/cli/src/other.zig": 'test "other" {}\ntest { _ = @import("orphan.zig"); }\n'}
+        chosen = self.chosen("apps/cli/src/other.zig", sources=sources)
         self.assertEqual(chosen.inline_tests, (("cli", ("main", "orphan", "other")),))
-        self.assertEqual(self.chosen("apps/cli/src/other.zig", sources=base, base=base).inline_tests,
-                         (("cli", ("main", "other")),))
 
-    def test_without_the_base_tree_every_inline_test_runs(self) -> None:
-        chosen = ci_scope.select("packages", [("M", "packages/low/src/b.zig")], inline_layout(),
-                                 graph=inline_graph(base=None))
+    def test_a_first_call_into_an_existing_import_selects_its_tests(self) -> None:
+        sources = {**INLINE_SOURCES,
+                   "apps/cli/src/other.zig": 'fn include() void { _ = @import("late.zig"); }\ntest "entry" { include(); }\n',
+                   "apps/cli/src/late.zig": 'test "newly reachable" {}\n'}
+        self.assertEqual(self.chosen("apps/cli/src/other.zig", sources=sources).inline_tests,
+                         (("cli", ("late", "main", "other")),))
+
+    def test_a_file_the_root_always_analyses_is_not_selected_for_being_imported(self) -> None:
+        sources = {**INLINE_SOURCES, "apps/cli/src/other.zig": 'const v = @import("view.zig");\ntest "other" { _ = v; }\n'}
+        self.assertEqual(self.chosen("apps/cli/src/other.zig", sources=sources).inline_tests,
+                         (("cli", ("main", "other")),))
+        changed_root = self.chosen("apps/cli/src/main.zig")
+        self.assertEqual(changed_root.inline_tests, ())
+
+    def test_a_nested_test_an_import_can_reach_keeps_its_file_selectable(self) -> None:
+        sources = {**INLINE_SOURCES,
+                   "apps/cli/src/view.zig": 'pub const Inner = struct { test "inner" {} };\ntest "view" {}\n',
+                   "apps/cli/src/other.zig": 'const v = @import("view.zig");\ntest "other" { _ = v.Inner; }\n'}
+        self.assertEqual(self.chosen("apps/cli/src/other.zig", sources=sources).inline_tests,
+                         (("cli", ("main", "other", "view")),))
+
+    def test_an_incomplete_closure_of_a_changed_file_runs_its_package_whole(self) -> None:
+        sources = {**INLINE_SOURCES, "apps/cli/src/other.zig": 'const m = @import("mystery");\ntest "other" { _ = m; }\n'}
+        self.assertNotIn("cli", dict(self.chosen("apps/cli/src/other.zig", sources=sources).inline_tests))
+
+    def test_without_closures_every_inline_test_runs(self) -> None:
+        graph = ci_scope.replace(inline_graph(), closure=None)
+        chosen = ci_scope.select("packages", [("M", "packages/low/src/b.zig")], inline_layout(), graph=graph)
         self.assertEqual(chosen.inline_tests, ())
-        self.assertIn("base tree", chosen.inline_note)
+        self.assertIn("closures are unknown", chosen.inline_note)
 
     def test_an_embedded_file_selects_the_files_that_embed_it(self) -> None:
         self.assertEqual(self.chosen("apps/cli/src/prompt.md").inline_tests, (("cli", ("main", "prompts")),))
