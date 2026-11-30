@@ -75,6 +75,14 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- Changes under `build/` now run the AgentCore Windows native gates.
+  Changing `build/agentcore.zig` also selects TTY checks, whose native-target
+  settings come from that file.
+
+- WorkBuddy overlay installation ignores Python bytecode and cache directories,
+  keeping its file list and content digest stable after source modules are
+  imported and matching the embedded runtime.
+
 - **Bench labels match the selected harness and dataset.** Profile, job,
   leaderboard and model comparison views use the server's version label,
   so Claude Code, Codex and Pi versions have no extra `v` prefix. A

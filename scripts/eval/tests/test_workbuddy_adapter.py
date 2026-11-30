@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -2779,6 +2780,37 @@ def _bare_agent(adapter, logs_dir, **overrides):
 
 
 class WorkBuddyOverlayUpgradeTest(unittest.TestCase):
+    def test_reinstall_ignores_source_python_bytecode_and_cache_directories(self):
+        source = Path(overlay_installer.__file__).parent
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            installer = root / "source/workbuddy"
+            shutil.copytree(source / "overlay", installer / "overlay",
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
+            for name in ("trace.py", "key_fd.py"):
+                shutil.copyfile(source / name, installer / name)
+            shutil.copyfile(source.parent / "model.py", installer.parent / "model.py")
+            repo = root / "checkout"
+            repo.mkdir()
+            _materialize_pinned_upstream(repo)
+            with mock.patch.object(overlay_installer, "__file__", str(installer / "install_overlay.py")):
+                original = _install_overlay_into(repo)
+                caches = (
+                    "__pycache__/cache.pyc",
+                    "src/workbuddy_bench/agents/__pycache__/metacodes_agent.cpython-312.pyc",
+                    "src/workbuddy_bench/agents/__pycache__/metadata.txt",
+                    "src/workbuddy_bench/agents/legacy.pyc",
+                    "src/workbuddy_bench/agents/legacy.pyo",
+                )
+                for relative in caches:
+                    target = installer / "overlay" / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(b"generated cache")
+                self.assertEqual(_install_overlay_into(repo), original)
+                self.assertEqual(overlay_installer.validate_installed_overlay(repo), original)
+                for relative in caches:
+                    self.assertFalse((repo / relative).exists(), relative)
+
     def test_workbuddy_headless_policy_hides_interactive_plan_without_disabling_tinykg(self):
         overlay = Path(__file__).parents[1] / "workbuddy/overlay"
         defaults = yaml.safe_load(

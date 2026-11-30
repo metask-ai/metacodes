@@ -117,7 +117,7 @@ CI_SCOPE_SCRIPT = "scripts/ci_scope.py"
 CI_SCOPE_TESTS = "scripts.tests.test_ci_scope"
 GATE_LEGS = ("checks", "units", "integration", "product", "release")
 BUILD_DOMAINS = {
-    "build/agentcore.zig": ("checks", "units", "release", "sdk"),
+    "build/agentcore.zig": ("checks", "units", "release", "sdk", "tty"),
     "build/checks.zig": ("checks", "units"),
     "build/docs.zig": ("checks", "units"),
     "build/eval.zig": ("checks", "product"),
