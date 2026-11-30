@@ -20,8 +20,9 @@ import uuid
 from pathlib import Path
 
 from scripts.eval.harbor import live_concurrency, suites
-from scripts.eval.harbor.command import ADVANCED_FEATURES, TEAMWORK, TEAMWORK_TIMEOUT_MULTIPLIER, check_bundle
-from scripts.eval.harbor.profiling import route_problem
+from scripts.eval.harbor.command import (ADVANCED_FEATURES, HARNESSES, TEAMWORK, TEAMWORK_TIMEOUT_MULTIPLIER, check_bundle,
+                                        checked_harness, harness_label)
+from scripts.eval.harbor.profiling import harness_problem, route_problem
 from scripts.eval.harbor.store import config as store_config
 from scripts.eval.harbor.bench import builds, data, executors
 from scripts.eval.harbor.bench.account import Account
@@ -567,6 +568,8 @@ class RunManager:
                 "features": [{"id": name, "group": entry["group"], "label": entry["label"]}
                              for name, entry in ADVANCED_FEATURES.items()],
                 "default_features": DEFAULT_FEATURES,
+                "harnesses": [{"id": name, "label": entry["label"], "protocol": entry["protocol"]}
+                              for name, entry in HARNESSES.items()],
                 "bundles": [{k: v for k, v in b.items() if k != "source"} for b in choices]}
 
     def add_provider(self, request):
@@ -725,7 +728,7 @@ class RunManager:
         resolved = str(Path(path).expanduser().resolve()) if path else None
         return resolved, self.bundle_problem(resolved, cfg)
 
-    def launch(self, request, *, dry_run=False, frozen=None, profile=None, pinned=None, bundle=None):
+    def launch(self, request, *, dry_run=False, frozen=None, profile=None, pinned=None, bundle=None, harness=None):
         """Start one run. `dry_run` only validates (a profile checks every
         dataset before it queues them); `frozen` is a profile's frozen
         bundle, which replaces the configured one, and `profile` names that
@@ -733,7 +736,8 @@ class RunManager:
         (the `route` of its dry run); a run whose model now resolves
         elsewhere — another source, or an imported provider at another
         revision — is refused, so one queued run never records an upstream
-        other than the one it was checked against."""
+        other than the one it was checked against. `harness` runs another
+        harness (Claude Code, Codex) at a fixed version instead of a bundle."""
         allowed = {"model", "tasks", "attempts", "concurrency", "auto_concurrency", "dataset", "suite", "executor",
                    "features", "max_tokens"}
         if not isinstance(request, dict) or set(request) - allowed:
@@ -747,6 +751,14 @@ class RunManager:
             raise ValueError("suite 与 dataset 不一致")
         suite = suites.resolved(suites.get(suite_id))
         features = chosen_features(request.get("features"))
+        if harness:
+            harness = checked_harness(harness)
+            if suite.runner == suites.WORKBUDDY:
+                raise ValueError(f"{harness_label(harness)} 只能跑 Harbor 评测集，WorkBuddy 评测集自己启动 metacodes")
+            if features:
+                raise ValueError(f"{harness_label(harness)} 不接受 metacodes 的高级功能")
+            if request.get("max_tokens") is not None:
+                raise ValueError(f"{harness_label(harness)} 不接受 max_tokens")
         if suite.runner == suites.WORKBUDDY:
             from scripts.eval.harbor.suites import workbuddy
             unsupported = [name for name in features if name not in workbuddy.FEATURE_PARAMS]
@@ -754,7 +766,7 @@ class RunManager:
                 raise ValueError("WorkBuddy 评测暂不支持这些高级功能：" + "、".join(unsupported))
         if self.setup_running():  # checked again under the lock below
             raise ValueError("一键配置正在进行（可能重启 Docker），请等配置结束再启动评测")
-        catalog = self.catalog(bundle_supplied=frozen is not None or bundle is not None)
+        catalog = self.catalog(bundle_supplied=frozen is not None or bundle is not None or harness is not None)
         wanted = request.get("executor", catalog["default_executor"])
         state = next((e for e in catalog["executors"] if e["name"] == wanted), None)
         if state is None:
@@ -789,6 +801,12 @@ class RunManager:
             problem = self.imported_route_problem(self.providers.run_route(model))
             if problem:
                 raise ValueError(problem)
+            if harness:
+                imported_route = self.providers.run_route(model)
+                problem = harness_problem(harness["name"], imported_route["config"],
+                                          imported_route["model"].split("/", 1)[0])
+                if problem:
+                    raise ValueError(problem)
             problem = ssh_loopback_problem(state["kind"], state["name"], imported,
                                            self.providers.find(imported)["base_url"])
             if problem:
@@ -799,6 +817,8 @@ class RunManager:
             problems = key_env_problems(provider_key_env(cfg, config, model), model)
             problem = "；".join(problems) or route_problem({"auth_mode": "provider", "model": model,
                                                             "provider_config": config})
+            if not problem and harness:
+                problem = harness_problem(harness["name"], data.read_json(Path(config)), model.split("/", 1)[0])
             if problem:
                 raise ValueError(problem)
         if suite.runner != suites.WORKBUDDY and not suites.judge(suite, settings(self.config_path)):
@@ -825,7 +845,7 @@ class RunManager:
         if max_tokens is not None and (type(max_tokens) is not int or not 1024 <= max_tokens <= MAX_OUTPUT_TOKENS):
             raise ValueError(f"max_tokens 必须是 1024–{MAX_OUTPUT_TOKENS} 的整数")
         if dry_run:
-            problem = self.run_bundle(settings(self.config_path), frozen, bundle)[1]
+            problem = None if harness else self.run_bundle(settings(self.config_path), frozen, bundle)[1]
             if problem:
                 raise ValueError(problem)
             return {"suite": suite.id, "tasks": tasks, "attempts": attempts, "concurrency": concurrency,
@@ -844,7 +864,7 @@ class RunManager:
             if self.setup_running():
                 raise ValueError("一键配置正在进行（可能重启 Docker），请等配置结束再启动评测")
             cfg = settings(self.config_path)
-            used_bundle, problem = self.run_bundle(cfg, frozen, None)
+            used_bundle, problem = (None, None) if harness else self.run_bundle(cfg, frozen, None)
             if problem:
                 raise ValueError(problem)
             executor = executors.find(cfg, state["name"])
@@ -869,10 +889,13 @@ class RunManager:
             if shown_judge:
                 record["judge"] = shown_judge  # model id and route only
             from scripts.eval.harbor.bench.profiles import current_metacodes
-            metacodes = ({k: frozen.get(k) for k in ("label", "commit", "digest", "release", "frozen")}
-                         if frozen else current_metacodes(cfg, used_bundle))
-            if metacodes:
-                record["metacodes"] = metacodes
+            if harness:
+                record["harness"] = harness
+            else:
+                metacodes = ({k: frozen.get(k) for k in ("label", "commit", "digest", "release", "frozen")}
+                             if frozen else current_metacodes(cfg, used_bundle))
+                if metacodes:
+                    record["metacodes"] = metacodes
             if profile:
                 record["profile"] = profile
             if features:

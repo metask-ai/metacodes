@@ -34,6 +34,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from scripts.eval.harbor.command import HARNESSES
+
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]*$")
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length"}
 
@@ -752,6 +754,19 @@ def route_problem(spec):
         origins.add((parts.scheme, parts.netloc))
     if len(origins) != 1:
         return f"Provider {provider} 的 channels 指向不同的主机，凭据代理只能转发到一个上游"
+    return None
+
+
+def harness_problem(harness, native, provider):
+    entry = HARNESSES[harness]
+    config = ((native or {}).get("custom_providers") or {}).get(provider)
+    if not isinstance(config, dict):
+        return f"配置中没有 Provider {provider}"
+    if (config.get("auth") or {}).get("kind", "bearer") != "bearer":
+        return f"{entry['label']} 只能经凭据代理使用 Bearer 认证的 Provider，{provider} 不是"
+    protocols = {c.get("protocol") for c in config.get("channels") or [] if isinstance(c, dict)}
+    if entry["protocol"] not in protocols:
+        return f"{entry['label']} 需要 {entry['protocol']} 协议，Provider {provider} 只提供 " + "、".join(sorted(map(str, protocols)))
     return None
 
 

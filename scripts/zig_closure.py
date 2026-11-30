@@ -33,6 +33,7 @@ class Ref:
 @dataclass
 class Namespace:
     members: Dict[str, object] = field(default_factory=dict)
+    only_exports: bool = True
     public: Set[str] = field(default_factory=set)
 
 
@@ -46,6 +47,7 @@ class Parsed:
     table: Namespace
     strings: List[str]
     embeds: List[str]
+    unresolved: List[str] = field(default_factory=list)
     tests: int = 0
     declared: List[Ref] = field(default_factory=list)
     nested_tests: int = 0
@@ -129,6 +131,8 @@ def parse(text: str) -> Parsed:
                 scopes.pop()
             index += 1
             continue
+        if text_ in ("@import", "@embedFile") and _string_argument(tokens, index, text_) is None:
+            parsed.unresolved.append(text_)
         embed = _string_argument(tokens, index, "@embedFile")
         if embed is not None:
             parsed.embeds.append(embed)
@@ -154,6 +158,9 @@ def parse(text: str) -> Parsed:
                     opening = scope.members[name]
             index = value + 1 if is_namespace else value
             continue
+        scope = scopes[-1]
+        if scope is not None and scope is not parsed.table and text_ not in ("pub", ";"):
+            scope.only_exports = False
         target, end = _reference(tokens, index, aliases)
         if target is not None:
             parsed.uses.append(target)
@@ -182,6 +189,11 @@ class Graph:
                  parsed: Optional[Dict[str, Parsed]] = None):
         self._files = files
         self._sorted = sorted(files)
+        self._directories = {posixpath.dirname(path) for path in files}
+        for directory in list(self._directories):
+            while directory:
+                directory = posixpath.dirname(directory)
+                self._directories.add(directory)
         self._read = read
         self._roots = roots
         self._parsed = {} if parsed is None else parsed
@@ -222,7 +234,7 @@ class Graph:
                 self._resolve(Ref(member.spec, member.chain + ref.chain[position + 1:]), path,
                               touched, expanded, unknown)
                 return
-            if not isinstance(member, Namespace):
+            if not isinstance(member, Namespace) or not member.only_exports:
                 expanded.add(path)
                 return
             node = member
@@ -234,7 +246,7 @@ class Graph:
     def _resolve_namespace(self, namespace: Namespace, path: str, touched: Set[str], expanded: Set[str],
                            unknown: List[str]) -> None:
         for member in namespace.members.values():
-            if isinstance(member, Namespace):
+            if isinstance(member, Namespace) and member.only_exports:
                 self._resolve_namespace(member, path, touched, expanded, unknown)
             elif isinstance(member, Ref):
                 self._resolve(member, path, touched, expanded, unknown)
@@ -266,6 +278,10 @@ class Graph:
             unknown.append(f"{origin}: reads {value} from the build output")
         elif value in self._files:
             touched.add(value)
+        elif value in (".", "./"):
+            touched.update(self._sorted)
+        elif value.rstrip("/") and value.rstrip("/") in self._directories:
+            touched.update(self._under(value.rstrip("/") + "/"))
         elif "/" in value and not value.startswith("/"):
             touched.update(self._under(value.rstrip("/") + "/"))
 
@@ -279,6 +295,7 @@ class Graph:
             unknown.append(f"{path} is not in the tree")
         elif path.endswith(".zig"):
             parsed = self._parse(path)
+            unknown.extend(f"{path}: {builtin} of an expression the scan cannot read" for builtin in parsed.unresolved)
             for ref in parsed.uses + parsed.exports + parsed.declared:
                 self._resolve(ref, path, touched, expanded, unknown)
             for embed in parsed.embeds:

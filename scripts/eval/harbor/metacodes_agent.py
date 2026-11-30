@@ -76,6 +76,31 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+async def ensure_ca_bundle(agent: BaseInstalledAgent, environment: BaseEnvironment) -> None:
+    """Install the system CA bundle when the image has none.
+
+    Without one every provider request fails with TlsInitializationFailed;
+    agents installed with curl get the same package as a dependency.
+    """
+    check = await environment.exec(command=cmd.ca_bundle_check(), user="root")
+    if check.return_code == 0:
+        return
+    manager = await agent._get_system_package_manager(environment)
+    install = cmd.CA_PACKAGE_INSTALL.get(manager or "")
+    if install is None:
+        raise RuntimeError(
+            "the task image has no CA bundle metacodes can read and no "
+            "supported package manager to install one"
+        )
+    await agent.exec_as_root(environment, command=f"{install} && ({cmd.ca_bundle_check()})")
+
+
+async def trust_relay(agent: BaseInstalledAgent, environment: BaseEnvironment, ca: Path) -> None:
+    destination = "/tmp/metacodes-bench-relay-ca.pem"
+    await environment.upload_file(ca, destination)
+    await agent.exec_as_root(environment, command=cmd.trust_relay_ca(destination, TRUST_BUNDLE))
+
+
 class MetacodesAgent(BaseInstalledAgent):
     """Run a metacodes Linux release bundle as a Harbor installed agent."""
 
@@ -175,14 +200,12 @@ class MetacodesAgent(BaseInstalledAgent):
         # glibc is older than the bundle needs.
         result = await self.exec_as_agent(environment, command=self.get_version_command())
         self._version = self.parse_version(result.stdout or "") or self._bundle_version
-        await self._ensure_ca_bundle(environment)
+        await ensure_ca_bundle(self, environment)
         if self._metrics_ca:
             # Trust the job-local relay CA in this disposable task image.
             # Its private key stays on the execution host. Native TLS and
             # endpoint-policy checks remain enabled.
-            destination = "/tmp/metacodes-bench-relay-ca.pem"
-            await environment.upload_file(self._metrics_ca, destination)
-            await self.exec_as_root(environment, command=cmd.trust_relay_ca(destination, TRUST_BUNDLE))
+            await trust_relay(self, environment, self._metrics_ca)
         if self._teamwork:
             await self._ensure_teamwork_tools(environment)
 
@@ -196,24 +219,6 @@ class MetacodesAgent(BaseInstalledAgent):
         if install is None:
             raise RuntimeError("teamwork needs git and bubblewrap, and the task image has no supported package manager")
         await self.exec_as_root(environment, command=f"{install} && {cmd.TEAMWORK_TOOLS_CHECK}")
-
-    async def _ensure_ca_bundle(self, environment: BaseEnvironment) -> None:
-        """Install the system CA bundle when the image has none.
-
-        Without one every provider request fails with TlsInitializationFailed;
-        agents installed with curl get the same package as a dependency.
-        """
-        check = await environment.exec(command=cmd.ca_bundle_check(), user="root")
-        if check.return_code == 0:
-            return
-        manager = await self._get_system_package_manager(environment)
-        install = cmd.CA_PACKAGE_INSTALL.get(manager or "")
-        if install is None:
-            raise RuntimeError(
-                "the task image has no CA bundle metacodes can read and no "
-                "supported package manager to install one"
-            )
-        await self.exec_as_root(environment, command=f"{install} && ({cmd.ca_bundle_check()})")
 
     @with_prompt_template
     async def run(

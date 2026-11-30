@@ -2,7 +2,12 @@ const std = @import("std");
 
 // 包清单是版本声明的仓库层权威;代码侧唯一拷贝在 packages/base/src/version.zig。两者一致性由
 // runtime_arm_smoke 的 --expected-version 在 `zig build test` 中用真实二进制强制。
-const manifest = @import("build.zig.zon");
+pub const manifest = @import("build.zig.zon");
+const agentcore = @import("build/agentcore.zig");
+const release = @import("build/release.zig");
+const docs = @import("build/docs.zig");
+pub const checks = @import("build/checks.zig");
+pub const eval = @import("build/eval.zig");
 
 // highlight-zig 轻量高亮库(Y2:已取代 tree-sitter 做 diff 高亮)。纯 Zig + 嵌入 rules_blob.zlib,
 // 零 C 依赖,200+ 语言。作为 git submodule 位于 lib/highlight-zig(独立 repo
@@ -81,7 +86,7 @@ fn addHlWithProjectHarnessActuation(
 // platform —— 可移植系统抽象层(sync/process/fs/signal/rng/paths)。作为命名模块暴露,
 // 让 test:lsp 隔离模块(根在 packages/coding/src/lsp/,无法相对 import 上层 ../platform/)也能用。
 var g_platform_mod: ?*std.Build.Module = null;
-fn addPlatform(b: *std.Build, mod: *std.Build.Module) void {
+pub fn addPlatform(b: *std.Build, mod: *std.Build.Module) void {
     if (g_platform_mod == null) {
         g_platform_mod = b.createModule(.{ .root_source_file = b.path("packages/base/src/platform/platform.zig") });
     }
@@ -104,7 +109,7 @@ const lower_package_deps = [lower_packages.len][]const []const u8{
 const PackageModules = [lower_packages.len]*std.Build.Module;
 var g_package_modules: [2]?PackageModules = .{ null, null };
 
-fn packageIndex(name: []const u8) usize {
+pub fn packageIndex(name: []const u8) usize {
     for (lower_packages, 0..) |package, index| {
         if (std.mem.eql(u8, package, name)) return index;
     }
@@ -115,7 +120,7 @@ fn packageRoot(b: *std.Build, index: usize) std.Build.LazyPath {
     return b.path(b.fmt("packages/{s}/src/root.zig", .{lower_packages[index]}));
 }
 
-fn packageModules(b: *std.Build, evaluation_shadow: bool) PackageModules {
+pub fn packageModules(b: *std.Build, evaluation_shadow: bool) PackageModules {
     const slot = &g_package_modules[@intFromBool(evaluation_shadow)];
     if (slot.*) |modules| return modules;
     var modules: PackageModules = undefined;
@@ -192,7 +197,7 @@ fn addAppInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool
     mod.addImport("bench_assets", internal.import_table.get("bench_assets").?);
 }
 
-fn addTestRunArtifact(
+pub fn addTestRunArtifact(
     b: *std.Build,
     artifact: *std.Build.Step.Compile,
 ) *std.Build.Step.Run {
@@ -224,7 +229,7 @@ fn selectInlineTests(b: *std.Build, run: *std.Build.Step.Run, package: []const u
     }
 }
 
-fn addRecordedTest(b: *std.Build, options: std.Build.TestOptions) *std.Build.Step.Compile {
+pub fn addRecordedTest(b: *std.Build, options: std.Build.TestOptions) *std.Build.Step.Compile {
     var recorded = options;
     recorded.test_runner = .{ .path = b.path("scripts/recording_test_runner.zig"), .mode = .server };
     return b.addTest(recorded);
@@ -233,7 +238,7 @@ fn addRecordedTest(b: *std.Build, options: std.Build.TestOptions) *std.Build.Ste
 /// A nested `zig build` is part of the caller's build graph, so it must honor
 /// the caller-selected local and global caches instead of creating an implicit
 /// second cache under the consumer fixture.
-fn addNestedBuildCacheArgs(b: *std.Build, run: *std.Build.Step.Run) void {
+pub fn addNestedBuildCacheArgs(b: *std.Build, run: *std.Build.Step.Run) void {
     run.addArgs(&.{
         "--cache-dir",
         b.cache_root.path orelse ".",
@@ -509,14 +514,14 @@ fn tinyKgBinaryInput(b: *std.Build, target: std.Target) TinyKgBinaryInput {
     return .{ .explicit = .{ .path = resolved_path, .sha256 = resolved_sha256 } };
 }
 
-const StagedTinyKg = struct {
+pub const StagedTinyKg = struct {
     install_step: *std.Build.Step,
     artifact: std.Build.LazyPath,
     installed_path: []const u8,
     source_sha256: []const u8,
 };
 
-const StagedTinyKgd = struct {
+pub const StagedTinyKgd = struct {
     install_step: *std.Build.Step,
     /// `vendor/tinykg/tinykgd.provenance.json`, which the release unit ships.
     receipt_install_step: *std.Build.Step,
@@ -531,7 +536,7 @@ fn wireTinyKgTestInput(run: *std.Build.Step.Run, staged: ?StagedTinyKg) void {
     run.setEnvironmentVariable("METACODES_TEST_TINYKG_BIN", tinykg.installed_path);
 }
 
-fn wireTinyKgdTestInput(run: *std.Build.Step.Run, staged: ?StagedTinyKgd) void {
+pub fn wireTinyKgdTestInput(run: *std.Build.Step.Run, staged: ?StagedTinyKgd) void {
     const daemon = staged orelse return;
     run.step.dependOn(daemon.install_step);
     run.setEnvironmentVariable("METACODES_TEST_TINYKGD_BIN", daemon.installed_path);
@@ -553,12 +558,12 @@ const StagedLeanKernel = struct {
     path_variable: []const u8,
 };
 
-const StagedLeanKernels = struct {
+pub const StagedLeanKernels = struct {
     formal: ?StagedLeanKernel = null,
     project: ?StagedLeanKernel = null,
 };
 
-fn wireLeanKernelTestInputs(run: *std.Build.Step.Run, staged: StagedLeanKernels) void {
+pub fn wireLeanKernelTestInputs(run: *std.Build.Step.Run, staged: StagedLeanKernels) void {
     for ([_]?StagedLeanKernel{ staged.formal, staged.project }) |maybe| {
         const kernel = maybe orelse continue;
         run.step.dependOn(kernel.install_step);
@@ -570,7 +575,7 @@ fn wireLeanKernelTestInputs(run: *std.Build.Step.Run, staged: StagedLeanKernels)
 /// `~/.elan/bin` (`%USERPROFILE%\.elan\bin` on Windows, where cmd and
 /// PowerShell set no HOME). The toolchain is the only shared input; every
 /// kernel it builds lands in this build's own prefix.
-fn findLake(b: *std.Build) ?[]const u8 {
+pub fn findLake(b: *std.Build) ?[]const u8 {
     const env = &b.graph.environ_map;
     if (env.get("LAKE")) |lake| if (lake.len != 0) return lake;
     const home = env.get("HOME") orelse
@@ -584,7 +589,7 @@ fn findLake(b: *std.Build) ?[]const u8 {
 /// project-Harness suites pin every artifact they run by digest and refuse a
 /// multi-link file, which the proxy is. Null when `lake` is not elan's (a
 /// `$LAKE` or PATH lake is used as found) or elan cannot answer.
-fn toolchainLake(b: *std.Build, lake: []const u8) ?[]const u8 {
+pub fn toolchainLake(b: *std.Build, lake: []const u8) ?[]const u8 {
     const dir = std.fs.path.dirname(lake) orelse return null;
     const elan_name = if (b.graph.host.result.os.tag == .windows) "elan.exe" else "elan";
     const elan = b.pathJoin(&.{ dir, elan_name });
@@ -872,7 +877,7 @@ fn validateSuiteInventory(
     }
 }
 
-fn agentcoreRustTarget(target: std.Target) ?[]const u8 {
+pub fn agentcoreRustTarget(target: std.Target) ?[]const u8 {
     if (target.os.tag == .windows) {
         if (target.cpu.arch == .x86_64) return switch (target.abi) {
             .msvc => "x86_64-pc-windows-msvc",
@@ -905,7 +910,7 @@ const AgentCoreAbiModuleOptions = struct {
 /// Create a fresh AgentCore ABI module for one artifact policy. Tests and the
 /// distributable library deliberately use distinct module instances: strip is
 /// a delivery concern and must never leak into in-tree test executables.
-fn createAgentCoreAbiModule(b: *std.Build, options: AgentCoreAbiModuleOptions) *std.Build.Module {
+pub fn createAgentCoreAbiModule(b: *std.Build, options: AgentCoreAbiModuleOptions) *std.Build.Module {
     const mod = b.createModule(.{
         .root_source_file = b.path("packages/agentcore/abi_v1.zig"),
         .target = options.target,
@@ -1734,689 +1739,38 @@ pub fn build(b: *std.Build) void {
     );
     project_rule_mac_pilot_step.dependOn(&project_rule_mac_pilot_run.step);
 
-    const agentcore_types_mod = b.createModule(.{
-        .root_source_file = b.path("sdk/zig/types.zig"),
+    const agentcore_outputs = agentcore.add(b, .{
+        .target = target,
+        .target_was_explicit = target_was_explicit,
+        .optimize = optimize,
+        .tfilter = tfilter,
+        .agentcore_strip = agentcore_strip,
+        .core_mod = core_mod,
+        .test_harness_mod = test_harness_mod,
+        .sandbox_helper_exe = sandbox_helper_exe,
+        .http_status_gate_step = http_status_gate_step,
+    });
+    const agentcore_manifest_types_mod = agentcore_outputs.agentcore_manifest_types_mod;
+    const agentcore_abi_test_mod = agentcore_outputs.agentcore_abi_test_mod;
+    const agentcore_sdk_mod = agentcore_outputs.agentcore_sdk_mod;
+    const agentcore_package_test_step = agentcore_outputs.agentcore_package_test_step;
+    const agentcore_shared_lib = agentcore_outputs.agentcore_shared_lib;
+    const install_agentcore_header = agentcore_outputs.install_agentcore_header;
+    const agentcore_install_root_abs = agentcore_outputs.agentcore_install_root_abs;
+    const agentcore_target_is_native = agentcore_outputs.agentcore_target_is_native;
+    const host_agentcore_triple = agentcore_outputs.host_agentcore_triple;
+    const resolved_agentcore_target = agentcore_outputs.resolved_agentcore_target;
+
+    const release_outputs = release.add(b, .{
         .target = target,
         .optimize = optimize,
+        .tfilter = tfilter,
+        .release_mod = release_mod,
+        .cli_install_debug_file = cli_install.debug_file,
+        .release_stage_step = release_stage_step,
+        .agentcore_manifest_types_mod = agentcore_manifest_types_mod,
     });
-    const agentcore_protocol_mod = b.createModule(.{
-        .root_source_file = b.path("sdk/zig/protocol.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const agentcore_sdk_mod = b.createModule(.{
-        .root_source_file = b.path("sdk/zig/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    agentcore_sdk_mod.addImport("metask_agentcore_types", agentcore_types_mod);
-    agentcore_sdk_mod.addImport("metask_agentcore_protocol", agentcore_protocol_mod);
-    const agentcore_abi_test_mod = createAgentCoreAbiModule(b, .{
-        .target = target,
-        .optimize = optimize,
-        .strip = false,
-        .types_mod = agentcore_types_mod,
-        .protocol_mod = agentcore_protocol_mod,
-    });
-    const agentcore_abi_bundle_mod = createAgentCoreAbiModule(b, .{
-        .target = target,
-        .optimize = optimize,
-        .strip = agentcore_strip,
-        .types_mod = agentcore_types_mod,
-        .protocol_mod = agentcore_protocol_mod,
-    });
-
-    const agentcore_package_test_step = b.step("test:agentcore", "Run the agentcore package's unit, header and symbol tests");
-    const agentcore_test_step = b.step("agentcore:test", "Run AgentCore binary ABI v1 tests");
-    agentcore_test_step.dependOn(agentcore_package_test_step);
-    agentcore_package_test_step.dependOn(http_status_gate_step);
-    const agentcore_abi_test = addRecordedTest(b, .{
-        .name = "agentcore-abi-unit",
-        .root_module = agentcore_abi_test_mod,
-        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
-    });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_abi_test).step);
-    const agentcore_types_test = addRecordedTest(b, .{
-        .name = "agentcore-types-unit",
-        .root_module = agentcore_types_mod,
-        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
-    });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_types_test).step);
-    const agentcore_protocol_test = addRecordedTest(b, .{
-        .name = "agentcore-protocol-unit",
-        .root_module = agentcore_protocol_mod,
-        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
-    });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_protocol_test).step);
-    const agentcore_sdk_test = addRecordedTest(b, .{
-        .name = "agentcore-sdk-unit",
-        .root_module = agentcore_sdk_mod,
-        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
-    });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_sdk_test).step);
-    const agentcore_zig_package_build_test_mod = b.createModule(.{
-        .root_source_file = b.path("sdk/zig/build.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
-    });
-    const agentcore_zig_package_build_test = addRecordedTest(b, .{
-        .name = "agentcore-zig-package-build-unit",
-        .root_module = agentcore_zig_package_build_test_mod,
-        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
-    });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_zig_package_build_test).step);
-    const agentcore_manifest_contract_mod = b.createModule(.{
-        .root_source_file = b.path("tests/agentcore_artifact_consumer/manifest_contract.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const agentcore_manifest_contract_test = addRecordedTest(b, .{
-        .name = "agentcore-manifest-contract",
-        .root_module = agentcore_manifest_contract_mod,
-        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
-    });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_manifest_contract_test).step);
-    const agentcore_manifest_tool_mod = b.createModule(.{
-        .root_source_file = b.path("scripts/agentcore_manifest.zig"),
-        .target = b.graph.host,
-        .optimize = .ReleaseSafe,
-    });
-    const agentcore_manifest_types_mod = b.createModule(.{
-        .root_source_file = b.path("sdk/zig/types.zig"),
-        .target = b.graph.host,
-        .optimize = .ReleaseSafe,
-    });
-    agentcore_manifest_tool_mod.addImport("metask_agentcore_types", agentcore_manifest_types_mod);
-    const agentcore_manifest_tool = b.addExecutable(.{
-        .name = "agentcore-manifest",
-        .root_module = agentcore_manifest_tool_mod,
-    });
-    const agentcore_manifest_tool_test = addRecordedTest(b, .{
-        .name = "agentcore-manifest-unit",
-        .root_module = agentcore_manifest_tool_mod,
-        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
-    });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_manifest_tool_test).step);
-
-    // ── release:manifest / release:check / release:verify (#80, #47 stage 5) ──
-    // The CLI release unit is the staged prefix sealed with manifest.json
-    // (release/LAYOUT.md). The generator is a host tool beside the AgentCore
-    // one; release/manifest_contract.zig is the reader's side of the contract;
-    // scripts/verify_release_bundle.py runs the fail-closed checks, the
-    // executable-running ones only on the native target.
-    const release_contract_mod = b.createModule(.{
-        .root_source_file = b.path("packages/base/src/release_contract.zig"),
-        .target = b.graph.host,
-        .optimize = .ReleaseSafe,
-    });
-    const release_manifest_tool_mod = b.createModule(.{
-        .root_source_file = b.path("scripts/release_manifest.zig"),
-        .target = b.graph.host,
-        .optimize = .ReleaseSafe,
-    });
-    release_manifest_tool_mod.addImport("metask_agentcore_types", agentcore_manifest_types_mod);
-    release_manifest_tool_mod.addImport("metacodes_release_contract", release_contract_mod);
-    // The generator writes exactly the files and schema the reader validates.
-    release_manifest_tool_mod.addImport("metacodes_manifest_contract", b.createModule(.{
-        .root_source_file = b.path("release/manifest_contract.zig"),
-        .target = b.graph.host,
-        .optimize = .ReleaseSafe,
-    }));
-    const release_manifest_tool = b.addExecutable(.{
-        .name = "release-manifest",
-        .root_module = release_manifest_tool_mod,
-    });
-    const release_manifest_tool_test = addRecordedTest(b, .{
-        .name = "release-manifest-unit",
-        .root_module = release_manifest_tool_mod,
-        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
-    });
-    const manifest_common_test = addRecordedTest(b, .{
-        .name = "manifest-common-unit",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("scripts/manifest_common.zig"),
-            .target = b.graph.host,
-            .optimize = .ReleaseSafe,
-        }),
-        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
-    });
-    const release_contract_test = addRecordedTest(b, .{
-        .name = "release-manifest-contract",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("release/manifest_contract.zig"),
-            .target = b.graph.host,
-            .optimize = .ReleaseSafe,
-        }),
-        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
-    });
-    const release_test_step = b.step("release:test", "Unit tests of the release manifest generator and contract");
-    release_test_step.dependOn(&addTestRunArtifact(b, release_manifest_tool_test).step);
-    release_test_step.dependOn(&addTestRunArtifact(b, manifest_common_test).step);
-    release_test_step.dependOn(&addTestRunArtifact(b, release_contract_test).step);
-
-    const release_manifest_cmd = b.addRunArtifact(release_manifest_tool);
-    release_manifest_cmd.addArgs(&.{
-        b.install_path,
-        b.fmt("{s}-{s}-{s}", .{ @tagName(target.result.cpu.arch), @tagName(target.result.os.tag), @tagName(target.result.abi) }),
-        @tagName(target.result.cpu.arch),
-        @tagName(target.result.os.tag),
-        @tagName(target.result.abi),
-        @tagName(release_mod.optimize orelse optimize),
-        if (release_mod.strip orelse false) "true" else "false",
-        manifest.version,
-    });
-    release_manifest_cmd.setCwd(b.path("."));
-    release_manifest_cmd.has_side_effects = true;
-    release_manifest_cmd.step.dependOn(release_stage_step);
-    const release_manifest_step = b.step("release:manifest", "Write manifest.json for the staged release prefix (after release:stage)");
-    release_manifest_step.dependOn(&release_manifest_cmd.step);
-
-    const release_python = if (@import("builtin").os.tag == .windows) "python" else "python3";
-    const release_check_cmd = b.addSystemCommand(&.{ release_python, "scripts/verify_release_bundle.py", b.install_path });
-    release_check_cmd.setCwd(b.path("."));
-    release_check_cmd.has_side_effects = true;
-    release_check_cmd.step.dependOn(&release_manifest_cmd.step);
-    const release_check_step = b.step("release:check", "Static release checks: schema, digests, whitelist, licences (any target)");
-    release_check_step.dependOn(&release_check_cmd.step);
-
-    const release_verify_step = b.step("release:verify", "release:check plus the executable-running checks (native target only)");
-    const release_target_is_native = target.result.os.tag == b.graph.host.result.os.tag and
-        target.result.cpu.arch == b.graph.host.result.cpu.arch and
-        target.result.abi == b.graph.host.result.abi;
-    if (release_target_is_native) {
-        const release_verify_cmd = b.addSystemCommand(&.{ release_python, "scripts/verify_release_bundle.py", b.install_path, "--native" });
-        release_verify_cmd.setCwd(b.path("."));
-        release_verify_cmd.has_side_effects = true;
-        release_verify_cmd.step.dependOn(&release_manifest_cmd.step);
-        release_verify_step.dependOn(&release_verify_cmd.step);
-    } else {
-        release_verify_step.dependOn(&b.addFail("use release:check for cross-target validation").step);
-    }
-
-    // ── release:archive / release:sums (#81, #47 stage 6) ───────────────────
-    // The verified prefix becomes one immutable archive (zip on Windows,
-    // tar.gz elsewhere) plus its .sha256 sidecar; two runs are byte-identical
-    // (scripts/release_archive.py, shared with the AgentCore packager). A
-    // stable version archives only from a clean tree tagged with the bare
-    // X.Y.Z; a pre-release from any commit. Archives never land inside the
-    // bundle root: the default is <build root>/dist (ignored by git).
-    const release_archive_dir = b.option(
-        []const u8,
-        "release-archive-dir",
-        "Output directory for the CLI release archive and SHA256SUMS (default: dist/)",
-    ) orelse b.pathFromRoot("dist");
-    const release_archive_test_cmd = b.addSystemCommand(&.{ release_python, "scripts/release_archive.py", "--self-test" });
-    release_archive_test_cmd.setCwd(b.path("."));
-    const release_archive_cmd = b.addSystemCommand(&.{
-        release_python,
-        "scripts/release_archive.py",
-        "--kind",
-        "cli",
-        b.install_path,
-        release_archive_dir,
-    });
-    release_archive_cmd.setCwd(b.path("."));
-    release_archive_cmd.has_side_effects = true;
-    release_archive_cmd.step.dependOn(&release_archive_test_cmd.step);
-    release_archive_cmd.step.dependOn(if (release_target_is_native) release_verify_step else release_check_step);
-    const release_archive_step = b.step("release:archive", "Create the immutable CLI release archive plus .sha256 (after release:verify, or release:check for a cross target)");
-    release_archive_step.dependOn(&release_archive_cmd.step);
-    // With -Drelease-symbols the split's symbol file becomes its own archive
-    // beside the unit's, `metacodes-<version>-<target-id>-debug.tar.gz`; the
-    // packager refuses it unless the unit's bin/metacodes names that file.
-    if (cli_install.debug_file) |debug_file| {
-        const symbols_archive_cmd = b.addSystemCommand(&.{
-            release_python,
-            "scripts/release_archive.py",
-            "--kind",
-            "symbols",
-            b.install_path,
-            release_archive_dir,
-            "--debug-file",
-        });
-        symbols_archive_cmd.addFileArg(debug_file);
-        symbols_archive_cmd.setCwd(b.path("."));
-        symbols_archive_cmd.has_side_effects = true;
-        symbols_archive_cmd.step.dependOn(&release_archive_test_cmd.step);
-        symbols_archive_cmd.step.dependOn(if (release_target_is_native) release_verify_step else release_check_step);
-        release_archive_step.dependOn(&symbols_archive_cmd.step);
-    }
-
-    const release_sums_test_cmd = b.addSystemCommand(&.{ release_python, "scripts/release_sums.py", "--self-test" });
-    release_sums_test_cmd.setCwd(b.path("."));
-    const release_sums_cmd = b.addSystemCommand(&.{ release_python, "scripts/release_sums.py", release_archive_dir, manifest.version });
-    release_sums_cmd.setCwd(b.path("."));
-    release_sums_cmd.has_side_effects = true;
-    release_sums_cmd.step.dependOn(&release_sums_test_cmd.step);
-    // Every archive of the unit, the symbols one included, before the sums.
-    release_sums_cmd.step.dependOn(release_archive_step);
-    const release_sums_step = b.step("release:sums", "Join the .sha256 sidecars under the archive directory into metacodes-<version>-SHA256SUMS");
-    release_sums_step.dependOn(&release_sums_cmd.step);
-    const agentcore_symbol_gate_mod = b.createModule(.{
-        .root_source_file = b.path("scripts/agentcore_symbol_gate.zig"),
-        .target = b.graph.host,
-        .optimize = .ReleaseSafe,
-    });
-    const agentcore_symbol_gate_tool = b.addExecutable(.{
-        .name = "agentcore-symbol-gate",
-        .root_module = agentcore_symbol_gate_mod,
-    });
-    const agentcore_symbol_gate_test = addRecordedTest(b, .{
-        .name = "agentcore-symbol-gate-unit",
-        .root_module = agentcore_symbol_gate_mod,
-        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
-    });
-    agentcore_package_test_step.dependOn(&addTestRunArtifact(b, agentcore_symbol_gate_test).step);
-    // header 可编译性检查:走 zig 构建系统原生 C 对象(不 install,只编译)。
-    // 不用系统 cc(Windows 没有),也不用 `zig cc -fsyntax-only`(zig 0.16 Windows 实测
-    // 对任何输入报 FileNotFound;`-c` 正常)。对象编译 = 语法+类型检查,跨平台等价。
-    const agentcore_header_mod = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    agentcore_header_mod.addCSourceFile(.{
-        .file = b.path("tests/agentcore_header_compile.c"),
-        .flags = &.{"-std=c11"},
-    });
-    agentcore_header_mod.addIncludePath(b.path("sdk"));
-    const agentcore_header_obj = b.addObject(.{ .name = "agentcore-header-compile", .root_module = agentcore_header_mod });
-    agentcore_package_test_step.dependOn(&agentcore_header_obj.step);
-    const agentcore_cpp_header_mod = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    agentcore_cpp_header_mod.addCSourceFile(.{
-        .file = b.path("tests/agentcore_artifact_consumer/link_probe.cpp"),
-        .flags = &.{"-std=c++17"},
-    });
-    agentcore_cpp_header_mod.addIncludePath(b.path("sdk"));
-    const agentcore_cpp_header_obj = b.addObject(.{ .name = "agentcore-cpp-header-compile", .root_module = agentcore_cpp_header_mod });
-    agentcore_package_test_step.dependOn(&agentcore_cpp_header_obj.step);
-    const agentcore_contract_mod = b.createModule(.{
-        .root_source_file = b.path("tests/component/agentcore_abi_test.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    agentcore_contract_mod.addImport("harness", test_harness_mod); // 共享模块(perf,见 debug exe 后注释)
-    agentcore_contract_mod.addImport("agentcore-abi", agentcore_abi_test_mod);
-    agentcore_contract_mod.addImport("agentcore-sdk", agentcore_sdk_mod);
-    agentcore_contract_mod.addImport("metacodes-core", core_mod);
-    addPlatform(b, agentcore_contract_mod);
-    const agentcore_contract_test = addRecordedTest(b, .{
-        .name = "agentcore-abi-contract",
-        .root_module = agentcore_contract_mod,
-        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
-    });
-    agentcore_test_step.dependOn(&addTestRunArtifact(b, agentcore_contract_test).step);
-
-    const agentcore_lib = b.addLibrary(.{
-        .name = "metask_agentcore",
-        .linkage = .static,
-        .root_module = agentcore_abi_bundle_mod,
-    });
-    // Non-Zig consumers do not implicitly link Zig's compiler_rt builtins.
-    agentcore_lib.bundle_compiler_rt = true;
-    const agentcore_symbol_gate_cmd = b.addRunArtifact(agentcore_symbol_gate_tool);
-    agentcore_symbol_gate_cmd.addFileArg(agentcore_lib.getEmittedBin());
-    agentcore_package_test_step.dependOn(&agentcore_symbol_gate_cmd.step);
-    // The same module as a shared library for Hosts that can only load one
-    // (ctypes, Node FFI, JNA, P/Invoke; #182). It exports only the discovery
-    // entry point: ELF through a version script, Mach-O and PE because only
-    // Zig `export` declarations are exported there. macOS keeps Zig's
-    // default install name, @rpath/libmetask_agentcore.dylib.
-    const agentcore_shared_lib = b.addLibrary(.{
-        .name = "metask_agentcore",
-        .linkage = .dynamic,
-        .root_module = agentcore_abi_bundle_mod,
-        // The self-hosted x86_64 ELF linker (Debug) ignores the version
-        // script and exported the UBSan runtime; LLD honors it in every
-        // mode. LLD does not link Mach-O, where Zig's own linker is used.
-        .use_llvm = true,
-        .use_lld = target.result.ofmt != .macho,
-    });
-    if (target.result.ofmt == .elf)
-        agentcore_shared_lib.setVersionScript(b.path("packages/agentcore/shared_exports.map"));
-    const agentcore_shared_gate_cmd = b.addRunArtifact(agentcore_symbol_gate_tool);
-    agentcore_shared_gate_cmd.addArg("--shared");
-    agentcore_shared_gate_cmd.addFileArg(agentcore_shared_lib.getEmittedBin());
-    if (target.result.os.tag == .windows and target.result.abi == .msvc)
-        agentcore_shared_gate_cmd.addArg("--msvc-runtime");
-    agentcore_package_test_step.dependOn(&agentcore_shared_gate_cmd.step);
-    const resolved_agentcore_target = target.result.zigTriple(b.allocator) catch @panic("OOM");
-    const agentcore_architecture = @tagName(target.result.cpu.arch);
-    const agentcore_os = @tagName(target.result.os.tag);
-    const agentcore_abi = @tagName(target.result.abi);
-    const agentcore_library_file = agentcore_lib.out_filename;
-    const agentcore_bundle_rel = b.fmt("agentcore/{s}", .{resolved_agentcore_target});
-    const agentcore_lib_rel = b.fmt("{s}/lib", .{agentcore_bundle_rel});
-    const agentcore_install_root = b.getInstallPath(.prefix, agentcore_bundle_rel);
-    const agentcore_install_root_abs = b.pathFromRoot(agentcore_install_root);
-    const install_agentcore_lib = b.addInstallArtifact(agentcore_lib, .{
-        .dest_dir = .{ .override = .{ .custom = agentcore_lib_rel } },
-    });
-    const installed_agentcore_library = b.fmt(
-        "{s}/lib/{s}",
-        .{ agentcore_install_root, agentcore_library_file },
-    );
-    var installed_agentcore_lib_ready: *std.Build.Step = &install_agentcore_lib.step;
-    if (target.result.os.tag == .macos) {
-        if (b.graph.host.result.os.tag != .macos) {
-            installed_agentcore_lib_ready = &b.addFail(
-                "AgentCore macOS archives require Apple ar/libtool repacking on a macOS build host",
-            ).step;
-        } else {
-            const repack_agentcore_archive = b.addSystemCommand(&.{
-                "sh",
-                "scripts/repack_agentcore_macos_archive.sh",
-                installed_agentcore_library,
-            });
-            repack_agentcore_archive.setCwd(b.path("."));
-            repack_agentcore_archive.step.dependOn(&install_agentcore_lib.step);
-            const installed_symbol_gate = b.addRunArtifact(agentcore_symbol_gate_tool);
-            installed_symbol_gate.addArg(installed_agentcore_library);
-            installed_symbol_gate.step.dependOn(&repack_agentcore_archive.step);
-            installed_agentcore_lib_ready = &installed_symbol_gate.step;
-        }
-    }
-    // lib/libmetask_agentcore.{so,dylib} or lib/metask_agentcore.dll. No
-    // import library (on MSVC it would collide with the static
-    // metask_agentcore.lib), PDB, header or version symlinks: an FFI Host
-    // loads this one file.
-    const agentcore_shared_file = agentcore_shared_lib.out_filename;
-    const install_agentcore_shared = b.addInstallArtifact(agentcore_shared_lib, .{
-        .dest_dir = .{ .override = .{ .custom = agentcore_lib_rel } },
-        .pdb_dir = .disabled,
-        .h_dir = .disabled,
-        .implib_dir = .disabled,
-        .dylib_symlinks = false,
-    });
-    const install_agentcore_sandbox_helper = b.addInstallArtifact(sandbox_helper_exe, .{
-        .dest_dir = .{ .override = .{ .custom = b.fmt("{s}/bin", .{agentcore_bundle_rel}) } },
-        .pdb_dir = .disabled,
-    });
-    const install_agentcore_header = b.addInstallFileWithDir(
-        b.path("sdk/metask/agentcore.h"),
-        .prefix,
-        b.fmt("{s}/include/metask/agentcore.h", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_sdk = b.addInstallFileWithDir(
-        b.path("sdk/zig/root.zig"),
-        .prefix,
-        b.fmt("{s}/bindings/zig/src/root.zig", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_protocol = b.addInstallFileWithDir(
-        b.path("sdk/zig/protocol.zig"),
-        .prefix,
-        b.fmt("{s}/bindings/zig/src/protocol.zig", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_types = b.addInstallFileWithDir(
-        b.path("sdk/zig/types.zig"),
-        .prefix,
-        b.fmt("{s}/bindings/zig/src/types.zig", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_zig_build = b.addInstallFileWithDir(
-        b.path("sdk/zig/build.zig"),
-        .prefix,
-        b.fmt("{s}/bindings/zig/build.zig", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_rust_build = b.addInstallFileWithDir(
-        b.path("sdk/rust/build.rs"),
-        .prefix,
-        b.fmt("{s}/bindings/rust/build.rs", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_rust_lib = b.addInstallFileWithDir(
-        b.path("sdk/rust/src/lib.rs"),
-        .prefix,
-        b.fmt("{s}/bindings/rust/src/lib.rs", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_rust_raw = b.addInstallFileWithDir(
-        b.path("sdk/rust/src/raw.rs"),
-        .prefix,
-        b.fmt("{s}/bindings/rust/src/raw.rs", .{agentcore_bundle_rel}),
-    );
-    const install_agentcore_rust_link_probe = b.addInstallFileWithDir(
-        b.path("sdk/rust/examples/link_probe.rs"),
-        .prefix,
-        b.fmt("{s}/bindings/rust/examples/link_probe.rs", .{agentcore_bundle_rel}),
-    );
-    // rg 是再分发的 MIT OR Unlicense 上游二进制:许可文本随资产同行。
-    const install_agentcore_ripgrep_license = b.addInstallFileWithDir(
-        b.path("vendor/ripgrep/LICENSE-MIT"),
-        .prefix,
-        b.fmt("{s}/bin/ripgrep-LICENSE-MIT", .{agentcore_bundle_rel}),
-    );
-    // Glob/Grep 的运行期依赖随包分发:按 target 从 vendor/ripgrep manifest 选
-    // 二进制,SHA-256 校验后 staging 为 bundle 内 bin/rg[.exe],再进 manifest
-    // 的 files allowlist 与 runtime_assets 声明。无对应 vendored 二进制的
-    // target 在此 fail-closed,而不是发一个 Glob/Grep 无法执行的 bundle。
-    const agentcore_stage_python = if (@import("builtin").os.tag == .windows) "python" else "python3";
-    const stage_agentcore_ripgrep = b.addSystemCommand(&.{
-        agentcore_stage_python,
-        "scripts/stage_ripgrep_binary.py",
-        agentcore_architecture,
-        agentcore_os,
-        b.getInstallPath(.prefix, b.fmt("{s}/bin", .{agentcore_bundle_rel})),
-    });
-    stage_agentcore_ripgrep.setCwd(b.path("."));
-    const missing_agentcore_target = if (target_was_explicit)
-        null
-    else
-        b.addFail("AgentCore bundle requires explicit -Dtarget=<triple>");
-    const manifest_cmd = b.addRunArtifact(agentcore_manifest_tool);
-    const install_agentcore_quickjs_license = b.addInstallFileWithDir(
-        b.path("vendor/quickjs/LICENSE"),
-        .prefix,
-        b.fmt("{s}/licenses/quickjs-LICENSE", .{agentcore_bundle_rel}),
-    );
-    manifest_cmd.step.dependOn(&install_agentcore_quickjs_license.step);
-    manifest_cmd.addArgs(&.{
-        agentcore_install_root,
-        resolved_agentcore_target,
-        agentcore_architecture,
-        agentcore_os,
-        agentcore_abi,
-        @tagName(optimize),
-        if (agentcore_strip) "true" else "false",
-        agentcore_library_file,
-        agentcore_shared_file,
-    });
-    manifest_cmd.setCwd(b.path("."));
-    if (missing_agentcore_target) |failure| manifest_cmd.step.dependOn(&failure.step);
-    manifest_cmd.step.dependOn(&agentcore_symbol_gate_cmd.step);
-    manifest_cmd.step.dependOn(&agentcore_shared_gate_cmd.step);
-    manifest_cmd.step.dependOn(installed_agentcore_lib_ready);
-    manifest_cmd.step.dependOn(&install_agentcore_shared.step);
-    manifest_cmd.step.dependOn(&install_agentcore_sandbox_helper.step);
-    manifest_cmd.step.dependOn(&install_agentcore_header.step);
-    manifest_cmd.step.dependOn(&install_agentcore_sdk.step);
-    manifest_cmd.step.dependOn(&install_agentcore_protocol.step);
-    manifest_cmd.step.dependOn(&install_agentcore_types.step);
-    manifest_cmd.step.dependOn(&install_agentcore_zig_build.step);
-    manifest_cmd.step.dependOn(&install_agentcore_rust_build.step);
-    manifest_cmd.step.dependOn(&install_agentcore_rust_lib.step);
-    manifest_cmd.step.dependOn(&install_agentcore_rust_raw.step);
-    manifest_cmd.step.dependOn(&install_agentcore_rust_link_probe.step);
-    manifest_cmd.step.dependOn(&stage_agentcore_ripgrep.step);
-    manifest_cmd.step.dependOn(&install_agentcore_ripgrep_license.step);
-    const consumer_link_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
-    addNestedBuildCacheArgs(b, consumer_link_cmd);
-    consumer_link_cmd.addArgs(&.{
-        "--build-file",
-        "tests/agentcore_artifact_consumer/build.zig",
-        "link",
-        b.fmt("-Doptimize={s}", .{@tagName(optimize)}),
-        b.fmt("-Dtarget={s}", .{resolved_agentcore_target}),
-        b.fmt("-Dbundle-root={s}", .{agentcore_install_root}),
-        b.fmt("-Dlibrary-file={s}", .{agentcore_library_file}),
-        b.fmt("-Dshared-library-file={s}", .{agentcore_shared_file}),
-        b.fmt("-Dexpected-strip={s}", .{if (agentcore_strip) "true" else "false"}),
-    });
-    consumer_link_cmd.setCwd(b.path("."));
-    consumer_link_cmd.step.dependOn(&manifest_cmd.step);
-    const zig_package_check_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
-    addNestedBuildCacheArgs(b, zig_package_check_cmd);
-    zig_package_check_cmd.addArgs(&.{
-        "--build-file",
-        b.fmt("{s}/bindings/zig/build.zig", .{agentcore_install_root}),
-        "check",
-        b.fmt("-Doptimize={s}", .{@tagName(optimize)}),
-        b.fmt("-Dtarget={s}", .{resolved_agentcore_target}),
-    });
-    zig_package_check_cmd.setCwd(b.path("."));
-    zig_package_check_cmd.step.dependOn(&manifest_cmd.step);
-    const agentcore_rust_step = b.step("agentcore:rust", "Build the bundled metask-agentcore-sys crate for the selected target");
-    if (agentcoreRustTarget(target.result)) |rust_target| {
-        const rust_manifest_path = b.fmt("{s}/bindings/rust/Cargo.toml", .{agentcore_install_root});
-        const rust_target_dir = b.getInstallPath(.prefix, b.fmt(".cargo-agentcore/{s}", .{resolved_agentcore_target}));
-        const rust_check_cmd = b.addSystemCommand(&.{ "cargo", "build", "--locked", "--example", "link_probe" });
-        rust_check_cmd.addArgs(&.{
-            "--manifest-path",
-            rust_manifest_path,
-            "--target",
-            rust_target,
-            "--target-dir",
-            rust_target_dir,
-        });
-        rust_check_cmd.setEnvironmentVariable("METASK_AGENTCORE_BUNDLE_DIR", agentcore_install_root_abs);
-        rust_check_cmd.setCwd(b.path("."));
-        rust_check_cmd.step.dependOn(&manifest_cmd.step);
-        agentcore_rust_step.dependOn(&rust_check_cmd.step);
-    } else {
-        agentcore_rust_step.dependOn(&b.addFail("selected target has no supported AgentCore Rust triple").step);
-    }
-
-    const bindgen_path = b.option([]const u8, "agentcore-bindgen", "bindgen 0.72.1 executable for the AgentCore Rust regen gate") orelse "bindgen";
-    const rust_bindgen_cmd = if (b.graph.host.result.os.tag == .windows) blk: {
-        const command = b.addSystemCommand(&.{ "powershell", "-NoProfile", "-File", "scripts/check_agentcore_rust_bindings.ps1" });
-        command.addArgs(&.{ "-Bindgen", bindgen_path });
-        break :blk command;
-    } else blk: {
-        const command = b.addSystemCommand(&.{ "sh", "scripts/check_agentcore_rust_bindings.sh" });
-        command.setEnvironmentVariable("BINDGEN", bindgen_path);
-        break :blk command;
-    };
-    rust_bindgen_cmd.setCwd(b.path("."));
-    const agentcore_rust_bindgen_step = b.step("agentcore:rust-bindgen-check", "Regenerate Rust raw bindings with bindgen 0.72.1 and require no diff");
-    agentcore_rust_bindgen_step.dependOn(&rust_bindgen_cmd.step);
-    const agentcore_bundle_step = b.step("agentcore:bundle", "Build and link-check an AgentCore bundle (static and shared library) for an explicit target");
-    agentcore_bundle_step.dependOn(&consumer_link_cmd.step);
-    agentcore_bundle_step.dependOn(&zig_package_check_cmd.step);
-
-    const agentcore_python = if (@import("builtin").os.tag == .windows) "python" else "python3";
-    const agentcore_archive_dir = b.option(
-        []const u8,
-        "agentcore-archive-dir",
-        "Output directory for immutable AgentCore archives",
-    ) orelse b.getInstallPath(.prefix, "agentcore-archives");
-    const agentcore_archive_test_cmd = b.addSystemCommand(&.{
-        agentcore_python,
-        "scripts/package_agentcore.py",
-        "--self-test",
-    });
-    agentcore_archive_test_cmd.setCwd(b.path("."));
-    const agentcore_archive_cmd = b.addSystemCommand(&.{
-        agentcore_python,
-        "scripts/package_agentcore.py",
-        agentcore_install_root,
-        agentcore_archive_dir,
-    });
-    agentcore_archive_cmd.setCwd(b.path("."));
-    agentcore_archive_cmd.step.dependOn(&consumer_link_cmd.step);
-    agentcore_archive_cmd.step.dependOn(&zig_package_check_cmd.step);
-    agentcore_archive_cmd.step.dependOn(&agentcore_archive_test_cmd.step);
-    const agentcore_archive_step = b.step("agentcore:archive", "Create an immutable AgentCore zip or tar.gz plus SHA-256");
-    agentcore_archive_step.dependOn(&agentcore_archive_cmd.step);
-
-    const consumer_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
-    addNestedBuildCacheArgs(b, consumer_cmd);
-    consumer_cmd.addArgs(&.{
-        "--build-file",
-        "tests/agentcore_artifact_consumer/build.zig",
-        "test",
-        b.fmt("-Doptimize={s}", .{@tagName(optimize)}),
-        b.fmt("-Dtarget={s}", .{resolved_agentcore_target}),
-        b.fmt("-Dbundle-root={s}", .{agentcore_install_root}),
-        b.fmt("-Dlibrary-file={s}", .{agentcore_library_file}),
-        b.fmt("-Dshared-library-file={s}", .{agentcore_shared_file}),
-        b.fmt("-Dexpected-strip={s}", .{if (agentcore_strip) "true" else "false"}),
-    });
-    consumer_cmd.setCwd(b.path("."));
-    consumer_cmd.step.dependOn(&manifest_cmd.step);
-    const agentcore_consumer_step = b.step("agentcore:consumer", "Run the AgentCore bundle consumer (source-free linking proven by agentcore:bundle's link probes)");
-    const host_agentcore_target = b.graph.host.result;
-    const agentcore_cpu_is_native = switch (target.query.cpu_model) {
-        .baseline, .determined_by_arch_os, .native => true,
-        .explicit => host_agentcore_target.cpu.features.isSuperSetOf(target.result.cpu.features),
-    } and host_agentcore_target.cpu.features.isSuperSetOf(target.query.cpu_features_add);
-    const agentcore_target_is_native = target.result.cpu.arch == host_agentcore_target.cpu.arch and
-        target.result.os.tag == host_agentcore_target.os.tag and
-        target.result.abi == host_agentcore_target.abi and
-        agentcore_cpu_is_native;
-    const agentcore_bundle_target_is_native = agentcore_target_is_native or
-        (target.result.cpu.arch == host_agentcore_target.cpu.arch and
-            target.result.os.tag == .windows and host_agentcore_target.os.tag == .windows and
-            agentcore_cpu_is_native);
-    const host_agentcore_triple = host_agentcore_target.zigTriple(b.allocator) catch @panic("OOM");
-    const native_agentcore_failure = if (!target_was_explicit)
-        b.addFail("AgentCore native execution requires explicit -Dtarget=<triple>")
-    else if (!agentcore_bundle_target_is_native)
-        b.addFail(b.fmt(
-            "AgentCore native gate cannot run target {s} on host {s}; use agentcore:bundle for cross-target validation",
-            .{ resolved_agentcore_target, host_agentcore_triple },
-        ))
-    else
-        null;
-    if (native_agentcore_failure) |failure|
-        agentcore_consumer_step.dependOn(&failure.step)
-    else {
-        agentcore_consumer_step.dependOn(&consumer_cmd.step);
-        agentcore_consumer_step.dependOn(&zig_package_check_cmd.step);
-    }
-
-    const agentcore_gate_step = b.step("agentcore:gate", "Build, link and run the native source-free AgentCore delivery gate");
-    if (native_agentcore_failure) |failure| {
-        agentcore_gate_step.dependOn(&failure.step);
-    } else {
-        agentcore_gate_step.dependOn(agentcore_test_step);
-        agentcore_gate_step.dependOn(&consumer_cmd.step);
-        agentcore_gate_step.dependOn(&zig_package_check_cmd.step);
-        if (agentcoreRustTarget(target.result)) |rust_target| {
-            const rust_native_cmd = b.addSystemCommand(&.{ "cargo", "run", "--locked", "--example", "link_probe" });
-            rust_native_cmd.addArgs(&.{
-                "--manifest-path",
-                b.fmt("{s}/bindings/rust/Cargo.toml", .{agentcore_install_root}),
-                "--target",
-                rust_target,
-                "--target-dir",
-                b.getInstallPath(.prefix, b.fmt(".cargo-agentcore-native/{s}", .{resolved_agentcore_target})),
-            });
-            rust_native_cmd.setEnvironmentVariable("METASK_AGENTCORE_BUNDLE_DIR", agentcore_install_root_abs);
-            rust_native_cmd.setCwd(b.path("."));
-            rust_native_cmd.step.dependOn(&manifest_cmd.step);
-            agentcore_gate_step.dependOn(&rust_native_cmd.step);
-            const rust_test_cmd = b.addSystemCommand(&.{ "cargo", "test", "--locked" });
-            rust_test_cmd.addArgs(&.{
-                "--manifest-path",
-                b.fmt("{s}/bindings/rust/Cargo.toml", .{agentcore_install_root}),
-                "--target",
-                rust_target,
-                "--target-dir",
-                b.getInstallPath(.prefix, b.fmt(".cargo-agentcore-test/{s}", .{resolved_agentcore_target})),
-            });
-            rust_test_cmd.setEnvironmentVariable("METASK_AGENTCORE_BUNDLE_DIR", agentcore_install_root_abs);
-            rust_test_cmd.setCwd(b.path("."));
-            rust_test_cmd.step.dependOn(&manifest_cmd.step);
-            agentcore_gate_step.dependOn(&rust_test_cmd.step);
-        } else {
-            agentcore_gate_step.dependOn(&b.addFail("selected target has no supported AgentCore Rust triple").step);
-        }
-    }
-    if (tfilter != null) agentcore_gate_step.dependOn(&b.addFail(
-        "agentcore:gate does not accept -Dtfilter; use agentcore:test for filtered diagnostics",
-    ).step);
+    const release_test_step = release_outputs.release_test_step;
 
     // test:lib —— 编译库全图(refAllDeclsRecursive),绿即证库与 UI 物理隔离。
     const core_test_mod = createCoreModule(b, target, optimize);
@@ -2909,251 +2263,27 @@ pub fn build(b: *std.Build) void {
     );
     audit_test_step.dependOn(&audit_test_cmd.step);
     units_test_step.dependOn(&audit_test_cmd.step);
-    const doc_check_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "scripts/check_doc_links.py",
+    const docs_outputs = docs.add(b, .{
+        .release_docs_step = release_docs_step,
+        .units_test_step = units_test_step,
     });
-    const doc_facts_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "scripts/check_doc_facts.py",
-    });
-    // A version without `-dev` is legal only on its tagged commit or on a
-    // `release/<version>` head: closes the window between a release PR merging
-    // and the reopen PR (doc/RELEASE_AUTOMATION_DESIGN.md stage D).
-    const version_state_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "scripts/check_version_state.py",
-    });
-    const doc_check_step = b.step("doc:check", "Check documentation links, facts and the version state");
-    doc_check_step.dependOn(&doc_check_cmd.step);
-    doc_check_step.dependOn(&doc_facts_cmd.step);
-    doc_check_step.dependOn(&version_state_cmd.step);
-    const doc_references_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "scripts/eval/plugin_release_gate.py",
-        "--validate-only",
-    });
-    const doc_references_step = b.step("doc:references", "Validate protocol paths and pins without running the product or providers");
-    doc_references_step.dependOn(&doc_references_cmd.step);
-    doc_check_step.dependOn(doc_references_step);
-    const release_docs_sources_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "scripts/check_release_docs.py",
-    });
-    doc_check_step.dependOn(&release_docs_sources_cmd.step);
-    const notices_cmd = b.addSystemCommand(&.{ if (@import("builtin").os.tag == .windows) "python" else "python3", "scripts/gen_third_party_notices.py", "--check" });
-    const notices_step = b.step("release:notices", "Check generated third-party notices");
-    notices_step.dependOn(&notices_cmd.step);
-    doc_check_step.dependOn(notices_step);
-    const release_docs_check_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "scripts/check_release_docs.py",
-        "--prefix",
-        b.getInstallPath(.prefix, ""),
-    });
-    release_docs_check_cmd.step.dependOn(release_docs_step);
-    release_docs_check_cmd.step.dependOn(notices_step);
-    const release_docs_check_step = b.step("release:docs:check", "Stage and verify only release documents, licences and generated notices");
-    release_docs_check_step.dependOn(&release_docs_check_cmd.step);
-    const release_docs_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_check_release_docs",
-        "-v",
-    });
-    units_test_step.dependOn(&release_docs_test_cmd.step);
-    const doc_facts_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_check_doc_facts",
-        "-v",
-    });
-    const doc_facts_test_step = b.step("test:doc-facts", "Test documentation fact checks");
-    doc_facts_test_step.dependOn(&doc_facts_test_cmd.step);
-    units_test_step.dependOn(&doc_facts_test_cmd.step);
-    // Every std.Io.Threaded goes through platform.signal.threadedIo (SIGPIPE
-    // must stay ignored; see packages/base/src/platform/signal.zig).
-    const io_threaded_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_io_threaded_discipline",
-        "-v",
-    });
-    const io_threaded_test_step = b.step("test:io-threaded", "Test that std.Io.Threaded is created only through platform.signal.threadedIo");
-    io_threaded_test_step.dependOn(&io_threaded_test_cmd.step);
-    units_test_step.dependOn(&io_threaded_test_cmd.step);
-    // Production threads state their stack through platform.thread.spawn: std's
-    // 16 MiB default is a 16 MiB commit per thread on Windows (#503).
-    const thread_stack_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_thread_stack_discipline",
-        "-v",
-    });
-    const thread_stack_test_step = b.step("test:thread-stack", "Test that production threads spawn through platform.thread.spawn with a stated stack");
-    thread_stack_test_step.dependOn(&thread_stack_test_cmd.step);
-    units_test_step.dependOn(&thread_stack_test_cmd.step);
-    // The REPL's SIGWINCH handler has no SA_RESTART: its terminal reads retry
-    // EINTR and its terminal writes go through pfs.writeAll (#340).
-    const terminal_io_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_terminal_io_discipline",
-        "-v",
-    });
-    const terminal_io_test_step = b.step("test:terminal-io", "Test that REPL terminal reads retry EINTR and writes go through pfs.writeAll");
-    terminal_io_test_step.dependOn(&terminal_io_test_cmd.step);
-    units_test_step.dependOn(&terminal_io_test_cmd.step);
-    // Only the Renderer writes past the inline viewport: no ED 1/2/3 outside
-    // RenderRegion.resetScreen, no cursor save/restore, no direct terminal
-    // write outside the listed functions (doc/TUI_VIEWPORT_OWNERSHIP.md).
-    const scrollback_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_scrollback_discipline",
-        "-v",
-    });
-    const scrollback_test_step = b.step("test:scrollback", "Test that only the TUI Renderer erases the screen and writes the scrollback");
-    scrollback_test_step.dependOn(&scrollback_test_cmd.step);
-    units_test_step.dependOn(&scrollback_test_cmd.step);
-    // No built-in destination that is on by default is cleartext to a public
-    // host (#474): the product's `http://` literals name loopback only, except
-    // the Jev default no host takes, and the CLI's decision stays off.
-    const builtin_egress_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_builtin_egress_discipline",
-        "-v",
-    });
-    const builtin_egress_test_step = b.step("test:builtin-egress", "Test that no default-on built-in destination is cleartext to a public host");
-    builtin_egress_test_step.dependOn(&builtin_egress_test_cmd.step);
-    units_test_step.dependOn(&builtin_egress_test_cmd.step);
-    const http_answer_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_http_answer_discipline",
-        "-v",
-    });
-    const http_answer_test_step = b.step("test:http-answer", "Test that every HTTP response head and body in src is read through api/http_connection");
-    http_answer_test_step.dependOn(&http_answer_test_cmd.step);
-    units_test_step.dependOn(&http_answer_test_cmd.step);
-    const keep_server_open_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_keep_server_open_discipline",
-        "-v",
-    });
-    const keep_server_open_test_step = b.step("test:keep-server-open", "Test that every request in src that closes its own connection asks the server to keep it open");
-    keep_server_open_test_step.dependOn(&keep_server_open_test_cmd.step);
-    units_test_step.dependOn(&keep_server_open_test_cmd.step);
-    const model_name_test_mod = b.createModule(.{
-        .root_source_file = b.path("tests/model_name_sources.zig"),
+    const doc_check_step = docs_outputs.doc_check_step;
+    const checks_outputs = checks.add(b, .{
         .target = target,
         .optimize = optimize,
+        .units_test_step = units_test_step,
+        .cli_test_step = cli_test_step,
     });
-    model_name_test_mod.addImport("metacodes-base", packageModules(b, false)[packageIndex("base")]);
-    const model_name_test_cmd = addTestRunArtifact(b, addRecordedTest(b, .{
-        .name = "model-name-sources",
-        .root_module = model_name_test_mod,
-    }));
-    model_name_test_cmd.setCwd(b.path("."));
-    const model_name_test_step = b.step("test:model-name", "Test that model routing sources match model names through api/model_name");
-    model_name_test_step.dependOn(&model_name_test_cmd.step);
-    units_test_step.dependOn(&model_name_test_cmd.step);
-    const gate_manifest_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_gate_manifest",
-        "-v",
-    });
-    const gate_manifest_test_step = b.step("test:gate-manifest", "Test the AGENTS.md and CI gate manifest");
-    gate_manifest_test_step.dependOn(&gate_manifest_test_cmd.step);
-    units_test_step.dependOn(&gate_manifest_test_cmd.step);
-    const test_id_fixture = addRecordedTest(b, .{
-        .name = "test-id-fixture",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("scripts/test_id_fixture.zig"),
-            .target = b.graph.host,
-        }),
-    });
-    const test_id_fixture_run = addTestRunArtifact(b, test_id_fixture);
-    const test_id_fixture_records = test_id_fixture_run.addPrefixedOutputDirectoryArg("--test-ids-dir=", "test-ids");
-    const test_id_fixture_check = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "scripts/test_ids.py",
-        "collect",
-        "--raw",
-    });
-    test_id_fixture_check.addDirectoryArg(test_id_fixture_records);
-    test_id_fixture_check.expectStdOutEqual(
-        "zig:<unnamed>\tscripts.test_id_fixture\tpass\t1\n" ++
-            "zig:passes\tscripts.test_id_fixture\tpass\t1\n" ++
-            "zig:skips\tscripts.test_id_fixture\tskip\t1\n",
-    );
-    units_test_step.dependOn(&test_id_fixture_check.step);
-    const test_ids_check_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "scripts/test_ids.py",
-        "check",
-    });
-    const test_ids_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_test_ids",
-        "-v",
-    });
-    const test_ids_test_step = b.step("test:test-ids", "Test the executed-test ID lists and their base comparison");
-    test_ids_test_step.dependOn(&test_ids_test_cmd.step);
-    test_ids_test_step.dependOn(&test_id_fixture_check.step);
-    units_test_step.dependOn(&test_ids_test_cmd.step);
-    const ci_evidence_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_ci_evidence",
-        "-v",
-    });
-    const ci_evidence_test_step = b.step("test:ci-evidence", "Test CI evidence");
-    ci_evidence_test_step.dependOn(&ci_evidence_test_cmd.step);
-    units_test_step.dependOn(&ci_evidence_test_cmd.step);
-    const release_cut_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_release_cut",
-        "-v",
-    });
-    const release_cut_test_step = b.step("test:release-cut", "Test the release cut / reopen rules and the version-state gate");
-    release_cut_test_step.dependOn(&release_cut_test_cmd.step);
-    units_test_step.dependOn(&release_cut_test_cmd.step);
-    // The rule-control sensors read source text, so moving the code a sensor
-    // reads turns its rule red without failing any product test. Only the
-    // dispatch-only rule-control workflow ran them, and three drifted
-    // unnoticed. The suite observes every rule on the checked-in tree, which
-    // fails the drift in the change that causes it; the Lean decision and
-    // replayed feedback stay in `rule-check`.
-    const rule_control_test_cmd = b.addSystemCommand(&.{
-        if (@import("builtin").os.tag == .windows) "python" else "python3",
-        "-m",
-        "unittest",
-        "scripts.tests.test_rule_control",
-        "-v",
-    });
-    const rule_control_test_step = b.step("test:rule-control", "Test the rule-control sensors on fixtures and on the checked-in tree");
-    rule_control_test_step.dependOn(&rule_control_test_cmd.step);
-    cli_test_step.dependOn(&rule_control_test_cmd.step);
-    const gate_fmt = b.addFmt(.{ .paths = &.{ "build.zig", "src", "apps", "packages", "tests" }, .check = true });
+    const io_threaded_test_cmd = checks_outputs.io_threaded_test_cmd;
+    const thread_stack_test_cmd = checks_outputs.thread_stack_test_cmd;
+    const terminal_io_test_cmd = checks_outputs.terminal_io_test_cmd;
+    const scrollback_test_cmd = checks_outputs.scrollback_test_cmd;
+    const builtin_egress_test_cmd = checks_outputs.builtin_egress_test_cmd;
+    const http_answer_test_cmd = checks_outputs.http_answer_test_cmd;
+    const keep_server_open_test_cmd = checks_outputs.keep_server_open_test_cmd;
+    const model_name_test_cmd = checks_outputs.model_name_test_cmd;
+    const test_ids_check_cmd = checks_outputs.test_ids_check_cmd;
+    const gate_fmt = b.addFmt(.{ .paths = &.{ "build.zig", "build", "src", "apps", "packages", "tests" }, .check = true });
     const gate_coverage = if (@import("builtin").os.tag == .windows)
         b.addSystemCommand(&.{ "cmd", "/C", "echo scripts/test_coverage_audit.sh is bash-only; skipped on Windows" })
     else
@@ -3385,239 +2515,23 @@ pub fn build(b: *std.Build) void {
     kg_transport_step.dependOn(&kg_transport_runtime.step);
     product_runtime_step.dependOn(&kg_transport_runtime.step);
 
-    // test:eval —— harness 评估控制面（suite/readiness/rollout/judgement/
-    // compare/gate）。Python 合同测试 + 同宿主原生零付费 smoke；不访问真实模型，
-    // 默认 test 也执行，避免评估器或 native 接线漂移后继续给出看似可信的分数。
-    // The suite runs as shards (scripts/eval/tests/run_shard.py: every N-th
-    // module), each with its output captured. As one process inheriting the
-    // terminal it ran after every smoke, since the build runner runs such
-    // commands one at a time, and it was the longest of them
-    // (doc/CI_DESIGN.md §4). Captured, the shards run beside the smokes and
-    // each other; the build runner prints a shard's output when it ends.
-    const eval_test_shards = 3;
-    var eval_test_cmds: [eval_test_shards]*std.Build.Step.Run = undefined;
-    for (&eval_test_cmds, 1..) |*slot, shard| {
-        const eval_test_cmd = b.addSystemCommand(&.{
-            eval_python_exe,
-            "scripts/eval/tests/run_shard.py",
-            b.fmt("{d}/{d}", .{ shard, eval_test_shards }),
-            "-v",
-        });
-        eval_test_cmd.expectExitCode(0);
-        eval_test_step.dependOn(&eval_test_cmd.step);
-        slot.* = eval_test_cmd;
-    }
-    const bench_unit_cmd = b.addSystemCommand(&.{
-        eval_python_exe,
-        "scripts/eval/tests/run_shard.py",
-        "--bench-only",
-        "--jobs",
-        "4",
-        "-v",
+    eval.add(b, .{
+        .target = target,
+        .exe = exe,
+        .debug_exe = debug_exe,
+        .eval_python_exe = eval_python_exe,
+        .eval_test_step = eval_test_step,
+        .bench_test_step = bench_test_step,
+        .bench_smoke_step = bench_smoke_step,
+        .product_runtime_step = product_runtime_step,
+        .project_harness_eval_driver = project_harness_eval_driver,
+        .install_project_harness_eval_driver = install_project_harness_eval_driver,
+        .project_harness_lifecycle_driver = project_harness_lifecycle_driver,
+        .install_project_harness_lifecycle_driver = install_project_harness_lifecycle_driver,
+        .staged_lean_kernels = staged_lean_kernels,
+        .staged_tinykg = staged_tinykg,
+        .staged_tinykgd = staged_tinykgd,
     });
-    bench_test_step.dependOn(&bench_unit_cmd.step);
-    const runtime_tests_can_execute_target =
-        target.result.os.tag == @import("builtin").os.tag and
-        target.result.cpu.arch == @import("builtin").cpu.arch;
-    if (runtime_tests_can_execute_target) {
-        const bench_cli_smoke = b.addSystemCommand(&.{ eval_python_exe, "scripts/eval/bench_cli_smoke.py", "--binary" });
-        bench_cli_smoke.addArtifactArg(exe);
-        eval_test_step.dependOn(&bench_cli_smoke.step);
-        product_runtime_step.dependOn(&bench_cli_smoke.step);
-        bench_smoke_step.dependOn(&bench_cli_smoke.step);
-        if (staged_tinykg) |tinykg| {
-            // Native Python cases discover the installed TinyKG by path.  On
-            // a clean checkout they must wait for installation; otherwise
-            // test discovery races the build and silently turns coverage into
-            // machine-state-dependent skips.
-            for (eval_test_cmds) |eval_test_cmd| {
-                eval_test_cmd.step.dependOn(tinykg.install_step);
-                eval_test_cmd.setEnvironmentVariable("METACODES_TEST_TINYKG_BIN", tinykg.installed_path);
-                eval_test_cmd.setEnvironmentVariable("METACODES_TEST_TINYKG_SHA256", tinykg.source_sha256);
-                if (staged_tinykgd) |daemon| {
-                    eval_test_cmd.step.dependOn(daemon.install_step);
-                    eval_test_cmd.setEnvironmentVariable("METACODES_TEST_TINYKGD_BIN", daemon.installed_path);
-                }
-            }
-            const arm_smoke = b.addSystemCommand(&.{
-                eval_python_exe,
-                "scripts/eval/runtime_arm_smoke.py",
-                "--binary",
-            });
-            arm_smoke.addArtifactArg(exe);
-            arm_smoke.addArg("--tinykg-binary");
-            arm_smoke.addFileArg(tinykg.artifact);
-            arm_smoke.addArgs(&.{ "--expected-version", manifest.version });
-            wireTinyKgdTestInput(arm_smoke, staged_tinykgd);
-            eval_test_step.dependOn(&arm_smoke.step);
-
-            // A session must not keep what it frees: memory growth over a
-            // scripted tool session stays below the bytes it sent, and the
-            // REPL exits cleanly (paid=0, loopback only). The release binary
-            // is what users run; the Debug one adds DebugAllocator's leak and
-            // invalid-free checks at exit.
-            for ([_]*std.Build.Step.Compile{ exe, debug_exe }) |binary| {
-                const session_memory_smoke = b.addSystemCommand(&.{
-                    eval_python_exe,
-                    "scripts/session_memory_smoke.py",
-                    "--binary",
-                });
-                session_memory_smoke.addArtifactArg(binary);
-                product_runtime_step.dependOn(&session_memory_smoke.step);
-            }
-
-            // A replay fixture cannot prove that memory adapters cross the
-            // real agent-loop/tool/runtime boundary.  Run all three adapters
-            // against the native binary and hash-pinned local TinyKG with a
-            // deterministic loopback provider (paid=0, external network=0).
-            // The native rollout hands the runtime its metadata as an anonymous
-            // inherited descriptor: open, unlink, pass the fd number through
-            // METACODES_EVAL_METADATA_FD via pass_fds (memory_agent_runtime.py,
-            // evaluation_backend.zig). Windows has no pass_fds, refuses to unlink
-            // an open file (sharing violation), and the runtime parses a POSIX fd
-            // number, so the smoke is POSIX-only until that hand-off gets a
-            // Windows handle design (the Python suite marks the same mechanism
-            // "anonymous inherited descriptor requires POSIX").
-            //
-            // The System-One arm runs too (#474): the CLI no longer falls back
-            // to a built-in advisor, so an arm that uses one reaches it only
-            // through the service its own environment names (the runner's
-            // loopback judge), and this is what fails when it stops doing so.
-            if (@import("builtin").os.tag != .windows) {
-                const memory_runtime_smoke = b.addSystemCommand(&.{
-                    eval_python_exe,
-                    "scripts/eval/memory_agent_runtime_smoke.py",
-                    "--include-jev-arm",
-                    "--binary",
-                });
-                memory_runtime_smoke.addArtifactArg(exe);
-                memory_runtime_smoke.addArg("--tinykg-binary");
-                memory_runtime_smoke.addFileArg(tinykg.artifact);
-                eval_test_step.dependOn(&memory_runtime_smoke.step);
-
-                // Startup/resume over a persistent store: two fresh processes and
-                // the state root's local service (`kg install` + `kgd`), which
-                // resolves the TinyKG bundle beside the installed executable, so
-                // the smoke runs the installed layout. It stops what it starts.
-                // Unwired, it rotted for weeks: it kept writing the store the
-                // sessions had stopped reading once the service became the path.
-                if (staged_tinykgd) |daemon| {
-                    const process_resume_smoke = b.addSystemCommand(&.{ "bash", "tests/e2e/process_dag_resume_smoke.sh" });
-                    process_resume_smoke.step.dependOn(b.getInstallStep());
-                    process_resume_smoke.step.dependOn(tinykg.install_step);
-                    process_resume_smoke.step.dependOn(daemon.install_step);
-                    process_resume_smoke.setEnvironmentVariable("METACODES_PROCESS_E2E_BIN", b.getInstallPath(.bin, exe.out_filename));
-                    product_runtime_step.dependOn(&process_resume_smoke.step);
-
-                    // Chained attempts carry memory (scripts/eval/chained_runner.py):
-                    // the real E2E harness, TinyKG daemon, store export/import and
-                    // budget journal, with a loopback provider (paid=0). A lesson
-                    // the treatment writes in attempt 1 must reach attempt 2's
-                    // request, and must not without the chain's fixed TinyKG
-                    // domain. bash harness + POSIX flock journal: POSIX only.
-                    const chained_memory_smoke = b.addSystemCommand(&.{
-                        eval_python_exe,
-                        "scripts/eval/chained_memory_smoke.py",
-                        "--binary",
-                    });
-                    chained_memory_smoke.addArtifactArg(exe);
-                    chained_memory_smoke.addArg("--tinykg-binary");
-                    chained_memory_smoke.addFileArg(tinykg.artifact);
-                    chained_memory_smoke.addArg("--tinykgd-binary");
-                    chained_memory_smoke.addFileArg(daemon.artifact);
-                    eval_test_step.dependOn(&chained_memory_smoke.step);
-                }
-            }
-        }
-        // The native REPL smoke (scripts/eval/tests/test_native_runtime.py)
-        // drives the installed product against a loopback provider; it hands
-        // the evaluation metadata over inherited descriptors (pass_fds), so
-        // it is POSIX-only like the memory runtime smoke.
-        if (@import("builtin").os.tag != .windows) for (eval_test_cmds) |eval_test_cmd| {
-            eval_test_cmd.step.dependOn(b.getInstallStep());
-            eval_test_cmd.setEnvironmentVariable("METACODES_NATIVE_E2E_BIN", b.getInstallPath(.bin, exe.out_filename));
-        };
-        // The daemon HTTP surface end to end: the installed product's `serve`
-        // and `serve --sessions 2 --uds` against a loopback mock provider
-        // (paid=0, external network=0, kernel-picked ports, TinyKG autostart
-        // off): /health, bearer token, bind address, the non-loopback
-        // refusal, routing, UDS, SIGINT shutdown. Unwired, both scripts rotted
-        // (fixed ports, a `/mode plan` that no longer exists). POSIX only:
-        // they are bash, use curl and Unix-domain sockets, and send SIGINT.
-        if (@import("builtin").os.tag != .windows) {
-            for ([_][]const u8{ "tests/e2e/daemon_serve_e2e.sh", "tests/e2e/daemon_serve_multi_e2e.sh" }) |script| {
-                const daemon_e2e = b.addSystemCommand(&.{ "bash", script });
-                daemon_e2e.step.dependOn(b.getInstallStep());
-                daemon_e2e.setEnvironmentVariable("METACODES_DAEMON_E2E_BIN", b.getInstallPath(.bin, exe.out_filename));
-                product_runtime_step.dependOn(&daemon_e2e.step);
-            }
-        }
-        // The capability exchange (doc/WIRE_PROTOCOL.md §2) end to end: the
-        // installed `serve` against the same loopback mock provider, with the
-        // script as the second-process frontend that declares what it renders
-        // and checks what it is then asked. Python and HTTP only, so every host.
-        {
-            const caps_e2e = b.addSystemCommand(&.{
-                if (@import("builtin").os.tag == .windows) "python" else "python3",
-                "tests/e2e/frontend_capabilities_e2e.py",
-            });
-            caps_e2e.step.dependOn(b.getInstallStep());
-            caps_e2e.setEnvironmentVariable("METACODES_DAEMON_E2E_BIN", b.getInstallPath(.bin, exe.out_filename));
-            product_runtime_step.dependOn(&caps_e2e.step);
-        }
-        // What plain `-p` says when a Run fails (#417): real exit code, stdout
-        // and stderr against a loopback mock on all four wires.
-        {
-            const stop_notice_e2e = b.addSystemCommand(&.{
-                if (@import("builtin").os.tag == .windows) "python" else "python3",
-                "tests/e2e/headless_stop_notice_e2e.py",
-            });
-            stop_notice_e2e.step.dependOn(b.getInstallStep());
-            stop_notice_e2e.setEnvironmentVariable("METACODES_DAEMON_E2E_BIN", b.getInstallPath(.bin, exe.out_filename));
-            product_runtime_step.dependOn(&stop_notice_e2e.step);
-        }
-        // The native project-Harness suites (E3 runtime and templates, the
-        // E2 evolution lifecycle, the calibration matrix) run the installed
-        // product, both zero-provider drivers, the project kernel and the
-        // toolchain's own lake against loopback providers. Unwired, they
-        // skipped everywhere while the driver, a replay case and both
-        // analyzers drifted from the product for weeks. POSIX only, like the
-        // memory runtime smoke above: their fixtures use POSIX paths and modes.
-        // On Linux the rule builder isolates Lean in bubblewrap, so a host
-        // without bwrap leaves them to skip; CI installs it.
-        const rule_sandbox_available = switch (@import("builtin").os.tag) {
-            .windows => false,
-            .linux => if (b.findProgram(&.{"bwrap"}, &.{})) |_| true else |_| false,
-            else => true,
-        };
-        if (rule_sandbox_available) if (staged_lean_kernels.project != null) for (eval_test_cmds) |eval_test_cmd| {
-            wireLeanKernelTestInputs(eval_test_cmd, staged_lean_kernels);
-            // The installed layout, not the cached artifact: the runner
-            // resolves rg and the kernels beside the executable.
-            eval_test_cmd.step.dependOn(b.getInstallStep());
-            eval_test_cmd.step.dependOn(&install_project_harness_eval_driver.step);
-            eval_test_cmd.step.dependOn(&install_project_harness_lifecycle_driver.step);
-            eval_test_cmd.setEnvironmentVariable(
-                "METACODES_TEST_PROJECT_HARNESS_PRODUCTION_BIN",
-                b.getInstallPath(.bin, exe.out_filename),
-            );
-            eval_test_cmd.setEnvironmentVariable(
-                "METACODES_TEST_PROJECT_HARNESS_DRIVER",
-                b.getInstallPath(.bin, project_harness_eval_driver.out_filename),
-            );
-            eval_test_cmd.setEnvironmentVariable(
-                "METACODES_TEST_PROJECT_HARNESS_LIFECYCLE_DRIVER",
-                b.getInstallPath(.bin, project_harness_lifecycle_driver.out_filename),
-            );
-            // A staged project kernel means a lake built control-plane/lean,
-            // so the compiled SDK is there: its absence is a failure, not a
-            // reason to skip. With -Dlean-kernels=on and no toolchain the
-            // kernel is a failing step this run already depends on.
-            if (findLake(b)) |lake|
-                eval_test_cmd.setEnvironmentVariable("METACODES_TEST_PROJECT_LAKE_PATH", toolchainLake(b, lake) orelse lake);
-            eval_test_cmd.setEnvironmentVariable("METACODES_TEST_REQUIRE_LEAN_SDK", "1");
-        };
-    }
 
     // ------------------------------------------------------------------
     // Extra test step: spike / standalone harness files under tests/

@@ -87,6 +87,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from scripts.eval.harbor import live_concurrency
+from scripts.eval.harbor.command import without_host_credentials
 
 DELTA_CHECK_BYTES = 64 * 1024  # executors.DELTA_CHECK_BYTES
 DETACH_GRACE = 1800
@@ -669,7 +670,7 @@ def run(spec_path):
             argv[index] = key + "=" + absolute(path)
         elif index and argv[index - 1] in ("-o", "-p", "--extra-docker-compose"):
             argv[index] = absolute(value)
-    env = dict(os.environ)
+    env = without_host_credentials(os.environ, ()) if spec.get("harness") else dict(os.environ)
     env.update(secret_env)
     # Harbor imports the agent from this node's own runtime.
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[4])
@@ -961,9 +962,10 @@ def run_harbor(spec, argv, env, stop, hung_up, egress, cwd, prepare, finish, run
     if prepare is not None:
         try:
             prepared = beating("prepare", stop, lambda: prepare(stop))
-        except ValueError as exc:
+        except Exception as exc:
             finishing()
-            terminal(run_dir, "error", stopped=True, message=str(exc))
+            reason = str(exc) if isinstance(exc, ValueError) else f"准备评测时出错：{type(exc).__name__}: {exc}"
+            terminal(run_dir, "error", stopped=True, message=reason)
             return 2
         if prepared is None or stop.is_set():
             finishing()

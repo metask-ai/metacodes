@@ -131,6 +131,7 @@ jobs:
       offline_eval: ${{ steps.decide.outputs.offline_eval }}
       bench_tests: ${{ steps.decide.outputs.bench_tests }}
       bench_smoke: ${{ steps.decide.outputs.bench_smoke }}
+      replay: ${{ steps.decide.outputs.replay }}
       packages: ${{ steps.decide.outputs.packages }}
       package_tests: ${{ steps.decide.outputs.package_tests }}
       skip_tests: ${{ steps.decide.outputs.skip_tests }}
@@ -264,6 +265,7 @@ jobs:
       METACODES_TEST_SELECTION: ${{ needs.scope.outputs.test_selection }}
       SCRIPT_TESTS: ${{ needs.scope.outputs.script_tests }}
       COMPLETE: ${{ needs.scope.outputs.complete }}
+      SCOPE_REPLAY: ${{ needs.scope.outputs.replay }}
       # The suite steps' build runner jobs; see "Offline test suite" below.
       ZIG_BUILD_JOBS: "8"
       # The release layout splits the Linux executable's debug symbols into
@@ -809,6 +811,9 @@ jobs:
       - name: Change scope unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
         run: python3 -m unittest scripts.tests.test_ci_scope scripts.tests.test_zig_closure -v
+      - name: Change scope replay
+        if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SCOPE_REPLAY == 'true'
+        run: python3 scripts/ci_scope.py replay --max-count 100 --ref HEAD^1 --rules HEAD --fail-on-error
       # A tests scope may skip test:units, which runs some of these suites.
       - name: Changed script unit suites
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.SCRIPT_TESTS != ''
