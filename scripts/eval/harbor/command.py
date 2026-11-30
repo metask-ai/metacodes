@@ -28,6 +28,7 @@ REMOTE_LOGS = "/logs/agent"
 OUTPUT_FILENAME = "metacodes-output.jsonl"
 TRANSCRIPT_FILENAME = "metacodes-transcript.jsonl"
 STDERR_FILENAME = "metacodes-stderr.log"
+SESSION_ID_FILENAME = "metacodes-session-id"
 
 # The executables a release-layout bundle must carry (release/LAYOUT.md).
 # Harbor's directory upload does not promise to keep mode bits, so install
@@ -395,8 +396,9 @@ def run_command(
     - stdout (NDJSON, `--json --stream-json`) and stderr go straight to files
       on the log mount, no pipes: nothing a child keeps open can hold the
       trial, and the single `result` event stays apart from diagnostics.
-    - The session transcript is copied to the log mount even when metacodes
-      fails, then metacodes' own exit status is returned.
+    - The session transcript and its session id (the name of the session
+      directory) are copied to the log mount even when metacodes fails, then
+      metacodes' own exit status is returned.
     """
 
     state = shlex.quote(state_dir)
@@ -430,6 +432,7 @@ def run_command(
         ' < <(find "$state" -type f -name transcript.jsonl 2>/dev/null)',
         'if [ "${#transcripts[@]}" -eq 1 ]; then',
         f'  cp -- "${{transcripts[0]}}" {logs}/{TRANSCRIPT_FILENAME}',
+        f'  basename -- "$(dirname -- "${{transcripts[0]}}")" >{logs}/{SESSION_ID_FILENAME}',
         "else",
         '  echo "expected one metacodes transcript, found ${#transcripts[@]}" >&2',
         '  if [ "$status" -eq 0 ]; then status=73; fi',

@@ -253,6 +253,12 @@ class LibraryTest(unittest.TestCase):
         self.assertLess(len(observation["content"]), 4200)
         self.assertIn("more chars", observation["content"])
 
+    def test_trial_detail_carries_the_recorded_session_id(self):
+        trial = self.library.trial_dir("glm-pilot", "kv-store__aaa")
+        self.assertIsNone(data.trial_detail(trial)["session_id"])
+        (trial / "agent" / "metacodes-session-id").write_text("19a2b3c4d5e-0f1e2d3c\n", encoding="utf-8")
+        self.assertEqual(data.trial_detail(trial)["session_id"], "19a2b3c4d5e-0f1e2d3c")
+
     def test_skill_counts_use_invocation_names_before_display_clipping(self):
         job = self.root / "glm-pilot"
         calls = [{"function_name": "Skill", "arguments": args} for args in (

@@ -31,6 +31,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from scripts.eval.harbor.command import SESSION_ID_FILENAME
 from scripts.eval.harbor.profiling import CONTEXT_PARTS, usage_values
 
 VALID = ("pass", "partial", "fail", "timeout")
@@ -548,6 +549,11 @@ def trial_row(trial_dir: Path) -> Dict[str, Any]:
     }
 
 
+def session_id(trial_dir: Path) -> Optional[str]:
+    text = tail(trial_dir / "agent" / SESSION_ID_FILENAME, 256).strip()
+    return text if NAME.fullmatch(text) else None
+
+
 def trial_detail(trial_dir: Path) -> Dict[str, Any]:
     """Everything the trial page shows: the row, the trajectory, tests and logs."""
 
@@ -609,6 +615,7 @@ def trial_detail(trial_dir: Path) -> Dict[str, Any]:
     return {
         "row": row,
         "agent": result.get("agent_info"),
+        "session_id": session_id(trial_dir),
         "exception_message": clip(exception.get("exception_message") or "", 2000)
         if isinstance(exception, dict)
         else "",

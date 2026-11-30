@@ -1782,6 +1782,13 @@ The layout on the machine that owns the data is:
     workbuddy/<harbor run>/<trial>/  # WorkBuddy launches: trials of its own Harbor runs
 ```
 
+`agent/metacodes-session-id` holds the id of the metacodes session the
+trial ran (the name of its session directory in the trial's state dir).
+The trial page shows it with the job and trial names under "会话标识", with
+a button that copies all three, so a conversation about a failed trial can
+name exactly that run. Trials recorded before this file existed, and
+Teamwork trials, show "未记录".
+
 WorkBuddy trials under `workbuddy/<harbor run>/` are ingested as trials of
 the workbench job, with the same projection as top-level trials (request
 metrics are read from `.bench-metrics/` beside them).
