@@ -2516,14 +2516,15 @@ test "capture: stdin larger than a pipe buffer reaches the child" {
     const a = std.testing.allocator;
     const data = try a.alloc(u8, 256 * 1024);
     defer a.free(data);
-    @memset(data, 'x');
+    for (data, 0..) |*byte, i| byte.* = if (i % 64 == 63) '\n' else 'x';
     const argv: []const ?[*:0]const u8 = if (is_windows)
         &.{ "cmd.exe", "/c", "sort /o nul", null }
     else
         &.{ "/bin/sh", "-c", "wc -c", null };
-    const r = try capture(argv, a, .{ .stdin_data = data, .want_stderr = false, .timeout_ms = 10_000 });
+    const r = try capture(argv, a, .{ .stdin_data = data, .timeout_ms = 10_000 });
     defer a.free(r.stdout);
     defer a.free(r.stderr);
+    if (r.exit_code != 0) std.debug.print("exit {d}, stderr: {s}\n", .{ r.exit_code, r.stderr });
     try std.testing.expectEqual(@as(i32, 0), r.exit_code);
     try std.testing.expect(!r.timed_out);
 }
