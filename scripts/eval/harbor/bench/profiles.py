@@ -507,7 +507,15 @@ class ProfileManager:
                 raise ValueError("评测配置不存在")
             record["concurrency"] = concurrency
             record["auto_concurrency"] = auto
-            _, warnings = self.balance(record, {r["name"]: r for r in self.runs.runs()})
+            runs = {r["name"]: r for r in self.runs.runs()}
+            warnings = []
+            for item in (i for i in record["items"] if i["status"] == "running"):
+                item.pop("pinned_concurrency", None)
+                run = runs.get(item.get("run"))
+                if run is not None and run.get("status") in ACTIVE and run.get("runner") == suites.WORKBUDDY:
+                    warnings.append({"run": run["name"],
+                                     "warning": f"Profile 并发数已保存。正在运行的 WorkBuddy 保持并发 {run['concurrency']}。"})
+            warnings += self.balance(record, runs)[1]
             self.save(record)
         self.wake()
         result = {"id": record["id"], "concurrency": concurrency, "auto_concurrency": auto}
@@ -686,7 +694,7 @@ class ProfileManager:
                     item.pop("previous_runs", None)
                 item.pop("resumed_runs", None)
             record["concurrency"] = profile_concurrency(record)
-            for key in ("waiting", "auto_rerun", "auto_rerun_error", "cancel_requested", "concurrency"):
+            for key in ("waiting", "auto_rerun", "auto_rerun_error", "cancel_requested", "concurrency", "pinned_concurrency"):
                 item.pop(key, None)
             request = {key: value for key, value in item["request"].items() if key != "concurrency"}
             request["tasks"] = list(tasks)
@@ -795,29 +803,30 @@ class ProfileManager:
                 break
             if item["status"] == "running":
                 free -= concurrency
+                if immediate_concurrency is not None:
+                    item["pinned_concurrency"] = True
 
     def balance(self, record: Dict[str, Any], runs: Dict[str, Dict[str, Any]]) -> tuple[int, List[Dict[str, Any]]]:
-        free = profile_concurrency(record)
-        warnings = []
+        budget = profile_concurrency(record)
+        auto = record.get("auto_concurrency") is True
         running = sorted((i for i in record["items"] if i["status"] == "running"), key=lambda i: i.get("started_at") or "")
-        for item in running:
-            run = runs.get(item.get("run"))
-            wanted = live_concurrency.Setting(max(1, item_share(item["suite"], free, item_trials(item))),
-                                              dataset_auto(item["suite"], record.get("auto_concurrency") is True))
-            if run is not None and run.get("status") in ACTIVE:
-                if run.get("runner") == suites.WORKBUDDY:
-                    if item.get("concurrency") != wanted.limit:
-                        warnings.append({"run": run["name"],
-                                         "warning": f"Profile 并发数已保存。正在运行的 WorkBuddy 保持并发 {run['concurrency']}。"})
-                elif live_concurrency.read_setting(self.runs.records / (run["name"] + ".concurrency"), None) != wanted \
-                        or item.get("concurrency") != wanted.limit:
-                    try:
-                        self.runs.set_concurrency(run["name"], *wanted)
-                        item["concurrency"] = wanted.limit
-                    except (ValueError, OSError) as exc:
-                        warnings.append({"run": run["name"], "warning": f"Profile 并发数已保存，当前运行调整失败：{exc}"})
-            free -= item.get("concurrency") or wanted.limit
-        return free, warnings
+        adjustable = [i for i in running if adjustable_run(i, runs.get(i.get("run")))]
+        fixed = sum(i.get("concurrency") or 1 for i in running if i not in adjustable)
+        spare = budget - fixed - len(adjustable)
+        warnings = []
+        for item in adjustable:
+            extra = max(0, min(spare, dataset_concurrency(item["suite"], item_trials(item)) - 1))
+            spare -= extra
+            wanted = live_concurrency.Setting(1 + extra, dataset_auto(item["suite"], auto))
+            name = item["run"]
+            if live_concurrency.read_setting(self.runs.records / (name + ".concurrency"), None) != wanted \
+                    or item.get("concurrency") != wanted.limit:
+                try:
+                    self.runs.set_concurrency(name, *wanted)
+                    item["concurrency"] = wanted.limit
+                except (ValueError, OSError) as exc:
+                    warnings.append({"run": name, "warning": f"Profile 并发数已保存，当前运行调整失败：{exc}"})
+        return budget - sum(i.get("concurrency") or 1 for i in running), warnings
 
     def launch_item(self, record: Dict[str, Any], item: Dict[str, Any], concurrency: int) -> str:
         try:
@@ -958,7 +967,8 @@ def forget_item_run(item: Dict[str, Any], name: str) -> bool:
 def rerun(item: Dict[str, Any], tasks: List[str], auto_round: int) -> Dict[str, Any]:
     again = {key: value for key, value in item.items()
              if key not in ("index", "waiting", "auto_rerun", "auto_rerun_error", "cancel_requested", "retry",
-                            "concurrency", "resumed_runs", "previous_runs", "run_seqs", "run_statuses")}
+                            "concurrency", "pinned_concurrency", "resumed_runs", "previous_runs", "run_seqs",
+                            "run_statuses")}
     request = {key: value for key, value in item["request"].items() if key != "concurrency"}
     again.update(request={**request, "tasks": list(tasks)}, tasks=list(tasks), status="pending",
                  run=None, error=None, started_at=None, finished_at=None)
@@ -1013,6 +1023,11 @@ def runs_of(record: Dict[str, Any], receipts: List[Dict[str, Any]]) -> List[str]
 
 def dataset_concurrency(suite_id: str, concurrency: int) -> int:
     return suites.capped_concurrency(suites.resolved(suites.get(suite_id)), concurrency)
+
+
+def adjustable_run(item: Dict[str, Any], run: Optional[Dict[str, Any]]) -> bool:
+    return bool(run is not None and run.get("status") in ACTIVE and run["status"] != "cancelling" and not run.get("stop_pending")
+                and run.get("runner") != suites.WORKBUDDY and not item.get("pinned_concurrency"))
 
 
 def item_trials(item: Dict[str, Any]) -> int:

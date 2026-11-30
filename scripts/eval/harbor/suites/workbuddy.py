@@ -27,10 +27,17 @@ from workbench.json (default `DEFAULT_JUDGE_MODEL`).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
+import socket
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 from scripts.eval.harbor.command import split_model
 from scripts.eval.workbuddy import WORKBUDDY_JUDGE_KEY_ENV, WORKBUDDY_PINNED_COMMIT
@@ -189,10 +196,30 @@ def refresh_overlay(repo: Path) -> None:
         return
     from scripts.eval.workbuddy.install_overlay import OverlayError, install
     try:
-        install(repo)
+        with overlay_lock(repo):
+            if not overlay_current(repo):
+                install(repo)
     except (OSError, OverlayError) as exc:
         raise ValueError(f"WorkBuddy checkout 的 metacodes overlay 不是当前版本，自动重装失败（{exc}）："
                          "python3 -m scripts.eval.workbuddy.install_overlay <checkout> 重新安装") from None
+
+
+@contextlib.contextmanager
+def overlay_lock(repo: Path):
+    with open(repo.parent / ("." + repo.name + ".metacodes-overlay.lock"), "a+") as handle:
+        if fcntl:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("", 0))
+        return probe.getsockname()[1]
 
 
 def config_paths(spec) -> List[Path]:
@@ -252,7 +279,7 @@ def launch(spec, env) -> Tuple[List[str], str, Dict[str, str]]:
         raise ValueError("缺少账号 Key")
     child.update({BASE_URL_ENV: spec["account_gateway"].rstrip("/") + "/v1/messages",
                   JUDGE_BASE_URL_ENV: spec["account_gateway"].rstrip("/") + "/v1", KEY_ENV: key,
-                  "SHARDS": "1", "SHARD_CONCURRENCY": str(spec["concurrency"]),
+                  "SHARDS": "1", "SHARD_CONCURRENCY": str(spec["concurrency"]), "PROXY_PORT": str(free_port()),
                   "AUTO_BUILD_HARNESS_MOUNT": "1", "DOCKER_DEFAULT_PLATFORM": TARGET_PLATFORM})
     argv = [wb["uv"], "run", "--frozen", wb["bash"], "scripts/run.sh", "--job", slug(spec["name"])]
     return argv, wb["checkout"], child

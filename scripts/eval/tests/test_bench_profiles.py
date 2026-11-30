@@ -635,37 +635,87 @@ class ProfileTest(unittest.TestCase):
 
             changed = self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 3})
             self.assertEqual(changed, {'id': created['id'], 'concurrency': 3, 'auto_concurrency': False})
-            self.assertEqual([f.read_text() for f in files], ['3', '1'])
+            self.assertEqual([f.read_text() for f in files], ['2', '1'])
             record = self.client.request('api/profile?id=' + created['id'])
-            self.assertEqual([i['concurrency'] for i in record['items']], [3, 1])
+            self.assertEqual([i['concurrency'] for i in record['items']], [2, 1])
             with self.assertRaisesRegex(ValueError, 'true 或 false'):
                 self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 4, 'auto': 'yes'})
             self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 4, 'auto': True})
-            self.assertEqual([f.read_text() for f in files], ['auto 4', 'auto 1'])
+            self.assertEqual([f.read_text() for f in files], ['auto 3', 'auto 1'])
             run = items[0]['run']
-            live_concurrency.live_path(files[0]).write_text(json.dumps({'limit': 3, 'ceiling': 4}))
+            live_concurrency.live_path(files[0]).write_text(json.dumps({'limit': 2, 'ceiling': 3}))
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and not next(r for r in self.manager.runs()
                                                            if r['name'] == run).get('live_concurrency'):
                 time.sleep(.1)
             shown = next(r for r in self.manager.runs() if r['name'] == run)
             self.assertEqual((shown['concurrency'], shown['auto_concurrency'], shown['live_concurrency']),
-                             (4, True, {'limit': 3, 'ceiling': 4}))
+                             (3, True, {'limit': 2, 'ceiling': 3}))
             self.assertTrue(self.client.request('api/profile?id=' + created['id'])['auto_concurrency'])
             self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 2})
-            self.assertEqual([f.read_text() for f in files], ['2', '1'])
+            self.assertEqual([f.read_text() for f in files], ['1', '1'])
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and not (self.manager.jobs_dir / run / 'harbor-env.json').exists():
                 time.sleep(.05)
             harbor_env = json.loads((self.manager.jobs_dir / run / 'harbor-env.json').read_text())
             self.assertEqual(harbor_env['METACODES_BENCH_CONCURRENCY_FILE'], str(files[0]))
             deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and next(r for r in self.manager.runs() if r['name'] == run)['concurrency'] != 2:
+            while time.monotonic() < deadline and next(r for r in self.manager.runs() if r['name'] == run)['concurrency'] != 1:
                 time.sleep(.1)
-            self.assertEqual(next(r for r in self.manager.runs() if r['name'] == run)['concurrency'], 2)
+            self.assertEqual(next(r for r in self.manager.runs() if r['name'] == run)['concurrency'], 1)
             self.client.request('api/profile/cancel', {'id': created['id']})
             record = self.wait_profile(created['id'])
         self.assertEqual([i['status'] for i in record['items']], ['cancelled', 'cancelled'])
+
+    def test_lowering_concurrency_first_leaves_runs_that_cannot_change_what_they_hold(self):
+        self.manager.profiles.stop()
+        self.manager.profiles._thread.join()
+        profile = self.client.request('api/profiles/run', self.request(attempts=5))['id']
+        record = self.manager.profiles.get(profile)
+        receipts = {}
+        for index, (name, runner, extra) in enumerate((('bench-first', 'harbor-registry', {}),
+                                                       ('bench-held', suites.WORKBUDDY, {}),
+                                                       ('bench-stopping', 'harbor-registry', {'stop_pending': True}))):
+            if index < 2:
+                record['items'][index].update(status='running', run=name, concurrency=5,
+                                              started_at=f'2026-11-30T00:00:0{index}+00:00')
+            receipts[name] = {'name': name, 'runner': runner, 'status': 'running', 'concurrency': 5, **extra}
+            atomic_json(self.manager.records / (name + '.json'), receipts[name])
+        self.manager.profiles.save(record)
+        live_concurrency.write(self.manager.records / 'bench-first.concurrency', 5)
+        try:
+            changed = self.client.request('api/profile/concurrency', {'id': profile, 'concurrency': 7})
+            self.assertIn('WorkBuddy 保持并发 5', changed['warning'])
+            items = self.manager.profiles.get(profile)['items']
+            self.assertEqual([i['concurrency'] for i in items], [2, 5])
+            self.assertEqual((self.manager.records / 'bench-first.concurrency').read_text(), '2')
+
+            record = self.manager.profiles.get(profile)
+            record['items'][1]['run'] = 'bench-stopping'
+            self.manager.profiles.save(record)
+            self.client.request('api/profile/concurrency', {'id': profile, 'concurrency': 6})
+            self.assertEqual([i['concurrency'] for i in self.manager.profiles.get(profile)['items']], [1, 5])
+            self.assertEqual((self.manager.records / 'bench-first.concurrency').read_text(), '1')
+        finally:
+            for name, receipt in receipts.items():
+                atomic_json(self.manager.records / (name + '.json'), {**receipt, 'status': 'finished',
+                                                                      'stop_pending': False})
+        self.wait_profile(profile)
+
+    def test_a_single_launch_keeps_its_own_concurrency_until_the_profile_value_is_set(self):
+        with patch.dict(os.environ, {'FAKE_BENCH_DELAY': '10'}):
+            run = self.client.request('api/runs', {'model': 'tokenjoy/test-model', 'tasks': ['fix-git'], 'attempts': 5,
+                                                   'concurrency': 1, 'features': []})
+            limit_file = self.manager.records / (run['name'] + '.concurrency')
+            for _ in range(3):
+                self.manager.profiles.advance()
+            self.assertEqual(limit_file.read_text(), '1')
+            self.client.request('api/profile/concurrency', {'id': run['profile'], 'concurrency': 3})
+            self.assertEqual(limit_file.read_text(), '3')
+            self.manager.profiles.advance()
+            self.assertEqual(limit_file.read_text(), '3')
+            self.client.request('api/profile/cancel', {'id': run['profile']})
+            self.wait_profile(run['profile'])
 
     def test_a_dataset_waits_until_the_running_ones_leave_room_and_then_takes_what_is_free(self):
         self.manager.profiles.stop()
