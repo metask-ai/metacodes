@@ -375,6 +375,18 @@ class CiChangeTest(unittest.TestCase):
             "run_tty_tests.py", "run_tty_tests.py -v")), {"checks", "tty"})
         self.assertEqual(self.requirement([("M", "doc/A.md")]), frozenset())
 
+    def test_agentcore_build_changes_select_tty(self) -> None:
+        changes = [("M", "build/agentcore.zig")]
+        requirement = ci_scope.ci_requirement(changes, lambda path: "", lambda path: "")
+        scope, _ = ci_scope.classify([path for _, path in changes], requirement=requirement)
+        self.assertEqual(scope, "ci")
+        chosen = ci_scope.select(scope, changes, requirement=requirement)
+        self.assertTrue(chosen.tty)
+        self.assertEqual(chosen.tty_domains, ())
+        self.assertTrue(chosen.units)
+        self.assertTrue(chosen.release)
+        self.assertTrue(chosen.sdk)
+
     def test_a_removed_or_added_ci_file_is_unknown(self) -> None:
         for change in (("D", ci_scope.CI_SCOPE_SCRIPT), ("D", "build/release.zig"), ("A", ci_scope.CI_WORKFLOW_PATH),
                        ("D", ci_scope.CI_WORKFLOW_PATH), ("A", ci_scope.CI_SCOPE_SCRIPT)):
@@ -1859,6 +1871,15 @@ class AgentCoreWorkflowTest(unittest.TestCase):
         self.workflow = workflow
         self.step = next(s for s in workflow["jobs"]["native-windows-gate"]["steps"] if s.get("id") == "scope")
 
+    def test_native_gate_pattern_covers_build_files(self) -> None:
+        pattern = re.search(r"^\s*pattern='([^']+)'$", self.step["run"], re.MULTILINE)
+        self.assertIsNotNone(pattern)
+        paths = ["build.zig", *(path.relative_to(ROOT).as_posix() for path in sorted((ROOT / "build").rglob("*")) if path.is_file()),
+                 "build/new_domain.zig", "build/nested/new_domain.zig"]
+        for path in paths + ["doc/README.md", "scripts/eval/harbor/runner.py", "build.zig.orig"]:
+            with self.subTest(path=path):
+                self.assertEqual(bool(re.search(pattern.group(1), path)), path in paths)
+
     def test_the_merge_queue_runs_the_workflow(self) -> None:
         self.assertIn("merge_group", self.workflow.get("on", self.workflow.get(True)))
         self.assertNotIn("push", self.workflow.get("on", self.workflow.get(True)))
@@ -1922,6 +1943,8 @@ class AgentCoreWorkflowTest(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
     def test_native_gate_follows_moved_core_and_isolated_roots(self) -> None:
         for path in (
+            "build.zig",
+            "build/agentcore.zig",
             "packages/ai/src/core/auth.zig",
             "packages/kernel/src/loop.zig",
             "packages/guard/src/core/goal.zig",

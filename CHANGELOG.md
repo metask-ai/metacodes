@@ -75,6 +75,10 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- Changes under `build/` now run the AgentCore Windows native gates.
+  Changing `build/agentcore.zig` also selects TTY checks, whose native-target
+  settings come from that file.
+
 - AgentCore checks the local context limit before sampling even when there
   is no older history to compact or compaction would save too little. At
   or above the limit, the Run reports a `context_window` failure (#896).

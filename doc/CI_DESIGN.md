@@ -123,7 +123,8 @@ scope decision; a CI file whose effect is not known takes the full scope.
 - **`build/<domain>.zig`.** `build.zig` keeps the options, the module wiring
   and the aggregate steps; each file under `build/` adds one domain's steps
   and is listed in `BUILD_DOMAINS` with the legs that run them:
-  `agentcore.zig` units, release and SDK bindings; `checks.zig` (source
+  `agentcore.zig` units, release, SDK bindings and TTY (its native-target
+  outputs control `windows:tty`); `checks.zig` (source
   guards and script suites) and `docs.zig` units; `eval.zig` product;
   `release.zig` units and release. A file not listed, a removed one and
   `build.zig` itself take the full scope.
@@ -207,7 +208,9 @@ A path's narrow scope does not override a wider scope required by another
 path or by unavailable attribution inputs. This is a plan, not test-result evidence.
 
 `agentcore-windows.yml` keeps its native-gate path filter for pull requests
-and legacy merge groups. Required jobs
+and legacy merge groups, including `build.zig` and every file under `build/`.
+Documentation-only and evaluation-only changes still skip the native build.
+Required jobs
 continue reporting under their existing names; a missing scope output runs
 the expensive steps.
 
