@@ -320,8 +320,20 @@ open again:
 ```
 
 SessionHost checks the effective permission mode and model before announcing
-an outstanding request on reopen. A mismatch, or a legacy pending record
-missing these settings, refuses the reopen and preserves the request.
+an outstanding request on reopen. A mismatch refuses the reopen and preserves
+the request. A record written before these settings were kept cannot be
+checked: its request is announced, then closed `cancelled` without taking an
+answer, and the resumed Run only records the call failing with `InputAborted`
+and ends `"stop_reason":"aborted"`, without a model request:
+
+```text
+{"v":1,"type":"ui_request","id":1,"kind":"ask_question","request":{...}}
+{"v":1,"type":"ui_request_closed","id":1,"outcome":"cancelled"}
+{"v":1,"type":"run_resumed","data":{"run_id":1,"trace_id":"t","request_id":1}}
+   … the resumed Run's events …
+{"v":1,"type":"run_done","data":{"run_id":1,"trace_id":"t","stop_reason":"aborted","error_name":null,"model_error":null}}
+```
+
 The resumed Run keeps the suspended Run's `trace_id` and turn limit. An open
 that finds the suspended call already answered in the Session's transcript
 (the resumed Run was written, then the Host stopped) does not announce the

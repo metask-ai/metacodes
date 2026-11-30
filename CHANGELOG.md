@@ -60,9 +60,22 @@ status, compatibility boundaries, and entry points are defined by
   or above the limit, the Run reports a `context_window` failure (#896).
 
 - A suspended SessionHost Run now records its permission mode and model.
-  Reopening with a different mode or model returns an error and keeps the
-  outstanding request for a matching reopen. Older pending requests that
-  lack these settings cannot resume (#475).
+  Reopening with a different mode or model returns an error, logs the
+  recorded mode and model beside the ones the open asked for, and keeps the
+  outstanding request for a matching reopen (#475, #933).
+
+- **A Session with a request suspended by an earlier version opens, and the
+  request is cancelled.** Its record does not say which permission mode and
+  model its Run was suspended under, so that Run is never resumed with an
+  answer. Since #475's fix, `open(.resume)` refused such a Session with
+  `SuspendedRunConfigMissing`, so it could not be opened at all. Now it opens
+  and the request is cancelled, also over an answer recorded before the
+  restart: the resumed Run only records the call failing with `InputAborted`
+  and stops without a model request (`ui_request_closed` `cancelled`,
+  `run_done` `aborted`), a log line names the request, and the Session takes
+  new work. The request takes no answer, also if the project rules refuse the
+  Run that records its cancellation; an interrupt or the next open cancels it
+  again (#933).
 
 - **A process teammate gets the lead's key and `--base-url`, and the model
   and effort its Task names.** A teammate started with
