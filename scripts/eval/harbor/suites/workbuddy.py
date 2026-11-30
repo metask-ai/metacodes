@@ -184,6 +184,17 @@ def overlay_current(repo: Path) -> bool:
         return False
 
 
+def refresh_overlay(repo: Path) -> None:
+    if overlay_current(repo):
+        return
+    from scripts.eval.workbuddy.install_overlay import OverlayError, install
+    try:
+        install(repo)
+    except (OSError, OverlayError) as exc:
+        raise ValueError(f"WorkBuddy checkout 的 metacodes overlay 不是当前版本，自动重装失败（{exc}）："
+                         "python3 -m scripts.eval.workbuddy.install_overlay <checkout> 重新安装") from None
+
+
 def config_paths(spec) -> List[Path]:
     repo = Path(spec["workbuddy"]["checkout"])
     name = slug(spec["name"]) + ".yaml"
@@ -213,9 +224,7 @@ def launch(spec, env) -> Tuple[List[str], str, Dict[str, str]]:
     wb = spec["workbuddy"]
     if wb["subset"] in JUDGED_SUBSETS and not spec.get("workbuddy_judge"):
         raise ValueError(f"WorkBuddy {wb['subset']} 需要 LLM judge，但本次运行没有评委模型；请把工作台和执行节点更新到同一版本")
-    if spec.get("features") and not overlay_current(Path(wb["checkout"])):
-        raise ValueError("WorkBuddy checkout 的 metacodes overlay 不是当前版本，不能开启高级功能："
-                         "python3 -m scripts.eval.workbuddy.install_overlay <checkout> 重新安装")
+    refresh_overlay(Path(wb["checkout"]))
     model, job = job_documents(spec)
     documents = [json.dumps(model, indent=2), json.dumps(job, indent=2)]
     if wb.get("harness_image"):

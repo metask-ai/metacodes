@@ -948,14 +948,25 @@ class SuiteLaunchTest(unittest.TestCase):
         ctx = suites.Context({"workbuddy_checkout": str(repo), "provider_config": "/x"}, self.root)
         self.assertTrue(any("Metask" in r for r in suites.readiness(suites.get("workbuddy-sec"), ctx)))
 
-    def test_workbuddy_features_need_the_current_overlay(self):
+    def test_a_workbuddy_launch_reinstalls_an_outdated_overlay(self):
         repo = workbuddy_checkout(self.root)
         self.assertTrue(wb.overlay_current(repo))
         (repo / wb.AGENT).write_text("# an older overlay\n")
-        spec = {"name": "bench-x", "features": ["stall_gate"], "workbuddy": {"checkout": str(repo), "subset": "code"}}
-        with self.assertRaisesRegex(ValueError, "install_overlay"):
-            wb.launch(spec, {})
+        spec = {"name": "bench-x", "model": "metask/m", "tasks": ["t"], "attempts": 1, "concurrency": 1,
+                "features": ["stall_gate"], "jobs_dir": str(self.root / "jobs"), "account_gateway": "http://g",
+                "workbuddy": {"checkout": str(repo), "subset": "code", "uv": "uv", "bash": "bash"}}
+        with self.assertRaisesRegex(ValueError, "自动重装失败.*install_overlay"):
+            wb.launch(spec, {"METASK_API_KEY": "k"})
         self.assertFalse((repo / "configs/jobs/metacodes-bench-x.yaml").exists())
+
+        def install(target):
+            shutil.copy(wb.OVERLAY_SOURCE / wb.AGENT, target / wb.AGENT)
+        with patch("scripts.eval.workbuddy.install_overlay.install", side_effect=install) as installer:
+            wb.launch(spec, {"METASK_API_KEY": "k"})
+            wb.launch({**spec, "name": "bench-y"}, {"METASK_API_KEY": "k"})
+        installer.assert_called_once_with(repo)
+        self.assertTrue(wb.overlay_current(repo))
+        self.assertTrue((repo / "configs/jobs/metacodes-bench-x.yaml").exists())
 
 
 if __name__ == "__main__":
