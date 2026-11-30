@@ -260,6 +260,28 @@ class InlineModuleTest(unittest.TestCase):
         graph = zig_closure.Graph({path: path for path in files}, files.__getitem__, ROOTS)
         self.assertEqual(graph.eager_files("m/root.zig"), {"m/a.zig", "m/b.zig", "m/e.zig"})
 
+    def test_only_a_test_block_that_always_runs_its_references_counts(self) -> None:
+        names = {name: 'test "x" {}\n' for name in "abcdefg"}
+        for root, eager in (
+            ('pub const a = @import("a.zig");\nconst sample = a;\n'
+             'test { std.testing.refAllDecls(@TypeOf(sample)); }\n', set()),
+            ('const builtin = @import("builtin");\n'
+             'test { if (builtin.os.tag == .linux) { _ = @import("b.zig"); } }\n', set()),
+            ('const builtin = @import("builtin");\n'
+             'test { if (builtin.os.tag == .linux) _ = @import("b.zig"); }\n', set()),
+            ('test { _ = @import("c.zig"); if (true) return error.SkipZigTest; }\n', set()),
+            ('test { comptime { _ = @import("d.zig"); } }\n', set()),
+            ('const hidden = @import("e.zig");\npub const shown = @import("f.zig");\n'
+             'test { std.testing.refAllDecls(@This()); }\n', {"m/f.zig"}),
+            ('pub const ns = struct { pub const g = @import("g.zig"); };\n'
+             'test "all" { std.testing.refAllDecls(ns); _ = &@import("a.zig"); }\n', {"m/g.zig", "m/a.zig"}),
+            ('pub const Box = struct { test { _ = @import("b.zig"); } };\n', set()),
+        ):
+            files = {"m/root.zig": root, **{f"m/{name}.zig": text for name, text in names.items()}}
+            graph = zig_closure.Graph({path: path for path in files}, files.__getitem__, ROOTS)
+            with self.subTest(root=root):
+                self.assertEqual(graph.eager_files("m/root.zig"), eager)
+
     def test_an_alias_declared_after_its_use_is_still_a_dependency(self) -> None:
         files = {"m/root.zig": 'test { _ = helper.end(); }\nconst helper = @import("helper.zig");\n',
                  "m/helper.zig": "pub fn end() usize { return 1; }\n"}

@@ -33,6 +33,7 @@ class Ref:
 @dataclass
 class Namespace:
     members: Dict[str, object] = field(default_factory=dict)
+    public: Set[str] = field(default_factory=set)
 
 
 OPAQUE = "opaque"
@@ -134,10 +135,13 @@ def parse(text: str) -> Parsed:
         if (text_ == "const" and index + 2 < len(tokens) and tokens[index + 1][0] in ("ident", "quoted")
                 and tokens[index + 2][1] == "="):
             name, value, scope = tokens[index + 1][1], index + 3, scopes[-1]
+            public = index > 0 and tokens[index - 1][1] == "pub"
+            if scope is not None and public:
+                scope.public.add(name)
             target, end = _reference(tokens, value, aliases)
             if target is not None and end < len(tokens) and tokens[end][1] == ";":
                 aliases[name] = target
-                if index > 0 and tokens[index - 1][1] == "pub":
+                if public:
                     parsed.exports.append(target)
                 if scope is not None:
                     scope.members[name] = target
@@ -311,50 +315,26 @@ class Graph:
         table = self._parse(root).table
         base = posixpath.dirname(root)
         found: Set[str] = set()
-
-        def add(spec: str) -> None:
-            if spec.endswith(".zig"):
-                found.add(posixpath.normpath(posixpath.join(base, spec)))
-
-        index = 0
-        while index < len(tokens):
-            if tokens[index][1] != "test":
-                index += 1
+        for body in _top_level_test_bodies(tokens):
+            statements = _statements(body)
+            if statements is None:
                 continue
-            start = index + 1
-            while start < len(tokens) and tokens[start][1] != "{":
-                start += 1
-            depth, index = 0, start
-            while index < len(tokens):
-                text = tokens[index][1]
-                if text == "{":
-                    depth += 1
-                elif text == "}":
-                    depth -= 1
-                    if depth == 0:
-                        break
-                elif (text == "_" and index + 2 < len(tokens) and tokens[index + 1][1] == "="):
-                    value = index + 3 if tokens[index + 2][1] == "&" else index + 2
-                    spec = _string_argument(tokens, value, "@import") if value < len(tokens) else None
-                    if spec is not None and value + 4 < len(tokens) and tokens[value + 4][1] == ";":
-                        add(spec)
-                elif text == "refAllDecls" and index + 1 < len(tokens) and tokens[index + 1][1] == "(":
-                    names: List[str] = []
-                    cursor = index + 2
-                    if tokens[cursor][1] != "@This":
-                        while cursor < len(tokens) and tokens[cursor][0] in ("ident", "quoted"):
-                            names.append(tokens[cursor][1])
-                            if tokens[cursor + 1][1] != ".":
-                                break
-                            cursor += 2
-                    node: object = table
-                    for name in names:
-                        node = node.members.get(name) if isinstance(node, Namespace) else None
-                    if isinstance(node, Namespace):
-                        for member in node.members.values():
-                            if isinstance(member, Ref):
-                                add(member.spec)
-                index += 1
+            parsed = [_always_analysed(statement) for statement in statements]
+            if any(item is None for item in parsed):
+                continue
+            for kind, value in parsed:
+                if kind == "import":
+                    found.add(posixpath.normpath(posixpath.join(base, value)))
+                    continue
+                node: object = table
+                for name in value:
+                    node = node.members.get(name) if isinstance(node, Namespace) else None
+                if not isinstance(node, Namespace):
+                    continue
+                for name in node.public:
+                    member = node.members.get(name)
+                    if isinstance(member, Ref) and member.spec.endswith(".zig") and not member.chain:
+                        found.add(posixpath.normpath(posixpath.join(base, member.spec)))
         return frozenset(found & set(self._files))
 
     def closure(self, start: str) -> Closure:
@@ -372,6 +352,65 @@ class Graph:
             unknown.extend(problems)
             pending.extend(expanded - seen)
         return Closure(frozenset(files), tuple(dict.fromkeys(unknown)))
+
+
+def _top_level_test_bodies(tokens: List[Token]) -> List[List[Token]]:
+    bodies = []
+    depth = 0
+    index = 0
+    while index < len(tokens):
+        text = tokens[index][1]
+        if text == "{":
+            depth += 1
+        elif text == "}":
+            depth -= 1
+        elif text == "test" and depth == 0:
+            opening = index + 1
+            if opening < len(tokens) and tokens[opening][0] in ("string", "ident"):
+                opening += 1
+            if opening < len(tokens) and tokens[opening][1] == "{":
+                inner, cursor = 1, opening + 1
+                while cursor < len(tokens) and inner:
+                    inner += {"{": 1, "}": -1}.get(tokens[cursor][1], 0)
+                    cursor += 1
+                bodies.append(tokens[opening + 1:cursor - 1])
+                index = cursor
+                continue
+        index += 1
+    return bodies
+
+
+def _statements(body: List[Token]) -> Optional[List[List[Token]]]:
+    if any(text in ("{", "}") for _, text in body):
+        return None
+    statements: List[List[Token]] = [[]]
+    for token in body:
+        if token[1] == ";":
+            statements.append([])
+        else:
+            statements[-1].append(token)
+    if statements[-1]:
+        return None
+    return statements[:-1]
+
+
+def _always_analysed(statement: List[Token]) -> Optional[Tuple[str, object]]:
+    texts = [text for _, text in statement]
+    if texts[:2] == ["_", "="]:
+        rest = statement[3:] if texts[2:3] == ["&"] else statement[2:]
+        if ([text for _, text in rest[:2]] == ["@import", "("] and len(rest) == 4 and rest[2][0] == "string"
+                and rest[3][1] == ")" and rest[2][1][1:-1].endswith(".zig")):
+            return "import", rest[2][1][1:-1]
+        return None
+    if texts[:6] == ["std", ".", "testing", ".", "refAllDecls", "("] and texts[-1:] == [")"]:
+        argument = statement[6:-1]
+        if [text for _, text in argument] == ["@This", "(", ")"]:
+            return "namespace", ()
+        names, dots = argument[0::2], argument[1::2]
+        if (names and len(names) == len(dots) + 1 and all(kind == "ident" for kind, _ in names)
+                and all(text == "." for _, text in dots)):
+            return "namespace", tuple(text for _, text in names)
+    return None
 
 
 def inventory(root: str, text: str) -> Tuple[str, ...]:

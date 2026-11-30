@@ -170,10 +170,13 @@ whose closure reaches a changed file or is incomplete, and of the files a
 changed file's own closure reaches, since Zig finds a file's tests only when
 it analyses the file and a change can be the first code to reach it (a new
 `_ = @import`, or a first call into a function that imports it). Files the
-root's test block always analyses (re-exports of namespaces it passes to
-`refAllDecls`, `_ = @import(...)` lines) are exempt from that second rule
-unless they hold tests in a nested container or the root itself changed: a
-change to
+root's test blocks always analyse are exempt from that second rule: a
+top-level test block of the root counts only when every statement in it is
+`_ = @import("<file>.zig");` or `std.testing.refAllDecls(<namespace>);`,
+with `@This()` or a namespace the root declares, and then exempts the files
+those lines import and the namespaces' `pub` re-exports of a file. A file
+with tests in a nested container, and every file once the root itself
+changed, stays subject to it. A change to
 `packages/coding/src/core/agent_loop.zig` runs the tests of the files that
 import it, directly or through a re-export such as
 `@import("metacodes-internal").core.agent_loop`, and no others. A changed
