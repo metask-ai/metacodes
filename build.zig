@@ -1086,6 +1086,7 @@ fn wireAggregateSuiteInputs(b: *std.Build, run: *std.Build.Step.Run, inputs: Agg
 fn addAggregateSuiteRun(
     b: *std.Build,
     suite: *std.Build.Step.Compile,
+    source_root: []const u8,
     shards: u8,
     reporter: *std.Build.Step.Compile,
     inputs: AggregateSuiteInputs,
@@ -1096,6 +1097,7 @@ fn addAggregateSuiteRun(
         run_shard.has_side_effects = true;
         run_shard.setEnvironmentVariable("METACODES_TEST_SHARD_COUNT", b.fmt("{}", .{shards}));
         run_shard.setEnvironmentVariable("METACODES_TEST_SHARD_INDEX", b.fmt("{}", .{shard_index}));
+        run_shard.setEnvironmentVariable("METACODES_TEST_SOURCE_ROOT", source_root);
         run_shard.expectExitCode(0);
         wireAggregateSuiteInputs(b, run_shard, inputs);
         report.* = run_shard.captureStdOut(.{
@@ -3670,7 +3672,7 @@ pub fn build(b: *std.Build) void {
         .lean_kernels = staged_lean_kernels,
         .ripgrep = ripgrep_bundle,
     };
-    const run_integration_reporter = addAggregateSuiteRun(b, integration_suite_test, integration_test_shards, core_shard_reporter, aggregate_suite_inputs);
+    const run_integration_reporter = addAggregateSuiteRun(b, integration_suite_test, "tests/", integration_test_shards, core_shard_reporter, aggregate_suite_inputs);
     spike_step.dependOn(run_integration_reporter);
 
     // The CLI's component tests: their own inventory, compiled and sharded
@@ -3687,11 +3689,12 @@ pub fn build(b: *std.Build) void {
     cli_suite_mod.addAnonymousImport("vterm_screen_parity", .{ .root_source_file = b.path("tests/fixtures/vterm/screen_parity.jsonl") });
     addPlatform(b, cli_suite_mod);
     const cli_suite_test = addAggregateSuite(b, "cli-suite", cli_suite_mod, tfilter);
-    cli_test_step.dependOn(addAggregateSuiteRun(b, cli_suite_test, integration_test_shards, core_shard_reporter, aggregate_suite_inputs));
+    cli_test_step.dependOn(addAggregateSuiteRun(b, cli_suite_test, "apps/cli/tests/", integration_test_shards, core_shard_reporter, aggregate_suite_inputs));
 
     const integration_monolithic_run = addTestRunArtifact(b, integration_suite_test);
     integration_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_COUNT", "1");
     integration_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_INDEX", "0");
+    integration_monolithic_run.setEnvironmentVariable("METACODES_TEST_SOURCE_ROOT", "tests/");
     wireAggregateSuiteInputs(b, integration_monolithic_run, aggregate_suite_inputs);
     const integration_monolithic_step = b.step("test:integration-monolithic", "Run the aggregate component/integration suite in one process");
     integration_monolithic_step.dependOn(&integration_monolithic_run.step);

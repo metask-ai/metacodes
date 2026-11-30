@@ -57,8 +57,9 @@ ci.yml: `ci_scope.py --event "$GITHUB_EVENT_NAME" --base <rev> --candidate
 HEAD --github-output "$GITHUB_OUTPUT"`, with the base `HEAD^1` on a pull
 request (the merge commit's base) and the group's `base_sha` in a merge
 queue. It writes scope, suites, tty, units, product, packages,
-package_tests, script_tests, complete, doc_references, release_docs and
-reason outputs. It always exits 0: a doubt is the full scope, never a red
+package_tests, script_tests, skip_tests (the component and integration
+test files the change cannot reach, doc/CI_DESIGN.md §2 "Tests by
+dependency"), complete, doc_references, release_docs and reason outputs. It always exits 0: a doubt is the full scope, never a red
 job. `--event local --run` (`zig build test:affected`) applies the same
 decision to the working tree against origin/main and runs what it selects;
 `merged` reports the scope each merged pull request's CI run recorded
@@ -79,6 +80,8 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+import zig_closure
 
 ROOT = Path(__file__).resolve().parents[1]
 # Manual and unknown events always run in full.
@@ -121,6 +124,35 @@ AGENTCORE_SDK_FILES = (
 TEST_STEP = re.compile(r'\bb\.step\(\s*"(test:[\w-]+)"')
 BUILD_SCRIPT_SUITE = re.compile(r'"(scripts\.tests\.test_\w+)"')
 MIGRATION_LABEL = "migration"
+SUITE_ROOTS = ("tests/integration_suite.zig", "apps/cli/tests/suite.zig")
+TTY_BINARY = "apps/cli/src/main.zig"
+TEST_SOURCES = ("tests/", "apps/cli/tests/")
+TEST_MODULES: Dict[str, Optional[str]] = {
+    "cc": TTY_BINARY,
+    "harness": "tests/_harness/mock_sse_server.zig",
+    "platform": "packages/base/src/platform/platform.zig",
+    "tinykg_binary": "tests/component/tinykg_binary.zig",
+    "metacodes-internal": "src/internal.zig",
+    "metacodes-core": "src/lib.zig",
+    "hl": "lib/highlight-zig/src/lib.zig",
+    "code_runtime": "packages/base/src/code/runtime.zig",
+    "bench_assets": "scripts/bench_assets.zig",
+    "toolchain": "packages/base/src/util/toolchain.zig",
+    "install_root": "apps/cli/src/install_root.zig",
+    "vterm_screen_parity": "tests/fixtures/vterm/screen_parity.jsonl",
+    "build_info": None,
+    "project_harness_build_options": None,
+}
+TEST_BINARIES = {
+    "metacodes": TTY_BINARY,
+    "metacodes-debug": TTY_BINARY,
+    "mock_mcp_server": "tests/_harness/mock_mcp_server.zig",
+    "selfexe_probe": "tests/_harness/selfexe_probe.zig",
+    "update_unit_probe": "tests/_harness/update_unit_probe.zig",
+}
+TEST_ENVIRONMENT = {"METACODES_TEST_CLI_BIN": TTY_BINARY}
+SKIP_FILES_ENV = "METACODES_TEST_SKIP_FILES"
+UNRELATED_TO_SUITES = ("docs", "script-test", "tty-test")
 SHOWN = 5
 
 
@@ -221,6 +253,7 @@ class Layout:
     violations: Dict[str, int]
     test_steps: frozenset
     build_suites: frozenset = frozenset()
+    roots: Tuple[Tuple[str, str], ...] = ()
 
     def owner(self, path: str, among: Optional[Sequence[str]] = None) -> Optional[str]:
         best, best_len = None, -1
@@ -280,6 +313,7 @@ def load_layout(read: Callable[[str], str]) -> Layout:
         violations={},
         test_steps=frozenset(TEST_STEP.findall(build)),
         build_suites=frozenset(BUILD_SCRIPT_SUITE.findall(build)),
+        roots=tuple((package["name"], package["root"]) for package in packages if "root" in package),
     )
     violations: Counter = Counter()
 
@@ -387,6 +421,63 @@ def load_tty_domains(read: Callable[[str], str]) -> TtyDomains:
     )
 
 
+@dataclass(frozen=True)
+class SuiteGraph:
+    suites: Dict[str, zig_closure.Closure]
+    binary: zig_closure.Closure
+
+
+def suite_graph(files: Dict[str, str], read: Callable[[str], str], layout: Layout,
+                parsed: Optional[Dict[str, zig_closure.Parsed]] = None) -> SuiteGraph:
+    modules = dict(TEST_MODULES)
+    modules.update({f"metacodes-{package}": root for package, root in layout.roots})
+    graph = zig_closure.Graph(files, read, zig_closure.Roots(modules, TEST_BINARIES, TEST_ENVIRONMENT, TEST_SOURCES),
+                              parsed)
+    suites = {test: graph.closure(test) for root in SUITE_ROOTS if root in files
+              for test in zig_closure.inventory(root, read(root))}
+    return SuiteGraph(suites=suites, binary=graph.closure(TTY_BINARY))
+
+
+def tree_sources(root: Path, rev: Optional[str], known: Sequence[str] = ()) -> Tuple[Dict[str, str], Callable[[str], str]]:
+    if rev is None:
+        listed = git_bytes(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").decode("utf-8")
+        files = {path: path for path in listed.split("\0") if path and (root / path).is_file()}
+        return files, lambda path: (root / path).read_text(encoding="utf-8", errors="replace")
+    files = {}
+    for entry in git_bytes(root, "ls-tree", "-r", "-z", rev).decode("utf-8").split("\0"):
+        if entry:
+            meta, path = entry.split("\t", 1)
+            _, kind, blob = meta.split()
+            if kind == "blob":
+                files[path] = blob
+    wanted = sorted({blob for path, blob in files.items() if path.endswith(".zig")} - set(known))
+    texts: Dict[str, str] = {}
+    if wanted:
+        proc = subprocess.run(["git", "cat-file", "--batch"], cwd=str(root), input=("\n".join(wanted) + "\n").encode(),
+                              capture_output=True, check=True)
+        out, offset = proc.stdout, 0
+        for blob in wanted:
+            end = out.index(b"\n", offset)
+            size = int(out[offset:end].split()[2])
+            texts[blob] = out[end + 1:end + 1 + size].decode("utf-8", "replace")
+            offset = end + 2 + size
+
+    def read(path: str) -> str:
+        blob = files[path]
+        if blob not in texts:
+            texts[blob] = git_bytes(root, "cat-file", "blob", blob).decode("utf-8", "replace")
+        return texts[blob]
+
+    return files, read
+
+
+def unaffected_suite_tests(changes: Sequence["Change"], kinds: Dict[str, str], graph: SuiteGraph) -> Tuple[str, ...]:
+    paths = [path for _, path in changes if kinds[path] not in UNRELATED_TO_SUITES]
+    if any(not path.endswith(".zig") or path in SUITE_ROOTS for path in paths):
+        return ()
+    return tuple(sorted(set(graph.suites) - zig_closure.reaching(graph.suites, paths)))
+
+
 def read_optional_tty_domains(root: Path, rev: Optional[str]) -> Optional[TtyDomains]:
     if rev is None:
         if not (root / TTY_DOMAINS).is_file():
@@ -412,6 +503,7 @@ class Selection:
     package_tests: Tuple[str, ...] = ()
     script_tests: Tuple[str, ...] = ()
     tty_domains: Tuple[str, ...] = ()
+    skip_tests: Tuple[str, ...] = ()
     offline_eval: bool = True
     bench_tests: bool = False
     bench_smoke: bool = False
@@ -421,7 +513,7 @@ class Selection:
         """Every Zig and script suite of `zig build test` runs, so the run's
         test IDs are comparable with a full run's (scripts/test_ids.py)."""
         return (self.units and self.integration and self.product
-                and self.release and self.offline_eval and not self.package_tests)
+                and self.release and self.offline_eval and not self.package_tests and not self.skip_tests)
 
 
 def path_tty_domains(
@@ -430,6 +522,7 @@ def path_tty_domains(
     kind: str,
     layout: Layout,
     tty_domains: Optional[TtyDomains],
+    binary: Optional[zig_closure.Closure] = None,
 ) -> Optional[Tuple[str, ...]]:
     if kind in ("docs", "script-test", "bench"):
         return ()
@@ -446,6 +539,9 @@ def path_tty_domains(
     if kind == "package":
         package = layout.package(path)
         if package == "agentcore":
+            return ()
+        if (binary is not None and not binary.unknown and status != "D" and path.endswith(".zig")
+                and path not in binary.files):
             return ()
         if package == "cli" and path.startswith(CLI_NO_TTY_PREFIXES):
             return ()
@@ -468,13 +564,14 @@ def _resolve_tty(
     kinds: Dict[str, str],
     layout: Layout,
     tty_domains: Optional[TtyDomains],
+    binary: Optional[zig_closure.Closure] = None,
 ) -> Tuple[bool, Tuple[str, ...]]:
     if not changes:
         return True, ()
     selected = set()
     full_tty = False
     for status, path in changes:
-        domains = path_tty_domains(status, path, kinds[path], layout, tty_domains)
+        domains = path_tty_domains(status, path, kinds[path], layout, tty_domains, binary)
         if domains is None:
             full_tty = True
             break
@@ -490,7 +587,8 @@ def _resolve_tty(
 
 def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout] = None,
            release_sources: Sequence[str] = RELEASE_DOCS,
-           tty_domains: Optional[TtyDomains] = None) -> Selection:
+           tty_domains: Optional[TtyDomains] = None,
+           graph: Optional[SuiteGraph] = None) -> Selection:
     if scope == "docs":
         return Selection(suites=False, tty=False, sdk=False, units=False,
                          integration=False, product=False, release=False, offline_eval=False)
@@ -527,7 +625,7 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
         package_tests = () if units else tuple(f"test:{package}" for package in affected)
         cli_affected = suites or ("cli" in affected) or ("cli" not in layout.products)
         sdk_affected = suites or ("agentcore" in affected) or ("agentcore" not in layout.products)
-        tty, selected_domains = _resolve_tty(changes, kinds, layout, tty_domains)
+        tty, selected_domains = _resolve_tty(changes, kinds, layout, tty_domains, graph.binary if graph else None)
         chosen = Selection(suites=True, tty=tty, tty_domains=selected_domains, sdk=sdk_affected, units=True,
                            integration=cli_affected, product=cli_affected, release=cli_affected,
                            packages=affected, package_tests=package_tests)
@@ -535,7 +633,8 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
         kind not in ("docs", "script-test", "tty-test") and not path.startswith(("apps/cli/src/repl/tui/", "apps/cli/tests/"))
         for path, kind in kinds.items()
     )
-    chosen = replace(chosen, offline_eval=offline_eval)
+    chosen = replace(chosen, offline_eval=offline_eval,
+                     skip_tests=unaffected_suite_tests(changes, kinds, graph) if graph else ())
     if chosen.complete:
         return chosen
     return replace(chosen, script_tests=tuple(sorted(modules - layout.build_suites)))
@@ -691,6 +790,7 @@ def write_summary(destination: str, event: str, base: str, candidate: str,
              f"| Bench unit suites | {run(chosen.bench_tests)} |",
              f"| Bench CLI smoke | {run(chosen.bench_smoke)} |",
              f"| Changed script suites | {cell(' '.join(chosen.script_tests)) or 'None'} |",
+             f"| Component and integration test files the change cannot reach (skipped) | {len(chosen.skip_tests)} |",
              f"| TTY | {tty_label} |",
              f"| SDK bindings | {run(chosen.sdk)} |"]
     lines.extend(["", "| Status | Changed path | Path scope |", "|---|---|---|"])
@@ -754,6 +854,10 @@ def run_local(root: Path, scope: str, selection: Selection, zig: str, scripts: S
         env["TTY_DOMAINS"] = ",".join(selection.tty_domains)
     else:
         env.pop("TTY_DOMAINS", None)
+    if selection.skip_tests:
+        env[SKIP_FILES_ENV] = ",".join(selection.skip_tests)
+    else:
+        env.pop(SKIP_FILES_ENV, None)
     for command in local_commands(scope, selection, zig, windows=os.name == "nt", scripts=scripts):
         print("+ " + " ".join(command), flush=True)
         status = subprocess.run(command, cwd=str(root), env=env, check=False).returncode
@@ -765,6 +869,29 @@ def run_local(root: Path, scope: str, selection: Selection, zig: str, scripts: S
 SUBJECT_PR = re.compile(r"\(#(\d+)\)\s*$")
 
 
+def _replay_decision(root: Path, commit: str, rules: Optional[str], cleared: bool,
+                     release_sources: Sequence[str]) -> Tuple[str, str, List[Change], Callable[[], Layout]]:
+    read = tree_reader(root, rules or commit)
+
+    def layout() -> Layout:
+        found = load_layout(read)
+        return found.cleared() if cleared else found
+
+    observed: List[Change] = []
+
+    def changes(base: str, candidate: Optional[str]) -> Sequence[Change]:
+        observed.extend(changed_paths(root, base, candidate))
+        return observed
+
+    def protocol_change(base: str, candidate: Optional[str]) -> bool:
+        def payload(rev: str) -> dict:
+            return json.loads(tree_reader(root, rev)(PROTOCOL))
+        return protocol_documents_only(payload(base), payload(candidate or commit), release_sources)
+
+    scope, reason = decide("merge_group", f"{commit}^1", commit, changes, protocol_change, release_sources, layout)
+    return scope, reason, observed, layout
+
+
 def replay(root: Path, commits: Sequence[str], rules: Optional[str], cleared: bool,
            release_sources: Sequence[str] = RELEASE_DOCS) -> List[Tuple[str, str, str, Tuple[str, ...], str]]:
     """(commit, subject, scope, packages, reason) for each commit already on
@@ -774,30 +901,91 @@ def replay(root: Path, commits: Sequence[str], rules: Optional[str], cleared: bo
     rows = []
     for commit in commits:
         subject = git_bytes(root, "log", "-1", "--format=%s", commit).decode("utf-8").strip()
-        read = tree_reader(root, rules or commit)
-
-        def layout() -> Layout:
-            found = load_layout(read)
-            return found.cleared() if cleared else found
-
-        observed: List[Change] = []
-
-        def changes(base: str, candidate: Optional[str]) -> Sequence[Change]:
-            observed.extend(changed_paths(root, base, candidate))
-            return observed
-
-        def protocol_change(base: str, candidate: Optional[str]) -> bool:
-            def payload(rev: str) -> dict:
-                return json.loads(tree_reader(root, rev)(PROTOCOL))
-            return protocol_documents_only(payload(base), payload(candidate or commit), release_sources)
-
-        scope, reason = decide("merge_group", f"{commit}^1", commit, changes, protocol_change, release_sources, layout)
+        scope, reason, observed, layout = _replay_decision(root, commit, rules, cleared, release_sources)
         try:
             packages = select(scope, observed, layout(), release_sources).packages if scope == "packages" else ()
         except Exception:
             packages = ()
         rows.append((commit, subject, scope, packages, " ".join(reason.split())))
     return rows
+
+
+@dataclass(frozen=True)
+class ReplayedTests:
+    commit: str
+    subject: str
+    scope: str
+    suite_tests: int
+    suite_total: int
+    tty_cases: int
+    tty_total: int
+
+
+def suites_run(selection: Selection) -> Tuple[str, ...]:
+    if not (selection.suites and selection.units):
+        return ()
+    integration = selection.integration or not selection.package_tests
+    cli = not selection.package_tests or "test:cli" in selection.package_tests
+    return tuple(root for root, runs in zip(SUITE_ROOTS, (integration, cli)) if runs)
+
+
+def tests_run(root: Path, commit: str, scope: str, observed: Sequence[Change], layout: Callable[[], Layout],
+              release_sources: Sequence[str], closures: bool, parsed: Dict[str, zig_closure.Parsed]) -> Tuple[int, int, int, int]:
+    files, read = tree_sources(root, commit, parsed)
+    inventories = {suite: zig_closure.inventory(suite, read(suite)) for suite in SUITE_ROOTS if suite in files}
+    tty_domains = read_optional_tty_domains(root, commit)
+    narrowed = scope in ("tests", "packages")
+    found = layout() if narrowed else None
+    graph = suite_graph(files, read, found, parsed) if closures and narrowed else None
+    chosen = select(scope, observed, found, release_sources, tty_domains if narrowed else None, graph)
+    skipped = set(chosen.skip_tests)
+    suite_tests = sum(len([test for test in inventories.get(suite, ()) if test not in skipped])
+                      for suite in suites_run(chosen))
+    tty_total = len([path for path in files if PurePosixPath(path).parent.as_posix() == TTY_TESTS + "cases"
+                     and PurePosixPath(path).name.startswith("test_") and path.endswith(".py")])
+    if not chosen.tty:
+        tty_cases = 0
+    elif chosen.tty_domains and tty_domains:
+        tty_cases = len({case for domain in chosen.tty_domains for case in tty_domains.domains[domain]})
+    else:
+        tty_cases = tty_total
+    return suite_tests, sum(len(tests) for tests in inventories.values()), tty_cases, tty_total
+
+
+def replay_tests(root: Path, commits: Sequence[str], rules: Optional[str], closures: bool,
+                 release_sources: Sequence[str] = RELEASE_DOCS) -> List[ReplayedTests]:
+    parsed: Dict[str, zig_closure.Parsed] = {}
+    rows = []
+    for commit in commits:
+        subject = git_bytes(root, "log", "-1", "--format=%s", commit).decode("utf-8").strip()
+        scope, _, observed, layout = _replay_decision(root, commit, rules, False, release_sources)
+        counts = tests_run(root, commit, scope, observed, layout, release_sources, closures, parsed)
+        rows.append(ReplayedTests(commit, subject, scope, *counts))
+    return rows
+
+
+def replay_tests_report(rows: Sequence[ReplayedTests], title: str) -> str:
+    lines = [f"### {title}", ""]
+    if not rows:
+        return "\n".join(lines + ["No commits in the window.", ""])
+
+    def share(part: int, whole: int) -> str:
+        return f"{part} of {whole} ({100 * part / whole:.0f}%)" if whole else "0 of 0"
+
+    suite_tests = sum(row.suite_tests for row in rows)
+    tty_cases = sum(row.tty_cases for row in rows)
+    lines.extend([
+        "| Tests | Run over the commits |", "|---|---|",
+        f"| Component and integration test files | {share(suite_tests, sum(row.suite_total for row in rows))} |",
+        f"| TTY cases | {share(tty_cases, sum(row.tty_total for row in rows))} |",
+        "", "| Commit | PR | Scope | Component and integration test files | TTY cases |", "|---|---|---|---|---|",
+    ])
+    for row in rows:
+        match = SUBJECT_PR.search(row.subject)
+        pr = f"#{match.group(1)}" if match else html.escape(row.subject[:60], quote=False).replace("|", "&#124;")
+        lines.append(f"| `{row.commit[:12]}` | {pr} | {row.scope} | {row.suite_tests}/{row.suite_total} | "
+                     f"{row.tty_cases}/{row.tty_total} |")
+    return "\n".join(lines) + "\n"
 
 
 def replay_report(rows: Sequence[Tuple[str, str, str, Tuple[str, ...], str]], title: str) -> str:
@@ -915,6 +1103,10 @@ def replay_main(argv: Sequence[str]) -> int:
     parser.add_argument("--rules", help="read layers.zon, layer_baseline.zon and build.zig at this revision instead of at each commit")
     parser.add_argument("--assume-cleared", action="store_true",
                         help="as if every package had left the baseline and had its test step")
+    parser.add_argument("--tests", action="store_true",
+                        help="also report the component, integration and TTY tests each commit runs")
+    parser.add_argument("--without-closures", action="store_true",
+                        help="with --tests: as if no import closure narrowed the tests a running suite selects")
     parser.add_argument("--github-summary", default=os.environ.get("GITHUB_STEP_SUMMARY"))
     parser.add_argument("--repo-root", default=str(ROOT))
     args = parser.parse_args(argv)
@@ -926,6 +1118,10 @@ def replay_main(argv: Sequence[str]) -> int:
         release_sources = RELEASE_DOCS
     title = "Change scope of the merged commits" + (" (every package cleared)" if args.assume_cleared else "")
     report = replay_report(replay(root, commits, args.rules, args.assume_cleared, release_sources), title)
+    if args.tests:
+        tests_title = "Tests the merged commits run" + (" (without import closures)" if args.without_closures else "")
+        report += "\n" + replay_tests_report(
+            replay_tests(root, commits, args.rules, not args.without_closures, release_sources), tests_title)
     print(report, end="")
     if args.github_summary:
         with open(args.github_summary, "a", encoding="utf-8") as handle:
@@ -987,9 +1183,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         scope, reason = "full", f"full scope: document input attribution failed: {exc}"
         inputs = DocumentInputs(frozenset(RELEASE_DOCS), frozenset())
         doc_references, release_docs = True, True
+    graph: Optional[SuiteGraph] = None
+    if scope in ("tests", "packages") and layouts:
+        try:
+            graph = suite_graph(*tree_sources(root, candidate), layouts[-1])
+        except Exception as exc:
+            print(f"test closures unavailable, every suite test runs: {exc}", file=sys.stderr)
     try:
         tty_domains = read_optional_tty_domains(root, candidate) if scope in ("tests", "packages") else None
-        selection = select(scope, observed, layouts[-1] if layouts else None, inputs.release_sources, tty_domains)
+        selection = select(scope, observed, layouts[-1] if layouts else None, inputs.release_sources, tty_domains,
+                           graph)
     except Exception as exc:
         scope, reason = "full", f"full scope: the test selection failed: {exc}"
         selection = select(scope)
@@ -1012,6 +1215,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"bench_smoke={flag(selection.bench_smoke)}\n"
                 f"packages={','.join(selection.packages)}\npackage_tests={' '.join(selection.package_tests)}\n"
                 f"script_tests={' '.join(selection.script_tests)}\ncomplete={flag(selection.complete)}\n"
+                f"skip_tests={','.join(selection.skip_tests)}\n"
                 f"reason={reason}\n"
                 f"doc_references={flag(doc_references)}\n"
                 f"release_docs={flag(release_docs)}\n"

@@ -804,6 +804,67 @@ class LayoutTest(unittest.TestCase):
                 self.assertEqual((without_manifest.tty, without_manifest.tty_domains), (expect_tty, ()))
 
 
+def fixture_graph(binary: frozenset = frozenset({"src/mid/a.zig"}), unknown: tuple = ()) -> "ci_scope.SuiteGraph":
+    closure = ci_scope.zig_closure.Closure
+    return ci_scope.SuiteGraph(
+        suites={"tests/component/mid_test.zig": closure(frozenset({"tests/component/mid_test.zig", "src/mid/a.zig"})),
+                "tests/component/top_test.zig": closure(frozenset({"tests/component/top_test.zig", "src/top/a.zig"})),
+                "tests/component/doubt_test.zig": closure(frozenset({"tests/component/doubt_test.zig"}), ("doubt",))},
+        binary=closure(binary, unknown))
+
+
+class SuiteSelectionTest(unittest.TestCase):
+    def chosen(self, changes, graph=None, scope="packages") -> "ci_scope.Selection":
+        layout = fixture_layout()
+        self.assertEqual(ci_scope.classify([path for _, path in changes], layout=layout)[0], scope)
+        return ci_scope.select(scope, changes, layout, graph=graph if graph is not None else fixture_graph())
+
+    def test_a_test_no_changed_path_reaches_is_skipped(self) -> None:
+        chosen = self.chosen([("M", "src/mid/a.zig")])
+        self.assertEqual(chosen.skip_tests, ("tests/component/top_test.zig",))
+        self.assertFalse(chosen.complete)
+        self.assertEqual(self.chosen([("M", "tests/component/top_test.zig")], scope="tests").skip_tests,
+                         ("tests/component/mid_test.zig",))
+
+    def test_a_test_whose_closure_is_unknown_always_runs(self) -> None:
+        self.assertNotIn("tests/component/doubt_test.zig", self.chosen([("M", "src/top/a.zig")]).skip_tests)
+
+    def test_what_a_test_may_read_at_run_time_runs_every_test(self) -> None:
+        for changes in ([("M", "src/mid/a.zig"), ("M", "src/mid/data.json")],
+                        [("M", "src/mid/a.zig"), ("M", "tests/integration_suite.zig")],
+                        [("M", "tests/component/fixture.txt")]):
+            with self.subTest(changes=changes):
+                scope = ci_scope.classify([path for _, path in changes], layout=fixture_layout())[0]
+                self.assertEqual(self.chosen(changes, scope=scope).skip_tests, ())
+
+    def test_documents_scripts_and_tty_cases_beside_zig_keep_the_narrowing(self) -> None:
+        changes = [("M", "src/mid/a.zig"), ("M", "doc/A.md"), ("M", "scripts/tests/test_x.py"), ("M", "tests/tty/cases/a.py")]
+        self.assertEqual(self.chosen(changes).skip_tests, ("tests/component/top_test.zig",))
+
+    def test_without_closures_every_test_runs(self) -> None:
+        chosen = ci_scope.select("packages", [("M", "src/mid/a.zig")], fixture_layout())
+        self.assertEqual(chosen.skip_tests, ())
+
+    def test_tty_skips_a_package_file_the_binary_cannot_reach(self) -> None:
+        apart = fixture_graph(binary=frozenset({"src/top/a.zig"}))
+        self.assertFalse(self.chosen([("M", "src/mid/a.zig")], apart).tty)
+        self.assertTrue(self.chosen([("M", "src/mid/a.zig")]).tty)
+        self.assertTrue(self.chosen([("D", "src/mid/a.zig")], apart).tty)
+        self.assertTrue(self.chosen([("M", "src/mid/a.zig")], fixture_graph(binary=frozenset(), unknown=("doubt",))).tty)
+        self.assertTrue(self.chosen([("M", "src/mid/data.json")], apart).tty)
+
+    def test_a_local_run_hands_the_skipped_files_to_the_runner(self) -> None:
+        chosen = self.chosen([("M", "src/mid/a.zig")])
+        seen = []
+        with mock.patch.object(ci_scope.subprocess, "run",
+                               side_effect=lambda command, **kw: seen.append(kw["env"]) or mock.Mock(returncode=0)), \
+                mock.patch.dict(os.environ, {ci_scope.SKIP_FILES_ENV: "stale"}), redirect_stdout(io.StringIO()):
+            self.assertEqual(ci_scope.run_local(ROOT, "packages", chosen, "zig"), 0)
+            self.assertEqual(ci_scope.run_local(ROOT, "packages", ci_scope.replace(chosen, skip_tests=()), "zig"), 0)
+        self.assertEqual(seen[0][ci_scope.SKIP_FILES_ENV], "tests/component/top_test.zig")
+        self.assertNotIn(ci_scope.SKIP_FILES_ENV, seen[-1])
+
+
 class PackageScopeMainTest(unittest.TestCase):
     """layers.zon, layer_baseline.zon and build.zig as committed in a fixture
     repository, through main() and through the replay of main's commits."""
@@ -984,6 +1045,46 @@ class PackageScopeMainTest(unittest.TestCase):
         self.assertIn("| #7 | packages | mid, top |", report)
         cleared = ci_scope.replay(self.repo, [self.git("rev-parse", "HEAD").strip()], "HEAD", True)
         self.assertEqual(cleared[0][2:4], ("packages", ("side",)))
+
+    def write_suite(self) -> None:
+        files = {
+            "tests/integration_suite.zig": 'test {\n    _ = @import("component/mid_test.zig");\n'
+                                           '    _ = @import("component/side_test.zig");\n}\n',
+            "tests/component/mid_test.zig": 'const a = @import("../../src/mid/a.zig");\ntest { _ = a; }\n',
+            "tests/component/side_test.zig": 'const a = @import("../../src/side/a.zig");\ntest { _ = a; }\n',
+            "src/mid/a.zig": "pub const x = 1;\n",
+            "src/top/b.zig": "pub const x = 1;\n",
+        }
+        for path, text in files.items():
+            (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / path).write_text(text, encoding="utf-8")
+        self.commit("suite")
+
+    def test_the_skipped_suite_tests_are_an_output(self) -> None:
+        self.write_suite()
+        self.edit("src/mid/a.zig")
+        self.commit("mid")
+        got = self.run_main("--event", "pull_request", "--base", "HEAD^1")
+        self.assertEqual((got["scope"], got["skip_tests"], got["complete"]),
+                         ("packages", "tests/component/side_test.zig", "false"))
+        self.assertIn("cannot reach (skipped) | 1 |", (self.repo / "summary.md").read_text(encoding="utf-8"))
+        self.edit("src/top/b.zig")
+        self.commit("top")
+        got = self.run_main("--event", "pull_request", "--base", "HEAD^1")
+        self.assertEqual(got["skip_tests"], "tests/component/mid_test.zig,tests/component/side_test.zig")
+
+    def test_replay_counts_the_suite_tests_and_tty_cases_each_commit_runs(self) -> None:
+        self.write_suite()
+        self.edit("src/mid/a.zig")
+        self.commit("mid (#9)")
+        head = [self.git("rev-parse", "HEAD").strip()]
+        narrowed = ci_scope.replay_tests(self.repo, head, None, True)
+        whole = ci_scope.replay_tests(self.repo, head, None, False)
+        self.assertEqual([(row.scope, row.suite_tests, row.suite_total) for row in narrowed], [("packages", 1, 2)])
+        self.assertEqual([(row.suite_tests, row.suite_total) for row in whole], [(2, 2)])
+        report = ci_scope.replay_tests_report(narrowed, "Tests")
+        self.assertIn("| Component and integration test files | 1 of 2 (50%) |", report)
+        self.assertIn("| #9 | packages | 1/2 |", report)
 
     def test_tty_domains_output_and_malformed_manifest_fail_open(self) -> None:
         (self.repo / "tests/tty/cases/test_mcp_startup.py").write_text("def test_x(b): pass\n", encoding="utf-8")
@@ -1395,6 +1496,12 @@ class WorkflowTest(unittest.TestCase):
                 self.assertEqual(spec["env"]["TTY_SHARD"], "${{ matrix.shard }}/${{ strategy.job-total }}")
                 self.assertEqual(spec["env"]["TTY_DOMAINS"], "${{ needs.scope.outputs.tty_domains }}")
         self.assertEqual(self.jobs["scope"]["outputs"]["tty_domains"], "${{ steps.decide.outputs.tty_domains }}")
+
+    def test_every_gate_job_hands_the_skipped_suite_tests_to_the_runner(self) -> None:
+        self.assertEqual(self.jobs["scope"]["outputs"]["skip_tests"], "${{ steps.decide.outputs.skip_tests }}")
+        for job, _, _ in GATE_JOBS:
+            with self.subTest(job=job):
+                self.assertEqual(self.jobs[job]["env"][ci_scope.SKIP_FILES_ENV], "${{ needs.scope.outputs.skip_tests }}")
 
     def test_the_sdk_job_reports_on_every_run(self) -> None:
         # Not a required check today; reporting under its own name on every

@@ -120,6 +120,43 @@ and ReleaseSafe core gate continue to run.
 toolchain and release manifests, and anything unowned take the full scope.
 So does a release, which changes `build.zig.zon`.
 
+### Tests by dependency
+
+Within a `tests` or `packages` scope the component and integration suites
+(`tests/integration_suite.zig`, run by `test:integration`, and
+`apps/cli/tests/suite.zig`, run by `test:cli`) run only the test files the
+change can reach. `scripts/zig_closure.py` follows every test file's
+`@import` and `@embedFile` closure from the candidate tree. A use of a named
+module goes to the file the module root re-exports under that name
+(`@import("cc").agent_loop`), not the whole module. A test file that runs a
+built binary (`METACODES_TEST_CLI_BIN`, `zig-out/bin/<name>`) depends on that
+binary's closure. A repository path the test names in a string is one of its
+inputs. `scripts/ci_scope.py` maps the named modules and binaries to their
+root files (`TEST_MODULES`, `TEST_BINARIES`), and
+`scripts/tests/test_zig_closure.py` holds them to `build.zig`. The scope job
+writes the test files no changed path reaches as `skip_tests=`. The gate jobs
+pass it to the suites as `METACODES_TEST_SKIP_FILES`, and
+`scripts/sharded_test_runner.zig` reports those files' tests as skipped
+without running them. The step names, the required checks and the shard
+reporter's coverage check stay as they were. `zig build test:affected` sets
+the same variable.
+
+Every test runs when the scan cannot settle it: a closure that reaches an
+unmapped module, binary or build output, or a missing file, selects its
+test. A changed path that is not Zig source selects every test, since a test
+may read it at run time. So does a changed suite inventory. Documents,
+script suites and TTY cases are the exceptions. If the closures cannot be
+computed, every test runs. A run that skipped a test file is not complete, so
+its test IDs are not compared. The full scope and main's nightly run skip
+nothing.
+
+TTY cases drive the whole binary, so the closure cannot narrow them below
+the domains above. It drops a changed package file only when the binary
+(`apps/cli/src/main.zig`) cannot reach it. `ci_scope.py replay --tests`
+reports how many component and integration test files and TTY cases each
+commit would run, and `--without-closures` reports the same without this
+narrowing.
+
 ### Running the selection
 
 The legs keep their names and report success for a step they skip: the
@@ -130,7 +167,7 @@ source-level guards (`gate:static`, which includes `layer:check`), lint and
 `test:contract` run on every scope but `docs`.
 
 Only a run of every Zig and script suite (`complete=true`: `full`, `eval`,
-and `tests` when the suites ran) records and uploads its executed test IDs.
+and `tests` when the suites ran and skipped no test file) records and uploads its executed test IDs.
 A narrowed run's IDs are a subset that `scripts/test_ids.py` would report as
 missing tests, so the **Test IDs (Linux)** job neither compares nor keeps
 them. A `migration` PR always takes the full scope, so its comparison runs;
