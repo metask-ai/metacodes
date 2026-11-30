@@ -1347,8 +1347,10 @@ LAN: lan-b <--HTCP "do you have this URL?" / fetch the hit--> lan-c, lan-d
   a hit from that sibling; otherwise it asks its parent; otherwise the
   origin. What it receives it keeps, so the next machine can get it from
   this one. Only `GET` and `HEAD` are asked of peers, and only requests for
-  the decrypted-and-cached domains go to the parent (the only ones it
-  accepts); plain HTTP of other hosts, such as apt's Debian and Ubuntu
+  the domains the parent itself decrypts and caches go to the parent (the
+  only ones it accepts: setup copies the parent's list into the child, so
+  re-run setup on the children after changing the parent's mirrors); a
+  domain only the child decrypts, and plain HTTP of other hosts, such as apt's Debian and Ubuntu
   sources, can still come from a sibling and otherwise goes to the origin.
   Hosts that are passed through (not decrypted) always go to the origin
   directly.

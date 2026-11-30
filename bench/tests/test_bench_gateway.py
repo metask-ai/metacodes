@@ -108,7 +108,8 @@ class GatewayScriptTest(unittest.TestCase):
                      "tls-key=/s/peer-server/key.pem clientca=/s/ca/ca.pem",
                      "acl fetch method GET HEAD", "http_access deny peer_port !fetch",
                      "http_access deny peer_port !cached_host",
-                     "cache_peer_access parent allow fetch cached_host", "cache_peer_access parent deny all",
+                     'acl parent_domains dstdomain "/s/peers/parent-domains"',
+                     "cache_peer_access parent allow fetch parent_domains", "cache_peer_access parent deny all",
                      "cache_peer_access sibling0 allow fetch", "cache_peer_access sibling0 deny all",
                      "http_port 3131 name=siblings ssl-bump generate-host-certificates=on dynamic_cert_mem_cache_size=64MB "
                      "tls-cert=/s/ca/ca.pem tls-key=/s/ca/ca.key",
@@ -365,7 +366,7 @@ CA_OF = {"203.0.113.7": "-----BEGIN CERTIFICATE-----\nQQ==\n-----END CERTIFICATE
 
 
 class GatewayPeerSetupTest(unittest.TestCase):
-    def setup_for(self, gateway_of_b, running=("203.0.113.7", "192.168.1.12")):
+    def setup_for(self, gateway_of_b, running=("203.0.113.7", "192.168.1.12"), parent_domains="pypi.org\n.hf.co\n"):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         config = Path(tmp.name) / "workbench.json"
@@ -381,6 +382,8 @@ class GatewayPeerSetupTest(unittest.TestCase):
             command = " ".join(argv)
             host = next((h for h in ("203.0.113.7", "192.168.1.12", "192.168.1.13", "192.168.1.11") if h in command), "")
             self.calls.append((host, argv[-1]))
+            if "cached-domains" in command and host == "203.0.113.7" and host in running:
+                return subprocess.CompletedProcess(argv, 0, parent_domains, "")
             if "issue-client lan-b" in command and host == "203.0.113.7":
                 return subprocess.CompletedProcess(argv, 0, CA + KEY, "")
             if "ca/ca.pem" in command and "--entrypoint" not in command and host in running:
@@ -395,7 +398,7 @@ class GatewayPeerSetupTest(unittest.TestCase):
         plan = setup.gateway_peers(s)
         self.assertEqual(plan["args"], ["--parent relay-4090=203.0.113.7:3129", "--sibling lan-c=192.168.1.12"])
         self.assertEqual(plan["files"], {"parent-ca.pem": CA_OF["203.0.113.7"], "client.pem": CA, "client.key": KEY,
-                                         "sibling-cas.pem": CA_OF["192.168.1.12"]})
+                                         "parent-domains": "pypi.org\n.hf.co\n", "sibling-cas.pem": CA_OF["192.168.1.12"]})
         self.assertEqual(plan["ports"], ["-p 0.0.0.0:3131:3131", "-p 0.0.0.0:4827:4827/udp"])
         self.assertEqual(plan["skipped"], ["lan-d"])
         self.assertTrue(any("lan-d" in note and "setup" in note for note in plan["notes"]), plan["notes"])
@@ -415,6 +418,9 @@ class GatewayPeerSetupTest(unittest.TestCase):
                 setup.gateway_peers(self.setup_for({"parent": parent}))
         with self.assertRaisesRegex(setup.Failed, "读不到上级网关 relay-4090 的 CA"):
             setup.gateway_peers(self.setup_for({"parent": "relay-4090"}, running=()))
+        for listed in ("", "pypi.org\nnot a domain\n"):
+            with self.subTest(listed=listed), self.assertRaisesRegex(setup.Failed, "读不到上级网关 relay-4090 缓存的域名"):
+                setup.gateway_peers(self.setup_for({"parent": "relay-4090"}, parent_domains=listed))
 
     def test_the_monitor_names_a_peer_setup_that_is_behind_and_the_switch_keeps_the_peers(self):
         child = executors.parse({"name": "lan-b", "kind": "ssh", "host": "192.168.1.11",

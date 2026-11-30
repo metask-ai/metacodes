@@ -450,10 +450,11 @@ def peer_sections(state: Path, serve_peers: Optional[int], parent: Optional[str]
                          f"cache_peer_access sibling{index} deny all\n" for index, address in enumerate(siblings))
     if parent:
         host, _, port = parent.rpartition(":")
+        access += f'acl parent_domains dstdomain "{root}/peers/parent-domains"\n'
         links += (f"cache_peer {host} parent {port} 0 no-query no-digest default connect-timeout=5 connect-fail-limit=2 name=parent tls "
                   f"tls-cafile={root}/peers/parent-ca.pem tls-cert={root}/peers/client.pem "
                   f"tls-key={root}/peers/client.key tls-domain={PEER_NAME}\n"
-                  "cache_peer_access parent allow fetch cached_host\ncache_peer_access parent deny all\n")
+                  "cache_peer_access parent allow fetch parent_domains\ncache_peer_access parent deny all\n")
     if links:
         links += "minimum_direct_rtt 0\nminimum_direct_hops 0\n"
     return {"listen": listen, "access": access, "links": links}
@@ -471,7 +472,7 @@ def squid_conf(state: Path, conf_dir: Path, cache_mb: int, port: int, log_port: 
 
 def peer_files(state: Path, parent: Optional[str], siblings: List[str]) -> None:
     peers = state / "peers"
-    needed = (["parent-ca.pem", "client.pem", "client.key"] if parent else []) + (["sibling-cas.pem"] if siblings else [])
+    needed = (["parent-ca.pem", "client.pem", "client.key", "parent-domains"] if parent else []) + (["sibling-cas.pem"] if siblings else [])
     missing = [name for name in needed if not (peers / name).is_file()]
     if missing:
         raise SystemExit("missing " + ", ".join(str(peers / name) for name in missing) + " (written by bench setup)")

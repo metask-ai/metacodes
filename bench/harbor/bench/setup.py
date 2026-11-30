@@ -1506,6 +1506,12 @@ def peer_ca(s: Setup, executor) -> Optional[str]:
     return text if "BEGIN CERTIFICATE" in text else None
 
 
+def parent_domains(s: Setup, executor) -> Optional[str]:
+    text = peer_output(s, executor, f"docker exec {executors.GATEWAY_NAME} cat /etc/squid/metacodes/cached-domains")
+    domains = text.split()
+    return "".join(d + "\n" for d in domains) if domains and all(gateway_script.DOMAIN.match(d) for d in domains) else None
+
+
 def volume_file(s: Setup, path: str) -> str:
     name = executors.GATEWAY_NAME
     return s.out(f"docker run --rm -v {name}:{GATEWAY_STATE} --entrypoint cat {name} {GATEWAY_STATE}/{path} 2>/dev/null")
@@ -1525,6 +1531,10 @@ def gateway_peers(s: Setup) -> Dict:
         if ca is None:
             raise Failed(f"读不到上级网关 {parent.name} 的 CA；先运行 metacodes bench setup --executor {parent.name}")
         target = f"{parent.host}:{parent.gateway_serve_port}"
+        accepted = parent_domains(s, parent)
+        if accepted is None:
+            raise Failed(f"读不到上级网关 {parent.name} 缓存的域名；先运行 metacodes bench setup --executor {parent.name}")
+        plan["files"]["parent-domains"] = accepted
         if volume_file(s, "peers/parent-ca.pem") == ca.strip() and "BEGIN CERTIFICATE" in volume_file(s, "peers/client.pem"):
             plan["files"]["parent-ca.pem"] = ca
         elif s.note_action(f"向上级网关 {parent.name} 申请本机的客户端证书"):
@@ -1535,7 +1545,7 @@ def gateway_peers(s: Setup) -> Dict:
                 raise Failed(f"上级网关 {parent.name} 没有签发客户端证书；先运行 metacodes bench setup --executor {parent.name}")
             plan["files"].update({"parent-ca.pem": ca, "client.pem": cert, "client.key": marker + key})
         plan["args"].append("--parent " + shlex.quote(parent.name + "=" + target))
-        plan["digest"].append(["parent", target, ca])
+        plan["digest"].append(["parent", target, ca, accepted])
         plan["parent"] = target
         plan["notes"].append(f"未命中时先问上级 {parent.name}（{target}）")
     cas = []
