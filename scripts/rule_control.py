@@ -1308,6 +1308,8 @@ def observe_build_test_throughput(repo: Path) -> Observation:
         )
 
     sources = {name: _strip_zig_comments(read_text(path)) for name, path in paths.items()}
+    build_parts = sorted((repo / "build").glob("*.zig"))
+    sources["build"] += "".join(_strip_zig_comments(read_text(path)) for path in build_parts)
     # The manifest must carry the schema the bundle builder writes. Read that
     # authority instead of keeping a copy here: a copied ".../v1" outlived the
     # v2 bundle (bb8284ab) and held this rule red against a correct manifest.
@@ -1682,7 +1684,7 @@ def observe_build_test_throughput(repo: Path) -> Observation:
         if surplus:
             errors.append(f"aggregate_source_inventory: stale imports: {', '.join(surplus)}")
 
-    touched = list(paths.values()) + [tests_root / path for path in discovered]
+    touched = list(paths.values()) + build_parts + [tests_root / path for path in discovered]
     return Observation(
         sensor="build_test_throughput",
         sensor_ok=not errors and len(covered) == len(declarations),

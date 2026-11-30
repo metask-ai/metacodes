@@ -13,6 +13,7 @@ import concurrent.futures
 import io
 import http.client
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -1829,12 +1830,52 @@ class LayeringTest(unittest.TestCase):
         self.assertFalse(any(n.startswith('scripts.eval.harbor.cli') for n in self.imports(self.HARBOR / 'viewer/server.py')))
         self.assertFalse(any(n.startswith('scripts.eval.harbor.viewer') for n in self.imports(self.HARBOR / 'cli.py')))
 
+    def test_binary_carries_every_harbor_agent_a_run_can_name(self):
+        from scripts.eval.harbor.command import HARNESSES
+        assets = (self.HARBOR.parents[1] / 'bench_assets.zig').read_text(encoding='utf-8')
+        modules = ['scripts.eval.harbor.metacodes_agent'] + [entry['agent'].split(':')[0] for entry in HARNESSES.values()]
+        for module in modules:
+            with self.subTest(module=module):
+                self.assertIn(f'@embedFile("{module.split(".", 1)[1].replace(".", "/")}.py")', assets)
+
     def test_binary_carries_every_runtime_and_viewer_module(self):
         assets = (self.HARBOR.parents[1] / 'bench_assets.zig').read_text(encoding='utf-8')
         for package in ('bench', 'viewer'):
             for path in sorted((self.HARBOR / package).glob('*.py')):
                 with self.subTest(module=f'{package}/{path.name}'):
                     self.assertIn(f'@embedFile("eval/harbor/{package}/{path.name}")', assets)
+
+    def test_binary_carries_every_module_its_modules_import(self):
+        scripts = self.HARBOR.parents[1]
+        embedded = set(re.findall(r'@embedFile\("([^"]+)"\)', (scripts / 'bench_assets.zig').read_text(encoding='utf-8')))
+        for source in sorted(name for name in embedded if name.endswith('.py') and not name.startswith('eval/workbuddy/overlay/')):
+            for name in self.imports(scripts / source):
+                if not name.startswith('scripts.'):
+                    continue
+                stem = '/'.join(name.split('.')[1:])
+                for candidate in (stem + '.py', stem + '/__init__.py'):
+                    if (scripts / candidate).is_file():
+                        with self.subTest(module=source, imports=name):
+                            self.assertIn(candidate, embedded)
+
+    def test_binary_runtime_can_reinstall_the_workbuddy_overlay(self):
+        scripts = self.HARBOR.parents[1]
+        embedded = re.findall(r'\.path = "([^"]+)", \.bytes = @embedFile\("([^"]+)"\)', (scripts / 'bench_assets.zig').read_text(encoding='utf-8'))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'scripts').mkdir()
+            (root / 'scripts/__init__.py').write_text('', encoding='utf-8')
+            for path, source in embedded:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_bytes((scripts / source).read_bytes())
+            probe = ('from scripts.eval.workbuddy.install_overlay import _overlay_sources; '
+                     'print("\\n".join(sorted(p.as_posix() for p, _ in _overlay_sources())))')
+            runtime = subprocess.run([sys.executable, '-I', '-c', f'import sys; sys.path.insert(0, {temp!r}); {probe}'],
+                                     capture_output=True, text=True, cwd=temp)
+            checkout = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, cwd=scripts.parent)
+        self.assertEqual(runtime.returncode, 0, runtime.stderr)
+        self.assertEqual(runtime.stdout, checkout.stdout)
+        self.assertIn('src/workbuddy_bench/agents/metacodes_agent.py', runtime.stdout)
 
 
 class StopServiceConnectionTest(unittest.TestCase):

@@ -76,6 +76,16 @@ ADVANCED_FEATURES = {
                  "label": "Teamwork 流水线（实现 ⇄ 评审 → 审计 → 合回，单独使用）"},
 }
 
+HARNESSES = {
+    "claude-code": {"label": "Claude Code", "agent": "scripts.eval.harbor.harnesses:ClaudeCodeHarness",
+                    "protocol": "anthropic_messages", "api_suffix": ""},
+    "codex": {"label": "Codex CLI", "agent": "scripts.eval.harbor.harnesses:CodexHarness",
+              "protocol": "openai_responses", "api_suffix": "/v1"},
+    "pi": {"label": "Pi", "agent": "scripts.eval.harbor.harnesses:PiHarness",
+           "protocol": "openai_chat", "api_suffix": "/v1"},
+}
+HARNESS_VERSION = re.compile(r"^[0-9][0-9A-Za-z.+-]{0,63}$")
+
 TEAMWORK = "teamwork"
 TEAMWORK_EVENTS_FILENAME = "teamwork-events.jsonl"
 TEAMWORK_STATUS_FILENAME = "teamwork-status.json"
@@ -320,6 +330,40 @@ def checked_features(features: Iterable[str]) -> List[str]:
     if TEAMWORK in names and len(names) > 1:
         raise ValueError("teamwork runs alone: `teamwork run` takes no other feature flag")
     return names
+
+
+def checked_harness(value: Any) -> Optional[Dict[str, str]]:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"name", "version"}:
+        raise ValueError("harness 必须是 {\"name\", \"version\"}；不填即为 metacodes")
+    name, version = value["name"], value["version"]
+    if name not in HARNESSES:
+        raise ValueError("未知的 harness：" + str(name)[:40] + "；可选 " + "、".join(HARNESSES))
+    if not isinstance(version, str) or not HARNESS_VERSION.fullmatch(version):
+        raise ValueError(f"{HARNESSES[name]['label']} 需要固定版本号（例如 2.1.187），评测配置按版本冻结")
+    return {"name": name, "version": version}
+
+
+HARNESS_CREDENTIAL_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "CODEX_", "OPENAI_", "PI_", "AWS_")
+
+
+def without_host_credentials(environ: Mapping[str, str], keep: Iterable[str]) -> Dict[str, str]:
+    kept = set(keep)
+    return {name: value for name, value in environ.items()
+            if name in kept or not (name.startswith(HARNESS_CREDENTIAL_PREFIXES) or name.endswith("_API_KEY"))}
+
+
+def harness_label(harness: Mapping[str, str]) -> str:
+    return HARNESSES[harness["name"]]["label"] + " " + harness["version"]
+
+
+def harness_view(harness: Optional[Mapping[str, str]]) -> Optional[Dict[str, str]]:
+    return {**harness, "label": harness_label(harness)} if harness else None
+
+
+def relay_base_url(proxy: str, trial: str, harness_name: str) -> str:
+    return proxy.rstrip("/") + "/" + trial + HARNESSES[harness_name]["api_suffix"]
 
 
 def task_difficulty(trial_dir: Path) -> str:

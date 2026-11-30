@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from scripts.eval.harbor import suites
-from scripts.eval.harbor.command import ADVANCED_FEATURES, check_bundle
+from scripts.eval.harbor.command import ADVANCED_FEATURES, check_bundle, checked_harness, harness_view
 from scripts.eval.harbor.store.ingest import PROFILES_DIR
 from scripts.eval.harbor.bench import builds, data, executors, setup
 from scripts.eval.harbor.bench.runner import (ACTIVE, DEFAULT_CONCURRENCY, DEFAULT_FEATURES, ExecutorUnreachable, atomic_json,
@@ -242,9 +242,16 @@ def profile_id(digest: str, features: List[str]) -> str:
     return "profile-" + hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
+def harness_profile_id(harness: Dict[str, str]) -> str:
+    return profile_id("harness:" + harness["name"] + "@" + harness["version"], [])
+
+
 def default_name(record: Dict[str, Any]) -> str:
     """How the page names a profile nobody named: `profile-<version>-<bits>`,
     one bit per advanced feature in the order the page lists them."""
+    harness = record.get("harness")
+    if harness:
+        return f"profile-{harness['name']}-{harness['version']}"
     metacodes = record.get("metacodes") or {}
     release, label = str(metacodes.get("release") or ""), str(metacodes.get("label") or "")
     commit = metacodes.get("commit") or (release.split("+", 1)[1] if "+" in release else None)
@@ -321,10 +328,10 @@ class ProfileManager:
         Each dataset is queued once per model (`model`, or several `models`),
         at the profile's concurrency (set_concurrency changes it)."""
         allowed = {"profile", "name", "model", "models", "executor", "attempts", "bundle", "items",
-                   "features", "max_tokens"}
+                   "features", "max_tokens", "harness"}
         if not isinstance(request, dict) or set(request) - allowed:
             raise ValueError("只接受 profile、name、model、models、executor、attempts、bundle、items、features、"
-                             "max_tokens（并发数在评测配置页面设置）")
+                             "max_tokens、harness（并发数在评测配置页面设置）")
         models = checked_models(request)
         items = request.get("items")
         if not isinstance(items, list) or not 1 <= len(items) <= MAX_ITEMS:
@@ -379,14 +386,21 @@ class ProfileManager:
 
     def target(self, request: Dict[str, Any]) -> Dict[str, Any]:
         """The profile a request runs on: its record, or what creating it
-        needs (the bundle choice and the features)."""
+        needs (the bundle choice and the features, or another harness)."""
         if request.get("profile") is not None:
-            if "bundle" in request or "features" in request:
+            if "bundle" in request or "features" in request or "harness" in request:
                 raise ValueError("已有评测配置的版本和高级功能不能更改")
             record = self.get(request["profile"])
             if record is None:
                 raise ValueError("评测配置不存在")
+            if record.get("harness"):
+                return {"id": record["id"], "harness": record["harness"], "features": []}
             return {"id": record["id"], "metacodes": record["metacodes"], "features": record.get("features") or []}
+        harness = checked_harness(request.get("harness"))
+        if harness:
+            if "bundle" in request or request.get("features"):
+                raise ValueError("其他 harness 的评测配置不选 metacodes 版本和高级功能")
+            return {"id": None, "harness": harness, "features": []}
         features = chosen_features(request.get("features"))
         cfg = settings(self.runs.config_path)
         choices = bundle_choices(cfg, self.runs.config_path)
@@ -415,7 +429,9 @@ class ProfileManager:
         features = run_features(target["features"], run_request.get("suite", suites.DEFAULT_SUITE))
         run_request["features"] = features
         try:
-            if target["id"]:
+            if target.get("harness"):
+                checked = self.runs.launch(run_request, dry_run=True, harness=target["harness"])
+            elif target["id"]:
                 checked = self.runs.launch(run_request, dry_run=True, frozen=target["metacodes"])
             else:
                 checked = self.runs.launch(run_request, dry_run=True, bundle=target["choice"]["path"])
@@ -438,7 +454,9 @@ class ProfileManager:
         return record
 
     def _append(self, target, name, planned, submission=None) -> Dict[str, Any]:
-        if target["id"] is None:
+        if target["id"] is None and target.get("harness"):
+            target = {"id": harness_profile_id(target["harness"]), "harness": target["harness"], "features": []}
+        elif target["id"] is None:
             metacodes = freeze(target["choice"], self.runs.config_path)
             git = builds.provenance(target["choice"]["path"])
             if git:
@@ -447,8 +465,9 @@ class ProfileManager:
                       "features": target["features"]}
         record = self.get(target["id"])
         if record is None:
+            identity = {"harness": target["harness"]} if target.get("harness") else {"metacodes": target["metacodes"]}
             record = {"id": target["id"], "name": name, "status": "finished", "created_at": now(),
-                      "started_at": None, "finished_at": None, "metacodes": target["metacodes"],
+                      "started_at": None, "finished_at": None, **identity,
                       "features": target["features"], "items": [], "cancel_requested": False,
                       "url": "/#/profile/" + target["id"]}
         elif record["status"] == "cancelling":
@@ -776,7 +795,8 @@ class ProfileManager:
                 self.save(record)
             return
         try:
-            if frozen_digest(Path(record["metacodes"]["bundle"])) != record["metacodes"]["digest"]:
+            if not record.get("harness") and \
+                    frozen_digest(Path(record["metacodes"]["bundle"])) != record["metacodes"]["digest"]:
                 raise ValueError("冻结的 metacodes 发行包已被修改，这个评测配置不再运行")
             record["concurrency"] = profile_concurrency(record)
             concurrency = immediate_concurrency if immediate_concurrency is not None else dataset_concurrency(
@@ -788,8 +808,8 @@ class ProfileManager:
                 features = run_features(record.get("features") or [], request.get("suite", suites.DEFAULT_SUITE))
             if features:
                 request["features"] = features
-            launched = self.runs.launch(request, frozen=record["metacodes"], profile=record["id"],
-                                        pinned=pending.get("route"))
+            launched = self.runs.launch(request, frozen=record.get("metacodes"), harness=record.get("harness"),
+                                        profile=record["id"], pinned=pending.get("route"))
             seq = record.get("next_run_seq", 0)
             record["next_run_seq"] = seq + 1
             pending.setdefault("run_seqs", {})[launched["name"]] = seq
@@ -1035,6 +1055,8 @@ def public(record: Dict[str, Any]) -> Dict[str, Any]:
     """A profile record without the internal per-item launch requests."""
     value = restore_submissions(json.loads(json.dumps(record)))
     value["default_name"] = default_name(record)
+    if value.get("harness"):
+        value["harness"] = harness_view(value["harness"])
     value["concurrency"] = profile_concurrency(record)
     value["auto_concurrency"] = record.get("auto_concurrency") is True
     auth = authoritative_map(value)

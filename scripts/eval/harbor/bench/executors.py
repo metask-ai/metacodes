@@ -1343,10 +1343,12 @@ class RemoteRun:
 
     def stage(self) -> None:
         """Ship the bundle and the run's dataset. A WorkBuddy run needs only
-        the bundle: the node runs its own WorkBuddy checkout."""
+        the bundle: the node runs its own WorkBuddy checkout. Another
+        harness installs itself in each task container and needs no bundle."""
         self.node = resolve_node(self.executor, self.runner)
-        self.bundle = ship_bundle(self.executor, Path(self.spec["bundle"]), log=self.log,
-                                  runner=self.runner, popen=self.popen)
+        if not self.spec.get("harness"):
+            self.bundle = ship_bundle(self.executor, Path(self.spec["bundle"]), log=self.log,
+                                      runner=self.runner, popen=self.popen)
         if self.spec.get("runner") == "workbuddy":
             return
         registry = self.spec.get("registry_download")
@@ -1452,7 +1454,7 @@ class RemoteRun:
             relay["judge"] = self.spec["judge"]
         return {"schema_version": 1, "name": self.spec["name"], "argv": command(remote),
                 "concurrency": self.spec["concurrency"], "auto_concurrency": self.spec.get("auto_concurrency") is True,
-                "key_env": self.spec["key_env"], "relay": relay, "detach_grace": self.reconnect_window,
+                "key_env": self.spec["key_env"], "harness": self.spec.get("harness"), "relay": relay, "detach_grace": self.reconnect_window,
                 "egress": self.egress_spec(), "ghcr_mirror": self.executor.ghcr_mirror}
 
     def egress_spec(self) -> Optional[Dict]:

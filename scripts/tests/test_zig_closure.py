@@ -239,7 +239,8 @@ class RepositoryTest(unittest.TestCase):
         self.assertNotIn("tests/component/execute_code_test.zig", skipped)
 
     def test_the_module_and_binary_roots_are_the_ones_build_zig_wires(self) -> None:
-        build = (ROOT / "build.zig").read_text(encoding="utf-8")
+        build = "\n".join(path.read_text(encoding="utf-8")
+                           for path in [ROOT / "build.zig", *sorted((ROOT / "build").glob("*.zig"))])
         for name, root in ci_scope.TEST_MODULES.items():
             with self.subTest(module=name):
                 self.assertIn(f'"{name}"', build)

@@ -10,6 +10,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Added
+
+- **Bench profiles can run Claude Code, Codex CLI or Pi.** The 创建作业 form's
+  Harness picker runs Harbor's own agent at a fixed version on the same
+  tasks and models, through the same credential relay, as a profile of its
+  own. Its trajectories open on the trial page like metacodes', and the
+  compare matrix links each task's two trials side by side (轨迹对比).
+  SSH executors need `metacodes bench setup --executor <name>` (node
+  protocol 11).
+
 ### Changed
 
 - **The permission dialog shows a call's whole arguments and says what

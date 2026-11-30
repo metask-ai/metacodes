@@ -719,6 +719,20 @@ class RemoteControlTest(unittest.TestCase):
             self.assertEqual(limit.read_text(), "auto 4")
             self.assertEqual(credential.values, ["fresh"])
 
+    def test_an_unexpected_prepare_failure_is_reported_as_the_run_error(self):
+        def prepare(stop):
+            raise ModuleNotFoundError("No module named 'scripts.eval.workbuddy.install_overlay'")
+
+        stdin = types.SimpleNamespace(buffer=io.BytesIO(b""))
+        out = io.StringIO()
+        with patch.object(sys, "stdin", stdin), contextlib.redirect_stdout(out):
+            code = remote.supervise({}, None, None, Credential(), threading.Event(), threading.Event(),
+                                    prepare=prepare)
+        errors = [e for e in map(json.loads, out.getvalue().splitlines()) if e.get("event") == "error"]
+        self.assertEqual(code, 2)
+        self.assertEqual([e["message"] for e in errors],
+                         ["准备评测时出错：ModuleNotFoundError: No module named 'scripts.eval.workbuddy.install_overlay'"])
+
 
 class RemoteSessionTest(unittest.TestCase):
     def session(self):

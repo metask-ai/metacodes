@@ -456,6 +456,15 @@ def configured_task(trial_dir: Path) -> Optional[str]:
     return Path(str(task["path"])).name if task.get("path") else None
 
 
+def trajectory_counts(trial_dir: Path) -> Tuple[Optional[int], Optional[int]]:
+    trajectory = read_json(trial_dir / "agent" / "trajectory.json")
+    steps = trajectory.get("steps") if isinstance(trajectory, dict) else None
+    if not isinstance(steps, list):
+        return None, None
+    agent_steps = [step for step in steps if isinstance(step, dict) and step.get("source") == "agent"]
+    return len(agent_steps), sum(len(step.get("tool_calls") or []) for step in agent_steps)
+
+
 def trial_row(trial_dir: Path) -> Dict[str, Any]:
     """One trial's summary row (no trajectory)."""
 
@@ -507,6 +516,7 @@ def trial_row(trial_dir: Path) -> Dict[str, Any]:
         cost = number(agent.get("cost_usd"))
     if cost == 0 and (total_tokens is None or total_tokens > 0):
         cost = None  # an unknown price is not a free model
+    turns, tool_calls = (agent.get("turns"), agent.get("tool_calls")) if agent else trajectory_counts(trial_dir)
     return {
         "trial": trial_dir.name,
         "task": task.split("/", 1)[1] if "/" in task else task,
@@ -518,8 +528,8 @@ def trial_row(trial_dir: Path) -> Dict[str, Any]:
         # metacodes ended on a reply with no text and no tool call: it took
         # an empty answer as final, a harness signal worth seeing per task.
         "empty_final": agent.get("stop_reason") == "end_turn" and not (agent.get("text") or "").strip(),
-        "turns": agent.get("turns"),
-        "tool_calls": agent.get("tool_calls"),
+        "turns": turns,
+        "tool_calls": tool_calls,
         "input_tokens": input_tokens,
         "initial_input_tokens": measured["initial_input_tokens"],
         "initial_composition": measured["initial_composition"],

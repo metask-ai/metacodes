@@ -229,6 +229,7 @@ function route() {
   if (parts[0] === 'job' && parts[1]) return { view: 'job', job: parts[1] };
   if (parts[0] === 'leaderboard') return { view: 'leaderboard', suite: parts[1] || null };
   if (parts[0] === 'compare') return { view: 'compare', jobs: (parts[1] || '').split(',').filter(Boolean) };
+  if (parts[0] === 'trace' && parts.length === 5) return { view: 'trace', left: { job: parts[1], trial: parts[2] }, right: { job: parts[3], trial: parts[4] } };
   return { view: 'overview' };
 }
 function crumbs(items) {
@@ -274,6 +275,7 @@ async function render() {
     else if (r.view === 'job') node = await renderJob(r.job);
     else if (r.view === 'trial') node = await renderTrial(r.job, r.trial);
     else if (r.view === 'leaderboard') node = await renderLeaderboard(r.suite);
+    else if (r.view === 'trace') node = await renderTraceCompare(r.left, r.right);
     else node = await renderCompare(r.jobs, r.profile);
     // Keep open <details> and scroll position across a live refresh.
     const open = new Set([...document.querySelectorAll('#app details[open]')].map((d) => d.dataset.key));
@@ -339,7 +341,7 @@ function runAgain(b, onlyInvalid) {
   const last = b.items[b.items.length - 1] || {};
   const model = runModel(b);
   const lastOfModel = [...b.items].reverse().find((i) => i.model === model) || last;
-  state.runDraft = { profile: b.id, from: profileName(b), label: b.metacodes?.label, features: b.features || [],
+  state.runDraft = { profile: b.id, from: profileName(b), label: versionLabel(b), fixedHarness: Boolean(b.harness), features: b.features || [],
     models: [model], attempts: lastOfModel.attempts, concurrency: b.concurrency };
   state.executor = lastOfModel.executor;
   const wanted = new Map();
@@ -727,7 +729,7 @@ async function renderOverview() {
         if (state.overviewFilter === 'running' && !profileActive(p)) return false;
         if (state.overviewFilter !== 'all' && state.overviewFilter !== 'running' && !(p.models || []).includes(state.overviewFilter)) return false;
         if (!q) return true;
-        const hay = [profileName(p), p.metacodes?.label || '', (p.models || []).join(' '), (p.features || []).join(' ')].join(' ').toLowerCase();
+        const hay = [profileName(p), versionLabel(p) || '', (p.models || []).join(' '), (p.features || []).join(' ')].join(' ').toLowerCase();
         return hay.includes(q);
       }).sort((a, b) => {
         if (state.overviewSort === 'rate') return (b.summary.first_pass_rate ?? -1) - (a.summary.first_pass_rate ?? -1);
@@ -761,7 +763,7 @@ async function renderOverview() {
               h('span', { class: active ? 'tag acc' : 'tag' }, active ? h('i', { class: 'live-dot' }) : null, PROFILE_STATUS[p.status] || p.status),
               h('label', { class: 'pcard-check', onclick: (e) => e.stopPropagation() }, box))),
           h('div', { class: 'pcard-tags' },
-            h('span', { class: 'tag mono', text: p.metacodes?.label || '—' }),
+            h('span', { class: 'tag mono', text: versionLabel(p) || '—' }),
             ...(featList.length
               ? featList.map((feat) => h('span', { class: 'tag mono', text: feat }))
               : [h('span', { class: 'tag mono', text: '默认功能' })])),
@@ -871,7 +873,7 @@ async function renderProfile(id) {
   }
   state.live = profileActive(b);
   $('#title').textContent = profileName(b);
-  crumbs([{ text: 'Profiles', href: '#/' }, { text: 'MetaCodes ' + (b.metacodes?.label || '—') + (b.features?.length ? ' · ' + b.features.join(', ') : '') }]);
+  crumbs([{ text: 'Profiles', href: '#/' }, { text: (b.harness ? b.harness.label : 'MetaCodes ' + (b.metacodes?.label || '—')) + (b.features?.length ? ' · ' + b.features.join(', ') : '') }]);
   const s = b.summary;
 
   const suitesPresent = [...new Map(b.tasks.map((t) => [t.suite, t.suite_name || t.suite]))];
@@ -984,10 +986,13 @@ async function renderProfile(id) {
           h('dt', { text: '并发数' }), h('dd', {}, concurrencyControl(b, redraw)),
           h('dt', { text: '自动重跑' }), h('dd', {}, autoRerunControl(b)),
           h('dt', { text: '编号' }), h('dd', { class: 'mono', text: b.id }),
-          h('dt', { text: 'metacodes 版本' }), h('dd', {}, h('b', { class: 'mono', text: m.label || '—' }), m.release ? h('span', { class: 'muted', text: ' · 发行包 ' + m.release }) : null),
-          h('dt', { text: '冻结' }), h('dd', { class: 'mono', text: m.digest ? `内容摘要 ${m.digest}${m.commit ? ' · commit ' + m.commit : ''}` : '—' }),
-          h('dt', { text: '二进制 SHA-256' }), h('dd', { class: 'mono', text: m.binary_sha256 || '—' }),
-          h('dt', { text: '冻结副本' }), h('dd', { class: 'mono', text: m.bundle || '—' }),
+          ...(b.harness ? [
+            h('dt', { text: 'Harness' }), h('dd', {}, h('b', { class: 'mono', text: b.harness.label }),
+              h('span', { class: 'muted', text: ' · Harbor 内置 agent，按版本冻结' }))] : [
+            h('dt', { text: 'metacodes 版本' }), h('dd', {}, h('b', { class: 'mono', text: m.label || '—' }), m.release ? h('span', { class: 'muted', text: ' · 发行包 ' + m.release }) : null),
+            h('dt', { text: '冻结' }), h('dd', { class: 'mono', text: m.digest ? `内容摘要 ${m.digest}${m.commit ? ' · commit ' + m.commit : ''}` : '—' }),
+            h('dt', { text: '二进制 SHA-256' }), h('dd', { class: 'mono', text: m.binary_sha256 || '—' }),
+            h('dt', { text: '冻结副本' }), h('dd', { class: 'mono', text: m.bundle || '—' })]),
           h('dt', { text: '高级功能' }), h('dd', { class: 'mono', text: featuresText(b) }),
           h('dt', { text: '模型' }), h('dd', { text: (b.models || []).join('、') || '—' }),
           h('dt', { text: '时间' }), h('dd', { text: `创建 ${when(b.created_at)} · 最近运行 ${when(b.last_run_at)}` })),
@@ -1406,6 +1411,13 @@ function runForm(c, refreshForm, dialog, close) {
     ? h('select', { name: 'bundle', disabled: true }, h('option', { text: `${draft.label || '—'}（Profile已冻结）` }))
     : h('select', { name: 'bundle', onchange: () => { state.pickBundle = bundle.value; } }, bundles.map((b) => h('option', { value: b.id, selected: picked ? b.id === picked : b.current },
       `${b.label}${b.kind === 'build' ? ' · 编译' : ''}${b.downloaded ? ' · 已下载' : ' · 未下载（选用后自动下载）'}${b.current ? '（当前配置）' : ''}`)));
+  const harnesses = c.harnesses || [];
+  const harnessName = h('select', { name: 'harness', disabled: fixed, onchange: () => { draft.harness = harnessName.value; drawHarness(); syncSubmit(); } },
+    h('option', { value: '', text: 'MetaCodes（选择发行包版本）' }),
+    harnesses.map((x) => h('option', { value: x.id, selected: draft.harness === x.id, text: `${x.label}（Harbor 内置，${x.protocol}）` })));
+  const harnessVersion = h('input', { name: 'harness_version', type: 'text', maxlength: 64, value: draft.harnessVersion || '', placeholder: '固定版本，例如 2.1.187',
+    oninput: () => { draft.harnessVersion = harnessVersion.value; syncSubmit(); } });
+  const otherHarness = () => !fixed && Boolean(harnessName.value);
   const commitBox = h('div', { class: 'commit-builder', hidden: !state.commitsOpen });
   const commitToggle = h('button', { type: 'button', class: 'button', onclick: () => {
     state.commitsOpen = !state.commitsOpen;
@@ -1475,7 +1487,8 @@ function runForm(c, refreshForm, dialog, close) {
       else if (e.selected.size > s.max_tasks) reasons.push(`${s.name} 已选 ${e.selected.size} 题，超过上限 ${s.max_tasks}`);
     }
     if (!c.can_run) reasons.push('只读模式，不能发起评测');
-    if (!fixed && !bundles.length) reasons.push('还没有可用的 metacodes 版本');
+    if (otherHarness() && !harnessVersion.value.trim()) reasons.push('请填写 harness 的固定版本');
+    if (!fixed && !otherHarness() && !bundles.length) reasons.push('还没有可用的 metacodes 版本');
     submit.disabled = close.disabled || reasons.length > 0;
     blocked.textContent = reasons.length ? '无法开始：' + reasons.join('；') : '';
     const modelText = chosenModels.size > 1 ? ` · ${chosenModels.size} 个模型` : '';
@@ -1580,14 +1593,27 @@ function runForm(c, refreshForm, dialog, close) {
         clearRunDraft(); refreshForm();
       } }, '改为新的Profile')));
   }
+  const versionField = h('label', { class: 'field' }, h('span', { text: 'harness 版本' }), harnessVersion,
+    h('small', { text: 'Harbor 在每个任务容器里安装这个版本；模型请求同样经本机凭据代理，轨迹可与 MetaCodes 逐题对比' }));
+  const bundleField = h('div', { class: 'field' }, h('label', { class: 'field' }, h('span', { text: fixed ? '版本' : 'metacodes 版本' }), bundle),
+    fixed || bundles.length ? null : h('small', { text: '还没有可用的 Linux 发行包，请先运行一键配置。' }),
+    c.can_run && !fixed ? h('div', {}, commitToggle) : null);
+  const featuresBox = h('div', {}, features);
+  function drawHarness() {
+    const other = otherHarness();
+    versionField.hidden = !other;
+    bundleField.hidden = other;
+    featuresBox.hidden = other || Boolean(fixed && draft.fixedHarness);
+    if (other) commitBox.hidden = true;
+    else commitBox.hidden = !state.commitsOpen;
+  }
   form.append(
-    h('div', { class: 'form-row' },
-      h('div', { class: 'field' }, h('label', { class: 'field' }, h('span', { text: 'metacodes 版本' }), bundle),
-        fixed || bundles.length ? null : h('small', { text: '还没有可用的 Linux 发行包，请先运行一键配置。' }),
-        c.can_run && !fixed ? h('div', {}, commitToggle) : null),
+    fixed || !harnesses.length ? null : h('div', { class: 'form-row' },
+      h('label', { class: 'field' }, h('span', { text: 'Harness' }), harnessName), versionField),
+    h('div', { class: 'form-row' }, bundleField,
       fixed ? null : h('label', { class: 'field' }, h('span', { text: 'Profile名称（可选）' }), name)),
     fixed ? null : commitBox,
-    features,
+    featuresBox,
     h('div', { class: 'field' }, h('span', { text: '模型（可多选，每个评测集按每个模型各跑一次）' }), model,
       h('small', { text: c.authentication?.label || '使用执行服务上配置的 Provider 和凭证' }),
       h('small', {}, c.providers?.models ? `另有 ${c.providers.count} 个导入的 Provider · ${c.providers.models} 个模型 · ` : '',
@@ -1598,6 +1624,7 @@ function runForm(c, refreshForm, dialog, close) {
     h('div', { class: 'form-row' }, h('div', { class: 'field' }, h('label', { class: 'field' }, h('span', { text: '每题次数' }), attempts),
       h('small', { text: concurrencyNote }))),
     h('div', { class: 'form-submit' }, submit, blocked, feedback));
+  drawHarness();
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (close.disabled) return;
@@ -1605,16 +1632,19 @@ function runForm(c, refreshForm, dialog, close) {
     dialog.ariaBusy = 'true';
     form.inert = true;
     submit.disabled = true;
-    feedback.textContent = fixed ? '正在排队…' : '正在冻结 metacodes 版本并排队…';
+    feedback.textContent = fixed || otherHarness() ? '正在排队…' : '正在冻结 metacodes 版本并排队…';
     try {
       const picked = models.filter((m) => chosenModels.has(m.id)).map((m) => m.id);
       const request = { ...(picked.length > 1 ? { models: picked } : { model: picked[0] }), attempts: Number(attempts.value),
         items: [...state.suitePick.entries()].map(([id, entry]) => ({ suite: id, tasks: entry.tasks.filter((t) => entry.selected.has(t)) })) };
       if (fixed) request.profile = draft.profile;
       else {
-        if (bundle.value) request.bundle = bundle.value;
         if (name.value.trim()) request.name = name.value.trim();
-        request.features = featureBoxes.filter((f) => f.input.checked).map((f) => f.id);
+        if (otherHarness()) request.harness = { name: harnessName.value, version: harnessVersion.value.trim() };
+        else {
+          if (bundle.value) request.bundle = bundle.value;
+          request.features = featureBoxes.filter((f) => f.input.checked).map((f) => f.id);
+        }
       }
       if (executorsList.length) request.executor = executor.value;
       const record = await api('/api/profiles/run', request);
@@ -1834,7 +1864,7 @@ async function renderJob(name) {
 
   const identity = h('div', { class: 'panel-body' },
     resultLocation(job),
-    h('div', { class: 'muted' }, `${job.suite_name ? '评测集 ' + job.suite_name + '（' + job.category_name + '） · ' : ''}${job.metacodes?.label ? 'metacodes ' + job.metacodes.label + (job.metacodes.frozen ? '（Profile冻结）' : '') + ' · ' : ''}模型 ${job.model || '—'} · agent ${job.agent || '—'} · 数据集 ${job.dataset || '—'} · 每题 ${job.attempts ?? '—'} 次 · 并发 ${job.concurrency ?? '—'}${job.judge ? ' · ' + judgeText(job.judge) : ''}`),
+    h('div', { class: 'muted' }, `${job.suite_name ? '评测集 ' + job.suite_name + '（' + job.category_name + '） · ' : ''}${job.harness ? 'harness ' + job.harness.label + ' · ' : ''}${job.metacodes?.label ? 'metacodes ' + job.metacodes.label + (job.metacodes.frozen ? '（Profile冻结）' : '') + ' · ' : ''}模型 ${job.model || '—'} · agent ${job.agent || '—'} · 数据集 ${job.dataset || '—'} · 每题 ${job.attempts ?? '—'} 次 · 并发 ${job.concurrency ?? '—'}${job.judge ? ' · ' + judgeText(job.judge) : ''}`),
     priceStrip(job.costs_by_schedule, job.pricing?.schedule || state.priceSchedule, 'cost_per_task', true),
     outcomeBar(s.counts, s.trials, true), legend(s.counts));
 
@@ -2135,11 +2165,35 @@ async function renderTrial(jobName, trialName) {
   return h('div', {}, resultLocation(t), trialBody(t, jobName));
 }
 
+function traceHref(left, right) {
+  return '#/trace/' + [left.job, left.trial, right.job, right.trial].map(encodeURIComponent).join('/');
+}
+async function renderTraceCompare(left, right) {
+  navCurrent('overview');
+  const [a, b, jobA, jobB] = await Promise.all([
+    ...[left, right].map((x) => api(withPrice(`/api/trial?job=${encodeURIComponent(x.job)}&trial=${encodeURIComponent(x.trial)}`))),
+    ...[left, right].map((x) => api('/api/job?name=' + encodeURIComponent(x.job)))]);
+  $('#title').textContent = '轨迹对比 · ' + a.row.task;
+  crumbs([{ text: 'Profiles', href: '#/' }, { text: '轨迹对比' }, { text: a.row.task }]);
+  const side = (t, x, j) => {
+    const r = t.row;
+    const head = h('div', { class: 'panel-body' },
+      h('div', {}, h('b', { text: jobTitle(j) }), ' ', h('span', { class: 'muted', text: jobSub(j) })),
+      h('div', {}, link(`#/job/${encodeURIComponent(x.job)}/${encodeURIComponent(x.trial)}`, r.trial), ' ', badge(r.status, r.cause)),
+      h('small', { class: 'muted', text: [t.agent?.name ? `agent ${t.agent.name}${t.agent.version ? ' ' + t.agent.version : ''}` : null,
+        r.model, `轮数 ${int(r.turns)} · 工具调用 ${int(r.tool_calls)}`, `Token ${int(r.total_tokens)}`, `成本 ${usd(r.cost_usd)}`,
+        `用时 ${dur(r.lifecycle ? r.lifecycle.total_s : r.elapsed_s)}`].filter(Boolean).join(' · ') }));
+    return h('div', { class: 'stack' }, panel(r.task, r.tests ? `测试 ${r.tests.passed}/${r.tests.total}` : null, head),
+      usagePanel('工具使用', t.tools, '没有工具调用'), tracePanel(t.steps, x.job + '/' + r.trial));
+  };
+  return h('div', { class: 'trace-compare' }, side(a, left, jobA), side(b, right, jobB));
+}
+
 // ------------------------------------------------------------ compare
 const VALID_STATUSES = ['pass', 'partial', 'fail', 'timeout'];
 function jobTitle(j) { return j.profile_name || j.model || j.name; }
 function jobSub(j) {
-  return [j.profile_version ? 'v' + j.profile_version : null, j.profile_features?.length ? j.profile_features.join(', ') : null,
+  return [j.profile_version ? (j.profile_harness ? j.profile_version : 'v' + j.profile_version) : null, j.profile_features?.length ? j.profile_features.join(', ') : null,
     j.profile_name ? j.model : null, j.name].filter(Boolean).join(' · ');
 }
 function deltaPct(curr, base) {
@@ -2375,7 +2429,9 @@ async function renderCompare(names, profileId) {
         const [cls, label] = TREND_INFO[x.kind];
         const rowCls = x.kind === 'gain' ? 'gain' : x.kind === 'regress' ? 'regress' : x.changed ? 'diff' : null;
         return h('tr', { class: rowCls },
-          h('td', { class: 'mono', text: x.task }),
+          h('td', { class: 'mono' }, h('span', { text: x.task }), x.rows[0] && x.rows[candIdx] && candIdx > 0
+            ? h('a', { class: 'sub', href: traceHref({ job: jobs[0].name, trial: x.rows[0].trial }, { job: jobs[candIdx].name, trial: x.rows[candIdx].trial }),
+              text: '轨迹对比', title: `${titleOf(jobs[0])} 与 ${titleOf(jobs[candIdx])} 的轨迹并排对比` }) : null),
           ...x.rows.map((r, i) => {
             if (!r) return h('td', {}, dash());
             const info = [r.tests ? `${r.tests.passed}/${r.tests.total}` : null, compact(r.total_tokens), dur(r.elapsed_s)].filter(Boolean).join(' · ');
@@ -2397,7 +2453,7 @@ async function renderCompare(names, profileId) {
           h('span', { style: `color:${colors[i]};margin-right:5px`, text: '★' }),
           h('span', { text: titleOf(j) }),
           h('span', { class: 'sub mono', text: [
-            !sameProfile && j.profile_version ? `v${j.profile_version}` : null,
+            !sameProfile && j.profile_version ? (j.profile_harness ? j.profile_version : `v${j.profile_version}`) : null,
             modelsAcrossJobs.size > 1 ? j.model : null,
             j.authoritative ? '权威' : null,
             i === 0 ? '基准' : i === candIdx ? '候选' : `版本 ${i + 1}`,
@@ -2431,6 +2487,7 @@ function modelKey(m) { return String(m || '').toLowerCase().replace(/^.*\//, '')
 function boardModels(board) {
   return board.model_filter ? [...new Set(board.entries.map((e) => e.model))] : [];
 }
+function versionLabel(x) { return x.harness?.label || x.metacodes?.label; }
 function ourEntryLabel(j) { return j.profile_name || `metacodes · ${j.model || j.name}`; }
 function ourEntryHref(j) { return j.profile ? profileHref({ id: j.profile }) : '#/job/' + encodeURIComponent(j.name); }
 function boardRows(board, model) {

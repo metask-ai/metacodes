@@ -1,0 +1,224 @@
+const std = @import("std");
+const root = @import("../build.zig");
+
+const addRecordedTest = root.addRecordedTest;
+const addTestRunArtifact = root.addTestRunArtifact;
+const packageIndex = root.packageIndex;
+const packageModules = root.packageModules;
+
+pub const Inputs = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    units_test_step: *std.Build.Step,
+    cli_test_step: *std.Build.Step,
+};
+
+pub const Outputs = struct {
+    io_threaded_test_cmd: *std.Build.Step.Run,
+    thread_stack_test_cmd: *std.Build.Step.Run,
+    terminal_io_test_cmd: *std.Build.Step.Run,
+    scrollback_test_cmd: *std.Build.Step.Run,
+    builtin_egress_test_cmd: *std.Build.Step.Run,
+    http_answer_test_cmd: *std.Build.Step.Run,
+    keep_server_open_test_cmd: *std.Build.Step.Run,
+    model_name_test_cmd: *std.Build.Step.Run,
+    test_ids_check_cmd: *std.Build.Step.Run,
+};
+
+pub fn add(b: *std.Build, inputs: Inputs) Outputs {
+    const target = inputs.target;
+    const optimize = inputs.optimize;
+    const units_test_step = inputs.units_test_step;
+    const cli_test_step = inputs.cli_test_step;
+    // Every std.Io.Threaded goes through platform.signal.threadedIo (SIGPIPE
+    // must stay ignored; see packages/base/src/platform/signal.zig).
+    const io_threaded_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_io_threaded_discipline",
+        "-v",
+    });
+    const io_threaded_test_step = b.step("test:io-threaded", "Test that std.Io.Threaded is created only through platform.signal.threadedIo");
+    io_threaded_test_step.dependOn(&io_threaded_test_cmd.step);
+    units_test_step.dependOn(&io_threaded_test_cmd.step);
+    // Production threads state their stack through platform.thread.spawn: std's
+    // 16 MiB default is a 16 MiB commit per thread on Windows (#503).
+    const thread_stack_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_thread_stack_discipline",
+        "-v",
+    });
+    const thread_stack_test_step = b.step("test:thread-stack", "Test that production threads spawn through platform.thread.spawn with a stated stack");
+    thread_stack_test_step.dependOn(&thread_stack_test_cmd.step);
+    units_test_step.dependOn(&thread_stack_test_cmd.step);
+    // The REPL's SIGWINCH handler has no SA_RESTART: its terminal reads retry
+    // EINTR and its terminal writes go through pfs.writeAll (#340).
+    const terminal_io_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_terminal_io_discipline",
+        "-v",
+    });
+    const terminal_io_test_step = b.step("test:terminal-io", "Test that REPL terminal reads retry EINTR and writes go through pfs.writeAll");
+    terminal_io_test_step.dependOn(&terminal_io_test_cmd.step);
+    units_test_step.dependOn(&terminal_io_test_cmd.step);
+    // Only the Renderer writes past the inline viewport: no ED 1/2/3 outside
+    // RenderRegion.resetScreen, no cursor save/restore, no direct terminal
+    // write outside the listed functions (doc/TUI_VIEWPORT_OWNERSHIP.md).
+    const scrollback_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_scrollback_discipline",
+        "-v",
+    });
+    const scrollback_test_step = b.step("test:scrollback", "Test that only the TUI Renderer erases the screen and writes the scrollback");
+    scrollback_test_step.dependOn(&scrollback_test_cmd.step);
+    units_test_step.dependOn(&scrollback_test_cmd.step);
+    // No built-in destination that is on by default is cleartext to a public
+    // host (#474): the product's `http://` literals name loopback only, except
+    // the Jev default no host takes, and the CLI's decision stays off.
+    const builtin_egress_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_builtin_egress_discipline",
+        "-v",
+    });
+    const builtin_egress_test_step = b.step("test:builtin-egress", "Test that no default-on built-in destination is cleartext to a public host");
+    builtin_egress_test_step.dependOn(&builtin_egress_test_cmd.step);
+    units_test_step.dependOn(&builtin_egress_test_cmd.step);
+    const http_answer_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_http_answer_discipline",
+        "-v",
+    });
+    const http_answer_test_step = b.step("test:http-answer", "Test that every HTTP response head and body in src is read through api/http_connection");
+    http_answer_test_step.dependOn(&http_answer_test_cmd.step);
+    units_test_step.dependOn(&http_answer_test_cmd.step);
+    const keep_server_open_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_keep_server_open_discipline",
+        "-v",
+    });
+    const keep_server_open_test_step = b.step("test:keep-server-open", "Test that every request in src that closes its own connection asks the server to keep it open");
+    keep_server_open_test_step.dependOn(&keep_server_open_test_cmd.step);
+    units_test_step.dependOn(&keep_server_open_test_cmd.step);
+    const model_name_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/model_name_sources.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    model_name_test_mod.addImport("metacodes-base", packageModules(b, false)[packageIndex("base")]);
+    const model_name_test_cmd = addTestRunArtifact(b, addRecordedTest(b, .{
+        .name = "model-name-sources",
+        .root_module = model_name_test_mod,
+    }));
+    model_name_test_cmd.setCwd(b.path("."));
+    const model_name_test_step = b.step("test:model-name", "Test that model routing sources match model names through api/model_name");
+    model_name_test_step.dependOn(&model_name_test_cmd.step);
+    units_test_step.dependOn(&model_name_test_cmd.step);
+    const gate_manifest_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_gate_manifest",
+        "-v",
+    });
+    const gate_manifest_test_step = b.step("test:gate-manifest", "Test the AGENTS.md and CI gate manifest");
+    gate_manifest_test_step.dependOn(&gate_manifest_test_cmd.step);
+    units_test_step.dependOn(&gate_manifest_test_cmd.step);
+    const test_id_fixture = addRecordedTest(b, .{
+        .name = "test-id-fixture",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("scripts/test_id_fixture.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const test_id_fixture_run = addTestRunArtifact(b, test_id_fixture);
+    const test_id_fixture_records = test_id_fixture_run.addPrefixedOutputDirectoryArg("--test-ids-dir=", "test-ids");
+    const test_id_fixture_check = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "scripts/test_ids.py",
+        "collect",
+        "--raw",
+    });
+    test_id_fixture_check.addDirectoryArg(test_id_fixture_records);
+    test_id_fixture_check.expectStdOutEqual(
+        "zig:<unnamed>\tscripts.test_id_fixture\tpass\t1\n" ++
+            "zig:passes\tscripts.test_id_fixture\tpass\t1\n" ++
+            "zig:skips\tscripts.test_id_fixture\tskip\t1\n",
+    );
+    units_test_step.dependOn(&test_id_fixture_check.step);
+    const test_ids_check_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "scripts/test_ids.py",
+        "check",
+    });
+    const test_ids_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_test_ids",
+        "-v",
+    });
+    const test_ids_test_step = b.step("test:test-ids", "Test the executed-test ID lists and their base comparison");
+    test_ids_test_step.dependOn(&test_ids_test_cmd.step);
+    test_ids_test_step.dependOn(&test_id_fixture_check.step);
+    units_test_step.dependOn(&test_ids_test_cmd.step);
+    const ci_evidence_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_ci_evidence",
+        "-v",
+    });
+    const ci_evidence_test_step = b.step("test:ci-evidence", "Test CI evidence");
+    ci_evidence_test_step.dependOn(&ci_evidence_test_cmd.step);
+    units_test_step.dependOn(&ci_evidence_test_cmd.step);
+    const release_cut_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_release_cut",
+        "-v",
+    });
+    const release_cut_test_step = b.step("test:release-cut", "Test the release cut / reopen rules and the version-state gate");
+    release_cut_test_step.dependOn(&release_cut_test_cmd.step);
+    units_test_step.dependOn(&release_cut_test_cmd.step);
+    // The rule-control sensors read source text, so moving the code a sensor
+    // reads turns its rule red without failing any product test. Only the
+    // dispatch-only rule-control workflow ran them, and three drifted
+    // unnoticed. The suite observes every rule on the checked-in tree, which
+    // fails the drift in the change that causes it; the Lean decision and
+    // replayed feedback stay in `rule-check`.
+    const rule_control_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_rule_control",
+        "-v",
+    });
+    const rule_control_test_step = b.step("test:rule-control", "Test the rule-control sensors on fixtures and on the checked-in tree");
+    rule_control_test_step.dependOn(&rule_control_test_cmd.step);
+    cli_test_step.dependOn(&rule_control_test_cmd.step);
+    return .{
+        .io_threaded_test_cmd = io_threaded_test_cmd,
+        .thread_stack_test_cmd = thread_stack_test_cmd,
+        .terminal_io_test_cmd = terminal_io_test_cmd,
+        .scrollback_test_cmd = scrollback_test_cmd,
+        .builtin_egress_test_cmd = builtin_egress_test_cmd,
+        .http_answer_test_cmd = http_answer_test_cmd,
+        .keep_server_open_test_cmd = keep_server_open_test_cmd,
+        .model_name_test_cmd = model_name_test_cmd,
+        .test_ids_check_cmd = test_ids_check_cmd,
+    };
+}

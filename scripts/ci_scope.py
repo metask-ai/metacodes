@@ -48,6 +48,12 @@ Scopes, narrowest first:
   product, TTY and the contract snapshots still run. A test kept inside a
   product package's directory (`apps/cli/tests/`, in the `tests` package of
   layers.zon) is that package's change: its `test:<package>` runs it.
+- `ci`: every changed path is one of the above or a CI file whose affected
+  jobs are known: `.github/workflows/ci.yml` (the gate legs whose steps
+  changed, the TTY or SDK jobs), `scripts/ci_scope.py` (the checks leg and
+  a replay of main's last 100 merges, `replay=true`) or a `build/*.zig`
+  domain in BUILD_DOMAINS. The rest of the change selects as above, and
+  what the CI files affect runs as well.
 - `full`: anything else, every manual run, an empty diff, a `migration`
   pull request (its test IDs are compared on a complete run), a package with
   a baseline entry or without its test step anywhere in the affected set,
@@ -59,7 +65,8 @@ request (the merge commit's base) and the group's `base_sha` in a merge
 queue. It writes scope, suites, tty, units, product, packages,
 package_tests, script_tests, skip_tests (the component and integration
 test files the change cannot reach, doc/CI_DESIGN.md §2 "Tests by
-dependency"), complete, doc_references, release_docs and reason outputs. It always exits 0: a doubt is the full scope, never a red
+dependency"), complete, replay, doc_references, release_docs and reason
+outputs. It always exits 0: a doubt is the full scope, never a red
 job. `--event local --run` (`zig build test:affected`) applies the same
 decision to the working tree against origin/main and runs what it selects;
 `merged` reports the scope each merged pull request's CI run recorded
@@ -69,6 +76,7 @@ decision for commits already on main, to measure the rules. Python 3.9, stdlib o
 from __future__ import annotations
 
 import argparse
+import difflib
 import html
 import json
 import os
@@ -79,7 +87,7 @@ import tempfile
 from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 import zig_closure
 
@@ -103,6 +111,40 @@ EVAL_PREFIXES = ("scripts/eval/", "evals/")
 LAYERS = "layers.zon"
 LAYER_BASELINE = "layer_baseline.zon"
 BUILD = "build.zig"
+BUILD_DIR = "build/"
+CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
+CI_SCOPE_SCRIPT = "scripts/ci_scope.py"
+CI_SCOPE_TESTS = "scripts.tests.test_ci_scope"
+GATE_LEGS = ("checks", "units", "integration", "product", "release")
+BUILD_DOMAINS = {
+    "build/agentcore.zig": ("checks", "units", "release", "sdk"),
+    "build/checks.zig": ("checks", "units"),
+    "build/docs.zig": ("checks", "units"),
+    "build/eval.zig": ("checks", "product"),
+    "build/release.zig": ("checks", "units", "release"),
+}
+GATE_JOBS = ("gates-linux", "gates-macos", "gates-macos-vm", "windows-gates", "windows-gates-vm")
+JOB_LEGS = {
+    "gates-macos-watch": GATE_LEGS,
+    "windows-gates-watch": GATE_LEGS,
+    "gates-linux-result": GATE_LEGS,
+    "gates-macos-result": GATE_LEGS,
+    "gates-windows-result": GATE_LEGS,
+    "tty-linux": ("tty",),
+    "tty-windows": ("tty",),
+    "tty-linux-result": ("tty",),
+    "tty-windows-result": ("tty",),
+    "sdk-bindings": ("sdk",),
+    "merged-scopes": (),
+}
+WORKFLOW_JOB = re.compile(r"^  ([A-Za-z0-9_-]+):$")
+JOB_STEPS = re.compile(r"^    steps:(?: &[A-Za-z0-9_-]+)?$")
+ANCHOR = re.compile(r"&([A-Za-z0-9_-]+)\s*$")
+STEP_CONDITION = re.compile(r"^(?:        |      - )if:(.*)$")
+MATRIX_ROW = re.compile(r"^          (- |  )([A-Za-z_][\w-]*): (.+)$")
+SCOPE_ENV = re.compile(r"^      ([A-Z_][A-Z0-9_]*): \$\{\{ needs\.scope\.outputs\.([a-z_]+) \}\}$")
+STEP_NAME = re.compile(r"^(?:      - |        )name: (.+)$")
+CONDITION_TOKEN = re.compile(r"\s*(&&|\|\||==|!=|<=|>=|[!()<>]|'[^']*'|[A-Za-z_][\w.-]*(?:\([^()]*\))?|\d+)")
 SCRIPT_TESTS = "scripts/tests/"
 TTY_TESTS = "tests/tty/"
 TTY_DOMAINS = "tests/tty/domains.json"
@@ -154,6 +196,7 @@ TEST_ENVIRONMENT = {"METACODES_TEST_CLI_BIN": TTY_BINARY}
 SKIP_FILES_ENV = "METACODES_TEST_SKIP_FILES"
 UNRELATED_TO_SUITES = ("docs", "script-test", "tty-test")
 OTHER_SUITE_INPUTS = ("tests/tty/", "tests/contract/", "tests/test_ids/")
+SCOPE_CHECK_FAILED = "full scope: the scope check failed"
 SHOWN = 5
 
 
@@ -191,6 +234,301 @@ def bench_needs_smoke(status: str, path: str) -> bool:
 
 def is_eval(path: str) -> bool:
     return path.startswith(EVAL_PREFIXES)
+
+
+def is_ci(path: str) -> bool:
+    return path in (CI_WORKFLOW_PATH, CI_SCOPE_SCRIPT) or path in BUILD_DOMAINS
+
+
+def _significant_lines(text: str) -> List[str]:
+    return [line.rstrip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+def workflow_jobs(text: str) -> Optional[Dict[str, Tuple[str, ...]]]:
+    lines = _significant_lines(text)
+    if lines.count("jobs:") != 1:
+        return None
+    start = lines.index("jobs:")
+    jobs: Dict[str, List[str]] = {"": lines[:start]}
+    name = None
+    for line in lines[start + 1:]:
+        match = WORKFLOW_JOB.match(line)
+        if match:
+            name = match.group(1)
+            if name in jobs:
+                return None
+            jobs[name] = []
+        elif name is None or not line.startswith("    "):
+            return None
+        else:
+            jobs[name].append(line)
+    return {job: tuple(body) for job, body in jobs.items()}
+
+
+def job_steps(lines: Sequence[str]) -> Optional[Tuple[Tuple[str, ...], List[Tuple[str, ...]]]]:
+    found = [index for index, line in enumerate(lines) if JOB_STEPS.match(line)]
+    if len(found) != 1:
+        return None
+    at = found[0]
+    steps: List[List[str]] = []
+    for line in lines[at + 1:]:
+        if line.startswith("      - "):
+            steps.append([line])
+        elif line.startswith("        ") and steps:
+            steps[-1].append(line)
+        else:
+            return None
+    return tuple(lines[:at]), [tuple(step) for step in steps]
+
+
+def condition_tokens(condition: str) -> Optional[Tuple[str, ...]]:
+    text = condition.strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2]
+    tokens, at = [], 0
+    while text[at:].strip():
+        match = CONDITION_TOKEN.match(text, at)
+        if not match:
+            return None
+        tokens.append(match.group(1))
+        at = match.end()
+    return tuple(tokens) or None
+
+
+Value = Optional[object]
+
+
+def condition_value(tokens: Sequence[str], matrix: Callable[[str], Value], env: Callable[[str], Value]) -> Optional[bool]:
+    position = 0
+
+    def peek() -> Optional[str]:
+        return tokens[position] if position < len(tokens) else None
+
+    def take() -> str:
+        nonlocal position
+        position += 1
+        return tokens[position - 1]
+
+    def truth(value: Value) -> Optional[bool]:
+        return None if value is None else bool(value)
+
+    def either() -> Optional[bool]:
+        value = both()
+        while peek() == "||":
+            take()
+            right = both()
+            value = True if value is True or right is True else (False if value is False and right is False else None)
+        return value
+
+    def both() -> Optional[bool]:
+        value = negated()
+        while peek() == "&&":
+            take()
+            right = negated()
+            value = False if value is False or right is False else (True if value is True and right is True else None)
+        return value
+
+    def negated() -> Optional[bool]:
+        if peek() == "!":
+            take()
+            value = negated()
+            return None if value is None else not value
+        return primary()
+
+    def operand(token: str) -> Value:
+        if token in ("&&", "||", ")", "==", "!=", "<", ">", "<=", ">=", "!"):
+            raise ValueError(f"unexpected {token!r} in condition")
+        if token.startswith("'"):
+            return token[1:-1]
+        if token.startswith("matrix."):
+            return matrix(token[len("matrix."):])
+        if token.startswith("env."):
+            return env(token[len("env."):])
+        return None
+
+    def primary() -> Optional[bool]:
+        token = take()
+        if token == "(":
+            value = either()
+            if take() != ")":
+                raise ValueError("unbalanced condition")
+            return value
+        left = operand(token)
+        if peek() in ("==", "!=", "<", ">", "<=", ">="):
+            relation, right = take(), operand(take())
+            if relation not in ("==", "!=") or left is None or right is None or type(left) is not type(right):
+                return None
+            return (left == right) == (relation == "==")
+        return truth(left)
+
+    try:
+        value = either()
+    except (IndexError, ValueError):
+        return None
+    return value if position == len(tokens) else None
+
+
+def gate_flag(leg: Optional[str]) -> Callable[[str], Value]:
+    return lambda key: (key == leg) if key in GATE_LEGS else None
+
+
+def step_condition(step: Sequence[str]) -> Optional[Tuple[str, ...]]:
+    conditions = [match.group(1) for match in map(STEP_CONDITION.match, step) if match]
+    return condition_tokens(conditions[0]) if len(conditions) == 1 else None
+
+
+def step_legs(step: Sequence[str]) -> FrozenSet[str]:
+    tokens = step_condition(step)
+    if tokens is None:
+        return frozenset(GATE_LEGS)
+    return frozenset(leg for leg in GATE_LEGS if condition_value(tokens, gate_flag(leg), lambda name: None) is not False)
+
+
+MatrixRow = Tuple[Tuple[str, object], ...]
+
+
+def matrix_rows(header: Sequence[str]) -> Tuple[MatrixRow, ...]:
+    if "        include:" not in header:
+        return ((),)
+    rows: List[Dict[str, object]] = []
+    for line in header[list(header).index("        include:") + 1:]:
+        row = MATRIX_ROW.match(line)
+        if not row:
+            break
+        if row.group(1) == "- ":
+            rows.append({})
+        if not rows:
+            return ((),)
+        value = row.group(3).strip().strip("'\"")
+        rows[-1][row.group(2)] = {"true": True, "false": False}.get(value, value)
+    return tuple(tuple(sorted(row.items())) for row in rows) or ((),)
+
+
+def scope_env(header: Sequence[str]) -> Tuple[Tuple[str, str], ...]:
+    return tuple(match.groups() for match in map(SCOPE_ENV.match, header) if match)
+
+
+@dataclass(frozen=True)
+class StepRun:
+    name: str
+    condition: Tuple[str, ...]
+    rows: Tuple[MatrixRow, ...]
+    env: Tuple[Tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class Requirement:
+    legs: FrozenSet[str]
+    steps: Tuple[StepRun, ...] = ()
+
+
+def changed_steps(before: Sequence[str], after: Sequence[str]) -> Optional[Tuple[FrozenSet[str], List[Tuple[str, ...]]]]:
+    old, new = job_steps(before), job_steps(after)
+    if old is None or new is None or old[0] != new[0]:
+        return None
+    legs: set = set()
+    added: List[Tuple[str, ...]] = []
+    matcher = difflib.SequenceMatcher(a=old[1], b=new[1], autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag != "equal":
+            for step in old[1][i1:i2] + new[1][j1:j2]:
+                legs |= step_legs(step)
+            added.extend(new[1][j1:j2])
+    return frozenset(legs), added
+
+
+def gate_job_legs(before: Sequence[str], after: Sequence[str]) -> FrozenSet[str]:
+    found = changed_steps(before, after)
+    return frozenset(GATE_LEGS) if found is None else found[0]
+
+
+def workflow_requirement(before: str, after: str) -> Optional[Requirement]:
+    old, new = workflow_jobs(before), workflow_jobs(after)
+    if old is None or new is None or set(old) != set(new):
+        return None
+    changed = {job for job in old if old[job] != new[job]}
+    anchors = {match.group(1) for job in changed for line in old[job] + new[job] for match in [ANCHOR.search(line)] if match}
+    aliasing = {job for job in old for anchor in anchors if any(f"*{anchor}" in line for line in old[job])} - changed
+    legs: set = set()
+    steps: List[StepRun] = []
+    for job in sorted(changed | aliasing):
+        if job in GATE_JOBS and job in changed:
+            found = changed_steps(old[job], new[job])
+            if found is None:
+                legs |= set(GATE_LEGS)
+                continue
+            legs |= found[0]
+            owned = [match.group(1) for line in new[job] for match in [ANCHOR.search(line)] if match]
+            users = [job] + sorted(user for user in old if user != job and any(
+                f"steps: *{anchor}" == line.strip() for anchor in owned for line in new[user]))
+            for user in users:
+                header = job_header(new[user])
+                for step in found[1]:
+                    condition = step_condition(step)
+                    if condition is not None:
+                        steps.append(StepRun(step_name(step), condition, matrix_rows(header), scope_env(header)))
+        elif job in GATE_JOBS:
+            continue
+        elif job in JOB_LEGS:
+            legs |= set(JOB_LEGS[job])
+        else:
+            return None
+    return Requirement(frozenset(legs), tuple(steps))
+
+
+def workflow_legs(before: str, after: str) -> Optional[FrozenSet[str]]:
+    found = workflow_requirement(before, after)
+    return None if found is None else found.legs
+
+
+def job_header(lines: Sequence[str]) -> Tuple[str, ...]:
+    found = [index for index, line in enumerate(lines) if line.startswith("    steps:")]
+    return tuple(lines[:found[0]]) if found else tuple(lines)
+
+
+def step_name(step: Sequence[str]) -> str:
+    for line in step:
+        match = STEP_NAME.match(line)
+        if match:
+            return match.group(1).strip()
+    return step[0].strip()
+
+
+def ci_requirement(changes: Sequence["Change"], before: Callable[[str], str],
+                   after: Callable[[str], str]) -> Optional[Requirement]:
+    legs = set()
+    steps: List[StepRun] = []
+    for status, path in changes:
+        if not is_ci(path):
+            continue
+        if status != "M" and not (status == "A" and path in BUILD_DOMAINS):
+            return None
+        legs.add("checks")
+        if path == CI_SCOPE_SCRIPT:
+            legs.add("replay")
+        elif path in BUILD_DOMAINS:
+            legs.update(BUILD_DOMAINS[path])
+        else:
+            found = workflow_requirement(before(path), after(path))
+            if found is None:
+                return None
+            legs.update(found.legs)
+            steps.extend(found.steps)
+    return Requirement(frozenset(legs), tuple(steps))
+
+
+def skipped_step(requirement: Requirement, chosen: Dict[str, str], full: Dict[str, str]) -> Optional[str]:
+    for step in requirement.steps:
+        for row in step.rows:
+            values = dict(row)
+
+            def runs(outputs: Dict[str, str]) -> Optional[bool]:
+                env = {name: outputs.get(output) for name, output in step.env}
+                return condition_value(step.condition,
+                                       lambda key: values.get(key, False if key in GATE_LEGS else None), env.get)
+            if runs(full) is not False and runs(chosen) is False:
+                return step.name
+    return None
 
 
 def _shown(paths: Sequence[str]) -> str:
@@ -246,8 +584,6 @@ def _zon_value(tokens: List[str], index: int):
 
 @dataclass(frozen=True)
 class Layout:
-    """layers.zon's packages, the layer_baseline.zon entries charged to each,
-    and the `test:*` steps build.zig declares."""
     order: Tuple[str, ...]
     paths: Tuple[Tuple[str, str], ...]
     dependencies: Dict[str, Tuple[str, ...]]
@@ -302,10 +638,10 @@ class Layout:
         return replace(self, violations={}, test_steps=frozenset(f"test:{package}" for package in self.products))
 
 
-def load_layout(read: Callable[[str], str]) -> Layout:
+def load_layout(read: Callable[[str], str], build_parts: Sequence[str] = ()) -> Layout:
     manifest = parse_zon(read(LAYERS))
     baseline = parse_zon(read(LAYER_BASELINE)) or {}
-    build = read(BUILD)
+    build = "".join(read(path) for path in (BUILD, *build_parts))
     packages = manifest["packages"]
     layout = Layout(
         order=tuple(package["name"] for package in packages),
@@ -335,7 +671,7 @@ def load_layout(read: Callable[[str], str]) -> Layout:
 
 def path_kind(path: str, layout: Optional[Layout], release_sources: Sequence[str] = RELEASE_DOCS,
               document_protocol: bool = False) -> str:
-    """docs, bench, eval, script-test, tty-test, suite-test, package or full."""
+    """docs, bench, eval, script-test, ci, tty-test, suite-test, package or full."""
     if is_docs(path, release_sources) or (path == PROTOCOL and document_protocol):
         return "docs"
     if is_bench(path):
@@ -345,6 +681,8 @@ def path_kind(path: str, layout: Optional[Layout], release_sources: Sequence[str
     if path.startswith(SCRIPT_TESTS):
         name = path[len(SCRIPT_TESTS):]
         return "script-test" if "/" not in name and name.startswith("test_") and name.endswith(".py") else "full"
+    if is_ci(path):
+        return "ci"
     if layout is None:
         return "full"
     if layout.package(path) is not None:
@@ -357,12 +695,25 @@ def path_kind(path: str, layout: Optional[Layout], release_sources: Sequence[str
 def classify(paths: Sequence[str], deleted: Sequence[str] = (), *,
              document_protocol: bool = False,
              release_sources: Sequence[str] = RELEASE_DOCS,
-             layout: Optional[Layout] = None) -> Tuple[str, str]:
+             layout: Optional[Layout] = None,
+             requirement: Optional[Requirement] = None) -> Tuple[str, str]:
     """(scope, reason) for the changed `paths`, of which `deleted` were
-    removed or changed type (a rename is a removal plus an addition)."""
+    removed or changed type (a rename is a removal plus an addition), and
+    `requirement` is what the changed CI files must run (ci_requirement)."""
     if not paths:
         return "full", "full scope: the change has no paths"
     kinds = {path: path_kind(path, layout, release_sources, document_protocol) for path in paths}
+    ci_paths = [path for path in paths if kinds[path] == "ci"]
+    if ci_paths:
+        if requirement is None:
+            return "full", f"full scope: the CI jobs {_shown(ci_paths)} affects are not known"
+        rest = [path for path in paths if kinds[path] != "ci"]
+        runs = f"ci scope: {_shown(ci_paths)} changed; {', '.join(sorted(requirement.legs))} run"
+        if not rest:
+            return "ci", runs
+        scope, reason = classify(rest, [path for path in deleted if path in rest], document_protocol=document_protocol,
+                                 release_sources=release_sources, layout=layout)
+        return (scope, reason) if scope == "full" else ("ci", f"{runs}; the rest is the {reason}")
     if all(kind == "docs" for kind in kinds.values()):
         return "docs", f"docs scope: only documents or their protocol paths changed ({_shown(paths)}); references and release documents are checked independently"
     outside_bench = [path for path in paths if kinds[path] not in ("docs", "bench")]
@@ -526,6 +877,7 @@ class Selection:
     offline_eval: bool = True
     bench_tests: bool = False
     bench_smoke: bool = False
+    replay: bool = False
 
     @property
     def complete(self) -> bool:
@@ -604,10 +956,42 @@ def _resolve_tty(
     return True, ()
 
 
+def with_requirement(chosen: Selection, requirement: FrozenSet[str]) -> Selection:
+    units = bool(requirement & {"units", "integration"})
+    product = "product" in requirement
+    merged = replace(
+        chosen,
+        suites=chosen.suites or bool(requirement & set(GATE_LEGS)),
+        units=chosen.units or units,
+        integration=chosen.integration or units,
+        package_tests=() if units else chosen.package_tests,
+        skip_tests=() if units else chosen.skip_tests,
+        product=chosen.product or product,
+        offline_eval=chosen.offline_eval or product,
+        release=chosen.release or "release" in requirement,
+        sdk=chosen.sdk or "sdk" in requirement,
+        tty=chosen.tty or "tty" in requirement,
+        tty_domains=() if "tty" in requirement else chosen.tty_domains,
+        replay="replay" in requirement,
+    )
+    return replace(merged, script_tests=()) if merged.complete else merged
+
+
 def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout] = None,
            release_sources: Sequence[str] = RELEASE_DOCS,
            tty_domains: Optional[TtyDomains] = None,
+           requirement: Optional[Requirement] = None,
            graph: Optional[SuiteGraph] = None) -> Selection:
+    if scope == "ci" and requirement is not None:
+        rest = [(status, path) for status, path in changes if not is_ci(path)]
+        if not rest:
+            return with_requirement(select("docs"), requirement.legs)
+        rest_scope, _ = classify([path for _, path in rest], [path for status, path in rest if status == "D"],
+                                 release_sources=release_sources, layout=layout)
+        if rest_scope == "bench" and requirement.legs & set(GATE_LEGS):
+            rest_scope = "eval"
+        return with_requirement(select(rest_scope, rest, layout, release_sources, tty_domains, graph=graph),
+                                requirement.legs)
     if scope == "docs":
         return Selection(suites=False, tty=False, sdk=False, units=False,
                          integration=False, product=False, release=False, offline_eval=False)
@@ -660,6 +1044,25 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
 
 
 Change = Tuple[str, str]  # (git status letter, path)
+
+
+def scope_outputs(scope: str, selection: Selection, doc_references: bool = True, release_docs: bool = True,
+                  reason: str = "") -> Dict[str, str]:
+    def flag(value: bool) -> str:
+        return "true" if value else "false"
+
+    return {
+        "scope": scope, "suites": flag(selection.suites), "tty": flag(selection.tty),
+        "tty_domains": ",".join(selection.tty_domains), "sdk": flag(selection.sdk),
+        "units": flag(selection.units), "integration": flag(selection.integration),
+        "product": flag(selection.product), "release": flag(selection.release),
+        "offline_eval": flag(selection.offline_eval), "bench_tests": flag(selection.bench_tests),
+        "bench_smoke": flag(selection.bench_smoke), "replay": flag(selection.replay),
+        "packages": ",".join(selection.packages), "package_tests": " ".join(selection.package_tests),
+        "script_tests": " ".join(selection.script_tests), "complete": flag(selection.complete),
+        "skip_tests": ",".join(selection.skip_tests),
+        "reason": reason, "doc_references": flag(doc_references), "release_docs": flag(release_docs),
+    }
 
 
 @dataclass(frozen=True)
@@ -731,6 +1134,13 @@ def changed_paths(root: Path, base: str, candidate: Optional[str]) -> Tuple[Chan
     return tuple(found)
 
 
+def build_parts(root: Path, rev: Optional[str]) -> Tuple[str, ...]:
+    if rev is None:
+        return tuple(sorted(path.relative_to(root).as_posix() for path in (root / BUILD_DIR).glob("*.zig")))
+    listed = git_bytes(root, "ls-tree", "--name-only", "-z", rev, "--", BUILD_DIR).decode("utf-8").split("\0")
+    return tuple(sorted(path for path in listed if path.endswith(".zig")))
+
+
 def tree_reader(root: Path, rev: Optional[str]) -> Callable[[str], str]:
     if rev is None:
         return lambda path: (root / path).read_text(encoding="utf-8")
@@ -746,6 +1156,7 @@ def decide(
     release_sources: Sequence[str] = RELEASE_DOCS,
     layout: Optional[Callable[[], Layout]] = None,
     labels: Sequence[str] = (),
+    requirement: Optional[Callable[[Sequence[Change]], Optional[Requirement]]] = None,
 ) -> Tuple[str, str]:
     if event not in DIFF_EVENTS:
         return "full", f"full scope: {event or 'unknown'} run"
@@ -764,14 +1175,21 @@ def decide(
                              and all(path == PROTOCOL or is_docs(path, release_sources) for path in paths)
                              and protocol_change(base, candidate))
         needs_layout = layout is not None and any(
-            not (is_docs(path, release_sources) or is_bench(path) or is_eval(path)) for path in paths
+            not (is_docs(path, release_sources) or is_bench(path) or is_eval(path) or is_ci(path)) for path in paths
         )
+        needed = requirement(found) if requirement is not None and any(is_ci(path) for path in paths) else None
+        loaded = layout() if needs_layout else None
         scope, reason = classify(paths, [path for status, path in found if status == "D"],
                                  document_protocol=document_protocol, release_sources=release_sources,
-                                 layout=layout() if needs_layout else None)
+                                 layout=loaded, requirement=needed)
+        if scope == "ci" and needed is not None:
+            chosen = select(scope, found, loaded, release_sources, requirement=needed)
+            skipped = skipped_step(needed, scope_outputs(scope, chosen), scope_outputs("full", select("full")))
+            if skipped is not None:
+                return "full", f"full scope: the ci scope would skip the changed step {skipped!r}, which a full run can run"
         return scope, reason
     except Exception as exc:  # any doubt is the full scope, never a red job
-        return "full", f"full scope: the scope check failed: {exc}"
+        return "full", f"{SCOPE_CHECK_FAILED}: {exc}"
 
 
 def write_summary(destination: str, event: str, base: str, candidate: str,
@@ -779,7 +1197,8 @@ def write_summary(destination: str, event: str, base: str, candidate: str,
                   selection: Optional[Selection] = None,
                   doc_references: bool = True, release_docs: bool = True,
                   release_sources: Sequence[str] = RELEASE_DOCS,
-                  layout: Optional[Layout] = None) -> None:
+                  layout: Optional[Layout] = None,
+                  requirement: Optional[Requirement] = None) -> None:
     """Explain the decision without treating Git paths as Markdown or HTML."""
     def cell(value: str) -> str:
         escaped = html.escape(" ".join(value.split()), quote=True)
@@ -811,12 +1230,13 @@ def write_summary(destination: str, event: str, base: str, candidate: str,
              f"| Changed script suites | {cell(' '.join(chosen.script_tests)) or 'None'} |",
              f"| Component and integration test files the change cannot reach (skipped) | {len(chosen.skip_tests)} |",
              f"| TTY | {tty_label} |",
-             f"| SDK bindings | {run(chosen.sdk)} |"]
+             f"| SDK bindings | {run(chosen.sdk)} |",
+             f"| Change scope replay | {run(chosen.replay)} |"]
     lines.extend(["", "| Status | Changed path | Path scope |", "|---|---|---|"])
     for status, path in changes[:200]:
         path_scope, _ = classify([path], [path] if status not in ("A", "M") else [],
                                  document_protocol=path == PROTOCOL and scope == "docs",
-                                 release_sources=release_sources, layout=layout)
+                                 release_sources=release_sources, layout=layout, requirement=requirement)
         lines.append(f"| {cell(status)} | {cell(path)} | {path_scope} |")
     if len(changes) > 200:
         lines.extend(["", f"Showing 200 of {len(changes)} changed paths; the decision uses all paths."])
@@ -844,6 +1264,7 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
         return commands
     if not selection.suites:
         return []
+    scripts = tuple(scripts) + ((CI_SCOPE_TESTS,) if selection.replay and CI_SCOPE_TESTS not in scripts else ())
     unittest = [[sys.executable, "-m", "unittest", *scripts]] if scripts else []
     if scope in ("full", "eval"):
         return [[zig, "build", "test"], *unittest]
@@ -888,12 +1309,13 @@ def run_local(root: Path, scope: str, selection: Selection, zig: str, scripts: S
 SUBJECT_PR = re.compile(r"\(#(\d+)\)\s*$")
 
 
-def _replay_decision(root: Path, commit: str, rules: Optional[str], cleared: bool,
-                     release_sources: Sequence[str]) -> Tuple[str, str, List[Change], Callable[[], Layout]]:
+def _replay_decision(root: Path, commit: str, rules: Optional[str], cleared: bool, release_sources: Sequence[str]
+                     ) -> Tuple[str, str, List[Change], Callable[[], Layout], Optional[Requirement]]:
     read = tree_reader(root, rules or commit)
+    parts = build_parts(root, rules or commit)
 
     def layout() -> Layout:
-        found = load_layout(read)
+        found = load_layout(read, parts)
         return found.cleared() if cleared else found
 
     observed: List[Change] = []
@@ -907,8 +1329,15 @@ def _replay_decision(root: Path, commit: str, rules: Optional[str], cleared: boo
             return json.loads(tree_reader(root, rev)(PROTOCOL))
         return protocol_documents_only(payload(base), payload(candidate or commit), release_sources)
 
-    scope, reason = decide("merge_group", f"{commit}^1", commit, changes, protocol_change, release_sources, layout)
-    return scope, reason, observed, layout
+    needed: List[Optional[Requirement]] = []
+
+    def requirement(found: Sequence[Change]) -> Optional[Requirement]:
+        needed.append(ci_requirement(found, tree_reader(root, f"{commit}^1"), tree_reader(root, commit)))
+        return needed[-1]
+
+    scope, reason = decide("merge_group", f"{commit}^1", commit, changes, protocol_change, release_sources, layout,
+                           requirement=requirement)
+    return scope, reason, observed, layout, needed[-1] if needed else None
 
 
 def replay(root: Path, commits: Sequence[str], rules: Optional[str], cleared: bool,
@@ -920,9 +1349,10 @@ def replay(root: Path, commits: Sequence[str], rules: Optional[str], cleared: bo
     rows = []
     for commit in commits:
         subject = git_bytes(root, "log", "-1", "--format=%s", commit).decode("utf-8").strip()
-        scope, reason, observed, layout = _replay_decision(root, commit, rules, cleared, release_sources)
+        scope, reason, observed, layout, requirement = _replay_decision(root, commit, rules, cleared, release_sources)
         try:
-            packages = select(scope, observed, layout(), release_sources).packages if scope == "packages" else ()
+            packages = (select(scope, observed, layout(), release_sources, requirement=requirement).packages
+                        if scope in ("packages", "ci") else ())
         except Exception:
             packages = ()
         rows.append((commit, subject, scope, packages, " ".join(reason.split())))
@@ -949,15 +1379,16 @@ def suites_run(selection: Selection) -> Tuple[str, ...]:
 
 
 def tests_run(root: Path, commit: str, scope: str, observed: Sequence[Change], layout: Callable[[], Layout],
-              release_sources: Sequence[str], closures: bool, parsed: Dict[str, zig_closure.Parsed]) -> Tuple[int, int, int, int]:
+              requirement: Optional[Requirement], release_sources: Sequence[str], closures: bool,
+              parsed: Dict[str, zig_closure.Parsed]) -> Tuple[int, int, int, int]:
     files, read = tree_sources(root, commit, parsed)
     inventories = {suite: zig_closure.inventory(suite, read(suite)) for suite in SUITE_ROOTS if suite in files}
     tty_domains = read_optional_tty_domains(root, commit)
-    narrowed = scope in ("tests", "packages")
+    narrowed = scope in ("tests", "packages", "ci")
     found = layout() if narrowed else None
     graph = (suite_graph(files, read, found, parsed, optional_reader(root, f"{commit}^1"))
              if closures and narrowed else None)
-    chosen = select(scope, observed, found, release_sources, tty_domains if narrowed else None, graph)
+    chosen = select(scope, observed, found, release_sources, tty_domains if narrowed else None, requirement, graph)
     skipped = set(chosen.skip_tests)
     suite_tests = sum(len([test for test in inventories.get(suite, ()) if test not in skipped])
                       for suite in suites_run(chosen))
@@ -978,8 +1409,8 @@ def replay_tests(root: Path, commits: Sequence[str], rules: Optional[str], closu
     rows = []
     for commit in commits:
         subject = git_bytes(root, "log", "-1", "--format=%s", commit).decode("utf-8").strip()
-        scope, _, observed, layout = _replay_decision(root, commit, rules, False, release_sources)
-        counts = tests_run(root, commit, scope, observed, layout, release_sources, closures, parsed)
+        scope, _, observed, layout, requirement = _replay_decision(root, commit, rules, False, release_sources)
+        counts = tests_run(root, commit, scope, observed, layout, requirement, release_sources, closures, parsed)
         rows.append(ReplayedTests(commit, subject, scope, *counts))
     return rows
 
@@ -1017,7 +1448,7 @@ def replay_report(rows: Sequence[Tuple[str, str, str, Tuple[str, ...], str]], ti
     if not rows:
         return "\n".join(lines + ["No commits in the window.", ""])
     lines.extend(["| Scope | Commits | Share |", "|---|---|---|"])
-    for scope in ("docs", "bench", "eval", "tests", "packages", "full") + tuple(
+    for scope in ("docs", "bench", "eval", "tests", "ci", "packages", "full") + tuple(
             extra for extra in ("fast-path", "unknown") if counts[extra]):
         lines.append(f"| {scope} | {counts[scope]} | {100 * counts[scope] / len(rows):.0f}% |")
     lines.extend(["", "| Commit | PR | Scope | Packages | Reason |", "|---|---|---|---|---|"])
@@ -1127,6 +1558,8 @@ def replay_main(argv: Sequence[str]) -> int:
                         help="also report the component, integration and TTY tests each commit runs")
     parser.add_argument("--without-closures", action="store_true",
                         help="with --tests: as if no import closure narrowed the tests a running suite selects")
+    parser.add_argument("--fail-on-error", action="store_true",
+                        help="exit 1 when the decision failed on a commit, so the rules cannot judge it")
     parser.add_argument("--github-summary", default=os.environ.get("GITHUB_STEP_SUMMARY"))
     parser.add_argument("--repo-root", default=str(ROOT))
     args = parser.parse_args(argv)
@@ -1137,7 +1570,8 @@ def replay_main(argv: Sequence[str]) -> int:
     except Exception:
         release_sources = RELEASE_DOCS
     title = "Change scope of the merged commits" + (" (every package cleared)" if args.assume_cleared else "")
-    report = replay_report(replay(root, commits, args.rules, args.assume_cleared, release_sources), title)
+    rows = replay(root, commits, args.rules, args.assume_cleared, release_sources)
+    report = replay_report(rows, title)
     if args.tests:
         tests_title = "Tests the merged commits run" + (" (without import closures)" if args.without_closures else "")
         report += "\n" + replay_tests_report(
@@ -1146,6 +1580,10 @@ def replay_main(argv: Sequence[str]) -> int:
     if args.github_summary:
         with open(args.github_summary, "a", encoding="utf-8") as handle:
             handle.write(report)
+    failed = [commit[:12] for commit, _, _, _, reason in rows if reason.startswith(SCOPE_CHECK_FAILED)]
+    if args.fail_on_error and failed:
+        print(f"the scope check failed on {', '.join(failed)}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1178,8 +1616,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return observed
 
     def layout() -> Layout:
-        layouts.append(load_layout(tree_reader(root, candidate)))
+        layouts.append(load_layout(tree_reader(root, candidate), build_parts(root, candidate)))
         return layouts[-1]
+
+    needed: List[Optional[Requirement]] = []
 
     base = args.base
     if args.event == "local" and base:
@@ -1195,51 +1635,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return json.loads(tree_reader(root, rev)(PROTOCOL))
             return protocol_documents_only(payload(base), payload(candidate), inputs.release_sources)
 
+        def requirement(found: Sequence[Change]) -> Optional[Requirement]:
+            needed.append(ci_requirement(found, tree_reader(root, base), tree_reader(root, candidate)))
+            return needed[-1]
+
         scope, reason = decide(args.event, base, candidate, changes,
                                protocol_change, inputs.release_sources, layout,
-                               [label for label in args.labels.split(",") if label])
+                               [label for label in args.labels.split(",") if label], requirement)
         doc_references, release_docs = document_checks(scope, observed, inputs)
     except Exception as exc:
         scope, reason = "full", f"full scope: document input attribution failed: {exc}"
         inputs = DocumentInputs(frozenset(RELEASE_DOCS), frozenset())
         doc_references, release_docs = True, True
     graph: Optional[SuiteGraph] = None
-    if scope in ("tests", "packages") and layouts:
+    if scope in ("tests", "packages", "ci") and layouts:
         try:
             graph = suite_graph(*tree_sources(root, candidate), layouts[-1], base_read=optional_reader(root, base))
         except Exception as exc:
             print(f"test closures unavailable, every suite test runs: {exc}", file=sys.stderr)
     try:
-        tty_domains = read_optional_tty_domains(root, candidate) if scope in ("tests", "packages") else None
+        tty_domains = read_optional_tty_domains(root, candidate) if scope in ("tests", "packages", "ci") else None
         selection = select(scope, observed, layouts[-1] if layouts else None, inputs.release_sources, tty_domains,
-                           graph)
+                           needed[-1] if needed else None, graph)
     except Exception as exc:
         scope, reason = "full", f"full scope: the test selection failed: {exc}"
         selection = select(scope)
     reason = " ".join(reason.split())
     print(reason)
 
-    def flag(value: bool) -> str:
-        return "true" if value else "false"
-
     if args.github_output:
+        outputs = scope_outputs(scope, selection, doc_references, release_docs, reason)
         with open(args.github_output, "a", encoding="utf-8") as handle:
-            handle.write(
-                f"scope={scope}\nsuites={flag(selection.suites)}\ntty={flag(selection.tty)}\n"
-                f"tty_domains={','.join(selection.tty_domains)}\n"
-                f"sdk={flag(selection.sdk)}\n"
-                f"units={flag(selection.units)}\nintegration={flag(selection.integration)}\n"
-                f"product={flag(selection.product)}\nrelease={flag(selection.release)}\n"
-                f"offline_eval={flag(selection.offline_eval)}\n"
-                f"bench_tests={flag(selection.bench_tests)}\n"
-                f"bench_smoke={flag(selection.bench_smoke)}\n"
-                f"packages={','.join(selection.packages)}\npackage_tests={' '.join(selection.package_tests)}\n"
-                f"script_tests={' '.join(selection.script_tests)}\ncomplete={flag(selection.complete)}\n"
-                f"skip_tests={','.join(selection.skip_tests)}\n"
-                f"reason={reason}\n"
-                f"doc_references={flag(doc_references)}\n"
-                f"release_docs={flag(release_docs)}\n"
-            )
+            handle.write("".join(f"{name}={value}\n" for name, value in outputs.items()))
     if args.record:
         with open(args.record, "w", encoding="utf-8") as handle:
             json.dump({"scope": scope, "packages": list(selection.packages), "reason": reason,
@@ -1248,7 +1675,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.github_summary:
         write_summary(args.github_summary, args.event, base, args.candidate or "(working tree)", scope, reason, observed,
                       selection=selection, doc_references=doc_references, release_docs=release_docs,
-                      release_sources=inputs.release_sources, layout=layouts[-1] if layouts else None)
+                      release_sources=inputs.release_sources, layout=layouts[-1] if layouts else None,
+                      requirement=needed[-1] if needed else None)
     if args.run:
         return run_local(root, scope, selection, args.zig, script_suites(observed))
     return 0
