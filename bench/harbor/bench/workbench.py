@@ -275,8 +275,12 @@ def latest_results(record, views):
 
 def batch_run(entry):
     active = [status for status in entry["statuses"] if status in ("pending", "running")]
-    return {"profile": entry["profile"], "runs": entry["runs"],
-            "run": RUN_JOIN.join(entry["runs"][-MAX_JOINED_RUNS:]) or None,
+    runs = []
+    for _, name in sorted(entry["runs"]):
+        if name not in runs:
+            runs.append(name)
+    return {"profile": entry["profile"], "runs": runs,
+            "run": RUN_JOIN.join(runs[-MAX_JOINED_RUNS:]) or None,
             "status": active[0] if active else entry["statuses"][-1]}
 
 
@@ -794,14 +798,19 @@ class Workbench:
     def joined_job(self, names, price=None) -> Optional[Dict[str, Any]]:
         if not 2 <= len(names) <= MAX_JOINED_RUNS or len(set(names)) != len(names):
             return None
-        views = [self.job(name, price) for name in names]
-        if any(view is None for view in views):
+        views = {name: self.job(name, price) for name in names}
+        if any(view is None for view in views.values()):
             return None
-        latest = {row["task"]: view["name"] for view in views for row in view["rows"]}
-        rows = [{**row, "job": view["name"]} for view in views for row in view["rows"]
-                if latest[row["task"]] == view["name"]]
-        value = {**views[-1], "name": RUN_JOIN.join(names), "runs": names, "rows": rows,
-                 "summary": data.summarize(rows), "running": any(view.get("running") for view in views)}
+        wanted = set(names)
+        record = next((r for r in self.profile_records()
+                       if wanted <= {run for item in r.get("items") or [] for run in item_runs(item)}), None)
+        if record is None:
+            return None
+        items = [item for item in record["items"] if wanted & set(item_runs(item))]
+        latest, _ = latest_results({**record, "items": items, "authoritative": {}}, views)
+        rows = [{**row, "job": name} for _, name, group in latest.values() for row in group]
+        value = {**views[names[-1]], "name": RUN_JOIN.join(names), "runs": names, "rows": rows,
+                 "summary": data.summarize(rows), "running": any(view.get("running") for view in views.values())}
         value.pop("costs_by_schedule", None)
         return value
 
@@ -953,13 +962,14 @@ class Workbench:
             value = public_profile(record)
             profiles.append({key: value.get(key) for key in ("id", "name", "default_name", "profile_version_label",
                                                               "harness", "features", "status")})
-            for item in value["items"]:
+            for item_pos, item in enumerate(record["items"]):
                 if item.get("submission") != submission:
                     continue
                 group = groups.setdefault((item["suite"], item.get("model") or ""), {
                     "suite": item["suite"], "suite_name": item.get("suite_name"), "model": item.get("model"), "runs": {}})
                 entry = group["runs"].setdefault(record["id"], {"profile": record["id"], "runs": [], "statuses": []})
-                entry["runs"] += [name for name in item_runs(item) if name not in entry["runs"]]
+                entry["runs"] += [(_run_order_key(item, name, item_pos, run_pos, {}), name)
+                                  for run_pos, name in enumerate(item_runs(item))]
                 entry["statuses"].append(item["status"])
         groups = [{**group, "runs": [batch_run(group["runs"][p["id"]]) for p in profiles if p["id"] in group["runs"]]}
                   for group in groups.values()]

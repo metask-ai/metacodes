@@ -1856,7 +1856,7 @@ class ProfileTest(unittest.TestCase):
                     'task_name': 'terminal-bench/' + task, 'started_at': '2026-11-16T00:00:00Z',
                     'finished_at': '2026-11-16T00:01:00Z', 'verifier_result': {'rewards': {'reward': reward}}}))
         trials(first, {'fix-git': 1.0, 'cancel-async-tasks': 0.0})
-        trials(retry, {'cancel-async-tasks': 1.0})
+        trials(retry, {'cancel-async-tasks': 0.0})
         trials(records[harness]['items'][0]['run'], {'fix-git': 1.0, 'cancel-async-tasks': 1.0})
         self.workbench.library.sync()
         batch = self.client.request('api/batch?id=' + created['submission'])
@@ -1865,9 +1865,25 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(columns[metacodes]['run'], first + '~' + retry)
         joined = self.client.request('api/job?name=' + columns[metacodes]['run'])
         self.assertEqual(sorted((r['task'], r['job'], r['status']) for r in joined['rows']),
-                         [('cancel-async-tasks', retry, 'pass'), ('fix-git', first, 'pass')])
-        self.assertEqual(joined['summary']['first_passed'], 2)
+                         [('cancel-async-tasks', retry, 'fail'), ('fix-git', first, 'pass')])
+        self.assertEqual(joined['summary']['first_passed'], 1)
         self.assertEqual(joined['runs'], [first, retry])
+
+        self.client.request('api/profile/auto-rerun', {'id': metacodes, 'enabled': False})
+        self.client.request('api/profile/item', {'id': metacodes, 'index': 0, 'action': 'run'})
+        latest = self.wait_profile(metacodes)['items'][0]['run']
+        self.assertNotIn(latest, (first, retry))
+        trials(latest, {'fix-git': 1.0, 'cancel-async-tasks': 1.0})
+        self.workbench.library.sync()
+        column = next(r for r in self.client.request('api/batch?id=' + created['submission'])['groups'][0]['runs']
+                      if r['profile'] == metacodes)
+        self.assertEqual(column['runs'], [first, retry, latest])
+        joined = self.client.request('api/job?name=' + column['run'])
+        self.assertEqual(sorted((r['task'], r['job'], r['status']) for r in joined['rows']),
+                         [('cancel-async-tasks', latest, 'pass'), ('fix-git', latest, 'pass')])
+        view = self.client.request('api/profile?id=' + metacodes)
+        self.assertEqual(sorted((t['task'], t['job']) for t in view['tasks']),
+                         [('cancel-async-tasks', latest), ('fix-git', latest)])
 
     def test_another_harness_is_refused_what_it_cannot_honour(self):
         with self.assertRaisesRegex(ValueError, 'anthropic_messages'):
