@@ -96,6 +96,17 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **Dragging the terminal window's edge back and forth no longer stacks
+  rules above the input box (#950).** In Terminal.app and tmux, every redraw
+  that came two or more columns after the last one raised the box two rows;
+  once it reached the top of the screen, its rules (in tmux, whole copies of
+  the box) were left in the scrollback. A resize now wakes the TUI at once,
+  even when the signal lands on another thread. The box, or the spinner and
+  box during a reply, is erased at the first resize of a drag and drawn
+  again once the size has not changed for 300 ms; streamed text keeps
+  flowing meanwhile. A single jump of two columns or more, such as
+  maximizing the window, still raises the box once.
+
 - Changes under `build/` now run the AgentCore Windows native gates.
   Changing `build/agentcore.zig` also selects TTY checks, whose native-target
   settings come from that file.

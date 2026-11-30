@@ -181,7 +181,7 @@ class _Capture:
         self._read_once = read_once
         # 可选:每收到一片字节记 (time.monotonic(), 累计字节数),供时序断言(见 arrival_time)。
         self.timeline = timeline
-        # 可选:[(字节偏移, rows, cols)],首项是起始尺寸;每个 resize: 事件追加一项,偏移 =
+        # 可选:[(字节偏移, rows, cols)],首项是起始尺寸;每个 resize:/resize-now: 事件追加一项,偏移 =
         # 改尺寸那一刻已收到的字节数。驱动就是终端:改尺寸时它显示的正是这些字节,之后到的
         # 字节按新尺寸画——TTYAssert(resizes=) 在同一偏移重排回放(见 Screen.resize)。
         self.resizes = resizes
@@ -394,6 +394,8 @@ def _drive(key_events, write, cap, set_size, per_key_drain, signal_child=None, s
         elif ev.startswith("resize-now:"):
             r2, c2 = ev[11:].split("x")
             set_size(int(r2), int(c2))
+            if cap.resizes is not None:
+                cap.resizes.append((len(cap.out), int(r2), int(c2)))
             cap.drain(0.02)
         elif ev.startswith("strictsleep:"):
             cap.drain(float(ev[12:]))
@@ -473,7 +475,7 @@ def run(bin_path, key_events, term_size=(24, 80), env=None,
     extra_args: 追加到命令行的参数(如 ["--provider", "metask", "--model", "GLM-5.3-Flash"])。
     timeline: 传一个 list,收到的每片字节记 (time.monotonic(), 累计字节数);配 arrival_time()
               断言"某段字节在某时刻之前已上屏"(POSIX;ConPTY 重合成流,时序不可断言)。
-    resizes: 传一个 list,记起始尺寸和每个 resize: 落在输出流的位置 [(字节偏移, rows, cols)];
+    resizes: 传一个 list,记起始尺寸和每个 resize:/resize-now: 落在输出流的位置 [(字节偏移, rows, cols)];
              交给 TTYAssert(resizes=) 按终端重排回放(否则整条流按最终尺寸回放,看不到重排)。
 
     key_events 元素(字符串):

@@ -98,6 +98,7 @@ pub const Options = struct {
 const Saved = struct {
     grid: std.ArrayList([]Cell),
     wrapped: std.ArrayList(bool),
+    used: std.ArrayList(bool),
     row: usize,
     col: usize,
     scrolled: usize,
@@ -115,6 +116,7 @@ pub const Screen = struct {
     grid: std.ArrayList([]Cell) = .empty,
     /// wrapped[r]: row r is the soft-wrapped continuation of row r-1.
     wrapped: std.ArrayList(bool) = .empty,
+    used: std.ArrayList(bool) = .empty,
     history: std.ArrayList(Line) = .empty,
     history_dropped: usize = 0,
     row: usize = 0,
@@ -143,18 +145,20 @@ pub const Screen = struct {
         std.debug.assert(rows > 0 and cols > 0);
         var s: Screen = .{ .gpa = gpa, .rows = rows, .cols = cols, .autowrap = opts.autowrap, .max_history = opts.max_history };
         errdefer s.deinit();
-        try s.appendBlankRows(&s.grid, &s.wrapped, rows, cols);
+        try s.appendBlankRows(&s.grid, &s.wrapped, &s.used, rows, cols);
         return s;
     }
 
     pub fn deinit(self: *Screen) void {
         freeRows(self.gpa, &self.grid);
         self.wrapped.deinit(self.gpa);
+        self.used.deinit(self.gpa);
         for (self.history.items) |line| self.gpa.free(line.cells);
         self.history.deinit(self.gpa);
         if (self.alt) |*saved| {
             freeRows(self.gpa, &saved.grid);
             saved.wrapped.deinit(self.gpa);
+            saved.used.deinit(self.gpa);
         }
         self.partial.deinit(self.gpa);
         self.* = undefined;
@@ -171,12 +175,14 @@ pub const Screen = struct {
         return cells;
     }
 
-    fn appendBlankRows(self: *Screen, grid: *std.ArrayList([]Cell), wrapped: *std.ArrayList(bool), n: usize, cols: usize) !void {
+    fn appendBlankRows(self: *Screen, grid: *std.ArrayList([]Cell), wrapped: *std.ArrayList(bool), used: *std.ArrayList(bool), n: usize, cols: usize) !void {
         try grid.ensureUnusedCapacity(self.gpa, n);
         try wrapped.ensureUnusedCapacity(self.gpa, n);
+        try used.ensureUnusedCapacity(self.gpa, n);
         for (0..n) |_| {
             grid.appendAssumeCapacity(try self.blankRow(cols));
             wrapped.appendAssumeCapacity(false);
+            used.appendAssumeCapacity(false);
         }
     }
 
@@ -510,6 +516,7 @@ pub const Screen = struct {
         if (self.col >= self.cols) return;
         const cells = self.grid.items[self.row];
         cells[self.col] = .{ .cp = cp, .width = @max(1, w), .class = self.cur_class, .style = self.cur_style, .written = true };
+        self.used.items[self.row] = true;
         if (w == 2 and self.col + 1 < self.cols) {
             cells[self.col + 1] = .{ .cp = 0, .cont = true, .class = self.cur_class, .style = self.cur_style, .written = true };
         }
@@ -551,8 +558,10 @@ pub const Screen = struct {
         try self.history.ensureUnusedCapacity(self.gpa, 1);
         const top = self.grid.orderedRemove(0);
         const top_wrapped = self.wrapped.orderedRemove(0);
+        _ = self.used.orderedRemove(0);
         self.grid.appendAssumeCapacity(fresh);
         self.wrapped.appendAssumeCapacity(false);
+        self.used.appendAssumeCapacity(false);
         if (self.alt == null) {
             self.pushHistory(.{ .cells = top, .wrapped = top_wrapped });
         } else {
@@ -582,18 +591,22 @@ pub const Screen = struct {
     fn enterAlt(self: *Screen) !void {
         var grid: std.ArrayList([]Cell) = .empty;
         var wrapped: std.ArrayList(bool) = .empty;
+        var used: std.ArrayList(bool) = .empty;
         errdefer {
             freeRows(self.gpa, &grid);
             wrapped.deinit(self.gpa);
+            used.deinit(self.gpa);
         }
-        try self.appendBlankRows(&grid, &wrapped, self.rows, self.cols);
+        try self.appendBlankRows(&grid, &wrapped, &used, self.rows, self.cols);
         if (self.alt) |*old| {
             freeRows(self.gpa, &old.grid);
             old.wrapped.deinit(self.gpa);
+            old.used.deinit(self.gpa);
         }
-        self.alt = .{ .grid = self.grid, .wrapped = self.wrapped, .row = self.row, .col = self.col, .scrolled = self.scrolled };
+        self.alt = .{ .grid = self.grid, .wrapped = self.wrapped, .used = self.used, .row = self.row, .col = self.col, .scrolled = self.scrolled };
         self.grid = grid;
         self.wrapped = wrapped;
+        self.used = used;
         self.row = 0;
         self.col = 0;
     }
@@ -602,8 +615,10 @@ pub const Screen = struct {
         const saved = self.alt orelse return;
         freeRows(self.gpa, &self.grid);
         self.wrapped.deinit(self.gpa);
+        self.used.deinit(self.gpa);
         self.grid = saved.grid;
         self.wrapped = saved.wrapped;
+        self.used = saved.used;
         self.row = saved.row;
         self.col = saved.col;
         self.scrolled = saved.scrolled;
@@ -644,6 +659,7 @@ pub const Screen = struct {
             for (0..drop) |_| {
                 const top = self.grid.orderedRemove(0);
                 const top_wrapped = self.wrapped.orderedRemove(0);
+                _ = self.used.orderedRemove(0);
                 self.history.appendAssumeCapacity(.{ .cells = top, .wrapped = top_wrapped });
             }
             self.trimHistory();
@@ -651,8 +667,9 @@ pub const Screen = struct {
             for (self.grid.items[rows..]) |cells| self.gpa.free(cells);
             self.grid.shrinkRetainingCapacity(rows);
             self.wrapped.shrinkRetainingCapacity(rows);
+            self.used.shrinkRetainingCapacity(rows);
         } else {
-            try self.appendBlankRows(&self.grid, &self.wrapped, rows - self.rows, cols);
+            try self.appendBlankRows(&self.grid, &self.wrapped, &self.used, rows - self.rows, cols);
         }
         self.col = @min(self.col, cols - 1);
     }
@@ -669,12 +686,16 @@ pub const Screen = struct {
         const cursor_at = self.history.items.len + self.row;
 
         // Content ends at the last written row or the cursor's row; blank
-        // rows below take no part.
+        // rows below take no part. A re-wrap (the width changes) also counts
+        // the rows that were written and erased since (ED 0): Terminal.app
+        // and tmux keep a full screen on the bottom, those rows included.
+        const rewrap = cols != self.cols;
+        const history_len = self.history.items.len;
         var last = cursor_at;
         var k = old.items.len;
         while (k > cursor_at + 1) {
             k -= 1;
-            if (anyWritten(old.items[k].cells)) {
+            if ((rewrap and self.used.items[k - history_len]) or anyWritten(old.items[k].cells)) {
                 last = k;
                 break;
             }
@@ -759,14 +780,17 @@ pub const Screen = struct {
         var history: std.ArrayList(Line) = .empty;
         var grid: std.ArrayList([]Cell) = .empty;
         var wrapped: std.ArrayList(bool) = .empty;
+        var used: std.ArrayList(bool) = .empty;
         errdefer {
             history.deinit(gpa);
             grid.deinit(gpa);
             wrapped.deinit(gpa);
+            used.deinit(gpa);
         }
         try history.ensureTotalCapacity(gpa, top);
         try grid.ensureTotalCapacity(gpa, rows);
         try wrapped.ensureTotalCapacity(gpa, rows);
+        try used.ensureTotalCapacity(gpa, rows);
         // Padding rows go to the end of `out`, which still owns everything.
         const body_len = out.items.len;
         try out.ensureUnusedCapacity(gpa, pad);
@@ -777,10 +801,12 @@ pub const Screen = struct {
         for (out.items[top..screen_end]) |line| {
             grid.appendAssumeCapacity(line.cells);
             wrapped.appendAssumeCapacity(line.wrapped);
+            used.appendAssumeCapacity(true);
         }
         for (out.items[body_len..]) |line| {
             grid.appendAssumeCapacity(line.cells);
             wrapped.appendAssumeCapacity(false);
+            used.appendAssumeCapacity(false);
         }
         for (out.items[screen_end..body_len]) |line| gpa.free(line.cells);
         out.clearRetainingCapacity();
@@ -789,9 +815,11 @@ pub const Screen = struct {
         self.history.deinit(gpa);
         freeRows(gpa, &self.grid);
         self.wrapped.deinit(gpa);
+        self.used.deinit(gpa);
         self.history = history;
         self.grid = grid;
         self.wrapped = wrapped;
+        self.used = used;
         self.trimHistory();
         self.row = new_cursor.row - top;
         self.col = @min(new_cursor.col, cols - 1);

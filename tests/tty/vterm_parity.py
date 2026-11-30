@@ -154,6 +154,11 @@ def hand_cases():
         _case("resize_clip_cuts_wide", [("feed", "ab中x".encode()), ("resize", 3, 3, False)], rows=3, cols=8),
         _case("resize_reflow_wide", [("feed", "ab中文\r\n".encode()), ("resize", 3, 3, True), ("resize", 3, 8, True)],
               rows=3, cols=8),
+        _case("resize_rewrap_keeps_erased_rows",
+              [("feed", b"top\r\n01234567\r\nbox\r\nfoot\x1b[1A\r\x1b[J"), ("resize", 4, 6, True)],
+              rows=4, cols=8),
+        _case("resize_height_only_drops_erased_rows",
+              [("feed", b"top\r\n01234567\r\nbox\r\nfoot\x1b[1A\r\x1b[J"), ("resize", 3, 8, True)], rows=4, cols=8),
     ]
 
 

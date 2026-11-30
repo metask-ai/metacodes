@@ -52,6 +52,25 @@ def test_a_full_screen_stays_anchored_at_the_bottom(bin_path):
     assert sc.history == []
 
 
+def test_rows_written_and_erased_stay_content_when_the_terminal_rewraps(bin_path):
+    sc = _screen(4, 8, b"top\r\n01234567\r\nbox\r\nfoot\x1b[1A\r\x1b[J")
+    sc.resize(4, 6)
+    assert _lines(sc) == ["012345", "67", "", ""]
+    assert sc.cursor() == (2, 0)
+    assert [cells for cells, _ in sc.history][0][0].ch == "t"
+    sc.resize(4, 8)
+    assert _lines(sc) == ["top", "01234567", "", ""]
+    assert sc.cursor() == (2, 0)
+    assert sc.history == []
+
+
+def test_a_height_change_alone_does_not_keep_erased_rows(bin_path):
+    sc = _screen(4, 8, b"top\r\n01234567\r\nbox\r\nfoot\x1b[1A\r\x1b[J")
+    sc.resize(3, 8)
+    assert _lines(sc) == ["top", "01234567", ""]
+    assert sc.cursor() == (2, 0)
+
+
 def test_a_clipping_terminal_truncates_and_keeps_the_rows(bin_path):
     sc = _screen(3, 12, b"0123456789\r\nab\x1b[8C")
     sc.resize(3, 6, reflow=False)

@@ -74,6 +74,7 @@ class Screen:
         # wrapped[r]:第 r 行是上一行的软折续行(xterm.js 的 isWrapped)。resize 重排时
         # 软折的几行合成一条逻辑行;EL 2 / ED 擦过的行重新算独立一行。
         self.wrapped = [False] * rows
+        self.used = [False] * rows
         # 滚出屏顶的行 [(cells, wrapped)]。resize 重排要它:变宽时终端把它们拉回屏上。
         self.history = []
         self.row = 0
@@ -227,15 +228,17 @@ class Screen:
             # 真实终端行为——transcript viewer 靠它保护 scrollback、退出原样恢复输入框。
             elif private == b"?" and ps and ps[0] == 1049:
                 if f == "h":
-                    self._alt_saved = ([row[:] for row in self.grid], self.wrapped[:], self.row, self.col, self.scrolled)
+                    self._alt_saved = ([row[:] for row in self.grid], self.wrapped[:], self.used[:], self.row, self.col,
+                                       self.scrolled)
                     self.grid = [[Cell() for _ in range(self.cols)] for _ in range(self.rows)]
                     self.wrapped = [False] * self.rows
+                    self.used = [False] * self.rows
                     self.row = 0
                     self.col = 0
                 elif f == "l":
                     saved = getattr(self, "_alt_saved", None)
                     if saved is not None:
-                        self.grid, self.wrapped, self.row, self.col, self.scrolled = saved
+                        self.grid, self.wrapped, self.used, self.row, self.col, self.scrolled = saved
                         self._alt_saved = None
             return
         if f == "A":  # up
@@ -420,6 +423,7 @@ class Screen:
         cell.cont = False
         cell.border_class = self.cur_class
         cell.written = True
+        self.used[self.row] = True
         if w == 2 and self.col + 1 < self.cols:
             cont = self.grid[self.row][self.col + 1]
             cont.clear()
@@ -446,10 +450,12 @@ class Screen:
     def _scroll_up(self, n: int):
         for _ in range(n):
             top = (self.grid.pop(0), self.wrapped.pop(0))
+            self.used.pop(0)
             if getattr(self, "_alt_saved", None) is None:  # alt-screen 没有 scrollback
                 self.history.append(top)
             self.grid.append([Cell() for _ in range(self.cols)])
             self.wrapped.append(False)
+            self.used.append(False)
             self.scrolled += 1
 
     # ---------------- 改尺寸 ----------------
@@ -484,21 +490,26 @@ class Screen:
             drop = max(0, self.row - (rows - 1))
             for _ in range(drop):
                 self.history.append((self.grid.pop(0), self.wrapped.pop(0)))
+                self.used.pop(0)
             self.row -= drop
             del self.grid[rows:]
             del self.wrapped[rows:]
+            del self.used[rows:]
         else:
             self.grid += [[Cell() for _ in range(cols)] for _ in range(rows - self.rows)]
             self.wrapped += [False] * (rows - self.rows)
+            self.used += [False] * (rows - self.rows)
         self.col = min(self.col, cols - 1)
 
     def _reflow(self, rows: int, cols: int) -> None:
         old = self.history + list(zip(self.grid, self.wrapped))
         cursor_at = len(self.history) + self.row
-        # 内容到最后一个写过字符的行或光标所在行为止,其下的空行不参与重排。
+        # 内容到最后一个写过字符的行或光标所在行为止,其下的空行不参与重排。宽度变了要重排时,
+        # 写过字、后来被擦掉(ED 0 等)的行也算内容:Terminal.app、tmux 满屏时贴屏底,这些空行留在原处。
+        rewrap = cols != self.cols
         last = cursor_at
         for i in range(len(old) - 1, cursor_at, -1):
-            if any(cell.written for cell in old[i][0]):
+            if (rewrap and self.used[i - len(self.history)]) or any(cell.written for cell in old[i][0]):
                 last = i
                 break
         # 软折的行拼成逻辑行,记下光标在逻辑行里的格子偏移。
@@ -545,6 +556,7 @@ class Screen:
         top = min(max(0, len(out) - rows), new_cursor[0])
         self.history = out[:top]
         screen = out[top : top + rows]
+        self.used = [True] * len(screen) + [False] * (rows - len(screen))
         screen += [([Cell() for _ in range(cols)], False) for _ in range(rows - len(screen))]
         self.grid = [cells for cells, _ in screen]
         self.wrapped = [wrapped for _, wrapped in screen]
