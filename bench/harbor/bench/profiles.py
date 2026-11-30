@@ -40,6 +40,7 @@ from bench.harbor.bench.runner import (ACTIVE, DEFAULT_CONCURRENCY, DEFAULT_FEAT
 
 MAX_ITEMS = 16
 MAX_MODELS = 8
+MAX_TARGETS = 8
 MAX_AUTO_RERUNS = 2
 NAME_LIMIT = 80
 PROFILE_ACTIVE = ("queued", "running", "cancelling")
@@ -228,6 +229,30 @@ def checked_models(request: Dict[str, Any]) -> List[Any]:
     return models
 
 
+def checked_targets(request: Dict[str, Any]) -> List[Dict[str, Any]]:
+    targets = request.get("targets")
+    if not isinstance(targets, list) or not 2 <= len(targets) <= MAX_TARGETS:
+        raise ValueError(f"targets 需要 2–{MAX_TARGETS} 个 harness")
+    choices = []
+    for target in targets:
+        if not isinstance(target, dict) or len(target) != 1 or not set(target) <= {"bundle", "harness"}:
+            raise ValueError('targets 的每一项是 {"bundle": <metacodes 版本>} 或 {"harness": {"name", "version"}}')
+        if "harness" in target:
+            choices.append({"harness": target["harness"]})
+        elif isinstance(target["bundle"], str) and target["bundle"]:
+            choices.append({"bundle": target["bundle"], "features": request.get("features")})
+        else:
+            raise ValueError("bundle 必须是工作台列出的 metacodes 版本")
+    return choices
+
+
+def checked_items(request: Dict[str, Any]) -> List[Any]:
+    items = request.get("items")
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_ITEMS:
+        raise ValueError(f"每次需要 1–{MAX_ITEMS} 个评测集")
+    return items
+
+
 def run_features(features: List[str], suite_id: str) -> List[str]:
     """The profile's features a dataset runs with: for a WorkBuddy suite,
     whose overlay launches metacodes itself, only those its overlay takes."""
@@ -333,11 +358,31 @@ class ProfileManager:
             raise ValueError("只接受 profile、name、model、models、executor、attempts、bundle、items、features、"
                              "max_tokens、harness（并发数在评测配置页面设置）")
         models = checked_models(request)
-        items = request.get("items")
-        if not isinstance(items, list) or not 1 <= len(items) <= MAX_ITEMS:
-            raise ValueError(f"每次需要 1–{MAX_ITEMS} 个评测集")
+        items = checked_items(request)
         name = checked_name(request.get("name"))
         target = self.target(request)
+        return self.append(target, name, self.plan(target, request, items, models))
+
+    def queue_targets(self, request: Any) -> Dict[str, Any]:
+        allowed = {"targets", "features", "model", "models", "executor", "attempts", "items", "max_tokens"}
+        if not isinstance(request, dict) or set(request) - allowed:
+            raise ValueError("多个 harness 一起评测时只接受 targets、features、model、models、executor、attempts、"
+                             "items、max_tokens")
+        models = checked_models(request)
+        items = checked_items(request)
+        targets = [self.identified(self.target(choice)) for choice in checked_targets(request)]
+        if len({target["id"] for target in targets}) != len(targets):
+            raise ValueError("targets 里有重复的 harness 或 metacodes 版本")
+        plans = [(target, self.plan(target, request, items, models)) for target in targets]
+        submission = uuid.uuid4().hex
+        with self.lock:
+            if any((self.get(target["id"]) or {}).get("status") == "cancelling" for target in targets):
+                raise ValueError("有评测配置正在停止，请等它停止后再运行")
+            records = [self._append(target, None, planned, submission) for target, planned in plans]
+        self.wake()
+        return {"submission": submission, "profiles": records}
+
+    def plan(self, target, request, items, models) -> List[Dict[str, Any]]:
         seen, planned = set(), []
         for item in items:
             if not isinstance(item, dict) or set(item) - {"suite", "tasks"}:
@@ -353,7 +398,7 @@ class ProfileManager:
                     run_request["max_tokens"] = request["max_tokens"]
                 label = suite.name if len(models) == 1 else f"{suite.name} · {model}"
                 planned.append(self.planned(target, run_request, request.get("executor"), label))
-        return self.append(target, name, planned)
+        return planned
 
     def launch_now(self, request: Any) -> Dict[str, Any]:
         """One dataset started at once, on the profile of the configured
@@ -453,16 +498,20 @@ class ProfileManager:
         self.wake()
         return record
 
+    def identified(self, target) -> Dict[str, Any]:
+        if target["id"] is not None:
+            return target
+        if target.get("harness"):
+            return {"id": harness_profile_id(target["harness"]), "harness": target["harness"], "features": []}
+        metacodes = freeze(target["choice"], self.runs.config_path)
+        git = builds.provenance(target["choice"]["path"])
+        if git:
+            metacodes["git"] = git
+        return {"id": profile_id(metacodes["digest"], target["features"]), "metacodes": metacodes,
+                "features": target["features"]}
+
     def _append(self, target, name, planned, submission=None) -> Dict[str, Any]:
-        if target["id"] is None and target.get("harness"):
-            target = {"id": harness_profile_id(target["harness"]), "harness": target["harness"], "features": []}
-        elif target["id"] is None:
-            metacodes = freeze(target["choice"], self.runs.config_path)
-            git = builds.provenance(target["choice"]["path"])
-            if git:
-                metacodes["git"] = git
-            target = {"id": profile_id(metacodes["digest"], target["features"]), "metacodes": metacodes,
-                      "features": target["features"]}
+        target = self.identified(target)
         record = self.get(target["id"])
         if record is None:
             identity = {"harness": target["harness"]} if target.get("harness") else {"metacodes": target["metacodes"]}

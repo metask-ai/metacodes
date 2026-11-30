@@ -31,6 +31,7 @@ const PRICE_SCHEDULES = [
 ];
 const BOARD_PRICE_SCHEDULES = [['auto', '跟随榜单口径'], ...PRICE_SCHEDULES];
 const PRICE_LABELS = Object.fromEntries(BOARD_PRICE_SCHEDULES);
+const MAX_TARGETS = 8;
 const COST_VIEWS = new Set(['overview', 'profile', 'task', 'job', 'trial', 'leaderboard', 'compare']);
 
 const state = { auto: true, countdown: REFRESH_S, timer: null, busy: false, overviewDirty: false, live: false,
@@ -229,6 +230,7 @@ function route() {
   if (parts[0] === 'job' && parts[1]) return { view: 'job', job: parts[1] };
   if (parts[0] === 'leaderboard') return { view: 'leaderboard', suite: parts[1] || null };
   if (parts[0] === 'compare') return { view: 'compare', jobs: (parts[1] || '').split(',').filter(Boolean) };
+  if (parts[0] === 'batch' && parts[1]) return { view: 'batch', batch: parts[1] };
   if (parts[0] === 'trace' && parts.length === 5) return { view: 'trace', left: { job: parts[1], trial: parts[2] }, right: { job: parts[3], trial: parts[4] } };
   return { view: 'overview' };
 }
@@ -276,6 +278,7 @@ async function render() {
     else if (r.view === 'trial') node = await renderTrial(r.job, r.trial);
     else if (r.view === 'leaderboard') node = await renderLeaderboard(r.suite);
     else if (r.view === 'trace') node = await renderTraceCompare(r.left, r.right);
+    else if (r.view === 'batch') node = await renderBatch(r.batch);
     else node = await renderCompare(r.jobs, r.profile);
     // Keep open <details> and scroll position across a live refresh.
     const open = new Set([...document.querySelectorAll('#app details[open]')].map((d) => d.dataset.key));
@@ -1063,9 +1066,10 @@ async function renderProfile(id) {
           ? controlFor('cancel', '取消作业', '取消' + group.label + '里的所有等待中和运行中评测？')
           : [controlFor('run', '重新运行作业'), controlFor('delete', '删除作业', '从 Profile 删除' + group.label + '及其全部评测记录？已有运行结果将保留。')]) : null;
         const first = group.entries[0].item;
+        const batch = (b.batches || []).includes(group.id) ? link('#/batch/' + encodeURIComponent(group.id), '同批多 harness 对比 →') : null;
         return h('article', { class: 'submission' }, h('div', { class: 'panel-heading' },
           h('h3', {}, group.label, h('small', { class: 'muted', text: [when(first.queued_at), first.executor, group.entries.length + ' 项评测'].filter(Boolean).join(' · ') })),
-          controls), itemTable(group.entries.map(({ item, index }) => itemRow(item, index)), ''));
+          h('div', { class: 'row-actions' }, batch, controls)), itemTable(group.entries.map(({ item, index }) => itemRow(item, index)), ''));
       })));
       return h('div', { class: 'profile-expanded' },
         submissions,
@@ -1406,18 +1410,44 @@ function runForm(c, refreshForm, dialog, close) {
     e.label + (e.ready ? '' : ' · 待配置'))));
   const bundles = c.bundles || [];
   const fixed = Boolean(draft.profile);
-  const picked = bundles.some((b) => b.id === state.pickBundle) ? state.pickBundle : null;
+  const knownBundle = (id) => bundles.some((b) => b.id === id);
+  const chosenBundles = new Set((draft.bundles || [(bundles.find((b) => b.current) || bundles[0] || {}).id]).filter(knownBundle));
+  if (knownBundle(state.pickBundle)) { chosenBundles.add(state.pickBundle); state.pickBundle = null; }
+  draft.bundles = bundles.filter((b) => chosenBundles.has(b.id)).map((b) => b.id);
+  const bundleChecks = bundles.map((b) => {
+    const check = h('input', { type: 'checkbox', name: 'bundles', value: b.id, onchange: () => {
+      if (check.checked) chosenBundles.add(b.id); else chosenBundles.delete(b.id);
+      draft.bundles = bundles.filter((x) => chosenBundles.has(x.id)).map((x) => x.id);
+      drawHarness(); syncSubmit();
+    } });
+    check.checked = chosenBundles.has(b.id);
+    return h('label', { class: 'task-option' }, check,
+      h('span', { text: `${b.label}${b.kind === 'build' ? ' · 编译' : ''}${b.downloaded ? ' · 已下载' : ' · 未下载（选用后自动下载）'}${b.current ? '（当前配置）' : ''}` }));
+  });
   const bundle = fixed
     ? h('select', { name: 'bundle', disabled: true }, h('option', { text: `${draft.label || '—'}（Profile已冻结）` }))
-    : h('select', { name: 'bundle', onchange: () => { state.pickBundle = bundle.value; } }, bundles.map((b) => h('option', { value: b.id, selected: picked ? b.id === picked : b.current },
-      `${b.label}${b.kind === 'build' ? ' · 编译' : ''}${b.downloaded ? ' · 已下载' : ' · 未下载（选用后自动下载）'}${b.current ? '（当前配置）' : ''}`)));
+    : h('div', { class: 'task-options', role: 'group', 'aria-label': 'metacodes 版本' }, bundleChecks);
   const harnesses = c.harnesses || [];
-  const harnessName = h('select', { name: 'harness', disabled: fixed, onchange: () => { draft.harness = harnessName.value; drawHarness(); syncSubmit(); } },
-    h('option', { value: '', text: 'MetaCodes（选择发行包版本）' }),
-    harnesses.map((x) => h('option', { value: x.id, selected: draft.harness === x.id, text: `${x.label}（Harbor 内置，${x.protocol}）` })));
-  const harnessVersion = h('input', { name: 'harness_version', type: 'text', maxlength: 64, value: draft.harnessVersion || '', placeholder: '固定版本，例如 2.1.187',
-    oninput: () => { draft.harnessVersion = harnessVersion.value; syncSubmit(); } });
-  const otherHarness = () => !fixed && Boolean(harnessName.value);
+  const chosenHarnesses = new Set((draft.harnesses || []).filter((id) => harnesses.some((x) => x.id === id)));
+  const harnessVersions = draft.harnessVersions || (draft.harnessVersions = {});
+  const versionOf = (id) => (harnessVersions[id] || '').trim();
+  const harnessRows = harnesses.map((x) => {
+    const version = h('input', { name: 'harness_version', type: 'text', maxlength: 64, value: harnessVersions[x.id] || '',
+      placeholder: '固定版本，例如 2.1.187', 'aria-label': x.label + ' 的固定版本',
+      oninput: () => { harnessVersions[x.id] = version.value; syncSubmit(); } });
+    const check = h('input', { type: 'checkbox', name: 'harnesses', value: x.id, onchange: () => {
+      if (check.checked) chosenHarnesses.add(x.id); else chosenHarnesses.delete(x.id);
+      draft.harnesses = harnesses.filter((y) => chosenHarnesses.has(y.id)).map((y) => y.id);
+      version.disabled = !check.checked;
+      drawHarness(); syncSubmit();
+    } });
+    check.checked = chosenHarnesses.has(x.id);
+    version.disabled = !check.checked;
+    return h('div', { class: 'harness-option' }, h('label', { class: 'task-option' }, check, h('span', { text: `${x.label}（Harbor 内置，${x.protocol}）` })), version);
+  });
+  const targets = () => [
+    ...bundles.filter((b) => chosenBundles.has(b.id)).map((b) => ({ bundle: b.id })),
+    ...harnesses.filter((x) => chosenHarnesses.has(x.id)).map((x) => ({ harness: { name: x.id, version: versionOf(x.id) } }))];
   const commitBox = h('div', { class: 'commit-builder', hidden: !state.commitsOpen });
   const commitToggle = h('button', { type: 'button', class: 'button', onclick: () => {
     state.commitsOpen = !state.commitsOpen;
@@ -1487,11 +1517,15 @@ function runForm(c, refreshForm, dialog, close) {
       else if (e.selected.size > s.max_tasks) reasons.push(`${s.name} 已选 ${e.selected.size} 题，超过上限 ${s.max_tasks}`);
     }
     if (!c.can_run) reasons.push('只读模式，不能发起评测');
-    if (otherHarness() && !harnessVersion.value.trim()) reasons.push('请填写 harness 的固定版本');
-    if (!fixed && !otherHarness() && !bundles.length) reasons.push('还没有可用的 metacodes 版本');
+    if (!fixed) {
+      const count = targets().length;
+      if (!count) reasons.push(bundles.length ? '请至少选择一个 harness' : '还没有可用的 metacodes 版本');
+      if (count > MAX_TARGETS) reasons.push(`一次最多 ${MAX_TARGETS} 个 harness`);
+      for (const x of harnesses) if (chosenHarnesses.has(x.id) && !versionOf(x.id)) reasons.push(`请填写 ${x.label} 的固定版本`);
+    }
     submit.disabled = close.disabled || reasons.length > 0;
     blocked.textContent = reasons.length ? '无法开始：' + reasons.join('；') : '';
-    const modelText = chosenModels.size > 1 ? ` · ${chosenModels.size} 个模型` : '';
+    const modelText = (chosenModels.size > 1 ? ` · ${chosenModels.size} 个模型` : '') + (!fixed && targets().length > 1 ? ` · ${targets().length} 个 harness` : '');
     submit.textContent = picked.length ? `创建作业（${picked.length} 个评测集 · ${total} 道题 × ${attempts.value || '?'} 次${modelText}）` : '创建作业';
   }
   function drawPicker() {
@@ -1593,25 +1627,23 @@ function runForm(c, refreshForm, dialog, close) {
         clearRunDraft(); refreshForm();
       } }, '改为新的Profile')));
   }
-  const versionField = h('label', { class: 'field' }, h('span', { text: 'harness 版本' }), harnessVersion,
-    h('small', { text: 'Harbor 在每个任务容器里安装这个版本；模型请求同样经本机凭据代理，轨迹可与 MetaCodes 逐题对比' }));
-  const bundleField = h('div', { class: 'field' }, h('label', { class: 'field' }, h('span', { text: fixed ? '版本' : 'metacodes 版本' }), bundle),
-    fixed || bundles.length ? null : h('small', { text: '还没有可用的 Linux 发行包，请先运行一键配置。' }),
-    c.can_run && !fixed ? h('div', {}, commitToggle) : null);
+  const bundleField = fixed
+    ? h('label', { class: 'field' }, h('span', { text: '版本' }), bundle)
+    : h('div', { class: 'field' }, h('span', { text: 'Harness（可多选，每个 harness 各建一个 Profile，跑同一组题和模型）' }),
+      h('small', { class: 'muted', text: 'MetaCodes 版本' }),
+      bundles.length ? bundle : h('small', { text: '还没有可用的 Linux 发行包，请先运行一键配置。' }),
+      c.can_run ? h('div', {}, commitToggle) : null,
+      harnesses.length ? h('small', { class: 'muted', text: '其他 harness：Harbor 在每个任务容器里安装填写的版本，模型请求同样经本机凭据代理，轨迹可与 MetaCodes 逐题对比' }) : null,
+      harnessRows);
+  const nameField = fixed ? null : h('label', { class: 'field' }, h('span', { text: 'Profile名称（可选）' }), name);
   const featuresBox = h('div', {}, features);
   function drawHarness() {
-    const other = otherHarness();
-    versionField.hidden = !other;
-    bundleField.hidden = other;
-    featuresBox.hidden = other || Boolean(fixed && draft.fixedHarness);
-    if (other) commitBox.hidden = true;
-    else commitBox.hidden = !state.commitsOpen;
+    featuresBox.hidden = fixed ? Boolean(draft.fixedHarness) : !chosenBundles.size;
+    if (nameField) nameField.hidden = targets().length > 1;
+    commitBox.hidden = !state.commitsOpen;
   }
   form.append(
-    fixed || !harnesses.length ? null : h('div', { class: 'form-row' },
-      h('label', { class: 'field' }, h('span', { text: 'Harness' }), harnessName), versionField),
-    h('div', { class: 'form-row' }, bundleField,
-      fixed ? null : h('label', { class: 'field' }, h('span', { text: 'Profile名称（可选）' }), name)),
+    h('div', { class: 'form-row' }, bundleField, nameField),
     fixed ? null : commitBox,
     featuresBox,
     h('div', { class: 'field' }, h('span', { text: '模型（可多选，每个评测集按每个模型各跑一次）' }), model,
@@ -1632,25 +1664,31 @@ function runForm(c, refreshForm, dialog, close) {
     dialog.ariaBusy = 'true';
     form.inert = true;
     submit.disabled = true;
-    feedback.textContent = fixed || otherHarness() ? '正在排队…' : '正在冻结 metacodes 版本并排队…';
+    feedback.textContent = fixed || !chosenBundles.size ? '正在排队…' : '正在冻结 metacodes 版本并排队…';
     try {
       const picked = models.filter((m) => chosenModels.has(m.id)).map((m) => m.id);
       const request = { ...(picked.length > 1 ? { models: picked } : { model: picked[0] }), attempts: Number(attempts.value),
         items: [...state.suitePick.entries()].map(([id, entry]) => ({ suite: id, tasks: entry.tasks.filter((t) => entry.selected.has(t)) })) };
+      const chosen = targets();
+      const chosenFeatures = featureBoxes.filter((f) => f.input.checked).map((f) => f.id);
       if (fixed) request.profile = draft.profile;
-      else {
+      else if (chosen.length > 1) {
+        request.targets = chosen;
+        if (chosenBundles.size) request.features = chosenFeatures;
+      } else {
         if (name.value.trim()) request.name = name.value.trim();
-        if (otherHarness()) request.harness = { name: harnessName.value, version: harnessVersion.value.trim() };
+        if (chosen[0].harness) request.harness = chosen[0].harness;
         else {
-          if (bundle.value) request.bundle = bundle.value;
-          request.features = featureBoxes.filter((f) => f.input.checked).map((f) => f.id);
+          request.bundle = chosen[0].bundle;
+          request.features = chosenFeatures;
         }
       }
       if (executorsList.length) request.executor = executor.value;
-      const record = await api('/api/profiles/run', request);
+      const result = await api('/api/profiles/run', request);
       dialog.close();
-      if (location.hash === profileHref(record)) render();
-      else location.hash = profileHref(record);
+      const next = result.submission ? '#/batch/' + encodeURIComponent(result.submission) : profileHref(result);
+      if (location.hash === next) render();
+      else location.hash = next;
     } catch (error) {
       close.disabled = false;
       dialog.ariaBusy = 'false';
@@ -2189,6 +2227,40 @@ async function renderTraceCompare(left, right) {
   return h('div', { class: 'trace-compare' }, side(a, left, jobA), side(b, right, jobB));
 }
 
+async function renderBatch(id) {
+  navCurrent('overview');
+  const batch = await api('/api/batch?id=' + encodeURIComponent(id));
+  state.live = !batch.finished;
+  $('#title').textContent = '多 harness 评测';
+  crumbs([{ text: 'Profiles', href: '#/' }, { text: '多 harness 评测' }]);
+  const nameOf = (p) => p.name || p.default_name || p.id;
+  const profiles = panel('本批 Profile', `${batch.profiles.length} 个 harness · 同一组题和模型`, h('div', { class: 'table-scroll' }, h('table', {},
+    h('thead', {}, h('tr', {}, ['Profile', 'Harness / 版本', '状态'].map((t) => h('th', { text: t })))),
+    h('tbody', {}, batch.profiles.map((p) => h('tr', {},
+      h('td', {}, link(profileHref(p), nameOf(p))),
+      h('td', { class: 'mono', text: p.harness ? p.harness.label : p.profile_version_label || '—' }),
+      h('td', { text: PROFILE_STATUS[p.status] || p.status })))))));
+  const byId = new Map(batch.profiles.map((p) => [p.id, p]));
+  const rows = batch.groups.map((g) => {
+    const runs = g.runs.filter((r) => r.run);
+    const done = g.runs.every((r) => !['pending', 'running'].includes(r.status));
+    const compare = runs.length >= 2
+      ? h('a', { class: 'button sm accent', href: '#/compare/' + runs.map((r) => encodeURIComponent(r.run)).join(','),
+        text: `逐题对比（${runs.length} 个 harness）→` })
+      : h('span', { class: 'muted', text: '至少两个 harness 开始运行后可对比' });
+    return h('tr', {},
+      h('td', { text: g.suite_name || g.suite }),
+      h('td', { class: 'mono', text: g.model || '—' }),
+      h('td', {}, g.runs.map((r) => h('div', {}, h('span', { class: 'muted', text: nameOf(byId.get(r.profile) || { id: r.profile }) + ' ' }),
+        r.run ? link('#/job/' + encodeURIComponent(r.run), ITEM_STATUS[r.status] || r.status) : h('span', { text: ITEM_STATUS[r.status] || r.status })))),
+      h('td', {}, done ? null : h('span', { class: 'tag warn', text: '运行中' }), ' ', compare));
+  });
+  const groups = panel('逐题对比', '每个评测集和模型一组；对比页每道题都能打开轨迹对比', h('div', { class: 'table-scroll' }, h('table', {},
+    h('thead', {}, h('tr', {}, ['评测集', '模型', '各 harness 的作业', '对比'].map((t) => h('th', { text: t })))),
+    h('tbody', {}, rows))));
+  return h('div', {}, profiles, groups);
+}
+
 // ------------------------------------------------------------ compare
 const VALID_STATUSES = ['pass', 'partial', 'fail', 'timeout'];
 function jobTitle(j) { return j.profile_name || j.model || j.name; }
@@ -2429,15 +2501,15 @@ async function renderCompare(names, profileId) {
         const [cls, label] = TREND_INFO[x.kind];
         const rowCls = x.kind === 'gain' ? 'gain' : x.kind === 'regress' ? 'regress' : x.changed ? 'diff' : null;
         return h('tr', { class: rowCls },
-          h('td', { class: 'mono' }, h('span', { text: x.task }), x.rows[0] && x.rows[candIdx] && candIdx > 0
-            ? h('a', { class: 'sub', href: traceHref({ job: jobs[0].name, trial: x.rows[0].trial }, { job: jobs[candIdx].name, trial: x.rows[candIdx].trial }),
-              text: '轨迹对比', title: `${titleOf(jobs[0])} 与 ${titleOf(jobs[candIdx])} 的轨迹并排对比` }) : null),
+          h('td', { class: 'mono' }, h('span', { text: x.task })),
           ...x.rows.map((r, i) => {
             if (!r) return h('td', {}, dash());
             const info = [r.tests ? `${r.tests.passed}/${r.tests.total}` : null, compact(r.total_tokens), dur(r.elapsed_s)].filter(Boolean).join(' · ');
+            const trace = i > 0 && x.rows[0] ? h('a', { class: 'cmp3-trace', href: traceHref({ job: jobs[0].name, trial: x.rows[0].trial }, { job: jobs[i].name, trial: r.trial }),
+              text: '轨迹对比', title: `${titleOf(jobs[0])} 与 ${titleOf(jobs[i])} 的轨迹并排对比` }) : null;
             return h('td', {}, h('div', { class: 'cmp3-cell' },
               h('a', { href: `#/job/${encodeURIComponent(jobs[i].name)}/${encodeURIComponent(r.trial)}` }, badge(r.status, r.cause)),
-              h('span', { class: 'cmp3-sub', text: info })));
+              h('span', { class: 'cmp3-sub', text: info }), trace));
           }),
           h('td', {}, h('span', { class: 'trend-badge ' + cls, text: label })),
           h('td', { class: 'num mono' + (x.tokDelta ? (x.tokDelta.value < 0 ? ' pos' : x.tokDelta.value > 0 ? ' neg' : '') : ' faint'),
