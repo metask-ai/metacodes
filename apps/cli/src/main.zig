@@ -6323,6 +6323,7 @@ test {
     _ = &@import("repl/tui/layout.zig");
     _ = &@import("repl/tui/test_capture.zig");
     _ = &@import("repl/tui/render_region.zig");
+    _ = &@import("repl/tui/resize_wake.zig");
     _ = &@import("repl/tui/tui_backend.zig");
     _ = &@import("repl/tui/ui_state.zig");
     _ = &@import("repl/tui/ui.zig");

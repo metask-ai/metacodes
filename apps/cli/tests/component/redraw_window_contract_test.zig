@@ -51,6 +51,7 @@ fn expectTranscript(t: *harness.Term, expected: []const u8) !void {
 fn mergingTerm(opts: harness.Term.Options) !*harness.Term {
     const t = try harness.Term.create(gpa, opts);
     t.region.merge = .{ .now_ms = Clock.read, .timer = false };
+    t.region.clock_ms = Clock.read;
     Clock.now = 50_000;
     return t;
 }
@@ -105,6 +106,11 @@ test "merge window: a resize while the frame is pending lays it out at the new w
         try t.resize(14, 50, reflow);
         Clock.now += 16;
         try testing.expect(r.pumpFrame());
+        try t.sync();
+        try testing.expectEqual(@as(usize, 0), try t.screen.countRows(.screen, harness.isRegionRow));
+        try testing.expectEqual(@as(usize, 0), try t.screen.countRows(.history, harness.isRegionRow));
+        Clock.now += harness.RenderRegion.resize_settle_ms;
+        r.tickSpinner(fx.app);
         expectRegionOnScreenOnce(t) catch |err| {
             std.debug.print("reflow={}\n", .{reflow});
             return err;

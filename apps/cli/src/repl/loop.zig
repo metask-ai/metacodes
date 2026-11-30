@@ -9,7 +9,6 @@
 
 const std = @import("std");
 const pfs = @import("metacodes-internal").platform.fs;
-const platform_signal = @import("metacodes-internal").platform.signal;
 const platform_sync = @import("metacodes-internal").platform.sync;
 const platform_term = @import("metacodes-internal").platform.terminal;
 const posix = std.posix;
@@ -44,6 +43,7 @@ const transcript_viewer = @import("transcript_viewer.zig");
 const picker_host = @import("picker_host.zig");
 const progress = @import("progress.zig");
 const render_region_mod = @import("tui/render_region.zig");
+const resize_wake = @import("tui/resize_wake.zig");
 const agent_job_registry_mod = @import("metacodes-internal").core.agent_job_registry;
 const msg_queue_mod = @import("msg_queue.zig");
 const tui_term_root = @import("tui/term.zig");
@@ -1666,9 +1666,6 @@ fn mcpFooterKey(app: *const app_mod.App) u64 {
         (@as(u64, @intFromBool(status.acknowledged)) << 48) | (@as(u64, @intFromBool(status.published)) << 49);
 }
 
-/// SIGWINCH(终端 resize)标志。handler 只 atomic-store(async-signal-safe),
-/// readLineRaw 的 poll 循环超时时观察它 → 立即重画输入框自适应新宽度。
-var g_winch = std.atomic.Value(bool).init(false);
 /// Windows resize 轮询的上次尺寸(无 SIGWINCH,poll 超时 tick 比对;仅 REPL 单线程读写)。
 var g_last_ws: ?platform_term.TermSize = null;
 
@@ -1677,15 +1674,6 @@ var g_idle_lead_report: ?[]u8 = null;
 fn idleLeadReport(allocator: std.mem.Allocator, swarm: *@import("metacodes-internal").swarm.context.SwarmContext, prompt_idle: bool) ?[]u8 {
     if (!prompt_idle or !swarm.hasTeam()) return null;
     return @import("metacodes-internal").swarm.tools.pollLeadInbox(allocator, swarm) catch null;
-}
-
-fn onWinch() void {
-    g_winch.store(true, .release);
-}
-
-fn installSigwinch() void {
-    // 可移植:POSIX=SIGWINCH sigaction;Windows no-op(resize 归 W4 ConsoleInput,见 platform/signal.zig)。
-    platform_signal.installResize(onWinch);
 }
 
 /// Leave the generation phase of the shared region (idempotent). #220: a
@@ -1976,9 +1964,8 @@ fn readLineRaw(
     // session with no model may not have built yet.
     _ = app.providerHost() catch null;
     region.beginInput(slashCatalog(slash_arena.allocator(), app));
-    // 终端 resize 监听:SIGWINCH → 下次 poll 超时时重画自适应。
-    g_winch.store(false, .release);
-    installSigwinch();
+    resize_wake.discard();
+    resize_wake.install();
     defer {
         endInputRegion(app, region);
         region.clear();
@@ -2043,16 +2030,18 @@ fn readLineRaw(
         //  (b) parser.flushEsc():孤立 ESC 在 poll 超时时兑现为 .esc。
         // pending 优先于读新字节——否则 ESC 后那个字符会被吞(早期 bug)。
         var synthetic_key: ?input.Key = parser.drain();
-        // 用 poll 带超时读,而非阻塞 read:超时时检查 SIGWINCH(终端 resize)→ 立即重画
-        // 输入框自适应新宽度(否则要等下次按键才更新,真机 resize 卡旧宽)。
         if (synthetic_key == null) while (true) {
             if (app_mod.terminateRequested()) return error.TerminateRequested;
             _ = input.reconcileAfterResume(fd);
             if (input.adoptLateKeyboardAnswer(fd)) redraw(region, &editor, app);
-            if (g_winch.swap(false, .acquire)) {
-                redraw(region, &editor, app); // resize → 重测宽度重画
-            }
-            const rc = platform_term.waitReadable(fd, 200); // 可移植:200ms 超时等可读
+            if (resize_wake.take() or region.takeResizeSettled()) redraw(region, &editor, app);
+            const wait_ms: i32 = if (parser.pendingEsc()) 200 else region.resizeWaitMs(200);
+            const rc: i32 = switch (resize_wake.wait(fd, wait_ms)) {
+                .resized => continue,
+                .input => 1,
+                .timeout => 0,
+                .interrupted => -1,
+            };
             // 一个周期没有输入 = 输入静默过:此后的 Ctrl+O 不再算上一串的连发(Ctrl+O 去抖)。
             if (rc == 0) {
                 region.noteInputIdle();
@@ -2084,15 +2073,15 @@ fn readLineRaw(
                     synthetic_key = k;
                     break;
                 }
-                // Windows 无 SIGWINCH:超时 tick(200ms)轮询 console 尺寸,变化置
-                // g_winch 走同一重画路径(W4 ConsoleInput resize 事件的轻量替代)。
+                // Windows 无 SIGWINCH:超时 tick(200ms)轮询 console 尺寸,变化时记一次
+                // resize,走同一重画路径(W4 ConsoleInput resize 事件的轻量替代)。
                 if (@import("builtin").os.tag == .windows) {
                     if (platform_term.windowSize(fd)) |ws| {
                         if (g_last_ws == null) {
                             g_last_ws = ws;
                         } else if (ws.rows != g_last_ws.?.rows or ws.cols != g_last_ws.?.cols) {
                             g_last_ws = ws;
-                            g_winch.store(true, .release);
+                            resize_wake.post();
                         }
                     }
                 }

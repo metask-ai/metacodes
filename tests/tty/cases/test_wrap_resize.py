@@ -1,6 +1,12 @@
 """T06/T12:窄终端长行软折 / resize 自适应。"""
-from tty_driver import idle_footer, run
+from tty_driver import IS_WINDOWS, idle_footer, run
 from asserts import TTYAssert
+
+try:
+    from e2e_helpers import SkipTest
+except ImportError:  # pragma: no cover
+    class SkipTest(Exception):
+        pass
 
 
 def test_T06_softwrap_narrow(bin_path):
@@ -81,6 +87,40 @@ def test_T43_narrowing_a_reflowing_terminal_leaves_one_box(bin_path):
     a.assert_single_box()
     _assert_nothing_above_the_box_moved(a)
     a.assert_input_echo("")
+    a.assert_cursor_on_content("")
+
+
+def _drag_events(rows, first, narrower):
+    return ([f"resize-now:{rows}x{first}", "strictsleep:0.06"]
+            + [f"resize-now:{rows}x{cols}" for cols in narrower])
+
+
+def _history_rule_rows(a):
+    rows = []
+    for index, (cells, _) in enumerate(a.final.history):
+        text = "".join(c.ch for c in cells if not c.cont).strip()
+        if text and set(text) == {"─"}:
+            rows.append(index)
+    return rows
+
+
+def test_T50_dragging_two_columns_per_redraw_leaves_the_box_where_it_was(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("ConPTY 把 resize 当控制台事件送达,没有 SIGWINCH 的一串拖动")
+    from tty_driver import READY, case_tmpdir
+    resizes = []
+    events = [READY] + _drag_events(8, 99, (97, 95, 93, 91, 89, 87)) + ["strictsleep:1.0"]
+    raw = run(bin_path, events, term_size=(8, 100), resizes=resizes, cwd=case_tmpdir("cc-tty-drag-"))
+    before = TTYAssert(raw[:resizes[1][0]], rows=8, cols=100)
+    if before.footer_row() != before.rows - 1:
+        before._fail("用例前提:拖之前框要贴在屏底,满屏时终端才按屏底重排")
+    a = TTYAssert(raw, resizes=resizes)
+    a.assert_single_box()
+    if a.footer_row() != before.footer_row():
+        a._fail(f"拖完框应回到原处:footer 原在第 {before.footer_row()} 行,现在第 {a.footer_row()} 行")
+    leaked = _history_rule_rows(a)
+    if leaked:
+        a._fail(f"滚动历史里留下了 {len(leaked)} 行横线(第 {leaked} 行)")
     a.assert_cursor_on_content("")
 
 
