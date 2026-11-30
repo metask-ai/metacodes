@@ -61,7 +61,7 @@ ignored.
 | `when_to_use` | appended to the description in listings |
 | `argument-hint` | shown beside the command in the `/` menu |
 | `arguments` | positional names for `$name` substitution |
-| `allowed-tools`, `disallowed-tools` | the Skill's tool policy frame |
+| `allowed-tools`, `disallowed-tools` | the Skill's tool policy frame: calls outside it are refused, and the Skill's result names the tools; the tool list itself stays as it is, so the prompt cache holds |
 | `disable-model-invocation` | not listed to the model and not activatable by it; the user can still run `/name` (`skillOverrides` cannot list it) |
 | `user-invocable: false` | hidden from the `/` menu, still model-invocable |
 | `model`, `context: fork`, `agent` | a forked Skill runs under the named subagent's prompt, tool set, permission mode and model |
@@ -387,7 +387,7 @@ repository may carry, and the flow is PKCE for a public client.
 
 ### Tools
 
-Tools register as deferred `mcp__<server>__<tool>`, Claude Code's form, so its
+Tools register as `mcp__<server>__<tool>`, Claude Code's form, so its
 permission rules (`mcp__server`, `mcp__server__*`, `mcp__server__get_*`,
 `mcp__server__tool`), Skill `allowed-tools` and subagent `tools:` lists apply
 unchanged. Characters outside `[A-Za-z0-9_-]` become `_`; a name over 64
@@ -395,6 +395,15 @@ bytes, or one that collides after that, keeps a readable prefix and ends in a
 stable hash. The earlier metacodes name `<server>__<tool>` still selects the
 same tool in those lists and rules. Resources are read through
 `ListMcpResourcesTool` and `ReadMcpResourceTool`.
+
+When startup connects at most 30 MCP tools, they are in the tool list from the
+first request, and a reconnect of their server keeps them there. Otherwise, and
+for every tool of a server that connects later in the session, the tool is
+deferred: the prompt's `# Deferred tools` lists it, `ToolSearch` returns its
+schema at the end of the conversation, and the model calls it through
+`CallTool` with its name and arguments. The call is permissioned, hooked and
+shown under the tool's own name. The tool list never changes for a deferred
+tool, so the prompt cache holds.
 
 A call to a server's tool is permissioned as executing, like `Bash`, and as
 AgentCore permissions it: the server may change things outside this machine.
@@ -601,13 +610,14 @@ are.
 The system prompt and the tool schemas already sent stay byte for byte as they
 were, so the prompt cache holds. The model learns of the change from a system
 reminder appended to the conversation: the new MCP tools with a one-line
-summary each (loaded with ToolSearch, like every deferred tool), the ones that
+summary each (fetched with ToolSearch and called through CallTool, like every
+deferred tool), the ones that
 are gone, and one line per server whose state changed (connected, failed and
 why, needs a login, not connected automatically). What the model has been told
 is read back from the system prompt and the reminders still in the
 conversation, so after compaction, `/clear` or a resume it is told again, and
-it is never told twice. A tool the model had already loaded keeps its schema
-in the requests after its server goes; calling it fails and says why.
+it is never told twice. A tool in the tool list keeps its schema in the
+requests after its server goes; calling it fails and says why.
 
 A server added or changed in a file inside the session's working directories
 (the current directory, `--add-dir` directories and the sandbox's

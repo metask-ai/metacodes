@@ -190,9 +190,6 @@ test "L2 headless formal tool crosses registry, TinyKG sensor, compiled Lean, an
         null,
         &prompt_ctx,
     );
-    var activated = std.StringHashMap(void).init(allocator);
-    defer activated.deinit();
-    try activated.put("FormalAuditTask", {});
 
     var conversation = cc.conversation.Conversation.init(allocator);
     defer conversation.deinit();
@@ -210,7 +207,7 @@ test "L2 headless formal tool crosses registry, TinyKG sensor, compiled Lean, an
             .kg = &kg,
             .home_dir = root,
             .state_root = root,
-            .activated_tools = &activated,
+            .hide_deferred_tools = true,
         },
         &backend,
         allocator,

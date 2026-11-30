@@ -53,7 +53,7 @@ pub const CodeExecutor = struct {
 /// HostServices(L5):把"工具请求宿主(App)改其状态"的三类请求-响应回调聚合成**一个**接口。
 ///
 /// 背景:SkillActivator / ToolActivator / WorktreeHook 三者本质相同——都是工具(执行期)
-/// 调宿主、宿主改自身状态(激活 skill 白黑名单 / 激活 deferred 工具 / worktree 栈 push-pop)。
+/// 调宿主、宿主改自身状态(激活 skill 白黑名单 / worktree 栈 push-pop)。
 /// 它们**有返回值、是请求-响应**(非单向通知),故 L1 没把它们收进 CoreEvent 事件总线;
 /// 但它们在 App→ToolContext 路径上全部 `ctx = @ptrCast(app)`——同一个宿主、四个一样的裸指针 +
 /// 四个 trampoline。L5 收成一个 HostServices:一个 ctx(=app)+ 四个可空 fn-ptr。
@@ -61,13 +61,12 @@ pub const CodeExecutor = struct {
 /// **进程内能力**:这些改宿主内存,与可序列化的 CoreEvent 总线是两类东西(跨进程后端各自
 /// 用 RPC 实现 HostServices,不走事件总线)。不要混。
 ///
-/// **可空字段**:不同路径提供的能力子集不同(subagent 只需 activateSkill;ToolSearch 只需
-/// activateTool;worktree 只需 push/pop)。null fn-ptr = 该能力不可用,对应方法按语义兜底
-/// (activate* 返 error.HostCapabilityUnavailable;worktree push/pop 同)。
+/// **可空字段**:不同路径提供的能力子集不同(subagent 只需 activateSkill;worktree 只需
+/// push/pop)。null fn-ptr = 该能力不可用,对应方法按语义兜底
+/// (activateSkill 返 error.HostCapabilityUnavailable;worktree push/pop 同)。
 pub const HostServices = struct {
     ctx: *anyopaque,
     activateSkillFn: ?*const fn (ctx: *anyopaque, skill_name: []const u8, allowed: []const []const u8, disallowed: []const []const u8) anyerror!void = null,
-    activateToolFn: ?*const fn (ctx: *anyopaque, tool_name: []const u8) anyerror!void = null,
     /// The host copies both paths into memory of its own (the caller's are per-call)
     /// and makes `wt_path` the session's working root.
     worktreePushFn: ?*const fn (ctx: *anyopaque, wt_path: []const u8, original_cwd: []const u8) anyerror!void = null,
@@ -84,11 +83,6 @@ pub const HostServices = struct {
     pub fn activateSkill(self: HostServices, skill_name: []const u8, allowed: []const []const u8, disallowed: []const []const u8) anyerror!void {
         const f = self.activateSkillFn orelse return Error.HostCapabilityUnavailable;
         return f(self.ctx, skill_name, allowed, disallowed);
-    }
-    /// ToolSearch 激活 deferred 工具,记入宿主 activated 集。无 fn → HostCapabilityUnavailable。
-    pub fn activateTool(self: HostServices, tool_name: []const u8) anyerror!void {
-        const f = self.activateToolFn orelse return Error.HostCapabilityUnavailable;
-        return f(self.ctx, tool_name);
     }
     /// EnterWorktree 压栈并切换工作根。无 fn → HostCapabilityUnavailable(工具映射成 WorktreeStateUnavailable)。
     pub fn worktreePush(self: HostServices, wt_path: []const u8, original_cwd: []const u8) anyerror!void {
@@ -126,7 +120,7 @@ pub const HostServices = struct {
     /// and EnterWorktree would chdir the whole process under it. It keeps the root
     /// it was handed and cannot switch worktrees.
     pub fn withoutWorktree(self: HostServices) HostServices {
-        return .{ .ctx = self.ctx, .activateSkillFn = self.activateSkillFn, .activateToolFn = self.activateToolFn };
+        return .{ .ctx = self.ctx, .activateSkillFn = self.activateSkillFn };
     }
 };
 
@@ -312,8 +306,8 @@ pub const ToolDispatcher = struct {
 pub const RequestTools = struct {
     /// The request's tools array: the tools callable this turn.
     advertised: []const ToolDefinition,
-    /// The same catalog before deferred tools are dropped for not being
-    /// activated: also holds the deferred tools ToolSearch may still fetch.
+    /// The same catalog before deferred tools are dropped: also holds the
+    /// deferred tools ToolSearch may fetch.
     catalog: []const ToolDefinition,
 
     pub fn advertises(self: RequestTools, name: []const u8) bool {
@@ -742,15 +736,10 @@ test "simple ctx has no abort" {
 // ── 回调接口微测(仿 UsageSink:栈计数器作 ctx,调 method,断言计数器变)──
 const TestState = struct {
     skill_hits: u32 = 0,
-    tool_hits: u32 = 0,
     progress_hits: u32 = 0,
     fn skillCb(ctx: *anyopaque, _: []const u8, _: []const []const u8, _: []const []const u8) anyerror!void {
         const s: *TestState = @ptrCast(@alignCast(ctx));
         s.skill_hits += 1;
-    }
-    fn toolCb(ctx: *anyopaque, _: []const u8) anyerror!void {
-        const s: *TestState = @ptrCast(@alignCast(ctx));
-        s.tool_hits += 1;
     }
     fn progressCb(ctx: *anyopaque, _: []const u8, _: ToolContext.ProgressPhase, _: []const u8, _: u32) void {
         const s: *TestState = @ptrCast(@alignCast(ctx));
@@ -765,18 +754,10 @@ test "HostServices.activateSkill 经接口触达回调" {
     try std.testing.expectEqual(@as(u32, 1), st.skill_hits);
 }
 
-test "HostServices.activateTool 经接口触达回调" {
-    var st = TestState{};
-    const hs = HostServices{ .ctx = @ptrCast(&st), .activateToolFn = &TestState.toolCb };
-    try hs.activateTool("Bash");
-    try std.testing.expectEqual(@as(u32, 1), st.tool_hits);
-}
-
 test "HostServices: 缺失能力返 HostCapabilityUnavailable" {
     var st = TestState{};
-    // 只接 activateSkill,不接 tool/worktree → 对应方法返 HostCapabilityUnavailable。
+    // 只接 activateSkill,不接 worktree → 对应方法返 HostCapabilityUnavailable。
     const hs = HostServices{ .ctx = @ptrCast(&st), .activateSkillFn = &TestState.skillCb };
-    try std.testing.expectError(error.HostCapabilityUnavailable, hs.activateTool("x"));
     try std.testing.expectError(error.HostCapabilityUnavailable, hs.worktreePop(std.testing.allocator));
 }
 

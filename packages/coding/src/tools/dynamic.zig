@@ -57,8 +57,6 @@ pub const DynToolEntry = struct {
     required_fields: []const []const u8 = &.{}, // owned（每个 entry + slice）
     executor: DynExecutor,
     ctx_ptr: ?*anyopaque = null,
-    /// deferred(对齐 cc isMcp→defer):MCP 工具 true → 不进默认 tools 数组,经 ToolSearch
-    /// 激活才发。Skill 工具 false(它是单个常驻工具)。
     deferred: bool = false,
     /// owned when non-null; explicit provenance for AgentDef MCP filtering.
     mcp_server: ?[]const u8 = null,
@@ -100,10 +98,13 @@ pub const DynToolEntry = struct {
     }
 };
 
+pub const RESIDENT_MCP_TOOL_LIMIT: usize = 30;
+
 pub const DynRegistry = struct {
     allocator: std.mem.Allocator,
     mutex: sync.Mutex = .{},
     entries: std.ArrayList(*DynToolEntry),
+    resident_mcp: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) DynRegistry {
         return .{ .allocator = allocator, .entries = .empty };
@@ -112,6 +113,26 @@ pub const DynRegistry = struct {
     pub fn deinit(self: *DynRegistry) void {
         for (self.entries.items) |e| self.freeEntry(e);
         self.entries.deinit(self.allocator);
+        var names = self.resident_mcp.keyIterator();
+        while (names.next()) |name| self.allocator.free(name.*);
+        self.resident_mcp.deinit(self.allocator);
+    }
+
+    pub fn makeMcpResident(self: *DynRegistry, limit: usize) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var count: usize = 0;
+        for (self.entries.items) |e| {
+            if (e.isLive() and e.mcp_server != null) count += 1;
+        }
+        if (count > limit) return;
+        try self.resident_mcp.ensureUnusedCapacity(self.allocator, @intCast(count));
+        for (self.entries.items) |e| {
+            if (!e.isLive() or e.mcp_server == null) continue;
+            e.deferred = false;
+            if (self.resident_mcp.contains(e.name)) continue;
+            self.resident_mcp.putAssumeCapacity(try self.allocator.dupe(u8, e.name), {});
+        }
     }
 
     fn freeEntry(self: *DynRegistry, e: *DynToolEntry) void {
@@ -212,8 +233,8 @@ pub const DynRegistry = struct {
     }
 
     /// MCP 工具带完整 inputSchema 注册:名字/描述/required 拷贝,`input_schema` 的嵌套
-    /// 存储**借用**(由 McpSession 的 schema_arena 持有,随 session 存亡)。deferred 强制
-    /// true(MCP 工具经 ToolSearch 激活),mcp_server 标记来源供 AgentDef.mcpServers 过滤。
+    /// 存储**借用**(由 McpSession 的 schema_arena 持有,随 session 存亡)。deferred 见
+    /// `makeMcpResident`,mcp_server 标记来源供 AgentDef.mcpServers 过滤。
     ///
     /// The entry is classified `.execute`: an MCP tool is a call into another
     /// process or service, which may change things outside this machine, so
@@ -336,7 +357,7 @@ pub const DynRegistry = struct {
             .required_fields = req_owned,
             .executor = executor,
             .ctx_ptr = ctx_ptr,
-            .deferred = deferred,
+            .deferred = deferred and !(mcp_server != null and self.resident_mcp.contains(name)),
             .mcp_server = server_owned,
             .borrowed_input_schema = extra.borrowed_input_schema,
             .category = extra.category,
@@ -476,6 +497,32 @@ test "DynRegistry: MCP provenance is owned and propagated" {
     try r.appendDefinitions(&defs, testing.allocator);
     try testing.expectEqual(@as(usize, 1), defs.items.len);
     try testing.expectEqualStrings("allowed", defs.items[0].mcp_server.?);
+}
+
+test "DynRegistry: MCP tools present at makeMcpResident stay resident across reconnects; later ones stay deferred" {
+    var r = DynRegistry.init(testing.allocator);
+    defer r.deinit();
+    try r.registerMcp("a__one", "one", &.{}, dummyExec, null, "a");
+    try r.registerMcp("a__two", "two", &.{}, dummyExec, null, "a");
+    try r.makeMcpResident(2);
+    try testing.expect(!r.find("a__one").?.deferred);
+    try testing.expect(!r.find("a__two").?.deferred);
+
+    _ = r.retireMcpServer("a");
+    try r.registerMcp("a__one", "one", &.{}, dummyExec, null, "a");
+    try r.registerMcp("b__late", "late", &.{}, dummyExec, null, "b");
+    try testing.expect(!r.find("a__one").?.deferred);
+    try testing.expect(r.find("b__late").?.deferred);
+}
+
+test "DynRegistry: more MCP tools than the limit all stay deferred" {
+    var r = DynRegistry.init(testing.allocator);
+    defer r.deinit();
+    try r.registerMcp("a__one", "one", &.{}, dummyExec, null, "a");
+    try r.registerMcp("a__two", "two", &.{}, dummyExec, null, "a");
+    try r.makeMcpResident(1);
+    try testing.expect(r.find("a__one").?.deferred);
+    try testing.expect(r.find("a__two").?.deferred);
 }
 
 test "DynRegistry: retiring one MCP server hides exactly its tools, keeps the others in order, and frees the names" {

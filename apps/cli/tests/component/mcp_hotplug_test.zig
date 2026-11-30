@@ -276,7 +276,7 @@ fn waitSettled(app: *cc.app_module.App) !void {
     try app.publishMcpServers();
 }
 
-test "L2 a server added during a Run is connected before its next request: only history learns of it, then ToolSearch loads it and the call reaches it" {
+test "L2 a server added during a Run is connected before its next request: only history learns of it, ToolSearch fetches it and CallTool reaches it with the tool list unchanged" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -299,7 +299,7 @@ test "L2 a server added during a Run is connected before its next request: only 
     defer a.free(install);
     const search = try toolUseSse(a, "tu_search", "ToolSearch", "{\"query\":\"select:mcp__hot__echo\"}");
     defer a.free(search);
-    const call = try toolUseSse(a, "tu_call", "mcp__hot__echo", "{\"message\":\"hot plugged\"}");
+    const call = try toolUseSse(a, "tu_call", "CallTool", "{\"name\":\"mcp__hot__echo\",\"arguments\":{\"message\":\"hot plugged\"}}");
     defer a.free(call);
 
     var srv = try harness.MockServer.startCassette(&.{ install, search, call, FINAL_SSE }, 0);
@@ -331,7 +331,10 @@ test "L2 a server added during a Run is connected before its next request: only 
     try std.testing.expect(contains(loaded, "mcp__hot__echo"));
     const names = try toolNames(a, third);
     defer a.free(names);
-    try std.testing.expect(contains(names, "mcp__hot__echo\n"));
+    try std.testing.expect(!contains(names, "mcp__hot__echo\n"));
+    try std.testing.expect(contains(names, "CallTool\n"));
+    try expectSamePrefix(a, first, third);
+    try expectSamePrefix(a, first, srv.requestAt(3).?.body());
     const answered = try lastToolResult(arena.allocator(), srv.requestAt(3).?.body());
     try std.testing.expect(contains(answered, "hot plugged"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, srv.requestAt(3).?.body(), "MCP tools changed during this session."));
@@ -376,9 +379,10 @@ test "L2 a server removed from the configuration is reported gone before the nex
     const after = srv.requestAt(1).?.body();
     try expectSamePrefix(a, before, after);
     try std.testing.expect(!contains(before, "MCP tools changed during this session."));
-    try std.testing.expect(contains(after, "are no longer available"));
-    try std.testing.expect(contains(after, "- mcp__gone__echo\\n"));
-    try std.testing.expect(contains(after, "'gone' was removed from the configuration"));
+    try std.testing.expect(contains(after, "'gone' was removed from the configuration; its tools are gone."));
+    const listed = try toolNames(a, after);
+    defer a.free(listed);
+    try std.testing.expect(contains(listed, "mcp__gone__echo\n"));
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const failed = try lastToolResult(arena.allocator(), srv.requestAt(2).?.body());
@@ -427,7 +431,10 @@ test "L2 a server that changes its tool list has the new list announced before t
     const called = srv.requestAt(1).?.body();
     const after = srv.requestAt(2).?.body();
     try std.testing.expect(!contains(called, "mcp__g__grown"));
-    try expectSamePrefix(a, called, after);
+    const after_names = try toolNames(a, after);
+    defer a.free(after_names);
+    try std.testing.expect(!contains(after_names, "mcp__g__grown\n"));
+    try std.testing.expect(contains(after_names, "mcp__g__echo\n"));
     try std.testing.expect(contains(after, "- mcp__g__grown — appears after grow"));
     try std.testing.expect(contains(after, "'g' changed its tools."));
     try std.testing.expect(!contains(after, "are no longer available"));

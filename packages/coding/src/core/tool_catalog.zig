@@ -250,7 +250,6 @@ pub const Catalog = struct {
                         .required = builtin.input_schema.required,
                         .additional_properties = builtin.input_schema.additional_properties,
                     },
-                    .deferred = builtin.deferred,
                 },
                 .executor = .{ .builtin = builtin },
                 // Preserve the existing AgentLoop prefetch policy for selected

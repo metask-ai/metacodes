@@ -440,8 +440,7 @@ test "L2 /mcp reconnect disconnects a server whose entry was removed and connect
     try std.testing.expectEqual(@as(usize, 1), app.mcp_retired.items.len);
     const body = srv.lastRequest().?.body();
     try std.testing.expect(std.mem.indexOf(u8, body, "- mcp__new__echo — echo back input") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "are no longer available") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "- mcp__old__echo\\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "'old' was removed from the configuration; its tools are gone.") != null);
 }
 
 const AUTH_MOCK = "tests/_harness/mock_mcp_auth_server.py";

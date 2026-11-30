@@ -84,19 +84,6 @@ When you encounter an obstacle, do not use destructive actions as a shortcut to 
  - Break down and manage your work with the TaskCreate tool. These tools are helpful for planning your work and helping the user track your progress. Mark each task as completed as soon as you are done with the task. Do not batch up multiple tasks before marking them as completed.\n
  - You can call multiple tools in one response. Run independent calls in parallel; keep dependent calls sequential.\n
 \n
-# Deferred tools\n
-The tools below are available but their parameter schemas are not loaded yet, so you cannot call them directly. To use one, first call ToolSearch with `select:<name>` (or keywords) to fetch its schema; after that it is callable like any other tool.\n
-\n
-- mcp__mock__cancelled — last cancelled request id\n
-- mcp__mock__cwd — report the working directory\n
-- mcp__mock__echo — echo back input\n
-- mcp__mock__elicit — asks user via elicitation\n
-- mcp__mock__env — report an environment variable\n
-- mcp__mock__hang — never answers\n
-- mcp__mock__large — stream a 17MiB result\n
-- mcp__mock__mrtr — needs input (2026-07-28)\n
-- mcp__mock__slow_echo — delayed echo for concurrency tests\n
-\n
 # Tone and style\n
  - Only use emojis if the user explicitly requests it. Avoid using emojis in all communication unless asked.\n
  - Your responses should be short and concise.\n
@@ -976,7 +963,7 @@ When using the Task tool, specify a subagent_type parameter to select which agen
 "prompt"]}},
 {
 "name":"ToolSearch",
-"description":"Fetches schemas only for deferred tools whose names appear under # Deferred tools. NEVER call ToolSearch for a tool whose full schema is already present in the current tools list (including KgRecall); call that tool directly. Pass keywords to find a deferred tool, or `select:<deferred_tool_name>` to fetch a listed deferred tool by exact name. Returns matched deferred schemas; once returned, each is callable like a core tool.",
+"description":"Fetches schemas only for deferred tools whose names appear under # Deferred tools. NEVER call ToolSearch for a tool whose full schema is already present in the current tools list (including KgRecall); call that tool directly. Pass keywords to find a deferred tool, or `select:<deferred_tool_name>` to fetch a listed deferred tool by exact name. Returns matched deferred schemas; call a returned tool through CallTool.",
 "input_schema":{
 "type":"object",
 "properties":{
@@ -988,6 +975,23 @@ When using the Task tool, specify a subagent_type parameter to select which agen
 "description":"Maximum number of results to return (default 5)"}},
 "required":[
 "query"]}},
+{
+"name":"CallTool",
+"description":"Calls a deferred tool whose schema ToolSearch returned: pass its exact name and its arguments as a JSON object that follows that schema. Tools already in your tools list are called directly, not through CallTool.",
+"input_schema":{
+"type":"object",
+"properties":{
+"name":{
+"type":"string",
+"description":"Exact name of the deferred tool, as ToolSearch returned it."},
+"arguments":{
+"type":"object",
+"description":"The deferred tool's own arguments, following the schema ToolSearch returned.",
+"properties":{
+}}},
+"required":[
+"name",
+"arguments"]}},
 {
 "name":"WebSearch",
 "description":"Searches the web and returns matching results. allowed_domains narrows the search scope; blocked_domains filters final returned results.",
@@ -1004,6 +1008,90 @@ When using the Task tool, specify a subagent_type parameter to select which agen
 "type":"array",
 "description":"Exclude these domains from final returned results."}},
 "required":[
-"query"]}}],
+"query"]}},
+{
+"name":"mcp__mock__cancelled",
+"description":"last cancelled request id",
+"input_schema":{
+"type":"object",
+"properties":{
+},
+"required":[
+]}},
+{
+"name":"mcp__mock__cwd",
+"description":"report the working directory",
+"input_schema":{
+"type":"object",
+"properties":{
+},
+"required":[
+]}},
+{
+"name":"mcp__mock__echo",
+"description":"echo back input",
+"input_schema":{
+"type":"object",
+"properties":{
+"message":{
+"type":"string"}},
+"required":[
+"message"]}},
+{
+"name":"mcp__mock__elicit",
+"description":"asks user via elicitation",
+"input_schema":{
+"type":"object",
+"properties":{
+},
+"required":[
+]}},
+{
+"name":"mcp__mock__env",
+"description":"report an environment variable",
+"input_schema":{
+"type":"object",
+"properties":{
+"name":{
+"type":"string"}},
+"required":[
+]}},
+{
+"name":"mcp__mock__hang",
+"description":"never answers",
+"input_schema":{
+"type":"object",
+"properties":{
+},
+"required":[
+]}},
+{
+"name":"mcp__mock__large",
+"description":"stream a 17MiB result",
+"input_schema":{
+"type":"object",
+"properties":{
+},
+"required":[
+]}},
+{
+"name":"mcp__mock__mrtr",
+"description":"needs input (2026-07-28)",
+"input_schema":{
+"type":"object",
+"properties":{
+},
+"required":[
+]}},
+{
+"name":"mcp__mock__slow_echo",
+"description":"delayed echo for concurrency tests",
+"input_schema":{
+"type":"object",
+"properties":{
+"message":{
+"type":"string"}},
+"required":[
+"message"]}}],
 "cache_control":{
 "type":"ephemeral"}}

@@ -68,8 +68,9 @@ request (the merge commit's base) and the group's `base_sha` in a merge
 queue. It writes scope, suites, tty, units, product, packages,
 package_tests, test_selection, script_tests, skip_tests (the component and integration
 test files the change cannot reach, doc/CI_DESIGN.md §2 "Tests by
-dependency"), complete, replay, doc_references, release_docs and reason
-outputs. It always exits 0: a doubt is the full scope, never a red
+dependency"), tty_domains and tty_cases (the TTY case files the coverage
+map ties to the change, same section), complete, replay, doc_references,
+release_docs and reason outputs. It always exits 0: a doubt is the full scope, never a red
 job. `--event local --run` (`zig build test:affected`) applies the same
 decision to the working tree against origin/main and runs what it selects;
 `merged` reports the scope each merged pull request's CI run recorded
@@ -79,6 +80,7 @@ decision for commits already on main, to measure the rules. Python 3.9, stdlib o
 from __future__ import annotations
 
 import argparse
+import datetime
 import difflib
 import html
 import json
@@ -136,6 +138,7 @@ JOB_LEGS = {
     "tty-windows-result": ("tty",),
     "sdk-bindings": ("sdk",),
     "merged-scopes": (),
+    "tty-coverage": (),
 }
 WORKFLOW_JOB = re.compile(r"^  ([A-Za-z0-9_-]+):$")
 JOB_STEPS = re.compile(r"^    steps:(?: &[A-Za-z0-9_-]+)?$")
@@ -148,6 +151,10 @@ CONDITION_TOKEN = re.compile(r"\s*(&&|\|\||==|!=|<=|>=|[!()<>]|'[^']*'|[A-Za-z_]
 SCRIPT_TESTS = "scripts/tests/"
 TTY_TESTS = "tests/tty/"
 TTY_DOMAINS = "tests/tty/domains.json"
+TTY_CASES = "tests/tty/cases/"
+TTY_COVERAGE = "tests/tty/coverage.json"
+TTY_COVERAGE_MAX_AGE_DAYS = 14
+TTY_UNRELATED_TESTS = ("tests/component/", "tests/contract/", "tests/integration/", "tests/test_ids/")
 TESTS_PACKAGE = "tests"
 TEST_PACKAGES = ("testing", TESTS_PACKAGE)
 CLI_NO_TTY_PREFIXES = ("apps/cli/src/web/", "apps/cli/src/daemon/", "apps/cli/src/app/bench_cli.zig")
@@ -686,7 +693,7 @@ def path_kind(path: str, layout: Optional[Layout], release_sources: Sequence[str
     if layout.package(path) is not None:
         return "package"
     if layout.owner(path) == TESTS_PACKAGE:
-        return "tty-test" if path.startswith(TTY_TESTS + "cases/") else "suite-test"
+        return "tty-test" if path.startswith(TTY_CASES) or path == TTY_COVERAGE else "suite-test"
     return "full"
 
 
@@ -769,6 +776,61 @@ def load_tty_domains(read: Callable[[str], str]) -> TtyDomains:
         domains=domains,
         by_module={mod: tuple(sorted(names)) for mod, names in by_module.items()},
     )
+
+
+@dataclass(frozen=True)
+class TtyCoverage:
+    files: Dict[str, FrozenSet[str]]
+    always: FrozenSet[str]
+
+
+def load_tty_coverage(read: Callable[[str], str], tree_cases: FrozenSet[str],
+                      today: Optional[datetime.date]) -> Optional[TtyCoverage]:
+    data = json.loads(read(TTY_COVERAGE))
+    if not isinstance(data, dict) or data.get("schema") != "metacodes.tty-coverage/v1":
+        raise ValueError(f"invalid tty coverage schema in {TTY_COVERAGE}")
+    collected = datetime.date.fromisoformat(data["collected"])
+    if today is not None and not 0 <= (today - collected).days <= TTY_COVERAGE_MAX_AGE_DAYS:
+        return None
+    cases = data["cases"]
+    failed = data["failed"]
+    files = data["files"]
+    if not (isinstance(cases, list) and isinstance(failed, list) and isinstance(files, dict)):
+        raise ValueError(f"invalid tty coverage mapping in {TTY_COVERAGE}")
+    for path, modules in files.items():
+        if not isinstance(modules, list) or not modules or not set(modules) <= set(cases):
+            raise ValueError(f"invalid tty coverage entry: {path!r}")
+    measured = frozenset(module for modules in files.values() for module in modules) - frozenset(failed)
+    return TtyCoverage(
+        files={path: frozenset(modules) & tree_cases for path, modules in files.items()},
+        always=tree_cases - measured,
+    )
+
+
+def tree_tty_cases(root: Path, rev: Optional[str]) -> FrozenSet[str]:
+    if rev is None:
+        paths = [path.relative_to(root).as_posix() for path in (root / TTY_CASES).glob("test_*.py")]
+    else:
+        paths = git_bytes(root, "ls-tree", "--name-only", rev, "--", TTY_CASES).decode("utf-8").split("\n")
+    names = [PurePosixPath(path).name for path in paths if path]
+    return frozenset(name[:-3] for name in names if name.startswith("test_") and name.endswith(".py"))
+
+
+def read_optional_tty_coverage(root: Path, rev: Optional[str], map_rev: Optional[str] = None
+                               ) -> Optional[TtyCoverage]:
+    source = map_rev or rev
+    if source is None:
+        if not (root / TTY_COVERAGE).is_file():
+            return None
+    elif not git_bytes(root, "ls-tree", "--name-only", source, "--", TTY_COVERAGE).decode("utf-8").strip():
+        return None
+    if map_rev is not None:
+        today = None
+    elif rev is None:
+        today = datetime.date.today()
+    else:
+        today = datetime.date.fromisoformat(git_bytes(root, "log", "-1", "--format=%cs", rev).decode("utf-8").strip())
+    return load_tty_coverage(tree_reader(root, source), tree_tty_cases(root, rev), today)
 
 
 @dataclass(frozen=True)
@@ -952,6 +1014,7 @@ class Selection:
     package_tests: Tuple[str, ...] = ()
     script_tests: Tuple[str, ...] = ()
     tty_domains: Tuple[str, ...] = ()
+    tty_cases: Tuple[str, ...] = ()
     skip_tests: Tuple[str, ...] = ()
     offline_eval: bool = True
     bench_tests: bool = False
@@ -990,6 +1053,8 @@ def path_tty_domains(
                 if stem in tty_domains.by_module:
                     return tty_domains.by_module[stem]
         return None
+    if kind == "suite-test" and path.startswith(TTY_UNRELATED_TESTS):
+        return ()
     if kind in ("suite-test", "eval"):
         return None
     if kind == "package":
@@ -1015,30 +1080,37 @@ def path_tty_domains(
     return None
 
 
+def path_tty_cases(status: str, path: str, kind: str, coverage: Optional[TtyCoverage]) -> Optional[FrozenSet[str]]:
+    if coverage is None or kind != "package" or status == "D" or not path.endswith(".zig"):
+        return None
+    cases = coverage.files.get(path)
+    return cases | coverage.always if cases else None
+
+
 def _resolve_tty(
     changes: Sequence["Change"],
     kinds: Dict[str, str],
     layout: Layout,
     tty_domains: Optional[TtyDomains],
     binary: Optional[zig_closure.Closure] = None,
-) -> Tuple[bool, Tuple[str, ...]]:
+    coverage: Optional[TtyCoverage] = None,
+) -> Tuple[bool, Tuple[str, ...], Tuple[str, ...]]:
     if not changes:
-        return True, ()
+        return True, (), ()
     selected = set()
-    full_tty = False
+    cases = set()
     for status, path in changes:
         domains = path_tty_domains(status, path, kinds[path], layout, tty_domains, binary)
-        if domains is None:
-            full_tty = True
-            break
-        selected.update(domains)
-    if full_tty:
-        return True, ()
-    if not selected:
-        return False, ()
-    if tty_domains is not None and selected.issubset(tty_domains.domains):
-        return True, tuple(sorted(selected))
-    return True, ()
+        covered = path_tty_cases(status, path, kinds[path], coverage)
+        if domains is None and covered is None:
+            return True, (), ()
+        selected.update(domains or ())
+        cases.update(covered or ())
+    if not selected and not cases:
+        return False, (), ()
+    if selected and (tty_domains is None or not selected.issubset(tty_domains.domains)):
+        return True, (), ()
+    return True, tuple(sorted(selected)), tuple(sorted(cases))
 
 
 def with_requirement(chosen: Selection, requirement: FrozenSet[str]) -> Selection:
@@ -1059,6 +1131,7 @@ def with_requirement(chosen: Selection, requirement: FrozenSet[str]) -> Selectio
         sdk=chosen.sdk or "sdk" in requirement,
         tty=chosen.tty or "tty" in requirement,
         tty_domains=() if "tty" in requirement else chosen.tty_domains,
+        tty_cases=() if "tty" in requirement else chosen.tty_cases,
         replay="replay" in requirement,
     )
     return replace(merged, script_tests=()) if merged.complete else merged
@@ -1068,7 +1141,8 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
            release_sources: Sequence[str] = RELEASE_DOCS,
            tty_domains: Optional[TtyDomains] = None,
            requirement: Optional[Requirement] = None,
-           graph: Optional[SuiteGraph] = None) -> Selection:
+           graph: Optional[SuiteGraph] = None,
+           tty_coverage: Optional[TtyCoverage] = None) -> Selection:
     if scope == "ci" and requirement is not None:
         rest = [(status, path) for status, path in changes if not is_ci(path)]
         if not rest:
@@ -1077,8 +1151,8 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
                                  release_sources=release_sources, layout=layout)
         if rest_scope == "bench" and requirement.legs & set(GATE_LEGS):
             rest_scope = "eval"
-        return with_requirement(select(rest_scope, rest, layout, release_sources, tty_domains, graph=graph),
-                                requirement.legs)
+        return with_requirement(select(rest_scope, rest, layout, release_sources, tty_domains, graph=graph,
+                                       tty_coverage=tty_coverage), requirement.legs)
     if scope == "docs":
         return Selection(suites=False, tty=False, sdk=False, units=False,
                          integration=False, product=False, release=False, offline_eval=False)
@@ -1107,17 +1181,21 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
     units = suites or bool(modules & layout.build_suites)
     if scope == "tests":
         tty_changes = [(status, path) for status, path in changes if kinds[path] in ("tty-test", "suite-test")]
-        tty, selected_domains = _resolve_tty(tty_changes, kinds, layout, tty_domains) if tty_changes else (False, ())
-        chosen = Selection(suites=True, tty=tty, tty_domains=selected_domains, sdk=suites, units=units,
+        tty, selected_domains, selected_cases = (_resolve_tty(tty_changes, kinds, layout, tty_domains)
+                                                 if tty_changes else (False, (), ()))
+        chosen = Selection(suites=True, tty=tty, tty_domains=selected_domains, tty_cases=selected_cases,
+                           sdk=suites, units=units,
                            integration=units, product=suites, release=suites)
     else:
         affected = layout.affected(sorted({layout.package(path) for path, kind in kinds.items() if kind == "package"}))
         package_tests = () if units else tuple(f"test:{package}" for package in affected)
         cli_affected = suites or ("cli" in affected) or ("cli" not in layout.products)
         sdk_affected = suites or ("agentcore" in affected) or ("agentcore" not in layout.products)
-        tty, selected_domains = _resolve_tty(changes, kinds, layout, tty_domains, graph.binary if graph else None)
+        tty, selected_domains, selected_cases = _resolve_tty(changes, kinds, layout, tty_domains,
+                                                             graph.binary if graph else None, tty_coverage)
         inline, note = inline_tests(changes, layout, affected, graph) if package_tests and graph else ((), "")
-        chosen = Selection(suites=True, tty=tty, tty_domains=selected_domains, sdk=sdk_affected, units=True,
+        chosen = Selection(suites=True, tty=tty, tty_domains=selected_domains, tty_cases=selected_cases,
+                           sdk=sdk_affected, units=True,
                            integration=cli_affected, product=cli_affected, release=cli_affected,
                            packages=affected, package_tests=package_tests, inline_tests=inline, inline_note=note)
     offline_eval = chosen.product and any(
@@ -1141,7 +1219,8 @@ def scope_outputs(scope: str, selection: Selection, doc_references: bool = True,
 
     return {
         "scope": scope, "suites": flag(selection.suites), "tty": flag(selection.tty),
-        "tty_domains": ",".join(selection.tty_domains), "sdk": flag(selection.sdk),
+        "tty_domains": ",".join(selection.tty_domains), "tty_cases": ",".join(selection.tty_cases),
+        "sdk": flag(selection.sdk),
         "units": flag(selection.units), "integration": flag(selection.integration),
         "product": flag(selection.product), "release": flag(selection.release),
         "offline_eval": flag(selection.offline_eval), "bench_tests": flag(selection.bench_tests),
@@ -1302,7 +1381,9 @@ def write_summary(destination: str, event: str, base: str, candidate: str,
     units = ("Run: " + " ".join(chosen.package_tests) + " instead of test:units") if chosen.units and chosen.package_tests else run(chosen.units)
     if chosen.units and chosen.inline_note:
         units += "; " + cell(chosen.inline_note)
-    tty_label = ("Run (domains: " + ", ".join(chosen.tty_domains) + ")") if chosen.tty and chosen.tty_domains else run(chosen.tty)
+    narrowed_tty = [f"domains: {', '.join(chosen.tty_domains)}"] if chosen.tty_domains else []
+    narrowed_tty += [f"case files: {', '.join(chosen.tty_cases)}"] if chosen.tty_cases else []
+    tty_label = f"Run ({'; '.join(narrowed_tty)})" if chosen.tty and narrowed_tty else run(chosen.tty)
     lines = ["### CI change attribution", "", f"Scope: **{scope}**", "", cell(reason), "",
              f"Event: {cell(event)}; base: {cell(base or '(none)')}; candidate: {cell(candidate)}", "",
              f"Packages: {cell(', '.join(chosen.packages) or '(none)')}", "",
@@ -1375,16 +1456,19 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
         tty_cmd = [sys.executable, "tests/tty/run_tty_tests.py", "--bin", "zig-out/bin/metacodes-debug"]
         if selection.tty_domains:
             tty_cmd.extend(["--domains", ",".join(selection.tty_domains)])
+        if selection.tty_cases:
+            tty_cmd.extend(["--cases", ",".join(selection.tty_cases)])
         commands.append(tty_cmd)
     return commands
 
 
 def run_local(root: Path, scope: str, selection: Selection, zig: str, scripts: Sequence[str] = ()) -> int:
     env = dict(os.environ, TTY_SKIP_MODEL="1")
-    if selection.tty_domains:
-        env["TTY_DOMAINS"] = ",".join(selection.tty_domains)
-    else:
-        env.pop("TTY_DOMAINS", None)
+    for name, values in (("TTY_DOMAINS", selection.tty_domains), ("TTY_CASES", selection.tty_cases)):
+        if values:
+            env[name] = ",".join(values)
+        else:
+            env.pop(name, None)
     if selection.skip_tests:
         env[SKIP_FILES_ENV] = ",".join(selection.skip_tests)
     else:
@@ -1474,15 +1558,20 @@ def suites_run(selection: Selection) -> Tuple[str, ...]:
 
 def tests_run(root: Path, commit: str, scope: str, observed: Sequence[Change], layout: Callable[[], Layout],
               requirement: Optional[Requirement], release_sources: Sequence[str], closures: bool,
-              parsed: Dict[str, zig_closure.Parsed]) -> Tuple[int, int, int, int, int, int]:
+              parsed: Dict[str, zig_closure.Parsed], coverage_rev: Optional[str] = None
+              ) -> Tuple[int, int, int, int, int, int]:
     files, read = tree_sources(root, commit, parsed)
     inventories = {suite: zig_closure.inventory(suite, read(suite)) for suite in SUITE_ROOTS if suite in files}
     tty_domains = read_optional_tty_domains(root, commit)
     narrowed = scope in ("tests", "packages", "ci")
     found = layout() if narrowed else None
     graph = suite_graph(files, read, found, parsed, optional_reader(root, f"{commit}^1")) if narrowed else None
+    try:
+        coverage = read_optional_tty_coverage(root, commit, coverage_rev) if narrowed else None
+    except Exception:
+        coverage = None
     chosen = select(scope, observed, found, release_sources, tty_domains if narrowed else None, requirement,
-                    graph if closures else None)
+                    graph if closures else None, coverage)
     inline_total, inline_tests = inline_test_counts(graph, chosen) if graph else (0, 0)
     skipped = set(chosen.skip_tests)
     suite_tests = sum(len([test for test in inventories.get(suite, ()) if test not in skipped])
@@ -1491,8 +1580,9 @@ def tests_run(root: Path, commit: str, scope: str, observed: Sequence[Change], l
                      and PurePosixPath(path).name.startswith("test_") and path.endswith(".py")])
     if not chosen.tty:
         tty_cases = 0
-    elif chosen.tty_domains and tty_domains:
-        tty_cases = len({case for domain in chosen.tty_domains for case in tty_domains.domains[domain]})
+    elif (chosen.tty_domains and tty_domains) or chosen.tty_cases:
+        tty_cases = len({case for domain in chosen.tty_domains for case in tty_domains.domains[domain]}
+                        | set(chosen.tty_cases))
     else:
         tty_cases = tty_total
     return (suite_tests, sum(len(tests) for tests in inventories.values()), tty_cases, tty_total,
@@ -1500,13 +1590,15 @@ def tests_run(root: Path, commit: str, scope: str, observed: Sequence[Change], l
 
 
 def replay_tests(root: Path, commits: Sequence[str], rules: Optional[str], closures: bool,
-                 release_sources: Sequence[str] = RELEASE_DOCS) -> List[ReplayedTests]:
+                 release_sources: Sequence[str] = RELEASE_DOCS, coverage_rev: Optional[str] = None
+                 ) -> List[ReplayedTests]:
     parsed: Dict[str, zig_closure.Parsed] = {}
     rows = []
     for commit in commits:
         subject = git_bytes(root, "log", "-1", "--format=%s", commit).decode("utf-8").strip()
         scope, _, observed, layout, requirement = _replay_decision(root, commit, rules, False, release_sources)
-        counts = tests_run(root, commit, scope, observed, layout, requirement, release_sources, closures, parsed)
+        counts = tests_run(root, commit, scope, observed, layout, requirement, release_sources, closures, parsed,
+                           coverage_rev)
         rows.append(ReplayedTests(commit, subject, scope, *counts))
     return rows
 
@@ -1656,6 +1748,8 @@ def replay_main(argv: Sequence[str]) -> int:
                         help="also report the component, integration and TTY tests each commit runs")
     parser.add_argument("--without-closures", action="store_true",
                         help="with --tests: as if no import closure narrowed the tests a running suite selects")
+    parser.add_argument("--tty-coverage", metavar="REV",
+                        help=f"with --tests: read {TTY_COVERAGE} at this revision for every commit, whatever its age")
     parser.add_argument("--fail-on-error", action="store_true",
                         help="exit 1 when the decision failed on a commit, so the rules cannot judge it")
     parser.add_argument("--github-summary", default=os.environ.get("GITHUB_STEP_SUMMARY"))
@@ -1671,9 +1765,11 @@ def replay_main(argv: Sequence[str]) -> int:
     rows = replay(root, commits, args.rules, args.assume_cleared, release_sources)
     report = replay_report(rows, title)
     if args.tests:
-        tests_title = "Tests the merged commits run" + (" (without import closures)" if args.without_closures else "")
+        tests_title = ("Tests the merged commits run" + (" (without import closures)" if args.without_closures else "")
+                       + (f" (TTY coverage map at {args.tty_coverage})" if args.tty_coverage else ""))
         report += "\n" + replay_tests_report(
-            replay_tests(root, commits, args.rules, not args.without_closures, release_sources), tests_title)
+            replay_tests(root, commits, args.rules, not args.without_closures, release_sources, args.tty_coverage),
+            tests_title)
     print(report, end="")
     if args.github_summary:
         with open(args.github_summary, "a", encoding="utf-8") as handle:
@@ -1752,9 +1848,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except Exception as exc:
             print(f"test closures unavailable, every suite test runs: {exc}", file=sys.stderr)
     try:
-        tty_domains = read_optional_tty_domains(root, candidate) if scope in ("tests", "packages", "ci") else None
+        narrowed = scope in ("tests", "packages", "ci")
+        tty_domains = read_optional_tty_domains(root, candidate) if narrowed else None
+        tty_coverage = None
+        if narrowed:
+            try:
+                tty_coverage = read_optional_tty_coverage(root, candidate)
+            except Exception as exc:
+                print(f"TTY coverage map unavailable, changed package files run every TTY case: {exc}", file=sys.stderr)
         selection = select(scope, observed, layouts[-1] if layouts else None, inputs.release_sources, tty_domains,
-                           needed[-1] if needed else None, graph)
+                           needed[-1] if needed else None, graph, tty_coverage)
     except Exception as exc:
         scope, reason = "full", f"full scope: the test selection failed: {exc}"
         selection = select(scope)

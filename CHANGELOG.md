@@ -41,6 +41,18 @@ status, compatibility boundaries, and entry points are defined by
   list for MCP tools even before a server connects, so a server connecting
   or leaving mid-session no longer changes the tool list either.
 
+- **MCP tools and Skills no longer change the tool list mid-session.**
+  Loading a deferred MCP tool with ToolSearch still added its schema to the
+  tool list, and activating a Skill with `allowed-tools` narrowed the list
+  until the next message, so each of them cost a full prompt-cache miss.
+  MCP tools connected at startup are now in the tool list from the first
+  request when there are at most 30 of them. Every other MCP tool stays out
+  of it: ToolSearch returns its schema at the end of the conversation and
+  the model calls it through the new `CallTool` tool, which is permissioned,
+  hooked and shown under the called tool's own name. A Skill's tool limits
+  are enforced when a tool is called, as they already were, and its result
+  names the allowed and refused tools instead of shrinking the list.
+
 - **The permission dialog shows a call's whole arguments and says what
   each answer covers.** It cut the arguments to 60 columns; they are now
   wrapped in full and folded after ten lines or when the screen fills.

@@ -900,7 +900,7 @@ pub fn handleSlash(
 
     const skill_result = try formatSkillResult(
         allocator,
-        record.definition.name,
+        &record.definition,
         activation,
         activation.rendered_body,
         false,
@@ -959,7 +959,7 @@ fn executeModelTool(
         defer if (noticed) |text| ctx.allocator.free(text);
         return formatSkillResult(
             ctx.allocator,
-            record.definition.name,
+            &record.definition,
             activation,
             noticed orelse fork.text,
             true,
@@ -970,7 +970,7 @@ fn executeModelTool(
     try self.projectCurrent(ctx.agent_ident, permission);
     const output = try formatSkillResult(
         ctx.allocator,
-        record.definition.name,
+        &record.definition,
         activation,
         activation.rendered_body,
         false,
@@ -985,19 +985,19 @@ fn executeModelTool(
 /// `references/` relative to SKILL.md); the body alone cannot be followed.
 fn formatSkillResult(
     allocator: std.mem.Allocator,
-    display_name: []const u8,
+    skill: *const runtime.definition.Skill,
     activation: *const runtime.activation.Activation,
     body: []const u8,
     forked: bool,
 ) ![]u8 {
-    if (forked) return runtime.model_tool.formatResult(allocator, display_name, body, true);
+    if (forked) return runtime.model_tool.formatResult(allocator, skill, body, true);
     const with_base = try std.fmt.allocPrint(
         allocator,
         "Base directory for this skill: {s}\n\n{s}",
         .{ activation.tree.path(), body },
     );
     defer allocator.free(with_base);
-    return runtime.model_tool.formatResult(allocator, display_name, with_base, false);
+    return runtime.model_tool.formatResult(allocator, skill, with_base, false);
 }
 
 /// A forked Skill's outcome: the child's final text (owned by `ctx.allocator`)

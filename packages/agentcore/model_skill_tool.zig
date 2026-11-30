@@ -64,6 +64,7 @@ pub const Environment = struct {
     snapshot: *const catalog.Snapshot,
     availability: availability.View,
     identity: core.agent_session.RunIdentity,
+    base_frame: *policy_frame.PolicyFrame,
     current_frame: *policy_frame.PolicyFrame,
     abort: *core.util_abort.AbortSignal,
     event_sink: core.agent_session.EventSink,
@@ -76,6 +77,7 @@ pub const Environment = struct {
     budget_controller: ?*session_budget.Controller,
     permission_owner: child_permission.Owner,
     mcp_restrictions: std.ArrayList(mcp_session.SkillRestriction) = .empty,
+    base_mcp_restriction_count: usize = 0,
 
     definitions: []core.json.ToolDefinition,
     properties: []core.json.PropSpec,
@@ -179,6 +181,7 @@ pub const Environment = struct {
             .snapshot = options.snapshot,
             .availability = options.availability,
             .identity = options.identity,
+            .base_frame = options.base_frame,
             .current_frame = options.base_frame,
             .abort = options.abort,
             .event_sink = options.event_sink,
@@ -191,6 +194,7 @@ pub const Environment = struct {
             .budget_controller = options.budget_controller,
             .permission_owner = options.permission_owner,
             .mcp_restrictions = mcp_restrictions,
+            .base_mcp_restriction_count = options.initial_mcp_restrictions.len,
             .definitions = definitions,
             .properties = properties,
             .invocation_names = owned_names,
@@ -314,13 +318,13 @@ pub const Environment = struct {
     fn allowsTool(raw: *const anyopaque, name: []const u8) bool {
         const self: *const Environment = @ptrCast(@alignCast(raw));
         if (std.mem.eql(u8, name, TOOL_NAME))
-            return self.current_frame.allowsSkillTool();
+            return self.base_frame.allowsSkillTool();
         if (self.mcp_view) |view| if (view.findModelTool(name) != null) {
-            if (!view.allowsSkillRestrictions(name, self.mcp_restrictions.items))
+            if (!view.allowsSkillRestrictions(name, self.mcp_restrictions.items[0..self.base_mcp_restriction_count]))
                 return false;
             return if (self.base_policy) |policy| policy.allowsTool(name) else true;
         };
-        if (!self.current_frame.executionPolicy().allowsTool(name)) return false;
+        if (!self.base_frame.executionPolicy().allowsTool(name)) return false;
         return if (self.base_policy) |policy| policy.allowsTool(name) else true;
     }
 
@@ -430,7 +434,7 @@ pub const Environment = struct {
         var owned_activation = activation;
         const output = model_semantics.formatResult(
             output_allocator,
-            skill.definition.name,
+            &skill.definition,
             owned_activation.rendered_body,
             false,
         ) catch |err| {
@@ -612,7 +616,7 @@ pub const Environment = struct {
         };
         const output = model_semantics.formatResult(
             output_allocator,
-            plan.skill.definition.name,
+            &plan.skill.definition,
             final_text.items,
             true,
         ) catch |output_error| {
@@ -767,10 +771,12 @@ test "Skill execution policy cannot re-authorize a denied MCP base tool" {
     );
     defer root.release();
     var environment: Environment = undefined;
+    environment.base_frame = root;
     environment.current_frame = root;
     environment.base_policy = Deny.policy();
     environment.mcp_view = null;
     environment.mcp_restrictions = .empty;
+    environment.base_mcp_restriction_count = 0;
     try std.testing.expect(!environment.executionPolicy().allowsTool(model_name));
     try std.testing.expect(!environment.executionPolicy().allowsInvocation(
         model_name,
@@ -808,6 +814,21 @@ test "Skill execution policy cannot re-authorize a denied MCP base tool" {
         .parent = environment.executionPolicy(),
     };
     try std.testing.expect(!narrowed_child.executionPolicy().allowsTool(model_name));
+
+    const skill_frame = try policy_frame.PolicyFrame.createRoot(
+        std.testing.allocator,
+        &.{},
+        .sandboxed,
+        .default,
+        .{ .cwd = "/work", .project_root = "/work", .home = "/home/test" },
+    );
+    defer skill_frame.release();
+    environment.current_frame = skill_frame;
+    try std.testing.expect(environment.executionPolicy().allowsTool(model_name));
+    try std.testing.expect(!environment.executionPolicy().allowsInvocation(
+        model_name,
+        "{\"city\":\"Paris\"}",
+    ));
 }
 
 test "Skill execution policy matches MCP metadata against canonical tool identity" {
@@ -842,10 +863,12 @@ test "Skill execution policy matches MCP metadata against canonical tool identit
     );
     defer root.release();
     var environment: Environment = undefined;
+    environment.base_frame = root;
     environment.current_frame = root;
     environment.base_policy = null;
     environment.mcp_view = &view;
     environment.mcp_restrictions = .empty;
+    environment.base_mcp_restriction_count = 0;
     defer environment.mcp_restrictions.deinit(std.testing.allocator);
     try environment.mcp_restrictions.append(std.testing.allocator, .{
         .allowed = &.{"mcp__weather__weather"},
@@ -864,6 +887,7 @@ test "Skill execution policy matches MCP metadata against canonical tool identit
         alias,
         "{\"city\":\"Paris\"}",
     ));
+    try std.testing.expect(environment.executionPolicy().allowsTool(alias));
 }
 
 test "init refuses a base surface that already advertises the Skill tool name" {

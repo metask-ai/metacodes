@@ -1,11 +1,10 @@
-//! ToolSearch:检索并激活 deferred 工具(对齐 cc ToolSearchTool)。
+//! ToolSearch:检索 deferred 工具(对齐 cc ToolSearchTool)。
 //!
-//! deferred 工具默认不进 API tools 数组(只在 system prompt 列名),降低工具菜单
-//! 稀释——弱后端(MiniMax)工具过多会乱抓 Bash 改代码的根因。模型调本工具:
+//! deferred 工具不进 API tools 数组(只在 system prompt 列名),tools 数组整个会话不变。
+//! 模型调本工具:
 //!   - query="select:Name1,Name2" → 直选这些工具
 //!   - query="keyword..."        → 按名字/描述关键字匹配 deferred 工具
-//! 命中的工具经 activate 回调记入 App 的 activated 集(下一轮进 tools 数组变可调),
-//! 并返回它们的完整 schema 文本(<functions> 块),模型据此即可调用。
+//! 返回命中工具的完整 schema 文本(<functions> 块),模型据此经 CallTool 调用。
 
 const std = @import("std");
 const common = @import("metacodes-guard").tools.common;
@@ -26,7 +25,6 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         break :blk 5;
     };
 
-    // 收集 deferred 工具名(静态 registry deferred=true)。
     var matched = std.ArrayList([]const u8).empty;
     defer matched.deinit(allocator);
 
@@ -49,17 +47,9 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         for (request.catalog) |definition| {
             if (matched.items.len >= max_results) break;
             if (!definition.deferred or !request.offersDeferred(definition.name)) continue;
-            if (tools.getTool(definition.name)) |tool| if (!staticVisible(ctx, tool)) continue;
             if (matchesKeywords(query, definition.name, definition.description)) try matched.append(allocator, definition.name);
         }
     } else {
-        // 关键字匹配:扫 deferred 工具(静态 deferred + dyn/MCP deferred)的 name/description。
-        for (tools.registry) |*t| {
-            if (!t.deferred) continue;
-            if (!staticVisible(ctx, t)) continue;
-            if (matched.items.len >= max_results) break;
-            if (matchesKeywords(query, t.name, t.description)) try matched.append(allocator, t.name);
-        }
         if (ctx.dyn_registry) |dr| {
             var index: usize = 0;
             while (dr.entryAt(index)) |e| : (index += 1) {
@@ -76,7 +66,6 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         return error.NoToolMatch;
     }
 
-    // 激活每个命中工具(经 trampoline 写入 App.activated 集),并拼 <functions> schema。
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     try out.writer.writeAll("<functions>\n");
@@ -84,13 +73,12 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         const schema = try schemaForTool(ctx, name);
         defer allocator.free(schema);
         try out.writer.print("<function>{s}</function>\n", .{schema});
-        if (ctx.host_services) |hs| {
-            if (hs.activateToolFn != null) try hs.activateTool(name);
-        }
     }
-    try out.writer.writeAll("</functions>");
+    try out.writer.writeAll("</functions>\n" ++ CALL_HINT);
     return try out.toOwnedSlice();
 }
+
+const CALL_HINT = "Call a tool above through CallTool: {\"name\": \"<tool name>\", \"arguments\": {<its arguments>}}.";
 
 fn schemaForTool(ctx: *const ToolContext, name: []const u8) ![]u8 {
     const allocator = ctx.allocator;
@@ -122,16 +110,14 @@ fn schemaForTool(ctx: *const ToolContext, name: []const u8) ![]u8 {
 /// request hid (#287).
 ///
 /// With no request at hand (unit tests, direct dispatch) it applies the
-/// filters `agent_loop.buildEffectiveToolSet` would: the execution policy, the
-/// active Skill's tool pool and the provider capability gate. Without a
-/// provider no capability can be confirmed, so a capability-gated tool is not
-/// claimed.
+/// filters `agent_loop.buildEffectiveToolSet` would: the execution policy and
+/// the provider capability gate. Without a provider no capability can be
+/// confirmed, so a capability-gated tool is not claimed.
 fn visibleToModel(ctx: *const ToolContext, name: []const u8, deferred: bool) bool {
     if (ctx.request_tools) |request| {
         return if (deferred) request.offersDeferred(name) else request.advertises(name);
     }
     if (ctx.execution_policy) |policy| if (!policy.allowsTool(name)) return false;
-    if (ctx.permission_ctx) |perm| if (perm.active_skill) |skill| if (!skill.allowsTool(name)) return false;
     if (capability.requiredCapability(name)) |cap| {
         const provider = ctx.provider orelse return false;
         if (!provider.supports(cap)) return false;
@@ -139,28 +125,19 @@ fn visibleToModel(ctx: *const ToolContext, name: []const u8, deferred: bool) boo
     return true;
 }
 
-/// `visibleToModel` for a built-in. The system prompt lists a deferred TinyKG
-/// tool only while the store is ready (`App.kgReady`), so ToolSearch offers
-/// none otherwise. With no request at hand the Swarm and TinyKG tools also
-/// need their host contexts, standing in for the `tools.toToolDefinitionsFull`
-/// gates.
+/// `visibleToModel` for a built-in. With no request at hand the Swarm and
+/// TinyKG tools also need their host contexts, standing in for the
+/// `tools.toToolDefinitionsFull` gates.
 fn staticVisible(ctx: *const ToolContext, t: *const tools.ToolEntry) bool {
     if (!t.previewAllowed(ctx.preview)) return false;
-    if (t.tinykg_gated and t.deferred and !kgReady(ctx)) return false;
     if (ctx.request_tools == null) {
         if (t.tinykg_gated and ctx.kg == null) return false;
         if (t.swarm_gated and ctx.swarm == null) return false;
     }
-    return visibleToModel(ctx, t.name, t.deferred);
+    return visibleToModel(ctx, t.name, false);
 }
 
-fn kgReady(ctx: *const ToolContext) bool {
-    const kg = ctx.kg orelse return false;
-    return kg.ready;
-}
-
-/// 本 session 当前可激活的 deferred 工具名(静态 deferred 受执行策略/TinyKG 门控;动态
-/// deferred = MCP/插件)。逗号分隔,超过 `MAX_LISTED_NAMES` 个只给前面的加计数。owned。
+/// 本 session 当前可取用的 deferred 工具名(MCP/插件)。逗号分隔,超过 `MAX_LISTED_NAMES` 个只给前面的加计数。owned。
 pub const MAX_LISTED_NAMES: usize = 40;
 
 const Listing = union(enum) {
@@ -188,7 +165,7 @@ fn listNames(ctx: *const ToolContext, allocator: std.mem.Allocator, listing: Lis
     var count: usize = 0;
     var omitted: usize = 0;
     for (tools.registry) |*t| {
-        if (!listing.admits(t.deferred, t.name)) continue;
+        if (!listing.admits(false, t.name)) continue;
         if (!staticVisible(ctx, t)) continue;
         try appendName(allocator, &out, t.name, &count, &omitted);
     }
@@ -289,12 +266,6 @@ fn nameHasKeyword(query: []const u8, name: []const u8) bool {
 
 const testing = std.testing;
 
-var test_activated: std.ArrayList([]const u8) = .empty;
-fn testActivate(state: *anyopaque, name: []const u8) anyerror!void {
-    _ = state;
-    try test_activated.append(testing.allocator, name);
-}
-
 fn dynExec(_: *const ToolContext, _: []const u8, _: ?*anyopaque) anyerror![]u8 {
     return testing.allocator.dupe(u8, "ok");
 }
@@ -303,36 +274,28 @@ fn dynExecBody(_: *const ToolContext, _: []const u8, _: ?*anyopaque) anyerror!@i
     return @import("context.zig").ToolResultBody.initInline(try testing.allocator.dupe(u8, "ok"));
 }
 
-test "ToolSearch: select 静态工具返回 schema + 激活" {
+test "ToolSearch: select 静态工具返回 schema 并指向 CallTool" {
     const a = testing.allocator;
-    test_activated = .empty;
-    defer test_activated.deinit(a);
-    var dummy: u8 = 0;
     const ctx = ToolContext{
         .allocator = a,
-        .host_services = .{ .ctx = @ptrCast(&dummy), .activateToolFn = &testActivate },
     };
     // select 一个静态工具(Read)即可返回其 schema(select 不要求 deferred)。
     const out = try execute(&ctx, "{\"query\":\"select:Read\"}");
     defer a.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "<functions>") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"Read\"") != null);
-    try testing.expectEqualStrings("Read", test_activated.items[0]);
+    try testing.expect(std.mem.endsWith(u8, out, CALL_HINT));
 }
 
 test "ToolSearch: 关键字 + select 命中 dyn(MCP)deferred 工具" {
     const a = testing.allocator;
-    test_activated = .empty;
-    defer test_activated.deinit(a);
     var dyn = DynRegistry.init(a);
     defer dyn.deinit();
     // 模拟 MCP 工具(deferred=true)。
     try dyn.register("github__create_issue", "Create a GitHub issue in a repo", &.{}, dynExec, null, true);
-    var dummy: u8 = 0;
     const ctx = ToolContext{
         .allocator = a,
         .dyn_registry = &dyn,
-        .host_services = .{ .ctx = @ptrCast(&dummy), .activateToolFn = &testActivate },
     };
     // 关键字命中。
     const out1 = try execute(&ctx, "{\"query\":\"github issue\"}");
@@ -397,15 +360,11 @@ test "ToolSearch: 落空时 detail 列出当前可激活的 deferred 工具名(�
     try testing.expect(std.mem.indexOf(u8, d, "directly callable") != null);
     try testing.expect(std.mem.indexOf(u8, d, "Read") != null);
     try testing.expect(std.mem.indexOf(u8, d, "Bash") != null);
-    // 静态 deferred 受同样的门控:唯一的静态 deferred(FormalAuditTask)是 TinyKG 门控,
-    // 本 ctx 没有 kg → 不列(列了模型也激活不了)。
     try testing.expect(std.mem.indexOf(u8, d, "FormalAuditTask") == null);
 }
 
 test "ToolSearch: select MCP 工具时 <function> 块带完整 inputSchema(properties/required)" {
     const a = testing.allocator;
-    test_activated = .empty;
-    defer test_activated.deinit(a);
     var dyn = DynRegistry.init(a);
     defer dyn.deinit();
     var inner: std.json.ObjectMap = .empty;
@@ -422,33 +381,27 @@ test "ToolSearch: select MCP 工具时 <function> 块带完整 inputSchema(prope
         .deferred = true,
         .mcp_server = "knowforge",
     }, dynExecBody, null, "knowforge");
-    var dummy: u8 = 0;
     const ctx = ToolContext{
         .allocator = a,
         .dyn_registry = &dyn,
-        .host_services = .{ .ctx = @ptrCast(&dummy), .activateToolFn = &testActivate },
     };
     const out = try execute(&ctx, "{\"query\":\"select:knowforge__search\"}");
     defer a.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "\"query\":{\"type\":\"string\"}") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"required\":[\"query\"]") != null);
-    try testing.expectEqualStrings("knowforge__search", test_activated.items[0]);
+    try testing.expect(std.mem.endsWith(u8, out, CALL_HINT));
 }
 
 test "ToolSearch: 长描述(>512B)的 MCP 工具关键字仍可命中" {
     const a = testing.allocator;
-    test_activated = .empty;
-    defer test_activated.deinit(a);
     var dyn = DynRegistry.init(a);
     defer dyn.deinit();
     const long_desc = "Search fragments in a knowledge base by keyword. " ++ ("Lorem ipsum dolor sit amet, consectetur adipiscing elit. " ** 12) ++ " Returns matching fragments with source file names.";
     comptime std.debug.assert(long_desc.len > 512);
     try dyn.register("knowforge__search", long_desc, &.{}, dynExec, null, true);
-    var dummy: u8 = 0;
     const ctx = ToolContext{
         .allocator = a,
         .dyn_registry = &dyn,
-        .host_services = .{ .ctx = @ptrCast(&dummy), .activateToolFn = &testActivate },
     };
     const out = try execute(&ctx, "{\"query\":\"KNOWFORGE fragments\"}");
     defer a.free(out);
@@ -514,7 +467,7 @@ test "ToolSearch: a miss names the loaded tools its keywords were after (#287)" 
     try testing.expect(std.mem.indexOf(u8, d, "WebSearch") == null);
 }
 
-test "ToolSearch: only tools the active Skill leaves in the request are reported or selected" {
+test "ToolSearch: an active Skill leaves the request's tools as they are; the call is refused when it runs" {
     const a = testing.allocator;
     const PolicyFrame = @import("metacodes-guard").skills.runtime.policy_frame.PolicyFrame;
     const session_tools = [_][]const u8{ "Read", "Write", "Bash" };
@@ -531,22 +484,17 @@ test "ToolSearch: only tools the active Skill leaves in the request are reported
     try testing.expectError(error.NoToolMatch, execute(&ctx, "{\"query\":\"read write bash\"}"));
     const d = detail orelse return error.TestExpectedDetail;
     const named = segment(d, NAMED_START, NAMED_END);
-    try testing.expect(listHas(named, "Read"));
-    try testing.expect(!listHas(named, "Write"));
-    try testing.expect(!listHas(named, "Bash"));
     const loaded = segment(d, LOADED_START, ".");
-    try testing.expect(listHas(loaded, "Read"));
-    try testing.expect(!listHas(loaded, "Write"));
-    try testing.expect(!listHas(loaded, "Bash"));
+    for ([_][]const u8{ "Read", "Write", "Bash" }) |name| {
+        try testing.expect(listHas(named, name));
+        try testing.expect(listHas(loaded, name));
+    }
+    try testing.expect(active.isDisallowed("Bash", "{}"));
 
-    // select: hands out no schema for a tool the Skill hid from the request.
-    var select_detail: ?[]const u8 = null;
-    defer if (select_detail) |sd| a.free(sd);
-    const select_ctx = ToolContext{ .allocator = a, .permission_ctx = &perm, .error_detail = &select_detail };
-    try testing.expectError(error.NoToolMatch, execute(&select_ctx, "{\"query\":\"select:Bash\"}"));
-    const out = try execute(&select_ctx, "{\"query\":\"select:Read\"}");
+    const select_ctx = ToolContext{ .allocator = a, .permission_ctx = &perm };
+    const out = try execute(&select_ctx, "{\"query\":\"select:Bash\"}");
     defer a.free(out);
-    try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"Read\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"Bash\"") != null);
 }
 
 test "ToolSearch: WebSearch is reported as loaded only when the provider can search" {
@@ -650,11 +598,4 @@ test "ToolSearch: with a request at hand, it answers from the request's own tool
     defer a.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"TeamCreate\"") != null);
     try testing.expect(std.mem.indexOf(u8, out, "knowforge__search") != null);
-}
-
-test "ToolSearch applies TinyKG readiness to keyword and exact catalog queries" {
-    const catalog = [_]json_mod.ToolDefinition{.{ .name = "FormalAuditTask", .description = "audit", .input_schema = .{}, .deferred = true }};
-    const ctx = ToolContext{ .allocator = testing.allocator, .request_tools = .{ .advertised = &.{}, .catalog = &catalog } };
-    try testing.expectError(error.NoToolMatch, execute(&ctx, "{\"query\":\"audit\"}"));
-    try testing.expectError(error.NoToolMatch, execute(&ctx, "{\"query\":\"select:FormalAuditTask\"}"));
 }

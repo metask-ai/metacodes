@@ -198,10 +198,30 @@ nothing.
 
 TTY cases drive the whole binary, so the closure cannot narrow them below
 the domains above. It drops a changed package file only when the binary
-(`apps/cli/src/main.zig`) cannot reach it. `ci_scope.py replay --tests`
-reports how many component and integration test files and TTY cases each
-commit would run, and `--without-closures` reports the same without this
-narrowing.
+(`apps/cli/src/main.zig`) cannot reach it. What narrows them further is
+`tests/tty/coverage.json`, which records the repository source files each
+case file (`tests/tty/cases/test_*.py`) ran. `tests/tty/coverage.py collect`
+writes it from a `metacodes-debug` built with `-Dtty-coverage`, which records
+every code address the binary reaches (LLVM's trace-pc-guard coverage and
+`tests/tty/coverage_runtime.c`). The map lists only files that some case ran.
+main's nightly **TTY coverage map** job collects it again and uploads it as
+the `tty-coverage-map` artifact, and a pull request commits the refreshed map.
+A changed `.zig` file of a product package that the map lists runs the case
+files that ran it, as `tty_cases=` (`run_tty_tests.py --cases`, `TTY_CASES`).
+The domain rules above still apply, and the TTY run includes their cases too.
+Case files the map does not list, that failed during collection, or that
+recorded no source file (they run no binary, skip offline, or start it with a
+cleared environment that drops the recording directory) run every time. A changed package file the map does not list (new, deleted,
+not Zig, or run by no case, such as a file that only declares types or
+constants), a map older than 14 days at the candidate commit
+(`TTY_COVERAGE_MAX_AGE_DAYS`), a missing map, or one that does not parse
+runs every case, as before. Changes confined to `tests/component/`,
+`tests/contract/`, `tests/integration/` and `tests/test_ids/` run no TTY
+case, since no case reads them. A change to the map itself runs every case.
+`ci_scope.py replay --tests` reports how many component and integration
+test files and TTY cases each commit would run, and `--without-closures`
+reports the same without this narrowing. `--tty-coverage <rev>` replays
+every commit with the map at `<rev>`, whatever its age.
 
 ### Inline tests by file
 

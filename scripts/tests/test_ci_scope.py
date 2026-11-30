@@ -55,6 +55,7 @@ DOC_STEPS = {
 }
 ECHO_STEPS = {"Release fast path", "Change scope"}
 HOST_CACHE_STEP = "Keep the caches on the pool host"
+NIGHTLY_ONLY = "${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}"
 # The jobs that do the work, one runner per leg or shard (doc/CI_DESIGN.md §4),
 # and the switch each one's steps read.
 LEG_JOBS = (("gates-linux", "SUITES"), ("gates-macos", "SUITES"), ("gates-macos-vm", "SUITES"),
@@ -943,14 +944,14 @@ class LayoutTest(unittest.TestCase):
         # A shared fixture may feed the TTY cases too.
         self.assertEqual(chosen([("M", "tests/fixtures/vterm/screen_parity.jsonl")]), (True, True, True, (), True))
         self.assertEqual(chosen([("M", "tests/component/x_test.zig"), ("M", "scripts/eval/cli.py")]),
-                         (True, True, True, (), True))
+                         (False, True, True, (), True))
         # A suite build.zig runs (on every platform) keeps test:units; only
         # the others run by name, and a complete run names none, so no test
         # runs twice and records twice.
         self.assertEqual(chosen([("M", "scripts/tests/test_everywhere.py"), ("M", "scripts/tests/test_lint.py")]),
                          (False, True, False, ("scripts.tests.test_lint",), False))
         self.assertEqual(chosen([("M", "tests/component/x_test.zig"), ("M", "scripts/tests/test_lint.py")]),
-                         (True, True, True, (), True))
+                         (False, True, True, (), True))
         # A suite test next to a package change keeps all of test:units.
         both = ci_scope.select("packages", [("M", "src/top/a.zig"), ("M", "tests/component/x_test.zig")], layout)
         self.assertEqual((both.packages, both.package_tests, both.complete), (("top",), (), True))
@@ -1034,15 +1035,18 @@ class LayoutTest(unittest.TestCase):
         def run(command, cwd, env, check):
             seen.append(env.get("TTY_SKIP_MODEL"))
             seen_domains.append(env.get("TTY_DOMAINS"))
+            seen_cases.append(env.get("TTY_CASES"))
             return subprocess.CompletedProcess(command, 0)
 
+        seen_cases = []
         tty = ci_scope.select("tests", [("M", "tests/tty/cases/a.py")], fixture_layout())
-        with mock.patch.dict(os.environ, {"TTY_SKIP_MODEL": "", "TTY_DOMAINS": "stale"}), \
+        with mock.patch.dict(os.environ, {"TTY_SKIP_MODEL": "", "TTY_DOMAINS": "stale", "TTY_CASES": "stale"}), \
                 mock.patch.object(ci_scope.subprocess, "run", run), redirect_stdout(io.StringIO()):
             self.assertEqual(ci_scope.run_local(ROOT, "tests", tty, "zig"), 0)
         self.assertTrue(seen)
         self.assertEqual(set(seen), {"1"})
         self.assertEqual(set(seen_domains), {None})
+        self.assertEqual(set(seen_cases), {None})
 
         domains = ci_scope.load_tty_domains(ci_scope.tree_reader(ROOT, None))
         narrow = ci_scope.select("tests", [("M", "tests/tty/cases/test_kg_startup.py")], fixture_layout(), tty_domains=domains)
@@ -1092,6 +1096,112 @@ class LayoutTest(unittest.TestCase):
                 without_manifest = ci_scope.select(scope, changes, layout, tty_domains=None)
                 self.assertEqual((without_manifest.tty, without_manifest.tty_domains), (expect_tty, ()))
 
+
+def coverage_map(files: dict, cases: list, failed: list = (), collected: str = "2026-11-20") -> str:
+    return json.dumps({"schema": "metacodes.tty-coverage/v1", "commit": "0" * 40, "collected": collected,
+                       "cases": cases, "failed": list(failed), "files": files})
+
+
+class TtyCoverageTest(unittest.TestCase):
+    TODAY = ci_scope.datetime.date(2026, 11, 30)
+    CASES = frozenset({"test_a", "test_b", "test_c"})
+    AGENT_LOOP = "packages/coding/src/core/agent_loop.zig"
+    THEME = "apps/cli/src/repl/tui/theme.zig"
+
+    def coverage(self, files=None, cases=("test_a", "test_b", "test_c"), failed=(), collected="2026-11-20",
+                 tree=None):
+        text = coverage_map(files if files is not None else {self.AGENT_LOOP: ["test_a", "test_b"],
+                                                               self.THEME: ["test_c"]},
+                            list(cases), failed, collected)
+        return ci_scope.load_tty_coverage(lambda _: text, tree if tree is not None else self.CASES, self.TODAY)
+
+    def chosen(self, changes, coverage, scope="packages"):
+        layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
+        domains = ci_scope.load_tty_domains(ci_scope.tree_reader(ROOT, None))
+        self.assertEqual(ci_scope.classify([path for _, path in changes], layout=layout)[0], scope)
+        chosen = ci_scope.select(scope, changes, layout, tty_domains=domains, tty_coverage=coverage)
+        return chosen.tty, chosen.tty_domains, chosen.tty_cases
+
+    def test_a_changed_file_runs_the_case_files_that_ran_it(self) -> None:
+        coverage = self.coverage()
+        self.assertEqual(self.chosen([("M", self.AGENT_LOOP)], coverage), (True, (), ("test_a", "test_b")))
+        self.assertEqual(self.chosen([("M", self.AGENT_LOOP), ("M", self.THEME)], coverage),
+                         (True, (), ("test_a", "test_b", "test_c")))
+        self.assertEqual(self.chosen([("M", "packages/lsp/src/client.zig")],
+                                     self.coverage({"packages/lsp/src/client.zig": ["test_b"],
+                                                    self.AGENT_LOOP: ["test_a"], self.THEME: ["test_c"]})),
+                         (True, ("smoke",), ("test_b",)))
+
+    def test_what_the_map_cannot_place_runs_every_case(self) -> None:
+        coverage = self.coverage()
+        for changes in ([("M", "packages/coding/src/core/compaction.zig")],
+                        [("A", "packages/coding/src/core/brand_new.zig")],
+                        [("D", self.AGENT_LOOP)],
+                        [("M", "packages/coding/src/core/templates/compact/prompt.md")],
+                        [("M", self.AGENT_LOOP), ("M", "packages/coding/src/core/compaction.zig")]):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.chosen(changes, coverage), (True, (), ()))
+                self.assertEqual(self.chosen(changes, None), (True, (), ()))
+        self.assertEqual(self.chosen([("M", self.AGENT_LOOP)], None), (True, (), ()))
+
+    def test_case_files_the_map_has_not_measured_always_run(self) -> None:
+        added = self.coverage(tree=self.CASES | {"test_new"})
+        self.assertEqual(self.chosen([("M", self.THEME)], added), (True, (), ("test_c", "test_new")))
+        failed = self.coverage(failed=["test_a"])
+        self.assertEqual(self.chosen([("M", self.THEME)], failed), (True, (), ("test_a", "test_c")))
+        unrecorded = self.coverage(cases=("test_a", "test_b", "test_c", "test_d"),
+                                   tree=self.CASES | {"test_d"})
+        self.assertEqual(self.chosen([("M", self.THEME)], unrecorded), (True, (), ("test_c", "test_d")))
+        removed = self.coverage(tree=frozenset({"test_a", "test_c"}))
+        self.assertEqual(self.chosen([("M", self.AGENT_LOOP)], removed), (True, (), ("test_a",)))
+        self.assertEqual(self.chosen([("M", self.AGENT_LOOP)], self.coverage(tree=frozenset({"test_c"}))),
+                         (True, (), ()))
+
+    def test_an_old_or_malformed_map_is_not_used(self) -> None:
+        self.assertIsNotNone(self.coverage(collected="2026-11-16"))
+        self.assertIsNone(self.coverage(collected="2026-11-15"))
+        self.assertIsNone(self.coverage(collected="2026-12-01"))
+        for broken in ({"x.zig": []}, {"x.zig": ["test_unknown"]}, {"x.zig": "test_a"}):
+            with self.subTest(files=broken), self.assertRaises(ValueError):
+                self.coverage(files=broken)
+
+    def test_other_test_files_leave_tty_alone_and_the_map_runs_every_case(self) -> None:
+        coverage = self.coverage()
+        for path in ("tests/component/web_fetch_content_type_test.zig", "tests/contract/zig_api/metacodes-core.txt",
+                     "tests/integration/agent_loop_test.zig", "tests/test_ids/removed.tsv"):
+            with self.subTest(path=path):
+                self.assertFalse(ci_scope.select("tests", [("M", path)], fixture_layout()).tty)
+        mixed = [("M", self.AGENT_LOOP), ("M", "tests/component/web_fetch_content_type_test.zig")]
+        self.assertEqual(self.chosen(mixed, coverage), (True, (), ("test_a", "test_b")))
+        self.assertEqual(self.chosen([("M", "tests/tty/tty_driver.py")], coverage, "tests"), (True, (), ()))
+        self.assertEqual(ci_scope.path_kind(ci_scope.TTY_COVERAGE, fixture_layout()), "tty-test")
+        refresh = ci_scope.select("tests", [("M", ci_scope.TTY_COVERAGE)], fixture_layout())
+        self.assertEqual((refresh.tty, refresh.tty_domains, refresh.tty_cases, refresh.units), (True, (), (), False))
+
+    def test_every_case_file_that_ran_a_file_is_selected_with_the_committed_map(self) -> None:
+        tree = ci_scope.tree_tty_cases(ROOT, None)
+        coverage = ci_scope.load_tty_coverage(ci_scope.tree_reader(ROOT, None), tree, None)
+        domains = ci_scope.load_tty_domains(ci_scope.tree_reader(ROOT, None))
+        layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
+        self.assertTrue(coverage.files)
+        recorded = {case for cases in coverage.files.values() for case in cases}
+        self.assertTrue({"test_mcp_login", "test_tmux_wide_chars", "test_line_mode_login"} <= coverage.always)
+        self.assertEqual(coverage.always, tree - recorded | {"test_line_mode_login"})
+        for path, cases in coverage.files.items():
+            if ci_scope.path_kind(path, layout) != "package":
+                continue
+            with self.subTest(path=path):
+                chosen = ci_scope.select("packages", [("M", path)], layout, tty_domains=domains, tty_coverage=coverage)
+                self.assertTrue(chosen.tty)
+                if chosen.tty_cases or chosen.tty_domains:
+                    self.assertLessEqual(cases, set(chosen.tty_cases))
+
+    def test_the_cases_reach_the_runner(self) -> None:
+        chosen = ci_scope.select("packages", [("M", self.AGENT_LOOP)],
+                                 ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None)),
+                                 tty_coverage=self.coverage())
+        self.assertEqual(ci_scope.scope_outputs("packages", chosen)["tty_cases"], "test_a,test_b")
+        self.assertEqual(ci_scope.local_commands("packages", chosen, "zig")[-1][-2:], ["--cases", "test_a,test_b"])
 
 def fixture_graph(binary: frozenset = frozenset({"src/mid/a.zig"}), unknown: tuple = (),
                   new_tests: frozenset = None) -> "ci_scope.SuiteGraph":
@@ -1815,7 +1925,9 @@ class WorkflowTest(unittest.TestCase):
                 self.assertEqual(shards, list(range(1, len(shards) + 1)))
                 self.assertEqual(spec["env"]["TTY_SHARD"], "${{ matrix.shard }}/${{ strategy.job-total }}")
                 self.assertEqual(spec["env"]["TTY_DOMAINS"], "${{ needs.scope.outputs.tty_domains }}")
+                self.assertEqual(spec["env"]["TTY_CASES"], "${{ needs.scope.outputs.tty_cases }}")
         self.assertEqual(self.jobs["scope"]["outputs"]["tty_domains"], "${{ steps.decide.outputs.tty_domains }}")
+        self.assertEqual(self.jobs["scope"]["outputs"]["tty_cases"], "${{ steps.decide.outputs.tty_cases }}")
 
     def test_every_gate_job_hands_the_skipped_suite_tests_to_the_runner(self) -> None:
         self.assertEqual(self.jobs["scope"]["outputs"]["skip_tests"], "${{ steps.decide.outputs.skip_tests }}")
@@ -2181,6 +2293,9 @@ class CacheTest(unittest.TestCase):
                 with self.subTest(workflow=name, job=job_id):
                     restores = zig_cache_steps(steps, "actions/cache/restore@")
                     saves = zig_cache_steps(steps, "actions/cache/save@")
+                    if job.get("if") == NIGHTLY_ONLY:
+                        self.assertEqual((len(zig), len(restores), len(saves)), (1, 0, 0))
+                        continue
                     self.assertEqual((len(zig), len(restores), len(saves)), (1, 1, 1))
                     zig, restore, save = zig[0], restores[0], saves[0]
                     key = save["with"]["key"]
