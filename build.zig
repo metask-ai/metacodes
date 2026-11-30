@@ -2709,7 +2709,6 @@ pub fn build(b: *std.Build) void {
                 "skills.runtime",
                 "skills.active",
                 "skills.skill",
-                "skills.tool_pool_filter",
             },
         });
         skill_runtime_step.dependOn(&addTestRunArtifact(b, skill_runtime_unit).step);

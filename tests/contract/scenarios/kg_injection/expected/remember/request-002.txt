@@ -1009,7 +1009,7 @@ When using the Task tool, specify a subagent_type parameter to select which agen
 "prompt"]}},
 {
 "name":"ToolSearch",
-"description":"Fetches schemas only for deferred tools whose names appear under # Deferred tools. NEVER call ToolSearch for a tool whose full schema is already present in the current tools list (including KgRecall); call that tool directly. Pass keywords to find a deferred tool, or `select:<deferred_tool_name>` to fetch a listed deferred tool by exact name. Returns matched deferred schemas; once returned, each is callable like a core tool.",
+"description":"Fetches schemas only for deferred tools whose names appear under # Deferred tools. NEVER call ToolSearch for a tool whose full schema is already present in the current tools list (including KgRecall); call that tool directly. Pass keywords to find a deferred tool, or `select:<deferred_tool_name>` to fetch a listed deferred tool by exact name. Returns matched deferred schemas; call a returned tool through CallTool.",
 "input_schema":{
 "type":"object",
 "properties":{
@@ -1021,6 +1021,23 @@ When using the Task tool, specify a subagent_type parameter to select which agen
 "description":"Maximum number of results to return (default 5)"}},
 "required":[
 "query"]}},
+{
+"name":"CallTool",
+"description":"Calls a deferred tool whose schema ToolSearch returned: pass its exact name and its arguments as a JSON object that follows that schema. Tools already in your tools list are called directly, not through CallTool.",
+"input_schema":{
+"type":"object",
+"properties":{
+"name":{
+"type":"string",
+"description":"Exact name of the deferred tool, as ToolSearch returned it."},
+"arguments":{
+"type":"object",
+"description":"The deferred tool's own arguments, following the schema ToolSearch returned.",
+"properties":{
+}}},
+"required":[
+"name",
+"arguments"]}},
 {
 "name":"WebSearch",
 "description":"Searches the web and returns matching results. allowed_domains narrows the search scope; blocked_domains filters final returned results.",
