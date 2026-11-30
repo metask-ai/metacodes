@@ -519,7 +519,9 @@ class ProfileManager:
             self.save(record)
         self.wake()
         result = {"id": record["id"], "concurrency": concurrency, "auto_concurrency": auto}
-        return {**result, **warnings[0]} if warnings else result
+        if not warnings:
+            return result
+        return {**result, "run": warnings[0]["run"], "warning": "；".join(w["warning"] for w in warnings)}
 
     def set_auto_rerun(self, profile: Any, enabled: Any) -> Dict[str, Any]:
         if type(enabled) is not bool:
@@ -797,12 +799,10 @@ class ProfileManager:
         for item in pending:
             if free < 1:
                 break
-            concurrency = immediate_concurrency if immediate_concurrency is not None else \
-                item_share(item["suite"], free, item_trials(item))
-            if self.launch_item(record, item, concurrency) == "waiting":
+            if self.launch_item(record, item, free, immediate_concurrency) == "waiting":
                 break
             if item["status"] == "running":
-                free -= concurrency
+                free -= item["concurrency"]
                 if immediate_concurrency is not None:
                     item["pinned_concurrency"] = True
 
@@ -810,7 +810,7 @@ class ProfileManager:
         budget = profile_concurrency(record)
         auto = record.get("auto_concurrency") is True
         running = sorted((i for i in record["items"] if i["status"] == "running"), key=lambda i: i.get("started_at") or "")
-        adjustable = [i for i in running if adjustable_run(i, runs.get(i.get("run")))]
+        adjustable = [i for i in running if adjustable_run(i, runs.get(i.get("run"))) and known_suite(i["suite"])]
         fixed = sum(i.get("concurrency") or 1 for i in running if i not in adjustable)
         spare = budget - fixed - len(adjustable)
         warnings = []
@@ -828,8 +828,9 @@ class ProfileManager:
                     warnings.append({"run": name, "warning": f"Profile 并发数已保存，当前运行调整失败：{exc}"})
         return budget - sum(i.get("concurrency") or 1 for i in running), warnings
 
-    def launch_item(self, record: Dict[str, Any], item: Dict[str, Any], concurrency: int) -> str:
+    def launch_item(self, record: Dict[str, Any], item: Dict[str, Any], free: int, immediate: Optional[int]) -> str:
         try:
+            concurrency = immediate if immediate is not None else item_share(item["suite"], free, item_trials(item))
             if not record.get("harness") and \
                     frozen_digest(Path(record["metacodes"]["bundle"])) != record["metacodes"]["digest"]:
                 raise ValueError("冻结的 metacodes 发行包已被修改，这个评测配置不再运行")
@@ -1028,6 +1029,14 @@ def dataset_concurrency(suite_id: str, concurrency: int) -> int:
 def adjustable_run(item: Dict[str, Any], run: Optional[Dict[str, Any]]) -> bool:
     return bool(run is not None and run.get("status") in ACTIVE and run["status"] != "cancelling" and not run.get("stop_pending")
                 and run.get("runner") != suites.WORKBUDDY and not item.get("pinned_concurrency"))
+
+
+def known_suite(suite_id: str) -> bool:
+    try:
+        suites.get(suite_id)
+    except ValueError:
+        return False
+    return True
 
 
 def item_trials(item: Dict[str, Any]) -> int:

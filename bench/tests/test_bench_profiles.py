@@ -715,6 +715,27 @@ class ProfileTest(unittest.TestCase):
                                                                       'stop_pending': False})
         self.wait_profile(profile)
 
+    def test_a_dataset_of_an_unknown_suite_fails_alone_and_the_queue_goes_on(self):
+        self.manager.profiles.stop()
+        self.manager.profiles._thread.join()
+        profile = self.client.request('api/profiles/run', self.request(attempts=5))['id']
+        record = self.manager.profiles.get(profile)
+        record['items'][0]['suite'] = 'removed-suite'
+        self.manager.profiles.save(record)
+        with patch.dict(os.environ, {'FAKE_BENCH_RELEASE_FILE': str(self.root / 'hold')}):
+            self.manager.profiles.advance()
+        items = self.manager.profiles.get(profile)['items']
+        self.assertEqual([i['status'] for i in items], ['failed', 'running'])
+        self.assertIn('未知的评测集', items[0]['error'])
+        record = self.manager.profiles.get(profile)
+        record['items'][1]['suite'] = 'removed-suite'
+        self.manager.profiles.save(record)
+        changed = self.client.request('api/profile/concurrency', {'id': profile, 'concurrency': 3})
+        self.assertEqual(changed, {'id': profile, 'concurrency': 3, 'auto_concurrency': False})
+        self.manager.profiles.advance()
+        (self.root / 'hold').touch()
+        self.assertEqual([i['status'] for i in self.wait_profile(profile)['items']], ['failed', 'finished'])
+
     def test_a_single_launch_keeps_its_own_concurrency_until_the_profile_value_is_set(self):
         with patch.dict(os.environ, {'FAKE_BENCH_DELAY': '10'}):
             run = self.client.request('api/runs', {'model': 'tokenjoy/test-model', 'tasks': ['fix-git'], 'attempts': 5,
