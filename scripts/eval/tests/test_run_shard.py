@@ -20,6 +20,7 @@ from scripts.eval.tests.run_shard import (
     module_name,
     parse_shard,
     select_shard,
+    work_units,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -39,6 +40,14 @@ def _module_name(suite) -> str:
         else:
             return type(item).__module__
     return ""
+
+
+def _tests(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from _tests(item)
+        else:
+            yield item
 
 
 class RunShardTest(unittest.TestCase):
@@ -75,6 +84,26 @@ class RunShardTest(unittest.TestCase):
                 holding = [shard for shard in shards if PLUGIN_V1 & set(shard)]
                 self.assertEqual(len(holding), 1, shards)
                 self.assertLessEqual(PLUGIN_V1, set(holding[0]))
+
+    def test_the_parallel_units_run_every_test_once(self) -> None:
+        modules = discover()
+        units = work_units(group_modules(modules, module_group))
+        names = [name for unit_names, _ in units for name in unit_names]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertIn("bench.tests.test_bench_setup.SshRunTest", names)
+        self.assertNotIn("bench.tests.test_bench_setup", names)
+        self.assertEqual(sum(count for _, count in units), sum(module.countTestCases() for module in modules))
+        for module in modules:
+            name = module_name(module)
+            classes = [unit for unit in names if unit.startswith(name + ".")]
+            if name in names:
+                self.assertEqual(classes, [], name)
+                continue
+            loaded = unittest.defaultTestLoader.loadTestsFromNames(classes)
+            self.assertEqual(sorted(test.id() for test in _tests(loaded)), sorted(test.id() for test in _tests(module)))
+        holding = [unit_names for unit_names, _ in units if PLUGIN_V1 & set(unit_names)]
+        self.assertEqual(len(holding), 1, holding)
+        self.assertLessEqual(PLUGIN_V1, set(holding[0]))
 
     def test_the_shard_spec_is_validated(self) -> None:
         self.assertEqual(parse_shard("1/1"), (1, 1))
