@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 from harbor.agents.installed.claude_code import ClaudeCode
 from harbor.agents.installed.codex import Codex
+from harbor.agents.installed.pi import Pi
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
@@ -16,6 +17,7 @@ from scripts.eval.harbor.profiling import TRUST_BUNDLE
 
 class RelayRouted:
     harness: str
+    efforts: Dict[str, str] = {}
 
     def __init__(
         self,
@@ -24,6 +26,7 @@ class RelayRouted:
         metrics_proxy: Optional[str] = None,
         metrics_ca: Optional[str] = None,
         model_price: Optional[Any] = None,
+        reasoning_effort: Optional[str] = None,
         **kwargs: Any,
     ):
         if not metrics_proxy or not metrics_ca:
@@ -33,7 +36,8 @@ class RelayRouted:
         kwargs.pop("base_url", None)
         kwargs["extra_env"] = {**(kwargs.get("extra_env") or {}), "NODE_EXTRA_CA_CERTS": TRUST_BUNDLE}
         base_url = cmd.relay_base_url(metrics_proxy, Path(logs_dir).parent.name, self.harness)
-        super().__init__(logs_dir, *args, base_url=base_url, **kwargs)
+        effort = self.efforts.get(reasoning_effort, reasoning_effort) if reasoning_effort else None
+        super().__init__(logs_dir, *args, base_url=base_url, reasoning_effort=effort, **kwargs)
 
     async def install(self, environment: BaseEnvironment) -> None:
         await ensure_ca_bundle(self, environment)
@@ -48,6 +52,7 @@ class RelayRouted:
 
 class ClaudeCodeHarness(RelayRouted, ClaudeCode):
     harness = "claude-code"
+    efforts = {"none": "low", "minimal": "low"}
 
     def _resolve_auth_env(self) -> dict[str, str]:
         env = super()._resolve_auth_env()
@@ -58,3 +63,11 @@ class ClaudeCodeHarness(RelayRouted, ClaudeCode):
 
 class CodexHarness(RelayRouted, Codex):
     harness = "codex"
+
+
+class PiHarness(RelayRouted, Pi):
+    harness = "pi"
+    efforts = {"none": "off"}
+
+    def __init__(self, logs_dir: Path, *args: Any, **kwargs: Any):
+        super().__init__(logs_dir, *args, model_api="openai-completions", **kwargs)

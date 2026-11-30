@@ -1341,8 +1341,9 @@ A profile can measure another harness instead of a metacodes bundle, so the
 same tasks, models and relay give trajectories to compare with metacodes'
 own. The 创建作业 form's Harness picker lists them (`HARNESSES` in
 `scripts/eval/harbor/command.py`): Claude Code (`claude-code`, Anthropic
-Messages) and Codex CLI (`codex`, OpenAI Responses), Harbor's own installed
-agents. The form, or `POST /api/profiles/run`, names one with a fixed
+Messages), Codex CLI (`codex`, OpenAI Responses) and Pi (`pi`, the basic
+pi coding agent, OpenAI Chat Completions through its `models.json`), Harbor's
+own installed agents. The form, or `POST /api/profiles/run`, names one with a fixed
 version, `"harness": {"name": "claude-code", "version": "2.1.187"}`; Harbor
 installs that version in every task container. The profile's id is derived
 from the name and version, so the same version is always the same profile;
@@ -1353,7 +1354,9 @@ Each trial runs `scripts/eval/harbor/harnesses.py`, a thin subclass of
 Harbor's agent: the model goes without its provider prefix
 (`metask/glm-5` runs as `glm-5`), the base URL is the run's relay under the
 trial's own prefix, and the key is the run's placeholder (`--ak
-model_api_key_name=<key_env>`), sent as a Bearer token; the relay holds the
+model_api_key_name=<key_env>`), sent as a Bearer token. The run's reasoning
+effort is passed on, mapped to the nearest value the harness takes
+(`none` is `low` for Claude Code and `off` for Pi); the relay holds the
 real key as it does for metacodes. Before Harbor installs the agent, the
 trial trusts the relay's CA in the image (and `NODE_EXTRA_CA_CERTS` points
 Node at it). A provider route has to offer the harness's protocol with
@@ -1972,7 +1975,7 @@ The runtime and its two presentations are separate packages under
 
 | Layer | Files | Owns |
 |---|---|---|
-| Harbor agents | `metacodes_agent.py`, `harnesses.py` | the metacodes adapter, and Harbor's Claude Code and Codex routed through the run's relay |
+| Harbor agents | `metacodes_agent.py`, `harnesses.py` | the metacodes adapter, and Harbor's Claude Code, Codex and Pi routed through the run's relay |
 | Runtime | `bench/` | job projection (`data.py`), account models and keys (`account.py`), launch validation (`runner.py`), the durable worker (`worker.py`), the execution machine's monitor (`monitor.py` and the script it runs there, `monitor_probe.py`), the `Workbench` facade both presentations read (`workbench.py`) and its HTTP client (`client.py`) |
 | Web page | `viewer/server.py`, `viewer/static/` | HTTP routes, authorization, the page |
 | CLI | `cli.py` | arguments, service startup, terminal output |

@@ -1715,6 +1715,15 @@ class ProfileTest(unittest.TestCase):
         self.assertIsNone(profiling.harness_problem('codex', {'custom_providers': {'p': {
             'channels': [{'protocol': 'openai_responses', 'base_url': 'https://h.example/v1'}]}}}, 'p'))
 
+    def test_a_pi_profile_speaks_openai_chat_through_the_relay(self):
+        pi = {'name': 'pi', 'version': '0.85.1'}
+        created = self.client.request('api/profiles/run', self.request(harness=pi, items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}]))
+        self.assertEqual(created['harness']['label'], 'Pi 0.85.1')
+        record = self.wait_profile(created['id'])
+        argv = json.loads((self.manager.jobs_dir / record['items'][0]['run'] / 'argv.json').read_text())
+        self.assertEqual(argv[argv.index('-a') + 1], 'scripts.eval.harbor.harnesses:PiHarness')
+        self.assertIn('version=0.85.1', argv)
+
     def test_turns_and_tool_calls_of_another_harness_come_from_its_trajectory(self):
         trial = self.root / 'job' / 'fix-git__cc'
         _write(trial / 'result.json', {'task_name': 'fix-git', 'verifier_result': {'rewards': {'reward': 1.0}}})

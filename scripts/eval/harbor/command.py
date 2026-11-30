@@ -80,6 +80,8 @@ HARNESSES = {
                     "protocol": "anthropic_messages", "api_suffix": ""},
     "codex": {"label": "Codex CLI", "agent": "scripts.eval.harbor.harnesses:CodexHarness",
               "protocol": "openai_responses", "api_suffix": "/v1"},
+    "pi": {"label": "Pi", "agent": "scripts.eval.harbor.harnesses:PiHarness",
+           "protocol": "openai_chat", "api_suffix": "/v1"},
 }
 HARNESS_VERSION = re.compile(r"^[0-9][0-9A-Za-z.+-]{0,63}$")
 

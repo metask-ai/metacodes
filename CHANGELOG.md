@@ -12,7 +12,7 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
-- **Bench profiles can run Claude Code or Codex CLI.** The 创建作业 form's
+- **Bench profiles can run Claude Code, Codex CLI or Pi.** The 创建作业 form's
   Harness picker runs Harbor's own agent at a fixed version on the same
   tasks and models, through the same credential relay, as a profile of its
   own. Its trajectories open on the trial page like metacodes', and the
