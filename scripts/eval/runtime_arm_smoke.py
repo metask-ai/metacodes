@@ -235,17 +235,13 @@ def _workbuddy_tool_policy_smoke(binary: Path, tinykg_binary: Path) -> None:
         hidden = set(WORKBUDDY_DISABLED_TOOLS.split(","))
         required = {"KgRecall", "KgContext", "KgRemember", "ToolSearch"}
         task_tools = {"TaskCreate", "TaskList", "TaskUpdate"}
-        for index, row in enumerate(rows):
+        for row in rows:
             exposed = set(row.get("tool_names", []))
             _require(exposed.isdisjoint(hidden), "WorkBuddy exposed a disabled interactive/swarm tool")
             _require(required <= exposed, "WorkBuddy is missing memory tools or ToolSearch")
-            if index % 3 == 2:
-                _require(task_tools <= exposed, "WorkBuddy omitted the selected task tools")
-            else:
-                _require(task_tools.isdisjoint(exposed), "WorkBuddy advertised task tools before discovery")
+            _require(task_tools <= exposed, "WorkBuddy omitted the resident task tools")
         hashes = [row["tool_schema_sha256"] for row in rows]
-        _require(hashes[0] == hashes[1], "WorkBuddy tool schema drifted before discovery")
-        _require(hashes[:3] == hashes[3:], "WorkBuddy tool schema drifted across identical fresh runs")
+        _require(len(set(hashes)) == 1, "WorkBuddy tool schema drifted within or across runs")
 
 
 def _base_env() -> Dict[str, str]:
