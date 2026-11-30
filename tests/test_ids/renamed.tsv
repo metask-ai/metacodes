@@ -91,3 +91,4 @@
 @scripts.eval.tests.test_harbor_dataset_adapters	@bench.tests.test_harbor_dataset_adapters
 @scripts.eval.tests.test_harbor_metrics	@bench.tests.test_harbor_metrics
 @scripts.eval.tests.test_harbor_viewer	@bench.tests.test_harbor_viewer
+py:RunShardTest.test_bench_only_filters_exactly_the_bench_and_harbor_modules	py:RunShardTest.test_bench_only_runs_exactly_the_bench_suite
