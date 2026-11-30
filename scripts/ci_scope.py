@@ -153,6 +153,7 @@ TEST_BINARIES = {
 TEST_ENVIRONMENT = {"METACODES_TEST_CLI_BIN": TTY_BINARY}
 SKIP_FILES_ENV = "METACODES_TEST_SKIP_FILES"
 UNRELATED_TO_SUITES = ("docs", "script-test", "tty-test")
+OTHER_SUITE_INPUTS = ("tests/tty/", "tests/contract/", "tests/test_ids/")
 SHOWN = 5
 
 
@@ -425,17 +426,23 @@ def load_tty_domains(read: Callable[[str], str]) -> TtyDomains:
 class SuiteGraph:
     suites: Dict[str, zig_closure.Closure]
     binary: zig_closure.Closure
+    new_tests: Optional[frozenset] = None
 
 
 def suite_graph(files: Dict[str, str], read: Callable[[str], str], layout: Layout,
-                parsed: Optional[Dict[str, zig_closure.Parsed]] = None) -> SuiteGraph:
+                parsed: Optional[Dict[str, zig_closure.Parsed]] = None,
+                base_read: Optional[Callable[[str], Optional[str]]] = None) -> SuiteGraph:
     modules = dict(TEST_MODULES)
     modules.update({f"metacodes-{package}": root for package, root in layout.roots})
     graph = zig_closure.Graph(files, read, zig_closure.Roots(modules, TEST_BINARIES, TEST_ENVIRONMENT, TEST_SOURCES),
                               parsed)
-    suites = {test: graph.closure(test) for root in SUITE_ROOTS if root in files
-              for test in zig_closure.inventory(root, read(root))}
-    return SuiteGraph(suites=suites, binary=graph.closure(TTY_BINARY))
+    texts = {root: read(root) for root in SUITE_ROOTS if root in files}
+    suites = {test: graph.closure(test) for root, text in texts.items() for test in zig_closure.inventory(root, text)}
+    new_tests: Optional[frozenset] = None
+    if base_read is not None and all(zig_closure.inventory_only(text) for text in texts.values()):
+        before = {test for root in texts for test in zig_closure.inventory(root, base_read(root) or "")}
+        new_tests = frozenset(set(suites) - before)
+    return SuiteGraph(suites=suites, binary=graph.closure(TTY_BINARY), new_tests=new_tests)
 
 
 def tree_sources(root: Path, rev: Optional[str], known: Sequence[str] = ()) -> Tuple[Dict[str, str], Callable[[str], str]]:
@@ -471,11 +478,23 @@ def tree_sources(root: Path, rev: Optional[str], known: Sequence[str] = ()) -> T
     return files, read
 
 
+def optional_reader(root: Path, rev: str) -> Callable[[str], Optional[str]]:
+    def read(path: str) -> Optional[str]:
+        proc = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=str(root), capture_output=True, check=False)
+        return proc.stdout.decode("utf-8", "replace") if proc.returncode == 0 else None
+    return read
+
+
 def unaffected_suite_tests(changes: Sequence["Change"], kinds: Dict[str, str], graph: SuiteGraph) -> Tuple[str, ...]:
     paths = [path for _, path in changes if kinds[path] not in UNRELATED_TO_SUITES]
-    if any(not path.endswith(".zig") or path in SUITE_ROOTS for path in paths):
+    if any(not path.endswith(".zig") and not path.startswith(OTHER_SUITE_INPUTS) for path in paths):
         return ()
-    return tuple(sorted(set(graph.suites) - zig_closure.reaching(graph.suites, paths)))
+    selected = set(zig_closure.reaching(graph.suites, paths))
+    if any(path in SUITE_ROOTS for path in paths):
+        if graph.new_tests is None:
+            return ()
+        selected |= graph.new_tests
+    return tuple(sorted(set(graph.suites) - selected))
 
 
 def read_optional_tty_domains(root: Path, rev: Optional[str]) -> Optional[TtyDomains]:
@@ -936,7 +955,8 @@ def tests_run(root: Path, commit: str, scope: str, observed: Sequence[Change], l
     tty_domains = read_optional_tty_domains(root, commit)
     narrowed = scope in ("tests", "packages")
     found = layout() if narrowed else None
-    graph = suite_graph(files, read, found, parsed) if closures and narrowed else None
+    graph = (suite_graph(files, read, found, parsed, optional_reader(root, f"{commit}^1"))
+             if closures and narrowed else None)
     chosen = select(scope, observed, found, release_sources, tty_domains if narrowed else None, graph)
     skipped = set(chosen.skip_tests)
     suite_tests = sum(len([test for test in inventories.get(suite, ()) if test not in skipped])
@@ -1186,7 +1206,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     graph: Optional[SuiteGraph] = None
     if scope in ("tests", "packages") and layouts:
         try:
-            graph = suite_graph(*tree_sources(root, candidate), layouts[-1])
+            graph = suite_graph(*tree_sources(root, candidate), layouts[-1], base_read=optional_reader(root, base))
         except Exception as exc:
             print(f"test closures unavailable, every suite test runs: {exc}", file=sys.stderr)
     try:

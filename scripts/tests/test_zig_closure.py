@@ -72,6 +72,18 @@ class ParseTest(unittest.TestCase):
         parsed = zig_closure.parse('pub const a = @import("a.zig");\nconst b = @import("b.zig");\n')
         self.assertEqual(parsed.exports, [zig_closure.Ref("a.zig", ())])
 
+    def test_an_inventory_holds_nothing_but_its_imports(self) -> None:
+        self.assertTrue(zig_closure.inventory_only('//! inventory\ntest {\n    _ = @import("a_test.zig");\n}\n'))
+        self.assertTrue(zig_closure.inventory_only('comptime {\n    _ = @import("a_test.zig");\n}\n'))
+        for text in ('pub const std_options = .{};\ntest { _ = @import("a_test.zig"); }\n',
+                     'test { _ = @import("a_test.zig").inner; }\n',
+                     'test { std.testing.refAllDecls(@This()); }\n'):
+            with self.subTest(text=text):
+                self.assertFalse(zig_closure.inventory_only(text))
+        for root in ci_scope.SUITE_ROOTS:
+            with self.subTest(root=root):
+                self.assertTrue(zig_closure.inventory_only((ROOT / root).read_text(encoding="utf-8")))
+
     def test_inventory_lists_the_files_a_suite_root_imports(self) -> None:
         text = 'test {\n    _ = @import("component/a_test.zig");\n    _ = @import("integration/b_test.zig");\n}\n'
         self.assertEqual(zig_closure.inventory("tests/integration_suite.zig", text),

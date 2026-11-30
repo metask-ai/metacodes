@@ -283,6 +283,20 @@ def inventory(root: str, text: str) -> Tuple[str, ...]:
                  if ref.spec.endswith(".zig") and not ref.chain)
 
 
+def inventory_only(text: str) -> bool:
+    tokens = tokenize(text)
+    index = 0
+    while index < len(tokens):
+        if (tokens[index][1] == "_" and index + 6 < len(tokens) and tokens[index + 1][1] == "="
+                and _string_argument(tokens, index + 2, "@import") is not None and tokens[index + 6][1] == ";"):
+            index += 7
+        elif tokens[index][1] in ("test", "comptime", "{", "}"):
+            index += 1
+        else:
+            return False
+    return True
+
+
 def reaching(closures: Dict[str, Closure], changed: Iterable[str]) -> FrozenSet[str]:
     changed_set = frozenset(changed)
     return frozenset(test for test, found in closures.items() if found.unknown or found.files & changed_set)

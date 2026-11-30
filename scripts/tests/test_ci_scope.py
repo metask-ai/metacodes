@@ -804,13 +804,15 @@ class LayoutTest(unittest.TestCase):
                 self.assertEqual((without_manifest.tty, without_manifest.tty_domains), (expect_tty, ()))
 
 
-def fixture_graph(binary: frozenset = frozenset({"src/mid/a.zig"}), unknown: tuple = ()) -> "ci_scope.SuiteGraph":
+def fixture_graph(binary: frozenset = frozenset({"src/mid/a.zig"}), unknown: tuple = (),
+                  new_tests: frozenset = None) -> "ci_scope.SuiteGraph":
     closure = ci_scope.zig_closure.Closure
     return ci_scope.SuiteGraph(
         suites={"tests/component/mid_test.zig": closure(frozenset({"tests/component/mid_test.zig", "src/mid/a.zig"})),
-                "tests/component/top_test.zig": closure(frozenset({"tests/component/top_test.zig", "src/top/a.zig"})),
+                "tests/component/top_test.zig": closure(frozenset({"tests/component/top_test.zig", "src/top/a.zig",
+                                                                   "tests/contract/top.txt"})),
                 "tests/component/doubt_test.zig": closure(frozenset({"tests/component/doubt_test.zig"}), ("doubt",))},
-        binary=closure(binary, unknown))
+        binary=closure(binary, unknown), new_tests=new_tests)
 
 
 class SuiteSelectionTest(unittest.TestCase):
@@ -836,6 +838,19 @@ class SuiteSelectionTest(unittest.TestCase):
             with self.subTest(changes=changes):
                 scope = ci_scope.classify([path for _, path in changes], layout=fixture_layout())[0]
                 self.assertEqual(self.chosen(changes, scope=scope).skip_tests, ())
+
+    def test_another_suites_inputs_select_only_a_test_that_names_them(self) -> None:
+        changes = [("M", "src/mid/a.zig"), ("M", "tests/tty/README.md"), ("M", "tests/test_ids/removed.tsv")]
+        self.assertEqual(self.chosen(changes).skip_tests, ("tests/component/top_test.zig",))
+        self.assertEqual(self.chosen([("M", "src/mid/a.zig"), ("M", "tests/contract/top.txt")]).skip_tests, ())
+
+    def test_an_inventory_edit_runs_the_tests_new_to_it(self) -> None:
+        changes = [("M", "src/mid/a.zig"), ("M", "tests/integration_suite.zig")]
+        listed = fixture_graph(new_tests=frozenset({"tests/component/top_test.zig"}))
+        self.assertEqual(self.chosen(changes, listed).skip_tests, ())
+        unchanged = fixture_graph(new_tests=frozenset())
+        self.assertEqual(self.chosen(changes, unchanged).skip_tests, ("tests/component/top_test.zig",))
+        self.assertEqual(self.chosen(changes).skip_tests, ())
 
     def test_documents_scripts_and_tty_cases_beside_zig_keep_the_narrowing(self) -> None:
         changes = [("M", "src/mid/a.zig"), ("M", "doc/A.md"), ("M", "scripts/tests/test_x.py"), ("M", "tests/tty/cases/a.py")]
@@ -1072,6 +1087,22 @@ class PackageScopeMainTest(unittest.TestCase):
         self.commit("top")
         got = self.run_main("--event", "pull_request", "--base", "HEAD^1")
         self.assertEqual(got["skip_tests"], "tests/component/mid_test.zig,tests/component/side_test.zig")
+
+    def test_a_test_added_to_the_inventory_runs_and_the_others_narrow(self) -> None:
+        self.write_suite()
+        (self.repo / "tests/component/top_test.zig").write_text('const b = @import("../../src/top/b.zig");\ntest { _ = b; }\n',
+                                                                 encoding="utf-8")
+        self.commit("top test file")
+        suite = self.repo / "tests/integration_suite.zig"
+        suite.write_text(suite.read_text(encoding="utf-8").replace("}\n", '    _ = @import("component/top_test.zig");\n}\n'),
+                         encoding="utf-8")
+        self.edit("src/mid/a.zig")
+        self.commit("list top test")
+        got = self.run_main("--event", "pull_request", "--base", "HEAD^1")
+        self.assertEqual(got["skip_tests"], "tests/component/side_test.zig")
+        suite.write_text("pub const std_options = .{};\n" + suite.read_text(encoding="utf-8"), encoding="utf-8")
+        self.commit("options")
+        self.assertEqual(self.run_main("--event", "pull_request", "--base", "HEAD^1")["skip_tests"], "")
 
     def test_replay_counts_the_suite_tests_and_tty_cases_each_commit_runs(self) -> None:
         self.write_suite()

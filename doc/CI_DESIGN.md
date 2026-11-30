@@ -144,9 +144,12 @@ the same variable.
 Every test runs when the scan cannot settle it: a closure that reaches an
 unmapped module, binary or build output, or a missing file, selects its
 test. A changed path that is not Zig source selects every test, since a test
-may read it at run time. So does a changed suite inventory. Documents,
-script suites and TTY cases are the exceptions. If the closures cannot be
-computed, every test runs. A run that skipped a test file is not complete, so
+may read it at run time. Documents, script suites and the inputs of other
+suites (`tests/tty/`, `tests/contract/`, `tests/test_ids/`) are the
+exceptions; a test that names one of them still selects itself. A changed
+inventory narrows only when both roots hold nothing but their `_ =
+@import(...)` lines. The test files the base's inventory did not list then
+run too. If the closures cannot be computed, every test runs. A run that skipped a test file is not complete, so
 its test IDs are not compared. The full scope and main's nightly run skip
 nothing.
 
