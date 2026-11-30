@@ -306,9 +306,10 @@ one), then the `bin\bash.exe` of the Git install whose `git.exe` is on
 `PATH`. Each command runs with Git's `/mingw64/bin` and `/usr/bin` first on
 `PATH`, and read-only commands such as `rg -n foo src` run without a
 prompt, as on macOS and Linux. Without Git Bash they run through PowerShell
-7, Windows PowerShell or cmd, and every command asks. Hooks, check commands
-and skill `!` lines keep PowerShell or cmd either way. metacodes picks the
-shells once per process.
+7, Windows PowerShell or cmd, and every command asks. Pinned check commands
+(`--host-check`, Teamwork checks) run in the same shell as Bash, because the
+model reruns a failed check there. Hooks and skill `!` lines keep PowerShell
+or cmd either way. metacodes picks the shells once per process.
 
 `metacodes --help` lists every flag. Embedding the runtime in your own process
 (Zig module or the AgentCore C ABI) starts at [API.md](API.md).

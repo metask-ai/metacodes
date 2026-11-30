@@ -292,7 +292,8 @@ const Captured = struct { output: []u8, exit_code: i32 };
 
 const RunError = error{ Aborted, OutOfMemory };
 
-/// Run `command` through the platform shell in `cwd`. Timeouts and spawn
+/// Run `command` through the Bash tool's shell in `cwd`, the shell the model
+/// reruns a failed check in. Timeouts and spawn
 /// failures are values (the host got no verdict); an abort is an error the
 /// caller must honour.
 fn capture(
@@ -302,7 +303,7 @@ fn capture(
     abort: ?*const AbortSignal,
     timeout_ms: u64,
 ) RunError!union(enum) { done: Captured, unavailable: Unavailable } {
-    const sys_shell = shell_mod.detectDefault();
+    const sys_shell = shell_mod.detectBashTool();
     const cmd_z = try shell_mod.wrapCommand(allocator, sys_shell, command);
     defer allocator.free(cmd_z);
     var argv: [6]?[*:0]const u8 = undefined;

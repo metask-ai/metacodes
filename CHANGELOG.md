@@ -43,8 +43,10 @@ status, compatibility boundaries, and entry points are defined by
   (`METACODES_GIT_BASH_PATH`, the standard install directories, or the
   install of the `git.exe` on `PATH`) they run with Git's tools first on
   `PATH`, read-only commands such as `rg -n foo src` run without a prompt,
-  and the Bash description asks for bash syntax. Hooks, check commands and
-  skill `!` lines keep PowerShell or cmd. Without Git Bash nothing changes.
+  and the Bash description asks for bash syntax. Pinned check commands
+  (`--host-check`, Teamwork checks) run in that shell too, so a check written
+  for PowerShell must call `powershell -Command`. Hooks and skill `!` lines
+  keep PowerShell or cmd. Without Git Bash nothing changes.
 
 - **The Bench platform moved to `bench/`.** Its runtime, page, store,
   suites, harness adapters, tests and documentation were under
