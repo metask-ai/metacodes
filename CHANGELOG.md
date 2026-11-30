@@ -12,6 +12,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **Bench detects stale parent domains and cyclic cache gateway parents.**
+  The monitor asks children to re-run setup when their parent's mirror domains
+  change, while preserving compatibility with older gateway reports.
+  Configuration rejects parent chains that loop back to an earlier gateway.
+
 - **Bench cache gateways can share their caches across machines.** An
   executor's `gateway` may now be `{"serve_port", "parent", "siblings"}`:
   gateways on one LAN ask each other over HTCP before their parent, and a

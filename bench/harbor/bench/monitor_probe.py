@@ -183,12 +183,15 @@ def gateway_stats(value):
     totals = {key: sum(row[key] for row in domains.values()) for key in DOMAIN_COUNTERS}
     peers = value.get("peers") if isinstance(value.get("peers"), dict) else {}
     cached = value.get("cached_domains")
+    parent_domains = peers.get("parent_domains")
     return {"started_at": value.get("started_at") if isinstance(value.get("started_at"), str) else None,
             "cached_domains": [str(d) for d in cached] if isinstance(cached, list) else [],
             "domains": domains, "totals": totals,
             "peers": {"serve_port": whole(peers.get("serve_port")),
                       "parent": peers.get("parent") if isinstance(peers.get("parent"), str) else None,
-                      "siblings": [str(x) for x in peers.get("siblings") or [] if isinstance(x, str)]}}
+                      "siblings": [str(x) for x in peers.get("siblings") or [] if isinstance(x, str)],
+                      "parent_domains": parent_domains if isinstance(parent_domains, list)
+                      and all(isinstance(d, str) for d in parent_domains) else None}}
 
 
 def job_active(jobs_dir, runs_dir, job, newest, now, window):

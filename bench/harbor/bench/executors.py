@@ -617,6 +617,18 @@ def configured(cfg, invalid: Optional[List[Tuple[str, str]]] = None) -> Tuple[Li
     names = [e.name for e in result]
     if len(set(names)) != len(names):
         raise ValueError("执行机器名称重复")
+    parents = {e.name: e.gateway_parent for e in result if isinstance(e, SshExecutor)}
+    checked = set()
+    for name in parents:
+        chain = []
+        visiting = set()
+        while name in parents and name not in checked:
+            if name in visiting:
+                raise ValueError("gateway.parent 上级链成环：" + " → ".join(chain + [name]))
+            visiting.add(name)
+            chain.append(name)
+            name = parents[name]
+        checked.update(visiting)
     if sum(1 for e in result if isinstance(e, LocalExecutor)) > 1:
         raise ValueError("只能配置一个本机执行器")
     result = [LocalExecutor(e.name, e.harbor or cfg.get("harbor")) if isinstance(e, LocalExecutor) else e
