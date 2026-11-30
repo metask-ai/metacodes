@@ -128,10 +128,12 @@ Within a `tests` or `packages` scope the component and integration suites
 change can reach. `scripts/zig_closure.py` follows every test file's
 `@import` and `@embedFile` closure from the candidate tree. A use of a named
 module goes to the file the module root re-exports under that name
-(`@import("cc").agent_loop`), not the whole module. A test file that runs a
+(`@import("cc").agent_loop`), not the whole module. Only a struct that holds
+nothing but re-exports is followed this way. A struct with fields or
+functions brings in its whole file. A test file that runs a
 built binary (`METACODES_TEST_CLI_BIN`, `zig-out/bin/<name>`) depends on that
-binary's closure. A repository path the test names in a string is one of its
-inputs. `scripts/ci_scope.py` maps the named modules and binaries to their
+binary's closure. A repository file or directory the test names in a string
+is one of its inputs, and a directory brings in everything under it. `scripts/ci_scope.py` maps the named modules and binaries to their
 root files (`TEST_MODULES`, `TEST_BINARIES`), and
 `scripts/tests/test_zig_closure.py` holds them to `build.zig`. The scope job
 writes the test files no changed path reaches as `skip_tests=`. The gate jobs
@@ -143,7 +145,8 @@ the same variable.
 
 Every test runs when the scan cannot settle it: a closure that reaches an
 unmapped module, binary or build output, or a missing file, selects its
-test. A changed path that is not Zig source selects every test, since a test
+test, and so does an `@import` or `@embedFile` whose argument is not a
+string literal. A changed path that is not Zig source selects every test, since a test
 may read it at run time. Documents, script suites and the inputs of other
 suites (`tests/tty/`, `tests/contract/`, `tests/test_ids/`) are the
 exceptions; a test that names one of them still selects itself. A changed

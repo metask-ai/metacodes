@@ -116,6 +116,27 @@ class ClosureTest(unittest.TestCase):
         found = closure_of("tests/t.zig", {"tests/t.zig": 'const c = @import("../m/c.zig");\ntest { c.run(); }\n'})
         self.assertEqual(found.files, {"tests/t.zig", "m/c.zig", "m/c_inner.zig"})
 
+    def test_a_struct_with_fields_or_methods_takes_its_whole_file(self) -> None:
+        worker = ('const dep = @import("dep.zig");\n'
+                  'pub const Worker = struct {\n    count: u8 = 0,\n    pub fn run(_: *@This()) void { dep.run(); }\n};\n'
+                  'pub const Exports = struct {\n    pub const a = @import("a.zig");\n    pub const inner = struct {\n'
+                  '        pub const b = @import("b.zig");\n    };\n};\n')
+        extra = {"w/root.zig": worker, "w/dep.zig": "pub fn run() void {}\n", "w/a.zig": "\n", "w/b.zig": "\n"}
+        files = dict(FIXTURE, **extra)
+        roots = zig_closure.Roots(dict(ROOTS.modules, w="w/root.zig"), {}, {}, ("tests/",))
+        files["tests/t.zig"] = 'const Worker = @import("w").Worker;\ntest { var w: Worker = .{}; w.run(); }\n'
+        files["tests/u.zig"] = 'const w = @import("w");\ntest { _ = w.Exports.inner.b; }\n'
+        graph = zig_closure.Graph({path: path for path in files}, files.__getitem__, roots)
+        self.assertIn("w/dep.zig", graph.closure("tests/t.zig").files)
+        self.assertEqual(graph.closure("tests/u.zig").files, {"tests/u.zig", "w/root.zig", "w/b.zig"})
+
+    def test_an_import_of_an_expression_is_unknown(self) -> None:
+        for source in ('const path = "../m/a.zig";\nconst a = @import(path);\ntest { a.run(); }\n',
+                       'const a = @import("../m/" ++ "a.zig");\ntest { a.run(); }\n',
+                       'const name = "x.json";\nconst j = @embedFile(name);\n'):
+            with self.subTest(source=source):
+                self.assertNotEqual(closure_of("tests/t.zig", {"tests/t.zig": source}).unknown, ())
+
     def test_generated_modules_name_no_file(self) -> None:
         found = closure_of("tests/t.zig", {"tests/t.zig": 'const o = @import("options");\nconst std = @import("std");\n'
                                                          'test { _ = o.version; _ = std.mem; }\n'})
@@ -139,6 +160,12 @@ class ClosureTest(unittest.TestCase):
     def test_repository_paths_a_test_names_are_its_inputs(self) -> None:
         found = closure_of("tests/t.zig", {"tests/t.zig": 'test { _ = "data/table.json"; _ = "data/more/"; }\n'})
         self.assertEqual(found.files, {"tests/t.zig", "data/table.json", "data/more/x.json"})
+        walked = closure_of("tests/t.zig", {"tests/t.zig": 'test { for ([_][]const u8{ "data", "m" }) |dir| _ = dir; }\n'})
+        self.assertTrue({"data/table.json", "data/more/x.json", "m/a.zig", "m/root.zig"} <= walked.files)
+        everything = closure_of("tests/t.zig", {"tests/t.zig": 'test { _ = "."; }\n'})
+        self.assertIn("lower/deep/e.zig", everything.files)
+        empty = closure_of("tests/t.zig", {"tests/t.zig": 'test { _ = ""; _ = "/"; }\n'})
+        self.assertEqual(empty.files, {"tests/t.zig"})
         product = closure_of("m/a.zig", {"m/a.zig": 'pub fn run() void { _ = "data/table.json"; }\n'})
         self.assertEqual(product.files, {"m/a.zig"})
 
@@ -202,6 +229,10 @@ class RepositoryTest(unittest.TestCase):
                 skipped = ci_scope.unaffected_suite_tests([("M", changed)], kinds, self.graph)
                 self.assertNotIn(user, skipped)
                 self.assertEqual(set(skipped) & zig_closure.reaching(self.graph.suites, [changed]), set())
+        jev = "packages/jev/src/client.zig"
+        skipped = ci_scope.unaffected_suite_tests([("M", jev)], {jev: "package"}, self.graph)
+        for guard in ("tests/component/redirect_credential_test.zig", "tests/component/http_send_failure_test.zig"):
+            self.assertNotIn(guard, skipped)
         apart = "packages/lsp/src/client.zig"
         skipped = ci_scope.unaffected_suite_tests([("M", apart)], {apart: "package"}, self.graph)
         self.assertIn("tests/component/kg_task_projection_test.zig", skipped)
