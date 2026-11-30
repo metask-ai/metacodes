@@ -640,9 +640,11 @@ class ProfileTest(unittest.TestCase):
 
             with patch.object(self.manager, 'set_concurrency', side_effect=OSError('写入失败')):
                 failed = self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 4})
+                record = self.client.request('api/profile?id=' + created['id'])
+                self.assertEqual((record['concurrency'], [i['concurrency'] for i in record['items']]), (4, [5, 2]))
             self.assertIn('写入失败', failed['warning'])
-            record = self.client.request('api/profile?id=' + created['id'])
-            self.assertEqual((record['concurrency'], [i['concurrency'] for i in record['items']]), (4, [5, 2]))
+            self.manager.profiles.advance()
+            self.assertEqual([f.read_text() for f in files], ['3', '1'])
 
             changed = self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 3})
             self.assertEqual(changed, {'id': created['id'], 'concurrency': 3, 'auto_concurrency': False})
