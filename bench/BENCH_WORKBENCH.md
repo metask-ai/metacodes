@@ -1652,16 +1652,17 @@ Automatic invalid-task retries stay in the original job. For older records, the 
 groups evaluations by their original queue timestamp and assigns automatic
 retries to their source submission when the recorded history identifies it.
 
-The queued datasets run one after another, each as an ordinary workbench run
-(one Harbor job) whose record names the profile. The durable state is
+The queued datasets start in queue order, each as an ordinary workbench run
+(one Harbor job) whose record names the profile, and run side by side while
+the profile's concurrency has room (below). The durable state is
 `<jobs-dir>/.bench-profiles/<id>.json`; the service's scheduler only advances
 what that file says, so a restarted service resumes a queue where it stopped.
 With several profiles queued, the one whose oldest waiting dataset was queued
-first runs until its queue is empty. A single launch (`POST /api/runs`,
+first runs until its queue is empty; the others wait. A single launch (`POST /api/runs`,
 `metacodes bench run`) runs at once on the profile of the configured bundle
 and its `features` (`bench run --features a,b`; the run gates when none are
 given, `--features ""` for none), and is refused while
-a queue or another run owns the executor. Stopping a profile cancels its running dataset and skips the rest
+a queue or another run owns the executor. Stopping a profile cancels its running datasets and skips the rest
 of its queue. A dataset whose SSH executor does not answer when it is due
 (the SSH connection fails or times out; a refused login does not count)
 stays pending, with the reason in its `waiting` field, and is retried until the executor
@@ -1670,11 +1671,20 @@ answers. After 30 minutes it fails, and the queue moves on.
 A profile's concurrency is set on its page (并发数; `POST /api/profile/concurrency`
 with `id` and `concurrency`, any positive integer), running or not; `POST
 /api/profiles/run` does not take one. A suite's `max_concurrency`, when set,
-caps it. Each queued dataset, including manual and automatic reruns, reads
-the saved profile value when it starts. While it waits, its row shows what
-it would use now. An older profile without a saved value uses its latest
+caps it for that suite. The value is shared by the profile's running
+datasets: the trials they run at once add up to at most the profile's
+concurrency. Taken in the order they started, then the waiting ones in
+queue order, each dataset gets what is still free, capped by its suite and
+by its own trials (tasks × attempts), so a profile at 100 runs four
+datasets of 20 trials each at once, while a dataset of 356 trials takes all
+100 and the next waits until it ends. A dataset starts only while at least
+1 is free; when one ends, what it held goes first to the datasets still
+running (a Harbor run grows within about a second), then to the waiting
+ones. Lowering the value takes it back from the datasets that started last,
+each keeping at least 1. Manual and automatic reruns queue like any other
+dataset. While a dataset waits, its row shows the most it could get. An older profile without a saved value uses its latest
 dataset's concurrency. A CLI `bench run` uses its own concurrency for that
-launch only. Saving also updates an active Harbor run. Lowering it lets the trials already running finish;
+launch only. Saving also updates the active Harbor runs. Lowering it lets the trials already running finish;
 raising it starts more within about a second. The workbench writes the value
 to `<jobs>/.bench-runs/<run>.concurrency`; on an SSH executor the worker sends
 it over the run's control channel and the node writes it beside the run's

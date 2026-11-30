@@ -857,7 +857,7 @@ class RunManager:
             settings(self.config_path).get("model_prices", prices.OPENROUTER) != prices.OPENROUTER else \
             prices.price_for(model, prices.catalog(self.config_path.parent))
         with self.lock:
-            if any(run.get("status") in ACTIVE for run in self.runs()):
+            if any(run.get("status") in ACTIVE and (profile is None or run.get("profile") != profile) for run in self.runs()):
                 raise ValueError("已有评测正在运行，请等待完成或先停止")
             owner = self.profile_guard() if profile is None else None
             if owner:

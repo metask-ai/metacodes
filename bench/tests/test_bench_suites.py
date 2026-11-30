@@ -17,10 +17,12 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -969,6 +971,40 @@ class SuiteLaunchTest(unittest.TestCase):
         installer.assert_called_once_with(repo)
         self.assertTrue(wb.overlay_current(repo))
         self.assertTrue((repo / "configs/jobs/metacodes-bench-x.yaml").exists())
+
+    def test_overlay_refreshes_started_together_install_once(self):
+        repo = workbuddy_checkout(self.root)
+        (repo / wb.AGENT).write_text("# an older overlay\n")
+
+        def install(target):
+            time.sleep(.3)
+            shutil.copy(wb.OVERLAY_SOURCE / wb.AGENT, target / wb.AGENT)
+        with patch("scripts.eval.workbuddy.install_overlay.install", side_effect=install) as installer:
+            threads = [threading.Thread(target=wb.refresh_overlay, args=(repo,)) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        installer.assert_called_once_with(repo)
+        self.assertTrue(wb.overlay_current(repo))
+
+    def test_each_workbuddy_launch_gets_a_proxy_port_no_one_holds(self):
+        repo = workbuddy_checkout(self.root)
+        spec = {"name": "bench-x", "model": "metask/m", "tasks": ["t"], "attempts": 1, "concurrency": 1,
+                "jobs_dir": str(self.root / "jobs"), "account_gateway": "http://g",
+                "workbuddy": {"checkout": str(repo), "subset": "code", "uv": "uv", "bash": "bash"}}
+        with socket.socket() as held:
+            held.bind(("", 0))
+            held.listen()
+            first = int(wb.launch(spec, {"METASK_API_KEY": "k", "PROXY_PORT": str(held.getsockname()[1])})[2]["PROXY_PORT"])
+            with socket.socket() as proxy:
+                proxy.bind(("", first))
+                proxy.listen()
+                second = int(wb.launch({**spec, "name": "bench-y"}, {"METASK_API_KEY": "k"})[2]["PROXY_PORT"])
+            self.assertNotIn(held.getsockname()[1], (first, second))
+        self.assertNotEqual(first, second)
+        with socket.socket() as proxy:
+            proxy.bind(("", second))
 
 
 if __name__ == "__main__":
