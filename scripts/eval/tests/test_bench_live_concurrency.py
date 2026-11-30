@@ -135,10 +135,18 @@ class AutoLimitTest(unittest.TestCase):
         self.assertEqual(live_concurrency.next_limit(8, 16, 8, usage(0.0, 0.0)), 10)
         self.assertEqual(live_concurrency.next_limit(15, 16, 15, usage(0.1, 0.1)), 16)
         self.assertEqual(live_concurrency.next_limit(8, 16, 8, usage(0.78, 0.2)), 8)
-        self.assertEqual(live_concurrency.next_limit(2, 16, 2, usage(0.6, 0.2)), 2)
+        self.assertEqual(live_concurrency.next_limit(2, 16, 2, usage(0.6, 0.2)), 3)
+        self.assertEqual(live_concurrency.next_limit(1, 8, 1, usage(0.1, 0.5)), 2)
         self.assertEqual(live_concurrency.next_limit(8, 16, 8, usage(0.3, 0.96)), 6)
         self.assertEqual(live_concurrency.next_limit(8, 16, 10, usage(1.0, 0.5)), 8)
         self.assertEqual(live_concurrency.next_limit(4, 16, 0, usage(1.0, 0.5)), 1)
+
+    def test_a_loaded_baseline_still_lets_an_idle_queue_reach_its_ceiling(self):
+        limit, steps = 1, 0
+        while limit < 8 and steps < 20:
+            limit = live_concurrency.next_limit(limit, 8, limit, live_concurrency.Usage(0.1, 0.5))
+            steps += 1
+        self.assertEqual(limit, 8)
 
     def test_auto_starts_from_the_running_trials_and_adjusts_with_each_sample(self):
         live_concurrency.write(self.path, 6)
@@ -718,6 +726,18 @@ class RemoteSessionTest(unittest.TestCase):
         run.stdin_lock = threading.Lock()
         run.events, run.lost_at, run.handed_over, run.live_concurrency = [], None, None, None
         return run
+
+    def test_the_node_spec_carries_the_setting_harbor_starts_with(self):
+        spec = {"name": "bench-x", "model": "m", "tasks": ["t"], "attempts": 1, "concurrency": 6,
+                "auto_concurrency": True, "key_env": "K", "dataset_args": ["-p", "x"], "jobs_dir": "j",
+                "executor": {"name": "e", "kind": "ssh", "host": "h", "user": "u"}}
+        run = executors.RemoteRun(spec)
+        run.bundle = "bundle"
+        shipped = run.remote_spec()
+        self.assertEqual((shipped["concurrency"], shipped["auto_concurrency"]), (6, True))
+        run = executors.RemoteRun({**spec, "auto_concurrency": None})
+        run.bundle = "bundle"
+        self.assertFalse(run.remote_spec()["auto_concurrency"])
 
     def test_the_setting_goes_out_and_the_auto_value_comes_back_on_heartbeats(self):
         run = self.session()

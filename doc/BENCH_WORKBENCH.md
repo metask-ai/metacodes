@@ -1506,7 +1506,8 @@ seconds the queue reads CPU busy time and used memory (`/proc/stat`,
 target of 80%. Above 88% it lowers the limit to about
 `running × 80% / load`. Trials already running finish; the queue only starts
 fewer. Below 72%, while every slot is taken, it raises the limit by a
-quarter (at least 1), up to the estimate from the same formula and the upper
+quarter (at least 1), up to the same estimate rounded up (so a host whose
+memory is already half used still grows one trial at a time) and the upper
 limit. Between those two points the limit stays. Turning auto on starts from
 the number of trials running, or 1 at the start of a run. A host without
 `/proc` runs at the upper limit. Each change goes to Harbor's log as

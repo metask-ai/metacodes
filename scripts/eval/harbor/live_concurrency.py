@@ -101,7 +101,7 @@ def next_limit(limit, ceiling, running, usage):
         wanted = min(limit, math.floor(running / pressure))
     elif pressure < 1 - TOLERANCE and running >= limit:
         grown = limit + max(1, math.floor(limit * GROWTH))
-        wanted = grown if pressure == 0 else min(grown, math.floor(running / pressure))
+        wanted = grown if pressure == 0 else min(grown, math.ceil(running / pressure))
     else:
         wanted = limit
     return max(1, min(ceiling, wanted))
