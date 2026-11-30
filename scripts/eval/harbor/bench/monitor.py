@@ -18,7 +18,7 @@ from scripts.eval.harbor.bench.setup import APT_CACHE_LABEL, APT_CACHE_NAME
 
 PROBE_SOURCE = Path(__file__).with_name("monitor_probe.py")
 RUN_RECORDS = ".bench-runs"
-MIRROR_SETTINGS = ("pypi_index", "docker_mirrors", "ghcr_mirror", "container_mirrors", "download_cache")
+MIRROR_SETTINGS = ("pypi_index", "docker_mirrors", "ghcr_mirror", "container_mirrors", "download_cache", "gateway")
 UNSET = (None, "", [], {}, False)
 BACKUPS = executors.BACKUPS
 BACKUPS_KEPT = executors.BACKUPS_KEPT
@@ -86,6 +86,8 @@ def setting_rows(executor: Executor) -> List[Dict]:
                      "cached": kind in cached, "keys": ["mirror.container." + kind]})
     rows.append({"setting": "download_cache", "scope": "任务容器", "label": "下载缓存", "kind": "bool",
                  "value": executor.download_cache, "effect": "setup", "step": "download_cache", "keys": []})
+    rows.append({"setting": "gateway", "scope": "任务容器", "label": "缓存网关", "kind": "bool",
+                 "value": executor.gateway, "effect": "setup", "step": "gateway", "keys": []})
     return rows
 
 
@@ -116,6 +118,13 @@ def pending_setup(executor: Executor, probed: Optional[Dict]) -> Dict[str, str]:
         changed = sorted(kind for kind in set(served) | set(routes) if served.get(kind) != routes.get(kind))
         if changed:
             pending["download_cache"] = "下载缓存的 " + "、".join(changed) + " 还不是当前配置"
+    gateway = caches.get("gateway") or {}
+    if executor.gateway and not gateway.get("answering"):
+        pending["gateway"] = "缓存网关没有启动"
+    elif executor.gateway:
+        missing = sorted(set(executor.gateway_domains()) - set(gateway.get("cached_domains") or []))
+        if missing:
+            pending["gateway"] = "缓存网关还没有缓存 " + "、".join(missing)
     return pending
 
 
@@ -127,7 +136,8 @@ def mirror_settings(executor: Executor, probed: Optional[Dict], targets: Dict[st
         row["pending"] = pending.get(row["step"]) if row["step"] else None
         if row.get("cached") and "download_cache" in pending:
             row["pending"] = pending["download_cache"]
-    titles = {"docker_mirrors": "Docker 镜像加速", "apt_cache": "apt 缓存", "download_cache": "下载缓存"}
+    titles = {"docker_mirrors": "Docker 镜像加速", "apt_cache": "apt 缓存", "download_cache": "下载缓存",
+              "gateway": "缓存网关"}
     return {"editable": isinstance(executor, SshExecutor), "settings": rows,
             "pending": [{"step": step, "title": titles[step], "reason": reason} for step, reason in pending.items()]}
 
@@ -174,6 +184,7 @@ def probe_options(executor: Executor, state_root: Path, jobs_dir: Path, targets:
         "bind": executor.metrics_bind if remote else None,
         "apt_port": executors.APT_CACHE_PORT, "apt_container": APT_CACHE_NAME, "apt_label": APT_CACHE_LABEL,
         "download_port": executors.DOWNLOAD_CACHE_PORT,
+        "gateway_port": executors.GATEWAY_STATS_PORT if remote and executor.gateway else None,
         "state_dir": executor.state_dir if remote else str(state_root),
         "jobs_dir": executor.remote("jobs") if remote else str(jobs_dir),
         "runs_dir": executor.remote("runs") if remote else None,
@@ -226,10 +237,15 @@ def cache_views(executor: Executor, caches: Dict) -> Dict:
     totals = download.get("totals")
     if totals:
         totals["hit_rate"] = rate(totals.get("hits"), totals.get("requests"))
+    gateway = dict(caches.get("gateway") or {})
+    gateway["configured"] = isinstance(executor, SshExecutor) and executor.gateway
+    for row in list((gateway.get("domains") or {}).values()) + ([gateway["totals"]] if gateway.get("totals") else []):
+        row["cacheable"] = row.get("hits", 0) + row.get("misses", 0)
+        row["hit_rate"] = rate(row.get("hits"), row["cacheable"])
     images = dict(caches.get("images") or {})
     if "error" not in images:
         images["hit_rate"] = rate(images.get("hits"), (images.get("hits") or 0) + (images.get("misses") or 0))
-    return {"apt": apt, "download": download, "images": images}
+    return {"apt": apt, "download": download, "gateway": gateway, "images": images}
 
 
 def assemble(executor: Executor, probed: Dict, targets: Dict[str, Dict], targets_at: Optional[float],
@@ -340,12 +356,12 @@ def render(value: Dict) -> str:
         state = f"{probe.get('seconds')} 秒" if probe.get("ok") else "不可达" if probe else "未探测"
         lines.append(f"{row['scope']} {row['label']}：{state}  {row['url']}")
     caches = value.get("caches") or {}
-    for key, label in (("apt", "apt 缓存"), ("download", "下载缓存")):
+    for key, label in (("apt", "apt 缓存"), ("download", "下载缓存"), ("gateway", "缓存网关")):
         cache = caches.get(key) or {}
         totals = cache.get("totals") or cache
         if cache.get("answering"):
             hit_rate = totals.get("hit_rate")
-            lines.append(f"{label}：命中 {totals.get('hits', 0)} / {totals.get('requests', 0)}"
+            lines.append(f"{label}：命中 {totals.get('hits', 0)} / {totals.get('cacheable', totals.get('requests', 0))}"
                          + (f"（{hit_rate * 100:.0f}%）" if hit_rate is not None else ""))
         else:
             lines.append(f"{label}：" + ("已配置，但没有响应" if cache.get("configured") else "未启用"))

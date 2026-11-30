@@ -222,6 +222,7 @@ JUDGE_TOKEN_ENV = "METACODES_BENCH_JUDGE_TOKEN"
 # by MetacodesAgent.install. Python's openai/httpx client trusts certifi, not
 # the system bundle, unless SSL_CERT_FILE names a bundle.
 TRUST_BUNDLE = "/usr/local/share/metacodes-bench/ca-bundle.pem"
+GATEWAY_CA = "/usr/local/share/ca-certificates/metacodes-bench-gateway.crt"
 JUDGE_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
 JUDGE_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 

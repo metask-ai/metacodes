@@ -19,6 +19,14 @@ status, compatibility boundaries, and entry points are defined by
   compare matrix links each task's two trials side by side (轨迹对比).
   SSH executors need `metacodes bench setup --executor <name>` (node
   protocol 11).
+- **Bench executors can send every task-container download through a cache
+  gateway.** With `"gateway": true` on an SSH executor, setup runs a squid
+  gateway that decrypts and caches PyPI, GitHub, Hugging Face, npm, Go,
+  conda, Rust and the configured mirrors and passes other hosts through;
+  runs put their task containers on an internal Docker network whose only
+  way out is that gateway, while model requests reach the relay directly.
+  The 监控 page shows whether it runs and its hit rate per domain. Runs whose
+  tasks set their own networking keep the previous path.
 
 ### Changed
 
