@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const PromptContext = @import("prompt_context.zig").PromptContext;
+const shell_mod = @import("metacodes-guard").core.shell;
 
 // ============================================================================
 // Read — cc/src/tools/FileReadTool/prompt.ts renderPromptTemplate
@@ -115,17 +116,32 @@ pub fn describeCodeMap(allocator: std.mem.Allocator, ctx: *const PromptContext) 
     });
 }
 
+pub const BashHost = enum { posix_sh, git_bash, windows_shell };
+
+fn hostBash() BashHost {
+    if (@import("builtin").os.tag != .windows) return .posix_sh;
+    return switch (shell_mod.detectDefault().kind) {
+        .sh, .bash => .git_bash,
+        .powershell, .cmd => .windows_shell,
+    };
+}
+
 pub fn describeBash(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8 {
-    const windows = @import("builtin").os.tag == .windows;
+    return describeBashFor(allocator, ctx, hostBash());
+}
+
+pub fn describeBashFor(allocator: std.mem.Allocator, ctx: *const PromptContext, host: BashHost) anyerror![]u8 {
+    const windows = host == .windows_shell;
     const readonly = ctx.isReadonlyAgent();
     var text: std.Io.Writer.Allocating = .init(allocator);
     defer text.deinit();
     const out = &text.writer;
 
-    try out.writeAll(if (windows)
-        "Run a Windows shell command. Use PowerShell syntax when PowerShell is installed; the fallback shell is cmd.exe."
-    else
-        "Run a shell command through /bin/sh. Use portable shell syntax, or invoke a specific interpreter when the task requires it.");
+    try out.writeAll(switch (host) {
+        .posix_sh => "Run a shell command through /bin/sh. Use portable shell syntax, or invoke a specific interpreter when the task requires it.",
+        .git_bash => "Run a shell command through Git Bash on Windows. Use bash syntax, not PowerShell or cmd. Write Windows paths with forward slashes (`C:/Users/me/project`) or as `/c/Users/me/project`, and discard output with `/dev/null`, not `NUL`.",
+        .windows_shell => "Run a Windows shell command. Use PowerShell syntax when PowerShell is installed; the fallback shell is cmd.exe.",
+    });
     try out.writeAll(
         \\
         \\Each call starts a fresh process in the session working directory. A directory change, variable assignment or shell option lasts only for that call. Supply the directory to the command when possible, e.g. `git -C "project with spaces" status --short`.
@@ -242,6 +258,24 @@ test "describeEdit contains exact-replacement marker" {
     defer a.free(d);
     try std.testing.expect(std.mem.indexOf(u8, d, "exact string replacements") != null);
     try std.testing.expect(std.mem.indexOf(u8, d, "replace_all") != null);
+}
+
+test "describeBashFor: Git Bash gets bash syntax and the POSIX search fallback" {
+    const a = std.testing.allocator;
+    const ctx = PromptContext{};
+    const git_bash = try describeBashFor(a, &ctx, .git_bash);
+    defer a.free(git_bash);
+    try std.testing.expect(std.mem.indexOf(u8, git_bash, "Git Bash") != null);
+    try std.testing.expect(std.mem.indexOf(u8, git_bash, "/c/Users/me/project") != null);
+    try std.testing.expect(std.mem.indexOf(u8, git_bash, "grep -rnF") != null);
+    try std.testing.expect(std.mem.indexOf(u8, git_bash, "Use `&&`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, git_bash, "Select-String") == null);
+
+    const windows_shell = try describeBashFor(a, &ctx, .windows_shell);
+    defer a.free(windows_shell);
+    try std.testing.expect(std.mem.indexOf(u8, windows_shell, "PowerShell syntax") != null);
+    try std.testing.expect(std.mem.indexOf(u8, windows_shell, "Git Bash") == null);
+    try std.testing.expect(std.mem.indexOf(u8, windows_shell, "grep -rnF") == null);
 }
 
 test "describeBash includes Git section only when include_git and not readonly agent" {

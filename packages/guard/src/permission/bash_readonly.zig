@@ -30,12 +30,13 @@
 //!
 //! A command this module cannot classify is not read-only: the permission
 //! chain falls through to the mode fallback (ask) and tool_exec runs the call
-//! serially. Windows runs the Bash tool through PowerShell or cmd, whose
-//! quoting and operators this lexer does not model, so there nothing is
+//! serially. On Windows the Bash tool runs through Git Bash when it is
+//! installed and is classified like `/bin/sh`; through PowerShell or cmd,
+//! whose quoting and operators this lexer does not model, nothing is
 //! read-only.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const shell = @import("../core/shell.zig");
 const bash_parser = @import("bash_parser.zig");
 const common = @import("../tools/common.zig");
 const util_json = @import("metacodes-base").util.json;
@@ -50,14 +51,21 @@ const MAX_WRAPPER_DEPTH: usize = 8;
 
 /// The shell grammar the Bash tool's command is run through.
 pub const Dialect = enum {
-    /// `/bin/sh -c` (`/bin/bash -c` inside the macOS sandbox).
+    /// `/bin/sh -c` (`/bin/bash -c` inside the macOS sandbox), or Git Bash on Windows.
     posix_sh,
     /// PowerShell or cmd (Windows): never classified as read-only.
     windows,
 };
 
 pub fn hostDialect() Dialect {
-    return if (builtin.os.tag == .windows) .windows else .posix_sh;
+    return dialectOf(shell.detectDefault().kind);
+}
+
+pub fn dialectOf(kind: shell.ShellType) Dialect {
+    return switch (kind) {
+        .sh, .bash => .posix_sh,
+        .powershell, .cmd => .windows,
+    };
 }
 
 /// The command a Bash tool call runs: the same field lookup and JSON
@@ -1522,4 +1530,15 @@ test "isReadonlyInput reads the unescaped command on this host" {
     try testing.expect(!isReadonlyInput("{\"command\":\"echo x \\u003e f\"}"));
     try testing.expect(!isReadonlyInput("{\"command\":\"echo x \\u0026\\u0026 rm y\"}"));
     try testing.expect(!isReadonlyInput("ls"));
+}
+
+test "dialectOf: Git Bash is classified like /bin/sh, PowerShell and cmd never are" {
+    try testing.expectEqual(Dialect.posix_sh, dialectOf(.sh));
+    try testing.expectEqual(Dialect.posix_sh, dialectOf(.bash));
+    try testing.expectEqual(Dialect.windows, dialectOf(.powershell));
+    try testing.expectEqual(Dialect.windows, dialectOf(.cmd));
+    try testing.expect(isReadonly(dialectOf(.bash), "rg -n foo src 2>/dev/null | head"));
+    try testing.expect(!isReadonly(dialectOf(.bash), "rg -n foo src > /c/Users/me/out.txt"));
+    try testing.expect(!isReadonly(dialectOf(.bash), "sed -i s/a/b/ C:/repo/f"));
+    try testing.expect(!isReadonly(dialectOf(.powershell), "rg -n foo src"));
 }

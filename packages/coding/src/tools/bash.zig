@@ -882,7 +882,7 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
         ) catch |e| return describeSpawnFailure(ctx, e, cwd_opt);
     }
 
-    // 可移植 shell(复刻 codex):POSIX /bin/sh -c;Windows 原生 PowerShell/cmd,零 git-bash。
+    // 可移植 shell(复刻 codex):POSIX /bin/sh -c;Windows Git Bash 优先,否则原生 PowerShell/cmd。
     // wrapCommand:PowerShell 前置 UTF-8 输出编码(否则非 ASCII 输出乱码/stringify 失败)。
     const shell = shell_mod.detectDefault();
     const cmd_z = try shell_mod.wrapCommand(allocator, shell, command);

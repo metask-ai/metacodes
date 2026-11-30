@@ -1339,7 +1339,7 @@ test "isConcurrencySafeInput: Bash readonly per-input" {
     try std.testing.expect(isConcurrencySafe("Read"));
     try std.testing.expect(!isConcurrencySafe("Write"));
     try std.testing.expect(!isConcurrencySafe("Edit"));
-    // 单命令只读 → safe(Windows 跑 PowerShell/cmd,POSIX 只读判定不适用 → 串行)
+    // 单命令只读 → safe(PowerShell/cmd 下 POSIX 只读判定不适用 → 串行)
     const posix = bash_readonly.hostDialect() == .posix_sh;
     try std.testing.expectEqual(posix, isConcurrencySafeInput("Bash", "{\"command\":\"ls -la /tmp\"}"));
     try std.testing.expectEqual(posix, isConcurrencySafeInput("Bash", "{\"command\":\"cat /etc/hosts\"}"));

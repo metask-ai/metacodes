@@ -22,6 +22,14 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Windows runs Bash through Git Bash when it is installed.** Bash,
+  background jobs, hooks and skill `!` lines used PowerShell or cmd, which
+  the read-only classifier cannot read, so every search asked for
+  approval. With Git Bash (`METACODES_GIT_BASH_PATH`, the standard install
+  directories, or the install of the `git.exe` on `PATH`) read-only
+  commands such as `rg -n foo src` run without a prompt and the Bash
+  description asks for bash syntax. Without Git Bash nothing changes.
+
 - **Built-in tools keep the provider prompt cache for the whole session.**
   CodeMap, FindSymbol, BashOutput, KillShell, Monitor, the Cron tools,
   the Task tools and FormalAuditTask were deferred behind ToolSearch.

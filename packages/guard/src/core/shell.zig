@@ -1,15 +1,14 @@
-//! 可移植 shell 抽象 —— 复刻 codex 三层策略的第①②层(shell 选择 + exec 参数)。
+//! 可移植 shell 抽象 —— shell 选择 + exec 参数。
 //!
-//! 目的:Windows 上 Bash 工具**零 git-bash 依赖**,用系统自带 PowerShell / cmd 跑命令。
 //! - POSIX:`/bin/sh -c <cmd>`
-//! - Windows:`powershell -NoProfile -NonInteractive -Command <cmd>`(系统自带),兜底 `cmd /c <cmd>`
+//! - Windows:装了 Git Bash 就用 `bash.exe -c <cmd>`;否则 `pwsh`/`powershell -NoProfile -NonInteractive -Command <cmd>`,兜底 `cmd /c <cmd>`
 //!
-//! 第③层(平台化工具描述,让模型在 windows 产 PowerShell 语法)在 tools/descriptions.zig。
+//! 平台化工具描述在 tools/descriptions.zig。
 //! 危险命令防护(PowerShell/cmd 等价)在 tools/shell_lex.zig validateWindows。
-//! 对齐 codex-rs/core/src/shell.rs derive_exec_args + shell-command/shell_detect.rs。
 
 const std = @import("std");
-const pfs = @import("platform").fs;
+const platform = @import("platform");
+const pfs = platform.fs;
 const builtin = @import("builtin");
 const is_windows = builtin.os.tag == .windows;
 const win = std.os.windows;
@@ -36,32 +35,76 @@ pub const Shell = struct {
 const PWSH7 = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
 const WINPS = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 const WINCMD = "C:\\Windows\\System32\\cmd.exe";
+const GIT_BASH_INSTALLS = [_][:0]const u8{
+    "C:\\Program Files\\Git\\bin\\bash.exe",
+    "C:\\Program Files (x86)\\Git\\bin\\bash.exe",
+};
 
-// 检测结果缓存:一个进程内 shell 不变,避免每条 Bash 命令重复探测(Linus perf)。并发工具
-// 线程(executeSlots 批量)会并发调 detectDefault,故用 atomic 标志(release/acquire)守卫:
-// 读到 done=true 时 cached_shell 已完整可见(release 配对)。竞态首访多线程重复写 cached_shell
-// 无害——检测确定性、值恒等,release fence 保最终一致(无锁,lock-free)。
+// 检测结果缓存:一个进程内 shell 不变,避免每条 Bash 命令重复探测。并发工具线程会并发调
+// detectDefault:快路径读 atomic 标志(release/acquire),首次检测在锁内只做一次,
+// git_bash_path_buf 写完后不再改动。
 var cache_done = std.atomic.Value(bool).init(false);
+var cache_mutex: platform.sync.Mutex = .{};
 var cached_shell: Shell = undefined;
+var git_bash_path_buf: [std.fs.max_path_bytes]u8 = undefined;
 
-/// 默认 shell。POSIX=/bin/sh(sh);Windows 优先 pwsh7 → Windows PowerShell → cmd。
-/// **零 git-bash**——全用系统自带 shell(复刻 codex shell_detect default_user_shell)。
-/// 结果缓存(进程内不变)。
 pub fn detectDefault() Shell {
     if (cache_done.load(.acquire)) return cached_shell;
-    const s = detectUncached();
-    cached_shell = s;
-    cache_done.store(true, .release);
-    return s;
+    cache_mutex.lock();
+    defer cache_mutex.unlock();
+    if (!cache_done.load(.monotonic)) {
+        cached_shell = detectUncached();
+        cache_done.store(true, .release);
+    }
+    return cached_shell;
 }
 
 fn detectUncached() Shell {
     if (is_windows) {
-        if (fileExists(PWSH7)) return .{ .kind = .powershell, .path = PWSH7 };
-        if (fileExists(WINPS)) return .{ .kind = .powershell, .path = WINPS };
-        return .{ .kind = .cmd, .path = WINCMD };
+        var git_exe_buf: [platform.exe_lookup.max_exe_path_bytes]u8 = undefined;
+        return selectWindows(.{
+            .git_bash_env = platform.paths.gitBashEnv(),
+            .git_exe = platform.exe_lookup.lookup("git", &git_exe_buf),
+            .exists = fileExists,
+        }, &git_bash_path_buf);
     }
     return .{ .kind = .sh, .path = "/bin/sh" };
+}
+
+pub const WindowsInstall = struct {
+    git_bash_env: ?[]const u8,
+    git_exe: ?[]const u8,
+    exists: *const fn ([:0]const u8) bool,
+};
+
+pub fn selectWindows(install: WindowsInstall, path_buf: []u8) Shell {
+    if (gitBashPath(install, path_buf)) |path| return .{ .kind = .bash, .path = path.ptr };
+    if (install.exists(PWSH7)) return .{ .kind = .powershell, .path = PWSH7 };
+    if (install.exists(WINPS)) return .{ .kind = .powershell, .path = WINPS };
+    return .{ .kind = .cmd, .path = WINCMD };
+}
+
+fn gitBashPath(install: WindowsInstall, path_buf: []u8) ?[:0]const u8 {
+    if (install.git_bash_env) |configured| {
+        if (std.fs.path.isAbsoluteWindows(configured)) {
+            if (std.fmt.bufPrintZ(path_buf, "{s}", .{configured})) |path| {
+                if (install.exists(path)) return path;
+            } else |_| {}
+        }
+    }
+    for (GIT_BASH_INSTALLS) |path| {
+        if (install.exists(path)) return path;
+    }
+    const git = install.git_exe orelse return null;
+    const path = bashBesideGit(git, path_buf) orelse return null;
+    return if (install.exists(path)) path else null;
+}
+
+fn bashBesideGit(git_exe: []const u8, path_buf: []u8) ?[:0]const u8 {
+    if (!std.fs.path.isAbsoluteWindows(git_exe)) return null;
+    const bin_dir = std.fs.path.dirnameWindows(git_exe) orelse return null;
+    const install_dir = std.fs.path.dirnameWindows(bin_dir) orelse return null;
+    return std.fmt.bufPrintZ(path_buf, "{s}\\bin\\bash.exe", .{install_dir}) catch null;
 }
 
 /// 把命令拼成 exec argv(复刻 codex derive_exec_args)。写进 out(尾部 null 填充);
@@ -93,8 +136,8 @@ pub fn wrapCommand(allocator: std.mem.Allocator, shell: Shell, command: []const 
 
 // 存在性检测走 pfs.exists:Windows GetFileAttributesW(≠ INVALID),不打开文件——open-RDONLY 遇 ACL
 // 读禁但可执行的系统二进制会误报"不存在"→ 错退 cmd(Linus finding 3);POSIX access(F_OK)。
-fn fileExists(path: [*:0]const u8) bool {
-    return pfs.exists(path);
+fn fileExists(path: [:0]const u8) bool {
+    return pfs.exists(path.ptr);
 }
 
 // ============================================================================
@@ -108,6 +151,50 @@ test "detectDefault: POSIX 返回 /bin/sh" {
     const s = detectDefault();
     try testing.expectEqual(ShellType.sh, s.kind);
     try testing.expectEqualStrings("/bin/sh", std.mem.span(s.path));
+}
+
+fn expectSelected(kind: ShellType, path: []const u8, install: WindowsInstall) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const s = selectWindows(install, &buf);
+    try testing.expectEqual(kind, s.kind);
+    try testing.expectEqualStrings(path, std.mem.span(s.path));
+}
+
+fn installedOnly(comptime installed: []const []const u8) *const fn ([:0]const u8) bool {
+    return struct {
+        fn exists(path: [:0]const u8) bool {
+            for (installed) |p| {
+                if (std.mem.eql(u8, p, path)) return true;
+            }
+            return false;
+        }
+    }.exists;
+}
+
+test "selectWindows: Git Bash comes before PowerShell and cmd" {
+    const everything = installedOnly(&.{ "D:\\tools\\bash.exe", GIT_BASH_INSTALLS[0], GIT_BASH_INSTALLS[1], "D:\\Git\\bin\\bash.exe", PWSH7, WINPS });
+    try expectSelected(.bash, "D:\\tools\\bash.exe", .{ .git_bash_env = "D:\\tools\\bash.exe", .git_exe = "D:\\Git\\cmd\\git.exe", .exists = everything });
+    try expectSelected(.bash, GIT_BASH_INSTALLS[0], .{ .git_bash_env = null, .git_exe = "D:\\Git\\cmd\\git.exe", .exists = everything });
+    try expectSelected(.bash, GIT_BASH_INSTALLS[1], .{ .git_bash_env = null, .git_exe = null, .exists = installedOnly(&.{ GIT_BASH_INSTALLS[1], PWSH7 }) });
+    try expectSelected(.bash, "D:\\Git\\bin\\bash.exe", .{ .git_bash_env = null, .git_exe = "D:\\Git\\cmd\\git.exe", .exists = installedOnly(&.{ "D:\\Git\\bin\\bash.exe", PWSH7 }) });
+}
+
+test "selectWindows: a configured path that is missing or relative falls through" {
+    const exists = installedOnly(&.{ GIT_BASH_INSTALLS[0], "bash.exe" });
+    try expectSelected(.bash, GIT_BASH_INSTALLS[0], .{ .git_bash_env = "D:\\missing\\bash.exe", .git_exe = null, .exists = exists });
+    try expectSelected(.bash, GIT_BASH_INSTALLS[0], .{ .git_bash_env = "bash.exe", .git_exe = null, .exists = exists });
+}
+
+test "selectWindows: git.exe outside an absolute install never names a bash" {
+    const exists = installedOnly(&.{ "bin\\bash.exe", "\\bin\\bash.exe", PWSH7 });
+    try expectSelected(.powershell, PWSH7, .{ .git_bash_env = null, .git_exe = "cmd\\git.exe", .exists = exists });
+    try expectSelected(.powershell, PWSH7, .{ .git_bash_env = null, .git_exe = "D:\\Git\\cmd\\git.exe", .exists = exists });
+}
+
+test "selectWindows: without Git Bash the order stays pwsh7, Windows PowerShell, cmd" {
+    try expectSelected(.powershell, PWSH7, .{ .git_bash_env = null, .git_exe = null, .exists = installedOnly(&.{ PWSH7, WINPS }) });
+    try expectSelected(.powershell, WINPS, .{ .git_bash_env = null, .git_exe = null, .exists = installedOnly(&.{WINPS}) });
+    try expectSelected(.cmd, WINCMD, .{ .git_bash_env = null, .git_exe = "D:\\Git\\cmd\\git.exe", .exists = installedOnly(&.{}) });
 }
 
 test "deriveExecArgs: sh 走 -c" {
