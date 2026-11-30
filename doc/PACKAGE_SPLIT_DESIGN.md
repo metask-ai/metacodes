@@ -25,9 +25,11 @@ All numbers are for main at `3bc16966` and its last 100 first-parent merges.
 - Replayed over the last 100 merges, the four cuts together lower the
   inline tests a `packages`-scope merge selects from 2173 to 2104 on average
   (-3.2%). No merge changes scope. The affected set grows from 4.0 to 5.7
-  packages, because there are more packages to count. The upper bound, every
-  coding file whose closure avoids `agent_loop.zig` (72 files, 45,460 lines)
-  in one package below `coding` plus `tui`, gives 2082 (-4.2%).
+  packages, because there are more packages to count. Moving every coding
+  file whose closure avoids `agent_loop.zig` (72 files, 45,460 lines) gives
+  2082 (-4.2%) as one package below `coding` plus `tui`, and 2080 with
+  `jobs` kept apart from the other 68. Finer layouts of the same files save
+  a few tests more; none of them comes near the file-level figure below.
 - The suites that set a run's length are not the unit tests. On #931 (a
   `packages`-scope change) `Gates (Linux) / units` took 4.6 minutes, while
   `product` took 18.0 (Linux) and 23.2 (macOS) and the TTY shards 13.6–14.5.
@@ -180,7 +182,7 @@ beyond the four cuts above: small helpers (`usage`, `cognitive_mode`,
 `tee_backend`, ...), `memory/`, `protocol/wire`, `doctor`, `transcript`,
 `verdict`, and `self_evolution` and `obligation_gate`, whose closure also
 takes the `rules` cut and `kg/client.zig` (25 files, 21,638 lines).
-They are covered by the upper bound in §5.
+They are covered by the whole-set estimate in §5.
 
 ## 4. Wiring
 
@@ -248,16 +250,17 @@ and summed over the affected packages of each `packages`-scope merge.
 | + `jobs` | 35 | 35 | 4.26 | 2162 |
 | + `tui` | 35 | 35 | 4.97 | 2134 |
 | + all four | 35 | 35 | 5.66 | 2104 |
-| upper bound: one package of the 72 coding files whose closure avoids `agent_loop.zig` | 35 | 35 | 4.29 | 2121 |
-| upper bound + `tui` | 35 | 35 | 5.23 | 2082 |
+| one package of the 72 coding files whose closure avoids `agent_loop.zig` | 35 | 35 | 4.29 | 2121 |
+| the same + `tui` | 35 | 35 | 5.23 | 2082 |
+| `jobs`, a package of the other 68 files, and `tui` | 35 | 35 | 5.46 | 2080 |
 
 Why the gain is small:
 
 - A split only saves the tests of the side that does not depend on the
   change. `rules`, `context` and `jobs` sit below `coding`, so they are
   skipped only when `coding` changes and they don't, and they hold 210 of
-  coding's 1726 inline tests. Even the upper bound moves only 456. A change to them still runs everything above, as it does
-  today.
+  coding's 1726 inline tests. All 72 files that can leave `coding` hold
+  456. A change to them still runs everything above, as it does today.
 - `tui` sits below `cli`, so a TUI change still runs every `cli` test.
   Only a change that leaves the `tui` files alone skips their 687 tests,
   and among the `packages`-scope merges that happened twice.
