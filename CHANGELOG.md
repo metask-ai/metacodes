@@ -112,6 +112,26 @@ status, compatibility boundaries, and entry points are defined by
   writer of a third FIFO, `mcp.done`), the Manager has exited, or 2 seconds
   have passed.
 
+- **WebFetch returns Markdown and plain-text pages as they were sent**
+  (#747). WebFetch extracted text from every response as if it were HTML,
+  so a `text/markdown` or `text/plain` page came back on one line, without
+  its indentation, its `<!-- comments -->` or placeholders such as `<url>`,
+  and `bytes` counted what was left. curl now writes the response's
+  Content-Type after the body, and WebFetch extracts text only from
+  `text/html` and `application/xhtml+xml`. Other `text/*` types and the
+  JSON, XML and JavaScript types (`application/json`, `application/xml`,
+  any other `+json` or `+xml` type, `application/javascript`) come back as
+  sent, decoded as UTF-8, less any control characters other than tab, line
+  feed and carriage return (extraction always dropped those), and `bytes`
+  is the length of what comes back. A response without a Content-Type, or
+  with any other type, is extracted as before. After a redirect, the final
+  response's Content-Type decides; a curl older than 7.84 cannot report it
+  and gives the last Content-Type it received instead. WebFetch also fetches
+  a URL with braces or brackets, such as `?filter[status]=open`, as
+  written: curl expanded `{a,b}` and `[1-3]` into several fetches and
+  rejected other brackets, and that failure counted toward the offline
+  breaker.
+
 ## 0.14.0 — 2026-11-28
 
 ### Added
