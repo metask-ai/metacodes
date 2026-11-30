@@ -533,6 +533,7 @@ fn serializePropSpec(spec: PropSpec, buf: *std.ArrayList(u8), allocator: std.mem
     } else if (spec.items_type) |it| {
         try buf.appendSlice(allocator, ",\"items\":{\"type\":");
         try util_json.serializeString(it, buf, allocator);
+        if (std.mem.eql(u8, it, "object")) try buf.appendSlice(allocator, ",\"properties\":{}");
         try buf.append(allocator, '}');
     }
     // object 自身字段(嵌套对象)。
@@ -544,6 +545,8 @@ fn serializePropSpec(spec: PropSpec, buf: *std.ArrayList(u8), allocator: std.mem
         }
         try buf.append(allocator, '}');
         try serializeRequired(spec.object_required, buf, allocator);
+    } else if (std.mem.eql(u8, spec.type, "object")) {
+        try buf.appendSlice(allocator, ",\"properties\":{}");
     }
     if (spec.enum_values) |vals| {
         try buf.appendSlice(allocator, ",\"enum\":[");
@@ -1045,6 +1048,20 @@ test "serializeMessagesRequest with reasoning effort emits output_config and ada
     defer std.testing.allocator.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"output_config\":{\"effort\":\"high\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"thinking\":{\"type\":\"adaptive\"}") != null);
+}
+
+test "serializeInputSchema gives every nested object schema a properties member" {
+    const schema = InputSchema{ .prop_specs = &.{
+        .{ .name = "arguments", .type = "object" },
+        .{ .name = "rows", .type = "array", .items_type = "object" },
+        .{ .name = "names", .type = "array", .items_type = "string" },
+    } };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    try serializeInputSchema(schema, &buf, std.testing.allocator);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "\"arguments\":{\"type\":\"object\",\"properties\":{}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "\"items\":{\"type\":\"object\",\"properties\":{}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "\"items\":{\"type\":\"string\"}") != null);
 }
 
 test "serializeInputSchema emits empty properties for zero-arg tool" {

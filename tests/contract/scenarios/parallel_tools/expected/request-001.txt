@@ -986,7 +986,9 @@ When using the Task tool, specify a subagent_type parameter to select which agen
 "description":"Exact name of the deferred tool, as ToolSearch returned it."},
 "arguments":{
 "type":"object",
-"description":"The deferred tool's own arguments, following the schema ToolSearch returned."}},
+"description":"The deferred tool's own arguments, following the schema ToolSearch returned.",
+"properties":{
+}}},
 "required":[
 "name",
 "arguments"]}},

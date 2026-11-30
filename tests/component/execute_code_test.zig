@@ -189,11 +189,35 @@ test "ExecuteCode L2 nested permissions, schema validation and recursion fail cl
         .{ .code = "try { await tools.Bash({command:'sh -c echo'}); } catch(e) { e.result; }" },
         .{ .code = "try { await tools.Read({file_path:42}); } catch(e) { e.result; }" },
         .{ .code = "try { await tools.ExecuteCode({code:'1'}); } catch(e) { e.result; }" },
+        .{ .code = "try { await tools.CallTool({name:'ExecuteCode', arguments:{code:'1'}}); } catch(e) { e.result; }" },
+        .{ .code = "try { await tools.CallTool({name:'AskUserQuestion', arguments:{}}); } catch(e) { e.result; }" },
     }, &permission, .{});
     defer evidence.deinit(gpa);
     try expectContains((try resultAt(&conversation, 0)).content, "permission_denied");
     try expectContains((try resultAt(&conversation, 1)).content, "invalid_args");
     try expectContains((try resultAt(&conversation, 2)).content, "unavailable inside this script");
+    try expectContains((try resultAt(&conversation, 3)).content, "unavailable inside this script");
+    try expectContains((try resultAt(&conversation, 4)).content, "unavailable inside this script");
+}
+
+test "ExecuteCode L2 ReadArtifact through CallTool spends the same recovery allowance as a direct call" {
+    const gpa = std.testing.allocator;
+    var conversation = cc.conversation.Conversation.init(gpa);
+    defer conversation.deinit();
+    var permission = cc.permission.createContext(.bypass_permissions, gpa);
+    const evidence = try run(&conversation, &.{.{ .code =
+        \\const id = {artifact_id: 'sha256:' + '0'.repeat(64)};
+        \\const outcome = async (call) => { try { return JSON.stringify(await call()); } catch (e) { return JSON.stringify(e.result); } };
+        \\let wrapped = '';
+        \\for (let i = 0; i < 16 && !wrapped.includes('recovery_allowance_exhausted'); i++)
+        \\  wrapped = await outcome(() => tools.CallTool({name: 'ReadArtifact', arguments: id}));
+        \\wrapped + ' | direct: ' + await outcome(() => tools.ReadArtifact(id));
+    }}, &permission, .{});
+    defer evidence.deinit(gpa);
+    const content = (try resultAt(&conversation, 0)).content;
+    const direct = std.mem.indexOf(u8, content, " | direct: ") orelse return error.MissingDirectOutcome;
+    try expectContains(content[0..direct], "recovery_allowance_exhausted");
+    try expectContains(content[direct..], "recovery_allowance_exhausted");
 }
 
 test "ExecuteCode L2 PreToolUse rewrites, blocks, and PostToolUse reaches provider" {

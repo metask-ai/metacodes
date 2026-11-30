@@ -1669,14 +1669,15 @@ const CodeBridge = struct {
             bridge.total_tool_calls.* +|= 1;
             // The current request's selected menu is a capability ceiling.
             // A saved JS closure never retains authority from a previous Run.
-            var available = false;
-            if (self.tool_ctx.request_tools) |menu| for (menu.advertised) |definition| {
-                if (std.mem.eql(u8, name, definition.name)) {
-                    available = true;
-                    break;
-                }
-            };
-            var slot = if (!available or std.mem.eql(u8, name, "ExecuteCode") or std.mem.eql(u8, name, "AskUserQuestion"))
+            const target = if (@import("../tools/call_tool.zig").resolve(tu)) |resolution| switch (resolution) {
+                .call => |resolved| resolved.name,
+                .invalid => name,
+            } else name;
+            const available = if (self.tool_ctx.request_tools) |menu|
+                menu.advertises(name) and (std.mem.eql(u8, target, name) or menu.advertises(target) or menu.offersDeferred(target))
+            else
+                false;
+            var slot = if (!available or std.mem.eql(u8, target, "ExecuteCode") or std.mem.eql(u8, target, "AskUserQuestion"))
                 tool_exec_mod.Slot{
                     .name = tu.name,
                     .id = tu.id,
@@ -1697,7 +1698,7 @@ const CodeBridge = struct {
             if (bridge.start_backend) |backend|
                 backend.emitEvent(sess, .{ .tool_start = .{ .id = tu.id, .name = tu.name, .input = batch[0].input } });
             // ReadArtifact's turn allowance is shared with ordinary calls.
-            if (batch[0].decision == .run and std.mem.eql(u8, name, "ReadArtifact")) {
+            if (batch[0].decision == .run and std.mem.eql(u8, batch[0].name, "ReadArtifact")) {
                 const cost = result_budget_mod.recoveryReadCost(self.tool_ctx.result_budget);
                 const allowance = result_budget_mod.recoveryAllowanceBytes(self.tool_ctx.result_budget);
                 if (bridge.recovery_charged +| cost > allowance) {
