@@ -17,6 +17,7 @@ SIZE_UNITS = {"B": 1, "kB": 1000, "KB": 1000, "MB": 1000 ** 2, "GB": 1000 ** 3, 
 DF_TYPES = {"Images": "images", "Containers": "containers", "Local Volumes": "volumes", "Build Cache": "build_cache"}
 APT_LOG_LIMIT = 64 * 1024 * 1024
 ROUTE_COUNTERS = ("requests", "hits", "misses", "stale", "errors", "bytes_cached", "bytes_fetched")
+DOMAIN_COUNTERS = ("requests", "hits", "misses", "tunnels", "errors", "bytes_cached", "bytes_fetched")
 PREPARED = {"present": "hits", "pulled": "misses", "built": "misses", "failed": "failed"}
 READY = ("present", "prepared")
 
@@ -171,6 +172,18 @@ def download_stats(value):
     return {"started_at": value.get("started_at") if isinstance(value.get("started_at"), str) else None,
             "entries": whole(value.get("entries")), "disk_bytes": whole(value.get("disk_bytes")),
             "routes": routes, "totals": totals}
+
+
+def gateway_stats(value):
+    if not isinstance(value, dict) or not isinstance(value.get("domains"), dict):
+        return None
+    domains = {str(domain): {key: whole(row.get(key)) or 0 for key in DOMAIN_COUNTERS}
+               for domain, row in sorted(value["domains"].items()) if isinstance(row, dict)}
+    totals = {key: sum(row[key] for row in domains.values()) for key in DOMAIN_COUNTERS}
+    cached = value.get("cached_domains")
+    return {"started_at": value.get("started_at") if isinstance(value.get("started_at"), str) else None,
+            "cached_domains": [str(d) for d in cached] if isinstance(cached, list) else [],
+            "domains": domains, "totals": totals}
 
 
 def job_active(jobs_dir, runs_dir, job, newest, now, window):
@@ -377,6 +390,23 @@ def download_section(options):
     return section
 
 
+def gateway_section(options):
+    if not options.get("bind") or not options.get("gateway_port"):
+        return {"url": None, "answering": False}
+    url = "http://%s:%d/_stats" % (options["bind"], options["gateway_port"])
+    section = {"url": url, "answering": False}
+    try:
+        status, body = fetch(url, 3, 8 * 1024 * 1024)
+        stats = gateway_stats(json.loads(body)) if status == 200 else None
+    except Exception:
+        return section
+    if stats is None:
+        section["error"] = "网关返回的统计格式无法识别"
+        return section
+    section.update(stats, answering=True)
+    return section
+
+
 def guarded(result, key, work):
     try:
         result[key] = work()
@@ -396,6 +426,7 @@ def collect(options):
     sections, probes = {}, {}
     work = {"docker": lambda: docker_section(options.get("docker_usage", True)),
             "apt": lambda: apt_section(options), "download": lambda: download_section(options),
+            "gateway": lambda: gateway_section(options),
             "images": lambda: lifecycle(options.get("jobs_dir") or "", options.get("runs_dir"),
                                         records_dir=options.get("records_dir"))}
     threads = [threading.Thread(target=guarded, args=(sections, key, job), daemon=True) for key, job in work.items()]
@@ -432,6 +463,7 @@ def collect(options):
         "docker": docker,
         "caches": {"apt": sections.get("apt") or {"error": "探测超时"},
                    "download": sections.get("download") or {"error": "探测超时"},
+                   "gateway": sections.get("gateway") or {"error": "探测超时"},
                    "images": sections.get("images") or {"error": "探测超时"}},
     }
 

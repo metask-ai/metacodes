@@ -12,6 +12,7 @@ class Service:
     name: str
     image: Optional[str]
     build: bool
+    networked: bool = False
 
 
 @dataclass
@@ -19,6 +20,11 @@ class TaskReferences:
     environment_image: Optional[str] = None
     other_images: list[str] = field(default_factory=list)
     services: list[Service] = field(default_factory=list)
+    network_restricted: bool = False
+
+    @property
+    def own_networking(self) -> bool:
+        return self.network_restricted or any(service.networked for service in self.services)
 
     def images(self, *, include_builds: bool) -> Iterator[str]:
         if self.environment_image:
@@ -199,11 +205,14 @@ def compose_services(text: str) -> Iterator[Service]:
         for name, config in services.items():
             config = config if isinstance(config, dict) else {}
             image = config.get("image")
-            yield Service(name, image if isinstance(image, str) else None, "build" in config)
+            yield Service(name, image if isinstance(image, str) else None, "build" in config,
+                          "network_mode" in config or "networks" in config)
 
 
 SECTION = re.compile(r"^\s*\[+\s*([^\]]+?)\s*\]+\s*(?:#.*)?$")
 TOML_IMAGE = re.compile(r"""^\s*(?:docker_image|"docker_image"|'docker_image')\s*=\s*(?:"([^"]+)"|'([^']+)')""")
+TOML_NETWORK_MODE = re.compile(r"""^\s*(?:network_mode|"network_mode"|'network_mode')\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+TOML_NO_INTERNET = re.compile(r"""^\s*(?:allow_internet|"allow_internet"|'allow_internet')\s*=\s*false\b""")
 FROM_LINE = re.compile(r"^\s*FROM\s+(?:--\S+\s+)*(\S+)", re.I | re.M)
 
 
@@ -221,6 +230,9 @@ def references(files: Iterable[tuple[str, str]]) -> TaskReferences:
                 header = SECTION.match(line)
                 if header:
                     section = header[1].strip("\"'")
+                mode = TOML_NETWORK_MODE.match(line)
+                if (mode and (mode[1] or mode[2]) != "public") or TOML_NO_INTERNET.match(line):
+                    task.network_restricted = True
                 image = TOML_IMAGE.match(line)
                 if image:
                     ref = image[1] or image[2]

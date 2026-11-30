@@ -364,6 +364,7 @@ that is not a dry run is in progress; the service checks both under one lock.
 | Docker 镜像加速 (`ssh` executors) | With `docker_mirrors`: merges them into `/etc/docker/daemon.json`'s `registry-mirrors` (other keys kept) through `sudo -n`, then `sudo -n systemctl reload docker` (reloadable; Docker is never restarted). Without passwordless sudo the step prints the exact command |
 | apt 缓存（任务容器） (`ssh` executors) | With `container_mirrors.apt`: builds `metacodes-apt-cache` and runs it on `<metrics_bind>:3142` with `--restart unless-stopped`, then checks that it answers; a running cache with the same mirror is kept (see [Package mirrors and the apt cache](#package-mirrors-and-the-apt-cache-in-task-containers)) |
 | 下载缓存（任务容器） (`ssh` executors) | With `download_cache`: builds `metacodes-download-cache` and runs it on `<metrics_bind>:3143` with `--restart unless-stopped`, one route per cacheable `container_mirrors` key, then checks that `/_stats` answers; a running cache built from the same script and routes is kept (see [The download cache](#the-download-cache)) |
+| 缓存网关（任务容器） (`ssh` executors) | With `gateway`: creates the internal Docker network `metacodes-gateway` (a free `/20`), builds and runs the squid gateway of the same name with `--restart unless-stopped` and its statistics on `<metrics_bind>:3144`, then starts a container on that network that must fail to reach `1.1.1.1:443` directly and must fetch `https://pypi.org/simple/pip/` through the gateway; a running gateway built from the same script and domains is kept (see [The cache gateway](#the-cache-gateway)) |
 | OpenSSL | Generates a throwaway certificate exactly as the timing relay does |
 | Linux bundle | See [the release bundle](#the-linux-release-bundle) |
 | metacodes 节点 (`ssh` executors) | Ships the bundle (below) and runs its `metacodes bench node info` by the bundle's own path; only when that node speaks the workbench's protocol is `<state_dir>/bin/metacodes` switched to it (atomically), and `~/.local/bin/metacodes` linked to that entry when the name is free. A failed check leaves the installed node in place (see [Bench nodes](#bench-nodes)) |
@@ -724,8 +725,8 @@ does the same):
 An `ssh` entry also accepts `harbor` (written by setup), `python`
 (default `python3`), `metrics_bind` (default `172.17.0.1`),
 `metrics_enabled`, and the network settings `egress`, `egress_ports`,
-`pypi_index`, `docker_mirrors`, `ghcr_mirror`, `container_mirrors` and
-`download_cache` (see
+`pypi_index`, `docker_mirrors`, `ghcr_mirror`, `container_mirrors`,
+`download_cache` and `gateway` (see
 [Network-restricted executors](#network-restricted-executors)). Names, hosts, users and paths are validated before any
 `ssh` argv is built; unknown fields are refused. `harbor` and `python` may
 contain spaces and `@` (a home directory can), since they only travel as one
@@ -968,6 +969,7 @@ proposes these when its network probe finds those hosts slow or blocked:
 | `ghcr_mirror` | Before each run, ghcr.io images the selected tasks name (`FROM` lines of their Dockerfiles, `image:` of their compose files, `docker_image` in `task.toml`) that are missing locally are pulled as `<mirror>/<path>` and tagged back to their `ghcr.io/` name; other registries are left alone. A failed pull is logged and Harbor pulls from ghcr.io itself |
 | `container_mirrors` | Package mirrors and the apt cache for the runs' task containers (see [below](#package-mirrors-and-the-apt-cache-in-task-containers)) |
 | `download_cache` | `true` puts a cache on the executor in front of those mirrors: a download goes to the cache first and to the mirror only when the cache does not have it (see [The download cache](#the-download-cache)). Only with `egress` = `direct` |
+| `gateway` | `true` puts every run's task containers on an internal Docker network whose only way out is the executor's cache gateway: every download is answered from its cache when it can be and fetched once otherwise (see [The cache gateway](#the-cache-gateway)). Takes the place of `download_cache` and the apt cache for the runs that use it. Only with `egress` = `direct` |
 
 `"egress": "workbench"` builds this path for each run, and only for it:
 
@@ -1196,6 +1198,125 @@ and routes is kept; anything else replaces it, and the volume survives.
 Nothing is evicted in this version: `docker rm -f metacodes-download-cache
 && docker volume rm metacodes-download-cache`, then setup again, starts
 from empty.
+
+### The cache gateway
+
+The download cache only sees the tools that read its variables; a tool
+that ignores them (an install script with a hard-coded URL, `git clone`,
+`npm` without `NPM_CONFIG_REGISTRY`, a Hugging Face client) goes to the
+internet directly and fetches the same files again in every trial.
+`"gateway": true` on an `ssh` executor closes that gap: the run's task
+containers have no route to the internet at all, only to one proxy on the
+executor, which answers from its cache and fetches what it does not have.
+
+```text
+task container (main) --HTTP(S)_PROXY--> metacodes-gateway:3128 (squid)
+   a client that reads no proxy variable: every name resolves to the gateway,
+     :443 is handed to squid as CONNECT <server name>, :80 is squid itself
+   cached domain: TLS terminated, cache hit or fetch once and keep
+   any other host: CONNECT passed through, bytes untouched
+   model requests: direct to the relay on the gateway network's host address
+```
+
+- **No way around it.** Setup creates `metacodes-gateway`, an `internal`
+  Docker network (no route out, no published ports; a free `/20` from
+  `10.231.0.0/20`, `10.232.0.0/20`, `172.31.240.0/20` or
+  `192.168.240.0/20` that overlaps neither a host route nor another Docker
+  network, room for about 4000 containers). The gateway container is on
+  that network and on Docker's default bridge. A run's compose overlay
+  marks the task's own `default` network `internal` and adds
+  `metacodes-gateway` to `main`, so `main` reaches its sidecars and the
+  gateway and nothing else; sidecars reach only each other. No root and
+  no iptables rule is needed; Docker's own isolation does it.
+- **Clients that ignore the proxy variables** (aiohttp's default session,
+  `curl --noproxy`, Go or Rust binaries built without proxy support) are
+  steered by name. `main` gets `dns: [<gateway address>]` (the gateway's
+  fixed address on the network, the subnet's `.2`); Docker's embedded
+  resolver still answers the task's own service and container names and
+  passes every other name to the gateway, which answers it with its own
+  address (IPv4 only, no AAAA). A TLS connection to that address on 443 is
+  read up to its ClientHello and handed to squid as
+  `CONNECT <server name>:443`, so it is decrypted and cached or passed
+  through exactly like a proxied one; plain HTTP on 80 reaches squid in
+  accelerator mode, which forwards by `Host` and caches. A client that does
+  not use the proxy has no way out on other ports (`git://`, SSH), to an IP
+  literal, or with TLS that sends no server name.
+- **Model traffic stays direct.** The run's relay listens on the gateway
+  network's host address (its gateway IP, for example `10.231.0.1`) instead
+  of `metrics_bind`; that address is in `NO_PROXY`, as are the compose
+  service names of the selected tasks.
+- **What is decrypted and cached.** squid's `ssl-bump` terminates TLS only
+  for these hosts and the hosts of the executor's `container_mirrors`
+  (`apt` excepted): `pypi.org`, `files.pythonhosted.org`, `github.com`,
+  `codeload.github.com`, `raw.githubusercontent.com`,
+  `objects.githubusercontent.com`, `release-assets.githubusercontent.com`,
+  `huggingface.co` and `*.hf.co`, `registry.npmjs.org`,
+  `registry.yarnpkg.com`, `proxy.golang.org`, `sum.golang.org`,
+  `dl.google.com`, `repo.anaconda.com`, `conda.anaconda.org`,
+  `static.rust-lang.org`, `index.crates.io`, `static.crates.io`,
+  `astral.sh` with its subdomains (`releases.astral.sh` serves uv) and
+  CRAN's `cloud.r-project.org`. Every other HTTPS host is spliced: the client talks TLS with
+  the real server through the gateway. Plain HTTP (apt's Debian and Ubuntu
+  sources) is cached as it passes.
+- **What stays.** Package files (`.whl`, `.tar.gz`, `.tgz`, `.deb`,
+  `.conda`, `.crate`, `.zip`, …), Go module versions and apt `by-hash`
+  files are kept for good whatever their headers say; apt index files are
+  revalidated each time; everything else follows its HTTP caching headers.
+  GitHub release assets and Hugging Face LFS/Xet files arrive from a CDN
+  under a URL signed per request: the gateway's store-id helper drops the
+  signature, so the next signed URL for the same file is a hit. Requests
+  that are not cacheable (git's `POST git-upload-pack`, API calls) still go
+  through the gateway and are counted, but never hit.
+- **Trust.** The gateway's CA (`metacodes-bench-gateway`, created once and
+  kept in the gateway's volume) reaches each container from its start
+  through the compose overlay's `configs`: as
+  `/usr/local/share/ca-certificates/metacodes-bench-gateway.crt` (where
+  `update-ca-certificates` picks it up) and inside
+  `/usr/local/share/metacodes-bench/ca-bundle.pem`, the public roots plus
+  the gateway CA. `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
+  `PIP_CERT`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS` and
+  `CARGO_HTTP_CAINFO` name that bundle, so pip, uv, requests/httpx, curl,
+  git, npm/Node, Go and cargo trust the gateway before an agent is
+  installed. The relay trust step (`trust_relay_ca`) then appends the relay
+  CA and the gateway CA to the system bundles and rewrites the same bundle
+  path, so clients that read only the system store (metacodes, apt over
+  HTTPS, wget) trust both.
+- **Mirrors.** `container_mirrors` variables are still set (pointing at the
+  mirrors, not at the download cache) so downloads come from the nearby
+  mirror; their hosts are cached like the built-in ones. The apt cache is
+  not used by these runs.
+- **When a run does not use it.** Before a run the worker reads the
+  gateway's `/_stats` and `/bundle.pem` and the network's host address over
+  SSH. The run keeps the old path (download cache, apt cache, direct
+  egress) and the run log says why when the gateway does not answer, when
+  the dataset is not on the workbench machine, or when a task the run
+  selects (its `task_filters`, or the registry download's filters, matched
+  on the task's directory name) sets its own networking (`network_mode` other than `public` or
+  `allow_internet = false` anywhere in `task.toml`, or `network_mode` /
+  `networks` on a compose service): Harbor enforces those with its own
+  egress sidecar, which a gateway network on `main` would bypass.
+- **Image builds** are not affected: `docker build` uses the executor's own
+  network, as before.
+
+The gateway is `bench/harbor/gateway.py` running squid 5
+(`squid-openssl` on `debian:bookworm-slim`, built by setup with
+`container_mirrors.apt` as the Debian mirror). squid was chosen over
+extending the download cache because a gateway in front of every tool must
+be a faithful HTTP/1.1 forward proxy (CONNECT, chunked bodies, `POST`,
+keep-alive, `HEAD` with the Hub's headers, ranges) with TLS interception and
+concurrent cert minting, which squid has done for years; the script only
+writes its configuration, creates the CA, answers store-id lookups and
+counts squid's access log per domain. The same gateway serves as the
+upstream of OpenSandbox's egress forward mode (`[egress.upstream_proxy]
+url = "http://<gateway>:3128"`): that mode sends every sandbox connection as
+an HTTP CONNECT, which the gateway bumps or splices like any client's.
+
+`GET http://<metrics_bind>:3144/_stats` reports, per domain, `requests`,
+`hits`, `misses`, `tunnels` (spliced connections), `errors`,
+`bytes_cached` and `bytes_fetched`, plus `cached_domains` and the CA;
+`/ca.pem` and `/bundle.pem` serve the CA and the bundle. The counters are
+kept in the volume `metacodes-gateway` with the cache (100 GB, least
+frequently used first out) and survive a restart.
 
 ### Colima on Apple Silicon
 
@@ -1740,6 +1861,7 @@ answers 403.
 | Docker | Version, data directory, storage driver, containers | `docker info --format '{{json .}}'` |
 | | Images, containers, volumes, build cache: count, in use, size, reclaimable | `docker system df --format '{{json .}}'`, at most every 10 minutes; the panel says when (Docker's decimal sizes, shown in binary units) |
 | 缓存 · apt | 命中率 | The apt cache answers on `<metrics_bind>:3142`, and the last 64 MiB of its log are read with `docker exec metacodes-apt-cache tail -c … /var/log/apt-cacher-ng/apt-cacher.log`. Each `O` line is a response served to a container (a request, with its bytes), each `I` line a download from the mirror (a miss, with its bytes), each `E` line an error. Hits = requests - misses, as in apt-cacher-ng's own report; an index file fetched again to check for updates counts as a miss. The log starts when the cache container was created |
+| 缓存 · 缓存网关 | Per domain: requests, hit rate over hits and misses, hits, misses, passed-through connections, errors, bytes served from the cache and bytes downloaded; the decrypted domains | `GET http://<metrics_bind>:3144/_stats` of the executor's cache gateway. 未启用 when `gateway` is off and nothing answers there |
 | 缓存 · 下载缓存 | Per kind: requests, hit rate, misses, stale answers, errors, bytes served from the cache and bytes downloaded; files and size on disk | `GET http://<metrics_bind>:3143/_stats` of the executor's download cache. 未启用 when nothing answers there |
 | 缓存 · 镜像 | 命中率, pulls, builds, failures and their time; trials 排队 / 准备中 / 已就绪等待 / 准备失败等待 | Docker's local image store is the image cache: a task's image is pulled or built only when it is missing. Read from the newest 2000 `<jobs>/<job>/.bench-lifecycle/<trial>.json` records on the machine: an image already present is a hit, one pulled or built a miss, and a pull or build that several trials waited on (`shared` on all but the trial that ran it) counts once. A trial counts only while its job's Harbor is alive (`<state_dir>/runs/<job>/harbor.pid` without `harbor.exit`; for the local executor, a job without a final result written to in the last day): 准备中 while its preparation is running, whether it still waits or already holds its slot (the first wave of a run); otherwise, while it waits for a slot, 已就绪等待 after a preparation that left every image in place, 准备失败等待 after one that did not, and 排队 before any. The local executor leaves out the jobs whose run spec (`<jobs>/.bench-runs/<job>.spec`) names an SSH executor: their records are copied into the workbench's jobs directory, but their images were pulled on that executor |
 
@@ -1749,18 +1871,18 @@ answers 403.
 The 镜像源 block of the 监控 page lists every mirror setting of an SSH
 executor, set or not, as a field: `pypi_index`, `docker_mirrors` (several
 addresses separated by spaces), `ghcr_mirror`, each `container_mirrors` key
-and the `download_cache` switch. An empty field removes the setting. 保存
+and the `download_cache` and `gateway` switches. An empty field removes the setting. 保存
 sends `POST /api/monitor/mirrors` (`{"executor": NAME, "settings": {...}}`
 with any of `pypi_index`, `docker_mirrors`, `ghcr_mirror`,
-`container_mirrors`, `download_cache`; a key that is left out is not
+`container_mirrors`, `download_cache`, `gateway`; a key that is left out is not
 touched, and `container_mirrors` names only the keys to change, `null` or
 `""` removing one). The page sends just the fields that were edited, so a
 form opened before someone else saved does not put their values back, and
 it locks its fields until the save has answered. The service builds the executor's new entry and validates it with
 the parser that reads `workbench.json` (`executors.parse`), so the page
 accepts exactly what the file accepts: the same keys, http(s) addresses,
-`container_mirrors.apt` only as `http://` and, like `download_cache`, only
-with `egress` = `direct`. A refused value is answered with the parser's
+`container_mirrors.apt` only as `http://` and, like `download_cache` and
+`gateway`, only with `egress` = `direct`. A refused value is answered with the parser's
 message and nothing is written. Otherwise the current file is copied to
 `<state root>/bench/backups/workbench-<UTC time>.json` (the newest 20 are
 kept) and the new one is written atomically; the response is a fresh
@@ -1778,13 +1900,15 @@ When a saved value takes effect is shown on each row (生效):
 | `pypi_index` | The next time setup installs Harbor on the executor; it does not reach runs |
 | `docker_mirrors` | After setup's Docker 镜像加速 step, which adds the addresses to the daemon's `registry-mirrors` and reloads it. Setup only adds: an address removed here stays in the daemon until `daemon.json` is edited |
 | `container_mirrors.apt` | After setup's apt 缓存 step rebuilds the cache for that mirror |
+| `gateway`, and the hosts of `container_mirrors` | After setup's 缓存网关 step. Until then a run whose gateway does not answer keeps the old path; a mirror host the running gateway does not decrypt yet is passed through uncached |
 | `download_cache`, and the mirror of a key the cache routes | After setup's 下载缓存 step. Until then a run points only the routes the running cache already serves from the configured mirror at the cache, and the others at their mirror |
 
 The page compares the settings with what the machine runs and marks what
 is behind as 需要重新配置: a `docker_mirrors` address the daemon does not
 list, an apt cache that does not answer or was built for another mirror (its
 container label), a download cache that does not answer or whose routes
-(`/_stats`) differ from the configured ones. 重新配置 starts the same
+(`/_stats`) differ from the configured ones, a cache gateway that does not
+answer or does not decrypt a configured mirror host yet. 重新配置 starts the same
 一键配置 as the 评测 page (`POST /api/setup`) and opens its progress there;
 it is disabled, with the reason, while a benchmark runs (`busy` in the
 snapshot) or a setup is already running (`setup_running`). Setup's 网络与镜像

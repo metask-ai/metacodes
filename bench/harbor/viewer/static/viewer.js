@@ -3394,7 +3394,7 @@ function dockerPanel(m) {
         h('td', { class: 'num', text: bytes(usage[k].bytes) }), h('td', { class: 'num', text: bytes(usage[k].reclaimable_bytes) }))), '没有读到占用统计')));
 }
 function cachesPanel(m) {
-  const { apt = {}, download = {}, images = {} } = m.caches || {};
+  const { apt = {}, download = {}, gateway = {}, images = {} } = m.caches || {};
   const setup = `运行 metacodes bench setup --executor ${m.executor.name}`;
   const aptBody = apt.answering ? h('dl', { class: 'kv' },
     h('dt', { text: '命中率' }), h('dd', { text: hitText(apt.hit_rate, apt.hits, apt.requests) + (apt.log_truncated ? '（只统计了日志的最后 64 MiB）' : '') }),
@@ -3410,6 +3410,17 @@ function cachesPanel(m) {
     monitorTable([['类型'], ['回源地址'], ['请求', true], ['命中率', true], ['未命中', true], ['过期仍提供', true], ['错误', true], ['缓存提供', true], ['回源下载', true]],
       routes.map(([kind, r]) => h('tr', {}, h('td', { text: kind }), h('td', { class: 'mono', text: r.upstream || '—' }), h('td', { class: 'num', text: int(r.requests) }), h('td', { class: 'num', text: r.hit_rate === null ? '—' : pct(r.hit_rate) }),
         h('td', { class: 'num', text: int(r.misses) }), h('td', { class: 'num', text: int(r.stale) }), h('td', { class: 'num', text: int(r.errors) }), h('td', { class: 'num', text: bytes(r.bytes_cached) }), h('td', { class: 'num', text: bytes(r.bytes_fetched) }))), '还没有请求')) : null;
+  const domains = Object.entries(gateway.domains || {}).sort(([, a], [, b]) => (b.requests || 0) - (a.requests || 0));
+  const gatewayTotals = gateway.totals || {};
+  const gatewayBody = gateway.answering ? h('div', {}, h('dl', { class: 'kv' },
+    h('dt', { text: '命中率' }), h('dd', { text: hitText(gatewayTotals.hit_rate, gatewayTotals.hits, gatewayTotals.cacheable) + ' · 只算解密缓存的域名' }),
+    h('dt', { text: '流量' }), h('dd', { text: `缓存提供 ${bytes(gatewayTotals.bytes_cached)} · 回源下载 ${bytes(gatewayTotals.bytes_fetched)} · 透传 ${int(gatewayTotals.tunnels)} 个连接` }),
+    h('dt', { text: '解密缓存' }), h('dd', { class: 'mono', text: (gateway.cached_domains || []).join(' ') || '—' }),
+    gateway.started_at ? h('dt', { text: '启动于' }) : null, gateway.started_at ? h('dd', { text: when(gateway.started_at) }) : null),
+    monitorTable([['域名'], ['请求', true], ['命中率', true], ['命中', true], ['未命中', true], ['透传', true], ['错误', true], ['缓存提供', true], ['回源下载', true]],
+      domains.map(([domain, r]) => h('tr', {}, h('td', { class: 'mono', text: domain }), h('td', { class: 'num', text: int(r.requests) }), h('td', { class: 'num', text: r.hit_rate === null ? '—' : pct(r.hit_rate) }),
+        h('td', { class: 'num', text: int(r.hits) }), h('td', { class: 'num', text: int(r.misses) }), h('td', { class: 'num', text: int(r.tunnels) }), h('td', { class: 'num', text: int(r.errors) }),
+        h('td', { class: 'num', text: bytes(r.bytes_cached) }), h('td', { class: 'num', text: bytes(r.bytes_fetched) }))), '还没有请求')) : null;
   const prepared = (images.hits || 0) + (images.misses || 0) + (images.failed || 0);
   const imagesBody = images.error ? h('span', { class: 'probe bad', text: '读取失败：' + images.error }) : !images.trials ? h('span', { class: 'muted', text: '暂无数据（还没有评测记录题目的准备过程）' }) : h('dl', { class: 'kv' },
     h('dt', { text: '命中率' }), h('dd', { text: prepared ? hitText(images.hit_rate, images.hits, (images.hits || 0) + (images.misses || 0)) : '暂无镜像准备记录' }),
@@ -3420,6 +3431,7 @@ function cachesPanel(m) {
   return panel('缓存', '先查缓存，未命中才回源', h('div', { class: 'panel-body cache-blocks' },
     block('apt 缓存', '任务容器里的 apt-get，apt-cacher-ng', cacheState(apt, setup), aptBody),
     block('下载缓存', 'pip / uv / npm / go / conda / rustup / GitHub Releases', cacheState(download, setup), downloadBody),
+    block('缓存网关', '任务容器的全部出站流量：指定域名解密缓存，其余原样透传', cacheState(gateway, setup), gatewayBody),
     block('镜像', 'Docker 本地镜像库：已有就不拉取', null, imagesBody)));
 }
 async function renderMonitor(name) {

@@ -1367,6 +1367,137 @@ def step_download_cache(s: Setup):
     return "done", f"下载缓存在 {url}，回源 {covered}"
 
 
+GATEWAY_LABEL = "metacodes.gateway"
+GATEWAY_SCRIPT = Path(__file__).resolve().parents[1] / "gateway.py"
+GATEWAY_HEREDOC = "METACODES_GATEWAY_SCRIPT"
+GATEWAY_STATE = "/var/spool/metacodes-gateway"
+GATEWAY_SUBNETS = ("10.231.0.0/20", "10.232.0.0/20", "172.31.240.0/20", "192.168.240.0/20")
+GATEWAY_DOCKERFILE = """FROM debian:bookworm-slim
+ARG APT_MIRROR=
+RUN if [ -n "$APT_MIRROR" ]; then sed -i "s|http://deb.debian.org|$APT_MIRROR|g" /etc/apt/sources.list.d/debian.sources; fi \\
+ && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends squid-openssl openssl python3 ca-certificates \\
+ && rm -rf /var/lib/apt/lists/*
+COPY <<'{heredoc}' /opt/metacodes-gateway.py
+{script}
+{heredoc}
+ENTRYPOINT ["python3", "-I", "/opt/metacodes-gateway.py"]
+"""
+GATEWAY_CHECK = r'''
+import json, socket, ssl, sys, urllib.request
+proxy, stats, target = sys.argv[1], sys.argv[2], sys.argv[3]
+result = {}
+try:
+    socket.create_connection(("1.1.1.1", 443), timeout=3).close()
+    result["direct"] = "reachable"
+except OSError as exc:
+    result["direct"] = "blocked: " + str(exc)
+try:
+    bundle = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(stats + "/bundle.pem", timeout=10).read()
+    context = ssl.create_default_context(cadata=bundle.decode("ascii"))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
+                                         urllib.request.HTTPSHandler(context=context))
+    with opener.open(target, timeout=30) as response:
+        result["proxied"] = response.status
+except Exception as exc:
+    result["proxied"] = type(exc).__name__ + ": " + str(exc)
+print(json.dumps(result))
+'''
+
+
+def gateway_image(domains: List[str], address: str):
+    script = GATEWAY_SCRIPT.read_text(encoding="utf-8")
+    if GATEWAY_HEREDOC in script:
+        raise Failed("gateway.py 含有 Dockerfile 的结束标记，无法构建网关镜像")
+    dockerfile = GATEWAY_DOCKERFILE.format(heredoc=GATEWAY_HEREDOC, script=script.rstrip("\n"))
+    digest = hashlib.sha256((dockerfile + json.dumps([domains, address])).encode()).hexdigest()[:16]
+    return dockerfile, digest
+
+
+def gateway_subnet(route_text: str, docker_subnets: str) -> Optional[str]:
+    occupied = host_route_networks(route_text)
+    for text in docker_subnets.split():
+        try:
+            occupied.append(ipaddress.ip_network(text, strict=False))
+        except ValueError:
+            continue
+    for candidate in GATEWAY_SUBNETS:
+        network = ipaddress.ip_network(candidate)
+        if not any(network.overlaps(used) for used in occupied if used.version == 4):
+            return candidate
+    return None
+
+
+def gateway_answers(s: Setup, attempts: int) -> Optional[Dict[str, str]]:
+    done = s.sh(executors.gateway_probe(s.executor, attempts))
+    return executors.gateway_route(done.stdout or "") if done and done.returncode == 0 else None
+
+
+def ensure_gateway_network(s: Setup) -> str:
+    name = executors.GATEWAY_NAME
+    found = s.out(f"docker network inspect {name} -f " + shlex.quote("{{.Internal}} {{(index .IPAM.Config 0).Subnet}}")
+                  + " 2>/dev/null").split()
+    if found:
+        if found[0] != "true":
+            raise Failed(f"Docker 网络 {name} 已存在但不是 internal 网络；确认没有容器在用后运行 docker network rm {name} 再重试")
+        return found[1] if len(found) > 1 else "?"
+    routes = s.out("ip -4 route show 2>/dev/null") if s.found("ip") else ""
+    subnets = s.out("docker network inspect $(docker network ls -q) -f "
+                    + shlex.quote("{{range .IPAM.Config}}{{.Subnet}} {{end}}") + " 2>/dev/null")
+    subnet = gateway_subnet(routes, subnets)
+    if subnet is None:
+        raise Failed("找不到与宿主机路由和现有 Docker 网络都不冲突的网段：" + "、".join(GATEWAY_SUBNETS))
+    s.sh(f"docker network create --internal --subnet {subnet} {name}", mutate=True, check=True)
+    return subnet
+
+
+def step_gateway(s: Setup):
+    s.require_shell()
+    if not s.executor.gateway:
+        raise Skip("未开启 gateway")
+    name = executors.GATEWAY_NAME
+    domains = s.executor.gateway_domains()
+    subnet = ensure_gateway_network(s)
+    try:
+        address = str(ipaddress.ip_network(subnet)[2])
+    except (ValueError, IndexError):
+        raise Failed(f"Docker 网络 {name} 的网段 {subnet} 无法识别；确认没有容器在用后运行 docker network rm {name} 再重试") from None
+    dockerfile, digest = gateway_image(domains, address)
+    url = s.executor.gateway_url
+    running = s.out("docker inspect -f " + shlex.quote("{{index .Config.Labels \"" + GATEWAY_LABEL + "\"}} "
+                                                      "{{.State.Running}} {{if index .NetworkSettings.Networks \""
+                                                      + name + "\"}}attached{{end}}") + f" {name} 2>/dev/null")
+    started = not (running == digest + " true attached" and gateway_answers(s, 3))
+    if started:
+        mirror = dict(s.executor.container_mirrors).get("apt", "")
+        s.sh(f"docker build -q -t {name} --build-arg APT_MIRROR={shlex.quote(mirror.rstrip('/'))} -",
+             mutate=True, input=dockerfile, check=True, timeout=3600)
+        extra = " ".join(["--address " + address] + ["--cache " + shlex.quote(domain) for domain in domains])
+        s.sh(f"docker rm -f {name} >/dev/null 2>&1; docker run -d --name {name} --restart unless-stopped "
+             f"--label {GATEWAY_LABEL}={digest} "
+             f"-p {s.executor.metrics_bind}:{executors.GATEWAY_STATS_PORT}:{executors.GATEWAY_STATS_PORT} "
+             f"-v {name}:{GATEWAY_STATE} {name} {extra} && docker network connect --ip {address} {name} {name}",
+             mutate=True, check=True)
+    if s.dry_run:
+        return "planned", f"将在 Docker 网络 {name}（{subnet}，internal）上启动缓存网关，统计在 {url}"
+    if gateway_answers(s, 20) is None:
+        raise Failed(f"缓存网关已启动，但 {url} 没有响应；查看 docker logs {name}")
+    proxy = f"http://{name}:{executors.GATEWAY_PORT}"
+    stats = f"http://{name}:{executors.GATEWAY_STATS_PORT}"
+    check = s.sh(f"docker run --rm --network {name} --entrypoint python3 {name} -I -c "
+                 + " ".join(shlex.quote(part) for part in (GATEWAY_CHECK, proxy, stats, "https://pypi.org/simple/pip/")))
+    try:
+        result = json.loads((check.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError, AttributeError):
+        raise Failed("网关验证容器没有返回结果：" + ((check.stderr or "").strip()[-300:] if check else "")) from None
+    if result.get("direct") == "reachable":
+        raise Failed(f"Docker 网络 {name} 上的容器仍能直连外网")
+    if result.get("proxied") != 200:
+        raise Failed(f"经网关访问 https://pypi.org/simple/pip/ 失败：{result.get('proxied')}")
+    cached = "、".join(domains) if domains else "内置域名"
+    return "done" if started else "ok", (f"缓存网关在 {name}:{executors.GATEWAY_PORT}（网络 {subnet}，容器无法直连外网），"
+                  f"统计在 {url}；镜像源 {cached} 也会解密缓存")
+
+
 def step_egress(s: Setup):
     """End to end: a container on a user-defined network reaches the egress
     proxy (workbench mode: forwarder -> ssh -R -> this machine's proxy)."""
@@ -1489,7 +1620,8 @@ def plan(s: Setup):
                   ("host_limits", "高并发内核参数", step_host_limits),
                   ("docker_mirrors", "Docker 镜像加速", step_docker_mirrors),
                   ("apt_cache", "apt 缓存（任务容器）", step_apt_cache),
-                  ("download_cache", "下载缓存（任务容器）", step_download_cache)]
+                  ("download_cache", "下载缓存（任务容器）", step_download_cache),
+                  ("gateway", "缓存网关（任务容器）", step_gateway)]
     steps += [("openssl", "OpenSSL", step_openssl), ("bundle", "Linux 发行包", step_bundle)]
     if s.remote:
         steps += [("node", "metacodes 节点", step_node),
