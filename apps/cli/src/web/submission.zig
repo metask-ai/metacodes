@@ -20,6 +20,7 @@
 //! TUI has no per-message configuration.
 
 const std = @import("std");
+const host_queue = @import("metacodes-internal").core.host_queue;
 const sync = @import("metacodes-internal").platform.sync;
 const types = @import("metacodes-internal").types;
 const permission_mode = @import("metacodes-internal").permission.mode;
@@ -123,10 +124,21 @@ pub const PushError = error{ QueueFull, OutOfMemory };
 
 /// FIFO from the transport threads (push) to the session driver (popFront).
 pub const SubmissionQueue = struct {
+    const Item = union(enum) {
+        message: Submission,
+        command: []u8,
+
+        fn isCommand(item: Item) bool {
+            return item == .command;
+        }
+
+        fn isMessage(item: Item) bool {
+            return item == .message;
+        }
+    };
     /// Thread-safe: transport threads allocate concurrently.
     allocator: std.mem.Allocator,
-    items: std.ArrayList(Submission) = .empty,
-    commands: std.ArrayList([]u8) = .empty,
+    queue: std.ArrayList(Item) = .empty,
     max_queued: usize = default_max_queued,
     mutex: sync.Mutex = .{},
 
@@ -135,10 +147,11 @@ pub const SubmissionQueue = struct {
     }
 
     pub fn deinit(self: *SubmissionQueue) void {
-        for (self.items.items) |*s| s.deinit(self.allocator);
-        self.items.deinit(self.allocator);
-        for (self.commands.items) |line| self.allocator.free(line);
-        self.commands.deinit(self.allocator);
+        for (self.queue.items) |*item| switch (item.*) {
+            .message => |*message| message.deinit(self.allocator),
+            .command => |line| self.allocator.free(line),
+        };
+        self.queue.deinit(self.allocator);
     }
 
     pub fn push(self: *SubmissionQueue, request: Request) PushError!void {
@@ -150,8 +163,7 @@ pub const SubmissionQueue = struct {
         if (request.model) |m| owned.model = try self.allocator.dupe(u8, m);
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        if (self.roomLocked() == 0) return error.QueueFull;
-        try self.items.append(self.allocator, owned);
+        try host_queue.push(Item, &self.queue, self.allocator, .{ .message = owned }, self.max_queued, 0);
     }
 
     pub fn pushCommand(self: *SubmissionQueue, line: []const u8) PushError!void {
@@ -159,8 +171,7 @@ pub const SubmissionQueue = struct {
         errdefer self.allocator.free(owned);
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        if (self.roomLocked() == 0) return error.QueueFull;
-        try self.commands.append(self.allocator, owned);
+        try host_queue.push(Item, &self.queue, self.allocator, .{ .command = owned }, self.max_queued, 0);
     }
 
     /// The oldest submission; the caller owns it (`deinit` with this queue's
@@ -168,29 +179,21 @@ pub const SubmissionQueue = struct {
     pub fn popFront(self: *SubmissionQueue) ?Submission {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        if (self.items.items.len == 0) return null;
-        return self.items.orderedRemove(0);
+        const item = host_queue.popMatching(Item, &self.queue, Item.isMessage) orelse return null;
+        return item.message;
     }
 
     pub fn popCommand(self: *SubmissionQueue) ?[]u8 {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        if (self.commands.items.len == 0) return null;
-        return self.commands.orderedRemove(0);
+        const item = host_queue.popMatching(Item, &self.queue, Item.isCommand) orelse return null;
+        return item.command;
     }
 
     pub fn len(self: *SubmissionQueue) usize {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        return self.queuedLocked();
-    }
-
-    fn queuedLocked(self: *const SubmissionQueue) usize {
-        return self.items.items.len + self.commands.items.len;
-    }
-
-    fn roomLocked(self: *const SubmissionQueue) usize {
-        return self.max_queued -| self.queuedLocked();
+        return self.queue.items.len;
     }
 };
 
@@ -344,4 +347,27 @@ test "SubmissionQueue.pushCommand: out of memory queues nothing and leaks nothin
         try testing.expectError(error.OutOfMemory, q.pushCommand("/compact"));
         try testing.expectEqual(@as(usize, 0), q.len());
     }
+}
+
+test "the real CLI queue drains commands before a waiting message and keeps order within each lane" {
+    const a = testing.allocator;
+    var q = SubmissionQueue.init(a);
+    defer q.deinit();
+    q.max_queued = 4;
+    try q.push(.{ .text = "first" });
+    try q.pushCommand("/mode acceptEdits");
+    try q.push(.{ .text = "second" });
+    try q.pushCommand("/trace");
+    try testing.expectError(error.QueueFull, q.push(.{ .text = "full" }));
+    for ([_][]const u8{ "/mode acceptEdits", "/trace" }) |expected| {
+        const command = q.popCommand() orelse return error.MissingCommand;
+        defer a.free(command);
+        try testing.expectEqualStrings(expected, command);
+    }
+    for ([_][]const u8{ "first", "second" }) |expected| {
+        var message = q.popFront() orelse return error.MissingMessage;
+        defer message.deinit(a);
+        try testing.expectEqualStrings(expected, message.text);
+    }
+    try testing.expectEqual(@as(usize, 0), q.len());
 }

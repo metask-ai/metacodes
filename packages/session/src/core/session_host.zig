@@ -117,6 +117,7 @@
 //! driver, journal readers and Host threads all allocate from it.
 
 const std = @import("std");
+const host_queue = @import("host_queue.zig");
 const builtin = @import("builtin");
 const sync = @import("platform").sync;
 const pfs = @import("platform").fs;
@@ -1276,7 +1277,7 @@ pub const HostedSession = struct {
         }
         if (self.roomLocked() == 0) return error.QueueFull;
         try self.ledger.accept(key, digest);
-        self.queue.append(self.gpa, work) catch |err| {
+        host_queue.push(*Work, &self.queue, self.gpa, work, self.max_queued, self.reserved) catch |err| {
             self.ledger.forget(key);
             return err;
         };
@@ -1302,15 +1303,14 @@ pub const HostedSession = struct {
         defer self.mutex.unlock();
         if (self.closing) return error.SessionClosed;
         if (self.phase == .poisoned) return error.SessionPoisoned;
-        if (self.roomLocked() == 0) return error.QueueFull;
-        try self.queue.append(self.gpa, work);
+        try host_queue.push(*Work, &self.queue, self.gpa, work, self.max_queued, self.reserved);
         self.work_ready.signal();
     }
 
     /// Queue slots still free under `max_queued`, after those the driver
     /// holds (`reserved`). Caller holds `mutex`.
     fn roomLocked(self: *const HostedSession) usize {
-        return self.max_queued -| (self.queue.items.len + self.reserved);
+        return host_queue.available(self.queue.items.len, self.max_queued, self.reserved);
     }
 
     /// Stops the current Run (or the one about to be admitted) and answers a
@@ -1500,8 +1500,7 @@ pub const HostedSession = struct {
                 self.work_ready.wait(&self.mutex);
                 continue;
             }
-            if (self.queue.items.len > 0) {
-                const work = self.queue.orderedRemove(0);
+            if (host_queue.pop(*Work, &self.queue)) |work| {
                 if (work.item == .submission) {
                     self.phase = .running;
                     self.run_interrupted = false;
