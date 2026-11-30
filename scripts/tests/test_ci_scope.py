@@ -70,6 +70,10 @@ RESULT_JOBS = {
     "TTY (Linux)": "tty-linux",
     "TTY (Windows)": "tty-windows",
 }
+TTY_SHARD_NAME = ("${{ matrix.shard }} of ${{ strategy.job-total }}"
+                  "${{ needs.release-fast-path.outputs.fast == 'true' && ' (skipped: release fast path)'"
+                  " || needs.scope.outputs.tty == 'false' && format(' (skipped: {0} scope)', needs.scope.outputs.scope)"
+                  " || '' }}")
 # The leg flags a gate step may be gated on; a step without one runs on every leg.
 LEG_FLAGS = {"units", "integration", "product", "release", "cross", "checks"}
 # Each gate job, its runner OS and the flags its steps read there.
@@ -1926,6 +1930,7 @@ class WorkflowTest(unittest.TestCase):
                 self.assertEqual(spec["env"]["TTY_SHARD"], "${{ matrix.shard }}/${{ strategy.job-total }}")
                 self.assertEqual(spec["env"]["TTY_DOMAINS"], "${{ needs.scope.outputs.tty_domains }}")
                 self.assertEqual(spec["env"]["TTY_CASES"], "${{ needs.scope.outputs.tty_cases }}")
+                self.assertEqual(spec["name"].split(" / ", 1)[1], TTY_SHARD_NAME)
         self.assertEqual(self.jobs["scope"]["outputs"]["tty_domains"], "${{ steps.decide.outputs.tty_domains }}")
         self.assertEqual(self.jobs["scope"]["outputs"]["tty_cases"], "${{ steps.decide.outputs.tty_cases }}")
 
