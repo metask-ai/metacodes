@@ -21,6 +21,13 @@ K-th shard of N takes every N-th group from the K-th, so N shards run every
 module exactly once (test_run_shard.py). A module that fails to import is a
 group of its own and fails its shard.
 
+`--jobs M` runs the groups as M concurrent processes, largest first. A module
+whose test classes share nothing outside their own temporary directories and
+ephemeral ports declares `EVAL_SHARD_BY_CLASS = True`, and `--jobs` runs each
+of its classes as a unit of its own: test_bench_setup was one unit of 113
+tests that ran for 7 to 11 minutes while the other workers sat idle after two.
+A module of a declared group is never split.
+
 A shard runs under a watchdog. zig's --test-timeout covers zig test runners,
 not these commands, so a hung case used to hold its CI leg until the job's
 45-minute timeout, and the cancelled job showed no output from the shard. After
@@ -115,23 +122,48 @@ def module_group(suite) -> str:
     return "group:" + declared if isinstance(declared, str) and declared else "test:" + test.id()
 
 
+def splits_by_class(suite) -> bool:
+    """The module declares EVAL_SHARD_BY_CLASS and no EVAL_SHARD_GROUP."""
+    test = _first_test(suite)
+    module = sys.modules.get(type(test).__module__) if test is not None else None
+    return (module is not None and getattr(module, "EVAL_SHARD_BY_CLASS", False) is True
+            and not getattr(module, "EVAL_SHARD_GROUP", None))
+
+
+def class_units(suite) -> list:
+    """(`module.Class` name, test count) for each class of a module with tests."""
+    units = []
+    for item in suite:
+        test = _first_test(item) if isinstance(item, unittest.TestSuite) else item
+        if test is not None:
+            units.append((f"{type(test).__module__}.{type(test).__qualname__}", item.countTestCases()))
+    return units
+
+
+def work_units(groups: list) -> list:
+    """(names for `python -m unittest`, test count) per process, largest first."""
+    units = []
+    for group in groups:
+        if len(group) == 1 and splits_by_class(group[0]):
+            units.extend(([name], count) for name, count in class_units(group[0]))
+        else:
+            units.append(([module_name(module) for module in group],
+                          sum(module.countTestCases() for module in group)))
+    return sorted(units, key=lambda unit: unit[1], reverse=True)
+
+
 def run_parallel_groups(groups: list, jobs: int, verbose: bool) -> int:
-    ordered = sorted(
-        groups,
-        key=lambda group: sum(module.countTestCases() for module in group),
-        reverse=True,
-    )
-    total_tests = sum(module.countTestCases() for group in ordered for module in group)
-    total_modules = sum(len(group) for group in ordered)
+    ordered = work_units(groups)
+    total_tests = sum(count for _, count in ordered)
+    total_modules = sum(len(group) for group in groups)
     workers = max(1, min(jobs, len(ordered)))
     print(
         f"evaluation suite parallel run ({workers} workers): {total_tests} tests"
-        f" from {total_modules} modules",
+        f" from {total_modules} modules in {len(ordered)} units",
         file=sys.stderr,
     )
 
-    def run_group(group: list) -> tuple[list[str], int, str]:
-        names = [module_name(module) for module in group]
+    def run_group(names: list) -> tuple[list[str], int, str]:
         cmd = [sys.executable, "-m", "unittest", *(["-v"] if verbose else []), *names]
         try:
             proc = subprocess.run(
@@ -150,7 +182,7 @@ def run_parallel_groups(groups: list, jobs: int, verbose: bool) -> int:
 
     failed = False
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [executor.submit(run_group, group) for group in ordered]
+        futures = [executor.submit(run_group, names) for names, _ in ordered]
         for future in concurrent.futures.as_completed(futures):
             names, code, output = future.result()
             if code != 0:

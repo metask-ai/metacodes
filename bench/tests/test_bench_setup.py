@@ -47,6 +47,11 @@ from bench.tests.test_bench_workbench import (FAKE_HARBOR, RotatingGateway, gaia
                                                      offline_hugging_face, session_fixture, stop_profiles_and_workers,
                                                      wait_run)
 
+# Every class keeps its state in per-test temporary directories and binds only
+# ephemeral or randomly drawn ports, so `run_shard.py --jobs` runs the classes
+# side by side (scripts/eval/tests/run_shard.py).
+EVAL_SHARD_BY_CLASS = True
+
 FAKES = r'''
 import json, os, shutil, subprocess, sys, time
 from pathlib import Path
