@@ -988,7 +988,8 @@ pub const KILL_GRACE_MS: u64 = 200;
 
 /// 杀子进程树 = terminate → KILL_GRACE_MS → forceKill。POSIX killpg（-pid=杀整组，因
 /// spawnToFiles 已 setpgid(pid,pid) 使 pgid==pid）；不在这里收尸，未收尸的 leader 让 pgid 不被复用。
-/// Windows TerminateJobObject（整棵树）。之后须 reapBlocking 收尸。
+/// Windows TerminateJobObject（整棵树），并等 Job 里的进程都退出（最多 2s），之后删它们
+/// 打开的文件不会撞上共享冲突。之后须 reapBlocking 收尸。
 pub fn killJob(h: ProcHandle) void {
     terminate(h);
     if (!is_windows) {
@@ -1009,7 +1010,13 @@ pub fn terminate(h: ProcHandle) void {
 }
 
 pub fn forceKill(h: ProcHandle) void {
-    if (!is_windows) _ = std.c.kill(-h, std.c.SIG.KILL);
+    if (is_windows) {
+        const job = h.job orelse return;
+        _ = TerminateJobObject(job, 1);
+        waitJobEmpty(job, 2000);
+    } else {
+        _ = std.c.kill(-h, std.c.SIG.KILL);
+    }
 }
 
 /// reapNonblock 报告 .exited 后释放句柄：Windows 关进程与 Job 句柄（不终止 Job，进程自己
@@ -1590,6 +1597,29 @@ extern "kernel32" fn CreateJobObjectW(lpJobAttributes: ?*win.SECURITY_ATTRIBUTES
 extern "kernel32" fn AssignProcessToJobObject(hJob: win.HANDLE, hProcess: win.HANDLE) callconv(.winapi) c_int;
 extern "kernel32" fn TerminateJobObject(hJob: win.HANDLE, uExitCode: win.UINT) callconv(.winapi) c_int;
 extern "kernel32" fn ResumeThread(hThread: win.HANDLE) callconv(.winapi) win.DWORD;
+
+const JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = extern struct {
+    total_user_time: i64,
+    total_kernel_time: i64,
+    this_period_total_user_time: i64,
+    this_period_total_kernel_time: i64,
+    total_page_fault_count: u32,
+    total_processes: u32,
+    active_processes: u32,
+    total_terminated_processes: u32,
+};
+const JobObjectBasicAccountingInformation: c_int = 1;
+extern "kernel32" fn QueryInformationJobObject(hJob: ?win.HANDLE, info_class: c_int, info: *anyopaque, info_len: win.DWORD, return_len: ?*win.DWORD) callconv(.winapi) c_int;
+
+fn waitJobEmpty(job: win.HANDLE, timeout_ms: u64) void {
+    const deadline = nowMs() + @as(i64, @intCast(timeout_ms));
+    while (true) {
+        var info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = undefined;
+        if (QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, @sizeOf(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION), null) == 0) return;
+        if (info.active_processes == 0 or nowMs() >= deadline) return;
+        Sleep(10);
+    }
+}
 
 fn jobContaining(process: win.HANDLE) ?win.HANDLE {
     if (builtin.is_test and test_refuse_job_assignment) return null;
