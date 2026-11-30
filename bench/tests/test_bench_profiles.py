@@ -78,6 +78,17 @@ class CompositionTest(unittest.TestCase):
         self.assertIsNone(data.composition_tokens({"system": 10}, None))
 
 
+class TaskGroupTest(unittest.TestCase):
+    def test_mean_reward_averages_valid_attempts_only(self):
+        rows = [{"trial": "t1", "status": "partial", "reward": 0.5, "attempt_number": 1},
+                {"trial": "t2", "status": "pass", "reward": 1.0, "attempt_number": 2},
+                {"trial": "t3", "status": "invalid", "reward": 0.0, "attempt_number": 3}]
+        group = workbench_module.task_group("fix-git", rows, {"suite": "s"}, "job")
+        self.assertEqual(group["mean_reward"], 0.75)
+        unscored = workbench_module.task_group("fix-git", [{**rows[0], "reward": None}], {"suite": "s"}, "job")
+        self.assertIsNone(unscored["mean_reward"])
+
+
 class TrialTimingTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
