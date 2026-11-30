@@ -588,7 +588,7 @@ pub const App = struct {
     // ── SessionContext 区(每会话独立可变;就是"一个 App = 一个 session"的本体)────
     // conversation / read_state / edit_hl_cache / jobs / agent_jobs / tasks / cron_registry /
     // mcp_sessions / worktree_stack / abort / permission_ctx / session_rules /
-    // usage / transcript_writer / activated_tools / active_skill /
+    // usage / transcript_writer / active_skill /
     // cwd_abs / project_dir / system_prompt。
     // 这些是会话状态,每 App 实例独立 = 天然 per-session 隔离。
     // **注:此分区是注释级"地图"(未来真拆分的指引),非编译器 enforced 边界——
@@ -797,9 +797,6 @@ pub const App = struct {
     /// 当前激活的 skill 状态(allowed/disallowed 临时白黑名单)。
     /// 激活 Skill 工具时设;loop.zig 处理下条 user message 前清。
     active_skill: ?ActiveSkillState = null,
-    /// ToolSearch 激活的 deferred 工具名集(会话级,只增不减)。每轮 agent_loop 据此把
-    /// deferred 工具放回 tools 数组。owns the duped name keys。
-    activated_tools: std.StringHashMap(void),
     /// 启动时缓存的 project root(沿 cwd 向上找 .git);null = 不在 git repo。
     /// 供 ${CLAUDE_PROJECT_DIR} 替换用。
     project_dir: ?[]u8 = null,
@@ -930,7 +927,6 @@ pub const App = struct {
             .skills = SkillSet.init(allocator),
             .skill_runtime = skill_cli_adapter.Runtime.init(allocator, io),
             .skill_overrides = skill_overrides_mod.Overrides.init(allocator),
-            .activated_tools = std.StringHashMap(void).init(allocator),
             .read_state = ReadState.init(allocator),
             .edit_hl_cache = @import("metacodes-internal").core.edit_hl_cache.EditHlCache.init(allocator),
             .tasks = TaskStore.init(allocator),
@@ -2712,11 +2708,6 @@ pub const App = struct {
         }
         app.mcp_hot_arenas.deinit(app.allocator);
         app.dyn_registry.deinit();
-        {
-            var it = app.activated_tools.keyIterator();
-            while (it.next()) |k| app.allocator.free(k.*);
-            app.activated_tools.deinit();
-        }
         if (app.project_dir) |p| app.allocator.free(p);
         if (app.memdir_abs.len > 0) app.allocator.free(app.memdir_abs);
         app.agents.deinit();
@@ -5401,24 +5392,6 @@ pub const App = struct {
 
     pub fn resetSessionToolState(app: *App) void {
         _ = app.cron_registry.clear();
-        var names = app.activated_tools.keyIterator();
-        while (names.next()) |name| app.allocator.free(name.*);
-        app.activated_tools.clearRetainingCapacity();
-    }
-
-    /// 激活一个 deferred 工具(ToolSearch 调):记入 activated_tools 集(dupe name,只增)。
-    /// 已激活则幂等。下一轮 agent_loop 据此把该工具放回 tools 数组。
-    pub fn activateTool(app: *App, tool_name: []const u8) !void {
-        if (app.activated_tools.contains(tool_name)) return;
-        const key = try app.allocator.dupe(u8, tool_name);
-        errdefer app.allocator.free(key);
-        try app.activated_tools.put(key, {});
-    }
-
-    /// Trampoline: ToolContext.activate_tool_fn 签名 — ToolSearch 调用它激活 deferred 工具。
-    pub fn activateToolTrampoline(state: *anyopaque, tool_name: []const u8) anyerror!void {
-        const app: *App = @ptrCast(@alignCast(state));
-        return app.activateTool(tool_name);
     }
 
     /// 取 project_dir;不在 git repo 返空串(供 ${CLAUDE_PROJECT_DIR} 替换默认值)。
@@ -5616,19 +5589,16 @@ pub const App = struct {
         app.root_missing_warned = false;
     }
 
-    /// L5:把 App 提供给工具的宿主能力(Skill 激活 / ToolSearch 激活 / Worktree push-pop 与
+    /// L5:把 App 提供给工具的宿主能力(Skill 激活 / Worktree push-pop 与
     /// 当前工作根)聚合成一个 HostServices——一个 ctx(=app)+ 若干 trampoline。
     pub fn backgroundSessionServices(app: *App) tools_mod.HostServices {
-        var services = app.hostServices().withoutWorktree();
-        services.activateToolFn = null;
-        return services;
+        return app.hostServices().withoutWorktree();
     }
 
     pub fn hostServices(app: *App) tools_mod.HostServices {
         return .{
             .ctx = @ptrCast(app),
             .activateSkillFn = &activateSkillTrampoline,
-            .activateToolFn = &activateToolTrampoline,
             .worktreePushFn = &worktreePushTrampoline,
             .worktreePopFn = &worktreePopTrampoline,
             .workingRootFn = &workingRootTrampoline,
@@ -6946,6 +6916,7 @@ pub const App = struct {
         // The probe pass uses the teams-aware bootstrap ctx so enabled_names
         // and the final tool_defs gate swarm tools alike (otherwise
         // `--agent-teams` would leave them out of "Using your tools").
+        try app.dyn_registry.makeMcpResident(@import("metacodes-internal").tools.dynamic.RESIDENT_MCP_TOOL_LIMIT);
         const defs_allocator = app.tool_defs_arena.allocator();
         const probe_ctx = tools_mod.PromptContext{
             .preview = app.config.preview.features(),

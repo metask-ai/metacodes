@@ -3981,7 +3981,7 @@ const MaterializedSkillRun = struct {
 
         const body_record = core.skills_runtime.model_tool.formatResult(
             allocator,
-            plan.skill.definition.name,
+            &plan.skill.definition,
             self.activation.rendered_body,
             false,
         ) catch |body_error| {

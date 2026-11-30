@@ -31,6 +31,7 @@ const kg_retrieval = @import("kg/retrieval_protocol.zig");
 const formal_task_audit = @import("formal/task_audit.zig");
 const agent_tool = @import("tools/agent.zig");
 const tool_search_tool = @import("tools/tool_search.zig");
+const call_tool = @import("tools/call_tool.zig");
 const web_search_tool = @import("tools/web_search.zig");
 
 pub const ToolContext = @import("tools/context.zig").ToolContext;
@@ -113,9 +114,6 @@ pub const ToolEntry = struct {
     /// may always downgrade it; extensions cannot grant their own replay.
     replay: ReplayDeclaration = .never,
     result_production: ResultProduction = .bounded_inline,
-    /// deferred(对齐 cc ToolSearch):true = 不进默认 tools 数组,只在 prompt 列名;
-    /// 模型须先调 ToolSearch 激活才可调。降低工具菜单稀释(弱后端会乱抓 Bash 的根因)。
-    deferred: bool = false,
     /// 用户可见名(对齐 cc userFacingName):TUI 工具卡标题用它而非 registry 名。
     /// null = 用 name。如 WebSearch → "Web Search"(带空格)。
     display_name: ?[]const u8 = null,
@@ -648,17 +646,25 @@ pub const registry: []const ToolEntry = &.{
         }, .required = &.{"prompt"} },
         .execute = .{ .legacy_inline = agent_tool.execute },
     },
-    // ToolSearch:静态 registry 常驻，但 toToolDefinitionsFull 仅在确有 deferred 工具时
-    // 广告。模型按 query 检索完整 schema 并激活，下一轮该 deferred 工具才进入 tools。
     .{
         .name = "ToolSearch",
         .category = .read,
-        .description = "Fetches schemas only for deferred tools whose names appear under # Deferred tools. NEVER call ToolSearch for a tool whose full schema is already present in the current tools list (including KgRecall); call that tool directly. Pass keywords to find a deferred tool, or `select:<deferred_tool_name>` to fetch a listed deferred tool by exact name. Returns matched deferred schemas; once returned, each is callable like a core tool.",
+        .description = "Fetches schemas only for deferred tools whose names appear under # Deferred tools. NEVER call ToolSearch for a tool whose full schema is already present in the current tools list (including KgRecall); call that tool directly. Pass keywords to find a deferred tool, or `select:<deferred_tool_name>` to fetch a listed deferred tool by exact name. Returns matched deferred schemas; call a returned tool through CallTool.",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "query", .type = "string", .description = "Keywords to find deferred tools, or `select:<deferred_tool_name>` for an exact name listed under # Deferred tools. Do not select an already-visible core tool." },
             .{ .name = "max_results", .type = "integer", .description = "Maximum number of results to return (default 5)" },
         }, .required = &.{"query"} },
         .execute = .{ .legacy_inline = tool_search_tool.execute },
+    },
+    .{
+        .name = call_tool.NAME,
+        .category = .read,
+        .description = "Calls a deferred tool whose schema ToolSearch returned: pass its exact name and its arguments as a JSON object that follows that schema. Tools already in your tools list are called directly, not through CallTool.",
+        .input_schema = .{ .type = "object", .prop_specs = &.{
+            .{ .name = "name", .type = "string", .description = "Exact name of the deferred tool, as ToolSearch returned it." },
+            .{ .name = "arguments", .type = "object", .description = "The deferred tool's own arguments, following the schema ToolSearch returned." },
+        }, .required = &.{ "name", "arguments" } },
+        .execute = .{ .legacy_inline = call_tool.execute },
     },
     // WebSearch:普通函数工具(对齐 mecode)。execute 在隔离子请求里用 server tool 真搜,
     // 主请求只暴露此规整 schema——避免 server-tool 异形毒化后端。deferred(按需激活)。
@@ -862,7 +868,6 @@ pub fn toToolDefinitionsFull(
                 .required = tool.input_schema.required,
                 .additional_properties = tool.input_schema.additional_properties,
             },
-            .deferred = tool.deferred,
         });
     }
 
@@ -1414,6 +1419,7 @@ test "builtin permission categories cover the registry and preserve legacy behav
         .{ "TaskBatch", .read },
         .{ "Agent", .read },
         .{ "ToolSearch", .read },
+        .{ "CallTool", .read },
         .{ "WebSearch", .read },
         .{ "TeamCreate", .read },
         .{ "TeamDelete", .read },
@@ -1421,7 +1427,7 @@ test "builtin permission categories cover the registry and preserve legacy behav
         .{ "SpawnTeammate", .read },
         .{ "ExecuteCode", .read },
     });
-    try std.testing.expectEqual(@as(usize, 43), registry.len);
+    try std.testing.expectEqual(@as(usize, 44), registry.len);
     try std.testing.expectEqual(expected.keys().len, registry.len);
     for (registry) |entry| {
         const category = expected.get(entry.name) orelse return error.UnexpectedBuiltin;
@@ -1460,21 +1466,18 @@ test "getTool by name" {
     try std.testing.expect(getTool("web_search") == null);
 }
 
-test "toToolDefinitions keeps every builtin resident and always offers ToolSearch" {
+test "toToolDefinitions keeps every builtin resident and always offers ToolSearch and CallTool" {
     const defs = try toToolDefinitions(std.testing.allocator);
     defer std.testing.allocator.free(defs);
     var non_gated: usize = 0;
     for (registry) |t| {
-        try std.testing.expect(!t.deferred);
         if (!t.swarm_gated and t.preview_feature == null) non_gated += 1;
     }
     try std.testing.expect(defs.len == non_gated);
     // WebSearch 作为普通函数工具在 registry 里,带 input_schema、无 server_type。
-    // 内置工具全常驻(对齐 cc:只 defer MCP),故 WebSearch 不 deferred。
-    const ws = getTool("WebSearch").?;
-    try std.testing.expect(!ws.deferred);
     var found_ws = false;
     var found_tool_search = false;
+    var found_call_tool = false;
     for (defs) |d| {
         if (std.mem.eql(u8, d.name, "WebSearch")) {
             found_ws = true;
@@ -1483,9 +1486,11 @@ test "toToolDefinitions keeps every builtin resident and always offers ToolSearc
         // 绝不应再出现 server-tool 形态的 web_search。
         try std.testing.expect(!std.mem.eql(u8, d.name, "web_search"));
         if (std.mem.eql(u8, d.name, "ToolSearch")) found_tool_search = true;
+        if (std.mem.eql(u8, d.name, "CallTool")) found_call_tool = true;
     }
     try std.testing.expect(found_ws);
     try std.testing.expect(found_tool_search);
+    try std.testing.expect(found_call_tool);
 }
 
 fn monitorDefinition(defs: []const json.ToolDefinition) !json.ToolDefinition {

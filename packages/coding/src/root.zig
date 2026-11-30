@@ -206,7 +206,6 @@ pub const skills = struct {
     };
     pub const skill = @import("skills/skill.zig");
     pub const tool = @import("skills/tool.zig");
-    pub const tool_pool_filter = @import("skills/tool_pool_filter.zig");
 };
 pub const swarm = struct {
     pub const context = @import("swarm/context.zig");
@@ -222,6 +221,7 @@ pub const tools = struct {
     pub const ask_user = @import("tools/ask_user.zig");
     pub const bash = @import("tools/bash.zig");
     pub const bash_output = @import("tools/bash_output.zig");
+    pub const call_tool = @import("tools/call_tool.zig");
     pub const code_map = @import("tools/code_map.zig");
     pub const comment_check = @import("tools/comment_check.zig");
     pub const context = @import("tools/context.zig");

@@ -602,9 +602,7 @@ pub const Options = struct {
     model_switch_compact: ?ModelSwitchCompact = null,
     /// Skill 集合(Task 工具 subagent preload_skills 字段用)。
     skills_set: ?*const @import("../skills/skill.zig").SkillSet = null,
-    /// ToolSearch 激活的 deferred 工具名集。非 null 时:deferred 且不在此集的工具
-    /// 不进 API tools 数组(降低弱后端工具菜单稀释)。null = 不过滤 deferred(全暴露)。
-    activated_tools: ?*const std.StringHashMap(void) = null,
+    hide_deferred_tools: bool = false,
     /// Borrowed immutable upper bound for this execution context. The owner
     /// keeps it alive until this synchronous Run and all tool workers quiesce.
     execution_policy: ?tools_mod.ToolExecutionPolicy = null,
@@ -800,14 +798,12 @@ fn emitProgress(backend: *const UiBackend, sess: @import("metacodes-kernel").ses
 
 const EffectiveToolSet = struct {
     policy_filtered: ?[]json_mod.ToolDefinition = null,
-    filtered_pool: ?[]json_mod.ToolDefinition = null,
     deferred_filtered: ?[]json_mod.ToolDefinition = null,
     cap_filtered: ?[]json_mod.ToolDefinition = null,
     defs: []const json_mod.ToolDefinition = &.{},
 
     fn deinit(self: *EffectiveToolSet, allocator: std.mem.Allocator) void {
         if (self.policy_filtered) |pf| allocator.free(pf);
-        if (self.filtered_pool) |fp| allocator.free(fp);
         if (self.deferred_filtered) |df| allocator.free(df);
         if (self.cap_filtered) |cf| allocator.free(cf);
         self.* = .{};
@@ -878,12 +874,12 @@ fn requiredFirstRepairText(
 fn buildEffectiveToolSet(
     allocator: std.mem.Allocator,
     tool_defs: []const json_mod.ToolDefinition,
-    permission_ctx: *const permission_mod.PermissionContext,
-    activated_tools: ?*const std.StringHashMap(void),
+    hide_deferred_tools: bool,
     execution_policy: ?tools_mod.ToolExecutionPolicy,
     provider: provider_mod.Provider,
 ) error{OutOfMemory}!EffectiveToolSet {
     var out = EffectiveToolSet{ .defs = tool_defs };
+    errdefer out.deinit(allocator);
 
     const policy_filtered = blk: {
         const policy = execution_policy orelse break :blk tool_defs;
@@ -898,34 +894,24 @@ fn buildEffectiveToolSet(
     };
     out.defs = policy_filtered;
 
-    const pool_filter = @import("../skills/tool_pool_filter.zig");
-    out.filtered_pool = pool_filter.filterToolDefs(allocator, policy_filtered, permission_ctx.active_skill) catch null;
-    const skill_filtered = if (out.filtered_pool) |fp| fp else policy_filtered;
-    out.defs = skill_filtered;
-
     const effective_tool_defs = blk: {
-        const acts = activated_tools orelse break :blk skill_filtered;
+        if (!hide_deferred_tools) break :blk policy_filtered;
         var has_deferred = false;
-        for (skill_filtered) |d| {
+        for (policy_filtered) |d| {
             if (d.deferred) {
                 has_deferred = true;
                 break;
             }
         }
-        if (!has_deferred) break :blk skill_filtered;
+        if (!has_deferred) break :blk policy_filtered;
 
         var keep: std.ArrayList(json_mod.ToolDefinition) = .empty;
-        for (skill_filtered) |d| {
-            if (d.deferred and !acts.contains(d.name)) continue;
-            keep.append(allocator, d) catch {
-                keep.deinit(allocator);
-                break :blk skill_filtered;
-            };
+        errdefer keep.deinit(allocator);
+        for (policy_filtered) |d| {
+            if (d.deferred) continue;
+            try keep.append(allocator, d);
         }
-        out.deferred_filtered = keep.toOwnedSlice(allocator) catch {
-            keep.deinit(allocator);
-            break :blk skill_filtered;
-        };
+        out.deferred_filtered = try keep.toOwnedSlice(allocator);
         break :blk out.deferred_filtered.?;
     };
     out.defs = effective_tool_defs;
@@ -1406,7 +1392,18 @@ const ToolAdmission = struct {
     learning_pass: bool,
     verifier_leads: bool,
 
-    fn admit(self: *const ToolAdmission, tu: msg.ToolUse, allocator: std.mem.Allocator) !tool_exec_mod.Slot {
+    fn admit(self: *const ToolAdmission, requested: msg.ToolUse, allocator: std.mem.Allocator) !tool_exec_mod.Slot {
+        const tu = if (@import("../tools/call_tool.zig").resolve(requested)) |resolution| switch (resolution) {
+            .call => |call| call,
+            .invalid => |reason| return .{
+                .decision = .denied,
+                .name = requested.name,
+                .id = requested.id,
+                .input = requested.input,
+                .content = try tool_error.errorToJson("InvalidCallTool", "{s}", .{reason}, allocator),
+                .is_error = true,
+            },
+        } else requested;
         const opts = self.opts;
         const permission_ctx = self.permission_ctx;
         const backend = self.backend;
@@ -2923,21 +2920,15 @@ const TurnDriver = struct {
         var effective_tools = try buildEffectiveToolSet(
             allocator,
             tool_defs,
-            permission_ctx,
-            opts.activated_tools,
+            opts.hide_deferred_tools,
             opts.execution_policy,
             provider,
         );
         defer effective_tools.deinit(allocator);
-        // Deferred catalog sees policy + active-skill filtering, but intentionally
-        // precedes activation filtering: unactivated deferred tools are exactly
-        // the tools the catalog exists to advertise.
-        const deferred_catalog_defs = if (effective_tools.filtered_pool) |defs|
-            defs
-        else if (effective_tools.policy_filtered) |defs|
-            defs
-        else
-            tool_defs;
+        // Deferred catalog sees policy filtering, but intentionally precedes
+        // the deferred filter: hidden deferred tools are exactly the tools the
+        // catalog exists to advertise.
+        const deferred_catalog_defs = effective_tools.policy_filtered orelse tool_defs;
         if (tool_changes_hook != null) {
             if (try @import("tool_changes.zig").notice(allocator, run_prompt, conversation.activeMessages(), deferred_catalog_defs, refresh.events)) |text| {
                 defer allocator.free(text);
@@ -8940,7 +8931,7 @@ test "auto-compact preflight keeps serialized request valid UTF-8 after multibyt
     try std.testing.expect(std.mem.indexOf(u8, body, "original_bytes") != null);
 }
 
-test "buildEffectiveToolSet hides unactivated deferred tools for compact estimate" {
+test "buildEffectiveToolSet hides deferred tools for compact estimate" {
     const a = std.testing.allocator;
     const tool_defs = [_]json_mod.ToolDefinition{
         .{
@@ -8950,20 +8941,16 @@ test "buildEffectiveToolSet hides unactivated deferred tools for compact estimat
         },
         .{
             .name = "DeferredHuge",
-            .description = "This deferred schema should not affect the next request estimate until activated.",
+            .description = "This deferred schema should not affect the next request estimate.",
             .input_schema = .{ .prop_specs = &.{.{ .name = "payload", .type = "string", .description = "large hidden payload" }}, .required = &.{"payload"} },
             .deferred = true,
         },
     };
-    var activated = std.StringHashMap(void).init(a);
-    defer activated.deinit();
-    var permission_ctx = permission_mod.PermissionContext{ .allocator = a };
     var state = TestProviderState{};
     var effective = try buildEffectiveToolSet(
         a,
         &tool_defs,
-        &permission_ctx,
-        &activated,
+        true,
         null,
         testProvider(&state),
     );
@@ -8990,15 +8977,11 @@ test "buildEffectiveToolSet applies an execution policy before provider exposure
         .{ .name = "Read", .description = "read", .input_schema = .{} },
         .{ .name = "Write", .description = "write", .input_schema = .{} },
     };
-    var permission_ctx = permission_mod.PermissionContext{
-        .allocator = std.testing.allocator,
-    };
     var provider_state = TestProviderState{};
     var effective = try buildEffectiveToolSet(
         std.testing.allocator,
         &tool_defs,
-        &permission_ctx,
-        null,
+        false,
         .{
             .ctx = @ptrCast(&Policy.sentinel),
             .allowsToolFn = Policy.allowsTool,

@@ -670,7 +670,7 @@ pub fn buildRunOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) age
         .synthetic_user_input = synthetic_user_input,
         .dyn_registry = &app.dyn_registry,
         .host_services = app.hostServices(),
-        .activated_tools = &app.activated_tools,
+        .hide_deferred_tools = true,
         .project_dir = app.project_dir_or_empty(),
         .agents = &app.agents,
         .parent_model = app.activeModel(),

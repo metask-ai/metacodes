@@ -7,6 +7,7 @@ const std = @import("std");
 const catalog = @import("catalog.zig");
 const availability = @import("availability.zig");
 const activation = @import("activation.zig");
+const definition = @import("definition.zig");
 const json = @import("metacodes-ai").json;
 
 pub const TOOL_NAME = "Skill";
@@ -249,22 +250,69 @@ pub fn truncateUtf8(arena: std.mem.Allocator, text: []const u8, max_bytes: usize
 
 pub fn formatResult(
     allocator: std.mem.Allocator,
-    display_name: []const u8,
+    skill: *const definition.Skill,
     body: []const u8,
     forked: bool,
 ) ![]u8 {
-    return if (forked)
-        std.fmt.allocPrint(
-            allocator,
-            "# Skill: {s} (forked)\n\n{s}",
-            .{ display_name, body },
-        )
-    else
-        std.fmt.allocPrint(
-            allocator,
-            "# Skill: {s}\n\n{s}",
-            .{ display_name, body },
-        );
+    if (forked) return std.fmt.allocPrint(
+        allocator,
+        "# Skill: {s} (forked)\n\n{s}",
+        .{ skill.name, body },
+    );
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try out.writer.print("# Skill: {s}\n\n{s}", .{ skill.name, body });
+    if (skill.allowed_tools.len != 0) {
+        try out.writer.writeAll("\n\nWhile this skill is active, only these tools run: ");
+        try writeToolList(&out.writer, skill.allowed_tools);
+        try out.writer.writeAll(". Calls to other tools are refused.");
+    }
+    if (skill.disallowed_tools.len != 0) {
+        try out.writer.writeAll("\n\nWhile this skill is active, these tools are refused: ");
+        try writeToolList(&out.writer, skill.disallowed_tools);
+        try out.writer.writeAll(".");
+    }
+    return out.toOwnedSlice();
+}
+
+fn writeToolList(writer: *std.Io.Writer, names: []const []const u8) !void {
+    for (names, 0..) |name, index| {
+        if (index != 0) try writer.writeAll(", ");
+        try writer.writeAll(name);
+    }
+}
+
+test "an inline result names the tools the Skill allows and refuses; a forked one does not" {
+    const allowed = [_][]const u8{ "Read", "Bash(git *)" };
+    const disallowed = [_][]const u8{"Write"};
+    const skill = definition.Skill{
+        .name = "review",
+        .description = "review",
+        .body = "",
+        .allowed_tools = &allowed,
+        .disallowed_tools = &disallowed,
+        .arguments = &.{},
+        .disable_model_invocation = false,
+        .when_to_use = "",
+        .description_source = .frontmatter,
+        .warnings = .{},
+        .argument_hint = "",
+        .user_invocable = true,
+        .context = .inline_ctx,
+        .agent = "",
+        .model = "",
+        .shell = "bash",
+        .source_path = "",
+    };
+    const inline_result = try formatResult(std.testing.allocator, &skill, "Body", false);
+    defer std.testing.allocator.free(inline_result);
+    try std.testing.expectEqualStrings(
+        "# Skill: review\n\nBody\n\nWhile this skill is active, only these tools run: Read, Bash(git *). Calls to other tools are refused.\n\nWhile this skill is active, these tools are refused: Write.",
+        inline_result,
+    );
+    const forked = try formatResult(std.testing.allocator, &skill, "Done", true);
+    defer std.testing.allocator.free(forked);
+    try std.testing.expectEqualStrings("# Skill: review (forked)\n\nDone", forked);
 }
 
 test "model invocation accepts exact name and optional string values" {
