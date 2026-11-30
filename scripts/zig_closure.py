@@ -14,7 +14,7 @@ TOKEN = re.compile(
     r'|(?P<builtin>@[A-Za-z_]\w*)'
     r'|(?P<quoted>@"(?:[^"\\\n]|\\.)*")'
     r'|(?P<ident>[A-Za-z_]\w*)'
-    r'|(?P<number>\d[\w.]*)'
+    r'|(?P<number>\d(?:\w|\.(?=\d))*)'
     r'|(?P<punct>.)',
     re.S,
 )
@@ -34,6 +34,7 @@ class Ref:
 class Namespace:
     members: Dict[str, object] = field(default_factory=dict)
     only_exports: bool = True
+    public: Set[str] = field(default_factory=set)
 
 
 OPAQUE = "opaque"
@@ -47,6 +48,9 @@ class Parsed:
     strings: List[str]
     embeds: List[str]
     unresolved: List[str] = field(default_factory=list)
+    tests: int = 0
+    declared: List[Ref] = field(default_factory=list)
+    nested_tests: int = 0
 
 
 def tokenize(text: str) -> List[Token]:
@@ -76,17 +80,36 @@ def _reference(tokens: List[Token], index: int, aliases: Dict[str, Ref]) -> Tupl
         chain, end = _member_chain(tokens, index + 4)
         return Ref(spec, chain), end
     kind, text = tokens[index]
-    if kind == "ident" and text in aliases and (index == 0 or tokens[index - 1][1] != "."):
+    member = index > 0 and tokens[index - 1][1] == "." and not (index > 1 and tokens[index - 2][1] == ".")
+    if kind == "ident" and text in aliases and not member:
         chain, end = _member_chain(tokens, index + 1)
         base = aliases[text]
         return Ref(base.spec, base.chain + chain), end
     return None, index
 
 
+def _declared_aliases(tokens: List[Token]) -> Tuple[Dict[str, Ref], List[Ref]]:
+    values = [(tokens[index + 1][1], index + 3) for index in range(len(tokens) - 2)
+              if tokens[index][1] == "const" and tokens[index + 1][0] in ("ident", "quoted") and tokens[index + 2][1] == "="]
+    targets: Dict[str, Set[Ref]] = {}
+    known: Dict[str, Ref] = {}
+    while True:
+        for name, value in values:
+            target, end = _reference(tokens, value, known)
+            if target is not None and end < len(tokens) and tokens[end][1] == ";":
+                targets.setdefault(name, set()).add(target)
+        unique = {name: next(iter(found)) for name, found in targets.items() if len(found) == 1}
+        if unique == known:
+            break
+        known = unique
+    ambiguous = [target for found in targets.values() if len(found) > 1 for target in sorted(found, key=repr)]
+    return known, ambiguous
+
+
 def parse(text: str) -> Parsed:
     tokens = tokenize(text)
-    aliases: Dict[str, Ref] = {}
-    parsed = Parsed(uses=[], exports=[], table=Namespace(), strings=[], embeds=[])
+    aliases, ambiguous = _declared_aliases(tokens)
+    parsed = Parsed(uses=[], exports=[], table=Namespace(), strings=[], embeds=[], declared=ambiguous)
     scopes: List[Optional[Namespace]] = [parsed.table]
     opening: Optional[Namespace] = None
     index = 0
@@ -94,6 +117,10 @@ def parse(text: str) -> Parsed:
         kind, text_ = tokens[index]
         if kind == "string":
             parsed.strings.append(text_[1:-1])
+        if kind == "ident" and text_ == "test":
+            parsed.tests += 1
+            if len(scopes) > 1:
+                parsed.nested_tests += 1
         if text_ == "{":
             scopes.append(opening)
             opening = None
@@ -112,10 +139,13 @@ def parse(text: str) -> Parsed:
         if (text_ == "const" and index + 2 < len(tokens) and tokens[index + 1][0] in ("ident", "quoted")
                 and tokens[index + 2][1] == "="):
             name, value, scope = tokens[index + 1][1], index + 3, scopes[-1]
+            public = index > 0 and tokens[index - 1][1] == "pub"
+            if scope is not None and public:
+                scope.public.add(name)
             target, end = _reference(tokens, value, aliases)
             if target is not None and end < len(tokens) and tokens[end][1] == ";":
                 aliases[name] = target
-                if index > 0 and tokens[index - 1][1] == "pub":
+                if public:
                     parsed.exports.append(target)
                 if scope is not None:
                     scope.members[name] = target
@@ -266,7 +296,7 @@ class Graph:
         elif path.endswith(".zig"):
             parsed = self._parse(path)
             unknown.extend(f"{path}: {builtin} of an expression the scan cannot read" for builtin in parsed.unresolved)
-            for ref in parsed.uses + parsed.exports:
+            for ref in parsed.uses + parsed.exports + parsed.declared:
                 self._resolve(ref, path, touched, expanded, unknown)
             for embed in parsed.embeds:
                 self._resolve(Ref(embed, ()), path, touched, expanded, unknown)
@@ -276,6 +306,53 @@ class Graph:
         expanded.discard(path)
         self._edges[path] = (frozenset(touched), frozenset(expanded), tuple(unknown))
         return self._edges[path]
+
+    def tests(self, path: str) -> int:
+        return self._parse(path).tests if path in self._files and path.endswith(".zig") else 0
+
+    def module_files(self, root: str) -> FrozenSet[str]:
+        found = {root}
+        pending = [root]
+        while pending:
+            path = pending.pop()
+            parsed = self._parse(path)
+            for ref in parsed.uses + parsed.exports + parsed.declared:
+                if ref.spec.endswith(".zig"):
+                    target = posixpath.normpath(posixpath.join(posixpath.dirname(path), ref.spec))
+                    if target in self._files and target not in found:
+                        found.add(target)
+                        pending.append(target)
+        return frozenset(found)
+
+    def nested_tests(self, path: str) -> int:
+        return self._parse(path).nested_tests if path in self._files and path.endswith(".zig") else 0
+
+    def eager_files(self, root: str) -> FrozenSet[str]:
+        tokens = tokenize(self._read(root))
+        table = self._parse(root).table
+        base = posixpath.dirname(root)
+        found: Set[str] = set()
+        for body in _top_level_test_bodies(tokens):
+            statements = _statements(body)
+            if statements is None:
+                continue
+            parsed = [_always_analysed(statement) for statement in statements]
+            if any(item is None for item in parsed):
+                continue
+            for kind, value in parsed:
+                if kind == "import":
+                    found.add(posixpath.normpath(posixpath.join(base, value)))
+                    continue
+                node: object = table
+                for name in value:
+                    node = node.members.get(name) if isinstance(node, Namespace) else None
+                if not isinstance(node, Namespace):
+                    continue
+                for name in node.public:
+                    member = node.members.get(name)
+                    if isinstance(member, Ref) and member.spec.endswith(".zig") and not member.chain:
+                        found.add(posixpath.normpath(posixpath.join(base, member.spec)))
+        return frozenset(found & set(self._files))
 
     def closure(self, start: str) -> Closure:
         files: Set[str] = set()
@@ -292,6 +369,65 @@ class Graph:
             unknown.extend(problems)
             pending.extend(expanded - seen)
         return Closure(frozenset(files), tuple(dict.fromkeys(unknown)))
+
+
+def _top_level_test_bodies(tokens: List[Token]) -> List[List[Token]]:
+    bodies = []
+    depth = 0
+    index = 0
+    while index < len(tokens):
+        text = tokens[index][1]
+        if text == "{":
+            depth += 1
+        elif text == "}":
+            depth -= 1
+        elif text == "test" and depth == 0:
+            opening = index + 1
+            if opening < len(tokens) and tokens[opening][0] in ("string", "ident"):
+                opening += 1
+            if opening < len(tokens) and tokens[opening][1] == "{":
+                inner, cursor = 1, opening + 1
+                while cursor < len(tokens) and inner:
+                    inner += {"{": 1, "}": -1}.get(tokens[cursor][1], 0)
+                    cursor += 1
+                bodies.append(tokens[opening + 1:cursor - 1])
+                index = cursor
+                continue
+        index += 1
+    return bodies
+
+
+def _statements(body: List[Token]) -> Optional[List[List[Token]]]:
+    if any(text in ("{", "}") for _, text in body):
+        return None
+    statements: List[List[Token]] = [[]]
+    for token in body:
+        if token[1] == ";":
+            statements.append([])
+        else:
+            statements[-1].append(token)
+    if statements[-1]:
+        return None
+    return statements[:-1]
+
+
+def _always_analysed(statement: List[Token]) -> Optional[Tuple[str, object]]:
+    texts = [text for _, text in statement]
+    if texts[:2] == ["_", "="]:
+        rest = statement[3:] if texts[2:3] == ["&"] else statement[2:]
+        if ([text for _, text in rest[:2]] == ["@import", "("] and len(rest) == 4 and rest[2][0] == "string"
+                and rest[3][1] == ")" and rest[2][1][1:-1].endswith(".zig")):
+            return "import", rest[2][1][1:-1]
+        return None
+    if texts[:6] == ["std", ".", "testing", ".", "refAllDecls", "("] and texts[-1:] == [")"]:
+        argument = statement[6:-1]
+        if [text for _, text in argument] == ["@This", "(", ")"]:
+            return "namespace", ()
+        names, dots = argument[0::2], argument[1::2]
+        if (names and len(names) == len(dots) + 1 and all(kind == "ident" for kind, _ in names)
+                and all(text == "." for _, text in dots)):
+            return "namespace", tuple(text for _, text in names)
+    return None
 
 
 def inventory(root: str, text: str) -> Tuple[str, ...]:
