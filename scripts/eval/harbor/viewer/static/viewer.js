@@ -2063,9 +2063,9 @@ function usagePanel(title, counts, empty) {
 function identityPanel(t, jobName) {
   const session = t.session_id || '未记录';
   const text = `job ${jobName}\ntrial ${t.row.trial}\nsession ${session}`;
-  const copy = h('button', { type: 'button', class: 'button sm', onclick: async (event) => {
-    try { await navigator.clipboard.writeText(text); event.currentTarget.textContent = '已复制'; }
-    catch (_) { event.currentTarget.textContent = '请手动复制'; }
+  const copy = h('button', { type: 'button', class: 'button sm', onclick: async () => {
+    try { await navigator.clipboard.writeText(text); copy.textContent = '已复制'; }
+    catch (_) { copy.textContent = '请手动复制'; }
   } }, '复制标识');
   return panel('会话标识', null, h('div', { class: 'panel-body' },
     h('dl', { class: 'kv' },
