@@ -1515,7 +1515,7 @@ def gateway_peers(s: Setup) -> Dict:
     executor = s.executor
     plan = {"args": [], "ports": [], "files": {}, "digest": [], "notes": [], "skipped": []}
     if executor.gateway_serve_port:
-        plan["args"].append("--serve-peers")
+        plan["args"].append(f"--serve-peers {executor.gateway_serve_port}")
         plan["ports"].append(f"-p 0.0.0.0:{executor.gateway_serve_port}:{gateway_script.PEER_PORT}")
         plan["digest"].append(["serve", executor.gateway_serve_port])
         plan["notes"].append(f"对其他网关开放 {executor.gateway_serve_port} 端口（TLS + 客户端证书）")
@@ -1534,7 +1534,7 @@ def gateway_peers(s: Setup) -> Dict:
             if "BEGIN CERTIFICATE" not in cert or not marker:
                 raise Failed(f"上级网关 {parent.name} 没有签发客户端证书；先运行 metacodes bench setup --executor {parent.name}")
             plan["files"].update({"parent-ca.pem": ca, "client.pem": cert, "client.key": marker + key})
-        plan["args"].append("--parent " + shlex.quote(target))
+        plan["args"].append("--parent " + shlex.quote(parent.name + "=" + target))
         plan["digest"].append(["parent", target, ca])
         plan["parent"] = target
         plan["notes"].append(f"未命中时先问上级 {parent.name}（{target}）")
@@ -1546,7 +1546,7 @@ def gateway_peers(s: Setup) -> Dict:
             plan["skipped"].append(sibling.name)
             continue
         cas.append(ca)
-        plan["args"].append("--sibling " + shlex.quote(sibling.host))
+        plan["args"].append("--sibling " + shlex.quote(sibling.name + "=" + sibling.host))
         plan["digest"].append(["sibling", sibling.host, ca])
     if cas:
         plan["files"]["sibling-cas.pem"] = "".join(ca.rstrip("\n") + "\n" for ca in cas)

@@ -14,7 +14,7 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 PROXY_PORT = 3128
@@ -66,6 +66,7 @@ ssl_bump bump step1 cached_host
 ssl_bump peek step1
 ssl_bump splice all
 acl CONNECT method CONNECT
+acl fetch method GET HEAD
 acl localnet src 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
 {access}http_access allow localhost manager
 http_access deny manager
@@ -428,13 +429,13 @@ def issue_client(state: Path, name: str, out) -> None:
         out.write((directory / "cert.pem").read_text(encoding="ascii") + (directory / "key.pem").read_text(encoding="ascii"))
 
 
-def peer_sections(state: Path, serve_peers: bool, parent: Optional[str], siblings: List[str]) -> Dict[str, str]:
+def peer_sections(state: Path, serve_peers: Optional[int], parent: Optional[str], siblings: List[str]) -> Dict[str, str]:
     root = state.as_posix()
     listen = access = links = ""
     if serve_peers:
         listen += (f"https_port {PEER_PORT} name=peers accel vhost allow-direct tls-cert={root}/peer-server/cert.pem "
                    f"tls-key={root}/peer-server/key.pem clientca={root}/ca/ca.pem\n")
-        access += ("acl peer_port myportname peers\nhttp_access deny peer_port CONNECT\n"
+        access += ("acl peer_port myportname peers\nhttp_access deny peer_port !fetch\n"
                    "http_access deny peer_port !cached_host\nhttp_access allow peer_port\n")
     if siblings:
         listen += (f"http_port {SIBLING_PORT} name=siblings ssl-bump generate-host-certificates=on "
@@ -445,19 +446,21 @@ def peer_sections(state: Path, serve_peers: bool, parent: Optional[str], sibling
                    "miss_access deny siblings\nmiss_access allow all\n"
                    "htcp_access allow siblings\nhtcp_access deny all\n")
         links += "".join(f"cache_peer {address} sibling {SIBLING_PORT} {HTCP_PORT} htcp no-digest connect-timeout=2 "
-                         f"name=sibling{index}\n" for index, address in enumerate(siblings))
+                         f"name=sibling{index}\ncache_peer_access sibling{index} allow fetch\n"
+                         f"cache_peer_access sibling{index} deny all\n" for index, address in enumerate(siblings))
     if parent:
         host, _, port = parent.rpartition(":")
         links += (f"cache_peer {host} parent {port} 0 no-query no-digest default connect-timeout=5 connect-fail-limit=2 name=parent tls "
                   f"tls-cafile={root}/peers/parent-ca.pem tls-cert={root}/peers/client.pem "
-                  f"tls-key={root}/peers/client.key tls-domain={PEER_NAME}\n")
+                  f"tls-key={root}/peers/client.key tls-domain={PEER_NAME}\n"
+                  "cache_peer_access parent allow fetch cached_host\ncache_peer_access parent deny all\n")
     if links:
         links += "minimum_direct_rtt 0\nminimum_direct_hops 0\n"
     return {"listen": listen, "access": access, "links": links}
 
 
 def squid_conf(state: Path, conf_dir: Path, cache_mb: int, port: int, log_port: int, http_port: int = HTTP_PORT,
-               serve_peers: bool = False, parent: Optional[str] = None, siblings: Iterable[str] = ()) -> str:
+               serve_peers: Optional[int] = None, parent: Optional[str] = None, siblings: Iterable[str] = ()) -> str:
     siblings = list(siblings)
     trust = (state / "peers/trust.pem").as_posix() if siblings else SYSTEM_BUNDLE.as_posix()
     return SQUID_CONF.format(port=port, http_port=http_port, state=state.as_posix(), conf_dir=conf_dir.as_posix(),
@@ -477,12 +480,19 @@ def peer_files(state: Path, parent: Optional[str], siblings: List[str]) -> None:
                                          + (peers / "sibling-cas.pem").read_text(encoding="ascii"), encoding="ascii")
 
 
+def peer(value: str) -> Tuple[str, str]:
+    name, separator, address = value.partition("=")
+    if not separator or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$", name) or not address:
+        raise argparse.ArgumentTypeError("expected NAME=ADDRESS, got " + value)
+    return name, address
+
+
 def resolve(addresses: Iterable[str]) -> List[str]:
     return [socket.gethostbyname(address) for address in addresses]
 
 
 def prepare(state: Path, conf_dir: Path, domains: List[str], cache_mb: int, port: int, log_port: int,
-            serve_peers: bool = False, parent: Optional[str] = None, siblings: Iterable[str] = ()) -> Path:
+            serve_peers: Optional[int] = None, parent: Optional[str] = None, siblings: Iterable[str] = ()) -> Path:
     siblings = list(siblings)
     peer_files(state, parent, siblings)
     if serve_peers:
@@ -516,18 +526,19 @@ def run(args) -> int:
     state.mkdir(parents=True, exist_ok=True)
     domains = unique_domains(args.cache or [])
     ca = ensure_ca(state)
-    siblings = resolve(args.sibling or [])
+    siblings = resolve(address for _, address in args.sibling or [])
     stats = Stats(state / STATS_FILE, [PEER_PORT, SIBLING_PORT])
     LogReceiver(stats, args.log_port).start()
     server = ThreadingHTTPServer(("0.0.0.0", args.stats_port), StatsHandler)
     server.daemon_threads = True
     server.stats, server.ca, server.proxy_port, server.cached = stats, ca, args.port, domains
     server.address = args.address
-    server.peers = {"serve": args.serve_peers, "parent": args.parent, "siblings": args.sibling or []}
+    server.peers = {"serve_port": args.serve_peers, "parent": args.parent[0] if args.parent else None,
+                    "siblings": [name for name, _ in args.sibling or []]}
     server.bundle = SYSTEM_BUNDLE.read_text(encoding="ascii").rstrip("\n") + "\n" + ca
     threading.Thread(target=server.serve_forever, daemon=True).start()
     conf = prepare(state, Path(args.conf_dir), domains, args.cache_mb, args.port, args.log_port,
-                   serve_peers=args.serve_peers, parent=args.parent, siblings=siblings)
+                   serve_peers=args.serve_peers, parent=args.parent[1] if args.parent else None, siblings=siblings)
     squid = subprocess.Popen(["squid", "-N", "-f", str(conf)])
     if args.address:
         threading.Thread(target=serve_dns, args=(DNS_PORT, args.address), daemon=True).start()
@@ -566,9 +577,11 @@ def main(argv=None) -> int:
     parser.add_argument("--log-port", type=int, default=LOG_PORT)
     parser.add_argument("--cache-mb", type=int, default=DEFAULT_CACHE_MB)
     parser.add_argument("--address", help="this gateway's address on the task network: every name resolves to it")
-    parser.add_argument("--serve-peers", action="store_true", help=f"serve other gateways on {PEER_PORT} (TLS, client certificates)")
-    parser.add_argument("--parent", help="host:port of the gateway to ask before the origin")
-    parser.add_argument("--sibling", action="append", help="a gateway on the same LAN whose cache is asked first (HTCP)")
+    parser.add_argument("--serve-peers", type=int, metavar="HOST_PORT",
+                        help=f"serve other gateways on {PEER_PORT}, published as HOST_PORT (TLS, client certificates)")
+    parser.add_argument("--parent", type=peer, help="NAME=HOST:PORT of the gateway to ask before the origin")
+    parser.add_argument("--sibling", type=peer, action="append",
+                        help="NAME=HOST of a gateway on the same LAN whose cache is asked first (HTCP)")
     parser.add_argument("--cache", action="append", help="another domain to decrypt and cache (.example.com for subdomains)")
     return run(parser.parse_args(argv))
 

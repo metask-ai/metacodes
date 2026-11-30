@@ -97,16 +97,19 @@ class GatewayScriptTest(unittest.TestCase):
             if words[:1] == ["acl"]:
                 defined.add(words[1])
             elif words[:1] and words[0].endswith("_access") or words[:1] == ["ssl_bump"]:
-                for name in words[2:]:
+                for name in words[3 if words[0] == "cache_peer_access" else 2:]:
                     self.assertIn(name.lstrip("!"), defined, line)
 
     def test_peers_get_a_locked_down_serving_port_a_tls_parent_and_htcp_siblings(self):
-        conf = gateway.squid_conf(Path("/s"), Path("/c"), 1024, 3128, 3130, serve_peers=True,
+        conf = gateway.squid_conf(Path("/s"), Path("/c"), 1024, 3128, 3130, serve_peers=3443,
                                   parent="203.0.113.7:3129", siblings=["192.168.1.12", "192.168.1.13"])
         lines = conf.splitlines()
         for line in ("https_port 3129 name=peers accel vhost allow-direct tls-cert=/s/peer-server/cert.pem "
                      "tls-key=/s/peer-server/key.pem clientca=/s/ca/ca.pem",
-                     "http_access deny peer_port CONNECT", "http_access deny peer_port !cached_host",
+                     "acl fetch method GET HEAD", "http_access deny peer_port !fetch",
+                     "http_access deny peer_port !cached_host",
+                     "cache_peer_access parent allow fetch cached_host", "cache_peer_access parent deny all",
+                     "cache_peer_access sibling0 allow fetch", "cache_peer_access sibling0 deny all",
                      "http_port 3131 name=siblings ssl-bump generate-host-certificates=on dynamic_cert_mem_cache_size=64MB "
                      "tls-cert=/s/ca/ca.pem tls-key=/s/ca/ca.key",
                      "acl siblings src 192.168.1.12 192.168.1.13", "miss_access deny siblings", "htcp_access deny all",
@@ -137,6 +140,12 @@ class GatewayScriptTest(unittest.TestCase):
             self.assertEqual(verify(state / "peer-server/cert.pem", "sslserver"), 0)
             with self.assertRaises(SystemExit):
                 gateway.issue_client(state, "../x", io.StringIO())
+
+    def test_peers_are_named_on_the_command_line_and_reported_by_name(self):
+        self.assertEqual(gateway.peer("relay-4090=203.0.113.7:3129"), ("relay-4090", "203.0.113.7:3129"))
+        for bad in ("203.0.113.7:3129", "=x", "a b=x", "lan-c="):
+            with self.subTest(value=bad), self.assertRaises(gateway.argparse.ArgumentTypeError):
+                gateway.peer(bad)
 
     def test_a_peer_gateway_refuses_to_start_without_the_files_setup_writes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -384,7 +393,7 @@ class GatewayPeerSetupTest(unittest.TestCase):
     def test_a_child_gets_a_client_certificate_from_its_parent_and_the_ca_of_each_running_sibling(self):
         s = self.setup_for({"parent": "relay-4090", "siblings": ["lan-c", "lan-d"]})
         plan = setup.gateway_peers(s)
-        self.assertEqual(plan["args"], ["--parent 203.0.113.7:3129", "--sibling 192.168.1.12"])
+        self.assertEqual(plan["args"], ["--parent relay-4090=203.0.113.7:3129", "--sibling lan-c=192.168.1.12"])
         self.assertEqual(plan["files"], {"parent-ca.pem": CA_OF["203.0.113.7"], "client.pem": CA, "client.key": KEY,
                                          "sibling-cas.pem": CA_OF["192.168.1.12"]})
         self.assertEqual(plan["ports"], ["-p 0.0.0.0:3131:3131", "-p 0.0.0.0:4827:4827/udp"])
@@ -400,7 +409,7 @@ class GatewayPeerSetupTest(unittest.TestCase):
         s.executor = executors.parse({"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7",
                                       "gateway": {"serve_port": 3443}})
         plan = setup.gateway_peers(s)
-        self.assertEqual((plan["args"], plan["ports"], plan["files"]), (["--serve-peers"], ["-p 0.0.0.0:3443:3129"], {}))
+        self.assertEqual((plan["args"], plan["ports"], plan["files"]), (["--serve-peers 3443"], ["-p 0.0.0.0:3443:3129"], {}))
         for parent, message in (("lan-d", "没有设置 gateway.serve_port"), ("nowhere", "不在 executors 里")):
             with self.subTest(parent=parent), self.assertRaisesRegex(setup.Failed, message):
                 setup.gateway_peers(self.setup_for({"parent": parent}))
@@ -410,12 +419,14 @@ class GatewayPeerSetupTest(unittest.TestCase):
     def test_the_monitor_names_a_peer_setup_that_is_behind_and_the_switch_keeps_the_peers(self):
         child = executors.parse({"name": "lan-b", "kind": "ssh", "host": "192.168.1.11",
                                  "gateway": {"parent": "relay-4090", "siblings": ["lan-c"]}})
-        stats = {"answering": True, "cached_domains": [], "peers": {"serve": False, "parent": "203.0.113.7:3129",
-                                                                    "siblings": []}}
-        self.assertEqual(monitor.pending_setup(child, {"caches": {"gateway": stats}}),
-                         {"gateway": "缓存网关的上级、兄弟节点或对外服务还不是当前配置"})
-        stats["peers"]["siblings"] = ["192.168.1.12"]
+        stats = {"answering": True, "cached_domains": [], "peers": {"serve_port": None, "parent": "relay-4090",
+                                                                    "siblings": ["lan-c"]}}
         self.assertEqual(monitor.pending_setup(child, {"caches": {"gateway": stats}}), {})
+        for running in ({"parent": "relay-old"}, {"siblings": ["lan-d"]}, {"siblings": []}, {"serve_port": 3129}):
+            with self.subTest(running=running):
+                behind = {**stats, "peers": {**stats["peers"], **running}}
+                self.assertEqual(monitor.pending_setup(child, {"caches": {"gateway": behind}}),
+                                 {"gateway": "缓存网关的上级、兄弟节点或对外服务还不是当前配置"})
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "workbench.json"
             config.write_text(json.dumps({"executors": [child.spec()]}))

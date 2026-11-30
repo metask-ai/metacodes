@@ -3213,7 +3213,7 @@ function peerText(peers, totals) {
   const parts = [];
   if (peers.parent) parts.push(`上级 ${peers.parent}（提供 ${int(totals.from_parent)} 次）`);
   if ((peers.siblings || []).length) parts.push(`兄弟 ${peers.siblings.join('、')}（提供 ${int(totals.from_siblings)} 次）`);
-  if (peers.serve) parts.push(`为其他网关提供 ${int(totals.for_peers)} 次`);
+  if (peers.serve_port) parts.push(`在 ${peers.serve_port} 端口为其他网关提供 ${int(totals.for_peers)} 次`);
   return parts.join(' · ') || '独立运行（未命中直接回源）';
 }
 function cacheState(cache, setup) {

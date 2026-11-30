@@ -1346,8 +1346,12 @@ LAN: lan-b <--HTCP "do you have this URL?" / fetch the hit--> lan-c, lan-d
   it asks every sibling over HTCP (UDP 4827, a few milliseconds) and fetches
   a hit from that sibling; otherwise it asks its parent; otherwise the
   origin. What it receives it keeps, so the next machine can get it from
-  this one. Hosts that are passed through (not decrypted) always go to the
-  origin directly.
+  this one. Only `GET` and `HEAD` are asked of peers, and only requests for
+  the decrypted-and-cached domains go to the parent (the only ones it
+  accepts); plain HTTP of other hosts, such as apt's Debian and Ubuntu
+  sources, can still come from a sibling and otherwise goes to the origin.
+  Hosts that are passed through (not decrypted) always go to the origin
+  directly.
 - **Siblings** list each other (each side names the other). A sibling
   serves only what it already has (`miss_access deny`), on host port 3131
   and UDP 4827, published on every interface and answered only for the
@@ -1373,9 +1377,11 @@ LAN: lan-b <--HTCP "do you have this URL?" / fetch the hit--> lan-c, lan-d
   issued again only when the parent's CA changed.
 - **Monitor.** The 缓存网关 block shows the parent, the siblings and how
   many requests each answered, how many requests this gateway served to
-  others, and per domain 兄弟提供 / 上级提供. 需要重新配置 appears when the
-  running gateway's parent, siblings or serving port differ from the
-  configuration.
+  others, and per domain 兄弟提供 / 上级提供. Setup passes each peer to the
+  gateway as `name=address`; 需要重新配置 appears when the running gateway's
+  parent, sibling names or serving port differ from the configuration (a
+  sibling left out because its gateway was not running counts as a
+  difference).
 
 ### Colima on Apple Silicon
 
