@@ -123,6 +123,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **Cancelling a task no longer can kill the whole process with SIGIO on
+  Linux.** `std.Io.Threaded` cancels a blocked task by sending SIGIO to its
+  thread, and each instance's `deinit` restores the SIGIO disposition it found
+  at `init`. When two instances overlapped and the earlier one was
+  deinitialized first, SIGIO went back to its default action, so the next
+  cancellation in the surviving instance terminated the process (a nightly
+  Release `cli-suite` shard ended with `signal IO`). `platform.signal.threadedIo`
+  now records a no-op handler as the saved SIGIO disposition, under the same
+  condition that already keeps SIGPIPE ignored.
+
 - **Dragging the terminal window's edge back and forth no longer stacks
   rules above the input box (#950).** In Terminal.app and tmux, every redraw
   that came two or more columns after the last one raised the box two rows;
