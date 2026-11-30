@@ -165,7 +165,7 @@ def job_documents(spec) -> Tuple[dict, dict]:
            "harness_backend": "local", "model_connection": "local_proxy",
            "jobs_dir": str(Path(spec["jobs_dir"]) / spec["name"] / RESULTS_DIR),
            "n_attempts": spec["attempts"], "record_full_io": False,
-           "agent_user": "dev", "verifier_user": "dev",
+           "agent_user": "dev",
            "extra_allowed_hosts": ["host.docker.internal"],
            "task_selection": {"mode": "name", "names": list(spec["tasks"])},
            "orchestrator_override": {"n_concurrent_trials": spec["concurrency"]},
