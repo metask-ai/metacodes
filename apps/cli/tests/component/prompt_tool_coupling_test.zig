@@ -458,8 +458,6 @@ test "L2 e2e: execution policy hides deferred tools from schema and system promp
     // and go; the denied deferred tool leaves both the schema and the prompt.
     const policy_defs = [_]cc.json_mod.ToolDefinition{ defs[0], defs[1] };
     var policy = cc.tool_context.ToolSetExecutionPolicy{ .definitions = &policy_defs };
-    var activated = std.StringHashMap(void).init(a);
-    defer activated.deinit();
     var conv = cc.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "read only");
@@ -470,7 +468,7 @@ test "L2 e2e: execution policy hides deferred tools from schema and system promp
     _ = cc.agent_loop.run(&conv, client.provider(), &defs, &perm, .{
         .max_turns = 1,
         .system_prompt = system,
-        .activated_tools = &activated,
+        .hide_deferred_tools = true,
         .execution_policy = policy.executionPolicy(),
     }, &be, a) catch return error.SkipZigTest;
 
@@ -484,35 +482,25 @@ test "L2 e2e: execution policy hides deferred tools from schema and system promp
     try std.testing.expect(std.mem.indexOf(u8, request_system, "demo__lookup") == null);
 }
 
-// ── 动态(MCP)deferred 工具的可发现性:提示词列名 → ToolSearch select → 下一请求进 tools ──
+// ── 动态(MCP)deferred 工具:提示词列名 → ToolSearch select → CallTool 调用,tools 与 system 不变 ──
 
-/// 生产 App.activateTool 的最小镜像:dupe 名字记入激活集(ToolSearch 传进来的 name 借用
-/// 工具参数内存,工具返回后就失效)。
-const Activation = struct {
-    allocator: std.mem.Allocator,
-    map: *std.StringHashMap(void),
+fn knowledgeProbe(ctx: *const cc.tool_context.ToolContext, args: []const u8, _: ?*anyopaque) anyerror![]u8 {
+    return std.fmt.allocPrint(ctx.allocator, "fragments for {s}", .{args});
+}
 
-    fn activate(state: *anyopaque, name: []const u8) anyerror!void {
-        const self: *Activation = @ptrCast(@alignCast(state));
-        if (self.map.contains(name)) return;
-        const key = try self.allocator.dupe(u8, name);
-        errdefer self.allocator.free(key);
-        try self.map.put(key, {});
-    }
+const CALL_KNOWFORGE_SSE = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_call\",\"name\":\"CallTool\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"name\\\":\\\"knowforge__search\\\",\\\"arguments\\\":{\\\"query\\\":\\\"onboarding\\\"}}\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
 
-    fn deinit(self: *Activation) void {
-        var it = self.map.keyIterator();
-        while (it.next()) |k| self.allocator.free(k.*);
-        self.map.deinit();
-    }
-};
-
-test "L2 e2e: 动态(MCP)deferred 工具列进 system prompt、不进 tools;ToolSearch select 激活后下一请求进 tools" {
+test "L2 e2e: a deferred MCP tool is fetched with ToolSearch and called through CallTool while tools and system stay byte-identical" {
     const a = std.testing.allocator;
     var dyn = cc.tools_dynamic.DynRegistry.init(a);
     defer dyn.deinit();
     const long_desc = "Search a KnowForge knowledge base by keyword.\n\n" ++ ("Returns fragments with their source file names and scores. " ** 12);
-    try dyn.register("knowforge__search", long_desc, &.{}, deferredProbe, null, true);
+    try dyn.register("knowforge__search", long_desc, &.{}, knowledgeProbe, null, true);
     try dyn.register("knowforge__overview", "Knowledge base overview.", &.{}, deferredProbe, null, true);
 
     var defs_arena = std.heap.ArenaAllocator.init(a);
@@ -531,7 +519,7 @@ test "L2 e2e: 动态(MCP)deferred 工具列进 system prompt、不进 tools;Tool
 
     const search_sse = try harness.toolSearchSse(a, "select:knowforge__search");
     defer a.free(search_sse);
-    var srv = try harness.MockServer.startCassette(&[_][]const u8{ search_sse, MINIMAL_END_TURN_SSE }, 0);
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ search_sse, CALL_KNOWFORGE_SSE, MINIMAL_END_TURN_SSE }, 0);
     defer srv.stop();
     const url = try srv.urlOwned(a);
     defer a.free(url);
@@ -540,9 +528,6 @@ test "L2 e2e: 动态(MCP)deferred 工具列进 system prompt、不进 tools;Tool
     var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
     defer client.deinit();
 
-    var activated = std.StringHashMap(void).init(a);
-    var activation = Activation{ .allocator = a, .map = &activated };
-    defer activation.deinit();
     var conv = cc.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "search the knowledge base for onboarding docs");
@@ -551,22 +536,21 @@ test "L2 e2e: 动态(MCP)deferred 工具列进 system prompt、不进 tools;Tool
     var wb = cc.writer_backend.WriterBackend.initNull();
     const be = wb.backend();
     const result = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
-        .max_turns = 3,
+        .max_turns = 4,
         .system_prompt = system,
-        .activated_tools = &activated,
+        .hide_deferred_tools = true,
         .dyn_registry = &dyn,
-        .host_services = .{ .ctx = @ptrCast(&activation), .activateToolFn = &Activation.activate },
         .auto_compact_threshold = std.math.maxInt(usize),
     }, &be, a);
     try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
-    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+    try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
 
-    // 第一请求:MCP 工具只在 system 的 Deferred 段里,不在 tools 数组里;ToolSearch 在。
     const first = srv.requestAt(0) orelse return error.NoRequestCaptured;
     const first_tools = first.jsonField("tools") orelse return error.ToolsFieldMissing;
     const first_system = first.jsonField("system") orelse return error.SystemFieldMissing;
     try std.testing.expect(std.mem.indexOf(u8, first_tools, "\"name\":\"ToolSearch\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first_tools, "knowforge__search") == null);
+    try std.testing.expect(std.mem.indexOf(u8, first_tools, "\"name\":\"CallTool\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_tools, "knowforge__") == null);
     try std.testing.expect(std.mem.indexOf(u8, first_system, "# Deferred tools") != null);
     try std.testing.expect(std.mem.indexOf(u8, first_system, "- knowforge__search") != null);
     try std.testing.expect(std.mem.indexOf(u8, first_system, "- knowforge__overview") != null);
@@ -582,27 +566,22 @@ test "L2 e2e: 动态(MCP)deferred 工具列进 system prompt、不进 tools;Tool
         try std.testing.expect(std.mem.indexOf(u8, first_system, catalog_entry) == null);
     }
 
-    // ToolSearch 的结果把 schema 给了模型,激活集记下了名字。
-    try std.testing.expect(activated.contains("knowforge__search"));
-    try std.testing.expect(!activated.contains("knowforge__overview"));
-    const tool_result_msg = conv.messages.items[2];
-    try std.testing.expect(tool_result_msg.blocks[0] == .tool_result);
-    try std.testing.expect(std.mem.indexOf(u8, tool_result_msg.blocks[0].tool_result.content, "\"name\":\"knowforge__search\"") != null);
+    const search_result = conv.messages.items[2].blocks[0].tool_result;
+    try std.testing.expect(!search_result.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, search_result.content, "\"name\":\"knowforge__search\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, search_result.content, "through CallTool") != null);
+    try std.testing.expect(std.mem.indexOf(u8, search_result.content, "acts_on") == null);
 
-    try std.testing.expect(std.mem.indexOf(u8, tool_result_msg.blocks[0].tool_result.content, "acts_on") == null);
+    const call_result = conv.messages.items[4].blocks[0].tool_result;
+    try std.testing.expectEqualStrings("tu_call", call_result.tool_use_id);
+    try std.testing.expect(!call_result.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, call_result.content, "fragments for {\"query\":\"onboarding\"}") != null);
 
-    // 第二请求:被激活的 MCP 工具进 tools 数组;未激活的同伴仍只在 Deferred 段。
-    const second = srv.requestAt(1) orelse return error.NoRequestCaptured;
-    const second_tools = second.jsonField("tools") orelse return error.ToolsFieldMissing;
-    const second_system = second.jsonField("system") orelse return error.SystemFieldMissing;
-    try std.testing.expect(std.mem.indexOf(u8, second_tools, "\"name\":\"knowforge__search\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, second_tools, "knowforge__overview") == null);
-    for (resident_names) |name| {
-        const field = try std.fmt.allocPrint(a, "\"name\":\"{s}\"", .{name});
-        defer a.free(field);
-        try std.testing.expect(std.mem.indexOf(u8, second_tools, field) != null);
+    for (1..3) |index| {
+        const later = srv.requestAt(index) orelse return error.NoRequestCaptured;
+        try std.testing.expectEqualStrings(first_tools, later.jsonField("tools") orelse return error.ToolsFieldMissing);
+        try std.testing.expectEqualStrings(first_system, later.jsonField("system") orelse return error.SystemFieldMissing);
     }
-    try std.testing.expect(std.mem.indexOf(u8, second_system, "- knowforge__overview") != null);
 }
 
 test "L2 e2e: a ToolSearch miss names only tools the request carried (#287)" {
@@ -645,9 +624,6 @@ test "L2 e2e: a ToolSearch miss names only tools the request carried (#287)" {
     var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
     defer client.deinit();
 
-    var activated = std.StringHashMap(void).init(a);
-    var activation = Activation{ .allocator = a, .map = &activated };
-    defer activation.deinit();
     var conv = cc.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "message the team");
@@ -657,11 +633,10 @@ test "L2 e2e: a ToolSearch miss names only tools the request carried (#287)" {
     const be = wb.backend();
     const result = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
         .max_turns = 3,
-        .activated_tools = &activated,
+        .hide_deferred_tools = true,
         .dyn_registry = &dyn,
         .swarm = &sw,
         .execution_policy = policy.executionPolicy(),
-        .host_services = .{ .ctx = @ptrCast(&activation), .activateToolFn = &Activation.activate },
         .auto_compact_threshold = std.math.maxInt(usize),
     }, &be, a);
     try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);

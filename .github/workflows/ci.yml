@@ -120,6 +120,7 @@ jobs:
       suites: ${{ steps.decide.outputs.suites }}
       tty: ${{ steps.decide.outputs.tty }}
       tty_domains: ${{ steps.decide.outputs.tty_domains }}
+      tty_cases: ${{ steps.decide.outputs.tty_cases }}
       sdk: ${{ steps.decide.outputs.sdk }}
       reason: ${{ steps.decide.outputs.reason }}
       doc_references: ${{ steps.decide.outputs.doc_references }}
@@ -599,7 +600,7 @@ jobs:
       - name: Bench CLI smoke
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES == 'false' && env.BENCH_SMOKE == 'true'
         run: |
-          zig fmt --check scripts/bench_assets.zig
+          zig fmt --check bench/assets.zig scripts/workbuddy_assets.zig
           zig build test:bench-smoke -j"$ZIG_BUILD_JOBS" --summary all
       - name: ReleaseSafe core gate
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PACKAGE_TESTS == ''
@@ -1107,6 +1108,7 @@ jobs:
       # harness, which the TTY suites neither build nor read.
       TTY: ${{ needs.scope.outputs.tty }}
       TTY_DOMAINS: ${{ needs.scope.outputs.tty_domains }}
+      TTY_CASES: ${{ needs.scope.outputs.tty_cases }}
       TTY_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
     steps: &tty-steps
       - name: Release fast path
@@ -1177,6 +1179,7 @@ jobs:
       FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
       TTY: ${{ needs.scope.outputs.tty }}
       TTY_DOMAINS: ${{ needs.scope.outputs.tty_domains }}
+      TTY_CASES: ${{ needs.scope.outputs.tty_cases }}
       TTY_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
     steps: *tty-steps
 
@@ -1782,6 +1785,33 @@ jobs:
   # `unknown` without one). When the full run fails and the day's pull
   # requests ran narrowed scopes, the list names the candidates that skipped
   # the failing suite (doc/CI_DESIGN.md §2).
+  # main's nightly run also records which source files each TTY case file
+  # runs, with metacodes-debug built -Dtty-coverage, and uploads the map.
+  # Committed as tests/tty/coverage.json, it lets the scope run only the case
+  # files that ran a changed package file; a map older than
+  # TTY_COVERAGE_MAX_AGE_DAYS is ignored (doc/CI_DESIGN.md §2).
+  tty-coverage:
+    name: TTY coverage map
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Record the source files each TTY case file runs
+        run: |
+          zig build dev test:harness -Dtty-coverage
+          python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4 --output "$RUNNER_TEMP/coverage.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tty-coverage-map
+          path: ${{ runner.temp }}/coverage.json
+          if-no-files-found: error
+          retention-days: 30
+
   merged-scopes:
     name: Scopes of the day's merges
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}

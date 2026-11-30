@@ -52,6 +52,16 @@ TTY_SKIP_MODEL=1 python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-
 python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug --shard 2/3
 ```
 
+**覆盖率映射**:`coverage.json` 记录每个用例文件实际执行到的仓库源码文件,CI 的 `scripts/ci_scope.py`
+据此只跑执行过被改文件的用例文件(`--cases`/`TTY_CASES`,逗号分隔,与 `--domains` 取并集;
+规则见 doc/CI_DESIGN.md §2)。main 的 nightly 用 `TTY coverage map` job 重新采集并上传为
+`tty-coverage-map` artifact;刷新时把它提交成 `coverage.json`。本地采集(仅 Linux,需要 addr2line):
+
+```bash
+zig build dev test:harness -Dtty-coverage
+python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4
+```
+
 ## 结构
 
 - `screen.py` —— 终端模拟器:最小 ANSI 解释器(CSI A/C/G/K/H/m + \r\n 底部上滚)
@@ -113,12 +123,13 @@ python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug --shard 2/3
 | T12 resize 自适应 | SIGWINCH → 框自动变宽(不按键) |
 | T13 提交回显 | 提交后用户输入留在 scrollback(❯ 行) |
 | T43/T44/T48/T49 缩窄不叠框 | 空闲框 100→60 列分四步缩窄:重排终端里只剩一个框(上方无旧横线、下方无旧 footer);裁剪终端(`XTERM_VERSION`,或启动探测里 XTVERSION 答 `XTerm(…)`、DA2 答 PuTTY 的 `0;136;0`)里框上方一行不丢 |
+| T50 拖动不漂框 | 满屏(8 行,banner 加框就超过一屏)时空闲框先缩 1 列、再每步 2 列连缩 6 次(间隔远小于停稳等待):框在第一下就擦掉、停稳后只画一次,回到原来的行,滚动历史里没有横线(POSIX;ConPTY 无 SIGWINCH,跳过) |
 | startup_splash | 启动动画原地重绘、定格字标在 banner 上方且只用 Metask Lab 的字母、任意键跳过且这个键进输入框、启动期间(动画中、动画后 App.init 还在等、不播动画时)敲的键按序进输入框、env/config 开关、窄终端不播(帧字节类断言 Windows 跳过:ConPTY 重编码) |
 | thinking_display 思考显示 | 回答前的思考在底部活区里暗色滚动(只留最后 3 行),回答或工具调用一开始收成一行暗字 `✻ Thought for Ns`,思考正文不进滚动区;思考、工具、再思考各留一行;只思考不回答也留一行;思考中断流重发:摘要、作废提示、重发那次的摘要和回答依次出现;Ctrl+X Ctrl+O 的对话记录里有思考全文;离线(slow mock server) |
 | startup_suggestion | 启动建议的 `git log` 卡住(工作目录的 `.git/HEAD` 是没人写的 FIFO)时首个输入框 1.5 s 内出来、不出建议;一次提交的仓库照常出 `suggestion: explain or improve <文件>`(POSIX) |
 | e2e_metask_device(真模型) | Metask 设备码登录(程序化确认)→ 经网关请求真实模型 → 本地账本每请求带 X-Metask-Request-Id → `scripts/metask_reconcile.py` 与网关 /v1/usage 对账零差异;需 METASK_WEB_SESSION_TOKEN、METASK_SITE_URL、METASK_MODELS |
 | phase_ownership 阶段拥有 widget(#330) | 回复里打开的 agent 列表(`↓ to manage`)与 `?` help 不进入下一次提示:列表不吞下一次输入(#298 的症状),空闲 footer 不被 help 盖住;离线(slow mock server) |
-| redraw_coalesce 重画合并窗口(#328) | 突发流每行到齐且有序、帧数 < 行数/2;静默等待里 spinner 仍在动;回复中突发打字每键回显、帧数 < 键数/2;突发流中 resize 只剩一个框;中断后提示符回来、已流出的文本完整;突发后立刻 `/exit` 干净;WebSearch 结果行在卡离场前上屏。帧数断言只在 POSIX(ConPTY 重编码) |
+| redraw_coalesce 重画合并窗口(#328) | 突发流每行到齐且有序、帧数 < 行数/2;静默等待里 spinner 仍在动;回复中突发打字每键回显、帧数 < 键数/2;突发流中 resize、每步 2 列的连续拖动都只剩一个框、流出的行一行不少;中断后提示符回来、已流出的文本完整;突发后立刻 `/exit` 干净;WebSearch 结果行在卡离场前上屏。帧数断言只在 POSIX(ConPTY 重编码) |
 | keyboard_probe 键盘协议探测 | 认不出的终端启动时被问 `CSI ? u` + DA1(驱动按场景应答):答了 Kitty flags → 发 `\x1b[>1u`、多行提示 shift+⏎;只答 DA1 / 不答 → 不发、提示 \+⏎;应答之间夹着的提前敲的键回放进输入框;迟到的应答(DA1、Kitty、OSC 11)不漏成字符,其中的 Kitty 应答(启动期间到的、输入框里到的)补发 `\x1b[>1u`、提示跟着变 shift+⏎,`/exit` 和崩溃时照样关;deny-list / tmux / `METACODES_NO_PROBE` / `METACODES_NO_KEYBOARD_ENHANCEMENT` 不问(#327;POSIX,Windows console 不探测);`METACODES_NO_KEYBOARD_ENHANCEMENT` 在认得出的终端里也不发 `\x1b[>1u`、`\x1b[>4;2m`,退出时也不发关闭序列 |
 | T45-T47 resize 打断按键 | ESC、resize、`[A` 在一次 ESC 等待内先后到达:反向搜索不被取消、transcript viewer 不被关掉,`[A` 不漏进输入框(#340);单按 Esc 不等下一个键就关 viewer(POSIX;ConPTY 无 SIGWINCH,T45/T46 跳过) |
 
@@ -130,6 +141,10 @@ python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug --shard 2/3
   横线重排成两行,回顶仍按画的时候的行数爬 → 停在旧框里,上方留旧横线、下方留旧 footer(生成期留旧
   spinner 行,对话框叠第二份)→ 每帧记下光标上方各行宽度,按现在的宽度数行回顶(`tui/reflow.zig`),
   回顶后 ED 0 清到屏底;xterm/GNU screen/Linux 控制台不重排,仍按画的时候的行数(T44)。
+- **来回拖窗口边界后横线越积越多**(T50,#950):满屏时 Terminal.app、tmux 按屏底重排,被 ED 0
+  清过的行也算内容;两帧之间缩了 2 列以上,新框比旧框矮 2 行、又从旧框顶画起,每次上漂 2 行,到屏顶后
+  横线(tmux 里是整份旧框)进了滚动历史 → SIGWINCH 经自唤醒管道当场叫醒读键循环,宽度一变先擦框,
+  尺寸停稳 300 ms 再画一次。`screen.py` 重排时保留写过又被擦掉的行,模型才看得出这种漂移。
 - (澄清)中文 `�` 是旧 pty_probe 逐字节 write 拆断 UTF-8 所致,非 cc-zig bug。
 
 新增/改渲染逻辑后,跑本框架 + 真机确认。渲染架构见 `doc/TUI_STATE_ARCHITECTURE.md`。

@@ -78,7 +78,8 @@ fn addHlWithProjectHarnessActuation(
 ) void {
     mod.addImport("hl", hlModule(b));
     mod.addImport("code_runtime", codeModule(b));
-    mod.addImport("bench_assets", b.createModule(.{ .root_source_file = b.path("scripts/bench_assets.zig") }));
+    mod.addImport("bench_assets", b.createModule(.{ .root_source_file = b.path("bench/assets.zig") }));
+    mod.addImport("workbuddy_assets", b.createModule(.{ .root_source_file = b.path("scripts/workbuddy_assets.zig") }));
     addPlatform(b, mod); // platform 底座与 hl 同套模块（凡编译 app 代码者都需要）
     addProjectHarnessOptions(b, mod, evaluation_shadow);
 }
@@ -195,6 +196,7 @@ fn addAppInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool
     const internal = addInternal(b, mod, evaluation_shadow);
     addHlWithProjectHarnessActuation(b, internal, evaluation_shadow);
     mod.addImport("bench_assets", internal.import_table.get("bench_assets").?);
+    mod.addImport("workbuddy_assets", internal.import_table.get("workbuddy_assets").?);
 }
 
 pub fn addTestRunArtifact(
@@ -1521,6 +1523,11 @@ pub fn build(b: *std.Build) void {
         .name = "metacodes-debug",
         .root_module = debug_mod,
     });
+    if (b.option(bool, "tty-coverage", "Record the source lines metacodes-debug runs, for tests/tty/coverage.py") orelse false) {
+        debug_exe.sanitize_coverage_trace_pc_guard = true;
+        debug_exe.use_llvm = true;
+        debug_mod.addCSourceFile(.{ .file = b.path("tests/tty/coverage_runtime.c") });
+    }
     const install_debug = b.addInstallArtifact(debug_exe, .{});
     const dev_step = b.step("dev", "Install only the runnable Debug app (fast edit loop)");
     dev_step.dependOn(&install_debug.step);
@@ -2704,7 +2711,6 @@ pub fn build(b: *std.Build) void {
                 "skills.runtime",
                 "skills.active",
                 "skills.skill",
-                "skills.tool_pool_filter",
             },
         });
         skill_runtime_step.dependOn(&addTestRunArtifact(b, skill_runtime_unit).step);

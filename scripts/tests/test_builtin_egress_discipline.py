@@ -39,7 +39,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # Where product Zig lives. `src` is the binary and its library; the rest ship or
 # build with it. Missing `src` is an error, not an empty scan.
-SCAN_ROOTS = ("src", "apps", "packages", "sdk", "lib", "example", "scripts")
+SCAN_ROOTS = ("src", "apps", "bench", "packages", "sdk", "lib", "example", "scripts")
 SKIPPED_DIRS = {".git", ".zig-cache", "zig-out", ".lake", "node_modules", "deps", "vendor"}
 
 # Cleartext destinations the product is allowed to name, keyed by

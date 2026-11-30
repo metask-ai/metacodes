@@ -71,7 +71,7 @@ The manager and its running CLI share a refresh lock and read the latest
 session before renewing it. Both account tokens stay on the manager.
 
 On the manager, configure the node as an
-[SSH executor](BENCH_WORKBENCH.md#execution-machines) and verify its SSH host
+[SSH executor](../bench/BENCH_WORKBENCH.md#execution-machines) and verify its SSH host
 key. Start the share with a dedicated pairing file for this node. The
 manager uses OpenSSL to create a private pairing file and an adjacent
 `node-b.env.identity` directory on first use. Keep that directory on the
