@@ -207,11 +207,15 @@ test "ExecuteCode L2 ReadArtifact through CallTool spends the same recovery allo
     var permission = cc.permission.createContext(.bypass_permissions, gpa);
     const evidence = try run(&conversation, &.{.{ .code =
         \\const id = {artifact_id: 'sha256:' + '0'.repeat(64)};
-        \\const outcome = async (call) => { try { return JSON.stringify(await call()); } catch (e) { return JSON.stringify(e.result); } };
         \\let wrapped = '';
-        \\for (let i = 0; i < 16 && !wrapped.includes('recovery_allowance_exhausted'); i++)
-        \\  wrapped = await outcome(() => tools.CallTool({name: 'ReadArtifact', arguments: id}));
-        \\wrapped + ' | direct: ' + await outcome(() => tools.ReadArtifact(id));
+        \\for (let i = 0; i < 16 && !wrapped.includes('recovery_allowance_exhausted'); i++) {
+        \\  try { wrapped = String(JSON.stringify(await tools.CallTool({name: 'ReadArtifact', arguments: id}))); }
+        \\  catch (e) { wrapped = String(JSON.stringify(e.result)); }
+        \\}
+        \\let direct = '';
+        \\try { direct = String(JSON.stringify(await tools.ReadArtifact(id))); }
+        \\catch (e) { direct = String(JSON.stringify(e.result)); }
+        \\wrapped + ' | direct: ' + direct;
     }}, &permission, .{});
     defer evidence.deinit(gpa);
     const content = (try resultAt(&conversation, 0)).content;
