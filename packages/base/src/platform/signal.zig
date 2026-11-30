@@ -59,7 +59,9 @@ fn setBrokenPipe(handler: @FieldType(std.posix.Sigaction, "handler")) void {
 ///
 /// 本进程声明了恒忽略(ignoreBrokenPipe)或这是测试二进制时,这里在 init 后立刻把 SIGPIPE
 /// 设回 SIG_IGN,并把实例记下的"旧值"也换成 SIG_IGN,所以 deinit 还原出来的仍是 SIG_IGN。
-/// SIGIO 处理器(取消机制靠它打断阻塞调用)原样保留。子进程在 exec 前经
+/// 同一条件下,实例记下的 SIGIO "旧值"换成一个空处理器(取消机制靠它打断阻塞调用):std 的
+/// deinit 原样还原 init 时看到的 SIGIO,先建的实例析构后 SIGIO 会回到 SIG_DFL,仍存活的实例
+/// 一发取消信号,Linux 上默认动作就终止整个进程。子进程在 exec 前经
 /// defaultBrokenPipeInChild 恢复默认 SIGPIPE。
 ///
 /// Pool workers get `thread.Stack.io_worker` (#503): std's default stack is a
@@ -78,8 +80,9 @@ pub fn threadedIo(gpa: std.mem.Allocator, options: std.Io.Threaded.InitOptions) 
 
 comptime {
     // threadedIo 依赖这两个字段的语义;std 改了它们就得重新审视这里,而不是静默失效。
-    if (!@hasField(std.Io.Threaded, "old_sig_pipe") or !@hasField(std.Io.Threaded, "have_signal_handler"))
-        @compileError("std.Io.Threaded no longer records old_sig_pipe/have_signal_handler: revisit threadedIo");
+    if (!@hasField(std.Io.Threaded, "old_sig_pipe") or !@hasField(std.Io.Threaded, "old_sig_io") or
+        !@hasField(std.Io.Threaded, "have_signal_handler"))
+        @compileError("std.Io.Threaded no longer records old_sig_pipe/old_sig_io/have_signal_handler: revisit threadedIo");
 }
 
 fn keepBrokenPipeIgnored(threaded: *std.Io.Threaded) void {
@@ -93,7 +96,19 @@ fn keepBrokenPipeIgnored(threaded: *std.Io.Threaded) void {
     };
     std.posix.sigaction(std.posix.SIG.PIPE, &ignore, null);
     threaded.old_sig_pipe = ignore;
+    keepCancelSignalHandled(threaded);
 }
+
+fn keepCancelSignalHandled(threaded: *std.Io.Threaded) void {
+    if (comptime @FieldType(std.Io.Threaded, "old_sig_io") == void) return;
+    threaded.old_sig_io = .{
+        .handler = .{ .handler = ignoreCancelSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+}
+
+fn ignoreCancelSignal(_: std.posix.SIG) callconv(.c) void {}
 
 // ── Windows console ctrl handler（kernel32 未在 std 绑定，自 extern）─────────────
 const CTRL_C_EVENT: win.DWORD = 0;
@@ -257,6 +272,33 @@ test "threadedIo keeps SIGPIPE ignored where std.Io.Threaded would install a han
     try testing.expect(brokenPipeIgnored());
     second.deinit();
     try testing.expect(brokenPipeIgnored());
+}
+
+fn cancelSignalDefault() bool {
+    var current: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.IO, null, &current);
+    return current.handler.handler == std.posix.SIG.DFL;
+}
+
+test "threadedIo keeps a SIGIO handler after an earlier instance is deinitialized" {
+    if (is_windows) return error.SkipZigTest;
+    var saved: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.IO, null, &saved);
+    defer std.posix.sigaction(std.posix.SIG.IO, &saved, null);
+    const default: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.IO, &default, null);
+
+    var first = threadedIo(testing.allocator, .{});
+    try testing.expect(!cancelSignalDefault());
+    var second = threadedIo(testing.allocator, .{});
+    first.deinit();
+    try testing.expect(!cancelSignalDefault());
+    second.deinit();
+    try testing.expect(!cancelSignalDefault());
 }
 
 const RecvOutcome = enum { data, interrupted, other };
