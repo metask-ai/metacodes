@@ -10,6 +10,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,6 +23,10 @@ LOG_PORT = 3130
 HTTP_PORT = 80
 TLS_PORT = 443
 DNS_PORT = 53
+PEER_PORT = 3129
+SIBLING_PORT = 3131
+HTCP_PORT = 4827
+PEER_NAME = "metacodes-gateway-peer"
 RECORD_LIMIT = 5 + 16 * 1024
 CHUNK = 64 * 1024
 STATS_PATH = "/_stats"
@@ -32,7 +37,8 @@ STATS_FILE = "stats.json"
 STATS_INTERVAL = 5.0
 DEFAULT_CACHE_MB = 100 * 1024
 CERTGEN = "/usr/lib/squid/security_file_certgen"
-COUNTERS = ("requests", "hits", "misses", "tunnels", "errors", "bytes_cached", "bytes_fetched")
+COUNTERS = ("requests", "hits", "misses", "tunnels", "errors", "bytes_cached", "bytes_fetched",
+            "from_siblings", "from_parent", "for_peers")
 HIT_CODES = ("TCP_REFRESH_UNMODIFIED",)
 CACHED_DOMAINS = (
     "pypi.org", "files.pythonhosted.org",
@@ -45,22 +51,23 @@ CACHED_DOMAINS = (
     "static.rust-lang.org", "index.crates.io", "static.crates.io",
     ".astral.sh", "cloud.r-project.org",
 )
-SIGNED_HOSTS = re.compile(r"^(?:release-assets\.githubusercontent\.com|objects\.githubusercontent\.com"
-                          r"|cas-bridge\.xethub\.hf\.co|cdn-lfs[a-z0-9.-]*\.(?:hf\.co|huggingface\.co))$")
+SIGNED_HOSTS = re.compile(r"^(release-assets\.githubusercontent\.com|objects\.githubusercontent\.com"
+                          r"|cas-bridge\.xethub\.hf\.co|cdn-lfs[a-z0-9.-]*\.(hf\.co|huggingface\.co))$")
 DOMAIN = re.compile(r"^\.?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 SQUID_CONF = """\
 http_port {port} ssl-bump generate-host-certificates=on dynamic_cert_mem_cache_size=64MB tls-cert={state}/ca/ca.pem tls-key={state}/ca/ca.key
 sslcrtd_program {certgen} -s {state}/ssl_db -M 64MB
 sslcrtd_children 16 startup=4 idle=2
-tls_outgoing_options cafile=/etc/ssl/certs/ca-certificates.crt
+tls_outgoing_options cafile={trust}
 http_port {http_port} accel vhost allow-direct
+{listen}acl cached_host dstdomain "{conf_dir}/cached-domains"
 acl step1 at_step SslBump1
-acl cached ssl::server_name "{conf_dir}/cached-domains"
+ssl_bump bump step1 cached_host
 ssl_bump peek step1
-ssl_bump bump cached
 ssl_bump splice all
+acl CONNECT method CONNECT
 acl localnet src 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
-http_access allow localhost manager
+{access}http_access allow localhost manager
 http_access deny manager
 http_access allow localnet
 http_access allow localhost
@@ -82,7 +89,7 @@ refresh_pattern -i ^https?://[^/]+/.*/by-hash/ 129600 100% 525600 override-expir
 refresh_pattern -i \\.metacodes-store-id$ 129600 100% 525600 override-expire override-lastmod ignore-reload ignore-no-store ignore-private
 refresh_pattern -i /(Packages|Sources|Release|InRelease|Translation-[^/]*)(\\.(gz|bz2|xz|lzma))?$ 0 0% 0 refresh-ims
 refresh_pattern . 0 20% 4320
-logformat metacodes %ts %rm %>rd %Ss %>Hs %<st
+{links}logformat metacodes %ts %rm %>rd %Ss %>Hs %<st %Sh %>lp
 access_log tcp://127.0.0.1:{log_port} logformat=metacodes on-error=drop buffer-size=64KB
 cache_log stdio:/dev/stderr
 cache_store_log none
@@ -256,9 +263,18 @@ def outcome(code: str, method: str) -> Optional[str]:
     return "misses"
 
 
+def source(hierarchy: str) -> Optional[str]:
+    if hierarchy.startswith("SIBLING"):
+        return "from_siblings"
+    if "PARENT" in hierarchy.partition("/")[0]:
+        return "from_parent"
+    return None
+
+
 class Stats:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, peer_ports: Iterable[int] = ()):
         self.path = path
+        self.peer_ports = {str(port) for port in peer_ports}
         self.lock = threading.Lock()
         self.started_at = now_iso()
         self.dirty = False
@@ -279,14 +295,20 @@ class Stats:
         if len(fields) < 6:
             return
         _stamp, method, domain, status, _code, size = fields[:6]
+        hierarchy, port = (fields[6:8] + ["", ""])[:2]
         kind = outcome(status.partition("/")[0], method)
         if kind is None:
             return
         sent = int(size) if size.isdigit() else 0
+        origin = source(hierarchy) if kind == "misses" else None
         with self.lock:
             row = self.domains.setdefault(domain.lower(), {name: 0 for name in COUNTERS})
             row["requests"] += 1
             row[kind] += 1
+            if origin:
+                row[origin] += 1
+            if port in self.peer_ports:
+                row["for_peers"] += 1
             if kind == "hits":
                 row["bytes_cached"] += sent
             elif kind == "misses":
@@ -339,7 +361,8 @@ class StatsHandler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == STATS_PATH:
             body = json.dumps({**self.server.stats.snapshot(), "ca": self.server.ca, "proxy_port": self.server.proxy_port,
-                               "address": self.server.address, "cached_domains": self.server.cached}).encode()
+                               "address": self.server.address, "cached_domains": self.server.cached,
+                               "peers": self.server.peers}).encode()
             self.answer(200, "application/json", body)
         elif path == CA_PATH:
             self.answer(200, "application/x-pem-file", self.server.ca.encode())
@@ -373,17 +396,102 @@ def ensure_ca(state: Path) -> str:
     return cert.read_text(encoding="ascii")
 
 
-def squid_conf(state: Path, conf_dir: Path, cache_mb: int, port: int, log_port: int, http_port: int = HTTP_PORT) -> str:
-    return SQUID_CONF.format(port=port, http_port=http_port, state=state.as_posix(), conf_dir=conf_dir.as_posix(), certgen=CERTGEN,
-                             cache_mb=cache_mb, signed=SIGNED_HOSTS.pattern, python=sys.executable,
-                             script=Path(__file__).resolve().as_posix(), log_port=log_port)
+def sign(state: Path, name: str, usage: str, alt: Optional[str], directory: Path) -> None:
+    config = directory / "openssl.cnf"
+    config.write_text("[req]\ndistinguished_name = dn\n[dn]\n[ext]\nbasicConstraints = critical,CA:FALSE\n"
+                      f"extendedKeyUsage = {usage}\n" + (f"subjectAltName = {alt}\n" if alt else ""), encoding="ascii")
+    key, request, cert = directory / "key.pem", directory / "request.pem", directory / "cert.pem"
+    subprocess.run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + name,
+                    "-config", str(config), "-keyout", str(key), "-out", str(request)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["openssl", "x509", "-req", "-in", str(request), "-CA", str(state / "ca/ca.pem"),
+                    "-CAkey", str(state / "ca/ca.key"), "-set_serial", str(int.from_bytes(os.urandom(8), "big")),
+                    "-days", "3650", "-sha256", "-extfile", str(config), "-extensions", "ext", "-out", str(cert)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    key.chmod(0o600)
 
 
-def prepare(state: Path, conf_dir: Path, domains: List[str], cache_mb: int, port: int, log_port: int) -> Path:
+def ensure_peer_server(state: Path) -> None:
+    directory = state / "peer-server"
+    if not (directory / "cert.pem").is_file():
+        directory.mkdir(parents=True, exist_ok=True)
+        sign(state, PEER_NAME, "serverAuth", "DNS:" + PEER_NAME, directory)
+
+
+def issue_client(state: Path, name: str, out) -> None:
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$", name):
+        raise SystemExit("invalid peer name " + name)
+    ensure_ca(state)
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        sign(state, name, "clientAuth", None, directory)
+        out.write((directory / "cert.pem").read_text(encoding="ascii") + (directory / "key.pem").read_text(encoding="ascii"))
+
+
+def peer_sections(state: Path, serve_peers: bool, parent: Optional[str], siblings: List[str]) -> Dict[str, str]:
+    root = state.as_posix()
+    listen = access = links = ""
+    if serve_peers:
+        listen += (f"https_port {PEER_PORT} name=peers accel vhost allow-direct tls-cert={root}/peer-server/cert.pem "
+                   f"tls-key={root}/peer-server/key.pem clientca={root}/ca/ca.pem\n")
+        access += ("acl peer_port myportname peers\nhttp_access deny peer_port CONNECT\n"
+                   "http_access deny peer_port !cached_host\nhttp_access allow peer_port\n")
+    if siblings:
+        listen += (f"http_port {SIBLING_PORT} name=siblings ssl-bump generate-host-certificates=on "
+                   f"dynamic_cert_mem_cache_size=64MB tls-cert={root}/ca/ca.pem tls-key={root}/ca/ca.key\n"
+                   f"htcp_port {HTCP_PORT}\n")
+        access += (f"acl siblings src {' '.join(siblings)}\nacl sibling_port myportname siblings\n"
+                   "http_access allow sibling_port siblings\nhttp_access deny sibling_port\n"
+                   "miss_access deny siblings\nmiss_access allow all\n"
+                   "htcp_access allow siblings\nhtcp_access deny all\n")
+        links += "".join(f"cache_peer {address} sibling {SIBLING_PORT} {HTCP_PORT} htcp no-digest connect-timeout=2 "
+                         f"name=sibling{index}\n" for index, address in enumerate(siblings))
+    if parent:
+        host, _, port = parent.rpartition(":")
+        links += (f"cache_peer {host} parent {port} 0 no-query no-digest default connect-timeout=5 connect-fail-limit=2 name=parent tls "
+                  f"tls-cafile={root}/peers/parent-ca.pem tls-cert={root}/peers/client.pem "
+                  f"tls-key={root}/peers/client.key tls-domain={PEER_NAME}\n")
+    if links:
+        links += "minimum_direct_rtt 0\nminimum_direct_hops 0\n"
+    return {"listen": listen, "access": access, "links": links}
+
+
+def squid_conf(state: Path, conf_dir: Path, cache_mb: int, port: int, log_port: int, http_port: int = HTTP_PORT,
+               serve_peers: bool = False, parent: Optional[str] = None, siblings: Iterable[str] = ()) -> str:
+    siblings = list(siblings)
+    trust = (state / "peers/trust.pem").as_posix() if siblings else SYSTEM_BUNDLE.as_posix()
+    return SQUID_CONF.format(port=port, http_port=http_port, state=state.as_posix(), conf_dir=conf_dir.as_posix(),
+                             certgen=CERTGEN, cache_mb=cache_mb, signed=SIGNED_HOSTS.pattern, python=sys.executable,
+                             script=Path(__file__).resolve().as_posix(), log_port=log_port, trust=trust,
+                             **peer_sections(state, serve_peers, parent, siblings))
+
+
+def peer_files(state: Path, parent: Optional[str], siblings: List[str]) -> None:
+    peers = state / "peers"
+    needed = (["parent-ca.pem", "client.pem", "client.key"] if parent else []) + (["sibling-cas.pem"] if siblings else [])
+    missing = [name for name in needed if not (peers / name).is_file()]
+    if missing:
+        raise SystemExit("missing " + ", ".join(str(peers / name) for name in missing) + " (written by bench setup)")
+    if siblings:
+        (peers / "trust.pem").write_text(SYSTEM_BUNDLE.read_text(encoding="ascii").rstrip("\n") + "\n"
+                                         + (peers / "sibling-cas.pem").read_text(encoding="ascii"), encoding="ascii")
+
+
+def resolve(addresses: Iterable[str]) -> List[str]:
+    return [socket.gethostbyname(address) for address in addresses]
+
+
+def prepare(state: Path, conf_dir: Path, domains: List[str], cache_mb: int, port: int, log_port: int,
+            serve_peers: bool = False, parent: Optional[str] = None, siblings: Iterable[str] = ()) -> Path:
+    siblings = list(siblings)
+    peer_files(state, parent, siblings)
+    if serve_peers:
+        ensure_peer_server(state)
     conf_dir.mkdir(parents=True, exist_ok=True)
     (conf_dir / "cached-domains").write_text("".join(d + "\n" for d in domains), encoding="ascii")
     conf = conf_dir / "squid.conf"
-    conf.write_text(squid_conf(state, conf_dir, cache_mb, port, log_port), encoding="ascii")
+    conf.write_text(squid_conf(state, conf_dir, cache_mb, port, log_port, serve_peers=serve_peers, parent=parent,
+                               siblings=siblings), encoding="ascii")
     database = state / "ssl_db"
     if not database.is_dir():
         subprocess.run([CERTGEN, "-c", "-s", str(database), "-M", "64MB"], check=True, stdout=subprocess.DEVNULL)
@@ -408,15 +516,18 @@ def run(args) -> int:
     state.mkdir(parents=True, exist_ok=True)
     domains = unique_domains(args.cache or [])
     ca = ensure_ca(state)
-    stats = Stats(state / STATS_FILE)
+    siblings = resolve(args.sibling or [])
+    stats = Stats(state / STATS_FILE, [PEER_PORT, SIBLING_PORT])
     LogReceiver(stats, args.log_port).start()
     server = ThreadingHTTPServer(("0.0.0.0", args.stats_port), StatsHandler)
     server.daemon_threads = True
     server.stats, server.ca, server.proxy_port, server.cached = stats, ca, args.port, domains
     server.address = args.address
+    server.peers = {"serve": args.serve_peers, "parent": args.parent, "siblings": args.sibling or []}
     server.bundle = SYSTEM_BUNDLE.read_text(encoding="ascii").rstrip("\n") + "\n" + ca
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    conf = prepare(state, Path(args.conf_dir), domains, args.cache_mb, args.port, args.log_port)
+    conf = prepare(state, Path(args.conf_dir), domains, args.cache_mb, args.port, args.log_port,
+                   serve_peers=args.serve_peers, parent=args.parent, siblings=siblings)
     squid = subprocess.Popen(["squid", "-N", "-f", str(conf)])
     if args.address:
         threading.Thread(target=serve_dns, args=(DNS_PORT, args.address), daemon=True).start()
@@ -444,6 +555,9 @@ def main(argv=None) -> int:
     if argv[:1] == ["store-id"]:
         serve_store_id(sys.stdin, sys.stdout)
         return 0
+    if argv[:1] == ["issue-client"] and len(argv) in (2, 3):
+        issue_client(Path(argv[2] if len(argv) == 3 else "/var/spool/metacodes-gateway"), argv[1], sys.stdout)
+        return 0
     parser = argparse.ArgumentParser(prog="gateway")
     parser.add_argument("--state", default="/var/spool/metacodes-gateway")
     parser.add_argument("--conf-dir", default="/etc/squid/metacodes")
@@ -452,6 +566,9 @@ def main(argv=None) -> int:
     parser.add_argument("--log-port", type=int, default=LOG_PORT)
     parser.add_argument("--cache-mb", type=int, default=DEFAULT_CACHE_MB)
     parser.add_argument("--address", help="this gateway's address on the task network: every name resolves to it")
+    parser.add_argument("--serve-peers", action="store_true", help=f"serve other gateways on {PEER_PORT} (TLS, client certificates)")
+    parser.add_argument("--parent", help="host:port of the gateway to ask before the origin")
+    parser.add_argument("--sibling", action="append", help="a gateway on the same LAN whose cache is asked first (HTCP)")
     parser.add_argument("--cache", action="append", help="another domain to decrypt and cache (.example.com for subdomains)")
     return run(parser.parse_args(argv))
 

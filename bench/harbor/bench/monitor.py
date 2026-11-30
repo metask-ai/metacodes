@@ -123,8 +123,13 @@ def pending_setup(executor: Executor, probed: Optional[Dict]) -> Dict[str, str]:
         pending["gateway"] = "缓存网关没有启动"
     elif executor.gateway:
         missing = sorted(set(executor.gateway_domains()) - set(gateway.get("cached_domains") or []))
+        peers = gateway.get("peers") or {}
         if missing:
             pending["gateway"] = "缓存网关还没有缓存 " + "、".join(missing)
+        elif bool(peers.get("serve")) != bool(executor.gateway_serve_port) \
+                or bool(peers.get("parent")) != bool(executor.gateway_parent) \
+                or len(peers.get("siblings") or []) != len(executor.gateway_siblings):
+            pending["gateway"] = "缓存网关的上级、兄弟节点或对外服务还不是当前配置"
     return pending
 
 
@@ -162,6 +167,8 @@ def save_mirrors(config_path: Path, payload) -> str:
             current = entry.get(key)
             value = {kind: url for kind, url in {**(current if isinstance(current, dict) else {}), **value}.items()
                      if url not in UNSET}
+        if key == "gateway" and value is True and isinstance(entry.get(key), dict):
+            continue
         if value in UNSET:
             entry.pop(key, None)
         else:

@@ -17,7 +17,8 @@ SIZE_UNITS = {"B": 1, "kB": 1000, "KB": 1000, "MB": 1000 ** 2, "GB": 1000 ** 3, 
 DF_TYPES = {"Images": "images", "Containers": "containers", "Local Volumes": "volumes", "Build Cache": "build_cache"}
 APT_LOG_LIMIT = 64 * 1024 * 1024
 ROUTE_COUNTERS = ("requests", "hits", "misses", "stale", "errors", "bytes_cached", "bytes_fetched")
-DOMAIN_COUNTERS = ("requests", "hits", "misses", "tunnels", "errors", "bytes_cached", "bytes_fetched")
+DOMAIN_COUNTERS = ("requests", "hits", "misses", "tunnels", "errors", "bytes_cached", "bytes_fetched",
+                   "from_siblings", "from_parent", "for_peers")
 PREPARED = {"present": "hits", "pulled": "misses", "built": "misses", "failed": "failed"}
 READY = ("present", "prepared")
 
@@ -180,10 +181,14 @@ def gateway_stats(value):
     domains = {str(domain): {key: whole(row.get(key)) or 0 for key in DOMAIN_COUNTERS}
                for domain, row in sorted(value["domains"].items()) if isinstance(row, dict)}
     totals = {key: sum(row[key] for row in domains.values()) for key in DOMAIN_COUNTERS}
+    peers = value.get("peers") if isinstance(value.get("peers"), dict) else {}
     cached = value.get("cached_domains")
     return {"started_at": value.get("started_at") if isinstance(value.get("started_at"), str) else None,
             "cached_domains": [str(d) for d in cached] if isinstance(cached, list) else [],
-            "domains": domains, "totals": totals}
+            "domains": domains, "totals": totals,
+            "peers": {"serve": peers.get("serve") is True,
+                      "parent": peers.get("parent") if isinstance(peers.get("parent"), str) else None,
+                      "siblings": [str(x) for x in peers.get("siblings") or [] if isinstance(x, str)]}}
 
 
 def job_active(jobs_dir, runs_dir, job, newest, now, window):

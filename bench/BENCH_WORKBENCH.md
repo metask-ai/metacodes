@@ -364,7 +364,7 @@ that is not a dry run is in progress; the service checks both under one lock.
 | Docker 镜像加速 (`ssh` executors) | With `docker_mirrors`: merges them into `/etc/docker/daemon.json`'s `registry-mirrors` (other keys kept) through `sudo -n`, then `sudo -n systemctl reload docker` (reloadable; Docker is never restarted). Without passwordless sudo the step prints the exact command |
 | apt 缓存（任务容器） (`ssh` executors) | With `container_mirrors.apt`: builds `metacodes-apt-cache` and runs it on `<metrics_bind>:3142` with `--restart unless-stopped`, then checks that it answers; a running cache with the same mirror is kept (see [Package mirrors and the apt cache](#package-mirrors-and-the-apt-cache-in-task-containers)) |
 | 下载缓存（任务容器） (`ssh` executors) | With `download_cache`: builds `metacodes-download-cache` and runs it on `<metrics_bind>:3143` with `--restart unless-stopped`, one route per cacheable `container_mirrors` key, then checks that `/_stats` answers; a running cache built from the same script and routes is kept (see [The download cache](#the-download-cache)) |
-| 缓存网关（任务容器） (`ssh` executors) | With `gateway`: creates the internal Docker network `metacodes-gateway` (a free `/20`), builds and runs the squid gateway of the same name with `--restart unless-stopped` and its statistics on `<metrics_bind>:3144`, then starts a container on that network that must fail to reach `1.1.1.1:443` directly and must fetch `https://pypi.org/simple/pip/` through the gateway; a running gateway built from the same script and domains is kept (see [The cache gateway](#the-cache-gateway)) |
+| 缓存网关（任务容器） (`ssh` executors) | With `gateway`: creates the internal Docker network `metacodes-gateway` (a free `/20`), builds and runs the squid gateway of the same name with `--restart unless-stopped` and its statistics on `<metrics_bind>:3144`, then starts a container on that network that must fail to reach `1.1.1.1:443` directly and must fetch `https://pypi.org/simple/pip/` through the gateway; a running gateway built from the same script, domains and peers is kept. With peers it also writes the parent's CA, a client certificate the parent issues and the siblings' CAs into the gateway's volume, and checks that the serving port refuses a client without a certificate and that the parent answers (see [Gateways on several machines](#gateways-on-several-machines)) |
 | OpenSSL | Generates a throwaway certificate exactly as the timing relay does |
 | Linux bundle | See [the release bundle](#the-linux-release-bundle) |
 | metacodes 节点 (`ssh` executors) | Ships the bundle (below) and runs its `metacodes bench node info` by the bundle's own path; only when that node speaks the workbench's protocol is `<state_dir>/bin/metacodes` switched to it (atomically), and `~/.local/bin/metacodes` linked to that entry when the name is free. A failed check leaves the installed node in place (see [Bench nodes](#bench-nodes)) |
@@ -969,7 +969,7 @@ proposes these when its network probe finds those hosts slow or blocked:
 | `ghcr_mirror` | Before each run, ghcr.io images the selected tasks name (`FROM` lines of their Dockerfiles, `image:` of their compose files, `docker_image` in `task.toml`) that are missing locally are pulled as `<mirror>/<path>` and tagged back to their `ghcr.io/` name; other registries are left alone. A failed pull is logged and Harbor pulls from ghcr.io itself |
 | `container_mirrors` | Package mirrors and the apt cache for the runs' task containers (see [below](#package-mirrors-and-the-apt-cache-in-task-containers)) |
 | `download_cache` | `true` puts a cache on the executor in front of those mirrors: a download goes to the cache first and to the mirror only when the cache does not have it (see [The download cache](#the-download-cache)). Only with `egress` = `direct` |
-| `gateway` | `true` puts every run's task containers on an internal Docker network whose only way out is the executor's cache gateway: every download is answered from its cache when it can be and fetched once otherwise (see [The cache gateway](#the-cache-gateway)). Takes the place of `download_cache` and the apt cache for the runs that use it. Only with `egress` = `direct` |
+| `gateway` | `true` puts every run's task containers on an internal Docker network whose only way out is the executor's cache gateway: every download is answered from its cache when it can be and fetched once otherwise (see [The cache gateway](#the-cache-gateway)). Takes the place of `download_cache` and the apt cache for the runs that use it. Only with `egress` = `direct`. An object instead of `true` (`serve_port`, `parent`, `siblings`) also connects the gateway to the gateways of other executors (see [Gateways on several machines](#gateways-on-several-machines)) |
 
 `"egress": "workbench"` builds this path for each run, and only for it:
 
@@ -1245,7 +1245,9 @@ task container (main) --HTTP(S)_PROXY--> metacodes-gateway:3128 (squid)
   network's host address (its gateway IP, for example `10.231.0.1`) instead
   of `metrics_bind`; that address is in `NO_PROXY`, as are the compose
   service names of the selected tasks.
-- **What is decrypted and cached.** squid's `ssl-bump` terminates TLS only
+- **What is decrypted and cached.** squid's `ssl-bump` terminates TLS,
+  as soon as the client's `CONNECT` names the host (client-first, so each
+  decrypted request can be looked up in the caches of other gateways), only
   for these hosts and the hosts of the executor's `container_mirrors`
   (`apt` excepted): `pypi.org`, `files.pythonhosted.org`, `github.com`,
   `codeload.github.com`, `raw.githubusercontent.com`,
@@ -1316,7 +1318,64 @@ an HTTP CONNECT, which the gateway bumps or splices like any client's.
 `bytes_cached` and `bytes_fetched`, plus `cached_domains` and the CA;
 `/ca.pem` and `/bundle.pem` serve the CA and the bundle. The counters are
 kept in the volume `metacodes-gateway` with the cache (100 GB, least
-frequently used first out) and survive a restart.
+frequently used first out) and survive a restart. With peers, a miss is
+also split into `from_siblings` and `from_parent` (answered by a sibling or
+the parent rather than the origin), `for_peers` counts the requests other
+gateways sent to this one, and `peers` lists the parent, the siblings and
+whether it serves other gateways.
+
+### Gateways on several machines
+
+Executors on one LAN can share what their gateways already downloaded,
+and all of them can share a gateway that sits closer to the internet:
+
+```text
+LAN: lan-b <--HTCP "do you have this URL?" / fetch the hit--> lan-c, lan-d
+       \ nobody has it                                         /
+        --TLS + client certificate--> relay-4090 (the origin cache) --> internet
+```
+
+```json
+{"name": "relay-4090", "kind": "ssh", "host": "58.211.6.133", "gateway": {"serve_port": 3129}},
+{"name": "lan-b", "kind": "ssh", "host": "192.168.1.11", "gateway": {"parent": "relay-4090", "siblings": ["lan-c", "lan-d"]}},
+{"name": "lan-c", "kind": "ssh", "host": "192.168.1.12", "gateway": {"parent": "relay-4090", "siblings": ["lan-b", "lan-d"]}},
+{"name": "lan-d", "kind": "ssh", "host": "192.168.1.13", "gateway": {"parent": "relay-4090", "siblings": ["lan-b", "lan-c"]}}
+```
+
+- **Lookup order.** A gateway answers from its own cache first. On a miss
+  it asks every sibling over HTCP (UDP 4827, a few milliseconds) and fetches
+  a hit from that sibling; otherwise it asks its parent; otherwise the
+  origin. What it receives it keeps, so the next machine can get it from
+  this one. Hosts that are passed through (not decrypted) always go to the
+  origin directly.
+- **Siblings** list each other (each side names the other). A sibling
+  serves only what it already has (`miss_access deny`), on host port 3131
+  and UDP 4827, published on every interface and answered only for the
+  siblings' addresses (the executors' `host`). Each gateway keeps its own CA
+  and trusts the CAs of its siblings for these transfers.
+- **Parent.** `serve_port` publishes the parent's peer port on every
+  interface of its host. It speaks TLS only, with a server certificate for
+  the name `metacodes-gateway-peer` signed by the parent's CA, and accepts
+  only clients presenting a certificate from that CA. Over it a child may
+  only `GET`/`HEAD` the decrypted-and-cached domains: `CONNECT` and any
+  other host are refused, so a leaked client certificate opens nothing but
+  the cache. Children reach it at the parent executor's `host` and
+  `serve_port`; when that machine is behind NAT, the router must forward
+  the port. If the parent does not answer, a child goes to the origin
+  after a 5 second connect timeout and stops trying the parent after two
+  failures until it recovers.
+- **Setup.** Run setup on the parent first. Setup on a child asks the
+  parent (over SSH) to issue a client certificate for it, reads the CAs of
+  its siblings, and writes them into the child's gateway volume; the key
+  travels only over the SSH channels and is not logged. A sibling whose
+  gateway is not running yet is left out, and setup says so: run setup on
+  this executor again once the sibling has its gateway. A certificate is
+  issued again only when the parent's CA changed.
+- **Monitor.** The 缓存网关 block shows the parent, the siblings and how
+  many requests each answered, how many requests this gateway served to
+  others, and per domain 兄弟提供 / 上级提供. 需要重新配置 appears when the
+  running gateway's parent, siblings or serving port differ from the
+  configuration.
 
 ### Colima on Apple Silicon
 
@@ -1871,7 +1930,7 @@ answers 403.
 | Docker | Version, data directory, storage driver, containers | `docker info --format '{{json .}}'` |
 | | Images, containers, volumes, build cache: count, in use, size, reclaimable | `docker system df --format '{{json .}}'`, at most every 10 minutes; the panel says when (Docker's decimal sizes, shown in binary units) |
 | 缓存 · apt | 命中率 | The apt cache answers on `<metrics_bind>:3142`, and the last 64 MiB of its log are read with `docker exec metacodes-apt-cache tail -c … /var/log/apt-cacher-ng/apt-cacher.log`. Each `O` line is a response served to a container (a request, with its bytes), each `I` line a download from the mirror (a miss, with its bytes), each `E` line an error. Hits = requests - misses, as in apt-cacher-ng's own report; an index file fetched again to check for updates counts as a miss. The log starts when the cache container was created |
-| 缓存 · 缓存网关 | Per domain: requests, hit rate over hits and misses, hits, misses, passed-through connections, errors, bytes served from the cache and bytes downloaded; the decrypted domains | `GET http://<metrics_bind>:3144/_stats` of the executor's cache gateway. 未启用 when `gateway` is off and nothing answers there |
+| 缓存 · 缓存网关 | Per domain: requests, hit rate over hits and misses, hits, misses, misses answered by a sibling or by the parent, passed-through connections, errors, bytes served from the cache and bytes downloaded; the decrypted domains; the parent, the siblings and the requests served to other gateways | `GET http://<metrics_bind>:3144/_stats` of the executor's cache gateway. 未启用 when `gateway` is off and nothing answers there |
 | 缓存 · 下载缓存 | Per kind: requests, hit rate, misses, stale answers, errors, bytes served from the cache and bytes downloaded; files and size on disk | `GET http://<metrics_bind>:3143/_stats` of the executor's download cache. 未启用 when nothing answers there |
 | 缓存 · 镜像 | 命中率, pulls, builds, failures and their time; trials 排队 / 准备中 / 已就绪等待 / 准备失败等待 | Docker's local image store is the image cache: a task's image is pulled or built only when it is missing. Read from the newest 2000 `<jobs>/<job>/.bench-lifecycle/<trial>.json` records on the machine: an image already present is a hit, one pulled or built a miss, and a pull or build that several trials waited on (`shared` on all but the trial that ran it) counts once. A trial counts only while its job's Harbor is alive (`<state_dir>/runs/<job>/harbor.pid` without `harbor.exit`; for the local executor, a job without a final result written to in the last day): 准备中 while its preparation is running, whether it still waits or already holds its slot (the first wave of a run); otherwise, while it waits for a slot, 已就绪等待 after a preparation that left every image in place, 准备失败等待 after one that did not, and 排队 before any. The local executor leaves out the jobs whose run spec (`<jobs>/.bench-runs/<job>.spec`) names an SSH executor: their records are copied into the workbench's jobs directory, but their images were pulled on that executor |
 
