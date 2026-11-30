@@ -264,5 +264,73 @@ class RepositoryTest(unittest.TestCase):
         self.assertIn(ci_scope.TTY_BINARY, files)
 
 
+    def test_every_inline_binary_root_is_in_the_tree_and_holds_tests(self) -> None:
+        layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None))
+        files, read = ci_scope.tree_sources(ROOT, None)
+        graph = ci_scope.suite_graph(files, read, layout)
+        self.assertEqual({module.package for module in graph.inline}, {package for package, _ in ci_scope.inline_roots(layout)})
+        for module in graph.inline:
+            with self.subTest(package=module.package):
+                self.assertGreater(sum(module.tests.get(path, 0) for path in module.binary), 0)
+
+
+class InlineModuleTest(unittest.TestCase):
+    def test_a_range_bound_keeps_its_import_alias(self) -> None:
+        source = 'const helper = @import("helper.zig");\ntest { const s = "abc"; _ = s[0..helper.end()]; _ = 1.5e+3; }\n'
+        self.assertIn(zig_closure.Ref("helper.zig", ("end",)), zig_closure.parse(source).uses)
+        self.assertEqual([kind for kind, text in zig_closure.tokenize("0..9 1.5 0x1f") if kind == "number"],
+                         ["number", "number", "number", "number"])
+
+    def test_the_files_a_root_s_test_block_always_analyses(self) -> None:
+        files = {
+            "m/root.zig": ('pub const ns = struct { pub const a = @import("a.zig"); };\n'
+                           'pub const b = @import("b.zig");\npub const lazy = struct { pub const c = @import("c.zig"); };\n'
+                           'fn later() void { _ = @import("d.zig"); }\n'
+                           'test { std.testing.refAllDecls(@This()); std.testing.refAllDecls(ns); _ = &@import("e.zig"); }\n'),
+            **{f"m/{name}.zig": 'test "x" {}\n' for name in "abcde"},
+        }
+        graph = zig_closure.Graph({path: path for path in files}, files.__getitem__, ROOTS)
+        self.assertEqual(graph.eager_files("m/root.zig"), {"m/a.zig", "m/b.zig", "m/e.zig"})
+
+    def test_only_a_test_block_that_always_runs_its_references_counts(self) -> None:
+        names = {name: 'test "x" {}\n' for name in "abcdefg"}
+        for root, eager in (
+            ('pub const a = @import("a.zig");\nconst sample = a;\n'
+             'test { std.testing.refAllDecls(@TypeOf(sample)); }\n', set()),
+            ('const builtin = @import("builtin");\n'
+             'test { if (builtin.os.tag == .linux) { _ = @import("b.zig"); } }\n', set()),
+            ('const builtin = @import("builtin");\n'
+             'test { if (builtin.os.tag == .linux) _ = @import("b.zig"); }\n', set()),
+            ('test { _ = @import("c.zig"); if (true) return error.SkipZigTest; }\n', set()),
+            ('test { comptime { _ = @import("d.zig"); } }\n', set()),
+            ('const hidden = @import("e.zig");\npub const shown = @import("f.zig");\n'
+             'test { std.testing.refAllDecls(@This()); }\n', {"m/f.zig"}),
+            ('pub const ns = struct { pub const g = @import("g.zig"); };\n'
+             'test "all" { std.testing.refAllDecls(ns); _ = &@import("a.zig"); }\n', {"m/g.zig", "m/a.zig"}),
+            ('pub const Box = struct { test { _ = @import("b.zig"); } };\n', set()),
+        ):
+            files = {"m/root.zig": root, **{f"m/{name}.zig": text for name, text in names.items()}}
+            graph = zig_closure.Graph({path: path for path in files}, files.__getitem__, ROOTS)
+            with self.subTest(root=root):
+                self.assertEqual(graph.eager_files("m/root.zig"), eager)
+
+    def test_an_alias_declared_after_its_use_is_still_a_dependency(self) -> None:
+        files = {"m/root.zig": 'test { _ = helper.end(); }\nconst helper = @import("helper.zig");\n',
+                 "m/helper.zig": "pub fn end() usize { return 1; }\n"}
+        graph = zig_closure.Graph({path: path for path in files}, files.__getitem__, ROOTS)
+        found = graph.closure("m/root.zig")
+        self.assertIn("m/helper.zig", found.files)
+        self.assertEqual(found.unknown, ())
+        self.assertEqual(graph.module_files("m/root.zig"), {"m/root.zig", "m/helper.zig"})
+
+    def test_tests_and_the_files_a_module_root_reaches_by_relative_imports(self) -> None:
+        files = dict(FIXTURE)
+        files["m/a.zig"] = 'pub fn run() void {}\ntest "a" {}\ntest {}\nconst s = "test";\n'
+        graph = zig_closure.Graph({path: path for path in files}, files.__getitem__, ROOTS)
+        self.assertEqual((graph.tests("m/a.zig"), graph.tests("m/b.zig"), graph.tests("data/table.json")), (2, 0, 0))
+        self.assertEqual(graph.module_files("m/root.zig"),
+                         {"m/root.zig", "m/a.zig", "m/b.zig", "m/c.zig", "m/c_inner.zig", "m/d.zig"})
+
+
 if __name__ == "__main__":
     unittest.main()

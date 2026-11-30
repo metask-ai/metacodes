@@ -222,6 +222,45 @@ test files and TTY cases each commit would run, and `--without-closures`
 reports the same without this narrowing. `--tty-coverage <rev>` replays
 every commit with the map at `<rev>`, whatever its age.
 
+### Inline tests by file
+
+The same closures narrow the inline tests inside the `test:<package>` steps
+of a `packages` scope. Every affected package with an inline test binary
+(the lower packages, rooted at `packages/<package>/src/root.zig`, and
+`cli`, rooted at `apps/cli/src/main.zig`) runs only the tests of its files
+whose closure reaches a changed file or is incomplete, and of the files a
+changed file's own closure reaches, since Zig finds a file's tests only when
+it analyses the file and a change can be the first code to reach it (a new
+`_ = @import`, or a first call into a function that imports it). Files the
+root's test blocks always analyse are exempt from that second rule: a
+top-level test block of the root counts only when every statement in it is
+`_ = @import("<file>.zig");` or `std.testing.refAllDecls(<namespace>);`,
+with `@This()` or a namespace the root declares, and then exempts the files
+those lines import and the namespaces' `pub` re-exports of a file. A file
+with tests in a nested container, and every file once the root itself
+changed, stays subject to it. A change to
+`packages/coding/src/core/agent_loop.zig` runs the tests of the files that
+import it, directly or through a re-export such as
+`@import("metacodes-internal").core.agent_loop`, and no others. A changed
+module root is in the closure of every file that resolves an import through
+it, so a retargeted re-export selects them too; a changed package root
+(`packages/<package>/src/root.zig`) still runs every inline test. The scope job writes the
+files' test namespaces (the path below the root's directory without `.zig`,
+`core/agent_loop.zig` is `core.agent_loop`, which is how Zig names their
+tests) as `test_selection=<package>=<namespace>,... ...`; a package whose
+every tested file is selected has no group. The legs pass it to `zig build`
+as `METACODES_TEST_SELECTION`, `build.zig` gives each package's group only
+to that package's inline binary as `METACODES_TEST_NAMESPACES`, and
+`scripts/recording_test_runner.zig` runs only the tests whose names start
+with one of them. The step's other binaries (the platform, provider and MCP
+roots, `apps/cli/tests`, the picker) run as before. A changed path that is
+neither Zig nor read by a Zig source (a C source, a README) runs every
+inline test, and so does a scope that runs `test:units`. `zig build
+test:affected` sets the same variable. Over the 100 merges up to
+`327dd775`, `ci_scope.py replay --tests` selects 45443 of the 60135 inline
+tests the 31 `packages`-scope merges ran (`--without-closures`), and 13371
+of 20193 for the 19 that changed only `cli`.
+
 ### Running the selection
 
 The legs keep their names and report success for a step they skip: the

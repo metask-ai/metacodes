@@ -20,6 +20,7 @@ var stdout_writer: std.Io.File.Writer = undefined;
 var test_ids: test_id_record.Record = undefined;
 var test_ids_buffer: [4096]u8 = undefined;
 var recording = false;
+var selected_tests: []const std.builtin.TestFn = &.{};
 var picker_trace: ?std.Io.File.Writer = null;
 var trace_buffer: [1024]u8 = undefined;
 
@@ -63,6 +64,7 @@ pub fn main(init: std.process.Init.Minimal) void {
             std.debug.panic("unrecognized command line argument: {s}", .{arg});
         }
     }
+    selected_tests = selectTests(init.environ);
     if (listen) openPickerTrace(init.environ, args[0]) catch |err|
         std.debug.panic("cannot open picker trace: {t}", .{err});
     if (dir_path) |path| {
@@ -75,6 +77,27 @@ pub fn main(init: std.process.Init.Minimal) void {
     } else {
         mainTerminal(init);
     }
+}
+
+fn selectTests(environ: std.process.Environ) []const std.builtin.TestFn {
+    const allocator = std.heap.page_allocator;
+    const namespaces = environ.getAlloc(allocator, "METACODES_TEST_NAMESPACES") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return builtin.test_functions,
+        else => std.debug.panic("cannot read METACODES_TEST_NAMESPACES: {t}", .{err}),
+    };
+    var chosen: std.ArrayList(std.builtin.TestFn) = .empty;
+    for (builtin.test_functions) |test_fn| {
+        if (inNamespaces(namespaces, test_fn.name)) chosen.append(allocator, test_fn) catch @panic("OOM");
+    }
+    return chosen.items;
+}
+
+fn inNamespaces(namespaces: []const u8, name: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, namespaces, ',');
+    while (it.next()) |namespace| {
+        if (name.len > namespace.len and std.mem.startsWith(u8, name, namespace) and name[namespace.len] == '.') return true;
+    }
+    return false;
 }
 
 const Outcome = struct {
@@ -132,7 +155,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
             .query_test_metadata => {
                 try trace("sending metadata", "");
                 const allocator = std.heap.page_allocator;
-                const test_fns = builtin.test_functions;
+                const test_fns = selected_tests;
                 var string_bytes: std.ArrayList(u8) = .empty;
                 defer string_bytes.deinit(allocator);
                 try string_bytes.append(allocator, 0);
@@ -155,7 +178,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
             .run_test => {
                 try trace("reading test index", "");
                 const index = try server.receiveBody_u32();
-                const test_fn = builtin.test_functions[index];
+                const test_fn = selected_tests[index];
                 try trace("sending test_started", test_fn.name);
                 try server.serveStringMessage(.test_started, &.{});
                 try trace("started", test_fn.name);
@@ -186,7 +209,7 @@ fn mainTerminal(init: std.process.Init.Minimal) void {
     var failed: usize = 0;
     var leaked: usize = 0;
     var logged_errors: usize = 0;
-    for (builtin.test_functions) |test_fn| {
+    for (selected_tests) |test_fn| {
         testing.log_level = .warn;
         const outcome = runTest(init, test_fn);
         logged_errors += log_err_count;
