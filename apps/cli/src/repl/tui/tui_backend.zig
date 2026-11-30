@@ -33,6 +33,7 @@ const pfs = @import("metacodes-internal").platform.fs;
 const sync = @import("metacodes-internal").platform.sync;
 const platform_term = @import("metacodes-internal").platform.terminal;
 const render_region = @import("render_region.zig");
+const resize_wake = @import("resize_wake.zig");
 const ui_backend = @import("metacodes-internal").core.protocol.ui_backend;
 const ui_event = @import("metacodes-internal").core.protocol.ui_event;
 const msg_queue = @import("../msg_queue.zig");
@@ -709,8 +710,17 @@ pub const TuiBackend = struct {
             _ = input.reconcileAfterResume(fd);
             _ = input.adoptLateKeyboardAnswer(fd);
             // ESC 待决时用短超时(40ms)→ 孤立 ESC 快速兑现为中断;否则常规 100ms tick。
-            const timeout_ms: i32 = if (parser.pendingEsc()) 40 else 100;
-            const rc = platform_term.waitReadable(fd, timeout_ms); // 可移植 poll
+            const timeout_ms: i32 = if (parser.pendingEsc()) 40 else self.region.resizeWaitMs(100);
+            const rc: i32 = switch (resize_wake.wait(fd, timeout_ms)) {
+                .resized => {
+                    _ = resize_wake.take();
+                    self.region.followResize();
+                    continue;
+                },
+                .input => 1,
+                .timeout => 0,
+                .interrupted => -1,
+            };
             // 一个周期没有输入 = 输入静默过:此后的 Ctrl+O 不再算上一串的连发(Ctrl+O 去抖)。
             if (rc == 0) self.region.noteInputIdle();
             if (rc <= 0) {

@@ -9,6 +9,7 @@
         "build.zig.zon",
         "src",
         "apps",
+        "bench",
         "packages",
         "vendor",
         "lib",

@@ -70,7 +70,7 @@ renderInput/GenFrame = 把现 renderFrameInner/drawGenRegion 的**纯计算行�
 - 各事件源在自己线程 `renderer.applyEvent(in, ev)`:锁内 dispatch→据 Effect erase+draw。
 - 工具进度立即重画(当时的设计:Effect.immediate → 同锁内同步执行)。**#328 起**:Effect.immediate 删除(声明后从未被读),dispatch 仍在事件线程锁内同步改 UiState,只有绘制经合并窗口调度(§9);生成期多一个事件源——合并窗口的定时线程(会话级,惰性启动,deinit join)。
 - 跨线程裸读收口:usage/mode→快照进 UiState.footer(发 .usage 事件);agent_jobs/tasks→render 经 RenderInputs 只读借用(调用方先持 registry 锁 snapshotJobs)。
-- SIGWINCH handler 仍只 atomic-store flag,poll 超时观察→发 .resize。
+- SIGWINCH handler 存 flag,另往自唤醒管道写一个字节(`tui/resize_wake.zig`);读键循环和生成期 watcher 同时 poll 终端和管道,resize 一到就醒(#950)。
 - 5 事件源:主线程 readLineRaw / 主线程 agent_loop / watcher 线程 / tool 执行线程 / 后台 subagent。
 
 ## §4 分阶段落地(增量,每阶段编译+测试绿,新旧并存)
@@ -197,7 +197,7 @@ renderInput/GenFrame = 把现 renderFrameInner/drawGenRegion 的**纯计算行�
 ### 9.2 竞态
 
 - **shutdown**:leaveGenerating 先把攒下的写出(区擦掉不重画),再回 idle、重置调度器;定时线程醒来无事可做。region deinit 停线程并 join。
-- **resize**:每一帧开头 `observeResize`;待画帧到点时按终端当时的尺寸量,续接点作废/封口逻辑与以前同一处。
+- **resize**:每一帧开头 `observeResize`;待画帧到点时按终端当时的尺寸量,续接点作废/封口逻辑与以前同一处。宽度变了,这一帧只擦区、照常写文本,区等尺寸 300 ms 不变后再画(#950,见 TUI_VIEWPORT_OWNERSHIP 不变式 7)。
 - **spinner tick**:就是普通请求;tick 与其它请求同窗口时合成一帧(spinner 帧号照样每 tick 前进)。
 - **overlay/对话框**:enterExclusiveOverlay 先写出攒着的文本再擦区,overlay 期间持锁,定时线程等锁。
 - **借用**:生成期输入框不再借用草稿(TuiBackend 的 `draft`)的缓冲(下一个键会重分配它,而区可能先被别的线程画),改为 region 自有副本 `gen_editor`。

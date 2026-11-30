@@ -20,8 +20,10 @@ matching lines. Supply the resulting paths when delegating to the read-only
 Explore or Plan agent. Use Edit and Write for file changes. CodeMap outlines a source file or glob,
 and FindSymbol locates named definitions across files. Both use the project's
 language server. Built-in tools send their schemas from the first request and
-keep the tool list fixed for the session; only MCP tools are loaded through
-`ToolSearch`, which stays in the list even before an MCP server connects. Read also
+keep the tool list fixed for the session. MCP tools connected at startup do too
+when there are at most 30 of them; otherwise, and for servers that connect later,
+the model fetches a tool's schema with `ToolSearch` and calls it through
+`CallTool`. Both stay in the list even before an MCP server connects. Read also
 accepts `outline=true` for one file. For captured output, page with ReadArtifact
 using the returned artifact ID and next offset. Embedded hosts can opt in to
 Bash for workspace searches. The minimal profile provides Read.
@@ -131,7 +133,7 @@ launches Harbor trials. Its command, JSON output, HTTP launch contract
 `bench prepare`, `bench pull`, `bench monitor` (and `GET /api/monitor`,
 `POST /api/monitor/mirrors`) and
 the `bench db` evaluation-database commands are documented in
-[Bench workbench](BENCH_WORKBENCH.md). This adds a CLI surface;
+[Bench workbench](../bench/BENCH_WORKBENCH.md). This adds a CLI surface;
 AgentCore ABI and SDK layouts are unchanged.
 
 ### Metask device OAuth and gateway
@@ -234,7 +236,7 @@ normative model; the entry points are:
 | `metacodes providers probe <id>` / `probe --base-url <url> --protocol <wire> [--auth …] [--key-env <VAR> \| --api-key-stdin]` | list the models the endpoint serves (the `data` array, an enriched `models` map, or Gemini's `models` array); a key, when there is one, is sent as the provider's requests send it, and no redirect is followed; nothing is stored; exit 1 when no listing answered |
 | `metacodes providers list` | the defined providers: channels, models, where each one's key comes from (names and paths, never a value), disabled ones marked |
 | `metacodes providers remove <id>` | remove a defined provider whole: `custom_providers.<id>`, `providers.<id>` and a `global_selection` that resolved to it in one write, then `keys/<id>.json` and `oauth/<id>.json` (not revoked); a built-in id exits 2. `/providers remove <id>` does the same for a defined provider |
-| `~/.metacodes/config.json` | `schema_version`, `config_revision`, `providers` (with per-provider `credentials` by environment-variable reference), `custom_providers`, `provider_catalogs`, `aliases`, `global_selection`, `presets`, `directory_presets` and `global_default` (#489), `recent_operation_ids`; written atomically, other keys preserved. The same file declares MCP servers under `"mcpServers"` (Claude Code's schema; the legacy `"mcp_servers":[{"name":"<id>","command":[...]}]` array still works), and Claude Code's `~/.claude.json` / `.mcp.json` and Codex's `config.toml` servers are read too — see [Skills and MCP servers](SKILLS_AND_MCP.md). Each connected server's tools register as deferred `mcp__<id>__<tool>` (listed under the prompt's `# Deferred tools`, activated with `ToolSearch select:mcp__<id>__<tool>`), `/mcp` shows every configured server and why any failed, and `ListMcpResourcesTool` fails with `capability_unsupported` when nothing is |
+| `~/.metacodes/config.json` | `schema_version`, `config_revision`, `providers` (with per-provider `credentials` by environment-variable reference), `custom_providers`, `provider_catalogs`, `aliases`, `global_selection`, `presets`, `directory_presets` and `global_default` (#489), `recent_operation_ids`; written atomically, other keys preserved. The same file declares MCP servers under `"mcpServers"` (Claude Code's schema; the legacy `"mcp_servers":[{"name":"<id>","command":[...]}]` array still works), and Claude Code's `~/.claude.json` / `.mcp.json` and Codex's `config.toml` servers are read too — see [Skills and MCP servers](SKILLS_AND_MCP.md). Each connected server's tools register as `mcp__<id>__<tool>`: sent from the first request when startup connects at most 30 MCP tools, otherwise deferred (listed under the prompt's `# Deferred tools`, fetched with `ToolSearch select:mcp__<id>__<tool>` and called through `CallTool`), `/mcp` shows every configured server and why any failed, and `ListMcpResourcesTool` fails with `capability_unsupported` when nothing is |
 | `<session_dir>/runtime-selection.json` | `session_selection`; a session-scoped choice never reaches `config.json` |
 | `packages/ai/src/provider/control_plane.zig` | `model.list`, `model.describe`, `selection.validate`, `selection.resolve`, `selection.commit`, `quote.estimate`, replayable event journal |
 

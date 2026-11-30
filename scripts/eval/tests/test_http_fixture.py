@@ -11,13 +11,13 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
-from scripts.eval.harbor import download_cache
-from scripts.eval.harbor.bench import data
-from scripts.eval.harbor.bench.runner import RunManager
-from scripts.eval.harbor.bench.workbench import Workbench
-from scripts.eval.harbor.viewer import server as viewer_server
+from bench.harbor import download_cache
+from bench.harbor.bench import data
+from bench.harbor.bench.runner import RunManager
+from bench.harbor.bench.workbench import Workbench
+from bench.harbor.viewer import server as viewer_server
 from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer, DEFAULT_ACCEPT_TIMEOUT
-from scripts.eval.tests.test_bench_setup import release_fixture
+from bench.tests.test_bench_setup import release_fixture
 
 
 class _OkHandler(BaseHTTPRequestHandler):
@@ -110,7 +110,7 @@ class BoundedHttpFixtureTest(unittest.TestCase):
         self.assertGreater(cache.server.socket.gettimeout(), 0)
 
     def test_stop_listening_joins_accept_thread_before_closing_fd(self):
-        from scripts.eval.harbor.bench.egress import stop_listening
+        from bench.harbor.bench.egress import stop_listening
 
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))

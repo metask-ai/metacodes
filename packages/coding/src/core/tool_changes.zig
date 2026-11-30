@@ -167,7 +167,7 @@ fn hostMessage(allocator: std.mem.Allocator, text: []const u8) !msg.Message {
 }
 
 const PROMPT_WITH_ONE =
-    "# Deferred tools\nThe tools below are available but their parameter schemas are not loaded yet, so you cannot call them directly. To use one, first call ToolSearch with `select:<name>` (or keywords) to fetch its schema; after that it is callable like any other tool.\n\n- FindSymbol — find a symbol\n- mcp__a__one — first\n\n# After\n";
+    "# Deferred tools\nThe tools below are available but are not in your tools list. To use one, first call ToolSearch with `select:<name>` (or keywords) to fetch its schema, then call it through CallTool with its exact name and its arguments.\n\n- FindSymbol — find a symbol\n- mcp__a__one — first\n\n# After\n";
 
 test "a tool the prompt already lists is not told again; a new one is, with its summary" {
     const a = testing.allocator;

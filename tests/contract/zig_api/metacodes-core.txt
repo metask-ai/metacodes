@@ -380,7 +380,7 @@ metacodes-core.agent_loop.Options.model_tiers: ?*const @import("model_tiers.zig"
 metacodes-core.agent_loop.Options.model_override: ?[]const u8 = null
 metacodes-core.agent_loop.Options.model_switch_compact: ?ModelSwitchCompact = null
 metacodes-core.agent_loop.Options.skills_set: ?*const @import("skill.zig").SkillSet = null
-metacodes-core.agent_loop.Options.activated_tools: ?*const std.StringHashMap(void) = null
+metacodes-core.agent_loop.Options.hide_deferred_tools: bool = false
 metacodes-core.agent_loop.Options.execution_policy: ?tools_mod.ToolExecutionPolicy = null
 metacodes-core.agent_loop.Options.tool_observer: ?tools_mod.ToolObservationSink = null
 metacodes-core.agent_loop.Options.project_rule_gate: ?tools_mod.ProjectRuleGate = null
@@ -9446,13 +9446,11 @@ metacodes-core.tools.HostRunIdentity = metacodes-core.agent_session.HostRunIdent
 metacodes-core.tools.HostServices: struct
 metacodes-core.tools.HostServices.ctx: *anyopaque
 metacodes-core.tools.HostServices.activateSkillFn: ?*const fn (ctx: *anyopaque, skill_name: []const u8, allowed: []const []const u8, disallowed: []const []const u8) anyerror!void = null
-metacodes-core.tools.HostServices.activateToolFn: ?*const fn (ctx: *anyopaque, tool_name: []const u8) anyerror!void = null
 metacodes-core.tools.HostServices.worktreePushFn: ?*const fn (ctx: *anyopaque, wt_path: []const u8, original_cwd: []const u8) anyerror!void = null
 metacodes-core.tools.HostServices.worktreePopFn: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!?@import("worktree.zig").WorktreeEntry = null
 metacodes-core.tools.HostServices.workingRootFn: ?*const fn (ctx: *anyopaque) []const u8 = null
 metacodes-core.tools.HostServices.Error: const = error{HostCapabilityUnavailable}
 metacodes-core.tools.HostServices.activateSkill: fn activateSkill(self: HostServices, skill_name: []const u8, allowed: []const []const u8, disallowed: []const []const u8) anyerror!void
-metacodes-core.tools.HostServices.activateTool: fn activateTool(self: HostServices, tool_name: []const u8) anyerror!void
 metacodes-core.tools.HostServices.worktreePush: fn worktreePush(self: HostServices, wt_path: []const u8, original_cwd: []const u8) anyerror!void
 metacodes-core.tools.HostServices.worktreePop: fn worktreePop(self: HostServices, allocator: std.mem.Allocator) anyerror!?@import("worktree.zig").WorktreeEntry
 metacodes-core.tools.HostServices.canSwitchWorktree: fn canSwitchWorktree(self: HostServices) bool
@@ -9719,7 +9717,6 @@ metacodes-core.tools.ToolEntry.input_schema: json.InputSchema
 metacodes-core.tools.ToolEntry.execute: ToolExecutor
 metacodes-core.tools.ToolEntry.replay: ReplayDeclaration = .never
 metacodes-core.tools.ToolEntry.result_production: ResultProduction = .bounded_inline
-metacodes-core.tools.ToolEntry.deferred: bool = false
 metacodes-core.tools.ToolEntry.display_name: ?[]const u8 = null
 metacodes-core.tools.ToolEntry.swarm_gated: bool = false
 metacodes-core.tools.ToolEntry.tinykg_gated: bool = false
@@ -9727,7 +9724,7 @@ metacodes-core.tools.ToolEntry.preview_feature: ?@import("preview.zig").Feature 
 metacodes-core.tools.ToolEntry.runtime_dependency: ?RuntimeDependency = null
 metacodes-core.tools.ToolEntry.run: fn run(self: *const ToolEntry, ctx: *const ToolContext, args: []const u8) anyerror!ToolResultBody
 metacodes-core.tools.ToolEntry.previewAllowed: fn previewAllowed(self: *const ToolEntry, features: @import("preview.zig").Features) bool
-metacodes-core.tools.registry: const []const ToolEntry = <43640 bytes, sha256 2a223aaa7824>
+metacodes-core.tools.registry: const []const ToolEntry = <44316 bytes, sha256 412ed59b166f>
 metacodes-core.tools.displayName: fn displayName(name: []const u8) []const u8
 metacodes-core.tools.builtinCategory: fn builtinCategory(name: []const u8) ?permission_category.ToolCategory
 metacodes-core.tools.getTool: fn getTool(name: []const u8) ?*const ToolEntry
@@ -9934,12 +9931,15 @@ metacodes-core.tools_dynamic.DynToolEntry.retired: std.atomic.Value(bool) = .ini
 metacodes-core.tools_dynamic.DynToolEntry.isLive: fn isLive(self: *const DynToolEntry) bool
 metacodes-core.tools_dynamic.DynToolEntry.definition: fn definition(self: *const DynToolEntry) json.ToolDefinition
 metacodes-core.tools_dynamic.DynToolEntry.execute: fn execute( self: *const DynToolEntry, ctx: *const ToolContext, args: []const u8, ) anyerror!ToolResultBody
+metacodes-core.tools_dynamic.RESIDENT_MCP_TOOL_LIMIT: const usize = 30
 metacodes-core.tools_dynamic.DynRegistry: struct
 metacodes-core.tools_dynamic.DynRegistry.allocator: std.mem.Allocator
 metacodes-core.tools_dynamic.DynRegistry.mutex: sync.Mutex = .{}
 metacodes-core.tools_dynamic.DynRegistry.entries: std.ArrayList(*DynToolEntry)
+metacodes-core.tools_dynamic.DynRegistry.resident_mcp: std.StringHashMapUnmanaged(void) = .empty
 metacodes-core.tools_dynamic.DynRegistry.init: fn init(allocator: std.mem.Allocator) DynRegistry
 metacodes-core.tools_dynamic.DynRegistry.deinit: fn deinit(self: *DynRegistry) void
+metacodes-core.tools_dynamic.DynRegistry.makeMcpResident: fn makeMcpResident(self: *DynRegistry, limit: usize) !void
 metacodes-core.tools_dynamic.DynRegistry.len: fn len(self: *const DynRegistry) usize
 metacodes-core.tools_dynamic.DynRegistry.entryAt: fn entryAt(self: *const DynRegistry, index: usize) ?*const DynToolEntry
 metacodes-core.tools_dynamic.DynRegistry.rollbackTo: fn rollbackTo(self: *DynRegistry, checkpoint: usize) void
@@ -10619,7 +10619,7 @@ metacodes-core.skills_runtime.model_tool.buildDescriptionWithListing: fn buildDe
 metacodes-core.skills_runtime.model_tool.LISTING_MAX_DESCRIPTION_BYTES: const usize = 1536
 metacodes-core.skills_runtime.model_tool.listingDescription: fn listingDescription(arena: std.mem.Allocator, description: []const u8, when_to_use: []const u8) ![]const u8
 metacodes-core.skills_runtime.model_tool.truncateUtf8: fn truncateUtf8(arena: std.mem.Allocator, text: []const u8, max_bytes: usize) ![]const u8
-metacodes-core.skills_runtime.model_tool.formatResult: fn formatResult( allocator: std.mem.Allocator, display_name: []const u8, body: []const u8, forked: bool, ) ![]u8
+metacodes-core.skills_runtime.model_tool.formatResult: fn formatResult( allocator: std.mem.Allocator, skill: *const definition.Skill, body: []const u8, forked: bool, ) ![]u8
 metacodes-core.skills_sealed_protocol: file
 metacodes-core.skills_sealed_protocol.PROTOCOL_ID: const = "metask.sealed-skill/v1"
 metacodes-core.skills_sealed_protocol.REVISION: const = "2026-10-15"

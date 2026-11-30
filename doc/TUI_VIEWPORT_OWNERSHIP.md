@@ -85,7 +85,9 @@ draw) and `renderFrameInner` (climb + ED 0 + draw) are framed the same way.
 Without the region on screen, `emitToScroll` is a plain append. Code
 exceptions as of this record: `endScrollLine` erases, writes its newline and
 redraws as three writes rather than one frame; `leaveGenerating` and
-`enterExclusiveOverlay` erase without a redraw because the region is leaving.
+`enterExclusiveOverlay` erase without a redraw because the region is leaving;
+a frame that sees the width change erases the region and leaves it off the
+screen until the resize settles (invariant 7).
 
 **3. The half-line continuation is snapshotted when the region is drawn, and
 the erase restores the snapshot.** `drawGenRegion` copies the live
@@ -132,6 +134,24 @@ that `sealResizedLine` writes after the erase. `resetScreen` drops the
 continuation for the same reason: the text it pointed at left the screen with
 ED 2.
 
+**7. A run of resizes is one resize.** A terminal that re-wraps keeps a full
+screen anchored at its bottom, and rows the region cleared with ED 0 count as
+content (Terminal.app, tmux). Narrowed by two columns or more between two
+frames, each rule takes two rows; the climb reaches the re-wrapped top
+correctly, but the new frame is two rows shorter and starts there, so it ends
+two rows higher. Every such redraw raised the region two rows, and once it
+reached the top of the screen the climb stopped at the first row and the old
+rows stayed in the scrollback (#950). So when a frame sees the width change
+(`observeSize`), it erases the region and draws nothing; the region stays
+off the screen until the size has not changed for `resize_settle_ms`
+(300 ms: tmux hands a pane at most one resize per 250 ms). Text keeps
+flowing meanwhile. The SIGWINCH handler also writes a byte to a self-pipe
+(`tui/resize_wake.zig`) that the input read loop and the generation watcher
+poll together with the terminal, so the erase follows the first resize of a
+drag, while the rules still fit on one row, instead of a poll period later.
+A single jump of two columns or more still raises the region once. A resize
+that keeps the width redraws at once.
+
 ### Forbidden
 
 | Operation | Why |
@@ -140,7 +160,7 @@ ED 2.
 | ED 2 / ED 1 outside `resetScreen` | Erases conversation the Renderer does not own; any later erase climbs from a cursor that is not where the anchor says. |
 | DECSC/DECRC, SCO `CSI s`/`CSI u` | A saved position is absolute and does not follow the frame's own scrolling; Warp does not restore DECRC. |
 | Printing while the region is drawn | The text lands inside the region; the next erase climbs from the wrong row and the region's rows enter the scrollback. |
-| Erasing the generating region without drawing it again | The region disappears until the next tick, and the snapshot no longer describes what is on the screen. |
+| Erasing the generating region without drawing it again | The region disappears until the next tick, and the snapshot no longer describes what is on the screen. The one exception is a resize that has not settled (invariant 7). |
 | Restoring the half-line from the live flags | They can change between a draw and its erase (invariant 3). |
 | A direct terminal write from outside the Renderer | No mutex, no frame: it interleaves with another thread's frame and leaves `prev_rows` / `anchor` describing a screen that is gone. |
 
@@ -193,7 +213,8 @@ A change under `apps/cli/src/repl/` that writes to the terminal:
 5. If it prints text, does it update the continuation (`updatePendingTail`),
    and does a draw that follows snapshot it?
 6. If it can run after a resize, does it call `observeResize` before relying
-   on the cursor position?
+   on the cursor position, and does a draw it makes wait while a resize
+   settles?
 7. If it writes the terminal directly, is it outside the region's lifetime
    (alternate screen, before the first read, between reads, inside an
    exclusive overlay, mode or title sequences), and is its function listed in
@@ -230,8 +251,14 @@ Behaviour tests:
   "a screen reset during generation erases the region, then ED2, and drops
   the half line", "a screen reset at the input box erases it like clear, then
   ED2".
+- `apps/cli/src/repl/tui/resize_wake.zig`: a resize delivered to a thread
+  that is not waiting wakes the wait well within 200 ms.
+- `apps/cli/tests/component/resize_settle_test.zig` (vterm): a drag that
+  narrows two columns between frames, at the input box and during a
+  streaming reply.
 - `tests/tty/cases/` (the real binary on a virtual screen):
-  `test_shrink_jitter.py`, `test_wrap_resize.py`, `test_screen_resize.py`,
+  `test_shrink_jitter.py`, `test_wrap_resize.py` (T50: a drag), `test_screen_resize.py`,
+  `test_redraw_coalesce.py` (a drag during a burst),
   `test_command_results.py` (`/clear`), `test_prompt_keys.py` and
   `test_generating.py` (Ctrl+L at the prompt and during a reply: one frame,
   never ED 3).

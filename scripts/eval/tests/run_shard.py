@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run one shard of the evaluation suite: `run_shard.py K/N [-v]`.
 
-`zig build test:product` runs `scripts/eval/tests` as N shards at once
+`zig build test:product` runs `scripts/eval/tests` and `bench/tests` as N shards at once
 (build.zig). One `python3 -m unittest discover -s scripts/eval/tests` used to
 run behind every smoke: the build runner runs a command that inherits the
 terminal one at a time, and that command was the longest of them. Shards with
@@ -38,7 +38,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-BENCH_MODULE_PREFIXES = ("test_bench_", "test_harbor_")
+BENCH_TESTS = ROOT / "bench" / "tests"
 # The slowest shard takes about 5 minutes on a Linux CI runner and up to about
 # 10.5 minutes on macOS. 20 minutes leaves room for the slowest runner and still
 # fails well before the job's own 45-minute timeout.
@@ -95,14 +95,14 @@ def module_name(suite) -> str:
     return mod
 
 
-def is_bench_module(name: str) -> bool:
-    return name.startswith(BENCH_MODULE_PREFIXES)
+def suite_dirs(*, bench_only: bool = False) -> list:
+    return [BENCH_TESTS] if bench_only else [HERE, BENCH_TESTS]
 
 
-def filter_modules(modules: list, *, bench_only: bool = False) -> list:
-    if not bench_only:
-        return modules
-    return [module for module in modules if is_bench_module(module_name(module))]
+def discover(*, bench_only: bool = False) -> list:
+    loader = unittest.defaultTestLoader
+    return [module for start in suite_dirs(bench_only=bench_only)
+            for module in loader.discover(str(start), top_level_dir=str(ROOT)) if module.countTestCases()]
 
 
 def module_group(suite) -> str:
@@ -132,8 +132,7 @@ def run_parallel_groups(groups: list, jobs: int, verbose: bool) -> int:
 
     def run_group(group: list) -> tuple[list[str], int, str]:
         names = [module_name(module) for module in group]
-        targets = [f"scripts.eval.tests.{name}" for name in names]
-        cmd = [sys.executable, "-m", "unittest", *(["-v"] if verbose else []), *targets]
+        cmd = [sys.executable, "-m", "unittest", *(["-v"] if verbose else []), *names]
         try:
             proc = subprocess.run(
                 cmd,
@@ -191,11 +190,11 @@ def main(argv: list[str]) -> int:
         print("usage: run_shard.py [--bench-only] (K/N | --jobs M) [-v]", file=sys.stderr)
         return 2
     # `python3 -m unittest` has the working directory, the repository root,
-    # on sys.path; the suite imports `scripts.eval`.
+    # on sys.path; the suite imports `scripts.eval` and `bench`.
     sys.path.insert(0, str(ROOT))
     from scripts import test_ids
 
-    modules = filter_modules(list(unittest.defaultTestLoader.discover(str(HERE))), bench_only=bench_only)
+    modules = discover(bench_only=bench_only)
     groups = group_modules(modules, module_group)
     if not groups:
         print("this selection matches no test modules", file=sys.stderr)
@@ -220,7 +219,7 @@ def main(argv: list[str]) -> int:
         return 1
     verbosity = 2 if verbose else 1
     arm_watchdog(SHARD_TIMEOUT_S)
-    result_class = test_ids.recording_result_class("eval", "scripts/eval/tests")
+    result_class = test_ids.recording_result_class("eval")
     result = unittest.TextTestRunner(verbosity=verbosity, resultclass=result_class).run(selected)
     return 0 if result.wasSuccessful() else 1
 

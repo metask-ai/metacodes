@@ -19,6 +19,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tty_driver import IDLE, IS_WINDOWS, READY, run, wait_for  # noqa: E402
 from asserts import TTYAssert, split_frames  # noqa: E402
 
+try:
+    from e2e_helpers import SkipTest
+except ImportError:  # pragma: no cover
+    class SkipTest(Exception):
+        pass
+
 SYNC_BEGIN = b"\x1b[?2026h"
 ANSI = re.compile(rb"\x1b\[[0-9;?>]*[A-Za-z]|\x1b[()][A-Za-z0-9]|\x1b[78=>]")
 
@@ -145,6 +151,31 @@ def test_resize_during_a_burst_leaves_one_box(bin_path):
     assert problem is None, problem
     a = TTYAssert(raw, resizes=resizes)
     a.assert_single_box()
+
+
+def test_a_drag_during_a_burst_keeps_every_line_and_leaves_one_box(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("ConPTY 把 resize 当控制台事件送达,没有 SIGWINCH 的一串拖动")
+    from slow_mock_server import SlowMockServer
+
+    turn, n = burst_turn(n_deltas=60, lines_per_delta=1, delay=0.05)
+    drag = ["resize-now:24x99", "strictsleep:0.06"] + [f"resize-now:24x{cols}" for cols in (97, 95, 93, 91, 89, 87)]
+    resizes = []
+    with SlowMockServer([turn]) as srv:
+        raw = run(bin_path, [READY, "type:go", "key:enter", wait_for("row 005 of the burst", 20)] + drag
+                  + [wait_for("row %03d of the burst" % (n - 1), 30), IDLE],
+                  term_size=(24, 100), base_url=srv.url, startup_drain=0.8, per_key_drain=0.05,
+                  resizes=resizes)
+    problem = _rows_in_order(raw, n)
+    assert problem is None, problem
+    a = TTYAssert(raw, resizes=resizes)
+    a.assert_single_box()
+    left = []
+    for cells, _ in a.final.history:
+        text = "".join(c.ch for c in cells if not c.cont).strip()
+        if (text and set(text) == {"─"}) or "esc to interrupt" in text:
+            left.append(text)
+    assert not left, f"the drag left region rows in the scrollback: {left}"
 
 
 def test_interrupt_during_a_burst_returns_the_prompt(bin_path):

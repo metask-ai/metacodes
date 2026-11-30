@@ -19,9 +19,7 @@ Scopes, narrowest first:
   release_docs outputs select protocol path/pin validation and the real
   documents-only release copy/verification steps, respectively.
 - `bench`: every changed path is documentation or a Bench platform file
-  (`scripts/eval/harbor/**`, `scripts/eval/tests/test_bench_*.py`,
-  `scripts/eval/tests/test_harbor_*.py`, `scripts/eval/bench_cli_smoke.py`,
-  `scripts/eval/bench_ui_smoke.py`, `scripts/bench_assets.zig`). Only the
+  (`bench/**`, `scripts/workbuddy_assets.zig`). Only the
   Bench/Harbor Python unit suites, lint and basic doc/version checks run;
   when Bench runtime code, embedded asset wiring or the CLI smoke changes,
   `bench_smoke=true` also builds `metacodes` and runs `bench_cli_smoke.py`
@@ -106,15 +104,11 @@ DIFF_EVENTS = ("pull_request", "merge_group", "local")
 # same manifest as build.zig, including licence files outside the doc tree.
 RELEASE_DOCS = ("README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md")
 PROTOCOL = "evals/plugin-v1/protocol.json"
-BENCH_PREFIXES = ("scripts/eval/harbor/",)
-BENCH_FILES = (
-    "scripts/bench_assets.zig",
-    "scripts/eval/bench_cli_smoke.py",
-    "scripts/eval/bench_ui_smoke.py",
-)
-BENCH_TEST_PREFIXES = ("test_bench_", "test_harbor_")
-BENCH_NO_SMOKE_PREFIXES = ("scripts/eval/harbor/viewer/static/",)
-BENCH_NO_SMOKE_FILES = ("scripts/eval/bench_ui_smoke.py",)
+BENCH_PREFIXES = ("bench/",)
+BENCH_FILES = ("scripts/workbuddy_assets.zig",)
+BENCH_TEST_PREFIX = "bench/tests/"
+BENCH_NO_SMOKE_PREFIXES = ("bench/harbor/viewer/static/",)
+BENCH_NO_SMOKE_FILES = ("bench/bench_ui_smoke.py",)
 EVAL_PREFIXES = ("scripts/eval/", "evals/")
 LAYERS = "layers.zon"
 LAYER_BASELINE = "layer_baseline.zon"
@@ -191,7 +185,8 @@ TEST_MODULES: Dict[str, Optional[str]] = {
     "metacodes-core": "src/lib.zig",
     "hl": "lib/highlight-zig/src/lib.zig",
     "code_runtime": "packages/base/src/code/runtime.zig",
-    "bench_assets": "scripts/bench_assets.zig",
+    "bench_assets": "bench/assets.zig",
+    "workbuddy_assets": "scripts/workbuddy_assets.zig",
     "toolchain": "packages/base/src/util/toolchain.zig",
     "install_root": "apps/cli/src/install_root.zig",
     "vterm_screen_parity": "tests/fixtures/vterm/screen_parity.jsonl",
@@ -223,11 +218,7 @@ def is_docs(path: str, release_sources: Sequence[str] = RELEASE_DOCS) -> bool:
 
 
 def is_bench_test(path: str) -> bool:
-    prefix = "scripts/eval/tests/"
-    if not path.startswith(prefix):
-        return False
-    name = path[len(prefix):]
-    return "/" not in name and name.startswith(BENCH_TEST_PREFIXES) and name.endswith(".py")
+    return path.startswith(BENCH_TEST_PREFIX)
 
 
 def is_bench(path: str) -> bool:
