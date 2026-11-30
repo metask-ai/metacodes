@@ -137,6 +137,9 @@ WORKFLOW_JOB = re.compile(r"^  ([A-Za-z0-9_-]+):$")
 JOB_STEPS = re.compile(r"^    steps:(?: &[A-Za-z0-9_-]+)?$")
 ANCHOR = re.compile(r"&([A-Za-z0-9_-]+)\s*$")
 STEP_CONDITION = re.compile(r"^(?:        |      - )if:(.*)$")
+MATRIX_ROW = re.compile(r"^          (- |  )([A-Za-z_][\w-]*): (.+)$")
+SCOPE_ENV = re.compile(r"^      ([A-Z_][A-Z0-9_]*): \$\{\{ needs\.scope\.outputs\.([a-z_]+) \}\}$")
+STEP_NAME = re.compile(r"^(?:      - |        )name: (.+)$")
 CONDITION_TOKEN = re.compile(r"\s*(&&|\|\||==|!=|<=|>=|[!()<>]|'[^']*'|[A-Za-z_][\w.-]*(?:\([^()]*\))?|\d+)")
 SCRIPT_TESTS = "scripts/tests/"
 TTY_TESTS = "tests/tty/"
@@ -244,7 +247,7 @@ def job_steps(lines: Sequence[str]) -> Optional[Tuple[Tuple[str, ...], List[Tupl
     return tuple(lines[:at]), [tuple(step) for step in steps]
 
 
-def condition_tokens(condition: str) -> Optional[List[str]]:
+def condition_tokens(condition: str) -> Optional[Tuple[str, ...]]:
     text = condition.strip()
     if text.startswith("${{") and text.endswith("}}"):
         text = text[3:-2]
@@ -255,10 +258,13 @@ def condition_tokens(condition: str) -> Optional[List[str]]:
             return None
         tokens.append(match.group(1))
         at = match.end()
-    return tokens
+    return tuple(tokens) or None
 
 
-def condition_on_leg(tokens: Sequence[str], leg: str) -> Optional[bool]:
+Value = Optional[object]
+
+
+def condition_value(tokens: Sequence[str], matrix: Callable[[str], Value], env: Callable[[str], Value]) -> Optional[bool]:
     position = 0
 
     def peek() -> Optional[str]:
@@ -268,6 +274,9 @@ def condition_on_leg(tokens: Sequence[str], leg: str) -> Optional[bool]:
         nonlocal position
         position += 1
         return tokens[position - 1]
+
+    def truth(value: Value) -> Optional[bool]:
+        return None if value is None else bool(value)
 
     def either() -> Optional[bool]:
         value = both()
@@ -292,6 +301,17 @@ def condition_on_leg(tokens: Sequence[str], leg: str) -> Optional[bool]:
             return None if value is None else not value
         return primary()
 
+    def operand(token: str) -> Value:
+        if token in ("&&", "||", ")", "==", "!=", "<", ">", "<=", ">=", "!"):
+            raise ValueError(f"unexpected {token!r} in condition")
+        if token.startswith("'"):
+            return token[1:-1]
+        if token.startswith("matrix."):
+            return matrix(token[len("matrix."):])
+        if token.startswith("env."):
+            return env(token[len("env."):])
+        return None
+
     def primary() -> Optional[bool]:
         token = take()
         if token == "(":
@@ -299,15 +319,13 @@ def condition_on_leg(tokens: Sequence[str], leg: str) -> Optional[bool]:
             if take() != ")":
                 raise ValueError("unbalanced condition")
             return value
-        if token in ("&&", "||", ")", "==", "!=", "<", ">", "<=", ">=", "!"):
-            raise ValueError(f"unexpected {token!r} in condition")
+        left = operand(token)
         if peek() in ("==", "!=", "<", ">", "<=", ">="):
-            take()
-            take()
-            return None
-        if token.startswith("matrix."):
-            return token == f"matrix.{leg}"
-        return None
+            relation, right = take(), operand(take())
+            if relation not in ("==", "!=") or left is None or right is None or type(left) is not type(right):
+                return None
+            return (left == right) == (relation == "==")
+        return truth(left)
 
     try:
         value = either()
@@ -316,30 +334,81 @@ def condition_on_leg(tokens: Sequence[str], leg: str) -> Optional[bool]:
     return value if position == len(tokens) else None
 
 
-def step_legs(step: Sequence[str]) -> FrozenSet[str]:
+def gate_flag(leg: Optional[str]) -> Callable[[str], Value]:
+    return lambda key: (key == leg) if key in GATE_LEGS else None
+
+
+def step_condition(step: Sequence[str]) -> Optional[Tuple[str, ...]]:
     conditions = [match.group(1) for match in map(STEP_CONDITION.match, step) if match]
-    if not conditions:
-        return frozenset(GATE_LEGS)
-    tokens = condition_tokens(conditions[0]) if len(conditions) == 1 else None
-    if not tokens:
-        return frozenset(GATE_LEGS)
-    return frozenset(leg for leg in GATE_LEGS if condition_on_leg(tokens, leg) is not False)
+    return condition_tokens(conditions[0]) if len(conditions) == 1 else None
 
 
-def gate_job_legs(before: Sequence[str], after: Sequence[str]) -> FrozenSet[str]:
+def step_legs(step: Sequence[str]) -> FrozenSet[str]:
+    tokens = step_condition(step)
+    if tokens is None:
+        return frozenset(GATE_LEGS)
+    return frozenset(leg for leg in GATE_LEGS if condition_value(tokens, gate_flag(leg), lambda name: None) is not False)
+
+
+MatrixRow = Tuple[Tuple[str, object], ...]
+
+
+def matrix_rows(header: Sequence[str]) -> Tuple[MatrixRow, ...]:
+    if "        include:" not in header:
+        return ((),)
+    rows: List[Dict[str, object]] = []
+    for line in header[list(header).index("        include:") + 1:]:
+        row = MATRIX_ROW.match(line)
+        if not row:
+            break
+        if row.group(1) == "- ":
+            rows.append({})
+        if not rows:
+            return ((),)
+        value = row.group(3).strip().strip("'\"")
+        rows[-1][row.group(2)] = {"true": True, "false": False}.get(value, value)
+    return tuple(tuple(sorted(row.items())) for row in rows) or ((),)
+
+
+def scope_env(header: Sequence[str]) -> Tuple[Tuple[str, str], ...]:
+    return tuple(match.groups() for match in map(SCOPE_ENV.match, header) if match)
+
+
+@dataclass(frozen=True)
+class StepRun:
+    name: str
+    condition: Tuple[str, ...]
+    rows: Tuple[MatrixRow, ...]
+    env: Tuple[Tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class Requirement:
+    legs: FrozenSet[str]
+    steps: Tuple[StepRun, ...] = ()
+
+
+def changed_steps(before: Sequence[str], after: Sequence[str]) -> Optional[Tuple[FrozenSet[str], List[Tuple[str, ...]]]]:
     old, new = job_steps(before), job_steps(after)
     if old is None or new is None or old[0] != new[0]:
-        return frozenset(GATE_LEGS)
+        return None
     legs: set = set()
+    added: List[Tuple[str, ...]] = []
     matcher = difflib.SequenceMatcher(a=old[1], b=new[1], autojunk=False)
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag != "equal":
             for step in old[1][i1:i2] + new[1][j1:j2]:
                 legs |= step_legs(step)
-    return frozenset(legs)
+            added.extend(new[1][j1:j2])
+    return frozenset(legs), added
 
 
-def workflow_legs(before: str, after: str) -> Optional[FrozenSet[str]]:
+def gate_job_legs(before: Sequence[str], after: Sequence[str]) -> FrozenSet[str]:
+    found = changed_steps(before, after)
+    return frozenset(GATE_LEGS) if found is None else found[0]
+
+
+def workflow_requirement(before: str, after: str) -> Optional[Requirement]:
     old, new = workflow_jobs(before), workflow_jobs(after)
     if old is None or new is None or set(old) != set(new):
         return None
@@ -347,19 +416,54 @@ def workflow_legs(before: str, after: str) -> Optional[FrozenSet[str]]:
     anchors = {match.group(1) for job in changed for line in old[job] + new[job] for match in [ANCHOR.search(line)] if match}
     aliasing = {job for job in old for anchor in anchors if any(f"*{anchor}" in line for line in old[job])} - changed
     legs: set = set()
+    steps: List[StepRun] = []
     for job in sorted(changed | aliasing):
-        if job in GATE_JOBS:
-            legs |= gate_job_legs(old[job], new[job]) if job in changed else set()
+        if job in GATE_JOBS and job in changed:
+            found = changed_steps(old[job], new[job])
+            if found is None:
+                legs |= set(GATE_LEGS)
+                continue
+            legs |= found[0]
+            owned = [match.group(1) for line in new[job] for match in [ANCHOR.search(line)] if match]
+            users = [job] + sorted(user for user in old if user != job and any(
+                f"steps: *{anchor}" == line.strip() for anchor in owned for line in new[user]))
+            for user in users:
+                header = job_header(new[user])
+                for step in found[1]:
+                    condition = step_condition(step)
+                    if condition is not None:
+                        steps.append(StepRun(step_name(step), condition, matrix_rows(header), scope_env(header)))
+        elif job in GATE_JOBS:
+            continue
         elif job in JOB_LEGS:
             legs |= set(JOB_LEGS[job])
         else:
             return None
-    return frozenset(legs)
+    return Requirement(frozenset(legs), tuple(steps))
+
+
+def workflow_legs(before: str, after: str) -> Optional[FrozenSet[str]]:
+    found = workflow_requirement(before, after)
+    return None if found is None else found.legs
+
+
+def job_header(lines: Sequence[str]) -> Tuple[str, ...]:
+    found = [index for index, line in enumerate(lines) if line.startswith("    steps:")]
+    return tuple(lines[:found[0]]) if found else tuple(lines)
+
+
+def step_name(step: Sequence[str]) -> str:
+    for line in step:
+        match = STEP_NAME.match(line)
+        if match:
+            return match.group(1).strip()
+    return step[0].strip()
 
 
 def ci_requirement(changes: Sequence["Change"], before: Callable[[str], str],
-                   after: Callable[[str], str]) -> Optional[FrozenSet[str]]:
+                   after: Callable[[str], str]) -> Optional[Requirement]:
     legs = set()
+    steps: List[StepRun] = []
     for status, path in changes:
         if not is_ci(path):
             continue
@@ -371,11 +475,26 @@ def ci_requirement(changes: Sequence["Change"], before: Callable[[str], str],
         elif path in BUILD_DOMAINS:
             legs.update(BUILD_DOMAINS[path])
         else:
-            found = workflow_legs(before(path), after(path))
+            found = workflow_requirement(before(path), after(path))
             if found is None:
                 return None
-            legs.update(found)
-    return frozenset(legs)
+            legs.update(found.legs)
+            steps.extend(found.steps)
+    return Requirement(frozenset(legs), tuple(steps))
+
+
+def skipped_step(requirement: Requirement, chosen: Dict[str, str], full: Dict[str, str]) -> Optional[str]:
+    for step in requirement.steps:
+        for row in step.rows:
+            values = dict(row)
+
+            def runs(outputs: Dict[str, str]) -> Optional[bool]:
+                env = {name: outputs.get(output) for name, output in step.env}
+                return condition_value(step.condition,
+                                       lambda key: values.get(key, False if key in GATE_LEGS else None), env.get)
+            if runs(full) is not False and runs(chosen) is False:
+                return step.name
+    return None
 
 
 def _shown(paths: Sequence[str]) -> str:
@@ -541,7 +660,7 @@ def classify(paths: Sequence[str], deleted: Sequence[str] = (), *,
              document_protocol: bool = False,
              release_sources: Sequence[str] = RELEASE_DOCS,
              layout: Optional[Layout] = None,
-             requirement: Optional[FrozenSet[str]] = None) -> Tuple[str, str]:
+             requirement: Optional[Requirement] = None) -> Tuple[str, str]:
     """(scope, reason) for the changed `paths`, of which `deleted` were
     removed or changed type (a rename is a removal plus an addition), and
     `requirement` is what the changed CI files must run (ci_requirement)."""
@@ -553,7 +672,7 @@ def classify(paths: Sequence[str], deleted: Sequence[str] = (), *,
         if requirement is None:
             return "full", f"full scope: the CI jobs {_shown(ci_paths)} affects are not known"
         rest = [path for path in paths if kinds[path] != "ci"]
-        runs = f"ci scope: {_shown(ci_paths)} changed; {', '.join(sorted(requirement))} run"
+        runs = f"ci scope: {_shown(ci_paths)} changed; {', '.join(sorted(requirement.legs))} run"
         if not rest:
             return "ci", runs
         scope, reason = classify(rest, [path for path in deleted if path in rest], document_protocol=document_protocol,
@@ -743,16 +862,16 @@ def with_requirement(chosen: Selection, requirement: FrozenSet[str]) -> Selectio
 def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout] = None,
            release_sources: Sequence[str] = RELEASE_DOCS,
            tty_domains: Optional[TtyDomains] = None,
-           requirement: Optional[FrozenSet[str]] = None) -> Selection:
+           requirement: Optional[Requirement] = None) -> Selection:
     if scope == "ci" and requirement is not None:
         rest = [(status, path) for status, path in changes if not is_ci(path)]
         if not rest:
-            return with_requirement(select("docs"), requirement)
+            return with_requirement(select("docs"), requirement.legs)
         rest_scope, _ = classify([path for _, path in rest], [path for status, path in rest if status == "D"],
                                  release_sources=release_sources, layout=layout)
-        if rest_scope == "bench" and requirement & set(GATE_LEGS):
+        if rest_scope == "bench" and requirement.legs & set(GATE_LEGS):
             rest_scope = "eval"
-        return with_requirement(select(rest_scope, rest, layout, release_sources, tty_domains), requirement)
+        return with_requirement(select(rest_scope, rest, layout, release_sources, tty_domains), requirement.legs)
     if scope == "docs":
         return Selection(suites=False, tty=False, sdk=False, units=False,
                          integration=False, product=False, release=False, offline_eval=False)
@@ -804,6 +923,24 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
 
 
 Change = Tuple[str, str]  # (git status letter, path)
+
+
+def scope_outputs(scope: str, selection: Selection, doc_references: bool = True, release_docs: bool = True,
+                  reason: str = "") -> Dict[str, str]:
+    def flag(value: bool) -> str:
+        return "true" if value else "false"
+
+    return {
+        "scope": scope, "suites": flag(selection.suites), "tty": flag(selection.tty),
+        "tty_domains": ",".join(selection.tty_domains), "sdk": flag(selection.sdk),
+        "units": flag(selection.units), "integration": flag(selection.integration),
+        "product": flag(selection.product), "release": flag(selection.release),
+        "offline_eval": flag(selection.offline_eval), "bench_tests": flag(selection.bench_tests),
+        "bench_smoke": flag(selection.bench_smoke), "replay": flag(selection.replay),
+        "packages": ",".join(selection.packages), "package_tests": " ".join(selection.package_tests),
+        "script_tests": " ".join(selection.script_tests), "complete": flag(selection.complete),
+        "reason": reason, "doc_references": flag(doc_references), "release_docs": flag(release_docs),
+    }
 
 
 @dataclass(frozen=True)
@@ -897,7 +1034,7 @@ def decide(
     release_sources: Sequence[str] = RELEASE_DOCS,
     layout: Optional[Callable[[], Layout]] = None,
     labels: Sequence[str] = (),
-    requirement: Optional[Callable[[Sequence[Change]], Optional[FrozenSet[str]]]] = None,
+    requirement: Optional[Callable[[Sequence[Change]], Optional[Requirement]]] = None,
 ) -> Tuple[str, str]:
     if event not in DIFF_EVENTS:
         return "full", f"full scope: {event or 'unknown'} run"
@@ -919,9 +1056,15 @@ def decide(
             not (is_docs(path, release_sources) or is_bench(path) or is_eval(path) or is_ci(path)) for path in paths
         )
         needed = requirement(found) if requirement is not None and any(is_ci(path) for path in paths) else None
+        loaded = layout() if needs_layout else None
         scope, reason = classify(paths, [path for status, path in found if status == "D"],
                                  document_protocol=document_protocol, release_sources=release_sources,
-                                 layout=layout() if needs_layout else None, requirement=needed)
+                                 layout=loaded, requirement=needed)
+        if scope == "ci" and needed is not None:
+            chosen = select(scope, found, loaded, release_sources, requirement=needed)
+            skipped = skipped_step(needed, scope_outputs(scope, chosen), scope_outputs("full", select("full")))
+            if skipped is not None:
+                return "full", f"full scope: the ci scope would skip the changed step {skipped!r}, which a full run can run"
         return scope, reason
     except Exception as exc:  # any doubt is the full scope, never a red job
         return "full", f"{SCOPE_CHECK_FAILED}: {exc}"
@@ -933,7 +1076,7 @@ def write_summary(destination: str, event: str, base: str, candidate: str,
                   doc_references: bool = True, release_docs: bool = True,
                   release_sources: Sequence[str] = RELEASE_DOCS,
                   layout: Optional[Layout] = None,
-                  requirement: Optional[FrozenSet[str]] = None) -> None:
+                  requirement: Optional[Requirement] = None) -> None:
     """Explain the decision without treating Git paths as Markdown or HTML."""
     def cell(value: str) -> str:
         escaped = html.escape(" ".join(value.split()), quote=True)
@@ -1066,9 +1209,9 @@ def replay(root: Path, commits: Sequence[str], rules: Optional[str], cleared: bo
                 return json.loads(tree_reader(root, rev)(PROTOCOL))
             return protocol_documents_only(payload(base), payload(candidate or commit), release_sources)
 
-        needed: List[Optional[FrozenSet[str]]] = []
+        needed: List[Optional[Requirement]] = []
 
-        def requirement(found: Sequence[Change]) -> Optional[FrozenSet[str]]:
+        def requirement(found: Sequence[Change]) -> Optional[Requirement]:
             needed.append(ci_requirement(found, tree_reader(root, f"{commit}^1"), tree_reader(root, commit)))
             return needed[-1]
 
@@ -1255,7 +1398,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         layouts.append(load_layout(tree_reader(root, candidate), build_parts(root, candidate)))
         return layouts[-1]
 
-    needed: List[Optional[FrozenSet[str]]] = []
+    needed: List[Optional[Requirement]] = []
 
     base = args.base
     if args.event == "local" and base:
@@ -1271,7 +1414,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return json.loads(tree_reader(root, rev)(PROTOCOL))
             return protocol_documents_only(payload(base), payload(candidate), inputs.release_sources)
 
-        def requirement(found: Sequence[Change]) -> Optional[FrozenSet[str]]:
+        def requirement(found: Sequence[Change]) -> Optional[Requirement]:
             needed.append(ci_requirement(found, tree_reader(root, base), tree_reader(root, candidate)))
             return needed[-1]
 
@@ -1293,27 +1436,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     reason = " ".join(reason.split())
     print(reason)
 
-    def flag(value: bool) -> str:
-        return "true" if value else "false"
-
     if args.github_output:
+        outputs = scope_outputs(scope, selection, doc_references, release_docs, reason)
         with open(args.github_output, "a", encoding="utf-8") as handle:
-            handle.write(
-                f"scope={scope}\nsuites={flag(selection.suites)}\ntty={flag(selection.tty)}\n"
-                f"tty_domains={','.join(selection.tty_domains)}\n"
-                f"sdk={flag(selection.sdk)}\n"
-                f"units={flag(selection.units)}\nintegration={flag(selection.integration)}\n"
-                f"product={flag(selection.product)}\nrelease={flag(selection.release)}\n"
-                f"offline_eval={flag(selection.offline_eval)}\n"
-                f"bench_tests={flag(selection.bench_tests)}\n"
-                f"bench_smoke={flag(selection.bench_smoke)}\n"
-                f"replay={flag(selection.replay)}\n"
-                f"packages={','.join(selection.packages)}\npackage_tests={' '.join(selection.package_tests)}\n"
-                f"script_tests={' '.join(selection.script_tests)}\ncomplete={flag(selection.complete)}\n"
-                f"reason={reason}\n"
-                f"doc_references={flag(doc_references)}\n"
-                f"release_docs={flag(release_docs)}\n"
-            )
+            handle.write("".join(f"{name}={value}\n" for name, value in outputs.items()))
     if args.record:
         with open(args.record, "w", encoding="utf-8") as handle:
             json.dump({"scope": scope, "packages": list(selection.packages), "reason": reason,

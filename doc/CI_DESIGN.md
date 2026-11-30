@@ -132,6 +132,11 @@ scope decision; a CI file whose effect is not known takes the full scope.
   job runs the legs on which its `if:` can hold (`matrix.checks`, ...);
   a step without one, or a change to the job's own settings, runs every leg.
   A job sharing the steps through a YAML anchor counts as changed with them.
+  Then every changed or added gate step is evaluated on every matrix row of
+  each job that runs it, with the environment that job maps from the scope
+  outputs: when the step can run there on a full run but cannot on this
+  selection (a step gated on `COMPLETE`, or a step needing two legs on the
+  macOS pool's single row), the change takes the full scope.
   The TTY jobs and their result jobs run TTY, `sdk-bindings` the SDK
   bindings, `merged-scopes` (nightly only) nothing more. Triggers,
   environment, permissions, an added or removed job, and the release fast
