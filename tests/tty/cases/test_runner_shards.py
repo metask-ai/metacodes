@@ -191,6 +191,7 @@ def test_domain_filtering_and_empty_shard_exit_zero(bin_path):
     env = dict(os.environ)
     env.pop("TTY_SHARD", None)
     env.pop("TTY_DOMAINS", None)
+    env.pop("TTY_CASES", None)
     empty_shard = subprocess.run(
         [sys.executable, runner, "--bin", sys.executable, "--domains", "kg", "--shard", "8/8"],
         capture_output=True, encoding="utf-8", errors="replace", env=env, timeout=30,
