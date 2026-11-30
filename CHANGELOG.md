@@ -55,6 +55,10 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- AgentCore checks the local context limit before sampling even when there
+  is no older history to compact or compaction would save too little. At
+  or above the limit, the Run reports a `context_window` failure (#896).
+
 - A suspended SessionHost Run now records its permission mode and model.
   Reopening with a different mode or model returns an error and keeps the
   outstanding request for a matching reopen. Older pending requests that

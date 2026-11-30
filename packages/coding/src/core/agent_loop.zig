@@ -6611,7 +6611,8 @@ fn runAutoCompactControlled(
         const eff_keep_recent = forcedAutoCompactKeep() orelse keep_recent;
         if (conversation.compactBoundary(eff_keep_recent) <= conversation.compact_boundary) {
             if (durable_pressure) if (control) |c| c.settle(.durable_capacity, .nothing_to_compact);
-            return outcome;
+            if (forced or durable_recovery) return outcome;
+            return checkContextBlockingLimit(pressure, outcome, trigger_cause, abort);
         }
         // 任务锚:进行中的任务确定性追加到摘要尾(压缩有损,闭环纪律硬保底)。
         const task_anchor: ?[]u8 = if (tasks) |ts| compact_summary.buildTaskAnchor(allocator, ts) else null;
@@ -6747,8 +6748,9 @@ fn runAutoCompactControlled(
                 }
                 const active_reserve = if (summary_reserve_tokens) |reserve| reserve.* else 0;
                 log.warn("agent", "auto-compact skipped: summary savings below {d}% before_tokens={d} after_tokens={d} summary_reserve_tokens={d} paid_request={} cause={s}", .{ COMPACT_MIN_SAVED_PERCENT, report.before_tokens, report.after_tokens, active_reserve, report.summary_request != null, trigger_cause });
-                outcome = .skipped_no_savings;
                 compact_lifecycle_outcome = "no_change";
+                if (forced or durable_recovery) return .skipped_no_savings;
+                return checkContextBlockingLimit(pressure, .skipped_no_savings, trigger_cause, abort);
             },
             .compacted, .degraded => {
                 compact_lifecycle_outcome = if (report.outcome == .compacted) "compacted" else "degraded";
@@ -6789,8 +6791,6 @@ fn runAutoCompactControlled(
         }
     }
 
-    if (outcome == .skipped_no_savings) return outcome;
-
     if (pressure.isAtBlockingLimit()) {
         if (in_place_reduction) {
             var reduced = result_projection.microcompactToolResultsByRecentResults(conversation, 0);
@@ -6814,16 +6814,25 @@ fn runAutoCompactControlled(
                 emitContextProjection(backend, sess, conversation, "stale_tool_result_microcompact", trigger_cause, reduced);
             }
         }
-        if (pressure.isAtBlockingLimit()) {
-            // A forced recovery already paid for its compaction; the retry the
-            // caller is about to make is the real test, not this local model
-            // (whose learned cap may be a small observed lower bound).
-            if (forced and outcome == .compacted) return outcome;
-            log.err("agent", "context blocking limit reached: tokens={d} blocking_limit={d} raw_window={d} effective_window={d} cause={s}", .{ request_tokens_before, pressure.blocking_limit, pressure.raw_context_window, pressure.effective_context_window, trigger_cause });
-            return .api_error;
-        }
     }
-    return outcome;
+    // A forced recovery already paid for its compaction; the retry the
+    // caller is about to make is the real test, not this local model
+    // (whose learned cap may be a small observed lower bound).
+    if (forced and outcome == .compacted) return outcome;
+    return checkContextBlockingLimit(pressure, outcome, trigger_cause, abort);
+}
+
+fn checkContextBlockingLimit(
+    pressure: context_pressure_mod.ContextPressure,
+    outcome: AutoCompactOutcome,
+    cause: []const u8,
+    abort: ?*const AbortSignal,
+) AutoCompactOutcome {
+    if (!pressure.isAtBlockingLimit()) return outcome;
+    if (abort) |signal| if (signal.isAborted()) return .aborted;
+    log.err("agent", "context blocking limit reached: tokens={d} blocking_limit={d} raw_window={d} effective_window={d} cause={s}", .{ pressure.current_context_tokens, pressure.blocking_limit, pressure.raw_context_window, pressure.effective_context_window, cause });
+    model_error.noteContextWindowUnrecovered("The estimated request size reached the local context blocking limit.");
+    return .api_error;
 }
 
 fn emitContextWarningIfNeeded(
@@ -8561,13 +8570,13 @@ test "previous-model compact uses old model override before smaller-window sampl
 const ContextRecoveryFixture = struct {
     const FakeStream = struct {
         allocator: std.mem.Allocator,
-        attempt: u32 = 0,
+        reject: bool,
         index: u32 = 0,
         rid: log.RequestId = undefined,
 
         fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (self.attempt == 0) return error.ContextWindowExceeded;
+            if (self.reject) return error.ContextWindowExceeded;
             if (self.index == 0) {
                 self.index += 1;
                 return api_stream.StreamEvent{ .text = try self.allocator.dupe(u8, "ok") };
@@ -8577,7 +8586,7 @@ const ContextRecoveryFixture = struct {
         fn deinit(_: *anyopaque) void {}
         fn stop(ctx: *anyopaque) api_stream.StopReason {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            return if (self.attempt == 0) .unknown else .end_turn;
+            return if (self.reject) .unknown else .end_turn;
         }
         fn requestId(ctx: *anyopaque) log.RequestId {
             const self: *@This() = @ptrCast(@alignCast(ctx));
@@ -8591,6 +8600,7 @@ const ContextRecoveryFixture = struct {
         /// Requests made through `sendStream` (the summary transport), by count.
         summary_sends: u32 = 0,
         streams: [4]FakeStream = undefined,
+        reject_first: bool = true,
         numbers: error_class.ContextWindowNumbers = .{},
         endpoint: []const u8 = "",
 
@@ -8604,7 +8614,7 @@ const ContextRecoveryFixture = struct {
             const st = asState(ctx);
             if (st.sends >= st.streams.len) return error.UnexpectedTestCall;
             const attempt = st.sends;
-            st.streams[attempt] = .{ .allocator = st.allocator, .attempt = attempt, .rid = log.genRequestId() };
+            st.streams[attempt] = .{ .allocator = st.allocator, .reject = st.reject_first and attempt == 0, .rid = log.genRequestId() };
             st.sends += 1;
             return .{
                 .ctx = @ptrCast(&st.streams[attempt]),
@@ -8681,6 +8691,73 @@ const ContextRecoveryFixture = struct {
         }
     };
 };
+
+test "pre-send context limit with no eligible history" {
+    try expectSkippedCompactAdmission(false, 164_999);
+    try expectSkippedCompactAdmission(false, 165_000);
+}
+
+test "pre-send context limit preserves cancellation" {
+    var signal = AbortSignal.init();
+    signal.abort(.user_interrupt);
+    const pressure = context_pressure_mod.ContextPressure.fromModel(200_000, 32_000, null, 165_000);
+    try std.testing.expectEqual(.aborted, checkContextBlockingLimit(pressure, .not_needed, "pre_sampling_pending_turn_threshold", &signal));
+}
+
+test "pre-send context limit with insufficient savings preserves committed tool results" {
+    try expectSkippedCompactAdmission(true, 164_999);
+    try expectSkippedCompactAdmission(true, 165_001);
+}
+
+fn expectSkippedCompactAdmission(with_history: bool, target_tokens: usize) !void {
+    const a = std.testing.allocator;
+    var c = Conversation.init(a);
+    defer c.deinit();
+    var fp = ContextRecoveryFixture.FakeProvider{ .allocator = a, .reject_first = false };
+    const provider = fp.provider();
+    const seed = "x";
+    if (with_history) {
+        for (0..9) |i| try c.appendText(if (i % 2 == 0) .user else .assistant, "old message");
+        try staleToolResultFixture(a, &c);
+    }
+    try c.appendText(.user, seed);
+    const base = try estimateNextRequestTokens(a, provider, &c, if (with_history) seed else null, null, null, &.{}, null);
+    const padding = try a.alloc(u8, seed.len + (target_tokens - base) * 4);
+    defer a.free(padding);
+    @memset(padding, 'x');
+    const system = if (with_history) padding else null;
+    if (!with_history) {
+        c.deinit();
+        c = Conversation.init(a);
+        try c.appendText(.user, padding);
+    }
+    try std.testing.expectEqual(target_tokens, try estimateNextRequestTokens(a, provider, &c, system, null, null, &.{}, null));
+    const before = c.len();
+    var capture = ContextRecoveryFixture.Capture{ .allocator = a };
+    defer capture.text.deinit(a);
+    const backend = UiBackend{ .ctx = &capture, .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll };
+    const permissions = permission_mod.createContext(.bypass_permissions, a);
+    var detail: ?model_error.Detail = null;
+    const result = try run(&c, provider, &.{}, &permissions, .{ .system_prompt = system, .model_error_out = &detail }, &backend, a);
+
+    try std.testing.expectEqual(0, fp.summary_sends);
+    if (target_tokens >= 165_000) {
+        try std.testing.expectEqual(0, fp.sends);
+        try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+        try std.testing.expectEqual(.context_window, (detail orelse return error.TestUnexpectedResult).category);
+        try std.testing.expectEqual(before, c.len());
+    } else {
+        try std.testing.expectEqual(1, fp.sends);
+        try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
+        try std.testing.expect(detail == null);
+    }
+    try std.testing.expectEqual(0, c.activeStart());
+    try std.testing.expectEqualStrings(if (with_history) seed else padding, c.messages.items[before - 1].blocks[0].text);
+    if (with_history) {
+        for (c.messages.items[before - 2].blocks) |block|
+            try std.testing.expectEqual(12 * 1024, block.tool_result.content.len);
+    }
+}
 
 test "context-window rejection with nothing to compact trims the oldest pair and records an observed cap" {
     context_caps.resetForTest();
