@@ -1521,6 +1521,11 @@ pub fn build(b: *std.Build) void {
         .name = "metacodes-debug",
         .root_module = debug_mod,
     });
+    if (b.option(bool, "tty-coverage", "Record the source lines metacodes-debug runs, for tests/tty/coverage.py") orelse false) {
+        debug_exe.sanitize_coverage_trace_pc_guard = true;
+        debug_exe.use_llvm = true;
+        debug_mod.addCSourceFile(.{ .file = b.path("tests/tty/coverage_runtime.c") });
+    }
     const install_debug = b.addInstallArtifact(debug_exe, .{});
     const dev_step = b.step("dev", "Install only the runnable Debug app (fast edit loop)");
     dev_step.dependOn(&install_debug.step);
