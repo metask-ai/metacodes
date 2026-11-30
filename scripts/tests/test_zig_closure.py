@@ -243,6 +243,21 @@ class RepositoryTest(unittest.TestCase):
 
 
 class InlineModuleTest(unittest.TestCase):
+    def test_a_range_bound_keeps_its_import_alias(self) -> None:
+        source = 'const helper = @import("helper.zig");\ntest { const s = "abc"; _ = s[0..helper.end()]; _ = 1.5e+3; }\n'
+        self.assertIn(zig_closure.Ref("helper.zig", ("end",)), zig_closure.parse(source).uses)
+        self.assertEqual([kind for kind, text in zig_closure.tokenize("0..9 1.5 0x1f") if kind == "number"],
+                         ["number", "number", "number", "number"])
+
+    def test_an_alias_declared_after_its_use_is_still_a_dependency(self) -> None:
+        files = {"m/root.zig": 'test { _ = helper.end(); }\nconst helper = @import("helper.zig");\n',
+                 "m/helper.zig": "pub fn end() usize { return 1; }\n"}
+        graph = zig_closure.Graph({path: path for path in files}, files.__getitem__, ROOTS)
+        found = graph.closure("m/root.zig")
+        self.assertIn("m/helper.zig", found.files)
+        self.assertEqual(found.unknown, ())
+        self.assertEqual(graph.module_files("m/root.zig"), {"m/root.zig", "m/helper.zig"})
+
     def test_tests_and_the_files_a_module_root_reaches_by_relative_imports(self) -> None:
         files = dict(FIXTURE)
         files["m/a.zig"] = 'pub fn run() void {}\ntest "a" {}\ntest {}\nconst s = "test";\n'

@@ -14,7 +14,7 @@ TOKEN = re.compile(
     r'|(?P<builtin>@[A-Za-z_]\w*)'
     r'|(?P<quoted>@"(?:[^"\\\n]|\\.)*")'
     r'|(?P<ident>[A-Za-z_]\w*)'
-    r'|(?P<number>\d[\w.]*)'
+    r'|(?P<number>\d(?:\w|\.(?=\d))*)'
     r'|(?P<punct>.)',
     re.S,
 )
@@ -46,6 +46,7 @@ class Parsed:
     strings: List[str]
     embeds: List[str]
     tests: int = 0
+    declared: List[Ref] = field(default_factory=list)
 
 
 def tokenize(text: str) -> List[Token]:
@@ -75,17 +76,36 @@ def _reference(tokens: List[Token], index: int, aliases: Dict[str, Ref]) -> Tupl
         chain, end = _member_chain(tokens, index + 4)
         return Ref(spec, chain), end
     kind, text = tokens[index]
-    if kind == "ident" and text in aliases and (index == 0 or tokens[index - 1][1] != "."):
+    member = index > 0 and tokens[index - 1][1] == "." and not (index > 1 and tokens[index - 2][1] == ".")
+    if kind == "ident" and text in aliases and not member:
         chain, end = _member_chain(tokens, index + 1)
         base = aliases[text]
         return Ref(base.spec, base.chain + chain), end
     return None, index
 
 
+def _declared_aliases(tokens: List[Token]) -> Tuple[Dict[str, Ref], List[Ref]]:
+    values = [(tokens[index + 1][1], index + 3) for index in range(len(tokens) - 2)
+              if tokens[index][1] == "const" and tokens[index + 1][0] in ("ident", "quoted") and tokens[index + 2][1] == "="]
+    targets: Dict[str, Set[Ref]] = {}
+    known: Dict[str, Ref] = {}
+    while True:
+        for name, value in values:
+            target, end = _reference(tokens, value, known)
+            if target is not None and end < len(tokens) and tokens[end][1] == ";":
+                targets.setdefault(name, set()).add(target)
+        unique = {name: next(iter(found)) for name, found in targets.items() if len(found) == 1}
+        if unique == known:
+            break
+        known = unique
+    ambiguous = [target for found in targets.values() if len(found) > 1 for target in sorted(found, key=repr)]
+    return known, ambiguous
+
+
 def parse(text: str) -> Parsed:
     tokens = tokenize(text)
-    aliases: Dict[str, Ref] = {}
-    parsed = Parsed(uses=[], exports=[], table=Namespace(), strings=[], embeds=[])
+    aliases, ambiguous = _declared_aliases(tokens)
+    parsed = Parsed(uses=[], exports=[], table=Namespace(), strings=[], embeds=[], declared=ambiguous)
     scopes: List[Optional[Namespace]] = [parsed.table]
     opening: Optional[Namespace] = None
     index = 0
@@ -252,7 +272,7 @@ class Graph:
             unknown.append(f"{path} is not in the tree")
         elif path.endswith(".zig"):
             parsed = self._parse(path)
-            for ref in parsed.uses + parsed.exports:
+            for ref in parsed.uses + parsed.exports + parsed.declared:
                 self._resolve(ref, path, touched, expanded, unknown)
             for embed in parsed.embeds:
                 self._resolve(Ref(embed, ()), path, touched, expanded, unknown)
@@ -272,7 +292,7 @@ class Graph:
         while pending:
             path = pending.pop()
             parsed = self._parse(path)
-            for ref in parsed.uses + parsed.exports:
+            for ref in parsed.uses + parsed.exports + parsed.declared:
                 if ref.spec.endswith(".zig"):
                     target = posixpath.normpath(posixpath.join(posixpath.dirname(path), ref.spec))
                     if target in self._files and target not in found:
