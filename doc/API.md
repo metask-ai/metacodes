@@ -19,8 +19,9 @@ to list matching paths and `rg -n -F` to locate literal text, then Read the
 matching lines. Supply the resulting paths when delegating to the read-only
 Explore or Plan agent. Use Edit and Write for file changes. CodeMap outlines a source file or glob,
 and FindSymbol locates named definitions across files. Both use the project's
-language server and are deferred: the initial request lists their names and
-purposes; use `ToolSearch` to load their schemas before calling them. Read also
+language server. Built-in tools send their schemas from the first request and
+keep the tool list fixed for the session; only MCP tools are loaded through
+`ToolSearch`, which stays in the list even before an MCP server connects. Read also
 accepts `outline=true` for one file. For captured output, page with ReadArtifact
 using the returned artifact ID and next offset. Embedded hosts can opt in to
 Bash for workspace searches. The minimal profile provides Read.

@@ -35,7 +35,7 @@ test "L2 FormalAuditTask schema is TinyKG-gated and reaches fail-closed runtime"
     const enabled_ctx = cc.tool_prompt_ctx.PromptContext{ .tinykg_enabled = true };
     const enabled = try cc.tools.toToolDefinitionsFull(definition_allocator, null, &enabled_ctx);
     const definition = findDefinition(enabled, "FormalAuditTask") orelse return error.MissingFormalAuditTask;
-    try std.testing.expect(definition.deferred);
+    try std.testing.expect(!definition.deferred);
     const specs = definition.input_schema.prop_specs orelse return error.MissingFormalAuditSchema;
     try std.testing.expectEqual(@as(usize, 1), specs.len);
     try std.testing.expectEqualStrings("root_task_id", specs[0].name);

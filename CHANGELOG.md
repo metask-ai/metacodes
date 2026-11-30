@@ -12,6 +12,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Built-in tools keep the provider prompt cache for the whole session.**
+  CodeMap, FindSymbol, BashOutput, KillShell, Monitor, the Cron tools,
+  the Task tools and FormalAuditTask were deferred behind ToolSearch.
+  Loading one added it to the request's tool list, so every later byte of
+  the prompt missed the provider's prefix cache: on DeepSeek bench runs the
+  cache read fell from about 20k tokens to 2k at each activation. They now
+  send their schemas from the first request. ToolSearch stays in the tool
+  list for MCP tools even before a server connects, so a server connecting
+  or leaving mid-session no longer changes the tool list either.
+
 - **The permission dialog shows a call's whole arguments and says what
   each answer covers.** It cut the arguments to 60 columns; they are now
   wrapped in full and folded after ten lines or when the screen fills.

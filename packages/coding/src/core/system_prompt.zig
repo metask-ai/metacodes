@@ -1380,8 +1380,7 @@ test "KG prompt enforces staged semantic neighborhood only when KG is ready" {
     try testing.expect(std.mem.indexOf(u8, with_kg, "Persistent task control-plane algorithm") != null);
     try testing.expect(std.mem.indexOf(u8, with_kg, "A title or compact summary alone is insufficient") != null);
     try testing.expect(std.mem.indexOf(u8, with_kg, "never leave finished work claimed/open") != null);
-    try testing.expect(std.mem.indexOf(u8, with_kg, "# Deferred tools") != null);
-    try testing.expect(std.mem.indexOf(u8, with_kg, "FormalAuditTask") != null);
+    try testing.expect(std.mem.indexOf(u8, with_kg, "# Deferred tools") == null);
 
     const without_kg = try buildFull(testing.allocator, "claude-opus-4-7", null, null, null, "", false, "/tmp");
     defer testing.allocator.free(without_kg);
@@ -1389,8 +1388,7 @@ test "KG prompt enforces staged semantic neighborhood only when KG is ready" {
     try testing.expect(std.mem.indexOf(u8, without_kg, "ALIAS BRANCH HAS PRIORITY") == null);
     try testing.expect(std.mem.indexOf(u8, without_kg, "KgContext") == null);
     try testing.expect(std.mem.indexOf(u8, without_kg, "Persistent task control-plane algorithm") == null);
-    try testing.expect(std.mem.indexOf(u8, without_kg, "- TaskList") != null);
-    try testing.expect(std.mem.indexOf(u8, without_kg, "FormalAuditTask") == null);
+    try testing.expect(std.mem.indexOf(u8, without_kg, "# Deferred tools") == null);
 }
 
 test "deferred prompt projection follows runtime catalog without changing stable common path" {
