@@ -340,7 +340,8 @@ def release_fixture(root, version="9.9.9", corrupt=False):
         path.write_bytes(node_script() if file == "bin/metacodes" else b"release " + file.encode())
         path.chmod(0o755)
     atomic_json(unit / "manifest.json", {"target": {"id": "x86_64-linux-gnu", "os": "linux"},
-                                         "release": {"version": version}})
+                                         "release": {"version": version},
+                                         "source": {"commit": "feedfacecafe", "dirty": False}})
     download = root / "site" / "download" / version
     download.mkdir(parents=True)
     archive = download / (name + ".tar.gz")

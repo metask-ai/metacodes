@@ -31,10 +31,11 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.request
 import uuid
 from pathlib import Path, PurePosixPath
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, List, Optional
 
 from scripts.eval.harbor.command import check_bundle
 from scripts.eval.harbor.bench import data, executors
@@ -46,6 +47,8 @@ HARBOR_PYTHON = "3.12"
 PSYCOPG = "psycopg[binary]==3.2.13" if sys.version_info < (3, 10) else "psycopg[binary]==3.3.9"
 RELEASE_BASE = "https://github.com/metask-ai/metacodes/releases"
 RELEASE_API = "https://api.github.com/repos/metask-ai/metacodes/releases/latest"
+RELEASES_API = "https://api.github.com/repos/metask-ai/metacodes/releases?per_page=100"
+RELEASES_TTL = 600
 LINUX_TARGET = "x86_64-linux-gnu"          # release asset target (release.yml)
 CROSS_TARGET = "x86_64-linux-gnu.2.31"     # its cli_target: glibc baseline
 RELEASE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
@@ -616,7 +619,7 @@ def release_base(s: Setup):
 
 def download_release(s: Setup, version, bundles):
     """The verified Linux x86_64 release unit for `version`, unpacked."""
-    name = f"metacodes-{version}-{LINUX_TARGET}"
+    name = release_name(version)
     final = bundles / name
     if final.is_dir():
         try:
@@ -626,12 +629,22 @@ def download_release(s: Setup, version, bundles):
         except ValueError:
             pass
     base = release_base(s)
-    sums_url = f"{base}/download/{version}/metacodes-{version}-SHA256SUMS"
-    archive_url = f"{base}/download/{version}/{name}.tar.gz"
-    s.note_action("GET " + sums_url)
-    s.note_action(f"GET {archive_url}，用 SHA256SUMS 校验后解压到 {final}")
+    s.note_action(f"GET {base}/download/{version}/metacodes-{version}-SHA256SUMS")
+    s.note_action(f"GET {base}/download/{version}/{name}.tar.gz，用 SHA256SUMS 校验后解压到 {final}")
     if s.dry_run:
         return final, None
+    return fetch_release(base, version, bundles, s.log)
+
+
+def release_name(version):
+    return f"metacodes-{version}-{LINUX_TARGET}"
+
+
+def fetch_release(base, version, bundles, log=lambda text: None):
+    name = release_name(version)
+    final = bundles / name
+    sums_url = f"{base}/download/{version}/metacodes-{version}-SHA256SUMS"
+    archive_url = f"{base}/download/{version}/{name}.tar.gz"
     bundles.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=".download-", dir=str(bundles)))
     try:
@@ -645,7 +658,7 @@ def download_release(s: Setup, version, bundles):
         actual = sha256_file(archive)
         if actual != expected:
             raise Failed(f"SHA-256 不匹配：{actual} != {expected}")
-        s.log(f"SHA-256 校验通过：{actual}")
+        log(f"SHA-256 校验通过：{actual}")
         safe_extract(archive, work / "unpacked")
         root = unit_root(work / "unpacked")
         manifest = check_bundle(root)
@@ -657,6 +670,51 @@ def download_release(s: Setup, version, bundles):
         return final, actual
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+_download_lock = threading.Lock()
+_published_lock = threading.Lock()
+_published = {"url": None, "at": 0.0, "versions": []}
+
+
+def ensure_release(version, bundles):
+    with _download_lock:
+        final = bundles / release_name(version)
+        try:
+            check_bundle(final)
+            return final
+        except ValueError:
+            pass
+        base = (os.environ.get("METACODES_RELEASE_BASE") or RELEASE_BASE).rstrip("/")
+        return fetch_release(base, version, bundles)[0]
+
+
+def version_key(version):
+    version = (version or "").removeprefix("v")
+    return tuple(int(part) for part in version.split(".")) if RELEASE.fullmatch(version) else ()
+
+
+def linux_release(release):
+    tag = release["tag_name"]
+    if release.get("draft") or release.get("prerelease") or not isinstance(tag, str) or not RELEASE.fullmatch(tag):
+        return False
+    return release_name(tag) + ".tar.gz" in {asset.get("name") for asset in release.get("assets") or []}
+
+
+def published_releases() -> List[str]:
+    url = os.environ.get("METACODES_RELEASES_API", RELEASES_API)
+    if not url:
+        return []
+    with _published_lock:
+        if _published["url"] == url and time.monotonic() - _published["at"] < RELEASES_TTL:
+            return list(_published["versions"])
+        try:
+            versions = sorted({r["tag_name"] for r in json.loads(fetch(url, timeout=10)) if linux_release(r)},
+                              key=version_key, reverse=True)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            versions = _published["versions"] if _published["url"] == url else []
+        _published.update(url=url, at=time.monotonic(), versions=versions)
+        return list(versions)
 
 
 def find_checkout(s: Setup):
