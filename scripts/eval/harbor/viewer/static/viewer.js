@@ -881,10 +881,10 @@ async function renderProfile(id) {
   const authCount = Object.values(b.authoritative || {}).reduce((n, models) => n + Object.keys(models).length, 0);
   const groups = groupedItems(b);
   const authPanel = authoritativePanel(b, groups, b.models?.length > 1 || modelsPresent.length > 1);
-  const runningItem = b.items.find((i) => i.status === 'running');
+  const runningItems = b.items.filter((i) => i.status === 'running');
   const latestGroup = groups[0];
   const pendingItems = b.items.filter((i) => i.status === 'pending').length;
-  const activeProg = runningItem ? (() => {
+  const activeProg = runningItems.map((runningItem) => {
     const js = runningItem.job?.summary;
     const planned = runningItem.job?.planned || (runningItem.tasks || []).length * (runningItem.attempts || 1);
     const done = js ? js.trials - js.counts.running : 0;
@@ -894,7 +894,7 @@ async function renderProfile(id) {
       h('span', { class: 'mono', text: `${done} / ${planned}` }),
       h('span', { class: 'prog-bar' }, h('span', { width: width + '%' })),
       js ? h('span', { class: 'pos mono', text: pct(js.first_pass_rate) }) : null);
-  })() : null;
+  });
   const suiteCounts = new Map();
   for (const t of b.tasks) suiteCounts.set(t.suite, (suiteCounts.get(t.suite) || 0) + 1);
 
@@ -946,7 +946,7 @@ async function renderProfile(id) {
         h('span', { class: profileActive(b) ? 'tag acc' : 'tag' },
           profileActive(b) ? h('i', { class: 'live-dot' }) : null,
           latestGroup ? `${latestGroup.label} · ${PROFILE_STATUS[b.status] || b.status}` : `${groups.length} 个作业`),
-        activeProg,
+        ...activeProg,
         h('span', { class: 'muted', style: 'font-size:12px', text: [
           pendingItems ? `队列剩余 ${pendingItems} 项` : `共 ${groups.length} 个作业`,
           authCount ? `已设 ${authCount} 项权威` : null,
@@ -1203,9 +1203,9 @@ function concurrencyText(value, auto, live) {
   return live?.limit != null ? `并发 自动 ${live.limit}（上限 ${value ?? '—'}${load}）` : `并发 自动（上限 ${value ?? '—'}）`;
 }
 
-// The profile's concurrency, the only place it is set: every dataset
-// queued on the profile runs at it (capped by its suite's limit), or with
-// auto on, at most at it.
+// The profile's concurrency, the only place it is set: the trials of all
+// its running datasets together stay within it; datasets start in queue
+// order while it has room, each capped by its suite's limit and its trials.
 function concurrencyControl(b, onChange = render) {
   if (!b.can_run) return h('span', { class: 'mono', text: concurrencyText(b.concurrency, b.auto_concurrency) });
   const input = h('input', { type: 'number', inputmode: 'numeric', min: 1, step: 1, required: true, value: b.concurrency ?? '',
@@ -1217,8 +1217,8 @@ function concurrencyControl(b, onChange = render) {
   const warning = result?.id === b.id && result.concurrency === b.concurrency &&
     b.items.some((item) => item.run === result.run && item.status === 'running') && result.warning;
   const hint = profileActive(b)
-    ? '排队中的评测集启动时使用新值。正在运行的 WorkBuddy 保持原并发，其他评测集会立即调整，已开始的 trial 会继续跑完。'
-    : '之后在这个 Profile 上运行的评测集都按这个并发运行';
+    ? '这是所有评测集同时运行的 trial 总数，按排队顺序分给各评测集。正在运行的 WorkBuddy 保持原并发，其他评测集会立即调整，已开始的 trial 会继续跑完。'
+    : '这是所有评测集同时运行的 trial 总数：评测集按排队顺序同时启动，直到用满这个数';
   const autoHint = '勾选后这个数是上限：执行机器 CPU 或内存超过 80% 时少开 trial，空闲时逐步加到上限（WorkBuddy 不支持）';
   const feedback = h('span', { class: 'muted', role: 'status', text: warning || hint });
   const form = h('form', { class: 'rename' }, input,

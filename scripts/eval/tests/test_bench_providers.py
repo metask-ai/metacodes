@@ -22,7 +22,7 @@ from unittest.mock import patch
 
 from scripts.eval.harbor import cli
 from scripts.eval.harbor.profiling import auth_for, route_problem, upstream_for
-from scripts.eval.harbor.bench import data, providers
+from scripts.eval.harbor.bench import data, profiles, providers
 from scripts.eval.harbor.viewer import server
 from scripts.eval.harbor.bench.providers import Providers, echoed, normalize_base_url, reply_text
 from scripts.eval.harbor.bench.runner import RunManager, atomic_json
@@ -575,10 +575,11 @@ class ImportedProviderRunTest(unittest.TestCase):
     def test_a_queued_dataset_never_switches_its_route(self):
         base = f'http://127.0.0.1:{self.upstream.server_port}'
         self.client.request('api/providers', {'id': 'local', 'base_url': base, 'api_key': KEY, 'models': ['echo']})
-        created = self.client.request('api/profiles/run', {
-            'model': 'local/echo', 'attempts': 1,
-            'items': [{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']},
-                      {'suite': 'terminal-bench-2.0', 'tasks': ['fix-git']}]})
+        with patch.object(profiles, 'DEFAULT_CONCURRENCY', 1):
+            created = self.client.request('api/profiles/run', {
+                'model': 'local/echo', 'attempts': 1,
+                'items': [{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']},
+                          {'suite': 'terminal-bench-2.0', 'tasks': ['fix-git']}]})
         self.assertNotIn('route', json.dumps(created['items']))  # internal, like the launch request
         stored = self.manager.profiles.get(created['id'])
         self.assertEqual(stored['items'][0]['route']['source'], 'imported')
