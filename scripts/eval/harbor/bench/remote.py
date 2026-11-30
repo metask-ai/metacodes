@@ -22,8 +22,11 @@ Later stdin lines are control messages:
 - `{"credential": "<new token>"}`: a refreshed access token from the
   workbench (which alone holds the refresh token); the relay swaps it in
   atomically, and keeps the previous one if none arrives;
-- `{"concurrency": N}`: the most trials Harbor runs at once from now on,
-  written to the file its trial queue reads (live_concurrency.py);
+- `{"concurrency": N, "auto": bool}`: the most trials Harbor runs at once
+  from now on, written to the file its trial queue reads
+  (live_concurrency.py); with `auto` that queue keeps fewer running while
+  this host's CPU or memory is loaded, and heartbeats carry its current
+  value (`concurrency`);
 - `{"tunnel_port": N}`: the executor loopback port of the `ssh -R` forward
   the session that attached carries; the egress forwarder relays there;
 - `cancel`: interrupt Harbor (SIGINT, then SIGKILL after 20 s).
@@ -674,6 +677,8 @@ def run(spec_path):
     env["TZ"] = "UTC"
     limit_path = run_dir / LIMIT_FILE
     env[live_concurrency.FILE_ENV] = str(limit_path)
+    if type(spec.get("concurrency")) is int and spec["concurrency"] >= 1:
+        live_concurrency.write(limit_path, spec["concurrency"], spec.get("auto_concurrency") is True)
     relay = None
     credential = None
     forwarder = None
@@ -795,6 +800,7 @@ def control_lines(stop, credential, limit_path, retarget):
             message = json.loads(line)
             update = message.get("credential")
             concurrency = message.get("concurrency")
+            auto = message.get("auto") is True
             port = message.get("tunnel_port")
         except (ValueError, AttributeError):
             return
@@ -803,7 +809,7 @@ def control_lines(stop, credential, limit_path, retarget):
         if concurrency is not None:
             if type(concurrency) is int and limit_path is not None:
                 try:
-                    live_concurrency.write(limit_path, concurrency)
+                    live_concurrency.write(limit_path, concurrency, auto)
                 except OSError:
                     pass
             return
@@ -1016,7 +1022,8 @@ def follow(harbor, stop, hung_up, run_dir, control, handoff, finishing, worker_r
         if interrupted_at and time.monotonic() - interrupted_at > 20:
             harbor.signal(signal.SIGKILL)
         if time.monotonic() - last >= interval:
-            emit("heartbeat")
+            live = live_concurrency.read_live(run_dir / LIMIT_FILE) if run_dir is not None else None
+            emit("heartbeat", **({"concurrency": live} if live else {}))
             last = time.monotonic()
         time.sleep(min(0.25, interval / 4))
     harbor.ended.set()

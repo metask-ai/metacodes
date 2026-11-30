@@ -60,9 +60,22 @@ status, compatibility boundaries, and entry points are defined by
   or above the limit, the Run reports a `context_window` failure (#896).
 
 - A suspended SessionHost Run now records its permission mode and model.
-  Reopening with a different mode or model returns an error and keeps the
-  outstanding request for a matching reopen. Older pending requests that
-  lack these settings cannot resume (#475).
+  Reopening with a different mode or model returns an error, logs the
+  recorded mode and model beside the ones the open asked for, and keeps the
+  outstanding request for a matching reopen (#475, #933).
+
+- **A Session with a request suspended by an earlier version opens, and the
+  request is cancelled.** Its record does not say which permission mode and
+  model its Run was suspended under, so that Run is never resumed with an
+  answer. Since #475's fix, `open(.resume)` refused such a Session with
+  `SuspendedRunConfigMissing`, so it could not be opened at all. Now it opens
+  and the request is cancelled, also over an answer recorded before the
+  restart: the resumed Run only records the call failing with `InputAborted`
+  and stops without a model request (`ui_request_closed` `cancelled`,
+  `run_done` `aborted`), a log line names the request, and the Session takes
+  new work. The request takes no answer, also if the project rules refuse the
+  Run that records its cancellation; an interrupt or the next open cancels it
+  again (#933).
 
 - **A process teammate gets the lead's key and `--base-url`, and the model
   and effort its Task names.** A teammate started with
@@ -111,6 +124,26 @@ status, compatibility boundaries, and entry points are defined by
   the relay's reader has written everything and exited (it holds the only
   writer of a third FIFO, `mcp.done`), the Manager has exited, or 2 seconds
   have passed.
+
+- **WebFetch returns Markdown and plain-text pages as they were sent**
+  (#747). WebFetch extracted text from every response as if it were HTML,
+  so a `text/markdown` or `text/plain` page came back on one line, without
+  its indentation, its `<!-- comments -->` or placeholders such as `<url>`,
+  and `bytes` counted what was left. curl now writes the response's
+  Content-Type after the body, and WebFetch extracts text only from
+  `text/html` and `application/xhtml+xml`. Other `text/*` types and the
+  JSON, XML and JavaScript types (`application/json`, `application/xml`,
+  any other `+json` or `+xml` type, `application/javascript`) come back as
+  sent, decoded as UTF-8, less any control characters other than tab, line
+  feed and carriage return (extraction always dropped those), and `bytes`
+  is the length of what comes back. A response without a Content-Type, or
+  with any other type, is extracted as before. After a redirect, the final
+  response's Content-Type decides; a curl older than 7.84 cannot report it
+  and gives the last Content-Type it received instead. WebFetch also fetches
+  a URL with braces or brackets, such as `?filter[status]=open`, as
+  written: curl expanded `{a,b}` and `[1-3]` into several fetches and
+  rejected other brackets, and that failure counted toward the offline
+  breaker.
 
 ## 0.14.0 — 2026-11-28
 

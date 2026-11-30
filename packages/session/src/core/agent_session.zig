@@ -1097,10 +1097,44 @@ pub const RestoredSessionState = struct {
     conversation: *Conversation,
     read_after_register: ?struct {
         ctx: *anyopaque,
-        read: *const fn (*anyopaque, *Conversation) anyerror!void,
+        read: *const fn (*anyopaque, *Conversation) ReadError!void,
     } = null,
     /// Issue #277: the checkpoint's goal, deep-cloned like the Conversation.
     goal: ?*const goal_mod.Goal = null,
+
+    pub const ReadError = error{
+        OutOfMemory,
+        TranscriptNotFound,
+        SuspendedPermissionModeMismatch,
+        SuspendedModelMismatch,
+        WriteFailed,
+        NoSpaceLeft,
+        ReadFailed,
+        Overflow,
+        InvalidCharacter,
+        LockBusy,
+        PathTooLong,
+        NoParentDir,
+        OpenFailed,
+        TranscriptTooLarge,
+        TranscriptLineTooLarge,
+        UnexpectedToken,
+        InvalidNumber,
+        InvalidEnumTag,
+        DuplicateField,
+        UnknownField,
+        MissingField,
+        LengthMismatch,
+        SyntaxError,
+        UnexpectedEndOfInput,
+        BufferUnderrun,
+        ValueTooLong,
+        InvalidTranscript,
+        WithdrawnDocumentBlock,
+        SyncFailed,
+        RenameFailed,
+        OverlappingItems,
+    };
 };
 
 /// Borrowed committed state protected by the Session's checkpointing activity.

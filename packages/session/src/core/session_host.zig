@@ -440,7 +440,8 @@ pub const SubmitError = EnqueueError || typed_submission.Invalid || error{
 };
 pub const RespondError = error{
     /// No request with this id is open: never announced, closed, or
-    /// cancelled by an interrupt, a close or its expiry.
+    /// cancelled by an interrupt, a close, its expiry or the open that found
+    /// it recorded without its Run's permission mode and model.
     NoSuchRequest,
     /// The request already took an answer, not yet applied (#446): this one
     /// changed nothing. A Host may report it as accepted.
@@ -1034,7 +1035,7 @@ const HostRestore = struct {
     permission: types.PermissionMode,
     record: ?ui_request_store.Suspended = null,
 
-    fn read(ctx: *anyopaque, conversation: *Conversation) !void {
+    fn read(ctx: *anyopaque, conversation: *Conversation) agent_session.RestoredSessionState.ReadError!void {
         const self: *HostRestore = @ptrCast(@alignCast(ctx));
         const hosted = self.hosted;
         const dir = try transcript.sessionDir(self.arena, self.policy.stateRoot(), self.policy.root, hosted.id);
@@ -1046,10 +1047,20 @@ const HostRestore = struct {
         self.record = hosted.loadRequestRecord(self.arena, dir);
         const record = self.record orelse return;
         if (callState(conversation, record.tool_use_id) != .waiting) return;
-        const saved = record.run_config orelse return error.SuspendedRunConfigMissing;
-        if (permission_mode.canonical(saved.permission_mode) != permission_mode.canonical(self.permission))
-            return error.SuspendedPermissionModeMismatch;
-        if (!std.mem.eql(u8, saved.model, hosted.model)) return error.SuspendedModelMismatch;
+        const saved = record.run_config orelse return;
+        const recorded_mode = permission_mode.canonical(saved.permission_mode);
+        const reopened_mode = permission_mode.canonical(self.permission);
+        const mode_differs = recorded_mode != reopened_mode;
+        if (!mode_differs and std.mem.eql(u8, saved.model, hosted.model)) return;
+        log.err("session_host", "open of {s} refused, its suspended request {d} kept: suspended under permission mode {s} and model {s}, reopened under permission mode {s} and model {s}", .{
+            hosted.id.asSlice(),
+            record.id,
+            @tagName(recorded_mode),
+            saved.model,
+            @tagName(reopened_mode),
+            hosted.model,
+        });
+        return if (mode_differs) error.SuspendedPermissionModeMismatch else error.SuspendedModelMismatch;
     }
 };
 
@@ -1083,7 +1094,7 @@ const Suspension = struct {
     completed: []const agent_loop.SuspendInfo.CompletedResult,
     /// The suspended Run's own settings, which the Run resuming it keeps.
     settings: RunSettings,
-    run_config: ui_request_store.RunConfig,
+    run_config: ?ui_request_store.RunConfig,
     /// Wall-clock milliseconds at which the request expires unanswered.
     /// Driver-only.
     expires_at_ms: ?i64,
@@ -1373,10 +1384,12 @@ pub const HostedSession = struct {
     /// Answers UI request `request_id` with a `protocol.wire` response, which
     /// may name who gave it (`by`, recorded on `ui_request_closed`). A
     /// request that is not open (closed, stale, or cancelled by an interrupt,
-    /// a close or its expiry) is `error.NoSuchRequest`; one that already took
-    /// an answer not yet applied is `error.AlreadyAnswered`. Neither changes
-    /// anything. A suspended Run's request (`UiRequestWait.suspend`) is
-    /// answered the same way, also after a restart; its Run then resumes.
+    /// a close, its expiry or the open that found it recorded without its
+    /// Run's permission mode and model) is `error.NoSuchRequest`; one that
+    /// already took an answer not yet applied is `error.AlreadyAnswered`.
+    /// Neither changes anything. A suspended Run's request
+    /// (`UiRequestWait.suspend`) is answered the same way, also after a
+    /// restart; its Run then resumes.
     pub fn respond(self: *HostedSession, request_id: u64, response_json: []const u8) RespondError!void {
         const by = try wire.answerApprover(self.gpa, response_json);
         errdefer if (by) |name| self.gpa.free(name);
@@ -1389,6 +1402,7 @@ pub const HostedSession = struct {
         // only those.
         if (self.suspension) |suspension| {
             if (suspension.request_id == request_id) {
+                if (suspension.run_config == null) return error.NoSuchRequest;
                 switch (suspension.settled) {
                     .open => {},
                     .answered => return error.AlreadyAnswered,
@@ -2598,15 +2612,18 @@ pub const HostedSession = struct {
         };
     }
 
-    fn newSuspension(self: *HostedSession, request_id: u64, max_turns: u32, config: ui_request_store.RunConfig) error{OutOfMemory}!*Suspension {
+    fn newSuspension(self: *HostedSession, request_id: u64, max_turns: u32, config: ?ui_request_store.RunConfig) error{OutOfMemory}!*Suspension {
         const suspension = try self.gpa.create(Suspension);
         errdefer self.gpa.destroy(suspension);
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         errdefer arena.deinit();
-        const model = try arena.allocator().dupe(u8, config.model);
+        const run_config: ?ui_request_store.RunConfig = if (config) |given|
+            .{ .permission_mode = given.permission_mode, .model = try arena.allocator().dupe(u8, given.model) }
+        else
+            null;
         suspension.* = .{
             .arena = arena,
-            .run_config = .{ .permission_mode = config.permission_mode, .model = model },
+            .run_config = run_config,
             .request_id = request_id,
             .announcement = "",
             .request = .{ .custom = .{ .kind = "", .payload_json = "" } },
@@ -2717,6 +2734,12 @@ pub const HostedSession = struct {
     fn restoreRequest(self: *HostedSession, mode: OpenMode, conversation: *const Conversation, record: ui_request_store.Suspended) void {
         if (mode == .@"resume") switch (callState(conversation, record.tool_use_id)) {
             .waiting => if (self.restoreSuspension(record)) |suspension| {
+                if (suspension.run_config == null) {
+                    log.warn("session_host", "suspended request {d} of {s} cancelled and its Run stopped: it was recorded without the permission mode and model it was suspended under", .{ record.id, self.id.asSlice() });
+                    self.mutex.lock();
+                    self.cancelSuspensionLocked(suspension, true);
+                    self.mutex.unlock();
+                }
                 self.suspension = suspension;
                 self.phase = .suspended;
                 self.journal.append(suspension.announcement);
@@ -2737,7 +2760,7 @@ pub const HostedSession = struct {
     }
 
     fn restoreSuspension(self: *HostedSession, record: ui_request_store.Suspended) !*Suspension {
-        const suspension = try self.newSuspension(record.id, record.max_turns, record.run_config.?);
+        const suspension = try self.newSuspension(record.id, record.max_turns, record.run_config);
         errdefer self.destroySuspension(suspension);
         const a = suspension.arena.allocator();
         suspension.announcement = try a.dupe(u8, record.announcement);

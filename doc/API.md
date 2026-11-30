@@ -1315,7 +1315,15 @@ mutate a live Session's tool catalog directly.
 When a restore reads its conversation from mutable storage, Zig hosts can supply
 `RestoredSessionState.read_after_register`. The callback loads the caller-owned
 conversation once the runtime holds its ID, before team membership is published.
-A read error releases the ID and fails the open.
+It returns `RestoredSessionState.ReadError`: `OutOfMemory`, `TranscriptNotFound`,
+what reading a transcript can fail with, and SessionHost's
+`SuspendedPermissionModeMismatch` and `SuspendedModelMismatch`. A read error
+releases the ID and fails the open. SessionHost's `open(.resume)` reads this way
+so that an ID another Session of the runtime has open is `SessionAlreadyOpen`
+before anything is read: no read races the transcript and `ui_requests.json`
+that Session is writing, and no mismatch is reported from them. A team member
+whose suspended request refuses the reopen fails before it joins its team's
+roster, so a refused member is never listed there.
 
 ### Session configuration classes
 
@@ -1923,11 +1931,21 @@ UI requests on a long-lived Session (#446; the wire side is
   limit and `stream_retry_budget`. Reopening a Session with an outstanding
   suspended call requires its effective permission mode and model at suspension.
   A mismatch makes `open(.resume)` return `SuspendedPermissionModeMismatch`
-  or `SuspendedModelMismatch` before the driver starts or a member joins its team. The request and any
-  recorded answer remain available when reopened with matching settings.
-  Older pending records without these settings return `SuspendedRunConfigMissing`.
-  A fresh Session under a new id can take new work in that case. An already
-  consumed request does not constrain a reopen. A question's answers reach the model as
+  or `SuspendedModelMismatch` before the driver starts or a member joins its
+  team, and logs the recorded mode and model beside the ones the open asked
+  for. Any other mode is refused, a narrower one too: permission modes have no
+  order. The request and any recorded answer remain available when reopened
+  with matching settings. A record written before these settings were kept
+  (`ui_requests.json` version 1) cannot be checked, so its Run is never resumed
+  with an answer: the Session opens, and the request is cancelled, also over an
+  answer it recorded. The resumed Run only records the call failing with
+  `InputAborted` and stops without a model request (`ui_request_closed`
+  `cancelled`, `run_done` `aborted`), a log line names the request, and the
+  Session takes new work as usual. Such a request takes no answer
+  (`NoSuchRequest`), also when the project rules refuse the Run that records
+  its cancellation and the request is announced again; an `interrupt` or the
+  next open cancels it again. An already consumed request does not constrain
+  a reopen. A question's answers reach the model as
   AskUserQuestion's result; a custom UI's `result` is the tool's result as
   is (the kernel's suspension convention); a cancelled or expired request is
   the call failing with `InputAborted`. Request ids are kept too, so none is
