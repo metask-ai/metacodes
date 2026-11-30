@@ -1332,9 +1332,55 @@ refuses a job carrying `METACODES_TEST_INTEGRITY`, `METACODES_DELIVERY_CADENCE`
 or `METACODES_STALL_GATE`, which its receipt's `evaluation_treatment` does not record. The frozen bundle has to know the flags: a release older
 than a feature fails its trials with a usage error. An SSH executor's node
 loads the adapter from its own checkout, so the node protocol is 2 since
-features (4 since teamwork, 7 since model prices, 9 since WorkBuddy gates, 10 since worker-owned results): an older node is refused until
+features (4 since teamwork, 7 since model prices, 9 since WorkBuddy gates, 10 since worker-owned results, 11 since other harnesses): an older node is refused until
 `metacodes bench setup --executor <name>` updates it, instead of running the
 trials without the chosen flags.
+
+#### Other harnesses
+
+A profile can measure another harness instead of a metacodes bundle, so the
+same tasks, models and relay give trajectories to compare with metacodes'
+own. The 创建作业 form's Harness picker lists them (`HARNESSES` in
+`scripts/eval/harbor/command.py`): Claude Code (`claude-code`, Anthropic
+Messages), Codex CLI (`codex`, OpenAI Responses) and Pi (`pi`, the basic
+pi coding agent, OpenAI Chat Completions through its `models.json`), Harbor's
+own installed agents. The form, or `POST /api/profiles/run`, names one with a fixed
+version, `"harness": {"name": "claude-code", "version": "2.1.187"}`; Harbor
+installs that version in every task container. The profile's id is derived
+from the name and version, so the same version is always the same profile;
+it has no bundle, frozen copy or advanced features, and a request that names
+a bundle, features or `max_tokens` with it is refused, as is a WorkBuddy suite.
+
+Each trial runs `scripts/eval/harbor/harnesses.py`, a thin subclass of
+Harbor's agent: the model goes without the Bench provider prefix and
+Harbor does not parse the rest (`metask/glm-5` runs as `glm-5`,
+`relay/anthropic/claude-sonnet-4` as `anthropic/claude-sonnet-4`), the base URL is the run's relay under the
+trial's own prefix, and the key is the run's placeholder (`--ak
+model_api_key_name=<key_env>`), sent as a Bearer token. The run's reasoning
+effort is passed on, mapped to the nearest value the harness takes
+(`none` is `low` for Claude Code and `off` for Pi); the relay holds the
+real key as it does for metacodes. The adapter reads no variable of the
+execution host, and Harbor runs without the host's agent credentials: the
+worker, and an SSH node's driver, drop every variable starting with
+`ANTHROPIC_`, `CLAUDE_`, `CODEX_`, `OPENAI_`, `PI_` or `AWS_` or ending in
+`_API_KEY`, except the run's placeholder, the judge's and the suite's own
+variables (`without_host_credentials` in `command.py`), so a host Claude
+login, OAuth token or `~/.codex/auth.json` never reaches a task container. Before Harbor installs the agent, the
+trial trusts the relay's CA in the image (and `NODE_EXTRA_CA_CERTS` points
+Node at it). A provider route has to offer the harness's protocol with
+Bearer authentication, or the launch is refused. A Metask account's gateway
+is not checked: a model it does not serve on that protocol fails its trials.
+The cost is recomputed from the trial's tokens at the run's OpenRouter price
+(none without one), not the harness's own estimate. Harbor writes the
+trajectory to `agent/trajectory.json` (ATIF), which the trial page reads as
+it does metacodes'; turns and tool calls come from it. On an SSH executor no
+bundle is shipped, and the node needs protocol 11.
+
+To compare traces, select a metacodes profile and a harness profile in the
+Profiles list and open 逐题对比; each task row's 轨迹对比 link opens the
+baseline's and the candidate's trials side by side
+(`#/trace/<job>/<trial>/<job>/<trial>`), with their step and tool spans,
+tool counts, tokens, cost and time.
 
 #### Teamwork
 
@@ -1964,6 +2010,7 @@ The runtime and its two presentations are separate packages under
 
 | Layer | Files | Owns |
 |---|---|---|
+| Harbor agents | `metacodes_agent.py`, `harnesses.py` | the metacodes adapter, and Harbor's Claude Code, Codex and Pi routed through the run's relay |
 | Runtime | `bench/` | job projection (`data.py`), account models and keys (`account.py`), launch validation (`runner.py`), the durable worker (`worker.py`), the execution machine's monitor (`monitor.py` and the script it runs there, `monitor_probe.py`), the `Workbench` facade both presentations read (`workbench.py`) and its HTTP client (`client.py`) |
 | Web page | `viewer/server.py`, `viewer/static/` | HTTP routes, authorization, the page |
 | CLI | `cli.py` | arguments, service startup, terminal output |

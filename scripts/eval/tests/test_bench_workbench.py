@@ -1829,6 +1829,14 @@ class LayeringTest(unittest.TestCase):
         self.assertFalse(any(n.startswith('scripts.eval.harbor.cli') for n in self.imports(self.HARBOR / 'viewer/server.py')))
         self.assertFalse(any(n.startswith('scripts.eval.harbor.viewer') for n in self.imports(self.HARBOR / 'cli.py')))
 
+    def test_binary_carries_every_harbor_agent_a_run_can_name(self):
+        from scripts.eval.harbor.command import HARNESSES
+        assets = (self.HARBOR.parents[1] / 'bench_assets.zig').read_text(encoding='utf-8')
+        modules = ['scripts.eval.harbor.metacodes_agent'] + [entry['agent'].split(':')[0] for entry in HARNESSES.values()]
+        for module in modules:
+            with self.subTest(module=module):
+                self.assertIn(f'@embedFile("{module.split(".", 1)[1].replace(".", "/")}.py")', assets)
+
     def test_binary_carries_every_runtime_and_viewer_module(self):
         assets = (self.HARBOR.parents[1] / 'bench_assets.zig').read_text(encoding='utf-8')
         for package in ('bench', 'viewer'):

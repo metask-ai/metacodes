@@ -288,7 +288,8 @@ class EquivalenceTest(StoreCase):
         def labelled(view):
             # The service adds suite/category display fields (bench-suites)
             # and the profile and metacodes version of the launch (none here).
-            return {**view, **suites.label(suites.infer(view.get("dataset"))), "profile": None, "metacodes": None}
+            return {**view, **suites.label(suites.infer(view.get("dataset"))), "profile": None, "metacodes": None,
+                    "harness": None}
 
         jobs = json.loads(get("/api/jobs"))
         self.assertEqual([strip_pricing(view) for view in jobs["jobs"]], [labelled(view) for view in expected["overview"]])
