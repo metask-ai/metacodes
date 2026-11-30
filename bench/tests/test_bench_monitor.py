@@ -518,7 +518,7 @@ class MonitorHttpTest(SetupFixture):
         value = self.client.request("api/monitor?executor=relay-4090")
         rows = self.settings_of(value)
         self.assertEqual(list(rows), ["pypi_index", "docker_mirrors", "ghcr_mirror"]
-                         + ["container_mirrors." + kind for kind in executors.CONTAINER_MIRRORS] + ["download_cache"])
+                         + ["container_mirrors." + kind for kind in executors.CONTAINER_MIRRORS] + ["download_cache", "gateway"])
         self.assertEqual((value["mirrors"]["editable"], value["busy"], value["setup_running"]), (True, False, False))
         self.assertEqual((rows["container_mirrors.github"]["value"], rows["container_mirrors.github"]["probes"],
                           rows["download_cache"]["value"]), (None, [None], False))
@@ -562,7 +562,7 @@ class MonitorHttpTest(SetupFixture):
             "pypi_index": mirror + "/simple", "docker_mirrors": None, "ghcr_mirror": None,
             "container_mirrors": {"apt": "http://mirrors.example.invalid", "pypi": mirror + "/simple",
                                   "github": mirror + "/https://github.com"},
-            "download_cache": True})
+            "download_cache": True, "gateway": None})
         self.assertEqual((entry["host"], entry["user"], entry["metrics_bind"]), ("10.126.126.1", "bench", "127.0.0.1"))
         self.assertEqual(executors.find(self.cfg(), "relay-4090").download_cache_routes(),
                          {"pypi": mirror, "github": mirror + "/https://github.com"})

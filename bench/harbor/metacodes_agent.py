@@ -55,7 +55,7 @@ from harbor.trial.queue import TrialQueue
 
 from bench.harbor import command as cmd
 from bench.harbor import live_concurrency
-from bench.harbor.profiling import TRUST_BUNDLE, routed_config
+from bench.harbor.profiling import GATEWAY_CA, TRUST_BUNDLE, routed_config
 
 # Set instead of `--ak bundle=...` when every trial of a job uses one bundle.
 BUNDLE_ENV = "METACODES_HARBOR_BUNDLE"
@@ -98,7 +98,7 @@ async def ensure_ca_bundle(agent: BaseInstalledAgent, environment: BaseEnvironme
 async def trust_relay(agent: BaseInstalledAgent, environment: BaseEnvironment, ca: Path) -> None:
     destination = "/tmp/metacodes-bench-relay-ca.pem"
     await environment.upload_file(ca, destination)
-    await agent.exec_as_root(environment, command=cmd.trust_relay_ca(destination, TRUST_BUNDLE))
+    await agent.exec_as_root(environment, command=cmd.trust_relay_ca(destination, TRUST_BUNDLE, present=(GATEWAY_CA,)))
 
 
 class MetacodesAgent(BaseInstalledAgent):

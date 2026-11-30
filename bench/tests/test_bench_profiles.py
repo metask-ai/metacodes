@@ -1804,6 +1804,98 @@ class ProfileTest(unittest.TestCase):
         second = json.loads((self.manager.jobs_dir / record['items'][1]['run'] / 'argv.json').read_text())
         self.assertIn('version=2.1.187', second)
 
+    def test_one_request_queues_the_same_datasets_on_every_chosen_harness(self):
+        self.offer_anthropic_messages()
+        bundle = next(b['id'] for b in self.client.request('api/workbench')['bundles'] if b['current'])
+        pi = {'name': 'pi', 'version': '0.70.2'}
+        targets = [{'bundle': bundle}, {'harness': HARNESS}, {'harness': pi}]
+        request = {k: v for k, v in self.request(targets=targets, features=[]).items() if k != 'name'}
+        created = self.client.request('api/profiles/run', request)
+        ids = [p['id'] for p in created['profiles']]
+        self.assertEqual(len(set(ids)), 3)
+        self.assertEqual(ids[1:], [profiles.harness_profile_id(HARNESS), profiles.harness_profile_id(pi)])
+        self.assertEqual(created['url'], '/#/batch/' + created['submission'])
+        planned = [[(i['suite'], i['model'], i['tasks'], i['attempts']) for i in p['items']] for p in created['profiles']]
+        self.assertEqual(planned, [[('terminal-bench-2.1', 'tokenjoy/test-model', ['fix-git'], 1),
+                                    ('terminal-bench-2.0', 'tokenjoy/test-model', ['fix-git'], 1)]] * 3)
+        self.assertTrue(all(i['submission'] == created['submission'] for p in created['profiles'] for i in p['items']))
+        records = [self.wait_profile(profile) for profile in ids]
+        runs = [[i['run'] for i in r['items']] for r in records]
+        self.assertEqual(len({run for pair in runs for run in pair}), 6)
+        self.assertEqual([[i['status'] for i in r['items']] for r in records], [['finished', 'finished']] * 3)
+        batch = self.client.request('api/batch?id=' + created['submission'])
+        self.assertTrue(batch['finished'])
+        self.assertEqual([p['id'] for p in batch['profiles']], ids)
+        self.assertEqual([(g['suite'], g['model']) for g in batch['groups']],
+                         [('terminal-bench-2.1', 'tokenjoy/test-model'), ('terminal-bench-2.0', 'tokenjoy/test-model')])
+        self.assertEqual([[r['run'] for r in g['runs']] for g in batch['groups']], [list(column) for column in zip(*runs)])
+        self.assertEqual(self.client.request('api/profile?id=' + ids[0])['batches'], [created['submission']])
+        for override, message in (({'targets': [{'harness': HARNESS}, {'harness': HARNESS}]}, '重复'),
+                                  ({'targets': [{'harness': HARNESS}]}, '2–8'),
+                                  ({'name': 'x'}, '只接受'),
+                                  ({'profile': ids[0]}, '只接受'),
+                                  ({'targets': [{'bundle': bundle, 'harness': HARNESS}, {'harness': pi}]}, '每一项')):
+            with self.subTest(override=override), self.assertRaisesRegex(ValueError, message):
+                self.client.request('api/profiles/run', {**request, **override})
+        self.assertEqual(self.client.request('api/batch?id=' + created['submission'])['profiles'], batch['profiles'])
+
+    def test_a_batch_column_keeps_the_first_run_of_tasks_an_auto_rerun_did_not_repeat(self):
+        bundle = next(b['id'] for b in self.client.request('api/workbench')['bundles'] if b['current'])
+        pi = {'name': 'pi', 'version': '0.70.2'}
+        tasks = ['fix-git', 'cancel-async-tasks']
+        request = {'model': 'tokenjoy/test-model', 'attempts': 1, 'features': [],
+                   'targets': [{'bundle': bundle}, {'harness': pi}],
+                   'items': [{'suite': 'terminal-bench-2.1', 'tasks': tasks}]}
+        self.manager.profiles.stop()
+        created = self.client.request('api/profiles/run', request)
+        metacodes, harness = (p['id'] for p in created['profiles'])
+        self.client.request('api/profile/auto-rerun', {'id': metacodes, 'enabled': True})
+        reruns = iter([['cancel-async-tasks']])
+        with patch.object(self.manager.profiles, 'invalid_tasks', side_effect=lambda _run: next(reruns, [])):
+            records = {profile: self.wait_profile(profile) for profile in (metacodes, harness)}
+        first, retry = (item['run'] for item in records[metacodes]['items'])
+        self.assertEqual(records[metacodes]['items'][1]['tasks'], ['cancel-async-tasks'])
+
+        def trials(run, rewards):
+            job = self.manager.jobs_dir / run
+            shutil.rmtree(job / 'fix-git__fake')
+            for task, reward in rewards.items():
+                trial = job / (task + '__x')
+                trial.mkdir()
+                (trial / 'config.json').write_text('{}')
+                (trial / 'result.json').write_text(json.dumps({
+                    'task_name': 'terminal-bench/' + task, 'started_at': '2026-11-16T00:00:00Z',
+                    'finished_at': '2026-11-16T00:01:00Z', 'verifier_result': {'rewards': {'reward': reward}}}))
+        trials(first, {'fix-git': 1.0, 'cancel-async-tasks': 0.0})
+        trials(retry, {'cancel-async-tasks': 0.0})
+        trials(records[harness]['items'][0]['run'], {'fix-git': 1.0, 'cancel-async-tasks': 1.0})
+        self.workbench.library.sync()
+        batch = self.client.request('api/batch?id=' + created['submission'])
+        columns = {r['profile']: r for r in batch['groups'][0]['runs']}
+        self.assertEqual(columns[metacodes]['runs'], [first, retry])
+        self.assertEqual(columns[metacodes]['run'], first + '~' + retry)
+        joined = self.client.request('api/job?name=' + columns[metacodes]['run'])
+        self.assertEqual(sorted((r['task'], r['job'], r['status']) for r in joined['rows']),
+                         [('cancel-async-tasks', retry, 'fail'), ('fix-git', first, 'pass')])
+        self.assertEqual(joined['summary']['first_passed'], 1)
+        self.assertEqual(joined['runs'], [first, retry])
+
+        self.client.request('api/profile/auto-rerun', {'id': metacodes, 'enabled': False})
+        self.client.request('api/profile/item', {'id': metacodes, 'index': 0, 'action': 'run'})
+        latest = self.wait_profile(metacodes)['items'][0]['run']
+        self.assertNotIn(latest, (first, retry))
+        trials(latest, {'fix-git': 1.0, 'cancel-async-tasks': 1.0})
+        self.workbench.library.sync()
+        column = next(r for r in self.client.request('api/batch?id=' + created['submission'])['groups'][0]['runs']
+                      if r['profile'] == metacodes)
+        self.assertEqual(column['runs'], [first, retry, latest])
+        joined = self.client.request('api/job?name=' + column['run'])
+        self.assertEqual(sorted((r['task'], r['job'], r['status']) for r in joined['rows']),
+                         [('cancel-async-tasks', latest, 'pass'), ('fix-git', latest, 'pass')])
+        view = self.client.request('api/profile?id=' + metacodes)
+        self.assertEqual(sorted((t['task'], t['job']) for t in view['tasks']),
+                         [('cancel-async-tasks', latest), ('fix-git', latest)])
+
     def test_another_harness_is_refused_what_it_cannot_honour(self):
         with self.assertRaisesRegex(ValueError, 'anthropic_messages'):
             self.client.request('api/profiles/run', self.harness_request())

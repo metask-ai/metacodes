@@ -94,6 +94,12 @@ DOWNLOAD_CACHE_PORT = 3143
 DOWNLOAD_CACHE_STATS = "/_stats"
 DOWNLOAD_CACHE_KINDS = ("pypi", "conda", "go", "rustup", "npm", "github")
 PYPI_SIMPLE = re.compile(r"/simple/?$")
+HOST_IP = re.compile(r"^[0-9.]+$|:")
+GATEWAY_NAME = "metacodes-gateway"
+GATEWAY_PORT = 3128
+GATEWAY_STATS_PORT = 3144
+GATEWAY_CA_ENV = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PIP_CERT", "GIT_SSL_CAINFO",
+                  "NODE_EXTRA_CA_CERTS", "CARGO_HTTP_CAINFO")
 APT_CACHE_PROBE = r'''
 import sys, time, urllib.request
 attempts = int(sys.argv[2])
@@ -134,6 +140,71 @@ sys.exit(1)
 def download_cache_probe(executor: "SshExecutor", attempts: int) -> str:
     return " ".join(shlex.quote(part) for part in (executor.python, "-c", DOWNLOAD_CACHE_PROBE,
                                                     executor.download_cache_url + DOWNLOAD_CACHE_STATS, str(attempts)))
+
+
+GATEWAY_PROBE = r'''
+import json, subprocess, sys, time, urllib.request
+base, network, attempts = sys.argv[1], sys.argv[2], int(sys.argv[3])
+for attempt in range(attempts):
+    try:
+        with urllib.request.urlopen(base + "/_stats", timeout=3) as response:
+            stats = json.loads(response.read(8 << 20))
+        with urllib.request.urlopen(base + "/bundle.pem", timeout=3) as response:
+            bundle = response.read(8 << 20).decode("ascii")
+        break
+    except (OSError, ValueError):
+        if attempt + 1 == attempts:
+            sys.exit(1)
+        time.sleep(0.5)
+done = subprocess.run(["docker", "network", "inspect", network, "-f", "{{(index .IPAM.Config 0).Gateway}}"],
+                      capture_output=True, text=True)
+print(json.dumps({"ca": stats.get("ca"), "bundle": bundle, "address": stats.get("address"),
+                  "host": done.stdout.strip() if done.returncode == 0 else None}))
+'''
+
+
+def gateway_probe(executor: "SshExecutor", attempts: int) -> str:
+    return " ".join(shlex.quote(part) for part in (executor.python, "-c", GATEWAY_PROBE, executor.gateway_url,
+                                                    GATEWAY_NAME, str(attempts)))
+
+
+def gateway_route(text: str) -> Optional[Dict[str, str]]:
+    try:
+        found = json.loads(text)
+        route = {key: found[key] for key in ("ca", "bundle", "host", "address")}
+        ipaddress.ip_address(route["host"])
+        ipaddress.ip_address(route["address"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not all(isinstance(route[key], str) and "BEGIN CERTIFICATE" in route[key] for key in ("ca", "bundle")):
+        return None
+    return route
+
+
+def gateway_overlay(overlay: Optional[Dict], route: Dict[str, str], services: Collection[str]) -> Dict:
+    from bench.harbor.profiling import GATEWAY_CA, TRUST_BUNDLE
+    overlay = json.loads(json.dumps(overlay or {}))
+    main = overlay.setdefault("services", {}).setdefault("main", {})
+    proxy = f"http://{GATEWAY_NAME}:{GATEWAY_PORT}"
+    direct = ",".join(dict.fromkeys(["localhost", "127.0.0.1", "::1", route["host"], *services]))
+    main["environment"] = {**(main.get("environment") or {}),
+                           **{name: proxy for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")},
+                           **{name: direct for name in ("NO_PROXY", "no_proxy")},
+                           **{name: TRUST_BUNDLE for name in GATEWAY_CA_ENV}}
+    main["networks"] = ["default", GATEWAY_NAME]
+    main["dns"] = [route["address"]]
+    main["configs"] = list(main.get("configs") or []) + [
+        {"source": "metacodes_gateway_ca", "target": GATEWAY_CA},
+        {"source": "metacodes_gateway_bundle", "target": TRUST_BUNDLE}]
+    overlay.setdefault("configs", {}).update(metacodes_gateway_ca={"content": route["ca"]},
+                                             metacodes_gateway_bundle={"content": route["bundle"]})
+    overlay.setdefault("networks", {}).update({"default": {"internal": True}, GATEWAY_NAME: {"external": True}})
+    return overlay
+
+
+def gateway_domains(mirrors: Dict[str, str]) -> List[str]:
+    hosts = (urlsplit(url).hostname for kind, url in sorted(mirrors.items()) if kind != "apt")
+    return list(dict.fromkeys(host.lower() for host in hosts if host and not HOST_IP.fullmatch(host)))
 
 
 def served_routes(stats_text: str) -> Dict[str, str]:
@@ -257,6 +328,7 @@ class SshExecutor:
     ghcr_mirror: Optional[str] = None
     container_mirrors: Tuple[Tuple[str, str], ...] = ()
     download_cache: bool = False
+    gateway: bool = False
     # Whether teamwork runs may give their task containers the permissions
     # bubblewrap needs (TEAMWORK_CONTAINER): near privileged, so only for a
     # disposable executor that holds no credentials.
@@ -282,7 +354,7 @@ class SshExecutor:
                 "pypi_index": self.pypi_index,
                 "docker_mirrors": list(self.docker_mirrors) or None, "ghcr_mirror": self.ghcr_mirror,
                 "container_mirrors": dict(self.container_mirrors) or None,
-                "download_cache": self.download_cache,
+                "download_cache": self.download_cache, "gateway": self.gateway,
                 "teamwork_privileged": self.teamwork_privileged}
 
     @property
@@ -295,6 +367,13 @@ class SshExecutor:
 
     def download_cache_routes(self) -> Dict[str, str]:
         return download_cache_routes(dict(self.container_mirrors)) if self.download_cache else {}
+
+    @property
+    def gateway_url(self) -> str:
+        return f"http://{self.metrics_bind}:{GATEWAY_STATS_PORT}"
+
+    def gateway_domains(self) -> List[str]:
+        return gateway_domains(dict(self.container_mirrors))
 
     def compose_overlay(self, left_out: Collection[str] = (), cached: Collection[str] = ()) -> Optional[Dict]:
         """The Harbor compose overlay that points a run's task containers at
@@ -367,7 +446,7 @@ def parse(entry) -> Executor:
         raise ValueError(f"{name}: kind 必须是 local 或 ssh")
     allowed = {"name", "kind", "host", "user", "port", "identity_file", "state_dir", "harbor", "python",
                "metrics_bind", "metrics_enabled", "egress", "egress_ports", "egress_allow", "pypi_index", "docker_mirrors",
-               "ghcr_mirror", "container_mirrors", "download_cache", "teamwork_privileged"}
+               "ghcr_mirror", "container_mirrors", "download_cache", "gateway", "teamwork_privileged"}
     extra = set(entry) - allowed
     if extra:
         raise ValueError(f"{name}: 不支持的字段 {', '.join(sorted(extra))}")
@@ -471,6 +550,12 @@ def network_fields(name: str, entry: Dict) -> Dict:
     if cache and values["egress"] != "direct":
         raise ValueError(f"{name}: download_cache 只能和 egress = direct 一起用（下载缓存由执行机器直接回源）")
     values["download_cache"] = cache
+    gateway = entry.get("gateway", False)
+    if not isinstance(gateway, bool):
+        raise ValueError(f"{name}: gateway 必须是布尔值")
+    if gateway and values["egress"] != "direct":
+        raise ValueError(f"{name}: gateway 只能和 egress = direct 一起用（缓存网关由执行机器直接回源）")
+    values["gateway"] = gateway
     return values
 
 
@@ -1296,6 +1381,7 @@ class RemoteRun:
         self.bundle = None
         self.dataset = None
         self.overlay = None
+        self.gateway = None
         self.process = None
         self.stdin_lock = threading.Lock()
         self.credential_pushes = 0
@@ -1367,12 +1453,17 @@ class RemoteRun:
 
     def mirror_overlay(self, local: Optional[Path]) -> Optional[Dict]:
         """This run's compose overlay: without the settings the dataset's
-        tasks make themselves, without apt when the executor's apt cache
-        does not answer, and through the download cache when it answers."""
+        tasks make themselves; behind the cache gateway when it answers;
+        otherwise without apt when the executor's apt cache does not answer,
+        and through the download cache when it answers."""
         mirrors = dict(self.executor.container_mirrors)
         left_out = task_owned_settings(local, mirrors) if mirrors and local is not None else []
         if left_out:
             self.log("任务自己设置了 " + "、".join(left_out) + "，本次运行不注入这些镜像设置")
+        self.gateway = self.gateway_route(local)
+        if self.gateway is not None:
+            overlay = self.executor.compose_overlay(left_out + [APT_PROXY_SETTING])
+            return gateway_overlay(overlay, self.gateway, self.gateway_services(local))
         if "apt" in mirrors and APT_PROXY_SETTING not in left_out:
             try:
                 answered = self.runner(shell_argv(self.executor, apt_cache_probe(self.executor, 3)),
@@ -1384,6 +1475,48 @@ class RemoteRun:
                          f"运行 metacodes bench setup --executor {self.executor.name} 重新启动缓存")
                 left_out.append(APT_PROXY_SETTING)
         return self.executor.compose_overlay(left_out, cached=self.download_cache_kinds())
+
+    def gateway_route(self, local: Optional[Path]) -> Optional[Dict[str, str]]:
+        if not self.executor.gateway:
+            return None
+        setup = f"运行 metacodes bench setup --executor {self.executor.name} "
+        if local is None:
+            self.log("缓存网关：本次运行的数据集不在工作台，无法确认任务的网络设置；任务容器直接出网")
+            return None
+        owned = [task.name for task in self.selected_tasks(local)
+                 if task_files.references(task_files.sources(task)).own_networking]
+        if owned:
+            self.log(f"缓存网关：{len(owned)} 个任务自己设置了网络（如 {owned[0]}），本次运行不经网关，任务容器直接出网")
+            return None
+        try:
+            done = self.runner(shell_argv(self.executor, gateway_probe(self.executor, 3)),
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            done = None
+        route = gateway_route(done.stdout or "") if done is not None and done.returncode == 0 else None
+        if route is None:
+            self.log(f"缓存网关 {self.executor.gateway_url} 没有响应：本次运行的任务容器直接出网；{setup}重新启动网关")
+            return None
+        self.log(f"缓存网关：任务容器只能经 {GATEWAY_NAME}:{GATEWAY_PORT} 出网，模型请求直连 {route['host']} 上的 relay")
+        return route
+
+    def task_patterns(self) -> List[str]:
+        registry = self.spec.get("registry_download")
+        if registry:
+            patterns = list(registry.get("filters") or [])
+        else:
+            args = list(self.spec.get("dataset_args") or [])
+            patterns = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-i"]
+            patterns += self.spec.get("task_filters") or ["terminal-bench/" + task for task in self.spec.get("tasks") or []]
+        return [pattern.rsplit("/", 1)[-1] for pattern in patterns]
+
+    def selected_tasks(self, local: Path) -> List[Path]:
+        from bench.harbor.bench.egress import selected_tasks
+        return selected_tasks(local, self.task_patterns())
+
+    def gateway_services(self, local: Path) -> List[str]:
+        from bench.harbor.bench.egress import task_services
+        return task_services(local, self.task_patterns())
 
     def download_cache_kinds(self) -> List[str]:
         routes = self.executor.download_cache_routes()
@@ -1443,7 +1576,7 @@ class RemoteRun:
             remote["compose_overlay"] = run_dir + "/" + COMPOSE_OVERLAY
         relay = None
         if upstream:
-            relay = {"upstream": upstream, "bind": self.executor.metrics_bind, "auth_header": auth[0],
+            relay = {"upstream": upstream, "bind": self.gateway["host"] if self.gateway else self.executor.metrics_bind, "auth_header": auth[0],
                      "auth_prefix": auth[1], "metrics_dir": self.remote_job_dir + "/.bench-metrics",
                      "record": bool(record),
                      # An imported provider was probed from the workbench; the

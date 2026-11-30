@@ -11,6 +11,7 @@ pub const files = [_]File{
     .{ .path = "bench/harbor/live_concurrency.py", .bytes = @embedFile("harbor/live_concurrency.py") },
     .{ .path = "bench/harbor/trial_lifecycle.py", .bytes = @embedFile("harbor/trial_lifecycle.py") },
     .{ .path = "bench/harbor/download_cache.py", .bytes = @embedFile("harbor/download_cache.py") },
+    .{ .path = "bench/harbor/gateway.py", .bytes = @embedFile("harbor/gateway.py") },
     .{ .path = "bench/harbor/store/__init__.py", .bytes = @embedFile("harbor/store/__init__.py") },
     .{ .path = "bench/harbor/store/backend.py", .bytes = @embedFile("harbor/store/backend.py") },
     .{ .path = "bench/harbor/store/commands.py", .bytes = @embedFile("harbor/store/commands.py") },

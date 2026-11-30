@@ -249,6 +249,8 @@ def make_handler(workbench: Workbench, public_url=None):
                     self.send_json({"error": "no such profile"}, 404)
                     return
                 self.send_json({**value, "can_run": self.authorized()})
+            elif path == "/api/batch":
+                self.send_found(workbench.batch(query.get("id")), "no such batch")
             elif path == "/api/store":
                 self.send_json(workbench.store_status(self.authorized()))
             elif path == "/api/leaderboard":
