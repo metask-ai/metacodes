@@ -690,7 +690,8 @@ def ensure_release(version, bundles):
 
 
 def version_key(version):
-    return tuple(int(part) for part in version.split(".")) if RELEASE.fullmatch(version or "") else ()
+    version = (version or "").removeprefix("v")
+    return tuple(int(part) for part in version.split(".")) if RELEASE.fullmatch(version) else ()
 
 
 def linux_release(release):

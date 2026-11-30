@@ -84,13 +84,14 @@ def bundle_commit(path: Path, manifest: Dict[str, Any], source: Optional[Dict[st
 def bundle_release(path: Path, manifest: Dict[str, Any], source: Optional[Dict[str, Any]]) -> Optional[str]:
     if builds.is_git_unit(path) or DEV_NAME.match(Path(path).name):
         return None
-    if isinstance(source, dict):
-        if source.get("kind") == "checkout-overlay":
-            return None
-        if source.get("kind") == "release" and source.get("version"):
-            return str(source["version"])
-    release = manifest.get("release") if isinstance(manifest.get("release"), dict) else {}
-    return str(release["version"]) if release.get("version") else None
+    if isinstance(source, dict) and source.get("kind") == "checkout-overlay":
+        return None
+    if isinstance(source, dict) and source.get("kind") == "release" and source.get("version"):
+        version = str(source["version"])
+    else:
+        release = manifest.get("release") if isinstance(manifest.get("release"), dict) else {}
+        version = str(release.get("version") or "")
+    return version if FINAL_RELEASE.match(version) else None
 
 
 def bundle_choices(cfg: Dict[str, Any], config_path: Path) -> List[Dict[str, Any]]:
@@ -400,7 +401,10 @@ class ProfileManager:
                 path = setup.ensure_release(choice["version"], Path(self.runs.config_path).parent / "bundles")
             except (setup.Failed, OSError, ValueError) as exc:
                 raise ValueError(f"下载 metacodes {choice['version']} 失败：{exc}") from None
-            choice = {**choice, "path": str(path), "downloaded": True}
+            choice = next((c for c in bundle_choices(cfg, self.runs.config_path)
+                           if c["id"] == path.name and c["downloaded"]), None)
+            if choice is None:
+                raise ValueError(f"下载的 metacodes {path.name} 不可用")
         return {"id": None, "choice": choice, "features": features}
 
     def planned(self, target, run_request, executor, suite_name) -> Dict[str, Any]:

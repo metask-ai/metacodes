@@ -278,6 +278,7 @@ class ProfileTest(unittest.TestCase):
         atomic_json(self.root / 'bundle' / 'manifest.json',
                     {'target': {'os': 'linux'}, 'release': {'version': '0.0.0-dev+0123456789ab', 'channel': 'pre'},
                      'source': {'commit': '0123456789ab'}})
+        self.assertEqual([b['kind'] for b in self.client.request('api/workbench')['bundles']], ['build'])
         created = self.client.request('api/profiles/run', self.request(items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}]))
         self.assertEqual(created['default_name'], 'profile-01234567-000000000')
         self.wait_profile(created['id'])
@@ -1061,6 +1062,7 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(listed(), [('bundle', 'build', True, True), (name, 'release', False, False)])
         created = self.client.request('api/profiles/run', self.request(bundle=name))
         self.assertEqual(created['metacodes']['source_bundle'], str(self.root / 'bundles' / name))
+        self.assertEqual(created['metacodes']['commit'], 'feedfacecafe')
         self.assertEqual(listed(), [('bundle', 'build', True, True), (name, 'release', True, False)])
 
     def test_git_bundle_is_offered_only_while_its_repository_is_configured(self):
