@@ -34,7 +34,7 @@ from typing import Any, Dict, List, Optional
 from scripts.eval.harbor import suites
 from scripts.eval.harbor.command import ADVANCED_FEATURES, check_bundle
 from scripts.eval.harbor.store.ingest import PROFILES_DIR
-from scripts.eval.harbor.bench import builds, data, executors
+from scripts.eval.harbor.bench import builds, data, executors, setup
 from scripts.eval.harbor.bench.runner import (ACTIVE, DEFAULT_CONCURRENCY, DEFAULT_FEATURES, ExecutorUnreachable, atomic_json,
                                               chosen_features, now, settings)
 
@@ -81,9 +81,23 @@ def bundle_commit(path: Path, manifest: Dict[str, Any], source: Optional[Dict[st
     return str(commit) if commit else None
 
 
+def bundle_release(path: Path, manifest: Dict[str, Any], source: Optional[Dict[str, Any]]) -> Optional[str]:
+    if builds.is_git_unit(path) or DEV_NAME.match(Path(path).name):
+        return None
+    if isinstance(source, dict):
+        if source.get("kind") == "checkout-overlay":
+            return None
+        if source.get("kind") == "release" and source.get("version"):
+            return str(source["version"])
+    release = manifest.get("release") if isinstance(manifest.get("release"), dict) else {}
+    return str(release["version"]) if release.get("version") else None
+
+
 def bundle_choices(cfg: Dict[str, Any], config_path: Path) -> List[Dict[str, Any]]:
-    """The bundles a profile can freeze: the configured one first, then every
-    valid bundle under `<state>/bundles/` (never the frozen copies)."""
+    """The bundles a profile can freeze: the configured one first, then the
+    releases published on GitHub and found under `<state>/bundles/`, newest
+    first, each marked downloaded or not, then the bundles built here (never
+    the frozen copies). A release not yet downloaded is fetched when used."""
     choices: List[Dict[str, Any]] = []
     seen = set()
 
@@ -103,10 +117,12 @@ def bundle_choices(cfg: Dict[str, Any], config_path: Path) -> List[Dict[str, Any
         if builds.is_git_unit(resolved):
             source = None
         seen.add(resolved)
+        release = bundle_release(resolved, manifest, source)
         choices.append({"id": resolved.name, "path": str(resolved), "current": current,
                         "label": bundle_label(resolved, manifest, source),
                         "commit": bundle_commit(resolved, manifest, source),
-                        "source": source if isinstance(source, dict) else None})
+                        "source": source if isinstance(source, dict) else None,
+                        "kind": "release" if release else "build", "version": release, "downloaded": True})
 
     if cfg.get("bundle"):
         add(cfg["bundle"], cfg.get("bundle_source"), True)
@@ -119,7 +135,15 @@ def bundle_choices(cfg: Dict[str, Any], config_path: Path) -> List[Dict[str, Any
         if child.is_dir() and not child.is_symlink() and child.name != "frozen" and ".staging" not in child.name \
                 and ".tmp-" not in child.name:
             add(child, None, False)
-    return choices
+    local = {c["version"] for c in choices if c["kind"] == "release"}
+    for version in setup.published_releases():
+        name = setup.release_name(version)
+        if version not in local and all(c["id"] != name for c in choices):
+            choices.append({"id": name, "path": str(root / name), "current": False, "label": version,
+                            "commit": None, "source": None, "kind": "release", "version": version,
+                            "downloaded": False})
+    return sorted(choices, key=lambda c: (not c["current"], c["kind"] != "release",
+                                          [-n for n in setup.version_key(c["version"] or "")]))
 
 
 def current_metacodes(cfg: Dict[str, Any], used: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -371,6 +395,12 @@ class ProfileManager:
         if choice is None:
             raise ValueError("请选择工作台列出的 metacodes 版本" if wanted else
                              self.runs.run_bundle(cfg, None, None)[1] or "请先配置 metacodes 发行包（bench setup）")
+        if not choice["downloaded"]:
+            try:
+                path = setup.ensure_release(choice["version"], Path(self.runs.config_path).parent / "bundles")
+            except (setup.Failed, OSError, ValueError) as exc:
+                raise ValueError(f"下载 metacodes {choice['version']} 失败：{exc}") from None
+            choice = {**choice, "path": str(path), "downloaded": True}
         return {"id": None, "choice": choice, "features": features}
 
     def planned(self, target, run_request, executor, suite_name) -> Dict[str, Any]:

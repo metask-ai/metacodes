@@ -1393,7 +1393,7 @@ function runForm(c, refreshForm, dialog, close) {
   const bundle = fixed
     ? h('select', { name: 'bundle', disabled: true }, h('option', { text: `${draft.label || '—'}（Profile已冻结）` }))
     : h('select', { name: 'bundle', onchange: () => { state.pickBundle = bundle.value; } }, bundles.map((b) => h('option', { value: b.id, selected: picked ? b.id === picked : b.current },
-      `${b.label}${b.current ? '（当前配置）' : ''}`)));
+      `${b.label}${b.kind === 'build' ? ' · 编译' : ''}${b.downloaded ? ' · 已下载' : ' · 未下载（选用后自动下载）'}${b.current ? '（当前配置）' : ''}`)));
   const commitBox = h('div', { class: 'commit-builder', hidden: !state.commitsOpen });
   const commitToggle = h('button', { type: 'button', class: 'button', onclick: () => {
     state.commitsOpen = !state.commitsOpen;

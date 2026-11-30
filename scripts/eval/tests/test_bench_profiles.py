@@ -30,6 +30,7 @@ from scripts.eval.harbor.bench.setup import LoginManager
 from scripts.eval.harbor.bench import workbench as workbench_module
 from scripts.eval.harbor.bench.workbench import Workbench
 from scripts.eval.tests.posix_only import POSIX
+from scripts.eval.tests.test_bench_setup import release_fixture
 from scripts.eval.tests.test_bench_workbench import fixture, offline_hugging_face, stop_profiles_and_workers, wait_run
 
 
@@ -1036,6 +1037,31 @@ class ProfileTest(unittest.TestCase):
                     {'ref': 'main', 'commit': commit, 'version': '0.0.0-dev', 'built_at': 'now',
                      'source_id': builds.source_id(repo), 'trust_policy': builds.TRUST_POLICY})
         return unit.name
+
+    def test_published_releases_are_listed_and_downloaded_when_used(self):
+        release, _ = release_fixture(self.root / 'release')
+        self.addCleanup(release.server_close)
+        self.addCleanup(release.shutdown)
+        base = f'http://127.0.0.1:{release.server_port}'
+        asset = {'name': 'metacodes-9.9.9-x86_64-linux-gnu.tar.gz'}
+        (self.root / 'release' / 'site' / 'releases.json').write_text(json.dumps([
+            {'tag_name': '9.9.9', 'assets': [asset]},
+            {'tag_name': '9.9.8', 'assets': [{'name': 'metacodes-9.9.8-x86_64-macos.tar.gz'}]},
+            {'tag_name': '10.0.0', 'draft': True, 'assets': [asset]}]))
+        env = patch.dict(os.environ, {'METACODES_RELEASES_API': base + '/releases.json',
+                                      'METACODES_RELEASE_BASE': base})
+        env.start()
+        self.addCleanup(env.stop)
+        name = 'metacodes-9.9.9-x86_64-linux-gnu'
+
+        def listed():
+            return [(b['id'], b['kind'], b['downloaded'], b['current'])
+                    for b in self.client.request('api/workbench')['bundles']]
+
+        self.assertEqual(listed(), [('bundle', 'build', True, True), (name, 'release', False, False)])
+        created = self.client.request('api/profiles/run', self.request(bundle=name))
+        self.assertEqual(created['metacodes']['source_bundle'], str(self.root / 'bundles' / name))
+        self.assertEqual(listed(), [('bundle', 'build', True, True), (name, 'release', True, False)])
 
     def test_git_bundle_is_offered_only_while_its_repository_is_configured(self):
         unit = self.git_unit('a' * 40, 'https://example.com/fork.git')
