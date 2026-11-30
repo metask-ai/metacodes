@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 from harbor.agents.installed.claude_code import ClaudeCode
 from harbor.agents.installed.codex import Codex
@@ -37,7 +37,10 @@ class RelayRouted:
         kwargs["extra_env"] = {**(kwargs.get("extra_env") or {}), "NODE_EXTRA_CA_CERTS": TRUST_BUNDLE}
         base_url = cmd.relay_base_url(metrics_proxy, Path(logs_dir).parent.name, self.harness)
         effort = self.efforts.get(reasoning_effort, reasoning_effort) if reasoning_effort else None
-        super().__init__(logs_dir, *args, base_url=base_url, reasoning_effort=effort, **kwargs)
+        super().__init__(logs_dir, *args, base_url=base_url, reasoning_effort=effort, skip_model_parsing=True, **kwargs)
+
+    def _env_sources(self) -> Tuple[Mapping[str, str], ...]:
+        return (self._resolved_env_vars, self._extra_env)
 
     async def install(self, environment: BaseEnvironment) -> None:
         await ensure_ca_bundle(self, environment)

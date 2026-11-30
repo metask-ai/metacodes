@@ -84,6 +84,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from scripts.eval.harbor import live_concurrency
+from scripts.eval.harbor.command import without_host_credentials
 
 DELTA_CHECK_BYTES = 64 * 1024  # executors.DELTA_CHECK_BYTES
 DETACH_GRACE = 1800
@@ -666,7 +667,7 @@ def run(spec_path):
             argv[index] = key + "=" + absolute(path)
         elif index and argv[index - 1] in ("-o", "-p", "--extra-docker-compose"):
             argv[index] = absolute(value)
-    env = dict(os.environ)
+    env = without_host_credentials(os.environ, ()) if spec.get("harness") else dict(os.environ)
     env.update(secret_env)
     # Harbor imports the agent from this node's own runtime.
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[4])

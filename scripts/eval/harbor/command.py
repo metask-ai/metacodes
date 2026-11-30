@@ -344,6 +344,15 @@ def checked_harness(value: Any) -> Optional[Dict[str, str]]:
     return {"name": name, "version": version}
 
 
+HARNESS_CREDENTIAL_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "CODEX_", "OPENAI_", "PI_", "AWS_")
+
+
+def without_host_credentials(environ: Mapping[str, str], keep: Iterable[str]) -> Dict[str, str]:
+    kept = set(keep)
+    return {name: value for name, value in environ.items()
+            if name in kept or not (name.startswith(HARNESS_CREDENTIAL_PREFIXES) or name.endswith("_API_KEY"))}
+
+
 def harness_label(harness: Mapping[str, str]) -> str:
     return HARNESSES[harness["name"]]["label"] + " " + harness["version"]
 

@@ -190,6 +190,7 @@ elif name == "ssh":
                 "FAKE_LATE_TRAFFIC", "FAKE_EGRESS_PROBE_ID", "METACODES_BENCH_HEARTBEAT_INTERVAL"):
         if key in env:
             remote[key] = env[key]
+    remote.update(json.loads(env.get("FAKE_REMOTE_ENV") or "{}"))
     if " results final " in command or " results summary " in command or " pack " in command:
         # A slow or broken copy-back of the job directory.
         if env.get("FAKE_SSH_PACK_FAIL"):
@@ -893,7 +894,9 @@ class ExecutorConfigTest(unittest.TestCase):
         with patch.object(executors, "resolve_node", return_value="node"), \
                 patch.object(executors, "ship_bundle", side_effect=AssertionError("shipped a bundle")):
             run.stage()
-        argv = run.remote_spec(upstream="https://gw.example")["argv"]
+        remote_spec = run.remote_spec(upstream="https://gw.example")
+        self.assertEqual(remote_spec["harness"], spec["harness"])
+        argv = remote_spec["argv"]
         self.assertEqual(argv[argv.index("-a") + 1], "scripts.eval.harbor.harnesses:ClaudeCodeHarness")
         self.assertFalse([a for a in argv if a.startswith("bundle=")])
 
@@ -1318,6 +1321,29 @@ class SshRunTest(SetupFixture):
             self.assertEqual(client.request("api/jobs")["jobs"], [])
             self.assertEqual(client.request("api/store")["counts"]["trials"], 0)
         self.assertTrue((original / "fix-git__fake/result.json").is_file())
+
+    def test_a_harness_run_on_an_ssh_node_hands_harbor_no_host_agent_credentials(self):
+        manager, client, _ = self.prepare_remote()
+        node_credentials = {"CLAUDE_CODE_OAUTH_TOKEN": "node-oauth", "OPENAI_API_KEY": "node-openai"}
+        with patch.dict(os.environ, {"FAKE_REMOTE_ENV": json.dumps(node_credentials)}):
+            created = client.request("api/profiles/run", {
+                "model": "metask/session-model", "attempts": 1, "executor": "relay-4090",
+                "harness": {"name": "claude-code", "version": "2.1.187"},
+                "items": [{"suite": "terminal-bench-2.1", "tasks": ["fix-git"]}]})
+            deadline = time.monotonic() + 60
+            while manager.profiles.get(created["id"])["status"] not in ("finished", "cancelled"):
+                self.assertLess(time.monotonic(), deadline)
+                manager.profiles.advance()
+                time.sleep(.1)
+        item = manager.profiles.get(created["id"])["items"][0]
+        self.assertEqual(item["status"], "finished", item)
+        local = self.remote_home / ".metacodes-bench/jobs" / item["run"]
+        argv = json.loads((local / "argv.json").read_text())
+        self.assertEqual(argv[argv.index("-a") + 1], "scripts.eval.harbor.harnesses:ClaudeCodeHarness")
+        self.assertFalse([a for a in argv if a.startswith("bundle=")])
+        harbor_env = json.loads((local / "harbor-env.json").read_text())
+        self.assertFalse(set(node_credentials) & set(harbor_env))
+        self.assertTrue(harbor_env["METASK_API_KEY"].startswith("mcb-"))
 
     def test_container_mirrors_reach_harbor_as_a_compose_overlay(self):
         manager, client, _ = self.prepare_remote()

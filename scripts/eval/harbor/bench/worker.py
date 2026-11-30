@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from scripts.eval.harbor import live_concurrency
-from scripts.eval.harbor.command import HARNESSES, split_model
+from scripts.eval.harbor.command import HARNESSES, split_model, without_host_credentials
 from scripts.eval.harbor.bench.runner import acquire_worker_lock, atomic_json, now, release_worker_lock, runtime_env
 from scripts.eval.harbor.bench.account import Account
 from scripts.eval.harbor.profiling import (JUDGE_TOKEN_ENV, TimingRelay, auth_for, judge_argv, placeholder,
@@ -74,6 +74,8 @@ def child_process(spec, env):
     if spec.get("runner") == "workbuddy":
         from scripts.eval.harbor.suites import workbuddy
         return workbuddy.launch(spec, env)
+    if spec.get("harness"):
+        env = without_host_credentials(env, [spec["key_env"], JUDGE_TOKEN_ENV, *(spec.get("forward_env") or ())])
     return command(spec), None, {**env, "TZ": "UTC"}
 
 

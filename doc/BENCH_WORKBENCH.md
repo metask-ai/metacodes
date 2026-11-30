@@ -1351,13 +1351,20 @@ it has no bundle, frozen copy or advanced features, and a request that names
 a bundle, features or `max_tokens` with it is refused, as is a WorkBuddy suite.
 
 Each trial runs `scripts/eval/harbor/harnesses.py`, a thin subclass of
-Harbor's agent: the model goes without its provider prefix
-(`metask/glm-5` runs as `glm-5`), the base URL is the run's relay under the
+Harbor's agent: the model goes without the Bench provider prefix and
+Harbor does not parse the rest (`metask/glm-5` runs as `glm-5`,
+`relay/anthropic/claude-sonnet-4` as `anthropic/claude-sonnet-4`), the base URL is the run's relay under the
 trial's own prefix, and the key is the run's placeholder (`--ak
 model_api_key_name=<key_env>`), sent as a Bearer token. The run's reasoning
 effort is passed on, mapped to the nearest value the harness takes
 (`none` is `low` for Claude Code and `off` for Pi); the relay holds the
-real key as it does for metacodes. Before Harbor installs the agent, the
+real key as it does for metacodes. The adapter reads no variable of the
+execution host, and Harbor runs without the host's agent credentials: the
+worker, and an SSH node's driver, drop every variable starting with
+`ANTHROPIC_`, `CLAUDE_`, `CODEX_`, `OPENAI_`, `PI_` or `AWS_` or ending in
+`_API_KEY`, except the run's placeholder, the judge's and the suite's own
+variables (`without_host_credentials` in `command.py`), so a host Claude
+login, OAuth token or `~/.codex/auth.json` never reaches a task container. Before Harbor installs the agent, the
 trial trusts the relay's CA in the image (and `NODE_EXTRA_CA_CERTS` points
 Node at it). A provider route has to offer the harness's protocol with
 Bearer authentication, or the launch is refused. A Metask account's gateway

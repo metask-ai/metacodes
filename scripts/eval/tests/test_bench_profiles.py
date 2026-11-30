@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -1698,12 +1699,15 @@ class ProfileTest(unittest.TestCase):
 
     def test_another_harness_profile_runs_harbors_agent_through_the_relay_without_a_bundle(self):
         self.offer_anthropic_messages()
-        created = self.client.request('api/profiles/run', self.harness_request())
+        host = {'CLAUDE_CODE_OAUTH_TOKEN': 'host-oauth', 'ANTHROPIC_API_KEY': 'host-key', 'CODEX_FORCE_AUTH_JSON': '1',
+                'OPENAI_BASE_URL': 'https://host.example', 'AWS_SECRET_ACCESS_KEY': 'host-aws', 'GEMINI_API_KEY': 'host-gemini'}
+        with patch.dict(os.environ, host):
+            created = self.client.request('api/profiles/run', self.harness_request())
+            record = self.wait_profile(created['id'])
         self.assertEqual(created['id'], profiles.harness_profile_id(HARNESS))
         self.assertEqual(created['harness'], {**HARNESS, 'label': 'Claude Code 2.1.187'})
         self.assertNotIn('metacodes', created)
         self.assertFalse((self.root / 'bundles' / 'frozen').exists())
-        record = self.wait_profile(created['id'])
         self.assertEqual([i['status'] for i in record['items']], ['finished'])
         run = next(r for r in self.manager.runs() if r['name'] == record['items'][0]['run'])
         self.assertEqual(run['harness'], HARNESS)
@@ -1715,6 +1719,9 @@ class ProfileTest(unittest.TestCase):
         self.assertIn('model_api_key_name=TOKENJOY_API_KEY', argv)
         self.assertFalse([a for a in argv if a.startswith(('bundle=', 'features=', 'config=', 'max_tokens='))])
         self.assertTrue(any(a.startswith('metrics_proxy=https://127.0.0.1:') for a in argv))
+        harbor_env = json.loads((self.manager.jobs_dir / run['name'] / 'harbor-env.json').read_text())
+        self.assertFalse(set(host) & set(harbor_env))
+        self.assertTrue(harbor_env['TOKENJOY_API_KEY'].startswith('mcb-'))
         job = self.client.request('api/job?name=' + run['name'])
         self.assertEqual((job['profile_version'], job['profile_harness']), ('Claude Code 2.1.187', 'claude-code'))
         self.assertEqual(job['harness']['label'], 'Claude Code 2.1.187')
@@ -1743,6 +1750,13 @@ class ProfileTest(unittest.TestCase):
         self.assertIsNone(profiling.harness_problem('codex', {'custom_providers': {'p': {
             'channels': [{'protocol': 'openai_responses', 'base_url': 'https://h.example/v1'}]}}}, 'p'))
 
+    def test_a_metacodes_run_keeps_the_service_environment(self):
+        with patch.dict(os.environ, {'OPENAI_BASE_URL': 'https://host.example'}):
+            created = self.client.request('api/profiles/run', self.request(items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}]))
+            record = self.wait_profile(created['id'])
+        harbor_env = json.loads((self.manager.jobs_dir / record['items'][0]['run'] / 'harbor-env.json').read_text())
+        self.assertEqual(harbor_env['OPENAI_BASE_URL'], 'https://host.example')
+
     def test_a_pi_profile_speaks_openai_chat_through_the_relay(self):
         pi = {'name': 'pi', 'version': '0.85.1'}
         created = self.client.request('api/profiles/run', self.request(harness=pi, items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}]))
@@ -1763,6 +1777,81 @@ class ProfileTest(unittest.TestCase):
             {'step_id': 3, 'source': 'agent', 'message': 'done'}]})
         row = data.trial_row(trial)
         self.assertEqual((row['turns'], row['tool_calls']), (2, 2))
+
+
+HARNESS_RUN_PROBE = r'''
+import asyncio, json, os, sys, tempfile
+from pathlib import Path
+from scripts.eval.harbor.command import without_host_credentials
+from scripts.eval.harbor.harnesses import ClaudeCodeHarness, CodexHarness, PiHarness
+from harbor.models.agent.context import AgentContext
+home = Path(tempfile.mkdtemp())
+(home / ".codex").mkdir()
+(home / ".codex/auth.json").write_text('{"token": "host-auth-json"}')
+host = {**os.environ, **json.loads(sys.argv[1]), "HOME": str(home)}
+os.environ.clear()
+os.environ.update(without_host_credentials(host, ["RELAY_KEY"]))
+
+class Done:
+    return_code, stderr = 0, ""
+    def __init__(self, command):
+        self.stdout = "\nCODEX_RUNTIME_ID 0 0\n" if "CODEX_RUNTIME_ID" in command else ""
+
+class Container:
+    default_user = None
+    def __init__(self):
+        self.seen = []
+    async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
+        self.seen.append(json.dumps({"command": command, "env": env}))
+        return Done(command)
+    async def upload_file(self, source, target):
+        self.seen.append(Path(source).read_text(errors="ignore"))
+    async def upload_dir(self, source, target):
+        pass
+
+result = {}
+for agent_class in (ClaudeCodeHarness, CodexHarness, PiHarness):
+    logs = Path(tempfile.mkdtemp()) / "fix-git__abc" / "agent"
+    logs.mkdir(parents=True)
+    (logs.parent / "ca.pem").write_text("ca")
+    agent = agent_class(logs_dir=logs, model_name="anthropic/claude-sonnet-4", model_api_key_name="RELAY_KEY",
+                        extra_env={"RELAY_KEY": "relay-placeholder"}, version="1.0.0", reasoning_effort="none",
+                        metrics_proxy="https://172.17.0.1:9", metrics_ca=str(logs.parent / "ca.pem"))
+    container = Container()
+    asyncio.run(agent.run("fix it", container, AgentContext()))
+    result[agent_class.harness] = "\n".join(container.seen)
+print(json.dumps(result))
+'''
+
+
+def harbor_python():
+    harbor = shutil.which('harbor')
+    if not harbor:
+        return None
+    first = Path(harbor).read_bytes().split(b'\n', 1)[0]
+    return first[2:].decode().strip() if first.startswith(b'#!') else None
+
+
+class HarborHarnessTest(unittest.TestCase):
+    def test_each_harness_container_sees_only_the_relay_placeholder_and_the_chosen_model(self):
+        python = harbor_python()
+        if not python or subprocess.run([python, '-c', 'import harbor.agents.installed.pi'], capture_output=True).returncode:
+            self.skipTest('Harbor is not installed')
+        host = {'CLAUDE_CODE_OAUTH_TOKEN': 'host-oauth', 'ANTHROPIC_API_KEY': 'host-anthropic',
+                'ANTHROPIC_OAUTH_TOKEN': 'host-anthropic-oauth', 'OPENAI_API_KEY': 'host-openai',
+                'CODEX_FORCE_AUTH_JSON': '1', 'OPENAI_BASE_URL': 'https://host-url.example'}
+        done = subprocess.run([python, '-c', HARNESS_RUN_PROBE, json.dumps(host)], capture_output=True, text=True,
+                              cwd=str(Path(__file__).resolve().parents[3]),
+                              env={**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[3])})
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        for harness, seen in json.loads(done.stdout.splitlines()[-1]).items():
+            with self.subTest(harness=harness):
+                self.assertIn('relay-placeholder', seen)
+                self.assertIn('anthropic/claude-sonnet-4', seen)
+                self.assertIn('https://172.17.0.1:9/fix-git__abc', seen)
+                for secret in [*host.values(), 'host-auth-json']:
+                    if secret != '1':
+                        self.assertNotIn(secret, seen)
 
 
 class TeamworkRunTest(unittest.TestCase):
