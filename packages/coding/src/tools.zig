@@ -214,7 +214,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "CodeMap",
         .category = .read,
-        .deferred = true,
         .description = "Produce a structural outline of source code: functions, types, classes, " ++
             "constants with line numbers and signatures. Operates on SOURCE CODE only (not " ++
             "plain-text, config, JSON, or docs). Pass a file path for one file, or a glob (e.g. " ++
@@ -233,7 +232,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "FindSymbol",
         .category = .read,
-        .deferred = true,
         .description = "Find where a symbol is DEFINED across the codebase (SOURCE CODE only). " ++
             "Returns definitions with " ++
             "file:line and signature. Use this to jump to a function/type/class definition by " ++
@@ -266,7 +264,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "BashOutput",
         .category = .read,
-        .deferred = true,
         .description = "A backgrounded job's exit is announced to you automatically; you do not need to call this in a loop. Read stdout/stderr and status of a backgrounded Bash job by job_id. Returns stdout/stderr chunks plus status (running|exited|killed). On a running job the call waits (default 30 seconds, maximum 600 seconds) until the job exits, or returns at once when unread output already fills the result (returned_on \"backlog\": page on with the cursors). until=\"output\" returns on the first unread byte instead (to stream a Monitor), until=\"quiet\" once output pauses for quiet_ms, until=\"pattern\" once output past the cursor contains pattern (pattern_match gives the channel and byte offset; pass it as *_since_byte to read from there; if the search could not reach the end in time, pattern_searched_to says where to resume it). Set wait_ms to 0 for a snapshot. returned_on names what ended the call. Back-to-back waiting polls that keep returning only a few bytes of a still-running job (a progress ticker) engage poll_guard: later waits ignore progress output and may run up to poll_guard.min_wait_ms even when wait_ms is shorter, and a page smaller than 256 bytes (a tiny max_bytes) no longer counts as full; page through a backlog with wait_ms 0. A pattern match ends any wait, guarded or not, and clears the guard's count. Omit stdout_since_byte/stderr_since_byte to continue from the last read, or pass an explicit offset to override it. Do not re-poll in a loop or sleep between polls: one BashOutput call waits for it. max_bytes caps a single read; omit it to get as much as the context budget allows (maximum 262144, and a large explicit value may still be reduced to fit that budget). To follow a long job, pass the previous stdout_next_offset/stderr_next_offset as the next stdout_since_byte/stderr_since_byte — those are the resume cursors. stdout_total_bytes/stderr_total_bytes report the file's current size, NOT a cursor: using them as one skips everything between what was shown and the end of the file. NOTE: if the command used shell redirection (>/>>/2>), the redirected output went to the file you named and BashOutput will not show it — Read that file directly.",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "job_id", .type = "string", .description = "The id of the backgrounded Bash job to read" },
@@ -298,7 +295,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "KillShell",
         .category = .read,
-        .deferred = true,
         .description = "Terminate a running backgrounded Bash job by job_id",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "job_id", .type = "string", .description = "The id of the backgrounded Bash job to terminate" },
@@ -308,7 +304,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "Monitor",
         .category = .execute,
-        .deferred = true,
         .description = "Start a background monitor that runs a command and streams stdout line-by-line. Its exit is announced to you automatically. Use to watch logs, poll status, or react to file changes mid-conversation. Each stdout line is collected into a ring buffer readable via BashOutput(job_id, until=\"output\") as lines arrive; a plain BashOutput waits up to wait_ms for the monitor to exit. Stop with KillShell(job_id). Args: command (required), description (required, e.g. 'errors in /var/log/app.log'). Optional: persistent (default false; if true, no timeout).",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "command", .type = "string", .description = "Shell command to run; each stdout line becomes an event" },
@@ -398,7 +393,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "CronCreate",
         .category = .read,
-        .deferred = true,
         .description = "Schedule a prompt to fire at a future time. Recurring (cron) or one-shot (delaySeconds). Args: cron (5-field 'M H DoM Mon DoW') OR delaySeconds; prompt (required); recurring (default true). Session-scoped, fires when you return to the prompt. Returns job id.",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "prompt", .type = "string", .description = "The prompt to enqueue at each fire time" },
@@ -411,7 +405,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "CronDelete",
         .category = .read,
-        .deferred = true,
         .description = "Cancel a scheduled cron job by id.",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "id", .type = "string", .description = "The id of the cron job to cancel" },
@@ -421,7 +414,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "CronList",
         .category = .read,
-        .deferred = true,
         .description = "List all scheduled cron jobs in this session.",
         .input_schema = .{ .type = "object", .prop_specs = &.{}, .required = &.{} },
         .execute = .{ .legacy_inline = cron_tool.listExecute },
@@ -536,13 +528,11 @@ pub const registry: []const ToolEntry = &.{
             .{ .name = "root_task_id", .type = "integer", .description = "TinyKG root task id whose bounded task subgraph will be audited" },
         }, .required = &.{"root_task_id"} },
         .execute = .{ .legacy_inline = formal_task_audit.execute },
-        .deferred = true,
         .tinykg_gated = true,
     },
     .{
         .name = "TaskCreate",
         .category = .read,
-        .deferred = true,
         .description = "Create a task in the in-session task list. Returns the new task id. Use for multi-step work you want to track across turns.",
         .describe_fn = descriptions.describeTaskCreate,
         .input_schema = .{ .type = "object", .prop_specs = &.{
@@ -555,7 +545,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskGet",
         .category = .read,
-        .deferred = true,
         .description = "Fetch a task by id. For persistent kg-* tasks this also returns a bounded TinyKG task_packet with parent objective, dependencies, evidence, truncation diagnostics and continuations. Call it after restart/compaction or whenever claim could not return a packet; do not work from the title alone.",
         .describe_fn = descriptions.describeTaskGet,
         .input_schema = .{ .type = "object", .prop_specs = &.{
@@ -566,7 +555,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskList",
         .category = .read,
-        .deferred = true,
         .description = "List the live task frontier. For kg-* tasks select only an open, ready, unclaimed leaf; then claim it with TaskUpdate status=in_progress before work. This is a summary/projection, so use TaskGet/task_packet for full recovery context.",
         .describe_fn = descriptions.describeTaskList,
         .input_schema = .{ .type = "object", .prop_specs = &.{}, .required = &.{} },
@@ -575,7 +563,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskUpdate",
         .category = .read,
-        .deferred = true,
         .description = "Update a task's status (pending/in_progress/completed/failed/deleted) and/or fields. For persistent kg-* tasks: claim with in_progress before work (the successful response contains the bounded task_packet); completed/failed are terminal while preserving the stable id; deleted is only a compatibility alias for failed. Close every claimed task with a verified conclusion and actual acts_on/uses/produces when known, then inspect the returned frontier.",
         .describe_fn = descriptions.describeTaskUpdate,
         .input_schema = .{ .type = "object", .prop_specs = &.{
@@ -597,7 +584,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskStop",
         .category = .read,
-        .deferred = true,
         .description = "Stop a task by id. For a backgrounded agent job (agent_* id, or agent_job_id arg), requests termination of the running subagent. For a todo task id, marks it completed (shortcut for TaskUpdate status=completed).",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "taskId", .type = "string", .description = "The task id (todo id or agent_* job id) to stop" },
@@ -608,7 +594,6 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskOutput",
         .category = .read,
-        .deferred = true,
         .description = "Read a backgrounded Task subagent by agent_job_id. Omit since_byte to start at offset 0 and wait up to 30 seconds for the first output or terminal status; pass since_byte = previous output_next_offset to wait for incremental output. output_total_bytes is retained as the next cursor for compatibility; output_size_bytes reports the current total. When done, returns final_text + stop_reason. Args: agent_job_id (required), since_byte, max_bytes (optional).",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "agent_job_id", .type = "string", .description = "The backgrounded agent job id to read" },
@@ -843,35 +828,10 @@ pub fn toToolDefinitionsFull(
     const teams_on = if (prompt_ctx) |pc| pc.agent_teams else false;
     const preview: @import("metacodes-ai").preview.Features = if (prompt_ctx) |pc| pc.preview else .none;
     const tinykg_on = if (prompt_ctx) |pc| pc.tinykg_enabled else true;
-    // ToolSearch 是 deferred 工具的发现/激活入口。没有任何 deferred 工具时仍广告它，
-    // 会诱导模型对已经带完整 schema 的常驻工具做 select:Write/KgRecall，徒增一轮。
-    var has_deferred = false;
-    for (registry) |tool| {
-        if (tool.swarm_gated and !teams_on) continue;
-        if (tool.tinykg_gated and !tinykg_on) continue;
-        if (!tool.previewAllowed(preview)) continue;
-        if (tool.deferred) {
-            has_deferred = true;
-            break;
-        }
-    }
-    if (!has_deferred) {
-        if (dyn) |d| {
-            var index: usize = 0;
-            while (d.entryAt(index)) |entry| : (index += 1) {
-                if (entry.deferred and entry.isLive()) {
-                    has_deferred = true;
-                    break;
-                }
-            }
-        }
-    }
-
     for (registry) |*tool| {
         if (tool.swarm_gated and !teams_on) continue;
         if (tool.tinykg_gated and !tinykg_on) continue;
         if (!tool.previewAllowed(preview)) continue;
-        if (std.mem.eql(u8, tool.name, "ToolSearch") and !has_deferred) continue;
         const monitor_events = preview.monitor_events and std.mem.eql(u8, tool.name, "Monitor");
         const desc: []const u8 = blk: {
             // env override(slot "TOOL_DESC_<UPPER_NAME>")优先于 describe_fn / 静态描述。
@@ -1500,13 +1460,12 @@ test "getTool by name" {
     try std.testing.expect(getTool("web_search") == null);
 }
 
-test "toToolDefinitions includes ToolSearch when native formal audit is deferred" {
+test "toToolDefinitions keeps every builtin resident and always offers ToolSearch" {
     const defs = try toToolDefinitions(std.testing.allocator);
     defer std.testing.allocator.free(defs);
-    // 不再追加 server-tool 形态的 web_search(异形毒化后端,已删)。FormalAuditTask
-    // 是 deferred 静态工具，因此 ToolSearch 必须出现；只排除 swarm-gated 工具。
     var non_gated: usize = 0;
     for (registry) |t| {
+        try std.testing.expect(!t.deferred);
         if (!t.swarm_gated and t.preview_feature == null) non_gated += 1;
     }
     try std.testing.expect(defs.len == non_gated);
@@ -1585,8 +1544,6 @@ test "toToolDefinitionsWithDyn appends dynamic tools after static (no server-too
     const defs = try toToolDefinitionsWithDyn(std.testing.allocator, &dyn);
     defer std.testing.allocator.free(defs);
 
-    // 非 swarm-gated 静态(含 FormalAuditTask 激活的 ToolSearch) + 1 dyn；
-    // prompt_ctx=null 门控 swarm。
     var non_gated: usize = 0;
     for (registry) |t| {
         if (!t.swarm_gated and t.preview_feature == null) non_gated += 1;

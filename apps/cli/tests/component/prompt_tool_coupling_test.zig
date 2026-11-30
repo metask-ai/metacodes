@@ -52,8 +52,8 @@ test "L2: toToolDefinitionsFull 给核心工具动态长描述" {
     try std.testing.expect(std.mem.indexOf(u8, read.description, "cat -n format") != null);
     const edit = findDef(defs, "Edit").?;
     try std.testing.expect(std.mem.indexOf(u8, edit.description, "exact string replacements") != null);
-    try std.testing.expect(findDef(defs, "CodeMap").?.deferred);
-    try std.testing.expect(findDef(defs, "FindSymbol").?.deferred);
+    try std.testing.expect(!findDef(defs, "CodeMap").?.deferred);
+    try std.testing.expect(!findDef(defs, "FindSymbol").?.deferred);
     var ctx = cc.tools.ToolContext.simple(a);
     ctx.request_tools = .{ .advertised = defs, .catalog = defs };
     for ([_][]const u8{ "Glob", "Grep" }) |name| {
@@ -153,7 +153,7 @@ test "L2: ToolSearch tells the model to call visible KgRecall directly" {
     try std.testing.expect(std.mem.indexOf(u8, tool_search.description, "call that tool directly") != null);
 }
 
-test "L2: ToolSearch enters the API tool set only when a deferred tool exists" {
+test "L2: ToolSearch stays in the API tool set whether or not a deferred tool exists" {
     const a = std.testing.allocator;
     // Dynamic descriptions are owned independently of the outer definitions
     // slice. Production keeps both in the session arena; mirror that here.
@@ -251,7 +251,7 @@ test "L2: long-horizon arm gates TinyKG tools as one typed treatment" {
     try std.testing.expect(findDef(tinykg_defs, "KgRecall") != null);
     try std.testing.expect(findDef(tinykg_defs, "KgContext") != null);
     const formal_audit = findDef(tinykg_defs, "FormalAuditTask") orelse return error.TestUnexpectedResult;
-    try std.testing.expect(formal_audit.deferred);
+    try std.testing.expect(!formal_audit.deferred);
     try std.testing.expect(findDef(tinykg_defs, "ToolSearch") != null);
     const tinykg_create = findDef(tinykg_defs, "TaskCreate") orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, tinykg_create.description, "persistent task in TinyKG") != null);
@@ -446,16 +446,16 @@ test "L2 e2e: execution policy hides deferred tools from schema and system promp
     const defs = [_]cc.json_mod.ToolDefinition{
         .{ .name = "Read", .description = "read", .input_schema = .{} },
         .{ .name = "ToolSearch", .description = "activate deferred tools", .input_schema = .{} },
-        .{ .name = "FormalAuditTask", .description = "formal audit", .input_schema = .{}, .deferred = true },
+        .{ .name = "demo__lookup", .description = "deferred MCP lookup", .input_schema = .{}, .deferred = true, .mcp_server = "demo" },
     };
-    const enabled_names = [_][]const u8{ "Read", "ToolSearch", "FormalAuditTask" };
-    const system = try cc.system_prompt.buildFull(a, "claude-sonnet-4-20250514", null, null, &enabled_names, "", true, "/tmp");
+    const enabled_names = [_][]const u8{ "Read", "ToolSearch", "demo__lookup" };
+    const system = try cc.system_prompt.buildFullWithDefs(a, "claude-sonnet-4-20250514", null, null, &enabled_names, "", false, "/tmp", &defs);
     defer a.free(system);
     try std.testing.expect(std.mem.indexOf(u8, system, "# Deferred tools") != null);
-    try std.testing.expect(std.mem.indexOf(u8, system, "FormalAuditTask") != null);
+    try std.testing.expect(std.mem.indexOf(u8, system, "demo__lookup") != null);
 
-    // Even if the upper policy mechanically includes ToolSearch, the runtime
-    // must remove it after the only deferred schema has been denied.
+    // ToolSearch stays so the tool list does not change when MCP tools come
+    // and go; the denied deferred tool leaves both the schema and the prompt.
     const policy_defs = [_]cc.json_mod.ToolDefinition{ defs[0], defs[1] };
     var policy = cc.tool_context.ToolSetExecutionPolicy{ .definitions = &policy_defs };
     var activated = std.StringHashMap(void).init(a);
@@ -478,10 +478,10 @@ test "L2 e2e: execution policy hides deferred tools from schema and system promp
     const tools_field = request.jsonField("tools") orelse return error.ToolsFieldMissing;
     const request_system = request.jsonField("system") orelse return error.SystemFieldMissing;
     try std.testing.expect(std.mem.indexOf(u8, tools_field, "\"name\":\"Read\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, tools_field, "ToolSearch") == null);
-    try std.testing.expect(std.mem.indexOf(u8, tools_field, "FormalAuditTask") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tools_field, "\"name\":\"ToolSearch\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tools_field, "demo__lookup") == null);
     try std.testing.expect(std.mem.indexOf(u8, request_system, "# Deferred tools") == null);
-    try std.testing.expect(std.mem.indexOf(u8, request_system, "FormalAuditTask") == null);
+    try std.testing.expect(std.mem.indexOf(u8, request_system, "demo__lookup") == null);
 }
 
 // ── 动态(MCP)deferred 工具的可发现性:提示词列名 → ToolSearch select → 下一请求进 tools ──
@@ -529,7 +529,7 @@ test "L2 e2e: 动态(MCP)deferred 工具列进 system prompt、不进 tools;Tool
     try std.testing.expect(std.mem.indexOf(u8, system, "\n- knowforge__search — Search a KnowForge knowledge base by keyword. Returns fragments") != null);
     try std.testing.expect(std.mem.indexOf(u8, system, "\n- knowforge__overview — Knowledge base overview.") != null);
 
-    const search_sse = try harness.toolSearchSse(a, "select:knowforge__search,CodeMap,FindSymbol,TaskCreate,TaskUpdate,TaskOutput,CronList,BashOutput");
+    const search_sse = try harness.toolSearchSse(a, "select:knowforge__search");
     defer a.free(search_sse);
     var srv = try harness.MockServer.startCassette(&[_][]const u8{ search_sse, MINIMAL_END_TURN_SSE }, 0);
     defer srv.stop();
@@ -571,15 +571,15 @@ test "L2 e2e: 动态(MCP)deferred 工具列进 system prompt、不进 tools;Tool
     try std.testing.expect(std.mem.indexOf(u8, first_system, "- knowforge__search") != null);
     try std.testing.expect(std.mem.indexOf(u8, first_system, "- knowforge__overview") != null);
 
-    const deferred_names = [_][]const u8{ "CodeMap", "FindSymbol", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskOutput", "TaskStop", "BashOutput", "Monitor", "KillShell", "CronCreate", "CronList", "CronDelete" };
+    const resident_names = [_][]const u8{ "CodeMap", "FindSymbol", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskOutput", "TaskStop", "BashOutput", "Monitor", "KillShell", "CronCreate", "CronList", "CronDelete" };
     try std.testing.expect(std.mem.indexOf(u8, first_tools, "\"name\":\"ScheduleWakeup\"") != null);
-    for (deferred_names) |name| {
+    for (resident_names) |name| {
         const field = try std.fmt.allocPrint(a, "\"name\":\"{s}\"", .{name});
         defer a.free(field);
-        try std.testing.expect(std.mem.indexOf(u8, first_tools, field) == null);
+        try std.testing.expect(std.mem.indexOf(u8, first_tools, field) != null);
         const catalog_entry = try std.fmt.allocPrint(a, "- {s} —", .{name});
         defer a.free(catalog_entry);
-        try std.testing.expect(std.mem.indexOf(u8, first_system, catalog_entry) != null);
+        try std.testing.expect(std.mem.indexOf(u8, first_system, catalog_entry) == null);
     }
 
     // ToolSearch 的结果把 schema 给了模型,激活集记下了名字。
@@ -590,7 +590,6 @@ test "L2 e2e: 动态(MCP)deferred 工具列进 system prompt、不进 tools;Tool
     try std.testing.expect(std.mem.indexOf(u8, tool_result_msg.blocks[0].tool_result.content, "\"name\":\"knowforge__search\"") != null);
 
     try std.testing.expect(std.mem.indexOf(u8, tool_result_msg.blocks[0].tool_result.content, "acts_on") == null);
-    try std.testing.expect(std.mem.indexOf(u8, first_system, "- TaskUpdate — Update an in-session task") != null);
 
     // 第二请求:被激活的 MCP 工具进 tools 数组;未激活的同伴仍只在 Deferred 段。
     const second = srv.requestAt(1) orelse return error.NoRequestCaptured;
@@ -598,13 +597,11 @@ test "L2 e2e: 动态(MCP)deferred 工具列进 system prompt、不进 tools;Tool
     const second_system = second.jsonField("system") orelse return error.SystemFieldMissing;
     try std.testing.expect(std.mem.indexOf(u8, second_tools, "\"name\":\"knowforge__search\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, second_tools, "knowforge__overview") == null);
-    for (deferred_names) |name| {
-        const selected = activated.contains(name);
+    for (resident_names) |name| {
         const field = try std.fmt.allocPrint(a, "\"name\":\"{s}\"", .{name});
         defer a.free(field);
-        try std.testing.expectEqual(selected, std.mem.indexOf(u8, second_tools, field) != null);
+        try std.testing.expect(std.mem.indexOf(u8, second_tools, field) != null);
     }
-    for ([_][]const u8{ "CodeMap", "FindSymbol", "TaskCreate", "TaskUpdate", "TaskOutput", "CronList", "BashOutput" }) |name| try std.testing.expect(activated.contains(name));
     try std.testing.expect(std.mem.indexOf(u8, second_system, "- knowforge__overview") != null);
 }
 
