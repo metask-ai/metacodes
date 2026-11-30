@@ -2518,7 +2518,7 @@ test "capture: stdin larger than a pipe buffer reaches the child" {
     defer a.free(data);
     @memset(data, 'x');
     const argv: []const ?[*:0]const u8 = if (is_windows)
-        &.{ "cmd.exe", "/c", "find /c /v \"\"", null }
+        &.{ "cmd.exe", "/c", "sort /o nul", null }
     else
         &.{ "/bin/sh", "-c", "wc -c", null };
     const r = try capture(argv, a, .{ .stdin_data = data, .want_stderr = false, .timeout_ms = 10_000 });
