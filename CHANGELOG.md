@@ -55,6 +55,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- A suspended SessionHost Run now records its permission mode and model.
+  Reopening with a different mode or model returns an error and keeps the
+  outstanding request for a matching reopen. Older pending requests that
+  lack these settings cannot resume (#475).
+
 - **A process teammate gets the lead's key and `--base-url`, and the model
   and effort its Task names.** A teammate started with
   `--teammate-mode process` resolved its credential again: with a lead that

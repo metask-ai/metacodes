@@ -710,6 +710,7 @@ metacodes-core.agent_session.RestoredSessionState.session_id: SessionId
 metacodes-core.agent_session.RestoredSessionState.last_run_id: u64
 metacodes-core.agent_session.RestoredSessionState.last_compact_id: u64
 metacodes-core.agent_session.RestoredSessionState.conversation: *Conversation
+metacodes-core.agent_session.RestoredSessionState.read_after_register: ?struct { ctx: *anyopaque, read: *const fn (*anyopaque, *Conversation) anyerror!void, } = null
 metacodes-core.agent_session.RestoredSessionState.goal: ?*const goal_mod.Goal = null
 metacodes-core.agent_session.CheckpointLease: struct
 metacodes-core.agent_session.CheckpointLease.session: ?*AgentSession
@@ -12683,13 +12684,16 @@ metacodes-core.suspend_state.clear: fn clear(session_dir: []const u8) void
 metacodes-core.suspend_state.writeFromSuspendInfo: fn writeFromSuspendInfo(session_dir: []const u8, si: anytype, allocator: std.mem.Allocator) !void
 metacodes-core.ui_request_store: file
 metacodes-core.ui_request_store.FILE_NAME: const = "ui_requests.json"
-metacodes-core.ui_request_store.VERSION: const u32 = 1
+metacodes-core.ui_request_store.VERSION: const u32 = 2
 metacodes-core.ui_request_store.State: struct
 metacodes-core.ui_request_store.State.v: u32 = VERSION
 metacodes-core.ui_request_store.State.next_id: u64 = 1
 metacodes-core.ui_request_store.State.suspended: ?Suspended = null
 metacodes-core.ui_request_store.Kind: enum
 metacodes-core.ui_request_store.Kind.answer
+metacodes-core.ui_request_store.RunConfig: struct
+metacodes-core.ui_request_store.RunConfig.permission_mode: @import("types.zig").PermissionMode
+metacodes-core.ui_request_store.RunConfig.model: []const u8
 metacodes-core.ui_request_store.Suspended: struct
 metacodes-core.ui_request_store.Suspended.kind: Kind
 metacodes-core.ui_request_store.Suspended.id: u64
@@ -12697,6 +12701,7 @@ metacodes-core.ui_request_store.Suspended.announcement: []const u8
 metacodes-core.ui_request_store.Suspended.tool_use_id: []const u8
 metacodes-core.ui_request_store.Suspended.tool_name: []const u8
 metacodes-core.ui_request_store.Suspended.completed: []const Result = &.{}
+metacodes-core.ui_request_store.Suspended.run_config: ?RunConfig = null
 metacodes-core.ui_request_store.Suspended.trace_id: ?[]const u8 = null
 metacodes-core.ui_request_store.Suspended.max_turns: u32
 metacodes-core.ui_request_store.Suspended.stream_retry_budget: u8 = 0

@@ -887,21 +887,22 @@ pub const SessionHost = struct {
         defer conversation.deinit();
         var policy = try workspace_policy.WorkspacePolicy.init(self.gpa, config.workspace);
         defer policy.deinit();
-        if (spec.mode == .@"resume") {
-            const dir = try transcript.sessionDir(self.gpa, policy.stateRoot(), policy.root, spec.id.?);
-            defer self.gpa.free(dir);
-            var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-            const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{dir}) catch return error.TranscriptNotFound;
-            if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
-            try transcript.loadTranscript(&conversation, dir, self.gpa);
-        }
-
+        var request_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer request_arena.deinit();
+        var restore = HostRestore{
+            .hosted = hosted,
+            .arena = request_arena.allocator(),
+            .policy = &policy,
+            .permission = config.permission_mode,
+        };
+        if (spec.id) |id| hosted.id = id;
         const session = if (spec.id) |id|
             try self.runtime.createRestoredSession(config, .{
                 .session_id = id,
                 .last_run_id = 0,
                 .last_compact_id = 0,
                 .conversation = &conversation,
+                .read_after_register = if (spec.mode == .@"resume") .{ .ctx = &restore, .read = HostRestore.read } else null,
             })
         else
             try self.runtime.createSession(config);
@@ -938,7 +939,10 @@ pub const SessionHost = struct {
             .expiry = self.options.ui_request_expiry,
         };
         hosted.store_dir = if (hosted.writer) |*writer| writer.dir else null;
-        hosted.restoreRequests(spec.mode, &conversation);
+        if (spec.mode == .fresh) {
+            if (hosted.store_dir) |dir| restore.record = hosted.loadRequestRecord(request_arena.allocator(), dir);
+        }
+        if (restore.record) |record| hosted.restoreRequest(spec.mode, &conversation, record);
         errdefer hosted.dropRequests();
         hosted.driver = try @import("platform").thread.spawn(.full, HostedSession.driverMain, .{hosted});
         // The caller's reference, taken before the Session becomes visible.
@@ -1022,6 +1026,32 @@ const RequestPolicy = struct {
     expiry: UiRequestExpiry = .cancel,
 };
 
+const HostRestore = struct {
+    hosted: *HostedSession,
+    arena: std.mem.Allocator,
+    policy: *const workspace_policy.WorkspacePolicy,
+    permission: types.PermissionMode,
+    record: ?ui_request_store.Suspended = null,
+
+    fn read(ctx: *anyopaque, conversation: *Conversation) !void {
+        const self: *HostRestore = @ptrCast(@alignCast(ctx));
+        const hosted = self.hosted;
+        const dir = try transcript.sessionDir(self.arena, self.policy.stateRoot(), self.policy.root, hosted.id);
+        var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{dir}) catch return error.TranscriptNotFound;
+        if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
+        try transcript.loadTranscript(conversation, dir, hosted.gpa);
+        if (!hosted.host.options.transcripts) return;
+        self.record = hosted.loadRequestRecord(self.arena, dir);
+        const record = self.record orelse return;
+        if (callState(conversation, record.tool_use_id) != .waiting) return;
+        const saved = record.run_config orelse return error.SuspendedRunConfigMissing;
+        if (permission_mode.canonical(saved.permission_mode) != permission_mode.canonical(self.permission))
+            return error.SuspendedPermissionModeMismatch;
+        if (!std.mem.eql(u8, saved.model, hosted.model)) return error.SuspendedModelMismatch;
+    }
+};
+
 /// A question or custom UI request the Run in progress answered `pending`
 /// (`UiRequestWait.suspend`): the kernel suspends the Run on it at the end of
 /// the tool calls in flight. Strings are the Session allocator's.
@@ -1052,6 +1082,7 @@ const Suspension = struct {
     completed: []const agent_loop.SuspendInfo.CompletedResult,
     /// The suspended Run's own settings, which the Run resuming it keeps.
     settings: RunSettings,
+    run_config: ui_request_store.RunConfig,
     /// Wall-clock milliseconds at which the request expires unanswered.
     /// Driver-only.
     expires_at_ms: ?i64,
@@ -2505,7 +2536,7 @@ pub const HostedSession = struct {
     }
 
     fn buildSuspension(self: *HostedSession, request_id: u64, announcement: []const u8, info: agent_loop.SuspendInfo, settings: RunSettings) !*Suspension {
-        const suspension = try self.newSuspension(request_id, settings.max_turns);
+        const suspension = try self.newSuspension(request_id, settings.max_turns, .{ .model = self.model, .permission_mode = self.session.permission_ctx.effectiveMode() });
         errdefer self.destroySuspension(suspension);
         const a = suspension.arena.allocator();
         suspension.announcement = try a.dupe(u8, announcement);
@@ -2568,10 +2599,15 @@ pub const HostedSession = struct {
         };
     }
 
-    fn newSuspension(self: *HostedSession, request_id: u64, max_turns: u32) error{OutOfMemory}!*Suspension {
+    fn newSuspension(self: *HostedSession, request_id: u64, max_turns: u32, config: ui_request_store.RunConfig) error{OutOfMemory}!*Suspension {
         const suspension = try self.gpa.create(Suspension);
+        errdefer self.gpa.destroy(suspension);
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer arena.deinit();
+        const model = try arena.allocator().dupe(u8, config.model);
         suspension.* = .{
-            .arena = std.heap.ArenaAllocator.init(self.gpa),
+            .arena = arena,
+            .run_config = .{ .permission_mode = config.permission_mode, .model = model },
             .request_id = request_id,
             .announcement = "",
             .request = .{ .custom = .{ .kind = "", .payload_json = "" } },
@@ -2630,7 +2666,7 @@ pub const HostedSession = struct {
     fn requestStateLocked(self: *HostedSession, a: std.mem.Allocator) error{OutOfMemory}!ui_request_store.State {
         self.mutex.lock();
         defer self.mutex.unlock();
-        const held = self.suspension orelse self.resuming orelse return .{ .next_id = self.next_request_id };
+        const held = self.suspension orelse self.resuming orelse return .{ .v = 1, .next_id = self.next_request_id };
         const completed = try a.alloc(ui_request_store.Result, held.completed.len);
         for (held.completed, completed) |result, *copy| copy.* = .{
             .tool_use_id = result.tool_use_id,
@@ -2644,6 +2680,7 @@ pub const HostedSession = struct {
             .tool_use_id = held.tool_use_id,
             .tool_name = held.tool_name,
             .completed = completed,
+            .run_config = held.run_config,
             .trace_id = held.settings.trace_id,
             .max_turns = held.settings.max_turns,
             .stream_retry_budget = held.settings.stream_retry_budget,
@@ -2661,19 +2698,8 @@ pub const HostedSession = struct {
         } };
     }
 
-    /// At `open`: what the Session's directory kept (#446). Ids go on from
-    /// where they stopped, whatever the open. On a resumed Session the
-    /// transcript is the witness: a call that already has its result there
-    /// was resumed, and its record is only marked consumed, never applied
-    /// again; a call still waiting is held again and its request announced
-    /// under its id, and a settlement it had is applied once the driver
-    /// starts. A fresh open drops it with the conversation it belonged to. A
-    /// file this version cannot read is left in place (logged).
-    fn restoreRequests(self: *HostedSession, mode: OpenMode, conversation: *const Conversation) void {
-        const dir = self.store_dir orelse return;
-        var arena = std.heap.ArenaAllocator.init(self.gpa);
-        defer arena.deinit();
-        const state = (ui_request_store.load(arena.allocator(), dir) catch |err| {
+    fn loadRequestRecord(self: *HostedSession, arena: std.mem.Allocator, dir: []const u8) ?ui_request_store.Suspended {
+        const state = (ui_request_store.load(arena, dir) catch |err| {
             // Never written over, and its ids never reused, though nothing
             // records the ids handed out from now on: they go on past the
             // file's last one and past the clock in milliseconds, which no
@@ -2681,12 +2707,15 @@ pub const HostedSession = struct {
             // model turn, far longer than a millisecond).
             self.store_unwritable = true;
             const clock: u64 = @intCast(@max(wallMs(), 1));
-            self.next_request_id = @max(ui_request_store.peekNextId(arena.allocator(), dir) orelse 1, clock);
+            self.next_request_id = @max(ui_request_store.peekNextId(arena, dir) orelse 1, clock);
             log.err("session_host", "UI requests of {s} not read ({s}): the file is left as it is, requests block, ids start at {d}", .{ self.id.asSlice(), @errorName(err), self.next_request_id });
-            return;
-        }) orelse return;
+            return null;
+        }) orelse return null;
         self.next_request_id = state.next_id;
-        const record = state.suspended orelse return;
+        return state.suspended;
+    }
+
+    fn restoreRequest(self: *HostedSession, mode: OpenMode, conversation: *const Conversation, record: ui_request_store.Suspended) void {
         if (mode == .@"resume") switch (callState(conversation, record.tool_use_id)) {
             .waiting => if (self.restoreSuspension(record)) |suspension| {
                 self.suspension = suspension;
@@ -2709,7 +2738,7 @@ pub const HostedSession = struct {
     }
 
     fn restoreSuspension(self: *HostedSession, record: ui_request_store.Suspended) !*Suspension {
-        const suspension = try self.newSuspension(record.id, record.max_turns);
+        const suspension = try self.newSuspension(record.id, record.max_turns, record.run_config.?);
         errdefer self.destroySuspension(suspension);
         const a = suspension.arena.allocator();
         suspension.announcement = try a.dupe(u8, record.announcement);

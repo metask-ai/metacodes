@@ -1095,6 +1095,10 @@ pub const RestoredSessionState = struct {
     last_run_id: u64,
     last_compact_id: u64,
     conversation: *Conversation,
+    read_after_register: ?struct {
+        ctx: *anyopaque,
+        read: *const fn (*anyopaque, *Conversation) anyerror!void,
+    } = null,
     /// Issue #277: the checkpoint's goal, deep-cloned like the Conversation.
     goal: ?*const goal_mod.Goal = null,
 };
@@ -1853,11 +1857,6 @@ pub const AgentSession = struct {
         var model_capabilities = try image_capability.Declarations.init(allocator, config.model_capabilities);
         errdefer model_capabilities.deinit();
 
-        var conversation = if (hooks.restored) |restored|
-            try restored.conversation.cloneInto(allocator)
-        else
-            Conversation.init(allocator);
-        errdefer conversation.deinit();
         var goal_state = goal_mod.State.init(allocator);
         errdefer goal_state.deinit();
         if (hooks.restored) |restored| if (restored.goal) |g| {
@@ -1894,6 +1893,15 @@ pub const AgentSession = struct {
         };
         errdefer runtime.unregisterSessionId(session_id);
         try hooks.afterIdRegistered();
+        if (hooks.restored) |restored| if (restored.read_after_register) |reader| {
+            try reader.read(reader.ctx, restored.conversation);
+            if (restored.conversation.compact_boundary > restored.conversation.len()) return error.InvalidRestoredState;
+        };
+        var conversation = if (hooks.restored) |restored|
+            try restored.conversation.cloneInto(allocator)
+        else
+            Conversation.init(allocator);
+        errdefer conversation.deinit();
         const artifact_root = try config.artifact_store.resolve(allocator, workspace, session_id);
         errdefer allocator.free(artifact_root);
         const run_journal_root = try config.run_journal.resolve(allocator, workspace, session_id);

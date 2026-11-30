@@ -24,7 +24,7 @@ const std = @import("std");
 const pfs = @import("platform").fs;
 
 pub const FILE_NAME = "ui_requests.json";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 pub const State = struct {
     v: u32 = VERSION,
@@ -40,6 +40,11 @@ pub const State = struct {
 /// run the tool on resume, would be another kind; this version reads none.
 pub const Kind = enum { answer };
 
+pub const RunConfig = struct {
+    permission_mode: @import("metacodes-ai").types.PermissionMode,
+    model: []const u8,
+};
+
 pub const Suspended = struct {
     kind: Kind,
     id: u64,
@@ -53,6 +58,7 @@ pub const Suspended = struct {
     /// ran (denied, deferred), a result that says so.
     completed: []const Result = &.{},
     /// The suspended Run's own settings, which the Run that resumes it keeps.
+    run_config: ?RunConfig = null,
     trace_id: ?[]const u8 = null,
     max_turns: u32,
     stream_retry_budget: u8 = 0,
@@ -108,7 +114,7 @@ pub fn load(arena: std.mem.Allocator, dir: []const u8) LoadError!?State {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.UnreadableState,
     };
-    if (state.v != VERSION or state.next_id == 0) return error.UnreadableState;
+    if ((state.v != 1 and state.v != VERSION) or state.next_id == 0) return error.UnreadableState;
     if (state.suspended) |suspended| {
         if (suspended.id == 0 or suspended.id >= state.next_id) return error.UnreadableState;
         if (suspended.settled) |settled| {
@@ -228,7 +234,7 @@ test "ui_request_store: no file, a round trip with a settled suspension, and wha
 
     const unreadable = [_][]const u8{
         "not json",
-        "{\"v\":2,\"next_id\":1,\"suspended\":null}",
+        "{\"v\":3,\"next_id\":1,\"suspended\":null}",
         "{\"v\":1,\"next_id\":0,\"suspended\":null}",
         // A kind this version does not know (a later permission decision).
         "{\"v\":1,\"next_id\":3,\"suspended\":{\"kind\":\"permission\",\"id\":2,\"announcement\":\"\",\"tool_use_id\":\"t\",\"tool_name\":\"Write\",\"max_turns\":1}}",
