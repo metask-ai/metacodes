@@ -1590,6 +1590,15 @@ class AgentCoreWorkflowTest(unittest.TestCase):
         self.assertIn("merge_group", self.workflow.get("on", self.workflow.get(True)))
         self.assertNotIn("push", self.workflow.get("on", self.workflow.get(True)))
 
+    def test_pull_requests_cancel_obsolete_runs_without_cancelling_non_pr_runs(self) -> None:
+        self.assertEqual(
+            self.workflow.get("concurrency"),
+            {
+                "group": "ci-${{ github.workflow }}-${{ github.ref }}",
+                "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+            },
+        )
+
     def render(self, event: str) -> str:
         values = {
             "github.event_name": event,
