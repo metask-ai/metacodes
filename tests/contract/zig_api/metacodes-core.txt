@@ -710,8 +710,9 @@ metacodes-core.agent_session.RestoredSessionState.session_id: SessionId
 metacodes-core.agent_session.RestoredSessionState.last_run_id: u64
 metacodes-core.agent_session.RestoredSessionState.last_compact_id: u64
 metacodes-core.agent_session.RestoredSessionState.conversation: *Conversation
-metacodes-core.agent_session.RestoredSessionState.read_after_register: ?struct { ctx: *anyopaque, read: *const fn (*anyopaque, *Conversation) anyerror!void, } = null
+metacodes-core.agent_session.RestoredSessionState.read_after_register: ?struct { ctx: *anyopaque, read: *const fn (*anyopaque, *Conversation) ReadError!void, } = null
 metacodes-core.agent_session.RestoredSessionState.goal: ?*const goal_mod.Goal = null
+metacodes-core.agent_session.RestoredSessionState.ReadError: const = error{ OutOfMemory, TranscriptNotFound, SuspendedPermissionModeMismatch, SuspendedModelMismatch, WriteFailed, NoSpaceLeft, ReadFailed, Overflow, InvalidCharacter, LockBusy, PathTooLong, NoParentDir, OpenFailed, TranscriptTooLarge, TranscriptLineTooLarge, UnexpectedToken, InvalidNumber, InvalidEnumTag, DuplicateField, UnknownField, MissingField, LengthMismatch, SyntaxError, UnexpectedEndOfInput, BufferUnderrun, ValueTooLong, InvalidTranscript, WithdrawnDocumentBlock, SyncFailed, RenameFailed, OverlappingItems, }
 metacodes-core.agent_session.CheckpointLease: struct
 metacodes-core.agent_session.CheckpointLease.session: ?*AgentSession
 metacodes-core.agent_session.CheckpointLease.session_id: SessionId
