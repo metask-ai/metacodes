@@ -135,9 +135,14 @@ def pending_setup(executor: Executor, probed: Optional[Dict],
             parent = (configured or {}).get(executor.gateway_parent)
             domains = peers.get("parent_domains")
             if isinstance(parent, SshExecutor) and isinstance(domains, list) and \
-                    all(isinstance(d, str) for d in domains) and \
-                    set(domains) != set(gateway_script.unique_domains(parent.gateway_domains())):
-                pending["gateway"] = f"上级 {parent.name} 的域名已变，需要重新配置"
+                    all(isinstance(d, str) for d in domains):
+                try:
+                    expected = gateway_script.unique_domains(parent.gateway_domains())
+                except SystemExit as exc:
+                    pending["gateway"] = f"上级 {parent.name} 的缓存域名配置无效，请修正配置：{exc}"
+                else:
+                    if set(domains) != set(expected):
+                        pending["gateway"] = f"上级 {parent.name} 的域名已变，需要重新配置"
     return pending
 
 

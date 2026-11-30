@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest.mock import patch
 
-from bench.harbor import cli
+from bench.harbor import cli, gateway
 from bench.harbor.bench import data, executors, monitor, monitor_probe
 from bench.harbor.bench.runner import RunManager, atomic_json
 from bench.harbor.bench.workbench import Workbench
@@ -382,6 +382,35 @@ class MonitorHttpTest(SetupFixture):
 
     def options_sent(self, call):
         return json.loads(shlex.split(shlex.split(call[1][-1])[2])[-1])
+
+    def test_saving_an_unsupported_parent_domain_keeps_child_monitor_http_available(self):
+        cfg = {"executors": [
+            {"name": "parent", "kind": "ssh", "host": "parent", "gateway": {"serve_port": 3129}},
+            {"name": "child", "kind": "ssh", "host": "child", "gateway": {"parent": "parent"}}]}
+        self.config.write_text(json.dumps(cfg))
+        probed = {"caches": {"gateway": {"answering": True, "cached_domains": gateway.unique_domains([]),
+                                        "peers": {"parent": "parent", "siblings": [],
+                                                  "parent_domains": gateway.unique_domains([])}}}}
+        with patch.object(monitor, "run_probe", return_value=(probed, None)):
+            self.assertEqual(self.client.request("api/monitor?executor=child")["mirrors"]["pending"], [])
+            for host in ("pypi-mirror:3141", "localhost", "mirror.example."):
+                with self.subTest(host=host):
+                    mirror = f"http://{host}/simple"
+                    self.client.request("api/monitor/mirrors", {"executor": "parent", "settings": {
+                        "container_mirrors": {"pypi": mirror}}})
+                    self.assertEqual(json.loads(self.config.read_text())["executors"][0]["container_mirrors"]["pypi"],
+                                     mirror)
+                    for _ in range(2):
+                        value = self.client.request("api/monitor?executor=child")
+                        self.assertIsNone(value["error"])
+                        pending = value["mirrors"]["pending"]
+                        self.assertEqual(len(pending), 1)
+                        self.assertEqual(pending[0]["step"], "gateway")
+                        self.assertIn("上级 parent", pending[0]["reason"])
+                        self.assertIn(host.split(":")[0], pending[0]["reason"])
+            self.client.request("api/monitor/mirrors", {"executor": "parent", "settings": {
+                "container_mirrors": {"pypi": "https://pypi.org/simple"}}})
+            self.assertEqual(self.client.request("api/monitor?executor=child")["mirrors"]["pending"], [])
 
     def test_the_page_api_returns_what_the_probe_measured_on_the_executor(self):
         value = self.client.request("api/monitor?executor=relay-4090")
