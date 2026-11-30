@@ -1954,9 +1954,12 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
     win.CloseHandle(err_wr); // err_wr 恒有效(pipe wr 或 NUL),父端副本总要关
     g_spawn_serial.unlock();
     spawn_locked = false;
+    const tree: WindowsProc = .{ .process = pi.hProcess, .job = if (created != .FALSE) jobContaining(pi.hProcess) else null };
+    defer if (tree.job) |job| win.CloseHandle(job);
+    const resumed = created != .FALSE and ResumeThread(pi.hThread) != std.math.maxInt(win.DWORD);
     if (in_rd != null) {
         // 写 stdin_data 后关 write 端（发 EOF）。created 失败也要关 in_wr。
-        if (created != .FALSE) {
+        if (resumed) {
             const data = opts.stdin_data.?;
             var w: usize = 0;
             while (w < data.len) {
@@ -1972,9 +1975,7 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
         if (err_rd) |h| win.CloseHandle(h);
         return windowsSpawnFailure(create_error, opts.cwd);
     }
-    const tree: WindowsProc = .{ .process = pi.hProcess, .job = jobContaining(pi.hProcess) };
-    defer if (tree.job) |job| win.CloseHandle(job);
-    if (ResumeThread(pi.hThread) == std.math.maxInt(win.DWORD)) {
+    if (!resumed) {
         terminate(tree);
         _ = WaitForSingleObject(pi.hProcess, 2000);
         win.CloseHandle(out_rd);
@@ -2508,6 +2509,23 @@ test "capture 超时返 error.Timeout（有缓冲输出，验不 double-free）"
     else
         &.{ "/bin/sh", "-c", "echo before; sleep 10", null };
     try std.testing.expectError(error.Timeout, capture(argv, a, .{ .timeout_ms = 400 }));
+}
+
+test "capture: stdin larger than a pipe buffer reaches the child" {
+    if (!procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const data = try a.alloc(u8, 256 * 1024);
+    defer a.free(data);
+    @memset(data, 'x');
+    const argv: []const ?[*:0]const u8 = if (is_windows)
+        &.{ "cmd.exe", "/c", "find /c /v \"\"", null }
+    else
+        &.{ "/bin/sh", "-c", "wc -c", null };
+    const r = try capture(argv, a, .{ .stdin_data = data, .want_stderr = false, .timeout_ms = 10_000 });
+    defer a.free(r.stdout);
+    defer a.free(r.stderr);
+    try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+    try std.testing.expect(!r.timed_out);
 }
 
 test "capture: a timeout stops the child that still holds stdout, not only the shell" {
