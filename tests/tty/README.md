@@ -52,6 +52,16 @@ TTY_SKIP_MODEL=1 python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-
 python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug --shard 2/3
 ```
 
+**覆盖率映射**:`coverage.json` 记录每个用例文件实际执行到的仓库源码文件,CI 的 `scripts/ci_scope.py`
+据此只跑执行过被改文件的用例文件(`--cases`/`TTY_CASES`,逗号分隔,与 `--domains` 取并集;
+规则见 doc/CI_DESIGN.md §2)。main 的 nightly 用 `TTY coverage map` job 重新采集并上传为
+`tty-coverage-map` artifact;刷新时把它提交成 `coverage.json`。本地采集(仅 Linux,需要 addr2line):
+
+```bash
+zig build dev test:harness -Dtty-coverage
+python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4
+```
+
 ## 结构
 
 - `screen.py` —— 终端模拟器:最小 ANSI 解释器(CSI A/C/G/K/H/m + \r\n 底部上滚)

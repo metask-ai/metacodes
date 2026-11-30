@@ -24,7 +24,7 @@
 
 用法:
   python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug [-k 过滤] [--shard K/N | --jobs N]
-      [--case-timeout S] [-v]
+      [--domains 域,...] [--cases 用例文件,...] [--case-timeout S] [-v]
 """
 import os
 import sys
@@ -131,10 +131,10 @@ def parse_domains(text, domains):
     return tuple(wanted), unknown
 
 
-def filter_domains(cases, selected, domains):
-    if not selected:
+def filter_domains(cases, selected, domains, modules=()):
+    if not selected and not modules:
         return cases
-    allowed = {mod for name in selected for mod in domains[name]}
+    allowed = {mod for name in selected for mod in domains[name]} | set(modules)
     return [case for case in cases if case[0].split(".", 1)[0] in allowed]
 
 
@@ -330,6 +330,7 @@ class _Job:
         env = dict(os.environ)
         env.pop("TTY_SHARD", None)
         env.pop("TTY_DOMAINS", None)
+        env.pop("TTY_CASES", None)
         self._log_file = open(self.log, "wb")
         # 自成进程组:看门狗杀片时连同它起的 pty 子进程一起杀
         kwargs = {"start_new_session": True} if os.name == "posix" else {}
@@ -451,12 +452,19 @@ def _positive(text, kind):
     return value if value > 0 else None
 
 
+def _selection_note(domains, modules):
+    note = f",域 {','.join(domains)}" if domains else ""
+    return note + (f",用例文件 {','.join(modules)}" if modules else "")
+
+
 def main():
     args = sys.argv[1:]
     bin_path = "zig-out/bin/metacodes-debug"
     kfilter = None
     domains_text = os.environ.get("TTY_DOMAINS") or None
     domains_arg = None
+    modules_text = os.environ.get("TTY_CASES") or None
+    modules_arg = None
     shard_text = os.environ.get("TTY_SHARD") or None
     shard_arg = None
     jobs_text = None
@@ -474,6 +482,9 @@ def main():
             i += 2
         elif args[i] == "--domains":
             domains_arg = args[i + 1]
+            i += 2
+        elif args[i] == "--cases":
+            modules_arg = args[i + 1]
             i += 2
         elif args[i] == "--shard":
             shard_arg = args[i + 1]
@@ -499,6 +510,8 @@ def main():
         shard_text = shard_arg
     if domains_arg is not None:
         domains_text = domains_arg
+    if modules_arg is not None:
+        modules_text = modules_arg
 
     jobs = None
     if jobs_text is not None:
@@ -546,6 +559,14 @@ def main():
         return 2
 
     cases = load_cases()
+    selected_modules = ()
+    if modules_text and case_list is None:
+        selected_modules = tuple(dict.fromkeys(part.strip() for part in modules_text.split(",") if part.strip()))
+        known_modules = {name.split(".", 1)[0] for name, _ in cases}
+        unknown = [mod for mod in selected_modules if mod not in known_modules]
+        if unknown:
+            print(f"[ERROR] 未知的 TTY 用例文件: {', '.join(unknown)}", file=sys.stderr)
+            return 2
     if case_list is not None:
         with open(case_list, encoding="utf-8") as f:
             wanted = [line.strip() for line in f if line.strip()]
@@ -555,8 +576,8 @@ def main():
             print(f"[ERROR] 用例表里没有: {', '.join(unknown)}", file=sys.stderr)
             return 2
         cases = [(name, by_name[name]) for name in wanted]
-    if selected_domains:
-        cases = filter_domains(cases, selected_domains, domains_map)
+    if selected_domains or selected_modules:
+        cases = filter_domains(cases, selected_domains, domains_map, selected_modules)
     if kfilter:
         cases = [(n, f) for n, f in cases if kfilter in n]
     if not cases:
@@ -566,7 +587,7 @@ def main():
     if shard is not None:
         cases = select_shard(cases, *shard)
     if not cases:
-        domain_note = f",域 {','.join(selected_domains)}" if selected_domains else ""
+        domain_note = _selection_note(selected_domains, selected_modules)
         _emit(f"=== TTY 测试:0 个用例,分片 {shard[0]}/{shard[1]}{domain_note} (共 {pre_shard_count} 条已由其余分片覆盖) ===")
         return 0
 
@@ -583,7 +604,7 @@ def main():
             results_file.flush()
 
     shard_note = f",分片 {shard[0]}/{shard[1]}" if shard is not None else ""
-    domain_note = f",域 {','.join(selected_domains)}" if selected_domains else ""
+    domain_note = _selection_note(selected_domains, selected_modules)
     header = f"=== TTY 测试:{len(cases)} 个用例{shard_note}{domain_note},bin={bin_path} ===\n"
     try:
         return run_cases(cases, bin_path, header=header, case_timeout=case_timeout, record=record)
