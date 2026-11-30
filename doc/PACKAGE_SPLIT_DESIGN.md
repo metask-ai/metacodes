@@ -25,8 +25,9 @@ All numbers are for main at `3bc16966` and its last 100 first-parent merges.
 - Replayed over the last 100 merges, the four cuts together lower the
   inline tests a `packages`-scope merge selects from 2173 to 2104 on average
   (-3.2%). No merge changes scope. The affected set grows from 4.0 to 5.7
-  packages, because there are more packages to count. Moving every coding
-  file whose closure avoids `agent_loop.zig` (72 files, 45,460 lines) gives
+  packages, because there are more packages to count. Moving the 64 movable
+  `coding/core` files together with their closures (72 files of `coding`,
+  45,460 lines) gives
   2082 (-4.2%) as one package below `coding` plus `tui`, and 2080 with
   `jobs` kept apart from the other 68. Finer layouts of the same files save
   a few tests more; none of them comes near the file-level figure below.
@@ -250,7 +251,7 @@ and summed over the affected packages of each `packages`-scope merge.
 | + `jobs` | 35 | 35 | 4.26 | 2162 |
 | + `tui` | 35 | 35 | 4.97 | 2134 |
 | + all four | 35 | 35 | 5.66 | 2104 |
-| one package of the 72 coding files whose closure avoids `agent_loop.zig` | 35 | 35 | 4.29 | 2121 |
+| one package of the 64 movable `coding/core` files and their closures (72 files) | 35 | 35 | 4.29 | 2121 |
 | the same + `tui` | 35 | 35 | 5.23 | 2082 |
 | `jobs`, a package of the other 68 files, and `tui` | 35 | 35 | 5.46 | 2080 |
 
@@ -259,8 +260,8 @@ Why the gain is small:
 - A split only saves the tests of the side that does not depend on the
   change. `rules`, `context` and `jobs` sit below `coding`, so they are
   skipped only when `coding` changes and they don't, and they hold 210 of
-  coding's 1726 inline tests. All 72 files that can leave `coding` hold
-  456. A change to them still runs everything above, as it does today.
+  coding's 1726 inline tests. The 72 files of §5's whole-set
+  estimate hold 456. A change to them still runs everything above, as it does today.
 - `tui` sits below `cli`, so a TUI change still runs every `cli` test.
   Only a change that leaves the `tui` files alone skips their 687 tests,
   and among the `packages`-scope merges that happened twice.
