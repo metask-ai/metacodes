@@ -804,6 +804,82 @@ class LayoutTest(unittest.TestCase):
                 self.assertEqual((without_manifest.tty, without_manifest.tty_domains), (expect_tty, ()))
 
 
+def fixture_graph(binary: frozenset = frozenset({"src/mid/a.zig"}), unknown: tuple = (),
+                  new_tests: frozenset = None) -> "ci_scope.SuiteGraph":
+    closure = ci_scope.zig_closure.Closure
+    return ci_scope.SuiteGraph(
+        suites={"tests/component/mid_test.zig": closure(frozenset({"tests/component/mid_test.zig", "src/mid/a.zig"})),
+                "tests/component/top_test.zig": closure(frozenset({"tests/component/top_test.zig", "src/top/a.zig",
+                                                                   "tests/contract/top.txt"})),
+                "tests/component/doubt_test.zig": closure(frozenset({"tests/component/doubt_test.zig"}), ("doubt",))},
+        binary=closure(binary, unknown), new_tests=new_tests)
+
+
+class SuiteSelectionTest(unittest.TestCase):
+    def chosen(self, changes, graph=None, scope="packages") -> "ci_scope.Selection":
+        layout = fixture_layout()
+        self.assertEqual(ci_scope.classify([path for _, path in changes], layout=layout)[0], scope)
+        return ci_scope.select(scope, changes, layout, graph=graph if graph is not None else fixture_graph())
+
+    def test_a_test_no_changed_path_reaches_is_skipped(self) -> None:
+        chosen = self.chosen([("M", "src/mid/a.zig")])
+        self.assertEqual(chosen.skip_tests, ("tests/component/top_test.zig",))
+        self.assertFalse(chosen.complete)
+        self.assertEqual(self.chosen([("M", "tests/component/top_test.zig")], scope="tests").skip_tests,
+                         ("tests/component/mid_test.zig",))
+
+    def test_a_test_whose_closure_is_unknown_always_runs(self) -> None:
+        self.assertNotIn("tests/component/doubt_test.zig", self.chosen([("M", "src/top/a.zig")]).skip_tests)
+
+    def test_what_a_test_may_read_at_run_time_runs_every_test(self) -> None:
+        for changes in ([("M", "src/mid/a.zig"), ("M", "src/mid/data.json")],
+                        [("M", "src/mid/a.zig"), ("M", "tests/integration_suite.zig")],
+                        [("M", "tests/component/fixture.txt")]):
+            with self.subTest(changes=changes):
+                scope = ci_scope.classify([path for _, path in changes], layout=fixture_layout())[0]
+                self.assertEqual(self.chosen(changes, scope=scope).skip_tests, ())
+
+    def test_another_suites_inputs_select_only_a_test_that_names_them(self) -> None:
+        changes = [("M", "src/mid/a.zig"), ("M", "tests/tty/README.md"), ("M", "tests/test_ids/removed.tsv")]
+        self.assertEqual(self.chosen(changes).skip_tests, ("tests/component/top_test.zig",))
+        self.assertEqual(self.chosen([("M", "src/mid/a.zig"), ("M", "tests/contract/top.txt")]).skip_tests, ())
+
+    def test_an_inventory_edit_runs_the_tests_new_to_it(self) -> None:
+        changes = [("M", "src/mid/a.zig"), ("M", "tests/integration_suite.zig")]
+        listed = fixture_graph(new_tests=frozenset({"tests/component/top_test.zig"}))
+        self.assertEqual(self.chosen(changes, listed).skip_tests, ())
+        unchanged = fixture_graph(new_tests=frozenset())
+        self.assertEqual(self.chosen(changes, unchanged).skip_tests, ("tests/component/top_test.zig",))
+        self.assertEqual(self.chosen(changes).skip_tests, ())
+
+    def test_documents_scripts_and_tty_cases_beside_zig_keep_the_narrowing(self) -> None:
+        changes = [("M", "src/mid/a.zig"), ("M", "doc/A.md"), ("M", "scripts/tests/test_x.py"), ("M", "tests/tty/cases/a.py")]
+        self.assertEqual(self.chosen(changes).skip_tests, ("tests/component/top_test.zig",))
+
+    def test_without_closures_every_test_runs(self) -> None:
+        chosen = ci_scope.select("packages", [("M", "src/mid/a.zig")], fixture_layout())
+        self.assertEqual(chosen.skip_tests, ())
+
+    def test_tty_skips_a_package_file_the_binary_cannot_reach(self) -> None:
+        apart = fixture_graph(binary=frozenset({"src/top/a.zig"}))
+        self.assertFalse(self.chosen([("M", "src/mid/a.zig")], apart).tty)
+        self.assertTrue(self.chosen([("M", "src/mid/a.zig")]).tty)
+        self.assertTrue(self.chosen([("D", "src/mid/a.zig")], apart).tty)
+        self.assertTrue(self.chosen([("M", "src/mid/a.zig")], fixture_graph(binary=frozenset(), unknown=("doubt",))).tty)
+        self.assertTrue(self.chosen([("M", "src/mid/data.json")], apart).tty)
+
+    def test_a_local_run_hands_the_skipped_files_to_the_runner(self) -> None:
+        chosen = self.chosen([("M", "src/mid/a.zig")])
+        seen = []
+        with mock.patch.object(ci_scope.subprocess, "run",
+                               side_effect=lambda command, **kw: seen.append(kw["env"]) or mock.Mock(returncode=0)), \
+                mock.patch.dict(os.environ, {ci_scope.SKIP_FILES_ENV: "stale"}), redirect_stdout(io.StringIO()):
+            self.assertEqual(ci_scope.run_local(ROOT, "packages", chosen, "zig"), 0)
+            self.assertEqual(ci_scope.run_local(ROOT, "packages", ci_scope.replace(chosen, skip_tests=()), "zig"), 0)
+        self.assertEqual(seen[0][ci_scope.SKIP_FILES_ENV], "tests/component/top_test.zig")
+        self.assertNotIn(ci_scope.SKIP_FILES_ENV, seen[-1])
+
+
 class PackageScopeMainTest(unittest.TestCase):
     """layers.zon, layer_baseline.zon and build.zig as committed in a fixture
     repository, through main() and through the replay of main's commits."""
@@ -984,6 +1060,62 @@ class PackageScopeMainTest(unittest.TestCase):
         self.assertIn("| #7 | packages | mid, top |", report)
         cleared = ci_scope.replay(self.repo, [self.git("rev-parse", "HEAD").strip()], "HEAD", True)
         self.assertEqual(cleared[0][2:4], ("packages", ("side",)))
+
+    def write_suite(self) -> None:
+        files = {
+            "tests/integration_suite.zig": 'test {\n    _ = @import("component/mid_test.zig");\n'
+                                           '    _ = @import("component/side_test.zig");\n}\n',
+            "tests/component/mid_test.zig": 'const a = @import("../../src/mid/a.zig");\ntest { _ = a; }\n',
+            "tests/component/side_test.zig": 'const a = @import("../../src/side/a.zig");\ntest { _ = a; }\n',
+            "src/mid/a.zig": "pub const x = 1;\n",
+            "src/top/b.zig": "pub const x = 1;\n",
+        }
+        for path, text in files.items():
+            (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / path).write_text(text, encoding="utf-8")
+        self.commit("suite")
+
+    def test_the_skipped_suite_tests_are_an_output(self) -> None:
+        self.write_suite()
+        self.edit("src/mid/a.zig")
+        self.commit("mid")
+        got = self.run_main("--event", "pull_request", "--base", "HEAD^1")
+        self.assertEqual((got["scope"], got["skip_tests"], got["complete"]),
+                         ("packages", "tests/component/side_test.zig", "false"))
+        self.assertIn("cannot reach (skipped) | 1 |", (self.repo / "summary.md").read_text(encoding="utf-8"))
+        self.edit("src/top/b.zig")
+        self.commit("top")
+        got = self.run_main("--event", "pull_request", "--base", "HEAD^1")
+        self.assertEqual(got["skip_tests"], "tests/component/mid_test.zig,tests/component/side_test.zig")
+
+    def test_a_test_added_to_the_inventory_runs_and_the_others_narrow(self) -> None:
+        self.write_suite()
+        (self.repo / "tests/component/top_test.zig").write_text('const b = @import("../../src/top/b.zig");\ntest { _ = b; }\n',
+                                                                 encoding="utf-8")
+        self.commit("top test file")
+        suite = self.repo / "tests/integration_suite.zig"
+        suite.write_text(suite.read_text(encoding="utf-8").replace("}\n", '    _ = @import("component/top_test.zig");\n}\n'),
+                         encoding="utf-8")
+        self.edit("src/mid/a.zig")
+        self.commit("list top test")
+        got = self.run_main("--event", "pull_request", "--base", "HEAD^1")
+        self.assertEqual(got["skip_tests"], "tests/component/side_test.zig")
+        suite.write_text("pub const std_options = .{};\n" + suite.read_text(encoding="utf-8"), encoding="utf-8")
+        self.commit("options")
+        self.assertEqual(self.run_main("--event", "pull_request", "--base", "HEAD^1")["skip_tests"], "")
+
+    def test_replay_counts_the_suite_tests_and_tty_cases_each_commit_runs(self) -> None:
+        self.write_suite()
+        self.edit("src/mid/a.zig")
+        self.commit("mid (#9)")
+        head = [self.git("rev-parse", "HEAD").strip()]
+        narrowed = ci_scope.replay_tests(self.repo, head, None, True)
+        whole = ci_scope.replay_tests(self.repo, head, None, False)
+        self.assertEqual([(row.scope, row.suite_tests, row.suite_total) for row in narrowed], [("packages", 1, 2)])
+        self.assertEqual([(row.suite_tests, row.suite_total) for row in whole], [(2, 2)])
+        report = ci_scope.replay_tests_report(narrowed, "Tests")
+        self.assertIn("| Component and integration test files | 1 of 2 (50%) |", report)
+        self.assertIn("| #9 | packages | 1/2 |", report)
 
     def test_tty_domains_output_and_malformed_manifest_fail_open(self) -> None:
         (self.repo / "tests/tty/cases/test_mcp_startup.py").write_text("def test_x(b): pass\n", encoding="utf-8")
@@ -1395,6 +1527,12 @@ class WorkflowTest(unittest.TestCase):
                 self.assertEqual(spec["env"]["TTY_SHARD"], "${{ matrix.shard }}/${{ strategy.job-total }}")
                 self.assertEqual(spec["env"]["TTY_DOMAINS"], "${{ needs.scope.outputs.tty_domains }}")
         self.assertEqual(self.jobs["scope"]["outputs"]["tty_domains"], "${{ steps.decide.outputs.tty_domains }}")
+
+    def test_every_gate_job_hands_the_skipped_suite_tests_to_the_runner(self) -> None:
+        self.assertEqual(self.jobs["scope"]["outputs"]["skip_tests"], "${{ steps.decide.outputs.skip_tests }}")
+        for job, _, _ in GATE_JOBS:
+            with self.subTest(job=job):
+                self.assertEqual(self.jobs[job]["env"][ci_scope.SKIP_FILES_ENV], "${{ needs.scope.outputs.skip_tests }}")
 
     def test_the_sdk_job_reports_on_every_run(self) -> None:
         # Not a required check today; reporting under its own name on every
@@ -1812,20 +1950,20 @@ INLINE_SOURCES = {
         'test { _ = util.a; _ = b; _ = c; }\n'
     ),
     "packages/low/src/util/a.zig": 'pub fn f() u8 { return 1; }\ntest "a" {}\n',
-    "packages/low/src/b.zig": 'const a = @import("util/a.zig");\ntest "b" {}\n',
+    "packages/low/src/b.zig": 'const a = @import("util/a.zig");\ntest "b" { _ = a.f(); }\n',
     "packages/low/src/c.zig": 'test "c" {}\n',
     "packages/low/README.md": "low\n",
     "packages/top/src/root.zig": 'pub const uses_a = @import("uses_a.zig");\npub const plain = @import("plain.zig");\n',
-    "packages/top/src/uses_a.zig": 'const f = @import("metacodes-low").util.a.f;\ntest "uses a" {}\n',
-    "packages/top/src/plain.zig": 'const c = @import("metacodes-low").c;\ntest "plain" {}\n',
+    "packages/top/src/uses_a.zig": 'const f = @import("metacodes-low").util.a.f;\ntest "uses a" { _ = f(); }\n',
+    "packages/top/src/plain.zig": 'const c = @import("metacodes-low").c;\ntest "plain" { _ = c; }\n',
     "packages/side/src/root.zig": 'pub const only = @import("only.zig");\n',
-    "packages/side/src/only.zig": 'const a = @import("metacodes-low").util.a;\ntest "only" {}\n',
+    "packages/side/src/only.zig": 'const a = @import("metacodes-low").util.a;\ntest "only" { _ = a.f(); }\n',
     "apps/cli/src/main.zig": (
         'const uses_a = @import("metacodes-top").uses_a;\n'
-        'test "main" {}\n'
+        'test "main" { _ = uses_a; }\n'
         'test { _ = @import("view.zig"); _ = @import("prompts.zig"); _ = @import("other.zig"); }\n'
     ),
-    "apps/cli/src/view.zig": 'const plain = @import("metacodes-top").plain;\ntest "view" {}\n',
+    "apps/cli/src/view.zig": 'const plain = @import("metacodes-top").plain;\ntest "view" { _ = plain; }\n',
     "apps/cli/src/prompts.zig": 'const text = @embedFile("prompt.md");\ntest "prompts" {}\n',
     "apps/cli/src/prompt.md": "prompt\n",
     "apps/cli/src/other.zig": 'test "other" {}\n',
@@ -1837,10 +1975,30 @@ def inline_layout() -> "ci_scope.Layout":
     return ci_scope.load_layout(files.__getitem__)
 
 
-def inline_graph(sources=INLINE_SOURCES) -> "ci_scope.zig_imports.Graph":
-    layout = inline_layout()
-    return ci_scope.zig_imports.build_graph(sources.__getitem__, ci_scope.graph_sources(sources),
-                                            ci_scope.import_modules(layout))
+def inline_graph(sources=INLINE_SOURCES) -> "ci_scope.SuiteGraph":
+    return ci_scope.suite_graph({path: path for path in sources}, sources.__getitem__, inline_layout())
+
+
+INLINE_USES = {
+    "packages/low/src/root.zig": {"packages/low/src/util/a.zig", "packages/low/src/b.zig", "packages/low/src/c.zig"},
+    "packages/low/src/b.zig": {"packages/low/src/util/a.zig"},
+    "packages/top/src/root.zig": {"packages/top/src/uses_a.zig", "packages/top/src/plain.zig"},
+    "packages/top/src/uses_a.zig": {"packages/low/src/util/a.zig"},
+    "packages/top/src/plain.zig": {"packages/low/src/c.zig"},
+    "packages/side/src/root.zig": {"packages/side/src/only.zig"},
+    "packages/side/src/only.zig": {"packages/low/src/util/a.zig"},
+    "apps/cli/src/main.zig": {"packages/top/src/uses_a.zig", "apps/cli/src/view.zig", "apps/cli/src/prompts.zig",
+                              "apps/cli/src/other.zig"},
+    "apps/cli/src/view.zig": {"packages/top/src/plain.zig"},
+    "apps/cli/src/prompts.zig": {"apps/cli/src/prompt.md"},
+}
+INLINE_THROUGH = {
+    "packages/top/src/uses_a.zig": {"packages/low/src/root.zig"},
+    "packages/top/src/plain.zig": {"packages/low/src/root.zig"},
+    "packages/side/src/only.zig": {"packages/low/src/root.zig"},
+    "apps/cli/src/main.zig": {"packages/top/src/root.zig"},
+    "apps/cli/src/view.zig": {"packages/top/src/root.zig"},
+}
 
 
 class InlineTestsTest(unittest.TestCase):
@@ -1849,8 +2007,7 @@ class InlineTestsTest(unittest.TestCase):
         changes = [("M", path) for path in paths]
         scope, reason = ci_scope.classify(list(paths), layout=layout)
         self.assertEqual(scope, "packages", reason)
-        graph = inline_graph(sources)
-        return ci_scope.select(scope, changes, layout, graph=lambda: graph)
+        return ci_scope.select(scope, changes, layout, graph=inline_graph(sources))
 
     def test_a_change_selects_the_files_that_reach_it_in_every_affected_package(self) -> None:
         chosen = self.chosen("packages/low/src/util/a.zig")
@@ -1868,6 +2025,10 @@ class InlineTestsTest(unittest.TestCase):
         self.assertEqual(chosen.inline_tests, (("low", ("c", "root")), ("top", ("plain",)), ("side", ()), ("cli", ("main", "view"))))
         self.assertEqual(chosen.test_selection, "low=c,root top=plain side= cli=main,view")
 
+    def test_a_module_root_selects_every_file_that_resolves_through_it(self) -> None:
+        self.assertEqual(self.chosen("packages/low/src/root.zig").inline_tests,
+                         (("low", ("root",)), ("cli", ("main", "view"))))
+
     def test_an_embedded_file_selects_the_files_that_embed_it(self) -> None:
         self.assertEqual(self.chosen("apps/cli/src/prompt.md").inline_tests, (("cli", ("main", "prompts")),))
 
@@ -1877,69 +2038,59 @@ class InlineTestsTest(unittest.TestCase):
     def test_every_dependent_s_tests_are_selected(self) -> None:
         layout = inline_layout()
         graph = inline_graph()
-        roots = ci_scope.inline_roots(layout)
+        roots = dict(ci_scope.inline_roots(layout))
 
         def reaches(path: str) -> set:
-            found, stack = {path}, [path]
+            followed, stack = {path}, [path]
             while stack:
-                for target in graph.edges.get(stack.pop(), ()):
-                    if target not in found:
-                        found.add(target)
+                for target in INLINE_USES.get(stack.pop(), ()):
+                    if target not in followed:
+                        followed.add(target)
                         stack.append(target)
-            return found
+            return followed.union(*(INLINE_THROUGH.get(source, set()) for source in followed))
 
         checked = 0
-        for changed in sorted(INLINE_SOURCES):
-            if changed in ci_scope.import_modules(layout).values() or changed.endswith(".md") and changed not in graph.embedded():
-                continue
+        for changed in sorted(set(INLINE_SOURCES) - {"packages/low/README.md"}):
             chosen = self.chosen(changed)
             groups = dict(chosen.inline_tests)
-            for package in chosen.packages:
-                for path in graph.module_files(roots[package]):
-                    if graph.tests.get(path) and changed in reaches(path):
+            for module in graph.inline:
+                if module.package not in chosen.packages:
+                    continue
+                for path in module.tests:
+                    if changed in reaches(path):
                         checked += 1
-                        namespace = ci_scope.zig_imports.module_namespace(roots[package], path)
+                        namespace = ci_scope.module_namespace(roots[module.package], path)
                         with self.subTest(changed=changed, dependent=path):
-                            self.assertTrue(package not in groups or ci_scope.in_namespaces(groups[package], namespace))
-        self.assertGreater(checked, 10)
+                            self.assertTrue(module.package not in groups
+                                            or ci_scope.in_namespaces(groups[module.package], namespace))
+        self.assertGreater(checked, 15)
 
-    def test_what_the_graph_cannot_vouch_for_runs_whole_packages(self) -> None:
-        broken = {**INLINE_SOURCES, "packages/top/src/plain.zig": 'const c = @import("mystery");\n'}
-        for paths, sources, note in (
-            (("packages/low/src/root.zig",), INLINE_SOURCES, "module root"),
-            (("apps/cli/src/other.zig", "packages/low/README.md"), INLINE_SOURCES, "neither a Zig source"),
-            (("packages/low/src/util/a.zig",), broken, "mystery"),
-        ):
-            with self.subTest(paths=paths):
-                chosen = self.chosen(*paths, sources=sources)
-                self.assertEqual((chosen.inline_tests, chosen.test_selection), ((), ""))
-                self.assertIn(note, chosen.inline_note)
-                self.assertTrue(chosen.inline_note.startswith("whole packages"))
+    def test_a_file_whose_closure_is_incomplete_is_always_selected(self) -> None:
+        broken = {**INLINE_SOURCES, "packages/top/src/plain.zig": 'const c = @import("mystery");\ntest "plain" { _ = c; }\n'}
+        chosen = self.chosen("packages/low/src/util/a.zig", sources=broken)
+        self.assertNotIn("top", dict(chosen.inline_tests))
+        self.assertEqual(dict(chosen.inline_tests)["cli"], ("main", "view"))
 
-    def test_an_unreadable_graph_runs_whole_packages(self) -> None:
-        layout = inline_layout()
+    def test_a_file_no_zig_source_reads_runs_whole_packages(self) -> None:
+        chosen = self.chosen("apps/cli/src/other.zig", "packages/low/README.md")
+        self.assertEqual((chosen.inline_tests, chosen.test_selection), ((), ""))
+        self.assertTrue(chosen.inline_note.startswith("whole packages"))
+        self.assertIn("packages/low/README.md", chosen.inline_note)
 
-        def unreadable():
-            raise RuntimeError("git cat-file failed")
-
-        chosen = ci_scope.select("packages", [("M", "packages/low/src/b.zig")], layout, graph=unreadable)
-        self.assertEqual(chosen.inline_tests, ())
-        self.assertIn("git cat-file failed", chosen.inline_note)
+    def test_without_a_graph_every_inline_test_runs(self) -> None:
+        chosen = ci_scope.select("packages", [("M", "packages/low/src/b.zig")], inline_layout())
+        self.assertEqual((chosen.package_tests[:1], chosen.inline_tests, chosen.test_selection), (("test:low",), (), ""))
 
     def test_a_scope_that_runs_test_units_selects_no_files(self) -> None:
-        layout = inline_layout()
-        graph = inline_graph()
         changes = [("M", "packages/low/src/b.zig"), ("M", "scripts/eval/x.py")]
-        chosen = ci_scope.select("packages", changes, layout, graph=lambda: graph)
+        chosen = ci_scope.select("packages", changes, inline_layout(), graph=inline_graph())
         self.assertEqual((chosen.package_tests, chosen.inline_tests), ((), ()))
-        self.assertTrue(chosen.complete)
 
     def test_the_counts_follow_the_runner_s_prefix_match(self) -> None:
-        layout = inline_layout()
-        graph = inline_graph()
-        self.assertEqual(ci_scope.inline_test_counts(graph, layout, self.chosen("packages/low/src/util/a.zig")), (12, 7))
+        self.assertEqual(ci_scope.inline_test_counts(inline_graph(), self.chosen("packages/low/src/util/a.zig")), (12, 7))
         self.assertTrue(ci_scope.in_namespaces(("core.a",), "core.a.Inner"))
         self.assertFalse(ci_scope.in_namespaces(("core.a",), "core.ab"))
+        self.assertEqual(ci_scope.module_namespace("apps/cli/src/main.zig", "apps/cli/src/repl/input.zig"), "repl.input")
 
     def test_the_local_run_passes_the_selection_to_zig_build(self) -> None:
         seen = []
@@ -1959,7 +2110,6 @@ class InlineTestsTest(unittest.TestCase):
         self.assertIn(f'environ_map.get("{ci_scope.TEST_SELECTION_ENV}")', build)
         self.assertEqual(re.findall(r'selectInlineTests\(b, (\w+), ("cli"|name)\)', build),
                          [("test_run", '"cli"'), ("package_test_run", "name")])
-        self.assertIn(f'"{ci_scope.CLI_TEST_ROOT}"', build)
         runner = (ROOT / "scripts/recording_test_runner.zig").read_text(encoding="utf-8")
         self.assertIn('"METACODES_TEST_NAMESPACES"', runner)
         self.assertIn('"METACODES_TEST_NAMESPACES"', build)
@@ -2017,11 +2167,13 @@ class InlineTestsMainTest(unittest.TestCase):
         (self.repo / "apps/cli/src/other.zig").write_text('test "other" {}\ntest "more" {}\n', encoding="utf-8")
         local = self.run_main("--event", "local", "--base", "base", "--candidate", "")
         self.assertEqual(local["test_selection"], "low=b,root,util.a top=uses_a cli=main,other")
-        rows = ci_scope.replay(self.repo, [self.git("rev-parse", "HEAD").strip()], None, False)
-        counted = ci_scope.replay_inline(self.repo, rows, None, False)
-        self.assertEqual([(whole, chosen) for _, _, whole, chosen, _ in counted], [(13, 8)])
-        self.assertIn("1 packages-scope commits: 13 inline tests by whole package, 8 by file (38% fewer).",
-                      ci_scope.inline_report(counted, "Inline"))
+        head = [self.git("rev-parse", "HEAD").strip()]
+        narrowed = ci_scope.replay_tests(self.repo, head, None, True)
+        self.assertEqual([(row.inline_tests, row.inline_total) for row in narrowed], [(8, 13)])
+        self.assertIn("| Inline tests of the affected packages | 8 of 13 (62%) |",
+                      ci_scope.replay_tests_report(narrowed, "Tests"))
+        whole = ci_scope.replay_tests(self.repo, head, None, False)
+        self.assertEqual([(row.inline_tests, row.inline_total) for row in whole], [(13, 13)])
 
     def test_a_full_scope_writes_no_selection(self) -> None:
         (self.repo / ci_scope.BUILD).write_text(INLINE_BUILD + "\n", encoding="utf-8")

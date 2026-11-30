@@ -1373,10 +1373,12 @@ test "L2 #475 reopen checks pending settings and preserves the original request 
         \\{"v":1,"next_id":2,"suspended":{"kind":"answer","id":1,"tool_use_id":"tu_q","tool_name":"Timeline","max_turns":1,"announcement":"{\"v\":1,\"type\":\"ui_request\",\"id\":1,\"kind\":\"custom\",\"request\":{\"kind\":\"test\",\"payload_json\":\"{}\"}}"}}
     ;
     try dir.writeFile(std.testing.io, .{ .sub_path = cc.ui_request_store.FILE_NAME, .data = legacy });
-    try std.testing.expectError(error.SuspendedRunConfigMissing, host.open(.{ .config = config, .id = id, .mode = .@"resume" }));
-    const preserved = try readFileIn(a, dir_path, cc.ui_request_store.FILE_NAME);
-    defer a.free(preserved);
-    try std.testing.expectEqualStrings(legacy, preserved);
+
+    var log_file = try harness.LogFile.create("session-host-475");
+    defer log_file.deinit();
+    const previous_log = cc.util_log.setLogFileFdForTest(log_file.fd);
+    defer cc.util_log.restoreForTest(previous_log);
+    cc.util_log.setLevel(.err);
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -1407,9 +1409,194 @@ test "L2 #475 reopen checks pending settings and preserves the original request 
     config.permission_mode = .default;
     config.model = "other-model";
     try std.testing.expectError(error.SuspendedModelMismatch, host.open(.{ .config = config, .id = id, .mode = .@"resume" }));
+    {
+        var log_buf: [64 * 1024]u8 = undefined;
+        const log = try log_file.readAll(&log_buf);
+        const prefix = try std.fmt.allocPrint(a, "open of {s} refused, its suspended request 1 kept: suspended under permission mode default and model test-model, ", .{id.asSlice()});
+        defer a.free(prefix);
+        const mode_refusal = try std.mem.concat(a, u8, &.{ prefix, "reopened under permission mode accept_edits and model test-model\n" });
+        defer a.free(mode_refusal);
+        const model_refusal = try std.mem.concat(a, u8, &.{ prefix, "reopened under permission mode default and model other-model\n" });
+        defer a.free(model_refusal);
+        try std.testing.expect(std.mem.indexOf(u8, log, mode_refusal) != null);
+        try std.testing.expect(std.mem.indexOf(u8, log, model_refusal) != null);
+    }
     config.model = state.suspended.?.run_config.?.model;
     config.permission_mode = .prompt;
     const hosted = try host.open(.{ .config = config, .id = id, .mode = .@"resume" });
     defer host.release(hosted);
     try expectSnapshot(hosted, .suspended, 1, 0, .none);
+}
+
+fn recordAsLegacy(a: std.mem.Allocator, dir: []const u8, answer: ?[]const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var state = (try cc.ui_request_store.load(arena.allocator(), dir)) orelse return error.NoRequestRecord;
+    if (state.suspended == null or state.suspended.?.run_config == null) return error.NoRecordedRunConfig;
+    state.v = 1;
+    state.suspended.?.run_config = null;
+    if (answer) |json| state.suspended.?.settled = .{ .outcome = .answered, .answer = json, .by = "alice" };
+    try cc.ui_request_store.store(a, dir, state);
+    const stored = try readFileIn(a, dir, cc.ui_request_store.FILE_NAME);
+    defer a.free(stored);
+    const legacy = try std.mem.replaceOwned(u8, a, stored, "\"run_config\":null,", "");
+    defer a.free(legacy);
+    if (legacy.len == stored.len) return error.RunConfigNotDropped;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, cc.ui_request_store.FILE_NAME });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = legacy });
+}
+
+test "L2 #933 SessionHost suspend mode: a request recorded without its Run's settings is cancelled at open, over a recorded answer too; its Run only records that and stops, and the Session takes new work" {
+    const a = std.testing.allocator;
+    var dirs: Dirs = undefined;
+    try dirs.init();
+    defer dirs.tmp.cleanup();
+    const after = try textSse(a, "starting over");
+    defer a.free(after);
+    const bodies = [_][]const u8{ ASK_SSE, after };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &TOOLS });
+    defer runtime.destroy() catch unreachable;
+    const config = baseConfig(url, dirs.workspace, dirs.home);
+
+    var id: cc.session_id.SessionId = undefined;
+    {
+        var host = SessionHost.init(a, runtime, .{ .ui_request_wait = .@"suspend" });
+        defer host.deinit();
+        const hosted = try host.open(.{ .config = config });
+        defer host.release(hosted);
+        id = hosted.id;
+        try hosted.submit(.{ .text = "ask me" });
+        try waitFor(&hosted.journal, "\"stop_reason\":\"suspended\"", 1);
+    }
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    const dir = try sessionDirOf(a, config, id);
+    defer a.free(dir);
+    try recordAsLegacy(a, dir, "{\"answers\":[\"Ship\"]}");
+
+    var log_file = try harness.LogFile.create("session-host-933-legacy");
+    defer log_file.deinit();
+    const previous_log = cc.util_log.setLogFileFdForTest(log_file.fd);
+    defer cc.util_log.restoreForTest(previous_log);
+    cc.util_log.setLevel(.warn);
+
+    {
+        var host = SessionHost.init(a, runtime, .{ .ui_request_wait = .@"suspend" });
+        defer host.deinit();
+        const hosted = try host.open(.{ .config = config, .id = id, .mode = .@"resume" });
+        defer host.release(hosted);
+        try waitFor(&hosted.journal, "\"type\":\"run_done\"", 1);
+        try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, "{\"v\":1,\"type\":\"ui_request_closed\",\"id\":1,\"outcome\":\"cancelled\"}"));
+        try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, "\"type\":\"run_resumed\",\"data\":{\"run_id\":1,\"trace_id\":null,\"request_id\":1}"));
+        try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, "\"run_id\":1,\"trace_id\":null,\"stop_reason\":\"aborted\""));
+        try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+        try expectSnapshot(hosted, .idle, 0, 0, .none);
+        try std.testing.expectError(error.NoSuchRequest, hosted.respond(1, "{\"answers\":[\"Ship\"]}"));
+
+        var log_buf: [64 * 1024]u8 = undefined;
+        const log = try log_file.readAll(&log_buf);
+        const cancelled = try std.fmt.allocPrint(a, "suspended request 1 of {s} cancelled and its Run stopped: it was recorded without the permission mode and model it was suspended under\n", .{id.asSlice()});
+        defer a.free(cancelled);
+        try std.testing.expect(std.mem.indexOf(u8, log, cancelled) != null);
+
+        try hosted.submit(.{ .text = "start over" });
+        try waitFor(&hosted.journal, "\"type\":\"run_done\"", 2);
+        try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, "\"run_id\":2,\"trace_id\":null,\"stop_reason\":\"end_turn\""));
+        try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+        const next = (server.requestAt(1) orelse return error.NoRequestCaptured).body();
+        try std.testing.expect(std.mem.indexOf(u8, next, "start over") != null);
+        try std.testing.expect(std.mem.indexOf(u8, next, "AskUserQuestion failed with InputAborted") != null);
+        try std.testing.expect(std.mem.indexOf(u8, next, "{\\\"answers\\\":[\\\"Ship\\\"]}") == null);
+    }
+
+    {
+        var host = SessionHost.init(a, runtime, .{ .ui_request_wait = .@"suspend" });
+        defer host.deinit();
+        const hosted = try host.open(.{ .config = config, .id = id, .mode = .@"resume" });
+        defer host.release(hosted);
+        try expectSnapshot(hosted, .idle, 0, 0, .none);
+        try std.testing.expectEqual(@as(usize, 0), try countLines(&hosted.journal, "\"type\":\"ui_request\""));
+    }
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+}
+
+test "L2 #933 SessionHost suspend mode: a request recorded without its Run's settings takes no answer, also once the project rules refused the Run that records its cancellation" {
+    const a = std.testing.allocator;
+    var dirs: Dirs = undefined;
+    try dirs.init();
+    defer dirs.tmp.cleanup();
+    var state_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const state_root = try subdir(&dirs.tmp, "state", &state_buf);
+    const journal_root = try std.fmt.allocPrint(a, "{s}/sessions", .{state_root});
+    defer a.free(journal_root);
+    const rules_dir = try std.fmt.allocPrint(a, "{s}/project-rules", .{state_root});
+    defer a.free(rules_dir);
+    const active = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ rules_dir, cc.project_rule_bundle.ACTIVE_FILE }, 0);
+    defer a.free(active);
+    @import("platform").paths.setEnv("METACODES_PROJECT_KERNEL_PATH", "/nonexistent/metacodes-project-kernel");
+    defer @import("platform").paths.unsetEnv("METACODES_PROJECT_KERNEL_PATH");
+
+    const after = try textSse(a, "starting over");
+    defer a.free(after);
+    const bodies = [_][]const u8{ ASK_SSE, after };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &TOOLS });
+    defer runtime.destroy() catch unreachable;
+    var config = baseConfig(url, dirs.workspace, dirs.home);
+    config.run_journal = .{ .exact_root = journal_root };
+    config.run_control = .{ .project_rules = .enforced };
+
+    var id: cc.session_id.SessionId = undefined;
+    const announcement = blk: {
+        var host = SessionHost.init(a, runtime, .{ .ui_request_wait = .@"suspend" });
+        defer host.deinit();
+        const hosted = try host.open(.{ .config = config });
+        defer host.release(hosted);
+        id = hosted.id;
+        try hosted.submit(.{ .text = "ask me" });
+        try waitFor(&hosted.journal, "\"stop_reason\":\"suspended\"", 1);
+        break :blk try lineWith(&hosted.journal, "{\"v\":1,\"type\":\"ui_request\",\"id\":1,");
+    };
+    defer a.free(announcement);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    const dir = try sessionDirOf(a, config, id);
+    defer a.free(dir);
+    try recordAsLegacy(a, dir, null);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, rules_dir);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = active, .data = "{}" });
+
+    var host = SessionHost.init(a, runtime, .{ .ui_request_wait = .@"suspend" });
+    defer host.deinit();
+    const hosted = try host.open(.{ .config = config, .id = id, .mode = .@"resume" });
+    defer host.release(hosted);
+    try waitFor(&hosted.journal, "\"type\":\"run_done\"", 1);
+    try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, "{\"v\":1,\"type\":\"ui_request_closed\",\"id\":1,\"outcome\":\"cancelled\"}"));
+    try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, "\"run_id\":1,\"trace_id\":null,\"stop_reason\":null,\"error_name\":\"ProjectKernelConfigurationInvalid\""));
+    try waitFor(&hosted.journal, announcement, 2);
+    try expectSnapshot(hosted, .suspended, 1, 0, .none);
+
+    try pfs.unlinkPath(active.ptr);
+    try std.testing.expectError(error.NoSuchRequest, hosted.respond(1, "{\"answers\":[\"Ship\"]}"));
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+
+    try std.testing.expectEqual(cc.session_host.InterruptOutcome.requested, hosted.interrupt());
+    try waitFor(&hosted.journal, "\"type\":\"run_done\"", 2);
+    try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, "\"run_id\":2,\"trace_id\":null,\"stop_reason\":\"aborted\""));
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try expectSnapshot(hosted, .idle, 0, 0, .none);
+
+    try hosted.submit(.{ .text = "start over" });
+    try waitFor(&hosted.journal, "\"type\":\"run_done\"", 3);
+    try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, "\"run_id\":3,\"trace_id\":null,\"stop_reason\":\"end_turn\""));
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const next = (server.requestAt(1) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, next, "AskUserQuestion failed with InputAborted") != null);
+    try std.testing.expect(std.mem.indexOf(u8, next, "{\\\"answers\\\":[\\\"Ship\\\"]}") == null);
 }

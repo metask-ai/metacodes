@@ -19,7 +19,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.eval.harbor import cli, profiling, suites
+from scripts.eval.harbor import cli, live_concurrency, profiling, suites
 from scripts.eval.harbor.store.backend import Store
 from scripts.eval.harbor.store import config as store_config
 from scripts.eval.harbor.store import ingest
@@ -622,11 +622,26 @@ class ProfileTest(unittest.TestCase):
 
             changed = self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 2})
 
-            self.assertEqual(changed, {'id': created['id'], 'concurrency': 2})
+            self.assertEqual(changed, {'id': created['id'], 'concurrency': 2, 'auto_concurrency': False})
             limit_file = self.manager.records / (run + '.concurrency')
             self.assertEqual(limit_file.read_text(), '2')
             record = self.client.request('api/profile?id=' + created['id'])
             self.assertEqual([i['concurrency'] for i in record['items']], [2, 2])
+            with self.assertRaisesRegex(ValueError, 'true 或 false'):
+                self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 4, 'auto': 'yes'})
+            self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 4, 'auto': True})
+            self.assertEqual(limit_file.read_text(), 'auto 4')
+            live_concurrency.live_path(limit_file).write_text(json.dumps({'limit': 3, 'ceiling': 4}))
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not next(r for r in self.manager.runs()
+                                                           if r['name'] == run).get('live_concurrency'):
+                time.sleep(.1)
+            shown = next(r for r in self.manager.runs() if r['name'] == run)
+            self.assertEqual((shown['concurrency'], shown['auto_concurrency'], shown['live_concurrency']),
+                             (4, True, {'limit': 3, 'ceiling': 4}))
+            self.assertTrue(self.client.request('api/profile?id=' + created['id'])['auto_concurrency'])
+            self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 2})
+            self.assertEqual(limit_file.read_text(), '2')
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and not (self.manager.jobs_dir / run / 'harbor-env.json').exists():
                 time.sleep(.05)
@@ -648,7 +663,7 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(self.client.request('api/workbench')['defaults']['concurrency'], profiles.DEFAULT_CONCURRENCY)
         # An idle profile takes a new value; every dataset queued after runs at it.
         self.assertEqual(self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 3}),
-                         {'id': created['id'], 'concurrency': 3})
+                         {'id': created['id'], 'concurrency': 3, 'auto_concurrency': False})
         self.assertEqual(self.client.request('api/profile?id=' + created['id'])['concurrency'], 3)
         self.client.request('api/profiles/run', {**one, 'profile': created['id'], 'name': None})
         self.client.request('api/profile/item', {'id': created['id'], 'index': 0, 'action': 'run'})
@@ -668,6 +683,19 @@ class ProfileTest(unittest.TestCase):
         record = self.wait_profile(created['id'])
         runs = {r['name']: r for r in self.manager.runs()}
         self.assertEqual([runs[i['run']]['concurrency'] for i in record['items']], [10, 3])
+
+    def test_a_dataset_launched_with_auto_concurrency_starts_harbor_in_auto_mode(self):
+        one = self.request(items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}])
+        created = self.wait_profile(self.client.request('api/profiles/run', one)['id'])
+        self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 6, 'auto': True})
+        self.client.request('api/profiles/run', one)
+        record = self.wait_profile(created['id'])
+        runs = {r['name']: r for r in self.manager.runs()}
+        last = record['items'][-1]['run']
+        self.assertNotIn('auto_concurrency', record['items'][-1]['request'])
+        self.assertEqual((runs[last]['concurrency'], runs[last]['auto_concurrency']), (6, True))
+        self.assertEqual((self.manager.records / (last + '.concurrency')).read_text(), 'auto 6')
+        self.assertFalse(runs[record['items'][0]['run']]['auto_concurrency'])
 
     def test_saving_concurrency_leaves_active_workbuddy_at_its_starting_value(self):
         self.manager.profiles.stop()

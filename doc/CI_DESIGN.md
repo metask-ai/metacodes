@@ -114,42 +114,79 @@ product package above `base` narrows to its affected closure under the
 stays in `full` scope so the native platform spawn suite (`METACODES_PROC_TEST`)
 and ReleaseSafe core gate continue to run.
 
-Inside those steps the inline tests are chosen by file. The scope job reads
-the import graph of the candidate's Zig sources (`scripts/zig_imports.py`):
-an edge runs from a file to each file it imports relatively, to the file a
-named module's member chain resolves to through the module root's
-re-exports (`@import("metacodes-internal").core.agent_loop` is
-`packages/coding/src/core/agent_loop.zig`), to the module root for a bare
-named import or a chain that names no file, and to each file it
-`@embedFile`s. For every affected package with an inline test binary (the
-lower packages, rooted at `packages/<package>/src/root.zig`, and `cli`,
-rooted at `apps/cli/src/main.zig`) it keeps the files of that module whose
-edges reach a changed file, directly or not, and writes their test
-namespaces (the path below the root's directory, `core/agent_loop.zig` is
-`core.agent_loop`) as `test_selection=<package>=<namespace>,... ...`. The
-legs pass it to `zig build` as `METACODES_TEST_SELECTION`; `build.zig` hands
-each package's group to that package's inline binary only, as
-`METACODES_TEST_NAMESPACES`, and `scripts/recording_test_runner.zig` runs
-the tests whose names start with one of them. The step's other binaries
-(the platform, provider and MCP roots, `apps/cli/tests`, the picker) and
-every other suite are unchanged, and a package with no group, because every
-tested file of it reaches the change, runs all of its inline tests. Every
-package does when the graph has an error (an import it cannot resolve, a
-named module it does not know, an `@embedFile` whose path is not a literal),
-when a changed file is a module root (`root.zig`, `src/internal.zig`,
-`src/lib.zig`, `platform.zig`, ...: other files resolve their imports
-through its re-exports, so a retargeted entry changes what they use without
-changing them), or when a changed file is neither a Zig source nor a file
-one embeds. `zig build test:affected` sets the same variable. Replayed over
-the 100 merges before `327dd775`
-(`scripts/ci_scope.py replay --max-count 100 --inline-tests`), the 31
-`packages`-scope merges select 43761 inline tests instead of 60135 (-27%).
-
 `build.zig`, `build.zig.zon`, `layers.zon`, `layer_baseline.zon`, the
 `testing` package (`tests/_harness/`, `tests/helpers/`), `.github/`,
 `scripts/` outside `scripts/eval/` and the test modules, `vendor/`, the
 toolchain and release manifests, and anything unowned take the full scope.
 So does a release, which changes `build.zig.zon`.
+
+### Tests by dependency
+
+Within a `tests` or `packages` scope the component and integration suites
+(`tests/integration_suite.zig`, run by `test:integration`, and
+`apps/cli/tests/suite.zig`, run by `test:cli`) run only the test files the
+change can reach. `scripts/zig_closure.py` follows every test file's
+`@import` and `@embedFile` closure from the candidate tree. A use of a named
+module goes to the file the module root re-exports under that name
+(`@import("cc").agent_loop`), not the whole module. A test file that runs a
+built binary (`METACODES_TEST_CLI_BIN`, `zig-out/bin/<name>`) depends on that
+binary's closure. A repository path the test names in a string is one of its
+inputs. `scripts/ci_scope.py` maps the named modules and binaries to their
+root files (`TEST_MODULES`, `TEST_BINARIES`), and
+`scripts/tests/test_zig_closure.py` holds them to `build.zig`. The scope job
+writes the test files no changed path reaches as `skip_tests=`. The gate jobs
+pass it to the suites as `METACODES_TEST_SKIP_FILES`, and
+`scripts/sharded_test_runner.zig` reports those files' tests as skipped
+without running them. The step names, the required checks and the shard
+reporter's coverage check stay as they were. `zig build test:affected` sets
+the same variable.
+
+Every test runs when the scan cannot settle it: a closure that reaches an
+unmapped module, binary or build output, or a missing file, selects its
+test. A changed path that is not Zig source selects every test, since a test
+may read it at run time. Documents, script suites and the inputs of other
+suites (`tests/tty/`, `tests/contract/`, `tests/test_ids/`) are the
+exceptions; a test that names one of them still selects itself. A changed
+inventory narrows only when both roots hold nothing but their `_ =
+@import(...)` lines. The test files the base's inventory did not list then
+run too. If the closures cannot be computed, every test runs. A run that skipped a test file is not complete, so
+its test IDs are not compared. The full scope and main's nightly run skip
+nothing.
+
+TTY cases drive the whole binary, so the closure cannot narrow them below
+the domains above. It drops a changed package file only when the binary
+(`apps/cli/src/main.zig`) cannot reach it. `ci_scope.py replay --tests`
+reports how many component and integration test files and TTY cases each
+commit would run, and `--without-closures` reports the same without this
+narrowing.
+
+### Inline tests by file
+
+The same closures narrow the inline tests inside the `test:<package>` steps
+of a `packages` scope. Every affected package with an inline test binary
+(the lower packages, rooted at `packages/<package>/src/root.zig`, and
+`cli`, rooted at `apps/cli/src/main.zig`) runs only the tests of its files
+whose closure reaches a changed file or is incomplete: a change to
+`packages/coding/src/core/agent_loop.zig` runs the tests of the files that
+import it, directly or through a re-export such as
+`@import("metacodes-internal").core.agent_loop`, and no others. A changed
+module root is in the closure of every file that resolves an import through
+it, so a retargeted re-export selects them too. The scope job writes the
+files' test namespaces (the path below the root's directory without `.zig`,
+`core/agent_loop.zig` is `core.agent_loop`, which is how Zig names their
+tests) as `test_selection=<package>=<namespace>,... ...`; a package whose
+every tested file is selected has no group. The legs pass it to `zig build`
+as `METACODES_TEST_SELECTION`, `build.zig` gives each package's group only
+to that package's inline binary as `METACODES_TEST_NAMESPACES`, and
+`scripts/recording_test_runner.zig` runs only the tests whose names start
+with one of them. The step's other binaries (the platform, provider and MCP
+roots, `apps/cli/tests`, the picker) run as before. A changed path that is
+neither Zig nor read by a Zig source (a C source, a README) runs every
+inline test, and so does a scope that runs `test:units`. `zig build
+test:affected` sets the same variable. Over the 100 merges up to
+`327dd775`, `ci_scope.py replay --tests` selects 43178 of the 60135 inline
+tests the 31 `packages`-scope merges ran (`--without-closures`), and 11604
+of 20193 for the 19 that changed only `cli`.
 
 ### Running the selection
 
@@ -161,7 +198,7 @@ source-level guards (`gate:static`, which includes `layer:check`), lint and
 `test:contract` run on every scope but `docs`.
 
 Only a run of every Zig and script suite (`complete=true`: `full`, `eval`,
-and `tests` when the suites ran) records and uploads its executed test IDs.
+and `tests` when the suites ran and skipped no test file) records and uploads its executed test IDs.
 A narrowed run's IDs are a subset that `scripts/test_ids.py` would report as
 missing tests, so the **Test IDs (Linux)** job neither compares nor keeps
 them. A `migration` PR always takes the full scope, so its comparison runs;

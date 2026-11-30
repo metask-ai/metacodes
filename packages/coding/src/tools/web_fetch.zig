@@ -11,7 +11,7 @@
 //!
 //! 不做：
 //! - JS 渲染页面（需要无头浏览器）
-//! - Markdown 格式保留（只做粗粒度文本提取）
+//! - HTML 转 Markdown（HTML 只做粗粒度文本提取）
 //! - 预批准域名（P2）
 //!
 //! 返回 JSON: {"url":"...","bytes":N,"content":"<全文>"}(大页直接返回 typed artifact receipt)
@@ -63,7 +63,7 @@ const CURL_BAD_CONTENT_ENCODING: i32 = 61;
 /// extraction; without it a server that compresses anyway handed the
 /// extractor raw gzip/deflate/br bytes, returned as a successful page (#358).
 /// `-S` keeps curl's one-line reason on stderr under `-s`.
-fn curlArgv(url_z: [*:0]const u8) [11]?[*:0]const u8 {
+fn curlArgv(url_z: [*:0]const u8) [14]?[*:0]const u8 {
     const argv0: [*:0]const u8 = if (builtin.os.tag == .windows) "curl" else "/usr/bin/curl";
     return .{
         argv0,
@@ -75,9 +75,98 @@ fn curlArgv(url_z: [*:0]const u8) [11]?[*:0]const u8 {
         "15",
         "--user-agent",
         user_agent,
+        "--globoff",
+        "--write-out",
+        content_type_write_out,
         url_z,
         null,
     };
+}
+
+const final_content_type_variable = "%header{content-type}";
+const content_type_label = "metacodes-content-type:";
+const last_content_type_label = "metacodes-last-content-type:";
+const content_type_write_out = "\\n" ++ content_type_label ++ final_content_type_variable ++
+    "\\n" ++ last_content_type_label ++ "%{content_type}";
+const content_type_trailer = "\n" ++ content_type_label;
+const last_content_type_separator = "\n" ++ last_content_type_label;
+const curl_max_http_header: usize = 100 * 1024;
+const content_type_trailer_window: usize = content_type_trailer.len + last_content_type_separator.len + 2 * curl_max_http_header;
+
+const BodyKind = enum { html, text, unrecognized };
+
+const Body = struct {
+    len: u64,
+    kind: BodyKind,
+};
+
+const text_application_subtypes = [_][]const u8{ "json", "xml", "javascript", "ecmascript", "x-javascript", "x-ecmascript" };
+
+fn bodyKind(content_type: []const u8) BodyKind {
+    const essence = std.mem.trim(u8, content_type[0 .. std.mem.indexOfScalar(u8, content_type, ';') orelse content_type.len], " \t");
+    const slash = std.mem.indexOfScalar(u8, essence, '/') orelse return .unrecognized;
+    const top = essence[0..slash];
+    const sub = essence[slash + 1 ..];
+    if (!isMediaToken(top) or !isMediaToken(sub)) return .unrecognized;
+    if (std.ascii.eqlIgnoreCase(essence, "text/html") or std.ascii.eqlIgnoreCase(essence, "application/xhtml+xml")) return .html;
+    if (std.ascii.eqlIgnoreCase(top, "text")) return .text;
+    if (std.ascii.endsWithIgnoreCase(sub, "+json") or std.ascii.endsWithIgnoreCase(sub, "+xml")) return .text;
+    if (!std.ascii.eqlIgnoreCase(top, "application")) return .unrecognized;
+    for (text_application_subtypes) |name| {
+        if (std.ascii.eqlIgnoreCase(sub, name)) return .text;
+    }
+    return .unrecognized;
+}
+
+fn isMediaToken(bytes: []const u8) bool {
+    if (bytes.len == 0) return false;
+    for (bytes) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", byte) == null) return false;
+    }
+    return true;
+}
+
+fn trailerContentType(written: []const u8) []const u8 {
+    const separator = std.mem.indexOf(u8, written, last_content_type_separator) orelse return written;
+    const final = written[0..separator];
+    if (!std.mem.eql(u8, final, final_content_type_variable)) return final;
+    return written[separator + last_content_type_separator.len ..];
+}
+
+fn bodyBeforeTrailer(tail: []const u8, total: u64) Body {
+    const start = std.mem.lastIndexOf(u8, tail, content_type_trailer) orelse
+        return .{ .len = total, .kind = .unrecognized };
+    return .{
+        .len = total - tail.len + start,
+        .kind = bodyKind(trailerContentType(tail[start + content_type_trailer.len ..])),
+    };
+}
+
+fn isTextByte(byte: u8) bool {
+    return byte >= 0x20 or byte == '\t' or byte == '\n' or byte == '\r';
+}
+
+fn keepTextBytes(bytes: []u8) []u8 {
+    var kept: usize = 0;
+    for (bytes) |byte| {
+        if (!isTextByte(byte)) continue;
+        bytes[kept] = byte;
+        kept += 1;
+    }
+    return bytes[0..kept];
+}
+
+fn bufferedBody(stdout: []const u8, capture_complete: bool) Body {
+    if (!capture_complete) return .{ .len = stdout.len, .kind = .unrecognized };
+    return bodyBeforeTrailer(stdout[stdout.len - @min(stdout.len, content_type_trailer_window) ..], stdout.len);
+}
+
+fn capturedBody(allocator: std.mem.Allocator, stdout: *artifact_store.Capture, capture_complete: bool) !Body {
+    if (!capture_complete) return .{ .len = stdout.bytes, .kind = .unrecognized };
+    const window: usize = @intCast(@min(stdout.bytes, content_type_trailer_window));
+    const tail = try stdout.readRangeAlloc(allocator, stdout.bytes - window, window);
+    defer allocator.free(tail);
+    return bodyBeforeTrailer(tail, stdout.bytes);
 }
 
 /// A body curl could not decode is a failed fetch, never page text. Nor is it
@@ -151,13 +240,17 @@ fn executeBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []const 
     }
     consecutive_failures.store(0, .release);
 
+    const body = try capturedBody(allocator, &spawned.stdout, spawned.capture_complete);
     var text_capture = try artifact_store.Capture.begin(
         allocator,
         ctx.artifact_root,
         MAX_TEXT_CAPTURE_BYTES,
     );
     defer text_capture.deinit();
-    try streamHtmlToText(&spawned.stdout, &text_capture);
+    switch (body.kind) {
+        .text => try copyText(&spawned.stdout, body.len, &text_capture),
+        .html, .unrecognized => try streamHtmlToText(&spawned.stdout, body.len, &text_capture),
+    }
     _ = try text_capture.sealExternal(); // local writer; permits an empty page
 
     var result_capture = try artifact_store.Capture.begin(
@@ -329,16 +422,31 @@ const HtmlStream = struct {
     }
 };
 
-fn streamHtmlToText(source: *artifact_store.Capture, destination: *artifact_store.Capture) !void {
+fn streamHtmlToText(source: *artifact_store.Capture, body_len: u64, destination: *artifact_store.Capture) !void {
     try source.rewind();
     var stream = HtmlStream{ .destination = destination };
+    var remaining = body_len;
     var buffer: [64 * 1024]u8 = undefined;
-    while (true) {
-        const count = try source.read(&buffer);
-        if (count == 0) break;
+    while (remaining != 0) {
+        const count = try source.read(buffer[0..@intCast(@min(remaining, buffer.len))]);
+        if (count == 0) return error.ArtifactSourceChanged;
         try stream.feed(buffer[0..count]);
+        remaining -= count;
     }
     try stream.finish();
+}
+
+fn copyText(source: *artifact_store.Capture, body_len: u64, destination: *artifact_store.Capture) !void {
+    try source.rewind();
+    var remaining = body_len;
+    var buffer: [64 * 1024]u8 = undefined;
+    while (remaining != 0) {
+        const count = try source.read(buffer[0..@intCast(@min(remaining, buffer.len))]);
+        if (count == 0) return error.ArtifactSourceChanged;
+        remaining -= count;
+        const text = keepTextBytes(buffer[0..count]);
+        if (text.len != 0) try destination.write(text);
+    }
 }
 
 pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
@@ -378,9 +486,15 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     }
     consecutive_failures.store(0, .release);
 
-    // Legacy no-artifact-root compatibility path: HTML → text(受 16MiB 捕获上界)。
-    const text = try htmlToText(out.stdout, allocator);
-    defer allocator.free(text);
+    // Legacy no-artifact-root compatibility path(受 16MiB 捕获上界)。
+    const body = bufferedBody(out.stdout, out.capture_complete);
+    const page = out.stdout[0..@intCast(body.len)];
+    const converted: ?[]u8 = switch (body.kind) {
+        .text => null,
+        .html, .unrecognized => try htmlToText(page, allocator),
+    };
+    defer if (converted) |owned| allocator.free(owned);
+    const text = converted orelse keepTextBytes(page);
 
     // 返回全文；大页在 AgentLoop 投影为 content-addressed receipt，模型用 ReadArtifact 分片恢复。
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -558,10 +672,11 @@ test "streamHtmlToText preserves legacy semantics across tag and entity chunk bo
     try source.write(html[21..47]);
     try source.write(html[47..63]);
     try source.write(html[63..]);
+    try source.write(content_type_trailer ++ "text/html");
     try source.seal();
     var destination = try artifact_store.Capture.begin(allocator, root, 4096);
     defer destination.deinit();
-    try streamHtmlToText(&source, &destination);
+    try streamHtmlToText(&source, html.len, &destination);
     _ = try destination.sealExternal();
     const actual = try destination.readRangeAlloc(allocator, 0, @intCast(destination.bytes));
     defer allocator.free(actual);
@@ -631,4 +746,182 @@ test "WebFetch #358: an undecodable body fails with curl's reason and does not c
     detail = null;
     try std.testing.expectEqual(error.FetchFailed, undecodableBody(&ctx, ""));
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "body: curl exit 61.") != null);
+}
+
+test "WebFetch #747: curl makes one transfer and writes its Content-Type after the body" {
+    const argv = curlArgv("http://example.com/");
+    var write_out: ?[]const u8 = null;
+    var globoff = false;
+    for (argv[1 .. argv.len - 2], argv[2 .. argv.len - 1]) |flag, value| {
+        const text = std.mem.span(flag.?);
+        if (std.mem.eql(u8, text, "--write-out")) write_out = std.mem.span(value.?);
+        if (std.mem.eql(u8, text, "--globoff")) globoff = true;
+    }
+    try std.testing.expect(globoff);
+    try std.testing.expectEqualStrings(
+        "\\nmetacodes-content-type:%header{content-type}\\nmetacodes-last-content-type:%{content_type}",
+        write_out.?,
+    );
+    try std.testing.expectEqualStrings("http://example.com/", std.mem.span(argv[argv.len - 2].?));
+}
+
+fn curlTrailer(comptime final: []const u8, comptime last: []const u8) []const u8 {
+    return content_type_trailer ++ final ++ last_content_type_separator ++ last;
+}
+
+test "WebFetch #747: only HTML media types are converted to text" {
+    const cases = [_]struct { []const u8, BodyKind }{
+        .{ "text/html; charset=utf-8", .html },
+        .{ " Text/HTML ", .html },
+        .{ "application/xhtml+xml", .html },
+        .{ "text/markdown; charset=utf-8", .text },
+        .{ "TEXT/Plain;Charset=UTF-8", .text },
+        .{ "text/csv", .text },
+        .{ "text/xml", .text },
+        .{ "application/json", .text },
+        .{ "application/problem+json", .text },
+        .{ "application/xml", .text },
+        .{ "application/rss+xml", .text },
+        .{ "image/svg+xml", .text },
+        .{ "application/javascript", .text },
+        .{ "", .unrecognized },
+        .{ "application/octet-stream", .unrecognized },
+        .{ "application/pdf", .unrecognized },
+        .{ "image/png", .unrecognized },
+        .{ "text", .unrecognized },
+        .{ "text/", .unrecognized },
+        .{ "/plain", .unrecognized },
+        .{ "text/plain, text/html", .unrecognized },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("content type: \"{s}\"\n", .{case[0]});
+        try std.testing.expectEqual(case[1], bodyKind(case[0]));
+    }
+}
+
+test "WebFetch #747: the body ends where curl's Content-Type trailer begins" {
+    const page = "<p>a page that quotes" ++ comptime curlTrailer("text/html", "text/html") ++ "</p>\n";
+    const stdout = page ++ comptime curlTrailer("text/plain; charset=utf-8", "text/plain; charset=utf-8");
+    const body = bufferedBody(stdout, true);
+    try std.testing.expectEqual(@as(u64, page.len), body.len);
+    try std.testing.expectEqual(BodyKind.text, body.kind);
+
+    const cases = [_]struct { []const u8, BodyKind }{
+        .{ curlTrailer("text/markdown", "text/markdown"), .text },
+        .{ curlTrailer("", "text/plain; charset=utf-8"), .unrecognized },
+        .{ curlTrailer(final_content_type_variable, "text/markdown"), .text },
+        .{ curlTrailer(final_content_type_variable, ""), .unrecognized },
+        .{ curlTrailer("text/html", "metacodes-content-type:text/plain"), .html },
+        .{ content_type_trailer ++ "text/plain", .text },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("trailer: \"{s}\"\n", .{case[0]});
+        const split = bodyBeforeTrailer(case[0], "page".len + case[0].len);
+        try std.testing.expectEqual(@as(u64, "page".len), split.len);
+        try std.testing.expectEqual(case[1], split.kind);
+    }
+
+    const markdown = curlTrailer("text/markdown", "text/markdown");
+    const windowed = bodyBeforeTrailer(markdown, 1 << 20);
+    try std.testing.expectEqual(@as(u64, (1 << 20) - markdown.len), windowed.len);
+    try std.testing.expectEqual(BodyKind.text, windowed.kind);
+
+    const cut = bufferedBody(stdout, false);
+    try std.testing.expectEqual(@as(u64, stdout.len), cut.len);
+    try std.testing.expectEqual(BodyKind.unrecognized, cut.kind);
+
+    const no_trailer = bufferedBody("<p>no trailer</p>\n", true);
+    try std.testing.expectEqual(@as(u64, "<p>no trailer</p>\n".len), no_trailer.len);
+    try std.testing.expectEqual(BodyKind.unrecognized, no_trailer.kind);
+}
+
+test "WebFetch #747: copyText keeps the text, tabs and line breaks across reads and stops before the trailer" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+
+    const pattern = "  <!-- x -->\r\n\t<url>\x0c\x1b]0;t\x07\x00";
+    const kept = "  <!-- x -->\r\n\t<url>]0;t";
+    const repeats = 64 * 1024 / pattern.len + 2;
+    const body = try allocator.alloc(u8, repeats * pattern.len);
+    defer allocator.free(body);
+    const expected = try allocator.alloc(u8, repeats * kept.len);
+    defer allocator.free(expected);
+    for (0..repeats) |index| {
+        @memcpy(body[index * pattern.len ..][0..pattern.len], pattern);
+        @memcpy(expected[index * kept.len ..][0..kept.len], kept);
+    }
+    var source = try artifact_store.Capture.begin(allocator, root, body.len + 4096);
+    defer source.deinit();
+    try source.write(body);
+    try source.write(curlTrailer("text/plain", "text/plain"));
+    try source.seal();
+    var destination = try artifact_store.Capture.begin(allocator, root, body.len);
+    defer destination.deinit();
+    try copyText(&source, body.len, &destination);
+    _ = try destination.sealExternal();
+    const copied = try destination.readRangeAlloc(allocator, 0, @intCast(destination.bytes));
+    defer allocator.free(copied);
+    try std.testing.expectEqualSlices(u8, expected, copied);
+}
+
+test "WebFetch #747: streamHtmlToText carries an entity across reads and stops before the trailer" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+
+    const filler = try allocator.alloc(u8, 64 * 1024 - "<p>".len - 2);
+    defer allocator.free(filler);
+    @memset(filler, 'w');
+    const html = try std.mem.concat(allocator, u8, &.{ "<p>", filler, "&amp; B </p><b>end</b>" });
+    defer allocator.free(html);
+    const expected = try htmlToText(html, allocator);
+    defer allocator.free(expected);
+    try std.testing.expect(std.mem.endsWith(u8, expected, "w& B end"));
+
+    var source = try artifact_store.Capture.begin(allocator, root, html.len + 4096);
+    defer source.deinit();
+    try source.write(html);
+    try source.write(content_type_trailer ++ "text/html");
+    try source.seal();
+    var destination = try artifact_store.Capture.begin(allocator, root, html.len);
+    defer destination.deinit();
+    try streamHtmlToText(&source, html.len, &destination);
+    _ = try destination.sealExternal();
+    const actual = try destination.readRangeAlloc(allocator, 0, @intCast(destination.bytes));
+    defer allocator.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+test "WebFetch #747: a large capture is split at the trailer in its last window" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+
+    const body = try allocator.alloc(u8, 3 * content_type_trailer_window);
+    defer allocator.free(body);
+    @memset(body, 'm');
+    const trailer = curlTrailer("text/markdown; charset=utf-8", "text/markdown; charset=utf-8");
+    var stdout = try artifact_store.Capture.begin(allocator, root, body.len + trailer.len);
+    defer stdout.deinit();
+    try stdout.write(body);
+    try stdout.write(trailer);
+    try stdout.seal();
+
+    const complete = try capturedBody(allocator, &stdout, true);
+    try std.testing.expectEqual(@as(u64, body.len), complete.len);
+    try std.testing.expectEqual(BodyKind.text, complete.kind);
+
+    const cut = try capturedBody(allocator, &stdout, false);
+    try std.testing.expectEqual(@as(u64, body.len + trailer.len), cut.len);
+    try std.testing.expectEqual(BodyKind.unrecognized, cut.kind);
 }

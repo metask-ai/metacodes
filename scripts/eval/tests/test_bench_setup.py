@@ -34,7 +34,7 @@ from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from scripts.eval.harbor import cli
+from scripts.eval.harbor import cli, live_concurrency
 from scripts.eval.harbor.command import BUNDLE_EXECUTABLES, check_bundle
 from scripts.eval.harbor.bench import data, executors, remote, setup, worker
 from scripts.eval.harbor.bench import node as node_protocol
@@ -1638,7 +1638,8 @@ class SshRunTest(SetupFixture):
             def __init__(self):
                 self.reconnects = 0
                 self.summary = {"counts": {"pass": 1}}
-                self.concurrency = 1
+                self.concurrency = live_concurrency.Setting(1, False)
+                self.live_concurrency = None
                 self.heartbeat_timeout = 60
                 self.final_timeout = 5
                 self.last_event = time.monotonic()
