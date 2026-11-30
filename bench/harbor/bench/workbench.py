@@ -176,7 +176,8 @@ def task_group(task, rows, item, job):
              "model": item.get("model"), "attempts": attempts,
              "first_status": attempts[0]["status"] if attempts else None,
              "passed": sum(a["status"] == "pass" for a in attempts),
-             "valid": sum(a["status"] in data.VALID for a in attempts)}
+             "valid": sum(a["status"] in data.VALID for a in attempts),
+             "mean_reward": _mean(a["reward"] for a in attempts if a["status"] in data.VALID)}
     for key in ("total_tokens", "initial_input_tokens", "elapsed_s", "turns", "tool_calls"):
         group["mean_" + key] = _mean(a.get(key) for a in attempts)
     return group
@@ -911,7 +912,7 @@ class Workbench:
             if item["status"] in ("pending", "running") and item.get("run") not in full:
                 tasks += [{"task": t, "job": None, "suite": item["suite"], "suite_name": item.get("suite_name"),
                            "model": item.get("model"), "attempts": [], "first_status": None, "passed": 0,
-                           "valid": 0, "authoritative": False, "history": []}
+                           "valid": 0, "mean_reward": None, "authoritative": False, "history": []}
                           for t in item.get("tasks") or [] if (item["suite"], item.get("model"), t) not in latest]
         value["tasks"] = sorted(tasks, key=lambda t: (t["suite"], t["model"] or "", t["task"]))
         shared = {item.get("submission") for other in records if other["id"] != record["id"]

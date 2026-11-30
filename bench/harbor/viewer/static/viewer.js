@@ -190,6 +190,8 @@ function measurementCards(s) {
   ];
 }
 function fixed(x) { return x === null || x === undefined ? '—' : x.toFixed(1); }
+function rewardText(x) { return x === null || x === undefined ? '—' : x.toFixed(2); }
+function attemptScore(a) { return [a.reward === null || a.reward === undefined ? null : '得分 ' + rewardText(a.reward), a.tests ? `${a.tests.passed}/${a.tests.total} 测试` : null].filter(Boolean).join(' · '); }
 function ciText(ci) { return ci ? `${pct(ci[0])}–${pct(ci[1])}` : '—'; }
 function panel(title, sub, body, actions) {
   return h('section', { class: 'panel' },
@@ -927,7 +929,8 @@ async function renderProfile(id) {
       h('div', { class: 'profile-banner-left' },
         metric('一次性完成率', pct(s.one_shot_pass_rate), int(s.counts.pass) + ' 通过 / ' + int(s.valid) + ' 有效', true),
         metric('首轮满分率', pct(s.first_pass_rate), int(s.first_passed) + ' / ' + int(s.first_valid) + ' 首次有效'),
-        metric('至少通过一次', pct(s.solved_rate), int(s.tasks_solved) + ' / ' + int(s.tasks_attempted) + ' 道')),
+        metric('至少通过一次', pct(s.solved_rate), int(s.tasks_solved) + ' / ' + int(s.tasks_attempted) + ' 道'),
+        metric('平均得分', rewardText(s.mean_reward), '有效尝试 reward 均值')),
       h('div', { class: 'profile-banner-right' },
         h('div', {},
           h('div', { style: 'display:flex;justify-content:space-between;gap:10px;font-size:11.5px;margin-bottom:6px;flex-wrap:wrap;align-items:center' },
@@ -1090,12 +1093,12 @@ async function renderProfile(id) {
       onfocus: () => { state.editing = true; }, onblur: () => { state.editing = false; },
       oninput: (e) => { state.taskSearch = e.target.value; drawWorkspace(); } });
     const sortSelect = h('select', { class: 'task-sort', 'aria-label': '任务排序', onchange: (e) => { state.taskSort = e.target.value; drawWorkspace(); } },
-      [['default', '默认顺序'], ['rate-asc', '通过率升序'], ['tokens-desc', '总 Token 降序'], ['time-desc', '用时降序']].map(([v, label]) =>
+      [['default', '默认顺序'], ['rate-asc', '通过率升序'], ['score-asc', '得分升序'], ['tokens-desc', '总 Token 降序'], ['time-desc', '用时降序']].map(([v, label]) =>
         h('option', { value: v, selected: state.taskSort === v, text: label })));
 
     const showSuiteCol = suitesPresent.length > 1 && (state.profileSuite || 'all') === 'all';
     const showModelCol = modelsPresent.length > 1 && (state.profileModel || 'all') === 'all';
-    const taskHeads = ['任务', ...(showSuiteCol ? ['评测集'] : []), ...(showModelCol ? ['模型'] : []), '各次结局', '通过 / 有效', '总 Token', '轮数', '用时'];
+    const taskHeads = ['任务', ...(showSuiteCol ? ['评测集'] : []), ...(showModelCol ? ['模型'] : []), '各次结局', '通过 / 有效', '平均得分', '总 Token', '轮数', '用时'];
     const numStart = 2 + (showSuiteCol ? 1 : 0) + (showModelCol ? 1 : 0);
     const tbody = h('tbody', {});
     const drawer = h('aside', { class: 'task-drawer', 'aria-label': '任务详情抽屉' });
@@ -1108,6 +1111,7 @@ async function renderProfile(id) {
         .filter((t) => !q || t.task.toLowerCase().includes(q));
       const ordered = [...shown];
       if (state.taskSort === 'rate-asc') ordered.sort((a, c) => (a.valid ? a.passed / a.valid : -1) - (c.valid ? c.passed / c.valid : -1) || a.task.localeCompare(c.task));
+      else if (state.taskSort === 'score-asc') ordered.sort((a, c) => (a.mean_reward ?? Infinity) - (c.mean_reward ?? Infinity) || a.task.localeCompare(c.task));
       else if (state.taskSort === 'tokens-desc') ordered.sort((a, c) => (c.mean_total_tokens ?? -1) - (a.mean_total_tokens ?? -1));
       else if (state.taskSort === 'time-desc') ordered.sort((a, c) => (c.mean_elapsed_s ?? -1) - (a.mean_elapsed_s ?? -1));
 
@@ -1134,6 +1138,7 @@ async function renderProfile(id) {
           showModelCol ? h('td', { text: t.model || '—' }) : null,
           h('td', {}, attemptStrip(t, href)),
           h('td', { class: 'num', text: t.attempts.length ? `${t.passed} / ${t.valid}` : '—' }),
+          h('td', { class: 'num', text: rewardText(t.mean_reward) }),
           h('td', { class: 'num', text: compact(t.mean_total_tokens) }),
           h('td', { class: 'num', text: t.mean_turns === null || t.mean_turns === undefined ? '—' : t.mean_turns.toFixed(1) }),
           h('td', { class: 'num', text: dur(t.mean_elapsed_s) }));
@@ -1145,7 +1150,7 @@ async function renderProfile(id) {
       const next = selIndex < ordered.length - 1 ? ordered[selIndex + 1] : null;
       const attemptsList = sel.attempts.length ? h('div', { class: 'att-list' }, sel.attempts.map((a) => {
         const trialHref = href ? href + '/' + encodeURIComponent(a.trial) : null;
-        const testText = a.tests ? `${a.tests.passed}/${a.tests.total} 测试` : (a.reward !== null && a.reward !== undefined ? `reward ${a.reward}` : '');
+        const testText = attemptScore(a);
         const card = h(trialHref ? 'a' : 'div', { class: 'att-card', href: trialHref },
           h('div', { style: 'display:flex;align-items:center;gap:9px' },
             h('span', { class: 'mono muted', text: '#' + a.attempt_number }),
@@ -1173,10 +1178,10 @@ async function renderProfile(id) {
         h('div', { class: 'drawer-body' },
           h('div', { class: 'kv-grid' },
             h('div', { class: 'kv-box' }, h('span', { text: '通过 / 有效' }), h('strong', { class: sel.valid && !sel.passed ? 'neg' : sel.valid && sel.passed === sel.valid ? 'pos' : null, text: sel.attempts.length ? `${sel.passed} / ${sel.valid}` : '—' })),
+            h('div', { class: 'kv-box' }, h('span', { text: '平均得分' }), h('strong', { text: rewardText(sel.mean_reward) })),
             h('div', { class: 'kv-box' }, h('span', { text: '平均总 Token' }), h('strong', { text: compact(sel.mean_total_tokens) })),
             h('div', { class: 'kv-box' }, h('span', { text: '平均初始 Token' }), h('strong', { text: compact(sel.mean_initial_input_tokens) })),
-            h('div', { class: 'kv-box' }, h('span', { text: '平均轮数' }), h('strong', { text: sel.mean_turns === null || sel.mean_turns === undefined ? '—' : sel.mean_turns.toFixed(1) })),
-            h('div', { class: 'kv-box' }, h('span', { text: '平均工具调用' }), h('strong', { text: sel.mean_tool_calls === null || sel.mean_tool_calls === undefined ? '—' : sel.mean_tool_calls.toFixed(1) })),
+            h('div', { class: 'kv-box' }, h('span', { text: '平均轮数 / 工具调用' }), h('strong', { text: `${fixed(sel.mean_turns)} / ${fixed(sel.mean_tool_calls)}` })),
             h('div', { class: 'kv-box' }, h('span', { text: '平均用时' }), h('strong', { text: dur(sel.mean_elapsed_s) }))),
           h('div', {},
             h('div', { style: 'display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap' },
@@ -1308,7 +1313,7 @@ async function renderProfileTask(profileId, jobName, taskName, trialName) {
     class: 'attempt', href: taskHref(group) + '/' + encodeURIComponent(a.trial), 'aria-pressed': String(chosen && a.trial === chosen.trial) },
     h('span', {}, `第 ${a.attempt_number} 次 `, badge(a.status, a.cause)),
     h('span', { class: 'sub', text: `${compact(a.total_tokens)} tok · 初始 ${compact(a.initial_input_tokens)} · ${dur(a.elapsed_s)}` }),
-    h('span', { class: 'sub', text: `${int(a.turns)} 轮 · ${int(a.tool_calls)} 次工具 · ${a.tests ? a.tests.passed + '/' + a.tests.total + ' 测试' : 'reward ' + (a.reward ?? '—')}` }))));
+    h('span', { class: 'sub', text: `${int(a.turns)} 轮 · ${int(a.tool_calls)} 次工具 · ${attemptScore(a) || '得分 —'}` }))));
   const maxTokens = Math.max(1, ...group.attempts.map((a) => a.total_tokens || 0));
   const maxTime = Math.max(1, ...group.attempts.map((a) => a.elapsed_s || 0));
   const compare = group.attempts.length > 1 ? h('div', { class: 'panel-body split' }, group.attempts.map((a) => h('div', { class: 'split-row' },
