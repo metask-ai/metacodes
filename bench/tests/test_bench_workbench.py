@@ -1863,12 +1863,31 @@ class LayeringTest(unittest.TestCase):
             with self.subTest(module=module):
                 self.assertIn(module.replace('.', '/') + '.py', embedded)
 
-    def test_binary_carries_every_runtime_and_viewer_module(self):
-        embedded = self.embedded()
-        for package in ('bench', 'viewer'):
-            for path in sorted((self.HARBOR / package).glob('*.py')):
-                with self.subTest(module=f'{package}/{path.name}'):
-                    self.assertEqual(embedded.get(f'bench/harbor/{package}/{path.name}'), path)
+    SOURCE_ONLY_FILES = {
+        'README.md': 'Contributor documentation',
+        'adapters/README.md': 'Adapter authoring documentation',
+        'viewer/README.md': 'Viewer development documentation',
+        'examples/tokenjoy-coding.json': 'Example provider configuration for source users',
+        'fixtures/smoke-task/environment/Dockerfile': 'Source smoke-test container fixture',
+        'fixtures/smoke-task/environment/docker-compose.yaml': 'Source smoke-test compose fixture',
+        'fixtures/smoke-task/instruction.md': 'Source smoke-test task instructions',
+        'fixtures/smoke-task/task.toml': 'Source smoke-test task metadata',
+        'fixtures/smoke-task/tests/test.sh': 'Source smoke-test verifier',
+        'smoke.py': 'Source-only Docker smoke-test driver',
+        'smoke_provider.py': 'Source-only provider smoke-test driver',
+    }
+
+    def test_binary_carries_every_harbor_runtime_file(self):
+        discovered = {
+            path.relative_to(self.HARBOR).as_posix()
+            for path in self.HARBOR.rglob('*')
+            if path.is_file() and '__pycache__' not in path.relative_to(self.HARBOR).parts
+        }
+        self.assertTrue(all(self.SOURCE_ONLY_FILES.values()))
+        self.assertEqual(set(self.SOURCE_ONLY_FILES) - discovered, set(), 'Stale source-only exclusions')
+        expected = {f'bench/harbor/{path}' for path in discovered - self.SOURCE_ONLY_FILES.keys()}
+        embedded = {path for path in self.embedded() if path.startswith('bench/harbor/')}
+        self.assertEqual(expected, embedded)
 
     def test_binary_carries_every_module_its_modules_import(self):
         root = self.HARBOR.parents[1]
