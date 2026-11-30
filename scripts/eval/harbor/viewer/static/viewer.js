@@ -1299,7 +1299,7 @@ async function renderProfileTask(profileId, jobName, taskName, trialName) {
   if (chosen) {
     const t = await api(withPrice(`/api/trial?job=${encodeURIComponent(jobName)}&trial=${encodeURIComponent(chosen.trial)}`));
     state.live = t.row.status === 'running' || profileActive(b);
-    parts.push(...trialBody(t));
+    parts.push(...trialBody(t, jobName));
   } else {
     state.live = profileActive(b);
   }
@@ -2060,7 +2060,21 @@ function usagePanel(title, counts, empty) {
     : h('div', { class: 'empty', text: empty }));
 }
 
-function trialBody(t) {
+function identityPanel(t, jobName) {
+  const session = t.session_id || '未记录';
+  const text = `job ${jobName}\ntrial ${t.row.trial}\nsession ${session}`;
+  const copy = h('button', { type: 'button', class: 'button sm', onclick: async () => {
+    try { await navigator.clipboard.writeText(text); copy.textContent = '已复制'; }
+    catch (_) { copy.textContent = '请手动复制'; }
+  } }, '复制标识');
+  return panel('会话标识', null, h('div', { class: 'panel-body' },
+    h('dl', { class: 'kv' },
+      h('dt', { text: 'Session ID' }), h('dd', { class: 'mono', text: session }),
+      h('dt', { text: '作业' }), h('dd', { class: 'mono', text: jobName }),
+      h('dt', { text: 'Trial' }), h('dd', { class: 'mono', text: t.row.trial }))), copy);
+}
+
+function trialBody(t, jobName) {
   const r = t.row;
   const metrics = h('section', { class: 'metrics' },
     h('div', { class: 'metric lead' }, h('span', { text: '结局' }), h('strong', {}, badge(r.status)), h('small', { text: r.cause || (r.reward === null ? '' : 'reward ' + r.reward) })),
@@ -2073,7 +2087,7 @@ function trialBody(t) {
     metric('TTFT（均值）', ttft(r.ttft_ms), `P50 ${ttft(r.ttft_p50_ms)} · P95 ${ttft(r.ttft_p95_ms)}`),
     metric('估算成本', usd(r.cost_usd), t.pricing?.label || PRICE_LABELS[state.priceSchedule]),
     metric('用时', dur(r.lifecycle ? r.lifecycle.total_s : r.elapsed_s), timeTitle(r)));
-  const parts = [metrics];
+  const parts = [metrics, identityPanel(t, jobName)];
   const breakdown = priceStrip(t.costs_by_schedule, t.pricing?.schedule || state.priceSchedule, 'cost_usd', true);
   if (breakdown) parts.push(panel('多口径成本对照', t.pricing?.label || null, h('div', { class: 'panel-body' }, breakdown)));
   if (t.exception_message) parts.push(h('div', { class: 'callout', text: `${r.exception}: ${t.exception_message}` }));
@@ -2106,7 +2120,7 @@ async function renderTrial(jobName, trialName) {
   state.live = r.status === 'running';
   $('#title').textContent = r.task;
   crumbs([{ text: 'Profiles', href: '#/' }, { text: jobName, href: '#/job/' + encodeURIComponent(jobName) }, { text: r.trial }]);
-  return h('div', {}, resultLocation(t), trialBody(t));
+  return h('div', {}, resultLocation(t), trialBody(t, jobName));
 }
 
 // ------------------------------------------------------------ compare

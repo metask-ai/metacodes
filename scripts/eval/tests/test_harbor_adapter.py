@@ -316,6 +316,7 @@ class RunScriptTest(unittest.TestCase):
         self.assertIn("diagnostic", (self.logs / cmd.STDERR_FILENAME).read_text(encoding="utf-8"))
         transcript = (self.logs / cmd.TRANSCRIPT_FILENAME).read_text(encoding="utf-8")
         self.assertIn('"done"', transcript)
+        self.assertEqual((self.logs / cmd.SESSION_ID_FILENAME).read_text(encoding="utf-8"), "s1\n")
 
     def test_config_is_installed_private_in_the_state_dir(self):
         config = self.tmp / "config.json"
