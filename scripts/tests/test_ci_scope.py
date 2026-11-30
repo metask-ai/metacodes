@@ -261,6 +261,279 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(flags("packages"), (True, True, True, True, True))
 
 
+CI_FIXTURE = """name: CI
+on:
+  pull_request:
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    steps:
+      - run: python3 scripts/ci_scope.py
+  gates-linux:
+    strategy:
+      matrix:
+        include:
+          - leg: checks
+            checks: true
+    steps: &gates-steps
+      - uses: actions/checkout@v4
+      - name: Unit suite
+        if: matrix.units && env.SUITES != 'false'
+        run: zig build test:units
+      - name: Script suites
+        if: matrix.checks && env.SUITES != 'false'
+        run: python3 -m unittest scripts.tests.test_a
+      - name: Release layout
+        if: matrix.checks || (matrix.release && env.RELEASE != 'false')
+        run: zig build release:verify
+  gates-macos:
+    steps: *gates-steps
+  tty-linux:
+    steps:
+      - run: python3 tests/tty/run_tty_tests.py
+  sdk-bindings:
+    steps:
+      - run: zig build agentcore:bundle
+  merged-scopes:
+    steps:
+      - run: python3 scripts/ci_scope.py merged
+"""
+NO_CI_REQUIREMENT_JOBS = {"release-fast-path", "scope", "runner-plan", "migration-baseline", "migration-replay",
+                          "test-ids", "full-pr-evidence"}
+
+
+def edited(old: str, new: str, text: str = CI_FIXTURE) -> str:
+    assert text.count(old) == 1, old
+    return text.replace(old, new)
+
+
+class CiChangeTest(unittest.TestCase):
+
+    def legs(self, new: str) -> "frozenset | None":
+        return ci_scope.workflow_legs(CI_FIXTURE, new)
+
+    def test_a_gate_step_runs_the_legs_its_condition_names(self) -> None:
+        self.assertEqual(self.legs(edited("unittest scripts.tests.test_a", "unittest scripts.tests.test_b")),
+                         {"checks"})
+        self.assertEqual(self.legs(edited("run: zig build release:verify", "run: zig build release:check")),
+                         {"checks", "release"})
+        self.assertEqual(self.legs(edited("        run: zig build test:units\n",
+                                          "        run: zig build test:units\n"
+                                          "      - if: matrix.product\n        run: zig build test:product\n")),
+                         {"product"})
+
+    def test_comments_and_blank_lines_run_nothing_more(self) -> None:
+        self.assertEqual(self.legs(edited("      - name: Unit suite\n", "\n      # why\n      - name: Unit suite\n")),
+                         frozenset())
+
+    def test_a_step_on_every_leg_or_a_job_setting_runs_the_whole_gate(self) -> None:
+        every = set(ci_scope.GATE_LEGS)
+        self.assertEqual(self.legs(edited("actions/checkout@v4", "actions/checkout@v5")), every)
+        self.assertEqual(self.legs(edited("if: matrix.units && env.SUITES != 'false'",
+                                          "if: ${{ !matrix.checks }}")), every - {"checks"})
+        self.assertEqual(self.legs(edited("if: matrix.units && env.SUITES != 'false'",
+                                          "if: env.SUITES != 'false' || matrix.units")), every)
+        self.assertEqual(self.legs(edited("if: matrix.units && env.SUITES != 'false'",
+                                          "if: matrix.units && (")), every)
+        self.assertEqual(self.legs(edited("          - leg: checks\n", "          - leg: checks\n          - leg: units\n")),
+                         every)
+
+    def test_the_tty_sdk_and_nightly_jobs_run_themselves(self) -> None:
+        self.assertEqual(self.legs(edited("run_tty_tests.py", "run_tty_tests.py --verbose")), {"tty"})
+        self.assertEqual(self.legs(edited("agentcore:bundle", "agentcore:gate")), {"sdk"})
+        self.assertEqual(self.legs(edited("ci_scope.py merged", "ci_scope.py merged --since 2d")), frozenset())
+
+    def test_an_unknown_workflow_change_is_the_full_scope(self) -> None:
+        for name, new in (
+                ("trigger", edited("  pull_request:\n", "  pull_request:\n  push:\n")),
+                ("scope job", edited("run: python3 scripts/ci_scope.py\n", "run: python3 scripts/ci_scope.py --x\n")),
+                ("added job", CI_FIXTURE + "  extra:\n    steps:\n      - run: true\n"),
+                ("removed job", edited("  merged-scopes:\n    steps:\n      - run: python3 scripts/ci_scope.py merged\n", "")),
+                ("top-level key after jobs", CI_FIXTURE + "env:\n  A: b\n"),
+                ("no jobs", "name: CI\n")):
+            with self.subTest(change=name):
+                self.assertIsNone(self.legs(new))
+
+    def test_a_job_that_aliases_changed_steps_runs_them_too(self) -> None:
+        aliased = edited("  gates-macos:\n    steps: *gates-steps\n", "  odd:\n    steps: *gates-steps\n")
+        self.assertIsNone(ci_scope.workflow_legs(
+            aliased, edited("unittest scripts.tests.test_a", "unittest scripts.tests.test_b", aliased)))
+        tty = edited("  gates-macos:\n    steps: *gates-steps\n", "  tty-windows:\n    steps: *gates-steps\n")
+        self.assertEqual(ci_scope.workflow_legs(
+            tty, edited("unittest scripts.tests.test_a", "unittest scripts.tests.test_b", tty)), {"checks", "tty"})
+
+    def requirement(self, changes, before: str = CI_FIXTURE, after: str = CI_FIXTURE):
+        texts = {"before": before, "after": after}
+        found = ci_scope.ci_requirement(changes, lambda path: texts["before"], lambda path: texts["after"])
+        return None if found is None else found.legs
+
+    def test_the_requirement_of_each_ci_file(self) -> None:
+        self.assertEqual(self.requirement([("M", ci_scope.CI_SCOPE_SCRIPT)]), {"checks", "replay"})
+        self.assertEqual(self.requirement([("M", "build/release.zig")]), {"checks", "units", "release"})
+        self.assertEqual(self.requirement([("A", "build/eval.zig")]), {"checks", "product"})
+        self.assertEqual(self.requirement([("M", ci_scope.CI_WORKFLOW_PATH)], after=edited(
+            "run_tty_tests.py", "run_tty_tests.py -v")), {"checks", "tty"})
+        self.assertEqual(self.requirement([("M", "doc/A.md")]), frozenset())
+
+    def test_a_removed_or_added_ci_file_is_unknown(self) -> None:
+        for change in (("D", ci_scope.CI_SCOPE_SCRIPT), ("D", "build/release.zig"), ("A", ci_scope.CI_WORKFLOW_PATH),
+                       ("D", ci_scope.CI_WORKFLOW_PATH), ("A", ci_scope.CI_SCOPE_SCRIPT)):
+            with self.subTest(change=change):
+                self.assertIsNone(self.requirement([change]))
+        self.assertIsNone(self.requirement([("M", ci_scope.CI_WORKFLOW_PATH)], after="name: CI\n"))
+
+    def test_only_the_listed_build_files_are_ci_files(self) -> None:
+        for path in ("build.zig", "build/new_domain.zig", "build/release.zig.orig", "control-plane/build.zig"):
+            with self.subTest(path=path):
+                self.assertEqual(ci_scope.classify([path])[0], "full")
+                self.assertEqual(ci_scope.classify([path], requirement=ci_scope.Requirement(frozenset({"checks"})))[0], "full")
+        self.assertEqual(tuple(sorted(ci_scope.BUILD_DOMAINS)), ci_scope.build_parts(ROOT, None),
+                         "every build/*.zig names the legs that run its steps")
+
+    def test_ci_files_alone_take_the_ci_scope(self) -> None:
+        scope, reason = ci_scope.classify([ci_scope.CI_SCOPE_SCRIPT, "build/release.zig"],
+                                          requirement=ci_scope.Requirement(frozenset({"checks", "replay", "units", "release"})))
+        self.assertEqual(scope, "ci")
+        self.assertIn("checks, release, replay, units run", reason)
+        self.assertEqual(ci_scope.classify([ci_scope.CI_WORKFLOW_PATH, "doc/A.md"],
+                                           requirement=ci_scope.Requirement(frozenset({"checks"})))[0], "ci")
+
+    def test_ci_files_with_an_unknown_effect_or_beside_a_full_change_are_the_full_scope(self) -> None:
+        self.assertEqual(ci_scope.classify([ci_scope.CI_WORKFLOW_PATH])[0], "full")
+        for other in ("build.zig", "layers.zon", "scripts/ci_pool_plan.py", ".github/workflows/release.yml"):
+            with self.subTest(other=other):
+                self.assertEqual(ci_scope.classify([ci_scope.CI_SCOPE_SCRIPT, other],
+                                                   requirement=ci_scope.Requirement(frozenset({"checks", "replay"})))[0], "full")
+
+    def test_a_change_to_this_script_runs_its_tests_and_the_replay_only(self) -> None:
+        changes = [("M", ci_scope.CI_SCOPE_SCRIPT)]
+        chosen = ci_scope.select("ci", changes, requirement=ci_scope.Requirement(frozenset({"checks", "replay"})))
+        self.assertEqual((chosen.suites, chosen.replay), (True, True))
+        self.assertEqual((chosen.units, chosen.integration, chosen.product, chosen.release, chosen.tty, chosen.sdk),
+                         (False,) * 6)
+        commands = ci_scope.local_commands("ci", chosen)
+        self.assertIn([sys.executable, "-m", "unittest", ci_scope.CI_SCOPE_TESTS], commands)
+        self.assertFalse(ci_scope.select("full").replay)
+
+    def test_the_requirement_adds_to_what_the_rest_of_the_change_runs(self) -> None:
+        release = ci_scope.select("ci", [("M", "build/release.zig")], requirement=ci_scope.Requirement(frozenset({"checks", "units", "release"})))
+        self.assertEqual((release.units, release.integration, release.release, release.package_tests),
+                         (True, True, True, ()))
+        self.assertEqual((release.product, release.tty, release.sdk, release.complete), (False, False, False, False))
+        layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
+        tty = ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH), ("M", "tests/tty/cases/test_x.py")], layout,
+                              requirement=ci_scope.Requirement(frozenset({"checks", "tty"})))
+        self.assertEqual((tty.tty, tty.tty_domains, tty.units), (True, (), False))
+        every = ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH)], requirement=ci_scope.Requirement(frozenset(ci_scope.GATE_LEGS)))
+        self.assertTrue(every.complete)
+        bench = ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH), ("M", "scripts/eval/harbor/cli.py")],
+                                requirement=ci_scope.Requirement(frozenset({"checks"})))
+        self.assertEqual((bench.product, bench.offline_eval), (True, True))
+        unknown = ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH)])
+        self.assertEqual(unknown, ci_scope.select("full"))
+
+    def test_the_real_workflow_names_every_job_and_parses_every_gate(self) -> None:
+        jobs = ci_scope.workflow_jobs(WORKFLOW.read_text(encoding="utf-8"))
+        self.assertIsNotNone(jobs)
+        mapped = set(ci_scope.GATE_JOBS) | set(ci_scope.JOB_LEGS)
+        self.assertEqual(set(jobs) - {""}, mapped | NO_CI_REQUIREMENT_JOBS,
+                         "a new ci.yml job is mapped in ci_scope.JOB_LEGS or left to the full scope here")
+        self.assertFalse(mapped & NO_CI_REQUIREMENT_JOBS)
+        for job in ("gates-linux", "windows-gates"):
+            with self.subTest(job=job):
+                self.assertIsNotNone(ci_scope.job_steps(jobs[job]))
+
+    def test_the_legs_a_step_names_cover_every_leg_it_runs_on(self) -> None:
+        workflow = load_workflow()
+        jobs = ci_scope.workflow_jobs(WORKFLOW.read_text(encoding="utf-8"))
+        for job in ("gates-linux", "windows-gates"):
+            legs = workflow["jobs"][job]["strategy"]["matrix"]["include"]
+            _, steps = ci_scope.job_steps(jobs[job])
+            self.assertEqual(len(steps), len(workflow["jobs"][job]["steps"]))
+            for lines, step in zip(steps, workflow["jobs"][job]["steps"]):
+                named = ci_scope.step_legs(lines)
+                for leg in legs:
+                    runs = any(gate_step_selected(step, leg, os_name, **{name: value for name in GATE_ENV})
+                               for os_name in ("Linux", "macOS", "Windows") for value in ("", "true", "false"))
+                    with self.subTest(job=job, step=step_label(step), leg=leg["leg"]):
+                        self.assertTrue(not runs or leg["leg"] in named, named)
+
+    def decide_workflow(self, after: str):
+        before = WORKFLOW.read_text(encoding="utf-8")
+        changes = [("M", ci_scope.CI_WORKFLOW_PATH)]
+        texts = {"base": before, "candidate": after}
+        return ci_scope.decide("pull_request", "base", "candidate", lambda base, candidate: changes,
+                               requirement=lambda found: ci_scope.ci_requirement(
+                                   found, lambda path: texts["base"], lambda path: texts["candidate"]))
+
+    def test_a_step_the_ci_selection_would_skip_takes_the_full_scope(self) -> None:
+        before = WORKFLOW.read_text(encoding="utf-8")
+        upload = before.index("      - name: Upload the executed test IDs")
+        retention = before.index("retention-days:", upload)
+        end = before.index("\n", retention)
+        after = before[:retention] + "retention-days: 7" + before[end:]
+        scope, reason = self.decide_workflow(after)
+        self.assertEqual(scope, "full")
+        self.assertIn("Upload the executed test IDs", reason)
+        shared = before.replace("      - name: Change scope unit tests\n",
+                                "      - name: Units and product together\n"
+                                "        if: matrix.units && matrix.product && env.SUITES != 'false' && env.PRODUCT != 'false'\n"
+                                "        run: zig build test:units test:product\n"
+                                "      - name: Change scope unit tests\n", 1)
+        scope, reason = self.decide_workflow(shared)
+        self.assertEqual(scope, "full")
+        self.assertIn("Units and product together", reason)
+
+    def test_every_gate_step_a_full_run_runs_still_runs_on_the_ci_scope(self) -> None:
+        workflow = load_workflow()
+        before = WORKFLOW.read_text(encoding="utf-8")
+        full = ci_scope.scope_outputs("full", ci_scope.select("full"))
+        platforms = {"gates-linux": "Linux", "gates-macos": "macOS", "gates-macos-vm": "macOS",
+                     "windows-gates": "Windows", "windows-gates-vm": "Windows"}
+        envs = {job: {name: re.fullmatch(r"\$\{\{ needs\.scope\.outputs\.(\w+) \}\}", str(value))
+                      for name, value in workflow["jobs"][job].get("env", {}).items()} for job in platforms}
+        narrowed = 0
+        for owner, users in (("gates-linux", ("gates-linux", "gates-macos", "gates-macos-vm")),
+                             ("windows-gates", ("windows-gates", "windows-gates-vm"))):
+            for step in workflow["jobs"][owner]["steps"]:
+                name = step.get("name")
+                if not name or before.count(f"      - name: {name}\n") != 1:
+                    continue
+                after = before.replace(f"      - name: {name}\n", f"      - name: {name} (edited)\n")
+                scope, _ = self.decide_workflow(after)
+                if scope != "ci":
+                    continue
+                narrowed += 1
+                requirement = ci_scope.ci_requirement([("M", ci_scope.CI_WORKFLOW_PATH)], lambda path: before,
+                                                      lambda path: after)
+                chosen = ci_scope.scope_outputs("ci", ci_scope.select("ci", [("M", ci_scope.CI_WORKFLOW_PATH)],
+                                                                      requirement=requirement))
+                for job in users:
+                    def env(outputs: dict) -> dict:
+                        return {name: (outputs[match.group(1)] if match else "") for name, match in envs[job].items()}
+                    for row in workflow["jobs"][job]["strategy"]["matrix"]["include"]:
+                        with self.subTest(step=name, job=job, row=row["leg"]):
+                            if gate_step_selected(step, row, platforms[job], **env(full)):
+                                self.assertTrue(gate_step_selected(step, row, platforms[job], **env(chosen)))
+        self.assertGreater(narrowed, 20)
+
+    def test_a_change_to_this_script_replays_its_decision_in_ci(self) -> None:
+        workflow = load_workflow()
+        self.assertEqual(workflow["jobs"]["scope"]["outputs"]["replay"], "${{ steps.decide.outputs.replay }}")
+        self.assertEqual(workflow["jobs"]["gates-linux"]["env"]["SCOPE_REPLAY"], "${{ needs.scope.outputs.replay }}")
+        step = next(s for s in workflow["jobs"]["gates-linux"]["steps"] if s.get("name") == "Change scope replay")
+        self.assertEqual(step["run"], "python3 scripts/ci_scope.py replay --max-count 100 --ref HEAD^1 --rules HEAD --fail-on-error")
+        self.assertIn("env.SCOPE_REPLAY == 'true'", step["if"])
+        self.assertEqual(ci_scope.step_legs(next(lines for lines in ci_scope.job_steps(
+            ci_scope.workflow_jobs(WORKFLOW.read_text(encoding="utf-8"))["gates-linux"])[1]
+            if "      - name: Change scope replay" in lines)), {"checks"})
+
+
+GATE_ENV = ("FAST_PATH", "SUITES", "UNITS", "INTEGRATION", "PRODUCT", "RELEASE", "OFFLINE_EVAL", "BENCH_TESTS",
+            "BENCH_SMOKE", "PACKAGE_TESTS", "SCRIPT_TESTS", "COMPLETE", "SCOPE_REPLAY", "DOC_REFERENCES",
+            "RELEASE_DOCS", "POOL_JOB", "WARM_CACHE", "TTY", "SDK")
+
+
 class DecideTest(unittest.TestCase):
     def test_manual_and_unknown_runs_are_full_without_a_diff(self) -> None:
         def no_diff(base: str, candidate: str):
@@ -500,7 +773,7 @@ class LayoutTest(unittest.TestCase):
                 ci_scope.parse_zon(broken)
 
     def test_the_real_layers_parse_and_every_product_package_is_a_dependent_of_base(self) -> None:
-        layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None))
+        layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
         self.assertNotIn("tests", layout.products)
         self.assertNotIn("testing", layout.products)
         self.assertEqual(layout.affected(["base"]), layout.products)
@@ -696,7 +969,7 @@ class LayoutTest(unittest.TestCase):
         self.assertIn("migration", reason)
 
     def test_product_runtime_still_runs_for_a_tui_only_change(self) -> None:
-        layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None))
+        layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
         paths = ["apps/cli/src/repl/tui/theme.zig", "apps/cli/tests/component/theme_test.zig", "README.md"]
         for extra, target in (([], "test:product-runtime"), (["scripts/eval/cli.py"], "test:product"),
                               (["tests/tty/slow_mock_server.py"], "test:product")):
@@ -763,7 +1036,7 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(set(seen_domains), {"kg"})
 
     def test_tty_domains_manifest_and_narrow_selection(self) -> None:
-        layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None))
+        layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
         domains = ci_scope.load_tty_domains(ci_scope.tree_reader(ROOT, None))
         on_disk = {p.stem for p in (ROOT / "tests/tty/cases").glob("test_*.py")}
         self.assertEqual(set(domains.by_module), on_disk)
