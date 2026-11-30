@@ -12,6 +12,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **Bench cache gateways can share their caches across machines.** An
+  executor's `gateway` may now be `{"serve_port", "parent", "siblings"}`:
+  gateways on one LAN ask each other over HTCP before their parent, and a
+  parent serves its children over TLS with client certificates that setup
+  issues, limited to the cached domains. The 监控 page shows how many
+  downloads siblings and the parent answered.
+
 - **One Bench submission can evaluate several harnesses.** The 创建作业
   form's Harness picker is now multi-select: several metacodes versions plus
   Claude Code, Codex CLI and Pi, each pinned to a version. The same tasks,

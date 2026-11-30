@@ -37,6 +37,7 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional
 
+from bench.harbor import gateway as gateway_script
 from bench.harbor.command import check_bundle
 from bench.harbor.bench import data, executors
 from bench.harbor.bench.executors import LocalExecutor, SshExecutor, display, shell_argv
@@ -1404,12 +1405,12 @@ print(json.dumps(result))
 '''
 
 
-def gateway_image(domains: List[str], address: str):
+def gateway_image(domains: List[str], address: str, peers=()):
     script = GATEWAY_SCRIPT.read_text(encoding="utf-8")
     if GATEWAY_HEREDOC in script:
         raise Failed("gateway.py 含有 Dockerfile 的结束标记，无法构建网关镜像")
     dockerfile = GATEWAY_DOCKERFILE.format(heredoc=GATEWAY_HEREDOC, script=script.rstrip("\n"))
-    digest = hashlib.sha256((dockerfile + json.dumps([domains, address])).encode()).hexdigest()[:16]
+    digest = hashlib.sha256((dockerfile + json.dumps([domains, address, list(peers)])).encode()).hexdigest()[:16]
     return dockerfile, digest
 
 
@@ -1425,6 +1426,35 @@ def gateway_subnet(route_text: str, docker_subnets: str) -> Optional[str]:
         if not any(network.overlaps(used) for used in occupied if used.version == 4):
             return candidate
     return None
+
+
+GATEWAY_PEER_CHECK = r'''
+import json, socket, ssl, sys
+host, port, name, peers = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+context = ssl.create_default_context(cafile=peers + "/parent-ca.pem")
+context.load_cert_chain(peers + "/client.pem", peers + "/client.key")
+try:
+    with socket.create_connection((host, port), timeout=30) as raw:
+        with context.wrap_socket(raw, server_hostname=name) as tls:
+            tls.sendall(b"HEAD /simple/pip/ HTTP/1.1\r\nHost: pypi.org\r\nConnection: close\r\n\r\n")
+            line = tls.recv(256).decode("latin-1").split("\r\n")[0]
+    print(json.dumps({"status": int(line.split()[1]) if line.startswith("HTTP/") else line or "closed"}))
+except (ssl.SSLError, OSError, ValueError, IndexError) as exc:
+    print(json.dumps({"status": type(exc).__name__ + ": " + str(exc)}))
+'''
+GATEWAY_SERVE_CHECK = r'''
+import json, socket, ssl, sys
+try:
+    context = ssl.create_default_context(cafile="/var/spool/metacodes-gateway/ca/ca.pem")
+    context.check_hostname = False
+    with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10) as raw:
+        with context.wrap_socket(raw, server_hostname="metacodes-gateway-peer") as tls:
+            tls.sendall(b"HEAD /simple/pip/ HTTP/1.1\r\nHost: pypi.org\r\nConnection: close\r\n\r\n")
+            answer = tls.recv(64)
+    print(json.dumps({"anonymous": answer.decode("latin-1").split("\r\n")[0] or "closed"}))
+except (ssl.SSLError, OSError) as exc:
+    print(json.dumps({"anonymous": "refused: " + type(exc).__name__}))
+'''
 
 
 def gateway_answers(s: Setup, attempts: int) -> Optional[Dict[str, str]]:
@@ -1450,6 +1480,106 @@ def ensure_gateway_network(s: Setup) -> str:
     return subnet
 
 
+def peer_executor(s: Setup, peer: str, role: str):
+    try:
+        found = executors.find(s.cfg, peer)
+    except ValueError:
+        raise Failed(f"gateway.{role} 写的 {peer} 不在 executors 里") from None
+    if not isinstance(found, SshExecutor) or not found.gateway:
+        raise Failed(f"gateway.{role} 写的 {peer} 不是开启了缓存网关的 SSH 执行机器")
+    if role == "parent" and not found.gateway_serve_port:
+        raise Failed(f"上级网关 {peer} 没有设置 gateway.serve_port，不对其他网关提供服务")
+    return found
+
+
+def peer_output(s: Setup, executor, script: str) -> str:
+    try:
+        done = s.runner(shell_argv(executor, script), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                        timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return (done.stdout or "") if done.returncode == 0 else ""
+
+
+def peer_ca(s: Setup, executor) -> Optional[str]:
+    text = peer_output(s, executor, f"docker exec {executors.GATEWAY_NAME} cat {GATEWAY_STATE}/ca/ca.pem")
+    return text if "BEGIN CERTIFICATE" in text else None
+
+
+def parent_domains(s: Setup, executor) -> Optional[str]:
+    text = peer_output(s, executor, f"docker exec {executors.GATEWAY_NAME} cat /etc/squid/metacodes/cached-domains")
+    domains = text.split()
+    return "".join(d + "\n" for d in domains) if domains and all(gateway_script.DOMAIN.match(d) for d in domains) else None
+
+
+def volume_file(s: Setup, path: str) -> str:
+    name = executors.GATEWAY_NAME
+    return s.out(f"docker run --rm -v {name}:{GATEWAY_STATE} --entrypoint cat {name} {GATEWAY_STATE}/{path} 2>/dev/null")
+
+
+def gateway_peers(s: Setup) -> Dict:
+    executor = s.executor
+    plan = {"args": [], "ports": [], "files": {}, "digest": [], "notes": [], "skipped": []}
+    if executor.gateway_serve_port:
+        plan["args"].append(f"--serve-peers {executor.gateway_serve_port}")
+        plan["ports"].append(f"-p 0.0.0.0:{executor.gateway_serve_port}:{gateway_script.PEER_PORT}")
+        plan["digest"].append(["serve", executor.gateway_serve_port])
+        plan["notes"].append(f"对其他网关开放 {executor.gateway_serve_port} 端口（TLS + 客户端证书）")
+    if executor.gateway_parent:
+        parent = peer_executor(s, executor.gateway_parent, "parent")
+        ca = peer_ca(s, parent)
+        if ca is None:
+            raise Failed(f"读不到上级网关 {parent.name} 的 CA；先运行 metacodes bench setup --executor {parent.name}")
+        target = f"{parent.host}:{parent.gateway_serve_port}"
+        accepted = parent_domains(s, parent)
+        if accepted is None:
+            raise Failed(f"读不到上级网关 {parent.name} 缓存的域名；先运行 metacodes bench setup --executor {parent.name}")
+        plan["files"]["parent-domains"] = accepted
+        if volume_file(s, "peers/parent-ca.pem") == ca.strip() and "BEGIN CERTIFICATE" in volume_file(s, "peers/client.pem"):
+            plan["files"]["parent-ca.pem"] = ca
+        elif s.note_action(f"向上级网关 {parent.name} 申请本机的客户端证书"):
+            issued = peer_output(s, parent, f"docker exec {executors.GATEWAY_NAME} python3 -I /opt/metacodes-gateway.py "
+                                            f"issue-client {shlex.quote(executor.name)}")
+            cert, marker, key = issued.partition("-----BEGIN PRIVATE KEY-----")
+            if "BEGIN CERTIFICATE" not in cert or not marker:
+                raise Failed(f"上级网关 {parent.name} 没有签发客户端证书；先运行 metacodes bench setup --executor {parent.name}")
+            plan["files"].update({"parent-ca.pem": ca, "client.pem": cert, "client.key": marker + key})
+        plan["args"].append("--parent " + shlex.quote(parent.name + "=" + target))
+        plan["digest"].append(["parent", target, ca, accepted])
+        plan["parent"] = target
+        plan["notes"].append(f"未命中时先问上级 {parent.name}（{target}）")
+    cas = []
+    for sibling_name in executor.gateway_siblings:
+        sibling = peer_executor(s, sibling_name, "siblings")
+        ca = peer_ca(s, sibling)
+        if ca is None:
+            plan["skipped"].append(sibling.name)
+            continue
+        cas.append(ca)
+        plan["args"].append("--sibling " + shlex.quote(sibling.name + "=" + sibling.host))
+        plan["digest"].append(["sibling", sibling.host, ca])
+    if cas:
+        plan["files"]["sibling-cas.pem"] = "".join(ca.rstrip("\n") + "\n" for ca in cas)
+        plan["ports"] += [f"-p 0.0.0.0:{gateway_script.SIBLING_PORT}:{gateway_script.SIBLING_PORT}",
+                          f"-p 0.0.0.0:{gateway_script.HTCP_PORT}:{gateway_script.HTCP_PORT}/udp"]
+        plan["notes"].append("局域网兄弟节点 " + "、".join(n for n in executor.gateway_siblings if n not in plan["skipped"]))
+    if plan["skipped"]:
+        plan["notes"].append("兄弟节点 " + "、".join(plan["skipped"]) + " 的网关还没启动，暂未加入；它们配置好后再对本机运行一次 setup")
+    return plan
+
+
+WRITE_PEER_FILES = r'''
+import json, os, sys
+files = json.load(sys.stdin)
+os.makedirs("/var/spool/metacodes-gateway/peers", exist_ok=True)
+for name, text in files.items():
+    path = "/var/spool/metacodes-gateway/peers/" + name
+    with open(path, "w", encoding="ascii") as handle:
+        handle.write(text)
+    os.chmod(path, 0o600 if name.endswith(".key") else 0o644)
+'''
+
+
 def step_gateway(s: Setup):
     s.require_shell()
     if not s.executor.gateway:
@@ -1461,7 +1591,8 @@ def step_gateway(s: Setup):
         address = str(ipaddress.ip_network(subnet)[2])
     except (ValueError, IndexError):
         raise Failed(f"Docker 网络 {name} 的网段 {subnet} 无法识别；确认没有容器在用后运行 docker network rm {name} 再重试") from None
-    dockerfile, digest = gateway_image(domains, address)
+    peers = gateway_peers(s)
+    dockerfile, digest = gateway_image(domains, address, peers["digest"])
     url = s.executor.gateway_url
     running = s.out("docker inspect -f " + shlex.quote("{{index .Config.Labels \"" + GATEWAY_LABEL + "\"}} "
                                                       "{{.State.Running}} {{if index .NetworkSettings.Networks \""
@@ -1471,10 +1602,14 @@ def step_gateway(s: Setup):
         mirror = dict(s.executor.container_mirrors).get("apt", "")
         s.sh(f"docker build -q -t {name} --build-arg APT_MIRROR={shlex.quote(mirror.rstrip('/'))} -",
              mutate=True, input=dockerfile, check=True, timeout=3600)
-        extra = " ".join(["--address " + address] + ["--cache " + shlex.quote(domain) for domain in domains])
+        if peers["files"]:
+            s.sh(f"docker run --rm -i -v {name}:{GATEWAY_STATE} --entrypoint python3 {name} -I -c "
+                 + shlex.quote(WRITE_PEER_FILES), mutate=True, input=json.dumps(peers["files"]), check=True)
+        extra = " ".join(["--address " + address] + peers["args"] + ["--cache " + shlex.quote(domain) for domain in domains])
         s.sh(f"docker rm -f {name} >/dev/null 2>&1; docker run -d --name {name} --restart unless-stopped "
              f"--label {GATEWAY_LABEL}={digest} "
              f"-p {s.executor.metrics_bind}:{executors.GATEWAY_STATS_PORT}:{executors.GATEWAY_STATS_PORT} "
+             + "".join(port + " " for port in peers["ports"]) +
              f"-v {name}:{GATEWAY_STATE} {name} {extra} && docker network connect --ip {address} {name} {name}",
              mutate=True, check=True)
     if s.dry_run:
@@ -1493,9 +1628,32 @@ def step_gateway(s: Setup):
         raise Failed(f"Docker 网络 {name} 上的容器仍能直连外网")
     if result.get("proxied") != 200:
         raise Failed(f"经网关访问 https://pypi.org/simple/pip/ 失败：{result.get('proxied')}")
+    check_peers(s, peers)
     cached = "、".join(domains) if domains else "内置域名"
     return "done" if started else "ok", (f"缓存网关在 {name}:{executors.GATEWAY_PORT}（网络 {subnet}，容器无法直连外网），"
-                  f"统计在 {url}；镜像源 {cached} 也会解密缓存")
+                  f"统计在 {url}；镜像源 {cached} 也会解密缓存" + "".join("；" + note for note in peers["notes"]))
+
+
+def gateway_json(s: Setup, script: str, *args: str) -> Dict:
+    done = s.sh(f"docker exec {executors.GATEWAY_NAME} python3 -I -c "
+                + " ".join(shlex.quote(part) for part in (script,) + args))
+    try:
+        return json.loads((done.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError, AttributeError):
+        return {}
+
+
+def check_peers(s: Setup, peers: Dict) -> None:
+    if s.executor.gateway_serve_port:
+        anonymous = gateway_json(s, GATEWAY_SERVE_CHECK, str(gateway_script.PEER_PORT)).get("anonymous", "")
+        if not anonymous.startswith(("refused", "closed")):
+            raise Failed(f"对其他网关开放的端口不带客户端证书也能访问（{anonymous}）")
+    if peers.get("parent"):
+        host, _, port = peers["parent"].rpartition(":")
+        status = gateway_json(s, GATEWAY_PEER_CHECK, host, port, gateway_script.PEER_NAME,
+                              GATEWAY_STATE + "/peers").get("status")
+        if status != 200:
+            raise Failed(f"连不上上级网关 {peers['parent']}（{status}）：确认上级的端口转发和防火墙放行了这个端口")
 
 
 def step_egress(s: Setup):

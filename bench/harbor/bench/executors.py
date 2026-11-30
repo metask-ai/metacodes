@@ -329,6 +329,9 @@ class SshExecutor:
     container_mirrors: Tuple[Tuple[str, str], ...] = ()
     download_cache: bool = False
     gateway: bool = False
+    gateway_serve_port: Optional[int] = None
+    gateway_parent: Optional[str] = None
+    gateway_siblings: Tuple[str, ...] = ()
     # Whether teamwork runs may give their task containers the permissions
     # bubblewrap needs (TEAMWORK_CONTAINER): near privileged, so only for a
     # disposable executor that holds no credentials.
@@ -354,7 +357,7 @@ class SshExecutor:
                 "pypi_index": self.pypi_index,
                 "docker_mirrors": list(self.docker_mirrors) or None, "ghcr_mirror": self.ghcr_mirror,
                 "container_mirrors": dict(self.container_mirrors) or None,
-                "download_cache": self.download_cache, "gateway": self.gateway,
+                "download_cache": self.download_cache, "gateway": self.gateway_value(),
                 "teamwork_privileged": self.teamwork_privileged}
 
     @property
@@ -374,6 +377,11 @@ class SshExecutor:
 
     def gateway_domains(self) -> List[str]:
         return gateway_domains(dict(self.container_mirrors))
+
+    def gateway_value(self):
+        peers = {key: value for key, value in (("serve_port", self.gateway_serve_port), ("parent", self.gateway_parent),
+                                               ("siblings", list(self.gateway_siblings) or None)) if value}
+        return peers if self.gateway and peers else self.gateway
 
     def compose_overlay(self, left_out: Collection[str] = (), cached: Collection[str] = ()) -> Optional[Dict]:
         """The Harbor compose overlay that points a run's task containers at
@@ -550,13 +558,30 @@ def network_fields(name: str, entry: Dict) -> Dict:
     if cache and values["egress"] != "direct":
         raise ValueError(f"{name}: download_cache 只能和 egress = direct 一起用（下载缓存由执行机器直接回源）")
     values["download_cache"] = cache
-    gateway = entry.get("gateway", False)
-    if not isinstance(gateway, bool):
-        raise ValueError(f"{name}: gateway 必须是布尔值")
-    if gateway and values["egress"] != "direct":
+    values.update(gateway_fields(name, entry.get("gateway", False)))
+    if values["gateway"] and values["egress"] != "direct":
         raise ValueError(f"{name}: gateway 只能和 egress = direct 一起用（缓存网关由执行机器直接回源）")
-    values["gateway"] = gateway
     return values
+
+
+GATEWAY_HELP = 'gateway 只能是布尔值，或 {"serve_port": 端口, "parent": "执行机器名", "siblings": ["执行机器名", ...]}'
+
+
+def gateway_fields(name: str, gateway) -> Dict:
+    if isinstance(gateway, bool):
+        return {"gateway": gateway}
+    if not isinstance(gateway, dict) or not gateway or set(gateway) - {"serve_port", "parent", "siblings"}:
+        raise ValueError(f"{name}: {GATEWAY_HELP}")
+    port, parent, siblings = gateway.get("serve_port"), gateway.get("parent"), gateway.get("siblings", [])
+    if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+        raise ValueError(f"{name}: gateway.serve_port 必须是 1–65535")
+    if parent is not None and (not isinstance(parent, str) or not NAME.fullmatch(parent) or parent == name):
+        raise ValueError(f"{name}: gateway.parent 必须是另一台执行机器的名称")
+    if not isinstance(siblings, list) or len(siblings) > 16 or len(set(siblings)) != len(siblings) or \
+            not all(isinstance(s, str) and NAME.fullmatch(s) and s not in (name, parent) for s in siblings):
+        raise ValueError(f"{name}: gateway.siblings 必须是其他执行机器名称的列表（不含自己和 parent，不重复）")
+    return {"gateway": True, "gateway_serve_port": port, "gateway_parent": parent,
+            "gateway_siblings": tuple(siblings)}
 
 
 def remote_path_ok(value, executable=False) -> bool:
