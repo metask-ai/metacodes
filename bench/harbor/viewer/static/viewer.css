@@ -364,7 +364,7 @@ footer{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;font-s
 .pcard-check input{accent-color:var(--accent);width:15px;height:15px;margin:0;cursor:pointer}
 
 .profile-banner{display:grid;grid-template-columns:1.15fr 1.85fr;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);margin:18px 0 16px;overflow:hidden}
-.profile-banner-left{padding:16px 20px;border-right:1px solid var(--border);display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;align-content:center}
+.profile-banner-left{padding:16px 20px;border-right:1px solid var(--border);display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;align-content:center}
 .profile-banner-left .metric{border:0;padding:0}
 .profile-banner-left .metric.lead strong{color:var(--positive);font-size:26px}
 .profile-banner-right{padding:16px 20px;display:flex;flex-direction:column;justify-content:space-between;gap:12px;min-width:0}
