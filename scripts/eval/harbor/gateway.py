@@ -239,9 +239,9 @@ def ensure_ca(state: Path) -> str:
 
 
 def squid_conf(state: Path, conf_dir: Path, cache_mb: int, port: int, log_port: int) -> str:
-    return SQUID_CONF.format(port=port, state=state, conf_dir=conf_dir, certgen=CERTGEN, cache_mb=cache_mb,
-                             signed=SIGNED_HOSTS.pattern, python=sys.executable, script=Path(__file__).resolve(),
-                             log_port=log_port)
+    return SQUID_CONF.format(port=port, state=state.as_posix(), conf_dir=conf_dir.as_posix(), certgen=CERTGEN,
+                             cache_mb=cache_mb, signed=SIGNED_HOSTS.pattern, python=sys.executable,
+                             script=Path(__file__).resolve().as_posix(), log_port=log_port)
 
 
 def prepare(state: Path, conf_dir: Path, domains: List[str], cache_mb: int, port: int, log_port: int) -> Path:

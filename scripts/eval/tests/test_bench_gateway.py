@@ -12,6 +12,7 @@ from scripts.eval.harbor import command, gateway
 from scripts.eval.harbor.bench import executors, monitor, monitor_probe, setup, task_files
 from scripts.eval.harbor.bench.executors import SshExecutor
 from scripts.eval.harbor.profiling import GATEWAY_CA, TRUST_BUNDLE
+from scripts.eval.tests.posix_only import requires_posix_exec
 
 CA = "-----BEGIN CERTIFICATE-----\nZ2F0ZXdheQ==\n-----END CERTIFICATE-----\n"
 ROUTE = {"ca": CA, "bundle": "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n" + CA,
@@ -179,6 +180,7 @@ class GatewayRunTest(unittest.TestCase):
         self.assertTrue(any("缓存网关 http://172.17.0.1:3144 没有响应" in line for line in logged), logged)
 
 
+@requires_posix_exec
 class TrustTest(unittest.TestCase):
     def trust(self, root: Path, gateway_present: bool) -> str:
         system = root / "system.pem"
