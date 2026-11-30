@@ -1392,9 +1392,13 @@ refused with it, as are two choices of the same profile). Every item of
 those profiles carries the submission's id, and the answer is
 `{"submission", "profiles", "url"}` with `url` the batch page
 `#/batch/<submission>` (`GET /api/batch?id=<submission>`: the profiles, and
-for each suite and model the run of every profile, `finished` once none is
-pending or running). The batch page links each suite and model to 逐题对比
-over all of its harnesses, and the job queue on each member profile links
+for each suite and model every profile's runs in the submission, its first
+run with the reruns and resumes after it, `finished` once none is pending or
+running). A profile's runs are one column of 逐题对比: `GET /api/job` with
+the run names joined by `~` gives each task's rows from the last of them
+that ran it, each row naming its own `job`, and the summary over those rows.
+The batch page links each suite and model to 逐题对比 over all of its
+harnesses, and the job queue on each member profile links
 back to it (同批多 harness 对比; `batches` in `GET /api/profile`).
 
 #### Teamwork

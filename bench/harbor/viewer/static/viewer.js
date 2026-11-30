@@ -2252,7 +2252,8 @@ async function renderBatch(id) {
       h('td', { text: g.suite_name || g.suite }),
       h('td', { class: 'mono', text: g.model || '—' }),
       h('td', {}, g.runs.map((r) => h('div', {}, h('span', { class: 'muted', text: nameOf(byId.get(r.profile) || { id: r.profile }) + ' ' }),
-        r.run ? link('#/job/' + encodeURIComponent(r.run), ITEM_STATUS[r.status] || r.status) : h('span', { text: ITEM_STATUS[r.status] || r.status })))),
+        r.runs.length ? link('#/job/' + encodeURIComponent(r.runs[r.runs.length - 1]), (ITEM_STATUS[r.status] || r.status) + (r.runs.length > 1 ? `（${r.runs.length} 次运行）` : ''))
+          : h('span', { text: ITEM_STATUS[r.status] || r.status })))),
       h('td', {}, done ? null : h('span', { class: 'tag warn', text: '运行中' }), ' ', compare));
   });
   const groups = panel('逐题对比', '每个评测集和模型一组；对比页每道题都能打开轨迹对比', h('div', { class: 'table-scroll' }, h('table', {},
@@ -2505,10 +2506,10 @@ async function renderCompare(names, profileId) {
           ...x.rows.map((r, i) => {
             if (!r) return h('td', {}, dash());
             const info = [r.tests ? `${r.tests.passed}/${r.tests.total}` : null, compact(r.total_tokens), dur(r.elapsed_s)].filter(Boolean).join(' · ');
-            const trace = i > 0 && x.rows[0] ? h('a', { class: 'cmp3-trace', href: traceHref({ job: jobs[0].name, trial: x.rows[0].trial }, { job: jobs[i].name, trial: r.trial }),
+            const trace = i > 0 && x.rows[0] ? h('a', { class: 'cmp3-trace', href: traceHref({ job: x.rows[0].job || jobs[0].name, trial: x.rows[0].trial }, { job: r.job || jobs[i].name, trial: r.trial }),
               text: '轨迹对比', title: `${titleOf(jobs[0])} 与 ${titleOf(jobs[i])} 的轨迹并排对比` }) : null;
             return h('td', {}, h('div', { class: 'cmp3-cell' },
-              h('a', { href: `#/job/${encodeURIComponent(jobs[i].name)}/${encodeURIComponent(r.trial)}` }, badge(r.status, r.cause)),
+              h('a', { href: `#/job/${encodeURIComponent(r.job || jobs[i].name)}/${encodeURIComponent(r.trial)}` }, badge(r.status, r.cause)),
               h('span', { class: 'cmp3-sub', text: info }), trace));
           }),
           h('td', {}, h('span', { class: 'trend-badge ' + cls, text: label })),
