@@ -1324,9 +1324,10 @@ for example `METACODES_STALL_GATE: true`), and the overlay turns it into the
 same flag. Its datasets run without the profile's preview features: the
 queued dataset and its run record list only the gates, and the profile page
 names the features left out; a direct launch that asks for a preview feature
-on a WorkBuddy suite is refused. A WorkBuddy checkout whose installed overlay
-differs from this checkout's refuses a run with features until
-`install_overlay` reinstalls it. The paid launch gate (`scripts/eval/workbuddy/launch_gate.py`)
+on a WorkBuddy suite is refused. Every WorkBuddy launch first reinstalls the
+overlay with `install_overlay` when the checkout's copy differs from this
+checkout's; a reinstall that fails (an unpinned checkout or unrelated dirty
+files) refuses the run with the installer's reason. The paid launch gate (`scripts/eval/workbuddy/launch_gate.py`)
 refuses a job carrying `METACODES_TEST_INTEGRITY`, `METACODES_DELIVERY_CADENCE`
 or `METACODES_STALL_GATE`, which its receipt's `evaluation_treatment` does not record. The frozen bundle has to know the flags: a release older
 than a feature fails its trials with a usage error. An SSH executor's node
