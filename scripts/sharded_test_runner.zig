@@ -11,6 +11,8 @@ const test_id_record = @import("test_id_record.zig");
 
 const shard_count_env = "METACODES_TEST_SHARD_COUNT";
 const shard_index_env = "METACODES_TEST_SHARD_INDEX";
+const skip_files_env = "METACODES_TEST_SKIP_FILES";
+const source_root_env = "METACODES_TEST_SOURCE_ROOT";
 const fnv1a_offset_basis: u64 = 14_695_981_039_346_656_037;
 const fnv1a_prime: u64 = 1_099_511_628_211;
 const partition = "fnv1a64-name-v1";
@@ -42,6 +44,38 @@ fn readShardConfig(environ: std.process.Environ) !ShardConfig {
     const index = try readUnsignedEnvironment(environ, shard_index_env);
     if (count == 0 or count > 64 or index >= count) return error.InvalidShardConfiguration;
     return .{ .count = count, .index = index };
+}
+
+fn optionalEnvironment(environ: std.process.Environ, key: []const u8) ?[]const u8 {
+    return environ.getAlloc(std.heap.page_allocator, key) catch |err| switch (err) {
+        error.EnvironmentVariableMissing => null,
+        else => std.debug.panic("cannot read {s}: {t}", .{ key, err }),
+    };
+}
+
+fn unaffectedPrefix(allocator: std.mem.Allocator, source_root: []const u8, path: []const u8) !?[]const u8 {
+    if (!std.mem.startsWith(u8, path, source_root) or !std.mem.endsWith(u8, path, ".zig")) return null;
+    const stem = path[source_root.len .. path.len - ".zig".len];
+    if (stem.len == 0) return null;
+    const prefix = try std.fmt.allocPrint(allocator, "{s}.", .{stem});
+    std.mem.replaceScalar(u8, prefix, '/', '.');
+    return prefix;
+}
+
+fn unaffectedPrefixes(allocator: std.mem.Allocator, source_root: []const u8, skip_files: []const u8) ![]const []const u8 {
+    var prefixes: std.ArrayList([]const u8) = .empty;
+    var paths = std.mem.tokenizeScalar(u8, skip_files, ',');
+    while (paths.next()) |path| {
+        if (try unaffectedPrefix(allocator, source_root, path)) |prefix| try prefixes.append(allocator, prefix);
+    }
+    return prefixes.toOwnedSlice(allocator);
+}
+
+fn isUnaffected(name: []const u8, prefixes: []const []const u8) bool {
+    for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, name, prefix)) return true;
+    }
+    return false;
 }
 
 fn hashTestName(name: []const u8) u64 {
@@ -105,6 +139,13 @@ pub fn main(init: std.process.Init.Minimal) void {
     const shard = readShardConfig(environ) catch |err|
         std.debug.panic("invalid {s}/{s}: {t}", .{ shard_count_env, shard_index_env, err });
     const test_fns = builtin.test_functions;
+    const unaffected: []const []const u8 = if (optionalEnvironment(environ, source_root_env)) |source_root|
+        if (optionalEnvironment(environ, skip_files_env)) |skip_files|
+            unaffectedPrefixes(std.heap.page_allocator, source_root, skip_files) catch @panic("OOM")
+        else
+            &.{}
+    else
+        &.{};
     const runner_io = std.Io.Threaded.global_single_threaded.io();
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), runner_io, &stdout_buffer);
@@ -142,6 +183,16 @@ pub fn main(init: std.process.Init.Minimal) void {
         if (shardForTest(test_fn.name, shard.count) != shard.index) continue;
         selected_index = std.math.add(usize, selected_index, 1) catch
             @panic("selected test index overflow");
+
+        if (isUnaffected(test_fn.name, unaffected)) {
+            skipped = std.math.add(usize, skipped, 1) catch
+                @panic("skipped test count overflow");
+            stdout.print(
+                "test_time_ms=0.000 status=skip reason=unaffected shard={}/{} shard_index={}/{} global_index={}/{} name=\"{s}\"\n",
+                .{ shard.index, shard.count, selected_index, selected_total, global_index + 1, test_fns.len, test_fn.name },
+            ) catch @panic("failed to write skipped test result");
+            continue;
+        }
 
         std.testing.allocator_instance = .{};
         std.testing.io_instance = .init(std.testing.allocator, .{
@@ -212,6 +263,21 @@ pub fn main(init: std.process.Init.Minimal) void {
     stdout.flush() catch @panic("failed to flush test shard summary");
     if (recording) test_ids.close(runner_io);
     if (failed != 0 or leaked != 0) std.process.exit(1);
+}
+
+test "a skipped file names only its own tests under its own suite root" {
+    const allocator = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const prefixes = try unaffectedPrefixes(arena, "tests/", "tests/component/a_test.zig,apps/cli/tests/component/b_test.zig,tests/component/,tests/x.py");
+    try std.testing.expectEqual(@as(usize, 1), prefixes.len);
+    try std.testing.expectEqualStrings("component.a_test.", prefixes[0]);
+    try std.testing.expect(isUnaffected("component.a_test.test.runs", prefixes));
+    try std.testing.expect(isUnaffected("component.a_test.Fixture.test.nested", prefixes));
+    try std.testing.expect(!isUnaffected("component.a_test_more.test.other file", prefixes));
+    try std.testing.expect(!isUnaffected("component.b_test.test.other suite", prefixes));
+    try std.testing.expectEqual(@as(usize, 0), (try unaffectedPrefixes(arena, "tests/", "")).len);
 }
 
 test "stable FNV partition does not drift" {

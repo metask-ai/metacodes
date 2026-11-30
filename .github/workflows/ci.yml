@@ -134,6 +134,7 @@ jobs:
       replay: ${{ steps.decide.outputs.replay }}
       packages: ${{ steps.decide.outputs.packages }}
       package_tests: ${{ steps.decide.outputs.package_tests }}
+      skip_tests: ${{ steps.decide.outputs.skip_tests }}
       script_tests: ${{ steps.decide.outputs.script_tests }}
       complete: ${{ steps.decide.outputs.complete }}
     steps:
@@ -258,6 +259,7 @@ jobs:
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
+      METACODES_TEST_SKIP_FILES: ${{ needs.scope.outputs.skip_tests }}
       SCRIPT_TESTS: ${{ needs.scope.outputs.script_tests }}
       COMPLETE: ${{ needs.scope.outputs.complete }}
       SCOPE_REPLAY: ${{ needs.scope.outputs.replay }}
@@ -805,7 +807,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_release_fast_path -v
       - name: Change scope unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
-        run: python3 -m unittest scripts.tests.test_ci_scope -v
+        run: python3 -m unittest scripts.tests.test_ci_scope scripts.tests.test_zig_closure -v
       - name: Change scope replay
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SCOPE_REPLAY == 'true'
         run: python3 scripts/ci_scope.py replay --max-count 100 --ref HEAD^1 --rules HEAD --fail-on-error
@@ -893,6 +895,7 @@ jobs:
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
+      METACODES_TEST_SKIP_FILES: ${{ needs.scope.outputs.skip_tests }}
       SCRIPT_TESTS: ${{ needs.scope.outputs.script_tests }}
       COMPLETE: ${{ needs.scope.outputs.complete }}
       # Two per core, as on Linux, would overlap more LLVM builds than the
@@ -937,6 +940,7 @@ jobs:
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
+      METACODES_TEST_SKIP_FILES: ${{ needs.scope.outputs.skip_tests }}
       SCRIPT_TESTS: ${{ needs.scope.outputs.script_tests }}
       COMPLETE: ${{ needs.scope.outputs.complete }}
       # .github/runner-pools.json, sized to the runner.
@@ -1211,6 +1215,7 @@ jobs:
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
+      METACODES_TEST_SKIP_FILES: ${{ needs.scope.outputs.skip_tests }}
       # As in `gates-linux`.
       ZIG_BUILD_JOBS: "8"
     steps: &windows-gates-steps
@@ -1505,6 +1510,7 @@ jobs:
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
+      METACODES_TEST_SKIP_FILES: ${{ needs.scope.outputs.skip_tests }}
       # .github/runner-pools.json, sized to the runner.
       ZIG_BUILD_JOBS: ${{ needs.runner-plan.outputs.windows_zig_build_jobs }}
     steps: *windows-gates-steps

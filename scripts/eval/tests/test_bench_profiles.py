@@ -217,6 +217,10 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(sorted(j['name'] for j in scoped['jobs']), sorted(i['run'] for i in record['items']))
         self.assertEqual(scoped['summary']['trials'], 2)
         self.assertEqual(scoped['profiles'][0]['id'], created['id'])
+        label = 'v' + created['metacodes']['label']
+        self.assertEqual(view['profile_version_label'], label)
+        self.assertEqual(scoped['profiles'][0]['profile_version_label'], label)
+        self.assertEqual(self.client.request('api/job?name=' + first['name'])['profile_version_label'], label)
         # The store holds the profile record.
         store = self.client.request('api/store')
         self.assertEqual(store['counts']['profiles'], 1)
@@ -701,6 +705,33 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual((runs[last]['concurrency'], runs[last]['auto_concurrency']), (6, True))
         self.assertEqual((self.manager.records / (last + '.concurrency')).read_text(), 'auto 6')
         self.assertFalse(runs[record['items'][0]['run']]['auto_concurrency'])
+
+    def test_auto_concurrency_is_resolved_per_dataset_in_the_api_and_launch(self):
+        self.manager.profiles.stop()
+        self.manager.profiles._thread.join()
+        created = self.client.request('api/profiles/run', self.request())
+        record = self.manager.profiles.get(created['id'])
+        record['items'][1].update(suites.label('workbuddy-code'))
+        self.manager.profiles.save(record)
+        self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 6, 'auto': True})
+        view = self.client.request('api/profile?id=' + created['id'])
+        self.assertEqual([item['auto_concurrency'] for item in view['items']], [True, False])
+        self.assertTrue(view['auto_concurrency'])
+        catalog = self.manager.catalog()
+        for suite in catalog['suites']:
+            for executor in suite['executors'].values():
+                executor['reasons'] = []
+        with patch.object(self.manager, 'catalog', return_value=catalog), \
+                patch.object(self.manager, 'node_tasks', return_value=['fix-git']), \
+                patch.object(suites, 'validate_tasks', return_value=['fix-git']):
+            for item in view['items']:
+                launched = self.manager.launch({'suite': item['suite'], 'model': 'tokenjoy/test-model',
+                                                'tasks': ['fix-git'], 'concurrency': 6, 'auto_concurrency': True},
+                                               dry_run=True)
+                self.assertEqual(launched['auto_concurrency'], item['auto_concurrency'])
+        stored = self.manager.profiles.get(created['id'])
+        self.assertTrue(all('auto_concurrency' not in item and 'auto_concurrency' not in item['request']
+                            for item in stored['items']))
 
     def test_saving_concurrency_leaves_active_workbuddy_at_its_starting_value(self):
         self.manager.profiles.stop()
@@ -1734,6 +1765,7 @@ class ProfileTest(unittest.TestCase):
             record = self.wait_profile(created['id'])
         self.assertEqual(created['id'], profiles.harness_profile_id(HARNESS))
         self.assertEqual(created['harness'], {**HARNESS, 'label': 'Claude Code 2.1.187'})
+        self.assertEqual(created['profile_version_label'], 'Claude Code 2.1.187')
         self.assertNotIn('metacodes', created)
         self.assertFalse((self.root / 'bundles' / 'frozen').exists())
         self.assertEqual([i['status'] for i in record['items']], ['finished'])
@@ -1752,6 +1784,7 @@ class ProfileTest(unittest.TestCase):
         self.assertTrue(harbor_env['TOKENJOY_API_KEY'].startswith('mcb-'))
         job = self.client.request('api/job?name=' + run['name'])
         self.assertEqual((job['profile_version'], job['profile_harness']), ('Claude Code 2.1.187', 'claude-code'))
+        self.assertEqual(job['profile_version_label'], 'Claude Code 2.1.187')
         self.assertEqual(job['harness']['label'], 'Claude Code 2.1.187')
         again = self.client.request('api/profiles/run', {'profile': created['id'], 'model': 'tokenjoy/test-model',
                                                          'items': [{'suite': 'terminal-bench-2.0', 'tasks': ['fix-git']}]})

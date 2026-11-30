@@ -1561,7 +1561,12 @@ the number of trials running, or 1 at the start of a run. A host without
 `[并发] 自动并发 a → b`. The current value goes to `<file>.live`, and the
 node's heartbeats carry it (`concurrency`). The run page shows it as
 `并发 自动 n（上限 m，CPU x% 内存 y%）`. WorkBuddy runs keep a fixed
-concurrency. A node from before this change reads the control line as a
+concurrency. Profile responses include each item's effective `auto_concurrency`,
+using the same dataset rule as launch, so WorkBuddy rows show fixed concurrency
+even when the profile enables auto. Profiles and their jobs also expose
+`profile_version_label`: `v0.14.0` for metacodes, or a complete harness label
+such as `Claude Code 2.1.187`. The viewer displays this field directly.
+A node from before this change reads the control line as a
 fixed value.
 
 A rerun replaces the earlier result by default: per suite, model and task the profile
