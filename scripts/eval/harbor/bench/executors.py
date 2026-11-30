@@ -48,6 +48,7 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, Collection, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
 
+from scripts.eval.harbor import live_concurrency
 from scripts.eval.harbor.bench import task_files
 
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
@@ -1330,6 +1331,7 @@ class RemoteRun:
         self.stderr_relay = None
         self.stderr_tail = ""
         self.concurrency = None
+        self.live_concurrency = None
 
     @property
     def tunnel_port(self) -> Optional[int]:
@@ -1451,6 +1453,7 @@ class RemoteRun:
             # The driver appends the judge's `--ve` once its relay listens.
             relay["judge"] = self.spec["judge"]
         return {"schema_version": 1, "name": self.spec["name"], "argv": command(remote),
+                "concurrency": self.spec["concurrency"], "auto_concurrency": self.spec.get("auto_concurrency") is True,
                 "key_env": self.spec["key_env"], "harness": self.spec.get("harness"), "relay": relay, "detach_grace": self.reconnect_window,
                 "egress": self.egress_spec(), "ghcr_mirror": self.executor.ghcr_mirror}
 
@@ -1660,6 +1663,8 @@ class RemoteRun:
                 if event.get("event") == "handoff":
                     self.handed_over = process
                     continue
+                if event.get("event") == "heartbeat" and isinstance(event.get("concurrency"), dict):
+                    self.live_concurrency = event["concurrency"]
                 self.events.append(event)
                 self.last_event = time.monotonic()
                 if self.lost_at is not None and process is self.process:
@@ -1675,10 +1680,10 @@ class RemoteRun:
         except (BrokenPipeError, OSError, ValueError):
             pass
 
-    def set_concurrency(self, value: int) -> None:
+    def set_concurrency(self, value: live_concurrency.Setting) -> None:
         try:
             with self.stdin_lock:
-                self.process.stdin.write((json.dumps({"concurrency": value}) + "\n").encode())
+                self.process.stdin.write((json.dumps({"concurrency": value.limit, "auto": value.auto}) + "\n").encode())
                 self.process.stdin.flush()
             self.concurrency = value
         except (BrokenPipeError, OSError, ValueError):

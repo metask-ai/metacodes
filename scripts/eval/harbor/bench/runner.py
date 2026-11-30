@@ -738,9 +738,11 @@ class RunManager:
         revision — is refused, so one queued run never records an upstream
         other than the one it was checked against. `harness` runs another
         harness (Claude Code, Codex) at a fixed version instead of a bundle."""
-        allowed = {"model", "tasks", "attempts", "concurrency", "dataset", "suite", "executor", "features", "max_tokens"}
+        allowed = {"model", "tasks", "attempts", "concurrency", "auto_concurrency", "dataset", "suite", "executor",
+                   "features", "max_tokens"}
         if not isinstance(request, dict) or set(request) - allowed:
-            raise ValueError("只接受 model、suite、tasks、attempts、concurrency、dataset、executor、features、max_tokens")
+            raise ValueError("只接受 model、suite、tasks、attempts、concurrency、auto_concurrency、dataset、executor、"
+                             "features、max_tokens")
         # `dataset` is the original API's only choice, kept for older clients.
         if "dataset" in request and request["dataset"] != DATASET:
             raise ValueError("dataset 只接受 " + DATASET + "；其他评测集请用 suite")
@@ -835,6 +837,10 @@ class RunManager:
         for name, value, limit in (("attempts", attempts, 5), ("concurrency", concurrency, suite.max_concurrency)):
             if type(value) is not int or value < 1 or (limit is not None and value > limit):
                 raise ValueError(f"{name} 必须是 1–{limit} 的整数" if limit is not None else f"{name} 必须是正整数")
+        auto_concurrency = request.get("auto_concurrency", False)
+        if type(auto_concurrency) is not bool:
+            raise ValueError("auto_concurrency 必须是 true 或 false")
+        auto_concurrency = auto_concurrency and suite.runner != suites.WORKBUDDY
         max_tokens = request.get("max_tokens")
         if max_tokens is not None and (type(max_tokens) is not int or not 1024 <= max_tokens <= MAX_OUTPUT_TOKENS):
             raise ValueError(f"max_tokens 必须是 1024–{MAX_OUTPUT_TOKENS} 的整数")
@@ -842,7 +848,8 @@ class RunManager:
             problem = None if harness else self.run_bundle(settings(self.config_path), frozen, bundle)[1]
             if problem:
                 raise ValueError(problem)
-            return {"suite": suite.id, "tasks": tasks, "attempts": attempts, "concurrency": concurrency, "route": route,
+            return {"suite": suite.id, "tasks": tasks, "attempts": attempts, "concurrency": concurrency,
+                    "auto_concurrency": auto_concurrency, "route": route,
                     "executor": state["name"], "features": features, "max_tokens": max_tokens}
         from scripts.eval.harbor.bench import prices
         model_price = None if suite.runner == suites.WORKBUDDY or \
@@ -873,7 +880,7 @@ class RunManager:
             record = {"name": name, "status": "queued", "created_at": now(), "model": model,
                       **suites.label(suite.id), "runner": suite.runner, "executor": executor.name,
                       "tasks": tasks, "attempts": attempts, "concurrency": concurrency,
-                      "url": "/#/run/" + name, "exit_code": None, "error": None}
+                      "auto_concurrency": auto_concurrency, "url": "/#/run/" + name, "exit_code": None, "error": None}
             if executor.kind == "ssh":
                 record["result_owner"] = executor.name
             if max_tokens is not None:
@@ -913,6 +920,7 @@ class RunManager:
                 if problem:
                     raise ValueError(problem)
             self.records.mkdir(parents=True, exist_ok=True)
+            live_concurrency.write(self.records / (name + ".concurrency"), concurrency, auto_concurrency)
             atomic_json(self.records / (name + ".json"), record)
             config = provider_config(cfg) if mode == "provider" and not imported else None
             if config and not cfg.get("provider_config"):
@@ -987,7 +995,7 @@ class RunManager:
                 raise ValueError("无法启动执行进程")
             return record
 
-    def set_concurrency(self, name, concurrency):
+    def set_concurrency(self, name, concurrency, auto=False):
         record = next((r for r in self.runs() if r["name"] == name), None)
         if record is None or record["status"] not in ACTIVE:
             raise ValueError("运行不存在或已结束")
@@ -995,8 +1003,8 @@ class RunManager:
             raise ValueError("运行正在停止，不能调整并发")
         if record.get("runner") == suites.WORKBUDDY:
             raise ValueError("WorkBuddy 评测运行中不能调整并发")
-        live_concurrency.write(self.records / (name + ".concurrency"), concurrency)
-        return {"name": name, "concurrency": concurrency}
+        live_concurrency.write(self.records / (name + ".concurrency"), concurrency, auto)
+        return {"name": name, "concurrency": concurrency, "auto_concurrency": auto}
 
     def cancel(self, name):
         if not isinstance(name, str) or not data.NAME.fullmatch(name):

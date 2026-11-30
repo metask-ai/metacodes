@@ -57,8 +57,8 @@ pub const Suspended = struct {
     /// order: what ran beside the suspended call, and, for a call that never
     /// ran (denied, deferred), a result that says so.
     completed: []const Result = &.{},
-    /// The suspended Run's own settings, which the Run that resumes it keeps.
     run_config: ?RunConfig = null,
+    /// The suspended Run's own settings, which the Run that resumes it keeps.
     trace_id: ?[]const u8 = null,
     max_turns: u32,
     stream_retry_budget: u8 = 0,

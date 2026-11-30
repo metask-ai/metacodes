@@ -192,9 +192,16 @@ def stamp_credential(record, source):
         record["credential"] = {"container": "placeholder", **source.status()}
 
 
-def adjusted_concurrency(spec_path, record):
-    record["concurrency"] = live_concurrency.read(spec_path.with_suffix(".concurrency"), record["concurrency"])
-    return record["concurrency"]
+def adjusted_concurrency(spec_path, record, live):
+    setting = live_concurrency.read_setting(spec_path.with_suffix(".concurrency"),
+                                            live_concurrency.Setting(record["concurrency"],
+                                                                     record.get("auto_concurrency") is True))
+    record["concurrency"], record["auto_concurrency"] = setting
+    if setting.auto and live is not None:
+        record["live_concurrency"] = live
+    else:
+        record.pop("live_concurrency", None)
+    return setting
 
 
 def supervise_remote(remote, spec, env, spec_path, record_path, record, source=None):
@@ -247,7 +254,7 @@ def supervise_remote(remote, spec, env, spec_path, record_path, record, source=N
             remote.log("远程执行机器心跳超时，断开重连")
             remote.drop()
         if spec.get("runner") != "workbuddy" and cancelled_at is None:
-            wanted = adjusted_concurrency(spec_path, record)
+            wanted = adjusted_concurrency(spec_path, record, remote.live_concurrency)
             if remote.concurrency != wanted:
                 remote.set_concurrency(wanted)
         if now_s - last_write > 2:
@@ -394,7 +401,8 @@ def main(argv=None):
                     else:
                         signal_group(process, signal.SIGKILL)
                 if time.monotonic() - last_write > 2:
-                    adjusted_concurrency(spec_path, record)
+                    adjusted_concurrency(spec_path, record,
+                                         live_concurrency.read_live(spec_path.with_suffix(".concurrency")))
                     stamp_credential(record, source)
                     atomic_json(record_path, record)
                     last_write = time.monotonic()

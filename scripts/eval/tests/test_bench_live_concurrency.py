@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.eval.harbor import live_concurrency, trial_lifecycle
-from scripts.eval.harbor.bench import data, images, remote
+from scripts.eval.harbor.bench import data, executors, images, remote
 from scripts.eval.tests.posix_only import POSIX, requires_posix_exec
 from scripts.eval.tests.test_bench_images import FAKE_DOCKER, write_task
 
@@ -89,6 +89,104 @@ class LiveLimitTest(unittest.TestCase):
             self.assertEqual(live_concurrency.read(self.path, 3), 3)
         live_concurrency.write(self.path, 64)
         self.assertEqual(live_concurrency.read(self.path, 3), 64)
+
+
+class FakeLoad:
+    samples = []
+
+    def __init__(self):
+        self.measurable = FakeLoad.measurable
+
+    def sample(self):
+        return FakeLoad.samples.pop(0)
+
+
+class AutoLimitTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "run.concurrency"
+        for name, value in (("POLL_SECONDS", 0.0), ("SAMPLE_SECONDS", 0.0)):
+            patcher = patch.object(live_concurrency, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        FakeLoad.measurable = True
+        self.running = 0
+        self.logged = []
+
+    def limit(self):
+        return live_concurrency.LiveLimit(self.path, 2, running=lambda: self.running, load=FakeLoad,
+                                          log=self.logged.append)
+
+    def test_the_setting_carries_the_mode_and_its_ceiling(self):
+        live_concurrency.write(self.path, 8, auto=True)
+        self.assertEqual(self.path.read_text(), "auto 8")
+        self.assertEqual(live_concurrency.read_setting(self.path, None), live_concurrency.Setting(8, True))
+        self.assertEqual(live_concurrency.read(self.path, 3), 8)
+        for text in ("auto", "auto 0", "auto x", "auto 2 3", "manual 2"):
+            self.path.write_text(text)
+            self.assertEqual(live_concurrency.read_setting(self.path, live_concurrency.Setting(3, False)),
+                             live_concurrency.Setting(3, False))
+
+    def test_next_limit_follows_the_load_toward_its_target(self):
+        usage = live_concurrency.Usage
+        self.assertEqual(live_concurrency.next_limit(8, 16, 8, usage(0.4, 0.3)), 10)
+        self.assertEqual(live_concurrency.next_limit(8, 16, 5, usage(0.4, 0.3)), 8)
+        self.assertEqual(live_concurrency.next_limit(8, 16, 8, usage(0.0, 0.0)), 10)
+        self.assertEqual(live_concurrency.next_limit(15, 16, 15, usage(0.1, 0.1)), 16)
+        self.assertEqual(live_concurrency.next_limit(8, 16, 8, usage(0.78, 0.2)), 8)
+        self.assertEqual(live_concurrency.next_limit(2, 16, 2, usage(0.6, 0.2)), 3)
+        self.assertEqual(live_concurrency.next_limit(1, 8, 1, usage(0.1, 0.5)), 2)
+        self.assertEqual(live_concurrency.next_limit(8, 16, 8, usage(0.3, 0.96)), 6)
+        self.assertEqual(live_concurrency.next_limit(8, 16, 10, usage(1.0, 0.5)), 8)
+        self.assertEqual(live_concurrency.next_limit(4, 16, 0, usage(1.0, 0.5)), 1)
+
+    def test_a_loaded_baseline_still_lets_an_idle_queue_reach_its_ceiling(self):
+        limit, steps = 1, 0
+        while limit < 8 and steps < 20:
+            limit = live_concurrency.next_limit(limit, 8, limit, live_concurrency.Usage(0.1, 0.5))
+            steps += 1
+        self.assertEqual(limit, 8)
+
+    def test_auto_starts_from_the_running_trials_and_adjusts_with_each_sample(self):
+        live_concurrency.write(self.path, 6)
+        limit = self.limit()
+        self.running = 3
+        self.assertEqual(limit.current(), 6)
+        live_concurrency.write(self.path, 6, auto=True)
+        self.assertEqual(limit.current(), 3)
+        self.assertEqual(live_concurrency.read_live(self.path)["limit"], 3)
+        FakeLoad.samples = [live_concurrency.Usage(0.2, 0.3), live_concurrency.Usage(0.2, 0.3),
+                            live_concurrency.Usage(1.0, 0.5)]
+        self.assertEqual(limit.current(), 4)
+        self.running = 4
+        self.assertEqual(limit.current(), 5)
+        self.assertEqual(live_concurrency.read_live(self.path),
+                         {"limit": 5, "ceiling": 6, "cpu_percent": 20.0, "memory_percent": 30.0})
+        self.running = 5
+        self.assertEqual(limit.current(), 4)
+        self.assertIn("自动并发 5 → 4", self.logged[-1])
+        live_concurrency.write(self.path, 2, auto=True)
+        FakeLoad.samples = [live_concurrency.Usage(0.2, 0.3)]
+        self.assertEqual(limit.current(), 2)
+        live_concurrency.write(self.path, 7)
+        self.assertEqual(limit.current(), 7)
+
+    def test_a_host_without_load_readings_runs_at_the_ceiling(self):
+        FakeLoad.measurable = False
+        live_concurrency.write(self.path, 5, auto=True)
+        self.assertEqual(self.limit().current(), 5)
+        self.assertIn("读不到", self.logged[0])
+
+    def test_host_load_reads_cpu_and_memory_from_proc(self):
+        proc = Path(self.tmp.name) / "proc"
+        proc.mkdir()
+        (proc / "stat").write_text("cpu 100 0 0 900 0 0 0 0\n")
+        (proc / "meminfo").write_text("MemTotal: 1000 kB\nMemAvailable: 250 kB\n")
+        load = live_concurrency.HostLoad(str(proc))
+        (proc / "stat").write_text("cpu 160 0 0 940 0 0 0 0\n")
+        self.assertEqual(load.sample(), live_concurrency.Usage(0.6, 0.75))
+        self.assertFalse(live_concurrency.HostLoad(str(proc / "missing")).measurable)
 
 
 class RecordingQueue:
@@ -607,7 +705,8 @@ class RemoteControlTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             limit = Path(tmp) / "concurrency"
             credential = Credential()
-            lines = b'{"concurrency": 3}\n{"concurrency": "9"}\n{"credential": "fresh"}\n'
+            lines = b'{"concurrency": 3}\n{"concurrency": "9"}\n{"concurrency": 4, "auto": true}\n' \
+                b'{"credential": "fresh"}\n'
             stdin = types.SimpleNamespace(buffer=io.BytesIO(lines))
             hung_up = threading.Event()
             with patch.object(sys, "stdin", stdin), contextlib.redirect_stdout(io.StringIO()):
@@ -617,8 +716,41 @@ class RemoteControlTest(unittest.TestCase):
                 deadline = time.monotonic() + 5
                 while not credential.values and time.monotonic() < deadline:
                     time.sleep(0.01)
-            self.assertEqual(limit.read_text(), "3")
+            self.assertEqual(limit.read_text(), "auto 4")
             self.assertEqual(credential.values, ["fresh"])
+
+
+class RemoteSessionTest(unittest.TestCase):
+    def session(self):
+        run = executors.RemoteRun.__new__(executors.RemoteRun)
+        run.stdin_lock = threading.Lock()
+        run.events, run.lost_at, run.handed_over, run.live_concurrency = [], None, None, None
+        return run
+
+    def test_the_node_spec_carries_the_setting_harbor_starts_with(self):
+        spec = {"name": "bench-x", "model": "m", "tasks": ["t"], "attempts": 1, "concurrency": 6,
+                "auto_concurrency": True, "key_env": "K", "dataset_args": ["-p", "x"], "jobs_dir": "j",
+                "executor": {"name": "e", "kind": "ssh", "host": "h", "user": "u"}}
+        run = executors.RemoteRun(spec)
+        run.bundle = "bundle"
+        shipped = run.remote_spec()
+        self.assertEqual((shipped["concurrency"], shipped["auto_concurrency"]), (6, True))
+        run = executors.RemoteRun({**spec, "auto_concurrency": None})
+        run.bundle = "bundle"
+        self.assertFalse(run.remote_spec()["auto_concurrency"])
+
+    def test_the_setting_goes_out_and_the_auto_value_comes_back_on_heartbeats(self):
+        run = self.session()
+        run.process = types.SimpleNamespace(stdin=io.BytesIO())
+        run.set_concurrency(live_concurrency.Setting(6, True))
+        self.assertEqual(json.loads(run.process.stdin.getvalue()), {"concurrency": 6, "auto": True})
+        self.assertEqual(run.concurrency, live_concurrency.Setting(6, True))
+        live = {"limit": 3, "ceiling": 6, "cpu_percent": 91.0, "memory_percent": 40.0}
+        process = types.SimpleNamespace(stdout=[json.dumps({"event": "heartbeat", "concurrency": live}).encode(),
+                                                json.dumps({"event": "heartbeat"}).encode()])
+        run.process = process
+        run.read_events(process)
+        self.assertEqual(run.live_concurrency, live)
 
 
 if __name__ == "__main__":

@@ -1543,6 +1543,26 @@ that the new value was saved and shows the concurrency WorkBuddy is still using.
 If an active run cannot be updated, the page reports the failure and the
 saved value still applies to the queue.
 
+With 按负载自动调整 (`"auto": true` in the same request) the concurrency is
+an upper limit, and the trial queue sets the number of trials it starts
+from the load of the machine Harbor runs on. The file then reads
+`auto <limit>`, and the control line carries `"auto": true`. Every 30
+seconds the queue reads CPU busy time and used memory (`/proc/stat`,
+`/proc/meminfo`) and takes the higher of the two as the load, with a
+target of 80%. Above 88% it lowers the limit to about
+`running × 80% / load`. Trials already running finish; the queue only starts
+fewer. Below 72%, while every slot is taken, it raises the limit by a
+quarter (at least 1), up to the same estimate rounded up (so a host whose
+memory is already half used still grows one trial at a time) and the upper
+limit. Between those two points the limit stays. Turning auto on starts from
+the number of trials running, or 1 at the start of a run. A host without
+`/proc` runs at the upper limit. Each change goes to Harbor's log as
+`[并发] 自动并发 a → b`. The current value goes to `<file>.live`, and the
+node's heartbeats carry it (`concurrency`). The run page shows it as
+`并发 自动 n（上限 m，CPU x% 内存 y%）`. WorkBuddy runs keep a fixed
+concurrency. A node from before this change reads the control line as a
+fixed value.
+
 A rerun replaces the earlier result by default: per suite, model and task the profile
 counts only the attempts of the latest run that has them, and lists the
 replaced runs as the task's history. A run that stopped (cancelled,
@@ -1827,6 +1847,13 @@ The layout on the machine that owns the data is:
       verifier/                   # reward, test output, CTRF report
     workbuddy/<harbor run>/<trial>/  # WorkBuddy launches: trials of its own Harbor runs
 ```
+
+`agent/metacodes-session-id` holds the id of the metacodes session the
+trial ran (the name of its session directory in the trial's state dir).
+The trial page shows it with the job and trial names under "会话标识", with
+a button that copies all three, so a conversation about a failed trial can
+name exactly that run. Trials recorded before this file existed, and
+Teamwork trials, show "未记录".
 
 WorkBuddy trials under `workbuddy/<harbor run>/` are ingested as trials of
 the workbench job, with the same projection as top-level trials (request

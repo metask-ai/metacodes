@@ -955,10 +955,10 @@ class Workbench:
         tasks = self._unfinished_tasks(item) if action == "resume" else list(item.get("tasks") or [])
         return self.profiles.requeue_item(profile, index, tasks, resume=action == "resume")
 
-    def set_profile_concurrency(self, profile, concurrency) -> Dict[str, Any]:
+    def set_profile_concurrency(self, profile, concurrency, auto=False) -> Dict[str, Any]:
         if not self.manager:
             raise ValueError(READ_ONLY)
-        return self.profiles.set_concurrency(profile, concurrency)
+        return self.profiles.set_concurrency(profile, concurrency, auto)
 
     def set_profile_auto_rerun(self, profile, enabled) -> Dict[str, Any]:
         if not self.manager:
