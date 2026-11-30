@@ -573,6 +573,19 @@ def stalled_account_fixture(root):
     return state, http, (armed, entered, release)
 
 
+class ProfileVersionLabelTest(unittest.TestCase):
+    def test_lookup_uses_the_public_version_label_for_profiles_and_jobs(self):
+        from scripts.eval.harbor.bench.workbench import _profile_lookup
+        for version, expected in (({'metacodes': {'label': '0.14.0'}}, 'v0.14.0'),
+                                  ({'harness': {'name': 'claude-code', 'version': '2.1.187'}}, 'Claude Code 2.1.187')):
+            with self.subTest(version=version):
+                record = {'id': 'profile-test', **version,
+                          'items': [{'suite': 'terminal-bench-2.1', 'run': 'bench-test'}]}
+                by_id, by_job = _profile_lookup([record])
+                self.assertEqual(by_id['profile-test']['profile_version_label'], expected)
+                self.assertEqual(by_job['bench-test']['profile_version_label'], expected)
+
+
 @unittest.skipUnless(POSIX, 'fake executable and worker signal test are POSIX')
 class WorkbenchTest(unittest.TestCase):
     def setUp(self):

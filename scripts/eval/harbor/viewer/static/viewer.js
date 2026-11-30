@@ -873,7 +873,7 @@ async function renderProfile(id) {
   }
   state.live = profileActive(b);
   $('#title').textContent = profileName(b);
-  crumbs([{ text: 'Profiles', href: '#/' }, { text: (b.harness ? b.harness.label : 'MetaCodes ' + (b.metacodes?.label || '—')) + (b.features?.length ? ' · ' + b.features.join(', ') : '') }]);
+  crumbs([{ text: 'Profiles', href: '#/' }, { text: (versionLabel(b) || '—') + (b.features?.length ? ' · ' + b.features.join(', ') : '') }]);
   const s = b.summary;
 
   const suitesPresent = [...new Map(b.tasks.map((t) => [t.suite, t.suite_name || t.suite]))];
@@ -1032,7 +1032,7 @@ async function renderProfile(id) {
           h('td', {}, href ? link(href, item.suite_name || item.suite) : h('span', { text: item.suite_name || item.suite }),
             pinned ? h('span', { class: 'tag pos', style: 'margin-left:6px', text: '权威' }) : null,
             h('span', { class: 'sub', text: [item.category_name, `${(item.tasks || []).length} 道题`,
-              item.concurrency ? concurrencyText(item.concurrency, b.auto_concurrency && ['pending', 'running'].includes(item.status)) : null,
+              item.concurrency ? concurrencyText(item.concurrency, item.auto_concurrency && ['pending', 'running'].includes(item.status)) : null,
               item.resume_tasks_count && ['pending', 'running'].includes(item.status) ? `继续剩余 ${item.resume_tasks_count} 道题` : null,
               item.auto_rerun ? `自动重跑无效的题 第 ${item.auto_rerun} 轮` : null,
               skippedFeatures(b, item).length ? `本次未开启 ${skippedFeatures(b, item).join(', ')}` : null].filter(Boolean).join(' · ') })),
@@ -2193,7 +2193,7 @@ async function renderTraceCompare(left, right) {
 const VALID_STATUSES = ['pass', 'partial', 'fail', 'timeout'];
 function jobTitle(j) { return j.profile_name || j.model || j.name; }
 function jobSub(j) {
-  return [j.profile_version ? (j.profile_harness ? j.profile_version : 'v' + j.profile_version) : null, j.profile_features?.length ? j.profile_features.join(', ') : null,
+  return [j.profile_version_label, j.profile_features?.length ? j.profile_features.join(', ') : null,
     j.profile_name ? j.model : null, j.name].filter(Boolean).join(' · ');
 }
 function deltaPct(curr, base) {
@@ -2453,7 +2453,7 @@ async function renderCompare(names, profileId) {
           h('span', { style: `color:${colors[i]};margin-right:5px`, text: '★' }),
           h('span', { text: titleOf(j) }),
           h('span', { class: 'sub mono', text: [
-            !sameProfile && j.profile_version ? (j.profile_harness ? j.profile_version : `v${j.profile_version}`) : null,
+            !sameProfile ? j.profile_version_label : null,
             modelsAcrossJobs.size > 1 ? j.model : null,
             j.authoritative ? '权威' : null,
             i === 0 ? '基准' : i === candIdx ? '候选' : `版本 ${i + 1}`,
@@ -2487,7 +2487,7 @@ function modelKey(m) { return String(m || '').toLowerCase().replace(/^.*\//, '')
 function boardModels(board) {
   return board.model_filter ? [...new Set(board.entries.map((e) => e.model))] : [];
 }
-function versionLabel(x) { return x.harness?.label || x.metacodes?.label; }
+function versionLabel(x) { return x.profile_version_label; }
 function ourEntryLabel(j) { return j.profile_name || `metacodes · ${j.model || j.name}`; }
 function ourEntryHref(j) { return j.profile ? profileHref({ id: j.profile }) : '#/job/' + encodeURIComponent(j.name); }
 function boardRows(board, model) {
@@ -2633,7 +2633,7 @@ function costScatter(rows, focus, lookOf, paretoOnly) {
     tip.hidden = !a;
     if (!a) return;
     tip.replaceChildren(h('b', { text: a.ours ? ourEntryLabel(a.ours) : a.harness }),
-      h('span', { text: [a.ours?.profile_version ? 'v' + a.ours.profile_version : null, a.model || '—'].filter(Boolean).join(' · ') }),
+      h('span', { text: [a.ours?.profile_version_label, a.model || '—'].filter(Boolean).join(' · ') }),
       h('span', { class: 'num', text: `${score(a.score)} · ${usd(a.cost_per_task_usd)}` }));
     tip.style.left = px(a) + '%';
     tip.style.bottom = py(a) + '%';
@@ -2800,7 +2800,7 @@ function boardPanel(board, suiteId, selectedSet, ourColorMap, onChange = render)
     h('td', { class: 'num rank', text: String(r.rank) }),
     h('td', {}, h('span', { class: 'harness' }, chk, harness && !r.ours ? null : glyph(lookOf(r)),
       r.ours ? h('span', {}, h('strong', { text: ourEntryLabel(r.ours) }),
-        r.ours.profile_version ? h('span', { class: 'tag mono', style: `margin-left:6px;border-color:${col}66;color:${col}`, text: 'v' + r.ours.profile_version }) : null,
+        r.ours.profile_version_label ? h('span', { class: 'tag mono', style: `margin-left:6px;border-color:${col}66;color:${col}`, text: r.ours.profile_version_label }) : null,
         r.ours.authoritative ? h('span', { class: 'tag pos', style: 'margin-left:6px', text: '权威' }) : null,
         r.ours.profile_features?.length ? h('span', { class: 'sub mono', text: r.ours.profile_features.join(', ') }) : null)
         : r.harness)),
@@ -2877,7 +2877,7 @@ async function renderLeaderboard(suiteId) {
                 onchange: (e) => { if (e.target.checked) selectedSet.add(j.name); else selectedSet.delete(j.name); redraw(); } }),
               h('span', { style: `color:${col}`, text: '★' }),
               h('span', { text: ourEntryLabel(j), title: ourEntryLabel(j) })),
-            j.profile_version ? h('span', { class: 'tag mono', text: 'v' + j.profile_version }) : null),
+            j.profile_version_label ? h('span', { class: 'tag mono', text: j.profile_version_label }) : null),
           h('div', { class: 'muted', style: 'font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', text: j.model || j.name }),
           h('div', { class: 'mp-nums' },
             h('strong', { style: `color:${col}`, text: score(sc) }),

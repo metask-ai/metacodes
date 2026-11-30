@@ -989,6 +989,17 @@ def dataset_concurrency(suite_id: str, concurrency: int) -> int:
     return suites.capped_concurrency(suites.resolved(suites.get(suite_id)), concurrency)
 
 
+def dataset_auto(suite_id: str, auto: bool) -> bool:
+    return auto is True and suites.resolved(suites.get(suite_id)).runner != suites.WORKBUDDY
+
+
+def version_label(record: Dict[str, Any]) -> Optional[str]:
+    if record.get("harness"):
+        return harness_view(record["harness"])["label"]
+    label = (record.get("metacodes") or {}).get("label")
+    return "v" + label if label else None
+
+
 def profile_concurrency(record: Dict[str, Any]) -> int:
     """The profile's concurrency; a profile from before it had one keeps
     its latest dataset's."""
@@ -1057,12 +1068,17 @@ def public(record: Dict[str, Any]) -> Dict[str, Any]:
     value["default_name"] = default_name(record)
     if value.get("harness"):
         value["harness"] = harness_view(value["harness"])
+    value["profile_version_label"] = version_label(value)
     value["concurrency"] = profile_concurrency(record)
     value["auto_concurrency"] = record.get("auto_concurrency") is True
     auth = authoritative_map(value)
     labels = submission_labels(value)
     value["authoritative"] = authoritative_dict(auth)
     for item in value.get("items") or []:
+        try:
+            item["auto_concurrency"] = dataset_auto(item["suite"], value["auto_concurrency"])
+        except ValueError:
+            item["auto_concurrency"] = False
         if item.get("status") == "pending":
             try:
                 item["concurrency"] = dataset_concurrency(item["suite"], value["concurrency"])

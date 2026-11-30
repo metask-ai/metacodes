@@ -281,6 +281,7 @@ def _profile_lookup(records):
             "profile": pub["id"],
             "profile_name": pub.get("name") or pub.get("default_name") or pub["id"],
             "profile_version": (pub.get("harness") or pub.get("metacodes") or {}).get("label"),
+            "profile_version_label": pub["profile_version_label"],
             "profile_harness": (pub.get("harness") or {}).get("name"),
             "profile_features": list(pub.get("features") or []),
         }

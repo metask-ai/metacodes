@@ -75,6 +75,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **Bench labels match the selected harness and dataset.** Profile, job,
+  leaderboard and model comparison views use the server's version label,
+  so Claude Code, Codex and Pi versions have no extra `v` prefix. A
+  WorkBuddy dataset shows fixed concurrency even when its profile enables
+  automatic concurrency for Harbor datasets.
+
 - AgentCore checks the local context limit before sampling even when there
   is no older history to compact or compaction would save too little. At
   or above the limit, the Run reports a `context_window` failure (#896).
