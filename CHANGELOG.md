@@ -30,6 +30,15 @@ status, compatibility boundaries, and entry points are defined by
   commands such as `rg -n foo src` run without a prompt and the Bash
   description asks for bash syntax. Without Git Bash nothing changes.
 
+- **The Bench platform moved to `bench/`.** Its runtime, page, store,
+  suites, harness adapters, tests and documentation were under
+  `scripts/eval/harbor`, `scripts/eval/tests` and `doc/`; they are now
+  `bench/harbor`, `bench/tests` and
+  [bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md), and Python entry
+  points are `python3 -m bench.harbor.<module>`. `metacodes bench`, its
+  state directory and stored results are unchanged. A node now loads its
+  agents from `bench.harbor`, so SSH executors need
+  `metacodes bench setup --executor <name>` (node protocol 12).
 - **Built-in tools keep the provider prompt cache for the whole session.**
   CodeMap, FindSymbol, BashOutput, KillShell, Monitor, the Cron tools,
   the Task tools and FormalAuditTask were deferred behind ToolSearch.
@@ -94,6 +103,17 @@ status, compatibility boundaries, and entry points are defined by
     as if it ran.
 
 ### Fixed
+
+- **Dragging the terminal window's edge back and forth no longer stacks
+  rules above the input box (#950).** In Terminal.app and tmux, every redraw
+  that came two or more columns after the last one raised the box two rows;
+  once it reached the top of the screen, its rules (in tmux, whole copies of
+  the box) were left in the scrollback. A resize now wakes the TUI at once,
+  even when the signal lands on another thread. The box, or the spinner and
+  box during a reply, is erased at the first resize of a drag and drawn
+  again once the size has not changed for 300 ms; streamed text keeps
+  flowing meanwhile. A single jump of two columns or more, such as
+  maximizing the window, still raises the box once.
 
 - Changes under `build/` now run the AgentCore Windows native gates.
   Changing `build/agentcore.zig` also selects TTY checks, whose native-target

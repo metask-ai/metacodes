@@ -76,7 +76,7 @@ pub fn add(b: *std.Build, inputs: Inputs) void {
         target.result.os.tag == @import("builtin").os.tag and
         target.result.cpu.arch == @import("builtin").cpu.arch;
     if (runtime_tests_can_execute_target) {
-        const bench_cli_smoke = b.addSystemCommand(&.{ eval_python_exe, "scripts/eval/bench_cli_smoke.py", "--binary" });
+        const bench_cli_smoke = b.addSystemCommand(&.{ eval_python_exe, "bench/bench_cli_smoke.py", "--binary" });
         bench_cli_smoke.addArtifactArg(exe);
         eval_test_step.dependOn(&bench_cli_smoke.step);
         product_runtime_step.dependOn(&bench_cli_smoke.step);

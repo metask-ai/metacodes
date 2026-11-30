@@ -76,6 +76,8 @@ pub const RenderRegion = struct {
     /// "按住"连发,又远小于人为"开→关→再开"的有意间隔 → 不误伤故意快速 toggle。见 noteCtrloAndShouldSuppressReopen。
     const OVERLAY_REOPEN_DEBOUNCE_MS: i64 = 120;
 
+    pub const resize_settle_ms: i64 = 300;
+
     fd: c_int,
     cols: u16 = 80,
     rows: u16 = 24,
@@ -167,6 +169,8 @@ pub const RenderRegion = struct {
     /// Component tests run the region on fd -1, which has no size, so this is
     /// how they resize it. Null in the product.
     size_override: ?term.TermSize = null,
+    resize_settles_at: ?i64 = null,
+    clock_ms: *const fn () i64 = util_time.nowMs,
     teamwork_board: ?*teamwork_progress.Board = null,
     teamwork_revision: u64 = 0,
 
@@ -452,15 +456,18 @@ pub const RenderRegion = struct {
 
     /// 画一帧——生成期所有写终端的绘制都经这里,也是合并窗口的 flush:攒下的 scrollback 文本
     /// (+ extra)写出(擦区 → 封口 → 文本 → 续接点),再按需重画区;一次 flush,区在屏时包成一个
-    /// DEC 2026 同步帧。`.as_needed`:区原本在屏或被请求重画就重画;`.hidden`:只写文本,区擦掉
-    /// 不重画(马上要收起区的边界:leaveGenerating、独占 overlay)。任一帧都满足待画请求。须已持锁。
+    /// DEC 2026 同步帧。`.as_needed`:区原本在屏或被请求重画就重画,终端宽度还没停稳时只擦不画、
+    /// 留到停稳后的那一帧;`.hidden`:只写文本,区擦掉不重画(马上要收起区的边界:leaveGenerating、
+    /// 独占 overlay)。任一帧都满足待画请求。须已持锁。
     fn paintLocked(self: *RenderRegion, region: enum { as_needed, hidden }, extra: []const u8) void {
         self.observeResize();
-        const draw = region == .as_needed and (self.region_dirty or self.region_drawn) and
+        const wanted = region == .as_needed and (self.region_dirty or self.region_drawn) and
             self.gen_app != null and self.inGeneration();
-        self.region_dirty = false;
+        const draw = wanted and !self.resizeSettling();
+        const held_off = wanted and !draw;
+        self.region_dirty = held_off;
         const text = self.pending_scroll.items;
-        if (text.len == 0 and extra.len == 0 and !draw) {
+        if (text.len == 0 and extra.len == 0 and !draw and !(held_off and self.region_drawn)) {
             // 没有可画的(区不在、也没有文本):请求作废,但这不算一帧,不推后下一个窗口。
             if (self.merge) |*m| m.sched.cancel();
             return;
@@ -738,6 +745,44 @@ pub const RenderRegion = struct {
         return false;
     }
 
+    fn observeSize(self: *RenderRegion) bool {
+        const cols = self.cols;
+        if (!self.measureSize()) return false;
+        if (self.resize_settles_at != null or self.cols != cols) self.resize_settles_at = self.clock_ms() + resize_settle_ms;
+        return true;
+    }
+
+    fn resizeSettling(self: *RenderRegion) bool {
+        const settles_at = self.resize_settles_at orelse return false;
+        if (self.clock_ms() < settles_at) return true;
+        self.resize_settles_at = null;
+        return false;
+    }
+
+    pub fn takeResizeSettled(self: *RenderRegion) bool {
+        self.lock();
+        defer self.unlock();
+        const settles_at = self.resize_settles_at orelse return false;
+        if (self.clock_ms() < settles_at) return false;
+        self.resize_settles_at = null;
+        return true;
+    }
+
+    pub fn resizeWaitMs(self: *RenderRegion, idle_ms: i32) i32 {
+        self.lock();
+        defer self.unlock();
+        const settles_at = self.resize_settles_at orelse return idle_ms;
+        return @intCast(std.math.clamp(settles_at - self.clock_ms(), 0, idle_ms));
+    }
+
+    pub fn followResize(self: *RenderRegion) void {
+        self.lock();
+        defer self.unlock();
+        if (!self.inGeneration()) return;
+        self.observeResize();
+        if (self.region_drawn and self.resizeSettling()) self.paintLocked(.as_needed, "");
+    }
+
     /// Move from the cursor of the last frame to column 1 of the region's top
     /// row. Callers measure the terminal first: the climb counts the rows the
     /// last frame takes at the current width (reflow.zig).
@@ -753,7 +798,7 @@ pub const RenderRegion = struct {
     /// `pending_col` stale; discard that continuation and seal the old line
     /// after the fixed region has been erased.
     fn observeResize(self: *RenderRegion) void {
-        if (!self.measureSize() or !self.inGeneration()) return;
+        if (!self.observeSize() or !self.inGeneration()) return;
         self.invalidateContinuationForResize();
     }
 
@@ -964,7 +1009,8 @@ pub const RenderRegion = struct {
     }
 
     fn renderFrameInner(self: *RenderRegion, app: *const app_mod.App, content: []const u8, cursor: usize) void {
-        _ = self.measureSize();
+        _ = self.observeSize();
+        if (self.resizeSettling()) return self.clearInner();
         const w = &self.scratch.writer;
         const own_frame = !self.frame_active;
         if (own_frame) {
@@ -1902,7 +1948,7 @@ pub const RenderRegion = struct {
         w.writeAll(ansi.cursor.hide) catch {};
         // 回区顶:光标当前在区内第 anchor.rows_above 行(不一定最后一行)。相对上移,随滚屏有效。
         // 提交可能紧跟在 resize 之后、重画之前:先量尺寸,climb 才按终端现在的宽度数行。
-        _ = self.measureSize();
+        _ = self.observeSize();
         self.climbToTop(w) catch {};
         // 光标已在固定区顶行。一次 ED 0 清到屏底,不逐行用 \r\n/CUU 穿过屏幕底部;
         // Windows Console 在逐行移动时可能把旧顶线脱离固定区,进入后续 scrollback。
@@ -1942,9 +1988,10 @@ pub const RenderRegion = struct {
         self.scratch.writer.writeAll(ansi.sync.end) catch {};
         self.flushScratch();
         // The reset redrew the generating region with the current state, which
-        // is what a pending frame would have shown.
+        // is what a pending frame would have shown, unless a resize that has
+        // not settled held it off.
         if (self.inGeneration()) {
-            self.region_dirty = false;
+            self.region_dirty = !self.region_drawn;
             if (self.merge) |*m| m.sched.painted(m.now_ms());
         }
     }
@@ -1964,7 +2011,7 @@ pub const RenderRegion = struct {
         self.region_drawn_pending_nl = false;
         self.region_drawn_pending_col = 0;
         self.resize_seal_pending = false;
-        if (self.inGeneration()) {
+        if (self.inGeneration() and !self.resizeSettling()) {
             if (self.gen_app) |a| self.drawGenRegion(a);
         }
     }

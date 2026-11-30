@@ -78,6 +78,7 @@ ALLOWED_SINKS = {
     (Path("apps/cli/src/repl/tui/terminal_title.zig"), "writeAll"): "OSC 0 window title, and the title stack pushed at start and popped at exit",
     # Regular files, not the terminal.
     (Path("apps/cli/src/repl/history.zig"), "saveToFile"): "history file",
+    (Path("apps/cli/src/repl/tui/resize_wake.zig"), "onResize"): "one byte to the SIGWINCH wake pipe",
     (Path("apps/cli/src/repl/paste.zig"), "store"): "pasted-text file",
     (Path("apps/cli/src/repl/tui/config.zig"), "writeFile"): "TUI config file",
     (Path("apps/cli/src/repl/input.zig"), "externalEdit"): "the editor's temporary file",
