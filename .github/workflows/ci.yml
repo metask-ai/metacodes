@@ -1091,7 +1091,7 @@ jobs:
   # 30 minutes: about 16 minutes of cases on POSIX and 28 under ConPTY in
   # all, a third or an eighth of that per shard, plus a cold debug build.
   tty-linux:
-    name: TTY (Linux) / ${{ matrix.shard }} of ${{ strategy.job-total }}
+    name: "TTY (Linux) / ${{ matrix.shard }} of ${{ strategy.job-total }}${{ needs.release-fast-path.outputs.fast == 'true' && ' (skipped: release fast path)' || needs.scope.outputs.tty == 'false' && format(' (skipped: {0} scope)', needs.scope.outputs.scope) || '' }}"
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -1166,7 +1166,7 @@ jobs:
           key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-tty-run-${{ github.run_id }}-${{ github.run_attempt }}
 
   tty-windows:
-    name: TTY (Windows) / ${{ matrix.shard }} of ${{ strategy.job-total }}
+    name: "TTY (Windows) / ${{ matrix.shard }} of ${{ strategy.job-total }}${{ needs.release-fast-path.outputs.fast == 'true' && ' (skipped: release fast path)' || needs.scope.outputs.tty == 'false' && format(' (skipped: {0} scope)', needs.scope.outputs.scope) || '' }}"
     timeout-minutes: 30
     strategy:
       fail-fast: false
