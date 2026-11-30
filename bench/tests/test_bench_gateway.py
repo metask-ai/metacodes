@@ -10,7 +10,8 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from bench.harbor import command, gateway
 from bench.harbor.bench import executors, monitor, monitor_probe, setup, task_files
@@ -147,6 +148,27 @@ class GatewayScriptTest(unittest.TestCase):
         for bad in ("203.0.113.7:3129", "=x", "a b=x", "lan-c="):
             with self.subTest(value=bad), self.assertRaises(gateway.argparse.ArgumentTypeError):
                 gateway.peer(bad)
+
+    def test_gateway_reports_the_parent_domains_setup_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / "peers").mkdir()
+            (state / "peers/parent-domains").write_text("pypi.org\n.hf.co\n")
+            bundle = state / "system.pem"
+            bundle.write_text("ROOTS\n")
+            args = SimpleNamespace(state=tmp, cache=[], sibling=[], parent=("relay", "host:3129"),
+                                   log_port=3130, stats_port=3144, port=3128, address=None, serve_peers=None,
+                                   conf_dir=tmp, cache_mb=1024)
+            server = Mock()
+            with patch.object(gateway, "ensure_ca", return_value=CA), \
+                    patch.object(gateway, "LogReceiver"), patch.object(gateway.threading, "Thread"), \
+                    patch.object(gateway, "ThreadingHTTPServer", return_value=server), \
+                    patch.object(gateway, "SYSTEM_BUNDLE", bundle), \
+                    patch.object(gateway, "prepare", side_effect=RuntimeError("stop before squid")):
+                with self.assertRaisesRegex(RuntimeError, "stop before squid"):
+                    gateway.run(args)
+            self.assertEqual(server.peers["parent_domains"], ["pypi.org", ".hf.co"])
+            self.assertEqual(server.peers["parent"], "relay")
 
     def test_a_peer_gateway_refuses_to_start_without_the_files_setup_writes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -286,6 +308,58 @@ class GatewayOverlayTest(unittest.TestCase):
                 executors.parse({**base, "gateway": broken})
         with self.assertRaisesRegex(ValueError, "gateway 只能和 egress = direct 一起用"):
             executors.parse({**base, "gateway": True, "egress": "workbench"})
+
+
+class GatewayConsistencyTest(unittest.TestCase):
+    def topology(self):
+        return {"executors": [{"name": name, "kind": "ssh", "host": name, "gateway": peers}
+                              for name, peers in (("relay-4090", {"serve_port": 3129}),
+                                                  ("lan-b", {"parent": "relay-4090", "siblings": ["lan-c", "lan-d"]}),
+                                                  ("lan-c", {"parent": "relay-4090", "siblings": ["lan-b", "lan-d"]}),
+                                                  ("lan-d", {"parent": "relay-4090", "siblings": ["lan-b", "lan-c"]}))]}
+
+    def test_parent_cycles_are_rejected_and_shared_parents_and_siblings_are_allowed(self):
+        self.assertEqual(len(executors.configured(self.topology())[0]), 4)
+        for names in (("a", "b"), ("a", "b", "c")):
+            cfg = {"executors": [{"name": name, "kind": "ssh", "host": name,
+                                  "gateway": {"parent": names[(i + 1) % len(names)]}}
+                                 for i, name in enumerate(names)]}
+            with self.subTest(names=names), self.assertRaisesRegex(ValueError, " → ".join((*names, names[0]))):
+                executors.configured(cfg)
+
+    def test_parent_domain_drift_reaches_monitor_settings_and_invalidates_cached_snapshots(self):
+        cfg = self.topology()
+        cfg["executors"][0]["container_mirrors"] = {"pypi": "https://old.example/simple"}
+        parent, child, *_ = executors.configured(cfg)[0]
+        installed = gateway.unique_domains(parent.gateway_domains())
+        peers = {"parent": parent.name, "siblings": list(child.gateway_siblings), "parent_domains": installed}
+        probed = {"caches": {"gateway": {"answering": True, **monitor_probe.gateway_stats({
+            "domains": {}, "cached_domains": gateway.unique_domains(child.gateway_domains()), "peers": peers})}}}
+        measured = monitor.Monitor()
+        with patch.object(monitor, "run_probe", return_value=(probed, None)) as probe:
+            self.assertEqual(measured.snapshot(cfg, child.name, Path("/s"), Path("/j"))["mirrors"]["pending"], [])
+            cfg["executors"][0]["container_mirrors"]["pypi"] = "https://new.example/simple"
+            changed = measured.snapshot(cfg, child.name, Path("/s"), Path("/j"))
+            self.assertEqual(probe.call_count, 2)
+        self.assertEqual(changed["mirrors"]["pending"], [{"step": "gateway", "title": "缓存网关",
+                         "reason": "上级 relay-4090 的域名已变，需要重新配置"}])
+        gateway_row = next(row for row in changed["mirrors"]["settings"] if row["setting"] == "gateway")
+        self.assertEqual(gateway_row["pending"], changed["mirrors"]["pending"][0]["reason"])
+
+    def test_missing_invalid_and_matching_parent_domains_do_not_report_drift(self):
+        parent, child, *_ = executors.configured(self.topology())[0]
+        configured = {e.name: e for e in (parent, child)}
+        expected = gateway.unique_domains(parent.gateway_domains())
+        for domains in (None, "pypi.org", {}, [3], list(reversed(expected)) + expected):
+            with self.subTest(domains=domains):
+                peers = {"parent": parent.name, "siblings": list(child.gateway_siblings)}
+                if domains is not None:
+                    peers["parent_domains"] = domains
+                stats = monitor_probe.gateway_stats({"domains": {}, "peers": peers})
+                self.assertEqual(monitor.pending_setup(child, {"caches": {"gateway": {
+                    "answering": True, **stats}}}, configured), {})
+        stats = monitor_probe.gateway_stats({"domains": {}, "peers": {"parent_domains": []}})
+        self.assertEqual(stats["peers"]["parent_domains"], [])
 
 
 class GatewayRunTest(unittest.TestCase):

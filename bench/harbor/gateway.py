@@ -535,7 +535,9 @@ def run(args) -> int:
     server.stats, server.ca, server.proxy_port, server.cached = stats, ca, args.port, domains
     server.address = args.address
     server.peers = {"serve_port": args.serve_peers, "parent": args.parent[0] if args.parent else None,
-                    "siblings": [name for name, _ in args.sibling or []]}
+                    "siblings": [name for name, _ in args.sibling or []],
+                    "parent_domains": (state / "peers/parent-domains").read_text(encoding="ascii").split()
+                    if args.parent else None}
     server.bundle = SYSTEM_BUNDLE.read_text(encoding="ascii").rstrip("\n") + "\n" + ca
     threading.Thread(target=server.serve_forever, daemon=True).start()
     conf = prepare(state, Path(args.conf_dir), domains, args.cache_mb, args.port, args.log_port,

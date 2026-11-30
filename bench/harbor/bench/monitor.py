@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from bench.harbor import gateway as gateway_script
 from bench.harbor.bench import executors
 from bench.harbor.bench.executors import Executor, SshExecutor, shell_argv
 from bench.harbor.bench.runner import settings
@@ -91,7 +92,8 @@ def setting_rows(executor: Executor) -> List[Dict]:
     return rows
 
 
-def pending_setup(executor: Executor, probed: Optional[Dict]) -> Dict[str, str]:
+def pending_setup(executor: Executor, probed: Optional[Dict],
+                  configured: Optional[Dict[str, Executor]] = None) -> Dict[str, str]:
     if not isinstance(executor, SshExecutor) or probed is None:
         return {}
     pending: Dict[str, str] = {}
@@ -129,11 +131,24 @@ def pending_setup(executor: Executor, probed: Optional[Dict]) -> Dict[str, str]:
         elif (peers.get("serve_port"), peers.get("parent"), sorted(peers.get("siblings") or [])) != \
                 (executor.gateway_serve_port, executor.gateway_parent, sorted(executor.gateway_siblings)):
             pending["gateway"] = "缓存网关的上级、兄弟节点或对外服务还不是当前配置"
+        elif executor.gateway_parent:
+            parent = (configured or {}).get(executor.gateway_parent)
+            domains = peers.get("parent_domains")
+            if isinstance(parent, SshExecutor) and isinstance(domains, list) and \
+                    all(isinstance(d, str) for d in domains):
+                try:
+                    expected = gateway_script.unique_domains(parent.gateway_domains())
+                except SystemExit as exc:
+                    pending["gateway"] = f"上级 {parent.name} 的缓存域名配置无效，请修正配置：{exc}"
+                else:
+                    if set(domains) != set(expected):
+                        pending["gateway"] = f"上级 {parent.name} 的域名已变，需要重新配置"
     return pending
 
 
-def mirror_settings(executor: Executor, probed: Optional[Dict], targets: Dict[str, Dict]) -> Dict:
-    pending = pending_setup(executor, probed)
+def mirror_settings(executor: Executor, probed: Optional[Dict], targets: Dict[str, Dict],
+                    configured: Optional[Dict[str, Executor]] = None) -> Dict:
+    pending = pending_setup(executor, probed, configured)
     rows = setting_rows(executor)
     for row in rows:
         row["probes"] = [targets.get(key) for key in row.pop("keys")]
@@ -255,7 +270,8 @@ def cache_views(executor: Executor, caches: Dict) -> Dict:
 
 
 def assemble(executor: Executor, probed: Dict, targets: Dict[str, Dict], targets_at: Optional[float],
-             usage: Optional[Dict] = None, usage_at: Optional[float] = None) -> Dict:
+             usage: Optional[Dict] = None, usage_at: Optional[float] = None,
+             configured: Optional[Dict[str, Executor]] = None) -> Dict:
     rows = source_rows() + mirror_rows(executor)
     for row in rows:
         row["probe"] = targets.get(row["key"])
@@ -271,7 +287,7 @@ def assemble(executor: Executor, probed: Dict, targets: Dict[str, Dict], targets
         "docker": docker,
         "mirrors": {"egress": executor.egress_value() if isinstance(executor, SshExecutor) else "direct",
                     "items": [row for row in rows if row["setting"]],
-                    **mirror_settings(executor, probed, targets)},
+                    **mirror_settings(executor, probed, targets, configured)},
         "caches": cache_views(executor, probed.get("caches") or {}),
     }
 
@@ -291,11 +307,14 @@ class Monitor:
         executor = next((e for e in configured if e.name == wanted), None)
         if executor is None:
             raise ValueError("未配置执行机器 " + str(wanted))
-        value = self.measured(executor, Path(state_root), Path(jobs_dir))
+        value = self.measured(executor, Path(state_root), Path(jobs_dir), {e.name: e for e in configured})
         return {**value, "executors": [e.public() for e in configured], "default_executor": default}
 
-    def measured(self, executor: Executor, state_root: Path, jobs_dir: Path) -> Dict:
-        identity = json.dumps(executor.spec(), sort_keys=True)
+    def measured(self, executor: Executor, state_root: Path, jobs_dir: Path,
+                 configured: Optional[Dict[str, Executor]] = None) -> Dict:
+        parent = (configured or {}).get(executor.gateway_parent) if isinstance(executor, SshExecutor) else None
+        identity = json.dumps([executor.spec(), parent.gateway_domains() if isinstance(parent, SshExecutor) else None],
+                              sort_keys=True)
         with self.lock:
             lock = self.locks.setdefault(executor.name, threading.Lock())
         with lock:
@@ -325,7 +344,7 @@ class Monitor:
                     if not docker.get("usage_error"):
                         self.usage[executor.name] = sized
                 value = assemble(executor, probed, known[3], known[2], sized[3] if sized else None,
-                                 sized[2] if sized else None)
+                                 sized[2] if sized else None, configured)
             self.snapshots[executor.name] = (time.monotonic(), identity, value)
             return value
 
