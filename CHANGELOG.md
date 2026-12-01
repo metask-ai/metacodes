@@ -18,6 +18,14 @@ status, compatibility boundaries, and entry points are defined by
   `Bearer` token, go to the host named by SNI or `Host` (never the
   `CONNECT` address), are refused for private ranges, and share the
   gateway's cache (bench/BENCH_WORKBENCH.md).
+- **Every Bench harness runs the WorkBuddy suites.** A Claude Code, Codex
+  CLI or Pi harness profile may now include WorkBuddy Code, Security, Web
+  and Office, with no metacodes bundle, through the same account route.
+  Claude Code runs WorkBuddy-Bench's own agent; Codex CLI and Pi run agents
+  the metacodes overlay adds, each from a mount image of the chosen version
+  built once per machine, so task containers install nothing over the
+  network. SSH nodes need protocol 14.
+
 - **Bench executors can pull images through the cache gateway.** With
   `"gateway": {"docker": true}`, setup adds the gateway CA to the host and
   points the Docker daemon's proxy at the gateway, which caches registry
@@ -32,12 +40,6 @@ status, compatibility boundaries, and entry points are defined by
   id, so a replay whose bytes differ from the first send shows as two
   digests. The body, the error message and the credential are never
   recorded (doc/OBSERVABILITY.md).
-- **Claude Code runs the WorkBuddy suites in Bench.** A Claude Code harness
-  profile may now include WorkBuddy Code, Security, Web and Office: the
-  trials run WorkBuddy-Bench's own Claude Code agent at the chosen CLI
-  version, with no metacodes bundle, through the same account route.
-  Codex CLI and Pi are still refused there, since WorkBuddy-Bench has no
-  agent for them. SSH nodes need protocol 13.
 
 - **The Bench cache gateway reuses the executor's download and apt caches.**
   Files the download cache already holds (mirror wheels, npm tarballs, Go
