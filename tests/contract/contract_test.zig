@@ -394,6 +394,33 @@ test "provider request bytes, stream-json events and session files of fixed scen
     try checker.finish();
 }
 
+test "a new session in the same directory sends the first request's bytes unchanged" {
+    const env = try Env.load();
+    var checker: Checker = .{ .store = env.store() };
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    const a = scratch.arena();
+    const first = try firstRequestBody(env, &scratch);
+    const second = try firstRequestBody(env, &scratch);
+    if (try prefix.firstBreak(a, first, second, .whole_prompt)) |found| {
+        std.debug.print("a second session's first request differs from the first session's: {s}\n", .{try prefix.describe(a, found)});
+        checker.failures += 1;
+    }
+    try checker.finish();
+}
+
+fn firstRequestBody(env: Env, scratch: *Scratch) ![]const u8 {
+    const a = scratch.arena();
+    const dir = try std.fs.path.join(a, &.{ env.contract_root, "scenarios", "single_turn" });
+    const server = try harness.MockServer.startCassette(try loadCassette(a, dir), 0);
+    defer server.stop();
+    const run = try runCli(scratch, env, &.{}, &.{ "--state-dir", scratch.state, "--api-key", "sk-contract", "--base-url", try server.urlOwned(a), "--json", "-p", "say hi" });
+    try testing.expectEqual(@as(i32, 0), run.exit_code);
+    const request = server.requestAt(0) orelse return error.NoRequestSent;
+    return a.dupe(u8, try requestBody(a, request.raw));
+}
+
 fn runScenario(env: Env, checker: *Checker, scenario: Scenario) !void {
     var scratch: Scratch = undefined;
     try scratch.init();
