@@ -19,6 +19,13 @@ status, compatibility boundaries, and entry points are defined by
   the metacodes overlay adds, each from a mount image of the chosen version
   built once per machine, so task containers install nothing over the
   network. SSH nodes need protocol 14.
+- **Bench executors can pull images through the cache gateway.** With
+  `"gateway": {"docker": true}`, setup adds the gateway CA to the host and
+  points the Docker daemon's proxy at the gateway, which caches registry
+  layers by digest (Docker Hub, ghcr.io, quay.io, registry.k8s.io), so a
+  layer is downloaded once per gateway. `gateway.cache_gb` sets the cache
+  size.
+
 - **A failed or resent model request's `chat` span records each send.** One
   `request_attempt` event per HTTP send gives why it was sent (`first`,
   `token_replay`, `transient_retry`, `cache_control_retry`), the body's size
@@ -183,6 +190,14 @@ status, compatibility boundaries, and entry points are defined by
     as if it ran.
 
 ### Fixed
+
+- **`/model` lists a Metask gateway model that is served only on Chat
+  Completions.** The sign-in gateway's `/v1/models` says per model which
+  endpoints serve it, and metacodes dropped every model not served on
+  `/v1/messages`, although a signed-in session also has the Chat Completions
+  route. Such a model is now offered on that route alone, and a model served
+  on neither is still left out. The API-key route, whose transport is
+  Messages, still lists only the models served there.
 
 - **A gateway's in-stream 503 is retried with backoff instead of ending the
   run.** A proxy that reports its upstream's failure as

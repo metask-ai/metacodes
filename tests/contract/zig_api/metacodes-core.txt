@@ -8620,6 +8620,8 @@ metacodes-core.provider_metask_catalog.Model.max_input_tokens: ?u32
 metacodes-core.provider_metask_catalog.Model.max_tokens: ?u32
 metacodes-core.provider_metask_catalog.Model.reasoning: offer.Tri
 metacodes-core.provider_metask_catalog.Model.vision: offer.Tri
+metacodes-core.provider_metask_catalog.Model.messages: offer.Tri = .unknown
+metacodes-core.provider_metask_catalog.Model.chat_completions: offer.Tri = .unknown
 metacodes-core.provider_metask_catalog.Model.efforts: []const []const u8 = &.{}
 metacodes-core.provider_metask_catalog.Model.thinking_off_or_on: bool = false
 metacodes-core.provider_metask_catalog.Catalog: struct

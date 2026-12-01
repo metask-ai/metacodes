@@ -6,9 +6,9 @@
 //!
 //! The gateway at `www.metask-ai.com` (#527) also lists image and video
 //! models, and says per endpoint what each one serves
-//! (`capabilities.endpoints.messages.supported`). A session runs on
-//! `/v1/messages`, so a model that says it is not served there is left out:
-//! picked, it would fail at its first turn. One that says nothing stays. The
+//! (`capabilities.endpoints.<endpoint>.supported`). Each model keeps what the
+//! gateway says about `/v1/messages` and `/v1/chat/completions`; the provider
+//! host offers it only on the routes it is served on. The
 //! levels a model reasons at are a list there
 //! (`capabilities.reasoning.efforts`), read in the gateway's own words.
 
@@ -23,6 +23,8 @@ pub const Model = struct {
     max_tokens: ?u32,
     reasoning: offer.Tri,
     vision: offer.Tri,
+    messages: offer.Tri = .unknown,
+    chat_completions: offer.Tri = .unknown,
     /// The reasoning levels the gateway names for the model, in its own
     /// words and order (`low`, `medium`, `high`, `max`, …), with `none` first
     /// when thinking can be switched off. Only words metacodes can send
@@ -53,7 +55,6 @@ pub fn parseModels(allocator: std.mem.Allocator, body: []const u8) !Catalog {
     for (list.array.items) |item| {
         if (item != .object) continue;
         const id = jsonString(item.object.get("id")) orelse continue;
-        if (messagesEndpoint(item) == .unsupported) continue;
         const display = jsonString(item.object.get("display_name")) orelse id;
         const thinking = capability(item, "thinking");
         const efforts = try reasoningEfforts(arena, item);
@@ -64,6 +65,8 @@ pub fn parseModels(allocator: std.mem.Allocator, body: []const u8) !Catalog {
             .max_tokens = positiveU32(item.object.get("max_tokens")),
             .reasoning = if (thinking != .unknown) thinking else capability(item, "reasoning"),
             .vision = capability(item, "image_input"),
+            .messages = endpoint(item, "messages"),
+            .chat_completions = endpoint(item, "chat_completions"),
             .efforts = efforts,
             .thinking_off_or_on = thinkingOffOrOn(item, efforts),
         });
@@ -71,16 +74,16 @@ pub fn parseModels(allocator: std.mem.Allocator, body: []const u8) !Catalog {
     return result;
 }
 
-/// `capabilities.endpoints.messages.supported`: whether the gateway serves
-/// the model on `/v1/messages`.
-fn messagesEndpoint(model: std.json.Value) offer.Tri {
+/// `capabilities.endpoints.<name>.supported`: whether the gateway serves
+/// the model on that endpoint.
+fn endpoint(model: std.json.Value, name: []const u8) offer.Tri {
     const caps = model.object.get("capabilities") orelse return .unknown;
     if (caps != .object) return .unknown;
     const endpoints = caps.object.get("endpoints") orelse return .unknown;
     if (endpoints != .object) return .unknown;
-    const messages = endpoints.object.get("messages") orelse return .unknown;
-    if (messages != .object) return .unknown;
-    const supported = messages.object.get("supported") orelse return .unknown;
+    const served = endpoints.object.get(name) orelse return .unknown;
+    if (served != .object) return .unknown;
+    const supported = served.object.get("supported") orelse return .unknown;
     return switch (supported) {
         .bool => |yes| if (yes) .supported else .unsupported,
         else => .unknown,
@@ -189,7 +192,7 @@ test "Metask model catalog maps limits and capabilities without guessing unknown
     try std.testing.expectEqual(offer.Tri.unknown, parsed.models.items[1].vision);
 }
 
-test "the www gateway's catalog: models it does not serve on /v1/messages are left out, levels read in its words" {
+test "the www gateway's catalog: each model keeps what its endpoints say, levels read in its words" {
     var parsed = try parseModels(std.testing.allocator,
         \\{"object":"list","data":[
         \\ {"id":"glm-5.3","max_input_tokens":200000,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
@@ -203,11 +206,19 @@ test "the www gateway's catalog: models it does not serve on /v1/messages are le
     );
     defer parsed.deinit();
     const models = parsed.models.items;
-    // The video model is gone; the one that says nothing stays.
-    try std.testing.expectEqual(@as(usize, 3), models.len);
+    try std.testing.expectEqual(@as(usize, 4), models.len);
     try std.testing.expectEqualStrings("glm-5.3", models[0].id);
-    try std.testing.expectEqualStrings("hy4", models[1].id);
-    try std.testing.expectEqualStrings("says-nothing", models[2].id);
+    try std.testing.expectEqualStrings("seedance-2.0", models[1].id);
+    try std.testing.expectEqualStrings("hy4", models[2].id);
+    try std.testing.expectEqualStrings("says-nothing", models[3].id);
+    try std.testing.expectEqual(offer.Tri.supported, models[0].messages);
+    try std.testing.expectEqual(offer.Tri.supported, models[0].chat_completions);
+    try std.testing.expectEqual(offer.Tri.unsupported, models[1].messages);
+    try std.testing.expectEqual(offer.Tri.unknown, models[1].chat_completions);
+    try std.testing.expectEqual(offer.Tri.supported, models[2].messages);
+    try std.testing.expectEqual(offer.Tri.unknown, models[2].chat_completions);
+    try std.testing.expectEqual(offer.Tri.unknown, models[3].messages);
+    try std.testing.expectEqual(offer.Tri.unknown, models[3].chat_completions);
     // `reasoning.supported`, without a `thinking` field.
     try std.testing.expectEqual(offer.Tri.supported, models[0].reasoning);
     try std.testing.expectEqual(@as(usize, 4), models[0].efforts.len);
@@ -215,12 +226,27 @@ test "the www gateway's catalog: models it does not serve on /v1/messages are le
     try std.testing.expectEqualStrings("max", models[0].efforts[3]);
     // `none` first when thinking can be switched off; a repeat and a word
     // metacodes cannot send are dropped.
-    try std.testing.expectEqual(@as(usize, 3), models[1].efforts.len);
-    try std.testing.expectEqualStrings("none", models[1].efforts[0]);
-    try std.testing.expectEqualStrings("low", models[1].efforts[1]);
-    try std.testing.expectEqualStrings("high", models[1].efforts[2]);
-    try std.testing.expectEqual(offer.Tri.unknown, models[2].reasoning);
-    try std.testing.expectEqual(@as(usize, 0), models[2].efforts.len);
+    try std.testing.expectEqual(@as(usize, 3), models[2].efforts.len);
+    try std.testing.expectEqualStrings("none", models[2].efforts[0]);
+    try std.testing.expectEqualStrings("low", models[2].efforts[1]);
+    try std.testing.expectEqualStrings("high", models[2].efforts[2]);
+    try std.testing.expectEqual(offer.Tri.unknown, models[3].reasoning);
+    try std.testing.expectEqual(@as(usize, 0), models[3].efforts.len);
+}
+
+test "the www gateway's catalog: a model served only on Chat Completions is kept and says so" {
+    var parsed = try parseModels(std.testing.allocator,
+        \\{"object":"list","data":[
+        \\ {"id":"chat-only-model","max_input_tokens":204800,"capabilities":{"endpoints":{"messages":{"supported":false},"responses":{"supported":false},"chat_completions":{"supported":true}}}}
+        \\]}
+    );
+    defer parsed.deinit();
+    const models = parsed.models.items;
+    try std.testing.expectEqual(@as(usize, 1), models.len);
+    try std.testing.expectEqualStrings("chat-only-model", models[0].id);
+    try std.testing.expectEqual(offer.Tri.unsupported, models[0].messages);
+    try std.testing.expectEqual(offer.Tri.supported, models[0].chat_completions);
+    try std.testing.expectEqual(@as(?u32, 204800), models[0].max_input_tokens);
 }
 
 test "the www gateway's catalog: a model that names no level but switches thinking off and on is marked so" {

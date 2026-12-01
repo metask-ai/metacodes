@@ -332,6 +332,8 @@ class SshExecutor:
     gateway_serve_port: Optional[int] = None
     gateway_parent: Optional[str] = None
     gateway_siblings: Tuple[str, ...] = ()
+    gateway_docker: bool = False
+    gateway_cache_gb: Optional[int] = None
     # Whether teamwork runs may give their task containers the permissions
     # bubblewrap needs (TEAMWORK_CONTAINER): near privileged, so only for a
     # disposable executor that holds no credentials.
@@ -380,7 +382,8 @@ class SshExecutor:
 
     def gateway_value(self):
         peers = {key: value for key, value in (("serve_port", self.gateway_serve_port), ("parent", self.gateway_parent),
-                                               ("siblings", list(self.gateway_siblings) or None)) if value}
+                                               ("siblings", list(self.gateway_siblings) or None),
+                                               ("docker", self.gateway_docker), ("cache_gb", self.gateway_cache_gb)) if value}
         return peers if self.gateway and peers else self.gateway
 
     def compose_overlay(self, left_out: Collection[str] = (), cached: Collection[str] = ()) -> Optional[Dict]:
@@ -564,14 +567,21 @@ def network_fields(name: str, entry: Dict) -> Dict:
     return values
 
 
-GATEWAY_HELP = 'gateway 只能是布尔值，或 {"serve_port": 端口, "parent": "执行机器名", "siblings": ["执行机器名", ...]}'
+GATEWAY_HELP = ('gateway 只能是布尔值，或 {"serve_port": 端口, "parent": "执行机器名", "siblings": ["执行机器名", ...], '
+                '"docker": 布尔值, "cache_gb": 整数}')
 
 
 def gateway_fields(name: str, gateway) -> Dict:
     if isinstance(gateway, bool):
         return {"gateway": gateway}
-    if not isinstance(gateway, dict) or not gateway or set(gateway) - {"serve_port", "parent", "siblings"}:
+    if not isinstance(gateway, dict) or not gateway or \
+            set(gateway) - {"serve_port", "parent", "siblings", "docker", "cache_gb"}:
         raise ValueError(f"{name}: {GATEWAY_HELP}")
+    docker, cache_gb = gateway.get("docker", False), gateway.get("cache_gb")
+    if not isinstance(docker, bool):
+        raise ValueError(f"{name}: gateway.docker 必须是布尔值")
+    if cache_gb is not None and (type(cache_gb) is not int or not 1 <= cache_gb <= 100000):
+        raise ValueError(f"{name}: gateway.cache_gb 必须是 1–100000 的整数（GB）")
     port, parent, siblings = gateway.get("serve_port"), gateway.get("parent"), gateway.get("siblings", [])
     if port is not None and (type(port) is not int or not 1 <= port <= 65535):
         raise ValueError(f"{name}: gateway.serve_port 必须是 1–65535")
@@ -581,7 +591,7 @@ def gateway_fields(name: str, gateway) -> Dict:
             not all(isinstance(s, str) and NAME.fullmatch(s) and s not in (name, parent) for s in siblings):
         raise ValueError(f"{name}: gateway.siblings 必须是其他执行机器名称的列表（不含自己和 parent，不重复）")
     return {"gateway": True, "gateway_serve_port": port, "gateway_parent": parent,
-            "gateway_siblings": tuple(siblings)}
+            "gateway_siblings": tuple(siblings), "gateway_docker": docker, "gateway_cache_gb": cache_gb}
 
 
 def remote_path_ok(value, executable=False) -> bool:
