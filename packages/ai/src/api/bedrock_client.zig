@@ -338,7 +338,7 @@ pub const BedrockClient = struct {
         try self.abort_registry.registerMonitored(self.allocator, abort, req_ptr, shutdownRequest, self.stream_idle_timeout_ms);
         registered = true;
         req_ptr.transfer_encoding = .{ .content_length = body.len };
-        http_connection.sendBodyComplete(req_ptr, @constCast(body)) catch |err| {
+        http_connection.sendBodyComplete(req_ptr, body) catch |err| {
             // A cancel shut the socket: the write failed because of it.
             if (client_mod.cancelled(abort)) return error.Aborted;
             return client_mod.requestTransportFailure("bedrock", rid, "sendBody", err);

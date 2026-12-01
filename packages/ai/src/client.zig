@@ -1458,7 +1458,7 @@ pub const Client = struct {
 
         // 发送 body。失败的连接由 http_connection 标为 closing:std 会把收头前失败的连接
         // 放回池里,重试会一直拿到同一条死连接(见 api/http_connection.zig)。
-        http_connection.sendBodyComplete(req_ptr, @constCast(body)) catch |err| {
+        http_connection.sendBodyComplete(req_ptr, body) catch |err| {
             // 取消优先于传输层错误分类:cancel 关闭了 socket,写才失败的。
             if (cancelled(abort)) return error.Aborted;
             log.errId("client", rid, "sendBody failed: {s}", .{@errorName(err)});

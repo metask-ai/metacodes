@@ -66,7 +66,7 @@ fn largeBody(allocator: std.mem.Allocator) ![]u8 {
 fn expectServed(client: *std.http.Client, uri: std.Uri) !void {
     var request = try client.request(.POST, uri, REQUEST_OPTIONS);
     defer request.deinit();
-    try http_connection.sendBodyComplete(&request, @constCast("{}"));
+    try http_connection.sendBodyComplete(&request, "{}");
     var redirect: [1024]u8 = undefined;
     const response = try request.receiveHead(&redirect);
     try std.testing.expectEqual(@as(u16, 200), cc.api_http_status.ResponseStatus.capture(&response).code);
