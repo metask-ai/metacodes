@@ -28,6 +28,14 @@ accepts `outline=true` for one file. For captured output, page with ReadArtifact
 using the returned artifact ID and next offset. Embedded hosts can opt in to
 Bash for workspace searches. The minimal profile provides Read.
 
+On Windows, when the Bash tool runs PowerShell or cmd because Git Bash is not
+installed, the CLI and the Zig `AgentRuntime`'s default `coding` and
+`offline-coding` profiles add `Grep` and `Glob`, provided ripgrep resolves.
+They run the bundled ripgrep, are read tools like Read (no approval inside the
+workspace), return `No matches found` for an empty search and report a ripgrep
+failure as an error. Everywhere else the tool list has neither. A Host cannot
+select them explicitly: `builtin_tools` naming `Glob` or `Grep` is rejected.
+
 ## Compatibility matrix
 
 | Interface | Entry point | Status | Compatibility rule |

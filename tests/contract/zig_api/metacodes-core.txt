@@ -9685,6 +9685,8 @@ metacodes-core.tools.descriptions: file
 metacodes-core.tools.descriptions.describeRead: fn describeRead(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8
 metacodes-core.tools.descriptions.describeWrite: fn describeWrite(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8
 metacodes-core.tools.descriptions.describeEdit: fn describeEdit(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8
+metacodes-core.tools.descriptions.describeGlob: fn describeGlob(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8
+metacodes-core.tools.descriptions.describeGrep: fn describeGrep(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8
 metacodes-core.tools.descriptions.describeCodeMap: fn describeCodeMap(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8
 metacodes-core.tools.descriptions.BashHost: enum
 metacodes-core.tools.descriptions.BashHost.posix_sh
@@ -9727,9 +9729,13 @@ metacodes-core.tools.ToolEntry.swarm_gated: bool = false
 metacodes-core.tools.ToolEntry.tinykg_gated: bool = false
 metacodes-core.tools.ToolEntry.preview_feature: ?@import("preview.zig").Feature = null
 metacodes-core.tools.ToolEntry.runtime_dependency: ?RuntimeDependency = null
+metacodes-core.tools.ToolEntry.bash_search_fallback: bool = false
+metacodes-core.tools.ToolEntry.registered: fn registered(self: *const ToolEntry) bool
 metacodes-core.tools.ToolEntry.run: fn run(self: *const ToolEntry, ctx: *const ToolContext, args: []const u8) anyerror!ToolResultBody
 metacodes-core.tools.ToolEntry.previewAllowed: fn previewAllowed(self: *const ToolEntry, features: @import("preview.zig").Features) bool
-metacodes-core.tools.registry: const []const ToolEntry = <44316 bytes, sha256 412ed59b166f>
+metacodes-core.tools.SEARCH_TOOLS: const = [_][]const u8{ "Glob", "Grep" }
+metacodes-core.tools.searchToolsRegistered: fn searchToolsRegistered() bool
+metacodes-core.tools.registry: const []const ToolEntry = <46767 bytes, sha256 5ad3c88f7e3d>
 metacodes-core.tools.displayName: fn displayName(name: []const u8) []const u8
 metacodes-core.tools.builtinCategory: fn builtinCategory(name: []const u8) ?permission_category.ToolCategory
 metacodes-core.tools.getTool: fn getTool(name: []const u8) ?*const ToolEntry

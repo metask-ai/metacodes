@@ -1342,6 +1342,7 @@ test "CLI permission classification uses builtin metadata after dynamic lookup" 
     var registry = @import("../tools/dynamic.zig").DynRegistry.init(std.testing.allocator);
     defer registry.deinit();
     for (tools_mod.registry) |entry| {
+        if (!entry.registered()) continue;
         try std.testing.expectEqual(entry.category, legacyToolCategory(null, entry.name).?);
         try std.testing.expectEqual(entry.category, legacyToolCategory(&registry, entry.name).?);
         inline for (@typeInfo(types.PermissionMode).@"enum".fields) |field| {
