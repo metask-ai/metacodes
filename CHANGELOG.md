@@ -12,6 +12,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **Embedded hosts can select `Grep` and `Glob` again.** The C ABI, the Zig
+  `AgentRuntime` and the Python and Node SDKs accept `Glob` and `Grep` in an
+  explicit tool list on every platform. When the user has no ripgrep, the
+  resolver now finds the one shipped beside the AgentCore library (the
+  wheel, the Node prebuild, or the bundle's `bin/rg`); when none resolves,
+  Runtime creation fails with `ToolDependencyUnavailable`. The CLI's own
+  tool list is unchanged.
 - **Every Bench harness runs the WorkBuddy suites.** A Claude Code, Codex
   CLI or Pi harness profile may now include WorkBuddy Code, Security, Web
   and Office, with no metacodes bundle, through the same account route.

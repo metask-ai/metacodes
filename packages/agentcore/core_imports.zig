@@ -67,4 +67,5 @@ pub const util_abort = @import("metacodes-base").util.abort;
 pub const util_json = @import("metacodes-base").util.json;
 pub const util_log = @import("metacodes-base").util.log;
 pub const util_time = @import("metacodes-base").util.time;
+pub const util_toolchain = @import("metacodes-base").util.toolchain;
 pub const workspace_policy = @import("metacodes-guard").core.workspace_policy;

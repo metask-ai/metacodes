@@ -71,7 +71,7 @@ pub const DEFAULT_BUILTIN_TOOLS = first_party_plugins.CODING_TOOLS ++ first_part
 /// internal web service/provider. It is an ordinary function tool, not a
 /// provider-specific server-tool descriptor; AgentSession owns its
 /// implementation and the Host does not register an executor callback.
-pub const SESSION_BUILTIN_TOOLS = DEFAULT_BUILTIN_TOOLS ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{"AskUserQuestion"};
+pub const SESSION_BUILTIN_TOOLS = DEFAULT_BUILTIN_TOOLS ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{"AskUserQuestion"} ++ search_tools;
 
 /// Issue #277: the team tools, admissible only when the Runtime enables teams
 /// (`RuntimeConfig.enable_teams`). Unlike Task they are Session-owned — their
@@ -101,7 +101,6 @@ pub fn isTeamBuiltin(name: []const u8) bool {
 
 pub fn isSessionBuiltin(name: []const u8) bool {
     if (isTeamBuiltin(name)) return true;
-    if (containsToolName(&search_tools, name)) return tools_root.searchToolsRegistered();
     for (SESSION_BUILTIN_TOOLS) |supported| {
         if (std.mem.eql(u8, supported, name)) return true;
     }
@@ -217,14 +216,14 @@ test "default AgentRuntime preserves the coding tool surface through first-party
     try std.testing.expect(std.mem.indexOf(u8, inventory, "\"contribution_count\":8") != null);
 }
 
-test "standalone navigation and retired search tools are outside the embedded tool catalog" {
+test "standalone navigation tools and search tools are outside the default embedded catalog with a POSIX Bash tool" {
     const shell = @import("metacodes-guard").core.shell;
     shell.test_bash_tool_override = .{ .kind = .bash, .path = "bash" };
     defer shell.test_bash_tool_override = null;
     const runtime = try AgentRuntime.create(std.testing.allocator, .{});
     defer runtime.destroy() catch unreachable;
-    for ([_][]const u8{ "Glob", "Grep", "CodeMap", "FindSymbol" }) |name| {
-        try std.testing.expect(runtime.catalog.find(name) == null);
+    for ([_][]const u8{ "Glob", "Grep", "CodeMap", "FindSymbol" }) |name| try std.testing.expect(runtime.catalog.find(name) == null);
+    for ([_][]const u8{ "CodeMap", "FindSymbol" }) |name| {
         try std.testing.expectError(error.UnsupportedBuiltinTool, AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{name} }));
     }
 }
@@ -248,15 +247,31 @@ test "Glob and Grep join the Bash profiles when the Bash tool runs PowerShell or
 
     const explicit = try AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{ "Read", "Bash" } });
     defer explicit.destroy() catch unreachable;
-    for (search_tools) |name| {
-        try std.testing.expect(explicit.catalog.find(name) == null);
-        try std.testing.expectError(error.UnsupportedBuiltinTool, AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{name} }));
-    }
+    for (search_tools) |name| try std.testing.expect(explicit.catalog.find(name) == null);
 
     toolchain.test_ripgrep_override = false;
     const without_rg = try AgentRuntime.create(std.testing.allocator, .{});
     defer without_rg.destroy() catch unreachable;
     for (search_tools) |name| try std.testing.expect(without_rg.catalog.find(name) == null);
+}
+
+test "an explicit builtin_tools list selects Glob and Grep on every shell when ripgrep resolves" {
+    const shell = @import("metacodes-guard").core.shell;
+    const toolchain = @import("metacodes-base").util.toolchain;
+    defer shell.test_bash_tool_override = null;
+    defer toolchain.test_ripgrep_override = null;
+    for ([_]shell.ShellType{ .sh, .bash, .powershell, .cmd }) |kind| {
+        shell.test_bash_tool_override = .{ .kind = kind, .path = "shell" };
+        toolchain.test_ripgrep_override = true;
+        const runtime = try AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{ "Read", "Glob", "Grep" } });
+        defer runtime.destroy() catch unreachable;
+        for (search_tools) |name| try std.testing.expect(runtime.catalog.find(name) != null);
+
+        toolchain.test_ripgrep_override = false;
+        for (search_tools) |name| {
+            try std.testing.expectError(error.ToolDependencyUnavailable, AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{name} }));
+        }
+    }
 }
 
 test "minimal and none core profiles retain the mandatory artifact recovery kernel" {
@@ -391,7 +406,6 @@ pub const AgentRuntime = struct {
             for (explicit) |name| {
                 if (isTeamBuiltin(name)) return error.UnsupportedBuiltinTool; // team tools come from enable_teams, not the explicit list
                 if (isCronBuiltin(name)) return error.UnsupportedBuiltinTool; // cron tools come from enable_cron
-                if (containsToolName(&search_tools, name)) return error.UnsupportedBuiltinTool;
                 if (!isSessionBuiltin(name)) return error.UnsupportedBuiltinTool;
             }
         }
@@ -440,7 +454,7 @@ pub const AgentRuntime = struct {
             }
         }
         for (builtin_tools.items) |name| {
-            if (@import("metacodes-coding").tools_root.getTool(name)) |builtin| {
+            if (@import("metacodes-coding").tools_root.builtinEntry(name)) |builtin| {
                 if (!builtin.previewAllowed(config.preview)) return error.PreviewFeatureDisabled;
             }
             if (config.enable_cron and isCronBuiltin(name)) continue;
