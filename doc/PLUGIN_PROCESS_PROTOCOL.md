@@ -117,8 +117,8 @@ Content-Length: <decimal byte length>\r\n
 The header spelling is exact. Length overflow, duplicate/trailing frames,
 truncated bodies, output beyond the configured cap, non-zero exit, timeout,
 abort, malformed JSON and schema/identity mismatch all fail closed. Request
-frames are capped at 2048 bytes so the current small-stdin capture primitive
-cannot block before its abort/timeout poll begins.
+frames are capped at 2048 bytes. The Host feeds stdin while capturing output;
+input delivery is covered by the same timeout and abort polling.
 
 ## Handshake
 

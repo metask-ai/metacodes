@@ -12,6 +12,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **Large subprocess input no longer blocks capture deadlines or output.**
+  Hooks and other capture callers feed stdin while collecting stdout and
+  stderr, so a child that ignores input can still time out or be cancelled,
+  and a child that echoes large input cannot deadlock the two pipes. Input
+  delivery counts toward the deadline, and capture errors stop and reap the
+  child before returning.
+
 - **A token endpoint that stops answering no longer holds the session.**
   Renewing an OAuth access token (before a request, after the gateway's
   `401 token_expired`, or at a turn boundary or pick) had no connect, head or
