@@ -1434,9 +1434,20 @@ function runForm(c, refreshForm, dialog, close) {
     b.downloaded ? null : h('span', { class: 'tag warn', text: '未下载' }));
     return pill;
   });
+  const foldedBuilds = bundlePills.filter((pill, i) => bundles[i].kind === 'build' && !bundles[i].current && !chosenBundles.has(bundles[i].id));
+  const buildsToggle = foldedBuilds.length ? h('button', { type: 'button', class: 'pill', onclick: () => {
+    state.buildsOpen = !state.buildsOpen;
+    foldBuilds();
+  } }) : null;
+  function foldBuilds() {
+    for (const pill of foldedBuilds) pill.hidden = !state.buildsOpen;
+    buildsToggle.setAttribute('aria-expanded', String(Boolean(state.buildsOpen)));
+    buildsToggle.textContent = state.buildsOpen ? '收起编译版本 ▴' : `其余 ${foldedBuilds.length} 个编译版本 ▾`;
+  }
+  if (buildsToggle) foldBuilds();
   const bundle = fixed
     ? h('select', { name: 'bundle', disabled: true }, h('option', { text: `${draft.label || '—'}（Profile已冻结）` }))
-    : h('div', { class: 'pills', role: 'group', 'aria-label': 'metacodes 版本' }, bundlePills);
+    : h('div', { class: 'pills', role: 'group', 'aria-label': 'metacodes 版本' }, bundlePills, buildsToggle);
   const harnesses = c.harnesses || [];
   const chosenHarnesses = new Set((draft.harnesses || []).filter((id) => harnesses.some((x) => x.id === id)));
   const harnessVersions = draft.harnessVersions || (draft.harnessVersions = {});
