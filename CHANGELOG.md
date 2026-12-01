@@ -173,13 +173,23 @@ status, compatibility boundaries, and entry points are defined by
   between two requests (a permission prompt, a background job, a subagent):
   on 2026-12-01 a Run lasted 90 minutes and its token expired between two
   requests, so the gateway's `401 token_expired` and the refresh-and-replay
-  after it became the normal path. The Messages and Chat Completions clients
-  now ask the session's OAuth login before every request; a token within the
-  refresh margin (two minutes) is refreshed first, through the same single
-  flight. A fresh token costs no request. A failed renewal sends the current
-  token, and the `401 token_expired` replay stays as the fallback. This covers
-  the Metask sign-in and a provider's own sign-in (`login --provider`) on the
-  route the session is on; the latter had no in-turn refresh at all.
+  after it became the normal path. The session's own Messages and Chat
+  Completions clients now ask its OAuth login before every request; a token
+  within the refresh margin (two minutes) is refreshed first, through the same
+  single flight. A fresh token costs no request. A failed renewal sends the
+  current token; for the Metask sign-in the `401 token_expired` replay stays as
+  the fallback. This covers the Metask sign-in wherever the session runs, and a
+  provider's own sign-in (`login --provider`) in the interactive session from
+  its first turn or the pick that binds it; that one had no in-turn refresh at
+  all. Subagent and teammate requests still carry the token they started with.
+
+- **Picking another model while a token refresh is in flight no longer
+  writes one sign-in's tokens over another's.** A pick made during a reply
+  replaced the process's OAuth session in place while a request thread was
+  refreshing it (the 401 `token_expired` path, and now the renewal before a
+  request), so the refreshed tokens could be saved into the newly picked
+  provider's stored sign-in and the old session's memory freed under the
+  refresh. The pick now waits for the refresh to finish.
 
 - `/tools` respects the session's teams, TinyKG and preview switches.
   Built-in tool advertisement, discovery and name resolution share one offer check.

@@ -437,7 +437,7 @@ test "L2 token renewal: a credential the client carries that is not the sign-in'
     defer server.stop();
     const app = try case.metaskApp(server, .messages);
     defer app.deinit();
-    try std.testing.expect(app.api_client.pre_send_renewal != null);
+    try std.testing.expect(app.oauth_renewal_route.load(.acquire) != null);
     app.api_client.credential = .{ .fixed = picked_key };
     leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
 
@@ -473,7 +473,7 @@ test "L2 token renewal: a route on an API key never renews or sends the sign-in'
     try case.setEnv("RELAY_TOKEN", RELAY_KEY);
     const app = try case.metaskApp(metask, .messages);
     defer app.deinit();
-    try std.testing.expect(app.api_client.pre_send_renewal != null);
+    try std.testing.expect(app.oauth_renewal_route.load(.acquire) != null);
 
     try std.testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
     var wait = PermissionWait{ .app = app, .seconds_left_after = REFRESH_MARGIN_SECONDS - 30 };
@@ -489,16 +489,41 @@ test "L2 token renewal: a route on an API key never renews or sends the sign-in'
     try std.testing.expectEqual(@as(usize, 1), metask.requestCount());
     try expectCatalogFetch(metask, 0);
     try std.testing.expectEqualStrings(ACCESS_1, app.oauth_session.?.tokens.?.access_token);
-    try std.testing.expect(app.api_client.pre_send_renewal == null);
+    try std.testing.expect(app.oauth_renewal_route.load(.acquire) == null);
 }
 
-fn houseOAuthDefinition(allocator: std.mem.Allocator, origin: []const u8) ![]u8 {
+fn houseOAuthDefinition(allocator: std.mem.Allocator, channel_origin: []const u8, token_origin: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator,
         \\{{"custom_providers": {{"house-oauth": {{"display_name": "House OAuth", "credential_kinds": ["openai_oauth"],
         \\  "oauth": {{"token_url": "{s}/token", "client_id": "metacodes-test"}},
         \\  "channels": [{{"id": "primary", "base_url": "{s}/oauth", "protocol": "anthropic_messages"}}],
         \\  "models": [{{"request_model_id": "oauth-model", "display_name": "OAuth model"}}]}}}}}}
-    , .{ origin, origin });
+    , .{ token_origin, channel_origin });
+}
+
+fn offerIdText(app: *App, provider: []const u8, model: []const u8) ![cc.provider_ids.OFFER_ID_TEXT_LEN]u8 {
+    const host = try app.providerHost();
+    for (host.kernel.catalogSnapshot().items()) |offer| {
+        if (!offer.provider_id.eqlText(provider)) continue;
+        if (!std.mem.eql(u8, offer.request_model_id, model)) continue;
+        if (!std.mem.eql(u8, offer.protocol, "anthropic_messages")) continue;
+        if (offer.credential_ref != null) continue;
+        return offer.offer_id.render();
+    }
+    return error.OfferMissing;
+}
+
+fn commitForSession(app: *App, provider: []const u8, model: []const u8) !void {
+    const rendered = try offerIdText(app, provider, model);
+    const host = try app.providerHost();
+    const offer = host.kernel.catalogSnapshot().find(try cc.provider_ids.OfferId.parse(&rendered)) orelse return error.OfferMissing;
+    const outcome = try app.commitModelSelection(.{
+        .offer_id = offer.offer_id,
+        .offer_revision = offer.offer_revision,
+        .controls = .{},
+        .scope = .session,
+    });
+    if (outcome != .committed) return error.CommitRefused;
 }
 
 test "L2 token renewal: a provider's own OAuth sign-in is renewed before a request that would carry it past the margin" {
@@ -509,7 +534,7 @@ test "L2 token renewal: a provider's own OAuth sign-in is renewed before a reque
     defer server.stop();
     const a = case.arena.allocator();
     const origin = try originOf(a, server);
-    try case.writeConfig(try houseOAuthDefinition(a, origin));
+    try case.writeConfig(try houseOAuthDefinition(a, origin, origin));
     try case.storeOAuthLogin("house-oauth", .{
         .access_token = ACCESS_1,
         .refresh_token = REFRESH_1,
@@ -538,4 +563,141 @@ test "L2 token renewal: a provider's own OAuth sign-in is renewed before a reque
     try expectRequest(server, 0, "/oauth/v1/messages", ACCESS_1);
     try expectTokenRequest(server, 1, "/token", REFRESH_1);
     try expectRequest(server, 2, "/oauth/v1/messages", ACCESS_2);
+}
+
+test "L2 token renewal: a pick bound with a provider's own OAuth sign-in renews it before a request, without waiting for a turn boundary" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var house = try harness.MockServer.startCassette(&.{ try case.toolCall(.messages), MESSAGES_FINAL }, 0);
+    defer house.stop();
+    var token = try harness.MockServer.startCassette(&.{TOKEN_ANSWER}, 0);
+    defer token.stop();
+    const a = case.arena.allocator();
+    try case.writeConfig(try houseOAuthDefinition(a, try originOf(a, house), try originOf(a, token)));
+    try case.storeOAuthLogin("house-oauth", .{
+        .access_token = ACCESS_1,
+        .refresh_token = REFRESH_1,
+        .expires_in_seconds = 3600,
+    });
+
+    const route_config = try case.config(&.{ "metacodes", "--base-url", "http://127.0.0.1:9/v1/messages", "--model", "claude-sonnet-4-6", "--permission", "default" });
+    const app = try App.init(std.testing.allocator, case.io(), route_config, RELAY_KEY);
+    defer app.deinit();
+    try commitForSession(app, "house-oauth", "oauth-model");
+    try std.testing.expect(app.oauth_renewal_route.load(.acquire) != null);
+    try std.testing.expectEqual(@as(usize, 0), token.requestCount());
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = REFRESH_MARGIN_SECONDS - 30 };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(@as(usize, 1), wait.asked);
+    try std.testing.expectEqual(@as(usize, 1), token.requestCount());
+    try expectTokenRequest(token, 0, "/token", REFRESH_1);
+    try std.testing.expect(house.requestCount() >= 2);
+    try expectRequest(house, house.requestCount() - 2, "/oauth/v1/messages", ACCESS_1);
+    try expectRequest(house, house.requestCount() - 1, "/oauth/v1/messages", ACCESS_2);
+}
+
+const HOUSE_ACCESS = "fake-renewal-house-access-0005";
+const HOUSE_REFRESH = "fake-renewal-house-refresh-0005";
+
+const InFlightRequest = struct {
+    app: *App,
+    failure: ?anyerror = null,
+
+    fn run(self: *InFlightRequest) void {
+        self.send() catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn send(self: *InFlightRequest) !void {
+        const messages = [_]cc.types_mod.ApiMessage{
+            .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+        };
+        var handle = try self.app.provider().sendStream(&messages, null, null, null, null, null, "");
+        defer handle.deinit();
+        while (try handle.next()) |event| switch (event) {
+            .text => |text| self.app.allocator.free(text),
+            else => {},
+        };
+    }
+};
+
+const ProviderSwitch = struct {
+    app: *App,
+    profile: *const cc.provider_profile.ProviderProfile,
+    done: std.atomic.Value(bool) = .init(false),
+    failure: ?anyerror = null,
+
+    fn run(self: *ProviderSwitch) void {
+        defer self.done.store(true, .release);
+        const token = self.app.oauthAccessToken(self.profile, cc.util_time.nowUnix()) catch |err| {
+            self.failure = err;
+            return;
+        };
+        if (token) |bytes| {
+            std.crypto.secureZero(u8, bytes);
+            std.testing.allocator.free(bytes);
+        } else self.failure = error.NoHouseToken;
+    }
+};
+
+fn storedAccessToken(case: *Case, provider: []const u8) ![]u8 {
+    var session = try cc.provider_oauth.Session.initHome(std.testing.allocator, case.root, try Slug.parse(provider));
+    defer session.deinit();
+    if (!try session.load()) return error.NoStoredLogin;
+    return case.arena.allocator().dupe(u8, session.tokens.?.access_token);
+}
+
+test "L2 token renewal: switching the process's sign-in while a renewal is in flight waits for it, and each sign-in keeps its own tokens" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var server = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, TOKEN_ANSWER, MESSAGES_FINAL }, 0);
+    defer server.stop();
+    try case.writeConfig(try houseOAuthDefinition(case.arena.allocator(), "http://127.0.0.1:9", "http://127.0.0.1:9"));
+    try case.storeOAuthLogin("house-oauth", .{
+        .access_token = HOUSE_ACCESS,
+        .refresh_token = HOUSE_REFRESH,
+        .expires_in_seconds = 3600,
+    });
+    const app = try case.metaskApp(server, .messages);
+    defer app.deinit();
+    const host = try app.providerHost();
+    const house = host.registry.findById(Slug.lit("house-oauth")) orelse return error.NoHouseProfile;
+    leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
+
+    server.gateResponseAt(1);
+    var request = InFlightRequest{ .app = app };
+    const sender = try std.Thread.spawn(.{}, InFlightRequest.run, .{&request});
+    var sender_joined = false;
+    defer if (!sender_joined) {
+        server.releaseGatedResponse();
+        sender.join();
+    };
+    try server.waitUntilResponseGated();
+
+    var change = ProviderSwitch{ .app = app, .profile = house };
+    const switcher = try std.Thread.spawn(.{}, ProviderSwitch.run, .{&change});
+    var waited_ms: u32 = 0;
+    while (!change.done.load(.acquire) and waited_ms < 1500) : (waited_ms += 10) cc.util_time.sleepMs(10);
+    const switched_while_renewing = change.done.load(.acquire);
+    server.releaseGatedResponse();
+    sender.join();
+    sender_joined = true;
+    switcher.join();
+
+    if (request.failure) |err| return err;
+    if (change.failure) |err| return err;
+    try std.testing.expectEqualStrings(HOUSE_ACCESS, try storedAccessToken(&case, "house-oauth"));
+    try std.testing.expectEqualStrings(ACCESS_2, try storedAccessToken(&case, "metask"));
+    try std.testing.expect(app.oauth_session_provider.?.eqlText("house-oauth"));
+    try std.testing.expectEqualStrings(HOUSE_ACCESS, app.oauth_session.?.tokens.?.access_token);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try expectTokenRequest(server, 1, "/api/oauth/token", REFRESH_1);
+    try expectRequest(server, 2, "/v1/messages", ACCESS_2);
+    try std.testing.expect(!switched_while_renewing);
 }

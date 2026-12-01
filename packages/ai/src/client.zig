@@ -906,7 +906,7 @@ pub const Client = struct {
         defer client.refreshed_token_mutex.unlock();
         const live = client.credential.lendable() orelse return false;
         if (live.ptr != replaced.ptr or live.len != replaced.len) return false;
-        if (client.pre_send_renewal == null or !std.mem.eql(u8, sent_to, client.base_url)) return false;
+        if (!std.mem.eql(u8, sent_to, client.base_url)) return false;
         client.installRefreshedTokenLocked(token) catch return false;
         return true;
     }

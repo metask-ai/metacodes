@@ -581,6 +581,7 @@ pub const App = struct {
     /// within one call.
     oauth_session: ?provider_oauth_mod.Session = null,
     oauth_session_provider: ?provider_ids_mod.Slug = null,
+    oauth_session_guard: sync.Mutex = .{},
     oauth_renewal_route: std.atomic.Value(?*const OAuthRenewalRoute) = .init(null),
     retained_renewal_routes: std.ArrayList(*OAuthRenewalRoute) = .empty,
     /// The route the live clients were last bound to (`bindCommittedSelection`),
@@ -1013,7 +1014,9 @@ pub const App = struct {
             app.openai_client.?.auth_scheme = config.auth_scheme;
             app.openai_client.?.reasoning_effort = config.reasoning_effort;
             app.openai_client.?.overrides = buildOverridesFromConfig(config);
+            app.openai_client.?.pre_send_renewal = app.tokenRenewalHook();
         }
+        app.api_client.pre_send_renewal = app.tokenRenewalHook();
         // Gemini 后端:仅当 provider_kind==.gemini 才建(讲 generateContent 协议 + 有状态缓存)。
         if (config.provider_kind == .gemini) {
             app.gemini_client = gemini_mod.GeminiClient.init(allocator, io, api_key, config.model, config.base_url);
@@ -1436,6 +1439,8 @@ pub const App = struct {
 
     fn refreshMetaskToken(ctx: *anyopaque, stale_access_token: []const u8) anyerror![]u8 {
         const app: *App = @ptrCast(@alignCast(ctx));
+        app.oauth_session_guard.lock();
+        defer app.oauth_session_guard.unlock();
         // Metask's sign-in only. A `/model` switch to another OAuth provider
         // makes the process's session that provider's (`oauthAccessToken`):
         // its refresh token is not Metask's to see, nor its token a Metask
@@ -1456,6 +1461,8 @@ pub const App = struct {
     fn renewRouteTokenBeforeSend(ctx: *anyopaque, allocator: std.mem.Allocator, current_access_token: []const u8) anyerror!?[]u8 {
         const app: *App = @ptrCast(@alignCast(ctx));
         const route = app.oauth_renewal_route.load(.acquire) orelse return null;
+        app.oauth_session_guard.lock();
+        defer app.oauth_session_guard.unlock();
         const owner = app.oauth_session_provider orelse return null;
         if (!owner.eql(route.provider)) return null;
         const session = if (app.oauth_session) |*loaded| loaded else return null;
@@ -1484,14 +1491,38 @@ pub const App = struct {
         return try allocator.dupe(u8, replacement);
     }
 
+    fn tokenRenewalHook(app: *App) client_mod.PreSendRenewal {
+        return .{ .ctx = @ptrCast(app), .run = renewRouteTokenBeforeSend };
+    }
+
     fn armTokenRenewal(app: *App, route: ?*const OAuthRenewalRoute) void {
         app.oauth_renewal_route.store(route, .release);
-        const renewal: ?client_mod.PreSendRenewal = if (route != null)
-            .{ .ctx = @ptrCast(app), .run = renewRouteTokenBeforeSend }
-        else
-            null;
-        app.api_client.pre_send_renewal = renewal;
-        if (app.openai_client) |*client| client.pre_send_renewal = renewal;
+    }
+
+    const SetAsideOAuthSession = struct {
+        session: ?provider_oauth_mod.Session,
+        provider: ?provider_ids_mod.Slug,
+    };
+
+    fn takeOAuthSession(app: *App) SetAsideOAuthSession {
+        app.oauth_session_guard.lock();
+        defer app.oauth_session_guard.unlock();
+        const taken: SetAsideOAuthSession = .{ .session = app.oauth_session, .provider = app.oauth_session_provider };
+        app.oauth_session = null;
+        app.oauth_session_provider = null;
+        return taken;
+    }
+
+    fn installOAuthSession(app: *App, session: ?provider_oauth_mod.Session, owner: ?provider_ids_mod.Slug) void {
+        app.oauth_session_guard.lock();
+        defer app.oauth_session_guard.unlock();
+        if (app.oauth_session) |*old| old.deinit();
+        app.oauth_session = session;
+        app.oauth_session_provider = owner;
+    }
+
+    fn dropOAuthSession(app: *App) void {
+        app.installOAuthSession(null, null);
     }
 
     fn armProviderTokenRenewal(app: *App, built: *const provider_profile_mod.ProviderProfile) void {
@@ -1518,8 +1549,9 @@ pub const App = struct {
     }
 
     /// Install `refreshMetaskToken` on the clients that can run the Metask
-    /// sign-in's route (as `initWithOptions` does when it starts on one), or
-    /// take it off them.
+    /// sign-in's route (as `initWithOptions` does when it starts on one), and
+    /// point the renewal before each request at the Metask sign-in, or take
+    /// both off them.
     fn armMetaskRefresh(app: *App, armed: bool) void {
         app.armTokenRenewal(if (armed) &OAuthRenewalRoute.metask else null);
         if (armed) {
@@ -2098,15 +2130,10 @@ pub const App = struct {
         // the previous account's (which a different gateway must not see). A
         // failure puts the held object back, the previous route still using
         // it; a success lets it go.
-        var previous_oauth_session = app.oauth_session;
-        const previous_oauth_provider = app.oauth_session_provider;
-        app.oauth_session = null;
-        app.oauth_session_provider = null;
-        errdefer {
-            if (app.oauth_session) |*loaded| loaded.deinit();
-            app.oauth_session = previous_oauth_session;
-            app.oauth_session_provider = previous_oauth_provider;
-        }
+        const set_aside = app.takeOAuthSession();
+        var previous_oauth_session = set_aside.session;
+        const previous_oauth_provider = set_aside.provider;
+        errdefer app.installOAuthSession(previous_oauth_session, previous_oauth_provider);
 
         try host.ingestMetask(gateway, sign_in.models_json, .messages_and_chat);
         const offer = for (host.kernel.catalogSnapshot().items()) |*candidate| {
@@ -2465,9 +2492,7 @@ pub const App = struct {
         // holding it is dropped: a turn boundary must not refresh it back.
         result.sign_in = try oauth_revoke_mod.forgetStoredLogin(app.allocator, app.stateRoot(), profile, oauth_revoke_mod.DEFAULT_WAIT_MS);
         if (app.oauth_session_provider) |id| if (id.eql(provider_id) and !provider_id.eqlText("metask")) {
-            if (app.oauth_session) |*session| session.deinit();
-            app.oauth_session = null;
-            app.oauth_session_provider = null;
+            app.dropOAuthSession();
         };
         // The session ran on what was just removed: the saved key, or the
         // sign-in.
@@ -2511,9 +2536,7 @@ pub const App = struct {
         // token request (the binding below, a turn's refresh, a later
         // `/model`) loads the login just stored, not the one it replaced.
         if (app.oauth_session_provider) |id| if (id.eql(provider_id)) {
-            if (app.oauth_session) |*held| held.deinit();
-            app.oauth_session = null;
-            app.oauth_session_provider = null;
+            app.dropOAuthSession();
         };
         const host = app.providerHost() catch return false;
         const selection = host.kernel.effectiveSelection() orelse return false;
@@ -2546,9 +2569,7 @@ pub const App = struct {
         const tokens = stored.tokens orelse return .other_gateway;
         if (!std.mem.eql(u8, std.mem.trimEnd(u8, tokens.gateway_url orelse "", "/"), running)) return .other_gateway;
         if (app.oauth_session_provider) |id| if (id.eqlText("metask")) {
-            if (app.oauth_session) |*held| held.deinit();
-            app.oauth_session = null;
-            app.oauth_session_provider = null;
+            app.dropOAuthSession();
         };
         return .adopted;
     }
@@ -2559,9 +2580,7 @@ pub const App = struct {
     /// no commit can authenticate with any of them.
     fn forgetMetaskCredentials(app: *App) void {
         if (app.oauth_session_provider) |id| if (id.eqlText("metask")) {
-            if (app.oauth_session) |*session| session.deinit();
-            app.oauth_session = null;
-            app.oauth_session_provider = null;
+            app.dropOAuthSession();
         };
         app.config.metask_oauth_selected = false;
         if (app.metask_key_route) |*route| route.deinit(app.allocator);
@@ -3479,17 +3498,15 @@ pub const App = struct {
         // both refresh and make the loser present a rotated-away token.
         const same_provider = if (app.oauth_session_provider) |id| id.eql(built.id) else false;
         if (!same_provider) {
-            if (app.oauth_session) |*old_session| old_session.deinit();
-            app.oauth_session = try provider_oauth_mod.Session.initHome(app.allocator, app.stateRoot(), built.id);
-            app.oauth_session_provider = built.id;
+            var loaded = try provider_oauth_mod.Session.initHome(app.allocator, app.stateRoot(), built.id);
             // No stored login is not an error: the provider simply falls
             // through to its API-key aliases.
-            if (!(app.oauth_session.?.load() catch false)) {
-                app.oauth_session.?.deinit();
-                app.oauth_session = null;
-                app.oauth_session_provider = null;
+            if (!(loaded.load() catch false)) {
+                loaded.deinit();
+                app.dropOAuthSession();
                 return null;
             }
+            app.installOAuthSession(loaded, built.id);
         }
         const session = &app.oauth_session.?;
 
@@ -3890,17 +3907,14 @@ pub const App = struct {
         if (app.oauth_session_provider) |current| {
             if (owner) |wanted| if (current.eql(wanted)) return;
         } else if (owner == null) return;
-        if (app.oauth_session) |*session| session.deinit();
-        app.oauth_session = null;
-        app.oauth_session_provider = null;
+        app.dropOAuthSession();
         const id = owner orelse return;
         var session = provider_oauth_mod.Session.initHome(app.allocator, app.stateRoot(), id) catch return;
         if (!(session.load() catch false)) {
             session.deinit();
             return;
         }
-        app.oauth_session = session;
-        app.oauth_session_provider = id;
+        app.installOAuthSession(session, id);
     }
 
     /// A reasoning level chosen with the route (the picker's options step) is
@@ -4128,6 +4142,7 @@ pub const App = struct {
                     );
                     app.openai_client.?.dialect_resolver = app.api_client.dialect_resolver;
                     app.openai_client.?.overrides = buildOverridesFromConfig(app.config);
+                    app.openai_client.?.pre_send_renewal = app.tokenRenewalHook();
                 },
                 .gemini => if (app.gemini_client == null) {
                     app.gemini_client = gemini_mod.GeminiClient.init(

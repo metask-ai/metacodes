@@ -188,7 +188,7 @@ pub const OpenAIClient = struct {
         defer self.refreshed_token_mutex.unlock();
         const live = self.credential.lendable() orelse return false;
         if (live.ptr != replaced.ptr or live.len != replaced.len) return false;
-        if (self.pre_send_renewal == null or !std.mem.eql(u8, sent_to, self.base_url orelse "")) return false;
+        if (!std.mem.eql(u8, sent_to, self.base_url orelse "")) return false;
         self.installRefreshedTokenLocked(token) catch return false;
         return true;
     }
