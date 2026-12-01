@@ -2930,6 +2930,58 @@ with tempfile.TemporaryDirectory() as directory:
             stderr=subprocess.PIPE,
         )
 
+    def test_installed_codex_and_pi_reach_their_route_through_the_proxy(self):
+        checkout_raw = os.environ.get("METACODES_WORKBUDDY_CHECKOUT")
+        if not checkout_raw:
+            self.skipTest("pinned WorkBuddy checkout is unavailable")
+        checkout = Path(checkout_raw).resolve()
+        if not checkout.is_dir():
+            self.skipTest("pinned WorkBuddy checkout is unavailable")
+        overlay_installer.validate_installed_overlay(checkout)
+        program = r'''
+import tempfile
+from pathlib import Path
+from workbuddy_bench.agents.codex_agent import CodexAgent
+from workbuddy_bench.agents.pi_agent import PiAgent
+from workbuddy_bench.runner.harness_adapters import resolve_adapter
+
+for name in ("codex", "pi"):
+    assert resolve_adapter(name).harness_protocol == "openai"
+connection = {"mode": "local_proxy", "proxy_url": "http://host.docker.internal:3456", "model_route": "route-l2"}
+common = {"model_params": {"max_output_tokens": 1024}, "instance_id": "i", "context_window": 200000,
+          "context_compact_pct": 92, "connection": connection}
+with tempfile.TemporaryDirectory() as directory:
+    logs = Path(directory) / "task__abc" / "agent"
+    logs.mkdir(parents=True)
+    codex = CodexAgent(logs, model_name="route-l2", CODEX_VERSION="0.172.0", CODEX_MODEL="glm-5",
+                       reasoning_effort="high", mount_path="/opt/codex", **common)
+    assert codex.model_name == "glm-5"
+    assert codex._get_env("OPENAI_BASE_URL") == "http://host.docker.internal:3456/v1"
+    assert codex._get_env("OPENAI_API_KEY") == "task__abc::route-l2"
+    assert codex.build_cli_flags() == "-c model_reasoning_effort=high"
+    pi = PiAgent(logs, model_name="route-l2", PI_VERSION="1.7.0", PI_THINKING="max", mount_path="/opt/pi", **common)
+    provider = pi.models_document()["providers"]["workbuddy"]
+    assert provider["baseUrl"] == "http://host.docker.internal:3456/v1"
+    assert provider["apiKey"] == "task__abc::route-l2"
+    assert provider["models"] == [{"id": "route-l2", "reasoning": True}]
+    try:
+        CodexAgent(logs, model_name="route-l2", CODEX_VERSION="0.172.0", **common)
+    except ValueError as exc:
+        assert "CODEX_MODEL" in str(exc)
+    else:
+        raise AssertionError("codex without its backend model")
+'''
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(checkout / "src")
+        subprocess.run(
+            [str(checkout / ".venv/bin/python"), "-c", program],
+            cwd=checkout,
+            env=env,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
     def test_installed_adapter_tolerates_killed_agent_missing_result_event(self):
         # A killed or timed-out trial (harbor SIGTERM -> exit 143, OOM) is torn
         # down before it emits its single terminal `result` event. load_trace_ir
