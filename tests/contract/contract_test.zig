@@ -5,6 +5,7 @@ const golden = @import("golden.zig");
 const normalize = @import("normalize.zig");
 const abi = @import("abi.zig");
 const sse = @import("sse.zig");
+const prefix = @import("prefix.zig");
 
 const testing = std.testing;
 const io = testing.io;
@@ -357,6 +358,7 @@ const Scenario = struct {
     env: []const []const u8 = &.{},
     provider: Provider = .cassette,
     interrupt: Interrupt = .none,
+    continuations: ?[]const prefix.Continuation = null,
 };
 
 const scenarios = [_]Scenario{
@@ -364,10 +366,10 @@ const scenarios = [_]Scenario{
     .{ .name = "tool_multi_turn", .args = &.{ "--permission", "acceptEdits", "-p", "copy the note" } },
     .{ .name = "parallel_tools", .args = &.{ "-p", "read both files" } },
     .{ .name = "permission_denied", .args = &.{ "--disallowedTools", "Bash", "-p", "write and list" } },
-    .{ .name = "subagent", .args = &.{ "-p", "delegate the search" } },
+    .{ .name = "subagent", .args = &.{ "-p", "delegate the search" }, .continuations = &.{.{ .from = 1, .to = 3 }} },
     .{ .name = "mcp_tool", .args = &.{ "--allowedTools", "mcp__mock__echo", "-p", "echo ping" } },
     .{ .name = "skill_activation", .args = &.{ "-p", "greet me" } },
-    .{ .name = "compaction", .args = &.{ "-p", "read the notes" }, .env = &.{ "METACODES_FORCE_COMPACT_AT=20000", "METACODES_FORCE_COMPACT_KEEP=1" } },
+    .{ .name = "compaction", .args = &.{ "-p", "read the notes" }, .env = &.{ "METACODES_FORCE_COMPACT_AT=20000", "METACODES_FORCE_COMPACT_KEEP=1" }, .continuations = &.{.{ .from = 1, .to = 3, .reuse = .tools_and_system }} },
     .{ .name = "provider_4xx", .args = &.{ "-p", "say hi" }, .provider = .{ .status_lines = &.{"HTTP/1.1 400 Bad Request"} } },
     .{ .name = "provider_5xx_retry", .args = &.{ "-p", "say hi" }, .provider = .{ .status_lines = &.{ "HTTP/1.1 500 Internal Server Error", "HTTP/1.1 503 Service Unavailable", "HTTP/1.1 200 OK" } } },
     .{ .name = "provider_529", .args = &.{ "-p", "say hi" }, .env = &.{"CLAUDE_CODE_MAX_RETRIES=2"}, .provider = .{ .status_lines = &.{ "HTTP/1.1 529 Overloaded", "HTTP/1.1 529 Overloaded" } } },
@@ -436,6 +438,7 @@ fn runScenario(env: Env, checker: *Checker, scenario: Scenario) !void {
         const name = try std.fmt.allocPrint(a, "request-{d:0>3}.txt", .{index + 1});
         try checker.expect(a, try std.fs.path.join(a, &.{ expected_dir, name }), try normalize.apply(a, text, rules));
     }
+    try checkPromptReuse(checker, a, expected_dir, server, scenario.continuations);
 
     const sessions = try sessionDirs(a, scratch.state);
     for (sessions, 0..) |session, index| {
@@ -504,24 +507,49 @@ fn renderRequest(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
     const split = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MalformedRequest;
     var out: std.ArrayList(u8) = .empty;
     var lines = std.mem.splitSequence(u8, raw[0..split], "\r\n");
-    var chunked = false;
     while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse {
-            try out.print(a, "{s}\n", .{line});
-            continue;
-        };
-        const name = line[0..colon];
-        if (std.ascii.eqlIgnoreCase(name, "host") or std.ascii.eqlIgnoreCase(name, "content-length")) continue;
-        if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-            chunked = std.mem.indexOf(u8, line, "chunked") != null;
-            continue;
+        if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+            const name = line[0..colon];
+            if (std.ascii.eqlIgnoreCase(name, "host") or std.ascii.eqlIgnoreCase(name, "content-length") or std.ascii.eqlIgnoreCase(name, "transfer-encoding")) continue;
         }
         try out.print(a, "{s}\n", .{line});
     }
     try out.append(a, '\n');
-    const body = raw[split + 4 ..];
-    try out.appendSlice(a, try normalize.splitJson(a, if (chunked) try dechunk(a, body) else body));
+    try out.appendSlice(a, try normalize.splitJson(a, try requestBody(a, raw)));
     return out.items;
+}
+
+fn requestBody(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const split = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MalformedRequest;
+    var lines = std.mem.splitSequence(u8, raw[0..split], "\r\n");
+    const body = raw[split + 4 ..];
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], "transfer-encoding") and std.mem.indexOf(u8, line, "chunked") != null) return dechunk(a, body);
+    }
+    return body;
+}
+
+fn checkPromptReuse(checker: *Checker, a: std.mem.Allocator, expected_dir: []const u8, server: *harness.MockServer, continuations: ?[]const prefix.Continuation) !void {
+    var bodies: std.ArrayList([]const u8) = .empty;
+    for (0..server.requestCount()) |index| try bodies.append(a, try requestBody(a, server.requestAt(index).?.raw));
+    const links = continuations orelse try consecutive(a, bodies.items.len);
+    for (links) |link| {
+        if (link.from == 0 or link.from >= link.to or link.to > bodies.items.len) {
+            std.debug.print("{s}: continuation request-{d:0>3} -> request-{d:0>3} names a request the run did not send ({d} sent)\n", .{ expected_dir, link.from, link.to, bodies.items.len });
+            checker.failures += 1;
+            continue;
+        }
+        const found = try prefix.firstBreak(a, bodies.items[link.from - 1], bodies.items[link.to - 1], link.reuse) orelse continue;
+        std.debug.print("{s}: request-{d:0>3} does not keep request-{d:0>3}'s prompt as its prefix ({s}): {s}\n", .{ expected_dir, link.to, link.from, @tagName(link.reuse), try prefix.describe(a, found) });
+        checker.failures += 1;
+    }
+}
+
+fn consecutive(a: std.mem.Allocator, count: usize) ![]const prefix.Continuation {
+    var links: std.ArrayList(prefix.Continuation) = .empty;
+    for (1..@max(count, 1)) |from| try links.append(a, .{ .from = from, .to = from + 1 });
+    return links.items;
 }
 
 fn dechunk(a: std.mem.Allocator, body: []const u8) ![]const u8 {
@@ -736,6 +764,7 @@ fn checkDaemonRun(env: Env, checker: *Checker, scratch: *Scratch, server: *harne
         const name = try std.fmt.allocPrint(a, "request-{d:0>3}.txt", .{index + 1});
         try checker.expect(a, try std.fs.path.join(a, &.{ expected_dir, name }), try normalize.apply(a, text, rules));
     }
+    try checkPromptReuse(checker, a, expected_dir, server, null);
 }
 
 fn startDaemonScenario(env: Env, scratch: *Scratch) !*harness.MockServer {
@@ -744,6 +773,38 @@ fn startDaemonScenario(env: Env, scratch: *Scratch) !*harness.MockServer {
     try copyTree(a, try std.fs.path.join(a, &.{ dir, "work" }), scratch.work, &.{});
     return harness.MockServer.startCassette(try loadCassette(a, dir), 0);
 }
+
+const Served = struct {
+    child: std.process.Child,
+    socket: []const u8,
+    session: []const u8,
+    attach: pnet.Socket,
+
+    fn start(env: Env, scratch: *Scratch, server: *harness.MockServer) !Served {
+        const a = scratch.arena();
+        const socket = try std.fs.path.join(a, &.{ scratch.root, "serve.sock" });
+        var child = try spawnCli(scratch, env, &.{ "--state-dir", scratch.state, "--api-key", "sk-contract", "--base-url", try server.urlOwned(a), "serve", "0", "--uds", socket, "--sessions", "1" });
+        errdefer child.kill(io);
+        pnet.closeSocket(try connectWhenReady(pnet.connectUnix, socket));
+        const listed = try std.json.parseFromSliceLeaky(std.json.Value, a, try udsRequest(a, socket, "{\"op\":\"list\"}\n"), .{});
+        const session = listed.object.get("sessions").?.array.items[0].string;
+        const attach = try pnet.connectUnix(socket);
+        errdefer pnet.closeSocket(attach);
+        try sendAll(attach, try std.fmt.allocPrint(a, "{{\"op\":\"attach\",\"session\":\"{s}\",\"since\":0}}\n", .{session}));
+        return .{ .child = child, .socket = socket, .session = session, .attach = attach };
+    }
+
+    fn stop(served: *Served) void {
+        pnet.closeSocket(served.attach);
+        served.child.kill(io);
+    }
+
+    fn run(served: *Served, a: std.mem.Allocator, text: []const u8, run_id: u32) ![]const u8 {
+        const accepted = try udsRequest(a, served.socket, try std.fmt.allocPrint(a, "{{\"op\":\"message\",\"session\":\"{s}\",\"text\":\"{s}\"}}\n", .{ served.session, text }));
+        try testing.expect(std.mem.indexOf(u8, accepted, "\"ok\":true") != null);
+        return readUntil(a, served.attach, try std.fmt.allocPrint(a, "\"type\":\"run_done\",\"data\":{{\"run_id\":{d},", .{run_id}));
+    }
+};
 
 test "serve: the journal a UDS attach reads for one Run, and its provider requests" {
     const env = try Env.load();
@@ -754,20 +815,28 @@ test "serve: the journal a UDS attach reads for one Run, and its provider reques
     const a = scratch.arena();
     const server = try startDaemonScenario(env, &scratch);
     defer server.stop();
-    const socket = try std.fs.path.join(a, &.{ scratch.root, "serve.sock" });
-    var child = try spawnCli(&scratch, env, &.{ "--state-dir", scratch.state, "--api-key", "sk-contract", "--base-url", try server.urlOwned(a), "serve", "0", "--uds", socket, "--sessions", "1" });
-    defer child.kill(io);
-
-    pnet.closeSocket(try connectWhenReady(pnet.connectUnix, socket));
-    const listed = try std.json.parseFromSliceLeaky(std.json.Value, a, try udsRequest(a, socket, "{\"op\":\"list\"}\n"), .{});
-    const session = listed.object.get("sessions").?.array.items[0].string;
-    const attach = try pnet.connectUnix(socket);
-    defer pnet.closeSocket(attach);
-    try sendAll(attach, try std.fmt.allocPrint(a, "{{\"op\":\"attach\",\"session\":\"{s}\",\"since\":0}}\n", .{session}));
-    const accepted = try udsRequest(a, socket, try std.fmt.allocPrint(a, "{{\"op\":\"message\",\"session\":\"{s}\",\"text\":\"{s}\"}}\n", .{ session, daemon_prompt }));
-    try testing.expect(std.mem.indexOf(u8, accepted, "\"ok\":true") != null);
-    const journal = try readUntil(a, attach, "\"type\":\"run_done\"");
+    var served = try Served.start(env, &scratch, server);
+    defer served.stop();
+    const journal = try served.run(a, daemon_prompt, 1);
     try checkDaemonRun(env, &checker, &scratch, server, "serve", try journalLines(a, journal), null);
+    try checker.finish();
+}
+
+test "serve: a second message in the session sends the first Run's whole prompt as its prefix" {
+    const env = try Env.load();
+    var checker: Checker = .{ .store = env.store() };
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    const a = scratch.arena();
+    const server = try startDaemonScenario(env, &scratch);
+    defer server.stop();
+    var served = try Served.start(env, &scratch, server);
+    defer served.stop();
+    _ = try served.run(a, daemon_prompt, 1);
+    _ = try served.run(a, "thanks, and in one word?", 2);
+    try testing.expectEqual(@as(usize, 3), server.requestCount());
+    try checkPromptReuse(&checker, a, "scenarios/" ++ daemon_scenario ++ " (second message)", server, null);
     try checker.finish();
 }
 
@@ -1010,6 +1079,7 @@ test "AgentCore ABI: CoreEvents and requests of a Run, and restoring a checkpoin
         const name = try std.fmt.allocPrint(a, "request-{d:0>3}.txt", .{index + 1});
         try checker.expect(a, try std.fs.path.join(a, &.{ expected_dir, name }), try normalize.apply(a, text, rules));
     }
+    try checkPromptReuse(&checker, a, expected_dir, server, &.{.{ .from = 1, .to = 2 }});
     try checker.finish();
 }
 
@@ -1053,6 +1123,7 @@ fn runKgStep(env: Env, checker: *Checker, scratch: *Scratch, step: []const u8, a
         const name = try std.fmt.allocPrint(a, "request-{d:0>3}.txt", .{index + 1});
         try checker.expect(a, try std.fs.path.join(a, &.{ expected_dir, name }), try normalize.apply(a, text, rules));
     }
+    try checkPromptReuse(checker, a, expected_dir, server, null);
 }
 
 test "KG injection: a memory stored through KgRemember enters the next session's request" {
