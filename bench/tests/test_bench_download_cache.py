@@ -106,7 +106,11 @@ class CacheFixture(unittest.TestCase):
             connection.close()
 
     def stats(self, kind, cache=None):
-        return json.loads(self.get("/_stats", cache=cache)[2])["routes"][kind]
+        return self.whole_stats(cache)["routes"][kind]
+
+    def whole_stats(self, cache=None):
+        self.assertTrue((cache or self.cache).server.wait_for_answers(10))
+        return json.loads(self.get("/_stats", cache=cache)[2])
 
 
 class HitAndMissTest(CacheFixture):
@@ -359,11 +363,59 @@ class RestartTest(CacheFixture):
         self.assertFalse((leftover / "half.0123.part").exists())
         status, headers, body = self.get("/pypi/packages/demo.whl", cache=again)
         self.assertEqual((status, body, headers["X-Metacodes-Cache"]), (200, b"wheel-bytes", "hit"))
-        whole = json.loads(self.get("/_stats", cache=again)[2])
+        whole = self.whole_stats(again)
         row = whole["routes"]["pypi"]
         self.assertEqual((row["requests"], row["hits"], row["misses"], row["bytes_fetched"]), (3, 2, 1, 11))
         self.assertEqual((whole["entries"], whole["disk_bytes"]), (1, 11))
         self.assertEqual(len(self.upstream.seen), 1)
+
+    def test_a_hit_counted_after_its_answer_was_sent_survives_a_restart(self):
+        self.upstream.pages["/pypi-root/packages/demo.whl"] = (200, b"wheel-bytes", {})
+        self.get("/pypi/packages/demo.whl")
+        store, server = self.cache.store, self.cache.server
+        count, wait_for_answers = store.count, server.wait_for_answers
+        sent, closing = threading.Event(), threading.Event()
+
+        def count_the_hit_once_close_waits(kind, **deltas):
+            if deltas.get("hits"):
+                sent.set()
+                closing.wait(10)
+            count(kind, **deltas)
+
+        def wait_releasing_the_hit(timeout):
+            closing.set()
+            return wait_for_answers(timeout)
+
+        store.count, server.wait_for_answers = count_the_hit_once_close_waits, wait_releasing_the_hit
+        status, headers, body = self.get("/pypi/packages/demo.whl")
+        self.assertEqual((status, body, headers["X-Metacodes-Cache"]), (200, b"wheel-bytes", "hit"))
+        self.assertTrue(sent.wait(10))
+        self.cache.close()
+        again = self.open_cache()
+        self.assertEqual(self.get("/pypi/packages/demo.whl", cache=again)[1]["X-Metacodes-Cache"], "hit")
+        row = self.stats("pypi", again)
+        self.assertEqual((row["requests"], row["hits"], row["misses"], row["bytes_cached"]), (3, 2, 1, 22))
+
+    def test_close_stops_waiting_for_an_unfinished_answer_at_its_timeout_and_saves_the_counters(self):
+        wheel = os.urandom(200_000)
+        self.upstream.pages["/pypi-root/packages/slow.whl"] = (200, wheel, {})
+        self.upstream.release.clear()
+        connection = http.client.HTTPConnection("127.0.0.1", self.cache.port, timeout=20)
+        self.addCleanup(connection.close)
+        connection.request("GET", "/pypi/packages/slow.whl")
+        response = connection.getresponse()
+        self.assertEqual(response.read(1000), wheel[:1000])
+        closing = threading.Thread(target=self.cache.close, args=(0.5,), daemon=True)
+        started = time.monotonic()
+        closing.start()
+        closing.join(5)
+        waited = time.monotonic() - started
+        self.assertFalse(closing.is_alive())
+        self.assertGreaterEqual(waited, 0.5)
+        saved = json.loads((self.directory / "stats.json").read_text())["routes"]["pypi"]
+        self.assertEqual((saved["requests"], saved["misses"], saved["bytes_fetched"]), (1, 0, 0))
+        self.upstream.release.set()
+        self.assertEqual(wheel[:1000] + response.read(), wheel)
 
     def test_another_upstream_never_gets_the_objects_of_the_previous_one(self):
         self.upstream.pages["/npm-root/left-pad/-/left-pad-1.3.0.tgz"] = (200, b"from the first registry", {})
