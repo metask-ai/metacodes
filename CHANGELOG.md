@@ -50,8 +50,8 @@ status, compatibility boundaries, and entry points are defined by
 ### Changed
 
 - **Windows without Git Bash searches with Grep and Glob again.** When the
-  Bash tool falls back to PowerShell or cmd, which the read-only classifier
-  cannot read, every search through it asked for approval. The CLI and the
+  Bash tool falls back to PowerShell or cmd, only a narrow set of PowerShell
+  commands runs without approval and cmd asks for everything. The CLI and the
   Zig `AgentRuntime`'s default `coding` and `offline-coding` profiles now
   add the ripgrep-backed `Grep` and `Glob` tools in that case, and only when
   ripgrep resolves (the Windows bundle ships `bin/rg.exe`); they read like
@@ -61,6 +61,7 @@ status, compatibility boundaries, and entry points are defined by
   a missing or failing ripgrep is an error, never an empty result. With Git
   Bash, on macOS and on Linux the tool list is unchanged. AgentCore Hosts
   and the SDKs still cannot name `Glob` or `Grep` in `builtin_tools`.
+
 - **PowerShell searches on Windows run without a prompt.** Without Git Bash,
   Bash runs through PowerShell, where every command asked for approval. Now
   `Get-ChildItem`, `Select-String`, `Get-Content`, `Measure-Object`,
