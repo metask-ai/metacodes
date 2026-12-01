@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -22,6 +23,7 @@ DEFAULT_TTL = 600.0
 STATS_PATH = "/_stats"
 STATS_FILE = "stats.json"
 STATS_INTERVAL = 5.0
+CLOSE_TIMEOUT = 5.0
 CHUNK = 64 * 1024
 RELAY_LIMIT = 1024 * 1024
 REWRITE_LIMIT = 64 * 1024 * 1024
@@ -279,10 +281,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        self.answer(True)
+        with self.server.answering():
+            self.answer(True)
 
     def do_HEAD(self):
-        self.answer(False)
+        with self.server.answering():
+            self.answer(False)
 
     def refuse(self):
         self.close_connection = True
@@ -450,9 +454,29 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 256
 
+    def __init__(self, address, handler):
+        self.unfinished = 0
+        self.finished = threading.Condition()
+        super().__init__(address, handler)
+
     def server_bind(self):
         super().server_bind()
         self.socket.settimeout(0.5)
+
+    @contextlib.contextmanager
+    def answering(self):
+        with self.finished:
+            self.unfinished += 1
+        try:
+            yield
+        finally:
+            with self.finished:
+                self.unfinished -= 1
+                self.finished.notify_all()
+
+    def wait_for_answers(self, timeout: float) -> bool:
+        with self.finished:
+            return self.finished.wait_for(lambda: self.unfinished == 0, timeout)
 
 
 class DownloadCache:
@@ -478,12 +502,13 @@ class DownloadCache:
             except OSError:
                 pass
 
-    def close(self) -> None:
+    def close(self, timeout: float = CLOSE_TIMEOUT) -> None:
         if self.stopped.is_set():
             return
         self.stopped.set()
         self.server.shutdown()
         self.server.server_close()
+        self.server.wait_for_answers(timeout)
         self.store.save_stats()
 
     def __enter__(self):

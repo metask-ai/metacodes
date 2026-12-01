@@ -274,6 +274,15 @@ status, compatibility boundaries, and entry points are defined by
   WorkBuddy dataset shows fixed concurrency even when its profile enables
   automatic concurrency for Harbor datasets.
 
+- **Stopping the Bench download cache no longer loses the counts of its last
+  answers (#989).** A hit is counted once its last byte is sent, and a stop
+  stored the counters without waiting for that, so a hit served just before
+  a restart, and its `bytes_cached`, could be missing from `/_stats`. A stop
+  now waits up to 5 seconds for the answers still in progress before it
+  stores the counters; an answer still running after that is not counted,
+  as before. `metacodes bench setup` replaces a running cache with this
+  version.
+
 - AgentCore checks the local context limit before sampling even when there
   is no older history to compact or compaction would save too little. At
   or above the limit, the Run reports a `context_window` failure (#896).
