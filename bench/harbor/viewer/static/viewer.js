@@ -1419,27 +1419,34 @@ function runForm(c, refreshForm, dialog, close) {
   const chosenBundles = new Set((draft.bundles || [(bundles.find((b) => b.current) || bundles[0] || {}).id]).filter(knownBundle));
   if (knownBundle(state.pickBundle)) { chosenBundles.add(state.pickBundle); state.pickBundle = null; }
   draft.bundles = bundles.filter((b) => chosenBundles.has(b.id)).map((b) => b.id);
-  const bundleChecks = bundles.map((b) => {
-    const check = h('input', { type: 'checkbox', name: 'bundles', value: b.id, onchange: () => {
-      if (check.checked) chosenBundles.add(b.id); else chosenBundles.delete(b.id);
-      draft.bundles = bundles.filter((x) => chosenBundles.has(x.id)).map((x) => x.id);
-      drawHarness(); syncSubmit();
-    } });
-    check.checked = chosenBundles.has(b.id);
-    return h('label', { class: 'task-option' }, check,
-      h('span', { text: `${b.label}${b.kind === 'build' ? ' · 编译' : ''}${b.downloaded ? ' · 已下载' : ' · 未下载（选用后自动下载）'}${b.current ? '（当前配置）' : ''}` }));
+  const bundlePills = bundles.map((b) => {
+    const pill = h('button', { type: 'button', class: 'pill', 'aria-pressed': String(chosenBundles.has(b.id)), value: b.id,
+      title: b.downloaded ? b.label : b.label + ' · 选用后自动下载',
+      onclick: () => {
+        if (chosenBundles.has(b.id)) chosenBundles.delete(b.id); else chosenBundles.add(b.id);
+        pill.setAttribute('aria-pressed', String(chosenBundles.has(b.id)));
+        draft.bundles = bundles.filter((x) => chosenBundles.has(x.id)).map((x) => x.id);
+        drawHarness(); syncSubmit();
+      } },
+    h('span', { class: 'mono', text: b.label }),
+    b.kind === 'build' ? h('span', { class: 'tag', text: '编译' }) : null,
+    b.current ? h('span', { class: 'tag acc', text: '当前' }) : null,
+    b.downloaded ? null : h('span', { class: 'tag warn', text: '未下载' }));
+    return pill;
   });
   const bundle = fixed
     ? h('select', { name: 'bundle', disabled: true }, h('option', { text: `${draft.label || '—'}（Profile已冻结）` }))
-    : h('div', { class: 'task-options', role: 'group', 'aria-label': 'metacodes 版本' }, bundleChecks);
+    : h('div', { class: 'pills', role: 'group', 'aria-label': 'metacodes 版本' }, bundlePills);
   const harnesses = c.harnesses || [];
   const chosenHarnesses = new Set((draft.harnesses || []).filter((id) => harnesses.some((x) => x.id === id)));
   const harnessVersions = draft.harnessVersions || (draft.harnessVersions = {});
   const versionOf = (id) => (harnessVersions[id] || '').trim();
+  const versionInputs = new Map();
   const harnessRows = harnesses.map((x) => {
     const version = h('input', { name: 'harness_version', type: 'text', maxlength: 64, value: harnessVersions[x.id] || '',
-      placeholder: '固定版本，例如 2.1.187', 'aria-label': x.label + ' 的固定版本',
+      placeholder: '固定版本', 'aria-label': x.label + ' 的固定版本',
       oninput: () => { harnessVersions[x.id] = version.value; syncSubmit(); } });
+    versionInputs.set(x.id, version);
     const check = h('input', { type: 'checkbox', name: 'harnesses', value: x.id, onchange: () => {
       if (check.checked) chosenHarnesses.add(x.id); else chosenHarnesses.delete(x.id);
       draft.harnesses = harnesses.filter((y) => chosenHarnesses.has(y.id)).map((y) => y.id);
@@ -1448,7 +1455,7 @@ function runForm(c, refreshForm, dialog, close) {
     } });
     check.checked = chosenHarnesses.has(x.id);
     version.disabled = !check.checked;
-    return h('div', { class: 'harness-option' }, h('label', { class: 'task-option' }, check, h('span', { text: `${x.label}（Harbor 内置，${x.protocol}）` })), version);
+    return h('div', { class: 'harness-option' }, h('label', { class: 'task-option', title: `Harbor 内置，${x.protocol}` }, check, h('span', { text: x.label })), version);
   });
   const targets = () => [
     ...bundles.filter((b) => chosenBundles.has(b.id)).map((b) => ({ bundle: b.id })),
@@ -1481,7 +1488,7 @@ function runForm(c, refreshForm, dialog, close) {
   const runDefaults = c.defaults || { attempts: 4, concurrency: 10 };
   const concurrencyNote = fixed ? `并发数 ${draft.concurrency ?? '—'}，在Profile页面修改`
     : `并发数按Profile设置（新配置默认 ${runDefaults.concurrency}），开始评测后可在Profile页面修改`;
-  const attempts = h('input', { name: 'attempts', type: 'number', inputmode: 'numeric', value: draft.attempts ?? runDefaults.attempts, min: 1, max: 5, step: 1, required: true,
+  const attempts = h('input', { name: 'attempts', type: 'number', inputmode: 'numeric', 'aria-label': '每题次数', value: draft.attempts ?? runDefaults.attempts, min: 1, max: 5, step: 1, required: true,
     oninput: () => { draft.attempts = attempts.value; } });
   const featureBoxes = (c.features || []).map((f) => ({ id: f.id, group: f.group,
     input: h('input', { type: 'checkbox', name: 'features', value: f.id, disabled: fixed,
@@ -1500,7 +1507,8 @@ function runForm(c, refreshForm, dialog, close) {
     featureGroup('formal', 'Lean 形式化门控'), featureGroup('preview', 'Preview 特性')) : '';
   const feedback = h('div', { role: 'status', class: 'form-feedback' });
   const submit = h('button', { type: 'submit', class: 'button primary', disabled: true }, '创建作业');
-  const blocked = h('small', { class: 'muted', role: 'status' });
+  const blocked = h('span', { class: 'form-blocked', role: 'status' });
+  const facts = h('span', { class: 'form-facts' });
 
   function setupReasons() {
     const harbor = [...state.suitePick.keys()].some((id) => (byId.get(id) || {}).runner !== 'workbuddy');
@@ -1510,28 +1518,41 @@ function runForm(c, refreshForm, dialog, close) {
   function syncSubmit() {
     const picked = [...state.suitePick.entries()];
     const total = picked.reduce((acc, [, e]) => acc + (e ? e.selected.size : 0), 0);
-    const reasons = [];
-    if (!picked.length) reasons.push('请选择评测集');
-    if (!chosenModels.size) reasons.push('请至少选择一个模型');
+    const suiteIssues = picked.length ? [] : ['请选择评测集'];
     for (const [id, e] of picked) {
       const s = byId.get(id);
-      if (!comboReady(s)) reasons.push(`${s.name} 在当前执行机器上待配置`);
-      else if (!e) reasons.push(`${s.name} 正在读取任务列表`);
-      else if (e.error && !e.tasks.length) reasons.push(`${s.name} 读取任务失败：${e.error}`);
-      else if (!e.selected.size) reasons.push(`${s.name} 还没有选择任务`);
-      else if (e.selected.size > s.max_tasks) reasons.push(`${s.name} 已选 ${e.selected.size} 题，超过上限 ${s.max_tasks}`);
+      if (!comboReady(s)) suiteIssues.push(`${s.name} 在当前执行机器上待配置`);
+      else if (!e) suiteIssues.push(`${s.name} 正在读取任务列表`);
+      else if (e.error && !e.tasks.length) suiteIssues.push(`${s.name} 读取任务失败：${e.error}`);
+      else if (!e.selected.size) suiteIssues.push(`${s.name} 还没有选择任务`);
+      else if (e.selected.size > s.max_tasks) suiteIssues.push(`${s.name} 已选 ${e.selected.size} 题，超过上限 ${s.max_tasks}`);
     }
-    if (!c.can_run) reasons.push('只读模式，不能发起评测');
+    const harnessIssues = [];
+    const harnessCount = fixed ? 1 : targets().length;
     if (!fixed) {
-      const count = targets().length;
-      if (!count) reasons.push(bundles.length ? '请至少选择一个 harness' : '还没有可用的 metacodes 版本');
-      if (count > MAX_TARGETS) reasons.push(`一次最多 ${MAX_TARGETS} 个 harness`);
-      for (const x of harnesses) if (chosenHarnesses.has(x.id) && !versionOf(x.id)) reasons.push(`请填写 ${x.label} 的固定版本`);
+      if (!harnessCount) harnessIssues.push(bundles.length ? '请至少选择一个 harness' : '还没有可用的 metacodes 版本');
+      if (harnessCount > MAX_TARGETS) harnessIssues.push(`一次最多 ${MAX_TARGETS} 个 harness`);
+      for (const x of harnesses) {
+        const missing = chosenHarnesses.has(x.id) && !versionOf(x.id);
+        versionInputs.get(x.id).classList.toggle('missing', missing);
+        if (missing) harnessIssues.push(`填写 ${x.label} 的版本`);
+      }
     }
+    const modelNames = models.filter((m) => chosenModels.has(m.id)).map((m) => m.label);
+    if (executorStep) markStep(executorStep, '', []);
+    markStep(harnessStep, fixed ? draft.label || '—' : `已选 ${harnessCount} 个`, harnessIssues);
+    markStep(modelStep, modelNames.length > 2 ? `${modelNames.slice(0, 2).join('、')} 等 ${modelNames.length} 个` : modelNames.join('、'),
+      modelNames.length ? [] : ['请至少选择一个模型']);
+    markStep(suiteStep, `${picked.length} 个评测集 · ${total} 道题`, suiteIssues);
+    markStep(attemptStep, `${attempts.value || '?'} 次`, []);
+    const reasons = [...(c.can_run ? [] : ['只读模式，不能发起评测']),
+      ...steps.filter((s) => s.issues.length).map((s) => `第 ${s.number} 步：${s.issues.join('、')}`)];
     submit.disabled = close.disabled || reasons.length > 0;
-    blocked.textContent = reasons.length ? '无法开始：' + reasons.join('；') : '';
-    const modelText = (chosenModels.size > 1 ? ` · ${chosenModels.size} 个模型` : '') + (!fixed && targets().length > 1 ? ` · ${targets().length} 个 harness` : '');
-    submit.textContent = picked.length ? `创建作业（${picked.length} 个评测集 · ${total} 道题 × ${attempts.value || '?'} 次${modelText}）` : '创建作业';
+    blocked.textContent = reasons.join('；');
+    const trials = total * (Number(attempts.value) || 0) * harnessCount * chosenModels.size;
+    facts.replaceChildren(...[[harnessCount, ' harness'], [chosenModels.size, ' 个模型'], [picked.length, ' 个评测集'],
+      [total, ' 题 × ' + (attempts.value || '?') + ' 次'], ['共 ', trials, ' 次 trial']]
+      .map((parts) => h('span', {}, ...parts.map((x) => typeof x === 'number' ? h('b', { class: 'num', text: String(x) }) : x))));
   }
   function drawPicker() {
     picker.replaceChildren(...(c.categories || []).map((cat) => {
@@ -1621,9 +1642,6 @@ function runForm(c, refreshForm, dialog, close) {
   }
   attempts.addEventListener('input', syncSubmit);
 
-  if (executorsList.length) {
-    form.append(h('label', { class: 'field' }, h('span', { text: '执行机器' }), executor));
-  }
   if (draft.from) {
     const notes = [`在Profile「${draft.from}」上运行`];
     if (modelMissing) notes.push(`上次的模型 ${modelMissing} 当前不可用，请重新选择。`);
@@ -1632,14 +1650,14 @@ function runForm(c, refreshForm, dialog, close) {
         clearRunDraft(); refreshForm();
       } }, '改为新的Profile')));
   }
-  const bundleField = fixed
+  const harnessField = fixed
     ? h('label', { class: 'field' }, h('span', { text: '版本' }), bundle)
-    : h('div', { class: 'field' }, h('span', { text: 'Harness（可多选，每个 harness 各建一个 Profile，跑同一组题和模型）' }),
-      h('small', { class: 'muted', text: 'MetaCodes 版本' }),
-      bundles.length ? bundle : h('small', { text: '还没有可用的 Linux 发行包，请先运行一键配置。' }),
-      c.can_run ? h('div', {}, commitToggle) : null,
-      harnesses.length ? h('small', { class: 'muted', text: '其他 harness：Harbor 在每个任务容器里安装填写的版本，模型请求同样经本机凭据代理，轨迹可与 MetaCodes 逐题对比' }) : null,
-      harnessRows);
+    : h('div', { class: 'harness-grid' },
+      h('div', { class: 'harness-box' }, h('div', { class: 'harness-box-head' }, h('small', { class: 'muted', text: 'MetaCodes 版本' }),
+        c.can_run ? commitToggle : null),
+      bundles.length ? bundle : h('small', { text: '还没有可用的 Linux 发行包，请先运行一键配置。' })),
+      harnesses.length ? h('div', { class: 'harness-box' }, h('small', { class: 'muted', text: '其他 harness · Harbor 在任务容器里安装填写的版本，模型请求同样经本机凭据代理' }),
+        harnessRows) : null);
   const nameField = fixed ? null : h('label', { class: 'field' }, h('span', { text: 'Profile名称（可选）' }), name);
   const featuresBox = h('div', {}, features);
   function drawHarness() {
@@ -1647,20 +1665,37 @@ function runForm(c, refreshForm, dialog, close) {
     if (nameField) nameField.hidden = targets().length > 1;
     commitBox.hidden = !state.commitsOpen;
   }
-  form.append(
-    h('div', { class: 'form-row' }, bundleField, nameField),
-    fixed ? null : commitBox,
-    featuresBox,
-    h('div', { class: 'field' }, h('span', { text: '模型（可多选，每个评测集按每个模型各跑一次）' }), model,
+  let stepCount = 0;
+  function runStep(title, hint, ...body) {
+    const number = ++stepCount;
+    const summary = h('span', { class: 'run-step-summary' });
+    const node = h('section', { class: 'run-step', 'aria-label': title },
+      h('span', { class: 'run-step-number', text: String(number) }),
+      h('div', { class: 'run-step-main' },
+        h('div', { class: 'run-step-head' }, h('b', { text: title }), hint ? h('small', { class: 'muted', text: hint }) : null, summary),
+        ...body));
+    return { number, node, summary, issues: [] };
+  }
+  function markStep(step, text, issues) {
+    step.summary.textContent = [text, issues.length ? `还差 ${issues.length} 项` : ''].filter(Boolean).join(' · ');
+    step.node.dataset.state = issues.length ? 'todo' : 'ok';
+    step.issues = issues;
+  }
+  const executorStep = executorsList.length ? runStep('执行机器', '', executor) : null;
+  const harnessStep = runStep('Harness', fixed ? '' : '可多选，每个各建一个 Profile，跑同一组题和模型',
+    harnessField, nameField, fixed ? null : commitBox, featuresBox);
+  const modelStep = runStep('模型', '可多选，每个评测集按每个模型各跑一次', model,
+    h('div', { class: 'run-step-notes' },
       h('small', { text: c.authentication?.label || '使用执行服务上配置的 Provider 和凭证' }),
       h('small', {}, c.providers?.models ? `另有 ${c.providers.count} 个导入的 Provider · ${c.providers.models} 个模型 · ` : '',
         link('#/settings/providers', '配置模型 Provider')),
       c.account_summary ? h('small', { text: `${c.account_summary.available_groups} / ${c.account_summary.groups} 个模型组可用 · ${c.account_summary.models} 个模型` }) : null,
-      c.reasoning_effort ? h('small', { text: '推理强度：' + c.reasoning_effort }) : null),
-    h('fieldset', {}, h('legend', { text: '评测集（可多选）' }), picker), boxes,
-    h('div', { class: 'form-row' }, h('div', { class: 'field' }, h('label', { class: 'field' }, h('span', { text: '每题次数' }), attempts),
-      h('small', { text: concurrencyNote }))),
-    h('div', { class: 'form-submit' }, submit, blocked, feedback));
+      c.reasoning_effort ? h('small', { text: '推理强度：' + c.reasoning_effort }) : null));
+  const suiteStep = runStep('评测集与题目', '可多选', picker, boxes);
+  const attemptStep = runStep('每题次数', concurrencyNote, h('div', { class: 'run-step-attempts' }, attempts));
+  const steps = [executorStep, harnessStep, modelStep, suiteStep, attemptStep].filter(Boolean);
+  form.append(...steps.map((s) => s.node),
+    h('div', { class: 'form-submit' }, facts, blocked, feedback, submit));
   drawHarness();
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
