@@ -366,7 +366,7 @@ const RevokeJob = struct {
             .{ .name = "accept", .value = "application/json" },
         } }) catch return false;
         defer request.deinit();
-        http_connection.sendBodyComplete(&request, @constCast(body)) catch return false;
+        http_connection.sendBodyComplete(&request, body) catch return false;
         var redirect: [4096]u8 = undefined;
         const response = http_connection.receiveHead(&request, &redirect) catch return false;
         return http_status.ResponseStatus.capture(&response).code == 200;
@@ -645,7 +645,7 @@ fn postJson(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body: []c
         .{ .name = "accept", .value = "application/json" },
     } }) catch return error.RequestFailed;
     defer request.deinit();
-    http_connection.sendBodyComplete(&request, @constCast(body)) catch return error.RequestFailed;
+    http_connection.sendBodyComplete(&request, body) catch return error.RequestFailed;
     var redirect: [4096]u8 = undefined;
     const response = http_connection.receiveHead(&request, &redirect) catch return error.RequestFailed;
     const status = http_status.ResponseStatus.capture(&response);

@@ -19,6 +19,19 @@ status, compatibility boundaries, and entry points are defined by
   the metacodes overlay adds, each from a mount image of the chosen version
   built once per machine, so task containers install nothing over the
   network. SSH nodes need protocol 14.
+- **A failed or resent model request's `chat` span records each send.** One
+  `request_attempt` event per HTTP send gives why it was sent (`first`,
+  `token_replay`, `transient_retry`, `cache_control_retry`), the body's size
+  and SHA-256, and the answer's HTTP status, error code and gateway request
+  id, so a replay whose bytes differ from the first send shows as two
+  digests. The body, the error message and the credential are never
+  recorded (doc/OBSERVABILITY.md).
+- **Claude Code runs the WorkBuddy suites in Bench.** A Claude Code harness
+  profile may now include WorkBuddy Code, Security, Web and Office: the
+  trials run WorkBuddy-Bench's own Claude Code agent at the chosen CLI
+  version, with no metacodes bundle, through the same account route.
+  Codex CLI and Pi are still refused there, since WorkBuddy-Bench has no
+  agent for them. SSH nodes need protocol 13.
 
 - **The Bench cache gateway reuses the executor's download and apt caches.**
   Files the download cache already holds (mirror wheels, npm tarballs, Go
@@ -170,6 +183,50 @@ status, compatibility boundaries, and entry points are defined by
     as if it ran.
 
 ### Fixed
+
+- **A gateway's in-stream 503 is retried with backoff instead of ending the
+  run.** A proxy that reports its upstream's failure as
+  `{"type":"api_error","upstream_status":503,...}` was read as a generic API
+  error: it used the Run's two immediate re-sends, so a third 503 anywhere in
+  a long run stopped it with `api_error` (two Bench trials were invalid this
+  way). `upstream_status` now classifies the frame, so 503/529 go through the
+  provider's retry limit and backoff for each request.
+
+- `/tools` respects the session's teams, TinyKG and preview switches.
+  Built-in tool advertisement, discovery and name resolution share one offer check.
+- **A request resent after a token refresh no longer reaches the gateway as
+  garbage.** When a Metask sign-in's access token had expired, the gateway
+  answered `401 token_expired`, metacodes refreshed the token and sent the
+  request again, and the gateway refused the second copy with `400 请求体必须是
+  JSON 且包含 model`; the turn stopped. Zig's `Request.sendBodyComplete` uses
+  the body it is given as its own write buffer, and over TLS it sends it a
+  record at a time, moving the unsent rest to the front after each record, so
+  the bytes held for the resend were no longer the request. The Messages and
+  Chat Completions clients both resent them. `http_connection.sendBodyComplete`
+  now writes the body through a writer with its own buffer and takes it as
+  `[]const u8`, so every request it sends can be sent again unchanged.
+- **An OAuth access token is renewed before the request that would carry it
+  past expiry, not only when a turn starts.** A turn can wait for a long time
+  between two requests (a permission prompt, a background job, a subagent):
+  on 2026-12-01 a Run lasted 90 minutes and its token expired between two
+  requests, so the gateway's `401 token_expired` and the refresh-and-replay
+  after it became the normal path. The session's own Messages and Chat
+  Completions clients now ask its OAuth login before every request; a token
+  within the refresh margin (two minutes) is refreshed first, through the same
+  single flight. A fresh token costs no request. A failed renewal sends the
+  current token; for the Metask sign-in the `401 token_expired` replay stays as
+  the fallback. This covers the Metask sign-in wherever the session runs, and a
+  provider's own sign-in (`login --provider`) in the interactive session from
+  its first turn or the pick that binds it; that one had no in-turn refresh at
+  all. Subagent and teammate requests still carry the token they started with.
+
+- **Picking another model while a token refresh is in flight no longer
+  writes one sign-in's tokens over another's.** A pick made during a reply
+  replaced the process's OAuth session in place while a request thread was
+  refreshing it (the 401 `token_expired` path, and now the renewal before a
+  request), so the refreshed tokens could be saved into the newly picked
+  provider's stored sign-in and the old session's memory freed under the
+  refresh. The pick now waits for the refresh to finish.
 
 - `/tools` respects the session's teams, TinyKG and preview switches.
   Built-in tool advertisement, discovery and name resolution share one offer check.

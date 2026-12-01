@@ -176,7 +176,7 @@ fn be16(comptime value: u16) [2]u8 {
 
 /// Runs `body.run(provider)` on a fresh client of `wire` pointed at `url`
 /// (Gemini and Bedrock take the server's origin and add their own path).
-fn withProvider(comptime wire: Wire, url: []const u8, body: anytype) !void {
+fn withProvider(comptime wire: Wire, endpoint: harness.Endpoint, url: []const u8, body: anytype) !void {
     const a = std.testing.allocator;
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
@@ -186,22 +186,26 @@ fn withProvider(comptime wire: Wire, url: []const u8, body: anytype) !void {
         .anthropic => {
             var client = cc.client_mod.Client.initWithBaseUrl(a, io, KEY, MODEL, url);
             defer client.deinit();
+            try endpoint.trust(&client.http_client);
             try body.run(client.provider());
         },
         .openai_chat, .openai_responses => {
             var client = cc.api_openai.OpenAIClient.init(a, io, KEY, MODEL, url);
             defer client.deinit();
             if (wire == .openai_responses) client.protocol = .responses;
+            try endpoint.trust(&client.http_client);
             try body.run(client.provider());
         },
         .gemini => {
             var client = cc.api_gemini.GeminiClient.init(a, io, KEY, MODEL, origin);
             defer client.deinit();
+            try endpoint.trust(&client.http_client);
             try body.run(client.provider());
         },
         .bedrock => {
             var client = cc.api_bedrock.BedrockClient.init(a, io, KEY, MODEL, origin);
             defer client.deinit();
+            try endpoint.trust(&client.http_client);
             try body.run(client.provider());
         },
     }
@@ -273,19 +277,28 @@ const TwoTurns = struct {
     }
 };
 
-fn wholeOnce(comptime wire: Wire) !void {
+fn wholeOnce(transport: harness.Transport, comptime wire: Wire) !void {
     const a = std.testing.allocator;
     const answer = try answerFor(a, wire);
     defer answer.deinit(a);
     var proxy = try LossyProxy.start(answer.bytes, .{ .content_type = contentType(wire), .cut_at = answer.cutInLastEvent() });
     defer proxy.stop();
-    const url = try proxy.urlOwned(a);
+    const endpoint = try harness.Endpoint.open(transport, proxy.port);
+    defer endpoint.close();
+    const url = try endpoint.urlOwned(a);
     defer a.free(url);
-    try withProvider(wire, url, TwoTurns{ .proxy = proxy });
+    try withProvider(wire, endpoint, url, TwoTurns{ .proxy = proxy });
 }
 
 test "L2 #573 ①: on every wire the request asks to keep the connection open, the answer arrives whole once, and the client closes the connection" {
-    inline for (ALL_WIRES) |wire| wholeOnce(wire) catch |err| {
+    inline for (ALL_WIRES) |wire| wholeOnce(.plain, wire) catch |err| {
+        std.debug.print("wire {s} failed\n", .{@tagName(wire)});
+        return err;
+    };
+}
+
+test "L2 #573 ① over TLS: on every wire the request asks to keep the connection open, the answer arrives whole once, and the client closes the connection" {
+    inline for (ALL_WIRES) |wire| wholeOnce(.tls, wire) catch |err| {
         std.debug.print("wire {s} failed\n", .{@tagName(wire)});
         return err;
     };
@@ -308,19 +321,28 @@ const CutRun = struct {
     }
 };
 
-fn cutStaysIncomplete(comptime wire: Wire) !void {
+fn cutStaysIncomplete(transport: harness.Transport, comptime wire: Wire) !void {
     const a = std.testing.allocator;
     const answer = try answerFor(a, wire);
     defer answer.deinit(a);
     var proxy = try LossyProxy.start(answer.bytes, .{ .content_type = contentType(wire), .cut_at = answer.cutInStopEvent(), .cut_always = true });
     defer proxy.stop();
-    const url = try proxy.urlOwned(a);
+    const endpoint = try harness.Endpoint.open(transport, proxy.port);
+    defer endpoint.close();
+    const url = try endpoint.urlOwned(a);
     defer a.free(url);
-    try withProvider(wire, url, CutRun{ .proxy = proxy });
+    try withProvider(wire, endpoint, url, CutRun{ .proxy = proxy });
 }
 
 test "L2 #573 ②: on every wire a stream cut inside its stop report still fails, whatever the request asked for" {
-    inline for (ALL_WIRES) |wire| cutStaysIncomplete(wire) catch |err| {
+    inline for (ALL_WIRES) |wire| cutStaysIncomplete(.plain, wire) catch |err| {
+        std.debug.print("wire {s} failed\n", .{@tagName(wire)});
+        return err;
+    };
+}
+
+test "L2 #573 ② over TLS: on every wire a stream cut inside its stop report still fails, whatever the request asked for" {
+    inline for (ALL_WIRES) |wire| cutStaysIncomplete(.tls, wire) catch |err| {
         std.debug.print("wire {s} failed\n", .{@tagName(wire)});
         return err;
     };
@@ -328,20 +350,23 @@ test "L2 #573 ②: on every wire a stream cut inside its stop report still fails
 
 // ── ③ the models list ────────────────────────────────────────────────────────
 
-test "L2 #573 ③: the models list asks to keep the connection open and is read whole" {
+fn modelsListWhole(transport: harness.Transport) !void {
     const a = std.testing.allocator;
     // std does not check a `content-length` body for a cut: a list cut short
     // read as a complete, shorter one, and the catalog took what it got.
     const list = "{\"data\":[{\"id\":\"model-a\",\"max_tokens\":8192},{\"id\":\"model-b\",\"max_tokens\":16384},{\"id\":\"model-c\",\"max_tokens\":32768}],\"has_more\":false}";
     var proxy = try LossyProxy.start(list, .{ .content_type = "application/json", .framing = .content_length, .cut_at = list.len / 2 });
     defer proxy.stop();
-    const url = try proxy.urlOwned(a);
+    const endpoint = try harness.Endpoint.open(transport, proxy.port);
+    defer endpoint.close();
+    const url = try endpoint.urlOwned(a);
     defer a.free(url);
 
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
     var http_client: std.http.Client = .{ .allocator = a, .io = io_rt.io() };
     defer http_client.deinit();
+    try endpoint.trust(&http_client);
     var status: u16 = 0;
     const got = try cc.client_mod.getModelsList(a, &http_client, url, .{ .header = .{ .name = "x-api-key", .value = KEY } }, &status, cc.client_mod.MODELS_PAGE_TIMEOUT_MS);
     defer a.free(got);
@@ -350,6 +375,14 @@ test "L2 #573 ③: the models list asks to keep the connection open and is read 
     try std.testing.expectEqual(@as(usize, 1), proxy.requestCount());
     try expectAsksKeepAlive(proxy.requestAt(0).?);
     try expectClientClosed(proxy, 0);
+}
+
+test "L2 #573 ③: the models list asks to keep the connection open and is read whole" {
+    try modelsListWhole(.plain);
+}
+
+test "L2 #573 ③ over TLS: the models list asks to keep the connection open and is read whole" {
+    try modelsListWhole(.tls);
 }
 
 // ── ④ a 204 is not read to the end of the connection ────────────────────────
@@ -374,15 +407,25 @@ const NoContent = struct {
     }
 };
 
-test "L2 #573 ④: a 204 answer is reported at once, not read to the end of a connection the server keeps open" {
+fn noContentAtOnce(transport: harness.Transport) !void {
     const a = std.testing.allocator;
     var proxy = try LossyProxy.start("", .{ .status_line = "HTTP/1.1 204 No Content", .framing = .none });
     defer proxy.stop();
-    const url = try proxy.urlOwned(a);
+    const endpoint = try harness.Endpoint.open(transport, proxy.port);
+    defer endpoint.close();
+    const url = try endpoint.urlOwned(a);
     defer a.free(url);
-    try withProvider(.anthropic, url, NoContent{});
-    try withProvider(.openai_chat, url, NoContent{});
+    try withProvider(.anthropic, endpoint, url, NoContent{});
+    try withProvider(.openai_chat, endpoint, url, NoContent{});
     try std.testing.expectEqual(@as(usize, 2), proxy.requestCount());
+}
+
+test "L2 #573 ④: a 204 answer is reported at once, not read to the end of a connection the server keeps open" {
+    try noContentAtOnce(.plain);
+}
+
+test "L2 #573 ④ over TLS: a 204 answer is reported at once, not read to the end of a connection the server keeps open" {
+    try noContentAtOnce(.tls);
 }
 
 // ── ⑤ every model request asks to keep its connection open ──────────────────

@@ -59,7 +59,7 @@ pub const HttpExchange = struct {
         }) catch return error.RefreshFailed;
         defer request.deinit();
 
-        http_connection.sendBodyComplete(&request, @constCast(body)) catch return error.RefreshFailed;
+        http_connection.sendBodyComplete(&request, body) catch return error.RefreshFailed;
         var redirect_buffer: [4096]u8 = undefined;
         const response = http_connection.receiveHead(&request, &redirect_buffer) catch return error.RefreshFailed;
         // The wire status crosses into process code only through this boundary:
