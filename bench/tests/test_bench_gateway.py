@@ -270,9 +270,11 @@ class GatewayScriptTest(unittest.TestCase):
                      "dynamic_cert_mem_cache_size=64MB tls-cert=/s/ca/ca.pem tls-key=/s/ca/ca.key",
                      "http_port 127.0.0.1:3135 name=forward_http accel vhost allow-direct",
                      "acl private_dst dst " + gateway.PRIVATE_RANGES,
-                     "http_access deny forward_in address_host", "http_access deny forward_in private_dst"):
+                     "http_access deny forward_in manager", "http_access deny forward_in address_host",
+                     "http_access deny forward_in private_dst"):
             self.assertIn(line, lines)
         self.assertLess(lines.index("http_access deny forward_in private_dst"), lines.index("http_access allow forward_in"))
+        self.assertLess(lines.index("http_access deny forward_in manager"), lines.index("http_access allow forward_in"))
         self.assertLess(lines.index("http_access allow forward_in"), lines.index("http_access allow localhost"))
         self.assert_acls_defined_before_use(conf)
         self.assertNotIn("forward_in", gateway.squid_conf(Path("/s"), Path("/c"), 1024, 3128, 3130))

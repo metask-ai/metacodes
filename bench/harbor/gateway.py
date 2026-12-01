@@ -746,7 +746,8 @@ def forward_sections(state: Path) -> Dict[str, str]:
             "access": ("acl forward_in myportname forward forward_http\n"
                        f"acl private_dst dst {PRIVATE_RANGES}\n"
                        "acl address_host dstdom_regex -n -i ^[0-9.]+$ ^\\[?[0-9a-f.]*:[0-9a-f:.]*\\]?$\n"
-                       "http_access deny forward_in address_host\nhttp_access deny forward_in private_dst\n"
+                       "http_access deny forward_in manager\nhttp_access deny forward_in address_host\n"
+                       "http_access deny forward_in private_dst\n"
                        "http_access allow forward_in\n")}
 
 
