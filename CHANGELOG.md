@@ -184,6 +184,14 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **`/model` lists a Metask gateway model that is served only on Chat
+  Completions.** The sign-in gateway's `/v1/models` says per model which
+  endpoints serve it, and metacodes dropped every model not served on
+  `/v1/messages`, although a signed-in session also has the Chat Completions
+  route. Such a model is now offered on that route alone, and a model served
+  on neither is still left out. The API-key route, whose transport is
+  Messages, still lists only the models served there.
+
 - **A gateway's in-stream 503 is retried with backoff instead of ending the
   run.** A proxy that reports its upstream's failure as
   `{"type":"api_error","upstream_status":503,...}` was read as a generic API

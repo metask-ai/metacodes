@@ -691,6 +691,47 @@ test "L2 credential scope: a Metask sign-in stored for the session's gateway is 
     try std.testing.expectEqualStrings("fake-metask-access-0011", app.api_key);
 }
 
+test "L2 credential scope: a gateway model served only on Chat Completions is listed on the Metask sign-in's Chat route alone" {
+    const models =
+        \\{"object":"list","data":[
+        \\{"id":"glm-5.3-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}},
+        \\{"id":"chat-only-model","capabilities":{"endpoints":{"messages":{"supported":false},"responses":{"supported":false},"chat_completions":{"supported":true}}}},
+        \\{"id":"image-model","capabilities":{"endpoints":{"messages":{"supported":false},"chat_completions":{"supported":false},"images_generations":{"supported":true}}}}
+        \\]}
+    ;
+    var metask = try harness.MockServer.startCassette(&.{models}, 0);
+    defer metask.stop();
+    var relay = try harness.MockServer.startCassette(&.{ANTHROPIC_END_TURN_SSE}, 0);
+    defer relay.stop();
+
+    var setup = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer setup.deinit();
+    var io_runtime = @import("platform").signal.threadedIo(setup.allocator(), .{});
+    defer io_runtime.deinit();
+    var case: Case = undefined;
+    try case.init(try deviceSessionConfig(setup.allocator(), try originOf(setup.allocator(), relay)));
+    defer case.deinit();
+    const app = try deviceSessionApp(&case, try originOf(setup.allocator(), metask), io_runtime.io());
+    defer app.deinit();
+    try std.testing.expect(std.mem.startsWith(u8, requestLine(metask.requestAt(0).?), "GET /v1/models"));
+
+    var listing = try app.listModelOffers();
+    defer listing.deinit(app.allocator);
+    var chat_only: usize = 0;
+    var both: usize = 0;
+    for (listing.page.items) |offer| {
+        if (!offer.provider_id.eqlText("metask")) continue;
+        try std.testing.expect(!std.mem.eql(u8, offer.request_model_id, "image-model"));
+        if (std.mem.eql(u8, offer.request_model_id, "glm-5.3-flash")) both += 1;
+        if (!std.mem.eql(u8, offer.request_model_id, "chat-only-model")) continue;
+        chat_only += 1;
+        try std.testing.expectEqualStrings("openai_chat", offer.protocol);
+        try std.testing.expect(std.mem.endsWith(u8, offer.endpoint_ref, "/v1/chat/completions"));
+    }
+    try std.testing.expectEqual(@as(usize, 1), chat_only);
+    try std.testing.expectEqual(@as(usize, 2), both);
+}
+
 fn expectCurrentRoute(app: *App, offer: cc.provider_ids.OfferId) !void {
     const host = try app.providerHost();
     try std.testing.expect(host.kernel.sessionSelection() == null);

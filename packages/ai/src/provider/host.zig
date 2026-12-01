@@ -322,7 +322,8 @@ pub const Host = struct {
 
     /// Replace Metask's compiled inventory with a gateway's `/v1/models`
     /// document. The gateway origin is kept separate from either protocol
-    /// path; every returned model is materialized once per wire in `wires`.
+    /// path; every returned model is materialized once per wire in `wires`
+    /// that the gateway serves it on.
     /// The reasoning levels a Metask model takes (`metask_catalog.Model.efforts`,
     /// the gateway's words), as the `reasoning_effort` control `/model` offers
     /// and a commit applies; none when the gateway names none. Copied into
@@ -352,6 +353,26 @@ pub const Host = struct {
         .allowed_values = &METASK_THINKING_OFF_OR_ON_VALUES,
     }};
 
+    const METASK_MESSAGES_ONLY = [_]profile_mod.Protocol{.anthropic_messages};
+    const METASK_CHAT_ONLY = [_]profile_mod.Protocol{.openai_chat};
+
+    fn metaskProtocols(model: metask_catalog.Model, wires: MetaskWires) ?[]const profile_mod.Protocol {
+        const messages = model.messages != .unsupported;
+        if (wires == .messages) {
+            if (!messages) return null;
+            return &.{};
+        }
+        const chat = switch (model.chat_completions) {
+            .supported => true,
+            .unsupported => false,
+            .unknown => messages,
+        };
+        if (messages and chat) return &.{};
+        if (messages) return &METASK_MESSAGES_ONLY;
+        if (chat) return &METASK_CHAT_ONLY;
+        return null;
+    }
+
     pub fn ingestMetask(
         self: *Host,
         gateway_origin: []const u8,
@@ -360,15 +381,15 @@ pub const Host = struct {
     ) IngestError!void {
         var parsed = metask_catalog.parseModels(self.allocator, models_json) catch return error.InvalidDocument;
         defer parsed.deinit();
-        if (parsed.models.items.len == 0) return error.InvalidDocument;
 
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         var moved = false;
         errdefer if (!moved) arena.deinit();
         const scratch = arena.allocator();
 
-        const models = try scratch.alloc(profile_mod.ModelEntry, parsed.models.items.len);
-        for (parsed.models.items, 0..) |model, i| {
+        var models: std.ArrayList(profile_mod.ModelEntry) = .empty;
+        for (parsed.models.items) |model| {
+            const protocols = metaskProtocols(model, wires) orelse continue;
             var capabilities = offer_mod.CapabilityMatrix{
                 // The provider kernel deliberately has no wall-clock
                 // dependency. The catalog source is known; freshness is
@@ -378,7 +399,7 @@ pub const Host = struct {
             };
             capabilities = capabilities.with(.reasoning, model.reasoning);
             capabilities = capabilities.with(.vision, model.vision);
-            models[i] = .{
+            try models.append(scratch, .{
                 .request_model_id = try scratch.dupe(u8, model.id),
                 .display_name = try scratch.dupe(u8, model.display_name),
                 .canonical_model_id = null,
@@ -392,8 +413,10 @@ pub const Host = struct {
                 .capabilities = capabilities,
                 .quote = .unknown,
                 .controls = try metaskReasoningControls(scratch, model),
-            };
+                .protocols = protocols,
+            });
         }
+        if (models.items.len == 0) return error.InvalidDocument;
 
         const channel = try scratch.create(profile_mod.ChannelDescriptor);
         channel.* = metask_profile.PROFILE.channels[0];
@@ -410,7 +433,7 @@ pub const Host = struct {
             routes[1] = .{ .protocol = .openai_chat, .path_suffix = "/v1/chat/completions" };
         }
         channel.routes = routes;
-        channel.models = models;
+        channel.models = models.items;
         const channels = try scratch.alloc(profile_mod.ChannelDescriptor, 1);
         channels[0] = channel.*;
         const built = profile_mod.ProviderProfile{
@@ -891,7 +914,7 @@ test "an API-key Metask catalog offers each gateway model once, on the Messages 
     try std.testing.expectEqual(@as(usize, 2), metask_offers);
 }
 
-test "the www gateway's catalog offers only the models it serves on /v1/messages, with their reasoning levels to choose" {
+test "the www gateway's catalog leaves out a model it serves on neither route, and offers the rest with their reasoning levels to choose" {
     const a = std.testing.allocator;
     const host = try Host.create(a);
     defer host.destroy();
@@ -916,6 +939,56 @@ test "the www gateway's catalog offers only the models it serves on /v1/messages
     }
     // One model, on the Messages and the Chat route.
     try std.testing.expectEqual(@as(usize, 2), seen);
+}
+
+test "the www gateway offers a model it serves only on Chat Completions on the Chat route alone; the API-key route leaves it out" {
+    const a = std.testing.allocator;
+    const document =
+        \\{"object":"list","data":[
+        \\ {"id":"glm-5.3-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}},
+        \\ {"id":"chat-only-model","capabilities":{"endpoints":{"messages":{"supported":false},"responses":{"supported":false},"chat_completions":{"supported":true}}}},
+        \\ {"id":"kimi-k3.1-pro","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":false}}}},
+        \\ {"id":"qwen-image-3.0-pro","capabilities":{"endpoints":{"messages":{"supported":false},"chat_completions":{"supported":false},"images_generations":{"supported":true}}}}
+        \\]}
+    ;
+    {
+        const host = try Host.create(a);
+        defer host.destroy();
+        try host.ingestMetask("https://www.metask-ai.com", document, .messages_and_chat);
+        var flash: usize = 0;
+        var chat_only: usize = 0;
+        var kimi: usize = 0;
+        for (host.kernel.catalogSnapshot().items()) |item| {
+            if (!item.provider_id.eqlText("metask")) continue;
+            if (std.mem.eql(u8, item.request_model_id, "glm-5.3-flash")) {
+                flash += 1;
+            } else if (std.mem.eql(u8, item.request_model_id, "chat-only-model")) {
+                chat_only += 1;
+                try std.testing.expectEqualStrings("openai_chat", item.protocol);
+                try std.testing.expectEqualStrings("https://www.metask-ai.com/v1/chat/completions", item.endpoint_ref);
+            } else if (std.mem.eql(u8, item.request_model_id, "kimi-k3.1-pro")) {
+                kimi += 1;
+                try std.testing.expectEqualStrings("anthropic_messages", item.protocol);
+            } else return error.UnexpectedOffer;
+        }
+        try std.testing.expectEqual(@as(usize, 2), flash);
+        try std.testing.expectEqual(@as(usize, 1), chat_only);
+        try std.testing.expectEqual(@as(usize, 1), kimi);
+    }
+    {
+        const host = try Host.create(a);
+        defer host.destroy();
+        try host.ingestMetask("https://www.metask-ai.com", document, .messages);
+        var offered: usize = 0;
+        for (host.kernel.catalogSnapshot().items()) |item| {
+            if (!item.provider_id.eqlText("metask")) continue;
+            offered += 1;
+            try std.testing.expectEqualStrings("anthropic_messages", item.protocol);
+            try std.testing.expect(!std.mem.eql(u8, item.request_model_id, "chat-only-model"));
+            try std.testing.expect(!std.mem.eql(u8, item.request_model_id, "qwen-image-3.0-pro"));
+        }
+        try std.testing.expectEqual(@as(usize, 2), offered);
+    }
 }
 
 test "a www gateway model that only switches thinking off and on is offered Thinking none or high" {
