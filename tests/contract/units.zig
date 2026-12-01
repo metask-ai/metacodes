@@ -2,6 +2,7 @@ const std = @import("std");
 const normalize = @import("normalize.zig");
 const golden = @import("golden.zig");
 const sse = @import("sse.zig");
+const prefix = @import("prefix.zig");
 
 test {
     _ = @import("zig_api.zig");
@@ -169,4 +170,49 @@ test "a missing frame terminator is an error or changes both the journal and the
     try std.testing.expect(!std.mem.eql(u8, try sse.render(a, good), try sse.render(a, merged)));
     const bare_text = try std.mem.replaceOwned(u8, a, sse_response, "\n\n", "\n");
     try std.testing.expectError(error.UnterminatedFrame, sse.parse(a, bare_text[0 .. bare_text.len - 1]));
+}
+
+fn expectBreak(earlier: []const u8, later: []const u8, reuse: prefix.Reuse, expected: ?[]const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const found = try prefix.firstBreak(a, earlier, later, reuse);
+    if (expected) |text| {
+        try std.testing.expect(found != null);
+        try std.testing.expectEqualStrings(text, try prefix.describe(a, found.?));
+    } else try std.testing.expect(found == null);
+}
+
+const turn_one =
+    \\{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"system":"s","tools":[{"name":"Read"}]}
+;
+
+test "a request that appends to the earlier messages keeps the whole prompt" {
+    try expectBreak(turn_one,
+        \\{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"more"}],"system":"s","tools":[{"name":"Read"}]}
+    , .whole_prompt, null);
+    try expectBreak(turn_one, turn_one, .whole_prompt, null);
+}
+
+test "a changed head field breaks the prompt before the messages are compared" {
+    try expectBreak(turn_one,
+        \\{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"system":"s","tools":[{"name":"Read"},{"name":"Edit"}]}
+    , .whole_prompt, "\"tools\" differs");
+    try expectBreak(turn_one,
+        \\{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"Read"}]}
+    , .tools_and_system, "\"system\" differs");
+    try expectBreak(turn_one,
+        \\{"model":"m","max_tokens":9,"messages":[{"role":"user","content":"hi"}],"system":"s","tools":[{"name":"Read"}]}
+    , .whole_prompt, "\"max_tokens\" differs");
+}
+
+test "a rewritten or dropped earlier message breaks the whole prompt but not the tools and system" {
+    const rewritten =
+        \\{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi!"},{"role":"assistant","content":"yo"}],"system":"s","tools":[{"name":"Read"}]}
+    ;
+    try expectBreak(turn_one, rewritten, .whole_prompt, "messages[0] differs");
+    try expectBreak(turn_one, rewritten, .tools_and_system, null);
+    try expectBreak(turn_one,
+        \\{"model":"m","max_tokens":8,"messages":[],"system":"s","tools":[{"name":"Read"}]}
+    , .whole_prompt, "0 messages follow 1");
 }

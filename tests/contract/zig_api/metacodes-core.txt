@@ -7988,12 +7988,32 @@ metacodes-core.api_model_error.Detail.View.truncated: bool
 metacodes-core.api_model_error.Detail.view: fn view(self: *const Detail) View
 metacodes-core.api_model_error.Detail.unknownFailure: fn unknownFailure(out: *Detail) void
 metacodes-core.api_model_error.Detail.outputLimit: fn outputLimit(out: *Detail) void
+metacodes-core.api_model_error.SendKind: enum
+metacodes-core.api_model_error.SendKind.first
+metacodes-core.api_model_error.SendKind.token_replay
+metacodes-core.api_model_error.SendKind.transient_retry
+metacodes-core.api_model_error.SendKind.cache_control_retry
+metacodes-core.api_model_error.MAX_SENDS: const = 16
+metacodes-core.api_model_error.Send: struct
+metacodes-core.api_model_error.Send.kind: SendKind
+metacodes-core.api_model_error.Send.body_bytes: u64
+metacodes-core.api_model_error.Send.body_sha256: [32]u8
+metacodes-core.api_model_error.Send.sent_at_unix_ns: u64
+metacodes-core.api_model_error.Send.http_status: ?u16 = null
+metacodes-core.api_model_error.Send.code: Text(SEND_CODE_CAP) = .{}
+metacodes-core.api_model_error.Send.request_id: Text(SEND_REQUEST_ID_CAP) = .{}
+metacodes-core.api_model_error.Send.errorCode: fn errorCode(self: *const Send) ?[]const u8
+metacodes-core.api_model_error.Send.serverRequestId: fn serverRequestId(self: *const Send) ?[]const u8
+metacodes-core.api_model_error.Sends: struct
+metacodes-core.api_model_error.Sends.items: []const Send
+metacodes-core.api_model_error.Sends.total: u32
 metacodes-core.api_model_error.Capture: struct
 metacodes-core.api_model_error.Capture.has_failure: bool = false
 metacodes-core.api_model_error.Capture.failure: Detail = .{}
 metacodes-core.api_model_error.Capture.head: ResponseHead = .{}
 metacodes-core.api_model_error.Capture.attempts: u32 = 0
 metacodes-core.api_model_error.Capture.credential: ?SecretPrint = null
+metacodes-core.api_model_error.Capture.sends: SendLog = .{}
 metacodes-core.api_model_error.Capture.finish: fn finish(self: *const Capture, out: *Detail) void
 metacodes-core.api_model_error.Scope: struct
 metacodes-core.api_model_error.Scope.previous: ?*Capture
@@ -8003,6 +8023,10 @@ metacodes-core.api_model_error.beginRequest: fn beginRequest() void
 metacodes-core.api_model_error.noteAttempt: fn noteAttempt() void
 metacodes-core.api_model_error.noteResponseHead: fn noteResponseHead(status: u16, request_id: ?[]const u8, retry_after_ms: ?u64, credential: []const u8) void
 metacodes-core.api_model_error.clearFailure: fn clearFailure() void
+metacodes-core.api_model_error.beginSends: fn beginSends() void
+metacodes-core.api_model_error.nextSendIs: fn nextSendIs(kind: SendKind) void
+metacodes-core.api_model_error.noteSend: fn noteSend(body: []const u8) void
+metacodes-core.api_model_error.sends: fn sends() ?Sends
 metacodes-core.api_model_error.noteHttpFailure: fn noteHttpFailure(status: u16, body: []const u8) void
 metacodes-core.api_model_error.noteRetryAfterInBody: fn noteRetryAfterInBody(ms: u64) void
 metacodes-core.api_model_error.noteRedirect: fn noteRedirect(status: u16, location: []const u8) void
@@ -9730,9 +9754,14 @@ metacodes-core.tools.ToolEntry.tinykg_gated: bool = false
 metacodes-core.tools.ToolEntry.preview_feature: ?@import("preview.zig").Feature = null
 metacodes-core.tools.ToolEntry.runtime_dependency: ?RuntimeDependency = null
 metacodes-core.tools.ToolEntry.bash_search_fallback: bool = false
+metacodes-core.tools.ToolEntry.offeredIn: fn offeredIn(self: *const ToolEntry, offer: ToolOffer) bool
 metacodes-core.tools.ToolEntry.registered: fn registered(self: *const ToolEntry) bool
 metacodes-core.tools.ToolEntry.run: fn run(self: *const ToolEntry, ctx: *const ToolContext, args: []const u8) anyerror!ToolResultBody
 metacodes-core.tools.ToolEntry.previewAllowed: fn previewAllowed(self: *const ToolEntry, features: @import("preview.zig").Features) bool
+metacodes-core.tools.ToolOffer: struct
+metacodes-core.tools.ToolOffer.preview: @import("preview.zig").Features = .none
+metacodes-core.tools.ToolOffer.agent_teams: bool = false
+metacodes-core.tools.ToolOffer.tinykg: bool = true
 metacodes-core.tools.SEARCH_TOOLS: const = [_][]const u8{ "Glob", "Grep" }
 metacodes-core.tools.searchToolsRegistered: fn searchToolsRegistered() bool
 metacodes-core.tools.registry: const []const ToolEntry = <46767 bytes, sha256 5ad3c88f7e3d>
@@ -13064,6 +13093,14 @@ metacodes-core.telemetry.recorder.RunInfo.input: ?[]const u8 = null
 metacodes-core.telemetry.recorder.RunInfo.agent_name: []const u8 = "metacodes"
 metacodes-core.telemetry.recorder.MAX_RECORDED_CONTENT_BYTES: const usize = 64 * 1024
 metacodes-core.telemetry.recorder.Clock: const = *const fn () u64
+metacodes-core.telemetry.recorder.RequestAttempt: struct
+metacodes-core.telemetry.recorder.RequestAttempt.kind: []const u8
+metacodes-core.telemetry.recorder.RequestAttempt.body_bytes: u64
+metacodes-core.telemetry.recorder.RequestAttempt.body_sha256: [32]u8
+metacodes-core.telemetry.recorder.RequestAttempt.sent_at_unix_ns: u64
+metacodes-core.telemetry.recorder.RequestAttempt.http_status: ?u16 = null
+metacodes-core.telemetry.recorder.RequestAttempt.error_code: ?[]const u8 = null
+metacodes-core.telemetry.recorder.RequestAttempt.server_request_id: ?[]const u8 = null
 metacodes-core.telemetry.recorder.Outcome: union(enum)
 metacodes-core.telemetry.recorder.Outcome.stop_reason: []const u8
 metacodes-core.telemetry.recorder.Outcome.failed: anyerror
@@ -13084,12 +13121,16 @@ metacodes-core.telemetry.recorder.Recorder.thinking: std.ArrayList(u8) = .empty
 metacodes-core.telemetry.recorder.Recorder.chat: ?PendingChat = null
 metacodes-core.telemetry.recorder.Recorder.request_usage: Usage = .{}
 metacodes-core.telemetry.recorder.Recorder.run_usage: Usage = .{}
+metacodes-core.telemetry.recorder.Recorder.attempts_arena: std.heap.ArenaAllocator
+metacodes-core.telemetry.recorder.Recorder.attempts: []const RequestAttempt = &.{}
+metacodes-core.telemetry.recorder.Recorder.attempts_total: u32 = 0
 metacodes-core.telemetry.recorder.Recorder.finished: bool = false
 metacodes-core.telemetry.recorder.Recorder.warned: bool = false
 metacodes-core.telemetry.recorder.Recorder.init: fn init(gpa: std.mem.Allocator, sinks: []const Sink, info: RunInfo, clock: Clock) Recorder
 metacodes-core.telemetry.recorder.Recorder.traceId: fn traceId(self: *const Recorder) TraceId
 metacodes-core.telemetry.recorder.Recorder.backend: fn backend(self: *Recorder) UiBackend
 metacodes-core.telemetry.recorder.Recorder.finish: fn finish(self: *Recorder, outcome: Outcome) void
+metacodes-core.telemetry.recorder.Recorder.noteRequestAttempts: fn noteRequestAttempts(self: *Recorder, attempts: []const RequestAttempt, total: u32) void
 metacodes-core.telemetry.recorder.Recorder.deinit: fn deinit(self: *Recorder) void
 metacodes-core.telemetry.store: file
 metacodes-core.telemetry.store.FILE_NAME: const = "spans.jsonl"

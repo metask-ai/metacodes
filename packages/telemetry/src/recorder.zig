@@ -74,6 +74,16 @@ pub const MAX_RECORDED_CONTENT_BYTES: usize = 64 * 1024;
 
 pub const Clock = *const fn () u64;
 
+pub const RequestAttempt = struct {
+    kind: []const u8,
+    body_bytes: u64,
+    body_sha256: [32]u8,
+    sent_at_unix_ns: u64,
+    http_status: ?u16 = null,
+    error_code: ?[]const u8 = null,
+    server_request_id: ?[]const u8 = null,
+};
+
 /// A span being built. Owns its strings (arena); heap-allocated so open tool
 /// spans keep stable addresses while the list grows.
 const Open = struct {
@@ -216,6 +226,9 @@ pub const Recorder = struct {
     chat: ?PendingChat = null,
     request_usage: Usage = .{},
     run_usage: Usage = .{},
+    attempts_arena: std.heap.ArenaAllocator,
+    attempts: []const RequestAttempt = &.{},
+    attempts_total: u32 = 0,
     finished: bool = false,
     warned: bool = false,
 
@@ -227,6 +240,7 @@ pub const Recorder = struct {
             .clock = clock,
             .info = info,
             .trace_id = TraceId.random(),
+            .attempts_arena = std.heap.ArenaAllocator.init(gpa),
         };
         self.startRun() catch |err| self.noteFailure(err);
         return self;
@@ -248,8 +262,20 @@ pub const Recorder = struct {
         self.finishLocked(outcome);
     }
 
+    pub fn noteRequestAttempts(self: *Recorder, attempts: []const RequestAttempt, total: u32) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.finished) return;
+        self.attempts = &.{};
+        self.attempts_total = 0;
+        _ = self.attempts_arena.reset(.retain_capacity);
+        self.attempts = copyAttempts(self.attempts_arena.allocator(), attempts) catch |err| return self.noteFailure(err);
+        self.attempts_total = total;
+    }
+
     pub fn deinit(self: *Recorder) void {
         self.finish(.{ .failed = error.RunAbandoned });
+        self.attempts_arena.deinit();
         self.text.deinit(self.gpa);
         self.thinking.deinit(self.gpa);
         self.tools.deinit(self.gpa);
@@ -478,6 +504,11 @@ pub const Recorder = struct {
             return;
         }
         try chat.put(Attribute.int("metacodes.request.recovery_attempt", attempt));
+        const attempts = self.attempts;
+        const attempts_total = self.attempts_total;
+        self.attempts = &.{};
+        self.attempts_total = 0;
+        if (attempts_total > 0 and (!ok or attempts_total > 1)) try putAttempts(chat, attempts, attempts_total);
         try self.request_usage.put(chat);
         var pending: PendingChat = .{ .open = chat, .end_ns = now, .status = status };
         if (self.thinking.items.len > 0) try pending.addPart(.{ .kind = "reasoning", .content = self.thinking.items });
@@ -600,6 +631,54 @@ fn runStatus(reason: []const u8) span_mod.Status {
     const failures = [_][]const u8{ "api_error", "tool_error", "tool_loop", "max_tokens_exhausted", "stalled" };
     for (failures) |f| if (std.mem.eql(u8, reason, f)) return .{ .@"error" = reason };
     return .unset;
+}
+
+fn copyAttempts(arena: std.mem.Allocator, attempts: []const RequestAttempt) ![]const RequestAttempt {
+    const copy = try arena.alloc(RequestAttempt, attempts.len);
+    for (attempts, copy) |src, *dst| {
+        dst.* = src;
+        dst.kind = try arena.dupe(u8, src.kind);
+        if (src.error_code) |code| dst.error_code = try arena.dupe(u8, code);
+        if (src.server_request_id) |id| dst.server_request_id = try arena.dupe(u8, id);
+    }
+    return copy;
+}
+
+fn putAttempts(chat: *Open, attempts: []const RequestAttempt, total: u32) !void {
+    try chat.put(Attribute.int("metacodes.request.attempts", total));
+    if (attempts.len > 0) {
+        const last = attempts[attempts.len - 1];
+        if (last.http_status) |status| try chat.put(Attribute.int("http.response.status_code", status));
+        if (last.error_code) |code| try chat.put(Attribute.str("metacodes.request.error_code", code));
+        if (last.server_request_id) |id| try chat.put(Attribute.str("metacodes.request.server_request_id", id));
+    }
+    const first_number = @as(u64, total) -| attempts.len + 1;
+    for (attempts, 0..) |a, i| {
+        const digest = std.fmt.bytesToHex(a.body_sha256, .lower);
+        var attrs: [7]Attribute = undefined;
+        var n: usize = 0;
+        attrs[n] = Attribute.int("metacodes.request.attempt", first_number + i);
+        n += 1;
+        attrs[n] = Attribute.str("metacodes.request.attempt.kind", a.kind);
+        n += 1;
+        attrs[n] = Attribute.int("http.request.body.size", a.body_bytes);
+        n += 1;
+        attrs[n] = Attribute.str("metacodes.request.body.sha256", &digest);
+        n += 1;
+        if (a.http_status) |status| {
+            attrs[n] = Attribute.int("http.response.status_code", status);
+            n += 1;
+        }
+        if (a.error_code) |code| {
+            attrs[n] = Attribute.str("metacodes.request.error_code", code);
+            n += 1;
+        }
+        if (a.server_request_id) |id| {
+            attrs[n] = Attribute.str("metacodes.request.server_request_id", id);
+            n += 1;
+        }
+        try chat.event("request_attempt", if (a.sent_at_unix_ns > 0) a.sent_at_unix_ns else chat.start, attrs[0..n]);
+    }
 }
 
 fn appendBounded(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8) void {
@@ -832,4 +911,82 @@ test "otel: compaction nests its summary request; failures and point events are 
     const failed_chat = &cap.spans.items[2];
     try testing.expectEqual(@as(u8, 2), failed_chat.status);
     try testing.expectEqual(@as(u8, 2), cap.get("invoke_agent metacodes").status);
+}
+
+test "otel: a failed or resent model request records each send's size, digest, status and code, never its body" {
+    const a = testing.allocator;
+    var cap: Capture = .{ .gpa = a };
+    defer cap.deinit();
+    const sinks = [_]Sink{cap.sink()};
+    test_clock_ns = 20 * std.time.ns_per_s;
+    var rec = Recorder.init(a, &sinks, .{ .session_id = "s", .model = "m" }, testClock);
+    defer rec.deinit();
+    const be = rec.backend();
+    const tid: [12]u8 = "000000000000".*;
+    const digest = [_]u8{0xab} ** 32;
+    be.emit(be.ctx, .single, .{ .diag_turn_begin = .{ .trace_id = tid, .depth = 0, .turn = 1 } });
+
+    rec.noteRequestAttempts(&.{
+        .{ .kind = "first", .body_bytes = 120, .body_sha256 = digest, .sent_at_unix_ns = 19 * std.time.ns_per_s, .http_status = 401, .error_code = "token_expired", .server_request_id = "req-1" },
+        .{ .kind = "token_replay", .body_bytes = 120, .body_sha256 = digest, .sent_at_unix_ns = 19 * std.time.ns_per_s + 5, .http_status = 200, .server_request_id = "req-2" },
+    }, 2);
+    advance(10);
+    be.emit(be.ctx, .single, .{ .diag_model_request = .{ .trace_id = tid, .depth = 0, .turn = 1, .attempt = 0, .elapsed_ms = 5, .outcome = "success" } });
+
+    rec.noteRequestAttempts(&.{
+        .{ .kind = "first", .body_bytes = 7, .body_sha256 = digest, .sent_at_unix_ns = 0 },
+    }, 1);
+    advance(10);
+    be.emit(be.ctx, .single, .{ .diag_model_request = .{ .trace_id = tid, .depth = 0, .turn = 1, .attempt = 0, .elapsed_ms = 5, .outcome = "success" } });
+
+    rec.noteRequestAttempts(&.{
+        .{ .kind = "first", .body_bytes = 9, .body_sha256 = digest, .sent_at_unix_ns = 0, .http_status = 400, .error_code = "invalid_request" },
+    }, 1);
+    be.emit(be.ctx, .single, .{ .diag_compact_begin = .{ .trace_id = tid, .depth = 0, .turn = 1, .cause = "threshold" } });
+    be.emit(be.ctx, .single, .{ .diag_compact_request = .{ .trace_id = tid, .depth = 0, .turn = 1, .elapsed_ms = 1, .outcome = "success", .cause = "threshold" } });
+    be.emit(be.ctx, .single, .{ .diag_compact_end = .{ .trace_id = tid, .depth = 0, .turn = 1, .elapsed_ms = 1, .outcome = "success", .cause = "threshold" } });
+    advance(10);
+    be.emit(be.ctx, .single, .{ .diag_model_request = .{ .trace_id = tid, .depth = 0, .turn = 1, .attempt = 0, .elapsed_ms = 5, .outcome = "api_error" } });
+    advance(10);
+    be.emit(be.ctx, .single, .{ .diag_model_request = .{ .trace_id = tid, .depth = 0, .turn = 1, .attempt = 1, .elapsed_ms = 5, .outcome = "durable_capacity_deferred" } });
+    be.emit(be.ctx, .single, .{ .diag_run_end = .{ .trace_id = tid, .depth = 0, .turns = 1, .tool_calls = 0, .stop_reason_name = "api_error" } });
+
+    var chats: [4]*Captured = undefined;
+    var n: usize = 0;
+    var compact_summary: ?*Captured = null;
+    for (cap.spans.items) |*s| if (std.mem.eql(u8, s.name, "chat m")) {
+        if (std.mem.indexOf(u8, s.attrs_json, "\"metacodes.request.purpose\"") != null) {
+            compact_summary = s;
+        } else {
+            chats[n] = s;
+            n += 1;
+        }
+    };
+    try testing.expectEqual(@as(usize, 4), n);
+
+    const replayed = chats[0].attrs_json;
+    try testing.expect(std.mem.indexOf(u8, replayed, "\"metacodes.request.attempts\",\"value\":{\"intValue\":\"2\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, replayed, "\"http.response.status_code\",\"value\":{\"intValue\":\"200\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, replayed, "\"metacodes.request.server_request_id\",\"value\":{\"stringValue\":\"req-2\"}") != null);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, replayed, "\"name\":\"request_attempt\""));
+    try testing.expect(std.mem.indexOf(u8, replayed, "\"metacodes.request.attempt.kind\",\"value\":{\"stringValue\":\"first\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, replayed, "\"metacodes.request.attempt.kind\",\"value\":{\"stringValue\":\"token_replay\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, replayed, "\"metacodes.request.error_code\",\"value\":{\"stringValue\":\"token_expired\"}") != null);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, replayed, "\"metacodes.request.body.sha256\",\"value\":{\"stringValue\":\"" ++ "ab" ** 32 ++ "\"}"));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, replayed, "\"http.request.body.size\",\"value\":{\"intValue\":\"120\"}"));
+    try testing.expect(std.mem.indexOf(u8, replayed, "\"timeUnixNano\":\"19000000000\"") != null);
+
+    try testing.expect(std.mem.indexOf(u8, chats[1].attrs_json, "request_attempt") == null);
+    try testing.expect(std.mem.indexOf(u8, chats[1].attrs_json, "metacodes.request.attempts") == null);
+
+    try testing.expect(std.mem.indexOf(u8, compact_summary.?.attrs_json, "request_attempt") == null);
+    const failed = chats[2].attrs_json;
+    try testing.expect(std.mem.indexOf(u8, failed, "\"metacodes.request.attempts\",\"value\":{\"intValue\":\"1\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, failed, "\"http.response.status_code\",\"value\":{\"intValue\":\"400\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, failed, "\"metacodes.request.error_code\",\"value\":{\"stringValue\":\"invalid_request\"}") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, failed, "\"name\":\"request_attempt\""));
+
+    try testing.expectEqual(@as(u8, 2), chats[3].status);
+    try testing.expect(std.mem.indexOf(u8, chats[3].attrs_json, "metacodes.request.attempts") == null);
+    try testing.expect(std.mem.indexOf(u8, chats[3].attrs_json, "request_attempt") == null);
 }

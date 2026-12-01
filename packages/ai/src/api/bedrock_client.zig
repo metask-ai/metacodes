@@ -295,6 +295,7 @@ pub const BedrockClient = struct {
     /// and stay the caller's on failure (the next attempt needs them).
     fn doStream(self: *BedrockClient, model: []const u8, body: []const u8, abort: ?*const AbortSignal, image_placeholder_ids: []const []const u8, retry_hint: *client_mod.RetryHint) !StreamHandle {
         const rid = log.genRequestId();
+        model_error.noteSend(body);
         const url = try converseStreamUrl(self.allocator, self.base_url, model);
         defer self.allocator.free(url);
         log.infoId("bedrock", rid, "POST {s} body_bytes={d} cache_mode={s}", .{ url, body.len, @import("cache.zig").modeFor(.bedrock).label() });

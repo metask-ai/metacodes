@@ -20,7 +20,8 @@
 //!     which shrinks the request and sends it again.
 //!   ⑥ In a Run, the retry is the existing `retry_notice` event, honours
 //!     Retry-After, and the execution boundary journals two physical attempts
-//!     of one request (the same request_sha256).
+//!     of one request (the same request_sha256); the chat span records the
+//!     same two sends, `first` and `transient_retry`, with one body digest.
 //!   ⑦ A stream that ends cleanly before it reports how it stopped fails the
 //!     Run with the detail `stream_interrupted` / `retryable`, carrying that
 //!     response's status and request id (issue #451).
@@ -722,6 +723,7 @@ const JournaledRun = struct {
             .cwd_abs = root,
             .home_dir = root,
             .model_override = BOUND_MODEL,
+            .telemetry = .{ .session_dir = root },
         }, &backend, a);
         try journal.finishRun(@tagName(result.stop_reason));
         var loaded = try cc.tool_observation_journal.loadRunDispatches(a, root, try journal.runBinding());
@@ -741,6 +743,25 @@ const JournaledRun = struct {
         try std.testing.expectEqual(@as(u32, 2), second.physical_attempt);
         try std.testing.expect(second.outcome == .succeeded);
         try std.testing.expectEqualSlices(u8, &first.request_sha256, &second.request_sha256);
+
+        const jsonl = try tmp.dir.readFileAlloc(std.testing.io, cc.telemetry.store.FILE_NAME, a, .limited(4 * 1024 * 1024));
+        defer a.free(jsonl);
+        var spans = try harness.span_file.SpanFile.parse(a, jsonl);
+        defer spans.deinit();
+        var chat_buf: [2]harness.span_file.Span = undefined;
+        const chats = spans.named("chat ", &chat_buf);
+        try std.testing.expectEqual(@as(usize, 1), chats.len);
+        try std.testing.expectEqual(@as(i64, 2), try chats[0].requireInt("metacodes.request.attempts"));
+        var send_buf: [4]harness.span_file.Event = undefined;
+        const sends = chats[0].events("request_attempt", &send_buf);
+        try std.testing.expectEqual(@as(usize, 2), sends.len);
+        try std.testing.expectEqualStrings("first", try sends[0].requireString("metacodes.request.attempt.kind"));
+        try std.testing.expectEqual(@as(i64, 503), try sends[0].requireInt("http.response.status_code"));
+        try std.testing.expectEqualStrings("overloaded_error", try sends[0].requireString("metacodes.request.error_code"));
+        try std.testing.expectEqualStrings("transient_retry", try sends[1].requireString("metacodes.request.attempt.kind"));
+        try std.testing.expectEqual(@as(i64, 200), try sends[1].requireInt("http.response.status_code"));
+        try std.testing.expectEqualStrings(try sends[0].requireString("metacodes.request.body.sha256"), try sends[1].requireString("metacodes.request.body.sha256"));
+        try std.testing.expectEqual(try sends[0].requireInt("http.request.body.size"), try sends[1].requireInt("http.request.body.size"));
     }
 };
 

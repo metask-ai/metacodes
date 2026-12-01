@@ -35,6 +35,7 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 from typing import Callable, Dict, List, Optional
 
 from bench.harbor import gateway as gateway_script
@@ -1520,6 +1521,19 @@ def volume_file(s: Setup, path: str) -> str:
 def gateway_peers(s: Setup) -> Dict:
     executor = s.executor
     plan = {"args": [], "ports": [], "files": {}, "digest": [], "notes": [], "skipped": []}
+    reused = []
+    routed = executor.download_cache_routes()
+    if routed:
+        plan["args"].append("--download-cache " + shlex.quote(executor.download_cache_url))
+        plan["args"] += ["--download-host " + shlex.quote(host)
+                         for host in dict.fromkeys(urlsplit(url).hostname for url in routed.values()) if host]
+        reused.append("下载缓存")
+    if "apt" in dict(executor.container_mirrors):
+        plan["args"].append("--apt-cache " + shlex.quote(f"{executor.metrics_bind}:{executors.APT_CACHE_PORT}"))
+        reused.append("apt 缓存")
+    if reused:
+        plan["digest"].append(["local", plan["args"][:]])
+        plan["notes"].append("复用本机的" + "、".join(reused) + "：未命中时先从它们取")
     if executor.gateway_serve_port:
         plan["args"].append(f"--serve-peers {executor.gateway_serve_port}")
         plan["ports"].append(f"-p 0.0.0.0:{executor.gateway_serve_port}:{gateway_script.PEER_PORT}")

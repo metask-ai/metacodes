@@ -18,7 +18,7 @@ DF_TYPES = {"Images": "images", "Containers": "containers", "Local Volumes": "vo
 APT_LOG_LIMIT = 64 * 1024 * 1024
 ROUTE_COUNTERS = ("requests", "hits", "misses", "stale", "errors", "bytes_cached", "bytes_fetched")
 DOMAIN_COUNTERS = ("requests", "hits", "misses", "tunnels", "errors", "bytes_cached", "bytes_fetched",
-                   "from_siblings", "from_parent", "for_peers")
+                   "from_siblings", "from_parent", "from_local_caches", "for_peers")
 PREPARED = {"present": "hits", "pulled": "misses", "built": "misses", "failed": "failed"}
 READY = ("present", "prepared")
 
@@ -184,6 +184,7 @@ def gateway_stats(value):
     peers = value.get("peers") if isinstance(value.get("peers"), dict) else {}
     cached = value.get("cached_domains")
     parent_domains = peers.get("parent_domains")
+    local = peers.get("local_caches")
     return {"started_at": value.get("started_at") if isinstance(value.get("started_at"), str) else None,
             "cached_domains": [str(d) for d in cached] if isinstance(cached, list) else [],
             "domains": domains, "totals": totals,
@@ -191,7 +192,9 @@ def gateway_stats(value):
                       "parent": peers.get("parent") if isinstance(peers.get("parent"), str) else None,
                       "siblings": [str(x) for x in peers.get("siblings") or [] if isinstance(x, str)],
                       "parent_domains": parent_domains if isinstance(parent_domains, list)
-                      and all(isinstance(d, str) for d in parent_domains) else None}}
+                      and all(isinstance(d, str) for d in parent_domains) else None,
+                      "local_caches": {key: value for key, value in (local.items() if isinstance(local, dict) else ())
+                                       if key in ("download", "apt") and isinstance(value, str)}}}
 
 
 def job_active(jobs_dir, runs_dir, job, newest, now, window):

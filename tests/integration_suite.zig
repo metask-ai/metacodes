@@ -105,6 +105,7 @@ test {
     _ = @import("component/stream_retry_test.zig");
     _ = @import("component/stream_content_encoding_test.zig");
     _ = @import("component/provider_lifecycle_test.zig");
+    _ = @import("component/request_attempt_span_test.zig");
     _ = @import("component/ui_multifrontend_test.zig");
     _ = @import("component/diagnostics_test.zig");
     _ = @import("component/provider_vtable_test.zig");

@@ -238,6 +238,7 @@ pub fn ConnectRetryFor(comptime module: []const u8) type {
             }
             const delay = retry_after_ms orelse retryDelayMs(self.failed, self.base_ms);
             try backOffBeforeRetry(self.reporter, self.failed, max_attempts, delay, self.abort, @errorName(any_err));
+            model_error.nextSendIs(.transient_retry);
         }
     };
 }
@@ -1125,7 +1126,10 @@ pub const Client = struct {
             }, client.allocator, client.dialectFor(effective_model));
             defer client.allocator.free(req_body);
             break client.doRequestWithAuthReplay(req_body, false, null, null, max_tokens) catch |err| {
-                if (client.retriesWithoutCacheControl(err, sent_cache_control)) continue;
+                if (client.retriesWithoutCacheControl(err, sent_cache_control)) {
+                    model_error.nextSendIs(.cache_control_retry);
+                    continue;
+                }
                 return err;
             };
         };
@@ -1214,7 +1218,10 @@ pub const Client = struct {
             // doRequest 内部 sendBodyComplete 是同步全发,返回后 body 即可释放(stream/error 都)。
             defer client.allocator.free(req_body);
             break client.doRequestWithAuthReplay(req_body, true, abort, retry_hint, max_tokens) catch |err| {
-                if (client.retriesWithoutCacheControl(err, sent_cache_control)) continue;
+                if (client.retriesWithoutCacheControl(err, sent_cache_control)) {
+                    model_error.nextSendIs(.cache_control_retry);
+                    continue;
+                }
                 return err;
             };
         };
@@ -1255,6 +1262,7 @@ pub const Client = struct {
             if (err != error.TokenExpired) return err;
             try client.refreshExpiredToken();
             client.last_retry_attempt = 1;
+            model_error.nextSendIs(.token_replay);
             // No event has been delivered: the body is still the exact slice
             // produced by the serializer, so this is a byte-for-byte replay.
             var replay_result = client.doRequest(body, streaming, abort, retry_hint, max_tokens) catch |replay_err|
@@ -1344,6 +1352,7 @@ pub const Client = struct {
         const rid = log.genRequestId();
         client.last_request_id = rid;
         const t_start = timestampMs();
+        model_error.noteSend(body);
 
         // 凭据及其任何片段都不得进入日志/eval artifact。
         log.infoId("client", rid, "POST {s} model={s} streaming={} body_bytes={d} reasoning_effort={s}", .{

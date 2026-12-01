@@ -129,12 +129,56 @@ fn visibleToModel(ctx: *const ToolContext, name: []const u8, deferred: bool) boo
 /// TinyKG tools also need their host contexts, standing in for the
 /// `tools.toToolDefinitionsFull` gates.
 fn staticVisible(ctx: *const ToolContext, t: *const tools.ToolEntry) bool {
-    if (!t.registered() or !t.previewAllowed(ctx.preview)) return false;
-    if (ctx.request_tools == null) {
-        if (t.tinykg_gated and ctx.kg == null) return false;
-        if (t.swarm_gated and ctx.swarm == null) return false;
-    }
+    if (!t.offeredIn(.{
+        .preview = ctx.preview,
+        .agent_teams = ctx.request_tools != null or ctx.swarm != null,
+        .tinykg = ctx.request_tools != null or ctx.kg != null,
+    })) return false;
     return visibleToModel(ctx, t.name, false);
+}
+
+test "built-in offers match request definitions and discovery for every switch combination" {
+    const Provider = @import("metacodes-ai").api.provider;
+    const Capabilities = struct {
+        fn supports(_: *anyopaque, _: Provider.Capability) bool {
+            return true;
+        }
+    };
+    var provider: Provider.Provider = undefined;
+    provider.ctx = &provider;
+    provider.supportsFn = Capabilities.supports;
+    var kg: @import("../kg/client.zig").KgClient = undefined;
+    var swarm: @import("../swarm/context.zig").SwarmContext = undefined;
+    for ([_]bool{ false, true }) |teams| {
+        for ([_]bool{ false, true }) |tinykg| {
+            for ([_]bool{ false, true }) |execute_code| {
+                var arena = std.heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                const preview: @import("metacodes-ai").preview.Features = .{ .execute_code = execute_code };
+                const offer = tools.ToolOffer{ .preview = preview, .agent_teams = teams, .tinykg = tinykg };
+                const prompt = tools.PromptContext{ .preview = preview, .agent_teams = teams, .tinykg_enabled = tinykg };
+                const defs = try tools.toToolDefinitionsFull(arena.allocator(), null, &prompt);
+                const ctx = ToolContext{
+                    .allocator = arena.allocator(),
+                    .provider = provider,
+                    .preview = preview,
+                    .kg = if (tinykg) &kg else null,
+                    .swarm = if (teams) &swarm else null,
+                };
+                var count: usize = 0;
+                for (tools.registry) |*entry| {
+                    var advertised = false;
+                    for (defs) |def| {
+                        if (std.mem.eql(u8, entry.name, def.name)) advertised = true;
+                    }
+                    try testing.expectEqual(entry.offeredIn(offer), advertised);
+                    try testing.expectEqual(advertised, staticVisible(&ctx, entry));
+                    if (advertised) count += 1;
+                }
+                try testing.expectEqual(defs.len, count);
+            }
+        }
+    }
 }
 
 /// 本 session 当前可取用的 deferred 工具名(MCP/插件)。逗号分隔,超过 `MAX_LISTED_NAMES` 个只给前面的加计数。owned。
