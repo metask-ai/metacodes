@@ -25,6 +25,16 @@ status, compatibility boundaries, and entry points are defined by
   before a request sends the current token, and the pick or sign-in change
   goes ahead.
 
+- **Stopping a leftover Bench run on Windows no longer waits on PowerShell.**
+  Before it ends a run's leftover local process, Bench checks that the
+  process still belongs to that run by its command line. It used to start
+  PowerShell for a WMI query, which on a busy machine could outlast the
+  20-second stop timeout and report the stop as unconfirmed; a CI test failed
+  the same way. It now reads the command line through the process handle it
+  already holds, so the answer is immediate and the PID cannot be reused
+  before `taskkill`. A command line it cannot read still leaves the process
+  running.
+
 ## 0.15.0 — 2026-12-01
 
 ### Added
@@ -236,16 +246,6 @@ status, compatibility boundaries, and entry points are defined by
     as if it ran.
 
 ### Fixed
-
-- **Stopping a leftover Bench run on Windows no longer waits on PowerShell.**
-  Before it ends a run's leftover local process, Bench checks that the
-  process still belongs to that run by its command line. It used to start
-  PowerShell for a WMI query, which on a busy machine could outlast the
-  20-second stop timeout and report the stop as unconfirmed; a CI test failed
-  the same way. It now reads the command line through the process handle it
-  already holds, so the answer is immediate and the PID cannot be reused
-  before `taskkill`. A command line it cannot read still leaves the process
-  running.
 
 - **`/model` lists a Metask gateway model that is served only on Chat
   Completions.** The sign-in gateway's `/v1/models` says per model which
