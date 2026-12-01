@@ -1,4 +1,5 @@
 const std = @import("std");
+const token_refresh_mod = @import("api/token_refresh.zig");
 const builtin = @import("builtin");
 const time = @import("metacodes-base").util.time;
 const log = @import("metacodes-base").util.log;
@@ -739,12 +740,8 @@ pub fn reportStreamIncomplete(comptime module: []const u8, rid: log.RequestId) v
 /// state 类型擦除(指向 stdout_writer 等);headless 传 null。
 pub const RetryReporter = api_stream.RetryReporter;
 
-pub const PreSendRenewFn = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, current_access_token: []const u8) anyerror!?[]u8;
-
-pub const PreSendRenewal = struct {
-    ctx: *anyopaque,
-    run: PreSendRenewFn,
-};
+pub const PreSendRenewFn = token_refresh_mod.PreSendRenewFn;
+pub const PreSendRenewal = token_refresh_mod.PreSendRenewal;
 
 /// The caller cancelled this request. A transport error read after a cancel
 /// is the cancel's own doing (`Provider.cancel` shut the socket down), so the
@@ -770,7 +767,7 @@ pub fn interruptibleSleepMs(total_ms: u64, abort: ?*const AbortSignal) bool {
 
 /// API 客户端
 pub const Client = struct {
-    pub const RefreshFn = *const fn (ctx: *anyopaque, stale_access_token: []const u8) anyerror![]u8;
+    pub const RefreshFn = token_refresh_mod.RefreshFn;
     allocator: std.mem.Allocator,
     http_client: http.Client,
     /// What every request authenticates with, read when its header is built
@@ -824,12 +821,7 @@ pub const Client = struct {
     /// metadata is copied so error responses are observable as well.
     server_request_id: [256]u8 = undefined,
     server_request_id_len: usize = 0,
-    refresh_ctx: ?*anyopaque = null,
-    refresh_fn: ?RefreshFn = null,
-    pre_send_renewal: ?PreSendRenewal = null,
-    refresh_token_owned: ?[]u8 = null,
-    refresh_token_history: std.ArrayList([]u8) = .empty,
-    refreshed_token_mutex: sync.Mutex = .{},
+    token_refresh: token_refresh_mod.TokenRefresh = .{},
     last_retry_attempt: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, api_key: []const u8, model: []const u8) Client {
@@ -857,9 +849,7 @@ pub const Client = struct {
     }
 
     pub fn deinit(client: *Client) void {
-        if (client.refresh_token_owned) |token| secureFree(client.allocator, token);
-        for (client.refresh_token_history.items) |token| secureFree(client.allocator, token);
-        client.refresh_token_history.deinit(client.allocator);
+        client.token_refresh.deinit(client.allocator);
         client.abort_registry.deinit(client.allocator);
         client.http_client.deinit();
         client.catalog.deinit();
@@ -875,41 +865,7 @@ pub const Client = struct {
     /// deinit. Keeping this seam at the transport boundary means replay uses
     /// the exact request bytes that already passed serialization.
     pub fn setRefreshCallback(client: *Client, ctx: *anyopaque, callback: RefreshFn) void {
-        client.refresh_ctx = ctx;
-        client.refresh_fn = callback;
-    }
-
-    fn replaceRefreshToken(client: *Client, token: []u8) !void {
-        client.refreshed_token_mutex.lock();
-        defer client.refreshed_token_mutex.unlock();
-        try client.installRefreshedTokenLocked(token);
-    }
-
-    fn installRefreshedTokenLocked(client: *Client, token: []u8) !void {
-        if (client.refresh_token_owned) |old| try client.refresh_token_history.append(client.allocator, old);
-        client.refresh_token_owned = token;
-        client.credential = .{ .fixed = token };
-    }
-
-    fn renewCredentialBeforeSend(client: *Client) void {
-        const renewal = client.pre_send_renewal orelse return;
-        const current = client.credential.lendable() orelse return;
-        const sent_to = client.base_url;
-        const token = (renewal.run(renewal.ctx, client.allocator, current) catch |err| {
-            log.warn("client", "access token not renewed before sending ({s}); sending the current one", .{@errorName(err)});
-            return;
-        }) orelse return;
-        if (!client.adoptRenewedToken(token, current, sent_to)) secureFree(client.allocator, token);
-    }
-
-    fn adoptRenewedToken(client: *Client, token: []u8, replaced: []const u8, sent_to: []const u8) bool {
-        client.refreshed_token_mutex.lock();
-        defer client.refreshed_token_mutex.unlock();
-        const live = client.credential.lendable() orelse return false;
-        if (live.ptr != replaced.ptr or live.len != replaced.len) return false;
-        if (!std.mem.eql(u8, sent_to, client.base_url)) return false;
-        client.installRefreshedTokenLocked(token) catch return false;
-        return true;
+        client.token_refresh.setRefreshCallback(ctx, callback);
     }
 
     // ── P0:Provider vtable 包装(AnthropicProvider = Client 的 thunk)─────────
@@ -1291,13 +1247,13 @@ pub const Client = struct {
         max_tokens: u32,
     ) !RequestResult {
         client.last_retry_attempt = 0;
-        client.renewCredentialBeforeSend();
+        client.token_refresh.renewBeforeSend(client.allocator, &client.credential, &client.base_url, "client");
         // The error paths below return an error held in a variable, never a
         // literal `error.X`: in a function returning the 8 KiB RequestResult a
         // literal costs a constant that size (doc/PERF_MEMORY_PRINCIPLES.md §3g).
         var result = client.doRequest(body, streaming, abort, retry_hint, max_tokens) catch |err| {
             if (err != error.TokenExpired) return err;
-            try client.refreshExpiredToken();
+            try client.token_refresh.refreshExpired(client.allocator, &client.credential, &client.base_url);
             client.last_retry_attempt = 1;
             model_error.nextSendIs(.token_replay);
             // No event has been delivered: the body is still the exact slice
@@ -1309,30 +1265,6 @@ pub const Client = struct {
         };
         if (streaming) result.streaming_response.retry_attempt = 0;
         return result;
-    }
-
-    /// Replaces an expired OAuth token through the refresh callback; any
-    /// failure is `error.Unauthorized`.
-    fn refreshExpiredToken(client: *Client) error{Unauthorized}!void {
-        const callback = client.refresh_fn orelse return error.Unauthorized;
-        const ctx = client.refresh_ctx orelse return error.Unauthorized;
-        // Refresh replaces fixed bytes the client owns; a Session's
-        // replaceable credential is rotated by its Host instead.
-        const stale = client.credential.lendable() orelse return error.Unauthorized;
-        // The route can move while the refresh runs: a `/model` commit from
-        // the reply's key thread rebinds the client and takes the callback
-        // off. The token is for the route the request was sent on; on any
-        // other it is neither installed nor sent.
-        const sent_to = client.base_url;
-        const token = callback(ctx, stale) catch return error.Unauthorized;
-        if (client.refresh_fn == null or !std.mem.eql(u8, sent_to, client.base_url)) {
-            secureFree(client.allocator, token);
-            return error.Unauthorized;
-        }
-        client.replaceRefreshToken(token) catch {
-            secureFree(client.allocator, token);
-            return error.Unauthorized;
-        };
     }
 
     /// 建连阶段重试包装(对齐 CC withRetry)。仅覆盖 sendMessageStreamFull(建连+收头),

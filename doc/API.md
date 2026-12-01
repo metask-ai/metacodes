@@ -157,6 +157,14 @@ AgentCore ABI and SDK layouts are unchanged.
 
 ### Metask device OAuth and gateway
 
+The Zig `Client` and `OpenAIClient` embed a `token_refresh` component that
+owns refreshed tokens and retains previous tokens until client deinitialization.
+Use `token_refresh.setRenewal(hook)` instead of assigning `pre_send_renewal`;
+`token_refresh.disarm()` removes the 401 refresh callback and context while
+leaving the renewal hook installed. Remove that hook with `setRenewal(null)`.
+`setRefreshCallback`, `PreSendRenewal` and callback signatures are unchanged.
+This Zig field migration changes no HTTP protocol or AgentCore/SDK ABI.
+
 `metacodes login --provider metask` performs the Metask JSON device flow:
 
 * `POST $METASK_SITE_URL/api/oauth/device/code` (default site
