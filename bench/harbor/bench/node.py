@@ -54,7 +54,7 @@ from bench.harbor.bench.runner import atomic_json, now, settings
 
 # Raised whenever the workbench and a node stop understanding each other's
 # `info` or `run`; the workbench refuses a node with another protocol.
-PROTOCOL = 12
+PROTOCOL = 13
 PEERS = "peers.json"
 # How long removing a run's image tag may take before the run ends anyway.
 CLEANUP_TIMEOUT = 60
@@ -170,7 +170,7 @@ class Node:
             return 2
         suite = suites.get(spec.get("suite"))
         problems = self.workbuddy().get(suite.id, {}).get("reasons") or []
-        if not spec.get("bundle"):
+        if not spec.get("harness") and not spec.get("bundle"):
             problems.append("本次运行没有 metacodes 包；请把工作台和执行节点更新到同一版本")
         if problems:
             remote.emit("error", message=f"{socket.gethostname()}：" + "；".join(problems))
@@ -180,7 +180,7 @@ class Node:
         # The trials mount an image of this run's own tag, staged from the
         # run's bundle: run.sh reuses whatever an existing tag holds, and
         # another workbench on this Docker daemon may move the shared one.
-        tag = workbuddy.run_image_tag(spec["name"])
+        tag = None if spec.get("harness") else workbuddy.run_image_tag(spec["name"])
         repo = workbuddy.checkout(self.context())
         spec = {**spec, "jobs_dir": jobs_dir,
                 "workbuddy": {**workbuddy.spec_fields(suite, self.context()), "harness_image": tag}}
@@ -191,7 +191,7 @@ class Node:
         def prepare(stop):
             nonlocal relay
             try:
-                if not workbuddy.build_harness_image(repo, remote.absolute(spec["bundle"]), tag, stop):
+                if tag and not workbuddy.build_harness_image(repo, remote.absolute(spec["bundle"]), tag, stop):
                     return None
                 relay = TimingRelay(spec["account_gateway"], credential,
                                     Path(jobs_dir) / spec["name"] / ".bench-metrics",
@@ -204,6 +204,8 @@ class Node:
         def finish():
             # Before the terminal event, still under heartbeats, and bounded.
             workbuddy.finish(spec)
+            if not tag:
+                return
             try:
                 subprocess.run(["docker", "image", "rm", tag], stdin=subprocess.DEVNULL, capture_output=True,
                                timeout=CLEANUP_TIMEOUT)

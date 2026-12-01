@@ -79,13 +79,13 @@ ADVANCED_FEATURES = {
 HARNESSES = {
     "claude-code": {"label": "Claude Code", "agent": "bench.harbor.harnesses:ClaudeCodeHarness",
                     "protocol": "anthropic_messages", "api_suffix": "",
-                    "npm_packages": ("@anthropic-ai/claude-code",)},
+                    "npm_packages": ("@anthropic-ai/claude-code",), "efforts": {"none": "low", "minimal": "low"}},
     "codex": {"label": "Codex CLI", "agent": "bench.harbor.harnesses:CodexHarness",
               "protocol": "openai_responses", "api_suffix": "/v1",
-              "npm_packages": ("@openai/codex",)},
+              "npm_packages": ("@openai/codex",), "efforts": {}},
     "pi": {"label": "Pi", "agent": "bench.harbor.harnesses:PiHarness",
            "protocol": "openai_chat", "api_suffix": "/v1",
-           "npm_packages": ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent")},
+           "npm_packages": ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"), "efforts": {"none": "off"}},
 }
 HARNESS_VERSION = re.compile(r"^[0-9][0-9A-Za-z.+-]{0,63}$")
 
@@ -362,6 +362,10 @@ def without_host_credentials(environ: Mapping[str, str], keep: Iterable[str]) ->
 
 def harness_label(harness: Mapping[str, str]) -> str:
     return HARNESSES[harness["name"]]["label"] + " " + harness["version"]
+
+
+def harness_effort(name: str, effort: Optional[str]) -> Optional[str]:
+    return HARNESSES[name]["efforts"].get(effort, effort) if effort else None
 
 
 def harness_view(harness: Optional[Mapping[str, str]]) -> Optional[Dict[str, str]]:
