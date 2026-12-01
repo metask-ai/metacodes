@@ -26,11 +26,6 @@ status, compatibility boundaries, and entry points are defined by
   own; `RG_BIN` still selects another. When none resolves, Runtime creation
   fails with `ToolDependencyUnavailable`. The CLI's own tool list is
   unchanged.
-  explicit tool list on every platform. When the user has no ripgrep, the
-  resolver now finds the one shipped beside the AgentCore library (the
-  wheel, the Node prebuild, or the bundle's `bin/rg`); when none resolves,
-  Runtime creation fails with `ToolDependencyUnavailable`. The CLI's own
-  tool list is unchanged.
 - **Bench profiles run at once, within one global concurrency.** A queued
   profile no longer waits for every dataset of the profile queued before it:
   the datasets of all profiles share the workbench's concurrency, set once
@@ -318,9 +313,6 @@ status, compatibility boundaries, and entry points are defined by
   credential it never held, such as a relay's API key, is still never
   replaced. The turn-boundary refresh also moves a team's key, so teammates
   spawned next start with the renewed token.
-
-- `/tools` respects the session's teams, TinyKG and preview switches.
-  Built-in tool advertisement, discovery and name resolution share one offer check.
 
 - **`/model` keeps up with a Metask browser sign-in's model list during a
   session, and a start that cannot fetch it keeps the last one.** The sign-in
