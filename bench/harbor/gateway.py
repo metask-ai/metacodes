@@ -184,7 +184,10 @@ class DownloadCacheHandler(BaseHTTPRequestHandler):
         self.relay()
 
     def relay(self) -> None:
-        target = self.server.routes.rewrite("https://" + (self.headers.get("Host") or "") + self.path)
+        host = self.headers.get("Host") or ""
+        asked = [self.path] if self.path.startswith(("http://", "https://")) else \
+            [f"{scheme}://{host}{self.path}" for scheme in ("https", "http")]
+        target = next(filter(None, map(self.server.routes.rewrite, asked)), None)
         if target is None:
             self.answer(503)
             return

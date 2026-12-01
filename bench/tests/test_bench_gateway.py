@@ -131,15 +131,16 @@ class GatewayScriptTest(unittest.TestCase):
         self.addCleanup(cache.shutdown)
         base = f"http://127.0.0.1:{cache.server_address[1]}"
         peer = ThreadingHTTPServer(("127.0.0.1", 0), gateway.DownloadCacheHandler)
-        peer.routes = gateway.DownloadRoutes(base, fetch=lambda: {"routes": {"pypi": {
-            "upstream": "https://pypi.tuna.tsinghua.edu.cn", "immutable": "^packages/"}}})
+        peer.routes = gateway.DownloadRoutes(base, fetch=lambda: {"routes": {
+            "pypi": {"upstream": "https://pypi.tuna.tsinghua.edu.cn", "immutable": "^packages/"},
+            "npm": {"upstream": "http://npm.mirror.example", "immutable": r"^(?:@[^/]+/)?[^/]+/-/[^/]+\.tgz$"}}})
         threading.Thread(target=peer.serve_forever, daemon=True).start()
         self.addCleanup(peer.server_close)
         self.addCleanup(peer.shutdown)
 
-        def ask(path, method="GET", **headers):
+        def ask(path, method="GET", host="pypi.tuna.tsinghua.edu.cn", **headers):
             connection = http.client.HTTPConnection("127.0.0.1", peer.server_address[1], timeout=10)
-            connection.request(method, path, headers={"Host": "pypi.tuna.tsinghua.edu.cn", **headers})
+            connection.request(method, path, headers={"Host": host, **headers})
             response = connection.getresponse()
             result = (response.status, response.read(), response.getheader("Content-Type"), response.getheader("X-Private"))
             connection.close()
@@ -148,8 +149,13 @@ class GatewayScriptTest(unittest.TestCase):
         self.assertEqual(ask("/packages/aa/six.whl", Range="bytes=0-3")[0], 206)
         self.assertEqual(ask("/packages/aa/six.whl", "HEAD")[:2], (200, b""))
         self.assertEqual(ask("/simple/six/")[0], 503)
+        self.assertEqual(ask("/lodash/-/lodash-4.17.21.tgz", host="npm.mirror.example")[:2], (200, b"wheel-bytes"))
+        self.assertEqual(ask("http://npm.mirror.example/lodash/-/lodash-4.17.21.tgz", host="npm.mirror.example")[0], 200)
+        self.assertEqual(ask("/lodash", host="npm.mirror.example")[0], 503)
+        self.assertEqual(ask("http://npm.mirror.example/lodash", host="npm.mirror.example")[0], 503)
         self.assertEqual(seen, [("/pypi/packages/aa/six.whl", None), ("/pypi/packages/aa/six.whl", "bytes=0-3"),
-                                ("/pypi/packages/aa/six.whl", None)])
+                                ("/pypi/packages/aa/six.whl", None), ("/npm/lodash/-/lodash-4.17.21.tgz", None),
+                                ("/npm/lodash/-/lodash-4.17.21.tgz", None)])
         cache.shutdown()
         cache.server_close()
         self.assertEqual(ask("/packages/aa/six.whl")[0], 503)
