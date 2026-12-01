@@ -530,6 +530,50 @@ test "L2 startup: the Metask sign-in list, once older than the refresh interval,
     try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
 }
 
+fn metaskOfferOn(app: *cc.app_module.App, model: []const u8, protocol: []const u8) !?cc.provider_ids.OfferId {
+    const host = try app.providerHost();
+    for (host.kernel.catalogSnapshot().items()) |offer| {
+        if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, model) and std.mem.eql(u8, offer.protocol, protocol)) return offer.offer_id;
+    }
+    return null;
+}
+
+test "L2 startup: a background refresh of the Metask sign-in list keeps the route picked in this session" {
+    var fx: Fixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    try fx.clearSignInEnv();
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&.{ GATEWAY_LIST, GATEWAY_LIST_GREW }, 0);
+    defer srv.stop();
+    const gateway = try gatewayOrigin(srv);
+    defer a.free(gateway);
+
+    const app = try fx.startSignedIn(gateway, SIGN_IN_ACCESS, .{ .models_cache = true });
+    defer app.deinit();
+    const host = try app.providerHost();
+    const messages = (try metaskOfferOn(app, "glm-5.3-flash", "anthropic_messages")) orelse return error.NoMessagesRoute;
+    const chat = (try metaskOfferOn(app, "glm-5.3-flash", "openai_chat")) orelse return error.NoChatRoute;
+    try std.testing.expect(!messages.eql(chat));
+    const picked = host.kernel.catalogSnapshot().find(chat) orelse return error.NoChatRoute;
+    const committed = try app.commitModelSelection(.{
+        .offer_id = picked.offer_id,
+        .offer_revision = picked.offer_revision,
+        .controls = .{},
+        .scope = .session,
+    });
+    try std.testing.expect(committed == .committed);
+    try std.testing.expect(host.kernel.currentOfferId().?.eql(chat));
+
+    app.metask_session_list.due_ms = cc.util_time.nowMs();
+    app.adoptModelCatalogRefresh();
+    try waitMetaskList(app);
+    app.adoptModelCatalogRefresh();
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+    try std.testing.expect(try offersMetaskModel(app, "kimi-k3"));
+    try std.testing.expect(host.kernel.currentOfferId().?.eql(chat));
+}
+
 test "L2 startup: a Metask sign-in list fetch that fails at the start takes the list an earlier start kept, under a rotated token too, and is fetched again at the first idle point" {
     var fx: Fixture = undefined;
     try fx.setup();
