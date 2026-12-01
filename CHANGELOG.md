@@ -18,6 +18,13 @@ status, compatibility boundaries, and entry points are defined by
   `Bearer` token, go to the host named by SNI or `Host` (never the
   `CONNECT` address), are refused for private ranges, and share the
   gateway's cache (bench/BENCH_WORKBENCH.md).
+- **Embedded hosts can select `Grep` and `Glob` again.** The C ABI, the Zig
+  `AgentRuntime` and the Python and Node SDKs accept `Glob` and `Grep` in an
+  explicit tool list on every platform. When the user has no ripgrep, the
+  resolver now finds the one shipped beside the AgentCore library (the
+  wheel, the Node prebuild, or the bundle's `bin/rg`); when none resolves,
+  Runtime creation fails with `ToolDependencyUnavailable`. The CLI's own
+  tool list is unchanged.
 - **Every Bench harness runs the WorkBuddy suites.** A Claude Code, Codex
   CLI or Pi harness profile may now include WorkBuddy Code, Security, Web
   and Office, with no metacodes bundle, through the same account route.
@@ -257,6 +264,17 @@ status, compatibility boundaries, and entry points are defined by
   now records a no-op handler as the saved SIGIO disposition, under the same
   condition that already keeps SIGPIPE ignored.
 
+- **In kitty, narrowing or shortening the window no longer leaves the old
+  input box's top rule and prompt above the new one (#953).** When the lines
+  below the cursor overflowed into the scrollback during a re-wrap, kitty
+  0.51.1 left the cursor that many rows below its line, and the redraw
+  climbed from there. In kitty the TUI now asks where the cursor is after a
+  resize, waits up to 200 ms for the answer, and climbs the extra rows when
+  the box ends on the screen's last row. The answer never reaches the input
+  box, keys typed meanwhile are kept, and other terminals are not asked. A
+  drag that narrows and widens again while the TUI is stopped can still
+  leave the old rows.
+
 - **Dragging the terminal window's edge back and forth no longer stacks
   rules above the input box (#950).** In Terminal.app and tmux, every redraw
   that came two or more columns after the last one raised the box two rows;
@@ -281,6 +299,15 @@ status, compatibility boundaries, and entry points are defined by
   so Claude Code, Codex and Pi versions have no extra `v` prefix. A
   WorkBuddy dataset shows fixed concurrency even when its profile enables
   automatic concurrency for Harbor datasets.
+
+- **Stopping the Bench download cache no longer loses the counts of its last
+  answers (#989).** A hit is counted once its last byte is sent, and a stop
+  stored the counters without waiting for that, so a hit served just before
+  a restart, and its `bytes_cached`, could be missing from `/_stats`. A stop
+  now waits up to 5 seconds for the answers still in progress before it
+  stores the counters; an answer still running after that is not counted,
+  as before. `metacodes bench setup` replaces a running cache with this
+  version.
 
 - AgentCore checks the local context limit before sampling even when there
   is no older history to compact or compaction would save too little. At

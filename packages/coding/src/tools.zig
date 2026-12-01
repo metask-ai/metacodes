@@ -835,8 +835,13 @@ pub fn builtinCategory(name: []const u8) ?permission_category.ToolCategory {
 }
 
 pub fn getTool(name: []const u8) ?*const ToolEntry {
+    const tool = builtinEntry(name) orelse return null;
+    return if (tool.registered()) tool else null;
+}
+
+pub fn builtinEntry(name: []const u8) ?*const ToolEntry {
     for (registry) |*tool| {
-        if (std.mem.eql(u8, tool.name, name)) return if (tool.registered()) tool else null;
+        if (std.mem.eql(u8, tool.name, name)) return tool;
     }
     return null;
 }
@@ -971,7 +976,7 @@ pub fn redescribeForContext(
     prompt_ctx: *const PromptContext,
 ) !void {
     for (defs) |*d| {
-        if (getTool(d.name)) |t| {
+        if (builtinEntry(d.name)) |t| {
             if (std.mem.eql(u8, d.name, "TaskUpdate")) {
                 d.input_schema.prop_specs = if (prompt_ctx.tinykg_enabled)
                     t.input_schema.prop_specs

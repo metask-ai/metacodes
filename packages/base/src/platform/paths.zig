@@ -259,6 +259,95 @@ pub fn selfExeRealPath(buf: []u8) ?[]const u8 {
 }
 extern "kernel32" fn GetModuleFileNameW(hModule: ?*anyopaque, lpFilename: [*]u16, nSize: u32) callconv(.winapi) u32;
 
+pub fn selfLibraryRealPath(buf: []u8) ?[]const u8 {
+    if (comptime !(builtin.output_mode == .Lib and builtin.link_mode == .dynamic)) return null;
+    var loaded: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const loaded_slice = selfLibraryPath(loaded[0 .. loaded.len - 1]) orelse return null;
+    if (!std.fs.path.isAbsolute(loaded_slice)) return null;
+    loaded[loaded_slice.len] = 0;
+    var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved: []const u8 = if (@import("fs.zig").finalPath(loaded[0..loaded_slice.len :0], &resolved_buf)) |r|
+        std.mem.span(r)
+    else
+        loaded_slice;
+    if (resolved.len >= buf.len) return null;
+    @memcpy(buf[0..resolved.len], resolved);
+    return buf[0..resolved.len];
+}
+
+fn selfLibraryPath(buf: []u8) ?[]const u8 {
+    const anchor: *const anyopaque = @ptrCast(&selfLibraryPath);
+    if (is_windows) {
+        var module: ?*anyopaque = null;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, anchor, &module) == 0) return null;
+        var wbuf: [4096]u16 = undefined;
+        const n = GetModuleFileNameW(module, &wbuf, wbuf.len);
+        if (n == 0 or n >= wbuf.len) return null;
+        if (buf.len < @as(usize, n) * 3) return null;
+        const len = std.unicode.utf16LeToUtf8(buf, wbuf[0..n]) catch return null;
+        return buf[0..len];
+    }
+    if (builtin.os.tag == .linux) return mappedPathContaining(@intFromPtr(anchor), buf);
+    if (comptime !builtin.os.tag.isDarwin()) return null;
+    var info: std.c.dl_info = undefined;
+    if (std.c.dladdr(anchor, &info) == 0) return null;
+    const name = std.mem.span(info.fname);
+    if (name.len >= buf.len) return null;
+    @memcpy(buf[0..name.len], name);
+    return buf[0..name.len];
+}
+
+fn mappedPathContaining(address: usize, buf: []u8) ?[]const u8 {
+    const pfs = @import("fs.zig");
+    const fd = pfs.openZ("/proc/self/maps", .{ .ACCMODE = .RDONLY }, 0) catch return null;
+    defer pfs.close(fd);
+    var chunk: [2 * std.fs.max_path_bytes]u8 = undefined;
+    var filled: usize = 0;
+    while (true) {
+        const n = pfs.readZ(fd, chunk[filled..]) catch return null;
+        filled += n;
+        var start: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, chunk[0..filled], start, '\n')) |end| : (start = end + 1) {
+            if (mapsLinePath(chunk[start..end], address)) |path| return copyPath(path, buf);
+        }
+        if (n == 0) return if (mapsLinePath(chunk[start..filled], address)) |path| copyPath(path, buf) else null;
+        if (start == 0 and filled == chunk.len) return null;
+        std.mem.copyForwards(u8, chunk[0 .. filled - start], chunk[start..filled]);
+        filled -= start;
+    }
+}
+
+fn copyPath(path: []const u8, buf: []u8) ?[]const u8 {
+    if (path.len >= buf.len) return null;
+    @memcpy(buf[0..path.len], path);
+    return buf[0..path.len];
+}
+
+fn mapsLinePath(line: []const u8, address: usize) ?[]const u8 {
+    var fields = std.mem.tokenizeAny(u8, line, " \t");
+    const range = fields.next() orelse return null;
+    const dash = std.mem.indexOfScalar(u8, range, '-') orelse return null;
+    const low = std.fmt.parseInt(usize, range[0..dash], 16) catch return null;
+    const high = std.fmt.parseInt(usize, range[dash + 1 ..], 16) catch return null;
+    if (address < low or address >= high) return null;
+    for (0..4) |_| _ = fields.next() orelse return null;
+    const path = std.mem.trimStart(u8, fields.rest(), " \t");
+    return if (std.mem.startsWith(u8, path, "/")) path else null;
+}
+
+test "a /proc/self/maps line names the mapped file only for an address inside its range" {
+    const line = "7f2c00001000-7f2c00005000 r-xp 00001000 08:01 1234       /opt/sdk/my lib/libmetask_agentcore.so";
+    try std.testing.expectEqualStrings("/opt/sdk/my lib/libmetask_agentcore.so", mapsLinePath(line, 0x7f2c00001000).?);
+    try std.testing.expectEqualStrings("/opt/sdk/my lib/libmetask_agentcore.so", mapsLinePath(line, 0x7f2c00004fff).?);
+    try std.testing.expect(mapsLinePath(line, 0x7f2c00005000) == null);
+    try std.testing.expect(mapsLinePath(line, 0x7f2c00000fff) == null);
+    try std.testing.expect(mapsLinePath("7f2c00001000-7f2c00005000 rw-p 00000000 00:00 0 ", 0x7f2c00002000) == null);
+    try std.testing.expect(mapsLinePath("7ffd1000-7ffd2000 rw-p 00000000 00:00 0                          [stack]", 0x7ffd1500) == null);
+}
+const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x2;
+const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
+extern "kernel32" fn GetModuleHandleExW(dwFlags: u32, lpModuleName: *const anyopaque, phModule: *?*anyopaque) callconv(.winapi) c_int;
+
 /// 当前用户 id。POSIX getuid;Windows 无 uid 概念 → 用 GetCurrentProcessId 做进程私有目录
 /// 区分符(job 落盘目录仅需一个每进程/每用户稳定隔离前缀,非安全边界)。
 pub fn uid() u32 {

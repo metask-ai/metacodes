@@ -39,8 +39,13 @@ installed, the CLI and the Zig `AgentRuntime`'s default `coding` and
 `offline-coding` profiles add `Grep` and `Glob`, provided ripgrep resolves.
 They run the bundled ripgrep, are read tools like Read (no approval inside the
 workspace), return `No matches found` for an empty search and report a ripgrep
-failure as an error. Everywhere else the tool list has neither. A Host cannot
-select them explicitly: `builtin_tools` naming `Glob` or `Grep` is rejected.
+failure as an error. The CLI and the default profiles offer neither anywhere
+else. A Host that names `Glob` or `Grep` in `builtin_tools` gets them on every
+platform; Runtime creation fails with `ToolDependencyUnavailable` when no
+ripgrep resolves. Besides `RG_BIN`, `PATH` and the directory of the Host
+executable, the resolver looks beside the loaded AgentCore library, so the
+ripgrep that the Python wheel, the Node prebuild and the AgentCore bundle
+(`bin/rg`) carry is used when the user has none.
 
 ## Compatibility matrix
 

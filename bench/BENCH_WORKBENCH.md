@@ -1191,6 +1191,9 @@ Not behind this cache, each for its own reason:
 `hits`, `misses`, `stale`, `errors`, `bytes_cached` (served from the cache)
 and `bytes_fetched` (downloaded from the mirror), plus `entries` and
 `disk_bytes`; the counters are stored with the cache and survive a restart.
+On a stop (SIGTERM, which `docker stop` sends) the cache waits up to 5
+seconds for the answers still in progress, so that they are counted, and
+then stores the counters.
 Setup's 下载缓存 step builds the image `metacodes-download-cache`
 (`debian:bookworm-slim` with Python and the script) and runs the container
 of the same name with `--restart unless-stopped` and the named volume

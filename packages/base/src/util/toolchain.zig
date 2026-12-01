@@ -1,8 +1,9 @@
 //! 外部工具链路径解析。
 //!
 //! 目前职责：找可用的 ripgrep 二进制（rg / rg.exe）与相邻 Lean kernel。
-//! 开发布局查找顺序：RG_BIN、PATH、可执行文件同目录、固定 fallback。
-//! 发布布局查找顺序：RG_BIN、可执行文件同目录、PATH；不查询固定 fallback。
+//! 开发布局查找顺序：RG_BIN、PATH、可执行文件同目录、AgentCore 动态库旁、固定 fallback。
+//! 发布布局查找顺序：RG_BIN、可执行文件同目录、AgentCore 动态库旁、PATH；不查询固定 fallback。
+//! 动态库旁 = `<库目录>/rg`(SDK 包)或 `<库目录>/../bin/rg`(AgentCore bundle)。
 //!
 //! "可执行文件同目录"一律从 `platform.paths.selfExeRealPath`(已解 symlink 的物理路径)
 //! 推导,与 KgClient 的 vendored tinykg 定位共用同一入口——经 `~/bin/metacodes` symlink
@@ -111,11 +112,11 @@ pub var test_ripgrep_path_override: if (builtin.is_test) ?[:0]const u8 else void
     if (builtin.is_test) null else {};
 
 pub const RipgrepSource = enum { env, path, adjacent, fallback };
-const Step = enum { env, path, adjacent, fallbacks };
+const Step = enum { env, path, adjacent, library, fallbacks };
 fn resolutionOrder(layout: Layout) []const Step {
     return switch (layout) {
-        .development => &[_]Step{ .env, .path, .adjacent, .fallbacks },
-        .release => &[_]Step{ .env, .adjacent, .path },
+        .development => &[_]Step{ .env, .path, .adjacent, .library, .fallbacks },
+        .release => &[_]Step{ .env, .adjacent, .library, .path },
     };
 }
 pub const RipgrepResolution = struct { path: [:0]const u8, source: RipgrepSource };
@@ -162,6 +163,7 @@ fn resolve() ?RipgrepResolution {
         },
         .path => if (searchPath()) |p| return .{ .path = p, .source = .path },
         .adjacent => if (nextToExecutable()) |p| return .{ .path = p, .source = .adjacent },
+        .library => if (besideSelfLibrary()) |p| return .{ .path = p, .source = .adjacent },
         .fallbacks => for (FALLBACK_PATHS) |p| {
             if (pfs.exists(p.ptr)) return .{ .path = p, .source = .fallback };
         },
@@ -170,8 +172,8 @@ fn resolve() ?RipgrepResolution {
 }
 
 test "resolution order follows layout" {
-    try std.testing.expectEqualSlices(Step, &[_]Step{ .env, .adjacent, .path }, resolutionOrder(.release));
-    try std.testing.expectEqualSlices(Step, &[_]Step{ .env, .path, .adjacent, .fallbacks }, resolutionOrder(.development));
+    try std.testing.expectEqualSlices(Step, &[_]Step{ .env, .adjacent, .library, .path }, resolutionOrder(.release));
+    try std.testing.expectEqualSlices(Step, &[_]Step{ .env, .path, .adjacent, .library, .fallbacks }, resolutionOrder(.development));
 }
 
 var exe_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -193,6 +195,55 @@ fn nextToExecutable() ?[:0]const u8 {
     exe_dir_buf[need] = 0;
     if (pfs.exists(@ptrCast(&exe_dir_buf))) return exe_dir_buf[0..need :0];
     return null;
+}
+
+var library_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+
+fn besideSelfLibrary() ?[:0]const u8 {
+    var library_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const library = @import("platform").paths.selfLibraryRealPath(&library_buf) orelse return null;
+    return ripgrepBesideLibrary(library, &library_dir_buf);
+}
+
+pub fn ripgrepBesideLibrary(library_path: []const u8, buf: []u8) ?[:0]const u8 {
+    const sep = std.fs.path.sep;
+    const library_dir = std.fs.path.dirname(library_path) orelse return null;
+    if (std.fmt.bufPrintZ(buf, "{s}{c}{s}", .{ library_dir, sep, RG_NAME })) |candidate| {
+        if (pfs.exists(candidate.ptr)) return candidate;
+    } else |_| {}
+    const prefix = std.fs.path.dirname(library_dir) orelse return null;
+    const candidate = std.fmt.bufPrintZ(buf, "{s}{c}bin{c}{s}", .{ prefix, sep, sep, RG_NAME }) catch return null;
+    return if (pfs.exists(candidate.ptr)) candidate else null;
+}
+
+test "ripgrep beside a library is found in an SDK package and in a bundle's bin" {
+    const sep = std.fs.path.sep_str;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "package");
+    try tmp.dir.createDirPath(std.testing.io, "bundle/lib");
+    try tmp.dir.createDirPath(std.testing.io, "bundle/bin");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    var library_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var expect_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var out: [std.fs.max_path_bytes]u8 = undefined;
+
+    const package_library = try std.fmt.bufPrint(&library_buf, "{s}" ++ sep ++ "package" ++ sep ++ "agentcore", .{root});
+    try std.testing.expect(ripgrepBesideLibrary(package_library, &out) == null);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "package/" ++ RG_NAME, .data = "rg" });
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&expect_buf, "{s}" ++ sep ++ "package" ++ sep ++ RG_NAME, .{root}),
+        ripgrepBesideLibrary(package_library, &out) orelse return error.TestUnexpectedResult,
+    );
+
+    const bundle_library = try std.fmt.bufPrint(&library_buf, "{s}" ++ sep ++ "bundle" ++ sep ++ "lib" ++ sep ++ "agentcore", .{root});
+    try std.testing.expect(ripgrepBesideLibrary(bundle_library, &out) == null);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bundle/bin/" ++ RG_NAME, .data = "rg" });
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&expect_buf, "{s}" ++ sep ++ "bundle" ++ sep ++ "bin" ++ sep ++ RG_NAME, .{root}),
+        ripgrepBesideLibrary(bundle_library, &out) orelse return error.TestUnexpectedResult,
+    );
 }
 
 /// Resolve the fixed install-prefix location without consulting process state.
