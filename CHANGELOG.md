@@ -10,6 +10,21 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **A token endpoint that stops answering no longer holds the session.**
+  Renewing an OAuth access token (before a request, after the gateway's
+  `401 token_expired`, or at a turn boundary or pick) had no connect, head or
+  body timeout, and the renewal before a request and the 401 refresh run
+  while holding the process's sign-in. A token endpoint that accepted the
+  connection and never answered therefore kept a pick, `/login` or logout
+  waiting on the input thread, and every other request on the same sign-in
+  waiting for the same refresh, until the TCP connection died. Each token
+  exchange now ends after 30 s (connect, TLS handshake, head and body
+  together) as a failed refresh, as when the endpoint answers 503: a renewal
+  before a request sends the current token, and the pick or sign-in change
+  goes ahead.
+
 ## 0.15.0 — 2026-12-01
 
 ### Added

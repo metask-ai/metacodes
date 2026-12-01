@@ -584,6 +584,7 @@ pub const App = struct {
     oauth_session: ?provider_oauth_mod.Session = null,
     oauth_session_provider: ?provider_ids_mod.Slug = null,
     oauth_session_guard: sync.Mutex = .{},
+    oauth_exchange_timeout_ms: u32 = oauth_exchange_mod.EXCHANGE_TIMEOUT_MS,
     oauth_renewal_route: std.atomic.Value(?*const OAuthRenewalRoute) = .init(null),
     retained_renewal_routes: std.ArrayList(*OAuthRenewalRoute) = .empty,
     /// The route the live clients were last bound to (`bindCommittedSelection`),
@@ -942,7 +943,7 @@ pub const App = struct {
                 if (!std.mem.eql(u8, initial_key, tokens.access_token)) return error.GatewayChanged;
             }
             if (options.metask_session == null)
-                owned_key = try oauth_exchange_mod.metaskAccessToken(&login.?, io, @import("metacodes-internal").util.time.nowUnix());
+                owned_key = try oauth_exchange_mod.metaskAccessToken(&login.?, io, @import("metacodes-internal").util.time.nowUnix(), oauth_exchange_mod.EXCHANGE_TIMEOUT_MS);
         }
         const api_key = owned_key orelse initial_key;
         // 顺序：先把 conversation/skills/jobs/tasks/abort 等"空壳"放好,
@@ -1489,6 +1490,7 @@ pub const App = struct {
             .allocator = app.allocator,
             .io = app.api_client.http_client.io,
             .token_url = token_url,
+            .timeout_ms = app.oauth_exchange_timeout_ms,
         };
         const now = @import("metacodes-internal").util.time.nowUnix();
         const token = switch (lineage) {
@@ -1516,6 +1518,7 @@ pub const App = struct {
                     .allocator = app.allocator,
                     .io = io,
                     .token_url = try metask_oauth_mod.tokenUrl(metask_oauth_mod.siteUrl(), &site_buf),
+                    .timeout_ms = app.oauth_exchange_timeout_ms,
                 };
                 break :blk try session.replacementAccessToken(now, exchange.exchange(), current_access_token);
             },
@@ -1524,6 +1527,7 @@ pub const App = struct {
                     .allocator = app.allocator,
                     .io = io,
                     .endpoint = .{ .token_url = endpoint.token_url, .client_id = session.clientIdFor(endpoint.declared_client_id) },
+                    .timeout_ms = app.oauth_exchange_timeout_ms,
                 };
                 break :blk try session.replacementAccessToken(now, exchange.exchange(), current_access_token);
             },
@@ -3664,7 +3668,7 @@ pub const App = struct {
         // than relying only on main's startup path) because the picker/turn
         // boundary can also refresh the process-scoped session.
         const token = if (built.id.eqlText("metask"))
-            try oauth_exchange_mod.metaskAccessToken(session, app.api_client.http_client.io, now_seconds)
+            try oauth_exchange_mod.metaskAccessToken(session, app.api_client.http_client.io, now_seconds, app.oauth_exchange_timeout_ms)
         else blk: {
             var exchange = oauth_exchange_mod.HttpExchange{
                 .allocator = app.allocator,
@@ -3673,6 +3677,7 @@ pub const App = struct {
                     .token_url = token_url,
                     .client_id = session.clientIdFor(built.oauth_client_id),
                 },
+                .timeout_ms = app.oauth_exchange_timeout_ms,
             };
             break :blk try session.accessToken(now_seconds, exchange.exchange());
         };

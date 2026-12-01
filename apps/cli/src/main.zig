@@ -4520,7 +4520,7 @@ const MetaskSessionError = provider_oauth_mod.OAuthError || error{NoSession};
 
 fn resolveMetaskBearer(session: *provider_oauth_mod.Session, io: std.Io) MetaskSessionError![]u8 {
     if (session.tokens == null) return error.NoSession;
-    return oauth_exchange_mod.metaskAccessToken(session, io, @import("metacodes-internal").util.time.nowUnix());
+    return oauth_exchange_mod.metaskAccessToken(session, io, @import("metacodes-internal").util.time.nowUnix(), oauth_exchange_mod.EXCHANGE_TIMEOUT_MS);
 }
 
 /// Provider-scoped credential resolution (issue #16).
