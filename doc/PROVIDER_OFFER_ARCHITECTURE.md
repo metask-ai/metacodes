@@ -626,8 +626,18 @@ logout made while a background child refreshes waits for that exchange too. A
 refcounted session handle would let the replacement proceed, but it would put
 two single-flight domains on one refresh-token lineage for the length of the
 refresh; a credential cell shared by the children would still need someone to
-run the exchange under the guard. The wait is as long as the exchange, which
-has no timeout.
+run the exchange under the guard. The wait is as long as the exchange, and
+every exchange ends at a deadline: `HttpExchange` and `MetaskHttpExchange` race
+their POST against `EXCHANGE_TIMEOUT_MS` (30 s, the limit MCP's OAuth requests
+use) in `packages/ai/src/api/deadline_race.zig`, so a token endpoint that accepts the
+connection and never answers, or never finishes the TLS handshake, fails the
+refresh (`RefreshFailed`) when that time is up. Connect, head and body share
+the one deadline. The renewal then sends the current token, a waiting pick or
+sign-in change goes ahead, and callers waiting on the same session's single
+flight get the same failure. The race covers only the HTTP exchange: the new
+tokens are persisted after it returns, never by the task the deadline
+cancels. A deadline that passes after the endpoint has rotated the refresh
+token loses the rotated one, which is why the limit is generous.
 
 The module performs no I/O. The token exchange is a caller-supplied function, so
 every lifecycle test drives a fake exchange and none needs a network;
