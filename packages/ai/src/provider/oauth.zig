@@ -36,6 +36,17 @@ pub const Slug = ids.Slug;
 /// a slow request rather than just clock skew.
 pub const REFRESH_MARGIN_SECONDS: i64 = 120;
 
+pub const SUPERSEDED_ACCESS_TOKENS: usize = 32;
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const AccessDigest = [Sha256.digest_length]u8;
+
+fn accessDigest(access_token: []const u8) AccessDigest {
+    var digest: AccessDigest = undefined;
+    Sha256.hash(access_token, &digest, .{});
+    return digest;
+}
+
 pub const OAuthError = error{
     OutOfMemory,
     NoTokens,
@@ -151,6 +162,11 @@ pub const Session = struct {
     /// fresh token — an outcome a *broken* implementation produces just as
     /// happily. Only a non-zero wait count proves the race actually happened.
     waited_count: usize = 0,
+    superseded_access_tokens: [SUPERSEDED_ACCESS_TOKENS]AccessDigest = undefined,
+    superseded_len: usize = 0,
+    superseded_next: usize = 0,
+
+    pub const Standing = enum { foreign, live, expiring, superseded };
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -200,7 +216,7 @@ pub const Session = struct {
         defer allocator.free(path_z);
         if (!pfs.exists(path_z)) return false;
         const lock = session.lockStore() catch return error.RemoveFailed;
-        defer if (lock) |fd| pfs.close(fd);
+        defer pfs.close(lock);
         pfs.unlinkPath(path_z) catch |err| switch (err) {
             error.NotFound => return false,
             else => return error.RemoveFailed,
@@ -255,7 +271,48 @@ pub const Session = struct {
         defer self.mutex.unlock();
         if (self.tokens) |*old| old.deinit(self.allocator);
         self.tokens = tokens;
+        self.superseded_len = 0;
+        self.superseded_next = 0;
         self.generation +%= 1;
+    }
+
+    fn continueWith(self: *Session, tokens: TokenSet) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.installSuccessorLocked(tokens);
+        self.generation +%= 1;
+    }
+
+    fn installSuccessorLocked(self: *Session, tokens: TokenSet) void {
+        if (self.tokens) |*old| {
+            if (!std.mem.eql(u8, old.access_token, tokens.access_token)) self.supersedeLocked(old.access_token);
+            old.deinit(self.allocator);
+        }
+        self.tokens = tokens;
+    }
+
+    fn supersedeLocked(self: *Session, access_token: []const u8) void {
+        self.superseded_access_tokens[self.superseded_next] = accessDigest(access_token);
+        self.superseded_next = (self.superseded_next + 1) % SUPERSEDED_ACCESS_TOKENS;
+        self.superseded_len = @min(self.superseded_len + 1, SUPERSEDED_ACCESS_TOKENS);
+    }
+
+    fn supersededLocked(self: *const Session, access_token: []const u8) bool {
+        const digest = accessDigest(access_token);
+        for (self.superseded_access_tokens[0..self.superseded_len]) |known| {
+            if (std.crypto.timing_safe.eql(AccessDigest, known, digest)) return true;
+        }
+        return false;
+    }
+
+    pub fn standing(self: *Session, now_seconds: i64, access_token: []const u8) Standing {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const current = self.tokens orelse return .foreign;
+        if (std.mem.eql(u8, current.access_token, access_token)) {
+            return if (current.isExpiredAt(now_seconds)) .expiring else .live;
+        }
+        return if (self.supersededLocked(access_token)) .superseded else .foreign;
     }
 
     /// Install a token response obtained by an initial login, and persist it.
@@ -268,7 +325,7 @@ pub const Session = struct {
         var tokens = try own(self.allocator, outcome, refresh, now_seconds, null);
         errdefer tokens.deinit(self.allocator);
         const lock = try self.lockStore();
-        defer if (lock) |fd| pfs.close(fd);
+        defer pfs.close(lock);
         try self.persist(tokens);
         self.adopt(tokens);
     }
@@ -331,8 +388,11 @@ pub const Session = struct {
         exchange: Exchange,
         current_access_token: []const u8,
     ) OAuthError!?[]u8 {
-        if (!self.holdsExpiringToken(now_seconds, current_access_token)) return null;
-        const token = try self.accessTokenInternal(now_seconds, exchange, false, current_access_token);
+        const token = switch (self.standing(now_seconds, current_access_token)) {
+            .foreign, .live => return null,
+            .expiring => try self.accessTokenInternal(now_seconds, exchange, false, current_access_token),
+            .superseded => try self.accessTokenInternal(now_seconds, exchange, false, null),
+        };
         if (std.mem.eql(u8, token, current_access_token)) {
             secureFree(self.allocator, token);
             return null;
@@ -340,11 +400,14 @@ pub const Session = struct {
         return token;
     }
 
-    fn holdsExpiringToken(self: *Session, now_seconds: i64, access_token: []const u8) bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        const current = self.tokens orelse return false;
-        return std.mem.eql(u8, current.access_token, access_token) and current.isExpiredAt(now_seconds);
+    pub fn refreshIssued(
+        self: *Session,
+        now_seconds: i64,
+        exchange: Exchange,
+        stale_access_token: []const u8,
+    ) OAuthError![]u8 {
+        if (self.standing(now_seconds, stale_access_token) == .foreign) return error.NoTokens;
+        return self.refreshIfStale(now_seconds, exchange, stale_access_token);
     }
 
     fn accessTokenInternal(
@@ -430,33 +493,27 @@ pub const Session = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const lock = try self.lockStore();
-        defer if (lock) |fd| pfs.close(fd);
-        var previous = self.tokens;
-        var current_refresh = refresh_token;
+        defer pfs.close(lock);
         var stored: ?TokenSet = null;
         defer if (stored) |*tokens| tokens.deinit(self.allocator);
-        if (lock != null) {
-            const text = readFile(self.allocator, self.path) catch return error.NoTokens;
-            defer secureFree(self.allocator, text);
-            const record = try parseStored(self.allocator, text);
-            defer if (record.client_id) |id| self.allocator.free(id);
-            const disk = record.tokens;
-            stored = disk;
-            const cached = previous orelse return error.NoTokens;
-            if (!std.mem.eql(u8, cached.gateway_url orelse "", disk.gateway_url orelse "")) return self.detachGateway();
-            if ((!std.mem.eql(u8, disk.refresh_token, refresh_token) or !std.mem.eql(u8, disk.access_token, cached.access_token)) and
-                !disk.isExpiredAt(now_seconds))
-            {
-                self.adopt(disk);
-                stored = null;
-                return;
-            }
-            current_refresh = disk.refresh_token;
-            previous = disk;
+        const text = readFile(self.allocator, self.path) catch return error.NoTokens;
+        defer secureFree(self.allocator, text);
+        const record = try parseStored(self.allocator, text);
+        defer if (record.client_id) |id| self.allocator.free(id);
+        const disk = record.tokens;
+        stored = disk;
+        const cached = self.tokens orelse return error.NoTokens;
+        if (!std.mem.eql(u8, cached.gateway_url orelse "", disk.gateway_url orelse "")) return self.detachGateway();
+        if ((!std.mem.eql(u8, disk.refresh_token, refresh_token) or !std.mem.eql(u8, disk.access_token, cached.access_token)) and
+            !disk.isExpiredAt(now_seconds))
+        {
+            self.continueWith(disk);
+            stored = null;
+            return;
         }
-        const outcome = try exchange.run(exchange.ctx, self.provider_id, current_refresh, arena.allocator());
+        const outcome = try exchange.run(exchange.ctx, self.provider_id, disk.refresh_token, arena.allocator());
 
-        var replacement = try own(self.allocator, outcome, current_refresh, now_seconds, previous);
+        var replacement = try own(self.allocator, outcome, disk.refresh_token, now_seconds, disk);
         errdefer replacement.deinit(self.allocator);
 
         // Persist *before* the new tokens become the live ones. A provider that
@@ -465,15 +522,14 @@ pub const Session = struct {
         // first means the worst case is a token that is saved but not yet in
         // memory, which the next load recovers.
         try self.persist(replacement);
-        if (stored) |disk| if (disk.gateway_url) |gateway| {
+        if (disk.gateway_url) |gateway| {
             if (!std.mem.eql(u8, gateway, replacement.gateway_url orelse "")) return self.detachGateway();
-        };
+        }
 
         self.mutex.lock();
         defer self.mutex.unlock();
         self.exchange_count += 1;
-        if (self.tokens) |*old| old.deinit(self.allocator);
-        self.tokens = replacement;
+        self.installSuccessorLocked(replacement);
     }
 
     fn detachGateway(self: *Session) error{GatewayChanged} {
@@ -481,6 +537,8 @@ pub const Session = struct {
         defer self.mutex.unlock();
         if (self.tokens) |*old| old.deinit(self.allocator);
         self.tokens = null;
+        self.superseded_len = 0;
+        self.superseded_next = 0;
         return error.GatewayChanged;
     }
 
@@ -491,17 +549,23 @@ pub const Session = struct {
         writeAtomicPrivate(self.allocator, self.path, buffer.items) catch return error.PersistFailed;
     }
 
-    fn lockStore(self: *const Session) OAuthError!?pfs.Fd {
-        if (!self.provider_id.eqlText("metask")) return null;
-        return lockMetaskStore(self.allocator, self.path);
+    fn lockStore(self: *const Session) OAuthError!pfs.Fd {
+        return lockStoreFile(self.allocator, self.path);
     }
 };
 
-fn lockMetaskStore(allocator: std.mem.Allocator, path: []const u8) OAuthError!?pfs.Fd {
-    if (!std.mem.eql(u8, std.fs.path.basename(path), "metask.json")) return null;
+fn storeLockName(allocator: std.mem.Allocator, store_name: []const u8) error{OutOfMemory}![]u8 {
+    if (std.mem.eql(u8, store_name, "metask.json")) return allocator.dupe(u8, "bench-oauth.lock");
+    const stem = if (std.mem.endsWith(u8, store_name, ".json")) store_name[0 .. store_name.len - ".json".len] else store_name;
+    return std.fmt.allocPrint(allocator, "{s}.lock", .{stem});
+}
+
+fn lockStoreFile(allocator: std.mem.Allocator, path: []const u8) OAuthError!pfs.Fd {
     ensureParent(allocator, path) catch return error.PersistFailed;
     const parent = std.fs.path.dirname(path) orelse ".";
-    const lock_path = try std.fs.path.joinZ(allocator, &.{ parent, "bench-oauth.lock" });
+    const lock_name = try storeLockName(allocator, std.fs.path.basename(path));
+    defer allocator.free(lock_name);
+    const lock_path = try std.fs.path.joinZ(allocator, &.{ parent, lock_name });
     defer allocator.free(lock_path);
     const fd = pfs.open(lock_path, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
     if (fd < 0) return error.PersistFailed;
@@ -540,8 +604,8 @@ pub const StoredSnapshot = struct {
     }
 
     pub fn restore(self: *const StoredSnapshot) !void {
-        const lock = try lockMetaskStore(self.allocator, self.path);
-        defer if (lock) |fd| pfs.close(fd);
+        const lock = try lockStoreFile(self.allocator, self.path);
+        defer pfs.close(lock);
         if (self.contents) |bytes| {
             try ensureParent(self.allocator, self.path);
             try writeAtomicPrivate(self.allocator, self.path, bytes);
@@ -979,6 +1043,11 @@ fn removePath(path: []const u8) void {
         const target = std.fmt.bufPrintZ(&buffer, "{s}{s}", .{ path, suffix }) catch continue;
         pfs.unlinkPath(target) catch {};
     }
+    const lock_name = storeLockName(testing.allocator, std.fs.path.basename(path)) catch return;
+    defer testing.allocator.free(lock_name);
+    const lock_path = std.fs.path.joinZ(testing.allocator, &.{ std.fs.path.dirname(path) orelse ".", lock_name }) catch return;
+    defer testing.allocator.free(lock_path);
+    pfs.unlinkPath(lock_path) catch {};
 }
 
 fn removeSession(session: *const Session) void {
@@ -986,12 +1055,14 @@ fn removeSession(session: *const Session) void {
 }
 
 fn seed(a: std.mem.Allocator, session: *Session, expires_at: i64) !void {
-    session.adopt(.{
+    const tokens: TokenSet = .{
         .access_token = try a.dupe(u8, "access-0"),
         .refresh_token = try a.dupe(u8, "refresh-0"),
         .expires_at = expires_at,
         .token_type = try a.dupe(u8, "Bearer"),
-    });
+    };
+    try session.persist(tokens);
+    session.adopt(tokens);
 }
 
 test "a live access token is returned without touching the network" {
@@ -1052,7 +1123,7 @@ test "a request's token inside the refresh margin is replaced by a refreshed one
     try testing.expectEqual(@as(usize, 1), fake.calls);
 }
 
-test "a token the session does not hold is never replaced, however close the session's own token is to expiry" {
+test "a credential the session never held is never replaced, however close the session's own token is to expiry" {
     const a = testing.allocator;
     var session = try tempSession(a, "replacement-foreign");
     defer session.deinit();
@@ -1067,8 +1138,102 @@ test "a token the session does not hold is never replaced, however close the ses
     const renewed = (try session.replacementAccessToken(1_000, fake.exchange(), "access-0")) orelse return error.NotReplaced;
     defer a.free(renewed);
     try testing.expectEqualStrings("access-1", renewed);
-    try testing.expectEqual(@as(?[]u8, null), try session.replacementAccessToken(1_000, fake.exchange(), "access-0"));
+    try testing.expectEqual(@as(?[]u8, null), try session.replacementAccessToken(1_000, fake.exchange(), "an-api-key"));
+    try testing.expectError(error.NoTokens, session.refreshIssued(1_000, fake.exchange(), "an-api-key"));
     try testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "a token the session superseded is replaced by the one it holds, refreshed first only when that one is expiring" {
+    const a = testing.allocator;
+    var session = try tempSession(a, "replacement-superseded");
+    defer session.deinit();
+    defer removeSession(&session);
+    try seed(a, &session, 1_000);
+
+    var fake = FakeExchange{};
+    const first = (try session.replacementAccessToken(1_000, fake.exchange(), "access-0")) orelse return error.NotReplaced;
+    defer a.free(first);
+    try testing.expectEqualStrings("access-1", first);
+    try testing.expectEqual(Session.Standing.superseded, session.standing(1_000, "access-0"));
+
+    const caught_up = (try session.replacementAccessToken(1_000, fake.exchange(), "access-0")) orelse return error.NotReplaced;
+    defer a.free(caught_up);
+    try testing.expectEqualStrings("access-1", caught_up);
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+
+    const later = 1_000 + 3_600;
+    const refreshed = (try session.replacementAccessToken(later, fake.exchange(), "access-0")) orelse return error.NotReplaced;
+    defer a.free(refreshed);
+    try testing.expectEqualStrings("access-2", refreshed);
+    try testing.expectEqual(@as(usize, 2), fake.calls);
+}
+
+test "a 401 refresh for a superseded token returns the held one, for the held one refreshes, and for anything else refuses" {
+    const a = testing.allocator;
+    var session = try tempSession(a, "refresh-issued");
+    defer session.deinit();
+    defer removeSession(&session);
+    try seed(a, &session, 10_000);
+
+    var fake = FakeExchange{};
+    const forced = try session.refreshIssued(1_000, fake.exchange(), "access-0");
+    defer a.free(forced);
+    try testing.expectEqualStrings("access-1", forced);
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+
+    const current = try session.refreshIssued(1_000, fake.exchange(), "access-0");
+    defer a.free(current);
+    try testing.expectEqualStrings("access-1", current);
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+
+    try testing.expectError(error.NoTokens, session.refreshIssued(1_000, fake.exchange(), "access-9"));
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "a new login starts a new lineage: the previous login's tokens are no longer replaced" {
+    const a = testing.allocator;
+    var session = try tempSession(a, "replacement-new-login");
+    defer session.deinit();
+    defer removeSession(&session);
+    try seed(a, &session, 1_000);
+
+    var fake = FakeExchange{};
+    const renewed = (try session.replacementAccessToken(1_000, fake.exchange(), "access-0")) orelse return error.NotReplaced;
+    defer a.free(renewed);
+    try testing.expectEqual(Session.Standing.superseded, session.standing(1_000, "access-0"));
+
+    session.adopt(.{
+        .access_token = try a.dupe(u8, "other-account-access"),
+        .refresh_token = try a.dupe(u8, "other-account-refresh"),
+        .expires_at = 10_000,
+        .token_type = try a.dupe(u8, "Bearer"),
+    });
+    try testing.expectEqual(Session.Standing.foreign, session.standing(1_000, "access-0"));
+    try testing.expectEqual(Session.Standing.foreign, session.standing(1_000, "access-1"));
+    try testing.expectEqual(@as(?[]u8, null), try session.replacementAccessToken(1_000, fake.exchange(), "access-1"));
+    try testing.expectError(error.NoTokens, session.refreshIssued(1_000, fake.exchange(), "access-1"));
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "a session remembers a bounded number of superseded tokens" {
+    const a = testing.allocator;
+    var session = try tempSession(a, "superseded-bound");
+    defer session.deinit();
+    defer removeSession(&session);
+    try seed(a, &session, 10_000);
+
+    var fake = FakeExchange{};
+    for (0..SUPERSEDED_ACCESS_TOKENS + 1) |_| {
+        const token = try session.refreshNow(1_000, fake.exchange());
+        a.free(token);
+    }
+    try testing.expectEqual(Session.Standing.foreign, session.standing(1_000, "access-0"));
+    try testing.expectEqual(Session.Standing.superseded, session.standing(1_000, "access-1"));
+    var last_buf: [32]u8 = undefined;
+    const last = try std.fmt.bufPrint(&last_buf, "access-{d}", .{SUPERSEDED_ACCESS_TOKENS});
+    try testing.expectEqual(Session.Standing.superseded, session.standing(1_000, last));
+    const live = try std.fmt.bufPrint(&last_buf, "access-{d}", .{SUPERSEDED_ACCESS_TOKENS + 1});
+    try testing.expectEqual(Session.Standing.live, session.standing(1_000, live));
 }
 
 test "a failed refresh before a request reports the failure and keeps the token" {
@@ -1107,6 +1272,41 @@ test "a rotated refresh token replaces the old one and is what the next refresh 
     a.free(second);
     // Presenting the dead token again is exactly the failure rotation causes.
     try testing.expectEqualStrings("refresh-1", fake.presented());
+}
+
+test "two processes on one sign-in of any provider refresh once: the second adopts what the first stored" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(testing.io, &root);
+    for ([_][]const u8{ "openai", "house-oauth", "metask" }) |provider| {
+        const name = try std.fmt.allocPrint(a, "{s}.json", .{provider});
+        defer a.free(name);
+        const path = try std.fs.path.join(a, &.{ root[0..root_len], name });
+        defer a.free(path);
+        var first = try Session.init(a, try Slug.parse(provider), path);
+        defer first.deinit();
+        try first.importOutcome(.{ .access_token = "access-0", .refresh_token = "refresh-0", .expires_in_seconds = 600 }, 0);
+        var second = try Session.init(a, try Slug.parse(provider), path);
+        defer second.deinit();
+        try testing.expect(try second.load());
+
+        var exchange = FakeExchange{};
+        const renewed = try first.accessToken(1000, exchange.exchange());
+        defer a.free(renewed);
+        try testing.expectEqualStrings("refresh-0", exchange.presented());
+        const adopted = try second.accessToken(1001, exchange.exchange());
+        defer a.free(adopted);
+        try testing.expectEqual(@as(usize, 1), exchange.calls);
+        try testing.expectEqualStrings(renewed, adopted);
+        try testing.expectEqualStrings("refresh-1", second.tokens.?.refresh_token);
+
+        const after_expiry = try second.accessToken(1001 + 3600, exchange.exchange());
+        defer a.free(after_expiry);
+        try testing.expectEqual(@as(usize, 2), exchange.calls);
+        try testing.expectEqualStrings("refresh-1", exchange.presented());
+    }
 }
 
 test "a running Metask session renews from the pair on disk and stops when the gateway changes" {

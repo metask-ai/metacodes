@@ -27,15 +27,14 @@ const OPENAI_SSE =
     "data: [DONE]\n\n";
 
 const Refresh = struct {
-    allocator: std.mem.Allocator,
     token: []const u8,
     calls: usize = 0,
 
-    fn issue(ctx: *anyopaque, stale: []const u8) anyerror![]u8 {
+    fn issue(ctx: *anyopaque, allocator: std.mem.Allocator, stale: []const u8) anyerror![]u8 {
         const self: *Refresh = @ptrCast(@alignCast(ctx));
         try std.testing.expect(std.mem.startsWith(u8, stale, "mcpeer-" ++ FIRST_TOKEN_HEX));
         self.calls += 1;
-        return self.allocator.dupe(u8, self.token);
+        return allocator.dupe(u8, self.token);
     }
 };
 
@@ -169,7 +168,7 @@ test "L2 TLS resend: the Messages client resends the same bytes after a 401 toke
         try front.urlOwned(arena),
     );
     defer client.deinit();
-    var refresh: Refresh = .{ .allocator = a, .token = try front.pinnedToken(arena, REFRESHED_TOKEN_HEX) };
+    var refresh: Refresh = .{ .token = try front.pinnedToken(arena, REFRESHED_TOKEN_HEX) };
     client.setRefreshCallback(&refresh, Refresh.issue);
     var capture: model_error.Capture = .{};
     const scope = model_error.Scope.enter(&capture);
@@ -207,7 +206,7 @@ test "L2 TLS resend: the Chat Completions client resends the same bytes after a 
         try std.fmt.allocPrint(arena, "{s}/chat/completions", .{url[0 .. url.len - "/messages".len]}),
     );
     defer client.deinit();
-    var refresh: Refresh = .{ .allocator = a, .token = try front.pinnedToken(arena, REFRESHED_TOKEN_HEX) };
+    var refresh: Refresh = .{ .token = try front.pinnedToken(arena, REFRESHED_TOKEN_HEX) };
     client.setRefreshCallback(&refresh, Refresh.issue);
     var capture: model_error.Capture = .{};
     const scope = model_error.Scope.enter(&capture);

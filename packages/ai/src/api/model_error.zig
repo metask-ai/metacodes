@@ -530,7 +530,7 @@ const ErrorClass = struct { category: Category, retry: Retry };
 
 fn classifyError(err: anyerror) ErrorClass {
     return switch (err) {
-        error.Unauthorized, error.TokenExpired, error.InvalidCredential => .{ .category = .authentication, .retry = .not_retryable },
+        error.Unauthorized, error.TokenExpired, error.CredentialRejected, error.InvalidCredential => .{ .category = .authentication, .retry = .not_retryable },
         error.RateLimited => .{ .category = .rate_limited, .retry = .retryable },
         error.ServiceUnavailable => .{ .category = .overloaded, .retry = .retryable },
         error.ServerError, error.BadGateway => .{ .category = .server_error, .retry = .retryable },

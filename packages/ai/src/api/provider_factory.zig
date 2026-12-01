@@ -21,6 +21,7 @@ const auth_header_mod = @import("auth_header.zig");
 const limits_mod = @import("model_limits.zig");
 const image_capability = @import("image_capability.zig");
 const credential_mod = @import("credential_cell.zig");
+const secure = @import("metacodes-base").util.secure;
 
 /// 三选一具体 client。tagged union(ProviderKind)→ "kind 说 X 但字段 null" 的非法态
 /// 编译期不可表示(遵 CLAUDE.md "Make Illegal States Unrepresentable")。
@@ -31,10 +32,32 @@ const OwnedClient = union(types.ProviderKind) {
     bedrock: *bedrock_mod.BedrockClient,
 };
 
+pub const OwnedRoute = struct {
+    secret: []u8,
+    model: []u8,
+    base_url: ?[]u8,
+
+    fn copy(a: std.mem.Allocator, secret: []const u8, model: []const u8, base_url: ?[]const u8) !OwnedRoute {
+        const secret_owned = try a.dupe(u8, secret);
+        errdefer secure.free(a, secret_owned);
+        const model_owned = try a.dupe(u8, model);
+        errdefer a.free(model_owned);
+        const url_owned: ?[]u8 = if (base_url) |url| try a.dupe(u8, url) else null;
+        return .{ .secret = secret_owned, .model = model_owned, .base_url = url_owned };
+    }
+
+    fn deinit(self: OwnedRoute, a: std.mem.Allocator) void {
+        secure.free(a, self.secret);
+        a.free(self.model);
+        if (self.base_url) |url| a.free(url);
+    }
+};
+
 pub const OwnedProvider = struct {
     io: *std.Io.Threaded,
     allocator: std.mem.Allocator,
     client: OwnedClient,
+    route: ?OwnedRoute = null,
 
     /// 造出的 provider_kind(= client 的 active tag)。
     pub fn kind(self: *const OwnedProvider) types.ProviderKind {
@@ -81,6 +104,7 @@ pub const OwnedProvider = struct {
         }
         self.io.deinit();
         a.destroy(self.io);
+        if (self.route) |route| route.deinit(a);
     }
 };
 
@@ -128,6 +152,7 @@ pub const Options = struct {
     /// validated and borrowed; each client keeps its own copy. They outrank
     /// the catalog and the family table.
     capability_declarations: image_capability.Declarations = .{},
+    token_renewal: client_mod.TokenRenewal = .{},
 };
 
 /// Runtime-scoped provider construction. The resolver is a borrowed immutable
@@ -145,6 +170,23 @@ pub fn makeProviderWithDialectResolver(
     dialect_resolver: dialect_mod.Resolver,
 ) !OwnedProvider {
     return makeProviderWithOptions(a, kind, .{ .fixed = api_key }, model, base_url, openai_protocol, dialect_resolver, .{});
+}
+
+pub fn makeProviderOwningRoute(
+    a: std.mem.Allocator,
+    kind: types.ProviderKind,
+    secret: []const u8,
+    model: []const u8,
+    base_url: ?[]const u8,
+    openai_protocol: types.OpenAIProtocol,
+    dialect_resolver: dialect_mod.Resolver,
+    options: Options,
+) !OwnedProvider {
+    const route = try OwnedRoute.copy(a, secret, model, base_url);
+    errdefer route.deinit(a);
+    var owned = try makeProviderWithOptions(a, kind, .{ .fixed = route.secret }, route.model, route.base_url, openai_protocol, dialect_resolver, options);
+    owned.route = route;
+    return owned;
 }
 
 /// `credential` is borrowed: fixed bytes or a replaceable cell must outlive
@@ -179,6 +221,7 @@ pub fn makeProviderWithOptions(
             c.dialect_resolver = dialect_resolver;
             c.declared_dialect = options.dialect;
             c.auth_scheme = options.auth_scheme;
+            installTokenRenewal(c, options.token_renewal);
             if (options.stream_idle_timeout_ms) |idle| c.stream_idle_timeout_ms = idle;
             if (options.stream_body_idle_timeout_ms) |idle| c.stream_body_idle_timeout_ms = idle;
             if (options.limits) |limits| {
@@ -199,6 +242,7 @@ pub fn makeProviderWithOptions(
             c.dialect_resolver = dialect_resolver;
             c.declared_dialect = options.dialect;
             c.auth_scheme = options.auth_scheme;
+            installTokenRenewal(c, options.token_renewal);
             if (options.stream_idle_timeout_ms) |idle| c.stream_idle_timeout_ms = idle;
             if (options.stream_body_idle_timeout_ms) |idle| c.stream_body_idle_timeout_ms = idle;
             if (options.limits) |limits| {
@@ -246,6 +290,11 @@ pub fn makeProviderWithOptions(
         },
     };
     return .{ .io = io_rt, .allocator = a, .client = owned };
+}
+
+fn installTokenRenewal(client: anytype, renewal: client_mod.TokenRenewal) void {
+    client.token_refresh.setRenewal(renewal.before_send);
+    if (renewal.after_token_expired) |refresh| client.setRefreshCallback(refresh.ctx, refresh.run);
 }
 
 test "makeProvider:三 kind 各造对应 client + provider() 出中立 vtable" {
@@ -298,4 +347,71 @@ test "provider factory limits inherit and defaults remain provider specific" {
     defer openai_default.deinit();
     try std.testing.expectEqual(@as(u32, 128000), openai_default.provider().maxInputTokensFor("unknown"));
     try std.testing.expectEqual(@as(u32, 4096), openai_default.provider().maxTokensFor("unknown"));
+}
+
+test "a provider owning its route keeps its credential, model and endpoint after the caller's copies are erased" {
+    const a = std.testing.allocator;
+    inline for (.{ types.ProviderKind.anthropic, .openai }) |kind| {
+        const secret = try a.dupe(u8, "sk-child-route");
+        const model = try a.dupe(u8, "child-model");
+        const url = try a.dupe(u8, "http://127.0.0.1:9/v1/route");
+        var owned = try makeProviderOwningRoute(a, kind, secret, model, url, .chat_completions, .builtin(), .{});
+        defer owned.deinit();
+        for ([_][]u8{ secret, model, url }) |bytes| {
+            @memset(bytes, 'x');
+            a.free(bytes);
+        }
+
+        const credential, const base_url = switch (owned.client) {
+            .anthropic => |c| .{ c.credential, c.base_url },
+            .openai => |c| .{ c.credential, c.base_url.? },
+            else => unreachable,
+        };
+        const header = try credential.header(a, null);
+        defer a.free(header.value);
+        try std.testing.expectEqualStrings("Bearer sk-child-route", header.value);
+        try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/route", base_url);
+        try std.testing.expectEqualStrings("child-model", owned.provider().model());
+    }
+}
+
+const FakeRenewal = struct {
+    fn renew(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?[]u8 {
+        return null;
+    }
+
+    fn refresh(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror![]u8 {
+        return error.NoTokens;
+    }
+};
+
+test "the token renewal a provider is built with reaches its Messages and Chat Completions clients" {
+    const a = std.testing.allocator;
+    var marker: u8 = 0;
+    const renewal = client_mod.TokenRenewal{
+        .before_send = .{ .ctx = @ptrCast(&marker), .run = FakeRenewal.renew },
+        .after_token_expired = .{ .ctx = @ptrCast(&marker), .run = FakeRenewal.refresh },
+    };
+    inline for (.{ types.ProviderKind.anthropic, .openai }) |kind| {
+        var renewed = try makeProviderOwningRoute(a, kind, "sk-child", "child-model", null, .chat_completions, .builtin(), .{ .token_renewal = renewal });
+        defer renewed.deinit();
+        var plain = try makeProviderOwningRoute(a, kind, "sk-child", "child-model", null, .chat_completions, .builtin(), .{});
+        defer plain.deinit();
+        switch (renewed.client) {
+            inline .anthropic, .openai => |c| {
+                try std.testing.expect(c.token_refresh.pre_send_renewal.?.ctx == @as(*anyopaque, @ptrCast(&marker)));
+                try std.testing.expect(c.token_refresh.pre_send_renewal.?.run == &FakeRenewal.renew);
+                try std.testing.expect(c.token_refresh.refresh_ctx.? == @as(*anyopaque, @ptrCast(&marker)));
+                try std.testing.expect(c.token_refresh.refresh_fn.? == &FakeRenewal.refresh);
+            },
+            else => unreachable,
+        }
+        switch (plain.client) {
+            inline .anthropic, .openai => |c| {
+                try std.testing.expect(c.token_refresh.pre_send_renewal == null);
+                try std.testing.expect(c.token_refresh.refresh_fn == null);
+            },
+            else => unreachable,
+        }
+    }
 }

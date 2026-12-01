@@ -377,6 +377,7 @@ pub const BedrockClient = struct {
             // wording decides, as for every other wire.
             var info = client_mod.errorBodyInfo(status.code, preview);
             info.token_expired = false;
+            info.credential_rejected = false;
             self.last_context_window_numbers = info.context_window_numbers;
             return client_mod.httpFailureError(status.code, info);
         }

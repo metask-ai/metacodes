@@ -77,6 +77,8 @@ const sync = @import("platform").sync;
 const team_mod = @import("team.zig");
 const mailbox = @import("mailbox.zig");
 const pf = @import("metacodes-ai").api.provider_factory;
+const client_mod = @import("metacodes-ai").client;
+const secure = @import("metacodes-base").util.secure;
 const dialect_mod = @import("metacodes-ai").api.dialect;
 const types_mod = @import("metacodes-ai").types;
 const json_mod = @import("metacodes-ai").json;
@@ -372,6 +374,7 @@ pub const TeammateRegistry = struct {
     dialect_resolver: dialect_mod.Resolver = .builtin(),
     limits: ?@import("metacodes-ai").api.model_limits.ModelLimitsSource = null,
     catalog_snapshot: ?@import("metacodes-ai").api.catalog.Catalog = null,
+    token_renewal: client_mod.TokenRenewal = .{},
     /// 状态根(util/state_root.zig),teams 路径根。
     state_root: []u8,
 
@@ -465,17 +468,32 @@ pub const TeammateRegistry = struct {
         if (self.closing) return error.RegistryClosed;
         var limits = self.limits;
         if (limits) |*value| value.catalog = if (self.catalog_snapshot) |*catalog| catalog else null;
-        return pf.makeProviderWithOptions(
+        return pf.makeProviderOwningRoute(
             std.heap.c_allocator,
             self.provider_kind,
-            .{ .fixed = self.api_key },
+            self.api_key,
             model,
             self.base_url,
             self.openai_protocol,
             self.dialect_resolver,
             // A teammate on another model inherits only the route's declaration.
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect.rebind(self.model, model), .limits = limits },
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect.rebind(self.model, model), .limits = limits, .token_renewal = self.token_renewal },
         );
+    }
+
+    pub fn replaceKeyIfHeld(self: *TeammateRegistry, held: []const u8, replacement: []const u8) !bool {
+        const owned = try self.allocator.dupe(u8, replacement);
+        self.listLock();
+        if (self.closing or !std.mem.eql(u8, self.api_key, held)) {
+            self.listUnlock();
+            secure.free(self.allocator, owned);
+            return false;
+        }
+        const previous = self.api_key;
+        self.api_key = owned;
+        self.listUnlock();
+        secure.free(self.allocator, previous);
+        return true;
     }
 
     pub fn findByName(self: *TeammateRegistry, name_sanitized: []const u8) ?*TeammateEntry {
@@ -985,7 +1003,7 @@ pub const TeammateRegistry = struct {
         // Provider workers borrow this snapshot through ModelLimitsSource;
         // release it only after every teammate has joined.
         if (self.catalog_snapshot) |*catalog| catalog.deinit();
-        self.allocator.free(self.api_key);
+        secure.free(self.allocator, self.api_key);
         if (self.base_url) |u| self.allocator.free(u);
         self.allocator.free(self.model);
         self.allocator.free(self.state_root);
@@ -1637,4 +1655,24 @@ test "nextClaimBackoffMs: 空手翻倍 2500→5000→10000→20000→cap 30000" 
     try std.testing.expectEqual(SELF_CLAIM_POLL_MAX_MS, b);
     // cap 后不再涨。
     try std.testing.expectEqual(SELF_CLAIM_POLL_MAX_MS, nextClaimBackoffMs(b));
+}
+
+test "TeammateRegistry replaces only the key it holds, and a running teammate's provider keeps its own copy" {
+    var reg = try TeammateRegistry.init(testing.allocator, "first-token", "http://127.0.0.1:9/v1/messages", "m", .anthropic, "/tmp");
+    defer reg.deinit();
+    var running = try reg.makeProvider("m");
+    defer running.deinit();
+
+    try testing.expect(!try reg.replaceKeyIfHeld("another-route-key", "second-token"));
+    try testing.expectEqualStrings("first-token", reg.api_key);
+    try testing.expect(try reg.replaceKeyIfHeld("first-token", "second-token"));
+    try testing.expectEqualStrings("second-token", reg.api_key);
+
+    const header = try running.anthropicClient().?.credential.header(testing.allocator, null);
+    defer testing.allocator.free(header.value);
+    try testing.expectEqualStrings("Bearer first-token", header.value);
+
+    reg.closing = true;
+    try testing.expect(!try reg.replaceKeyIfHeld("second-token", "third-token"));
+    reg.closing = false;
 }

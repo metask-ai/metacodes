@@ -554,34 +554,66 @@ The refresh runs at the **turn boundary**, not only at commit. A commit copies
 the token that was valid then; a session that runs past its expiry would keep
 presenting it and start failing with 401s that look like a broken key. Single
 flight means concurrent turns still perform one exchange, and every borrower —
-clients, subagent registry, swarm context — is repointed before the old bytes
-are released, because a background request thread reads them. It renews the
+the session's clients and the swarm context — is repointed before the old bytes
+are released, because a request thread may still read them. The subagent
+registry takes a copy of the new token, and a team's registry does when it
+holds the token being replaced; a child client copies its route again when it
+is built, so a running child never reads bytes a refresh frees. It renews the
 credential of the route the clients are bound to (the last commit's, or the
 one the session started on), and only when that route was bound with its
 OAuth token: the kernel's effective selection can name another route (a
 global or once pick under a session one), and a key or a pool account a route
-was bound with stays. A transport's own refresh on a 401 `token_expired` is
-dropped when the route moved while it ran.
+was bound with stays. A transport's own refresh on a 401 `token_expired`,
+`invalid_api_key` or `invalid_token` is dropped when the route moved while it
+ran.
+
+Every OAuth sign-in in the store is shared by the processes on that state
+root. A refresh takes the store's cross-process lock (`bench-oauth.lock` for
+Metask, `<provider>.lock` for any other) and re-reads the stored pair first: a
+pair another process stored and that is not expiring is adopted without a
+token request, and otherwise the stored refresh token, never one held only in
+memory, is exchanged. A rotating provider therefore never sees a refresh token
+presented twice. A `/login` revokes the Metask sign-in it replaces, which the
+gateway then answers with 401 `invalid_api_key` in every other process still
+using it; their transports' refresh on that answer adopts the new stored
+sign-in and replays.
 
 A turn can wait between two requests for longer than a token lives (a
-permission prompt, a background job, a subagent), so the session's own
-clients on a route bound with an OAuth token also ask before **every request**
-(`Client.pre_send_renewal`, `Session.replacementAccessToken`). Only the token
-the session holds is ever renewed: inside the refresh margin it is refreshed
-first through the same single flight; outside it the check costs one lock and
-no request; any other credential the client carries (a key, none, a token
-from an earlier generation) is left as it is. The renewal is armed only while
-the clients' route is bound with that provider's own token and disarmed when a
-commit moves them elsewhere: the Metask sign-in from the start or the commit
-that binds it, a provider's `login --provider` sign-in from the commit that
-binds it or the interactive session's first turn boundary. A failed renewal
-sends the current token and leaves the gateway's answer to decide; for the
-Metask sign-in the 401 `token_expired` replay remains the fallback for clock
-skew and for a token another process rotated (a provider's own sign-in has no
-replay). Gemini and Bedrock built-in profiles accept only keys; a custom
-provider that sends its OAuth sign-in over those wires is renewed at the turn
-boundary only. Subagent and teammate clients are built from a copy of the
-route's key and are not renewed; they carry the token they started with.
+permission prompt, a background job, a subagent), so the session's own clients
+on a route bound with an OAuth token also ask before **every request**
+(`Client.pre_send_renewal`, `Session.replacementAccessToken`). Only a token
+the session issued is ever replaced. The one it holds is refreshed first,
+through the same single flight, when it is inside the refresh margin; outside
+it the check costs one lock and no request. One it held before is replaced by
+the one it holds now, refreshed first if that one is inside the margin: the
+session keeps the SHA-256 of the last 32 access tokens it renewed away
+(`SUPERSEDED_ACCESS_TOKENS`), and a new login or a changed gateway forgets
+them. Any other credential the client carries (a key, none) is left as it is.
+The renewal is armed only while the clients' route is bound with that
+provider's own token and disarmed when a commit moves them elsewhere: the
+Metask sign-in from the start or the commit that binds it, a provider's
+`login --provider` sign-in from the commit that binds it or the interactive session's
+first turn boundary. A failed renewal sends the current token and leaves the
+gateway's answer to decide; for the Metask sign-in the 401 replay remains
+the fallback for clock skew, for a token another process rotated and for a
+sign-in another process replaced (a provider's own sign-in has no replay). Gemini and Bedrock built-in
+profiles accept only keys; a custom provider that sends its OAuth sign-in over
+those wires is renewed at the turn boundary only.
+
+Subagent and teammate clients (`AgentJobRegistry`, `TeammateRegistry`) own a
+copy of the route's key, endpoint and model (`makeProviderOwningRoute`), so a
+refresh, pick or `/model` switch that frees the registry's strings never frees
+bytes a running child reads. They carry both hooks (`client.TokenRenewal`):
+the renewal before each request, and the 401 refresh (`token_expired`,
+`invalid_api_key`, `invalid_token`), which for a child answers only for a
+token the Metask sign-in issued
+(`Session.refreshIssued`), because a child keeps the route it was built on
+while the session's moves. A child built before another client renewed holds a
+token the session has since renewed away; its next request carries the
+session's current one, with a token request only if that one is inside the
+margin. The renewal before a request follows the session's arming, so a child
+left on an OAuth route after the session's clients moved to a key is renewed
+only by the 401 replay (Metask).
 
 The renewal and the 401 replay run on the request's thread, while a pick made
 during a reply binds on the key thread and can replace the process's session
@@ -589,6 +621,13 @@ during a reply binds on the key thread and can replace the process's session
 from a request thread hold `App.oauth_session_guard`, so a pick waits for a
 refresh in flight instead of tearing the session down under it, which saved
 the refreshed tokens into the newly picked provider's stored sign-in.
+Children use the same session under the same guard, so a pick, `/login` or
+logout made while a background child refreshes waits for that exchange too. A
+refcounted session handle would let the replacement proceed, but it would put
+two single-flight domains on one refresh-token lineage for the length of the
+refresh; a credential cell shared by the children would still need someone to
+run the exchange under the guard. The wait is as long as the exchange, which
+has no timeout.
 
 The module performs no I/O. The token exchange is a caller-supplied function, so
 every lifecycle test drives a fake exchange and none needs a network;

@@ -135,9 +135,13 @@ const Case = struct {
     }
 
     fn metaskApp(self: *Case, server: *harness.MockServer, wire: Wire) !*App {
+        return self.metaskAppWithSite(server, server, wire);
+    }
+
+    fn metaskAppWithSite(self: *Case, server: *harness.MockServer, site: *harness.MockServer, wire: Wire) !*App {
         const a = self.arena.allocator();
         const origin = try originOf(a, server);
-        try self.setEnv("METASK_SITE_URL", (try a.dupeZ(u8, origin)).ptr);
+        try self.setEnv("METASK_SITE_URL", (try a.dupeZ(u8, try originOf(a, site))).ptr);
         try self.storeOAuthLogin("metask", .{
             .access_token = ACCESS_1,
             .refresh_token = REFRESH_1,
@@ -165,17 +169,22 @@ const Case = struct {
         const marker = try std.fs.path.join(a, &.{ self.root, "renewal-marker" });
         const command = try std.fmt.allocPrint(a, "touch {s}", .{marker});
         const arguments = try std.fmt.allocPrint(a, "{{\"command\":\"{s}\",\"description\":\"x\"}}", .{try jsonEscaped(a, command)});
+        return self.toolUse(wire, "touch", "Bash", arguments);
+    }
+
+    fn toolUse(self: *Case, wire: Wire, id: []const u8, name: []const u8, arguments: []const u8) ![]const u8 {
+        const a = self.arena.allocator();
         const embedded = try jsonEscaped(a, arguments);
         return switch (wire) {
             .messages => std.fmt.allocPrint(a, "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
-                "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_touch\",\"name\":\"Bash\",\"input\":{{}}}}}}\n\n" ++
+                "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_{s}\",\"name\":\"{s}\",\"input\":{{}}}}}}\n\n" ++
                 "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{s}\"}}}}\n\n" ++
                 "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
                 "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
-                "data: {{\"type\":\"message_stop\"}}\n\n", .{embedded}),
-            .chat_completions => std.fmt.allocPrint(a, "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"tool_calls\":[{{\"index\":0,\"id\":\"call_touch\",\"type\":\"function\",\"function\":{{\"name\":\"Bash\",\"arguments\":\"{s}\"}}}}]}},\"finish_reason\":null}}]}}\n\n" ++
+                "data: {{\"type\":\"message_stop\"}}\n\n", .{ id, name, embedded }),
+            .chat_completions => std.fmt.allocPrint(a, "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"tool_calls\":[{{\"index\":0,\"id\":\"call_{s}\",\"type\":\"function\",\"function\":{{\"name\":\"{s}\",\"arguments\":\"{s}\"}}}}]}},\"finish_reason\":null}}]}}\n\n" ++
                 "data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":1}}}}\n\n" ++
-                "data: [DONE]\n\n", .{embedded}),
+                "data: [DONE]\n\n", .{ id, name, embedded }),
         };
     }
 };
@@ -700,4 +709,577 @@ test "L2 token renewal: switching the process's sign-in while a renewal is in fl
     try expectTokenRequest(server, 1, "/api/oauth/token", REFRESH_1);
     try expectRequest(server, 2, "/v1/messages", ACCESS_2);
     try std.testing.expect(!switched_while_renewing);
+}
+
+const GLOB_ARGUMENTS = "{\"pattern\":\"*.none\"}";
+const FOREGROUND_TASK = "{\"subagent_type\":\"general-purpose\",\"description\":\"glob\",\"prompt\":\"glob\"}";
+const BACKGROUND_TASK = "{\"subagent_type\":\"general-purpose\",\"description\":\"glob\",\"prompt\":\"glob\",\"run_in_background\":true}";
+const TEAMMATE_TASK = "{\"subagent_type\":\"general-purpose\",\"prompt\":\"glob\",\"name\":\"helper\"}";
+
+fn childToolContext(app: *App) cc.tool_context.ToolContext {
+    return .{
+        .allocator = app.allocator,
+        .session_id = app.session_id.asSlice(),
+        .session = app.session_id,
+        .api_client = &app.api_client,
+        .provider = app.provider(),
+        .tool_defs = app.tool_defs,
+        .permission_ctx = &app.permission_ctx,
+        .agents = &app.agents,
+        .agent_jobs = &app.agent_jobs.?,
+        .swarm = &app.swarm,
+        .parent_model = app.config.model,
+        .cwd_abs = app.cwdAbs(),
+        .project_dir = app.cwdAbs(),
+        .home_dir = app.homeDir(),
+        .state_root = app.stateRoot(),
+    };
+}
+
+fn waitUntil(comptime what: []const u8, done: anytype) !void {
+    var waited_ms: u32 = 0;
+    while (!done.check()) : (waited_ms += 10) {
+        if (waited_ms >= 20_000) {
+            std.debug.print("timed out waiting for {s}\n", .{what});
+            return error.Timeout;
+        }
+        cc.util_time.sleepMs(10);
+    }
+}
+
+const AgentJobsSettled = struct {
+    app: *App,
+    fn check(self: AgentJobsSettled) bool {
+        return self.app.agent_jobs.?.runningCount() == 0;
+    }
+};
+
+const RequestsReached = struct {
+    server: *harness.MockServer,
+    count: usize,
+    fn check(self: RequestsReached) bool {
+        return self.server.requestCount() >= self.count;
+    }
+};
+
+fn reportAgentJob(app: *App, id: []const u8) void {
+    const entry = app.agent_jobs.?.get(id) orelse return;
+    entry.lockPublic();
+    defer entry.unlockPublic();
+    std.debug.print("job {s}: status={s} stop_reason={s} err={s}\n", .{
+        id,
+        @tagName(entry.status),
+        if (entry.stop_reason) |reason| @tagName(reason) else "-",
+        entry.err_name orelse "-",
+    });
+}
+
+fn agentJobId(out: []const u8) ![]const u8 {
+    const key = "\"agent_job_id\":\"";
+    const start = (std.mem.indexOf(u8, out, key) orelse return error.NoJobId) + key.len;
+    const end = std.mem.indexOfScalarPos(u8, out, start, '"') orelse return error.NoJobId;
+    return out[start..end];
+}
+
+const MarginCrossing = struct {
+    app: *App,
+    server: *harness.MockServer,
+    seconds_left: ?i64,
+    failure: ?anyerror = null,
+
+    fn run(self: *MarginCrossing) void {
+        self.server.waitUntilResponseGated() catch |err| {
+            self.failure = err;
+        };
+        if (self.failure == null) if (self.seconds_left) |seconds_left| leaveSecondsOnToken(self.app, seconds_left);
+        self.server.releaseGatedResponse();
+    }
+};
+
+fn runTurnWhileChildWaits(app: *App, gateway: *harness.MockServer, child_request: usize, seconds_left: ?i64) !RunOutcome {
+    gateway.gateResponseAt(child_request);
+    var crossing = MarginCrossing{ .app = app, .server = gateway, .seconds_left = seconds_left };
+    const mover = try std.Thread.spawn(.{}, MarginCrossing.run, .{&crossing});
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = runOneTurn(app, &wait);
+    gateway.releaseGatedResponse();
+    mover.join();
+    if (crossing.failure) |err| return err;
+    try std.testing.expectEqual(@as(usize, 0), wait.asked);
+    return outcome;
+}
+
+fn expectSubagentRenewal(wire: Wire) !void {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var gateway = try harness.MockServer.startCassette(&.{
+        GATEWAY_MODELS,
+        try case.toolUse(wire, "task", "Task", FOREGROUND_TASK),
+        try case.toolUse(wire, "glob", "Glob", GLOB_ARGUMENTS),
+        finalAnswer(wire),
+        finalAnswer(wire),
+    }, 0);
+    defer gateway.stop();
+    var site = try harness.MockServer.startCassette(&.{TOKEN_ANSWER}, 0);
+    defer site.stop();
+    const app = try case.metaskAppWithSite(gateway, site, wire);
+    defer app.deinit();
+
+    const outcome = try runTurnWhileChildWaits(app, gateway, 2, REFRESH_MARGIN_SECONDS - 30);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(@as(usize, 1), site.requestCount());
+    try expectTokenRequest(site, 0, "/api/oauth/token", REFRESH_1);
+    try std.testing.expectEqual(@as(usize, 5), gateway.requestCount());
+    try expectCatalogFetch(gateway, 0);
+    try expectRequest(gateway, 1, messagesPath(wire), ACCESS_1);
+    try expectRequest(gateway, 2, messagesPath(wire), ACCESS_1);
+    try expectRequest(gateway, 3, messagesPath(wire), ACCESS_2);
+    try expectRequest(gateway, 4, messagesPath(wire), ACCESS_2);
+    try std.testing.expectEqualStrings(ACCESS_2, app.oauth_session.?.tokens.?.access_token);
+}
+
+test "L2 token renewal: a subagent's Messages request after the token crossed the refresh margin is sent with a renewed token" {
+    try expectSubagentRenewal(.messages);
+}
+
+test "L2 token renewal: a subagent's Chat Completions request after the token crossed the refresh margin is sent with a renewed token" {
+    try expectSubagentRenewal(.chat_completions);
+}
+
+test "L2 token renewal: a subagent's request with a token outside the refresh margin goes out without a token request" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var gateway = try harness.MockServer.startCassette(&.{
+        GATEWAY_MODELS,
+        try case.toolUse(.messages, "task", "Task", FOREGROUND_TASK),
+        try case.toolUse(.messages, "glob", "Glob", GLOB_ARGUMENTS),
+        MESSAGES_FINAL,
+        MESSAGES_FINAL,
+    }, 0);
+    defer gateway.stop();
+    var site = try harness.MockServer.startCassette(&.{TOKEN_ANSWER}, 0);
+    defer site.stop();
+    const app = try case.metaskAppWithSite(gateway, site, .messages);
+    defer app.deinit();
+
+    const outcome = try runTurnWhileChildWaits(app, gateway, 2, REFRESH_MARGIN_SECONDS + 30);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(@as(usize, 0), site.requestCount());
+    try std.testing.expectEqual(@as(usize, 5), gateway.requestCount());
+    for (1..5) |index| try expectRequest(gateway, index, "/v1/messages", ACCESS_1);
+}
+
+test "L2 token renewal: a subagent's 401 token_expired is refreshed and replayed with the sign-in's next token" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var gateway = try harness.MockServer.startHttpCassette(
+        &.{ GATEWAY_MODELS, try case.toolUse(.messages, "task", "Task", FOREGROUND_TASK), TOKEN_EXPIRED_BODY, MESSAGES_FINAL, MESSAGES_FINAL },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK" },
+    );
+    defer gateway.stop();
+    var site = try harness.MockServer.startCassette(&.{TOKEN_ANSWER}, 0);
+    defer site.stop();
+    const app = try case.metaskAppWithSite(gateway, site, .messages);
+    defer app.deinit();
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(@as(usize, 1), site.requestCount());
+    try expectTokenRequest(site, 0, "/api/oauth/token", REFRESH_1);
+    try std.testing.expectEqual(@as(usize, 5), gateway.requestCount());
+    try expectRequest(gateway, 1, "/v1/messages", ACCESS_1);
+    try expectRequest(gateway, 2, "/v1/messages", ACCESS_1);
+    try expectRequest(gateway, 3, "/v1/messages", ACCESS_2);
+    try expectRequest(gateway, 4, "/v1/messages", ACCESS_2);
+}
+
+test "L2 token renewal: a background subagent's request after a turn-boundary token refresh carries the renewed token" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var gateway = try harness.MockServer.startCassette(&.{
+        GATEWAY_MODELS,
+        try case.toolUse(.messages, "glob", "Glob", GLOB_ARGUMENTS),
+        MESSAGES_FINAL,
+    }, 0);
+    defer gateway.stop();
+    var site = try harness.MockServer.startCassette(&.{TOKEN_ANSWER}, 0);
+    defer site.stop();
+    const app = try case.metaskAppWithSite(gateway, site, .messages);
+    defer app.deinit();
+    _ = try app.providerHost();
+    try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
+
+    gateway.gateResponseAt(1);
+    var gate_open = false;
+    defer if (!gate_open) gateway.releaseGatedResponse();
+    var ctx = childToolContext(app);
+    const out = try cc.agent_tool.execute(&ctx, BACKGROUND_TASK);
+    defer app.allocator.free(out);
+    const job = try agentJobId(out);
+    try gateway.waitUntilResponseGated();
+
+    leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
+    try std.testing.expect(try app.refreshRouteCredential());
+    gateway.releaseGatedResponse();
+    gate_open = true;
+    try waitUntil("the background subagent", AgentJobsSettled{ .app = app });
+    errdefer reportAgentJob(app, job);
+
+    try std.testing.expectEqual(@as(usize, 1), site.requestCount());
+    try expectTokenRequest(site, 0, "/api/oauth/token", REFRESH_1);
+    try std.testing.expectEqual(@as(usize, 3), gateway.requestCount());
+    try expectCatalogFetch(gateway, 0);
+    try expectRequest(gateway, 1, "/v1/messages", ACCESS_1);
+    try expectRequest(gateway, 2, "/v1/messages", ACCESS_2);
+}
+
+fn expectTeammateRequests(seconds_left: i64, token_requests: usize, second_token: []const u8) !void {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var gateway = try harness.MockServer.startCassette(&.{
+        GATEWAY_MODELS,
+        try case.toolUse(.messages, "glob", "Glob", GLOB_ARGUMENTS),
+        MESSAGES_FINAL,
+    }, 0);
+    defer gateway.stop();
+    var site = try harness.MockServer.startCassette(&.{TOKEN_ANSWER}, 0);
+    defer site.stop();
+    const app = try case.metaskAppWithSite(gateway, site, .messages);
+    defer app.deinit();
+    try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
+
+    gateway.gateResponseAt(1);
+    var gate_open = false;
+    defer if (!gate_open) gateway.releaseGatedResponse();
+    var ctx = childToolContext(app);
+    app.allocator.free(try cc.swarm_tools.executeTeamCreate(&ctx, "{\"name\":\"renewal\"}"));
+    app.allocator.free(try cc.agent_tool.execute(&ctx, TEAMMATE_TASK));
+    try gateway.waitUntilResponseGated();
+    leaveSecondsOnToken(app, seconds_left);
+    gateway.releaseGatedResponse();
+    gate_open = true;
+    try waitUntil("the teammate's second request", RequestsReached{ .server = gateway, .count = 3 });
+
+    try std.testing.expectEqual(token_requests, site.requestCount());
+    if (token_requests == 1) try expectTokenRequest(site, 0, "/api/oauth/token", REFRESH_1);
+    try std.testing.expectEqual(@as(usize, 3), gateway.requestCount());
+    try expectRequest(gateway, 1, "/v1/messages", ACCESS_1);
+    try expectRequest(gateway, 2, "/v1/messages", second_token);
+}
+
+test "L2 token renewal: a teammate's request after the token crossed the refresh margin is sent with a renewed token" {
+    try expectTeammateRequests(REFRESH_MARGIN_SECONDS - 30, 1, ACCESS_2);
+}
+
+test "L2 token renewal: a teammate's request with a token outside the refresh margin goes out without a token request" {
+    try expectTeammateRequests(REFRESH_MARGIN_SECONDS + 30, 0, ACCESS_1);
+}
+
+test "L2 token renewal: a turn-boundary refresh moves the team's key to the renewed token for the teammates spawned next" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var gateway = try harness.MockServer.startCassette(&.{GATEWAY_MODELS}, 0);
+    defer gateway.stop();
+    var site = try harness.MockServer.startCassette(&.{TOKEN_ANSWER}, 0);
+    defer site.stop();
+    const app = try case.metaskAppWithSite(gateway, site, .messages);
+    defer app.deinit();
+    _ = try app.providerHost();
+    var ctx = childToolContext(app);
+    app.allocator.free(try cc.swarm_tools.executeTeamCreate(&ctx, "{\"name\":\"renewal\"}"));
+    try std.testing.expectEqualStrings(ACCESS_1, app.swarm.teammates.?.api_key);
+
+    leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
+    try std.testing.expect(try app.refreshRouteCredential());
+
+    try std.testing.expectEqualStrings(ACCESS_2, app.swarm.teammates.?.api_key);
+}
+
+test "L2 token renewal: a subagent on an API-key route never renews or sends the sign-in's token" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var metask = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, TOKEN_ANSWER }, 0);
+    defer metask.stop();
+    var relay = try harness.MockServer.startHttpCassette(
+        &.{ try case.toolUse(.messages, "task", "Task", FOREGROUND_TASK), TOKEN_EXPIRED_BODY, MESSAGES_FINAL },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK" },
+    );
+    defer relay.stop();
+    try case.writeConfig(try relayDefinition(case.arena.allocator(), try originOf(case.arena.allocator(), relay)));
+    try case.setEnv("RELAY_TOKEN", RELAY_KEY);
+    const app = try case.metaskApp(metask, .messages);
+    defer app.deinit();
+
+    try std.testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
+    leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    _ = try runOneTurn(app, &wait);
+
+    try expectNoTokenSent(relay, ACCESS_1);
+    try expectNoTokenSent(relay, ACCESS_2);
+    try std.testing.expectEqual(@as(usize, 3), relay.requestCount());
+    for (0..3) |index| try expectRequest(relay, index, "/relay/v1/messages", RELAY_KEY);
+    try std.testing.expectEqual(@as(usize, 1), metask.requestCount());
+    try std.testing.expectEqualStrings(ACCESS_1, app.oauth_session.?.tokens.?.access_token);
+}
+
+const REVOKED_BODY = "{\"error\":{\"type\":\"invalid_api_key\",\"code\":\"invalid_api_key\",\"message\":\"authorization revoked, sign in again\"}}";
+const INVALID_TOKEN_BODY = "{\"error\":{\"type\":\"invalid_token\",\"code\":\"invalid_token\",\"message\":\"invalid access token\"}}";
+const GRANT_REVOKED = "{\"error\":\"invalid_grant\",\"error_description\":\"authorization revoked\"}";
+
+fn lastRetryAttempt(app: *App, wire: Wire) u32 {
+    return switch (wire) {
+        .messages => app.api_client.last_retry_attempt,
+        .chat_completions => app.openai_client.?.last_retry_attempt,
+    };
+}
+
+fn storeSignInMadeElsewhere(case: *Case, gateway: []const u8) !void {
+    try case.storeOAuthLogin("metask", .{
+        .access_token = ACCESS_2,
+        .refresh_token = REFRESH_2,
+        .expires_in_seconds = 3600,
+        .gateway_url = gateway,
+    });
+}
+
+fn expectFollowsSignInMadeElsewhere(wire: Wire) !void {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var server = try harness.MockServer.startHttpCassette(
+        &.{ GATEWAY_MODELS, REVOKED_BODY, finalAnswer(wire) },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK" },
+    );
+    defer server.stop();
+    const app = try case.metaskApp(server, wire);
+    defer app.deinit();
+    try storeSignInMadeElsewhere(&case, try originOf(case.arena.allocator(), server));
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try expectCatalogFetch(server, 0);
+    try expectRequest(server, 1, messagesPath(wire), ACCESS_1);
+    try expectRequest(server, 2, messagesPath(wire), ACCESS_2);
+    try std.testing.expectEqual(@as(u32, 1), lastRetryAttempt(app, wire));
+    try std.testing.expectEqualStrings(ACCESS_2, app.oauth_session.?.tokens.?.access_token);
+}
+
+test "L2 shared sign-in: a Messages request the gateway rejects as revoked is sent again once with the sign-in another process stored, and no token is exchanged" {
+    try expectFollowsSignInMadeElsewhere(.messages);
+}
+
+test "L2 shared sign-in: a Chat Completions request the gateway rejects as revoked is sent again once with the sign-in another process stored, and no token is exchanged" {
+    try expectFollowsSignInMadeElsewhere(.chat_completions);
+}
+
+test "L2 shared sign-in: a token the gateway calls invalid is refreshed once and the request sent again with the new token" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var server = try harness.MockServer.startHttpCassette(
+        &.{ GATEWAY_MODELS, INVALID_TOKEN_BODY, TOKEN_ANSWER, MESSAGES_FINAL },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK" },
+    );
+    defer server.stop();
+    const app = try case.metaskApp(server, .messages);
+    defer app.deinit();
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    try expectRequest(server, 1, "/v1/messages", ACCESS_1);
+    try expectTokenRequest(server, 2, "/api/oauth/token", REFRESH_1);
+    try expectRequest(server, 3, "/v1/messages", ACCESS_2);
+}
+
+test "L2 shared sign-in: when the stored sign-in is the revoked one, its refresh is refused and the request is not sent again" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var server = try harness.MockServer.startHttpCassette(
+        &.{ GATEWAY_MODELS, REVOKED_BODY, GRANT_REVOKED },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized", "HTTP/1.1 400 Bad Request" },
+    );
+    defer server.stop();
+    const app = try case.metaskApp(server, .messages);
+    defer app.deinit();
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, outcome.stop_reason);
+    try std.testing.expectEqual(cc.api_model_error.Category.authentication, outcome.failure.?.category);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try expectRequest(server, 1, "/v1/messages", ACCESS_1);
+    try expectTokenRequest(server, 2, "/api/oauth/token", REFRESH_1);
+    try std.testing.expectEqual(@as(u32, 0), app.api_client.last_retry_attempt);
+}
+
+test "L2 shared sign-in: after a sign-out elsewhere removed the stored sign-in, a revoked token is neither refreshed nor sent again" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var server = try harness.MockServer.startHttpCassette(
+        &.{ GATEWAY_MODELS, REVOKED_BODY },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized" },
+    );
+    defer server.stop();
+    const app = try case.metaskApp(server, .messages);
+    defer app.deinit();
+    try std.testing.expect(try cc.provider_oauth.Session.removeStored(std.testing.allocator, case.root, Slug.lit("metask")));
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, outcome.stop_reason);
+    try std.testing.expectEqual(cc.api_model_error.Category.authentication, outcome.failure.?.category);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try expectRequest(server, 1, "/v1/messages", ACCESS_1);
+}
+
+test "L2 shared sign-in: a sign-in stored elsewhere for another gateway is not adopted, and its token reaches neither gateway" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var server = try harness.MockServer.startHttpCassette(
+        &.{ GATEWAY_MODELS, REVOKED_BODY },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized" },
+    );
+    defer server.stop();
+    var elsewhere = try harness.MockServer.startCassette(&.{MESSAGES_FINAL}, 0);
+    defer elsewhere.stop();
+    const app = try case.metaskApp(server, .messages);
+    defer app.deinit();
+    try storeSignInMadeElsewhere(&case, try originOf(case.arena.allocator(), elsewhere));
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, outcome.stop_reason);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try expectRequest(server, 1, "/v1/messages", ACCESS_1);
+    try expectNoTokenSent(server, ACCESS_2);
+    try expectNoTokenSent(server, REFRESH_2);
+    try std.testing.expectEqual(@as(usize, 0), elsewhere.requestCount());
+}
+
+test "L2 shared sign-in: a route on an API key that the gateway rejects is not switched to the stored sign-in" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var metask = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, TOKEN_ANSWER }, 0);
+    defer metask.stop();
+    var relay = try harness.MockServer.startHttpCassette(&.{ REVOKED_BODY, MESSAGES_FINAL }, &.{ "HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK" });
+    defer relay.stop();
+    try case.writeConfig(try relayDefinition(case.arena.allocator(), try originOf(case.arena.allocator(), relay)));
+    try case.setEnv("RELAY_TOKEN", RELAY_KEY);
+    const app = try case.metaskApp(metask, .messages);
+    defer app.deinit();
+    try std.testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
+    try storeSignInMadeElsewhere(&case, try originOf(case.arena.allocator(), metask));
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, outcome.stop_reason);
+    try std.testing.expectEqual(@as(usize, 1), relay.requestCount());
+    try expectRequest(relay, 0, "/relay/v1/messages", RELAY_KEY);
+    try expectNoTokenSent(relay, ACCESS_1);
+    try expectNoTokenSent(relay, ACCESS_2);
+    try std.testing.expectEqual(@as(usize, 1), metask.requestCount());
+    try expectCatalogFetch(metask, 0);
+}
+
+fn houseOAuthApp(case: *Case, origin: []const u8) !*App {
+    const a = case.arena.allocator();
+    var route_config = try case.config(&.{ "metacodes", "--provider", "house-oauth", "--permission", "default" });
+    route_config.resolved_provider_id = "house-oauth";
+    route_config.provider_kind = .anthropic;
+    route_config.base_url = try std.fmt.allocPrint(a, "{s}/oauth/v1/messages", .{origin});
+    route_config.model = "oauth-model";
+    route_config.model_explicit = true;
+    const app = try App.initWithOptions(std.testing.allocator, case.io(), route_config, ACCESS_1, .{ .route_state = .{ .bound = .sign_in } });
+    errdefer app.deinit();
+    _ = try app.providerHost();
+    _ = try app.refreshRouteCredential();
+    return app;
+}
+
+test "L2 shared sign-in: two processes on a provider's own OAuth sign-in renew it once; the second adopts the token the first stored" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var server = try harness.MockServer.startCassette(&.{ TOKEN_ANSWER, MESSAGES_FINAL, MESSAGES_FINAL }, 0);
+    defer server.stop();
+    const a = case.arena.allocator();
+    const origin = try originOf(a, server);
+    try case.writeConfig(try houseOAuthDefinition(a, origin, origin));
+    try case.storeOAuthLogin("house-oauth", .{
+        .access_token = ACCESS_1,
+        .refresh_token = REFRESH_1,
+        .expires_in_seconds = 3600,
+    });
+    const first = try houseOAuthApp(&case, origin);
+    defer first.deinit();
+    const second = try houseOAuthApp(&case, origin);
+    defer second.deinit();
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+
+    leaveSecondsOnToken(first, REFRESH_MARGIN_SECONDS - 30);
+    var first_wait = PermissionWait{ .app = first, .seconds_left_after = null };
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, (try runOneTurn(first, &first_wait)).stop_reason);
+    leaveSecondsOnToken(second, REFRESH_MARGIN_SECONDS - 30);
+    var second_wait = PermissionWait{ .app = second, .seconds_left_after = null };
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, (try runOneTurn(second, &second_wait)).stop_reason);
+
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try expectTokenRequest(server, 0, "/token", REFRESH_1);
+    try expectRequest(server, 1, "/oauth/v1/messages", ACCESS_2);
+    try expectRequest(server, 2, "/oauth/v1/messages", ACCESS_2);
+    try std.testing.expectEqualStrings(REFRESH_2, second.oauth_session.?.tokens.?.refresh_token);
+}
+
+test "L2 shared sign-in: a subagent's request the gateway rejects as revoked is sent again with the sign-in another process stored, and the session's next request carries it too" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var gateway = try harness.MockServer.startHttpCassette(
+        &.{ GATEWAY_MODELS, try case.toolUse(.messages, "task", "Task", FOREGROUND_TASK), REVOKED_BODY, MESSAGES_FINAL, MESSAGES_FINAL },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK" },
+    );
+    defer gateway.stop();
+    var site = try harness.MockServer.startCassette(&.{TOKEN_ANSWER}, 0);
+    defer site.stop();
+    const app = try case.metaskAppWithSite(gateway, site, .messages);
+    defer app.deinit();
+    try storeSignInMadeElsewhere(&case, try originOf(case.arena.allocator(), gateway));
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(@as(usize, 0), site.requestCount());
+    try std.testing.expectEqual(@as(usize, 5), gateway.requestCount());
+    try expectRequest(gateway, 1, "/v1/messages", ACCESS_1);
+    try expectRequest(gateway, 2, "/v1/messages", ACCESS_1);
+    try expectRequest(gateway, 3, "/v1/messages", ACCESS_2);
+    try expectRequest(gateway, 4, "/v1/messages", ACCESS_2);
+    try std.testing.expectEqualStrings(ACCESS_2, app.oauth_session.?.tokens.?.access_token);
 }

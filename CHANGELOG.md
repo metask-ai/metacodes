@@ -108,6 +108,14 @@ status, compatibility boundaries, and entry points are defined by
   Zig callers configure renewal through `client.token_refresh.setRenewal`,
   and remove the 401 refresh callback with `client.token_refresh.disarm`.
   Request bytes, replay behavior and token lifetimes are unchanged.
+- **A transport's 401 refresh callback is given the client's allocator.**
+  `token_refresh.RefreshFn` (which `Client.RefreshFn` and
+  `OpenAIClient.RefreshFn` alias) now takes
+  `(ctx, allocator, stale_access_token)` and must return the token allocated
+  with that allocator, as `PreSendRenewFn` already does: a subagent's or
+  teammate's client allocates with another allocator than the session's, and
+  frees the token it installs with its own. `client.TokenRenewal` carries both
+  hooks to the clients `provider_factory.makeProviderOwningRoute` builds.
 
 - **Windows without Git Bash searches with Grep and Glob again.** When the
   Bash tool falls back to PowerShell or cmd, only a narrow set of PowerShell
@@ -225,6 +233,29 @@ status, compatibility boundaries, and entry points are defined by
   on neither is still left out. The API-key route, whose transport is
   Messages, still lists only the models served there.
 
+- **A `/login` in one metacodes window no longer signs the other windows
+  out.** A sign-in revokes the Metask sign-in it replaces (#560), and every
+  other process on the same state root was still sending that sign-in's
+  token: the gateway answered `401 invalid_api_key` ("授权已撤销"), which was
+  not refreshed or replayed, so their next turn failed with an
+  authentication error, and signing in again there revoked the first
+  window's sign-in in turn; this matches how two long-running REPLs stopped
+  on 2026-12-01. The Messages and Chat Completions clients on the Metask
+  sign-in's route now treat `401 invalid_api_key` and `invalid_token` like
+  `token_expired`: the refresh re-reads the stored sign-in, adopts a newer one
+  for the same gateway without a token request (or exchanges the stored
+  refresh token), and the request is sent again once. A sign-in removed by a
+  sign-out, or one for another gateway, is not adopted; a route bound with a
+  key never takes the sign-in's token.
+- **Processes sharing a provider's own OAuth sign-in no longer present a
+  refresh token another process already rotated away.** Only the Metask
+  store took the cross-process lock and re-read the stored pair before a
+  refresh; two processes on an OpenAI, Codex or custom OAuth sign-in each
+  exchanged the refresh token they had loaded, so the second sent one the
+  provider had already replaced (OpenAI answers `refresh_token_reused`).
+  Every store now takes its lock (`<provider>.lock` beside it) and the
+  refresh adopts or exchanges what is on disk.
+
 - **A gateway's in-stream 503 is retried with backoff instead of ending the
   run.** A proxy that reports its upstream's failure as
   `{"type":"api_error","upstream_status":503,...}` was read as a generic API
@@ -259,7 +290,7 @@ status, compatibility boundaries, and entry points are defined by
   the fallback. This covers the Metask sign-in wherever the session runs, and a
   provider's own sign-in (`login --provider`) in the interactive session from
   its first turn or the pick that binds it; that one had no in-turn refresh at
-  all. Subagent and teammate requests still carry the token they started with.
+  all.
 
 - **Picking another model while a token refresh is in flight no longer
   writes one sign-in's tokens over another's.** A pick made during a reply
@@ -268,6 +299,25 @@ status, compatibility boundaries, and entry points are defined by
   request), so the refreshed tokens could be saved into the newly picked
   provider's stored sign-in and the old session's memory freed under the
   refresh. The pick now waits for the refresh to finish.
+
+- **Subagents and teammates renew an OAuth access token the way the
+  session's own clients do, and a running background subagent no longer
+  reads freed memory after a token refresh.** Their clients were built from
+  the job and team registries' copy of the route with neither the renewal
+  before each request nor the 401 `token_expired` replay, so a subagent or
+  teammate that outlived its token failed with an authentication error, and
+  teammates kept the token from when their team was created. A background
+  subagent's client also borrowed the registry's key, endpoint and model,
+  which the turn-boundary refresh, a pick or a `/model` switch freed; its
+  next request then failed (`InvalidUrl` in a Debug build) or read whatever
+  had reused that memory. Each child client now owns a copy of its route and
+  asks the sign-in before every request, through the same single flight. A
+  sign-in also replaces a token it held earlier (it remembers the last 32 it
+  renewed away) with the one it holds now, so a client that started before
+  another client renewed catches up without a token request or a 401; a
+  credential it never held, such as a relay's API key, is still never
+  replaced. The turn-boundary refresh also moves a team's key, so teammates
+  spawned next start with the renewed token.
 
 - `/tools` respects the session's teams, TinyKG and preview switches.
   Built-in tool advertisement, discovery and name resolution share one offer check.

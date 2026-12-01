@@ -372,7 +372,7 @@ pub const OpenAIClient = struct {
         self.last_retry_attempt = 0;
         self.token_refresh.renewBeforeSend(self.allocator, &self.credential, &self.base_url, "openai");
         return self.doStream(body, abort, dialect, content_chunks, image_placeholder_ids, 0, retry_hint) catch |err| {
-            if (err != error.TokenExpired) return err;
+            if (err != error.TokenExpired and err != error.CredentialRejected) return err;
             try self.token_refresh.refreshExpired(self.allocator, &self.credential, &self.base_url);
             self.last_retry_attempt = 1;
             retry_hint.* = .{};
@@ -380,7 +380,7 @@ pub const OpenAIClient = struct {
             // No event has been delivered: the body is still the exact slice
             // produced by the serializer, so this is a byte-for-byte replay.
             return self.doStream(body, abort, dialect, content_chunks, image_placeholder_ids, 1, retry_hint) catch |replay_err|
-                return if (replay_err == error.TokenExpired) error.Unauthorized else replay_err;
+                return if (replay_err == error.TokenExpired or replay_err == error.CredentialRejected) error.Unauthorized else replay_err;
         };
     }
 
