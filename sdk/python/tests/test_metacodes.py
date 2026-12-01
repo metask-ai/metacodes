@@ -220,6 +220,20 @@ class PythonSdkTest(unittest.TestCase):
                 result = session.run("read notes.txt")
         self.assertIn("the secret is 42", result.text)
 
+    def test_builtin_grep_and_glob_search_the_workspace(self) -> None:
+        (self.root / "notes.txt").write_text("the secret is 42\n", encoding="utf-8")
+        searches = (
+            ("Grep", {"pattern": "secret", "output_mode": "content"}, "the secret is 42"),
+            ("Glob", {"pattern": "*.txt"}, "notes.txt"),
+        )
+        for name, arguments, expected in searches:
+            with self.subTest(tool=name):
+                with MockProvider([("tool", name, arguments), ("echo",)]) as provider:
+                    with metacodes.Runtime(tools=[name]) as runtime:
+                        session = self.session(runtime, provider)
+                        result = session.run("find the secret")
+                self.assertIn(expected, result.text)
+
     def test_preview_disabled_rejects_explicit_preview_tool_selection(self) -> None:
         with self.assertRaisesRegex(metacodes.AgentCoreError, "PreviewFeatureDisabled"):
             metacodes.Runtime(tools=["ExecuteCode"])
@@ -266,7 +280,7 @@ class PythonSdkTest(unittest.TestCase):
         self.assertNotIn("INTERMEDIATE_MUST_STAY_LOCAL", str(provider.requests))
 
     def test_unsupported_workspace_tools_are_rejected(self) -> None:
-        for name in ("Glob", "Grep", "CodeMap", "FindSymbol"):
+        for name in ("CodeMap", "FindSymbol"):
             with self.subTest(tool=name), self.assertRaisesRegex(ValueError, "unknown built-in tools"):
                 metacodes.Runtime(tools=[name])
 

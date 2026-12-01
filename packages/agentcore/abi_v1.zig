@@ -5952,6 +5952,14 @@ fn runtimeCreateImpl(
         .enable_teams = config.enable_teams != 0,
         .preview = if (config.preview == 1) .all else .none,
     }) catch |err| {
+        if (err == error.ToolDependencyUnavailable)
+            return fail(
+                wire.STATUS_INVALID_ARGUMENT,
+                "ToolDependencyUnavailable: Glob/Grep require a ripgrep executable; " ++
+                    "provide rg via RG_BIN, PATH, next to the host executable or next to the AgentCore library, " ++
+                    "or omit Glob/Grep from builtin_tools",
+                out_error,
+            );
         return failError(runtimeErrorStatus(err), err, out_error);
     };
     if (self.core_runtime.catalog.entries.len > wire.MAX_TOOL_COUNT_V1) {
@@ -13217,7 +13225,7 @@ test "ABI Runtime rejects process-only built-ins as invalid input" {
 }
 
 test "ABI Runtime rejects unsupported workspace tools before publishing a handle" {
-    for ([_][]const u8{ "Glob", "Grep", "CodeMap", "FindSymbol" }) |name| {
+    for ([_][]const u8{ "CodeMap", "FindSymbol" }) |name| {
         const names = [_]wire.BytesViewV1{view(name)};
         var config = std.mem.zeroes(wire.RuntimeConfigV1);
         config.struct_size = @sizeOf(wire.RuntimeConfigV1);
@@ -13229,6 +13237,31 @@ test "ABI Runtime rejects unsupported workspace tools before publishing a handle
         try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, runtimeCreate(&config, null, &runtime, &diagnostic));
         try std.testing.expect(runtime == null);
     }
+}
+
+test "ABI Runtime selects Glob and Grep and names a missing ripgrep" {
+    const names = [_]wire.BytesViewV1{ view("Read"), view("Glob"), view("Grep") };
+    var config = std.mem.zeroes(wire.RuntimeConfigV1);
+    config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    config.builtin_tools = &names;
+    config.builtin_tool_count = names.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer bufferRelease(&diagnostic);
+    defer core.util_toolchain.test_ripgrep_override = null;
+
+    core.util_toolchain.test_ripgrep_override = true;
+    try std.testing.expectEqual(wire.STATUS_OK, runtimeCreate(&config, null, &runtime, &diagnostic));
+    const created = runtimeFrom(runtime.?);
+    for ([_][]const u8{ "Glob", "Grep" }) |name| try std.testing.expect(created.core_runtime.catalog.find(name) != null);
+    try std.testing.expectEqual(wire.STATUS_OK, runtimeDestroy(runtime, &diagnostic));
+    runtime = null;
+
+    core.util_toolchain.test_ripgrep_override = false;
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, runtimeCreate(&config, null, &runtime, &diagnostic));
+    try std.testing.expect(runtime == null);
+    const detail = diagnostic.ptr.?[0..@intCast(diagnostic.len)];
+    try std.testing.expect(std.mem.indexOf(u8, detail, "ripgrep") != null);
 }
 
 test "ABI Runtime accepts Session-owned WebSearch and WebFetch built-ins" {
