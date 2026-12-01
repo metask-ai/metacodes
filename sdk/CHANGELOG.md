@@ -14,6 +14,8 @@ empty `### Migration`.
 
 ## Unreleased
 
+## 0.18.0 — 2026-12-01
+
 ### Fixed
 
 - No change a Host can see. `JobRegistry.stopWithGrace` now completes its

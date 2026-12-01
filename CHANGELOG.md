@@ -10,6 +10,8 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+## 0.15.0 — 2026-12-01
+
 ### Added
 
 - **OpenSandbox sandboxes can use a Bench cache gateway as their egress
