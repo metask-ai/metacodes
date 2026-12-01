@@ -40,7 +40,7 @@ try:
 except ImportError:
     fcntl = None
 
-from bench.harbor.command import harness_effort, split_model
+from bench.harbor.command import harness_effort, split_model, without_host_credentials
 from scripts.eval.workbuddy import WORKBUDDY_JUDGE_KEY_ENV, WORKBUDDY_PINNED_COMMIT
 
 CHECKOUT_ENV = "METACODES_WORKBUDDY_CHECKOUT"
@@ -62,8 +62,8 @@ FEATURE_PARAMS = {
 }
 AGENT = Path("src/workbuddy_bench/agents/metacodes_agent.py")
 CLAUDE_CODE = "claude-code"
-HARNESSES = (CLAUDE_CODE,)
-CLAUDE_CODE_VERSIONS = Path("configs/harnesses/claude-code/versions")
+HARNESSES = (CLAUDE_CODE, "codex", "pi")
+OPENAI_HARNESSES = ("codex", "pi")
 CLAUDE_CODE_SETTINGS = "configs/harnesses/claude-code/presets/settings/v2_1.json"
 CLAUDE_CODE_ENV = {
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
@@ -172,10 +172,14 @@ def model_document(name: str, spec, protocol: str = "anthropic", url_env: str = 
 def job_documents(spec) -> Tuple[dict, dict]:
     """(model config, job config). JSON is valid YAML; WorkBuddy reads YAML."""
     # Account models are listed as `metask/<id>`; the gateway takes the id.
-    model = model_document(split_model(spec["model"])[1], spec, max_output_tokens=spec.get("max_tokens"))
+    if (spec.get("harness") or {}).get("name") in OPENAI_HARNESSES:
+        model = model_document(split_model(spec["model"])[1], spec, "openai", JUDGE_BASE_URL_ENV,
+                               max_output_tokens=spec.get("max_tokens"))
+    else:
+        model = model_document(split_model(spec["model"])[1], spec, max_output_tokens=spec.get("max_tokens"))
     params = {}
     if spec.get("harness"):
-        harness = CLAUDE_CODE + "/" + slug(spec["name"])
+        harness = spec["harness"]["name"] + "/" + slug(spec["name"])
     else:
         if spec.get("reasoning_effort"):
             params["METACODES_REASONING_EFFORT"] = spec["reasoning_effort"]
@@ -201,7 +205,9 @@ def job_documents(spec) -> Tuple[dict, dict]:
 
 def overlay_current(repo: Path) -> bool:
     try:
-        return (repo / AGENT).read_bytes() == (OVERLAY_SOURCE / AGENT).read_bytes()
+        return all((repo / source.relative_to(OVERLAY_SOURCE)).read_bytes() == source.read_bytes()
+                   for source in OVERLAY_SOURCE.rglob("*")
+                   if source.is_file() and "__pycache__" not in source.parts and source.suffix not in (".pyc", ".pyo"))
     except OSError:
         return False
 
@@ -242,7 +248,7 @@ def config_paths(spec) -> List[Path]:
     name = slug(spec["name"]) + ".yaml"
     paths = [repo / "configs" / "models" / name, repo / "configs" / "jobs" / name]
     if spec.get("harness"):
-        paths.append(repo / CLAUDE_CODE_VERSIONS / name)
+        paths.append(repo / harness_versions(spec["harness"]["name"]) / name)
     elif spec["workbuddy"].get("harness_image"):
         paths.append(repo / HARNESS_VERSIONS / name)
     if spec.get("workbuddy_judge"):
@@ -262,11 +268,22 @@ def harness_version_document(repo: Path, image: str) -> str:
     return text.rstrip("\n") + "\n  mount:\n    images:\n      local: " + json.dumps(image) + "\n"
 
 
-def claude_code_version_document(spec) -> dict:
-    effort = harness_effort(CLAUDE_CODE, spec.get("reasoning_effort")) or "max"
-    return {"harness": {"params": {"CLAUDE_CODE_VERSION": spec["harness"]["version"]},
-                        "settings_file": CLAUDE_CODE_SETTINGS,
-                        "env": {**CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": effort}}}
+def harness_versions(name: str) -> Path:
+    return Path("configs/harnesses") / name / "versions"
+
+
+def harness_version_file(spec) -> dict:
+    name, version = spec["harness"]["name"], spec["harness"]["version"]
+    effort = harness_effort(name, spec.get("reasoning_effort"))
+    if name == CLAUDE_CODE:
+        return {"harness": {"params": {"CLAUDE_CODE_VERSION": version},
+                            "settings_file": CLAUDE_CODE_SETTINGS,
+                            "env": {**CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": effort or "max"}}}
+    if name == "codex":
+        params = {"CODEX_VERSION": version}
+        return {"harness": {"params": {**params, "reasoning_effort": effort} if effort else params}}
+    params = {"PI_VERSION": version}
+    return {"harness": {"params": {**params, "PI_THINKING": effort} if effort else params}}
 
 
 def launch(spec, env) -> Tuple[List[str], str, Dict[str, str]]:
@@ -279,7 +296,7 @@ def launch(spec, env) -> Tuple[List[str], str, Dict[str, str]]:
     model, job = job_documents(spec)
     documents = [json.dumps(model, indent=2), json.dumps(job, indent=2)]
     if spec.get("harness"):
-        documents.append(json.dumps(claude_code_version_document(spec), indent=2))
+        documents.append(json.dumps(harness_version_file(spec), indent=2))
     elif wb.get("harness_image"):
         documents.append(harness_version_document(Path(wb["checkout"]), wb["harness_image"]).rstrip("\n"))
     if spec.get("workbuddy_judge"):
@@ -303,6 +320,8 @@ def launch(spec, env) -> Tuple[List[str], str, Dict[str, str]]:
     key = child.pop("METASK_API_KEY", None)
     if not key:
         raise ValueError("缺少账号 Key")
+    if spec.get("harness"):
+        child = without_host_credentials(child, ())
     child.update({BASE_URL_ENV: spec["account_gateway"].rstrip("/") + "/v1/messages",
                   JUDGE_BASE_URL_ENV: spec["account_gateway"].rstrip("/") + "/v1", KEY_ENV: key,
                   "SHARDS": "1", "SHARD_CONCURRENCY": str(spec["concurrency"]), "PROXY_PORT": str(free_port()),

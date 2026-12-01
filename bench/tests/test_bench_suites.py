@@ -59,6 +59,7 @@ spec = model['model']
 (jobs_dir.parent / 'observed.json').write_text(json.dumps({{
     'argv': args, 'cwd': str(cwd), 'job': job, 'model': model, 'judge': judge,
     'harness_version': version_path.read_text() if version_path.is_file() else None,
+    'host_credentials': sorted(name for name in ('CODEX_AUTH_JSON_PATH', 'ANTHROPIC_API_KEY') if name in os.environ),
     'base_url': os.environ.get(spec['backend_url_env']),
     'judge_base_url': os.environ.get(judge['model']['backend_url_env']) if judge else None,
     'key_matches': os.environ.get(spec['backend_key_env']) == os.environ.get('FAKE_EXPECT_ACCOUNT_KEY'),
@@ -647,12 +648,8 @@ def workbuddy_checkout(root, *, head=WORKBUDDY_PINNED_COMMIT, subset="code"):
     (repo / ".git/HEAD").write_text(head + "\n")
     (repo / ".venv").mkdir()
     atomic_json(repo / wb.OVERLAY, {"workbuddy_commit": WORKBUDDY_PINNED_COMMIT})
-    (repo / wb.AGENT).parent.mkdir(parents=True)
-    shutil.copy(wb.OVERLAY_SOURCE / wb.AGENT, repo / wb.AGENT)
-    (repo / wb.HARNESS_CONTEXT).mkdir(parents=True)
-    (repo / wb.HARNESS_CONTEXT / "Dockerfile").write_text("FROM scratch\nCOPY artifacts/bin/ /bin/\n")
-    (repo / wb.HARNESS_VERSIONS).mkdir(parents=True)
-    shutil.copy(REPO / "scripts/eval/workbuddy/overlay" / wb.HARNESS_VERSIONS / "0.1.0.yaml", repo / wb.HARNESS_VERSIONS)
+    shutil.copytree(wb.OVERLAY_SOURCE, repo, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
     for task in ("bug_fix-easy-alpha", "data_quality-hard-beta", "data_quality-hard-gamma"):
         (repo / wb.dataset_rel(subset) / task).mkdir(parents=True)
         (repo / wb.dataset_rel(subset) / task / "task.toml").write_text("[task]\n")
@@ -863,7 +860,7 @@ class SuiteLaunchTest(unittest.TestCase):
         public = json.dumps(catalog) + "".join(p.read_text() for p in self.manager.records.iterdir())
         self.assertNotIn("session-access", public)
 
-    def test_claude_code_runs_a_workbuddy_suite_with_workbuddys_own_agent(self):
+    def test_every_harness_runs_a_workbuddy_suite_with_its_own_workbuddy_agent(self):
         state, upstream, _ = session_fixture(self.root)
         self.addCleanup(upstream.server_close)
         self.addCleanup(upstream.shutdown)
@@ -873,38 +870,55 @@ class SuiteLaunchTest(unittest.TestCase):
         atomic_json(self.manager.config_path, cfg)
         request = {"suite": "workbuddy-code", "model": "metask/session-model", "tasks": ["bug_fix-easy-alpha"],
                    "attempts": 1, "concurrency": 1}
-        with patch.dict(os.environ, {"METASK_SITE_URL": f"http://127.0.0.1:{upstream.server_port}",
-                                     "FAKE_EXPECT_ACCOUNT_KEY": "session-access"}):
-            for name in ("codex", "pi"):
-                with self.subTest(harness=name), self.assertRaisesRegex(ValueError, "只接入了 Claude Code"):
-                    self.manager.launch(request, harness={"name": name, "version": "1.0.0"})
-            run = self.manager.launch(request, harness={"name": "claude-code", "version": "2.1.333"})
-            final = wait_run(self.manager, run["name"])
-        self.assertEqual(final["status"], "finished", final)
-        self.assertEqual(final["harness"], {"name": "claude-code", "version": "2.1.333"})
-        self.assertNotIn("metacodes", final)
-        job_root = self.manager.jobs_dir / run["name"]
-        observed = json.loads((job_root / "observed.json").read_text())
-        slug = "metacodes-" + run["name"]
-        job = observed["job"]
-        self.assertEqual((job["harness"], job["model"]), ("claude-code/" + slug, slug))
-        self.assertNotIn("harness_params_override", job)
-        self.assertEqual(json.loads(observed["harness_version"]), {"harness": {
-            "params": {"CLAUDE_CODE_VERSION": "2.1.333"}, "settings_file": wb.CLAUDE_CODE_SETTINGS,
-            "env": {**wb.CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": "max"}}})
-        self.assertEqual(observed["base_url"], f"http://127.0.0.1:{upstream.server_port}/v1/messages")
-        self.assertTrue(observed["key_matches"])
-        self.assertEqual(json.loads((job_root / "config.json").read_text())["agents"][0]["name"], "claude-code")
-        self.assertFalse((repo / wb.CLAUDE_CODE_VERSIONS / (slug + ".yaml")).exists())
-        self.assertFalse((repo / "configs/jobs" / (slug + ".yaml")).exists())
-        self.assertEqual(self.client.request("api/job?name=" + run["name"])["summary"]["counts"]["pass"], 1)
+        gateway = f"http://127.0.0.1:{upstream.server_port}"
+        expected = {
+            "claude-code": ({"params": {"CLAUDE_CODE_VERSION": "2.1.333"}, "settings_file": wb.CLAUDE_CODE_SETTINGS,
+                             "env": {**wb.CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": "max"}},
+                            ["anthropic"], gateway + "/v1/messages"),
+            "codex": ({"params": {"CODEX_VERSION": "2.1.333", "reasoning_effort": "max"}},
+                      ["openai"], gateway + "/v1"),
+            "pi": ({"params": {"PI_VERSION": "2.1.333", "PI_THINKING": "max"}}, ["openai"], gateway + "/v1"),
+        }
+        self.assertEqual(set(wb.HARNESSES), set(cmd.HARNESSES))
+        host = {"METASK_SITE_URL": gateway, "FAKE_EXPECT_ACCOUNT_KEY": "session-access",
+                "CODEX_AUTH_JSON_PATH": "/host/auth.json", "ANTHROPIC_API_KEY": "host-key"}
+        for name, (version_file, protocols, base_url) in expected.items():
+            with self.subTest(harness=name), patch.dict(os.environ, host):
+                run = self.manager.launch(request, harness={"name": name, "version": "2.1.333"})
+                final = wait_run(self.manager, run["name"])
+                self.assertEqual(final["status"], "finished", final)
+                self.assertEqual(final["harness"], {"name": name, "version": "2.1.333"})
+                self.assertNotIn("metacodes", final)
+                job_root = self.manager.jobs_dir / run["name"]
+                observed = json.loads((job_root / "observed.json").read_text())
+                slug = "metacodes-" + run["name"]
+                job = observed["job"]
+                self.assertEqual((job["harness"], job["model"]), (name + "/" + slug, slug))
+                self.assertNotIn("harness_params_override", job)
+                self.assertEqual(json.loads(observed["harness_version"]), {"harness": version_file})
+                self.assertEqual((observed["model"]["model"]["protocols"], observed["base_url"]), (protocols, base_url))
+                self.assertTrue(observed["key_matches"])
+                self.assertEqual(observed["host_credentials"], [])
+                self.assertEqual(json.loads((job_root / "config.json").read_text())["agents"][0]["name"], name)
+                self.assertFalse((repo / wb.harness_versions(name) / (slug + ".yaml")).exists())
+                self.assertFalse((repo / "configs/jobs" / (slug + ".yaml")).exists())
+                self.assertEqual(self.client.request("api/job?name=" + run["name"])["summary"]["counts"]["pass"], 1)
 
-    def test_a_claude_code_version_file_maps_the_runs_reasoning_effort(self):
-        spec = {"harness": {"name": "claude-code", "version": "2.1.187"}}
-        for effort, level in ((None, "max"), ("minimal", "low"), ("high", "high")):
-            with self.subTest(effort=effort):
-                document = wb.claude_code_version_document({**spec, "reasoning_effort": effort})
-                self.assertEqual(document["harness"]["env"]["CLAUDE_CODE_EFFORT_LEVEL"], level)
+    def test_a_harness_version_file_maps_the_runs_reasoning_effort(self):
+        for name, effort, field, value in (("claude-code", None, "CLAUDE_CODE_EFFORT_LEVEL", "max"),
+                                           ("claude-code", "minimal", "CLAUDE_CODE_EFFORT_LEVEL", "low"),
+                                           ("claude-code", "high", "CLAUDE_CODE_EFFORT_LEVEL", "high"),
+                                           ("pi", "none", "PI_THINKING", "off"),
+                                           ("codex", "low", "reasoning_effort", "low")):
+            with self.subTest(harness=name, effort=effort):
+                document = wb.harness_version_file({"harness": {"name": name, "version": "1.0.0"},
+                                                    "model": "metask/m", "reasoning_effort": effort})
+                section = document["harness"]["env" if name == "claude-code" else "params"]
+                self.assertEqual(section[field], value)
+        for name in ("codex", "pi"):
+            document = wb.harness_version_file({"harness": {"name": name, "version": "1.0.0"}, "model": "metask/m"})
+            self.assertNotIn("reasoning_effort", document["harness"]["params"])
+            self.assertNotIn("PI_THINKING", document["harness"]["params"])
 
     def test_a_judged_workbuddy_subset_runs_its_judge_on_the_account_route(self):
         state, upstream, _ = session_fixture(self.root)
@@ -958,7 +972,7 @@ class SuiteLaunchTest(unittest.TestCase):
                     "workbuddy": {"checkout": str(repo), "subset": "web", "uv": "uv", "bash": "bash"}}
         with self.assertRaisesRegex(ValueError, "LLM judge"):
             wb.launch(unjudged, {"METASK_API_KEY": "k"})
-        self.assertFalse(any((repo / "configs/jobs").glob("*.yaml")))
+        self.assertFalse((repo / "configs/jobs/metacodes-bench-x.yaml").exists())
 
     def test_a_run_mount_image_reference_fits_dockers_image_mount_directory_name(self):
         name = "bench-20261122-201744-334243" + "-x" * 40
@@ -1004,6 +1018,10 @@ class SuiteLaunchTest(unittest.TestCase):
     def test_a_workbuddy_launch_reinstalls_an_outdated_overlay(self):
         repo = workbuddy_checkout(self.root)
         self.assertTrue(wb.overlay_current(repo))
+        codex_agent = repo / "src/workbuddy_bench/agents/codex_agent.py"
+        codex_agent.unlink()
+        self.assertFalse(wb.overlay_current(repo))
+        shutil.copy(wb.OVERLAY_SOURCE / codex_agent.relative_to(repo), codex_agent)
         (repo / wb.AGENT).write_text("# an older overlay\n")
         spec = {"name": "bench-x", "model": "metask/m", "tasks": ["t"], "attempts": 1, "concurrency": 1,
                 "features": ["stall_gate"], "jobs_dir": str(self.root / "jobs"), "account_gateway": "http://g",
