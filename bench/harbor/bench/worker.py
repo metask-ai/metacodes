@@ -26,7 +26,7 @@ def agent_args(spec):
     harness = spec.get("harness")
     if harness:
         return ["-a", HARNESSES[harness["name"]]["agent"], "-m", split_model(spec["model"])[1],
-                "--ak", "version=" + harness["version"], "--ak", "model_api_key_name=" + spec["key_env"]]
+                "--ak", "version=" + harness["version"], "--api-key-name", spec["key_env"]]
     argv = ["-a", "bench.harbor.metacodes_agent:MetacodesAgent", "-m", spec["model"],
             "--ak", "bundle=" + spec["bundle"]]
     if spec.get("provider_config"):

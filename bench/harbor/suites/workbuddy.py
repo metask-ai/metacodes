@@ -273,17 +273,21 @@ def harness_versions(name: str) -> Path:
 
 
 def harness_version_file(spec) -> dict:
+    return {"harness": {**harness_settings(spec), "mount": {"image_prefix": HARNESS_IMAGE_PREFIX}}}
+
+
+def harness_settings(spec) -> dict:
     name, version = spec["harness"]["name"], spec["harness"]["version"]
     effort = harness_effort(name, spec.get("reasoning_effort"))
     if name == CLAUDE_CODE:
-        return {"harness": {"params": {"CLAUDE_CODE_VERSION": version},
-                            "settings_file": CLAUDE_CODE_SETTINGS,
-                            "env": {**CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": effort or "max"}}}
+        return {"params": {"CLAUDE_CODE_VERSION": version},
+                "settings_file": CLAUDE_CODE_SETTINGS,
+                "env": {**CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": effort or "max"}}
     if name == "codex":
         params = {"CODEX_VERSION": version}
-        return {"harness": {"params": {**params, "reasoning_effort": effort} if effort else params}}
+        return {"params": {**params, "reasoning_effort": effort} if effort else params}
     params = {"PI_VERSION": version}
-    return {"harness": {"params": {**params, "PI_THINKING": effort} if effort else params}}
+    return {"params": {**params, "PI_THINKING": effort} if effort else params}
 
 
 def launch(spec, env) -> Tuple[List[str], str, Dict[str, str]]:
@@ -374,6 +378,7 @@ def stage_bundle(bundle: Path, output: Path) -> None:
 
 
 RUN_IMAGE_REPOSITORY = "wbm"
+HARNESS_IMAGE_PREFIX = "wbh/"
 
 
 def run_image_tag(name: str) -> str:

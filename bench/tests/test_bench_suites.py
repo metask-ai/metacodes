@@ -895,7 +895,8 @@ class SuiteLaunchTest(unittest.TestCase):
                 job = observed["job"]
                 self.assertEqual((job["harness"], job["model"]), (name + "/" + slug, slug))
                 self.assertNotIn("harness_params_override", job)
-                self.assertEqual(json.loads(observed["harness_version"]), {"harness": version_file})
+                self.assertEqual(json.loads(observed["harness_version"]),
+                                 {"harness": {**version_file, "mount": {"image_prefix": "wbh/"}}})
                 self.assertEqual((observed["model"]["model"]["protocols"], observed["base_url"]), (protocols, base_url))
                 self.assertTrue(observed["key_matches"])
                 self.assertEqual(observed["host_credentials"], [])

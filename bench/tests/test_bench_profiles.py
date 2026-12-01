@@ -1926,7 +1926,7 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(argv[argv.index('-a') + 1], 'bench.harbor.harnesses:ClaudeCodeHarness')
         self.assertEqual(argv[argv.index('-m') + 1], 'test-model')
         self.assertIn('version=2.1.187', argv)
-        self.assertIn('model_api_key_name=TOKENJOY_API_KEY', argv)
+        self.assertEqual(argv[argv.index('--api-key-name') + 1], 'TOKENJOY_API_KEY')
         self.assertFalse([a for a in argv if a.startswith(('bundle=', 'features=', 'config=', 'max_tokens='))])
         self.assertTrue(any(a.startswith('metrics_proxy=https://127.0.0.1:') for a in argv))
         harbor_env = json.loads((self.manager.jobs_dir / run['name'] / 'harbor-env.json').read_text())
@@ -2167,7 +2167,9 @@ class TeamworkRunTest(unittest.TestCase):
         argv = command(spec)
         self.assertEqual(argv[argv.index("-a") + 1], "bench.harbor.harnesses:CodexHarness")
         self.assertEqual(argv[argv.index("-m") + 1], "glm-5")
-        for value in ("version=0.130.0", "model_api_key_name=METASK_API_KEY", "metrics_proxy=https://172.17.0.1:9",
+        self.assertEqual(argv[argv.index("--api-key-name") + 1], "METASK_API_KEY")
+        self.assertFalse([a for a in argv if a.startswith("model_api_key_name=")])
+        for value in ("version=0.130.0", "metrics_proxy=https://172.17.0.1:9",
                       "metrics_ca=/ca.pem", "reasoning_effort=high", 'model_price={"input":1,"output":2}'):
             self.assertIn(value, argv)
         self.assertFalse([a for a in argv if a.startswith(("bundle=", "account_gateway="))])
