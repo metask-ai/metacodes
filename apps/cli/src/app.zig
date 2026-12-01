@@ -4243,9 +4243,9 @@ pub const App = struct {
             client.auth_scheme = binding.auth_scheme;
             client.declared_dialect = binding.dialect;
         }
-        // A client whose route answers 401 `token_expired` asks
-        // `refreshMetaskToken` for a new token and sends the request again
-        // with it. Only a route the Metask sign-in authenticates may ask: on
+        // A client whose route answers 401 `token_expired`, `invalid_api_key`
+        // or `invalid_token` asks `refreshMetaskToken` for a new token and
+        // sends the request again with it. Only a route the Metask sign-in authenticates may ask: on
         // any other the answer would be the Metask token, sent to that
         // route's endpoint.
         app.armMetaskRefresh(oauth_token != null and binding.provider_id.eqlText("metask") and

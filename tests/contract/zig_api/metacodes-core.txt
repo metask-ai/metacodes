@@ -7743,13 +7743,14 @@ metacodes-core.client.ModelsAuth.header: http.Header
 metacodes-core.client.ModelsAuth.credential: struct { credential: credential_mod.Credential, scheme: ?auth_header_mod.AuthScheme, }
 metacodes-core.client.MODELS_PAGE_TIMEOUT_MS: const u32 = 10_000
 metacodes-core.client.getModelsList: fn getModelsList( allocator: std.mem.Allocator, http_client: *http.Client, messages_url: []const u8, auth: ModelsAuth, status: *u16, page_timeout_ms: u32, ) ![]u8
-metacodes-core.client.HttpFailureError: const = error{ TokenExpired, Unauthorized, RateLimited, ServerError, BadGateway, ServiceUnavailable, ContextWindowExceeded, HttpError, }
+metacodes-core.client.HttpFailureError: const = error{ TokenExpired, CredentialRejected, Unauthorized, RateLimited, ServerError, BadGateway, ServiceUnavailable, ContextWindowExceeded, HttpError, }
 metacodes-core.client.errorBodyInfo: fn errorBodyInfo(status_code: u16, preview: []const u8) ErrorBodyInfo
 metacodes-core.client.httpFailureError: fn httpFailureError(status_code: u16, body: ErrorBodyInfo) HttpFailureError
 metacodes-core.client.ErrorBodyInfo: struct
 metacodes-core.client.ErrorBodyInfo.context_window_exceeded: bool = false
 metacodes-core.client.ErrorBodyInfo.context_window_numbers: error_class.ContextWindowNumbers = .{}
 metacodes-core.client.ErrorBodyInfo.token_expired: bool = false
+metacodes-core.client.ErrorBodyInfo.credential_rejected: bool = false
 metacodes-core.client.ErrorBodyInfo.cache_control_rejected: bool = false
 metacodes-core.client.ApiResponse: struct
 metacodes-core.client.ApiResponse.content: []const u8 = ""

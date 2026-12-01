@@ -563,8 +563,18 @@ credential of the route the clients are bound to (the last commit's, or the
 one the session started on), and only when that route was bound with its
 OAuth token: the kernel's effective selection can name another route (a
 global or once pick under a session one), and a key or a pool account a route
-was bound with stays. A transport's own refresh on a 401 `token_expired` is
-dropped when the route moved while it ran.
+was bound with stays. A transport's own refresh on a 401 `token_expired`,
+`invalid_api_key` or `invalid_token` is dropped when the route moved while it
+ran.
+
+The Metask sign-in in the store is shared by the processes on that state
+root. A refresh takes the store's cross-process lock (`bench-oauth.lock`) and
+re-reads the stored pair first: a pair another process stored and that is not
+expiring is adopted without a token request, and otherwise the stored refresh
+token, never one held only in memory, is exchanged. A `/login` revokes the
+Metask sign-in it replaces, which the gateway then answers with 401
+`invalid_api_key` in every other process still using it; their transports'
+refresh on that answer adopts the new stored sign-in and replays.
 
 A turn can wait between two requests for longer than a token lives (a
 permission prompt, a background job, a subagent), so the session's own clients
@@ -582,9 +592,9 @@ provider's own token and disarmed when a commit moves them elsewhere: the
 Metask sign-in from the start or the commit that binds it, a provider's
 `login --provider` sign-in from the commit that binds it or the interactive session's
 first turn boundary. A failed renewal sends the current token and leaves the
-gateway's answer to decide; for the Metask sign-in the 401 `token_expired`
-replay remains the fallback for clock skew and for a token another process
-rotated (a provider's own sign-in has no replay). Gemini and Bedrock built-in
+gateway's answer to decide; for the Metask sign-in the 401 replay remains
+the fallback for clock skew, for a token another process rotated and for a
+sign-in another process replaced (a provider's own sign-in has no replay). Gemini and Bedrock built-in
 profiles accept only keys; a custom provider that sends its OAuth sign-in over
 those wires is renewed at the turn boundary only.
 
@@ -592,8 +602,9 @@ Subagent and teammate clients (`AgentJobRegistry`, `TeammateRegistry`) own a
 copy of the route's key, endpoint and model (`makeProviderOwningRoute`), so a
 refresh, pick or `/model` switch that frees the registry's strings never frees
 bytes a running child reads. They carry both hooks (`client.TokenRenewal`):
-the renewal before each request, and the 401 `token_expired` refresh, which
-for a child answers only for a token the Metask sign-in issued
+the renewal before each request, and the 401 refresh (`token_expired`,
+`invalid_api_key`, `invalid_token`), which for a child answers only for a
+token the Metask sign-in issued
 (`Session.refreshIssued`), because a child keeps the route it was built on
 while the session's moves. A child built before another client renewed holds a
 token the session has since renewed away; its next request carries the

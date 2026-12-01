@@ -1033,3 +1033,176 @@ test "L2 token renewal: a subagent on an API-key route never renews or sends the
     try std.testing.expectEqual(@as(usize, 1), metask.requestCount());
     try std.testing.expectEqualStrings(ACCESS_1, app.oauth_session.?.tokens.?.access_token);
 }
+
+const REVOKED_BODY = "{\"error\":{\"type\":\"invalid_api_key\",\"code\":\"invalid_api_key\",\"message\":\"authorization revoked, sign in again\"}}";
+const INVALID_TOKEN_BODY = "{\"error\":{\"type\":\"invalid_token\",\"code\":\"invalid_token\",\"message\":\"invalid access token\"}}";
+const GRANT_REVOKED = "{\"error\":\"invalid_grant\",\"error_description\":\"authorization revoked\"}";
+
+fn lastRetryAttempt(app: *App, wire: Wire) u32 {
+    return switch (wire) {
+        .messages => app.api_client.last_retry_attempt,
+        .chat_completions => app.openai_client.?.last_retry_attempt,
+    };
+}
+
+fn storeSignInMadeElsewhere(case: *Case, gateway: []const u8) !void {
+    try case.storeOAuthLogin("metask", .{
+        .access_token = ACCESS_2,
+        .refresh_token = REFRESH_2,
+        .expires_in_seconds = 3600,
+        .gateway_url = gateway,
+    });
+}
+
+fn expectFollowsSignInMadeElsewhere(wire: Wire) !void {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var server = try harness.MockServer.startHttpCassette(
+        &.{ GATEWAY_MODELS, REVOKED_BODY, finalAnswer(wire) },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK" },
+    );
+    defer server.stop();
+    const app = try case.metaskApp(server, wire);
+    defer app.deinit();
+    try storeSignInMadeElsewhere(&case, try originOf(case.arena.allocator(), server));
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try expectCatalogFetch(server, 0);
+    try expectRequest(server, 1, messagesPath(wire), ACCESS_1);
+    try expectRequest(server, 2, messagesPath(wire), ACCESS_2);
+    try std.testing.expectEqual(@as(u32, 1), lastRetryAttempt(app, wire));
+    try std.testing.expectEqualStrings(ACCESS_2, app.oauth_session.?.tokens.?.access_token);
+}
+
+test "L2 shared sign-in: a Messages request the gateway rejects as revoked is sent again once with the sign-in another process stored, and no token is exchanged" {
+    try expectFollowsSignInMadeElsewhere(.messages);
+}
+
+test "L2 shared sign-in: a Chat Completions request the gateway rejects as revoked is sent again once with the sign-in another process stored, and no token is exchanged" {
+    try expectFollowsSignInMadeElsewhere(.chat_completions);
+}
+
+test "L2 shared sign-in: a token the gateway calls invalid is refreshed once and the request sent again with the new token" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var server = try harness.MockServer.startHttpCassette(
+        &.{ GATEWAY_MODELS, INVALID_TOKEN_BODY, TOKEN_ANSWER, MESSAGES_FINAL },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK" },
+    );
+    defer server.stop();
+    const app = try case.metaskApp(server, .messages);
+    defer app.deinit();
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    try expectRequest(server, 1, "/v1/messages", ACCESS_1);
+    try expectTokenRequest(server, 2, "/api/oauth/token", REFRESH_1);
+    try expectRequest(server, 3, "/v1/messages", ACCESS_2);
+}
+
+test "L2 shared sign-in: when the stored sign-in is the revoked one, its refresh is refused and the request is not sent again" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var server = try harness.MockServer.startHttpCassette(
+        &.{ GATEWAY_MODELS, REVOKED_BODY, GRANT_REVOKED },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized", "HTTP/1.1 400 Bad Request" },
+    );
+    defer server.stop();
+    const app = try case.metaskApp(server, .messages);
+    defer app.deinit();
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, outcome.stop_reason);
+    try std.testing.expectEqual(cc.api_model_error.Category.authentication, outcome.failure.?.category);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try expectRequest(server, 1, "/v1/messages", ACCESS_1);
+    try expectTokenRequest(server, 2, "/api/oauth/token", REFRESH_1);
+    try std.testing.expectEqual(@as(u32, 0), app.api_client.last_retry_attempt);
+}
+
+test "L2 shared sign-in: after a sign-out elsewhere removed the stored sign-in, a revoked token is neither refreshed nor sent again" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var server = try harness.MockServer.startHttpCassette(
+        &.{ GATEWAY_MODELS, REVOKED_BODY },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized" },
+    );
+    defer server.stop();
+    const app = try case.metaskApp(server, .messages);
+    defer app.deinit();
+    try std.testing.expect(try cc.provider_oauth.Session.removeStored(std.testing.allocator, case.root, Slug.lit("metask")));
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, outcome.stop_reason);
+    try std.testing.expectEqual(cc.api_model_error.Category.authentication, outcome.failure.?.category);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try expectRequest(server, 1, "/v1/messages", ACCESS_1);
+}
+
+test "L2 shared sign-in: a sign-in stored elsewhere for another gateway is not adopted, and its token reaches neither gateway" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var server = try harness.MockServer.startHttpCassette(
+        &.{ GATEWAY_MODELS, REVOKED_BODY },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized" },
+    );
+    defer server.stop();
+    var elsewhere = try harness.MockServer.startCassette(&.{MESSAGES_FINAL}, 0);
+    defer elsewhere.stop();
+    const app = try case.metaskApp(server, .messages);
+    defer app.deinit();
+    try storeSignInMadeElsewhere(&case, try originOf(case.arena.allocator(), elsewhere));
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, outcome.stop_reason);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try expectRequest(server, 1, "/v1/messages", ACCESS_1);
+    try expectNoTokenSent(server, ACCESS_2);
+    try expectNoTokenSent(server, REFRESH_2);
+    try std.testing.expectEqual(@as(usize, 0), elsewhere.requestCount());
+}
+
+test "L2 shared sign-in: a route on an API key that the gateway rejects is not switched to the stored sign-in" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var metask = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, TOKEN_ANSWER }, 0);
+    defer metask.stop();
+    var relay = try harness.MockServer.startHttpCassette(&.{ REVOKED_BODY, MESSAGES_FINAL }, &.{ "HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK" });
+    defer relay.stop();
+    try case.writeConfig(try relayDefinition(case.arena.allocator(), try originOf(case.arena.allocator(), relay)));
+    try case.setEnv("RELAY_TOKEN", RELAY_KEY);
+    const app = try case.metaskApp(metask, .messages);
+    defer app.deinit();
+    try std.testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
+    try storeSignInMadeElsewhere(&case, try originOf(case.arena.allocator(), metask));
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, outcome.stop_reason);
+    try std.testing.expectEqual(@as(usize, 1), relay.requestCount());
+    try expectRequest(relay, 0, "/relay/v1/messages", RELAY_KEY);
+    try expectNoTokenSent(relay, ACCESS_1);
+    try expectNoTokenSent(relay, ACCESS_2);
+    try std.testing.expectEqual(@as(usize, 1), metask.requestCount());
+    try expectCatalogFetch(metask, 0);
+}

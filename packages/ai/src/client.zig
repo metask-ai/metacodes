@@ -1263,14 +1263,14 @@ pub const Client = struct {
         // literal `error.X`: in a function returning the 8 KiB RequestResult a
         // literal costs a constant that size (doc/PERF_MEMORY_PRINCIPLES.md §3g).
         var result = client.doRequest(body, streaming, abort, retry_hint, max_tokens) catch |err| {
-            if (err != error.TokenExpired) return err;
+            if (err != error.TokenExpired and err != error.CredentialRejected) return err;
             try client.token_refresh.refreshExpired(client.allocator, &client.credential, &client.base_url);
             client.last_retry_attempt = 1;
             model_error.nextSendIs(.token_replay);
             // No event has been delivered: the body is still the exact slice
             // produced by the serializer, so this is a byte-for-byte replay.
             var replay_result = client.doRequest(body, streaming, abort, retry_hint, max_tokens) catch |replay_err|
-                return if (replay_err == error.TokenExpired) error.Unauthorized else replay_err;
+                return if (replay_err == error.TokenExpired or replay_err == error.CredentialRejected) error.Unauthorized else replay_err;
             if (streaming) replay_result.streaming_response.retry_attempt = 1;
             return replay_result;
         };
@@ -1752,6 +1752,7 @@ const HttpDisposition = union(enum) {
 
 pub const HttpFailureError = error{
     TokenExpired,
+    CredentialRejected,
     Unauthorized,
     RateLimited,
     ServerError,
@@ -1779,7 +1780,12 @@ fn classifyHttpStatus(status_code: u16) HttpDisposition {
 /// failure category forces this function to make an explicit error decision.
 fn resolveHttpFailure(failure: HttpFailure, body: ErrorBodyInfo) HttpFailureError {
     return switch (failure) {
-        .unauthorized => if (body.token_expired) error.TokenExpired else error.Unauthorized,
+        .unauthorized => if (body.token_expired)
+            error.TokenExpired
+        else if (body.credential_rejected)
+            error.CredentialRejected
+        else
+            error.Unauthorized,
         .rate_limited => error.RateLimited,
         .server_error => error.ServerError,
         .bad_gateway => error.BadGateway,
@@ -1814,7 +1820,9 @@ pub fn errorBodyInfo(status_code: u16, preview: []const u8) ErrorBodyInfo {
     return .{
         .context_window_exceeded = context_window_exceeded,
         .context_window_numbers = if (context_window_exceeded) error_class.parseContextWindowNumbers(preview) else .{},
-        .token_expired = status_code == 401 and containsMetaskTokenExpired(preview),
+        .token_expired = status_code == 401 and hasErrorCode(preview, "token_expired"),
+        .credential_rejected = status_code == 401 and
+            (hasErrorCode(preview, "invalid_api_key") or hasErrorCode(preview, "invalid_token")),
         .cache_control_rejected = status_code == 400 and std.mem.indexOf(u8, preview, "cache_control") != null and
             std.mem.indexOf(u8, preview, "not supported") != null,
     };
@@ -1831,7 +1839,7 @@ pub fn httpFailureError(status_code: u16, body: ErrorBodyInfo) HttpFailureError 
     };
 }
 
-fn containsMetaskTokenExpired(body: []const u8) bool {
+fn hasErrorCode(body: []const u8, comptime code: []const u8) bool {
     // The gateway's error envelope is JSON and the code is authoritative. A
     // message may mention the words `token_expired` while carrying a different
     // code (for example invalid_token), so only an actual `code` field can
@@ -1846,7 +1854,7 @@ fn containsMetaskTokenExpired(body: []const u8) bool {
         }
         i += 1;
         while (i < body.len and std.ascii.isWhitespace(body[i])) : (i += 1) {}
-        const value = "\"token_expired\"";
+        const value = "\"" ++ code ++ "\"";
         if (i + value.len <= body.len and std.mem.eql(u8, body[i .. i + value.len], value)) return true;
         from = i + 1;
     }
@@ -1857,6 +1865,7 @@ pub const ErrorBodyInfo = struct {
     context_window_exceeded: bool = false,
     context_window_numbers: error_class.ContextWindowNumbers = .{},
     token_expired: bool = false,
+    credential_rejected: bool = false,
     cache_control_rejected: bool = false,
 };
 
@@ -1880,6 +1889,32 @@ test "HTTP status classification is total and preserves provider semantics" {
     try std.testing.expectEqual(error.Unauthorized, resolveHttpFailure(.unauthorized, .{ .context_window_exceeded = true }));
     try std.testing.expectEqual(error.ContextWindowExceeded, resolveHttpFailure(.generic, .{ .context_window_exceeded = true }));
     try std.testing.expectEqual(error.HttpError, resolveHttpFailure(.generic, .{}));
+}
+
+test "a 401 whose code says the credential was revoked or is invalid is CredentialRejected; nothing else is" {
+    const rejected = [_][]const u8{
+        "{\"error\":{\"type\":\"invalid_api_key\",\"code\":\"invalid_api_key\",\"message\":\"x\"}}",
+        "{\"error\":{\"code\" : \"invalid_token\"}}",
+    };
+    for (rejected) |body| {
+        const info = errorBodyInfo(401, body);
+        try std.testing.expect(info.credential_rejected and !info.token_expired);
+        try std.testing.expectEqual(error.CredentialRejected, httpFailureError(401, info));
+    }
+    const other = [_]struct { status: u16, body: []const u8 }{
+        .{ .status = 403, .body = "{\"error\":{\"code\":\"invalid_api_key\"}}" },
+        .{ .status = 401, .body = "{\"error\":{\"code\":\"authentication_error\",\"message\":\"invalid_api_key\"}}" },
+        .{ .status = 401, .body = "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}" },
+        .{ .status = 401, .body = "" },
+    };
+    for (other) |case| {
+        const info = errorBodyInfo(case.status, case.body);
+        try std.testing.expect(!info.credential_rejected);
+        try std.testing.expect(httpFailureError(case.status, info) != error.CredentialRejected);
+    }
+    const expired = errorBodyInfo(401, "{\"error\":{\"code\":\"token_expired\"}}");
+    try std.testing.expect(expired.token_expired and !expired.credential_rejected);
+    try std.testing.expectEqual(error.TokenExpired, httpFailureError(401, expired));
 }
 
 test "Metask request id capture is case-insensitive and trims the value" {

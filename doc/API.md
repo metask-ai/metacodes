@@ -222,10 +222,16 @@ gateway origin comes from `gateway_url` or `METASK_GATEWAY_URL` (an origin, not
 agent, an access token within two minutes of its expiry is refreshed first; a
 fresh one costs no request, and a failed refresh sends the current token.
 Subagents and teammates carry the token they started with. On a pre-stream `401`
-whose JSON error code is `token_expired`, the identical serialized request is
-replayed once. Invalid
-tokens, invalid API keys, balance errors, and model-not-found responses are not
-refresh-retried.
+whose JSON error code is `token_expired`, `invalid_api_key` (the sign-in was
+revoked, for example by a `/login` or `metacodes login` in another process,
+which revokes the sign-in it replaces) or `invalid_token`, the session's own
+Messages and Chat Completions clients on the Metask sign-in's route refresh
+once and replay the identical serialized request once. The refresh first
+re-reads the stored sign-in under the store lock: a newer one for the same
+gateway is adopted without a token request, otherwise the stored refresh
+token is exchanged; when that is refused the request ends `Unauthorized`.
+A route bound with a key never takes the sign-in's token this way. Balance
+errors and model-not-found responses are not refresh-retried.
 
 Every gateway response captures the case-insensitive `X-Metask-Request-Id`.
 Completed and failed requests are appended as one NDJSON record to

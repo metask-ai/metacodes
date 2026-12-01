@@ -2154,3 +2154,81 @@ test "--provider naming a provider without a key stops -p with its help, sending
     try expectContains(run.stderr, "export " ++ RELAY_ENV ++ "=...");
     try testing.expectEqual(@as(usize, 0), relay.requestCount());
 }
+
+const REVOKED_401 = "{\"error\":{\"type\":\"invalid_api_key\",\"code\":\"invalid_api_key\",\"message\":\"authorization revoked, sign in again\"}}";
+const TOKEN_EXPIRED_401 = "{\"error\":{\"type\":\"token_expired\",\"code\":\"token_expired\",\"message\":\"access token expired\"}}";
+
+test "a /login in another process revokes the sign-in this session runs on; its next request follows the stored sign-in and is sent again once (#560)" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    try case.enter();
+    const a = case.arena();
+    var site = try harness.MockServer.startHttpCassette(
+        &.{ ANTHROPIC_SSE, "", REVOKED_401, ANTHROPIC_SSE },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK" },
+    );
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try case.guard("METASK_SITE_URL", (try a.dupeZ(u8, origin)).ptr);
+    var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
+    defer io_runtime.deinit();
+    const choice: App.MetaskSession = .{ .gateway = origin, .model = "glm-5", .models_json = GATEWAY_MODELS };
+
+    const running = try unboundApp(&case, io_runtime.io());
+    defer running.deinit();
+    try case.storeSession(origin, SESSION_TOKEN);
+    try running.bindMetaskSession(choice);
+    try sendOneTurn(running);
+
+    const other = try unboundApp(&case, io_runtime.io());
+    defer other.deinit();
+    const applied = other.applyMetaskSession(choice, try case.tokenJson(origin, NEW_SESSION_TOKEN), null);
+    try testing.expectEqual(ReplacedOutcome.revoked, applied.replaced);
+    try expectRevocationOf(site, 1, SESSION_TOKEN);
+
+    try sendOneTurn(running);
+    try testing.expectEqual(@as(usize, 4), site.requestCount());
+    try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(site.requestAt(2).?, "authorization").?);
+    try testing.expectEqualStrings("Bearer " ++ NEW_SESSION_TOKEN, headerValue(site.requestAt(3).?, "authorization").?);
+    try testing.expectEqual(@as(usize, 0), countRequests(site, "POST /api/oauth/token "));
+    try testing.expectEqual(@as(u32, 1), running.api_client.last_retry_attempt);
+    try testing.expectEqualStrings("mrt-" ++ NEW_SESSION_TOKEN, try storedRefreshToken(&case));
+}
+
+test "two processes on one Metask sign-in refresh one after the other: its refresh token is presented once, and the second adopts what the first stored" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    try case.enter();
+    const a = case.arena();
+    var bodies = [_][]const u8{ TOKEN_EXPIRED_401, "", ANTHROPIC_SSE, TOKEN_EXPIRED_401, ANTHROPIC_SSE };
+    var site = try harness.MockServer.startHttpCassette(
+        &bodies,
+        &.{ "HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK" },
+    );
+    defer site.stop();
+    const origin = try originOf(a, site);
+    bodies[1] = try case.tokenJson(origin, NEW_SESSION_TOKEN);
+    try case.guard("METASK_SITE_URL", (try a.dupeZ(u8, origin)).ptr);
+    var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
+    defer io_runtime.deinit();
+    const choice: App.MetaskSession = .{ .gateway = origin, .model = "glm-5", .models_json = GATEWAY_MODELS };
+
+    try case.storeSession(origin, SESSION_TOKEN);
+    const first = try unboundApp(&case, io_runtime.io());
+    defer first.deinit();
+    try first.bindMetaskSession(choice);
+    const second = try unboundApp(&case, io_runtime.io());
+    defer second.deinit();
+    try second.bindMetaskSession(choice);
+
+    try sendOneTurn(first);
+    try sendOneTurn(second);
+    try testing.expectEqual(@as(usize, 5), site.requestCount());
+    try testing.expectEqual(@as(usize, 1), countRequests(site, "POST /api/oauth/token "));
+    try testing.expect(std.mem.indexOf(u8, site.requestAt(1).?.body(), "mrt-" ++ SESSION_TOKEN) != null);
+    try testing.expectEqualStrings("Bearer " ++ NEW_SESSION_TOKEN, headerValue(site.requestAt(2).?, "authorization").?);
+    try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(site.requestAt(3).?, "authorization").?);
+    try testing.expectEqualStrings("Bearer " ++ NEW_SESSION_TOKEN, headerValue(site.requestAt(4).?, "authorization").?);
+}

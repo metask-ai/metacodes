@@ -220,6 +220,20 @@ status, compatibility boundaries, and entry points are defined by
   on neither is still left out. The API-key route, whose transport is
   Messages, still lists only the models served there.
 
+- **A `/login` in one metacodes window no longer signs the other windows
+  out.** A sign-in revokes the Metask sign-in it replaces (#560), and every
+  other process on the same state root was still sending that sign-in's
+  token: the gateway answered `401 invalid_api_key` ("授权已撤销"), which was
+  not refreshed or replayed, so their next turn failed with an
+  authentication error, and signing in again there revoked the first
+  window's sign-in in turn; this matches how two long-running REPLs stopped
+  on 2026-12-01. The Messages and Chat Completions clients on the Metask
+  sign-in's route now treat `401 invalid_api_key` and `invalid_token` like
+  `token_expired`: the refresh re-reads the stored sign-in, adopts a newer one
+  for the same gateway without a token request (or exchanges the stored
+  refresh token), and the request is sent again once. A sign-in removed by a
+  sign-out, or one for another gateway, is not adopted; a route bound with a
+  key never takes the sign-in's token.
 - **A gateway's in-stream 503 is retried with backoff instead of ending the
   run.** A proxy that reports its upstream's failure as
   `{"type":"api_error","upstream_status":503,...}` was read as a generic API

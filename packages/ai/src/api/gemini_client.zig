@@ -463,9 +463,11 @@ pub const GeminiClient = struct {
             client_mod.reportHttpFailure("gemini", rid, status, preview, err_body.len, auth.value);
             // The Messages client's classification (issue #434): 429 and 5xx are
             // retried, an overflow is ContextWindowExceeded with its numbers kept.
-            // Gemini has no token refresh, so a token_expired 401 stays Unauthorized.
+            // Gemini has no token refresh, so a token_expired or rejected-credential
+            // 401 stays Unauthorized.
             var info = client_mod.errorBodyInfo(status.code, preview);
             info.token_expired = false;
+            info.credential_rejected = false;
             self.last_context_window_numbers = info.context_window_numbers;
             return client_mod.httpFailureError(status.code, info);
         }
