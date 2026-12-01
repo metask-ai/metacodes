@@ -30,11 +30,16 @@ pub const Anchor = struct {
     /// Display widths of the `known` rows right above the cursor, top first.
     widths: [tracked_rows]u16 = undefined,
     known: u16 = 0,
+    below: [tracked_rows]u16 = undefined,
+    below_known: u16 = 0,
+    lowered: u16 = 0,
+    awaiting: ?Awaiting = null,
+
+    pub const Awaiting = struct { due_ms: i64, rows: u16, cols: u16 };
 
     /// The anchor of a frame drawn `drawn_cols` wide whose rows start at
     /// `rows`: one row per `\n`, escapes take no columns, `\r` returns to
-    /// column 0. Rows after the cursor's do not move the region's top and
-    /// are not read.
+    /// column 0.
     pub fn measure(rows: []const u8, rows_above: u16, cursor_col: u16, drawn_cols: u16) Anchor {
         var anchor: Anchor = .{ .rows_above = rows_above, .cursor_col = cursor_col, .drawn_cols = drawn_cols };
         anchor.known = @min(rows_above, tracked_rows);
@@ -47,7 +52,16 @@ pub const Anchor = struct {
             if (row >= first_kept) anchor.widths[row - first_kept] = clampWidth(scanned.width);
             at = scanned.next;
         }
-        if (row == rows_above and at < rows.len) anchor.cursor_row_width = clampWidth(scanRow(rows, at).width);
+        if (row < rows_above or at >= rows.len) return anchor;
+        const cursor_row = scanRow(rows, at);
+        anchor.cursor_row_width = clampWidth(cursor_row.width);
+        at = cursor_row.next;
+        while (at < rows.len and anchor.below_known < tracked_rows) : (anchor.below_known += 1) {
+            const scanned = scanRow(rows, at);
+            anchor.below[anchor.below_known] = clampWidth(scanned.width);
+            at = scanned.next;
+        }
+        while (anchor.below_known > 0 and anchor.below[anchor.below_known - 1] == 0) anchor.below_known -= 1;
         return anchor;
     }
 
@@ -66,11 +80,25 @@ pub const Anchor = struct {
     /// clips keeps the rows the frame took when it was drawn.
     pub fn climb(self: *const Anchor, cols: u16, reflows: bool) u16 {
         const at = if (reflows) cols else self.drawn_cols;
-        if (at == 0) return self.rows_above;
+        if (at == 0) return self.rows_above +| self.lowered;
         var rows: u32 = self.rows_above - self.known;
         for (self.widths[0..self.known]) |width| rows += rowsAt(width, at);
         rows += self.cursorRow(at);
+        rows += self.lowered;
         return @intCast(@min(rows, std.math.maxInt(u16)));
+    }
+
+    pub fn rowsBelow(self: *const Anchor, cols: u16, reflows: bool) u16 {
+        const at = if (reflows) cols else self.drawn_cols;
+        if (at == 0) return self.below_known;
+        var rows: u32 = (rowsAt(self.cursor_row_width, at) - 1) -| self.cursorRow(at);
+        for (self.below[0..self.below_known]) |width| rows += rowsAt(width, at);
+        return @intCast(@min(rows, std.math.maxInt(u16)));
+    }
+
+    pub fn lowering(self: *const Anchor, cols: u16, reflows: bool, screen_rows: u16, reported_row: u16) u16 {
+        if (reported_row == 0 or reported_row > screen_rows) return 0;
+        return self.rowsBelow(cols, reflows) -| (screen_rows - reported_row);
     }
 
     /// The row of its line the cursor is on at `cols`. A cursor that printed
@@ -241,4 +269,59 @@ test "a frame shorter than its cursor row counts the missing rows as empty" {
     try testing.expectEqual(@as(u16, 90), anchor.widths[0]);
     try testing.expectEqual(@as(u16, 0), anchor.widths[1]);
     try testing.expectEqual(@as(u16, 4), anchor.climb(60, true));
+}
+
+const kitty_box = "\x1b[2K\x1b[36m" ++ "─" ** 91 ++ "\x1b[0m\r\n" ++
+    "\x1b[2K\x1b[36m❯ \x1b[0mTry probe\r\n" ++
+    "\x1b[2K\x1b[36m" ++ "─" ** 91 ++ "\x1b[0m\r\n" ++
+    "\x1b[2K ? for shortcuts\x1b[2A\x1b[1G\x1b[2C";
+
+test "measure reads the rows below the cursor, but not the empty rows a frame ends on" {
+    const anchor = Anchor.measure(kitty_box, 1, 2, 92);
+    try testing.expectEqual(@as(u16, 2), anchor.below_known);
+    try testing.expectEqual(@as(u16, 91), anchor.below[0]);
+    try testing.expectEqual(@as(u16, 16), anchor.below[1]);
+    const help = Anchor.measure("─" ** 10 ++ "\r\n❯ \r\n" ++ "─" ** 10 ++ "\r\n\r\n  help\r\n\x1b[1A", 1, 2, 80);
+    try testing.expectEqual(@as(u16, 3), help.below_known);
+    try testing.expectEqual(@as(u16, 0), help.below[1]);
+    try testing.expectEqual(@as(u16, 6), help.below[2]);
+}
+
+test "the rows below the cursor re-wrap at the new width, the rest of the cursor's own line included" {
+    const anchor = Anchor.measure(kitty_box, 1, 2, 92);
+    try testing.expectEqual(@as(u16, 2), anchor.rowsBelow(92, true));
+    try testing.expectEqual(@as(u16, 3), anchor.rowsBelow(88, true));
+    try testing.expectEqual(@as(u16, 4), anchor.rowsBelow(40, true));
+    try testing.expectEqual(@as(u16, 2), anchor.rowsBelow(60, false));
+    const long = Anchor.measure("─" ** 50 ++ "\r\n❯ " ++ "x" ** 100 ++ "\r\n" ++ "─" ** 50, 1, 2, 120);
+    try testing.expectEqual(@as(u16, 1), long.rowsBelow(120, true));
+    try testing.expectEqual(@as(u16, 2), long.rowsBelow(60, true));
+    const further = Anchor.measure("─" ** 50 ++ "\r\n❯ " ++ "x" ** 100 ++ "\r\n" ++ "─" ** 50, 1, 80, 120);
+    try testing.expectEqual(@as(u16, 1), further.rowsBelow(60, true));
+}
+
+test "a cursor on its own row climbs as drawn, one pushed 1 to k rows lower climbs to the top counted from the screen's last row" {
+    var anchor = Anchor.measure(kitty_box, 1, 2, 92);
+    try testing.expectEqual(@as(u16, 0), anchor.lowering(88, true, 23, 20));
+    try testing.expectEqual(@as(u16, 0), anchor.lowering(88, true, 23, 12));
+    try testing.expectEqual(@as(u16, 2), anchor.climb(88, true));
+    var k: u16 = 1;
+    while (k <= 3) : (k += 1) {
+        const row = 20 + k;
+        anchor.lowered = anchor.lowering(88, true, 23, row);
+        try testing.expectEqual(k, anchor.lowered);
+        try testing.expectEqual(@as(u16, 18), row - anchor.climb(88, true));
+    }
+}
+
+test "a report outside the screen lowers nothing" {
+    const anchor = Anchor.measure(kitty_box, 1, 2, 92);
+    try testing.expectEqual(@as(u16, 0), anchor.lowering(88, true, 23, 0));
+    try testing.expectEqual(@as(u16, 0), anchor.lowering(88, true, 23, 24));
+}
+
+test "a frame with nothing below its cursor is never lowered" {
+    const dialog = Anchor.atEnd("╭" ++ "─" ** 62 ++ "╮\n│" ++ " " ** 62 ++ "│\n╰" ++ "─" ** 62 ++ "╯", 80);
+    try testing.expectEqual(@as(u16, 0), dialog.rowsBelow(40, true));
+    try testing.expectEqual(@as(u16, 0), dialog.lowering(40, true, 23, 23));
 }

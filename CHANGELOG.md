@@ -251,6 +251,17 @@ status, compatibility boundaries, and entry points are defined by
   now records a no-op handler as the saved SIGIO disposition, under the same
   condition that already keeps SIGPIPE ignored.
 
+- **In kitty, narrowing or shortening the window no longer leaves the old
+  input box's top rule and prompt above the new one (#953).** When the lines
+  below the cursor overflowed into the scrollback during a re-wrap, kitty
+  0.51.1 left the cursor that many rows below its line, and the redraw
+  climbed from there. In kitty the TUI now asks where the cursor is after a
+  resize, waits up to 200 ms for the answer, and climbs the extra rows when
+  the box ends on the screen's last row. The answer never reaches the input
+  box, keys typed meanwhile are kept, and other terminals are not asked. A
+  drag that narrows and widens again while the TUI is stopped can still
+  leave the old rows.
+
 - **Dragging the terminal window's edge back and forth no longer stacks
   rules above the input box (#950).** In Terminal.app and tmux, every redraw
   that came two or more columns after the last one raised the box two rows;

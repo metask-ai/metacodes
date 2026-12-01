@@ -124,6 +124,56 @@ def test_T50_dragging_two_columns_per_redraw_leaves_the_box_where_it_was(bin_pat
     a.assert_cursor_on_content("")
 
 
+_KITTY = {"KITTY_WINDOW_ID": "1", "TERM": "xterm-256color", "TMUX": None, "STY": None, "ZELLIJ": None}
+_CURSOR_QUERY = b"\x1b[6n"
+
+
+def _kitty_resize(bin_path, answer, env=None):
+    from tty_driver import READY, case_tmpdir
+    resizes = []
+    events = [READY, "type:abc", "resize-now:24x90"]
+    if answer is not None:
+        events += ["waitbytes:\\x1b[6n:5", "raw:def" + answer]
+    else:
+        events += ["strictsleep:0.05", "raw:def"]
+    events += ["sleep:1.2"]
+    raw = run(bin_path, events, term_size=(24, 100), env=env or _KITTY, resizes=resizes,
+              cwd=case_tmpdir("cc-tty-kitty-"))
+    return raw, TTYAssert(raw, resizes=resizes)
+
+
+def test_T51_kitty_is_asked_where_the_cursor_is_and_the_answer_is_not_typed(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("ConPTY 没有 SIGWINCH")
+    raw, a = _kitty_resize(bin_path, "\\x1b[1;1R")
+    if raw.count(_CURSOR_QUERY) != 1:
+        a._fail(f"改一次宽度应问一次光标位置，实际 {raw.count(_CURSOR_QUERY)} 次")
+    a.assert_single_box()
+    a.assert_input_echo("abcdef")
+    a.assert_cursor_on_content("abcdef")
+
+
+def test_T52_kitty_that_does_not_answer_gets_its_box_back_after_the_wait(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("ConPTY 没有 SIGWINCH")
+    raw, a = _kitty_resize(bin_path, None)
+    if _CURSOR_QUERY not in raw:
+        a._fail("kitty 里改宽度后应问光标位置")
+    a.assert_single_box()
+    a.assert_input_echo("abcdef")
+    a.assert_cursor_on_content("abcdef")
+
+
+def test_T53_a_terminal_that_keeps_the_cursor_on_its_line_is_not_asked(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("ConPTY 没有 SIGWINCH")
+    raw, a = _kitty_resize(bin_path, None, env={**_KITTY, "KITTY_WINDOW_ID": None})
+    if _CURSOR_QUERY in raw:
+        a._fail("不是 kitty 的终端改宽度后不应问光标位置")
+    a.assert_single_box()
+    a.assert_input_echo("abcdef")
+
+
 def test_T44_narrowing_a_clipping_terminal_keeps_the_lines_above_the_box(bin_path):
     # xterm(XTERM_VERSION)变窄时只裁剪,横线仍是一行:按重排算行数会多爬一行,
     # 每次 resize 吃掉框上方一行对话。

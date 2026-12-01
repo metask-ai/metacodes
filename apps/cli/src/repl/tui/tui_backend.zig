@@ -709,6 +709,7 @@ pub const TuiBackend = struct {
         while (!self.input_stop.load(.acquire)) {
             _ = input.reconcileAfterResume(fd);
             _ = input.adoptLateKeyboardAnswer(fd);
+            _ = self.region.takeCursorReportTimeout();
             // ESC 待决时用短超时(40ms)→ 孤立 ESC 快速兑现为中断;否则常规 100ms tick。
             const timeout_ms: i32 = if (parser.pendingEsc()) 40 else self.region.resizeWaitMs(100);
             const rc: i32 = switch (resize_wake.wait(fd, timeout_ms)) {
@@ -771,6 +772,7 @@ pub const TuiBackend = struct {
     }
 
     fn routeKey(self: *TuiBackend, snap: InputCtx.Snapshot, key: input.Key, from_paste: bool, ed: *input.LineEditor, paste: *?ReplyPaste) void {
+        if (key == .cursor_position and self.region.takeCursorReport(key.cursor_position.row)) return;
         if (paste.*) |*open| {
             if (key != .paste_end) {
                 if (input.pastedByte(key)) |byte| open.add(byte);
