@@ -72,8 +72,8 @@ default sample. The catalog is `bench/harbor/suites/__init__.py`.
 
 Each task runs 1–5 times; concurrency has no upper limit (GAIA2 caps it at
 2 and ALFWorld at 10). The page starts at 4 runs
-per task; concurrency is the profile's (10 for a new profile, capped by the
-chosen suite) and is set only on the profile page. The CLI's `bench run`
+per task; concurrency is the workbench's one setting (10 until changed,
+capped by the chosen suite), shared by every profile. The CLI's `bench run`
 defaults to 1 and 1. Task ids must belong to the chosen
 suite, and the worker passes each as an exact Harbor `-i` pattern.
 
@@ -234,7 +234,7 @@ The trial queue hook the metacodes agent installs in Harbor
 1. **排队**: the trial waits. Slots go to the trials in the order Harbor
    submitted them, oldest first.
 2. **准备**: once the trial is among the next wave (as many waiting trials
-   as the profile's concurrency), the hook does for its task what
+   as the run's concurrency), the hook does for its task what
    `bench pull` does, on the machine Harbor runs on: every image the task
    names (its `docker_image`, a separate verifier's image and the images of
    its compose sidecars) is checked with `docker image inspect` and pulled
@@ -1884,44 +1884,47 @@ retries to their source submission when the recorded history identifies it.
 
 The queued datasets start in queue order, each as an ordinary workbench run
 (one Harbor job) whose record names the profile, and run side by side while
-the profile's concurrency has room (below). The durable state is
+the workbench's concurrency has room (below). The durable state is
 `<jobs-dir>/.bench-profiles/<id>.json`; the service's scheduler only advances
 what that file says, so a restarted service resumes a queue where it stopped.
-With several profiles queued, the one whose oldest waiting dataset was queued
-first runs until its queue is empty; the others wait. A single launch (`POST /api/runs`,
+Every queued profile runs at once. A single launch (`POST /api/runs`,
 `metacodes bench run`) runs at once on the profile of the configured bundle
 and its `features` (`bench run --features a,b`; the run gates when none are
 given, `--features ""` for none), and is refused while
-a queue or another run owns the executor. Stopping a profile cancels its running datasets and skips the rest
+any profile's queue or another run is active. Stopping a profile cancels its running datasets and skips the rest
 of its queue. A dataset whose SSH executor does not answer when it is due
 (the SSH connection fails or times out; a refused login does not count)
 stays pending, with the reason in its `waiting` field, and is retried until the executor
-answers. After 30 minutes it fails, and the queue moves on.
+answers; the later datasets of its profile wait with it. After 30 minutes it fails, and the queue moves on.
 
-A profile's concurrency is set on its page (并发数; `POST /api/profile/concurrency`
-with `id` and `concurrency`, any positive integer), running or not; `POST
-/api/profiles/run` does not take one. A suite's `max_concurrency`, when set,
-caps it for that suite. The value is shared by the profile's running
-datasets: the trials they run at once add up to at most the profile's
-concurrency. Taken in the order they started, then the waiting ones in
-queue order, each dataset gets what is still free, capped by its suite and
-by its own trials (tasks × attempts), so a profile at 100 runs four
-datasets of 20 trials each at once, while a dataset of 356 trials takes all
-100 and the next waits until it ends. A dataset starts only while at least
-1 is free; when one ends, what it held goes first to the datasets still
-running (a Harbor run grows within about a second), then to the waiting
-ones. Lowering the value takes it back from the datasets that started last,
-each keeping at least 1. Manual and automatic reruns queue like any other
-dataset. While a dataset waits, its row shows the most it could get. An older profile without a saved value uses its latest
-dataset's concurrency. A CLI `bench run` uses its own concurrency for that
-launch only. Saving also updates the active Harbor runs. Lowering it lets the trials already running finish;
+Concurrency is one workbench setting, shared by every profile (全局并发数
+on the Profiles page and on each profile page; `POST /api/concurrency` with
+`concurrency`, any positive integer, and `auto`). It is stored in
+`<jobs-dir>/.bench-concurrency` (`10` until set; a value saved on a profile
+by an earlier version is ignored), and `GET /api/jobs` and `GET
+/api/profile` return it as `concurrency_setting`. `POST /api/profiles/run`
+does not take one. The trials of all running datasets, across profiles, add
+up to at most this value. Each running dataset gets 1, then the waiting
+datasets get 1 each while the value has room, taken one per profile in turn
+(profiles in the order their oldest waiting dataset was queued, each
+profile's datasets in queue order). What is left goes round the running and
+starting datasets one at a time, each capped by its suite's
+`max_concurrency` and its own trials (tasks × attempts). So at 10, a
+profile running one dataset of 60 trials holds all 10; when a second
+profile queues a dataset, the first drops to 5 and the second starts at 5.
+A dataset starts only while at least 1 is free; a WorkBuddy run, and a run
+that is stopping, keeps what it holds and the others share the rest. When a
+dataset ends, what it held goes round the others (a Harbor run grows within
+about a second). Manual and automatic reruns queue like any other dataset. A
+CLI `bench run` uses its own concurrency for that launch until the setting
+is saved. Saving also updates the active Harbor runs. Lowering it lets the trials already running finish;
 raising it starts more within about a second. The workbench writes the value
 to `<jobs>/.bench-runs/<run>.concurrency`; on an SSH executor the worker sends
 it over the run's control channel and the node writes it beside the run's
 spec. Harbor reads that file (named by `METACODES_BENCH_CONCURRENCY_FILE`)
 through `bench/harbor/live_concurrency.py`, which the metacodes agent
 installs in Harbor's trial queue in place of its fixed `-n` semaphore. A
-WorkBuddy run keeps the concurrency it started with. The profile page confirms
+WorkBuddy run keeps the concurrency it started with. The page confirms
 that the new value was saved and shows the concurrency WorkBuddy is still using.
 If an active run cannot be updated, the page reports the failure and the
 saved value still applies to the queue.
@@ -1943,9 +1946,9 @@ the number of trials running, or 1 at the start of a run. A host without
 `[并发] 自动并发 a → b`. The current value goes to `<file>.live`, and the
 node's heartbeats carry it (`concurrency`). The run page shows it as
 `并发 自动 n（上限 m，CPU x% 内存 y%）`. WorkBuddy runs keep a fixed
-concurrency. Profile responses include each item's effective `auto_concurrency`,
-using the same dataset rule as launch, so WorkBuddy rows show fixed concurrency
-even when the profile enables auto. Profiles and their jobs also expose
+concurrency. A started item records the `concurrency` and `auto_concurrency`
+its run has, using the same dataset rule as launch, so WorkBuddy rows show
+fixed concurrency even when auto is on; a waiting item shows none. Profiles and their jobs also expose
 `profile_version_label`: `v0.14.0` for metacodes, or a complete harness label
 such as `Claude Code 2.1.187`. The viewer displays this field directly.
 A node from before this change reads the control line as a
@@ -2372,7 +2375,7 @@ and the private service receipt.
   reasons, token/cache usage, estimated cost, phase durations, verifier test
   failures, complete trajectories, and CSV export.
 
-Only one workbench launch runs at a time. Failed launches have their own
+A single launch runs only while no other run or profile queue is active; the datasets of queued profiles run side by side. Failed launches have their own
 durable receipt even when Harbor could not create a job. A stale worker is
 shown as interrupted. Closing the browser or CLI does not stop the worker.
 Jobs refresh every ten seconds while active; per-trial trajectories become
