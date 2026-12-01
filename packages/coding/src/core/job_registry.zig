@@ -487,8 +487,8 @@ pub const JobRegistry = struct {
 
         // 走可移植 platform/process.spawnToFiles(POSIX fork+dup2 / Windows CreateProcessW NO_WINDOW
         // + _get_osfhandle 把落盘 fd 转 HANDLE)。可移植 shell(复刻 codex):POSIX /bin/sh -c;
-        // Windows 原生 PowerShell/cmd,零 git-bash。wrapCommand:PowerShell 前置 UTF-8 输出编码。
-        const shell = shell_mod.detectDefault();
+        // Windows Git Bash 优先,否则原生 PowerShell/cmd。wrapCommand:PowerShell 前置 UTF-8 输出编码。
+        const shell = shell_mod.detectBashTool();
         const cmd_z = try shell_mod.wrapCommand(self.allocator, shell, command);
         defer self.allocator.free(cmd_z);
         var argv: [6]?[*:0]const u8 = undefined;
@@ -1059,9 +1059,9 @@ pub const JobRegistry = struct {
 /// cleanup error must never turn into a failed Bash result.
 fn unlinkSpool(entry: *JobEntry) void {
     if (entry.spool_released) return;
-    entry.spool_released = true;
-    unlinkPath(entry.stdout_path);
-    unlinkPath(entry.stderr_path);
+    const stdout_removed = removePath(entry.stdout_path);
+    const stderr_removed = removePath(entry.stderr_path);
+    entry.spool_released = stdout_removed and stderr_removed;
 }
 
 fn endedKind(entry: *const JobEntry) JobEventKind {
@@ -1131,11 +1131,16 @@ pub fn looksLikeInteractivePrompt(tail: []const u8) bool {
 }
 
 fn unlinkPath(path: []const u8) void {
+    _ = removePath(path);
+}
+
+fn removePath(path: []const u8) bool {
     var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len >= buf.len) return;
+    if (path.len >= buf.len) return false;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
-    pfs.unlinkPath(@ptrCast(&buf)) catch {};
+    pfs.unlinkPath(@ptrCast(&buf)) catch |err| return err == error.NotFound;
+    return true;
 }
 
 fn createFile(path: []const u8) ?pfs.Fd {
@@ -1143,7 +1148,7 @@ fn createFile(path: []const u8) ?pfs.Fd {
     if (path.len >= buf.len) return null;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
-    const fd = pfs.open(@ptrCast(&buf), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    const fd = pfs.createSpoolFile(@ptrCast(&buf));
     if (fd < 0) return null;
     return fd;
 }
@@ -1332,6 +1337,34 @@ test "a completed synchronous job's spool is released" {
     try std.testing.expect(!spoolExists(j.stderr_path));
     // Idempotent: a second release (error path plus defer) must not fail.
     r.releaseSpool(j.idSlice());
+}
+
+test "Windows can release a spool with a live writer and retry a blocked delete" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+    const job = try r.spawnSynchronous("echo spooled", null);
+    try waitUntilExited(&r, job.idSlice());
+
+    // A writer like the inherited stdout handle permits deletion. An ordinary
+    // reader holding stderr denies it until that reader closes.
+    const err_path = try a.dupeZ(u8, job.stderr_path);
+    defer a.free(err_path);
+    {
+        const writer = createFile(job.stdout_path) orelse return error.OpenFailed;
+        defer pfs.close(writer);
+        const reader = pfs.open(err_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+        if (reader < 0) return error.OpenFailed;
+        defer pfs.close(reader);
+        r.releaseSpool(job.idSlice());
+        try std.testing.expect(!spoolExists(job.stdout_path));
+        try std.testing.expect(spoolExists(job.stderr_path));
+        try std.testing.expect(!r.get(job.idSlice()).?.spool_released);
+    }
+    r.releaseSpool(job.idSlice());
+    try std.testing.expect(!spoolExists(job.stderr_path));
+    try std.testing.expect(r.get(job.idSlice()).?.spool_released);
 }
 
 test "a running synchronous job keeps its spool" {

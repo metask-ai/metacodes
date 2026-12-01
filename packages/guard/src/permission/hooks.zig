@@ -851,7 +851,7 @@ fn utf8Prefix(text: []const u8, cap: usize) []const u8 {
 /// exit 2 → block;exit 0 → 看 stdout decision;其它 → proceed(非阻塞错误)。
 /// stdout JSON 可含 updatedInput(改写工具输入)/ additionalContext(注入模型的补充上下文)。
 fn runOneHookFull(alloc: std.mem.Allocator, cmd: []const u8, stdin_json: []const u8, timeout_ms: i64, abort: ?*const AbortSignal, capture_reason: bool) OneHookResult {
-    // 可移植 shell(与 Bash 工具同款 core/shell 检测:POSIX sh -c / Windows PowerShell/cmd)。
+    // 可移植 shell(core/shell 的系统 shell:POSIX sh -c / Windows PowerShell/cmd)。
     // 硬编码 /bin/sh 在 Windows 无此文件 → 所有 hook 静默 fail-open(实测 openai P0.2 红)。
     const sys_shell = shell_mod.detectDefault();
     const cmd_z = shell_mod.wrapCommand(alloc, sys_shell, cmd) catch return .{};
@@ -1009,7 +1009,6 @@ test "parse: no hooks → empty set" {
 }
 
 test "runPreToolUse: exit 2 blocks" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX 专属测试脚手架(spawn 命令/shell hook/系统文件/Seatbelt)
     const alloc = testing.allocator;
     // 一个 matcher=Bash 的 hook,命令 exit 2 → block
     const cmds = [_][]const u8{"exit 2"};
@@ -1029,9 +1028,17 @@ test "runPreToolUse: exit 0 proceeds" {
 }
 
 test "runPreToolUse: stdout decision=block blocks even on exit 0" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX 专属测试脚手架(spawn 命令/shell hook/系统文件/Seatbelt)
     const alloc = testing.allocator;
-    const cmds = [_][]const u8{"echo '{\"decision\":\"block\"}'; exit 0"};
+    const windows = @import("builtin").os.tag == .windows;
+    if (windows) process.test_refuse_job_assignment = true;
+    defer if (windows) {
+        process.test_refuse_job_assignment = false;
+    };
+    const cmds = [_][]const u8{switch (shell_mod.detectDefault().kind) {
+        .powershell => "@{decision='block'} | ConvertTo-Json -Compress",
+        .cmd => return error.SkipZigTest,
+        else => "echo '{\"decision\":\"block\"}'; exit 0",
+    }};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     try testing.expect(runPreToolUse(&set, alloc, "Bash", "{}") == .block);

@@ -886,7 +886,7 @@ test "protected path forces ask even with allow rule" {
 
 test "bash readonly auto-allow in default mode" {
     const ctx = Context{ .mode = .default };
-    // Windows 跑 PowerShell/cmd,POSIX 只读判定不适用 → 一律按模式兜底(ask)。
+    // PowerShell/cmd 下 POSIX 只读判定不适用 → 一律按模式兜底(ask)。
     const readonly: Decision = if (bash_readonly.hostDialect() == .posix_sh) .allow else .ask;
     // ls / cat / git status → allow(免询问)
     try std.testing.expectEqual(readonly, check(&ctx, "Bash", "{\"command\":\"ls -la\"}"));

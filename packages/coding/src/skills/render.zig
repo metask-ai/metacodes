@@ -491,7 +491,7 @@ fn runInjection(allocator: std.mem.Allocator, cmd: []const u8, opts: RenderOptio
         break :blk cmd;
     };
 
-    // 可移植 shell(与 Bash 工具同款 core/shell 检测:POSIX sh -c / Windows PowerShell/cmd)。
+    // 可移植 shell(core/shell 的系统 shell:POSIX sh -c / Windows PowerShell/cmd)。
     // eff_cmd 已含 sandbox-exec 包裹层,或原样。
     const sys_shell = shell_mod.detectDefault();
     const cmd_z = try shell_mod.wrapCommand(allocator, sys_shell, eff_cmd);

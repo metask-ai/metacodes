@@ -48,7 +48,6 @@ const cognitive_mode = @import("cognitive_mode.zig");
 const delivery_cadence = @import("delivery_cadence.zig");
 const verification_progress = @import("verification_progress.zig");
 const tool_exec = @import("tool_exec.zig");
-const shell_mod = @import("metacodes-guard").core.shell;
 const common = @import("metacodes-guard").tools.common;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 
@@ -292,7 +291,8 @@ const Captured = struct { output: []u8, exit_code: i32 };
 
 const RunError = error{ Aborted, OutOfMemory };
 
-/// Run `command` through the platform shell in `cwd`. Timeouts and spawn
+/// Run `command` through the Bash tool's shell in `cwd`, the shell the model
+/// reruns a failed check in. Timeouts and spawn
 /// failures are values (the host got no verdict); an abort is an error the
 /// caller must honour.
 fn capture(
@@ -302,12 +302,7 @@ fn capture(
     abort: ?*const AbortSignal,
     timeout_ms: u64,
 ) RunError!union(enum) { done: Captured, unavailable: Unavailable } {
-    const sys_shell = shell_mod.detectDefault();
-    const cmd_z = try shell_mod.wrapCommand(allocator, sys_shell, command);
-    defer allocator.free(cmd_z);
-    var argv: [6]?[*:0]const u8 = undefined;
-    shell_mod.deriveExecArgs(sys_shell, cmd_z.ptr, &argv);
-    const out = common.spawnCaptureWithStderrTimed(argv[0..], allocator, abort, timeout_ms, null, MAX_CHECK_OUTPUT_BYTES, cwd) catch |err| switch (err) {
+    const out = common.captureBashCommand(command, allocator, abort, timeout_ms, null, MAX_CHECK_OUTPUT_BYTES, cwd) catch |err| switch (err) {
         error.Aborted => return error.Aborted,
         error.OutOfMemory => return error.OutOfMemory,
         error.Timeout => return .{ .unavailable = .timed_out },

@@ -188,29 +188,43 @@ fn windowsOflag(flags: WindowsO) c_int {
 /// 的句柄挡;`renameReplace` 的 POSIX 语义改名也能在读者打开期间替换文件(读者继续读旧内容)。
 pub fn openReadShared(path: [*:0]const u8) c_int {
     if (is_windows) {
-        const win = std.os.windows;
-        var wbuf: [win.PATH_MAX_WIDE + 1]u16 = undefined;
-        const wide = toWide(std.mem.span(path), &wbuf) catch return -1;
         const GENERIC_READ: u32 = 0x8000_0000;
-        const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-        const handle = CreateFileW(wide.ptr, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
-        if (handle == win.INVALID_HANDLE_VALUE) {
-            // CreateFileW 不写 CRT errno:按本次 Win32 错误补上,调用方(isWindowsTransientFileError、
-            // lastErrnoIs)读到的不能是上一次调用的残留值。
-            setErrno(switch (GetLastError()) {
-                2, 3 => .NOENT,
-                5, 32, 33 => .ACCES,
-                else => .IO,
-            });
-            return -1;
-        }
-        // fd 接管句柄:之后由 close(fd) 一并关闭。
-        const fd = _open_osfhandle(@bitCast(@intFromPtr(handle)), _O_RDONLY | _O_BINARY);
-        if (fd < 0) win.CloseHandle(handle);
-        return fd;
-    } else {
-        return std.c.open(path, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+        return openSharedWindows(path, GENERIC_READ, OPEN_EXISTING, _O_RDONLY);
     }
+    return open(path, .{ .ACCMODE = .RDONLY }, 0);
+}
+
+/// Create or truncate a private spool. Inherited writer handles must allow
+/// Windows to delete the file as soon as its output has been released.
+pub fn createSpoolFile(path: [*:0]const u8) c_int {
+    if (is_windows) {
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const CREATE_ALWAYS: u32 = 2;
+        return openSharedWindows(path, GENERIC_WRITE, CREATE_ALWAYS, _O_WRONLY);
+    }
+    return open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+}
+
+fn openSharedWindows(path: [*:0]const u8, access: u32, disposition: u32, crt_flags: c_int) c_int {
+    const win = std.os.windows;
+    var wbuf: [win.PATH_MAX_WIDE + 1]u16 = undefined;
+    const wide = toWide(std.mem.span(path), &wbuf) catch return -1;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const handle = CreateFileW(wide.ptr, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null, disposition, FILE_ATTRIBUTE_NORMAL, null);
+    if (handle == win.INVALID_HANDLE_VALUE) {
+        // CreateFileW 不写 CRT errno:按本次 Win32 错误补上,调用方(isWindowsTransientFileError、
+        // lastErrnoIs)读到的不能是上一次调用的残留值。
+        setErrno(switch (GetLastError()) {
+            2, 3 => .NOENT,
+            5, 32, 33 => .ACCES,
+            else => .IO,
+        });
+        return -1;
+    }
+    // fd 接管句柄:之后由 close(fd) 一并关闭。
+    const fd = _open_osfhandle(@bitCast(@intFromPtr(handle)), crt_flags | _O_BINARY);
+    if (fd < 0) win.CloseHandle(handle);
+    return fd;
 }
 
 /// 打开文件，返回 fd（失败返 -1，errno 语义同各平台 CRT）。mode 为 CREAT 时的权限位。

@@ -16,8 +16,7 @@ const is_windows = builtin.os.tag == .windows;
 /// null 设备路径（丢弃写入的目标，如子进程 stderr 重定向）。
 pub const null_device: [*:0]const u8 = if (is_windows) "NUL" else "/dev/null";
 
-// shell 选择已移到 core/shell.zig(复刻 codex 三层策略:Windows 用系统自带 PowerShell/cmd,
-// 零 git-bash)。此前的 shell_path="sh" 依赖 git-bash,已退役。
+// shell 选择在 core/shell.zig(Windows 系统自带 PowerShell/cmd;Bash 工具装了 Git Bash 时用 Git Bash)。
 
 fn envNonEmpty(name: [*:0]const u8) ?[]const u8 {
     const v = std.c.getenv(name) orelse return null;
@@ -36,6 +35,7 @@ var temp_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var state_home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var codex_home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var launcher_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
+var git_bash_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 
 fn envNonEmptyW(name: [*:0]const u16, out: []u8) ?[]const u8 {
     var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
@@ -89,6 +89,13 @@ pub const launcher_env_name = "METACODES_LAUNCHER";
 pub fn launcherEnv() ?[]const u8 {
     if (is_windows) return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral(launcher_env_name), &launcher_utf8);
     return envNonEmpty(launcher_env_name);
+}
+
+pub const git_bash_env_name = "METACODES_GIT_BASH_PATH";
+
+pub fn gitBashEnv() ?[]const u8 {
+    if (!is_windows) return null;
+    return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral(git_bash_env_name), &git_bash_utf8);
 }
 
 /// 当前进程完整环境,`KEY=VALUE` UTF-8 串(arena 持有)。MCP stdio server 的子进程环境由此

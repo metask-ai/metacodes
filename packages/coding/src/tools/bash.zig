@@ -647,7 +647,7 @@ fn describeSpawnFailure(ctx: *const ToolContext, err: anyerror, cwd: ?[]const u8
     var code_buf: [32]u8 = undefined;
     const cause: []const u8 = if (failure) |f| f.describeCode(&code_buf) else "cause not reported";
     if (err == error.ChildExecFailed) {
-        common.setErrorDetail(ctx.error_detail, ctx.allocator, "the {s} shell could not be started ({s}); the command never ran. This is a host problem, not a problem with the command: a different command will fail the same way until the shell is available again.", .{ shell_mod.detectDefault().name(), cause });
+        common.setErrorDetail(ctx.error_detail, ctx.allocator, "the {s} shell could not be started ({s}); the command never ran. This is a host problem, not a problem with the command: a different command will fail the same way until the shell is available again.", .{ shell_mod.detectBashTool().name(), cause });
         return error.ChildExecFailed;
     }
     const dir = cwd orelse ".";
@@ -882,15 +882,10 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
         ) catch |e| return describeSpawnFailure(ctx, e, cwd_opt);
     }
 
-    // 可移植 shell(复刻 codex):POSIX /bin/sh -c;Windows 原生 PowerShell/cmd,零 git-bash。
+    // 可移植 shell(复刻 codex):POSIX /bin/sh -c;Windows Git Bash 优先,否则原生 PowerShell/cmd。
     // wrapCommand:PowerShell 前置 UTF-8 输出编码(否则非 ASCII 输出乱码/stringify 失败)。
-    const shell = shell_mod.detectDefault();
-    const cmd_z = try shell_mod.wrapCommand(allocator, shell, command);
-    defer allocator.free(cmd_z);
-    var argv: [6]?[*:0]const u8 = undefined;
-    shell_mod.deriveExecArgs(shell, cmd_z.ptr, &argv);
     const cwd_opt: ?[]const u8 = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else null;
-    const out = common.spawnCaptureWithStderrTimed(argv[0..], allocator, ctx.abort, timeout_ms, ctx.spawn_tick_fn, common.MAX_SPAWN_CAPTURE_BYTES, cwd_opt) catch |e| return describeSpawnFailure(ctx, e, cwd_opt);
+    const out = common.captureBashCommand(command, allocator, ctx.abort, timeout_ms, ctx.spawn_tick_fn, common.MAX_SPAWN_CAPTURE_BYTES, cwd_opt) catch |e| return describeSpawnFailure(ctx, e, cwd_opt);
     defer allocator.free(out.stdout);
     defer allocator.free(out.stderr);
 
