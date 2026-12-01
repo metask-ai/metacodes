@@ -1515,7 +1515,7 @@ class SshRunTest(SetupFixture):
             "created_at": "2026-11-27T00:00:00+00:00", "started_at": "2026-11-27T00:00:00+00:00",
             "finished_at": None, "metacodes": {"label": "0.12.0", "digest": "dead", "bundle": self.cfg().get("bundle") or ""},
             "features": [], "cancel_requested": False, "url": "/#/profile/" + profile_id,
-            "concurrency": 1, "next_item_index": 2,
+            "next_item_index": 2,
             "items": [
                 {"index": 0, "suite": "terminal-bench-2.1", "tasks": ["fix-git"], "model": "tokenjoy/test-model",
                  "attempts": 1, "executor": "relay-4090", "status": "running", "run": name,
@@ -1527,6 +1527,7 @@ class SshRunTest(SetupFixture):
                  "started_at": None, "finished_at": None, "submission": submission_id},
             ],
         })
+        live_concurrency.write(profiles.concurrency_path, 1)
         stale = time.time() - 120
         os.utime(record_path, (stale, stale))
 

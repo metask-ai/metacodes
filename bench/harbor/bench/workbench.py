@@ -652,6 +652,7 @@ class Workbench:
             shown = jobs
         storage = self.library.storage()
         return {"jobs": shown, "job_total": len(jobs), "scope": scope, "profiles": profiles, "runs": runs,
+                "concurrency_setting": self.concurrency_setting(),
                 "summary": data.merge_summaries(j["summary"] for j in shown),
                 "pricing": {"schedule": schedule, "label": prices.SCHEDULE_LABELS[schedule],
                             "schedules": list(prices.SCHEDULES)},
@@ -920,6 +921,7 @@ class Workbench:
         shared = {item.get("submission") for other in records if other["id"] != record["id"]
                   for item in other.get("items") or []}
         value["batches"] = sorted(shared & {item.get("submission") for item in value["items"]} - {None})
+        value["concurrency_setting"] = self.concurrency_setting()
         return value
 
     def run(self, name, *, worker_log=False) -> Optional[Dict[str, Any]]:
@@ -1027,10 +1029,16 @@ class Workbench:
         tasks = self._unfinished_tasks(item) if action == "resume" else list(item.get("tasks") or [])
         return self.profiles.requeue_item(profile, index, tasks, resume=action == "resume")
 
-    def set_profile_concurrency(self, profile, concurrency, auto=False) -> Dict[str, Any]:
+    def concurrency_setting(self) -> Optional[Dict[str, Any]]:
+        if self.profiles is None:
+            return None
+        setting = self.profiles.concurrency()
+        return {"concurrency": setting.limit, "auto_concurrency": setting.auto}
+
+    def set_concurrency(self, concurrency, auto=False) -> Dict[str, Any]:
         if not self.manager:
             raise ValueError(READ_ONLY)
-        return self.profiles.set_concurrency(profile, concurrency, auto)
+        return self.profiles.set_concurrency(concurrency, auto)
 
     def set_profile_auto_rerun(self, profile, enabled) -> Dict[str, Any]:
         if not self.manager:
