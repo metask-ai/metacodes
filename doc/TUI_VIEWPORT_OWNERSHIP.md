@@ -152,6 +152,38 @@ drag, while the rules still fit on one row, instead of a poll period later.
 A single jump of two columns or more still raises the region once. A resize
 that keeps the width redraws at once.
 
+**8. kitty can leave the cursor below its line.** kitty 0.51.1 re-wraps the
+screen from the top and, when the rows after the cursor overflow into the
+scrollback, leaves the cursor that many rows lower than its line, on the
+bottom rule or the footer (#953: `kitty/resize.c` records the cursor's row
+and does not move it when the screen scrolls). A climb from there stops
+inside the old box and leaves its top rule and prompt above the new one. So
+the anchor also keeps the widths of the rows below the cursor, and in kitty
+(`term.reflowLowersCursorFromEnv`: the startup probe's XTVERSION answer, or
+`TERM=xterm-kitty` or `KITTY_WINDOW_ID` when the probe did not answer; never
+inside tmux, GNU screen or zellij) the first frame that sees a new size
+(`renderFrameInner`, `paintLocked` or `followResize`, from whichever thread)
+asks for the cursor position (`ESC[6n`) instead of erasing, and the region's
+frames wait until the answer arrives or `cursor_report_wait_ms` (200 ms)
+passes; the erase that follows a width change is `eraseForResize`. If the
+answer leaves fewer rows below the cursor than the region has below it at
+the new width, the region ends on the screen's last row, and the climb adds
+the difference (`Anchor.lowering`). Only the answer to the last question
+counts. Questions still unanswered when the wait runs out stay owed until
+`cursor_report_lost_ms` (2 s) after the last of them was asked: a report in
+that time is taken for a late answer and dropped, and a resize in that time
+does not ask again but climbs as before, because its answer could not be
+told from a late one. After that the questions are given up and the next
+report passes on to copy selection. A write through `emitTerminal` while
+text waits for its frame, and a frame that carries text of its own, do not
+wait: they write the text first and climb as before. A terminal that keeps
+the cursor on its line is not asked: tmux, for one, deletes the rows below
+the cursor when its window gets shorter, and the same arithmetic would climb
+into the rows above the region.
+A cursor that kitty moved down and a later widening then lifted off the
+bottom (two re-wraps before the program could answer, as when it is stopped)
+is not detected.
+
 ### Forbidden
 
 | Operation | Why |
@@ -214,7 +246,7 @@ A change under `apps/cli/src/repl/` that writes to the terminal:
    and does a draw that follows snapshot it?
 6. If it can run after a resize, does it call `observeResize` before relying
    on the cursor position, and does a draw it makes wait while a resize
-   settles?
+   settles and while a cursor report is due (invariant 8)?
 7. If it writes the terminal directly, is it outside the region's lifetime
    (alternate screen, before the first read, between reads, inside an
    exclusive overlay, mode or title sequences), and is its function listed in
@@ -256,6 +288,15 @@ Behaviour tests:
 - `apps/cli/tests/component/resize_settle_test.zig` (vterm): a drag that
   narrows two columns between frames, at the input box and during a
   streaming reply.
+- `apps/cli/tests/component/kitty_cursor_test.zig` (vterm re-wrapping as
+  kitty does, `resizeLikeKitty`): a narrowing and a shortening that push the
+  box's rows into the scrollback, keys typed while the answer is on its way,
+  no answer, a question given up after 2 s, a resize while a question is
+  overdue, an answer that comes after the wait, a stale answer, a terminal
+  that is not asked, a narrowing
+  during a streaming reply, a generation frame painted before the watcher
+  handles the wake, and a write through `emitTerminal` while text waits for
+  its frame.
 - `tests/tty/cases/` (the real binary on a virtual screen):
   `test_shrink_jitter.py`, `test_wrap_resize.py` (T50: a drag), `test_screen_resize.py`,
   `test_redraw_coalesce.py` (a drag during a burst),

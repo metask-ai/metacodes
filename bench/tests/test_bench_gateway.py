@@ -19,7 +19,7 @@ from bench.harbor import command, gateway
 from bench.harbor.bench import executors, monitor, monitor_probe, setup, task_files
 from bench.harbor.bench.executors import SshExecutor
 from bench.harbor.profiling import GATEWAY_CA, TRUST_BUNDLE
-from scripts.eval.tests.posix_only import requires_posix_exec
+from scripts.eval.tests.posix_only import requires_posix_exec, requires_posix_mode_bits
 
 CA = "-----BEGIN CERTIFICATE-----\nZ2F0ZXdheQ==\n-----END CERTIFICATE-----\n"
 ROUTE = {"ca": CA, "bundle": "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n" + CA,
@@ -27,6 +27,30 @@ ROUTE = {"ca": CA, "bundle": "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CE
 
 
 class GatewayScriptTest(unittest.TestCase):
+    def test_image_layers_are_cached_by_digest_whichever_cdn_or_signature_served_them(self):
+        digest = "ab" * 32
+        key = f"https://registry-blobs/sha256/{digest}.metacodes-store-id"
+        for url in (f"https://production.cloudfront.docker.com/registry-v2/docker/registry/v2/blobs/sha256/ab/{digest}/data"
+                    "?Expires=1&Signature=x",
+                    f"https://production.cloudflare.docker.com/registry-v2/docker/registry/v2/blobs/sha256/ab/{digest}/data?verify=1",
+                    f"https://docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com/registry-v2/docker/"
+                    f"registry/v2/blobs/sha256/ab/{digest}/data?X-Amz-Signature=y",
+                    f"https://pkg-containers.githubusercontent.com/ghcr1/blobs/sha256:{digest}?se=1&sig=2",
+                    f"https://cdn01.quay.io/quayio-production-s3/sha256/ab/{digest}?signature=z"):
+            self.assertEqual(gateway.store_id(url), key, url)
+        for url in (f"https://registry-1.docker.io/v2/library/python/blobs/sha256:{digest}",
+                    f"https://someone.attacker-account.r2.cloudflarestorage.com/bucket/sha256/ab/{digest}/data?X-Amz-Signature=y",
+                    f"https://docker-images-prod.other.r2.cloudflarestorage.com/registry-v2/blobs/sha256/ab/{digest}/data",
+                    "https://production.cloudfront.docker.com/registry-v2/docker/registry/v2/repositories/x",
+                    f"https://pkg-containers.githubusercontent.com/ghcr1/blobs/sha256:{digest[:-2]}?sig=2"):
+            self.assertIsNone(gateway.store_id(url), url)
+        conf = gateway.squid_conf(Path("/s"), Path("/c"), 1024, 3128, 3130).splitlines()
+        self.assertIn("store_id_access allow registry_blobs", conf)
+        self.assertLess(conf.index("store_id_access allow registry_blobs"), conf.index("store_id_access deny all"))
+        for domain in ("registry-1.docker.io", "production.cloudfront.docker.com", "ghcr.io",
+                       "pkg-containers.githubusercontent.com"):
+            self.assertIn(domain, gateway.unique_domains([]))
+
     def test_signed_cdn_urls_share_one_cache_key_and_other_urls_keep_their_own(self):
         first = "https://release-assets.githubusercontent.com/github-production-release-asset/1/abc?sig=1&se=2"
         second = "https://release-assets.githubusercontent.com/github-production-release-asset/1/abc?sig=9&se=8"
@@ -58,7 +82,7 @@ class GatewayScriptTest(unittest.TestCase):
         self.assertEqual(again["files.pythonhosted.org"], {"requests": 3, "hits": 2, "misses": 1, "tunnels": 0,
                                                            "errors": 0, "bytes_cached": 1010, "bytes_fetched": 1000,
                                                            "from_siblings": 0, "from_parent": 0, "from_local_caches": 0,
-                                                           "for_peers": 0})
+                                                           "for_peers": 0, "for_sandboxes": 0})
         self.assertEqual((again["deb.debian.org"]["hits"], again["example.com"]["tunnels"], again["pypi.org"]["errors"]),
                          (1, 1, 1))
 
@@ -239,6 +263,22 @@ class GatewayScriptTest(unittest.TestCase):
         self.assertLess(lines.index("http_access allow sibling_port siblings"), lines.index("http_access allow localnet"))
         self.assert_acls_defined_before_use(conf)
 
+    def test_sandbox_tunnels_reach_squid_on_loopback_ports_that_refuse_addresses_and_private_ranges(self):
+        conf = gateway.squid_conf(Path("/s"), Path("/c"), 1024, 3128, 3130, forward=True)
+        lines = conf.splitlines()
+        for line in ("http_port 127.0.0.1:3134 name=forward ssl-bump generate-host-certificates=on "
+                     "dynamic_cert_mem_cache_size=64MB tls-cert=/s/ca/ca.pem tls-key=/s/ca/ca.key",
+                     "http_port 127.0.0.1:3135 name=forward_http accel vhost allow-direct",
+                     "acl private_dst dst " + gateway.PRIVATE_RANGES,
+                     "http_access deny forward_in manager", "http_access deny forward_in address_host",
+                     "http_access deny forward_in private_dst"):
+            self.assertIn(line, lines)
+        self.assertLess(lines.index("http_access deny forward_in private_dst"), lines.index("http_access allow forward_in"))
+        self.assertLess(lines.index("http_access deny forward_in manager"), lines.index("http_access allow forward_in"))
+        self.assertLess(lines.index("http_access allow forward_in"), lines.index("http_access allow localhost"))
+        self.assert_acls_defined_before_use(conf)
+        self.assertNotIn("forward_in", gateway.squid_conf(Path("/s"), Path("/c"), 1024, 3128, 3130))
+
     @unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
     def test_a_client_certificate_is_issued_by_the_gateway_ca_for_client_auth_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -274,7 +314,8 @@ class GatewayScriptTest(unittest.TestCase):
             args = SimpleNamespace(state=tmp, cache=[], sibling=[], parent=("relay", "host:3129"),
                                    log_port=3130, stats_port=3144, port=3128, address=None, serve_peers=None,
                                    conf_dir=tmp, cache_mb=1024, download_cache="http://127.0.0.1:3143", apt_cache=None,
-                                   download_host=["pypi.tuna.tsinghua.edu.cn"])
+                                   download_host=["pypi.tuna.tsinghua.edu.cn"], forward_port=None, forward_name=None,
+                                   forward_allow=None)
             server = Mock()
             with patch.object(gateway, "ensure_ca", return_value=CA), \
                     patch.object(gateway, "LogReceiver"), patch.object(gateway.threading, "Thread"), \
@@ -355,6 +396,111 @@ class SteeringTest(unittest.TestCase):
         self.assertEqual(seen["bytes"], hello + b"ping")
 
 
+@unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
+class ForwardTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+        gateway.ensure_ca(self.state)
+        self.seen = {}
+        self.squid = {kind: self.listener(kind) for kind in ("bump", "http", "direct")}
+        self.direct = "127.0.0.1:%d" % self.squid["direct"]
+        patcher = patch.multiple(gateway, FORWARD_BUMP_PORT=self.squid["bump"], FORWARD_HTTP_PORT=self.squid["http"])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+        gateway.serve_forward(self.state, ["127.0.0.1", "gateway.example.com"], [self.direct], port=self.port)
+        self.token = (self.state / gateway.FORWARD_TOKEN).read_text().strip()
+        self.context = gateway.ssl.create_default_context(cafile=str(self.state / "ca/ca.pem"))
+        for _ in range(50):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+                break
+            except OSError:
+                threading.Event().wait(0.1)
+
+    def listener(self, kind):
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def answer():
+            while True:
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    return
+                with conn:
+                    data = conn.recv(65536)
+                    if kind == "bump":
+                        self.seen[kind] = data.split(b"\r\n")[0]
+                        conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        data = conn.recv(65536)
+                    self.seen.setdefault(kind + "_bytes", data)
+                    conn.sendall(b"pong")
+        threading.Thread(target=answer, daemon=True).start()
+        return server.getsockname()[1]
+
+    def tunnel(self, target, authorization=True, name="127.0.0.1"):
+        raw = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        tls = self.context.wrap_socket(raw, server_hostname=name)
+        self.addCleanup(tls.close)
+        header = f"Proxy-Authorization: {self.token}\r\n" if authorization else ""
+        tls.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nOpenSandbox-Sandbox-Id: sb-1\r\n{header}\r\n".encode())
+        return tls, tls.recv(4096).split(b"\r\n")[0]
+
+    def test_the_token_and_certificate_are_made_once_for_the_names_sandboxes_dial(self):
+        token = self.state / gateway.FORWARD_TOKEN
+        self.assertRegex(self.token, r"^Bearer [A-Za-z0-9_-]{43}$")
+        self.tunnel(self.direct, name="gateway.example.com")
+        certificate = (self.state / "forward/cert.pem").read_bytes()
+        gateway.ensure_forward_server(self.state, ["127.0.0.1", "gateway.example.com"])
+        self.assertEqual(((self.state / "forward/cert.pem").read_bytes(), token.read_text().strip()), (certificate, self.token))
+        gateway.ensure_forward_server(self.state, ["198.51.100.4"])
+        self.assertNotEqual((self.state / "forward/cert.pem").read_bytes(), certificate)
+        self.assertEqual(token.read_text().strip(), self.token)
+
+    @requires_posix_mode_bits
+    def test_only_the_owner_can_read_the_token(self):
+        self.assertEqual(oct((self.state / gateway.FORWARD_TOKEN).stat().st_mode & 0o777), "0o600")
+
+    def test_tunnels_without_the_token_are_refused(self):
+        _, status = self.tunnel("203.0.113.5:443", authorization=False)
+        self.assertEqual(status, b"HTTP/1.1 407 Proxy Authentication Required")
+        raw = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        with self.context.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
+            tls.sendall(f"CONNECT 203.0.113.5:443 HTTP/1.1\r\nProxy-Authorization: {self.token}x\r\n\r\n".encode())
+            self.assertEqual(tls.recv(4096).split(b"\r\n")[0], b"HTTP/1.1 407 Proxy Authentication Required")
+
+    def test_tls_goes_to_squid_by_server_name_and_never_to_the_connect_address(self):
+        hello = client_hello("files.pythonhosted.org")
+        tls, status = self.tunnel("203.0.113.5:8443")
+        self.assertEqual(status, b"HTTP/1.1 200 Connection established")
+        tls.sendall(hello)
+        self.assertEqual(tls.recv(4), b"pong")
+        self.assertEqual(self.seen["bump"], b"CONNECT files.pythonhosted.org:8443 HTTP/1.1")
+        self.assertEqual(self.seen["bump_bytes"], hello)
+
+    def test_plain_http_goes_to_squid_by_host_and_unnamed_tls_is_dropped(self):
+        tls, _ = self.tunnel("203.0.113.5:80")
+        tls.sendall(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        self.assertEqual(tls.recv(4), b"pong")
+        self.assertEqual(self.seen["http_bytes"], b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        tls, _ = self.tunnel("203.0.113.5:443")
+        tls.sendall(client_hello("no_name.example"))
+        self.assertEqual(tls.recv(4), b"")
+        self.assertNotIn("bump", self.seen)
+
+    def test_an_allowed_address_is_tunnelled_as_is(self):
+        tls, status = self.tunnel(self.direct)
+        self.assertEqual(status, b"HTTP/1.1 200 Connection established")
+        tls.sendall(b"opaque")
+        self.assertEqual(tls.recv(4), b"pong")
+        self.assertEqual(self.seen["direct_bytes"], b"opaque")
+
+
 class TaskNetworkingTest(unittest.TestCase):
     def references(self, toml="", compose=None):
         files = [("toml", toml)] + ([("compose", compose)] if compose is not None else [])
@@ -395,6 +541,18 @@ class GatewayOverlayTest(unittest.TestCase):
             self.assertIsNone(executors.gateway_route(json.dumps(broken)), broken)
         self.assertIsNone(executors.gateway_route("not json"))
 
+    def test_docker_pulls_and_the_cache_size_are_opt_in_gateway_settings(self):
+        base = {"name": "relay", "kind": "ssh", "host": "10.0.0.1"}
+        relay = executors.parse({**base, "gateway": {"docker": True, "cache_gb": 400}})
+        self.assertEqual((relay.gateway, relay.gateway_docker, relay.gateway_cache_gb), (True, True, 400))
+        self.assertEqual(relay.spec()["gateway"], {"docker": True, "cache_gb": 400})
+        self.assertEqual(executors.parse(relay.spec()), relay)
+        self.assertFalse(executors.parse({**base, "gateway": True}).gateway_docker)
+        for broken, message in (({"docker": "yes"}, "gateway.docker"), ({"cache_gb": 0}, "gateway.cache_gb"),
+                                ({"cache_gb": 1.5}, "gateway.cache_gb")):
+            with self.subTest(gateway=broken), self.assertRaisesRegex(ValueError, message):
+                executors.parse({**base, "gateway": broken})
+
     def test_the_gateway_setting_is_validated_and_caches_the_mirror_hosts(self):
         base = {"name": "relay", "kind": "ssh", "host": "10.0.0.1"}
         relay = executors.parse({**base, "gateway": True, "container_mirrors": {
@@ -423,6 +581,18 @@ class GatewayOverlayTest(unittest.TestCase):
                                 ({"parent": "a", "siblings": ["a"]}, "siblings"), ({"peers": []}, "只能是布尔值"), ({}, "只能是布尔值")):
             with self.subTest(gateway=broken), self.assertRaisesRegex(ValueError, message):
                 executors.parse({**base, "gateway": broken})
+        forward = {"port": 10711, "names": ["58.211.6.133", "gw.example.com"], "allow": ["10.0.0.9:3443"]}
+        served = executors.parse({**base, "gateway": {"forward": forward}})
+        self.assertEqual((served.gateway_forward_port, served.gateway_forward_names, served.gateway_forward_allow),
+                         (10711, ("58.211.6.133", "gw.example.com"), ("10.0.0.9:3443",)))
+        self.assertEqual(executors.parse(served.spec()), served)
+        for broken in ({"port": 10711}, {"port": 10711, "names": []}, {"port": 0, "names": ["gw.example.com"]},
+                       {"port": 10711, "names": ["a b"]}, {"port": 10711, "names": ["gw.example.com"], "allow": ["gw:1"]},
+                       {"port": 10711, "names": ["gw.example.com"], "token": "x"}):
+            with self.subTest(forward=broken), self.assertRaisesRegex(ValueError, "gateway.forward"):
+                executors.parse({**base, "gateway": {"forward": broken}})
+        with self.assertRaisesRegex(ValueError, "gateway.forward"):
+            executors.parse({**base, "gateway": {"serve_port": 3129, "forward": {"port": 3129, "names": ["gw.example.com"]}}})
         with self.assertRaisesRegex(ValueError, "gateway 只能和 egress = direct 一起用"):
             executors.parse({**base, "gateway": True, "egress": "workbench"})
 
@@ -626,6 +796,29 @@ class GatewayPeerSetupTest(unittest.TestCase):
             with self.subTest(listed=listed), self.assertRaisesRegex(setup.Failed, "读不到上级网关 relay-4090 缓存的域名"):
                 setup.gateway_peers(self.setup_for({"parent": "relay-4090"}, parent_domains=listed))
 
+    def test_the_sandbox_forward_port_is_published_with_its_names_and_checked_without_the_token(self):
+        s = self.setup_for(True)
+        s.executor = executors.parse({"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7", "gateway": {
+            "forward": {"port": 10711, "names": ["58.211.6.133"], "allow": ["10.0.0.9:3443"]}}})
+        plan = setup.gateway_peers(s)
+        self.assertEqual((plan["args"], plan["ports"]),
+                         (["--forward-port 10711", "--forward-name 58.211.6.133", "--forward-allow 10.0.0.9:3443"],
+                          ["-p 0.0.0.0:10711:3133"]))
+        self.assertIn("https://58.211.6.133:10711", " ".join(plan["notes"]))
+        answers = iter([{"anonymous": 200, "private": 403, "fetched": 200},
+                        {"anonymous": 407, "private": 200, "fetched": 200},
+                        {"anonymous": 407, "private": 403, "fetched": 200}])
+        stats = {"answering": True, "cached_domains": list(gateway.CACHED_DOMAINS), "peers": {}}
+        self.assertEqual(monitor.pending_setup(s.executor, {"caches": {"gateway": stats}}).get("gateway"),
+                         "缓存网关的 OpenSandbox 沙箱转发入口还不是当前配置")
+        stats["peers"] = monitor_probe.gateway_stats({"domains": {}, "peers": {"forward": {"port": 10711}}})["peers"]
+        self.assertIsNone(monitor.pending_setup(s.executor, {"caches": {"gateway": stats}}).get("gateway"))
+        with patch.object(setup, "gateway_json", side_effect=lambda *_args: next(answers)):
+            for message in ("不带令牌", "内网"):
+                with self.subTest(message=message), self.assertRaisesRegex(setup.Failed, message):
+                    setup.check_peers(s, plan)
+            setup.check_peers(s, plan)
+
     def test_the_monitor_names_a_gateway_that_does_not_reuse_the_configured_caches_yet(self):
         relay = executors.parse({"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7", "gateway": True,
                                  "download_cache": True, "container_mirrors": {
@@ -659,6 +852,94 @@ class GatewayPeerSetupTest(unittest.TestCase):
                              {"parent": "relay-4090", "siblings": ["lan-c"]})
             monitor.save_mirrors(config, {"executor": "lan-b", "settings": {"gateway": False}})
             self.assertNotIn("gateway", json.loads(config.read_text())["executors"][0])
+
+
+class DockerGatewaySetupTest(unittest.TestCase):
+    def setup_for(self, trials="", sudo=True, configured=False, engine="29.1.3"):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        config = Path(tmp.name) / "workbench.json"
+        config.write_text(json.dumps({"executors": [{"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7",
+                                                      "gateway": {"docker": True}}]}))
+        proxies = {"http-proxy": "http://172.17.0.1:3128", "https-proxy": "http://172.17.0.1:3128",
+                   "no-proxy": "localhost,127.0.0.1,::1,172.17.0.1"}
+        state = {"daemon": {"bip": "172.17.0.1/16", **({"proxies": proxies} if configured else {})},
+                 "ca": CA.strip() if configured else "", "proxy": "http://172.17.0.1:3128" if configured else ""}
+        self.executed = []
+
+        def runner(argv, **_kwargs):
+            command = argv[-1]
+            out = ""
+            if "metacodes-gateway 5" in command or "metacodes-gateway 30" in command:
+                out = json.dumps(ROUTE)
+            elif "cat /etc/docker/daemon.json" in command:
+                out = json.dumps(state["daemon"])
+            elif "cat /usr/local/share/ca-certificates/metacodes-bench-gateway.crt" in command:
+                out = state["ca"]
+            elif "{{.HTTPProxy}} {{.HTTPSProxy}}" in command:
+                out = f"{state['proxy']} {state['proxy']}".strip()
+            elif "{{.HTTPSProxy}}" in command:
+                out = state["proxy"]
+            elif "{{.Server.Version}}" in command:
+                out = engine
+            elif "command -v update-ca-certificates" in command:
+                out = "/usr/sbin/update-ca-certificates"
+            elif "docker ps" in command:
+                out = trials
+            elif "sudo -n true" in command:
+                return subprocess.CompletedProcess(argv, 0 if sudo else 1, "", "")
+            elif "sudo -n sh -c" in command:
+                self.executed.append(command)
+                state.update(daemon={**state["daemon"], "proxies": proxies}, ca=CA.strip(), proxy="http://172.17.0.1:3128")
+            return subprocess.CompletedProcess(argv, 0, out + "\n", "")
+        s = setup.Setup(config, "relay-4090", runner=runner)
+        s.step = {"log": [], "commands": []}
+        return s
+
+    def test_the_daemon_is_pointed_at_the_gateway_with_its_ca_and_restarted_once(self):
+        s = self.setup_for()
+        status, detail = setup.step_docker_gateway(s)
+        self.assertEqual(status, "done", detail)
+        self.assertEqual(len(self.executed), 1)
+        for part in ("update-ca-certificates", "systemctl restart docker", "/etc/docker/daemon.json",
+                     "/usr/local/share/ca-certificates/metacodes-bench-gateway.crt", '"https-proxy": "http://172.17.0.1:3128"',
+                     '"bip": "172.17.0.1/16"', "BEGIN CERTIFICATE"):
+            self.assertIn(part, self.executed[0])
+        self.assertEqual(setup.step_docker_gateway(s)[0], "ok")
+        self.assertEqual(len(self.executed), 1)
+
+    def test_running_trials_or_no_sudo_leave_the_root_command_to_the_user(self):
+        with self.assertRaisesRegex(setup.Manual, "2 个运行中的评测容器") as busy:
+            setup.step_docker_gateway(self.setup_for(trials="a__env-1\nb__env-2"))
+        with self.assertRaisesRegex(setup.Manual, "需要 root") as rootless:
+            setup.step_docker_gateway(self.setup_for(sudo=False))
+        for caught in (busy, rootless):
+            self.assertTrue(caught.exception.command.startswith("sudo sh -c "))
+            self.assertIn("systemctl restart docker", caught.exception.command)
+        self.assertEqual(self.executed, [])
+        self.assertEqual(setup.step_docker_gateway(self.setup_for(configured=True))[0], "ok")
+        for engine in ("20.10.24", ""):
+            with self.subTest(engine=engine), self.assertRaisesRegex(setup.Failed, "需要 23.0 及以上"):
+                setup.step_docker_gateway(self.setup_for(engine=engine))
+        self.assertEqual(self.executed, [])
+        plain = self.setup_for()
+        plain.executor = executors.parse({"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7", "gateway": True})
+        with self.assertRaises(setup.Skip):
+            setup.step_docker_gateway(plain)
+
+    def test_the_gateway_publishes_its_proxy_to_the_host_and_takes_the_cache_size(self):
+        s = self.setup_for()
+        s.executor = executors.parse({"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7",
+                                      "gateway": {"docker": True, "cache_gb": 400}})
+        plan = setup.gateway_peers(s)
+        self.assertIn("--cache-mb 409600", plan["args"])
+        self.assertIn("-p 172.17.0.1:3128:3128", plan["ports"])
+        stats = {"answering": True, "cached_domains": list(gateway.CACHED_DOMAINS), "peers": {}}
+        probed = {"docker": {"https_proxy": ""}, "caches": {"gateway": stats}}
+        self.assertEqual(monitor.pending_setup(s.executor, probed).get("docker_gateway"),
+                         "Docker 守护进程还没有经缓存网关拉镜像")
+        probed["docker"]["https_proxy"] = "http://172.17.0.1:3128"
+        self.assertIsNone(monitor.pending_setup(s.executor, probed).get("docker_gateway"))
 
 
 @requires_posix_exec

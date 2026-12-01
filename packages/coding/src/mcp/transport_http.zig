@@ -694,7 +694,7 @@ const Exchange = struct {
 
     /// Send `json` and read the response head.
     fn exchangeHead(self: *Exchange, json: []const u8, redirect: []u8) !void {
-        try http_connection.sendBodyComplete(&self.request, @constCast(json));
+        try http_connection.sendBodyComplete(&self.request, json);
         self.body_written = true;
         self.response = try http_connection.receiveHead(&self.request, redirect);
         self.has_response = true;

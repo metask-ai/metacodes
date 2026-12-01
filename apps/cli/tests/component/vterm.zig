@@ -825,6 +825,115 @@ pub const Screen = struct {
         self.col = @min(new_cursor.col, cols - 1);
     }
 
+    pub fn resizeLikeKitty(self: *Screen, rows: usize, cols: usize) !void {
+        if (self.alt != null) return error.ResizeOnAlternateScreen;
+        std.debug.assert(rows > 0 and cols >= 2);
+        const gpa = self.gpa;
+        self.pending_wrap = false;
+
+        var end: usize = 0;
+        for (self.grid.items, 0..) |cells, r| {
+            if (anyWritten(cells)) end = r + 1;
+        }
+        if (self.col == 0 and !anyWritten(self.grid.items[self.row]) and !self.wrapped.items[self.row]) end = @max(end, self.row + 1);
+        const beyond = self.row >= end;
+
+        const Logical = struct { cells: std.ArrayList(Cell) = .empty, cursor: ?usize = null };
+        var lines: std.ArrayList(Logical) = .empty;
+        defer {
+            for (lines.items) |*l| l.cells.deinit(gpa);
+            lines.deinit(gpa);
+        }
+        for (self.grid.items[0..end], self.wrapped.items[0..end], 0..) |cells, wrapped, r| {
+            if (!wrapped or lines.items.len == 0) try lines.append(gpa, .{});
+            const cur = &lines.items[lines.items.len - 1];
+            if (r == self.row) cur.cursor = cur.cells.items.len + self.col;
+            try cur.cells.appendSlice(gpa, cells);
+        }
+
+        var out: std.ArrayList(Line) = .empty;
+        defer {
+            for (out.items) |line| gpa.free(line.cells);
+            out.deinit(gpa);
+        }
+        var placed: Pos = .{ .row = 0, .col = self.col };
+        var chunks: std.ArrayList(Span) = .empty;
+        defer chunks.deinit(gpa);
+        for (lines.items) |*lg| {
+            const cells = lg.cells.items;
+            var len = cells.len;
+            while (len > 0 and !cells[len - 1].written) len -= 1;
+            chunks.clearRetainingCapacity();
+            try chunks.append(gpa, .{ .start = 0, .len = 0 });
+            var cursor_at: ?At = null;
+            var i: usize = 0;
+            while (i < len) {
+                const width: usize = if (i + 1 < len and cells[i + 1].cont) 2 else 1;
+                if (chunks.items[chunks.items.len - 1].len + width > cols) try chunks.append(gpa, .{ .start = i, .len = 0 });
+                const tail = &chunks.items[chunks.items.len - 1];
+                if (lg.cursor) |c| if (c >= i and c < i + width) {
+                    cursor_at = .{ .seg = chunks.items.len - 1, .col = tail.len + (c - i) };
+                };
+                tail.len += width;
+                i += width;
+            }
+            if (lg.cursor) |c| if (cursor_at == null) {
+                const last = chunks.items.len - 1;
+                cursor_at = .{ .seg = last, .col = @min(c - chunks.items[last].start, cols) };
+            };
+            try out.ensureUnusedCapacity(gpa, chunks.items.len);
+            for (chunks.items, 0..) |chunk, ci| {
+                if (cursor_at) |at| if (at.seg == ci) {
+                    placed = .{ .row = @min(out.items.len, rows - 1), .col = at.col };
+                };
+                const row_cells = try self.blankRow(cols);
+                @memcpy(row_cells[0..chunk.len], cells[chunk.start .. chunk.start + chunk.len]);
+                out.appendAssumeCapacity(.{ .cells = row_cells, .wrapped = ci > 0 });
+            }
+        }
+        if (beyond) {
+            placed = .{ .row = @min(out.items.len, rows - 1), .col = self.col };
+            if (out.items.len >= rows) try out.append(gpa, .{ .cells = try self.blankRow(cols), .wrapped = false });
+        }
+
+        const top = out.items.len -| rows;
+        var grid: std.ArrayList([]Cell) = .empty;
+        var wrapped: std.ArrayList(bool) = .empty;
+        var used: std.ArrayList(bool) = .empty;
+        errdefer {
+            freeRows(gpa, &grid);
+            wrapped.deinit(gpa);
+            used.deinit(gpa);
+        }
+        try grid.ensureTotalCapacity(gpa, rows);
+        try wrapped.ensureTotalCapacity(gpa, rows);
+        try used.ensureTotalCapacity(gpa, rows);
+        try self.history.ensureUnusedCapacity(gpa, top);
+        for (out.items[top..]) |line| {
+            grid.appendAssumeCapacity(try gpa.dupe(Cell, line.cells));
+            wrapped.appendAssumeCapacity(line.wrapped);
+            used.appendAssumeCapacity(true);
+        }
+        while (grid.items.len < rows) {
+            grid.appendAssumeCapacity(try self.blankRow(cols));
+            wrapped.appendAssumeCapacity(false);
+            used.appendAssumeCapacity(false);
+        }
+        for (out.items[0..top]) |line| self.history.appendAssumeCapacity(.{ .cells = try gpa.dupe(Cell, line.cells), .wrapped = line.wrapped });
+
+        freeRows(gpa, &self.grid);
+        self.wrapped.deinit(gpa);
+        self.used.deinit(gpa);
+        self.grid = grid;
+        self.wrapped = wrapped;
+        self.used = used;
+        self.trimHistory();
+        self.rows = rows;
+        self.cols = cols;
+        self.row = placed.row;
+        self.col = @min(placed.col, cols - 1);
+    }
+
     fn anyWritten(cells: []const Cell) bool {
         for (cells) |c| if (c.written) return true;
         return false;

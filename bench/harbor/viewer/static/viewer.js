@@ -3287,6 +3287,7 @@ function peerText(peers, totals) {
   if (peers.parent) parts.push(`上级 ${peers.parent}（提供 ${int(totals.from_parent)} 次）`);
   if ((peers.siblings || []).length) parts.push(`兄弟 ${peers.siblings.join('、')}（提供 ${int(totals.from_siblings)} 次）`);
   if (peers.serve_port) parts.push(`在 ${peers.serve_port} 端口为其他网关提供 ${int(totals.for_peers)} 次`);
+  if (peers.forward_port) parts.push(`在 ${peers.forward_port} 端口为 OpenSandbox 沙箱转发 ${int(totals.for_sandboxes)} 次`);
   const local = Object.keys(peers.local_caches || {}).map((k) => ({ download: '下载缓存', apt: 'apt 缓存' })[k]).filter(Boolean);
   if (local.length) parts.push(`复用本机${local.join('、')}（提供 ${int(totals.from_local_caches)} 次）`);
   return parts.join(' · ') || '独立运行（未命中直接回源）';
@@ -3470,6 +3471,7 @@ function dockerPanel(m) {
     h('div', { class: 'panel-body' }, h('dl', { class: 'kv' },
       h('dt', { text: '数据目录' }), h('dd', { class: 'mono', text: d.root || '—' }),
       h('dt', { text: '容器' }), h('dd', { text: `运行中 ${d.containers_running ?? '—'} · 共 ${d.containers_total ?? '—'}` }),
+      h('dt', { text: '拉镜像' }), h('dd', { class: 'mono', text: d.https_proxy ? '经代理 ' + d.https_proxy : '直连（或镜像加速）' }),
       d.usage_error ? h('dt', { text: '占用统计' }) : null, d.usage_error ? h('dd', { class: 'flag', text: '读取失败：' + d.usage_error }) : null)),
     monitorTable([['类型'], ['数量', true], ['使用中', true], ['占用', true], ['可回收', true]],
       DOCKER_USAGE.filter(([k]) => usage[k]).map(([k, label]) => h('tr', {}, h('td', { text: label }), h('td', { class: 'num', text: int(usage[k].count) }), h('td', { class: 'num', text: int(usage[k].active) }),

@@ -1812,6 +1812,22 @@ pub fn run(
     return result;
 }
 
+fn noteRequestSends(recorder: ?*telemetry.Recorder) void {
+    const span_recorder = recorder orelse return;
+    const sent = model_error.sends() orelse return;
+    var attempts: [model_error.MAX_SENDS]telemetry.recorder.RequestAttempt = undefined;
+    for (sent.items, attempts[0..sent.items.len]) |*send, *attempt| attempt.* = .{
+        .kind = @tagName(send.kind),
+        .body_bytes = send.body_bytes,
+        .body_sha256 = send.body_sha256,
+        .sent_at_unix_ns = send.sent_at_unix_ns,
+        .http_status = send.http_status,
+        .error_code = send.errorCode(),
+        .server_request_id = send.serverRequestId(),
+    };
+    span_recorder.noteRequestAttempts(attempts[0..sent.items.len], sent.total);
+}
+
 fn injectProceduralSkill(conversation: *Conversation, opts: Options, model: []const u8, gpa: std.mem.Allocator) !void {
     if (!opts.rsi) return;
     const policy = opts.rsi_policy orelse return error.SkillPolicyRequired;
@@ -1883,7 +1899,8 @@ fn runCaptured(
         span_sink = &span_sink_be;
     }
     defer if (opts.telemetry != null) tracing.deinit();
-    var result = runCounted(conversation, provider, tool_defs, permission_ctx, opts, effective_be, span_sink, allocator, &counters) catch |err| {
+    const span_recorder: ?*telemetry.Recorder = if (opts.telemetry != null) &tracing.recorder else null;
+    var result = runCounted(conversation, provider, tool_defs, permission_ctx, opts, effective_be, span_sink, span_recorder, allocator, &counters) catch |err| {
         if (opts.telemetry != null) tracing.recorder.finish(.{ .failed = err });
         return err;
     };
@@ -2299,6 +2316,7 @@ fn runCounted(
     /// The span recorder alone (already inside `backend` through a tee), for
     /// events the frontend did not ask for but a trace needs. Null: no recording.
     span_sink: ?*const UiBackend,
+    span_recorder: ?*telemetry.Recorder,
     allocator: std.mem.Allocator,
     counters: *RunCounters,
 ) !RunResult {
@@ -2481,6 +2499,7 @@ fn runCounted(
         .opts = &opts,
         .backend = backend,
         .span_sink = span_sink,
+        .span_recorder = span_recorder,
         .allocator = allocator,
         .counters = counters,
         .tool_changes_hook = tool_changes_hook,
@@ -2551,6 +2570,7 @@ const TurnDriver = struct {
     opts: *Options,
     backend: *const UiBackend,
     span_sink: ?*const UiBackend,
+    span_recorder: ?*telemetry.Recorder,
     allocator: std.mem.Allocator,
     counters: *RunCounters,
     tool_changes_hook: ?@import("tool_changes.zig").Hook,
@@ -3479,6 +3499,7 @@ const TurnDriver = struct {
                 .tool_calls = total_tool_calls,
             }) };
 
+            model_error.beginSends();
             stream = provider.sendStreamRetry(
                 api_messages.items,
                 effective_system_prompt,
@@ -3515,6 +3536,7 @@ const TurnDriver = struct {
                 if (retry_ui.hasActiveAttempt() and
                     !retry_ui.finishAttempt(attempt_outcome, .unknown))
                     return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+                noteRequestSends(driver.span_recorder);
                 backend.emitEvent(sess, .{ .diag_model_request = .{
                     .trace_id = trace_id,
                     .depth = depth,
@@ -3899,6 +3921,7 @@ const TurnDriver = struct {
                     } });
                 }
             }
+            noteRequestSends(driver.span_recorder);
             backend.emitEvent(sess, .{ .diag_model_request = .{
                 .trace_id = trace_id,
                 .depth = depth,

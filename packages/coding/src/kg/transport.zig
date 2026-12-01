@@ -593,7 +593,7 @@ pub const WebTransport = struct {
         }) catch return Error.RequestFailed;
         defer req.deinit();
         http_connection.keepServerOpen(&req);
-        http_connection.sendBodyComplete(&req, @constCast(body)) catch return Error.RequestFailed;
+        http_connection.sendBodyComplete(&req, body) catch return Error.RequestFailed;
         var redirect_buffer: [4096]u8 = undefined;
         const head = http_connection.receiveHead(&req, &redirect_buffer) catch return Error.RequestFailed;
         const status = ResponseStatus.capture(&head);

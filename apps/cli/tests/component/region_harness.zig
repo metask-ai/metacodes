@@ -215,6 +215,13 @@ pub const Term = struct {
         self.region.size_override = .{ .rows = @intCast(rows), .cols = @intCast(cols) };
     }
 
+    pub fn resizeKitty(self: *Term, rows: usize, cols: usize) !void {
+        try self.sync();
+        try self.screen.resizeLikeKitty(rows, cols);
+        self.region.reflows = true;
+        self.region.size_override = .{ .rows = @intCast(rows), .cols = @intCast(cols) };
+    }
+
     /// Every byte the region has written so far.
     pub fn written(self: *Term) []const u8 {
         return self.out.written();

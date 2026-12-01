@@ -36,6 +36,7 @@
 //! 协议是显式配置(--openai-protocol / METACODES_OPENAI_PROTOCOL),绝不从 base_url/model 推断。
 
 const std = @import("std");
+const token_refresh_mod = @import("token_refresh.zig");
 const http = std.http;
 const connection_gate = @import("connection_gate.zig");
 const ResponseStatus = @import("http_status.zig").ResponseStatus;
@@ -77,7 +78,7 @@ pub const DEFAULT_OPENAI_URL = "https://api.openai.com/v1/chat/completions";
 pub const DEFAULT_OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses";
 
 pub const OpenAIClient = struct {
-    pub const RefreshFn = *const fn (ctx: *anyopaque, stale_access_token: []const u8) anyerror![]u8;
+    pub const RefreshFn = token_refresh_mod.RefreshFn;
     allocator: std.mem.Allocator,
     /// Read when each request's header is built (see `client_mod.Client.credential`).
     credential: credential_mod.Credential,
@@ -118,10 +119,7 @@ pub const OpenAIClient = struct {
     server_request_id_len: usize = 0,
     last_request_id: log.RequestId = .{ .bytes = .{0} ** 12 },
     last_http_status: u16 = 0,
-    refresh_ctx: ?*anyopaque = null,
-    refresh_fn: ?RefreshFn = null,
-    refresh_token_owned: ?[]u8 = null,
-    refresh_token_history: std.ArrayList([]u8) = .empty,
+    token_refresh: token_refresh_mod.TokenRefresh = .{},
     last_retry_attempt: u32 = 0,
     /// Numbers the last head-phase overflow body carried (cleared on the next
     /// accepted response), for the agent loop's context recovery.
@@ -139,9 +137,7 @@ pub const OpenAIClient = struct {
         };
     }
     pub fn deinit(self: *OpenAIClient) void {
-        if (self.refresh_token_owned) |token| secureFree(self.allocator, token);
-        for (self.refresh_token_history.items) |token| secureFree(self.allocator, token);
-        self.refresh_token_history.deinit(self.allocator);
+        self.token_refresh.deinit(self.allocator);
         self.abort_registry.deinit(self.allocator);
         self.http_client.deinit();
         if (self.catalog) |*catalog| catalog.deinit();
@@ -153,14 +149,7 @@ pub const OpenAIClient = struct {
     }
 
     pub fn setRefreshCallback(self: *OpenAIClient, ctx: *anyopaque, callback: RefreshFn) void {
-        self.refresh_ctx = ctx;
-        self.refresh_fn = callback;
-    }
-
-    fn replaceRefreshToken(self: *OpenAIClient, token: []u8) !void {
-        if (self.refresh_token_owned) |old| try self.refresh_token_history.append(self.allocator, old);
-        self.refresh_token_owned = token;
-        self.credential = .{ .fixed = token };
+        self.token_refresh.setRefreshCallback(ctx, callback);
     }
 
     /// 本次请求的实际端点:显式 base_url 优先,否则按 protocol 选官方端点。
@@ -381,27 +370,13 @@ pub const OpenAIClient = struct {
         retry_hint: *client_mod.RetryHint,
     ) !StreamHandle {
         self.last_retry_attempt = 0;
+        self.token_refresh.renewBeforeSend(self.allocator, &self.credential, &self.base_url, "openai");
         return self.doStream(body, abort, dialect, content_chunks, image_placeholder_ids, 0, retry_hint) catch |err| {
             if (err != error.TokenExpired) return err;
-            // Refresh replaces fixed bytes the client owns; a Session's
-            // replaceable credential is rotated by its Host instead.
-            const callback = self.refresh_fn orelse return error.Unauthorized;
-            const ctx = self.refresh_ctx orelse return error.Unauthorized;
-            const stale = self.credential.lendable() orelse return error.Unauthorized;
-            // As in `Client.refreshExpiredToken`: a token refreshed while the
-            // route moved is for the route the request was sent on, not this one.
-            const sent_to = self.base_url orelse "";
-            const token = callback(ctx, stale) catch return error.Unauthorized;
-            if (self.refresh_fn == null or !std.mem.eql(u8, sent_to, self.base_url orelse "")) {
-                secureFree(self.allocator, token);
-                return error.Unauthorized;
-            }
-            self.replaceRefreshToken(token) catch {
-                secureFree(self.allocator, token);
-                return error.Unauthorized;
-            };
+            try self.token_refresh.refreshExpired(self.allocator, &self.credential, &self.base_url);
             self.last_retry_attempt = 1;
             retry_hint.* = .{};
+            model_error.nextSendIs(.token_replay);
             // No event has been delivered: the body is still the exact slice
             // produced by the serializer, so this is a byte-for-byte replay.
             return self.doStream(body, abort, dialect, content_chunks, image_placeholder_ids, 1, retry_hint) catch |replay_err|
@@ -456,6 +431,7 @@ pub const OpenAIClient = struct {
     fn doStream(self: *OpenAIClient, body: []const u8, abort: ?*const AbortSignal, dialect: dialect_mod.Dialect, content_chunks: dialect_mod.ContentChunks, image_placeholder_ids: []const []const u8, retry_attempt: u32, retry_hint: *client_mod.RetryHint) !StreamHandle {
         const rid = log.genRequestId();
         self.last_request_id = rid;
+        model_error.noteSend(body);
         log.infoId(
             "openai",
             rid,
@@ -520,7 +496,7 @@ pub const OpenAIClient = struct {
         );
         registered = true;
         req_ptr.transfer_encoding = .{ .content_length = body.len };
-        http_connection.sendBodyComplete(req_ptr, @constCast(body)) catch |err| {
+        http_connection.sendBodyComplete(req_ptr, body) catch |err| {
             // 取消优先于传输层错误分类:cancel 关闭了 socket,写才失败的。
             if (client_mod.cancelled(abort)) return error.Aborted;
             return client_mod.requestTransportFailure("openai", rid, "sendBody", err);

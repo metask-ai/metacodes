@@ -373,6 +373,7 @@ pub const GeminiClient = struct {
     /// `image_placeholder_ids` 成功后归 GeminiStream;失败时仍归调用方(下一次尝试还要用)。
     fn doStream(self: *GeminiClient, model: []const u8, body: []const u8, abort: ?*const AbortSignal, image_placeholder_ids: []const []const u8, retry_hint: *client_mod.RetryHint) !StreamHandle {
         const rid = log.genRequestId();
+        model_error.noteSend(body);
         // {base}/v1beta/models/{model}:streamGenerateContent?alt=sse
         const url = try std.fmt.allocPrint(self.allocator, "{s}/v1beta/models/{s}:streamGenerateContent?alt=sse", .{ self.base_url, model });
         defer self.allocator.free(url);
@@ -428,7 +429,7 @@ pub const GeminiClient = struct {
         );
         registered = true;
         req_ptr.transfer_encoding = .{ .content_length = body.len };
-        http_connection.sendBodyComplete(req_ptr, @constCast(body)) catch |err| {
+        http_connection.sendBodyComplete(req_ptr, body) catch |err| {
             // 取消优先于传输层错误分类:cancel 关闭了 socket,写才失败的。
             if (client_mod.cancelled(abort)) return error.Aborted;
             return client_mod.requestTransportFailure("gemini", rid, "sendBody", err);

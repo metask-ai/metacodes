@@ -240,7 +240,7 @@ fn send(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, spec: Requ
     try registry.registerMonitored(gpa, abort, @ptrCast(&request), shutdownRequest, interrupt.idleLimitMs());
     defer registry.unregister(@ptrCast(&request));
     if (spec.body) |body| {
-        http_connection.sendBodyComplete(&request, @constCast(body)) catch return interrupted(interrupt);
+        http_connection.sendBodyComplete(&request, body) catch return interrupted(interrupt);
     } else {
         http_connection.sendBodiless(&request) catch return interrupted(interrupt);
     }

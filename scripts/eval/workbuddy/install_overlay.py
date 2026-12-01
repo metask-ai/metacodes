@@ -55,6 +55,24 @@ _ADAPTER_ENTRY = '''    "metacodes": HarnessRuntimeAdapter(
         proxy_url_env="",
         uses_anthropic_env=True,
     ),
+    "codex": HarnessRuntimeAdapter(
+        harness_name="codex",
+        canonical_display_name="Codex CLI",
+        harness_protocol="openai",
+        backend_base_env="OPENAI_BASE_URL",
+        backend_key_env="OPENAI_API_KEY",
+        proxy_url_env="",
+        uses_anthropic_env=False,
+    ),
+    "pi": HarnessRuntimeAdapter(
+        harness_name="pi",
+        canonical_display_name="Pi",
+        harness_protocol="openai",
+        backend_base_env="OPENAI_BASE_URL",
+        backend_key_env="OPENAI_API_KEY",
+        proxy_url_env="",
+        uses_anthropic_env=False,
+    ),
 '''
 
 
@@ -415,6 +433,14 @@ _PROXY_PIPELINE_PASSTHROUGH_NEW = '''                if not rewrite:
                     yield chunk
                     continue
 '''
+_PROXY_PIPELINE_RESPONSES_OLD = '''            # OpenAI-protocol passthrough.
+            if is_inference:
+'''
+_PROXY_PIPELINE_RESPONSES_NEW = '''            # OpenAI-protocol passthrough.
+            if ctx.path.rstrip("/").endswith("/responses"):
+                body["model"] = route.effective_model
+            if is_inference:
+'''
 _PROXY_PIPELINE_REWRITE_OLD = '''                    out = _rewrite_reasoning_sse(head + sep)
                     yield out
                     await self._broadcast_chunk(ctx, names, StreamChunk(raw_bytes=out))
@@ -438,16 +464,16 @@ _RESOLVER_MOUNT_OLD = '''    dataset_runtime = load_dataset_runtime_contract(dat
     backend_for_mount = "local"
 '''
 _RESOLVER_MOUNT_NEW = '''    dataset_runtime = load_dataset_runtime_contract(dataset, repo_root=_repo_root())
-    # Official v1 datasets predate metacodes and therefore enumerate only the
-    # original split-mount harnesses.  The metacodes harness itself declares a
-    # pinned mount and is never baked into task images, so treat that declaration
+    # Official v1 datasets predate the overlay harnesses and therefore enumerate
+    # only the original split-mount harnesses.  metacodes, codex and pi declare a
+    # mount and are never baked into task images, so treat that declaration
     # as the authoritative delivery requirement instead of silently omitting it.
-    metacodes_declares_mount = (
-        harness_name == "metacodes" and isinstance(harness.get("mount"), dict)
+    overlay_declares_mount = (
+        harness_name in ("metacodes", "codex", "pi") and isinstance(harness.get("mount"), dict)
     )
     dataset_requires_mount = (
         dataset_runtime.requires_split_mount_for(harness_name)
-        or metacodes_declares_mount
+        or overlay_declares_mount
     )
     backend_for_mount = "local"
 '''
@@ -459,12 +485,12 @@ _PREPARE_MOUNT_OLD = '''    harness_name = harness.get("name", "")
     if dataset_requires_mount:
 '''
 _PREPARE_MOUNT_NEW = '''    harness_name = harness.get("name", "")
-    metacodes_declares_mount = (
-        harness_name == "metacodes" and isinstance(harness.get("mount"), dict)
+    overlay_declares_mount = (
+        harness_name in ("metacodes", "codex", "pi") and isinstance(harness.get("mount"), dict)
     )
     dataset_requires_mount = (
         dataset_runtime.requires_split_mount_for(str(harness_name))
-        or metacodes_declares_mount
+        or overlay_declares_mount
     )
     manifest_mount = (manifest or {}).get("harness_mount")
     if isinstance(manifest_mount, dict):
@@ -637,6 +663,7 @@ def _patched_upstream(repo: Path) -> Dict[Path, bytes]:
         (_PROXY_PIPELINE_A2O_EVENTS_OLD, _PROXY_PIPELINE_A2O_EVENTS_NEW, "A2O events"),
         (_PROXY_PIPELINE_A2O_FINISH_OLD, _PROXY_PIPELINE_A2O_FINISH_NEW, "A2O finish"),
         (_PROXY_PIPELINE_PASSTHROUGH_OLD, _PROXY_PIPELINE_PASSTHROUGH_NEW, "passthrough"),
+        (_PROXY_PIPELINE_RESPONSES_OLD, _PROXY_PIPELINE_RESPONSES_NEW, "responses model"),
         (_PROXY_PIPELINE_REWRITE_OLD, _PROXY_PIPELINE_REWRITE_NEW, "rewrite"),
         (_PROXY_PIPELINE_REWRITE_TAIL_OLD, _PROXY_PIPELINE_REWRITE_TAIL_NEW, "rewrite tail"),
         (_PROXY_PIPELINE_FINALLY_OLD, _PROXY_PIPELINE_FINALLY_NEW, "stream finally"),

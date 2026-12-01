@@ -186,8 +186,23 @@ test('the built-in Read tool reads the workspace', { skip }, async (t) => {
   assert.match(result.text, /the secret is 42/);
 });
 
+test('the built-in Grep and Glob tools search the workspace', { skip }, async (t) => {
+  const root = workspace(t);
+  fs.writeFileSync(path.join(root, 'notes.txt'), 'the secret is 42\n');
+  const searches = [
+    ['Grep', { pattern: 'secret', output_mode: 'content' }, /the secret is 42/],
+    ['Glob', { pattern: '*.txt' }, /notes\.txt/],
+  ];
+  for (const [name, args, expected] of searches) {
+    const provider = await withProvider(t, [['tool', name, args], ['echo']]);
+    const { session } = open(t, { tools: [name] }, provider, root);
+    const result = await session.run('find the secret');
+    assert.match(result.text, expected);
+  }
+});
+
 test('unsupported workspace builtins are rejected', () => {
-  for (const name of ['Glob', 'Grep', 'CodeMap', 'FindSymbol']) {
+  for (const name of ['CodeMap', 'FindSymbol']) {
     assert.throws(() => new metacodes.Runtime({ tools: [name] }), /unknown built-in tools/);
   }
 });

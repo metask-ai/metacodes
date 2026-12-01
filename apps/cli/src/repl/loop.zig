@@ -2041,7 +2041,7 @@ fn readLineRaw(
             if (app_mod.terminateRequested()) return error.TerminateRequested;
             _ = input.reconcileAfterResume(fd);
             if (input.adoptLateKeyboardAnswer(fd)) redraw(region, &editor, app);
-            if (resize_wake.take() or region.takeResizeSettled()) redraw(region, &editor, app);
+            if (resize_wake.take() or region.takeResizeSettled() or region.takeCursorReportTimeout()) redraw(region, &editor, app);
             const wait_ms: i32 = if (parser.pendingEsc()) 200 else region.resizeWaitMs(200);
             const rc: i32 = switch (resize_wake.wait(fd, wait_ms)) {
                 .resized => continue,
@@ -2113,6 +2113,11 @@ fn readLineRaw(
             const editor_takes_text = !region.overlayTakesKeys() and (!vim_keys or vim_state.mode == .insert);
             break :blk (if (editor_takes_text) parser.feedEditorRead(fd, b[0]) else parser.feedRead(fd, b[0])) orelse continue;
         };
+
+        if (key == .cursor_position and region.takeCursorReport(key.cursor_position.row)) {
+            redraw(region, &editor, app);
+            continue;
+        }
 
         switch (copy_select.handle(allocator, region, key)) {
             .not_mine => region.ui.phase.input.copied = null,

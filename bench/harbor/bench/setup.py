@@ -1458,6 +1458,68 @@ except (ssl.SSLError, OSError) as exc:
 '''
 
 
+GATEWAY_FORWARD_CHECK = r'''
+import json, socket, ssl, sys
+port, name, token_path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+state = "/var/spool/metacodes-gateway/"
+token = open(state + token_path, encoding="ascii").read().strip()
+outer = ssl.create_default_context(cafile=state + "ca/ca.pem")
+outer.check_hostname = False
+inner = ssl.create_default_context(cafile=state + "ca/ca.pem")
+
+
+def first_line(text):
+    line = text.split("\r\n")[0]
+    return int(line.split()[1]) if line.startswith("HTTP/") else line or "closed"
+
+
+def through(tls, host, request):
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    origin = inner.wrap_bio(incoming, outgoing, server_hostname=host)
+
+    def step(action):
+        while True:
+            try:
+                result = action()
+                tls.sendall(outgoing.read())
+                return result
+            except ssl.SSLWantReadError:
+                tls.sendall(outgoing.read())
+                data = tls.recv(65536)
+                if not data:
+                    raise ConnectionError("closed during the inner handshake")
+                incoming.write(data)
+
+    step(origin.do_handshake)
+    step(lambda: origin.write(request.encode()))
+    return step(lambda: origin.read(256))
+
+
+def status(authorization, target, host, request):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=30) as raw:
+            with outer.wrap_socket(raw, server_hostname=name) as tls:
+                tls.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{authorization}\r\n".encode())
+                head = tls.recv(4096).decode("latin-1")
+                if not head.startswith("HTTP/1.1 200"):
+                    return first_line(head)
+                if host is None:
+                    tls.sendall(request.encode())
+                    return first_line(tls.recv(256).decode("latin-1"))
+                return first_line(through(tls, host, request).decode("latin-1"))
+    except (ssl.SSLError, OSError, ValueError, IndexError) as exc:
+        return type(exc).__name__ + ": " + str(exc)
+
+
+fetch = "HEAD /simple/pip/ HTTP/1.1\r\nHost: pypi.org\r\nConnection: close\r\n\r\n"
+local = "GET /_stats HTTP/1.1\r\nHost: localhost:3144\r\nConnection: close\r\n\r\n"
+authorized = "Proxy-Authorization: " + token + "\r\n"
+print(json.dumps({"anonymous": status("", "1.1.1.1:443", "pypi.org", fetch),
+                  "private": status(authorized, "1.1.1.1:80", None, local),
+                  "fetched": status(authorized, "1.1.1.1:443", "pypi.org", fetch)}))
+'''
+
+
 def gateway_answers(s: Setup, attempts: int) -> Optional[Dict[str, str]]:
     done = s.sh(executors.gateway_probe(s.executor, attempts))
     return executors.gateway_route(done.stdout or "") if done and done.returncode == 0 else None
@@ -1521,6 +1583,12 @@ def volume_file(s: Setup, path: str) -> str:
 def gateway_peers(s: Setup) -> Dict:
     executor = s.executor
     plan = {"args": [], "ports": [], "files": {}, "digest": [], "notes": [], "skipped": []}
+    if executor.gateway_cache_gb:
+        plan["args"].append(f"--cache-mb {executor.gateway_cache_gb * 1024}")
+        plan["digest"].append(["cache_gb", executor.gateway_cache_gb])
+    if executor.gateway_docker:
+        plan["ports"].append(f"-p {executor.metrics_bind}:{executors.GATEWAY_PORT}:{executors.GATEWAY_PORT}")
+        plan["digest"].append(["docker", executor.metrics_bind])
     reused = []
     routed = executor.download_cache_routes()
     if routed:
@@ -1539,6 +1607,15 @@ def gateway_peers(s: Setup) -> Dict:
         plan["ports"].append(f"-p 0.0.0.0:{executor.gateway_serve_port}:{gateway_script.PEER_PORT}")
         plan["digest"].append(["serve", executor.gateway_serve_port])
         plan["notes"].append(f"对其他网关开放 {executor.gateway_serve_port} 端口（TLS + 客户端证书）")
+    if executor.gateway_forward_port:
+        plan["args"] += ([f"--forward-port {executor.gateway_forward_port}"]
+                         + ["--forward-name " + shlex.quote(n) for n in executor.gateway_forward_names]
+                         + ["--forward-allow " + shlex.quote(a) for a in executor.gateway_forward_allow])
+        plan["ports"].append(f"-p 0.0.0.0:{executor.gateway_forward_port}:{gateway_script.FORWARD_PORT}")
+        plan["digest"].append(["forward", executor.gateway_forward_port, list(executor.gateway_forward_names),
+                               list(executor.gateway_forward_allow)])
+        plan["notes"].append(f"OpenSandbox 沙箱经 https://{executor.gateway_forward_names[0]}:{executor.gateway_forward_port} "
+                             f"转发（令牌在网关的 {GATEWAY_STATE}/{gateway_script.FORWARD_TOKEN}）")
     if executor.gateway_parent:
         parent = peer_executor(s, executor.gateway_parent, "parent")
         ca = peer_ca(s, parent)
@@ -1658,6 +1735,15 @@ def gateway_json(s: Setup, script: str, *args: str) -> Dict:
 
 
 def check_peers(s: Setup, peers: Dict) -> None:
+    if s.executor.gateway_forward_port:
+        result = gateway_json(s, GATEWAY_FORWARD_CHECK, str(gateway_script.FORWARD_PORT),
+                              s.executor.gateway_forward_names[0], gateway_script.FORWARD_TOKEN)
+        if result.get("anonymous") != 407:
+            raise Failed(f"沙箱转发入口不带令牌也能建隧道（{result.get('anonymous')}）")
+        if result.get("private") != 403:
+            raise Failed(f"沙箱转发入口没有拒绝到本机和内网地址的请求（{result.get('private')}）")
+        if result.get("fetched") != 200:
+            raise Failed(f"经沙箱转发入口访问 https://pypi.org/simple/pip/ 失败：{result.get('fetched')}")
     if s.executor.gateway_serve_port:
         anonymous = gateway_json(s, GATEWAY_SERVE_CHECK, str(gateway_script.PEER_PORT)).get("anonymous", "")
         if not anonymous.startswith(("refused", "closed")):
@@ -1668,6 +1754,64 @@ def check_peers(s: Setup, peers: Dict) -> None:
                               GATEWAY_STATE + "/peers").get("status")
         if status != 200:
             raise Failed(f"连不上上级网关 {peers['parent']}（{status}）：确认上级的端口转发和防火墙放行了这个端口")
+
+
+GATEWAY_HOST_CA = "/usr/local/share/ca-certificates/metacodes-bench-gateway.crt"
+DOCKER_PROXIES_SINCE = 23
+
+
+def docker_gateway_proxies(executor) -> Dict[str, str]:
+    proxy = f"http://{executor.metrics_bind}:{executors.GATEWAY_PORT}"
+    return {"http-proxy": proxy, "https-proxy": proxy, "no-proxy": "localhost,127.0.0.1,::1," + executor.metrics_bind}
+
+
+def step_docker_gateway(s: Setup):
+    s.require_shell()
+    if not (s.executor.gateway and s.executor.gateway_docker):
+        raise Skip("未开启 gateway.docker")
+    route = None if s.dry_run else gateway_answers(s, 5)
+    if route is None and not s.dry_run:
+        raise Failed("缓存网关没有响应，Docker 守护进程不能改为经网关拉镜像；先完成「缓存网关」一步")
+    text = s.out("cat " + shlex.quote(DAEMON_JSON) + " 2>/dev/null")
+    try:
+        current = json.loads(text) if text else {}
+    except ValueError:
+        raise Failed(DAEMON_JSON + " 不是有效 JSON，请手动修复后重试") from None
+    if not isinstance(current, dict):
+        raise Failed(DAEMON_JSON + " 不是 JSON 对象，请手动修复后重试")
+    version = s.out("docker version --format " + shlex.quote("{{.Server.Version}}"))
+    major = re.match(r"^(\d+)\.", version)
+    if not s.dry_run and (major is None or int(major.group(1)) < DOCKER_PROXIES_SINCE):
+        raise Failed(f"Docker Engine {version or '版本未知'} 不支持 daemon.json 的 proxies（需要 {DOCKER_PROXIES_SINCE}.0 及以上）；"
+                     "先升级 Docker，再开启 gateway.docker")
+    proxies = docker_gateway_proxies(s.executor)
+    ca = (route or {}).get("ca", "")
+    running = s.out("docker info --format " + shlex.quote("{{.HTTPProxy}} {{.HTTPSProxy}}"))
+    installed = s.out("cat " + shlex.quote(GATEWAY_HOST_CA) + " 2>/dev/null")
+    if current.get("proxies") == proxies and installed == ca.strip() and \
+            running == f"{proxies['http-proxy']} {proxies['https-proxy']}":
+        return "ok", f"Docker 守护进程经缓存网关 {proxies['https-proxy']} 拉镜像，并信任网关 CA"
+    if not s.found("update-ca-certificates"):
+        raise Failed("执行机器没有 update-ca-certificates，目前只支持 Debian/Ubuntu 系的执行机器")
+    content = json.dumps({**current, "proxies": proxies}, indent=2) + "\n"
+    q = shlex.quote
+    write = (f"mkdir -p {q(str(PurePosixPath(GATEWAY_HOST_CA).parent))} && "
+             f"printf '%s\\n' {q(ca.strip())} > {q(GATEWAY_HOST_CA)} && update-ca-certificates >/dev/null && "
+             f"printf '%s\\n' {q(content.strip())} > {q(DAEMON_JSON)} && systemctl restart docker")
+    manual = "sudo sh -c " + q(write)
+    active = running_trial_containers(s)
+    if active:
+        raise Manual(f"当前有 {len(active)} 个运行中的评测容器，重启 Docker 会中断它们；请在评测结束后运行下面的命令", manual)
+    if not sudo_available(s):
+        raise Manual("写入网关 CA、" + DAEMON_JSON + " 并重启 Docker 需要 root（无免密 sudo）；运行下面的命令", manual)
+    s.sh("sudo -n sh -c " + q(write), mutate=True, check=True)
+    if s.dry_run:
+        return "planned", f"将让 Docker 守护进程经 {proxies['https-proxy']} 拉镜像、信任网关 CA，并重启 Docker"
+    if s.out("docker info --format " + q("{{.HTTPSProxy}}")) != proxies["https-proxy"]:
+        raise Failed("重启 Docker 后 docker info 里的 HTTPS 代理不是缓存网关")
+    if gateway_answers(s, 30) is None:
+        raise Failed("重启 Docker 后缓存网关没有恢复；查看 docker logs " + executors.GATEWAY_NAME)
+    return "done", f"Docker 守护进程改为经缓存网关 {proxies['https-proxy']} 拉镜像，已信任网关 CA 并重启 Docker"
 
 
 def step_egress(s: Setup):
@@ -1793,7 +1937,8 @@ def plan(s: Setup):
                   ("docker_mirrors", "Docker 镜像加速", step_docker_mirrors),
                   ("apt_cache", "apt 缓存（任务容器）", step_apt_cache),
                   ("download_cache", "下载缓存（任务容器）", step_download_cache),
-                  ("gateway", "缓存网关（任务容器）", step_gateway)]
+                  ("gateway", "缓存网关（任务容器）", step_gateway),
+                  ("docker_gateway", "Docker 拉镜像经缓存网关", step_docker_gateway)]
     steps += [("openssl", "OpenSSL", step_openssl), ("bundle", "Linux 发行包", step_bundle)]
     if s.remote:
         steps += [("node", "metacodes 节点", step_node),

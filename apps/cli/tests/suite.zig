@@ -8,6 +8,7 @@ comptime {
     _ = @import("component/provider_offer_test.zig");
     _ = @import("component/metask_api_key_picker_test.zig");
     _ = @import("component/credential_route_scope_test.zig");
+    _ = @import("component/token_renewal_test.zig");
     _ = @import("component/provider_cli_key_scope_test.zig");
     _ = @import("component/vendor_dialect_test.zig");
     _ = @import("component/bedrock_converse_test.zig");
@@ -66,6 +67,7 @@ comptime {
     _ = @import("component/render_region_contract_test.zig");
     _ = @import("component/redraw_window_contract_test.zig");
     _ = @import("component/resize_settle_test.zig");
+    _ = @import("component/kitty_cursor_test.zig");
     _ = @import("component/keyboard_enhancement_env_test.zig");
     _ = @import("component/picker_frame_race_test.zig");
     _ = @import("component/md_stream_convergence_test.zig");

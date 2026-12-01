@@ -132,6 +132,7 @@ jobs:
       offline_eval: ${{ steps.decide.outputs.offline_eval }}
       bench_tests: ${{ steps.decide.outputs.bench_tests }}
       bench_smoke: ${{ steps.decide.outputs.bench_smoke }}
+      workbuddy_tests: ${{ steps.decide.outputs.workbuddy_tests }}
       replay: ${{ steps.decide.outputs.replay }}
       packages: ${{ steps.decide.outputs.packages }}
       package_tests: ${{ steps.decide.outputs.package_tests }}
@@ -261,6 +262,7 @@ jobs:
       OFFLINE_EVAL: ${{ needs.scope.outputs.offline_eval }}
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
+      WORKBUDDY_TESTS: ${{ needs.scope.outputs.workbuddy_tests }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
       METACODES_TEST_SKIP_FILES: ${{ needs.scope.outputs.skip_tests }}
       METACODES_TEST_SELECTION: ${{ needs.scope.outputs.test_selection }}
@@ -538,7 +540,7 @@ jobs:
       # this repository's overlay and `uv sync`s it; the product part below
       # inherits METACODES_WORKBUDDY_CHECKOUT through zig build.
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
-        if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.OFFLINE_EVAL != 'false'
+        if: matrix.product && env.FAST_PATH != 'true' && ((env.SUITES != 'false' && env.OFFLINE_EVAL != 'false') || (runner.os == 'Linux' && env.SUITES == 'false' && env.WORKBUDDY_TESTS == 'true'))
         with:
           version: "0.11.19"
       - name: Provision the pinned WorkBuddy-Bench checkout
@@ -572,6 +574,7 @@ jobs:
         if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS == ''
         env:
           METACODES_TEST_REQUIRE_LEAN_SDK: "1"
+          METACODES_TEST_REQUIRE_TLS: "1"
         run: zig build test:units test:integration -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
       # A packages scope: the affected packages' test:<package> steps in place
       # of test:units (doc/CI_DESIGN.md §2).
@@ -579,6 +582,7 @@ jobs:
         if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS != ''
         env:
           METACODES_TEST_REQUIRE_LEAN_SDK: "1"
+          METACODES_TEST_REQUIRE_TLS: "1"
         run: |
           read -r -a steps <<< "$PACKAGE_TESTS"
           if [ "${INTEGRATION:-}" = "false" ]; then
@@ -590,6 +594,7 @@ jobs:
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL != 'false'
         env:
           METACODES_TEST_REQUIRE_LEAN_SDK: "1"
+          METACODES_TEST_REQUIRE_TLS: "1"
         run: zig build test:product -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
       - name: Offline test suite (product runtime)
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL == 'false'
@@ -602,6 +607,16 @@ jobs:
         run: |
           zig fmt --check bench/assets.zig scripts/workbuddy_assets.zig
           zig build test:bench-smoke -j"$ZIG_BUILD_JOBS" --summary all
+      - name: WorkBuddy suites
+        if: matrix.product && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES == 'false' && env.WORKBUDDY_TESTS == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          checkout_dir=$(mktemp -d "$RUNNER_TEMP/workbuddy-bench.XXXXXX")
+          METACODES_WORKBUDDY_CHECKOUT=$(scripts/eval/workbuddy/provision_checkout.sh "$checkout_dir")
+          export METACODES_WORKBUDDY_CHECKOUT
+          zig build install
+          METACODES_NATIVE_E2E_BIN="$PWD/zig-out/bin/metacodes" python3 -m unittest discover -s scripts/eval/tests -t . -p 'test_workbuddy*.py' -v
       - name: ReleaseSafe core gate
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PACKAGE_TESTS == ''
         run: zig build test:lib -Doptimize=ReleaseSafe
@@ -898,6 +913,7 @@ jobs:
       OFFLINE_EVAL: ${{ needs.scope.outputs.offline_eval }}
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
+      WORKBUDDY_TESTS: ${{ needs.scope.outputs.workbuddy_tests }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
       METACODES_TEST_SKIP_FILES: ${{ needs.scope.outputs.skip_tests }}
       METACODES_TEST_SELECTION: ${{ needs.scope.outputs.test_selection }}
@@ -944,6 +960,7 @@ jobs:
       OFFLINE_EVAL: ${{ needs.scope.outputs.offline_eval }}
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
+      WORKBUDDY_TESTS: ${{ needs.scope.outputs.workbuddy_tests }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
       METACODES_TEST_SKIP_FILES: ${{ needs.scope.outputs.skip_tests }}
       METACODES_TEST_SELECTION: ${{ needs.scope.outputs.test_selection }}

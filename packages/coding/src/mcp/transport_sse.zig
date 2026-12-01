@@ -350,7 +350,7 @@ pub const SseTransport = struct {
         const ctx: *anyopaque = @ptrCast(&request);
         try self.registry.registerMonitored(self.allocator, self.abort, ctx, shutdownRequest, self.remainingMs());
         defer self.registry.unregister(ctx);
-        http_connection.sendBodyComplete(&request, @constCast(json)) catch return self.transportError();
+        http_connection.sendBodyComplete(&request, json) catch return self.transportError();
         self.request_written = true;
         var redirect: [1024]u8 = undefined;
         const response = http_connection.receiveHead(&request, &redirect) catch return self.transportError();

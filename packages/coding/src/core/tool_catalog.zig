@@ -232,7 +232,7 @@ pub const Catalog = struct {
 
         for (builtin_names) |name| {
             if (findEntry(entries.items, name) != null) return error.DuplicateToolName;
-            const builtin = tools.getTool(name) orelse return error.UnknownBuiltinTool;
+            const builtin = tools.builtinEntry(name) orelse return error.UnknownBuiltinTool;
             // 准入 = 可执行性:凡进 catalog 的内置工具都会被广告给 Provider,
             // 其执行期外部依赖必须在此刻可解析。缺失是创建期类型化配置错误,
             // 不是广告之后首调时的 RipgrepNotFound。

@@ -365,6 +365,7 @@ that is not a dry run is in progress; the service checks both under one lock.
 | apt 缓存（任务容器） (`ssh` executors) | With `container_mirrors.apt`: builds `metacodes-apt-cache` and runs it on `<metrics_bind>:3142` with `--restart unless-stopped`, then checks that it answers; a running cache with the same mirror is kept (see [Package mirrors and the apt cache](#package-mirrors-and-the-apt-cache-in-task-containers)) |
 | 下载缓存（任务容器） (`ssh` executors) | With `download_cache`: builds `metacodes-download-cache` and runs it on `<metrics_bind>:3143` with `--restart unless-stopped`, one route per cacheable `container_mirrors` key, then checks that `/_stats` answers; a running cache built from the same script and routes is kept (see [The download cache](#the-download-cache)) |
 | 缓存网关（任务容器） (`ssh` executors) | With `gateway`: creates the internal Docker network `metacodes-gateway` (a free `/20`), builds and runs the squid gateway of the same name with `--restart unless-stopped` and its statistics on `<metrics_bind>:3144`, then starts a container on that network that must fail to reach `1.1.1.1:443` directly and must fetch `https://pypi.org/simple/pip/` through the gateway; a running gateway built from the same script, domains and peers is kept. With peers it also writes the parent's CA, a client certificate the parent issues and the siblings' CAs into the gateway's volume, and checks that the serving port refuses a client without a certificate and that the parent answers (see [Gateways on several machines](#gateways-on-several-machines)) |
+| Docker 拉镜像经缓存网关 (`ssh` executors) | With `gateway.docker`: adds the gateway CA to the host's trust store, sets the daemon's `proxies` to the gateway and restarts Docker; root through `sudo -n`, otherwise the command is printed; refused while trial containers run (see [Image pulls through the gateway](#image-pulls-through-the-gateway)) |
 | OpenSSL | Generates a throwaway certificate exactly as the timing relay does |
 | Linux bundle | See [the release bundle](#the-linux-release-bundle) |
 | metacodes 节点 (`ssh` executors) | Ships the bundle (below) and runs its `metacodes bench node info` by the bundle's own path; only when that node speaks the workbench's protocol is `<state_dir>/bin/metacodes` switched to it (atomically), and `~/.local/bin/metacodes` linked to that entry when the name is free. A failed check leaves the installed node in place (see [Bench nodes](#bench-nodes)) |
@@ -969,7 +970,7 @@ proposes these when its network probe finds those hosts slow or blocked:
 | `ghcr_mirror` | Before each run, ghcr.io images the selected tasks name (`FROM` lines of their Dockerfiles, `image:` of their compose files, `docker_image` in `task.toml`) that are missing locally are pulled as `<mirror>/<path>` and tagged back to their `ghcr.io/` name; other registries are left alone. A failed pull is logged and Harbor pulls from ghcr.io itself |
 | `container_mirrors` | Package mirrors and the apt cache for the runs' task containers (see [below](#package-mirrors-and-the-apt-cache-in-task-containers)) |
 | `download_cache` | `true` puts a cache on the executor in front of those mirrors: a download goes to the cache first and to the mirror only when the cache does not have it (see [The download cache](#the-download-cache)). Only with `egress` = `direct` |
-| `gateway` | `true` puts every run's task containers on an internal Docker network whose only way out is the executor's cache gateway: every download is answered from its cache when it can be and fetched once otherwise (see [The cache gateway](#the-cache-gateway)). Takes the place of `download_cache` and the apt cache for the runs that use it. Only with `egress` = `direct`. An object instead of `true` (`serve_port`, `parent`, `siblings`) also connects the gateway to the gateways of other executors (see [Gateways on several machines](#gateways-on-several-machines)) |
+| `gateway` | `true` puts every run's task containers on an internal Docker network whose only way out is the executor's cache gateway: every download is answered from its cache when it can be and fetched once otherwise (see [The cache gateway](#the-cache-gateway)). Takes the place of `download_cache` and the apt cache for the runs that use it. Only with `egress` = `direct`. An object instead of `true` (`serve_port`, `parent`, `siblings`) also connects the gateway to the gateways of other executors (see [Gateways on several machines](#gateways-on-several-machines)); `docker: true` sends the Docker daemon's image pulls through it too (see [Image pulls through the gateway](#image-pulls-through-the-gateway)) and `cache_gb` sets its cache size |
 
 `"egress": "workbench"` builds this path for each run, and only for it:
 
@@ -1190,6 +1191,9 @@ Not behind this cache, each for its own reason:
 `hits`, `misses`, `stale`, `errors`, `bytes_cached` (served from the cache)
 and `bytes_fetched` (downloaded from the mirror), plus `entries` and
 `disk_bytes`; the counters are stored with the cache and survive a restart.
+On a stop (SIGTERM, which `docker stop` sends) the cache waits up to 5
+seconds for the answers still in progress, so that they are counted, and
+then stores the counters.
 Setup's 下载缓存 step builds the image `metacodes-download-cache`
 (`debian:bookworm-slim` with Python and the script) and runs the container
 of the same name with `--restart unless-stopped` and the named volume
@@ -1307,11 +1311,11 @@ task container (main) --HTTP(S)_PROXY--> metacodes-gateway:3128 (squid)
     `container_mirrors.apt`.
   - When either cache does not answer, the gateway goes to the origin. The
     monitor counts these answers as 本机缓存提供.
-  - Docker's image store and build cache are not part of this: images are
-    pulled and built by the executor's Docker daemon, not by task
-    containers, and are already reused across runs. Tool caches on the
-    executor host (uv, pip) are content-addressed archives of those tools,
-    not URL caches, and stay theirs.
+  - Image pulls are not task-container traffic: the executor's Docker
+    daemon makes them. They go through the gateway only with
+    `gateway.docker` (see [Image pulls through the gateway](#image-pulls-through-the-gateway)).
+    Tool caches on the executor host (uv, pip) are content-addressed
+    archives of those tools, not URL caches, and stay theirs.
 - **When a run does not use it.** Before a run the worker reads the
   gateway's `/_stats` and `/bundle.pem` and the network's host address over
   SSH. The run keeps the old path (download cache, apt cache, direct
@@ -1348,6 +1352,49 @@ also split into `from_siblings` and `from_parent` (answered by a sibling or
 the parent rather than the origin), `for_peers` counts the requests other
 gateways sent to this one, and `peers` lists the parent, the siblings and
 whether it serves other gateways.
+
+### Image pulls through the gateway
+
+`"gateway": {"docker": true}` sends the executor's Docker daemon through the
+gateway as well, so an image layer is downloaded once and every later pull
+of it, by any image or (with peers) any machine, is a cache hit:
+
+- The gateway publishes its proxy port on `<metrics_bind>:3128` for the
+  host. Setup's 「Docker 拉镜像经缓存网关」 step adds the gateway CA to the
+  host's system store (`/usr/local/share/ca-certificates/metacodes-bench-gateway.crt`,
+  `update-ca-certificates`), sets `proxies` in `/etc/docker/daemon.json`
+  (`http-proxy` and `https-proxy` to `http://<metrics_bind>:3128`,
+  `no-proxy` to loopback and `metrics_bind`; other keys are kept) and
+  restarts Docker. It needs Docker Engine 23 or later (the first with
+  `proxies` in `daemon.json`) and stops with a message on an older one,
+  before writing anything. It needs root: with passwordless sudo it runs the command,
+  otherwise it prints it, and it refuses while trial containers are running,
+  since the restart would stop them. A configuration that already matches
+  is left alone.
+- The registries are decrypted like the other cached domains: Docker Hub
+  (`registry-1.docker.io` and its layer CDNs `production.cloudfront.docker.com`,
+  `production.cloudflare.docker.com`, `*.r2.cloudflarestorage.com`), ghcr.io
+  (`pkg-containers.githubusercontent.com`), quay.io, `registry.k8s.io` and
+  `*.pkg.dev`. Registries answer a layer request with a redirect to a signed
+  CDN URL; the gateway keys what the registries' own CDNs return (Docker
+  Hub's CloudFront and Cloudflare hosts and its R2 account, ghcr's
+  `pkg-containers.githubusercontent.com`, quay's `cdn*.quay.io`) by the
+  layer's sha256 digest, so the same layer is one cache entry whatever
+  signature, CDN or image it came with. Any other host, another R2 account
+  included, keeps one entry per URL: only a registry vouches for the digest
+  in its paths. Manifests and tokens are not cached beyond what their
+  headers allow.
+- While `gateway.docker` is on, the daemon has no other way to registries:
+  if the gateway container is down, pulls fail until it is back (it runs
+  with `--restart unless-stopped`). To go back, remove `proxies` from
+  `daemon.json` and restart Docker.
+- Downloads made by `RUN` steps of `docker build` are not covered: BuildKit
+  passes no daemon proxy to them, and the build containers would not trust
+  the gateway CA.
+- `gateway.cache_gb` sets the gateway's cache size (default 100 GB).
+- The 监控 page shows the daemon's proxy in the Docker block and marks
+  「Docker 拉镜像经缓存网关」 as needing setup while `docker info` reports another
+  HTTPS proxy.
 
 ### Gateways on several machines
 
@@ -1411,6 +1458,58 @@ LAN: lan-b <--HTCP "do you have this URL?" / fetch the hit--> lan-c, lan-d
   parent, sibling names or serving port differ from the configuration (a
   sibling left out because its gateway was not running counts as a
   difference).
+
+### OpenSandbox sandboxes through the gateway
+
+A gateway can also be the egress gateway of an OpenSandbox server running
+in forward mode (`docs/guides/egress-forward-mode.md` in OpenSandbox): each
+sandbox's egress sidecar tunnels every outbound TCP connection to it as
+`CONNECT <IP>:<port>`, and the gateway serves it from the same cache as the
+task containers.
+
+```json
+{"name": "relay-4090", "kind": "ssh", "host": "58.211.6.133",
+ "gateway": {"forward": {"port": 10711, "names": ["58.211.6.133"], "allow": []}}}
+```
+
+```toml
+[egress.upstream_proxy]
+url = "https://58.211.6.133:10711"
+authorization = "<the line in the token file>"
+ca_cert_path = "/etc/metacodes-gateway/ca.pem"   # Kubernetes: ca_secret_name, key ca.crt
+```
+
+- **Entry.** `port` is published on every interface of the executor
+  (forward it on the router when the machine is behind NAT). It speaks TLS
+  with a certificate from the gateway CA for each of `names`, the addresses
+  or DNS names sandboxes dial; the sidecar trusts it through the CA above.
+- **Token.** The gateway makes a random `Bearer` token on first start and
+  keeps it in its volume at `/var/spool/metacodes-gateway/forward/authorization`;
+  a tunnel without exactly that `Proxy-Authorization` gets `407`. Copy it to
+  the sandbox host without printing it, for example
+  `ssh relay-4090 'docker exec metacodes-gateway cat /var/spool/metacodes-gateway/forward/authorization' | ssh h200 'sudo install -D -m 600 /dev/stdin /etc/metacodes-gateway/authorization'`.
+  It changes only when the file is deleted and the gateway restarted.
+- **Routing by name.** After authentication the gateway never connects to
+  the `CONNECT` address. TLS goes to squid as `CONNECT <SNI>:<port>`, so the
+  decrypted domains are cached and the rest are passed through to the named
+  host; plain HTTP goes to squid by its `Host` header. TLS without a usable
+  server name, a `Host` that is an IP address, and protocols where the
+  server speaks first are dropped, unless `allow` lists the exact
+  `IP:port` (such a tunnel is relayed as is, for example to a relay).
+- **Private ranges.** Requests that arrive through this entry are refused
+  (`403`) when the name resolves to loopback, private, shared, link-local
+  or multicast addresses, so a sandbox cannot reach the executor's own
+  services or its LAN through the gateway.
+- **Trust inside the sandbox.** Decrypted domains are served with
+  certificates from the gateway CA; the sandbox image must trust it
+  (OpenSandbox does not inject it).
+- **Setup and monitor.** Setup checks from inside the gateway that a tunnel
+  without the token is refused, that a private destination is refused and
+  that `https://pypi.org/simple/pip/` is fetched through an authenticated
+  tunnel. The 缓存网关 block shows the port and how many requests came from
+  sandboxes; 需要重新配置 appears when the running port differs from the
+  configuration. The `OpenSandbox-Sandbox-Id` header is not used yet: every
+  holder of the token gets the same access.
 
 ### Colima on Apple Silicon
 
@@ -1571,19 +1670,37 @@ from the name and version, so the same version is always the same profile;
 it has no bundle, frozen copy or advanced features, and a request that names
 a bundle, features or `max_tokens` with it is refused.
 
-Claude Code also runs the WorkBuddy suites. WorkBuddy-Bench has its own
-Claude Code agent (`configs/harnesses/claude-code` in the checkout), so
-such a run uses WorkBuddy's runner, not Harbor's agent: the launch writes a
-transient harness version file `configs/harnesses/claude-code/versions/
-metacodes-<run>.yaml` with the chosen `CLAUDE_CODE_VERSION`, WorkBuddy's
-settings preset and environment, and `CLAUDE_CODE_EFFORT_LEVEL` set to the
-run's reasoning effort (mapped as above, `max` without one). `run.sh`
-builds the mount image `workbuddy-bench/harness/claude-code:<version>`
-when it is missing and keeps it for later runs of that version. No bundle
-is staged and no run image is built; the model goes through the WorkBuddy
-host proxy and the account route exactly as a metacodes WorkBuddy run.
-Codex CLI and Pi are refused on WorkBuddy suites: WorkBuddy-Bench has no
-agent for them.
+Every harness also runs the WorkBuddy suites, through WorkBuddy's runner
+rather than Harbor's agent. Claude Code uses WorkBuddy-Bench's own agent
+(`configs/harnesses/claude-code` in the checkout); Codex CLI and Pi use the
+agents the overlay adds (`codex_agent.py` and `pi_agent.py`, thin
+subclasses of the pinned Harbor's own, with `configs/harnesses/codex` and
+`configs/harnesses/pi`). The launch writes a transient harness version file
+`configs/harnesses/<harness>/versions/metacodes-<run>.yaml`:
+`CLAUDE_CODE_VERSION`, WorkBuddy's settings preset and environment and
+`CLAUDE_CODE_EFFORT_LEVEL` for Claude Code; `CODEX_VERSION` and
+`reasoning_effort` for Codex; `PI_VERSION` and `PI_THINKING` for Pi,
+with the run's reasoning effort mapped as above (Claude Code takes `max`
+without one). `run.sh` builds the mount image
+`workbuddy-bench/harness/<harness>:<version>` when it is missing and keeps
+it for later runs of that version, so a task container, which may run under
+an egress allowlist, installs nothing. The Codex image holds the release's
+static musl binary and its `rg`; the Pi image holds Node, the package and
+the C++ runtime of a bullseye build, so it starts on glibc 2.31 or newer.
+No bundle is staged and no run image is built.
+
+The model goes through the WorkBuddy host proxy and the account route as a
+metacodes WorkBuddy run does: Claude Code on the Anthropic route, Codex and
+Pi on an OpenAI route at the gateway's `/v1`. Each agent sends
+`<trial>::<route>` as its key, which selects the route, and names the route
+as its model; the proxy replaces it with the account model id. WorkBuddy's
+proxy does that only on `/chat/completions`, so the overlay patches it to
+replace the model of a `/responses` request too (without the chat
+parameters it injects there): Harbor's Codex sends only the last
+`/`-separated part of its model, which would cut an id such as
+`Qwen/Qwen3-Coder`, while a route name has no `/`. The WorkBuddy child runs without
+the host's agent credentials (`without_host_credentials`), as a Harbor
+harness run does.
 
 Each trial runs `bench/harbor/harnesses.py`, a thin subclass of
 Harbor's agent: the model goes without the Bench provider prefix and
@@ -1608,7 +1725,7 @@ The cost is recomputed from the trial's tokens at the run's OpenRouter price
 (none without one), not the harness's own estimate. Harbor writes the
 trajectory to `agent/trajectory.json` (ATIF), which the trial page reads as
 it does metacodes'; turns and tool calls come from it. On an SSH executor no
-bundle is shipped, and the node needs protocol 13 (12 before Claude Code ran WorkBuddy suites).
+bundle is shipped, and the node needs protocol 14 (12 before any harness ran WorkBuddy suites, 13 when only Claude Code did).
 
 To compare traces, select a metacodes profile and a harness profile in the
 Profiles list and open 逐题对比; in each task row, every column after the

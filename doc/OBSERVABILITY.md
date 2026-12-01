@@ -81,13 +81,26 @@ invoke_agent metacodes                 one per Run (root, INTERNAL)
 |---|---|
 | `invoke_agent metacodes` | `gen_ai.operation.name=invoke_agent`, `gen_ai.agent.name`, `gen_ai.conversation.id` and `session.id` (the session id), `gen_ai.request.model`, `gen_ai.provider.name`, `gen_ai.usage.*` (Run totals), `metacodes.run.stop_reason`, `metacodes.run.turns`, `metacodes.run.tool_calls`, `metacodes.run.trace_id` (the id in the debug log); content: `gen_ai.input.messages`. |
 | `turn N` | `metacodes.turn`, `metacodes.turn.tool_calls_total`, `metacodes.turn.tool_stage_ms`. |
-| `chat <model>` | `gen_ai.operation.name=chat`, `gen_ai.request.model`, `gen_ai.provider.name`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_creation.input_tokens`, `metacodes.request.outcome`, `metacodes.request.recovery_attempt`; for a compaction summary `metacodes.request.purpose=compact`; content: `gen_ai.output.messages` (reasoning, text and `tool_call` parts). |
+| `chat <model>` | `gen_ai.operation.name=chat`, `gen_ai.request.model`, `gen_ai.provider.name`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_creation.input_tokens`, `metacodes.request.outcome`, `metacodes.request.recovery_attempt`; for a request that was sent and failed, or was sent more than once, `metacodes.request.attempts` and, from its last send, `http.response.status_code`, `metacodes.request.error_code`, `metacodes.request.server_request_id`; for a compaction summary `metacodes.request.purpose=compact`; content: `gen_ai.output.messages` (reasoning, text and `tool_call` parts). |
 | `execute_tool <name>` | `gen_ai.operation.name=execute_tool`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `metacodes.tool.elapsed_ms`, `metacodes.permission.decision`, `.source`, `.allowed`; content: `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`. |
 | `compact` | `metacodes.compact.cause`, `metacodes.compact.outcome`. |
 
 Point events become span events on the innermost open span: `cache_break`,
 `breaker_tripped`, `continuation`, `auto_compact`, `context_projection`, and
 `permission` for a decision whose tool never started.
+
+A `chat` span whose request was sent and failed, or was sent more than once,
+has one `request_attempt` event per HTTP send, timed when it went out:
+`metacodes.request.attempt` (its number), `metacodes.request.attempt.kind`
+(`first`; `token_replay` after an OAuth token refresh; `transient_retry` after
+a retriable failure; `cache_control_retry` after the provider refused
+`cache_control`), `http.request.body.size` and `metacodes.request.body.sha256`
+(of the bytes about to be sent), and when the server answered,
+`http.response.status_code`, `metacodes.request.error_code` (the error body's
+`code`, else its `type`) and `metacodes.request.server_request_id`. Two sends
+of one request with different digests sent different bytes. The request body,
+the error message and the credential are never recorded. A span keeps a
+request's latest 16 sends; `metacodes.request.attempts` counts them all.
 
 Status is ERROR for a failed request (`error.type` is its outcome), a tool
 that returned an error, and a Run that stopped with `api_error`, `tool_error`,

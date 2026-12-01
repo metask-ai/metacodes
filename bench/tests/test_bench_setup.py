@@ -2381,7 +2381,7 @@ class SuiteOnExecutorTest(SetupFixture):
         self.assertEqual(json.loads(observed["harness_version"])["harness"]["params"], {"CLAUDE_CODE_VERSION": "2.1.333"})
         self.assertTrue(observed["base_url"].endswith("/workbuddy/v1/messages"), observed["base_url"])
         self.assertTrue(observed["key"].startswith("mcb-"), observed["key"])
-        self.assertFalse((repo / wb_suite.CLAUDE_CODE_VERSIONS / (slug + ".yaml")).exists())
+        self.assertFalse((repo / wb_suite.harness_versions("claude-code") / (slug + ".yaml")).exists())
         docker = [c[1] for c in self.calls("docker", "remote")]
         self.assertFalse([c for c in docker if c[:2] == ["buildx", "build"] or c[:2] == ["image", "rm"]], docker)
         self.assertFalse(list((self.remote_home / ".metacodes-bench").rglob("bundles/*")))
