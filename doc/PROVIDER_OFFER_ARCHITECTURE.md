@@ -1257,7 +1257,20 @@ A commit onto a Metask offer there binds the session's own key — picked in
 `/models`, else the one the session started with, stored login included —
 ahead of the environment, as every turn on that route already does. With no
 answer from the gateway the compiled inventory stays. A Metask session login
-ingests its authenticated gateway's catalog with both wires, as before.
+ingests its authenticated gateway's catalog with both wires, as before. Each
+list the host takes from that gateway (at the start, at `/login`, at a refresh)
+is kept in `<state root>/cache/models/` under the gateway's `/v1/models`
+address, never under the rotating access token, and a start whose fetch fails
+ingests the kept copy instead of falling back to the compiled inventory
+(`app/metask_session_list.zig`). In the REPL the list is fetched again on a
+detached thread at an idle point once it is `refresh_after_ms` (10 minutes)
+old, at the first idle point after a start without a fresh answer, and
+`retry_after_failure_ms` (a minute) after a failed refresh, with the session's
+access token only while it is live for the session's own gateway (a token due
+for refresh waits for the turn that refreshes it); an idle point or the input
+loop's tick takes a finished answer into
+`Host.ingestMetask(..., .messages_and_chat)`, and, while the clients are on the
+sign-in's route, into the client catalog and the seeded session selection.
 
 `/login [<provider>] [--device-code] [--no-browser] [--client-id <client>]` is
 the TUI's OAuth setup path (issue #33). Without a provider it opens a Login

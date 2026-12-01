@@ -6275,6 +6275,7 @@ test {
     _ = &@import("app/invocation.zig");
     _ = &@import("app/state_env.zig");
     _ = &@import("app/route_state.zig");
+    _ = &@import("app/metask_session_list.zig");
     _ = &@import("app/sign_out.zig");
     _ = &@import("app/startup_order.zig");
     _ = &@import("app/presets.zig");

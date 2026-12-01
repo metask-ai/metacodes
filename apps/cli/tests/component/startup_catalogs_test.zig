@@ -65,7 +65,7 @@ const Fixture = struct {
     tmp: std.testing.TmpDir,
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
-    guards: [8]EnvGuard,
+    guards: [16]EnvGuard,
     guard_count: usize = 0,
     home: []const u8,
     state: []const u8,
@@ -132,6 +132,70 @@ const Fixture = struct {
         return cc.app_module.App.initWithOptions(std.testing.allocator, self.io_rt.io(), config, "test-key", options);
     }
 
+    fn clearSignInEnv(self: *Fixture) !void {
+        for ([_][*:0]const u8{
+            "METASK_API_KEY",
+            "METASK_GATEWAY_URL",
+            "METASK_SITE_URL",
+            "METACODES_PROVIDER",
+            "METACODES_CONFIG_FILE",
+            "METACODES_AUTH_FILE",
+            "METACODES_OAUTH_DIR",
+            "OPENROUTER_API_KEY",
+        }) |name| try self.guard(name, null);
+    }
+
+    fn storeMetaskSession(self: *Fixture, gateway: []const u8, access: []const u8) !void {
+        var session = try cc.provider_oauth.Session.initHome(std.testing.allocator, self.state, cc.provider_ids.Slug.lit("metask"));
+        defer session.deinit();
+        try session.importOutcome(.{
+            .access_token = access,
+            .refresh_token = "fake-metask-refresh-0100",
+            .expires_in_seconds = 3600,
+            .gateway_url = gateway,
+        }, cc.util_time.nowUnix());
+    }
+
+    fn startSignedIn(self: *Fixture, gateway: []const u8, access: []const u8, options: cc.app_module.App.InitOptions) !*cc.app_module.App {
+        try self.storeMetaskSession(gateway, access);
+        const arena = self.arena.allocator();
+        const argv = [_][*:0]const u8{ "metacodes", "--permission", "bypassPermissions", "--provider", "metask" };
+        var config = cc.parseArgsForTest(&argv, arena);
+        try std.testing.expect(config.parse_error == null);
+        config.state_root = self.state;
+        config.metask_oauth_selected = true;
+        config.resolved_provider_id = "metask";
+        config.base_url = try std.fmt.allocPrint(arena, "{s}/v1/messages", .{gateway});
+        config.model = "glm-5.3-flash";
+        config.model_explicit = true;
+        return cc.app_module.App.initWithOptions(std.testing.allocator, self.io_rt.io(), config, access, options);
+    }
+
+    fn keptMetaskList(self: *Fixture, gateway: []const u8) ?[]u8 {
+        const list = cc.app_module.metask_session_list_mod;
+        const url = list.modelsUrl(std.testing.allocator, gateway) catch return null;
+        defer std.testing.allocator.free(url);
+        return list.kept(std.testing.allocator, self.state, url);
+    }
+
+    fn expectNoKeptCopyHolds(self: *Fixture, secret: []const u8) !void {
+        const a = std.testing.allocator;
+        const models = try std.fs.path.join(a, &.{ self.state, "cache", "models" });
+        defer a.free(models);
+        var dir = try std.Io.Dir.openDirAbsolute(std.testing.io, models, .{ .iterate = true });
+        defer dir.close(std.testing.io);
+        var files: usize = 0;
+        var it = dir.iterate();
+        while (try it.next(std.testing.io)) |entry| {
+            const bytes = try dir.readFileAlloc(std.testing.io, entry.name, a, .limited(1 << 20));
+            defer a.free(bytes);
+            try std.testing.expect(std.mem.indexOf(u8, bytes, secret) == null);
+            try std.testing.expect(std.mem.indexOf(u8, entry.name, secret) == null);
+            files += 1;
+        }
+        try std.testing.expect(files != 0);
+    }
+
     /// The stored `/v1/models` copy for this fixture's route, if any.
     fn cached(self: *Fixture, url: []const u8, api_key: []const u8) ?[]u8 {
         const a = std.testing.allocator;
@@ -170,6 +234,50 @@ fn loadApiKeyCatalog(app: *cc.app_module.App) !void {
 fn pickApiKey(app: *cc.app_module.App, index: usize) !void {
     try app.selectApiKeyForModels(index);
     try waitTaken(app, cc.app_module.App.takeModelsRefresh);
+}
+
+const SIGN_IN_ACCESS = "fake-metask-access-0101";
+const ROTATED_ACCESS = "fake-metask-access-0102";
+const GATEWAY_LIST =
+    \\{"object":"list","data":[{"id":"glm-5.3-flash","display_name":"GLM 5.3 Flash","max_tokens":8192}]}
+;
+const GATEWAY_LIST_GREW =
+    \\{"object":"list","data":[{"id":"glm-5.3-flash","display_name":"GLM 5.3 Flash","max_tokens":16384},
+    \\{"id":"kimi-k3","display_name":"Kimi K3","max_tokens":32768}]}
+;
+const GATEWAY_LIST_GREW_AGAIN =
+    \\{"object":"list","data":[{"id":"glm-5.3-flash","display_name":"GLM 5.3 Flash","max_tokens":16384},
+    \\{"id":"kimi-k3","display_name":"Kimi K3","max_tokens":32768},{"id":"glm-6","display_name":"GLM 6","max_tokens":65536}]}
+;
+
+fn gatewayOrigin(srv: *harness.MockServer) ![]u8 {
+    const url = try srv.urlOwned(std.testing.allocator);
+    defer std.testing.allocator.free(url);
+    return std.testing.allocator.dupe(u8, url[0 .. url.len - "/v1/messages".len]);
+}
+
+fn offersMetaskModel(app: *cc.app_module.App, model: []const u8) !bool {
+    const host = try app.providerHost();
+    for (host.kernel.catalogSnapshot().items()) |offer| {
+        if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, model)) return true;
+    }
+    return false;
+}
+
+fn pickerListsMetaskModel(app: *cc.app_module.App, model: []const u8) bool {
+    for (app.model_picker.offers.items) |offer| {
+        if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, model)) return true;
+    }
+    return false;
+}
+
+fn waitMetaskList(app: *cc.app_module.App) !void {
+    const refresh = app.metask_session_list.refresh orelse return error.NoRefresh;
+    var waited_ms: u32 = 0;
+    while (!refresh.finished()) : (waited_ms += 5) {
+        if (waited_ms > 10_000) return error.RefreshTimeout;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+    }
 }
 
 fn waitRefresh(app: *cc.app_module.App) !void {
@@ -368,6 +476,110 @@ test "L2 startup: a refresh for a key the session has since left is dropped" {
     app.adoptModelCatalogRefresh();
     try std.testing.expect(app.models_refresh == null);
     try std.testing.expectEqual(@as(u32, 33333), app.api_client.resolveMaxTokens());
+}
+
+test "L2 startup: the Metask sign-in list, once older than the refresh interval, is fetched again at an idle point that does not wait for it; a model the gateway added is offered without a restart" {
+    var fx: Fixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    try fx.clearSignInEnv();
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&.{ GATEWAY_LIST, GATEWAY_LIST_GREW }, 0);
+    defer srv.stop();
+    const gateway = try gatewayOrigin(srv);
+    defer a.free(gateway);
+
+    const app = try fx.startSignedIn(gateway, SIGN_IN_ACCESS, .{ .models_cache = true });
+    defer app.deinit();
+    try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+    try std.testing.expect(std.mem.startsWith(u8, requestLine(srv, 0), "GET /v1/models "));
+    try std.testing.expect(try offersMetaskModel(app, "glm-5.3-flash"));
+    try std.testing.expect(!try offersMetaskModel(app, "kimi-k3"));
+    try std.testing.expectEqual(@as(u32, 8192), app.api_client.resolveMaxTokens());
+
+    app.adoptModelCatalogRefresh();
+    try std.testing.expect(app.metask_session_list.refresh == null);
+    try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+
+    srv.gateResponseAt(1);
+    app.metask_session_list.due_ms = cc.util_time.nowMs();
+    app.adoptModelCatalogRefresh();
+    try srv.waitUntilResponseGated();
+    try std.testing.expect(app.metask_session_list.refresh != null);
+    try std.testing.expect(!app.takeMetaskSessionList());
+    app.adoptModelCatalogRefresh();
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+    try std.testing.expect(!try offersMetaskModel(app, "kimi-k3"));
+    srv.releaseGatedResponse();
+
+    try waitMetaskList(app);
+    try std.testing.expect(std.mem.startsWith(u8, requestLine(srv, 1), "GET /v1/models "));
+    try std.testing.expect(hasHeader(srv, 1, "authorization: Bearer " ++ SIGN_IN_ACCESS));
+    try std.testing.expect(!try offersMetaskModel(app, "kimi-k3"));
+    app.adoptModelCatalogRefresh();
+    try std.testing.expect(app.metask_session_list.refresh == null);
+    try std.testing.expect(try offersMetaskModel(app, "kimi-k3"));
+    try std.testing.expect(pickerListsMetaskModel(app, "kimi-k3"));
+    try std.testing.expectEqual(@as(u32, 16384), app.api_client.resolveMaxTokens());
+
+    const kept = fx.keptMetaskList(gateway) orelse return error.NotKept;
+    defer a.free(kept);
+    try std.testing.expectEqualStrings(GATEWAY_LIST_GREW, kept);
+    app.adoptModelCatalogRefresh();
+    try std.testing.expect(app.metask_session_list.refresh == null);
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+}
+
+test "L2 startup: a Metask sign-in list fetch that fails at the start takes the list an earlier start kept, under a rotated token too, and is fetched again at the first idle point" {
+    var fx: Fixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    try fx.clearSignInEnv();
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startHttpCassette(
+        &.{ "{\"error\":\"unavailable\"}", GATEWAY_LIST_GREW, "{\"error\":\"unavailable\"}", GATEWAY_LIST_GREW_AGAIN },
+        &.{ "HTTP/1.1 503 Service Unavailable", "HTTP/1.1 200 OK", "HTTP/1.1 503 Service Unavailable", "HTTP/1.1 200 OK" },
+    );
+    defer srv.stop();
+    const gateway = try gatewayOrigin(srv);
+    defer a.free(gateway);
+
+    {
+        const nothing_kept = try fx.startSignedIn(gateway, SIGN_IN_ACCESS, .{});
+        defer nothing_kept.deinit();
+        try std.testing.expect(try offersMetaskModel(nothing_kept, "claude-opus-4-6"));
+        try std.testing.expect(!try offersMetaskModel(nothing_kept, "kimi-k3"));
+        nothing_kept.adoptModelCatalogRefresh();
+        try std.testing.expect(nothing_kept.metask_session_list.refresh == null);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+    }
+    {
+        const fetched = try fx.startSignedIn(gateway, SIGN_IN_ACCESS, .{});
+        defer fetched.deinit();
+        try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+        try std.testing.expect(try offersMetaskModel(fetched, "kimi-k3"));
+    }
+
+    const app = try fx.startSignedIn(gateway, ROTATED_ACCESS, .{ .models_cache = true });
+    defer app.deinit();
+    try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
+    try std.testing.expect(hasHeader(srv, 2, "authorization: Bearer " ++ ROTATED_ACCESS));
+    try std.testing.expect(try offersMetaskModel(app, "kimi-k3"));
+    try std.testing.expect(!try offersMetaskModel(app, "claude-opus-4-6"));
+    try std.testing.expectEqual(@as(u32, 16384), app.api_client.resolveMaxTokens());
+    try fx.expectNoKeptCopyHolds(SIGN_IN_ACCESS);
+    try fx.expectNoKeptCopyHolds(ROTATED_ACCESS);
+
+    app.adoptModelCatalogRefresh();
+    try waitMetaskList(app);
+    try std.testing.expectEqual(@as(usize, 4), srv.requestCount());
+    try std.testing.expect(hasHeader(srv, 3, "authorization: Bearer " ++ ROTATED_ACCESS));
+    app.adoptModelCatalogRefresh();
+    try std.testing.expect(try offersMetaskModel(app, "glm-6"));
+    try std.testing.expect(pickerListsMetaskModel(app, "glm-6"));
+    const kept = fx.keptMetaskList(gateway) orelse return error.NotKept;
+    defer a.free(kept);
+    try std.testing.expectEqualStrings(GATEWAY_LIST_GREW_AGAIN, kept);
 }
 
 test "L2 startup: a theme the host resolved is the App's theme" {
