@@ -603,6 +603,29 @@ test "L2 stream errors ⑤: an in-stream overload waits the Retry-After of its r
     clearLastError();
 }
 
+test "L2 stream errors ⑤: a gateway frame that reports an upstream 503 is re-sent with backoff, outside the Run allowance" {
+    const a = std.testing.allocator;
+    var retries = try MaxRetries.set("3");
+    defer retries.restore();
+    const gateway_503 = comptime opening(.anthropic) ++
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Backend returned 503\",\"upstream_status\":503," ++
+        "\"upstream_body\":\"{\\\"type\\\":\\\"error\\\",\\\"error\\\":{\\\"type\\\":\\\"api_error\\\",\\\"message\\\":\\\"no compatible upstream endpoint is available\\\"}}\"}}\n\n";
+    const bodies = [_][]const u8{ gateway_503, gateway_503, complete(.anthropic) };
+    var srv = try harness.MockServer.startCassette(&bodies, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    clearLastError();
+    var notices = RetryNotices{};
+    const result = try anthropicRun(url, &notices, 0, null);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
+    try std.testing.expectEqual(@as(usize, 2), notices.len);
+    try std.testing.expect(notices.delays[0] >= 500 and notices.delays[0] <= 625);
+    try std.testing.expect(notices.delays[1] >= 1000 and notices.delays[1] <= 1250);
+    clearLastError();
+}
+
 test "L2 stream errors ⑤: an HTTP 529 after an in-stream overload continues the attempt count and the backoff" {
     const a = std.testing.allocator;
     var retries = try MaxRetries.set("3");

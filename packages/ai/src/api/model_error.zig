@@ -341,7 +341,7 @@ pub fn noteStreamError(payload: []const u8) void {
         detail.category = .context_window;
         detail.retry = .not_retryable;
     } else {
-        const known = technicalCategory(parsed.type_name) orelse technicalCategory(parsed.code);
+        const known = upstreamStatusCategory(parsed) orelse technicalCategory(parsed.type_name) orelse technicalCategory(parsed.code);
         detail.category = if (known) |value| value else .unknown;
         detail.retry = if (known != null and upstreamIsTechnical(parsed)) retryForCategory(detail.category) else .unknown;
     }
@@ -351,6 +351,7 @@ pub fn noteStreamError(payload: []const u8) void {
 pub fn isOverloaded(payload: []const u8) bool {
     var scratch: [PARSE_SCRATCH_BYTES]u8 = undefined;
     const parsed = parseErrorPayload(&scratch, payload);
+    if (upstreamStatusCategory(parsed) == .overloaded) return true;
     for ([_]?[]const u8{ parsed.type_name, parsed.code, parsed.status }) |name| {
         if (technicalCategory(name) == .overloaded) return true;
     }
@@ -453,6 +454,14 @@ fn classifyError(err: anyerror) ErrorClass {
         => .{ .category = .connection, .retry = .retryable },
         error.TlsInitializationFailed => .{ .category = .connection, .retry = .unknown },
         else => .{ .category = .unknown, .retry = .unknown },
+    };
+}
+
+fn upstreamStatusCategory(parsed: Parsed) ?Category {
+    const status = parsed.upstream_status orelse return null;
+    return switch (categoryForStatus(status)) {
+        .unknown => null,
+        else => |category| category,
     };
 }
 
@@ -565,6 +574,7 @@ const Parsed = struct {
     message: ?[]const u8 = null,
     request_id: ?[]const u8 = null,
     status: ?[]const u8 = null,
+    upstream_status: ?u16 = null,
     payload: enum { none, json, partial_json } = .none,
 };
 
@@ -604,6 +614,7 @@ fn parseErrorPayload(scratch: []u8, body: []const u8) Parsed {
 
     out.type_name = stringField(fields, "type");
     out.status = stringField(fields, "status");
+    out.upstream_status = statusField(fields, "upstream_status");
     // The event discriminator of a flat frame, not an error type.
     if (out.type_name) |name| if (std.mem.eql(u8, name, "error")) {
         out.type_name = null;
@@ -649,6 +660,14 @@ fn stringField(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
     const value = object.get(name) orelse return null;
     return switch (value) {
         .string => |text| if (text.len == 0) null else text,
+        else => null,
+    };
+}
+
+fn statusField(object: std.json.ObjectMap, name: []const u8) ?u16 {
+    const value = object.get(name) orelse return null;
+    return switch (value) {
+        .integer => |number| std.math.cast(u16, number),
         else => null,
     };
 }
@@ -1018,6 +1037,8 @@ test "isOverloaded recognizes every dialect's overload frame and nothing else" {
     try testing.expect(!isOverloaded("{\"code\":500,\"message\":\"internal\",\"status\":\"INTERNAL\"}"));
     try testing.expect(!isOverloaded("{\"type\":\"throttlingException\",\"message\":\"slow down\"}"));
     try testing.expect(!isOverloaded("not json"));
+    try testing.expect(isOverloaded("{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Backend returned 503\",\"upstream_status\":503}}"));
+    try testing.expect(!isOverloaded("{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Backend returned 500\",\"upstream_status\":500}}"));
 }
 
 test "a stream frame is classified by its technical type; an unknown one stays opaque" {
