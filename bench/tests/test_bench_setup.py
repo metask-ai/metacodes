@@ -323,8 +323,6 @@ for _ in range(int(os.environ.get('FAKE_RELAY_REQUESTS') or 0)):
 (jobs_dir.parent / 'relay-statuses.json').write_text(json.dumps(statuses))
 observed = json.loads((jobs_dir.parent / 'observed.json').read_text())
 observed['key'] = os.environ.get(spec['backend_key_env'])
-version = cwd / 'configs/harnesses/metacodes/versions' / (job['harness'].split('/')[1] + '.yaml')
-observed['harness_version'] = version.read_text() if version.is_file() else None
 (jobs_dir.parent / 'observed.json').write_text(json.dumps(observed))
 '''
 
@@ -2360,6 +2358,33 @@ class SuiteOnExecutorTest(SetupFixture):
                           + [p for p in local.rglob("*") if p.is_file()])
         for secret in gateway.issued:
             self.assertNotIn(secret.encode(), public, secret)
+
+    def test_claude_code_runs_workbuddy_on_the_ssh_node_without_a_bundle_or_run_image(self):
+        from bench.harbor.suites import workbuddy as wb_suite
+        from bench.tests.test_bench_suites import FAKE_UV, workbuddy_checkout
+        from scripts.eval.workbuddy import WORKBUDDY_JUDGE_KEY_ENV
+        gateway = RotatingGateway(self.root, lifetime=60)
+        self.addCleanup(gateway.close)
+        manager, client, _ = self.prepare_remote(gateway=gateway)
+        uv = self.remote_home / ".local/bin/uv"
+        uv.write_text(FAKE_UV.format(python=sys.executable, judge=WORKBUDDY_JUDGE_KEY_ENV) + FAKE_UV_REQUESTS)
+        uv.chmod(0o755)
+        repo = self.node_checkout(workbuddy_checkout)
+        run = manager.launch({"suite": "workbuddy-code", "model": "metask/session-model",
+                              "tasks": ["bug_fix-easy-alpha"], "attempts": 1, "concurrency": 1,
+                              "executor": "relay-4090"}, harness={"name": "claude-code", "version": "2.1.333"})
+        final = wait_run(manager, run["name"], timeout=60)
+        self.assertEqual(final["status"], "finished", data.tail(manager.records / (run["name"] + ".log")))
+        observed = json.loads((self.remote_home / ".metacodes-bench/jobs" / run["name"] / "observed.json").read_text())
+        slug = "metacodes-" + run["name"]
+        self.assertEqual(observed["job"]["harness"], "claude-code/" + slug)
+        self.assertEqual(json.loads(observed["harness_version"])["harness"]["params"], {"CLAUDE_CODE_VERSION": "2.1.333"})
+        self.assertTrue(observed["base_url"].endswith("/workbuddy/v1/messages"), observed["base_url"])
+        self.assertTrue(observed["key"].startswith("mcb-"), observed["key"])
+        self.assertFalse((repo / wb_suite.CLAUDE_CODE_VERSIONS / (slug + ".yaml")).exists())
+        docker = [c[1] for c in self.calls("docker", "remote")]
+        self.assertFalse([c for c in docker if c[:2] == ["buildx", "build"] or c[:2] == ["image", "rm"]], docker)
+        self.assertFalse(list((self.remote_home / ".metacodes-bench").rglob("bundles/*")))
 
     def node_checkout(self, workbuddy_checkout):
         """A WorkBuddy checkout the node prepared."""
