@@ -1417,15 +1417,23 @@ class OrphanReceiptTest(unittest.TestCase):
             self.manager.cancel(self.name)
             self.assertEqual(wait_run(self.manager, self.name)['status'], 'interrupted')
 
-    def test_windows_denied_stop_or_unsignalled_handle_is_unconfirmed(self):
+    def windows_stop(self, command_line, commands=()):
         win = Mock(SYNCHRONIZE=0x100000, WAIT_OBJECT_0=0)
         win.OpenProcess.return_value = 8
         win.WaitForSingleObject.return_value = 258
-        commands = [subprocess.CompletedProcess([], 0, b'True'), subprocess.CalledProcessError(5, 'taskkill'),
-                    subprocess.CompletedProcess([], 0, b'True'), subprocess.CompletedProcess([], 0)]
-        with patch.dict(sys.modules, {'_winapi': win}), \
-                patch.object(self.runner, 'os', types.SimpleNamespace(name='nt', environ={})), \
-                patch.object(subprocess, 'run', side_effect=commands) as run:
+        reader = Mock(side_effect=command_line) if isinstance(command_line, BaseException) else \
+            Mock(return_value=command_line)
+        patches = (patch.dict(sys.modules, {'_winapi': win}),
+                   patch.object(self.runner, 'os', types.SimpleNamespace(name='nt', environ={})),
+                   patch.object(self.runner, '_windows_command_line', reader),
+                   patch.object(subprocess, 'run', side_effect=list(commands)))
+        return win, reader, patches
+
+    def test_windows_denied_stop_or_unsignalled_handle_is_unconfirmed(self):
+        win, reader, patches = self.windows_stop(
+            f'python worker.py {self.name}',
+            [subprocess.CalledProcessError(5, 'taskkill'), subprocess.CompletedProcess([], 0)])
+        with patches[0], patches[1], patches[2], patches[3] as run:
             win.OpenProcess.side_effect = PermissionError('access denied')
             self.assertEqual(self.runner.stop_local_child(417, self.name), (False, 'access denied'))
             run.assert_not_called()
@@ -1437,6 +1445,41 @@ class OrphanReceiptTest(unittest.TestCase):
             win.WaitForSingleObject.return_value = win.WAIT_OBJECT_0
             self.assertEqual(self.runner.stop_local_child(417, self.name), (True, None))
             self.assertEqual(win.CloseHandle.call_count, 3)
+            self.assertEqual(run.call_count, 2)
+            self.assertTrue(all(call.args[0][0] == 'taskkill' for call in run.call_args_list))
+            reader.assert_called_with(8)
+            self.assertEqual(reader.call_count, 2)
+            access = win.OpenProcess.call_args.args[0]
+            self.assertEqual(access & win.SYNCHRONIZE, win.SYNCHRONIZE)
+            self.assertEqual(access & 0x1000, 0x1000)
+
+    def test_windows_unread_or_foreign_command_line_is_never_killed(self):
+        for command_line, expected in ((OSError('无法读取残留本地进程的命令行（NTSTATUS 0xC0000022）'),
+                                        (False, '无法读取残留本地进程的命令行（NTSTATUS 0xC0000022）')),
+                                       ('', (False, '无法确认残留本地进程的身份')),
+                                       ('python worker.py bench-20261127-000004-other', (True, None))):
+            with self.subTest(command_line=command_line):
+                win, reader, patches = self.windows_stop(command_line)
+                with patches[0], patches[1], patches[2], patches[3] as run:
+                    self.assertEqual(self.runner.stop_local_child(417, self.name), expected)
+                    run.assert_not_called()
+                    reader.assert_called_once_with(8)
+                    win.CloseHandle.assert_called_once_with(8)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows process handle')
+    def test_windows_reads_a_child_command_line_through_its_handle(self):
+        import _winapi
+        with subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', self.name]) as child:
+            try:
+                handle = _winapi.OpenProcess(0x1000, False, child.pid)
+                try:
+                    command_line = self.runner._windows_command_line(handle)
+                finally:
+                    _winapi.CloseHandle(handle)
+                self.assertIn(self.name, command_line)
+                self.assertIn('time.sleep(60)', command_line)
+            finally:
+                child.kill()
 
     @unittest.skipUnless(os.name == 'nt', 'Windows process handle and process tree')
     def test_windows_waits_for_an_owned_child_and_preserves_an_unrelated_pid(self):
