@@ -57,7 +57,14 @@ CACHED_DOMAINS = (
     "repo.anaconda.com", "conda.anaconda.org",
     "static.rust-lang.org", "index.crates.io", "static.crates.io",
     ".astral.sh", "cloud.r-project.org",
+    "registry-1.docker.io", "production.cloudflare.docker.com", "production.cloudfront.docker.com",
+    ".r2.cloudflarestorage.com",
+    "ghcr.io", "pkg-containers.githubusercontent.com", ".quay.io", "registry.k8s.io", ".pkg.dev",
 )
+BLOB_HOSTS = re.compile(r"^(production\.cloud(flare|front)\.docker\.com"
+                        r"|docker-images-prod\.6aa30f8b08e16409b46e0173d6de2f56\.r2\.cloudflarestorage\.com"
+                        r"|pkg-containers\.githubusercontent\.com|cdn[0-9]*\.quay\.io)$")
+BLOB_DIGEST = re.compile(r"sha256[:/](?:[0-9a-f]{2}/)?([0-9a-f]{64})(?:/|$)")
 SIGNED_HOSTS = re.compile(r"^(release-assets\.githubusercontent\.com|objects\.githubusercontent\.com"
                           r"|cas-bridge\.xethub\.hf\.co|cdn-lfs[a-z0-9.-]*\.(hf\.co|huggingface\.co))$")
 DOMAIN = re.compile(r"^\.?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
@@ -81,9 +88,11 @@ http_access allow localnet
 http_access allow localhost
 http_access deny all
 acl signed dstdom_regex {signed}
+acl registry_blobs dstdom_regex {blobs}
 store_id_program {python} -I {script} store-id
 store_id_children 4 startup=1 idle=1 concurrency=0
 store_id_access allow signed
+store_id_access allow registry_blobs
 store_id_access deny all
 cache_dir aufs {state}/cache {cache_mb} 16 256
 cache_mem 512 MB
@@ -118,7 +127,12 @@ def now_iso() -> str:
 
 def store_id(url: str) -> Optional[str]:
     parts = urlsplit(url)
-    if not parts.hostname or not SIGNED_HOSTS.match(parts.hostname) or not parts.query:
+    if not parts.hostname:
+        return None
+    if BLOB_HOSTS.match(parts.hostname):
+        digest = BLOB_DIGEST.search(parts.path)
+        return f"https://registry-blobs/sha256/{digest.group(1)}.metacodes-store-id" if digest else None
+    if not SIGNED_HOSTS.match(parts.hostname) or not parts.query:
         return None
     return f"{parts.scheme}://{parts.hostname}{parts.path}.metacodes-store-id"
 
@@ -599,7 +613,8 @@ def squid_conf(state: Path, conf_dir: Path, cache_mb: int, port: int, log_port: 
     trust = (state / "peers/trust.pem").as_posix() if siblings else SYSTEM_BUNDLE.as_posix()
     peers = peer_sections(state, serve_peers, parent, siblings, local_links(state, download_hosts, apt_cache))
     return SQUID_CONF.format(port=port, http_port=http_port, state=state.as_posix(), conf_dir=conf_dir.as_posix(),
-                             certgen=CERTGEN, cache_mb=cache_mb, signed=SIGNED_HOSTS.pattern, python=sys.executable,
+                             certgen=CERTGEN, cache_mb=cache_mb, signed=SIGNED_HOSTS.pattern, blobs=BLOB_HOSTS.pattern,
+                             python=sys.executable,
                              script=Path(__file__).resolve().as_posix(), log_port=log_port, trust=trust, **peers)
 
 

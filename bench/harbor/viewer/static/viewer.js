@@ -3470,6 +3470,7 @@ function dockerPanel(m) {
     h('div', { class: 'panel-body' }, h('dl', { class: 'kv' },
       h('dt', { text: '数据目录' }), h('dd', { class: 'mono', text: d.root || '—' }),
       h('dt', { text: '容器' }), h('dd', { text: `运行中 ${d.containers_running ?? '—'} · 共 ${d.containers_total ?? '—'}` }),
+      h('dt', { text: '拉镜像' }), h('dd', { class: 'mono', text: d.https_proxy ? '经代理 ' + d.https_proxy : '直连（或镜像加速）' }),
       d.usage_error ? h('dt', { text: '占用统计' }) : null, d.usage_error ? h('dd', { class: 'flag', text: '读取失败：' + d.usage_error }) : null)),
     monitorTable([['类型'], ['数量', true], ['使用中', true], ['占用', true], ['可回收', true]],
       DOCKER_USAGE.filter(([k]) => usage[k]).map(([k, label]) => h('tr', {}, h('td', { text: label }), h('td', { class: 'num', text: int(usage[k].count) }), h('td', { class: 'num', text: int(usage[k].active) }),

@@ -1521,6 +1521,12 @@ def volume_file(s: Setup, path: str) -> str:
 def gateway_peers(s: Setup) -> Dict:
     executor = s.executor
     plan = {"args": [], "ports": [], "files": {}, "digest": [], "notes": [], "skipped": []}
+    if executor.gateway_cache_gb:
+        plan["args"].append(f"--cache-mb {executor.gateway_cache_gb * 1024}")
+        plan["digest"].append(["cache_gb", executor.gateway_cache_gb])
+    if executor.gateway_docker:
+        plan["ports"].append(f"-p {executor.metrics_bind}:{executors.GATEWAY_PORT}:{executors.GATEWAY_PORT}")
+        plan["digest"].append(["docker", executor.metrics_bind])
     reused = []
     routed = executor.download_cache_routes()
     if routed:
@@ -1670,6 +1676,64 @@ def check_peers(s: Setup, peers: Dict) -> None:
             raise Failed(f"连不上上级网关 {peers['parent']}（{status}）：确认上级的端口转发和防火墙放行了这个端口")
 
 
+GATEWAY_HOST_CA = "/usr/local/share/ca-certificates/metacodes-bench-gateway.crt"
+DOCKER_PROXIES_SINCE = 23
+
+
+def docker_gateway_proxies(executor) -> Dict[str, str]:
+    proxy = f"http://{executor.metrics_bind}:{executors.GATEWAY_PORT}"
+    return {"http-proxy": proxy, "https-proxy": proxy, "no-proxy": "localhost,127.0.0.1,::1," + executor.metrics_bind}
+
+
+def step_docker_gateway(s: Setup):
+    s.require_shell()
+    if not (s.executor.gateway and s.executor.gateway_docker):
+        raise Skip("未开启 gateway.docker")
+    route = None if s.dry_run else gateway_answers(s, 5)
+    if route is None and not s.dry_run:
+        raise Failed("缓存网关没有响应，Docker 守护进程不能改为经网关拉镜像；先完成「缓存网关」一步")
+    text = s.out("cat " + shlex.quote(DAEMON_JSON) + " 2>/dev/null")
+    try:
+        current = json.loads(text) if text else {}
+    except ValueError:
+        raise Failed(DAEMON_JSON + " 不是有效 JSON，请手动修复后重试") from None
+    if not isinstance(current, dict):
+        raise Failed(DAEMON_JSON + " 不是 JSON 对象，请手动修复后重试")
+    version = s.out("docker version --format " + shlex.quote("{{.Server.Version}}"))
+    major = re.match(r"^(\d+)\.", version)
+    if not s.dry_run and (major is None or int(major.group(1)) < DOCKER_PROXIES_SINCE):
+        raise Failed(f"Docker Engine {version or '版本未知'} 不支持 daemon.json 的 proxies（需要 {DOCKER_PROXIES_SINCE}.0 及以上）；"
+                     "先升级 Docker，再开启 gateway.docker")
+    proxies = docker_gateway_proxies(s.executor)
+    ca = (route or {}).get("ca", "")
+    running = s.out("docker info --format " + shlex.quote("{{.HTTPProxy}} {{.HTTPSProxy}}"))
+    installed = s.out("cat " + shlex.quote(GATEWAY_HOST_CA) + " 2>/dev/null")
+    if current.get("proxies") == proxies and installed == ca.strip() and \
+            running == f"{proxies['http-proxy']} {proxies['https-proxy']}":
+        return "ok", f"Docker 守护进程经缓存网关 {proxies['https-proxy']} 拉镜像，并信任网关 CA"
+    if not s.found("update-ca-certificates"):
+        raise Failed("执行机器没有 update-ca-certificates，目前只支持 Debian/Ubuntu 系的执行机器")
+    content = json.dumps({**current, "proxies": proxies}, indent=2) + "\n"
+    q = shlex.quote
+    write = (f"mkdir -p {q(str(PurePosixPath(GATEWAY_HOST_CA).parent))} && "
+             f"printf '%s\\n' {q(ca.strip())} > {q(GATEWAY_HOST_CA)} && update-ca-certificates >/dev/null && "
+             f"printf '%s\\n' {q(content.strip())} > {q(DAEMON_JSON)} && systemctl restart docker")
+    manual = "sudo sh -c " + q(write)
+    active = running_trial_containers(s)
+    if active:
+        raise Manual(f"当前有 {len(active)} 个运行中的评测容器，重启 Docker 会中断它们；请在评测结束后运行下面的命令", manual)
+    if not sudo_available(s):
+        raise Manual("写入网关 CA、" + DAEMON_JSON + " 并重启 Docker 需要 root（无免密 sudo）；运行下面的命令", manual)
+    s.sh("sudo -n sh -c " + q(write), mutate=True, check=True)
+    if s.dry_run:
+        return "planned", f"将让 Docker 守护进程经 {proxies['https-proxy']} 拉镜像、信任网关 CA，并重启 Docker"
+    if s.out("docker info --format " + q("{{.HTTPSProxy}}")) != proxies["https-proxy"]:
+        raise Failed("重启 Docker 后 docker info 里的 HTTPS 代理不是缓存网关")
+    if gateway_answers(s, 30) is None:
+        raise Failed("重启 Docker 后缓存网关没有恢复；查看 docker logs " + executors.GATEWAY_NAME)
+    return "done", f"Docker 守护进程改为经缓存网关 {proxies['https-proxy']} 拉镜像，已信任网关 CA 并重启 Docker"
+
+
 def step_egress(s: Setup):
     """End to end: a container on a user-defined network reaches the egress
     proxy (workbench mode: forwarder -> ssh -R -> this machine's proxy)."""
@@ -1793,7 +1857,8 @@ def plan(s: Setup):
                   ("docker_mirrors", "Docker 镜像加速", step_docker_mirrors),
                   ("apt_cache", "apt 缓存（任务容器）", step_apt_cache),
                   ("download_cache", "下载缓存（任务容器）", step_download_cache),
-                  ("gateway", "缓存网关（任务容器）", step_gateway)]
+                  ("gateway", "缓存网关（任务容器）", step_gateway),
+                  ("docker_gateway", "Docker 拉镜像经缓存网关", step_docker_gateway)]
     steps += [("openssl", "OpenSSL", step_openssl), ("bundle", "Linux 发行包", step_bundle)]
     if s.remote:
         steps += [("node", "metacodes 节点", step_node),

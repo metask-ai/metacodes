@@ -15,7 +15,7 @@ from bench.harbor import gateway as gateway_script
 from bench.harbor.bench import executors
 from bench.harbor.bench.executors import Executor, SshExecutor, shell_argv
 from bench.harbor.bench.runner import settings
-from bench.harbor.bench.setup import APT_CACHE_LABEL, APT_CACHE_NAME
+from bench.harbor.bench.setup import APT_CACHE_LABEL, APT_CACHE_NAME, docker_gateway_proxies
 
 PROBE_SOURCE = Path(__file__).with_name("monitor_probe.py")
 RUN_RECORDS = ".bench-runs"
@@ -120,6 +120,10 @@ def pending_setup(executor: Executor, probed: Optional[Dict],
         changed = sorted(kind for kind in set(served) | set(routes) if served.get(kind) != routes.get(kind))
         if changed:
             pending["download_cache"] = "下载缓存的 " + "、".join(changed) + " 还不是当前配置"
+    docker_proxy = (probed.get("docker") or {}).get("https_proxy")
+    if executor.gateway and executor.gateway_docker and isinstance(docker_proxy, str) and \
+            docker_proxy != docker_gateway_proxies(executor)["https-proxy"]:
+        pending["docker_gateway"] = "Docker 守护进程还没有经缓存网关拉镜像"
     gateway = caches.get("gateway") or {}
     if executor.gateway and not gateway.get("answering"):
         pending["gateway"] = "缓存网关没有启动"
@@ -160,7 +164,7 @@ def mirror_settings(executor: Executor, probed: Optional[Dict], targets: Dict[st
         if row.get("cached") and "download_cache" in pending:
             row["pending"] = pending["download_cache"]
     titles = {"docker_mirrors": "Docker 镜像加速", "apt_cache": "apt 缓存", "download_cache": "下载缓存",
-              "gateway": "缓存网关"}
+              "gateway": "缓存网关", "docker_gateway": "Docker 拉镜像经缓存网关"}
     return {"editable": isinstance(executor, SshExecutor), "settings": rows,
             "pending": [{"step": step, "title": titles[step], "reason": reason} for step, reason in pending.items()]}
 
