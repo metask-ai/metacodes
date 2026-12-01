@@ -178,11 +178,41 @@ def _posix_pgid_processes(pgid):
     return found
 
 
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_PROCESS_COMMAND_LINE_INFORMATION = 60
+
+
+def _windows_command_line(handle):
+    import ctypes
+    from ctypes import wintypes
+
+    class UnicodeString(ctypes.Structure):
+        _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT), ("Buffer", ctypes.c_void_p)]
+
+    query = ctypes.WinDLL("ntdll").NtQueryInformationProcess
+    query.restype = ctypes.c_long
+    query.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG))
+
+    def unreadable(status):
+        return OSError(f"无法读取残留本地进程的命令行（NTSTATUS 0x{status & 0xFFFFFFFF:08X}）")
+
+    size = wintypes.ULONG(0)
+    status = query(handle, _PROCESS_COMMAND_LINE_INFORMATION, None, 0, ctypes.byref(size))
+    if size.value < ctypes.sizeof(UnicodeString):
+        raise unreadable(status)
+    buffer = ctypes.create_string_buffer(size.value)
+    status = query(handle, _PROCESS_COMMAND_LINE_INFORMATION, buffer, size, ctypes.byref(size))
+    if status < 0:
+        raise unreadable(status)
+    text = UnicodeString.from_buffer(buffer)
+    return ctypes.wstring_at(text.Buffer, text.Length // ctypes.sizeof(ctypes.c_wchar)) if text.Buffer else ""
+
+
 def _stop_windows_child(child_pid, name, timeout):
     import _winapi
 
     try:
-        handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, child_pid)
+        handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, child_pid)
     except OSError as exc:
         if getattr(exc, "winerror", None) == 87:
             return True, None
@@ -190,15 +220,11 @@ def _stop_windows_child(child_pid, name, timeout):
     try:
         if _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0:
             return True, None
-        query = (f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={child_pid}' -ErrorAction Stop; "
-                 "if (!$p.CommandLine) { exit 1 }; $p.CommandLine.Contains($env:BENCH_ORPHAN_RUN)")
-        owner = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", query],
-                               env={**os.environ, "BENCH_ORPHAN_RUN": name}, stdin=subprocess.DEVNULL,
-                               capture_output=True, timeout=timeout, check=True)
-        if owner.stdout.strip() == b"False":
-            return True, None
-        if owner.stdout.strip() != b"True":
+        command_line = _windows_command_line(handle)
+        if not command_line:
             return False, "无法确认残留本地进程的身份"
+        if name not in command_line:
+            return True, None
         subprocess.run(["taskkill", "/PID", str(child_pid), "/T", "/F"], stdin=subprocess.DEVNULL,
                        capture_output=True, timeout=timeout, check=True)
         if _winapi.WaitForSingleObject(handle, int(timeout * 1000)) != _winapi.WAIT_OBJECT_0:
