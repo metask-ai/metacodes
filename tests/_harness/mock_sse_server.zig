@@ -16,6 +16,7 @@ const psync = @import("platform").sync;
 
 /// A log file private to one test capture: unique per process and capture (#472).
 pub const LogFile = @import("log_capture.zig").LogFile;
+pub const span_file = @import("span_file.zig");
 
 /// 把路径里的反斜杠原地改成正斜杠,返回同一 slice。
 ///

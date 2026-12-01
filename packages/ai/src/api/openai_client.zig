@@ -402,6 +402,7 @@ pub const OpenAIClient = struct {
             };
             self.last_retry_attempt = 1;
             retry_hint.* = .{};
+            model_error.nextSendIs(.token_replay);
             // No event has been delivered: the body is still the exact slice
             // produced by the serializer, so this is a byte-for-byte replay.
             return self.doStream(body, abort, dialect, content_chunks, image_placeholder_ids, 1, retry_hint) catch |replay_err|
@@ -456,6 +457,7 @@ pub const OpenAIClient = struct {
     fn doStream(self: *OpenAIClient, body: []const u8, abort: ?*const AbortSignal, dialect: dialect_mod.Dialect, content_chunks: dialect_mod.ContentChunks, image_placeholder_ids: []const []const u8, retry_attempt: u32, retry_hint: *client_mod.RetryHint) !StreamHandle {
         const rid = log.genRequestId();
         self.last_request_id = rid;
+        model_error.noteSend(body);
         log.infoId(
             "openai",
             rid,

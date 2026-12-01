@@ -12,6 +12,14 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **A failed or resent model request's `chat` span records each send.** One
+  `request_attempt` event per HTTP send gives why it was sent (`first`,
+  `token_replay`, `transient_retry`, `cache_control_retry`), the body's size
+  and SHA-256, and the answer's HTTP status, error code and gateway request
+  id, so a replay whose bytes differ from the first send shows as two
+  digests. The body, the error message and the credential are never
+  recorded (doc/OBSERVABILITY.md).
+
 - **The Bench cache gateway reuses the executor's download and apt caches.**
   Files the download cache already holds (mirror wheels, npm tarballs, Go
   modules, GitHub release assets, ...) and the Debian/Ubuntu packages in the

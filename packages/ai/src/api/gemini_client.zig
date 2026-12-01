@@ -373,6 +373,7 @@ pub const GeminiClient = struct {
     /// `image_placeholder_ids` 成功后归 GeminiStream;失败时仍归调用方(下一次尝试还要用)。
     fn doStream(self: *GeminiClient, model: []const u8, body: []const u8, abort: ?*const AbortSignal, image_placeholder_ids: []const []const u8, retry_hint: *client_mod.RetryHint) !StreamHandle {
         const rid = log.genRequestId();
+        model_error.noteSend(body);
         // {base}/v1beta/models/{model}:streamGenerateContent?alt=sse
         const url = try std.fmt.allocPrint(self.allocator, "{s}/v1beta/models/{s}:streamGenerateContent?alt=sse", .{ self.base_url, model });
         defer self.allocator.free(url);
