@@ -138,6 +138,7 @@ def docker_info(text):
     registry = info.get("RegistryConfig") if isinstance(info.get("RegistryConfig"), dict) else {}
     return {"version": info.get("ServerVersion"), "root": info.get("DockerRootDir"), "driver": info.get("Driver"),
             "registry_mirrors": [m for m in registry.get("Mirrors") or [] if isinstance(m, str)],
+            "https_proxy": info.get("HttpsProxy") if isinstance(info.get("HttpsProxy"), str) else None,
             "containers_running": whole(info.get("ContainersRunning")),
             "containers_total": whole(info.get("Containers")), "images_total": whole(info.get("Images"))}
 

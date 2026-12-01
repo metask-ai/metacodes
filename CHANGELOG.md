@@ -12,6 +12,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **Bench executors can pull images through the cache gateway.** With
+  `"gateway": {"docker": true}`, setup adds the gateway CA to the host and
+  points the Docker daemon's proxy at the gateway, which caches registry
+  layers by digest (Docker Hub, ghcr.io, quay.io, registry.k8s.io), so a
+  layer is downloaded once per gateway. `gateway.cache_gb` sets the cache
+  size.
+
 - **Claude Code runs the WorkBuddy suites in Bench.** A Claude Code harness
   profile may now include WorkBuddy Code, Security, Web and Office: the
   trials run WorkBuddy-Bench's own Claude Code agent at the chosen CLI

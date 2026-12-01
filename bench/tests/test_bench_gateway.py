@@ -27,6 +27,28 @@ ROUTE = {"ca": CA, "bundle": "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CE
 
 
 class GatewayScriptTest(unittest.TestCase):
+    def test_image_layers_are_cached_by_digest_whichever_cdn_or_signature_served_them(self):
+        digest = "ab" * 32
+        key = f"https://registry-blobs/sha256/{digest}.metacodes-store-id"
+        for url in (f"https://production.cloudfront.docker.com/registry-v2/docker/registry/v2/blobs/sha256/ab/{digest}/data"
+                    "?Expires=1&Signature=x",
+                    f"https://production.cloudflare.docker.com/registry-v2/docker/registry/v2/blobs/sha256/ab/{digest}/data?verify=1",
+                    f"https://docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com/registry-v2/docker/"
+                    f"registry/v2/blobs/sha256/ab/{digest}/data?X-Amz-Signature=y",
+                    f"https://pkg-containers.githubusercontent.com/ghcr1/blobs/sha256:{digest}?se=1&sig=2",
+                    f"https://cdn01.quay.io/quayio-production-s3/sha256/ab/{digest}?signature=z"):
+            self.assertEqual(gateway.store_id(url), key, url)
+        for url in (f"https://registry-1.docker.io/v2/library/python/blobs/sha256:{digest}",
+                    "https://production.cloudfront.docker.com/registry-v2/docker/registry/v2/repositories/x",
+                    f"https://pkg-containers.githubusercontent.com/ghcr1/blobs/sha256:{digest[:-2]}?sig=2"):
+            self.assertIsNone(gateway.store_id(url), url)
+        conf = gateway.squid_conf(Path("/s"), Path("/c"), 1024, 3128, 3130).splitlines()
+        self.assertIn("store_id_access allow registry_blobs", conf)
+        self.assertLess(conf.index("store_id_access allow registry_blobs"), conf.index("store_id_access deny all"))
+        for domain in ("registry-1.docker.io", "production.cloudfront.docker.com", "ghcr.io",
+                       "pkg-containers.githubusercontent.com"):
+            self.assertIn(domain, gateway.unique_domains([]))
+
     def test_signed_cdn_urls_share_one_cache_key_and_other_urls_keep_their_own(self):
         first = "https://release-assets.githubusercontent.com/github-production-release-asset/1/abc?sig=1&se=2"
         second = "https://release-assets.githubusercontent.com/github-production-release-asset/1/abc?sig=9&se=8"
@@ -395,6 +417,18 @@ class GatewayOverlayTest(unittest.TestCase):
             self.assertIsNone(executors.gateway_route(json.dumps(broken)), broken)
         self.assertIsNone(executors.gateway_route("not json"))
 
+    def test_docker_pulls_and_the_cache_size_are_opt_in_gateway_settings(self):
+        base = {"name": "relay", "kind": "ssh", "host": "10.0.0.1"}
+        relay = executors.parse({**base, "gateway": {"docker": True, "cache_gb": 400}})
+        self.assertEqual((relay.gateway, relay.gateway_docker, relay.gateway_cache_gb), (True, True, 400))
+        self.assertEqual(relay.spec()["gateway"], {"docker": True, "cache_gb": 400})
+        self.assertEqual(executors.parse(relay.spec()), relay)
+        self.assertFalse(executors.parse({**base, "gateway": True}).gateway_docker)
+        for broken, message in (({"docker": "yes"}, "gateway.docker"), ({"cache_gb": 0}, "gateway.cache_gb"),
+                                ({"cache_gb": 1.5}, "gateway.cache_gb")):
+            with self.subTest(gateway=broken), self.assertRaisesRegex(ValueError, message):
+                executors.parse({**base, "gateway": broken})
+
     def test_the_gateway_setting_is_validated_and_caches_the_mirror_hosts(self):
         base = {"name": "relay", "kind": "ssh", "host": "10.0.0.1"}
         relay = executors.parse({**base, "gateway": True, "container_mirrors": {
@@ -659,6 +693,88 @@ class GatewayPeerSetupTest(unittest.TestCase):
                              {"parent": "relay-4090", "siblings": ["lan-c"]})
             monitor.save_mirrors(config, {"executor": "lan-b", "settings": {"gateway": False}})
             self.assertNotIn("gateway", json.loads(config.read_text())["executors"][0])
+
+
+class DockerGatewaySetupTest(unittest.TestCase):
+    def setup_for(self, trials="", sudo=True, configured=False):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        config = Path(tmp.name) / "workbench.json"
+        config.write_text(json.dumps({"executors": [{"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7",
+                                                      "gateway": {"docker": True}}]}))
+        proxies = {"http-proxy": "http://172.17.0.1:3128", "https-proxy": "http://172.17.0.1:3128",
+                   "no-proxy": "localhost,127.0.0.1,::1,172.17.0.1"}
+        state = {"daemon": {"bip": "172.17.0.1/16", **({"proxies": proxies} if configured else {})},
+                 "ca": CA.strip() if configured else "", "proxy": "http://172.17.0.1:3128" if configured else ""}
+        self.executed = []
+
+        def runner(argv, **_kwargs):
+            command = argv[-1]
+            out = ""
+            if "metacodes-gateway 5" in command or "metacodes-gateway 30" in command:
+                out = json.dumps(ROUTE)
+            elif "cat /etc/docker/daemon.json" in command:
+                out = json.dumps(state["daemon"])
+            elif "cat /usr/local/share/ca-certificates/metacodes-bench-gateway.crt" in command:
+                out = state["ca"]
+            elif "{{.HTTPProxy}} {{.HTTPSProxy}}" in command:
+                out = f"{state['proxy']} {state['proxy']}".strip()
+            elif "{{.HTTPSProxy}}" in command:
+                out = state["proxy"]
+            elif "command -v update-ca-certificates" in command:
+                out = "/usr/sbin/update-ca-certificates"
+            elif "docker ps" in command:
+                out = trials
+            elif "sudo -n true" in command:
+                return subprocess.CompletedProcess(argv, 0 if sudo else 1, "", "")
+            elif "sudo -n sh -c" in command:
+                self.executed.append(command)
+                state.update(daemon={**state["daemon"], "proxies": proxies}, ca=CA.strip(), proxy="http://172.17.0.1:3128")
+            return subprocess.CompletedProcess(argv, 0, out + "\n", "")
+        s = setup.Setup(config, "relay-4090", runner=runner)
+        s.step = {"log": [], "commands": []}
+        return s
+
+    def test_the_daemon_is_pointed_at_the_gateway_with_its_ca_and_restarted_once(self):
+        s = self.setup_for()
+        status, detail = setup.step_docker_gateway(s)
+        self.assertEqual(status, "done", detail)
+        self.assertEqual(len(self.executed), 1)
+        for part in ("update-ca-certificates", "systemctl restart docker", "/etc/docker/daemon.json",
+                     "/usr/local/share/ca-certificates/metacodes-bench-gateway.crt", '"https-proxy": "http://172.17.0.1:3128"',
+                     '"bip": "172.17.0.1/16"', "BEGIN CERTIFICATE"):
+            self.assertIn(part, self.executed[0])
+        self.assertEqual(setup.step_docker_gateway(s)[0], "ok")
+        self.assertEqual(len(self.executed), 1)
+
+    def test_running_trials_or_no_sudo_leave_the_root_command_to_the_user(self):
+        with self.assertRaisesRegex(setup.Manual, "2 个运行中的评测容器") as busy:
+            setup.step_docker_gateway(self.setup_for(trials="a__env-1\nb__env-2"))
+        with self.assertRaisesRegex(setup.Manual, "需要 root") as rootless:
+            setup.step_docker_gateway(self.setup_for(sudo=False))
+        for caught in (busy, rootless):
+            self.assertTrue(caught.exception.command.startswith("sudo sh -c "))
+            self.assertIn("systemctl restart docker", caught.exception.command)
+        self.assertEqual(self.executed, [])
+        self.assertEqual(setup.step_docker_gateway(self.setup_for(configured=True))[0], "ok")
+        plain = self.setup_for()
+        plain.executor = executors.parse({"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7", "gateway": True})
+        with self.assertRaises(setup.Skip):
+            setup.step_docker_gateway(plain)
+
+    def test_the_gateway_publishes_its_proxy_to_the_host_and_takes_the_cache_size(self):
+        s = self.setup_for()
+        s.executor = executors.parse({"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7",
+                                      "gateway": {"docker": True, "cache_gb": 400}})
+        plan = setup.gateway_peers(s)
+        self.assertIn("--cache-mb 409600", plan["args"])
+        self.assertIn("-p 172.17.0.1:3128:3128", plan["ports"])
+        stats = {"answering": True, "cached_domains": list(gateway.CACHED_DOMAINS), "peers": {}}
+        probed = {"docker": {"https_proxy": ""}, "caches": {"gateway": stats}}
+        self.assertEqual(monitor.pending_setup(s.executor, probed).get("docker_gateway"),
+                         "Docker 守护进程还没有经缓存网关拉镜像")
+        probed["docker"]["https_proxy"] = "http://172.17.0.1:3128"
+        self.assertIsNone(monitor.pending_setup(s.executor, probed).get("docker_gateway"))
 
 
 @requires_posix_exec

@@ -365,6 +365,7 @@ that is not a dry run is in progress; the service checks both under one lock.
 | apt 缓存（任务容器） (`ssh` executors) | With `container_mirrors.apt`: builds `metacodes-apt-cache` and runs it on `<metrics_bind>:3142` with `--restart unless-stopped`, then checks that it answers; a running cache with the same mirror is kept (see [Package mirrors and the apt cache](#package-mirrors-and-the-apt-cache-in-task-containers)) |
 | 下载缓存（任务容器） (`ssh` executors) | With `download_cache`: builds `metacodes-download-cache` and runs it on `<metrics_bind>:3143` with `--restart unless-stopped`, one route per cacheable `container_mirrors` key, then checks that `/_stats` answers; a running cache built from the same script and routes is kept (see [The download cache](#the-download-cache)) |
 | 缓存网关（任务容器） (`ssh` executors) | With `gateway`: creates the internal Docker network `metacodes-gateway` (a free `/20`), builds and runs the squid gateway of the same name with `--restart unless-stopped` and its statistics on `<metrics_bind>:3144`, then starts a container on that network that must fail to reach `1.1.1.1:443` directly and must fetch `https://pypi.org/simple/pip/` through the gateway; a running gateway built from the same script, domains and peers is kept. With peers it also writes the parent's CA, a client certificate the parent issues and the siblings' CAs into the gateway's volume, and checks that the serving port refuses a client without a certificate and that the parent answers (see [Gateways on several machines](#gateways-on-several-machines)) |
+| Docker 拉镜像经缓存网关 (`ssh` executors) | With `gateway.docker`: adds the gateway CA to the host's trust store, sets the daemon's `proxies` to the gateway and restarts Docker; root through `sudo -n`, otherwise the command is printed; refused while trial containers run (see [Image pulls through the gateway](#image-pulls-through-the-gateway)) |
 | OpenSSL | Generates a throwaway certificate exactly as the timing relay does |
 | Linux bundle | See [the release bundle](#the-linux-release-bundle) |
 | metacodes 节点 (`ssh` executors) | Ships the bundle (below) and runs its `metacodes bench node info` by the bundle's own path; only when that node speaks the workbench's protocol is `<state_dir>/bin/metacodes` switched to it (atomically), and `~/.local/bin/metacodes` linked to that entry when the name is free. A failed check leaves the installed node in place (see [Bench nodes](#bench-nodes)) |
@@ -969,7 +970,7 @@ proposes these when its network probe finds those hosts slow or blocked:
 | `ghcr_mirror` | Before each run, ghcr.io images the selected tasks name (`FROM` lines of their Dockerfiles, `image:` of their compose files, `docker_image` in `task.toml`) that are missing locally are pulled as `<mirror>/<path>` and tagged back to their `ghcr.io/` name; other registries are left alone. A failed pull is logged and Harbor pulls from ghcr.io itself |
 | `container_mirrors` | Package mirrors and the apt cache for the runs' task containers (see [below](#package-mirrors-and-the-apt-cache-in-task-containers)) |
 | `download_cache` | `true` puts a cache on the executor in front of those mirrors: a download goes to the cache first and to the mirror only when the cache does not have it (see [The download cache](#the-download-cache)). Only with `egress` = `direct` |
-| `gateway` | `true` puts every run's task containers on an internal Docker network whose only way out is the executor's cache gateway: every download is answered from its cache when it can be and fetched once otherwise (see [The cache gateway](#the-cache-gateway)). Takes the place of `download_cache` and the apt cache for the runs that use it. Only with `egress` = `direct`. An object instead of `true` (`serve_port`, `parent`, `siblings`) also connects the gateway to the gateways of other executors (see [Gateways on several machines](#gateways-on-several-machines)) |
+| `gateway` | `true` puts every run's task containers on an internal Docker network whose only way out is the executor's cache gateway: every download is answered from its cache when it can be and fetched once otherwise (see [The cache gateway](#the-cache-gateway)). Takes the place of `download_cache` and the apt cache for the runs that use it. Only with `egress` = `direct`. An object instead of `true` (`serve_port`, `parent`, `siblings`) also connects the gateway to the gateways of other executors (see [Gateways on several machines](#gateways-on-several-machines)); `docker: true` sends the Docker daemon's image pulls through it too (see [Image pulls through the gateway](#image-pulls-through-the-gateway)) and `cache_gb` sets its cache size |
 
 `"egress": "workbench"` builds this path for each run, and only for it:
 
@@ -1307,11 +1308,11 @@ task container (main) --HTTP(S)_PROXY--> metacodes-gateway:3128 (squid)
     `container_mirrors.apt`.
   - When either cache does not answer, the gateway goes to the origin. The
     monitor counts these answers as 本机缓存提供.
-  - Docker's image store and build cache are not part of this: images are
-    pulled and built by the executor's Docker daemon, not by task
-    containers, and are already reused across runs. Tool caches on the
-    executor host (uv, pip) are content-addressed archives of those tools,
-    not URL caches, and stay theirs.
+  - Image pulls are not task-container traffic: the executor's Docker
+    daemon makes them. They go through the gateway only with
+    `gateway.docker` (see [Image pulls through the gateway](#image-pulls-through-the-gateway)).
+    Tool caches on the executor host (uv, pip) are content-addressed
+    archives of those tools, not URL caches, and stay theirs.
 - **When a run does not use it.** Before a run the worker reads the
   gateway's `/_stats` and `/bundle.pem` and the network's host address over
   SSH. The run keeps the old path (download cache, apt cache, direct
@@ -1348,6 +1349,43 @@ also split into `from_siblings` and `from_parent` (answered by a sibling or
 the parent rather than the origin), `for_peers` counts the requests other
 gateways sent to this one, and `peers` lists the parent, the siblings and
 whether it serves other gateways.
+
+### Image pulls through the gateway
+
+`"gateway": {"docker": true}` sends the executor's Docker daemon through the
+gateway as well, so an image layer is downloaded once and every later pull
+of it, by any image or (with peers) any machine, is a cache hit:
+
+- The gateway publishes its proxy port on `<metrics_bind>:3128` for the
+  host. Setup's 「Docker 拉镜像经缓存网关」 step adds the gateway CA to the
+  host's system store (`/usr/local/share/ca-certificates/metacodes-bench-gateway.crt`,
+  `update-ca-certificates`), sets `proxies` in `/etc/docker/daemon.json`
+  (`http-proxy` and `https-proxy` to `http://<metrics_bind>:3128`,
+  `no-proxy` to loopback and `metrics_bind`; other keys are kept) and
+  restarts Docker. It needs root: with passwordless sudo it runs the command,
+  otherwise it prints it, and it refuses while trial containers are running,
+  since the restart would stop them. A configuration that already matches
+  is left alone.
+- The registries are decrypted like the other cached domains: Docker Hub
+  (`registry-1.docker.io` and its layer CDNs `production.cloudfront.docker.com`,
+  `production.cloudflare.docker.com`, `*.r2.cloudflarestorage.com`), ghcr.io
+  (`pkg-containers.githubusercontent.com`), quay.io, `registry.k8s.io` and
+  `*.pkg.dev`. Registries answer a layer request with a redirect to a signed
+  CDN URL; the gateway keys what the CDN returns by the layer's sha256
+  digest, so the same layer is one cache entry whatever signature, CDN or
+  image it came with. Manifests and tokens are not cached beyond what their
+  headers allow.
+- While `gateway.docker` is on, the daemon has no other way to registries:
+  if the gateway container is down, pulls fail until it is back (it runs
+  with `--restart unless-stopped`). To go back, remove `proxies` from
+  `daemon.json` and restart Docker.
+- Downloads made by `RUN` steps of `docker build` are not covered: BuildKit
+  passes no daemon proxy to them, and the build containers would not trust
+  the gateway CA.
+- `gateway.cache_gb` sets the gateway's cache size (default 100 GB).
+- The 监控 page shows the daemon's proxy in the Docker block and marks
+  「Docker 拉镜像经缓存网关」 as needing setup while `docker info` reports another
+  HTTPS proxy.
 
 ### Gateways on several machines
 
