@@ -135,6 +135,8 @@ def pending_setup(executor: Executor, probed: Optional[Dict],
         elif (peers.get("serve_port"), peers.get("parent"), sorted(peers.get("siblings") or [])) != \
                 (executor.gateway_serve_port, executor.gateway_parent, sorted(executor.gateway_siblings)):
             pending["gateway"] = "缓存网关的上级、兄弟节点或对外服务还不是当前配置"
+        elif peers.get("forward_port") != executor.gateway_forward_port:
+            pending["gateway"] = "缓存网关的 OpenSandbox 沙箱转发入口还不是当前配置"
         elif ((peers.get("local_caches") or {}).get("download") is not None,
               (peers.get("local_caches") or {}).get("apt") is not None) != \
                 (bool(executor.download_cache_routes()), "apt" in dict(executor.container_mirrors)):

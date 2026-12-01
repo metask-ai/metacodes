@@ -1456,6 +1456,58 @@ LAN: lan-b <--HTCP "do you have this URL?" / fetch the hit--> lan-c, lan-d
   sibling left out because its gateway was not running counts as a
   difference).
 
+### OpenSandbox sandboxes through the gateway
+
+A gateway can also be the egress gateway of an OpenSandbox server running
+in forward mode (`docs/guides/egress-forward-mode.md` in OpenSandbox): each
+sandbox's egress sidecar tunnels every outbound TCP connection to it as
+`CONNECT <IP>:<port>`, and the gateway serves it from the same cache as the
+task containers.
+
+```json
+{"name": "relay-4090", "kind": "ssh", "host": "58.211.6.133",
+ "gateway": {"forward": {"port": 10711, "names": ["58.211.6.133"], "allow": []}}}
+```
+
+```toml
+[egress.upstream_proxy]
+url = "https://58.211.6.133:10711"
+authorization = "<the line in the token file>"
+ca_cert_path = "/etc/metacodes-gateway/ca.pem"   # Kubernetes: ca_secret_name, key ca.crt
+```
+
+- **Entry.** `port` is published on every interface of the executor
+  (forward it on the router when the machine is behind NAT). It speaks TLS
+  with a certificate from the gateway CA for each of `names`, the addresses
+  or DNS names sandboxes dial; the sidecar trusts it through the CA above.
+- **Token.** The gateway makes a random `Bearer` token on first start and
+  keeps it in its volume at `/var/spool/metacodes-gateway/forward/authorization`;
+  a tunnel without exactly that `Proxy-Authorization` gets `407`. Copy it to
+  the sandbox host without printing it, for example
+  `ssh relay-4090 'docker exec metacodes-gateway cat /var/spool/metacodes-gateway/forward/authorization' | ssh h200 'sudo install -D -m 600 /dev/stdin /etc/metacodes-gateway/authorization'`.
+  It changes only when the file is deleted and the gateway restarted.
+- **Routing by name.** After authentication the gateway never connects to
+  the `CONNECT` address. TLS goes to squid as `CONNECT <SNI>:<port>`, so the
+  decrypted domains are cached and the rest are passed through to the named
+  host; plain HTTP goes to squid by its `Host` header. TLS without a usable
+  server name, a `Host` that is an IP address, and protocols where the
+  server speaks first are dropped, unless `allow` lists the exact
+  `IP:port` (such a tunnel is relayed as is, for example to a relay).
+- **Private ranges.** Requests that arrive through this entry are refused
+  (`403`) when the name resolves to loopback, private, shared, link-local
+  or multicast addresses, so a sandbox cannot reach the executor's own
+  services or its LAN through the gateway.
+- **Trust inside the sandbox.** Decrypted domains are served with
+  certificates from the gateway CA; the sandbox image must trust it
+  (OpenSandbox does not inject it).
+- **Setup and monitor.** Setup checks from inside the gateway that a tunnel
+  without the token is refused, that a private destination is refused and
+  that `https://pypi.org/simple/pip/` is fetched through an authenticated
+  tunnel. The 缓存网关 block shows the port and how many requests came from
+  sandboxes; 需要重新配置 appears when the running port differs from the
+  configuration. The `OpenSandbox-Sandbox-Id` header is not used yet: every
+  holder of the token gets the same access.
+
 ### Colima on Apple Silicon
 
 Docker Desktop is not used (licensing). Setup installs Colima and the docker

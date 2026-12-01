@@ -1458,6 +1458,68 @@ except (ssl.SSLError, OSError) as exc:
 '''
 
 
+GATEWAY_FORWARD_CHECK = r'''
+import json, socket, ssl, sys
+port, name, token_path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+state = "/var/spool/metacodes-gateway/"
+token = open(state + token_path, encoding="ascii").read().strip()
+outer = ssl.create_default_context(cafile=state + "ca/ca.pem")
+outer.check_hostname = False
+inner = ssl.create_default_context(cafile=state + "ca/ca.pem")
+
+
+def first_line(text):
+    line = text.split("\r\n")[0]
+    return int(line.split()[1]) if line.startswith("HTTP/") else line or "closed"
+
+
+def through(tls, host, request):
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    origin = inner.wrap_bio(incoming, outgoing, server_hostname=host)
+
+    def step(action):
+        while True:
+            try:
+                result = action()
+                tls.sendall(outgoing.read())
+                return result
+            except ssl.SSLWantReadError:
+                tls.sendall(outgoing.read())
+                data = tls.recv(65536)
+                if not data:
+                    raise ConnectionError("closed during the inner handshake")
+                incoming.write(data)
+
+    step(origin.do_handshake)
+    step(lambda: origin.write(request.encode()))
+    return step(lambda: origin.read(256))
+
+
+def status(authorization, target, host, request):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=30) as raw:
+            with outer.wrap_socket(raw, server_hostname=name) as tls:
+                tls.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{authorization}\r\n".encode())
+                head = tls.recv(4096).decode("latin-1")
+                if not head.startswith("HTTP/1.1 200"):
+                    return first_line(head)
+                if host is None:
+                    tls.sendall(request.encode())
+                    return first_line(tls.recv(256).decode("latin-1"))
+                return first_line(through(tls, host, request).decode("latin-1"))
+    except (ssl.SSLError, OSError, ValueError, IndexError) as exc:
+        return type(exc).__name__ + ": " + str(exc)
+
+
+fetch = "HEAD /simple/pip/ HTTP/1.1\r\nHost: pypi.org\r\nConnection: close\r\n\r\n"
+local = "GET /_stats HTTP/1.1\r\nHost: localhost:3144\r\nConnection: close\r\n\r\n"
+authorized = "Proxy-Authorization: " + token + "\r\n"
+print(json.dumps({"anonymous": status("", "1.1.1.1:443", "pypi.org", fetch),
+                  "private": status(authorized, "1.1.1.1:80", None, local),
+                  "fetched": status(authorized, "1.1.1.1:443", "pypi.org", fetch)}))
+'''
+
+
 def gateway_answers(s: Setup, attempts: int) -> Optional[Dict[str, str]]:
     done = s.sh(executors.gateway_probe(s.executor, attempts))
     return executors.gateway_route(done.stdout or "") if done and done.returncode == 0 else None
@@ -1545,6 +1607,15 @@ def gateway_peers(s: Setup) -> Dict:
         plan["ports"].append(f"-p 0.0.0.0:{executor.gateway_serve_port}:{gateway_script.PEER_PORT}")
         plan["digest"].append(["serve", executor.gateway_serve_port])
         plan["notes"].append(f"对其他网关开放 {executor.gateway_serve_port} 端口（TLS + 客户端证书）")
+    if executor.gateway_forward_port:
+        plan["args"] += ([f"--forward-port {executor.gateway_forward_port}"]
+                         + ["--forward-name " + shlex.quote(n) for n in executor.gateway_forward_names]
+                         + ["--forward-allow " + shlex.quote(a) for a in executor.gateway_forward_allow])
+        plan["ports"].append(f"-p 0.0.0.0:{executor.gateway_forward_port}:{gateway_script.FORWARD_PORT}")
+        plan["digest"].append(["forward", executor.gateway_forward_port, list(executor.gateway_forward_names),
+                               list(executor.gateway_forward_allow)])
+        plan["notes"].append(f"OpenSandbox 沙箱经 https://{executor.gateway_forward_names[0]}:{executor.gateway_forward_port} "
+                             f"转发（令牌在网关的 {GATEWAY_STATE}/{gateway_script.FORWARD_TOKEN}）")
     if executor.gateway_parent:
         parent = peer_executor(s, executor.gateway_parent, "parent")
         ca = peer_ca(s, parent)
@@ -1664,6 +1735,15 @@ def gateway_json(s: Setup, script: str, *args: str) -> Dict:
 
 
 def check_peers(s: Setup, peers: Dict) -> None:
+    if s.executor.gateway_forward_port:
+        result = gateway_json(s, GATEWAY_FORWARD_CHECK, str(gateway_script.FORWARD_PORT),
+                              s.executor.gateway_forward_names[0], gateway_script.FORWARD_TOKEN)
+        if result.get("anonymous") != 407:
+            raise Failed(f"沙箱转发入口不带令牌也能建隧道（{result.get('anonymous')}）")
+        if result.get("private") != 403:
+            raise Failed(f"沙箱转发入口没有拒绝到本机和内网地址的请求（{result.get('private')}）")
+        if result.get("fetched") != 200:
+            raise Failed(f"经沙箱转发入口访问 https://pypi.org/simple/pip/ 失败：{result.get('fetched')}")
     if s.executor.gateway_serve_port:
         anonymous = gateway_json(s, GATEWAY_SERVE_CHECK, str(gateway_script.PEER_PORT)).get("anonymous", "")
         if not anonymous.startswith(("refused", "closed")):

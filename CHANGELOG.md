@@ -12,6 +12,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **OpenSandbox sandboxes can use a Bench cache gateway as their egress
+  gateway.** `"gateway": {"forward": {"port": ..., "names": [...]}}` opens a
+  TLS entry for OpenSandbox forward mode: tunnels need the gateway's
+  `Bearer` token, go to the host named by SNI or `Host` (never the
+  `CONNECT` address), are refused for private ranges, and share the
+  gateway's cache (bench/BENCH_WORKBENCH.md).
 - **Bench executors can pull images through the cache gateway.** With
   `"gateway": {"docker": true}`, setup adds the gateway CA to the host and
   points the Docker daemon's proxy at the gateway, which caches registry

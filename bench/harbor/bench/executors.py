@@ -334,6 +334,9 @@ class SshExecutor:
     gateway_siblings: Tuple[str, ...] = ()
     gateway_docker: bool = False
     gateway_cache_gb: Optional[int] = None
+    gateway_forward_port: Optional[int] = None
+    gateway_forward_names: Tuple[str, ...] = ()
+    gateway_forward_allow: Tuple[str, ...] = ()
     # Whether teamwork runs may give their task containers the permissions
     # bubblewrap needs (TEAMWORK_CONTAINER): near privileged, so only for a
     # disposable executor that holds no credentials.
@@ -383,7 +386,12 @@ class SshExecutor:
     def gateway_value(self):
         peers = {key: value for key, value in (("serve_port", self.gateway_serve_port), ("parent", self.gateway_parent),
                                                ("siblings", list(self.gateway_siblings) or None),
-                                               ("docker", self.gateway_docker), ("cache_gb", self.gateway_cache_gb)) if value}
+                                               ("docker", self.gateway_docker), ("cache_gb", self.gateway_cache_gb),
+                                               ("forward", self.gateway_forward_port and {
+                                                   "port": self.gateway_forward_port,
+                                                   "names": list(self.gateway_forward_names),
+                                                   **({"allow": list(self.gateway_forward_allow)}
+                                                      if self.gateway_forward_allow else {})})) if value}
         return peers if self.gateway and peers else self.gateway
 
     def compose_overlay(self, left_out: Collection[str] = (), cached: Collection[str] = ()) -> Optional[Dict]:
@@ -568,14 +576,18 @@ def network_fields(name: str, entry: Dict) -> Dict:
 
 
 GATEWAY_HELP = ('gateway 只能是布尔值，或 {"serve_port": 端口, "parent": "执行机器名", "siblings": ["执行机器名", ...], '
-                '"docker": 布尔值, "cache_gb": 整数}')
+                '"docker": 布尔值, "cache_gb": 整数, "forward": {"port": 端口, "names": ["公网地址或域名", ...], '
+                '"allow": ["IP:端口", ...]}}')
+FORWARD_NAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+")
+FORWARD_HELP = ('gateway.forward 必须是 {"port": 1–65535, "names": ["沙箱连网关用的 IP 或域名", ...], '
+                '"allow": ["不经主机名放行的 IP:端口", ...]}')
 
 
 def gateway_fields(name: str, gateway) -> Dict:
     if isinstance(gateway, bool):
         return {"gateway": gateway}
     if not isinstance(gateway, dict) or not gateway or \
-            set(gateway) - {"serve_port", "parent", "siblings", "docker", "cache_gb"}:
+            set(gateway) - {"serve_port", "parent", "siblings", "docker", "cache_gb", "forward"}:
         raise ValueError(f"{name}: {GATEWAY_HELP}")
     docker, cache_gb = gateway.get("docker", False), gateway.get("cache_gb")
     if not isinstance(docker, bool):
@@ -591,7 +603,35 @@ def gateway_fields(name: str, gateway) -> Dict:
             not all(isinstance(s, str) and NAME.fullmatch(s) and s not in (name, parent) for s in siblings):
         raise ValueError(f"{name}: gateway.siblings 必须是其他执行机器名称的列表（不含自己和 parent，不重复）")
     return {"gateway": True, "gateway_serve_port": port, "gateway_parent": parent,
-            "gateway_siblings": tuple(siblings), "gateway_docker": docker, "gateway_cache_gb": cache_gb}
+            "gateway_siblings": tuple(siblings), "gateway_docker": docker, "gateway_cache_gb": cache_gb,
+            **forward_fields(name, gateway.get("forward"), port)}
+
+
+def address_text(value) -> bool:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
+def forward_fields(name: str, forward, serve_port: Optional[int]) -> Dict:
+    if forward is None:
+        return {}
+    if not isinstance(forward, dict) or set(forward) - {"port", "names", "allow"}:
+        raise ValueError(f"{name}: {FORWARD_HELP}")
+    port, names, allow = forward.get("port"), forward.get("names"), forward.get("allow", [])
+    if type(port) is not int or not 1 <= port <= 65535 or port == serve_port:
+        raise ValueError(f"{name}: {FORWARD_HELP}（port 不能和 serve_port 相同）")
+    if not isinstance(names, list) or not 1 <= len(names) <= 8 or not all(
+            isinstance(n, str) and (address_text(n) or FORWARD_NAME.fullmatch(n)) for n in names):
+        raise ValueError(f"{name}: {FORWARD_HELP}")
+    if not isinstance(allow, list) or len(allow) > 32 or not all(
+            isinstance(a, str) and a.rpartition(":")[2].isdigit() and 1 <= int(a.rpartition(":")[2]) <= 65535
+            and address_text(a.rpartition(":")[0].strip("[]")) for a in allow):
+        raise ValueError(f"{name}: {FORWARD_HELP}")
+    return {"gateway_forward_port": port, "gateway_forward_names": tuple(n.lower() for n in names),
+            "gateway_forward_allow": tuple(allow)}
 
 
 def remote_path_ok(value, executable=False) -> bool:
