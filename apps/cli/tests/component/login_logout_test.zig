@@ -754,6 +754,62 @@ test "a second /login's first request carries its own token to its own gateway, 
     try testing.expectEqual(@as(usize, 1), first.requestCount());
 }
 
+const GATEWAY_MODELS_CHANGED = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000},{\"id\":\"glm-6\",\"max_input_tokens\":256000,\"max_tokens\":64000}]}";
+
+fn modelPickerLists(app: *App, model: []const u8) bool {
+    cc.repl_picker_host.relist(app, .unguarded);
+    for (app.model_picker.offers.items) |offer| {
+        if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, model)) return true;
+    }
+    return false;
+}
+
+test "a second /login takes the list the gateway answers then: /model lists and uses a model added since the first, and no longer lists one taken away" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    try case.enter();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
+    defer gateway.stop();
+    var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
+    defer io_runtime.deinit();
+
+    var config = cc.parseArgsForTest(&.{"metacodes"}, a);
+    config.state_root = case.state;
+    const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
+    defer app.deinit();
+
+    const origin = try originOf(a, gateway);
+    var applied = app.applyMetaskSession(
+        .{ .gateway = origin, .model = "glm-5", .models_json = GATEWAY_MODELS },
+        try case.tokenJson(origin, SESSION_TOKEN),
+        null,
+    );
+    try testing.expect(applied.switch_error == null and applied.storage_error == null);
+    try testing.expect(modelPickerLists(app, "glm-5-air"));
+    try testing.expect(!modelPickerLists(app, "glm-6"));
+    try testing.expectError(error.OfferMissing, offerIdText(app, "metask", "glm-6", "anthropic_messages"));
+
+    applied = app.applyMetaskSession(
+        .{ .gateway = origin, .model = "glm-5", .models_json = GATEWAY_MODELS_CHANGED },
+        try case.tokenJson(origin, NEW_SESSION_TOKEN),
+        null,
+    );
+    try testing.expect(applied.switch_error == null and applied.storage_error == null);
+    try testing.expect(modelPickerLists(app, "glm-6"));
+    try testing.expect(!modelPickerLists(app, "glm-5-air"));
+    try testing.expectError(error.OfferMissing, offerIdText(app, "metask", "glm-5-air", "anthropic_messages"));
+
+    const added = try offerIdText(app, "metask", "glm-6", "anthropic_messages");
+    try testing.expect(cc.repl_picker_host.useSelector(app, &added) == .switched);
+    try sendOneTurn(app);
+    const captured = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("Bearer " ++ NEW_SESSION_TOKEN, headerValue(captured, "authorization").?);
+    try testing.expectEqualStrings("\"glm-6\"", captured.jsonField("model").?);
+    try testing.expectEqual(@as(usize, 1), gateway.requestCount());
+}
+
 // ── a sign-in revokes the session it replaced (#560) ────────────────────────
 
 /// A third Metask session's access token.
