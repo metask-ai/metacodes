@@ -315,7 +315,7 @@ class GatewayScriptTest(unittest.TestCase):
                                    log_port=3130, stats_port=3144, port=3128, address=None, serve_peers=None,
                                    conf_dir=tmp, cache_mb=1024, download_cache="http://127.0.0.1:3143", apt_cache=None,
                                    download_host=["pypi.tuna.tsinghua.edu.cn"], forward_port=None, forward_name=None,
-                                   forward_allow=None)
+                                   forward_allow=None, spec_json={"future_setting": ["value"]})
             server = Mock()
             with patch.object(gateway, "ensure_ca", return_value=CA), \
                     patch.object(gateway, "LogReceiver"), patch.object(gateway.threading, "Thread"), \
@@ -326,6 +326,7 @@ class GatewayScriptTest(unittest.TestCase):
                     gateway.run(args)
             self.assertEqual(server.peers["parent_domains"], ["pypi.org", ".hf.co"])
             self.assertEqual(server.peers["parent"], "relay")
+            self.assertEqual(server.peers["spec"], args.spec_json)
             self.assertEqual(server.peers["local_caches"], {"download": "http://127.0.0.1:3143", "apt": None})
 
     def test_a_peer_gateway_refuses_to_start_without_the_files_setup_writes(self):
@@ -619,7 +620,7 @@ class GatewayConsistencyTest(unittest.TestCase):
         cfg["executors"][0]["container_mirrors"] = {"pypi": "https://old.example/simple"}
         parent, child, *_ = executors.configured(cfg)[0]
         installed = gateway.unique_domains(parent.gateway_domains())
-        peers = {"parent": parent.name, "siblings": list(child.gateway_siblings), "parent_domains": installed}
+        peers = {"spec": executors.gateway_spec(child), "parent_domains": installed}
         probed = {"caches": {"gateway": {"answering": True, **monitor_probe.gateway_stats({
             "domains": {}, "cached_domains": gateway.unique_domains(child.gateway_domains()), "peers": peers})}}}
         measured = monitor.Monitor()
@@ -639,7 +640,7 @@ class GatewayConsistencyTest(unittest.TestCase):
         expected = gateway.unique_domains(parent.gateway_domains())
         for domains in (None, "pypi.org", {}, [3], list(reversed(expected)) + expected):
             with self.subTest(domains=domains):
-                peers = {"parent": parent.name, "siblings": list(child.gateway_siblings)}
+                peers = {"spec": executors.gateway_spec(child)}
                 if domains is not None:
                     peers["parent_domains"] = domains
                 stats = monitor_probe.gateway_stats({"domains": {}, "peers": peers})
@@ -727,6 +728,53 @@ CA_OF = {"203.0.113.7": "-----BEGIN CERTIFICATE-----\nQQ==\n-----END CERTIFICATE
 
 
 class GatewayPeerSetupTest(unittest.TestCase):
+    def test_every_spec_key_reaches_the_digest_gateway_echo_probe_and_pending_setup(self):
+        s = self.setup_for(True)
+        spec = executors.gateway_spec(s.executor)
+        spec["future_setting"] = {"value": [1, "new"]}
+        with patch.object(executors, "gateway_spec", return_value=spec):
+            plan = setup.gateway_peers(s)
+            self.assertIn(spec, plan["digest"])
+            server = Mock()
+            with tempfile.TemporaryDirectory() as tmp:
+                bundle = Path(tmp) / "system.pem"
+                bundle.write_text("ROOTS\n")
+                with patch.object(gateway, "ensure_ca", return_value=CA), \
+                        patch.object(gateway, "LogReceiver"), patch.object(gateway.threading, "Thread"), \
+                        patch.object(gateway, "ThreadingHTTPServer", return_value=server), \
+                        patch.object(gateway, "SYSTEM_BUNDLE", bundle), \
+                        patch.object(gateway, "prepare", side_effect=RuntimeError("stop before squid")):
+                    with self.assertRaisesRegex(RuntimeError, "stop before squid"):
+                        gateway.main(["--state", tmp] + setup.shlex.split(" ".join(plan["args"])))
+            echoed = server.peers["spec"]
+            self.assertEqual(echoed, spec)
+            stats = monitor_probe.gateway_stats({"domains": {}, "peers": server.peers})
+            stats["answering"] = True
+            probed = {"caches": {"gateway": stats}}
+            self.assertNotIn("gateway", monitor.pending_setup(s.executor, probed))
+            for key in spec:
+                with self.subTest(key=key):
+                    stats["peers"]["spec"] = {k: v for k, v in echoed.items() if k != key}
+                    self.assertIn(key, monitor.pending_setup(s.executor, probed)["gateway"])
+            for old in (None, [], "bad"):
+                stats["peers"]["spec"] = old
+                self.assertIn("gateway", monitor.pending_setup(s.executor, probed))
+
+    def test_changing_only_forward_names_allow_or_cache_capacity_requires_setup(self):
+        base = {"name": "relay", "kind": "ssh", "host": "203.0.113.7"}
+        forward = {"port": 10711, "names": ["old.example.com"], "allow": ["10.0.0.9:3443"]}
+        executor = executors.parse({**base, "gateway": {"forward": forward, "cache_gb": 400}})
+        stats = {"answering": True, "peers": {"spec": executors.gateway_spec(executor)}}
+        probed = {"caches": {"gateway": stats}}
+        self.assertNotIn("gateway", monitor.pending_setup(executor, probed))
+        for changed in ({"forward": {**forward, "names": ["new.example.com"]}, "cache_gb": 400},
+                        {"forward": {**forward, "allow": ["10.0.0.10:3443"]}, "cache_gb": 400},
+                        {"forward": forward, "cache_gb": 401},
+                        {"forward": {**forward, "port": 10712}, "cache_gb": 400}):
+            with self.subTest(changed=changed):
+                wanted = executors.parse({**base, "gateway": changed})
+                self.assertIn("gateway", monitor.pending_setup(wanted, probed))
+
     def setup_for(self, gateway_of_b, running=("203.0.113.7", "192.168.1.12"), parent_domains="pypi.org\n.hf.co\n"):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -757,7 +805,8 @@ class GatewayPeerSetupTest(unittest.TestCase):
     def test_a_child_gets_a_client_certificate_from_its_parent_and_the_ca_of_each_running_sibling(self):
         s = self.setup_for({"parent": "relay-4090", "siblings": ["lan-c", "lan-d"]})
         plan = setup.gateway_peers(s)
-        self.assertEqual(plan["args"], ["--parent relay-4090=203.0.113.7:3129", "--sibling lan-c=192.168.1.12"])
+        self.assertEqual(plan["args"][:-1], ["--parent relay-4090=203.0.113.7:3129", "--sibling lan-c=192.168.1.12"])
+        self.assertEqual(json.loads(setup.shlex.split(plan["args"][-1])[1])["siblings"], ["lan-c"])
         self.assertEqual(plan["files"], {"parent-ca.pem": CA_OF["203.0.113.7"], "client.pem": CA, "client.key": KEY,
                                          "parent-domains": "pypi.org\n.hf.co\n", "sibling-cas.pem": CA_OF["192.168.1.12"]})
         self.assertEqual(plan["ports"], ["-p 0.0.0.0:3131:3131", "-p 0.0.0.0:4827:4827/udp"])
@@ -774,19 +823,19 @@ class GatewayPeerSetupTest(unittest.TestCase):
                                       "download_cache": True, "container_mirrors": {
                                           "apt": "http://mirrors.aliyun.com", "pypi": "https://pypi.tuna.tsinghua.edu.cn/simple"}})
         plan = setup.gateway_peers(s)
-        self.assertEqual(plan["args"], ["--download-cache http://172.17.0.1:3143", "--download-host pypi.tuna.tsinghua.edu.cn",
+        self.assertEqual(plan["args"][:-1], ["--download-cache http://172.17.0.1:3143", "--download-host pypi.tuna.tsinghua.edu.cn",
                                         "--apt-cache 172.17.0.1:3142"])
-        self.assertIn(["local", plan["args"]], plan["digest"])
+        self.assertIn(executors.gateway_spec(s.executor), plan["digest"])
         s.executor = executors.parse({"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7", "gateway": True,
                                       "container_mirrors": {"hf": "https://hf-mirror.com"}})
-        self.assertEqual(setup.gateway_peers(s)["args"], [])
+        self.assertEqual(setup.gateway_peers(s)["args"][:-1], [])
 
     def test_an_origin_opens_its_serving_port_and_a_bad_parent_is_named(self):
         s = self.setup_for(True)
         s.executor = executors.parse({"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7",
                                       "gateway": {"serve_port": 3443}})
         plan = setup.gateway_peers(s)
-        self.assertEqual((plan["args"], plan["ports"], plan["files"]), (["--serve-peers 3443"], ["-p 0.0.0.0:3443:3129"], {}))
+        self.assertEqual((plan["args"][:-1], plan["ports"], plan["files"]), (["--serve-peers 3443"], ["-p 0.0.0.0:3443:3129"], {}))
         for parent, message in (("lan-d", "没有设置 gateway.serve_port"), ("nowhere", "不在 executors 里")):
             with self.subTest(parent=parent), self.assertRaisesRegex(setup.Failed, message):
                 setup.gateway_peers(self.setup_for({"parent": parent}))
@@ -801,7 +850,7 @@ class GatewayPeerSetupTest(unittest.TestCase):
         s.executor = executors.parse({"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7", "gateway": {
             "forward": {"port": 10711, "names": ["58.211.6.133"], "allow": ["10.0.0.9:3443"]}}})
         plan = setup.gateway_peers(s)
-        self.assertEqual((plan["args"], plan["ports"]),
+        self.assertEqual((plan["args"][:-1], plan["ports"]),
                          (["--forward-port 10711", "--forward-name 58.211.6.133", "--forward-allow 10.0.0.9:3443"],
                           ["-p 0.0.0.0:10711:3133"]))
         self.assertIn("https://58.211.6.133:10711", " ".join(plan["notes"]))
@@ -810,8 +859,10 @@ class GatewayPeerSetupTest(unittest.TestCase):
                         {"anonymous": 407, "private": 403, "fetched": 200}])
         stats = {"answering": True, "cached_domains": list(gateway.CACHED_DOMAINS), "peers": {}}
         self.assertEqual(monitor.pending_setup(s.executor, {"caches": {"gateway": stats}}).get("gateway"),
-                         "缓存网关的 OpenSandbox 沙箱转发入口还不是当前配置")
+                         "缓存网关没有回显配置，请重新配置")
         stats["peers"] = monitor_probe.gateway_stats({"domains": {}, "peers": {"forward": {"port": 10711}}})["peers"]
+        self.assertIn("gateway", monitor.pending_setup(s.executor, {"caches": {"gateway": stats}}))
+        stats["peers"]["spec"] = executors.gateway_spec(s.executor)
         self.assertIsNone(monitor.pending_setup(s.executor, {"caches": {"gateway": stats}}).get("gateway"))
         with patch.object(setup, "gateway_json", side_effect=lambda *_args: next(answers)):
             for message in ("不带令牌", "内网"):
@@ -824,26 +875,24 @@ class GatewayPeerSetupTest(unittest.TestCase):
                                  "download_cache": True, "container_mirrors": {
                                      "apt": "http://mirrors.aliyun.com", "pypi": "https://pypi.tuna.tsinghua.edu.cn/simple"}})
         running = {"answering": True, "cached_domains": relay.gateway_domains() + list(gateway.CACHED_DOMAINS),
-                   "peers": {"serve_port": None, "parent": None, "siblings": [],
-                             "local_caches": {"download": "http://172.17.0.1:3143", "apt": "172.17.0.1:3142"}}}
+                   "peers": {"spec": executors.gateway_spec(relay)}}
         self.assertIsNone(monitor.pending_setup(relay, {"caches": {"gateway": running}}).get("gateway"))
-        running["peers"]["local_caches"] = {}
+        running["peers"]["spec"]["local_caches"] = {}
         self.assertEqual(monitor.pending_setup(relay, {"caches": {"gateway": running}}).get("gateway"),
-                         "缓存网关复用本机下载缓存、apt 缓存的设置还不是当前配置")
+                         "缓存网关的 local_caches 还不是当前配置")
         stats = monitor_probe.gateway_stats({"domains": {}, "peers": {"local_caches": {"download": "x", "apt": 3, "y": "z"}}})
         self.assertEqual(stats["peers"]["local_caches"], {"download": "x"})
 
     def test_the_monitor_names_a_peer_setup_that_is_behind_and_the_switch_keeps_the_peers(self):
         child = executors.parse({"name": "lan-b", "kind": "ssh", "host": "192.168.1.11",
                                  "gateway": {"parent": "relay-4090", "siblings": ["lan-c"]}})
-        stats = {"answering": True, "cached_domains": [], "peers": {"serve_port": None, "parent": "relay-4090",
-                                                                    "siblings": ["lan-c"]}}
+        stats = {"answering": True, "cached_domains": [], "peers": {"spec": executors.gateway_spec(child)}}
         self.assertEqual(monitor.pending_setup(child, {"caches": {"gateway": stats}}), {})
         for running in ({"parent": "relay-old"}, {"siblings": ["lan-d"]}, {"siblings": []}, {"serve_port": 3129}):
             with self.subTest(running=running):
-                behind = {**stats, "peers": {**stats["peers"], **running}}
+                behind = {**stats, "peers": {"spec": {**stats["peers"]["spec"], **running}}}
                 self.assertEqual(monitor.pending_setup(child, {"caches": {"gateway": behind}}),
-                                 {"gateway": "缓存网关的上级、兄弟节点或对外服务还不是当前配置"})
+                                 {"gateway": "缓存网关的 " + next(iter(running)) + " 还不是当前配置"})
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "workbench.json"
             config.write_text(json.dumps({"executors": [child.spec()]}))

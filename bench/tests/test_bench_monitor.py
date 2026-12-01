@@ -389,7 +389,7 @@ class MonitorHttpTest(SetupFixture):
             {"name": "child", "kind": "ssh", "host": "child", "gateway": {"parent": "parent"}}]}
         self.config.write_text(json.dumps(cfg))
         probed = {"caches": {"gateway": {"answering": True, "cached_domains": gateway.unique_domains([]),
-                                        "peers": {"parent": "parent", "siblings": [],
+                         "peers": {"spec": executors.gateway_spec(executors.configured(cfg)[0][1]),
                                                   "parent_domains": gateway.unique_domains([])}}}}
         with patch.object(monitor, "run_probe", return_value=(probed, None)):
             self.assertEqual(self.client.request("api/monitor?executor=child")["mirrors"]["pending"], [])

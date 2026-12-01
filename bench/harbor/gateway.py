@@ -849,7 +849,8 @@ def run(args) -> int:
     server.daemon_threads = True
     server.stats, server.ca, server.proxy_port, server.cached = stats, ca, args.port, domains
     server.address = args.address
-    server.peers = {"serve_port": args.serve_peers, "parent": args.parent[0] if args.parent else None,
+    server.peers = {"spec": args.spec_json,
+                    "serve_port": args.serve_peers, "parent": args.parent[0] if args.parent else None,
                     "siblings": [name for name, _ in args.sibling or []],
                     "parent_domains": (state / "peers/parent-domains").read_text(encoding="ascii").split()
                     if args.parent else None,
@@ -902,6 +903,7 @@ def main(argv=None) -> int:
     parser.add_argument("--stats-port", type=int, default=STATS_PORT)
     parser.add_argument("--log-port", type=int, default=LOG_PORT)
     parser.add_argument("--cache-mb", type=int, default=DEFAULT_CACHE_MB)
+    parser.add_argument("--spec-json", type=json.loads, help="executor configuration installed by bench setup")
     parser.add_argument("--address", help="this gateway's address on the task network: every name resolves to it")
     parser.add_argument("--serve-peers", type=int, metavar="HOST_PORT",
                         help=f"serve other gateways on {PEER_PORT}, published as HOST_PORT (TLS, client certificates)")

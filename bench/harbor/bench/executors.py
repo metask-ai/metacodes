@@ -434,6 +434,21 @@ class SshExecutor:
 Executor = Union[LocalExecutor, SshExecutor]
 
 
+def gateway_spec(executor: SshExecutor) -> Dict:
+    routes = executor.download_cache_routes()
+    return {"cache_gb": executor.gateway_cache_gb,
+            "docker": executor.metrics_bind if executor.gateway_docker else None,
+            "serve_port": executor.gateway_serve_port,
+            "parent": executor.gateway_parent, "siblings": sorted(executor.gateway_siblings),
+            "local_caches": {"download": executor.download_cache_url if routes else None,
+                             "download_hosts": list(dict.fromkeys(urlsplit(url).hostname for url in routes.values()
+                                                                  if urlsplit(url).hostname)),
+                             "apt": f"{executor.metrics_bind}:{APT_CACHE_PORT}"
+                             if "apt" in dict(executor.container_mirrors) else None},
+            "forward": {"port": executor.gateway_forward_port, "names": list(executor.gateway_forward_names),
+                        "allow": list(executor.gateway_forward_allow)} if executor.gateway_forward_port else None}
+
+
 def with_teamwork(overlay: Optional[Dict], features, executor) -> Optional[Dict]:
     """The run's compose overlay, with the container permissions bubblewrap
     needs on Harbor's `main` service when the run uses teamwork."""

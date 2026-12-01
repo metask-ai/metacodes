@@ -1507,8 +1507,8 @@ ca_cert_path = "/etc/metacodes-gateway/ca.pem"   # Kubernetes: ca_secret_name, k
   without the token is refused, that a private destination is refused and
   that `https://pypi.org/simple/pip/` is fetched through an authenticated
   tunnel. The 缓存网关 block shows the port and how many requests came from
-  sandboxes; 需要重新配置 appears when the running port differs from the
-  configuration. The `OpenSandbox-Sandbox-Id` header is not used yet: every
+  sandboxes; 需要重新配置 appears when the running port, certificate names or
+  allowed addresses differ from the configuration. The `OpenSandbox-Sandbox-Id` header is not used yet: every
   holder of the token gets the same access.
 
 ### Colima on Apple Silicon
@@ -2151,7 +2151,12 @@ is behind as 需要重新配置: a `docker_mirrors` address the daemon does not
 list, an apt cache that does not answer or was built for another mirror (its
 container label), a download cache that does not answer or whose routes
 (`/_stats`) differ from the configured ones, a cache gateway that does not
-answer or does not decrypt a configured mirror host yet. 重新配置 starts the same
+answer or does not decrypt a configured mirror host yet. Setup and the monitor
+share one gateway specification covering capacity, Docker binding, peers,
+local cache routes and the sandbox forward entry. The gateway echoes the
+installed specification in `/_stats`; differing keys, or an older gateway
+without that echo, require setup. Parent CA files remain part of setup's
+digest, and parent domains are checked separately. 重新配置 starts the same
 一键配置 as the 评测 page (`POST /api/setup`) and opens its progress there;
 it is disabled, with the reason, while a benchmark runs (`busy` in the
 snapshot) or a setup is already running (`setup_running`). Setup's 网络与镜像

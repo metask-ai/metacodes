@@ -190,7 +190,8 @@ def gateway_stats(value):
     return {"started_at": value.get("started_at") if isinstance(value.get("started_at"), str) else None,
             "cached_domains": [str(d) for d in cached] if isinstance(cached, list) else [],
             "domains": domains, "totals": totals,
-            "peers": {"serve_port": whole(peers.get("serve_port")),
+            "peers": {"spec": peers.get("spec") if isinstance(peers.get("spec"), dict) else None,
+                      "serve_port": whole(peers.get("serve_port")),
                       "parent": peers.get("parent") if isinstance(peers.get("parent"), str) else None,
                       "siblings": [str(x) for x in peers.get("siblings") or [] if isinstance(x, str)],
                       "parent_domains": parent_domains if isinstance(parent_domains, list)
