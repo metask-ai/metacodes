@@ -239,6 +239,7 @@ test {
     _ = &rule_mod;
     _ = &prompt_mod;
     _ = &@import("permission/bash_readonly.zig");
+    _ = &@import("permission/powershell_readonly.zig");
     _ = &@import("permission/confirm_gate.zig");
     _ = &lent_mod;
 }
