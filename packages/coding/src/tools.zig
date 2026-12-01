@@ -132,6 +132,12 @@ pub const ToolEntry = struct {
     runtime_dependency: ?RuntimeDependency = null,
     bash_search_fallback: bool = false,
 
+    pub fn offeredIn(self: *const ToolEntry, offer: ToolOffer) bool {
+        return self.registered() and self.previewAllowed(offer.preview) and
+            (!self.swarm_gated or offer.agent_teams) and
+            (!self.tinykg_gated or offer.tinykg);
+    }
+
     pub fn registered(self: *const ToolEntry) bool {
         return !self.bash_search_fallback or searchToolsRegistered();
     }
@@ -145,6 +151,12 @@ pub const ToolEntry = struct {
         const feature = self.preview_feature orelse return true;
         return features.has(feature);
     }
+};
+
+pub const ToolOffer = struct {
+    preview: @import("metacodes-ai").preview.Features = .none,
+    agent_teams: bool = false,
+    tinykg: bool = true,
 };
 
 pub const SEARCH_TOOLS = [_][]const u8{ "Glob", "Grep" };
@@ -887,15 +899,14 @@ pub fn toToolDefinitionsFull(
     var defs = try std.ArrayList(json.ToolDefinition).initCapacity(allocator, registry.len + 1);
     defer defs.deinit(allocator);
 
-    // Swarm 工具门控(F5):未开 --agent-teams 时不广告 TeamCreate/TeamDelete/SendMessage。
-    const teams_on = if (prompt_ctx) |pc| pc.agent_teams else false;
     const preview: @import("metacodes-ai").preview.Features = if (prompt_ctx) |pc| pc.preview else .none;
-    const tinykg_on = if (prompt_ctx) |pc| pc.tinykg_enabled else true;
+    const offer = ToolOffer{
+        .preview = preview,
+        .agent_teams = if (prompt_ctx) |pc| pc.agent_teams else false,
+        .tinykg = if (prompt_ctx) |pc| pc.tinykg_enabled else true,
+    };
     for (registry) |*tool| {
-        if (!tool.registered()) continue;
-        if (tool.swarm_gated and !teams_on) continue;
-        if (tool.tinykg_gated and !tinykg_on) continue;
-        if (!tool.previewAllowed(preview)) continue;
+        if (!tool.offeredIn(offer)) continue;
         const monitor_events = preview.monitor_events and std.mem.eql(u8, tool.name, "Monitor");
         const desc: []const u8 = blk: {
             // env override(slot "TOOL_DESC_<UPPER_NAME>")优先于 describe_fn / 静态描述。
@@ -907,7 +918,7 @@ pub fn toToolDefinitionsFull(
             }
             break :blk tool.description;
         };
-        const prop_specs = if (!tinykg_on and std.mem.eql(u8, tool.name, "TaskUpdate"))
+        const prop_specs = if (!offer.tinykg and std.mem.eql(u8, tool.name, "TaskUpdate"))
             SESSION_TASK_UPDATE_PROPS
         else if (monitor_events)
             MONITOR_EVENTS_PROP_SPECS
@@ -1308,7 +1319,7 @@ const ToolNameIter = struct {
             return null;
         }
         while (self.static_idx < registry.len) {
-            if (!registry[self.static_idx].previewAllowed(self.ctx.preview) or !registry[self.static_idx].registered()) {
+            if (!registry[self.static_idx].offeredIn(.{ .preview = self.ctx.preview, .agent_teams = true, .tinykg = true })) {
                 self.static_idx += 1;
                 continue;
             }

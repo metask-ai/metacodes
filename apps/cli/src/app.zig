@@ -6905,6 +6905,32 @@ pub const App = struct {
         };
     }
 
+    pub fn toolOffer(app: *const App) tools_mod.ToolOffer {
+        return .{
+            .preview = app.config.preview.features(),
+            .agent_teams = app.config.agent_teams,
+            .tinykg = app.config.long_horizon_arm.usesTinyKg(),
+        };
+    }
+
+    pub const BuiltinTools = struct {
+        offer: tools_mod.ToolOffer,
+        index: usize = 0,
+
+        pub fn next(iter: *BuiltinTools) ?*const tools_mod.ToolEntry {
+            while (iter.index < tools_mod.registry.len) {
+                const entry = &tools_mod.registry[iter.index];
+                iter.index += 1;
+                if (entry.offeredIn(iter.offer)) return entry;
+            }
+            return null;
+        }
+    };
+
+    pub fn builtinTools(app: *const App) BuiltinTools {
+        return .{ .offer = app.toolOffer() };
+    }
+
     /// Build `tool_defs` (static + dynamic: Skill, process plugins, MCP),
     /// `enabled_tool_names` and the system prompt from the registry as it
     /// stands. Called once, by `publishMcpServers`.
@@ -6918,23 +6944,24 @@ pub const App = struct {
         // `--agent-teams` would leave them out of "Using your tools").
         try app.dyn_registry.makeMcpResident(@import("metacodes-internal").tools.dynamic.RESIDENT_MCP_TOOL_LIMIT);
         const defs_allocator = app.tool_defs_arena.allocator();
+        const offer = app.toolOffer();
         const probe_ctx = tools_mod.PromptContext{
-            .preview = app.config.preview.features(),
-            .agent_teams = app.config.agent_teams,
-            .tinykg_enabled = app.config.long_horizon_arm.usesTinyKg(),
+            .preview = offer.preview,
+            .agent_teams = offer.agent_teams,
+            .tinykg_enabled = offer.tinykg,
         };
         const probe_defs = try tools_mod.toToolDefinitionsFull(defs_allocator, &app.dyn_registry, &probe_ctx);
         const enabled_names = try defs_allocator.alloc([]const u8, probe_defs.len);
         for (probe_defs, 0..) |d, i| enabled_names[i] = d.name;
 
         const prompt_ctx = tools_mod.PromptContext{
-            .preview = app.config.preview.features(),
+            .preview = offer.preview,
             .permission_mode = app.config.permission_mode,
             .enabled_tool_names = enabled_names,
             .agent_type = "", // 主对话
             .include_git = true,
-            .agent_teams = app.config.agent_teams, // F5:门控 swarm 工具进 tool_defs
-            .tinykg_enabled = app.config.long_horizon_arm.usesTinyKg(),
+            .agent_teams = offer.agent_teams,
+            .tinykg_enabled = offer.tinykg,
         };
         const defs = try tools_mod.toToolDefinitionsFull(defs_allocator, &app.dyn_registry, &prompt_ctx);
         // The Skill tool's listing follows the current `skillOverrides` (a
@@ -7227,6 +7254,24 @@ fn readFileAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
         try all.appendSlice(alloc, buf[0..@intCast(n)]);
     }
     return try all.toOwnedSlice(alloc);
+}
+
+test "tools listing follows the session offer" {
+    var app: App = undefined;
+    app.config = types.Config{};
+    for ([_]bool{ false, true }) |enabled| {
+        app.config.agent_teams = enabled;
+        app.config.preview.set(.execute_code, enabled);
+        var entries = app.builtinTools();
+        var team_create = false;
+        var execute_code = false;
+        while (entries.next()) |entry| {
+            if (std.mem.eql(u8, entry.name, "TeamCreate")) team_create = true;
+            if (std.mem.eql(u8, entry.name, "ExecuteCode")) execute_code = true;
+        }
+        try std.testing.expectEqual(enabled, team_create);
+        try std.testing.expectEqual(enabled, execute_code);
+    }
 }
 
 test "App init/deinit" {
