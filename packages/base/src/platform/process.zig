@@ -121,8 +121,6 @@ pub const CaptureOpts = struct {
     /// 安全语义场景用（如 permission hook：慢但已产出 block 决策的 hook 超时也要保留其部分输出判决，
     /// 否则 fail-open 漏判）。默认 false（超时=error.Timeout，丢弃输出）。
     timeout_partial: bool = false,
-    /// 非 null → 喂给子进程 stdin 后关闭（发 EOF）。**仅适合小数据**（≤ pipe 缓冲，如 hook JSON）：
-    /// 首版在 drain 前一次性写完，大 stdin 会与子进程大 stdout 互阻死锁。
     stdin_data: ?[]const u8 = null,
     /// true → 子进程继承父进程环境变量（POSIX environ / Windows 默认继承）；false → POSIX 空环境
     /// （工具用绝对路径，硬化），Windows 始终继承（CreateProcessW lpEnvironment=null）。
@@ -1420,6 +1418,7 @@ fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts
         execChild(argv, opts.inherit_env, opts.cwd, report.wr);
     }
 
+    const start = nowMs();
     _ = std.c.close(out_pipe[1]);
     if (opts.want_stderr) _ = std.c.close(err_pipe[1]);
     if (opts.stdin_data != null) _ = std.c.close(in_pipe[0]);
@@ -1435,16 +1434,26 @@ fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts
         return spawnFailureError(failure);
     }
 
-    // 喂 stdin（小数据：先写完再 drain）。SIGPIPE 全局忽略 → 子进程早退时 write 返 EPIPE 不杀本进程。
-    if (opts.stdin_data) |data| {
-        var w: usize = 0;
-        while (w < data.len) {
-            const n = std.c.write(in_pipe[1], data.ptr + w, data.len - w);
-            if (n <= 0) break;
-            w += @intCast(n);
-        }
-        _ = std.c.close(in_pipe[1]);
+    var stdin_fd = in_pipe[1];
+    defer if (stdin_fd >= 0) {
+        _ = std.c.close(stdin_fd);
+    };
+    defer _ = std.c.close(out_pipe[0]);
+    defer if (opts.want_stderr) {
+        _ = std.c.close(err_pipe[0]);
+    };
+    var reaped = false;
+    errdefer if (!reaped) {
+        killGroupPosix(pid);
+        _ = waitpidRetry(pid);
+    };
+    if (stdin_fd >= 0) {
+        const flags = std.c.fcntl(stdin_fd, std.c.F.GETFL);
+        const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+        if (flags < 0 or std.c.fcntl(stdin_fd, std.c.F.SETFL, flags | nonblock) < 0) return error.PipeFailed;
     }
+    const data = opts.stdin_data orelse "";
+    var written: usize = 0;
 
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -1452,7 +1461,6 @@ fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts
     errdefer err.deinit(allocator);
 
     var buf: [4096]u8 = undefined;
-    const start = nowMs();
     var last_tick = start;
     var out_done = false;
     var err_done = !opts.want_stderr;
@@ -1460,14 +1468,21 @@ fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts
     var capture_complete = true;
     const label = labelOf(argv);
 
-    while (!(out_done and err_done)) {
-        if (opts.abort_poll) |poll| if (poll(opts.abort_ctx)) {
-            killGroupPosix(pid);
-            _ = std.c.close(out_pipe[0]);
-            if (opts.want_stderr) _ = std.c.close(err_pipe[0]);
-            _ = waitpidRetry(pid);
-            return error.Aborted;
-        };
+    var status: c_int = 0;
+    while (true) {
+        if (written == data.len and stdin_fd >= 0) {
+            _ = std.c.close(stdin_fd);
+            stdin_fd = -1;
+        }
+        if (out_done and err_done and stdin_fd < 0) {
+            const waited = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+            if (waited == pid) {
+                reaped = true;
+                break;
+            }
+            if (waited < 0 and !pfs.lastErrnoIs(.INTR)) return error.ReadError;
+        }
+        if (opts.abort_poll) |poll| if (poll(opts.abort_ctx)) return error.Aborted;
         const elapsed = nowMs() - start;
         if (opts.timeout_ms > 0 and elapsed >= @as(i64, @intCast(opts.timeout_ms))) {
             killGroupPosix(pid);
@@ -1483,11 +1498,11 @@ fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts
         var pfds = [_]std.c.pollfd{
             .{ .fd = if (out_done) -1 else out_pipe[0], .events = std.c.POLL.IN, .revents = 0 },
             .{ .fd = if (err_done) -1 else err_pipe[0], .events = std.c.POLL.IN, .revents = 0 },
+            .{ .fd = stdin_fd, .events = std.c.POLL.OUT, .revents = 0 },
         };
-        const rc = std.c.poll(&pfds, 2, 100);
+        const rc = std.c.poll(&pfds, pfds.len, 100);
         if (rc < 0) {
-            _ = std.c.close(out_pipe[0]);
-            if (opts.want_stderr) _ = std.c.close(err_pipe[0]);
+            if (pfs.lastErrnoIs(.INTR)) continue;
             return error.ReadError;
         }
         if (rc == 0) continue;
@@ -1495,8 +1510,7 @@ fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts
         if (!out_done and (pfds[0].revents & (std.c.POLL.IN | terminal_events)) != 0) {
             const n = std.c.read(out_pipe[0], &buf, buf.len);
             if (n < 0) {
-                _ = std.c.close(out_pipe[0]);
-                if (opts.want_stderr) _ = std.c.close(err_pipe[0]);
+                if (pfs.lastErrnoIs(.INTR)) continue;
                 return error.ReadError;
             }
             if (n == 0) out_done = true else try out.appendSlice(allocator, buf[0..@intCast(n)]);
@@ -1504,11 +1518,24 @@ fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts
         if (!err_done and (pfds[1].revents & (std.c.POLL.IN | terminal_events)) != 0) {
             const n = std.c.read(err_pipe[0], &buf, buf.len);
             if (n < 0) {
-                _ = std.c.close(out_pipe[0]);
-                _ = std.c.close(err_pipe[0]);
+                if (pfs.lastErrnoIs(.INTR)) continue;
                 return error.ReadError;
             }
             if (n == 0) err_done = true else try err.appendSlice(allocator, buf[0..@intCast(n)]);
+        }
+        if (stdin_fd >= 0 and pfds[2].revents != 0) {
+            if ((pfds[2].revents & terminal_events) != 0) {
+                _ = std.c.close(stdin_fd);
+                stdin_fd = -1;
+            } else if ((pfds[2].revents & std.c.POLL.OUT) != 0) {
+                const n = std.c.write(stdin_fd, data.ptr + written, @min(data.len - written, 4096));
+                if (n > 0) {
+                    written += @intCast(n);
+                } else if (n == 0 or (!pfs.lastErrnoIs(.INTR) and !pfs.lastErrnoIs(.AGAIN))) {
+                    _ = std.c.close(stdin_fd);
+                    stdin_fd = -1;
+                }
+            }
         }
         if (out.items.len + err.items.len >= opts.max_bytes) {
             killGroupPosix(pid); // cap 命中：止血，返已读部分（Ok，非错误，对齐 common.zig）
@@ -1516,14 +1543,14 @@ fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts
             break;
         }
     }
-    _ = std.c.close(out_pipe[0]);
-    if (opts.want_stderr) _ = std.c.close(err_pipe[0]);
-
-    const status = waitpidRetry(pid);
+    if (!reaped) status = waitpidRetry(pid);
+    reaped = true;
 
     if (timed_out and !opts.timeout_partial) return error.Timeout; // errdefer 释放 out/err（勿显式 deinit → 双 free）
+    const stdout = try out.toOwnedSlice(allocator);
+    errdefer allocator.free(stdout);
     return .{
-        .stdout = try out.toOwnedSlice(allocator),
+        .stdout = stdout,
         .stderr = try err.toOwnedSlice(allocator),
         .exit_code = posixExitCode(status),
         .timed_out = timed_out,
@@ -1817,25 +1844,50 @@ const WinReader = struct {
     allocator: std.mem.Allocator,
     max_bytes: usize,
     oom: bool = false,
+    failed: *std.atomic.Value(bool),
+    done: std.atomic.Value(bool) = .init(false),
     /// 读满 max_bytes 时置真,让主循环 TerminateProcess——否则子进程继续写、pipe 满、子阻塞
     /// 在 write,reader 已退,主循环 WaitForSingleObject 无限空转(无 timeout 时永挂)。对齐
     /// POSIX 的 cap-kill 语义(cap 命中=Ok 返部分,非 Timeout)。
     capped: *std.atomic.Value(bool),
 
     fn run(self: *WinReader) void {
+        defer self.done.store(true, .release);
         var buf: [4096]u8 = undefined;
         while (true) {
             var read_n: win.DWORD = 0;
             const ok = ReadFile(self.handle, &buf, buf.len, &read_n, null);
-            if (ok == 0 or read_n == 0) break;
+            if (ok == 0) {
+                if (win.GetLastError() != .BROKEN_PIPE) self.failed.store(true, .release);
+                break;
+            }
+            if (read_n == 0) break;
             self.list.appendSlice(self.allocator, buf[0..read_n]) catch {
                 self.oom = true;
+                self.failed.store(true, .release);
                 break;
             };
             if (self.list.items.len >= self.max_bytes) {
                 self.capped.store(true, .release);
                 break;
             }
+        }
+    }
+};
+
+const WinWriter = struct {
+    handle: win.HANDLE,
+    data: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *WinWriter) void {
+        defer self.done.store(true, .release);
+        defer win.CloseHandle(self.handle);
+        var written: usize = 0;
+        while (written < self.data.len) {
+            var count: win.DWORD = 0;
+            if (WriteFile(self.handle, self.data.ptr + written, @intCast(@min(self.data.len - written, 4096)), &count, null) == 0 or count == 0) break;
+            written += count;
         }
     }
 };
@@ -1990,21 +2042,11 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
     defer if (tree.job) |job| win.CloseHandle(job);
     // A descendant can keep the output pipes open after the shell dies.
     // Keep the child suspended unless cancellation can stop the whole job.
+    const start = nowMs();
     const resumed = created != .FALSE and (tree.job != null or opts.tree_stop == .best_effort) and
         ResumeThread(pi.hThread) != std.math.maxInt(win.DWORD);
-    if (in_rd != null) {
-        // 写 stdin_data 后关 write 端（发 EOF）。created 失败也要关 in_wr。
-        if (resumed) {
-            const data = opts.stdin_data.?;
-            var w: usize = 0;
-            while (w < data.len) {
-                var wrote: win.DWORD = 0;
-                if (WriteFile(in_wr, data.ptr + w, @intCast(data.len - w), &wrote, null) == 0 or wrote == 0) break;
-                w += wrote;
-            }
-        }
-        win.CloseHandle(in_wr);
-    }
+    var stdin_pending = in_rd != null;
+    defer if (stdin_pending) win.CloseHandle(in_wr);
     if (created == .FALSE) {
         win.CloseHandle(out_rd);
         if (err_rd) |h| win.CloseHandle(h);
@@ -2026,30 +2068,50 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
     errdefer err.deinit(allocator);
 
     var capped = std.atomic.Value(bool).init(false);
-    var out_reader = WinReader{ .handle = out_rd, .list = &out, .allocator = allocator, .max_bytes = opts.max_bytes, .capped = &capped };
-    const out_thread = @import("thread.zig").spawn(.full, WinReader.run, .{&out_reader}) catch {
+    var failed = std.atomic.Value(bool).init(false);
+    var out_thread: ?std.Thread = null;
+    var err_thread: ?std.Thread = null;
+    var in_thread: ?std.Thread = null;
+    var completed = false;
+    defer {
+        if (!completed) terminate(tree);
+        if (in_thread) |t| t.join();
+        if (out_thread) |t| t.join();
+        if (err_thread) |t| t.join();
         win.CloseHandle(out_rd);
         if (err_rd) |h| win.CloseHandle(h);
+        _ = WaitForSingleObject(pi.hProcess, INFINITE);
         win.CloseHandle(pi.hProcess);
         win.CloseHandle(pi.hThread);
-        return error.SpawnFailed;
-    };
+    }
+    var out_reader = WinReader{ .handle = out_rd, .list = &out, .allocator = allocator, .max_bytes = opts.max_bytes, .capped = &capped, .failed = &failed };
+    out_thread = @import("thread.zig").spawn(.full, WinReader.run, .{&out_reader}) catch return error.SpawnFailed;
     var err_reader: WinReader = undefined;
-    var err_thread: ?std.Thread = null;
     if (err_rd) |h| {
-        err_reader = WinReader{ .handle = h, .list = &err, .allocator = allocator, .max_bytes = opts.max_bytes, .capped = &capped };
-        err_thread = @import("thread.zig").spawn(.full, WinReader.run, .{&err_reader}) catch null;
+        err_reader = WinReader{ .handle = h, .list = &err, .allocator = allocator, .max_bytes = opts.max_bytes, .capped = &capped, .failed = &failed };
+        err_thread = @import("thread.zig").spawn(.full, WinReader.run, .{&err_reader}) catch return error.SpawnFailed;
+    }
+    var writer: WinWriter = undefined;
+    if (stdin_pending) {
+        writer = .{ .handle = in_wr, .data = opts.stdin_data.? };
+        in_thread = @import("thread.zig").spawn(.waiter, WinWriter.run, .{&writer}) catch return error.SpawnFailed;
+        stdin_pending = false;
     }
 
     // 分片轮询等进程：每 100ms 查 abort/timeout/tick。
-    const start = nowMs();
     var last_tick = start;
     var timed_out = false;
     var aborted = false;
     const label = labelOf(argv);
     while (true) {
+        if (failed.load(.acquire)) {
+            terminate(tree);
+            break;
+        }
         const w = WaitForSingleObject(pi.hProcess, 100);
-        if (w != WAIT_TIMEOUT_) break; // 进程已退出
+        if (w != WAIT_TIMEOUT_ and out_reader.done.load(.acquire) and
+            (err_rd == null or err_reader.done.load(.acquire)) and
+            (in_thread == null or writer.done.load(.acquire))) break;
         // reader 读满 max_bytes → kill 子进程(否则它继续写、pipe 满、阻塞在 write,主循环
         // 无 timeout 时永挂)。cap 命中=Ok 返部分(非 aborted/timed_out),对齐 POSIX。
         if (capped.load(.acquire)) {
@@ -2073,23 +2135,27 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
                 last_tick = nowMs();
             }
         }
+        if (w != WAIT_TIMEOUT_) Sleep(1);
     }
 
-    out_thread.join();
+    if (in_thread) |t| t.join();
+    in_thread = null;
+    if (out_thread) |t| t.join();
+    out_thread = null;
     if (err_thread) |t| t.join();
-    win.CloseHandle(out_rd);
-    if (err_rd) |h| win.CloseHandle(h);
+    err_thread = null;
+    completed = true;
 
     var code: win.DWORD = 0;
     _ = GetExitCodeProcess(pi.hProcess, &code);
-    win.CloseHandle(pi.hProcess);
-    win.CloseHandle(pi.hThread);
-
-    if (out_reader.oom) return error.OutOfMemory;
+    if (out_reader.oom or (err_rd != null and err_reader.oom)) return error.OutOfMemory;
+    if (failed.load(.acquire)) return error.ReadError;
     if (aborted) return error.Aborted; // errdefer 释放 out/err（勿显式 deinit → 双 free）
     if (timed_out and !opts.timeout_partial) return error.Timeout;
+    const stdout = try out.toOwnedSlice(allocator);
+    errdefer allocator.free(stdout);
     return .{
-        .stdout = try out.toOwnedSlice(allocator),
+        .stdout = stdout,
         .stderr = try err.toOwnedSlice(allocator),
         .exit_code = @bitCast(code),
         .timed_out = timed_out,
@@ -2544,6 +2610,122 @@ test "capture 超时返 error.Timeout（有缓冲输出，验不 double-free）"
     else
         &.{ "/bin/sh", "-c", "echo before; sleep 10", null };
     try std.testing.expectError(error.Timeout, capture(argv, a, .{ .timeout_ms = 400 }));
+}
+
+test "capture: large unread stdin respects the timeout" {
+    if (!procSpawnTestsEnabled()) return error.SkipZigTest;
+    const data = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(data);
+    @memset(data, 'x');
+    const argv: []const ?[*:0]const u8 = if (is_windows)
+        &.{ "cmd.exe", "/c", "ping -n 12 127.0.0.1 >nul", null }
+    else
+        &.{ "/bin/sh", "-c", "sleep 10", null };
+    const start = nowMs();
+    try std.testing.expectError(error.Timeout, capture(argv, std.testing.allocator, .{ .stdin_data = data, .timeout_ms = 400 }));
+    try std.testing.expect(nowMs() - start < 3000);
+}
+
+test "capture: large stdin and stdout make progress together" {
+    if (!procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const data = try a.alloc(u8, 1024 * 1024);
+    defer a.free(data);
+    for (data, 0..) |*byte, i| byte.* = @intCast(i % 251);
+    const argv: []const ?[*:0]const u8 = if (is_windows)
+        &.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())", null }
+    else
+        &.{ "/bin/cat", null };
+    const result = try capture(argv, a, .{ .stdin_data = data, .timeout_ms = 5000, .max_bytes = 2 * 1024 * 1024 });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    try std.testing.expectEqualSlices(u8, data, result.stdout);
+    try std.testing.expectEqual(@as(i32, 0), result.exit_code);
+    try std.testing.expect(result.capture_complete);
+}
+
+test "capture: pending stdin preserves partial timeout and output cap results" {
+    if (!procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const data = try a.alloc(u8, 256 * 1024);
+    defer a.free(data);
+    @memset(data, 'x');
+    const argv: []const ?[*:0]const u8 = if (is_windows)
+        &.{ "cmd.exe", "/c", "echo before& ping -n 12 127.0.0.1 >nul", null }
+    else
+        &.{ "/bin/sh", "-c", "printf before; sleep 10", null };
+    for ([_]usize{ 1, 1024 * 1024 }) |limit| {
+        const result = try capture(argv, a, .{
+            .stdin_data = data,
+            .max_bytes = limit,
+            .timeout_ms = 400,
+            .timeout_partial = true,
+        });
+        defer a.free(result.stdout);
+        defer a.free(result.stderr);
+        try std.testing.expect(std.mem.startsWith(u8, result.stdout, "before"));
+        try std.testing.expectEqual(limit > 1, result.timed_out);
+        try std.testing.expect(!result.capture_complete);
+    }
+}
+
+test "capture: a child can close stdin before consuming large input" {
+    if (!procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const data = try a.alloc(u8, 256 * 1024);
+    defer a.free(data);
+    @memset(data, 'x');
+    const argv: []const ?[*:0]const u8 = if (is_windows)
+        &.{ "cmd.exe", "/c", "echo done", null }
+    else
+        &.{ "/bin/sh", "-c", "exec 0<&-; printf done", null };
+    const result = try capture(argv, a, .{ .stdin_data = data, .timeout_ms = 2000 });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    try std.testing.expect(std.mem.startsWith(u8, result.stdout, "done"));
+    try std.testing.expectEqual(@as(i32, 0), result.exit_code);
+    try std.testing.expect(result.capture_complete);
+}
+
+test "capture: large unread stdin can be aborted" {
+    if (!procSpawnTestsEnabled()) return error.SkipZigTest;
+    const Abort = struct {
+        fn poll(ctx: ?*const anyopaque) bool {
+            const start: *const i64 = @ptrCast(@alignCast(ctx.?));
+            return nowMs() - start.* >= 100;
+        }
+    };
+    const data = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(data);
+    @memset(data, 'x');
+    const argv: []const ?[*:0]const u8 = if (is_windows)
+        &.{ "cmd.exe", "/c", "ping -n 12 127.0.0.1 >nul", null }
+    else
+        &.{ "/bin/sh", "-c", "sleep 10", null };
+    const start = nowMs();
+    try std.testing.expectError(error.Aborted, capture(argv, std.testing.allocator, .{
+        .stdin_data = data,
+        .timeout_ms = 2000,
+        .abort_poll = Abort.poll,
+        .abort_ctx = &start,
+    }));
+    try std.testing.expect(nowMs() - start < 3000);
+    if (!is_windows) {
+        var status: c_int = 0;
+        try std.testing.expectEqual(@as(c_int, -1), std.c.waitpid(-1, &status, std.c.W.NOHANG));
+        try std.testing.expect(pfs.lastErrnoIs(.CHILD));
+    }
+}
+
+test "capture: output allocation failure stops and reaps the child" {
+    if (!procSpawnTestsEnabled() or is_windows) return error.SkipZigTest;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const start = nowMs();
+    try std.testing.expectError(error.OutOfMemory, capture(&.{ "/bin/sh", "-c", "printf x; sleep 10", null }, failing.allocator(), .{ .timeout_ms = 2000 }));
+    try std.testing.expect(nowMs() - start < 3000);
+    var status: c_int = 0;
+    try std.testing.expectEqual(@as(c_int, -1), std.c.waitpid(-1, &status, std.c.W.NOHANG));
+    try std.testing.expect(pfs.lastErrnoIs(.CHILD));
 }
 
 test "capture: stdin larger than a pipe buffer reaches the child" {

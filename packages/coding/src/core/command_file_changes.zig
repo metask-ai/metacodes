@@ -878,10 +878,6 @@ fn isBinary(bytes: []const u8) bool {
 
 // ── Observation ────────────────────────────────────────────────────────────
 
-/// The `cat-file` request is written whole before any output is read. Linux
-/// shrinks a user's new pipes to a single page once `pipe-user-pages-soft` is
-/// exceeded, so a request larger than that could block against cat-file's own
-/// output. One page always fits.
 const MAX_CAT_FILE_REQUEST_BYTES: usize = 4000;
 
 fn missingFinalNewline(bytes: []const u8) bool {
