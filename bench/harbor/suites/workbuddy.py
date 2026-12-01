@@ -33,14 +33,14 @@ import json
 import shutil
 import socket
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 try:
     import fcntl
 except ImportError:
     fcntl = None
 
-from bench.harbor.command import harness_effort, split_model, without_host_credentials
+from bench.harbor.command import HARNESSES, harness_effort, split_model, without_host_credentials
 from scripts.eval.workbuddy import WORKBUDDY_JUDGE_KEY_ENV, WORKBUDDY_PINNED_COMMIT
 
 CHECKOUT_ENV = "METACODES_WORKBUDDY_CHECKOUT"
@@ -62,8 +62,6 @@ FEATURE_PARAMS = {
 }
 AGENT = Path("src/workbuddy_bench/agents/metacodes_agent.py")
 CLAUDE_CODE = "claude-code"
-HARNESSES = (CLAUDE_CODE, "codex", "pi")
-OPENAI_HARNESSES = ("codex", "pi")
 CLAUDE_CODE_SETTINGS = "configs/harnesses/claude-code/presets/settings/v2_1.json"
 CLAUDE_CODE_ENV = {
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
@@ -172,7 +170,10 @@ def model_document(name: str, spec, protocol: str = "anthropic", url_env: str = 
 def job_documents(spec) -> Tuple[dict, dict]:
     """(model config, job config). JSON is valid YAML; WorkBuddy reads YAML."""
     # Account models are listed as `metask/<id>`; the gateway takes the id.
-    if (spec.get("harness") or {}).get("name") in OPENAI_HARNESSES:
+    name = (spec.get("harness") or {}).get("name")
+    if spec.get("harness"):
+        harness_builder(name)
+    if name and HARNESSES[name]["protocol"].startswith("openai"):
         model = model_document(split_model(spec["model"])[1], spec, "openai", JUDGE_BASE_URL_ENV,
                                max_output_tokens=spec.get("max_tokens"))
     else:
@@ -278,21 +279,42 @@ def harness_version_file(spec) -> dict:
 
 def harness_settings(spec) -> dict:
     name, version = spec["harness"]["name"], spec["harness"]["version"]
+    builder = harness_builder(name)
     effort = harness_effort(name, spec.get("reasoning_effort"))
-    if name == CLAUDE_CODE:
-        return {"params": {"CLAUDE_CODE_VERSION": version},
-                "settings_file": CLAUDE_CODE_SETTINGS,
-                "env": {**CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": effort or "max"}}
-    if name == "codex":
-        params = {"CODEX_VERSION": version}
-        return {"params": {**params, "reasoning_effort": effort} if effort else params}
+    return builder(version, effort)
+
+
+def claude_code_settings(version: str, effort: Optional[str]) -> dict:
+    return {"params": {"CLAUDE_CODE_VERSION": version},
+            "settings_file": CLAUDE_CODE_SETTINGS,
+            "env": {**CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": effort or "max"}}
+
+
+def codex_settings(version: str, effort: Optional[str]) -> dict:
+    params = {"CODEX_VERSION": version}
+    return {"params": {**params, "reasoning_effort": effort} if effort else params}
+
+
+def pi_settings(version: str, effort: Optional[str]) -> dict:
     params = {"PI_VERSION": version}
     return {"params": {**params, "PI_THINKING": effort} if effort else params}
+
+
+WORKBUDDY_HARNESSES = {CLAUDE_CODE: claude_code_settings, "codex": codex_settings, "pi": pi_settings}
+
+
+def harness_builder(name: str) -> Callable[[str, Optional[str]], dict]:
+    try:
+        return WORKBUDDY_HARNESSES[name]
+    except KeyError:
+        raise ValueError(f"WorkBuddy 尚不支持 harness {name}") from None
 
 
 def launch(spec, env) -> Tuple[List[str], str, Dict[str, str]]:
     """Write the transient configs and the workbench job; return argv, cwd, env."""
     from bench.harbor.bench.runner import atomic_json, now
+    if spec.get("harness"):
+        harness_builder(spec["harness"]["name"])
     wb = spec["workbuddy"]
     if wb["subset"] in JUDGED_SUBSETS and not spec.get("workbuddy_judge"):
         raise ValueError(f"WorkBuddy {wb['subset']} 需要 LLM judge，但本次运行没有评委模型；请把工作台和执行节点更新到同一版本")

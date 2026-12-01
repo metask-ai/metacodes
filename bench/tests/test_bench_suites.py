@@ -879,10 +879,12 @@ class SuiteLaunchTest(unittest.TestCase):
                       ["openai"], gateway + "/v1"),
             "pi": ({"params": {"PI_VERSION": "2.1.333", "PI_THINKING": "max"}}, ["openai"], gateway + "/v1"),
         }
-        self.assertEqual(set(wb.HARNESSES), set(cmd.HARNESSES))
+        self.assertEqual(set(wb.WORKBUDDY_HARNESSES), set(cmd.HARNESSES))
+        self.assertEqual(set(expected), set(cmd.HARNESSES))
         host = {"METASK_SITE_URL": gateway, "FAKE_EXPECT_ACCOUNT_KEY": "session-access",
                 "CODEX_AUTH_JSON_PATH": "/host/auth.json", "ANTHROPIC_API_KEY": "host-key"}
-        for name, (version_file, protocols, base_url) in expected.items():
+        for name in cmd.HARNESSES:
+            version_file, protocols, base_url = expected[name]
             with self.subTest(harness=name), patch.dict(os.environ, host):
                 run = self.manager.launch(request, harness={"name": name, "version": "2.1.333"})
                 final = wait_run(self.manager, run["name"])
@@ -904,6 +906,30 @@ class SuiteLaunchTest(unittest.TestCase):
                 self.assertFalse((repo / wb.harness_versions(name) / (slug + ".yaml")).exists())
                 self.assertFalse((repo / "configs/jobs" / (slug + ".yaml")).exists())
                 self.assertEqual(self.client.request("api/job?name=" + run["name"])["summary"]["counts"]["pass"], 1)
+
+    def test_an_unregistered_workbuddy_harness_is_refused_before_side_effects(self):
+        for name in ("unknown-harness", "opencode"):
+            with self.subTest(harness=name), patch.dict(cmd.HARNESSES, {"opencode": {"protocol": "openai_chat"}}):
+                spec = {"harness": {"name": name, "version": "1.0.0"}}
+                self.assertEqual(set(cmd.HARNESSES) - set(wb.WORKBUDDY_HARNESSES), {"opencode"})
+                for entry in (wb.harness_settings, wb.harness_version_file, wb.job_documents):
+                    with self.subTest(entry=entry.__name__), self.assertRaisesRegex(ValueError, name):
+                        entry(spec)
+                with patch.object(wb, "refresh_overlay") as refresh:
+                    with self.assertRaisesRegex(ValueError, name):
+                        wb.launch(spec, {})
+                    refresh.assert_not_called()
+
+    def test_workbuddy_model_protocol_follows_the_command_registry(self):
+        spec = {"harness": {"name": "pi", "version": "1.0.0"}, "model": "metask/m", "name": "run",
+                "concurrency": 1, "attempts": 1, "jobs_dir": "/jobs", "tasks": ["t"],
+                "workbuddy": {"subset": "code"}}
+        for protocol, expected, url_env in (("openai_responses", "openai", wb.JUDGE_BASE_URL_ENV),
+                                             ("anthropic_messages", "anthropic", wb.BASE_URL_ENV)):
+            with self.subTest(protocol=protocol), patch.dict(cmd.HARNESSES["pi"], protocol=protocol):
+                model, _ = wb.job_documents(spec)
+                self.assertEqual(model["model"]["protocols"], [expected])
+                self.assertEqual(model["model"]["backend_url_env"], url_env)
 
     def test_a_harness_version_file_maps_the_runs_reasoning_effort(self):
         for name, effort, field, value in (("claude-code", None, "CLAUDE_CODE_EFFORT_LEVEL", "max"),
