@@ -166,6 +166,102 @@ test "kitty: with no cursor report the box is erased by climbing, as before, onc
     try testing.expect(!r.takeCursorReport(1));
 }
 
+test "kitty: a question left unanswered for 2 s is given up, and the next cursor report passes on to the copy selection" {
+    const fx = try harness.AppFixture.create(gpa);
+    defer fx.destroy();
+    const t = try kittyTerm(12, 100);
+    defer t.destroy();
+    const r = &t.region;
+    try inputBoxAtTheBottom(fx, t);
+    defer r.endInput();
+
+    try t.resizeKitty(12, 96);
+    r.render(fx.app);
+    try t.sync();
+    try testing.expect(std.mem.endsWith(u8, t.written(), query));
+    Clock.now += RenderRegion.cursor_report_wait_ms;
+    try testing.expect(r.takeCursorReportTimeout());
+    r.render(fx.app);
+    Clock.now += RenderRegion.cursor_report_lost_ms - RenderRegion.cursor_report_wait_ms;
+    try testing.expect(!r.takeCursorReport(try reportedRow(t)));
+}
+
+test "kitty: a resize while an unanswered question is overdue erases at once without asking, and one after the question is given up asks again" {
+    const fx = try harness.AppFixture.create(gpa);
+    defer fx.destroy();
+    const t = try kittyTerm(12, 100);
+    defer t.destroy();
+    const r = &t.region;
+    try inputBoxAtTheBottom(fx, t);
+    defer r.endInput();
+
+    try t.resizeKitty(12, 104);
+    r.render(fx.app);
+    try t.sync();
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, t.written(), query));
+    Clock.now += RenderRegion.cursor_report_wait_ms;
+    try testing.expect(r.takeCursorReportTimeout());
+    r.render(fx.app);
+    Clock.now += RenderRegion.resize_settle_ms - RenderRegion.cursor_report_wait_ms;
+    try testing.expect(r.takeResizeSettled());
+    r.render(fx.app);
+    try expectOneBox(t);
+
+    try t.resizeKitty(12, 106);
+    const overdue = t.written().len;
+    r.render(fx.app);
+    try t.sync();
+    try testing.expect(t.written().len > overdue);
+    try testing.expect(std.mem.indexOf(u8, t.written()[overdue..], query) == null);
+    try testing.expectEqual(@as(i32, RenderRegion.resize_settle_ms), r.resizeWaitMs(1000));
+
+    Clock.now += RenderRegion.cursor_report_lost_ms;
+    try testing.expect(r.takeResizeSettled());
+    r.render(fx.app);
+    try expectOneBox(t);
+    try t.resizeKitty(12, 96);
+    try testing.expect(t.screen.cursor().row > (try t.screen.findRow("❯")).?);
+    const asked = t.written().len;
+    r.render(fx.app);
+    try t.sync();
+    try testing.expectEqualStrings(query, t.written()[asked..]);
+    try testing.expect(r.takeCursorReport(try reportedRow(t)));
+    try testing.expect(!r.takeCursorReport(1));
+    r.render(fx.app);
+    try expectNoRegion(t);
+    Clock.now += RenderRegion.resize_settle_ms;
+    try testing.expect(r.takeResizeSettled());
+    r.render(fx.app);
+    try expectOneBox(t);
+}
+
+test "kitty: an answer that comes after the wait settles its question, and the next resize asks again" {
+    const fx = try harness.AppFixture.create(gpa);
+    defer fx.destroy();
+    const t = try kittyTerm(12, 100);
+    defer t.destroy();
+    const r = &t.region;
+    try inputBoxAtTheBottom(fx, t);
+    defer r.endInput();
+
+    try t.resizeKitty(12, 104);
+    r.render(fx.app);
+    Clock.now += RenderRegion.cursor_report_wait_ms;
+    try testing.expect(r.takeCursorReportTimeout());
+    r.render(fx.app);
+    try testing.expect(r.takeCursorReport(try reportedRow(t)));
+    Clock.now += RenderRegion.resize_settle_ms - RenderRegion.cursor_report_wait_ms;
+    try testing.expect(r.takeResizeSettled());
+    r.render(fx.app);
+    try expectOneBox(t);
+
+    try t.resizeKitty(12, 106);
+    const asked = t.written().len;
+    r.render(fx.app);
+    try t.sync();
+    try testing.expectEqualStrings(query, t.written()[asked..]);
+}
+
 test "kitty: only the report that answers the last question counts" {
     const fx = try harness.AppFixture.create(gpa);
     defer fx.destroy();

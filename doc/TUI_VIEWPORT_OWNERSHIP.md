@@ -169,11 +169,17 @@ passes; the erase that follows a width change is `eraseForResize`. If the
 answer leaves fewer rows below the cursor than the region has below it at
 the new width, the region ends on the screen's last row, and the climb adds
 the difference (`Anchor.lowering`). Only the answer to the last question
-counts. A write through `emitTerminal` while text waits for its frame, and a
-frame that carries text of its own, do not wait: they write the text first
-and climb as before. A terminal that keeps the cursor on its line is not
-asked: tmux, for one, deletes the rows below the cursor when its window gets
-shorter, and the same arithmetic would climb into the rows above the region.
+counts. Questions still unanswered when the wait runs out stay owed until
+`cursor_report_lost_ms` (2 s) after the last of them was asked: a report in
+that time is taken for a late answer and dropped, and a resize in that time
+does not ask again but climbs as before, because its answer could not be
+told from a late one. After that the questions are given up and the next
+report passes on to copy selection. A write through `emitTerminal` while
+text waits for its frame, and a frame that carries text of its own, do not
+wait: they write the text first and climb as before. A terminal that keeps
+the cursor on its line is not asked: tmux, for one, deletes the rows below
+the cursor when its window gets shorter, and the same arithmetic would climb
+into the rows above the region.
 A cursor that kitty moved down and a later widening then lifted off the
 bottom (two re-wraps before the program could answer, as when it is stopped)
 is not detected.
@@ -285,7 +291,9 @@ Behaviour tests:
 - `apps/cli/tests/component/kitty_cursor_test.zig` (vterm re-wrapping as
   kitty does, `resizeLikeKitty`): a narrowing and a shortening that push the
   box's rows into the scrollback, keys typed while the answer is on its way,
-  no answer, a stale answer, a terminal that is not asked, a narrowing
+  no answer, a question given up after 2 s, a resize while a question is
+  overdue, an answer that comes after the wait, a stale answer, a terminal
+  that is not asked, a narrowing
   during a streaming reply, a generation frame painted before the watcher
   handles the wake, and a write through `emitTerminal` while text waits for
   its frame.

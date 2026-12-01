@@ -197,7 +197,7 @@ renderInput/GenFrame = 把现 renderFrameInner/drawGenRegion 的**纯计算行�
 ### 9.2 竞态
 
 - **shutdown**:leaveGenerating 先把攒下的写出(区擦掉不重画),再回 idle、重置调度器;定时线程醒来无事可做。region deinit 停线程并 join。
-- **resize**:每一帧开头 `observeResize`;待画帧到点时按终端当时的尺寸量,续接点作废/封口逻辑与以前同一处。宽度变了,这一帧只擦区、照常写文本,区等尺寸 300 ms 不变后再画(#950,见 TUI_VIEWPORT_OWNERSHIP 不变式 7)。kitty 里每次 resize 先问光标位置(`ESC[6n`),应答到之前区不擦不画、文本攒着,最多等 200 ms(#953,不变式 8)。
+- **resize**:每一帧开头 `observeResize`;待画帧到点时按终端当时的尺寸量,续接点作废/封口逻辑与以前同一处。宽度变了,这一帧只擦区、照常写文本,区等尺寸 300 ms 不变后再画(#950,见 TUI_VIEWPORT_OWNERSHIP 不变式 7)。kitty 里 resize 后先问光标位置(`ESC[6n`),应答到之前区不擦不画、文本攒着,最多等 200 ms;上一个问题等满 200 ms 没回、问出还不到 2 s 时不再问,照旧擦框(#953,不变式 8)。
 - **spinner tick**:就是普通请求;tick 与其它请求同窗口时合成一帧(spinner 帧号照样每 tick 前进)。
 - **overlay/对话框**:enterExclusiveOverlay 先写出攒着的文本再擦区,overlay 期间持锁,定时线程等锁。
 - **借用**:生成期输入框不再借用草稿(TuiBackend 的 `draft`)的缓冲(下一个键会重分配它,而区可能先被别的线程画),改为 region 自有副本 `gen_editor`。

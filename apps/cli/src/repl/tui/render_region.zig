@@ -78,7 +78,34 @@ pub const RenderRegion = struct {
 
     pub const resize_settle_ms: i64 = 300;
     pub const cursor_report_wait_ms: i64 = 200;
-    const cursor_report_lost_ms: i64 = 2000;
+    pub const cursor_report_lost_ms: i64 = 2000;
+
+    const CursorQuestions = struct {
+        owed: u8 = 0,
+        last_asked_ms: i64 = 0,
+
+        const Report = enum { not_ours, stale, last };
+
+        fn owedAt(self: CursorQuestions, now: i64) u8 {
+            return if (now - self.last_asked_ms >= cursor_report_lost_ms) 0 else self.owed;
+        }
+
+        fn mayAsk(self: CursorQuestions, now: i64) bool {
+            return self.owedAt(now) == 0 or now - self.last_asked_ms < cursor_report_wait_ms;
+        }
+
+        fn ask(self: *CursorQuestions, now: i64) void {
+            self.owed = self.owedAt(now) +| 1;
+            self.last_asked_ms = now;
+        }
+
+        fn take(self: *CursorQuestions, now: i64) Report {
+            self.owed = self.owedAt(now);
+            if (self.owed == 0) return .not_ours;
+            self.owed -= 1;
+            return if (self.owed == 0) .last else .stale;
+        }
+    };
 
     fd: c_int,
     cols: u16 = 80,
@@ -94,8 +121,7 @@ pub const RenderRegion = struct {
     // 终端变窄时是否重排已显示的行(term.detectReflow;xterm/GNU screen 裁剪不重排)。
     reflows: bool = true,
     reflow_lowers_cursor: bool = false,
-    cursor_queries: u8 = 0,
-    cursor_asked_ms: i64 = 0,
+    cursor_questions: CursorQuestions = .{},
     visible: bool = false,
     theme: Theme,
     color_cap: ColorCapability,
@@ -819,19 +845,20 @@ pub const RenderRegion = struct {
         if (!self.reflow_lowers_cursor or !(self.visible or self.region_drawn)) return;
         if (self.anchor.rowsBelow(self.cols, self.reflows) == 0) return;
         const now = self.clock_ms();
-        if (self.cursor_queries > 0 and now - self.cursor_asked_ms >= cursor_report_lost_ms) self.cursor_queries = 0;
+        if (!self.cursor_questions.mayAsk(now)) return;
         self.anchor.awaiting = .{ .due_ms = now + cursor_report_wait_ms, .rows = self.rows, .cols = self.cols };
-        self.cursor_queries +|= 1;
-        self.cursor_asked_ms = now;
+        self.cursor_questions.ask(now);
         self.flush(ansi.cursor.query_position);
     }
 
     pub fn takeCursorReport(self: *RenderRegion, row: u16) bool {
         self.lock();
         defer self.unlock();
-        if (self.cursor_queries == 0) return false;
-        self.cursor_queries -= 1;
-        if (self.cursor_queries > 0) return true;
+        switch (self.cursor_questions.take(self.clock_ms())) {
+            .not_ours => return false,
+            .stale => return true,
+            .last => {},
+        }
         const asked = self.anchor.awaiting orelse return true;
         const size = (self.size_override orelse term.getSize(self.fd)) orelse return true;
         if (size.rows != asked.rows or size.cols != asked.cols) return true;
