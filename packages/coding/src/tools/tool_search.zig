@@ -129,7 +129,7 @@ fn visibleToModel(ctx: *const ToolContext, name: []const u8, deferred: bool) boo
 /// TinyKG tools also need their host contexts, standing in for the
 /// `tools.toToolDefinitionsFull` gates.
 fn staticVisible(ctx: *const ToolContext, t: *const tools.ToolEntry) bool {
-    if (!t.previewAllowed(ctx.preview)) return false;
+    if (!t.registered() or !t.previewAllowed(ctx.preview)) return false;
     if (ctx.request_tools == null) {
         if (t.tinykg_gated and ctx.kg == null) return false;
         if (t.swarm_gated and ctx.swarm == null) return false;

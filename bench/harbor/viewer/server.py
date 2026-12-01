@@ -221,7 +221,8 @@ def make_handler(workbench: Workbench, public_url=None):
                     self.send_json(workbench.suite_tasks(query.get("id"), query.get("executor")))
                 except ValueError as exc:
                     self.send_json({"error": str(exc)}, 404)
-            elif path in ("/api/setup", "/api/login", "/api/providers", "/api/build", "/api/commits", "/api/monitor"):
+            elif path in ("/api/setup", "/api/login", "/api/providers", "/api/build", "/api/commits", "/api/monitor",
+                          "/api/harness-versions"):
                 # A plain viewer (no --config) has none of these.
                 if not self.authorized():
                     self.send_json({"error": "当前服务为只读模式"}, 403)
@@ -235,6 +236,8 @@ def make_handler(workbench: Workbench, public_url=None):
                         self.send_json(workbench.commits(query))
                     except ValueError as exc:
                         self.send_json({"error": str(exc)}, 400)
+                elif path == "/api/harness-versions":
+                    self.send_json(workbench.harness_versions())
                 elif path == "/api/build":
                     self.send_json(workbench.build_status())
                 elif path == "/api/providers":

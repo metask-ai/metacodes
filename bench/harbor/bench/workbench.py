@@ -16,6 +16,7 @@ from bench.harbor import suites
 from bench.harbor.command import harness_view
 from bench.harbor.suites import leaderboards
 from bench.harbor.bench import builds, data, executors, monitor, prices, results
+from bench.harbor.bench.harness_versions import HarnessVersions
 from bench.harbor.bench.profiles import (
     ITEM_DONE,
     PROFILE_ACTIVE,
@@ -434,6 +435,7 @@ class Workbench:
         self.logins = LoginManager(manager.config_path) if manager else None
         self.builds = builds.BuildManager(manager.config_path) if manager else None
         self.monitors = monitor.Monitor() if manager else None
+        self.harness_releases = HarnessVersions() if manager else None
         if manager is not None:
             manager.setup_running = self.setups.mutating
             if getattr(manager, "profiles", None) is None:
@@ -1153,6 +1155,11 @@ class Workbench:
 
     def setup_status(self) -> Dict[str, Any]:
         return {"setup": self.setups.latest() if self.setups else None}
+
+    def harness_versions(self) -> Dict[str, Any]:
+        if not self.harness_releases:
+            raise ValueError(READ_ONLY)
+        return self.harness_releases.listing()
 
     def commits(self, query) -> Dict[str, Any]:
         """A branch's commits by time, each with the bundle already built from it."""

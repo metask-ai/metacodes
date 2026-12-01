@@ -38,6 +38,7 @@ pub const files = [_]File{
     .{ .path = "bench/harbor/bench/profiles.py", .bytes = @embedFile("harbor/bench/profiles.py") },
     .{ .path = "bench/harbor/bench/prices.py", .bytes = @embedFile("harbor/bench/prices.py") },
     .{ .path = "bench/harbor/bench/builds.py", .bytes = @embedFile("harbor/bench/builds.py") },
+    .{ .path = "bench/harbor/bench/harness_versions.py", .bytes = @embedFile("harbor/bench/harness_versions.py") },
     .{ .path = "bench/harbor/bench/credentials.py", .bytes = @embedFile("harbor/bench/credentials.py") },
     .{ .path = "bench/harbor/bench/executors.py", .bytes = @embedFile("harbor/bench/executors.py") },
     .{ .path = "bench/harbor/bench/egress.py", .bytes = @embedFile("harbor/bench/egress.py") },

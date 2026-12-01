@@ -12,6 +12,7 @@ fieldset{border:1px solid var(--border);border-radius:5px;padding:14px}
 .task-option input{accent-color:var(--accent);width:auto;padding:0}
 .harness-option{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,200px);gap:8px;align-items:center}
 .harness-option input[type=text].missing{border-color:var(--warning)}
+.harness-version{display:grid;gap:4px}
 .harness-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px}
 .harness-box{display:grid;align-content:start;gap:10px;border:1px solid var(--border);border-radius:var(--radius);padding:12px 14px;background:var(--ground);min-width:0}
 .harness-box-head{display:flex;justify-content:space-between;align-items:center;gap:8px}.harness-box-head .button{height:26px}
@@ -281,7 +282,7 @@ footer{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;font-s
 .run-step-summary{margin-left:auto;font-size:12px;color:var(--muted);text-align:right;overflow-wrap:anywhere}
 .run-step[data-state=todo] .run-step-summary{color:var(--warning)}
 .run-step-notes{display:grid;gap:4px}.run-step-notes small{color:var(--muted)}
-.run-step-main>select,.harness-option input[type=text],.run-step-attempts input{background:var(--ground);color:var(--text);border:1px solid var(--control);border-radius:5px;padding:8px 10px;font:inherit;width:100%}
+.run-step-main>select,.harness-version select,.harness-option input[type=text],.run-step-attempts input{background:var(--ground);color:var(--text);border:1px solid var(--control);border-radius:5px;padding:8px 10px;font:inherit;width:100%}
 .run-step-attempts input{width:120px}
 .profile-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border:1px solid var(--border);border-radius:var(--radius);margin:20px 0 var(--gap);overflow:hidden;background:var(--surface)}
 .profile-metrics>.metric{border:0;padding:14px 20px;min-width:0}

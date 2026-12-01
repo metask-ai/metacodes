@@ -1536,7 +1536,12 @@ Messages), Codex CLI (`codex`, OpenAI Responses) and Pi (`pi`, the basic
 pi coding agent, OpenAI Chat Completions through its `models.json`), Harbor's
 own installed agents. The form, or `POST /api/profiles/run`, names one with a fixed
 version, `"harness": {"name": "claude-code", "version": "2.1.187"}`; Harbor
-installs that version in every task container. The profile's id is derived
+installs that version in every task container. The form lists each
+harness's newest 30 releases from the npm registry (`GET
+/api/harness-versions`, the packages Harbor installs, `npm_packages` in
+`HARNESSES`; read by the workbench host and kept for an hour) and selects
+the latest; 其他版本… takes any version typed in, as does the form when the
+registry cannot be reached. The profile's id is derived
 from the name and version, so the same version is always the same profile;
 it has no bundle, frozen copy or advanced features, and a request that names
 a bundle, features or `max_tokens` with it is refused, as is a WorkBuddy suite.

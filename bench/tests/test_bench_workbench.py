@@ -1806,6 +1806,55 @@ class ServiceReuseTest(unittest.TestCase):
             self.assertIsNone(cli.running_service(Path('/state/bench'), self.CONFIG, '/jobs/a', self.store()))
 
 
+class HarnessVersionsTest(unittest.TestCase):
+    def serve(self, registry):
+        from bench.harbor.bench import harness_versions
+        requested = []
+
+        def urlopen(request, timeout):
+            requested.append(request.full_url)
+            package = request.full_url[len(harness_versions.NPM_REGISTRY):].replace('%2F', '/')
+            if package not in registry:
+                raise OSError('offline')
+            return io.BytesIO(json.dumps({'versions': dict.fromkeys(registry[package], {})}).encode())
+
+        opened = patch.object(harness_versions, 'urlopen', urlopen)
+        opened.start()
+        self.addCleanup(opened.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / 'workbench.json').write_text('{}')
+        manager = RunManager(root / 'jobs', root / 'workbench.json')
+        http = server.make_server(Workbench(data.Library([manager.jobs_dir]), manager), '127.0.0.1', 0)
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+        self.addCleanup(http.server_close)
+        self.addCleanup(http.shutdown)
+        return cli.Client(f'http://127.0.0.1:{http.server_address[1]}/'), requested
+
+    def test_each_harness_lists_its_newest_npm_releases_with_the_latest_first(self):
+        client, requested = self.serve({
+            '@anthropic-ai/claude-code': ['2.1.9', '2.1.187', '2.2.0-beta.1', '2.1.20'],
+            '@openai/codex': ['0.1.2505172116', '0.172.0', '0.174.0-alpha.11'],
+            '@earendil-works/pi-coding-agent': ['0.74.0', '0.85.1'],
+            '@mariozechner/pi-coding-agent': ['0.73.1'],
+        })
+        listed = client.request('api/harness-versions')['harnesses']
+        self.assertEqual(listed['claude-code'], {'versions': ['2.1.187', '2.1.20', '2.1.9'], 'latest': '2.1.187'})
+        self.assertEqual(listed['codex']['versions'], ['0.172.0', '0.1.2505172116'])
+        self.assertEqual(listed['pi'], {'versions': ['0.85.1', '0.74.0', '0.73.1'], 'latest': '0.85.1'})
+        fetched = len(requested)
+        client.request('api/harness-versions')
+        self.assertEqual(len(requested), fetched)
+
+    def test_an_unreachable_registry_leaves_the_version_to_be_typed(self):
+        client, _ = self.serve({'@openai/codex': ['0.172.0']})
+        listed = client.request('api/harness-versions')['harnesses']
+        self.assertEqual(listed['codex']['latest'], '0.172.0')
+        self.assertEqual(listed['claude-code']['versions'], [])
+        self.assertIn('手动填写', listed['claude-code']['error'])
+
+
 class LayeringTest(unittest.TestCase):
     """The runtime (bench/) stands alone; the page and the CLI only present it."""
 

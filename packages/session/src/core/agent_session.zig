@@ -56,6 +56,9 @@ const CronRegistry = cron_registry.CronRegistry;
 /// Why a Host could not read or change a Session's cron jobs.
 pub const CronAccessError = error{ OutOfMemory, SessionBusy, InvalidSessionState };
 
+const tools_root = @import("metacodes-coding").tools_root;
+const search_tools = tools_root.SEARCH_TOOLS;
+
 pub const DEFAULT_BUILTIN_TOOLS = first_party_plugins.CODING_TOOLS ++ first_party_plugins.ARTIFACT_TOOLS;
 /// Built-ins whose complete execution dependencies are owned by AgentSession.
 /// Process-level tools (Task, Cron, KG, MCP, worktree, notifications, etc.) are
@@ -98,6 +101,7 @@ pub fn isTeamBuiltin(name: []const u8) bool {
 
 pub fn isSessionBuiltin(name: []const u8) bool {
     if (isTeamBuiltin(name)) return true;
+    if (containsToolName(&search_tools, name)) return tools_root.searchToolsRegistered();
     for (SESSION_BUILTIN_TOOLS) |supported| {
         if (std.mem.eql(u8, supported, name)) return true;
     }
@@ -214,12 +218,45 @@ test "default AgentRuntime preserves the coding tool surface through first-party
 }
 
 test "standalone navigation and retired search tools are outside the embedded tool catalog" {
+    const shell = @import("metacodes-guard").core.shell;
+    shell.test_bash_tool_override = .{ .kind = .bash, .path = "bash" };
+    defer shell.test_bash_tool_override = null;
     const runtime = try AgentRuntime.create(std.testing.allocator, .{});
     defer runtime.destroy() catch unreachable;
     for ([_][]const u8{ "Glob", "Grep", "CodeMap", "FindSymbol" }) |name| {
         try std.testing.expect(runtime.catalog.find(name) == null);
         try std.testing.expectError(error.UnsupportedBuiltinTool, AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{name} }));
     }
+}
+
+test "Glob and Grep join the Bash profiles when the Bash tool runs PowerShell or cmd and ripgrep resolves" {
+    const shell = @import("metacodes-guard").core.shell;
+    const toolchain = @import("metacodes-base").util.toolchain;
+    shell.test_bash_tool_override = .{ .kind = .powershell, .path = "pwsh" };
+    defer shell.test_bash_tool_override = null;
+    toolchain.test_ripgrep_override = true;
+    defer toolchain.test_ripgrep_override = null;
+
+    for ([_]first_party_plugins.Profile{ .coding, .offline_coding }) |profile| {
+        const runtime = try AgentRuntime.create(std.testing.allocator, .{ .core_profile = profile });
+        defer runtime.destroy() catch unreachable;
+        for (search_tools) |name| try std.testing.expect(runtime.catalog.find(name) != null);
+    }
+    const minimal = try AgentRuntime.create(std.testing.allocator, .{ .core_profile = .minimal });
+    defer minimal.destroy() catch unreachable;
+    for (search_tools) |name| try std.testing.expect(minimal.catalog.find(name) == null);
+
+    const explicit = try AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{ "Read", "Bash" } });
+    defer explicit.destroy() catch unreachable;
+    for (search_tools) |name| {
+        try std.testing.expect(explicit.catalog.find(name) == null);
+        try std.testing.expectError(error.UnsupportedBuiltinTool, AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{name} }));
+    }
+
+    toolchain.test_ripgrep_override = false;
+    const without_rg = try AgentRuntime.create(std.testing.allocator, .{});
+    defer without_rg.destroy() catch unreachable;
+    for (search_tools) |name| try std.testing.expect(without_rg.catalog.find(name) == null);
 }
 
 test "minimal and none core profiles retain the mandatory artifact recovery kernel" {
@@ -354,6 +391,7 @@ pub const AgentRuntime = struct {
             for (explicit) |name| {
                 if (isTeamBuiltin(name)) return error.UnsupportedBuiltinTool; // team tools come from enable_teams, not the explicit list
                 if (isCronBuiltin(name)) return error.UnsupportedBuiltinTool; // cron tools come from enable_cron
+                if (containsToolName(&search_tools, name)) return error.UnsupportedBuiltinTool;
                 if (!isSessionBuiltin(name)) return error.UnsupportedBuiltinTool;
             }
         }
@@ -384,6 +422,9 @@ pub const AgentRuntime = struct {
             }
         }
         try builtin_tools.appendSlice(allocator, plugin_snapshot.builtin_tools);
+        if (config.builtin_tools == null and containsToolName(builtin_tools.items, "Bash") and tools_root.searchToolsRegistered()) {
+            try builtin_tools.appendSlice(allocator, &search_tools);
+        }
         for (first_party_plugins.PREVIEW_TOOLS) |name| {
             const builtin = @import("metacodes-coding").tools_root.getTool(name) orelse return error.UnsupportedBuiltinTool;
             if (builtin.previewAllowed(config.preview) and !containsToolName(builtin_tools.items, name)) try builtin_tools.append(allocator, name);

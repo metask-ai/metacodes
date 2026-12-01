@@ -2,6 +2,7 @@ const std = @import("std");
 const json = @import("metacodes-ai").json;
 const util_json = @import("metacodes-base").util.json;
 const permission_category = @import("metacodes-guard").permission.category;
+const shell = @import("metacodes-guard").core.shell;
 
 const code_map_tool = @import("tools/code_map.zig");
 const find_symbol_tool = @import("tools/find_symbol.zig");
@@ -10,6 +11,8 @@ const write_tool = @import("tools/write.zig");
 const edit_tool = @import("tools/edit.zig");
 const apply_patch_tool = @import("tools/apply_patch.zig");
 const task_batch_tool = @import("tools/task_batch.zig");
+const glob_tool = @import("tools/glob.zig");
+const grep_tool = @import("tools/grep.zig");
 const bash_tool = @import("tools/bash.zig");
 const bash_output_tool = @import("tools/bash_output.zig");
 const read_artifact_tool = @import("tools/read_artifact.zig");
@@ -127,6 +130,11 @@ pub const ToolEntry = struct {
     /// 执行期必需的进程外可执行依赖。非 null 时 catalog 准入先探测可用性,
     /// 缺失则拒绝创建而不是广告后首调失败。
     runtime_dependency: ?RuntimeDependency = null,
+    bash_search_fallback: bool = false,
+
+    pub fn registered(self: *const ToolEntry) bool {
+        return !self.bash_search_fallback or searchToolsRegistered();
+    }
 
     pub fn run(self: *const ToolEntry, ctx: *const ToolContext, args: []const u8) anyerror!ToolResultBody {
         if (!self.previewAllowed(ctx.preview)) return error.PreviewFeatureDisabled;
@@ -138,6 +146,16 @@ pub const ToolEntry = struct {
         return features.has(feature);
     }
 };
+
+pub const SEARCH_TOOLS = [_][]const u8{ "Glob", "Grep" };
+
+pub fn searchToolsRegistered() bool {
+    const bash_is_posix = switch (shell.detectBashTool().kind) {
+        .sh, .bash => true,
+        .powershell, .cmd => false,
+    };
+    return !bash_is_posix and @import("metacodes-base").util.toolchain.ripgrepAvailable();
+}
 
 const SESSION_TASK_STATUS_VALUES: []const []const u8 = &.{ "pending", "in_progress", "completed", "deleted" };
 const SESSION_TASK_UPDATE_PROPS: []const json.PropSpec = &.{
@@ -208,6 +226,45 @@ pub const registry: []const ToolEntry = &.{
         }, .required = &.{"patch"} },
         .execute = .{ .legacy_inline = apply_patch_tool.execute },
         .result_production = .input_derived,
+    },
+    .{
+        .name = "Glob",
+        .category = .read,
+        .description = "Find files matching a glob pattern",
+        .describe_fn = descriptions.describeGlob,
+        .input_schema = .{ .type = "object", .prop_specs = &.{
+            .{ .name = "pattern", .type = "string", .description = "The glob pattern to match files against (e.g. **/*.zig)" },
+            .{ .name = "path", .type = "string", .description = "The directory to search in (defaults to cwd)" },
+        }, .required = &.{"pattern"} },
+        .execute = .{ .result_body = glob_tool.executeBody },
+        .replay = .read_only,
+        .result_production = .byte_zero_spool,
+        .runtime_dependency = .ripgrep,
+        .bash_search_fallback = true,
+    },
+    .{
+        .name = "Grep",
+        .category = .read,
+        .description = "Search for patterns in files, or inside a recovered tool-result artifact, using ripgrep",
+        .describe_fn = descriptions.describeGrep,
+        .input_schema = .{ .type = "object", .prop_specs = &.{
+            .{ .name = "pattern", .type = "string", .description = "The regular expression pattern to search for in file contents" },
+            .{ .name = "path", .type = "string", .description = "File or directory to search in (defaults to cwd)" },
+            .{ .name = "artifact_id", .type = "string", .description = "Search a recovered tool-result artifact instead of a path. Use the sha256 artifact_id from a truncated result to find the part you need in one call, rather than paging it with ReadArtifact. Mutually exclusive with path; output_mode must be content or count" },
+            .{ .name = "glob", .type = "string", .description = "Glob pattern to filter files (e.g. *.zig)" },
+            .{ .name = "type", .type = "string", .description = "File type to search (rg --type), e.g. zig, py, js" },
+            .{ .name = "output_mode", .type = "string", .description = "Output mode", .enum_values = &.{ "content", "files_with_matches", "count" } },
+            .{ .name = "-i", .type = "boolean", .description = "Case insensitive search" },
+            .{ .name = "-n", .type = "boolean", .description = "Show line numbers (content mode)" },
+            .{ .name = "multiline", .type = "boolean", .description = "Let patterns match across lines" },
+            .{ .name = "head_limit", .type = "integer", .description = "Maximum output lines (default 250; 0 for no limit)" },
+            .{ .name = "offset", .type = "integer", .description = "Output lines to skip before head_limit applies" },
+        }, .required = &.{"pattern"} },
+        .execute = .{ .result_body = grep_tool.executeBody },
+        .replay = .read_only,
+        .result_production = .byte_zero_spool,
+        .runtime_dependency = .ripgrep,
+        .bash_search_fallback = true,
     },
     .{
         .name = "CodeMap",
@@ -767,7 +824,7 @@ pub fn builtinCategory(name: []const u8) ?permission_category.ToolCategory {
 
 pub fn getTool(name: []const u8) ?*const ToolEntry {
     for (registry) |*tool| {
-        if (std.mem.eql(u8, tool.name, name)) return tool;
+        if (std.mem.eql(u8, tool.name, name)) return if (tool.registered()) tool else null;
     }
     return null;
 }
@@ -835,6 +892,7 @@ pub fn toToolDefinitionsFull(
     const preview: @import("metacodes-ai").preview.Features = if (prompt_ctx) |pc| pc.preview else .none;
     const tinykg_on = if (prompt_ctx) |pc| pc.tinykg_enabled else true;
     for (registry) |*tool| {
+        if (!tool.registered()) continue;
         if (tool.swarm_gated and !teams_on) continue;
         if (tool.tinykg_gated and !tinykg_on) continue;
         if (!tool.previewAllowed(preview)) continue;
@@ -989,6 +1047,14 @@ fn fieldSpecs(name: []const u8) []const FieldSpec {
         .{ .name = "command", .ty = .string },
         .{ .name = "timeout", .ty = .integer },
         .{ .name = "run_in_background", .ty = .boolean },
+    };
+    if (std.mem.eql(u8, name, "Grep")) return &.{
+        .{ .name = "pattern", .ty = .string },
+        .{ .name = "path", .ty = .string },
+    };
+    if (std.mem.eql(u8, name, "Glob")) return &.{
+        .{ .name = "pattern", .ty = .string },
+        .{ .name = "path", .ty = .string },
     };
     return &.{};
 }
@@ -1242,7 +1308,7 @@ const ToolNameIter = struct {
             return null;
         }
         while (self.static_idx < registry.len) {
-            if (!registry[self.static_idx].previewAllowed(self.ctx.preview)) {
+            if (!registry[self.static_idx].previewAllowed(self.ctx.preview) or !registry[self.static_idx].registered()) {
                 self.static_idx += 1;
                 continue;
             }
@@ -1303,13 +1369,13 @@ fn similarity(a: []const u8, b: []const u8) f32 {
 
 /// 工具是否可与同批工具并发执行(对齐 cc isConcurrencySafe)。
 /// 安全 = 只读 + 不写任何共享态(或写的共享态已线程安全)。
-///   Read(read_state 已加锁)/ReadArtifact/WebFetch/BashOutput → safe。
+///   Read(read_state 已加锁)/ReadArtifact/Glob/Grep/WebFetch/BashOutput → safe。
 ///   WebSearch 的静态分类仍保守为 unsafe；tool_exec 只有在 ToolContext 提供 per-call
 ///   provider factory 时才动态升级为 safe，并由专用 admission gate 限制并发为 2。
 ///   Write/Edit/Bash/Task*/NotebookEdit/MCP/Skill 等有副作用或写共享态 → unsafe。
 /// 一期按工具名判定(cc 是 per-input;cc-zig 工具名足够,Bash 即便 readonly 也保守串行)。
 pub fn isConcurrencySafe(name: []const u8) bool {
-    const safe = [_][]const u8{ "Read", "ReadArtifact", "WebFetch", "BashOutput" };
+    const safe = [_][]const u8{ "Read", "ReadArtifact", "Glob", "Grep", "WebFetch", "BashOutput" };
     for (safe) |s| if (std.mem.eql(u8, name, s)) return true;
     return false;
 }
@@ -1386,6 +1452,8 @@ test "builtin permission categories cover the registry and preserve legacy behav
         .{ "Read", .read },
         .{ "Write", .write },
         .{ "Edit", .write },
+        .{ "Glob", .read },
+        .{ "Grep", .read },
         .{ "ApplyPatch", .write },
         .{ "CodeMap", .read },
         .{ "FindSymbol", .read },
@@ -1428,12 +1496,12 @@ test "builtin permission categories cover the registry and preserve legacy behav
         .{ "SpawnTeammate", .read },
         .{ "ExecuteCode", .read },
     });
-    try std.testing.expectEqual(@as(usize, 44), registry.len);
+    try std.testing.expectEqual(@as(usize, 46), registry.len);
     try std.testing.expectEqual(expected.keys().len, registry.len);
     for (registry) |entry| {
         const category = expected.get(entry.name) orelse return error.UnexpectedBuiltin;
         try std.testing.expectEqual(category, entry.category);
-        try std.testing.expectEqual(category, builtinCategory(entry.name).?);
+        if (entry.registered()) try std.testing.expectEqual(category, builtinCategory(entry.name).?);
         try std.testing.expectEqual(permission_category.getToolCategory(entry.name), entry.category);
     }
     try std.testing.expectEqual(@as(?permission_category.ToolCategory, null), builtinCategory("UnknownTool"));
@@ -1472,7 +1540,7 @@ test "toToolDefinitions keeps every builtin resident and always offers ToolSearc
     defer std.testing.allocator.free(defs);
     var non_gated: usize = 0;
     for (registry) |t| {
-        if (!t.swarm_gated and t.preview_feature == null) non_gated += 1;
+        if (t.registered() and !t.swarm_gated and t.preview_feature == null) non_gated += 1;
     }
     try std.testing.expect(defs.len == non_gated);
     // WebSearch 作为普通函数工具在 registry 里,带 input_schema、无 server_type。
@@ -1552,7 +1620,7 @@ test "toToolDefinitionsWithDyn appends dynamic tools after static (no server-too
 
     var non_gated: usize = 0;
     for (registry) |t| {
-        if (!t.swarm_gated and t.preview_feature == null) non_gated += 1;
+        if (t.registered() and !t.swarm_gated and t.preview_feature == null) non_gated += 1;
     }
     try std.testing.expect(defs.len == non_gated + 1);
     // 动态工具在末尾。
@@ -1634,6 +1702,8 @@ test "ToolExecutor result_body preserves a native byte-zero artifact receipt" {
 
 test "native byte-zero roster is declared and wired through typed executors" {
     const expected = [_][]const u8{
+        "Glob",
+        "Grep",
         "CodeMap",
         "FindSymbol",
         "Bash",
@@ -1661,13 +1731,38 @@ test "dispatch returns UnknownTool when missing everywhere" {
     try std.testing.expectError(error.UnknownTool, dispatch(&ctx, "NoSuchTool", "{}"));
 }
 
-test "removed workspace builtins have no executor or normalized alias" {
+test "Glob and Grep are registered only when the Bash tool runs PowerShell or cmd and ripgrep resolves" {
+    const toolchain = @import("metacodes-base").util.toolchain;
+    defer shell.test_bash_tool_override = null;
+    toolchain.test_ripgrep_override = true;
+    defer toolchain.test_ripgrep_override = null;
     var ctx = ToolContext.simple(std.testing.allocator);
-    for ([_][]const u8{ "Glob", "Grep", "glob_tool", "grep" }) |name| {
-        try std.testing.expect(getTool(name) == null);
-        try std.testing.expect(resolveToolNameExact(&ctx, name) == null);
-        try std.testing.expectError(error.UnknownTool, dispatch(&ctx, name, "{}"));
+    ctx.cwd_abs = ".";
+    const cases = [_]struct { kind: shell.ShellType, registered: bool }{
+        .{ .kind = .sh, .registered = false },
+        .{ .kind = .bash, .registered = false },
+        .{ .kind = .powershell, .registered = true },
+        .{ .kind = .cmd, .registered = true },
+    };
+    for (cases) |case| {
+        shell.test_bash_tool_override = .{ .kind = case.kind, .path = "shell" };
+        try std.testing.expectEqual(case.registered, searchToolsRegistered());
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const defs = try toToolDefinitionsFull(arena.allocator(), null, null);
+        for (SEARCH_TOOLS) |name| {
+            try std.testing.expectEqual(case.registered, getTool(name) != null);
+            try std.testing.expectEqual(case.registered, resolveToolNameExact(&ctx, name) != null);
+            var advertised = false;
+            for (defs) |def| advertised = advertised or std.mem.eql(u8, def.name, name);
+            try std.testing.expectEqual(case.registered, advertised);
+            if (!case.registered) try std.testing.expectError(error.UnknownTool, dispatch(&ctx, name, "{\"pattern\":\"x\"}"));
+        }
     }
+    shell.test_bash_tool_override = .{ .kind = .powershell, .path = "pwsh" };
+    toolchain.test_ripgrep_override = false;
+    try std.testing.expect(!searchToolsRegistered());
+    for (SEARCH_TOOLS) |name| try std.testing.expect(getTool(name) == null);
 }
 
 test "resolveToolNameExact: 大小写/分隔归一化命中真工具" {
@@ -1724,6 +1819,8 @@ test {
     _ = &write_tool;
     _ = &edit_tool;
     _ = &@import("tools/file_target.zig");
+    _ = &glob_tool;
+    _ = &grep_tool;
     _ = &bash_tool;
     _ = &bash_output_tool;
     _ = &kill_shell_tool;

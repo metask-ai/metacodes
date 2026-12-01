@@ -56,7 +56,13 @@ pub fn detectDefault() Shell {
     return detected().system;
 }
 
+pub var test_bash_tool_override: if (builtin.is_test) ?Shell else void =
+    if (builtin.is_test) null else {};
+
 pub fn detectBashTool() Shell {
+    if (comptime builtin.is_test) {
+        if (test_bash_tool_override) |forced| return forced;
+    }
     return detected().bash_tool;
 }
 

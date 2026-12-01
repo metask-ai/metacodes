@@ -394,6 +394,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 cmd_output.print("{s}MCP tools could not be registered: {s}{s}\n", .{ app.theme.danger, @errorName(err), app.theme.reset });
             };
             for (tools.registry) |t| {
+                if (!t.registered()) continue;
                 cmd_output.print("  \x1b[32m{s}\x1b[0m - {s}\n", .{ t.name, t.description });
             }
             // 动态工具（Skill / MCP）
