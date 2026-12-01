@@ -2644,12 +2644,15 @@ advertised with missing state.
 
 `Glob` and `Grep` execute through an external ripgrep executable (`rg`).
 Selecting either tool makes its resolution part of Runtime creation: the
-resolver probes `RG_BIN`, `PATH`, the directory containing the Host
-executable, the directory containing the loaded AgentCore library and its
-bundle's `bin/` (`<library dir>/rg`, then `<library dir>/../bin/rg`), and the
-documented system fallback locations. The bundle's `bin/rg[.exe]`, the Python
-wheel and the Node prebuild all ship ripgrep in one of those places, so a Host
-that loads the library from them needs no ripgrep of its own. When no
+resolver probes `RG_BIN`, the directory containing the loaded AgentCore
+shared library and its bundle's `bin/` (`<library dir>/rg`, then
+`<library dir>/../bin/rg`), `PATH`, the directory containing the Host
+executable, and the documented system fallback locations. The bundle's
+`bin/rg[.exe]`, the Python wheel and the Node prebuild all ship ripgrep in one
+of those places, so a Host that loads the library from them uses that pinned
+ripgrep rather than one on `PATH`; `RG_BIN` selects a different executable.
+A Host that links the static library has no library directory, so its search
+starts at `PATH`. When no
 executable resolves, `runtime_create` fails with
 `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` and a `ToolDependencyUnavailable`
 diagnostic naming the missing dependency and the accepted provisioning

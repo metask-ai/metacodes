@@ -4,6 +4,7 @@
 // METACODES_NODE_SDK_REQUIRE_LIB=1, which CI sets so a missing build fails.
 
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -199,6 +200,23 @@ test('the built-in Grep and Glob tools search the workspace', { skip }, async (t
     const result = await session.run('find the secret');
     assert.match(result.text, expected);
   }
+});
+
+test('Grep and Glob use the ripgrep beside the library before PATH', {
+  skip: skip || (process.platform === 'win32' ? 'the decoy rg is a shell script' : false),
+}, (t) => {
+  const root = workspace(t);
+  const decoy = path.join(root, 'decoy-bin');
+  fs.mkdirSync(decoy);
+  fs.writeFileSync(path.join(decoy, 'rg'), '#!/bin/sh\necho decoy-rg\n', { mode: 0o755 });
+  const env = { ...process.env, PATH: `${decoy}${path.delimiter}${process.env.PATH ?? ''}` };
+  delete env.RG_BIN;
+  delete env.NODE_TEST_CONTEXT;
+  const child = spawnSync(process.execPath, [
+    '--test', '--test-reporter=tap', '--test-name-pattern', '^the built-in Grep and Glob tools search the workspace$', __filename,
+  ], { env, encoding: 'utf8', timeout: 120000 });
+  assert.equal(child.status, 0, child.stdout + child.stderr);
+  assert.match(child.stdout, /# pass 1\b/);
 });
 
 test('unsupported workspace builtins are rejected', () => {

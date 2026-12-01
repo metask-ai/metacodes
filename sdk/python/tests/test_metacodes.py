@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import copy
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -233,6 +235,24 @@ class PythonSdkTest(unittest.TestCase):
                         session = self.session(runtime, provider)
                         result = session.run("find the secret")
                 self.assertIn(expected, result.text)
+
+    @unittest.skipIf(os.name == "nt", "the decoy rg is a shell script")
+    def test_grep_and_glob_use_the_ripgrep_beside_the_library_before_path(self) -> None:
+        decoy = self.root / "decoy-bin"
+        decoy.mkdir()
+        (decoy / "rg").write_text("#!/bin/sh\necho decoy-rg\n", encoding="utf-8")
+        (decoy / "rg").chmod(0o755)
+        env = {key: value for key, value in os.environ.items() if key != "RG_BIN"}
+        env["PATH"] = str(decoy) + os.pathsep + env.get("PATH", "")
+        self.assertEqual(shutil.which("rg", path=env["PATH"]), str(decoy / "rg"))
+        tests = Path(__file__).resolve().parent
+        child = subprocess.run(
+            [sys.executable, "-m", "unittest", "discover", "-s", str(tests), "-p", "test_metacodes.py",
+             "-k", "test_builtin_grep_and_glob_search_the_workspace"],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertIn("Ran 1 test", child.stderr)
 
     def test_preview_disabled_rejects_explicit_preview_tool_selection(self) -> None:
         with self.assertRaisesRegex(metacodes.AgentCoreError, "PreviewFeatureDisabled"):
