@@ -19,12 +19,18 @@ Scopes, narrowest first:
   release_docs outputs select protocol path/pin validation and the real
   documents-only release copy/verification steps, respectively.
 - `bench`: every changed path is documentation or a Bench platform file
-  (`bench/**`, `scripts/workbuddy_assets.zig`). Only the
+  (`bench/**`, `scripts/workbuddy_assets.zig`, and the WorkBuddy overlay the
+  Bench WorkBuddy runner installs: `scripts/eval/workbuddy/overlay/**`,
+  `install_overlay.py`, `scripts/eval/workbuddy_release_suite.py` and the
+  `scripts/eval/tests/test_workbuddy*.py` suites). Only the
   Bench/Harbor Python unit suites, lint and basic doc/version checks run;
   when Bench runtime code, embedded asset wiring or the CLI smoke changes,
   `bench_smoke=true` also builds `metacodes` and runs `bench_cli_smoke.py`
-  on POSIX. Unrelated unit, integration, product, release, Lean, TTY and
-  SDK suites are skipped.
+  on POSIX. A WorkBuddy file sets `workbuddy_tests=true` (and
+  `bench_smoke`): the Linux product leg provisions the pinned WorkBuddy
+  checkout and runs the `test_workbuddy*.py` suites against it and the
+  installed binary. Unrelated unit, integration, product, release, Lean, TTY
+  and SDK suites are skipped.
 - `eval`: every changed path is documentation, Bench or the Python evaluation
   harness (`scripts/eval/**`, `evals/**`). The gates run in full, since
   `zig build test` runs the harness's suites and smokes against the built
@@ -109,6 +115,10 @@ BENCH_FILES = ("scripts/workbuddy_assets.zig",)
 BENCH_TEST_PREFIX = "bench/tests/"
 BENCH_NO_SMOKE_PREFIXES = ("bench/harbor/viewer/static/",)
 BENCH_NO_SMOKE_FILES = ("bench/bench_ui_smoke.py",)
+WORKBUDDY_PREFIXES = ("scripts/eval/workbuddy/overlay/", "scripts/eval/tests/test_workbuddy")
+WORKBUDDY_FILES = ("scripts/eval/workbuddy/install_overlay.py", "scripts/eval/workbuddy_release_suite.py")
+WORKBUDDY_SUITES = (sys.executable, "-m", "unittest", "discover", "-s", "scripts/eval/tests", "-t", ".",
+                    "-p", "test_workbuddy*.py", "-v")
 EVAL_PREFIXES = ("scripts/eval/", "evals/")
 LAYERS = "layers.zon"
 LAYER_BASELINE = "layer_baseline.zon"
@@ -222,7 +232,11 @@ def is_bench_test(path: str) -> bool:
 
 
 def is_bench(path: str) -> bool:
-    return path.startswith(BENCH_PREFIXES) or path in BENCH_FILES or is_bench_test(path)
+    return path.startswith(BENCH_PREFIXES) or path in BENCH_FILES or is_bench_test(path) or is_workbuddy(path)
+
+
+def is_workbuddy(path: str) -> bool:
+    return path.startswith(WORKBUDDY_PREFIXES) or path in WORKBUDDY_FILES
 
 
 def bench_needs_smoke(status: str, path: str) -> bool:
@@ -1019,6 +1033,7 @@ class Selection:
     offline_eval: bool = True
     bench_tests: bool = False
     bench_smoke: bool = False
+    workbuddy_tests: bool = False
     inline_tests: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
     inline_note: str = ""
 
@@ -1157,13 +1172,14 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
         return Selection(suites=False, tty=False, sdk=False, units=False,
                          integration=False, product=False, release=False, offline_eval=False)
     if scope == "bench":
-        smoke = (
+        workbuddy = any(is_workbuddy(path) for _, path in changes) if changes else True
+        smoke = workbuddy or (
             any(bench_needs_smoke(status, path) for status, path in changes if is_bench(path))
             if changes else True
         )
         return Selection(suites=False, tty=False, sdk=False, units=False,
                          integration=False, product=False, release=False,
-                         offline_eval=False, bench_tests=True, bench_smoke=smoke)
+                         offline_eval=False, bench_tests=True, bench_smoke=smoke, workbuddy_tests=workbuddy)
     if scope == "eval":
         return Selection(suites=True, tty=False, sdk=False, units=True,
                          integration=True, product=True, release=True)
@@ -1224,7 +1240,8 @@ def scope_outputs(scope: str, selection: Selection, doc_references: bool = True,
         "units": flag(selection.units), "integration": flag(selection.integration),
         "product": flag(selection.product), "release": flag(selection.release),
         "offline_eval": flag(selection.offline_eval), "bench_tests": flag(selection.bench_tests),
-        "bench_smoke": flag(selection.bench_smoke), "replay": flag(selection.replay),
+        "bench_smoke": flag(selection.bench_smoke), "workbuddy_tests": flag(selection.workbuddy_tests),
+        "replay": flag(selection.replay),
         "packages": ",".join(selection.packages), "package_tests": " ".join(selection.package_tests),
         "test_selection": selection.test_selection,
         "script_tests": " ".join(selection.script_tests), "complete": flag(selection.complete),
@@ -1398,6 +1415,7 @@ def write_summary(destination: str, event: str, base: str, candidate: str,
              f"| Release layout | {run(chosen.suites and chosen.release)} |",
              f"| Offline evaluation | {run(chosen.offline_eval)} |",
              f"| Bench unit suites | {run(chosen.bench_tests)} |",
+             f"| WorkBuddy suites | {run(chosen.workbuddy_tests)} |",
              f"| Bench CLI smoke | {run(chosen.bench_smoke)} |",
              f"| Changed script suites | {cell(' '.join(chosen.script_tests)) or 'None'} |",
              f"| Component and integration test files the change cannot reach (skipped) | {len(chosen.skip_tests)} |",
@@ -1433,6 +1451,8 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
         commands = [[sys.executable, "scripts/eval/tests/run_shard.py", "--bench-only", "--jobs", "4", "-v"]]
         if selection.bench_smoke and not windows:
             commands.append([zig, "build", "test:bench-smoke"])
+        if selection.workbuddy_tests:
+            commands.append(list(WORKBUDDY_SUITES))
         return commands
     if not selection.suites:
         return []
