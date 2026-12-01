@@ -47,7 +47,6 @@ def _line_mode_login(bin_path, mock, wait_for_second_turn):
                 _wait(lambda: len(mock.messages) >= 2)
             else:
                 time.sleep(1.0)
-            proc.stdin.close()
             out, err = proc.communicate(timeout=30)
         finally:
             if proc.poll() is None:
