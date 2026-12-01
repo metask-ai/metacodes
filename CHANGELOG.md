@@ -49,6 +49,19 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Windows without Git Bash searches with Grep and Glob again.** When the
+  Bash tool falls back to PowerShell or cmd, which the read-only classifier
+  cannot read, every search through it asked for approval. The CLI and the
+  Zig `AgentRuntime`'s default `coding` and `offline-coding` profiles now
+  add the ripgrep-backed `Grep` and `Glob` tools in that case, and only when
+  ripgrep resolves (the Windows bundle ships `bin/rg.exe`); they read like
+  `Read` and need no approval inside the workspace, and the Bash
+  description points searches at them. A search that matches nothing
+  returns `No matches found` instead of an `ArtifactCaptureEmpty` error, and
+  a missing or failing ripgrep is an error, never an empty result. With Git
+  Bash, on macOS and on Linux the tool list is unchanged. AgentCore Hosts
+  and the SDKs still cannot name `Glob` or `Grep` in `builtin_tools`.
+
 - **Windows runs Bash through Git Bash when it is installed.** Bash,
   background jobs and Monitor used PowerShell or cmd, which the read-only
   classifier cannot read, so every search asked for approval. With Git Bash

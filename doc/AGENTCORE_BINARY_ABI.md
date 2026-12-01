@@ -2638,7 +2638,7 @@ including Task, Cron, KG, MCP, worktree, and notification tools. Adding those
 requires a future explicit Host capability contract; they are not silently
 advertised with missing state.
 
-Runtime configuration rejects the removed `Glob` and `Grep` tools. The CLI provides `CodeMap` and `FindSymbol` with its language-server integration. The minimal profile uses `Read`. Hosts that need workspace search can select `Bash` and enable shell access.
+Runtime configuration rejects `Glob` and `Grep` in `builtin_tools`. They exist only as the Windows fallback of the CLI and of the Zig `AgentRuntime`'s default profiles, added when the Bash tool runs PowerShell or cmd and ripgrep resolves; an ABI Runtime always names its tools, so it never receives them. The CLI provides `CodeMap` and `FindSymbol` with its language-server integration. The minimal profile uses `Read`. Hosts that need workspace search can select `Bash` and enable shell access.
 
 ### Resource limits
 

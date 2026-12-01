@@ -1237,6 +1237,7 @@ test "Host stream equal bytes render cache-stable envelopes across artifact root
 
 test "builtin catalog and selection retain every registry permission category" {
     for (tools.registry) |builtin| {
+        if (!builtin.registered()) continue;
         var catalog = try Catalog.init(std.testing.allocator, &.{builtin.name}, &.{});
         defer catalog.deinit();
         var selection = try Selection.init(std.testing.allocator, &catalog, &.{builtin.name});

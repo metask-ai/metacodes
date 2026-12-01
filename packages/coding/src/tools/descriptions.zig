@@ -108,6 +108,27 @@ const BASH_BACKGROUND_LIMIT_NOTE =
     \\- A background job is stopped when it reaches its background time limit. With `run_in_background`, `timeout` sets that limit (default 1800000 ms = 30 minutes, maximum 7200000 ms = 2 hours); a command moved to the background after 15s gets the default. If a background job seems to be waiting for interactive input, you are told once: kill it with KillShell and re-run it non-interactively.
 ;
 
+pub fn describeGlob(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8 {
+    return std.mem.concat(allocator, u8, &.{
+        "Find files by name with a glob pattern such as `**/*.zig` or `src/**/*.ts`, using ripgrep. Searches inside the workspace need no approval. Respects .gitignore and lists at most 100 paths; narrow the pattern or path when the result is truncated. An empty `filenames` list means nothing matched; a ripgrep failure is reported as an error.",
+        if (ctx.hasTool("Grep")) " Use Grep to search file contents." else "",
+    });
+}
+
+pub fn describeGrep(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8 {
+    return std.mem.concat(allocator, u8, &.{
+        \\Search file contents with ripgrep regular expressions. Searches inside the workspace need no approval.
+        \\- output_mode: "files_with_matches" (default) lists matching files, "content" shows matching lines (with -n for line numbers), "count" counts matches per file.
+        \\- Filter files with `glob` (e.g. "*.zig") or `type` (e.g. "zig", "py"). Set -i for a case-insensitive search and multiline to match across lines.
+        \\- Patterns use ripgrep syntax: escape literal braces (`interface\{\}`).
+        \\- Output is capped at 250 lines; page with offset and head_limit, or set head_limit to 0 for everything. Prefer a narrower pattern.
+        \\- "No matches found" means the search ran and nothing matched; a ripgrep failure is reported as an error, never as an empty result.
+        \\- To search a truncated tool result, pass its artifact_id instead of path, with output_mode "content" or "count".
+        ,
+        if (ctx.hasTool("Glob")) "\n- Use Glob to find files by name." else "",
+    });
+}
+
 pub fn describeCodeMap(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8 {
     return std.mem.concat(allocator, u8, &.{
         "Produce a structural outline of source code using its language server. Pass one file path or a glob to list definitions, line numbers and signatures. An unavailable language server is reported explicitly.",
@@ -148,11 +169,15 @@ pub fn describeBashFor(allocator: std.mem.Allocator, ctx: *const PromptContext, 
         \\
         \\# Choosing a tool
     );
-    try out.writeAll("\nFind files with `rg --files -g \"*.zig\"` and literal text with `rg -n -F -- \"text\" src`. Scope searches to the project or a relevant subdirectory.");
-    try out.writeAll(if (windows)
-        " In PowerShell, Get-ChildItem can list matching files and Select-String with -SimpleMatch can search known files when rg is unavailable."
-    else
-        " If rg is unavailable, list files with `find src -type f -name '*.zig'` and search text with `grep -rnF -- 'text' src`.");
+    if (ctx.hasTool("Grep") or ctx.hasTool("Glob")) {
+        try out.writeAll("\nSearch the workspace with Grep for file contents and Glob for file names, rather than through this shell: they need no approval inside the workspace.");
+    } else {
+        try out.writeAll("\nFind files with `rg --files -g \"*.zig\"` and literal text with `rg -n -F -- \"text\" src`. Scope searches to the project or a relevant subdirectory.");
+        try out.writeAll(if (windows)
+            " In PowerShell, Get-ChildItem can list matching files and Select-String with -SimpleMatch can search known files when rg is unavailable."
+        else
+            " If rg is unavailable, list files with `find src -type f -name '*.zig'` and search text with `grep -rnF -- 'text' src`.");
+    }
     if (ctx.hasTool("Read")) try out.writeAll(" Use Read to inspect the matching lines.");
     if (!readonly and ctx.hasTool("Edit")) try out.writeAll(" Use Edit for targeted replacements.");
     if (!readonly and ctx.hasTool("Write")) try out.writeAll(" Use Write to create files.");
@@ -276,6 +301,22 @@ test "describeBashFor: Git Bash gets bash syntax and the POSIX search fallback" 
     try std.testing.expect(std.mem.indexOf(u8, windows_shell, "PowerShell syntax") != null);
     try std.testing.expect(std.mem.indexOf(u8, windows_shell, "Git Bash") == null);
     try std.testing.expect(std.mem.indexOf(u8, windows_shell, "grep -rnF") == null);
+}
+
+test "describeBashFor points searches at Grep and Glob when they are registered" {
+    const a = std.testing.allocator;
+    const with_search = PromptContext{ .enabled_tool_names = &.{ "Bash", "Grep", "Glob" } };
+    const d = try describeBashFor(a, &with_search, .windows_shell);
+    defer a.free(d);
+    try std.testing.expect(std.mem.indexOf(u8, d, "Search the workspace with Grep") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d, "rg --files") == null);
+    try std.testing.expect(std.mem.indexOf(u8, d, "Select-String") == null);
+
+    const without_search = PromptContext{ .enabled_tool_names = &.{"Bash"} };
+    const plain = try describeBashFor(a, &without_search, .windows_shell);
+    defer a.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Search the workspace with Grep") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "rg --files") != null);
 }
 
 test "describeBash includes Git section only when include_git and not readonly agent" {
