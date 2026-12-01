@@ -1615,19 +1615,37 @@ from the name and version, so the same version is always the same profile;
 it has no bundle, frozen copy or advanced features, and a request that names
 a bundle, features or `max_tokens` with it is refused.
 
-Claude Code also runs the WorkBuddy suites. WorkBuddy-Bench has its own
-Claude Code agent (`configs/harnesses/claude-code` in the checkout), so
-such a run uses WorkBuddy's runner, not Harbor's agent: the launch writes a
-transient harness version file `configs/harnesses/claude-code/versions/
-metacodes-<run>.yaml` with the chosen `CLAUDE_CODE_VERSION`, WorkBuddy's
-settings preset and environment, and `CLAUDE_CODE_EFFORT_LEVEL` set to the
-run's reasoning effort (mapped as above, `max` without one). `run.sh`
-builds the mount image `workbuddy-bench/harness/claude-code:<version>`
-when it is missing and keeps it for later runs of that version. No bundle
-is staged and no run image is built; the model goes through the WorkBuddy
-host proxy and the account route exactly as a metacodes WorkBuddy run.
-Codex CLI and Pi are refused on WorkBuddy suites: WorkBuddy-Bench has no
-agent for them.
+Every harness also runs the WorkBuddy suites, through WorkBuddy's runner
+rather than Harbor's agent. Claude Code uses WorkBuddy-Bench's own agent
+(`configs/harnesses/claude-code` in the checkout); Codex CLI and Pi use the
+agents the overlay adds (`codex_agent.py` and `pi_agent.py`, thin
+subclasses of the pinned Harbor's own, with `configs/harnesses/codex` and
+`configs/harnesses/pi`). The launch writes a transient harness version file
+`configs/harnesses/<harness>/versions/metacodes-<run>.yaml`:
+`CLAUDE_CODE_VERSION`, WorkBuddy's settings preset and environment and
+`CLAUDE_CODE_EFFORT_LEVEL` for Claude Code; `CODEX_VERSION` and
+`reasoning_effort` for Codex; `PI_VERSION` and `PI_THINKING` for Pi,
+with the run's reasoning effort mapped as above (Claude Code takes `max`
+without one). `run.sh` builds the mount image
+`workbuddy-bench/harness/<harness>:<version>` when it is missing and keeps
+it for later runs of that version, so a task container, which may run under
+an egress allowlist, installs nothing. The Codex image holds the release's
+static musl binary and its `rg`; the Pi image holds Node, the package and
+the C++ runtime of a bullseye build, so it starts on glibc 2.31 or newer.
+No bundle is staged and no run image is built.
+
+The model goes through the WorkBuddy host proxy and the account route as a
+metacodes WorkBuddy run does: Claude Code on the Anthropic route, Codex and
+Pi on an OpenAI route at the gateway's `/v1`. Each agent sends
+`<trial>::<route>` as its key, which selects the route, and names the route
+as its model; the proxy replaces it with the account model id. WorkBuddy's
+proxy does that only on `/chat/completions`, so the overlay patches it to
+replace the model of a `/responses` request too (without the chat
+parameters it injects there): Harbor's Codex sends only the last
+`/`-separated part of its model, which would cut an id such as
+`Qwen/Qwen3-Coder`, while a route name has no `/`. The WorkBuddy child runs without
+the host's agent credentials (`without_host_credentials`), as a Harbor
+harness run does.
 
 Each trial runs `bench/harbor/harnesses.py`, a thin subclass of
 Harbor's agent: the model goes without the Bench provider prefix and
@@ -1652,7 +1670,7 @@ The cost is recomputed from the trial's tokens at the run's OpenRouter price
 (none without one), not the harness's own estimate. Harbor writes the
 trajectory to `agent/trajectory.json` (ATIF), which the trial page reads as
 it does metacodes'; turns and tool calls come from it. On an SSH executor no
-bundle is shipped, and the node needs protocol 13 (12 before Claude Code ran WorkBuddy suites).
+bundle is shipped, and the node needs protocol 14 (12 before any harness ran WorkBuddy suites, 13 when only Claude Code did).
 
 To compare traces, select a metacodes profile and a harness profile in the
 Profiles list and open 逐题对比; in each task row, every column after the

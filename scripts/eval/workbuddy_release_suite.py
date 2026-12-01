@@ -31,6 +31,7 @@ EXTERNAL_ONLY_TEST_IDS = frozenset(
         "scripts.eval.tests.test_workbuddy_adapter.WorkBuddyOverlayUpgradeTest.test_installed_adapter_enforced_mode_requires_rule_filter_receipt",
         "scripts.eval.tests.test_workbuddy_adapter.WorkBuddyOverlayUpgradeTest.test_installed_adapter_post_run_accepts_real_task_list_contract",
         "scripts.eval.tests.test_workbuddy_adapter.WorkBuddyOverlayUpgradeTest.test_installed_adapter_tolerates_killed_agent_missing_result_event",
+        "scripts.eval.tests.test_workbuddy_adapter.WorkBuddyOverlayUpgradeTest.test_installed_codex_and_pi_reach_their_route_through_the_proxy",
         "scripts.eval.tests.test_workbuddy_adapter.WorkBuddyOverlayUpgradeTest.test_installed_prepare_job_preserves_route_and_injects_backend_identity",
         "scripts.eval.tests.test_workbuddy_adapter.WorkBuddyOverlayUpgradeTest.test_installed_proxy_persists_terminal_stream_when_client_closes",
         "scripts.eval.tests.test_workbuddy_adapter.WorkBuddyOverlayUpgradeTest.test_installed_proxy_numbers_each_log_file_without_judge_holes",
