@@ -19,7 +19,7 @@ from bench.harbor import command, gateway
 from bench.harbor.bench import executors, monitor, monitor_probe, setup, task_files
 from bench.harbor.bench.executors import SshExecutor
 from bench.harbor.profiling import GATEWAY_CA, TRUST_BUNDLE
-from scripts.eval.tests.posix_only import requires_posix_exec
+from scripts.eval.tests.posix_only import requires_posix_exec, requires_posix_mode_bits
 
 CA = "-----BEGIN CERTIFICATE-----\nZ2F0ZXdheQ==\n-----END CERTIFICATE-----\n"
 ROUTE = {"ca": CA, "bundle": "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n" + CA,
@@ -451,7 +451,6 @@ class ForwardTest(unittest.TestCase):
 
     def test_the_token_and_certificate_are_made_once_for_the_names_sandboxes_dial(self):
         token = self.state / gateway.FORWARD_TOKEN
-        self.assertEqual(oct(token.stat().st_mode & 0o777), "0o600")
         self.assertRegex(self.token, r"^Bearer [A-Za-z0-9_-]{43}$")
         self.tunnel(self.direct, name="gateway.example.com")
         certificate = (self.state / "forward/cert.pem").read_bytes()
@@ -460,6 +459,10 @@ class ForwardTest(unittest.TestCase):
         gateway.ensure_forward_server(self.state, ["198.51.100.4"])
         self.assertNotEqual((self.state / "forward/cert.pem").read_bytes(), certificate)
         self.assertEqual(token.read_text().strip(), self.token)
+
+    @requires_posix_mode_bits
+    def test_only_the_owner_can_read_the_token(self):
+        self.assertEqual(oct((self.state / gateway.FORWARD_TOKEN).stat().st_mode & 0o777), "0o600")
 
     def test_tunnels_without_the_token_are_refused(self):
         _, status = self.tunnel("203.0.113.5:443", authorization=False)
