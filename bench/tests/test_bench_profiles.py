@@ -2116,6 +2116,9 @@ for agent_class in (ClaudeCodeHarness, CodexHarness, PiHarness):
     logs = Path(tempfile.mkdtemp()) / "fix-git__abc" / "agent"
     logs.mkdir(parents=True)
     (logs.parent / "ca.pem").write_text("ca")
+    agent_class.preflight(kwargs={"version": "1.0.0", "reasoning_effort": "none", "model_price": '{"input":1,"output":2}',
+                                  "metrics_proxy": "https://172.17.0.1:9", "metrics_ca": str(logs.parent / "ca.pem")},
+                          env={})
     agent = agent_class(logs_dir=logs, model_name="anthropic/claude-sonnet-4", model_api_key_name="RELAY_KEY",
                         extra_env={"RELAY_KEY": "relay-placeholder"}, version="1.0.0", reasoning_effort="none",
                         metrics_proxy="https://172.17.0.1:9", metrics_ca=str(logs.parent / "ca.pem"))

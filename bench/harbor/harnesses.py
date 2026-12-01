@@ -15,8 +15,18 @@ from bench.harbor.metacodes_agent import ensure_ca_bundle, trust_relay
 from bench.harbor.profiling import TRUST_BUNDLE
 
 
+RELAY_OPTIONS = ("metrics_proxy", "metrics_ca", "model_price")
+
+
 class RelayRouted:
     harness: str
+
+    @classmethod
+    def parse_options(cls, kwargs: Optional[Mapping[str, Any]] = None, env: Optional[Mapping[str, str]] = None) -> Any:
+        options = {k: v for k, v in (kwargs or {}).items() if k not in RELAY_OPTIONS}
+        if options.get("reasoning_effort"):
+            options["reasoning_effort"] = cmd.harness_effort(cls.harness, options["reasoning_effort"])
+        return super().parse_options(options, env)  # type: ignore[misc]
 
     def __init__(
         self,
