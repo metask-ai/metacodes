@@ -104,14 +104,23 @@ const identity_only = blk: {
     break :blk codings;
 };
 
-/// `request.sendBodyComplete(body)`. A connection the send failed on is closed
+/// Sends `body` as the whole request body without writing to it, so the caller
+/// can send the same bytes again. A connection the send failed on is closed
 /// by `Request.deinit` instead of being pooled. The request accepts an
 /// uncompressed answer only, and says it is metacodes unless its caller named
 /// itself.
-pub fn sendBodyComplete(request: *Request, body: []u8) std.Io.Writer.Error!void {
+pub fn sendBodyComplete(request: *Request, body: []const u8) std.Io.Writer.Error!void {
     acceptIdentityOnly(request);
     identify(request);
-    request.sendBodyComplete(body) catch |err| return dropConnection(request, err);
+    sendBodyUnbuffered(request, body) catch |err| return dropConnection(request, err);
+}
+
+fn sendBodyUnbuffered(request: *Request, body: []const u8) std.Io.Writer.Error!void {
+    request.transfer_encoding = .{ .content_length = body.len };
+    var body_writer = try request.sendBodyUnflushed(&.{});
+    try body_writer.writer.writeAll(body);
+    try body_writer.end();
+    try request.connection.?.flush();
 }
 
 /// `request.sendBodiless()`, with the same rules as `sendBodyComplete`.

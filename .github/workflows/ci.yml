@@ -572,6 +572,7 @@ jobs:
         if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS == ''
         env:
           METACODES_TEST_REQUIRE_LEAN_SDK: "1"
+          METACODES_TEST_REQUIRE_TLS: "1"
         run: zig build test:units test:integration -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
       # A packages scope: the affected packages' test:<package> steps in place
       # of test:units (doc/CI_DESIGN.md §2).
@@ -579,6 +580,7 @@ jobs:
         if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS != ''
         env:
           METACODES_TEST_REQUIRE_LEAN_SDK: "1"
+          METACODES_TEST_REQUIRE_TLS: "1"
         run: |
           read -r -a steps <<< "$PACKAGE_TESTS"
           if [ "${INTEGRATION:-}" = "false" ]; then
@@ -590,6 +592,7 @@ jobs:
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL != 'false'
         env:
           METACODES_TEST_REQUIRE_LEAN_SDK: "1"
+          METACODES_TEST_REQUIRE_TLS: "1"
         run: zig build test:product -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
       - name: Offline test suite (product runtime)
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL == 'false'

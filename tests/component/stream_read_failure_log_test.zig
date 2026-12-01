@@ -8,8 +8,10 @@
 //! wire: the body's, the TLS layer's and the socket's errors, the framing and
 //! whether the server meant to keep the connection open.
 //!
-//! The mock here is plain HTTP: it cuts a chunked body short and closes, so
-//! the body's error is `HttpChunkTruncated` and there is no TLS layer.
+//! The mock cuts a chunked body short and closes. Over plain HTTP the body's
+//! error is `HttpChunkTruncated` and there is no TLS layer; the TLS variants
+//! put `harness.TlsFront` in front of it and end the connection either with
+//! close_notify or inside a record.
 
 const std = @import("std");
 const harness = @import("harness");
@@ -97,7 +99,7 @@ fn be16(comptime value: u16) [2]u8 {
 
 /// Runs `body.run(provider)` on a fresh client of `wire` pointed at `url`
 /// (Gemini and Bedrock take the server's origin and add their own path).
-fn withProvider(comptime wire: Wire, url: []const u8, body: anytype) !void {
+fn withProvider(comptime wire: Wire, endpoint: harness.Endpoint, url: []const u8, body: anytype) !void {
     const a = std.testing.allocator;
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
@@ -107,22 +109,26 @@ fn withProvider(comptime wire: Wire, url: []const u8, body: anytype) !void {
         .anthropic => {
             var client = cc.client_mod.Client.initWithBaseUrl(a, io, KEY, MODEL, url);
             defer client.deinit();
+            try endpoint.trust(&client.http_client);
             try body.run(client.provider());
         },
         .openai_chat, .openai_responses => {
             var client = cc.api_openai.OpenAIClient.init(a, io, KEY, MODEL, url);
             defer client.deinit();
             if (wire == .openai_responses) client.protocol = .responses;
+            try endpoint.trust(&client.http_client);
             try body.run(client.provider());
         },
         .gemini => {
             var client = cc.api_gemini.GeminiClient.init(a, io, KEY, MODEL, origin);
             defer client.deinit();
+            try endpoint.trust(&client.http_client);
             try body.run(client.provider());
         },
         .bedrock => {
             var client = cc.api_bedrock.BedrockClient.init(a, io, KEY, MODEL, origin);
             defer client.deinit();
+            try endpoint.trust(&client.http_client);
             try body.run(client.provider());
         },
     }
@@ -168,7 +174,15 @@ fn clearLastError() void {
     _ = cc.api_last_error.take(&buf);
 }
 
-fn namesTheCut(comptime wire: Wire) !void {
+const Front = struct {
+    transport: harness.Transport,
+    ending: harness.TlsEnding = .close_notify,
+    expected: []const u8,
+};
+
+const PLAIN: Front = .{ .transport = .plain, .expected = EXPECTED };
+
+fn namesTheCut(front: Front, comptime wire: Wire) !void {
     const a = std.testing.allocator;
     var log_file = try harness.LogFile.create("stream-read-failure-log-test");
     defer log_file.deinit();
@@ -178,9 +192,11 @@ fn namesTheCut(comptime wire: Wire) !void {
 
     var srv = try harness.MockServer.startCassetteMidStreamCut(&[_][]const u8{complete(wire)}, 0);
     defer srv.stop();
-    const url = try srv.urlOwned(a);
+    const endpoint = try harness.Endpoint.openWith(front.transport, srv.port, .{ .ending = front.ending });
+    defer endpoint.close();
+    const url = try endpoint.urlOwned(a);
     defer a.free(url);
-    try withProvider(wire, url, DrainToFailure{});
+    try withProvider(wire, endpoint, url, DrainToFailure{});
     clearLastError();
 
     var buf: [64 * 1024]u8 = undefined;
@@ -191,14 +207,30 @@ fn namesTheCut(comptime wire: Wire) !void {
     };
     const line_end = std.mem.indexOfScalarPos(u8, log, at, '\n') orelse log.len;
     const line = log[at..line_end];
-    if (std.mem.indexOf(u8, line, EXPECTED) == null) {
+    if (std.mem.indexOf(u8, line, front.expected) == null) {
         std.debug.print("read-failure line: {s}\n", .{line});
         return error.TestReadFailureNotNamed;
     }
 }
 
 test "L2 #573 diagnostics: on every wire a read cut short names the body's error, the layers beneath it and the framing" {
-    inline for (ALL_WIRES) |wire| namesTheCut(wire) catch |err| {
+    inline for (ALL_WIRES) |wire| namesTheCut(PLAIN, wire) catch |err| {
+        std.debug.print("wire {s} failed\n", .{@tagName(wire)});
+        return err;
+    };
+}
+
+test "L2 #573 diagnostics over TLS: a read cut short at a TLS record boundary, after close_notify, names the body's error" {
+    const front: Front = .{ .transport = .tls, .ending = .close_notify, .expected = "(body HttpChunkTruncated, tls none, tls ended yes, socket none; chunked, keep-alive no)" };
+    inline for (ALL_WIRES) |wire| namesTheCut(front, wire) catch |err| {
+        std.debug.print("wire {s} failed\n", .{@tagName(wire)});
+        return err;
+    };
+}
+
+test "L2 #573 diagnostics over TLS: a connection cut inside a TLS record names TlsConnectionTruncated" {
+    const front: Front = .{ .transport = .tls, .ending = .cut_record, .expected = "(body none, tls TlsConnectionTruncated, tls ended no, socket none; chunked, keep-alive no)" };
+    inline for (ALL_WIRES) |wire| namesTheCut(front, wire) catch |err| {
         std.debug.print("wire {s} failed\n", .{@tagName(wire)});
         return err;
     };

@@ -161,18 +161,21 @@ fn runOneTurn(a: std.mem.Allocator, client: *cc.client_mod.Client, abort: ?*cons
     }, &be, a);
 }
 
-test "L2 liveness ①: 收头阶段对端沉默 → 空闲监视 shutdown 连接 → 重试第二次成功,耗时有界" {
+fn livenessHeadStall(transport: harness.Transport) !void {
     const a = std.testing.allocator;
     // 响应 0 一个字节都不发(连响应头都没有),响应 1 正常。
     var srv = try harness.MockServer.startCassetteSilent(&[_][]const u8{ OK_SSE, OK_SSE }, 0, 0);
     defer srv.stop();
-    const url = try srv.urlOwned(a);
+    const endpoint = try harness.Endpoint.open(transport, srv.port);
+    defer endpoint.close();
+    const url = try endpoint.urlOwned(a);
     defer a.free(url);
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
     // 正文阶段上限故意远大于用例时长:收头阶段的严上限必须独立于它生效。
     var client = mkClient(a, io_rt.io(), url, IDLE_MS, 60_000);
     defer client.deinit();
+    try endpoint.trust(&client.http_client);
     clearLastError();
 
     const t0 = cc.util_time.nowMs();
@@ -187,18 +190,29 @@ test "L2 liveness ①: 收头阶段对端沉默 → 空闲监视 shutdown 连接
     try std.testing.expect(takeLastError(&buf) == null);
 }
 
-test "L2 liveness ②: 正文阶段已流出可见文本后对端沉默 → StreamStalled,同轮重发一次仍沉默 → api_error,不挂死也不空转重试,TUI 文案点名 stall" {
+test "L2 liveness ①: 收头阶段对端沉默 → 空闲监视 shutdown 连接 → 重试第二次成功,耗时有界" {
+    try livenessHeadStall(.plain);
+}
+
+test "L2 liveness ① over TLS: 收头阶段对端沉默 → 空闲监视 shutdown 连接 → 重试第二次成功,耗时有界" {
+    try livenessHeadStall(.tls);
+}
+
+fn livenessBodyStall(transport: harness.Transport) !void {
     const a = std.testing.allocator;
     // 每条响应都在流出 "alive" 后沉默:请求自带的那次重发(#461)照样 stall,之后不再重发。
     var srv = try harness.MockServer.startCassetteSilent(&[_][]const u8{OK_SSE}, 0, MID_STREAM_PREFIX_WITH_TEXT);
     srv.silent_from = true;
     defer srv.stop();
-    const url = try srv.urlOwned(a);
+    const endpoint = try harness.Endpoint.open(transport, srv.port);
+    defer endpoint.close();
+    const url = try endpoint.urlOwned(a);
     defer a.free(url);
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
     var client = mkClient(a, io_rt.io(), url, IDLE_MS, IDLE_MS);
     defer client.deinit();
+    try endpoint.trust(&client.http_client);
     clearLastError();
 
     const t0 = cc.util_time.nowMs();
@@ -223,18 +237,29 @@ test "L2 liveness ②: 正文阶段已流出可见文本后对端沉默 → Stre
     try std.testing.expect(takeLastError(&buf) == null); // 读后清空
 }
 
-test "L2 liveness ②z: 正文阶段还没有任何可见输出就沉默 → TUI 默认也同轮自动重发一次 → end_turn" {
+test "L2 liveness ②: 正文阶段已流出可见文本后对端沉默 → StreamStalled,同轮重发一次仍沉默 → api_error,不挂死也不空转重试,TUI 文案点名 stall" {
+    try livenessBodyStall(.plain);
+}
+
+test "L2 liveness ② over TLS: 正文阶段已流出可见文本后对端沉默 → StreamStalled,同轮重发一次仍沉默 → api_error,不挂死也不空转重试,TUI 文案点名 stall" {
+    try livenessBodyStall(.tls);
+}
+
+fn livenessBodyStallBeforeText(transport: harness.Transport) !void {
     const a = std.testing.allocator;
     // 响应 0 只发 message_start + content_block_start 就沉默(2026-10-24 实录的形状),
     // 响应 1(cassette 用尽后重复最后一条)正常回答。
     var srv = try harness.MockServer.startCassetteSilent(&[_][]const u8{OK_SSE}, 0, MID_STREAM_PREFIX);
     defer srv.stop();
-    const url = try srv.urlOwned(a);
+    const endpoint = try harness.Endpoint.open(transport, srv.port);
+    defer endpoint.close();
+    const url = try endpoint.urlOwned(a);
     defer a.free(url);
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
     var client = mkClient(a, io_rt.io(), url, IDLE_MS, IDLE_MS);
     defer client.deinit();
+    try endpoint.trust(&client.http_client);
     clearLastError();
 
     const t0 = cc.util_time.nowMs();
@@ -248,6 +273,14 @@ test "L2 liveness ②z: 正文阶段还没有任何可见输出就沉默 → TUI
     // 重发成功的 HTTP 200 清掉了 stall 现场。
     var buf: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
     try std.testing.expect(takeLastError(&buf) == null);
+}
+
+test "L2 liveness ②z: 正文阶段还没有任何可见输出就沉默 → TUI 默认也同轮自动重发一次 → end_turn" {
+    try livenessBodyStallBeforeText(.plain);
+}
+
+test "L2 liveness ②z over TLS: 正文阶段还没有任何可见输出就沉默 → TUI 默认也同轮自动重发一次 → end_turn" {
+    try livenessBodyStallBeforeText(.tls);
 }
 
 /// message_start 之后直接是服务端的错误帧:一个零可见输出、但服务端**给出了答复**的失败。
@@ -516,16 +549,19 @@ test "L2 liveness ⑦: 收头/正文阶段各用各的上限——正文沉默�
     try std.testing.expect(std.mem.indexOf(u8, detail, "(limit 1500 ms)") != null);
 }
 
-test "L2 liveness ⑧: 非流式请求正文阶段沉默 → StreamStalled 并点名(auto-compact 走的就是这条路)" {
+fn livenessNonStreamingStall(transport: harness.Transport) !void {
     const a = std.testing.allocator;
     var srv = try harness.MockServer.startCassetteSilent(&[_][]const u8{OK_SSE}, 0, MID_STREAM_PREFIX);
     defer srv.stop();
-    const url = try srv.urlOwned(a);
+    const endpoint = try harness.Endpoint.open(transport, srv.port);
+    defer endpoint.close();
+    const url = try endpoint.urlOwned(a);
     defer a.free(url);
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
     var client = mkClient(a, io_rt.io(), url, IDLE_MS, IDLE_MS);
     defer client.deinit();
+    try endpoint.trust(&client.http_client);
     clearLastError();
 
     const empty: []const cc.types_mod.ApiMessage = &.{};
@@ -537,6 +573,14 @@ test "L2 liveness ⑧: 非流式请求正文阶段沉默 → StreamStalled 并�
     var buf: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
     const detail = takeLastError(&buf) orelse return error.TestExpectedLastError;
     try std.testing.expect(std.mem.startsWith(u8, detail, "Response body timeout: "));
+}
+
+test "L2 liveness ⑧: 非流式请求正文阶段沉默 → StreamStalled 并点名(auto-compact 走的就是这条路)" {
+    try livenessNonStreamingStall(.plain);
+}
+
+test "L2 liveness ⑧ over TLS: 非流式请求正文阶段沉默 → StreamStalled 并点名(auto-compact 走的就是这条路)" {
+    try livenessNonStreamingStall(.tls);
 }
 
 test "L2 liveness ⑨: 短文本后零字节沉默超过收头上限,正文上限内突发完整 tool_use → 正常收齐不报 stall" {
@@ -623,19 +667,22 @@ fn cancelAt(signal: *cc.util_abort.AbortSignal, client: *cc.client_mod.Client, a
     client.provider().cancel(signal);
 }
 
-test "L2 liveness ⑩: 正文阶段用户取消(abort + provider.cancel)→ aborted 而非 api_error,半截文本保留,不写 last_error" {
+fn livenessUserCancel(transport: harness.Transport) !void {
     const a = std.testing.allocator;
     // 服务端发完 message_start + block_start + text_delta("alive") 后沉默、不关连接;正文上限 60s——
     // 只有 cancel 能结束它。2026-09-23 实录:cancel 关掉 socket,阻塞的读以 ReadFailed 醒来,曾被
     // 归为 RequestFailed → api_error,半截文本被丢,屏幕打"模型 API 请求失败"。
     var srv = try harness.MockServer.startCassetteSilent(&[_][]const u8{OK_SSE}, 0, MID_STREAM_PREFIX_WITH_TEXT);
     defer srv.stop();
-    const url = try srv.urlOwned(a);
+    const endpoint = try harness.Endpoint.open(transport, srv.port);
+    defer endpoint.close();
+    const url = try endpoint.urlOwned(a);
     defer a.free(url);
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
     var client = mkClient(a, io_rt.io(), url, IDLE_MS, 60_000);
     defer client.deinit();
+    try endpoint.trust(&client.http_client);
     clearLastError();
 
     var signal = cc.util_abort.AbortSignal.init();
@@ -674,4 +721,12 @@ test "L2 liveness ⑩: 正文阶段用户取消(abort + provider.cancel)→ abor
         else => {},
     };
     try std.testing.expect(saw_partial);
+}
+
+test "L2 liveness ⑩: 正文阶段用户取消(abort + provider.cancel)→ aborted 而非 api_error,半截文本保留,不写 last_error" {
+    try livenessUserCancel(.plain);
+}
+
+test "L2 liveness ⑩ over TLS: 正文阶段用户取消(abort + provider.cancel)→ aborted 而非 api_error,半截文本保留,不写 last_error" {
+    try livenessUserCancel(.tls);
 }

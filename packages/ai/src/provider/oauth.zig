@@ -325,6 +325,28 @@ pub const Session = struct {
         return self.accessTokenInternal(now_seconds, exchange, true, stale_access_token);
     }
 
+    pub fn replacementAccessToken(
+        self: *Session,
+        now_seconds: i64,
+        exchange: Exchange,
+        current_access_token: []const u8,
+    ) OAuthError!?[]u8 {
+        if (!self.holdsExpiringToken(now_seconds, current_access_token)) return null;
+        const token = try self.accessTokenInternal(now_seconds, exchange, false, current_access_token);
+        if (std.mem.eql(u8, token, current_access_token)) {
+            secureFree(self.allocator, token);
+            return null;
+        }
+        return token;
+    }
+
+    fn holdsExpiringToken(self: *Session, now_seconds: i64, access_token: []const u8) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const current = self.tokens orelse return false;
+        return std.mem.eql(u8, current.access_token, access_token) and current.isExpiredAt(now_seconds);
+    }
+
     fn accessTokenInternal(
         self: *Session,
         now_seconds: i64,
@@ -999,6 +1021,72 @@ test "an expiring token refreshes before it expires, not after" {
     const token = try session.accessToken(1_000 - REFRESH_MARGIN_SECONDS, fake.exchange());
     defer a.free(token);
     try testing.expectEqualStrings("access-1", token);
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "a request's live and fresh token has no replacement and costs no exchange" {
+    const a = testing.allocator;
+    var session = try tempSession(a, "replacement-fresh");
+    defer session.deinit();
+    defer removeSession(&session);
+    try seed(a, &session, 1_000 + REFRESH_MARGIN_SECONDS + 1);
+
+    var fake = FakeExchange{};
+    try testing.expectEqual(@as(?[]u8, null), try session.replacementAccessToken(1_000, fake.exchange(), "access-0"));
+    try testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+test "a request's token inside the refresh margin is replaced by a refreshed one" {
+    const a = testing.allocator;
+    var session = try tempSession(a, "replacement-margin");
+    defer session.deinit();
+    defer removeSession(&session);
+    try seed(a, &session, 1_000 + REFRESH_MARGIN_SECONDS);
+
+    var fake = FakeExchange{};
+    const replacement = (try session.replacementAccessToken(1_000, fake.exchange(), "access-0")) orelse return error.NotReplaced;
+    defer a.free(replacement);
+    try testing.expectEqualStrings("access-1", replacement);
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+    try testing.expectEqual(@as(?[]u8, null), try session.replacementAccessToken(1_000, fake.exchange(), "access-1"));
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "a token the session does not hold is never replaced, however close the session's own token is to expiry" {
+    const a = testing.allocator;
+    var session = try tempSession(a, "replacement-foreign");
+    defer session.deinit();
+    defer removeSession(&session);
+    try seed(a, &session, 0);
+
+    var fake = FakeExchange{};
+    try testing.expectEqual(@as(?[]u8, null), try session.replacementAccessToken(1_000, fake.exchange(), "an-api-key"));
+    try testing.expectEqual(@as(?[]u8, null), try session.replacementAccessToken(1_000, fake.exchange(), ""));
+    try testing.expectEqual(@as(usize, 0), fake.calls);
+
+    const renewed = (try session.replacementAccessToken(1_000, fake.exchange(), "access-0")) orelse return error.NotReplaced;
+    defer a.free(renewed);
+    try testing.expectEqualStrings("access-1", renewed);
+    try testing.expectEqual(@as(?[]u8, null), try session.replacementAccessToken(1_000, fake.exchange(), "access-0"));
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "a failed refresh before a request reports the failure and keeps the token" {
+    const a = testing.allocator;
+    var session = try tempSession(a, "replacement-failed");
+    defer session.deinit();
+    defer removeSession(&session);
+    try seed(a, &session, 1_000);
+
+    var fake = FakeExchange{ .fail = error.RefreshFailed };
+    try testing.expectError(error.RefreshFailed, session.replacementAccessToken(1_000, fake.exchange(), "access-0"));
+    try testing.expectEqualStrings("access-0", session.tokens.?.access_token);
+    try testing.expectEqual(@as(usize, 1), fake.calls);
+
+    var empty = try tempSession(a, "replacement-empty");
+    defer empty.deinit();
+    defer removeSession(&empty);
+    try testing.expectEqual(@as(?[]u8, null), try empty.replacementAccessToken(1_000, fake.exchange(), "access-0"));
     try testing.expectEqual(@as(usize, 1), fake.calls);
 }
 
