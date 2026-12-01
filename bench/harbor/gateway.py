@@ -658,6 +658,7 @@ def ensure_ca(state: Path) -> str:
 def sign(state: Path, name: str, usage: str, alt: Optional[str], directory: Path) -> None:
     config = directory / "openssl.cnf"
     config.write_text("[req]\ndistinguished_name = dn\n[dn]\n[ext]\nbasicConstraints = critical,CA:FALSE\n"
+                      "subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid,issuer\n"
                       f"extendedKeyUsage = {usage}\n" + (f"subjectAltName = {alt}\n" if alt else ""), encoding="ascii")
     key, request, cert = directory / "key.pem", directory / "request.pem", directory / "cert.pem"
     subprocess.run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + name,
