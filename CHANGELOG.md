@@ -49,6 +49,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **PowerShell searches on Windows run without a prompt.** Without Git Bash,
+  Bash runs through PowerShell, where every command asked for approval. Now
+  `Get-ChildItem`, `Select-String`, `Get-Content`, `Measure-Object`,
+  `Select-Object`, `Get-Location`, `Test-Path`, `Resolve-Path`, `Get-Item`
+  (and aliases such as `ls`, `dir`, `gci`, `cat`, `sls`), `rg` and read-only
+  `git` subcommands run without one when every parameter is a known read-only
+  one. Variables, subexpressions, script blocks, splatting, the call and
+  dot-source operators, redirection to a file and UNC paths still ask, and
+  cmd still asks for everything.
+
 - **Windows runs Bash through Git Bash when it is installed.** Bash,
   background jobs and Monitor used PowerShell or cmd, which the read-only
   classifier cannot read, so every search asked for approval. With Git Bash

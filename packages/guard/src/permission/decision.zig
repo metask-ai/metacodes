@@ -886,11 +886,12 @@ test "protected path forces ask even with allow rule" {
 
 test "bash readonly auto-allow in default mode" {
     const ctx = Context{ .mode = .default };
-    // PowerShell/cmd 下 POSIX 只读判定不适用 → 一律按模式兜底(ask)。
+    // cmd 下没有只读判定 → 按模式兜底(ask);PowerShell 只认它自己的只读命令。
     const readonly: Decision = if (bash_readonly.hostDialect() == .posix_sh) .allow else .ask;
+    const readonly_unless_cmd: Decision = if (bash_readonly.hostDialect() != .cmd) .allow else .ask;
     // ls / cat / git status → allow(免询问)
     try std.testing.expectEqual(readonly, check(&ctx, "Bash", "{\"command\":\"ls -la\"}"));
-    try std.testing.expectEqual(readonly, check(&ctx, "Bash", "{\"command\":\"git status\"}"));
+    try std.testing.expectEqual(readonly_unless_cmd, check(&ctx, "Bash", "{\"command\":\"git status\"}"));
     try std.testing.expectEqual(readonly, check(&ctx, "Bash", "{\"command\":\"timeout 5 cat foo\"}"));
     try std.testing.expectEqual(readonly, check(&ctx, "Bash", "{\"command\":\"rg foo src | head\"}"));
     // 写类命令仍 ask

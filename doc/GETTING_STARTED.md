@@ -306,7 +306,11 @@ one), then the `bin\bash.exe` of the Git install whose `git.exe` is on
 `PATH`. Each command runs with Git's `/mingw64/bin` and `/usr/bin` first on
 `PATH`, and read-only commands such as `rg -n foo src` run without a
 prompt, as on macOS and Linux. Without Git Bash they run through PowerShell
-7, Windows PowerShell or cmd, and every command asks. Pinned check commands
+7, Windows PowerShell or cmd. In PowerShell, read-only searches such as
+`Get-ChildItem -Recurse -Filter *.zig src | Select-String -SimpleMatch -Pattern x`,
+`Get-Content`, `rg` and read-only `git` subcommands run without a prompt;
+scripts, variables, redirection to a file and every other cmdlet ask. In cmd
+every command asks. Pinned check commands
 (`--host-check`, Teamwork checks) run in the same shell as Bash, because the
 model reruns a failed check there. Hooks and skill `!` lines keep PowerShell
 or cmd either way. metacodes picks the shells once per process.
