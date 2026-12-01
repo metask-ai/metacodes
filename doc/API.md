@@ -162,7 +162,10 @@ owns refreshed tokens and retains previous tokens until client deinitialization.
 Use `token_refresh.setRenewal(hook)` instead of assigning `pre_send_renewal`;
 `token_refresh.disarm()` removes the 401 refresh callback and context while
 leaving the renewal hook installed. Remove that hook with `setRenewal(null)`.
-`setRefreshCallback`, `PreSendRenewal` and callback signatures are unchanged.
+`setRefreshCallback` and `PreSendRenewal` are unchanged. A `RefreshFn`
+(`token_refresh.RefreshFn`, aliased as `Client.RefreshFn` and
+`OpenAIClient.RefreshFn`) takes `(ctx, allocator, stale_access_token)` and
+returns the token allocated with that allocator, as `PreSendRenewFn` does.
 This Zig field migration changes no HTTP protocol or AgentCore/SDK ABI.
 
 `metacodes login --provider metask` performs the Metask JSON device flow:

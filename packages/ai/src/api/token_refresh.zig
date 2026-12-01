@@ -3,7 +3,7 @@ const sync = @import("platform").sync;
 const log = @import("metacodes-base").util.log;
 const Credential = @import("credential_cell.zig").Credential;
 
-pub const RefreshFn = *const fn (ctx: *anyopaque, stale_access_token: []const u8) anyerror![]u8;
+pub const RefreshFn = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, stale_access_token: []const u8) anyerror![]u8;
 pub const PreSendRenewFn = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, current_access_token: []const u8) anyerror!?[]u8;
 pub const PreSendRenewal = struct {
     ctx: *anyopaque,
@@ -61,7 +61,7 @@ pub const TokenRefresh = struct {
         const ctx = self.refresh_ctx orelse return error.Unauthorized;
         const stale = credential.lendable() orelse return error.Unauthorized;
         const sent_to = route(base_url);
-        const token = callback(ctx, stale) catch return error.Unauthorized;
+        const token = callback(ctx, allocator, stale) catch return error.Unauthorized;
         if (self.refresh_fn == null or !std.mem.eql(u8, sent_to, route(base_url))) {
             secureFree(allocator, token);
             return error.Unauthorized;
@@ -92,7 +92,6 @@ fn secureFree(allocator: std.mem.Allocator, token: []u8) void {
 }
 
 const TestRenewal = struct {
-    allocator: std.mem.Allocator = std.testing.allocator,
     login: []const u8 = "login-token",
     fail: bool = false,
     moved_route: ?*?[]const u8 = null,
@@ -110,10 +109,10 @@ const TestRenewal = struct {
         return try allocator.dupe(u8, "renewed-token");
     }
 
-    fn refresh(ctx: *anyopaque, stale: []const u8) anyerror![]u8 {
+    fn refresh(ctx: *anyopaque, allocator: std.mem.Allocator, stale: []const u8) anyerror![]u8 {
         const self: *TestRenewal = @ptrCast(@alignCast(ctx));
         if (self.disarmed) |state| state.disarm();
-        return (try renew(ctx, self.allocator, stale)) orelse error.UnexpectedToken;
+        return (try renew(ctx, allocator, stale)) orelse error.UnexpectedToken;
     }
 };
 

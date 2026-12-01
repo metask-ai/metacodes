@@ -1337,6 +1337,7 @@ pub const App = struct {
         if (app.agent_jobs) |*jobs| {
             jobs.auth_scheme = config.auth_scheme;
             jobs.dialect = config.dialect;
+            jobs.token_renewal = app.childTokenRenewal();
         }
 
         // Swarm 会话状态(lead 视角)。teammates registry 惰性(TeamCreate 才建);此处只装
@@ -1355,6 +1356,7 @@ pub const App = struct {
             .dialect = app.config.dialect,
             .dialect_resolver = app_dialect_resolver,
             .limits = model_limits,
+            .token_renewal = app.childTokenRenewal(),
             .out_of_process = config.teammate_out_of_process, // SW6:--teammate-mode process
             .teammate_args = .{ .ctx = app, .appendFn = appendTeammateArgs, .handedKeyFn = handedTeammateKey },
         };
@@ -1437,8 +1439,20 @@ pub const App = struct {
         };
     }
 
-    fn refreshMetaskToken(ctx: *anyopaque, stale_access_token: []const u8) anyerror![]u8 {
-        const app: *App = @ptrCast(@alignCast(ctx));
+    fn refreshMetaskToken(ctx: *anyopaque, allocator: std.mem.Allocator, stale_access_token: []const u8) anyerror![]u8 {
+        return metaskTokenAfterExpiry(@ptrCast(@alignCast(ctx)), allocator, stale_access_token, .any);
+    }
+
+    fn refreshIssuedMetaskToken(ctx: *anyopaque, allocator: std.mem.Allocator, stale_access_token: []const u8) anyerror![]u8 {
+        return metaskTokenAfterExpiry(@ptrCast(@alignCast(ctx)), allocator, stale_access_token, .issued_by_session);
+    }
+
+    fn metaskTokenAfterExpiry(
+        app: *App,
+        allocator: std.mem.Allocator,
+        stale_access_token: []const u8,
+        lineage: enum { any, issued_by_session },
+    ) anyerror![]u8 {
         app.oauth_session_guard.lock();
         defer app.oauth_session_guard.unlock();
         // Metask's sign-in only. A `/model` switch to another OAuth provider
@@ -1455,7 +1469,13 @@ pub const App = struct {
             .io = app.api_client.http_client.io,
             .token_url = token_url,
         };
-        return session.refreshIfStale(@import("metacodes-internal").util.time.nowUnix(), exchange.exchange(), stale_access_token);
+        const now = @import("metacodes-internal").util.time.nowUnix();
+        const token = switch (lineage) {
+            .any => try session.refreshIfStale(now, exchange.exchange(), stale_access_token),
+            .issued_by_session => try session.refreshIssued(now, exchange.exchange(), stale_access_token),
+        };
+        defer provider_oauth_mod.secureFree(app.allocator, token);
+        return allocator.dupe(u8, token);
     }
 
     fn renewRouteTokenBeforeSend(ctx: *anyopaque, allocator: std.mem.Allocator, current_access_token: []const u8) anyerror!?[]u8 {
@@ -1493,6 +1513,13 @@ pub const App = struct {
 
     fn tokenRenewalHook(app: *App) client_mod.PreSendRenewal {
         return .{ .ctx = @ptrCast(app), .run = renewRouteTokenBeforeSend };
+    }
+
+    fn childTokenRenewal(app: *App) client_mod.TokenRenewal {
+        return .{
+            .before_send = app.tokenRenewalHook(),
+            .after_token_expired = .{ .ctx = @ptrCast(app), .run = refreshIssuedMetaskToken },
+        };
     }
 
     fn armTokenRenewal(app: *App, route: ?*const OAuthRenewalRoute) void {
@@ -4949,6 +4976,11 @@ pub const App = struct {
                 app.config.dialect,
             );
         }
+
+        if (app.swarm.teammates) |*teammates| _ = teammates.replaceKeyIfHeld(app.swarm.api_key, token) catch |err| blk: {
+            @import("metacodes-internal").util.log.warn("provider", "teammates spawned next start with the previous token ({s})", .{@errorName(err)});
+            break :blk false;
+        };
 
         // Repoint every borrower before releasing the old bytes: a background
         // request thread can read `api_key` at any moment.

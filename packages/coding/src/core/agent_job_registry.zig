@@ -512,6 +512,7 @@ pub const AgentJobRegistry = struct {
     stream_idle_timeout_ms: ?u64 = null,
     /// per-job provider 的正文阶段流空闲上限平覆盖;null = env/按 max_tokens 自动。测试注入小值。
     stream_body_idle_timeout_ms: ?u64 = null,
+    token_renewal: client_mod.TokenRenewal = .{},
     seq: u32 = 0,
 
     pub fn init(
@@ -828,15 +829,15 @@ pub const AgentJobRegistry = struct {
         // construction so setRoute/setApiKey/setModel cannot free or replace
         // these slices mid-call.
         self.listLock();
-        var owned = pf.makeProviderWithOptions(
+        var owned = pf.makeProviderOwningRoute(
             self.allocator,
             self.provider_kind,
-            .{ .fixed = self.api_key },
+            self.api_key,
             self.model,
             self.base_url,
             self.openai_protocol,
             self.dialect_resolver,
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms },
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal },
         ) catch |err| {
             self.listUnlock();
             return err;
@@ -1411,15 +1412,15 @@ pub const AgentJobRegistry = struct {
         if (self.closing) return error.RegistryClosed;
         var limits = self.limits;
         if (limits) |*value| value.catalog = if (self.catalog_snapshot) |*catalog| catalog else null;
-        return pf.makeProviderWithOptions(
+        return pf.makeProviderOwningRoute(
             std.heap.c_allocator,
             self.provider_kind,
-            .{ .fixed = self.api_key },
+            self.api_key,
             self.model,
             self.base_url,
             self.openai_protocol,
             self.dialect_resolver,
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms },
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal },
         );
     }
 
@@ -2207,4 +2208,46 @@ test "AgentJobRegistry provider inherits and defaults its model limits" {
     defer fallback.deinit();
     try std.testing.expectEqual(@as(u32, 32000), fallback.provider().maxTokensFor("GLM-5.2"));
     try std.testing.expectEqual(@as(u32, 200000), fallback.provider().maxInputTokensFor("GLM-5.2"));
+}
+
+test "a child provider keeps its route after setRoute and setModel free the registry's copies" {
+    const a = std.testing.allocator;
+    var reg = try AgentJobRegistry.init(a, "first-key", "http://127.0.0.1:9/first/v1/messages", "first-model", .anthropic);
+    defer reg.deinit();
+    var child = try reg.makeProvider();
+    defer child.deinit();
+
+    try reg.setRoute("second-key", "http://127.0.0.1:9/second/v1/messages", .anthropic, .chat_completions, null, .{});
+    try reg.setModel("second-model");
+
+    const client = child.anthropicClient().?;
+    const header = try client.credential.header(a, null);
+    defer a.free(header.value);
+    try std.testing.expectEqualStrings("Bearer first-key", header.value);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/first/v1/messages", client.base_url);
+    try std.testing.expectEqualStrings("first-model", child.provider().model());
+}
+
+test "child providers carry the registry's token renewal" {
+    const a = std.testing.allocator;
+    var reg = try AgentJobRegistry.init(a, "key", null, "model", .anthropic);
+    defer reg.deinit();
+    var marker: u8 = 0;
+    const Fake = struct {
+        fn renew(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?[]u8 {
+            return null;
+        }
+        fn refresh(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror![]u8 {
+            return error.NoTokens;
+        }
+    };
+    reg.token_renewal = .{
+        .before_send = .{ .ctx = @ptrCast(&marker), .run = Fake.renew },
+        .after_token_expired = .{ .ctx = @ptrCast(&marker), .run = Fake.refresh },
+    };
+    var child = try reg.makeProvider();
+    defer child.deinit();
+    const client = child.anthropicClient().?;
+    try std.testing.expect(client.token_refresh.pre_send_renewal.?.run == &Fake.renew);
+    try std.testing.expect(client.token_refresh.refresh_fn.? == &Fake.refresh);
 }

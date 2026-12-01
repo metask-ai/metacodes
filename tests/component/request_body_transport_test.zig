@@ -96,11 +96,11 @@ fn varyingText(allocator: std.mem.Allocator, bytes: usize) ![]u8 {
 const Refresh = struct {
     calls: usize = 0,
 
-    fn issue(ctx: *anyopaque, stale: []const u8) anyerror![]u8 {
+    fn issue(ctx: *anyopaque, allocator: std.mem.Allocator, stale: []const u8) anyerror![]u8 {
         const self: *Refresh = @ptrCast(@alignCast(ctx));
         try std.testing.expectEqualStrings(FIRST_KEY, stale);
         self.calls += 1;
-        return std.testing.allocator.dupe(u8, REFRESHED_KEY);
+        return allocator.dupe(u8, REFRESHED_KEY);
     }
 };
 

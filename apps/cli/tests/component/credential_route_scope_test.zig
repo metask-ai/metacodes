@@ -610,7 +610,7 @@ test "L2 credential scope: a gateway migration between selecting a login and ope
     try std.testing.expect(sentBearer(first, 1, OAUTH_ACCESS_1));
     try std.testing.expectEqual(@as(usize, 0), second.requestCount());
     const refresh = app.api_client.token_refresh.refresh_fn.?;
-    try std.testing.expectError(error.GatewayChanged, refresh(app.api_client.token_refresh.refresh_ctx.?, key));
+    try std.testing.expectError(error.GatewayChanged, refresh(app.api_client.token_refresh.refresh_ctx.?, app.api_client.allocator, key));
     try std.testing.expectError(error.GatewayChanged, App.init(std.testing.allocator, io_runtime.io(), config, key));
     try std.testing.expectEqual(@as(usize, 0), second.requestCount());
 
@@ -1050,7 +1050,7 @@ test "L2 credential scope: the Metask refresh never answers with another provide
     try std.testing.expect(app.oauth_session_provider.?.eqlText("house-oauth"));
 
     const refresh = app.api_client.token_refresh.refresh_fn.?;
-    try std.testing.expectError(error.NoTokens, refresh(app.api_client.token_refresh.refresh_ctx.?, METASK_ACCESS));
+    try std.testing.expectError(error.NoTokens, refresh(app.api_client.token_refresh.refresh_ctx.?, app.api_client.allocator, METASK_ACCESS));
 }
 
 test "L2 credential scope: another provider's refresh token never reaches Metask's token endpoint" {
@@ -1083,7 +1083,7 @@ test "L2 credential scope: another provider's refresh token never reaches Metask
 
     // Still installed: nothing rebound the clients.
     const refresh = app.api_client.token_refresh.refresh_fn orelse return error.NoRefreshCallback;
-    if (refresh(app.api_client.token_refresh.refresh_ctx.?, OAUTH_ACCESS_1)) |answered| {
+    if (refresh(app.api_client.token_refresh.refresh_ctx.?, app.api_client.allocator, OAUTH_ACCESS_1)) |answered| {
         std.crypto.secureZero(u8, answered);
         std.testing.allocator.free(answered);
     } else |_| {}
@@ -1101,11 +1101,11 @@ fn RouteMover(comptime ClientT: type) type {
         to: []const u8,
         move: bool,
 
-        fn refresh(ctx: *anyopaque, stale: []const u8) anyerror![]u8 {
+        fn refresh(ctx: *anyopaque, allocator: std.mem.Allocator, stale: []const u8) anyerror![]u8 {
             _ = stale;
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (self.move) self.client.base_url = self.to;
-            return std.testing.allocator.dupe(u8, "fake-refreshed-token");
+            return allocator.dupe(u8, "fake-refreshed-token");
         }
     };
 }

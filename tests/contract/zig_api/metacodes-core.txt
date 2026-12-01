@@ -4082,6 +4082,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.limits: ?@import("model_limit
 metacodes-core.agent_job_registry.AgentJobRegistry.catalog_snapshot: ?@import("catalog.zig").Catalog = null
 metacodes-core.agent_job_registry.AgentJobRegistry.stream_idle_timeout_ms: ?u64 = null
 metacodes-core.agent_job_registry.AgentJobRegistry.stream_body_idle_timeout_ms: ?u64 = null
+metacodes-core.agent_job_registry.AgentJobRegistry.token_renewal: client_mod.TokenRenewal = .{}
 metacodes-core.agent_job_registry.AgentJobRegistry.seq: u32 = 0
 metacodes-core.agent_job_registry.AgentJobRegistry.init: fn init( allocator: std.mem.Allocator, api_key: []const u8, base_url: ?[]const u8, model: []const u8, provider_kind: types_mod.ProviderKind, ) !AgentJobRegistry
 metacodes-core.agent_job_registry.AgentJobRegistry.initWithDialectResolver: fn initWithDialectResolver( allocator: std.mem.Allocator, api_key: []const u8, base_url: ?[]const u8, model: []const u8, provider_kind: types_mod.ProviderKind, openai_protocol: types_mod.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, ) !AgentJobRegistry
@@ -4994,6 +4995,7 @@ metacodes-core.swarm_context.SwarmContext.auth_scheme: ?@import("credential.zig"
 metacodes-core.swarm_context.SwarmContext.dialect: dialect_mod.DialectDeclaration = .{}
 metacodes-core.swarm_context.SwarmContext.dialect_resolver: dialect_mod.Resolver = .builtin()
 metacodes-core.swarm_context.SwarmContext.limits: ?@import("model_limits.zig").ModelLimitsSource = null
+metacodes-core.swarm_context.SwarmContext.token_renewal: @import("client.zig").TokenRenewal = .{}
 metacodes-core.swarm_context.SwarmContext.reapDeadProcessTeammates: fn reapDeadProcessTeammates(self: *SwarmContext) usize
 metacodes-core.swarm_context.SwarmContext.terminateProcessTeammates: fn terminateProcessTeammates(self: *SwarmContext, grace_ms: u64) void
 metacodes-core.swarm_context.SwarmContext.hasUntrackedProcessMember: fn hasUntrackedProcessMember(self: *SwarmContext) bool
@@ -7677,10 +7679,16 @@ metacodes-core.client.PreSendRenewFn: const = *const fn (ctx: *anyopaque, alloca
 metacodes-core.client.PreSendRenewal: struct
 metacodes-core.client.PreSendRenewal.ctx: *anyopaque
 metacodes-core.client.PreSendRenewal.run: PreSendRenewFn
+metacodes-core.client.ExpiredTokenRefresh: struct
+metacodes-core.client.ExpiredTokenRefresh.ctx: *anyopaque
+metacodes-core.client.ExpiredTokenRefresh.run: Client.RefreshFn
+metacodes-core.client.TokenRenewal: struct
+metacodes-core.client.TokenRenewal.before_send: ?PreSendRenewal = null
+metacodes-core.client.TokenRenewal.after_token_expired: ?ExpiredTokenRefresh = null
 metacodes-core.client.cancelled: fn cancelled(abort: ?*const AbortSignal) bool
 metacodes-core.client.interruptibleSleepMs: fn interruptibleSleepMs(total_ms: u64, abort: ?*const AbortSignal) bool
 metacodes-core.client.Client: struct
-metacodes-core.client.Client.RefreshFn: const = *const fn (ctx: *anyopaque, stale_access_token: []const u8) anyerror![]u8
+metacodes-core.client.Client.RefreshFn: const = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, stale_access_token: []const u8) anyerror![]u8
 metacodes-core.client.Client.allocator: std.mem.Allocator
 metacodes-core.client.Client.http_client: http.Client
 metacodes-core.client.Client.credential: credential_mod.Credential
@@ -8113,10 +8121,15 @@ metacodes-core.api_provider.Capability.reasoning_content
 metacodes-core.api_provider.Capability.image_input
 metacodes-core.api_provider.Provider = metacodes-core.client.AnthropicProvider
 metacodes-core.api_provider_factory: file
+metacodes-core.api_provider_factory.OwnedRoute: struct
+metacodes-core.api_provider_factory.OwnedRoute.secret: []u8
+metacodes-core.api_provider_factory.OwnedRoute.model: []u8
+metacodes-core.api_provider_factory.OwnedRoute.base_url: ?[]u8
 metacodes-core.api_provider_factory.OwnedProvider: struct
 metacodes-core.api_provider_factory.OwnedProvider.io: *std.Io.Threaded
 metacodes-core.api_provider_factory.OwnedProvider.allocator: std.mem.Allocator
 metacodes-core.api_provider_factory.OwnedProvider.client: OwnedClient
+metacodes-core.api_provider_factory.OwnedProvider.route: ?OwnedRoute = null
 metacodes-core.api_provider_factory.OwnedProvider.kind: fn kind(self: *const OwnedProvider) types.ProviderKind
 metacodes-core.api_provider_factory.OwnedProvider.provider: fn provider(self: *OwnedProvider) provider_mod.Provider
 metacodes-core.api_provider_factory.OwnedProvider.anthropicClient: fn anthropicClient(self: *OwnedProvider) ?*client_mod.Client
@@ -8133,7 +8146,9 @@ metacodes-core.api_provider_factory.Options.limits: ?limits_mod.ModelLimitsSourc
 metacodes-core.api_provider_factory.Options.stream_idle_timeout_ms: ?u64 = null
 metacodes-core.api_provider_factory.Options.stream_body_idle_timeout_ms: ?u64 = null
 metacodes-core.api_provider_factory.Options.capability_declarations: image_capability.Declarations = .{}
+metacodes-core.api_provider_factory.Options.token_renewal: client_mod.TokenRenewal = .{}
 metacodes-core.api_provider_factory.makeProviderWithDialectResolver: fn makeProviderWithDialectResolver( a: std.mem.Allocator, kind: types.ProviderKind, api_key: []const u8, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, ) !OwnedProvider
+metacodes-core.api_provider_factory.makeProviderOwningRoute: fn makeProviderOwningRoute( a: std.mem.Allocator, kind: types.ProviderKind, secret: []const u8, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
 metacodes-core.api_provider_factory.makeProviderWithOptions: fn makeProviderWithOptions( a: std.mem.Allocator, kind: types.ProviderKind, credential: credential_mod.Credential, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
 metacodes-core.api_credential_cell: file
 metacodes-core.api_credential_cell.MAX_CREDENTIAL_BYTES: const usize = 16 * 1024
@@ -8439,7 +8454,7 @@ metacodes-core.api_openai: file
 metacodes-core.api_openai.DEFAULT_OPENAI_URL: const = "https://api.openai.com/v1/chat/completions"
 metacodes-core.api_openai.DEFAULT_OPENAI_RESPONSES_URL: const = "https://api.openai.com/v1/responses"
 metacodes-core.api_openai.OpenAIClient: struct
-metacodes-core.api_openai.OpenAIClient.RefreshFn: const = *const fn (ctx: *anyopaque, stale_access_token: []const u8) anyerror![]u8
+metacodes-core.api_openai.OpenAIClient.RefreshFn: const = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, stale_access_token: []const u8) anyerror![]u8
 metacodes-core.api_openai.OpenAIClient.allocator: std.mem.Allocator
 metacodes-core.api_openai.OpenAIClient.credential: credential_mod.Credential
 metacodes-core.api_openai.OpenAIClient.base_url: ?[]const u8

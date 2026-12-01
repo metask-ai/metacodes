@@ -114,6 +114,7 @@ pub const SwarmContext = struct {
     /// the owning plugin Snapshot is destroyed.
     dialect_resolver: dialect_mod.Resolver = .builtin(),
     limits: ?@import("metacodes-ai").api.model_limits.ModelLimitsSource = null,
+    token_renewal: @import("metacodes-ai").client.TokenRenewal = .{},
 
     /// 非阻塞 reap:对进程外 teammate waitpid(WNOHANG),已退出的收尸+removeWorktree+摘除记录。
     /// 返回仍存活的数量。POSIX only(Windows 上没有 waitpid,直接报 0;列表本身未必为空,

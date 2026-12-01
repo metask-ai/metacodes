@@ -743,6 +743,16 @@ pub const RetryReporter = api_stream.RetryReporter;
 pub const PreSendRenewFn = token_refresh_mod.PreSendRenewFn;
 pub const PreSendRenewal = token_refresh_mod.PreSendRenewal;
 
+pub const ExpiredTokenRefresh = struct {
+    ctx: *anyopaque,
+    run: Client.RefreshFn,
+};
+
+pub const TokenRenewal = struct {
+    before_send: ?PreSendRenewal = null,
+    after_token_expired: ?ExpiredTokenRefresh = null,
+};
+
 /// The caller cancelled this request. A transport error read after a cancel
 /// is the cancel's own doing (`Provider.cancel` shut the socket down), so the
 /// provider clients answer `error.Aborted` instead of a network failure.
@@ -861,9 +871,10 @@ pub const Client = struct {
     }
 
     /// Install the provider's single-flight refresh seam. The callback must
-    /// return an owned access token; the client owns it until replaced or
-    /// deinit. Keeping this seam at the transport boundary means replay uses
-    /// the exact request bytes that already passed serialization.
+    /// return an access token allocated with the allocator it is given; the
+    /// client owns it until replaced or deinit. Keeping this seam at the
+    /// transport boundary means replay uses the exact request bytes that
+    /// already passed serialization.
     pub fn setRefreshCallback(client: *Client, ctx: *anyopaque, callback: RefreshFn) void {
         client.token_refresh.setRefreshCallback(ctx, callback);
     }

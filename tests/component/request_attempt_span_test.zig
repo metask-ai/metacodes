@@ -40,11 +40,11 @@ fn complete(comptime wire: Wire) []const u8 {
 const Refresher = struct {
     calls: u32 = 0,
 
-    fn refresh(ctx: *anyopaque, stale: []const u8) anyerror![]u8 {
+    fn refresh(ctx: *anyopaque, allocator: std.mem.Allocator, stale: []const u8) anyerror![]u8 {
         const self: *Refresher = @ptrCast(@alignCast(ctx));
         try std.testing.expectEqualStrings(KEY, stale);
         self.calls += 1;
-        return std.testing.allocator.dupe(u8, REFRESHED);
+        return allocator.dupe(u8, REFRESHED);
     }
 };
 

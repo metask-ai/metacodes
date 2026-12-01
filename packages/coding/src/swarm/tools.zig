@@ -139,6 +139,7 @@ pub fn executeTeamCreate(ctx: *const ToolContext, args: []const u8) anyerror![]u
         // 的密钥发到错误的头上。
         sw.teammates.?.auth_scheme = sw.auth_scheme;
         sw.teammates.?.dialect = sw.dialect;
+        sw.teammates.?.token_renewal = sw.token_renewal;
     }
     errdefer if (sw.teammates) |*t| {
         t.deinit();
