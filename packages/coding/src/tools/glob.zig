@@ -300,7 +300,7 @@ test "GlobTool decodes JSON escapes so an escaped bracket matches literally" {
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "page[id].ts", .data = "x\n" });
     var ctx = ToolContext{ .allocator = a, .cwd_abs = root };
-    const args = try std.fmt.allocPrint(a, "{{\"pattern\":\"page\\\\[id\\\\].ts\",\"path\":\"{s}\"}}", .{root});
+    const args = try std.fmt.allocPrint(a, "{{\"pattern\":\"page\\\\[id\\\\].ts\",\"path\":{f}}}", .{std.json.fmt(root, .{})});
     defer a.free(args);
     const out = try execute(&ctx, args);
     defer a.free(out);

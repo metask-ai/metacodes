@@ -1089,7 +1089,7 @@ test "Grep decodes JSON escapes in pattern and glob before ripgrep sees them" {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "call foo 42\n" });
     var ctx = ToolContext{ .allocator = a, .cwd_abs = root };
     for ([_][]const u8{ "\\\\bfoo\\\\b", "foo \\\\d+" }) |pattern| {
-        const args = try std.fmt.allocPrint(a, "{{\"pattern\":\"{s}\",\"path\":\"{s}\",\"glob\":\"\\u002a.txt\",\"output_mode\":\"content\"}}", .{ pattern, root });
+        const args = try std.fmt.allocPrint(a, "{{\"pattern\":\"{s}\",\"path\":{f},\"glob\":\"\\u002a.txt\",\"output_mode\":\"content\"}}", .{ pattern, std.json.fmt(root, .{}) });
         defer a.free(args);
         const out = try execute(&ctx, args);
         defer a.free(out);
@@ -1119,7 +1119,7 @@ test "Grep reports unreadable files that hide every result as an error" {
     var detail: ?[]const u8 = null;
     defer if (detail) |bytes| a.free(bytes);
     ctx.error_detail = &detail;
-    const args = try std.fmt.allocPrint(a, "{{\"pattern\":\"needle\",\"path\":\"{s}\"}}", .{root});
+    const args = try std.fmt.allocPrint(a, "{{\"pattern\":\"needle\",\"path\":{f}}}", .{std.json.fmt(root, .{})});
     defer a.free(args);
     try std.testing.expectError(error.GrepExecFailed, execute(&ctx, args));
 }
@@ -1135,7 +1135,7 @@ test "Grep with an artifact store returns No matches found instead of an empty-c
 
     var ctx = ToolContext{ .allocator = a, .artifact_root = root, .cwd_abs = root };
     for ([_][]const u8{ "", ",\"output_mode\":\"content\",\"head_limit\":5", ",\"head_limit\":0" }) |extra| {
-        const args = try std.fmt.allocPrint(a, "{{\"pattern\":\"zz_no_such_needle\",\"path\":\"{s}\"{s}}}", .{ root, extra });
+        const args = try std.fmt.allocPrint(a, "{{\"pattern\":\"zz_no_such_needle\",\"path\":{f}{s}}}", .{ std.json.fmt(root, .{}), extra });
         defer a.free(args);
         var body = try executeBody(&ctx, args);
         defer body.deinit(a);
@@ -1144,7 +1144,7 @@ test "Grep with an artifact store returns No matches found instead of an empty-c
         try std.testing.expectEqualStrings(NO_MATCHES, rendered.bytes);
     }
     ctx.artifact_root = "";
-    const args = try std.fmt.allocPrint(a, "{{\"pattern\":\"zz_no_such_needle\",\"path\":\"{s}\"}}", .{root});
+    const args = try std.fmt.allocPrint(a, "{{\"pattern\":\"zz_no_such_needle\",\"path\":{f}}}", .{std.json.fmt(root, .{})});
     defer a.free(args);
     const direct = try execute(&ctx, args);
     defer a.free(direct);
