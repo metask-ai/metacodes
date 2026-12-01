@@ -141,7 +141,8 @@ class Store:
 
     def stats(self) -> Dict:
         with self.stats_lock:
-            routes = {kind: {"upstream": self.routes[kind], **row} for kind, row in self.counters.items()}
+            routes = {kind: {"upstream": self.routes[kind], "immutable": IMMUTABLE[kind].pattern, **row}
+                      for kind, row in self.counters.items()}
             return {"schema_version": 1, "started_at": self.started_at, "entries": self.entries,
                     "disk_bytes": self.disk_bytes, "routes": routes}
 

@@ -12,6 +12,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **The Bench cache gateway reuses the executor's download and apt caches.**
+  Files the download cache already holds (mirror wheels, npm tarballs, Go
+  modules, GitHub release assets, ...) and the Debian/Ubuntu packages in the
+  apt cache are served from them instead of being downloaded again; new
+  ones are stored there too. The 监控 page counts them as 本机缓存提供.
+
 - **Bench detects stale parent domains and cyclic cache gateway parents.**
   The monitor asks children to re-run setup when their parent's mirror domains
   change, while preserving compatibility with older gateway reports.

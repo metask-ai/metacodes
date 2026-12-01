@@ -1285,8 +1285,33 @@ task container (main) --HTTP(S)_PROXY--> metacodes-gateway:3128 (squid)
   HTTPS, wget) trust both.
 - **Mirrors.** `container_mirrors` variables are still set (pointing at the
   mirrors, not at the download cache) so downloads come from the nearby
-  mirror; their hosts are cached like the built-in ones. The apt cache is
-  not used by these runs.
+  mirror; their hosts are cached like the built-in ones.
+- **The executor's existing caches are reused.** What the download cache
+  and the apt cache already hold is not downloaded again; setup hands both
+  to the gateway when the executor has them (`download_cache`,
+  `container_mirrors.apt`):
+  - *Download cache.* A request for a file the download cache routes (a
+    mirror's PyPI wheel or sdist, npm tarball, Go module zip, conda package,
+    rustup archive, GitHub release asset: the paths it keeps for good) is
+    fetched through it, so a file it already has is a hit and a new one is
+    stored there as well. The gateway reaches it through a small TLS peer on
+    its own loopback (`127.0.0.1:3145`, squid sends decrypted requests only
+    to TLS peers), which maps the URL with the routes and patterns the
+    download cache reports on `/_stats`; any other path of those hosts (an
+    index page) is declined and squid fetches it from the mirror
+    (`retry_on_error`). The gateway still caches under the original URL.
+  - *apt cache.* Plain-HTTP requests for the Debian and Ubuntu archives
+    (`deb.debian.org`, `security.debian.org`, `*.archive.ubuntu.com`,
+    `security.ubuntu.com`, `ports.ubuntu.com`) go to apt-cacher-ng as a
+    parent, which serves what it has and fetches the rest from
+    `container_mirrors.apt`.
+  - When either cache does not answer, the gateway goes to the origin. The
+    monitor counts these answers as 本机缓存提供.
+  - Docker's image store and build cache are not part of this: images are
+    pulled and built by the executor's Docker daemon, not by task
+    containers, and are already reused across runs. Tool caches on the
+    executor host (uv, pip) are content-addressed archives of those tools,
+    not URL caches, and stay theirs.
 - **When a run does not use it.** Before a run the worker reads the
   gateway's `/_stats` and `/bundle.pem` and the network's host address over
   SSH. The run keeps the old path (download cache, apt cache, direct
@@ -1940,7 +1965,7 @@ answers 403.
 | Docker | Version, data directory, storage driver, containers | `docker info --format '{{json .}}'` |
 | | Images, containers, volumes, build cache: count, in use, size, reclaimable | `docker system df --format '{{json .}}'`, at most every 10 minutes; the panel says when (Docker's decimal sizes, shown in binary units) |
 | 缓存 · apt | 命中率 | The apt cache answers on `<metrics_bind>:3142`, and the last 64 MiB of its log are read with `docker exec metacodes-apt-cache tail -c … /var/log/apt-cacher-ng/apt-cacher.log`. Each `O` line is a response served to a container (a request, with its bytes), each `I` line a download from the mirror (a miss, with its bytes), each `E` line an error. Hits = requests - misses, as in apt-cacher-ng's own report; an index file fetched again to check for updates counts as a miss. The log starts when the cache container was created |
-| 缓存 · 缓存网关 | Per domain: requests, hit rate over hits and misses, hits, misses, misses answered by a sibling or by the parent, passed-through connections, errors, bytes served from the cache and bytes downloaded; the decrypted domains; the parent, the siblings and the requests served to other gateways | `GET http://<metrics_bind>:3144/_stats` of the executor's cache gateway. 未启用 when `gateway` is off and nothing answers there |
+| 缓存 · 缓存网关 | Per domain: requests, hit rate over hits and misses, hits, misses, misses answered by the executor's download or apt cache, by a sibling or by the parent, passed-through connections, errors, bytes served from the cache and bytes downloaded; the decrypted domains; the parent, the siblings and the requests served to other gateways | `GET http://<metrics_bind>:3144/_stats` of the executor's cache gateway. 未启用 when `gateway` is off and nothing answers there |
 | 缓存 · 下载缓存 | Per kind: requests, hit rate, misses, stale answers, errors, bytes served from the cache and bytes downloaded; files and size on disk | `GET http://<metrics_bind>:3143/_stats` of the executor's download cache. 未启用 when nothing answers there |
 | 缓存 · 镜像 | 命中率, pulls, builds, failures and their time; trials 排队 / 准备中 / 已就绪等待 / 准备失败等待 | Docker's local image store is the image cache: a task's image is pulled or built only when it is missing. Read from the newest 2000 `<jobs>/<job>/.bench-lifecycle/<trial>.json` records on the machine: an image already present is a hit, one pulled or built a miss, and a pull or build that several trials waited on (`shared` on all but the trial that ran it) counts once. A trial counts only while its job's Harbor is alive (`<state_dir>/runs/<job>/harbor.pid` without `harbor.exit`; for the local executor, a job without a final result written to in the last day): 准备中 while its preparation is running, whether it still waits or already holds its slot (the first wave of a run); otherwise, while it waits for a slot, 已就绪等待 after a preparation that left every image in place, 准备失败等待 after one that did not, and 排队 before any. The local executor leaves out the jobs whose run spec (`<jobs>/.bench-runs/<job>.spec`) names an SSH executor: their records are copied into the workbench's jobs directory, but their images were pulled on that executor |
 

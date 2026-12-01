@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import shutil
@@ -9,6 +10,7 @@ import threading
 import subprocess
 import tempfile
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -55,7 +57,8 @@ class GatewayScriptTest(unittest.TestCase):
             again = gateway.Stats(Path(tmp) / gateway.STATS_FILE).snapshot()["domains"]
         self.assertEqual(again["files.pythonhosted.org"], {"requests": 3, "hits": 2, "misses": 1, "tunnels": 0,
                                                            "errors": 0, "bytes_cached": 1010, "bytes_fetched": 1000,
-                                                           "from_siblings": 0, "from_parent": 0, "for_peers": 0})
+                                                           "from_siblings": 0, "from_parent": 0, "from_local_caches": 0,
+                                                           "for_peers": 0})
         self.assertEqual((again["deb.debian.org"]["hits"], again["example.com"]["tunnels"], again["pypi.org"]["errors"]),
                          (1, 1, 1))
 
@@ -72,6 +75,112 @@ class GatewayScriptTest(unittest.TestCase):
             row = stats.snapshot()["domains"]["pypi.org"]
         self.assertEqual({k: row[k] for k in ("hits", "misses", "from_siblings", "from_parent", "for_peers")},
                          {"hits": 2, "misses": 4, "from_siblings": 1, "from_parent": 2, "for_peers": 2})
+
+    def test_only_immutable_mirror_files_are_routed_to_the_download_cache(self):
+        served = {"routes": {"pypi": {"upstream": "https://pypi.tuna.tsinghua.edu.cn", "immutable": "^packages/"},
+                             "github": {"upstream": "https://gh-proxy.com/https://github.com",
+                                        "immutable": "^[^/]+/[^/]+/releases/download/[^/]+/[^/]+$"},
+                             "old": {"upstream": "https://old.example"}}}
+        calls, now = [], [0.0]
+
+        def fetch():
+            calls.append(1)
+            if len(calls) == 3:
+                raise OSError("down")
+            return served
+        routes = gateway.DownloadRoutes("http://172.17.0.1:3143/", fetch=fetch, clock=lambda: now[0])
+        wheel = "https://pypi.tuna.tsinghua.edu.cn/packages/aa/bb/six-1.16.0-py2.py3-none-any.whl"
+        cached = "http://172.17.0.1:3143/pypi/packages/aa/bb/six-1.16.0-py2.py3-none-any.whl"
+        release = "https://gh-proxy.com/https://github.com/astral-sh/uv/releases/download/0.9.5/uv.tar.gz"
+        self.assertEqual(routes.rewrite(wheel), cached)
+        self.assertEqual(routes.rewrite(release), "http://172.17.0.1:3143/github/astral-sh/uv/releases/download/0.9.5/uv.tar.gz")
+        for untouched in ("https://pypi.tuna.tsinghua.edu.cn/simple/six/", "https://old.example/packages/x",
+                          "https://pypi.tuna.tsinghua.edu.cn.evil/packages/x", "https://gh-proxy.com/https://github.com/a/b"):
+            self.assertIsNone(routes.rewrite(untouched), untouched)
+        self.assertEqual(len(calls), 1)
+        now[0] = gateway.ROUTES_TTL
+        self.assertEqual(routes.rewrite(wheel), cached)
+        now[0] = 2 * gateway.ROUTES_TTL
+        self.assertIsNone(routes.rewrite(wheel))
+        self.assertEqual(len(calls), 3)
+
+    def test_the_download_cache_peer_relays_routed_files_and_declines_everything_else(self):
+        seen = []
+
+        class Cache(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                pass
+
+            def do_HEAD(self):
+                self.do_GET()
+
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Range")))
+                body = b"wheel-bytes" if self.command == "GET" else b""
+                self.send_response(206 if self.headers.get("Range") else 200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", "11")
+                self.send_header("X-Private", "no")
+                self.end_headers()
+                self.wfile.write(body)
+        cache = ThreadingHTTPServer(("127.0.0.1", 0), Cache)
+        threading.Thread(target=cache.serve_forever, daemon=True).start()
+        self.addCleanup(cache.server_close)
+        self.addCleanup(cache.shutdown)
+        base = f"http://127.0.0.1:{cache.server_address[1]}"
+        peer = ThreadingHTTPServer(("127.0.0.1", 0), gateway.DownloadCacheHandler)
+        peer.routes = gateway.DownloadRoutes(base, fetch=lambda: {"routes": {"pypi": {
+            "upstream": "https://pypi.tuna.tsinghua.edu.cn", "immutable": "^packages/"}}})
+        threading.Thread(target=peer.serve_forever, daemon=True).start()
+        self.addCleanup(peer.server_close)
+        self.addCleanup(peer.shutdown)
+
+        def ask(path, method="GET", **headers):
+            connection = http.client.HTTPConnection("127.0.0.1", peer.server_address[1], timeout=10)
+            connection.request(method, path, headers={"Host": "pypi.tuna.tsinghua.edu.cn", **headers})
+            response = connection.getresponse()
+            result = (response.status, response.read(), response.getheader("Content-Type"), response.getheader("X-Private"))
+            connection.close()
+            return result
+        self.assertEqual(ask("/packages/aa/six.whl"), (200, b"wheel-bytes", "application/octet-stream", None))
+        self.assertEqual(ask("/packages/aa/six.whl", Range="bytes=0-3")[0], 206)
+        self.assertEqual(ask("/packages/aa/six.whl", "HEAD")[:2], (200, b""))
+        self.assertEqual(ask("/simple/six/")[0], 503)
+        self.assertEqual(seen, [("/pypi/packages/aa/six.whl", None), ("/pypi/packages/aa/six.whl", "bytes=0-3"),
+                                ("/pypi/packages/aa/six.whl", None)])
+        cache.shutdown()
+        cache.server_close()
+        self.assertEqual(ask("/packages/aa/six.whl")[0], 503)
+
+    def test_existing_caches_are_reused_and_counted_as_local(self):
+        conf = gateway.squid_conf(Path("/s"), Path("/c"), 1024, 3128, 3130, siblings=["192.168.1.12"],
+                                  download_hosts=["pypi.tuna.tsinghua.edu.cn", "gh-proxy.com"], apt_cache="172.17.0.1:3142")
+        lines = conf.splitlines()
+        for line in ("acl download_hosts dstdomain pypi.tuna.tsinghua.edu.cn gh-proxy.com",
+                     "cache_peer 127.0.0.1 parent 3145 0 no-query no-digest connect-timeout=2 name=download_cache tls "
+                     "tls-cafile=/s/ca/ca.pem tls-domain=metacodes-gateway-peer",
+                     "cache_peer_access download_cache allow fetch download_hosts", "retry_on_error on",
+                     "cache_peer 172.17.0.1 parent 3142 0 no-query no-digest connect-timeout=2 connect-fail-limit=2 name=apt_cache",
+                     "cache_peer_access apt_cache allow fetch apt_hosts", "minimum_direct_rtt 0"):
+            self.assertIn(line, lines)
+        self.assertLess(lines.index("cache_peer_access download_cache deny all"),
+                        next(i for i, line in enumerate(lines) if line.startswith("cache_peer 192.168.1.12 ")))
+        self.assert_acls_defined_before_use(conf)
+        plain = gateway.squid_conf(Path("/s"), Path("/c"), 1024, 3128, 3130)
+        self.assertNotIn("retry_on_error", plain)
+        self.assertNotIn("minimum_direct_rtt", plain)
+        with tempfile.TemporaryDirectory() as tmp:
+            stats = gateway.Stats(Path(tmp) / gateway.STATS_FILE, local_hosts=["172.17.0.1"])
+            stats.local_hosts.add("127.0.0.1")
+            for line in ("1 GET pypi.tuna.tsinghua.edu.cn TCP_MISS/200 200 10 FIRSTUP_PARENT 3128 127.0.0.1",
+                         "1 GET deb.debian.org TCP_MISS/200 200 10 FIRSTUP_PARENT 3128 172.17.0.1",
+                         "1 GET deb.debian.org TCP_MISS/200 200 10 HIER_DIRECT 3128 151.101.0.1"):
+                stats.record(line)
+            rows = stats.snapshot()["domains"]
+        self.assertEqual((rows["pypi.tuna.tsinghua.edu.cn"]["from_local_caches"], rows["deb.debian.org"]["from_local_caches"],
+                          rows["deb.debian.org"]["from_parent"]), (1, 1, 0))
 
     def test_squid_decrypts_only_the_cached_domains_and_routes_signed_hosts_through_store_id(self):
         domains = gateway.unique_domains(["Mirrors.Example.com", "cdn-lfs.hf.co", "pypi.org"])
@@ -158,7 +267,8 @@ class GatewayScriptTest(unittest.TestCase):
             bundle.write_text("ROOTS\n")
             args = SimpleNamespace(state=tmp, cache=[], sibling=[], parent=("relay", "host:3129"),
                                    log_port=3130, stats_port=3144, port=3128, address=None, serve_peers=None,
-                                   conf_dir=tmp, cache_mb=1024)
+                                   conf_dir=tmp, cache_mb=1024, download_cache="http://127.0.0.1:3143", apt_cache=None,
+                                   download_host=["pypi.tuna.tsinghua.edu.cn"])
             server = Mock()
             with patch.object(gateway, "ensure_ca", return_value=CA), \
                     patch.object(gateway, "LogReceiver"), patch.object(gateway.threading, "Thread"), \
@@ -169,6 +279,7 @@ class GatewayScriptTest(unittest.TestCase):
                     gateway.run(args)
             self.assertEqual(server.peers["parent_domains"], ["pypi.org", ".hf.co"])
             self.assertEqual(server.peers["parent"], "relay")
+            self.assertEqual(server.peers["local_caches"], {"download": "http://127.0.0.1:3143", "apt": None})
 
     def test_a_peer_gateway_refuses_to_start_without_the_files_setup_writes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -481,6 +592,19 @@ class GatewayPeerSetupTest(unittest.TestCase):
         self.assertIn("申请本机的客户端证书", recorded)
         self.assertEqual(setup.gateway_peers(s)["digest"], plan["digest"])
 
+    def test_setup_hands_the_gateway_the_caches_already_on_the_executor(self):
+        s = self.setup_for(True)
+        s.executor = executors.parse({"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7", "gateway": True,
+                                      "download_cache": True, "container_mirrors": {
+                                          "apt": "http://mirrors.aliyun.com", "pypi": "https://pypi.tuna.tsinghua.edu.cn/simple"}})
+        plan = setup.gateway_peers(s)
+        self.assertEqual(plan["args"], ["--download-cache http://172.17.0.1:3143", "--download-host pypi.tuna.tsinghua.edu.cn",
+                                        "--apt-cache 172.17.0.1:3142"])
+        self.assertIn(["local", plan["args"]], plan["digest"])
+        s.executor = executors.parse({"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7", "gateway": True,
+                                      "container_mirrors": {"hf": "https://hf-mirror.com"}})
+        self.assertEqual(setup.gateway_peers(s)["args"], [])
+
     def test_an_origin_opens_its_serving_port_and_a_bad_parent_is_named(self):
         s = self.setup_for(True)
         s.executor = executors.parse({"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7",
@@ -495,6 +619,20 @@ class GatewayPeerSetupTest(unittest.TestCase):
         for listed in ("", "pypi.org\nnot a domain\n"):
             with self.subTest(listed=listed), self.assertRaisesRegex(setup.Failed, "读不到上级网关 relay-4090 缓存的域名"):
                 setup.gateway_peers(self.setup_for({"parent": "relay-4090"}, parent_domains=listed))
+
+    def test_the_monitor_names_a_gateway_that_does_not_reuse_the_configured_caches_yet(self):
+        relay = executors.parse({"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7", "gateway": True,
+                                 "download_cache": True, "container_mirrors": {
+                                     "apt": "http://mirrors.aliyun.com", "pypi": "https://pypi.tuna.tsinghua.edu.cn/simple"}})
+        running = {"answering": True, "cached_domains": relay.gateway_domains() + list(gateway.CACHED_DOMAINS),
+                   "peers": {"serve_port": None, "parent": None, "siblings": [],
+                             "local_caches": {"download": "http://172.17.0.1:3143", "apt": "172.17.0.1:3142"}}}
+        self.assertIsNone(monitor.pending_setup(relay, {"caches": {"gateway": running}}).get("gateway"))
+        running["peers"]["local_caches"] = {}
+        self.assertEqual(monitor.pending_setup(relay, {"caches": {"gateway": running}}).get("gateway"),
+                         "缓存网关复用本机下载缓存、apt 缓存的设置还不是当前配置")
+        stats = monitor_probe.gateway_stats({"domains": {}, "peers": {"local_caches": {"download": "x", "apt": 3, "y": "z"}}})
+        self.assertEqual(stats["peers"]["local_caches"], {"download": "x"})
 
     def test_the_monitor_names_a_peer_setup_that_is_behind_and_the_switch_keeps_the_peers(self):
         child = executors.parse({"name": "lan-b", "kind": "ssh", "host": "192.168.1.11",

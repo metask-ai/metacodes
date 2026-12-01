@@ -3214,6 +3214,8 @@ function peerText(peers, totals) {
   if (peers.parent) parts.push(`上级 ${peers.parent}（提供 ${int(totals.from_parent)} 次）`);
   if ((peers.siblings || []).length) parts.push(`兄弟 ${peers.siblings.join('、')}（提供 ${int(totals.from_siblings)} 次）`);
   if (peers.serve_port) parts.push(`在 ${peers.serve_port} 端口为其他网关提供 ${int(totals.for_peers)} 次`);
+  const local = Object.keys(peers.local_caches || {}).map((k) => ({ download: '下载缓存', apt: 'apt 缓存' })[k]).filter(Boolean);
+  if (local.length) parts.push(`复用本机${local.join('、')}（提供 ${int(totals.from_local_caches)} 次）`);
   return parts.join(' · ') || '独立运行（未命中直接回源）';
 }
 function cacheState(cache, setup) {
@@ -3425,9 +3427,9 @@ function cachesPanel(m) {
     h('dt', { text: '解密缓存' }), h('dd', { class: 'mono', text: (gateway.cached_domains || []).join(' ') || '—' }),
     h('dt', { text: '上下级' }), h('dd', { text: peerText(gateway.peers || {}, gatewayTotals) }),
     gateway.started_at ? h('dt', { text: '启动于' }) : null, gateway.started_at ? h('dd', { text: when(gateway.started_at) }) : null),
-    monitorTable([['域名'], ['请求', true], ['命中率', true], ['命中', true], ['未命中', true], ['兄弟提供', true], ['上级提供', true], ['透传', true], ['错误', true], ['缓存提供', true], ['回源下载', true]],
+    monitorTable([['域名'], ['请求', true], ['命中率', true], ['命中', true], ['未命中', true], ['本机缓存提供', true], ['兄弟提供', true], ['上级提供', true], ['透传', true], ['错误', true], ['缓存提供', true], ['回源下载', true]],
       domains.map(([domain, r]) => h('tr', {}, h('td', { class: 'mono', text: domain }), h('td', { class: 'num', text: int(r.requests) }), h('td', { class: 'num', text: r.hit_rate === null ? '—' : pct(r.hit_rate) }),
-        h('td', { class: 'num', text: int(r.hits) }), h('td', { class: 'num', text: int(r.misses) }), h('td', { class: 'num', text: int(r.from_siblings) }), h('td', { class: 'num', text: int(r.from_parent) }), h('td', { class: 'num', text: int(r.tunnels) }), h('td', { class: 'num', text: int(r.errors) }),
+        h('td', { class: 'num', text: int(r.hits) }), h('td', { class: 'num', text: int(r.misses) }), h('td', { class: 'num', text: int(r.from_local_caches) }), h('td', { class: 'num', text: int(r.from_siblings) }), h('td', { class: 'num', text: int(r.from_parent) }), h('td', { class: 'num', text: int(r.tunnels) }), h('td', { class: 'num', text: int(r.errors) }),
         h('td', { class: 'num', text: bytes(r.bytes_cached) }), h('td', { class: 'num', text: bytes(r.bytes_fetched) }))), '还没有请求')) : null;
   const prepared = (images.hits || 0) + (images.misses || 0) + (images.failed || 0);
   const imagesBody = images.error ? h('span', { class: 'probe bad', text: '读取失败：' + images.error }) : !images.trials ? h('span', { class: 'muted', text: '暂无数据（还没有评测记录题目的准备过程）' }) : h('dl', { class: 'kv' },
