@@ -61,7 +61,8 @@ CACHED_DOMAINS = (
     ".r2.cloudflarestorage.com",
     "ghcr.io", "pkg-containers.githubusercontent.com", ".quay.io", "registry.k8s.io", ".pkg.dev",
 )
-BLOB_HOSTS = re.compile(r"^(production\.cloud(flare|front)\.docker\.com|[a-z0-9.-]+\.r2\.cloudflarestorage\.com"
+BLOB_HOSTS = re.compile(r"^(production\.cloud(flare|front)\.docker\.com"
+                        r"|docker-images-prod\.6aa30f8b08e16409b46e0173d6de2f56\.r2\.cloudflarestorage\.com"
                         r"|pkg-containers\.githubusercontent\.com|cdn[0-9]*\.quay\.io)$")
 BLOB_DIGEST = re.compile(r"sha256[:/](?:[0-9a-f]{2}/)?([0-9a-f]{64})(?:/|$)")
 SIGNED_HOSTS = re.compile(r"^(release-assets\.githubusercontent\.com|objects\.githubusercontent\.com"

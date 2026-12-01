@@ -1362,7 +1362,9 @@ of it, by any image or (with peers) any machine, is a cache hit:
   `update-ca-certificates`), sets `proxies` in `/etc/docker/daemon.json`
   (`http-proxy` and `https-proxy` to `http://<metrics_bind>:3128`,
   `no-proxy` to loopback and `metrics_bind`; other keys are kept) and
-  restarts Docker. It needs root: with passwordless sudo it runs the command,
+  restarts Docker. It needs Docker Engine 23 or later (the first with
+  `proxies` in `daemon.json`) and stops with a message on an older one,
+  before writing anything. It needs root: with passwordless sudo it runs the command,
   otherwise it prints it, and it refuses while trial containers are running,
   since the restart would stop them. A configuration that already matches
   is left alone.
@@ -1371,9 +1373,13 @@ of it, by any image or (with peers) any machine, is a cache hit:
   `production.cloudflare.docker.com`, `*.r2.cloudflarestorage.com`), ghcr.io
   (`pkg-containers.githubusercontent.com`), quay.io, `registry.k8s.io` and
   `*.pkg.dev`. Registries answer a layer request with a redirect to a signed
-  CDN URL; the gateway keys what the CDN returns by the layer's sha256
-  digest, so the same layer is one cache entry whatever signature, CDN or
-  image it came with. Manifests and tokens are not cached beyond what their
+  CDN URL; the gateway keys what the registries' own CDNs return (Docker
+  Hub's CloudFront and Cloudflare hosts and its R2 account, ghcr's
+  `pkg-containers.githubusercontent.com`, quay's `cdn*.quay.io`) by the
+  layer's sha256 digest, so the same layer is one cache entry whatever
+  signature, CDN or image it came with. Any other host, another R2 account
+  included, keeps one entry per URL: only a registry vouches for the digest
+  in its paths. Manifests and tokens are not cached beyond what their
   headers allow.
 - While `gateway.docker` is on, the daemon has no other way to registries:
   if the gateway container is down, pulls fail until it is back (it runs

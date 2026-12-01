@@ -1677,6 +1677,7 @@ def check_peers(s: Setup, peers: Dict) -> None:
 
 
 GATEWAY_HOST_CA = "/usr/local/share/ca-certificates/metacodes-bench-gateway.crt"
+DOCKER_PROXIES_SINCE = 23
 
 
 def docker_gateway_proxies(executor) -> Dict[str, str]:
@@ -1698,6 +1699,11 @@ def step_docker_gateway(s: Setup):
         raise Failed(DAEMON_JSON + " 不是有效 JSON，请手动修复后重试") from None
     if not isinstance(current, dict):
         raise Failed(DAEMON_JSON + " 不是 JSON 对象，请手动修复后重试")
+    version = s.out("docker version --format " + shlex.quote("{{.Server.Version}}"))
+    major = re.match(r"^(\d+)\.", version)
+    if not s.dry_run and (major is None or int(major.group(1)) < DOCKER_PROXIES_SINCE):
+        raise Failed(f"Docker Engine {version or '版本未知'} 不支持 daemon.json 的 proxies（需要 {DOCKER_PROXIES_SINCE}.0 及以上）；"
+                     "先升级 Docker，再开启 gateway.docker")
     proxies = docker_gateway_proxies(s.executor)
     ca = (route or {}).get("ca", "")
     running = s.out("docker info --format " + shlex.quote("{{.HTTPProxy}} {{.HTTPSProxy}}"))

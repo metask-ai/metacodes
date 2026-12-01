@@ -39,6 +39,8 @@ class GatewayScriptTest(unittest.TestCase):
                     f"https://cdn01.quay.io/quayio-production-s3/sha256/ab/{digest}?signature=z"):
             self.assertEqual(gateway.store_id(url), key, url)
         for url in (f"https://registry-1.docker.io/v2/library/python/blobs/sha256:{digest}",
+                    f"https://someone.attacker-account.r2.cloudflarestorage.com/bucket/sha256/ab/{digest}/data?X-Amz-Signature=y",
+                    f"https://docker-images-prod.other.r2.cloudflarestorage.com/registry-v2/blobs/sha256/ab/{digest}/data",
                     "https://production.cloudfront.docker.com/registry-v2/docker/registry/v2/repositories/x",
                     f"https://pkg-containers.githubusercontent.com/ghcr1/blobs/sha256:{digest[:-2]}?sig=2"):
             self.assertIsNone(gateway.store_id(url), url)
@@ -696,7 +698,7 @@ class GatewayPeerSetupTest(unittest.TestCase):
 
 
 class DockerGatewaySetupTest(unittest.TestCase):
-    def setup_for(self, trials="", sudo=True, configured=False):
+    def setup_for(self, trials="", sudo=True, configured=False, engine="29.1.3"):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         config = Path(tmp.name) / "workbench.json"
@@ -721,6 +723,8 @@ class DockerGatewaySetupTest(unittest.TestCase):
                 out = f"{state['proxy']} {state['proxy']}".strip()
             elif "{{.HTTPSProxy}}" in command:
                 out = state["proxy"]
+            elif "{{.Server.Version}}" in command:
+                out = engine
             elif "command -v update-ca-certificates" in command:
                 out = "/usr/sbin/update-ca-certificates"
             elif "docker ps" in command:
@@ -757,6 +761,10 @@ class DockerGatewaySetupTest(unittest.TestCase):
             self.assertIn("systemctl restart docker", caught.exception.command)
         self.assertEqual(self.executed, [])
         self.assertEqual(setup.step_docker_gateway(self.setup_for(configured=True))[0], "ok")
+        for engine in ("20.10.24", ""):
+            with self.subTest(engine=engine), self.assertRaisesRegex(setup.Failed, "需要 23.0 及以上"):
+                setup.step_docker_gateway(self.setup_for(engine=engine))
+        self.assertEqual(self.executed, [])
         plain = self.setup_for()
         plain.executor = executors.parse({"name": "relay-4090", "kind": "ssh", "host": "203.0.113.7", "gateway": True})
         with self.assertRaises(setup.Skip):
