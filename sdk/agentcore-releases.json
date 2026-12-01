@@ -45,6 +45,15 @@
       "main_releases": [
         "0.14.0"
       ]
+    },
+    {
+      "version": "0.18.0",
+      "abi_version": 1,
+      "abi_revision": 29,
+      "input_digest": "85fb14a260e5e25b46b9f011519b1c29a3cd3d2d93b397647dd844bb41b677a7",
+      "main_releases": [
+        "0.15.0"
+      ]
     }
   ]
 }
