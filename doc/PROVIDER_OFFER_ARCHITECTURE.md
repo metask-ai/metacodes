@@ -563,6 +563,23 @@ global or once pick under a session one), and a key or a pool account a route
 was bound with stays. A transport's own refresh on a 401 `token_expired` is
 dropped when the route moved while it ran.
 
+A turn can wait between two requests for longer than a token lives (a
+permission prompt, a background job, a subagent), so the clients on a route
+bound with an OAuth token also ask before **every request**
+(`Client.pre_send_renewal`, `Session.replacementAccessToken`). Only the token
+the session holds is ever renewed: inside the refresh margin it is refreshed
+first through the same single flight; outside it the check costs one lock and
+no request; any other credential the client carries (a key, none, a token
+from an earlier generation) is left as it is. The renewal is armed only while
+the clients' route is bound with that provider's own token (the Metask
+sign-in, or a provider's `login --provider` sign-in) and disarmed when a
+commit moves them elsewhere, so the sign-in's token can never reach another
+route. A failed renewal sends the current token and leaves
+the gateway's answer to decide: the 401 `token_expired` replay remains the
+fallback for clock skew and for a token another process rotated. Gemini and
+Bedrock built-in profiles accept only keys; a custom provider that sends its
+OAuth sign-in over those wires is renewed at the turn boundary only.
+
 The module performs no I/O. The token exchange is a caller-supplied function, so
 every lifecycle test drives a fake exchange and none needs a network;
 `packages/ai/src/api/oauth_exchange.zig` is the production half, one small auditable

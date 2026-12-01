@@ -168,6 +168,21 @@ status, compatibility boundaries, and entry points are defined by
   Chat Completions clients both resent them. `http_connection.sendBodyComplete`
   now writes the body through a writer with its own buffer and takes it as
   `[]const u8`, so every request it sends can be sent again unchanged.
+- **An OAuth access token is renewed before the request that would carry it
+  past expiry, not only when a turn starts.** A turn can wait for a long time
+  between two requests (a permission prompt, a background job, a subagent):
+  on 2026-12-01 a Run lasted 90 minutes and its token expired between two
+  requests, so the gateway's `401 token_expired` and the refresh-and-replay
+  after it became the normal path. The Messages and Chat Completions clients
+  now ask the session's OAuth login before every request; a token within the
+  refresh margin (two minutes) is refreshed first, through the same single
+  flight. A fresh token costs no request. A failed renewal sends the current
+  token, and the `401 token_expired` replay stays as the fallback. This covers
+  the Metask sign-in and a provider's own sign-in (`login --provider`) on the
+  route the session is on; the latter had no in-turn refresh at all.
+
+- `/tools` respects the session's teams, TinyKG and preview switches.
+  Built-in tool advertisement, discovery and name resolution share one offer check.
 
 - **Cancelling a task no longer can kill the whole process with SIGIO on
   Linux.** `std.Io.Threaded` cancels a blocked task by sending SIGIO to its

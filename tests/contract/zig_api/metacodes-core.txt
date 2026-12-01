@@ -7673,6 +7673,10 @@ metacodes-core.client.RetryReporter.beforeAttemptFn: *const fn (state: *anyopaqu
 metacodes-core.client.RetryReporter.attempts_before: u32 = 0
 metacodes-core.client.RetryReporter.failed: fn failed(self: RetryReporter, attempt: u32, max: u32, delay_ms: u64) bool
 metacodes-core.client.RetryReporter.beforeAttempt: fn beforeAttempt(self: RetryReporter, attempt: u32, max: u32) bool
+metacodes-core.client.PreSendRenewFn: const = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, current_access_token: []const u8) anyerror!?[]u8
+metacodes-core.client.PreSendRenewal: struct
+metacodes-core.client.PreSendRenewal.ctx: *anyopaque
+metacodes-core.client.PreSendRenewal.run: PreSendRenewFn
 metacodes-core.client.cancelled: fn cancelled(abort: ?*const AbortSignal) bool
 metacodes-core.client.interruptibleSleepMs: fn interruptibleSleepMs(total_ms: u64, abort: ?*const AbortSignal) bool
 metacodes-core.client.Client: struct
@@ -7703,8 +7707,10 @@ metacodes-core.client.Client.server_request_id: [256]u8 = undefined
 metacodes-core.client.Client.server_request_id_len: usize = 0
 metacodes-core.client.Client.refresh_ctx: ?*anyopaque = null
 metacodes-core.client.Client.refresh_fn: ?RefreshFn = null
+metacodes-core.client.Client.pre_send_renewal: ?PreSendRenewal = null
 metacodes-core.client.Client.refresh_token_owned: ?[]u8 = null
 metacodes-core.client.Client.refresh_token_history: std.ArrayList([]u8) = .empty
+metacodes-core.client.Client.refreshed_token_mutex: sync.Mutex = .{}
 metacodes-core.client.Client.last_retry_attempt: u32 = 0
 metacodes-core.client.Client.init: fn init(allocator: std.mem.Allocator, io: std.Io, api_key: []const u8, model: []const u8) Client
 metacodes-core.client.Client.initWithBaseUrl: fn initWithBaseUrl( allocator: std.mem.Allocator, io: std.Io, api_key: []const u8, model: []const u8, base_url_override: ?[]const u8, ) Client
@@ -8440,8 +8446,10 @@ metacodes-core.api_openai.OpenAIClient.last_request_id: log.RequestId = .{ .byte
 metacodes-core.api_openai.OpenAIClient.last_http_status: u16 = 0
 metacodes-core.api_openai.OpenAIClient.refresh_ctx: ?*anyopaque = null
 metacodes-core.api_openai.OpenAIClient.refresh_fn: ?RefreshFn = null
+metacodes-core.api_openai.OpenAIClient.pre_send_renewal: ?client_mod.PreSendRenewal = null
 metacodes-core.api_openai.OpenAIClient.refresh_token_owned: ?[]u8 = null
 metacodes-core.api_openai.OpenAIClient.refresh_token_history: std.ArrayList([]u8) = .empty
+metacodes-core.api_openai.OpenAIClient.refreshed_token_mutex: sync.Mutex = .{}
 metacodes-core.api_openai.OpenAIClient.last_retry_attempt: u32 = 0
 metacodes-core.api_openai.OpenAIClient.last_context_window_numbers: error_class.ContextWindowNumbers = .{}
 metacodes-core.api_openai.OpenAIClient.init: fn init(allocator: std.mem.Allocator, io: std.Io, api_key: []const u8, model: []const u8, base_url: ?[]const u8) OpenAIClient

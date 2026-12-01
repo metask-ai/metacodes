@@ -438,6 +438,55 @@ pub const App = struct {
         oauth: bool,
     };
 
+    const OAuthRenewalRoute = struct {
+        provider: provider_ids_mod.Slug,
+        exchange: union(enum) {
+            metask,
+            form: struct {
+                token_url: []const u8,
+                declared_client_id: ?[]const u8,
+            },
+        },
+
+        const metask: OAuthRenewalRoute = .{ .provider = provider_ids_mod.Slug.lit("metask"), .exchange = .metask };
+
+        fn createForm(
+            allocator: std.mem.Allocator,
+            provider_id: provider_ids_mod.Slug,
+            token_url: []const u8,
+            declared_client_id: ?[]const u8,
+        ) error{OutOfMemory}!*OAuthRenewalRoute {
+            const owned_url = try allocator.dupe(u8, token_url);
+            errdefer allocator.free(owned_url);
+            const owned_client = if (declared_client_id) |id| try allocator.dupe(u8, id) else null;
+            errdefer if (owned_client) |id| allocator.free(id);
+            const route = try allocator.create(OAuthRenewalRoute);
+            route.* = .{ .provider = provider_id, .exchange = .{ .form = .{ .token_url = owned_url, .declared_client_id = owned_client } } };
+            return route;
+        }
+
+        fn destroy(route: *OAuthRenewalRoute, allocator: std.mem.Allocator) void {
+            switch (route.exchange) {
+                .metask => {},
+                .form => |endpoint| {
+                    allocator.free(endpoint.token_url);
+                    if (endpoint.declared_client_id) |id| allocator.free(id);
+                },
+            }
+            allocator.destroy(route);
+        }
+
+        fn renews(route: *const OAuthRenewalRoute, provider_id: provider_ids_mod.Slug, token_url: []const u8, declared_client_id: ?[]const u8) bool {
+            if (!route.provider.eql(provider_id)) return false;
+            return switch (route.exchange) {
+                .metask => false,
+                .form => |endpoint| std.mem.eql(u8, endpoint.token_url, token_url) and
+                    std.mem.eql(u8, endpoint.declared_client_id orelse "", declared_client_id orelse "") and
+                    (endpoint.declared_client_id == null) == (declared_client_id == null),
+            };
+        }
+    };
+
     allocator: std.mem.Allocator,
     config: types.Config,
     /// Owned `<$HOME>/.metacodes` when the host passed no `config.state_root`
@@ -532,6 +581,8 @@ pub const App = struct {
     /// within one call.
     oauth_session: ?provider_oauth_mod.Session = null,
     oauth_session_provider: ?provider_ids_mod.Slug = null,
+    oauth_renewal_route: std.atomic.Value(?*const OAuthRenewalRoute) = .init(null),
+    retained_renewal_routes: std.ArrayList(*OAuthRenewalRoute) = .empty,
     /// The route the live clients were last bound to (`bindCommittedSelection`),
     /// or null before the first bind, when it is the one the session started
     /// on (`liveRoute`). The kernel's effective selection can name another: a
@@ -1402,10 +1453,75 @@ pub const App = struct {
         return session.refreshIfStale(@import("metacodes-internal").util.time.nowUnix(), exchange.exchange(), stale_access_token);
     }
 
+    fn renewRouteTokenBeforeSend(ctx: *anyopaque, allocator: std.mem.Allocator, current_access_token: []const u8) anyerror!?[]u8 {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        const route = app.oauth_renewal_route.load(.acquire) orelse return null;
+        const owner = app.oauth_session_provider orelse return null;
+        if (!owner.eql(route.provider)) return null;
+        const session = if (app.oauth_session) |*loaded| loaded else return null;
+        const now = @import("metacodes-internal").util.time.nowUnix();
+        const io = app.api_client.http_client.io;
+        const replacement = switch (route.exchange) {
+            .metask => blk: {
+                var site_buf: [1024]u8 = undefined;
+                var exchange = oauth_exchange_mod.MetaskHttpExchange{
+                    .allocator = app.allocator,
+                    .io = io,
+                    .token_url = try metask_oauth_mod.tokenUrl(metask_oauth_mod.siteUrl(), &site_buf),
+                };
+                break :blk try session.replacementAccessToken(now, exchange.exchange(), current_access_token);
+            },
+            .form => |endpoint| blk: {
+                var exchange = oauth_exchange_mod.HttpExchange{
+                    .allocator = app.allocator,
+                    .io = io,
+                    .endpoint = .{ .token_url = endpoint.token_url, .client_id = session.clientIdFor(endpoint.declared_client_id) },
+                };
+                break :blk try session.replacementAccessToken(now, exchange.exchange(), current_access_token);
+            },
+        } orelse return null;
+        defer provider_oauth_mod.secureFree(app.allocator, replacement);
+        return try allocator.dupe(u8, replacement);
+    }
+
+    fn armTokenRenewal(app: *App, route: ?*const OAuthRenewalRoute) void {
+        app.oauth_renewal_route.store(route, .release);
+        const renewal: ?client_mod.PreSendRenewal = if (route != null)
+            .{ .ctx = @ptrCast(app), .run = renewRouteTokenBeforeSend }
+        else
+            null;
+        app.api_client.pre_send_renewal = renewal;
+        if (app.openai_client) |*client| client.pre_send_renewal = renewal;
+    }
+
+    fn armProviderTokenRenewal(app: *App, built: *const provider_profile_mod.ProviderProfile) void {
+        if (built.id.eqlText("metask")) return;
+        const token_url = built.oauth_token_url orelse return;
+        if (app.oauth_renewal_route.load(.acquire)) |armed| {
+            if (armed.renews(built.id, token_url, built.oauth_client_id)) return;
+        }
+        for (app.retained_renewal_routes.items) |retained| {
+            if (!retained.renews(built.id, token_url, built.oauth_client_id)) continue;
+            app.armTokenRenewal(retained);
+            return;
+        }
+        const route = OAuthRenewalRoute.createForm(app.allocator, built.id, token_url, built.oauth_client_id) catch |err| {
+            @import("metacodes-internal").util.log.warn("provider", "'{s}' tokens are renewed only at turn boundaries ({s})", .{ built.id.slice(), @errorName(err) });
+            return;
+        };
+        app.retained_renewal_routes.append(app.allocator, route) catch |err| {
+            route.destroy(app.allocator);
+            @import("metacodes-internal").util.log.warn("provider", "'{s}' tokens are renewed only at turn boundaries ({s})", .{ built.id.slice(), @errorName(err) });
+            return;
+        };
+        app.armTokenRenewal(route);
+    }
+
     /// Install `refreshMetaskToken` on the clients that can run the Metask
     /// sign-in's route (as `initWithOptions` does when it starts on one), or
     /// take it off them.
     fn armMetaskRefresh(app: *App, armed: bool) void {
+        app.armTokenRenewal(if (armed) &OAuthRenewalRoute.metask else null);
         if (armed) {
             app.api_client.setRefreshCallback(@ptrCast(app), refreshMetaskToken);
             if (app.openai_client) |*client| client.setRefreshCallback(@ptrCast(app), refreshMetaskToken);
@@ -2016,9 +2132,7 @@ pub const App = struct {
         previous_catalog.deinit();
         if (previous_route) |*route| route.deinit(app.allocator);
         if (previous_key) |key| app.retireApiKey(key);
-        // A gateway 401 refreshes through the session, as after a start on it.
-        app.api_client.setRefreshCallback(@ptrCast(app), refreshMetaskToken);
-        if (app.openai_client) |*client| client.setRefreshCallback(@ptrCast(app), refreshMetaskToken);
+        app.armMetaskRefresh(true);
         // The session has no account key list (`/models` keys are napi's).
         app.resetApiKeyCatalog(.off);
         app.models_picker_key_index = null;
@@ -2614,6 +2728,8 @@ pub const App = struct {
         };
         app.model_picker.deinit();
         if (app.oauth_session) |*session| session.deinit();
+        for (app.retained_renewal_routes.items) |route| route.destroy(app.allocator);
+        app.retained_renewal_routes.deinit(app.allocator);
         if (app.provider_host) |host| host.destroy();
         app.route_strings.deinit();
         if (app.selected_api_key_owned) |k| {
@@ -3913,7 +4029,8 @@ pub const App = struct {
             app.allocator.free(value);
         };
         var committed_provider: ?provider_ids_mod.Slug = null;
-        if (resolvedProfileFor(host, selection)) |built| {
+        const committed_profile = resolvedProfileFor(host, selection);
+        if (committed_profile) |built| {
             committed_provider = built.id;
             oauth_kind = oauthKindOf(built);
             oauth_token = app.oauthAccessToken(built, now) catch |err| blk: {
@@ -4099,6 +4216,9 @@ pub const App = struct {
             .provider = binding.provider_id,
             .channel = binding.channel_id,
             .oauth = if (oauth_token) |token| std.mem.eql(u8, binding.secret, token) else false,
+        };
+        if (app.live_route.?.oauth) if (committed_profile) |built| {
+            if (built.id.eql(binding.provider_id)) app.armProviderTokenRenewal(built);
         };
         // The `/models` key list is the Metask account's: off the Metask route
         // it is dropped, and the menu loads it again once the session is back.
@@ -4793,6 +4913,7 @@ pub const App = struct {
             std.crypto.secureZero(u8, token);
             app.allocator.free(token);
         }
+        app.armProviderTokenRenewal(built);
 
         if (app.route_strings.secret) |current| {
             if (std.mem.eql(u8, current, token)) {

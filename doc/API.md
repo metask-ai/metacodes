@@ -196,8 +196,11 @@ token. Metask rotates refresh tokens; persistence happens before the new access
 token is used, and an `invalid_grant` is actionable as “log in again”. The
 gateway origin comes from `gateway_url` or `METASK_GATEWAY_URL` (an origin, not
 `/v1/messages`) and exposes both `/v1/messages` (Anthropic SSE) and
-`/v1/chat/completions` (OpenAI SSE). On a pre-stream `401` whose JSON error code
-is `token_expired`, the identical serialized request is replayed once. Invalid
+`/v1/chat/completions` (OpenAI SSE). Before each request, an access token
+within two minutes of its expiry is refreshed first; a fresh one costs no
+request, and a failed refresh sends the current token. On a pre-stream `401`
+whose JSON error code is `token_expired`, the identical serialized request is
+replayed once. Invalid
 tokens, invalid API keys, balance errors, and model-not-found responses are not
 refresh-retried.
 

@@ -248,7 +248,9 @@ Set `METASK_SITE_URL` for a local control plane (`http://localhost:3000`);
 `METASK_GATEWAY_URL` overrides the gateway origin for local development.
 `METACODES_OAUTH_DIR` changes the OAuth store.
 
-Gateway requests use both Anthropic Messages and OpenAI Chat routes. A request
+Gateway requests use both Anthropic Messages and OpenAI Chat routes. A sign-in
+token within two minutes of its expiry is refreshed before the request that
+would carry it, however long the turn has run. A request
 that receives `401` with `code=token_expired` is refreshed once and replayed;
 `invalid_token`, `invalid_api_key`, and balance errors are never refresh-looped.
 Each request is recorded after completion in
