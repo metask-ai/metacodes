@@ -109,8 +109,8 @@ const session = runtime.session('…', {
 ## Where the native pieces come from
 
 `prebuilds/<platform>-<arch>/` holds the addon and, in a packaged build, the
-AgentCore library and ripgrep, which the `Grep` and `Glob` tools use when none
-is on `PATH` or in `RG_BIN`. The library is otherwise looked up through the
+AgentCore library and ripgrep, which the `Grep` and `Glob` tools use even when
+another is on `PATH`, unless `RG_BIN` names a different one. The library is otherwise looked up through the
 `library` option, `METACODES_AGENTCORE_LIB`, `METACODES_AGENTCORE_SDK/lib`,
 and the SDK of a metacodes install under `~/.local/opt/metacodes`.
 

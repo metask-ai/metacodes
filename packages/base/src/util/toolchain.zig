@@ -1,7 +1,7 @@
 //! 外部工具链路径解析。
 //!
 //! 目前职责：找可用的 ripgrep 二进制（rg / rg.exe）与相邻 Lean kernel。
-//! 开发布局查找顺序：RG_BIN、PATH、可执行文件同目录、AgentCore 动态库旁、固定 fallback。
+//! 开发布局查找顺序：RG_BIN、AgentCore 动态库旁、PATH、可执行文件同目录、固定 fallback。
 //! 发布布局查找顺序：RG_BIN、可执行文件同目录、AgentCore 动态库旁、PATH；不查询固定 fallback。
 //! 动态库旁 = `<库目录>/rg`(SDK 包)或 `<库目录>/../bin/rg`(AgentCore bundle)。
 //!
@@ -115,7 +115,7 @@ pub const RipgrepSource = enum { env, path, adjacent, fallback };
 const Step = enum { env, path, adjacent, library, fallbacks };
 fn resolutionOrder(layout: Layout) []const Step {
     return switch (layout) {
-        .development => &[_]Step{ .env, .path, .adjacent, .library, .fallbacks },
+        .development => &[_]Step{ .env, .library, .path, .adjacent, .fallbacks },
         .release => &[_]Step{ .env, .adjacent, .library, .path },
     };
 }
@@ -173,7 +173,7 @@ fn resolve() ?RipgrepResolution {
 
 test "resolution order follows layout" {
     try std.testing.expectEqualSlices(Step, &[_]Step{ .env, .adjacent, .library, .path }, resolutionOrder(.release));
-    try std.testing.expectEqualSlices(Step, &[_]Step{ .env, .path, .adjacent, .library, .fallbacks }, resolutionOrder(.development));
+    try std.testing.expectEqualSlices(Step, &[_]Step{ .env, .library, .path, .adjacent, .fallbacks }, resolutionOrder(.development));
 }
 
 var exe_dir_buf: [std.fs.max_path_bytes]u8 = undefined;

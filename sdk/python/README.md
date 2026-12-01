@@ -136,8 +136,8 @@ session = runtime.session("…", on_ui_request=approve, allow=["Read"], deny=["B
 ## Where the native library comes from
 
 Platform wheels carry `libmetask_agentcore` and ripgrep inside the package;
-the `Grep` and `Glob` tools use that ripgrep when none is on `PATH` or in
-`RG_BIN`.
+the `Grep` and `Glob` tools use that ripgrep, even when another is on `PATH`,
+unless `RG_BIN` names a different one.
 Otherwise the package looks, in order, at `Runtime(library=...)`,
 `METACODES_AGENTCORE_LIB`, `METACODES_AGENTCORE_SDK/lib`, and the SDK of a
 metacodes install under `~/.local/opt/metacodes` (`scripts/install.sh`
