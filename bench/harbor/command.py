@@ -78,11 +78,14 @@ ADVANCED_FEATURES = {
 
 HARNESSES = {
     "claude-code": {"label": "Claude Code", "agent": "bench.harbor.harnesses:ClaudeCodeHarness",
-                    "protocol": "anthropic_messages", "api_suffix": ""},
+                    "protocol": "anthropic_messages", "api_suffix": "",
+                    "npm_packages": ("@anthropic-ai/claude-code",)},
     "codex": {"label": "Codex CLI", "agent": "bench.harbor.harnesses:CodexHarness",
-              "protocol": "openai_responses", "api_suffix": "/v1"},
+              "protocol": "openai_responses", "api_suffix": "/v1",
+              "npm_packages": ("@openai/codex",)},
     "pi": {"label": "Pi", "agent": "bench.harbor.harnesses:PiHarness",
-           "protocol": "openai_chat", "api_suffix": "/v1"},
+           "protocol": "openai_chat", "api_suffix": "/v1",
+           "npm_packages": ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent")},
 }
 HARNESS_VERSION = re.compile(r"^[0-9][0-9A-Za-z.+-]{0,63}$")
 
