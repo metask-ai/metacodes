@@ -845,20 +845,24 @@ class ProfileManager:
 
     def fill(self, records: List[Dict[str, Any]], runs: Dict[str, Dict[str, Any]], launch: bool) -> List[Dict[str, Any]]:
         setting = self.concurrency()
-        running = [(record, item) for record in records for item in record["items"] if item["status"] == "running"]
-        adjustable = [(record, item) for record, item in running
-                      if adjustable_run(item, runs.get(item.get("run"))) and known_suite(item["suite"])]
-        adjusted = {id(item) for _, item in adjustable}
-        held = sum(item.get("concurrency") or 1 for _, item in running if id(item) not in adjusted)
-        room = setting.limit - held - len(adjustable)
-        waiting = interleave([[(record, item) for item in sorted((i for i in record["items"] if i["status"] == "pending"),
-                                                                 key=lambda i: i.get("queued_at") or "")]
-                              for record in records if not record.get("cancel_requested")])
-        admitted = waiting[:max(0, room)]
-        room -= len(admitted)
-        shares = spread(room, [share_cap(item, setting.limit) for _, item in adjustable + admitted])
+        skipped: set = set()
+        stalled = set() if launch else {record["id"] for record in records
+                                        if any(i["status"] == "pending" and i.get("waiting") for i in record["items"])}
+        while True:
+            adjust, start = self.allocate(records, runs, setting.limit, skipped, stalled)
+            if not launch:
+                break
+            blocked = next(((record, item) for (record, item), share in start
+                            if self.launch_item(record, item, share, setting.auto) != "running"), None)
+            if blocked is None:
+                break
+            record, item = blocked
+            skipped.add(id(item))
+            if item["status"] == "pending":
+                stalled.add(record["id"])
+            runs = {r["name"]: r for r in self.runs.runs()}
         warnings = []
-        for (record, item), share in zip(adjustable, shares):
+        for (record, item), share in adjust:
             wanted = live_concurrency.Setting(share, dataset_auto(item["suite"], setting.auto))
             name = item["run"]
             if live_concurrency.read_setting(self.runs.records / (name + ".concurrency"), None) != wanted \
@@ -868,12 +872,24 @@ class ProfileManager:
                     item.update(concurrency=wanted.limit, auto_concurrency=wanted.auto)
                 except (ValueError, OSError) as exc:
                     warnings.append({"run": name, "warning": f"并发数已保存，当前运行调整失败：{exc}"})
-        stalled = set()
-        for (record, item), share in zip(admitted if launch else [], shares[len(adjustable):]):
-            if record["id"] not in stalled and \
-                    self.launch_item(record, item, share, setting.auto) == "waiting":
-                stalled.add(record["id"])
         return warnings
+
+    @staticmethod
+    def allocate(records, runs, limit, skipped, stalled):
+        running = [(record, item) for record in records for item in record["items"] if item["status"] == "running"]
+        adjustable = [(record, item) for record, item in running
+                      if adjustable_run(item, runs.get(item.get("run"))) and known_suite(item["suite"])]
+        adjusted = {id(item) for _, item in adjustable}
+        held = sum(item.get("concurrency") or 1 for _, item in running if id(item) not in adjusted)
+        room = limit - held - len(adjustable)
+        waiting = interleave([[(record, item) for item in sorted((i for i in record["items"]
+                                                                  if i["status"] == "pending" and id(i) not in skipped),
+                                                                 key=lambda i: i.get("queued_at") or "")]
+                              for record in records if not record.get("cancel_requested") and record["id"] not in stalled])
+        admitted = waiting[:max(0, room)]
+        room -= len(admitted)
+        shares = spread(room, [share_cap(item, limit) for _, item in adjustable + admitted])
+        return list(zip(adjustable, shares)), list(zip(admitted, shares[len(adjustable):]))
 
     def launch_item(self, record: Dict[str, Any], item: Dict[str, Any], concurrency: int, auto: bool) -> str:
         try:

@@ -704,6 +704,42 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual([self.wait_profile(pid)['items'][0]['status'] for pid in (first, second)],
                          ['finished', 'finished'])
 
+    def test_a_profile_whose_executor_does_not_answer_leaves_its_share_to_the_running_ones(self):
+        self.manager.profiles.stop()
+        self.manager.profiles._thread.join()
+        self.client.request('api/concurrency', {'concurrency': 4})
+        first = self.client.request('api/profiles/run', self.request(
+            attempts=5, items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}]))['id']
+        launch = self.manager.launch
+
+        def unreachable(request, **kwargs):
+            if kwargs.get('profile') == second:
+                raise ExecutorUnreachable('ssh: connect to host 10.0.0.1 port 22: Connection timed out')
+            return launch(request, **kwargs)
+
+        with patch.dict(os.environ, {'FAKE_BENCH_RELEASE_FILE': str(self.root / 'hold')}):
+            self.manager.profiles.advance()
+            running = self.manager.profiles.get(first)['items'][0]
+            limit_file = self.manager.records / (running['run'] + '.concurrency')
+            second = self.client.request('api/profiles/run', self.request(attempts=5, name='另一个',
+                                                                          features=['execute_code']))['id']
+            with patch.object(self.manager, 'launch', side_effect=unreachable):
+                for _ in range(3):
+                    self.manager.profiles.advance()
+                    self.assertEqual((self.manager.profiles.get(first)['items'][0]['concurrency'],
+                                      limit_file.read_text()), (4, '4'))
+                self.client.request('api/concurrency', {'concurrency': 4})
+                self.assertEqual(limit_file.read_text(), '4')
+            waiting = self.manager.profiles.get(second)['items']
+            self.assertEqual([i['status'] for i in waiting], ['pending', 'pending'])
+            self.assertIn('Connection timed out', waiting[0]['waiting']['reason'])
+            self.manager.profiles.advance()
+            self.assertEqual([i['status'] for i in self.manager.profiles.get(second)['items']], ['running', 'running'])
+            self.assertEqual(limit_file.read_text(), '2')
+        (self.root / 'hold').touch()
+        for pid in (first, second):
+            self.wait_profile(pid)
+
     def test_lowering_concurrency_first_leaves_runs_that_cannot_change_what_they_hold(self):
         self.manager.profiles.stop()
         self.manager.profiles._thread.join()
@@ -810,12 +846,15 @@ class ProfileTest(unittest.TestCase):
                          {'concurrency': 3, 'auto_concurrency': False})
         self.assertEqual(self.client.request('api/profile?id=' + created['id'])['concurrency_setting']['concurrency'], 3)
         self.assertEqual(profiles.ProfileManager(self.manager).concurrency(), live_concurrency.Setting(3, False))
+        self.manager.profiles.stop()
+        self.manager.profiles._thread.join()
         self.client.request('api/profiles/run', {**one, 'profile': created['id'], 'name': None})
         self.client.request('api/profile/item', {'id': created['id'], 'index': 0, 'action': 'run'})
+        with patch.object(self.manager, 'launch', wraps=self.manager.launch) as launch:
+            self.manager.profiles.advance()
+        self.assertEqual([call.args[0]['concurrency'] for call in launch.call_args_list], [2, 1])
         self.wait_profile(created['id'])
-        view = self.client.request('api/profile?id=' + created['id'])
-        self.assertEqual([i['concurrency'] for i in view['items']], [2, 1])
-        self.assertNotIn('concurrency', view)
+        self.assertNotIn('concurrency', self.client.request('api/profile?id=' + created['id']))
 
     def test_queueing_from_the_new_run_page_uses_the_saved_concurrency(self):
         one = self.request(attempts=5, items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}])
