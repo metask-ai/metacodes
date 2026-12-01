@@ -620,7 +620,7 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(self.manager.profiles.invalid_tasks('job-a'), ['fix-git'])
         self.assertEqual(self.manager.profiles.invalid_tasks('missing'), [])
 
-    def test_datasets_run_side_by_side_within_the_profiles_concurrency(self):
+    def test_datasets_share_the_workbench_concurrency_in_turn(self):
         with patch.dict(os.environ, {'FAKE_BENCH_DELAY': '10'}):
             created = self.client.request('api/profiles/run', self.request(attempts=5))
             deadline = time.monotonic() + 10
@@ -631,41 +631,42 @@ class ProfileTest(unittest.TestCase):
             self.assertEqual([(i['status'], i['concurrency']) for i in items], [('running', 5), ('running', 5)])
             files = [self.manager.records / (i['run'] + '.concurrency') for i in items]
             with self.assertRaisesRegex(ValueError, '正整数'):
-                self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 0})
+                self.client.request('api/concurrency', {'concurrency': 0})
 
-            self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 7})
+            self.client.request('api/concurrency', {'concurrency': 7})
             record = self.client.request('api/profile?id=' + created['id'])
-            self.assertEqual([i['concurrency'] for i in record['items']], [5, 2])
-            self.assertEqual([f.read_text() for f in files], ['5', '2'])
+            self.assertEqual([i['concurrency'] for i in record['items']], [4, 3])
+            self.assertEqual([f.read_text() for f in files], ['4', '3'])
 
             with patch.object(self.manager, 'set_concurrency', side_effect=OSError('写入失败')):
-                failed = self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 4})
+                failed = self.client.request('api/concurrency', {'concurrency': 4})
                 record = self.client.request('api/profile?id=' + created['id'])
-                self.assertEqual((record['concurrency'], [i['concurrency'] for i in record['items']]), (4, [5, 2]))
+                self.assertEqual((record['concurrency_setting']['concurrency'], [i['concurrency'] for i in record['items']]),
+                                 (4, [4, 3]))
             self.assertIn('写入失败', failed['warning'])
             self.manager.profiles.advance()
-            self.assertEqual([f.read_text() for f in files], ['3', '1'])
+            self.assertEqual([f.read_text() for f in files], ['2', '2'])
 
-            changed = self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 3})
-            self.assertEqual(changed, {'id': created['id'], 'concurrency': 3, 'auto_concurrency': False})
+            changed = self.client.request('api/concurrency', {'concurrency': 3})
+            self.assertEqual(changed, {'concurrency': 3, 'auto_concurrency': False})
             self.assertEqual([f.read_text() for f in files], ['2', '1'])
             record = self.client.request('api/profile?id=' + created['id'])
             self.assertEqual([i['concurrency'] for i in record['items']], [2, 1])
             with self.assertRaisesRegex(ValueError, 'true 或 false'):
-                self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 4, 'auto': 'yes'})
-            self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 4, 'auto': True})
-            self.assertEqual([f.read_text() for f in files], ['auto 3', 'auto 1'])
+                self.client.request('api/concurrency', {'concurrency': 4, 'auto': 'yes'})
+            self.client.request('api/concurrency', {'concurrency': 4, 'auto': True})
+            self.assertEqual([f.read_text() for f in files], ['auto 2', 'auto 2'])
             run = items[0]['run']
-            live_concurrency.live_path(files[0]).write_text(json.dumps({'limit': 2, 'ceiling': 3}))
+            live_concurrency.live_path(files[0]).write_text(json.dumps({'limit': 1, 'ceiling': 2}))
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and not next(r for r in self.manager.runs()
                                                            if r['name'] == run).get('live_concurrency'):
                 time.sleep(.1)
             shown = next(r for r in self.manager.runs() if r['name'] == run)
             self.assertEqual((shown['concurrency'], shown['auto_concurrency'], shown['live_concurrency']),
-                             (3, True, {'limit': 2, 'ceiling': 3}))
-            self.assertTrue(self.client.request('api/profile?id=' + created['id'])['auto_concurrency'])
-            self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 2})
+                             (2, True, {'limit': 1, 'ceiling': 2}))
+            self.assertTrue(self.client.request('api/profile?id=' + created['id'])['concurrency_setting']['auto_concurrency'])
+            self.client.request('api/concurrency', {'concurrency': 2})
             self.assertEqual([f.read_text() for f in files], ['1', '1'])
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and not (self.manager.jobs_dir / run / 'harbor-env.json').exists():
@@ -679,6 +680,65 @@ class ProfileTest(unittest.TestCase):
             self.client.request('api/profile/cancel', {'id': created['id']})
             record = self.wait_profile(created['id'])
         self.assertEqual([i['status'] for i in record['items']], ['cancelled', 'cancelled'])
+
+    def test_profiles_run_together_within_the_workbench_concurrency(self):
+        self.manager.profiles.stop()
+        self.manager.profiles._thread.join()
+        one = [{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}]
+        self.client.request('api/concurrency', {'concurrency': 4})
+        first = self.client.request('api/profiles/run', self.request(attempts=5, items=one))['id']
+        with patch.dict(os.environ, {'FAKE_BENCH_RELEASE_FILE': str(self.root / 'hold')}):
+            self.manager.profiles.advance()
+            self.assertEqual(self.manager.profiles.get(first)['items'][0]['concurrency'], 4)
+            second = self.client.request('api/profiles/run', self.request(attempts=5, items=one, name='另一个',
+                                                                          features=['execute_code']))['id']
+            self.assertNotEqual(first, second)
+            self.manager.profiles.advance()
+        items = [self.manager.profiles.get(pid)['items'][0] for pid in (first, second)]
+        self.assertEqual([(i['status'], i['concurrency']) for i in items], [('running', 2), ('running', 2)])
+        self.assertEqual((self.manager.records / (items[0]['run'] + '.concurrency')).read_text(), '2')
+        with self.assertRaisesRegex(ValueError, '队列正在运行|已有评测正在运行'):
+            self.client.request('api/runs', {'model': 'tokenjoy/test-model', 'tasks': ['fix-git'], 'attempts': 1,
+                                             'concurrency': 1, 'features': []})
+        (self.root / 'hold').touch()
+        self.assertEqual([self.wait_profile(pid)['items'][0]['status'] for pid in (first, second)],
+                         ['finished', 'finished'])
+
+    def test_a_profile_whose_executor_does_not_answer_leaves_its_share_to_the_running_ones(self):
+        self.manager.profiles.stop()
+        self.manager.profiles._thread.join()
+        self.client.request('api/concurrency', {'concurrency': 4})
+        first = self.client.request('api/profiles/run', self.request(
+            attempts=5, items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}]))['id']
+        launch = self.manager.launch
+
+        def unreachable(request, **kwargs):
+            if kwargs.get('profile') == second:
+                raise ExecutorUnreachable('ssh: connect to host 10.0.0.1 port 22: Connection timed out')
+            return launch(request, **kwargs)
+
+        with patch.dict(os.environ, {'FAKE_BENCH_RELEASE_FILE': str(self.root / 'hold')}):
+            self.manager.profiles.advance()
+            running = self.manager.profiles.get(first)['items'][0]
+            limit_file = self.manager.records / (running['run'] + '.concurrency')
+            second = self.client.request('api/profiles/run', self.request(attempts=5, name='另一个',
+                                                                          features=['execute_code']))['id']
+            with patch.object(self.manager, 'launch', side_effect=unreachable):
+                for _ in range(3):
+                    self.manager.profiles.advance()
+                    self.assertEqual((self.manager.profiles.get(first)['items'][0]['concurrency'],
+                                      limit_file.read_text()), (4, '4'))
+                self.client.request('api/concurrency', {'concurrency': 4})
+                self.assertEqual(limit_file.read_text(), '4')
+            waiting = self.manager.profiles.get(second)['items']
+            self.assertEqual([i['status'] for i in waiting], ['pending', 'pending'])
+            self.assertIn('Connection timed out', waiting[0]['waiting']['reason'])
+            self.manager.profiles.advance()
+            self.assertEqual([i['status'] for i in self.manager.profiles.get(second)['items']], ['running', 'running'])
+            self.assertEqual(limit_file.read_text(), '2')
+        (self.root / 'hold').touch()
+        for pid in (first, second):
+            self.wait_profile(pid)
 
     def test_lowering_concurrency_first_leaves_runs_that_cannot_change_what_they_hold(self):
         self.manager.profiles.stop()
@@ -697,7 +757,7 @@ class ProfileTest(unittest.TestCase):
         self.manager.profiles.save(record)
         live_concurrency.write(self.manager.records / 'bench-first.concurrency', 5)
         try:
-            changed = self.client.request('api/profile/concurrency', {'id': profile, 'concurrency': 7})
+            changed = self.client.request('api/concurrency', {'concurrency': 7})
             self.assertIn('WorkBuddy 保持并发 5', changed['warning'])
             items = self.manager.profiles.get(profile)['items']
             self.assertEqual([i['concurrency'] for i in items], [2, 5])
@@ -706,7 +766,7 @@ class ProfileTest(unittest.TestCase):
             record = self.manager.profiles.get(profile)
             record['items'][1]['run'] = 'bench-stopping'
             self.manager.profiles.save(record)
-            self.client.request('api/profile/concurrency', {'id': profile, 'concurrency': 6})
+            self.client.request('api/concurrency', {'concurrency': 6})
             self.assertEqual([i['concurrency'] for i in self.manager.profiles.get(profile)['items']], [1, 5])
             self.assertEqual((self.manager.records / 'bench-first.concurrency').read_text(), '1')
         finally:
@@ -730,13 +790,13 @@ class ProfileTest(unittest.TestCase):
         record = self.manager.profiles.get(profile)
         record['items'][1]['suite'] = 'removed-suite'
         self.manager.profiles.save(record)
-        changed = self.client.request('api/profile/concurrency', {'id': profile, 'concurrency': 3})
-        self.assertEqual(changed, {'id': profile, 'concurrency': 3, 'auto_concurrency': False})
+        changed = self.client.request('api/concurrency', {'concurrency': 3})
+        self.assertEqual(changed, {'concurrency': 3, 'auto_concurrency': False})
         self.manager.profiles.advance()
         (self.root / 'hold').touch()
         self.assertEqual([i['status'] for i in self.wait_profile(profile)['items']], ['failed', 'finished'])
 
-    def test_a_single_launch_keeps_its_own_concurrency_until_the_profile_value_is_set(self):
+    def test_a_single_launch_keeps_its_own_concurrency_until_the_workbench_value_is_set(self):
         with patch.dict(os.environ, {'FAKE_BENCH_DELAY': '10'}):
             run = self.client.request('api/runs', {'model': 'tokenjoy/test-model', 'tasks': ['fix-git'], 'attempts': 5,
                                                    'concurrency': 1, 'features': []})
@@ -744,7 +804,7 @@ class ProfileTest(unittest.TestCase):
             for _ in range(3):
                 self.manager.profiles.advance()
             self.assertEqual(limit_file.read_text(), '1')
-            self.client.request('api/profile/concurrency', {'id': run['profile'], 'concurrency': 3})
+            self.client.request('api/concurrency', {'concurrency': 3})
             self.assertEqual(limit_file.read_text(), '3')
             self.manager.profiles.advance()
             self.assertEqual(limit_file.read_text(), '3')
@@ -757,12 +817,12 @@ class ProfileTest(unittest.TestCase):
         created = self.client.request('api/profiles/run', self.request(attempts=5))
         self.client.request('api/profiles/run', self.request(attempts=5, profile=created['id'], name=None,
                                                              items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}]))
-        self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 8})
+        self.client.request('api/concurrency', {'concurrency': 2})
         with patch.dict(os.environ, {'FAKE_BENCH_RELEASE_FILE': str(self.root / 'hold-first')}):
             self.manager.profiles.advance()
         items = self.manager.profiles.get(created['id'])['items']
         self.assertEqual([(i['status'], i.get('concurrency')) for i in items],
-                         [('running', 5), ('running', 3), ('pending', None)])
+                         [('running', 1), ('running', 1), ('pending', None)])
         (self.root / 'hold-first').touch()
         started = {i['run'] for i in items if i['run']}
         deadline = time.monotonic() + 30
@@ -772,33 +832,34 @@ class ProfileTest(unittest.TestCase):
         runs = {r['name']: r for r in self.manager.runs()}
         self.assertEqual([i['status'] for i in record['items']], ['finished'] * 3)
         self.assertLess(runs[record['items'][1]['run']]['created_at'], runs[record['items'][2]['run']]['created_at'])
-        self.assertEqual(record['items'][2]['concurrency'], 5)
+        self.assertEqual(record['items'][2]['concurrency'], 2)
 
-    def test_concurrency_is_the_profiles_and_set_only_on_it(self):
-        with self.assertRaisesRegex(ValueError, '并发数在评测配置页面设置'):
+    def test_concurrency_is_one_workbench_setting(self):
+        with self.assertRaisesRegex(ValueError, '并发数是工作台的全局设置'):
             self.client.request('api/profiles/run', self.request(concurrency=4))
         one = self.request(attempts=5, items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}])
         created = self.wait_profile(self.client.request('api/profiles/run', one)['id'])
-        self.assertEqual((created['concurrency'], created['items'][0]['concurrency']), (profiles.DEFAULT_CONCURRENCY, 5))
-        self.assertEqual(self.client.request('api/workbench')['defaults']['concurrency'], profiles.DEFAULT_CONCURRENCY)
-        # An idle profile takes a new value; every dataset queued after runs at it.
-        self.assertEqual(self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 3}),
-                         {'id': created['id'], 'concurrency': 3, 'auto_concurrency': False})
-        self.assertEqual(self.client.request('api/profile?id=' + created['id'])['concurrency'], 3)
+        self.assertEqual(created['items'][0]['concurrency'], 5)
+        self.assertEqual(self.client.request('api/jobs')['concurrency_setting'],
+                         {'concurrency': profiles.DEFAULT_CONCURRENCY, 'auto_concurrency': False})
+        self.assertEqual(self.client.request('api/concurrency', {'concurrency': 3}),
+                         {'concurrency': 3, 'auto_concurrency': False})
+        self.assertEqual(self.client.request('api/profile?id=' + created['id'])['concurrency_setting']['concurrency'], 3)
+        self.assertEqual(profiles.ProfileManager(self.manager).concurrency(), live_concurrency.Setting(3, False))
+        self.manager.profiles.stop()
+        self.manager.profiles._thread.join()
         self.client.request('api/profiles/run', {**one, 'profile': created['id'], 'name': None})
         self.client.request('api/profile/item', {'id': created['id'], 'index': 0, 'action': 'run'})
-        record = self.wait_profile(created['id'])
-        self.assertEqual([i['concurrency'] for i in self.client.request('api/profile?id=' + created['id'])['items']],
-                         [3, 3])
-        # A profile saved before it had one keeps its latest dataset's.
-        legacy = {k: v for k, v in record.items() if k != 'concurrency'}
-        self.assertEqual(profiles.profile_concurrency(legacy), 3)
-        self.assertEqual(profiles.profile_concurrency({'items': []}), profiles.DEFAULT_CONCURRENCY)
+        with patch.object(self.manager, 'launch', wraps=self.manager.launch) as launch:
+            self.manager.profiles.advance()
+        self.assertEqual([call.args[0]['concurrency'] for call in launch.call_args_list], [2, 1])
+        self.wait_profile(created['id'])
+        self.assertNotIn('concurrency', self.client.request('api/profile?id=' + created['id']))
 
-    def test_queueing_from_the_new_run_page_uses_the_saved_profiles_concurrency(self):
+    def test_queueing_from_the_new_run_page_uses_the_saved_concurrency(self):
         one = self.request(attempts=5, items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}])
         created = self.wait_profile(self.client.request('api/profiles/run', one)['id'])
-        self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 3})
+        self.client.request('api/concurrency', {'concurrency': 3})
         self.assertEqual(self.client.request('api/profiles/run', one)['id'], created['id'])
         record = self.wait_profile(created['id'])
         runs = {r['name']: r for r in self.manager.runs()}
@@ -807,7 +868,7 @@ class ProfileTest(unittest.TestCase):
     def test_a_dataset_launched_with_auto_concurrency_starts_harbor_in_auto_mode(self):
         one = self.request(attempts=5, items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}])
         created = self.wait_profile(self.client.request('api/profiles/run', one)['id'])
-        self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 4, 'auto': True})
+        self.client.request('api/concurrency', {'concurrency': 4, 'auto': True})
         self.client.request('api/profiles/run', one)
         record = self.wait_profile(created['id'])
         runs = {r['name']: r for r in self.manager.runs()}
@@ -817,17 +878,16 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual((self.manager.records / (last + '.concurrency')).read_text(), 'auto 4')
         self.assertFalse(runs[record['items'][0]['run']]['auto_concurrency'])
 
-    def test_auto_concurrency_is_resolved_per_dataset_in_the_api_and_launch(self):
+    def test_auto_concurrency_is_resolved_per_dataset_at_launch(self):
         self.manager.profiles.stop()
         self.manager.profiles._thread.join()
         created = self.client.request('api/profiles/run', self.request())
         record = self.manager.profiles.get(created['id'])
         record['items'][1].update(suites.label('workbuddy-code'))
         self.manager.profiles.save(record)
-        self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 6, 'auto': True})
+        self.client.request('api/concurrency', {'concurrency': 6, 'auto': True})
         view = self.client.request('api/profile?id=' + created['id'])
-        self.assertEqual([item['auto_concurrency'] for item in view['items']], [True, False])
-        self.assertTrue(view['auto_concurrency'])
+        self.assertTrue(view['concurrency_setting']['auto_concurrency'])
         catalog = self.manager.catalog()
         for suite in catalog['suites']:
             for executor in suite['executors'].values():
@@ -835,11 +895,10 @@ class ProfileTest(unittest.TestCase):
         with patch.object(self.manager, 'catalog', return_value=catalog), \
                 patch.object(self.manager, 'node_tasks', return_value=['fix-git']), \
                 patch.object(suites, 'validate_tasks', return_value=['fix-git']):
-            for item in view['items']:
-                launched = self.manager.launch({'suite': item['suite'], 'model': 'tokenjoy/test-model',
-                                                'tasks': ['fix-git'], 'concurrency': 6, 'auto_concurrency': True},
-                                               dry_run=True)
-                self.assertEqual(launched['auto_concurrency'], item['auto_concurrency'])
+            launched = [self.manager.launch({'suite': item['suite'], 'model': 'tokenjoy/test-model',
+                                             'tasks': ['fix-git'], 'concurrency': 6, 'auto_concurrency': True},
+                                            dry_run=True)['auto_concurrency'] for item in view['items']]
+        self.assertEqual(launched, [True, False])
         stored = self.manager.profiles.get(created['id'])
         self.assertTrue(all('auto_concurrency' not in item and 'auto_concurrency' not in item['request']
                             for item in stored['items']))
@@ -856,13 +915,13 @@ class ProfileTest(unittest.TestCase):
         path = self.manager.records / (name + '.json')
         atomic_json(path, receipt)
         try:
-            changed = self.client.request('api/profile/concurrency', {'id': profile, 'concurrency': 4})
+            changed = self.client.request('api/concurrency', {'concurrency': 4})
             self.assertEqual(changed['run'], name)
             self.assertIn('WorkBuddy 保持并发 10', changed['warning'])
-            self.assertEqual(self.manager.profiles.get(profile)['concurrency'], 4)
+            self.assertEqual(self.manager.profiles.concurrency().limit, 4)
             self.assertFalse(path.with_suffix('.concurrency').exists())
             view = self.client.request('api/profile?id=' + profile)
-            self.assertEqual([i['concurrency'] for i in view['items']], [10, 1])
+            self.assertEqual([i.get('concurrency') for i in view['items']], [10, None])
             self.manager.profiles.advance()
             self.assertEqual(self.manager.profiles.get(profile)['items'][1]['status'], 'pending')
         finally:
@@ -885,26 +944,23 @@ class ProfileTest(unittest.TestCase):
             self.assertNotIn('concurrency', item['request'])
             item['concurrency'] = item['request']['concurrency'] = 2
             self.manager.profiles.save(record)
-            self.client.request('api/profile/concurrency', {'id': profile, 'concurrency': 8})
+            self.client.request('api/concurrency', {'concurrency': 8})
             view = self.client.request('api/profile?id=' + profile)
-            self.assertEqual((view['concurrency'], view['items'][0]['concurrency']), (8, 3))
+            self.assertNotIn('concurrency', view['items'][0])
             with patch.object(self.manager, 'launch', wraps=self.manager.launch) as launch:
                 self.manager.profiles.advance()
             self.assertEqual(launch.call_args.args[0]['concurrency'], 3)
             record = self.wait_profile(profile)
             self.assertEqual(record['items'][0]['concurrency'], 3)
 
-    def test_a_profile_saved_without_concurrency_keeps_it_when_a_cli_run_appends(self):
+    def test_a_cli_run_appends_to_its_profile_at_its_own_concurrency(self):
         one = self.request(items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}])
         created = self.wait_profile(self.client.request('api/profiles/run', one)['id'])
-        legacy = {k: v for k, v in self.manager.profiles.get(created['id']).items() if k != 'concurrency'}
-        legacy['items'][-1]['concurrency'] = 7
-        self.manager.profiles.save(legacy)
         run = self.client.request('api/runs', {'model': 'tokenjoy/test-model', 'tasks': ['fix-git'], 'attempts': 1,
                                                'concurrency': 1, 'features': created['features']})
         self.assertEqual((run['profile'], run['concurrency']), (created['id'], 1))
         record = self.wait_profile(created['id'])
-        self.assertEqual((profiles.profile_concurrency(record), record['items'][-1]['concurrency']), (7, 1))
+        self.assertEqual(record['items'][-1]['concurrency'], 1)
 
     def test_deleting_a_profile_removes_its_runs_results_and_rows(self):
         one = self.request(items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}])
@@ -1422,7 +1478,7 @@ class ProfileTest(unittest.TestCase):
         pid = first['id']
         group = first['items'][0]['submission']
         self.assertEqual([i['submission'] for i in first['items']], [group, group])
-        self.client.request('api/profile/concurrency', {'id': pid, 'concurrency': 1})
+        self.client.request('api/concurrency', {'concurrency': 1})
         self.client.request('api/profiles/run', self.request(profile=pid))
         with patch.dict(os.environ, {'FAKE_BENCH_RELEASE_FILE': str(self.root / 'hold-first')}):
             self.manager.profiles.advance()
@@ -1447,7 +1503,7 @@ class ProfileTest(unittest.TestCase):
         self.manager.profiles.stop()
         self.manager.profiles._thread.join()
         created = self.client.request('api/profiles/run', self.request())
-        self.client.request('api/profile/concurrency', {'id': created['id'], 'concurrency': 1})
+        self.client.request('api/concurrency', {'concurrency': 1})
         args = {'id': created['id'], 'index': 0}
         self.client.request('api/profile/item', {**args, 'action': 'cancel'})
         self.client.request('api/profile/item', {**args, 'action': 'run'})
@@ -1483,14 +1539,12 @@ class ProfileTest(unittest.TestCase):
         record['items'][0].update(status='interrupted', run=run_a, error='执行进程已停止更新，请检查运行日志',
                                   queued_at='2026-01-01T00:00:00Z', concurrency=7,
                                   started_at='2026-11-16T00:00:00Z', finished_at='2026-11-16T00:01:00Z')
-        record.pop('concurrency')
         self.manager.profiles.save(record)
 
         resumed = self.client.request('api/profile/item', {'id': pid, 'index': 0, 'action': 'resume'})
         self.assertEqual(len(resumed['items']), 1)
         item = resumed['items'][0]
         self.assertGreater(item['queued_at'], record['items'][0]['queued_at'])
-        self.assertEqual(resumed['concurrency'], 7)
         self.assertEqual((item['status'], item['run'], item['resumed_runs'], item['resume_tasks_count']),
                          ('pending', None, [run_a], 1))
         self.assertEqual(item['tasks'], ['fix-git', 'cancel-async-tasks'])
@@ -1689,24 +1743,6 @@ class ProfileTest(unittest.TestCase):
         card = next(p for p in scoped['profiles'] if p['id'] == pid)
         self.assertEqual((card['summary']['counts']['pass'], card['summary']['counts']['invalid']), (1, 0))
 
-    def test_delete_last_submission_preserves_legacy_profile_concurrency(self):
-        self.manager.profiles.stop()
-        self.manager.profiles._thread.join()
-        created = self.client.request('api/profiles/run', self.request())
-        pid = created['id']
-        command = {'id': pid, 'submission': created['items'][0]['submission']}
-        self.client.request('api/profile/submission', {**command, 'action': 'cancel'})
-        record = self.manager.profiles.get(pid)
-        del record['concurrency']
-        record['items'][-1]['concurrency'] = 1
-        self.manager.profiles.save(record)
-        self.client.request('api/profile/submission', {**command, 'action': 'delete'})
-        reloaded = self.client.request('api/profile?id=' + pid)
-        self.assertEqual(reloaded['items'], [])
-        self.assertEqual(reloaded['concurrency'], 1)
-        queued = self.client.request('api/profiles/run', self.request(profile=pid))
-        self.assertEqual([item['concurrency'] for item in queued['items']], [1, 1])
-
     def test_delete_submission_preserves_other_item_handles(self):
         self.manager.profiles.stop()
         self.manager.profiles._thread.join()
@@ -1814,7 +1850,6 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(merged['items'][1]['model'], 'tokenjoy/test-model')
         other = manager.get(profiles.profile_id(created['metacodes']['digest'], ['execute_code']))
         self.assertEqual((other['name'], other['batches']), ('batch-3 名称', ['batch-3', 'batch-4']))
-        self.assertEqual(profiles.profile_concurrency(other), 2)
         self.assertEqual(profiles.runs_of(merged, self.manager.runs()), sorted([old_run, 'launch-failed']))
         again = profiles.ProfileManager(self.manager)
         self.assertEqual(len(again.get(created['id'])['items']), 3)

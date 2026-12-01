@@ -347,7 +347,7 @@ function runAgain(b, onlyInvalid) {
   const model = runModel(b);
   const lastOfModel = [...b.items].reverse().find((i) => i.model === model) || last;
   state.runDraft = { profile: b.id, from: profileName(b), label: versionLabel(b), fixedHarness: Boolean(b.harness), features: b.features || [],
-    models: [model], attempts: lastOfModel.attempts, concurrency: b.concurrency };
+    models: [model], attempts: lastOfModel.attempts };
   state.executor = lastOfModel.executor;
   const wanted = new Map();
   const add = (suite, task) => { if (!wanted.has(suite)) wanted.set(suite, []); if (!wanted.get(suite).includes(task)) wanted.get(suite).push(task); };
@@ -680,7 +680,7 @@ async function renderOverview() {
   navCurrent('overview');
   $('#title').textContent = 'Profiles';
   crumbs([]);
-  const { profiles, jobs, runs, can_run: canRun, pricing } = await api(withPrice('/api/jobs'));
+  const { profiles, jobs, runs, can_run: canRun, pricing, concurrency_setting: concurrencySetting } = await api(withPrice('/api/jobs'));
   state.live = profiles.some(profileActive) || jobs.some((j) => j.running) || runs.some((r) => ['queued', 'starting', 'running', 'cancelling'].includes(r.status));
   $('#create-run').hidden = !canRun;
   const knownIds = new Set(profiles.map((p) => p.id));
@@ -726,6 +726,8 @@ async function renderOverview() {
       [['recent', '排序：最近运行'], ['rate', '排序：首轮满分率'], ['cost', '排序：每题成本']].map(([val, label]) =>
         h('option', { value: val, selected: state.overviewSort === val, text: label })));
     const indexBar = profiles.length ? h('div', { class: 'index-bar' }, filterChips, h('div', { class: 'index-controls' }, search, sortSelect)) : null;
+    const concurrencyBar = concurrencySetting ? h('div', { class: 'concurrency-bar' }, h('span', { class: 'muted', text: '全局并发数' }),
+      concurrencyControl(concurrencySetting, canRun, redraw)) : null;
     const dock = chosen.length >= 2 ? multiProfileCompareDock(chosen, redraw) : null;
     const grid = h('section', { class: 'card-grid' });
     function drawCards() {
@@ -788,7 +790,7 @@ async function renderOverview() {
       }));
     }
     drawCards();
-    return [indexBar, dock, grid, legacy];
+    return [concurrencyBar, indexBar, dock, grid, legacy];
   });
 }
 
@@ -956,7 +958,7 @@ async function renderProfile(id) {
         h('span', { class: 'muted', style: 'font-size:12px', text: [
           pendingItems ? `队列剩余 ${pendingItems} 项` : `共 ${groups.length} 个作业`,
           authCount ? `已设 ${authCount} 项权威` : null,
-          concurrencyText(b.concurrency, b.auto_concurrency),
+          b.concurrency_setting ? '全局' + concurrencyText(b.concurrency_setting.concurrency, b.concurrency_setting.auto_concurrency) : null,
           `自动重跑：${b.auto_rerun_invalid ? '开' : '关'}`,
         ].filter(Boolean).join(' · ') })),
       h('div', { class: 'row-actions', style: 'flex-wrap:wrap' },
@@ -986,10 +988,10 @@ async function renderProfile(id) {
           state.editing = true; nameRow.hidden = true; renameForm.hidden = false; nameInput.focus(); nameInput.select();
         } }, '重命名') : null);
       const m = b.metacodes || {};
-      const infoPanel = panel('Profile 设置与冻结信息', concurrencyText(b.concurrency, b.auto_concurrency), h('div', { class: 'panel-body' },
+      const infoPanel = panel('Profile 设置与冻结信息', null, h('div', { class: 'panel-body' },
         h('dl', { class: 'kv' },
           h('dt', { text: '名称' }), h('dd', {}, nameRow, renameForm),
-          h('dt', { text: '并发数' }), h('dd', {}, concurrencyControl(b, redraw)),
+          h('dt', { text: '全局并发数' }), h('dd', {}, concurrencyControl(b.concurrency_setting, b.can_run, redraw)),
           h('dt', { text: '自动重跑' }), h('dd', {}, autoRerunControl(b)),
           h('dt', { text: '编号' }), h('dd', { class: 'mono', text: b.id }),
           ...(b.harness ? [
@@ -1212,22 +1214,17 @@ function concurrencyText(value, auto, live) {
   return live?.limit != null ? `并发 自动 ${live.limit}（上限 ${value ?? '—'}${load}）` : `并发 自动（上限 ${value ?? '—'}）`;
 }
 
-// The profile's concurrency, the only place it is set: the trials of all
-// its running datasets together stay within it; datasets start in queue
-// order while it has room, each capped by its suite's limit and its trials.
-function concurrencyControl(b, onChange = render) {
-  if (!b.can_run) return h('span', { class: 'mono', text: concurrencyText(b.concurrency, b.auto_concurrency) });
-  const input = h('input', { type: 'number', inputmode: 'numeric', min: 1, step: 1, required: true, value: b.concurrency ?? '',
-    'aria-label': '并发数', onfocus: () => { state.editing = true; },
-    onblur: () => { if (input.value === String(b.concurrency ?? '')) state.editing = false; } });
-  const auto = h('input', { type: 'checkbox', checked: !!b.auto_concurrency, 'aria-label': '按负载自动调整并发',
+function concurrencyControl(setting, canRun, onChange = render) {
+  if (!setting) return h('span', { class: 'mono', text: '并发 —' });
+  if (!canRun) return h('span', { class: 'mono', text: concurrencyText(setting.concurrency, setting.auto_concurrency) });
+  const input = h('input', { type: 'number', inputmode: 'numeric', min: 1, step: 1, required: true, value: setting.concurrency,
+    style: 'min-width:0;width:90px', 'aria-label': '全局并发数', onfocus: () => { state.editing = true; },
+    onblur: () => { if (input.value === String(setting.concurrency)) state.editing = false; } });
+  const auto = h('input', { type: 'checkbox', checked: !!setting.auto_concurrency, 'aria-label': '按负载自动调整并发',
     onfocus: () => { state.editing = true; } });
   const result = state.concurrencyResult;
-  const warning = result?.id === b.id && result.concurrency === b.concurrency &&
-    b.items.some((item) => item.run === result.run && item.status === 'running') && result.warning;
-  const hint = profileActive(b)
-    ? '这是所有评测集同时运行的 trial 总数，按排队顺序分给各评测集。正在运行的 WorkBuddy 保持原并发，其他评测集会立即调整，已开始的 trial 会继续跑完。'
-    : '这是所有评测集同时运行的 trial 总数：评测集按排队顺序同时启动，直到用满这个数';
+  const warning = result?.concurrency === setting.concurrency && result.warning;
+  const hint = '所有 Profile 同时运行的 trial 总数：运行中和等待的评测集轮流各分到 1 个，余下的平均分给它们';
   const autoHint = '勾选后这个数是上限：执行机器 CPU 或内存超过 80% 时少开 trial，空闲时逐步加到上限（WorkBuddy 不支持）';
   const feedback = h('span', { class: 'muted', role: 'status', text: warning || hint });
   const form = h('form', { class: 'rename' }, input,
@@ -1238,7 +1235,7 @@ function concurrencyControl(b, onChange = render) {
     event.preventDefault();
     feedback.textContent = '正在应用…';
     try {
-      state.concurrencyResult = await api('/api/profile/concurrency', { id: b.id, concurrency: Number(input.value), auto: auto.checked });
+      state.concurrencyResult = await api('/api/concurrency', { concurrency: Number(input.value), auto: auto.checked });
       state.editing = false;
       render();
     } catch (error) { feedback.textContent = error.message; }
@@ -1523,9 +1520,8 @@ function runForm(c, refreshForm, dialog, close) {
     return h('label', { class: 'task-option' }, check, h('span', { text: m.label }));
   });
   const model = h('div', { class: 'task-options', role: 'group', 'aria-label': '模型' }, modelChecks);
-  const runDefaults = c.defaults || { attempts: 4, concurrency: 10 };
-  const concurrencyNote = fixed ? `并发数 ${draft.concurrency ?? '—'}，在Profile页面修改`
-    : `并发数按Profile设置（新配置默认 ${runDefaults.concurrency}），开始评测后可在Profile页面修改`;
+  const runDefaults = c.defaults || { attempts: 4 };
+  const concurrencyNote = '并发数是所有 Profile 共用的全局设置，在 Profiles 页面修改';
   const attempts = h('input', { name: 'attempts', type: 'number', inputmode: 'numeric', 'aria-label': '每题次数', value: draft.attempts ?? runDefaults.attempts, min: 1, max: 5, step: 1, required: true,
     oninput: () => { draft.attempts = attempts.value; } });
   const featureBoxes = (c.features || []).map((f) => ({ id: f.id, group: f.group,

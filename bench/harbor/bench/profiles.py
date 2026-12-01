@@ -10,10 +10,10 @@ configured bundle (`bench setup` overlays a checkout in place) or switching
 before each launch the copy is checked against its digest.
 
 Runs are queued on a profile as often as wanted; each queued dataset becomes
-an ordinary workbench run (a Harbor job) whose record names the profile, and
-the queued datasets start in order, side by side while the profile's
-concurrency, shared by its running datasets, has room. A rerun of a task replaces its
-earlier result in the profile's view. The durable state is
+an ordinary workbench run (a Harbor job) whose record names the profile.
+Every active profile runs at once: the workbench's one concurrency setting
+(`<jobs>/.bench-concurrency`) is shared by the running datasets of all of
+them. A rerun of a task replaces its earlier result in the profile's view. The durable state is
 `<jobs>/.bench-profiles/<id>.json`, rewritten atomically; the scheduler
 thread only advances what that file says, so a restarted service resumes the
 queue where it stopped. The store ingests the records (`profiles` table).
@@ -23,6 +23,7 @@ the profiles of their bundle and features once, when the manager starts.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import re
 import shutil
@@ -49,6 +50,7 @@ LEGACY_BATCHES_DIR = ".bench-batches"
 ITEM_DONE = ("finished", "failed", "cancelled", "interrupted", "skipped")
 FINAL_RELEASE = re.compile(r"^v?\d+\.\d+\.\d+$")
 DEV_NAME = re.compile(r"^metacodes-dev-([0-9a-f]{7,40}|worktree)-")
+CONCURRENCY_FILE = ".bench-concurrency"
 
 
 # ------------------------------------------------------------------ versions
@@ -292,9 +294,8 @@ def default_name(record: Dict[str, Any]) -> str:
 
 
 class ProfileManager:
-    """Durable profiles over a RunManager; one profile's queue advances at a
-    time, the one whose oldest waiting dataset was queued first, and its
-    datasets run together within the profile's concurrency."""
+    """Durable profiles over a RunManager; every active profile's datasets
+    run together within the workbench's concurrency."""
 
     # How long a dataset waits for an SSH executor that does not answer.
     UNREACHABLE_WAIT = 1800
@@ -302,6 +303,7 @@ class ProfileManager:
     def __init__(self, runs):
         self.runs = runs
         self.dir = runs.jobs_dir / PROFILES_DIR
+        self.concurrency_path = runs.jobs_dir / CONCURRENCY_FILE
         self.lock = threading.Lock()
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -342,7 +344,7 @@ class ProfileManager:
         return restore_submissions(value) if isinstance(value, dict) and value.get("id") == profile else None
 
     def active_id(self) -> Optional[str]:
-        """The profile that owns the executor now (reads files only, no lock:
+        """An active profile, the one queued first (reads files only, no lock:
         RunManager.launch calls this under its own lock)."""
         active = [r for r in self.records() if r.get("status") in PROFILE_ACTIVE]
         return min(active, key=queued_since)["id"] if active else None
@@ -352,13 +354,12 @@ class ProfileManager:
     def queue(self, request: Any) -> Dict[str, Any]:
         """Queue datasets on a profile: an existing one (`profile`), or the
         one of a listed bundle and `features`, created when first used.
-        Each dataset is queued once per model (`model`, or several `models`),
-        at the profile's concurrency (set_concurrency changes it)."""
+        Each dataset is queued once per model (`model`, or several `models`)."""
         allowed = {"profile", "name", "model", "models", "executor", "attempts", "bundle", "items",
                    "features", "max_tokens", "harness"}
         if not isinstance(request, dict) or set(request) - allowed:
             raise ValueError("只接受 profile、name、model、models、executor、attempts、bundle、items、features、"
-                             "max_tokens、harness（并发数在评测配置页面设置）")
+                             "max_tokens、harness（并发数是工作台的全局设置）")
         models = checked_models(request)
         items = checked_items(request)
         name = checked_name(request.get("name"))
@@ -421,12 +422,15 @@ class ProfileManager:
             if owner:
                 raise ValueError("评测配置 " + owner + " 的队列正在运行，请等它结束或先停止")
             record = self._append(target, None, [planned])
-            self._step(record, immediate_concurrency=request.get("concurrency", 1))
             item = record["items"][-1]
+            self.launch_item(record, item, request.get("concurrency", 1), self.concurrency().auto)
+            if item["status"] == "running":
+                item["pinned_concurrency"] = True
             if item["status"] == "pending":  # `bench run` does not wait for an executor
                 item.update(status="failed", error=item.pop("waiting")["reason"], finished_at=now())
             if item["status"] == "failed":
-                self._step(record)
+                self.settle(record, {r["name"]: r for r in self.runs.runs()})
+            self.save(record)
         if item["status"] == "failed":
             raise ValueError(item["error"])
         return next(r for r in self.runs.runs() if r["name"] == item["run"])
@@ -527,7 +531,6 @@ class ProfileManager:
             record["name"] = name
         if record["status"] not in PROFILE_ACTIVE:
             record.update(status="queued", cancel_requested=False, finished_at=None)
-        record["concurrency"] = profile_concurrency(record)
         queued = now()
         submission = submission or uuid.uuid4().hex
         for item in planned:
@@ -545,29 +548,31 @@ class ProfileManager:
             self.save(record)
         return {"id": record["id"], "name": name}
 
-    def set_concurrency(self, profile: Any, concurrency: Any, auto: Any = False) -> Dict[str, Any]:
+    def concurrency(self) -> live_concurrency.Setting:
+        return live_concurrency.read_setting(self.concurrency_path,
+                                             live_concurrency.Setting(DEFAULT_CONCURRENCY, False))
+
+    def set_concurrency(self, concurrency: Any, auto: Any = False) -> Dict[str, Any]:
         if type(concurrency) is not int or concurrency < 1:
             raise ValueError("concurrency 必须是正整数")
         if type(auto) is not bool:
             raise ValueError("auto 必须是 true 或 false")
         with self.lock:
-            record = self.get(profile)
-            if record is None:
-                raise ValueError("评测配置不存在")
-            record["concurrency"] = concurrency
-            record["auto_concurrency"] = auto
+            self.concurrency_path.parent.mkdir(parents=True, exist_ok=True)
+            live_concurrency.write(self.concurrency_path, concurrency, auto)
             runs = {r["name"]: r for r in self.runs.runs()}
             warnings = []
-            for item in (i for i in record["items"] if i["status"] == "running"):
-                item.pop("pinned_concurrency", None)
-                run = runs.get(item.get("run"))
-                if run is not None and run.get("status") in ACTIVE and run.get("runner") == suites.WORKBUDDY:
-                    warnings.append({"run": run["name"],
-                                     "warning": f"Profile 并发数已保存。正在运行的 WorkBuddy 保持并发 {run['concurrency']}。"})
-            warnings += self.balance(record, runs)[1]
-            self.save(record)
+            for record in (r for r in self.records() if r.get("status") in PROFILE_ACTIVE):
+                for item in (i for i in record["items"] if i["status"] == "running"):
+                    item.pop("pinned_concurrency", None)
+                    run = runs.get(item.get("run"))
+                    if run is not None and run.get("status") in ACTIVE and run.get("runner") == suites.WORKBUDDY:
+                        warnings.append({"run": run["name"],
+                                         "warning": f"并发数已保存。正在运行的 WorkBuddy 保持并发 {run['concurrency']}。"})
+                self.save(record)
+            warnings += self._advance(launch=False)
         self.wake()
-        result = {"id": record["id"], "concurrency": concurrency, "auto_concurrency": auto}
+        result = {"concurrency": concurrency, "auto_concurrency": auto}
         if not warnings:
             return result
         return {**result, "run": warnings[0]["run"], "warning": "；".join(w["warning"] for w in warnings)}
@@ -678,7 +683,6 @@ class ProfileManager:
             elif action == "delete":
                 if any(item["status"] not in ITEM_DONE for item in items):
                     raise ValueError("请先取消作业，等所有评测结束后再删除")
-                record["concurrency"] = profile_concurrency(record)
                 record.setdefault("next_item_index", len(record["items"]))
                 record["items"] = [item for item in record["items"] if item["submission"] != submission]
                 prune_authoritative(record)
@@ -744,7 +748,6 @@ class ProfileManager:
                 else:
                     item.pop("previous_runs", None)
                 item.pop("resumed_runs", None)
-            record["concurrency"] = profile_concurrency(record)
             for key in ("waiting", "auto_rerun", "auto_rerun_error", "cancel_requested", "concurrency", "pinned_concurrency"):
                 item.pop(key, None)
             request = {key: value for key, value in item["request"].items() if key != "concurrency"}
@@ -789,26 +792,27 @@ class ProfileManager:
     # -------------------------------------------------------------- scheduler
 
     def advance(self) -> None:
-        """Move the active profile queued first forward by at most one step."""
+        """Move every active profile forward by at most one step."""
         with self.lock:
             self._advance()
 
-    def _advance(self) -> None:
-        active = sorted((r for r in self.records() if r.get("status") in PROFILE_ACTIVE), key=queued_since)
-        for record in active:
-            self._step(record)
-            if record["status"] in PROFILE_ACTIVE:
-                return  # this profile holds the executor until its queue ends
-
-    def _step(self, record: Dict[str, Any], immediate_concurrency: Optional[int] = None) -> None:
-        before = json.dumps(record, sort_keys=True)
-        self._move(record, immediate_concurrency)
-        if json.dumps(record, sort_keys=True) != before:
-            self.save(record)
-
-    def _move(self, record: Dict[str, Any], immediate_concurrency: Optional[int]) -> None:
-        items = record["items"]
+    def _advance(self, launch: bool = True) -> List[Dict[str, Any]]:
         runs = {r["name"]: r for r in self.runs.runs()}
+        records = sorted((r for r in self.records() if r.get("status") in PROFILE_ACTIVE), key=queued_since)
+        before = [json.dumps(record, sort_keys=True) for record in records]
+        for record in records:
+            self.settle(record, runs)
+        active = [r for r in records if r["status"] in PROFILE_ACTIVE]
+        own = {i.get("run") for r in active for i in r["items"] if i["status"] == "running"}
+        standalone = any(r.get("status") in ACTIVE and name not in own for name, r in runs.items())
+        warnings = self.fill(active, runs, launch and not standalone and not self.runs.setup_running())
+        for record, saved in zip(records, before):
+            if json.dumps(record, sort_keys=True) != saved:
+                self.save(record)
+        return warnings
+
+    def settle(self, record: Dict[str, Any], runs: Dict[str, Dict[str, Any]]) -> None:
+        items = record["items"]
         running = []
         for current in (i for i in items if i["status"] == "running"):
             run = runs.get(current.get("run"))
@@ -836,55 +840,64 @@ class ProfileManager:
                         item["status"] = "skipped"
                 record.update(status="cancelled", finished_at=now())
             return
-        pending = sorted((i for i in items if i["status"] == "pending"), key=lambda i: i.get("queued_at") or "")
-        if not pending and not running:
+        if not running and not any(i["status"] == "pending" for i in items):
             record.update(status="finished", finished_at=now())
-            return
-        own = {i.get("run") for i in running}
-        if any(r.get("status") in ACTIVE and name not in own for name, r in runs.items()) or self.runs.setup_running():
-            return
-        record["concurrency"] = profile_concurrency(record)
-        free, _ = self.balance(record, runs)
-        for item in pending:
-            if free < 1:
-                break
-            if self.launch_item(record, item, free, immediate_concurrency) == "waiting":
-                break
-            if item["status"] == "running":
-                free -= item["concurrency"]
-                if immediate_concurrency is not None:
-                    item["pinned_concurrency"] = True
 
-    def balance(self, record: Dict[str, Any], runs: Dict[str, Dict[str, Any]]) -> tuple[int, List[Dict[str, Any]]]:
-        budget = profile_concurrency(record)
-        auto = record.get("auto_concurrency") is True
-        running = sorted((i for i in record["items"] if i["status"] == "running"), key=lambda i: i.get("started_at") or "")
-        adjustable = [i for i in running if adjustable_run(i, runs.get(i.get("run"))) and known_suite(i["suite"])]
-        fixed = sum(i.get("concurrency") or 1 for i in running if i not in adjustable)
-        spare = budget - fixed - len(adjustable)
+    def fill(self, records: List[Dict[str, Any]], runs: Dict[str, Dict[str, Any]], launch: bool) -> List[Dict[str, Any]]:
+        setting = self.concurrency()
+        skipped: set = set()
+        stalled = set() if launch else {record["id"] for record in records
+                                        if any(i["status"] == "pending" and i.get("waiting") for i in record["items"])}
+        while True:
+            adjust, start = self.allocate(records, runs, setting.limit, skipped, stalled)
+            if not launch:
+                break
+            blocked = next(((record, item) for (record, item), share in start
+                            if self.launch_item(record, item, share, setting.auto) != "running"), None)
+            if blocked is None:
+                break
+            record, item = blocked
+            skipped.add(id(item))
+            if item["status"] == "pending":
+                stalled.add(record["id"])
+            runs = {r["name"]: r for r in self.runs.runs()}
         warnings = []
-        for item in adjustable:
-            extra = max(0, min(spare, dataset_concurrency(item["suite"], item_trials(item)) - 1))
-            spare -= extra
-            wanted = live_concurrency.Setting(1 + extra, dataset_auto(item["suite"], auto))
+        for (record, item), share in adjust:
+            wanted = live_concurrency.Setting(share, dataset_auto(item["suite"], setting.auto))
             name = item["run"]
             if live_concurrency.read_setting(self.runs.records / (name + ".concurrency"), None) != wanted \
                     or item.get("concurrency") != wanted.limit:
                 try:
                     self.runs.set_concurrency(name, *wanted)
-                    item["concurrency"] = wanted.limit
+                    item.update(concurrency=wanted.limit, auto_concurrency=wanted.auto)
                 except (ValueError, OSError) as exc:
-                    warnings.append({"run": name, "warning": f"Profile 并发数已保存，当前运行调整失败：{exc}"})
-        return budget - sum(i.get("concurrency") or 1 for i in running), warnings
+                    warnings.append({"run": name, "warning": f"并发数已保存，当前运行调整失败：{exc}"})
+        return warnings
 
-    def launch_item(self, record: Dict[str, Any], item: Dict[str, Any], free: int, immediate: Optional[int]) -> str:
+    @staticmethod
+    def allocate(records, runs, limit, skipped, stalled):
+        running = [(record, item) for record in records for item in record["items"] if item["status"] == "running"]
+        adjustable = [(record, item) for record, item in running
+                      if adjustable_run(item, runs.get(item.get("run"))) and known_suite(item["suite"])]
+        adjusted = {id(item) for _, item in adjustable}
+        held = sum(item.get("concurrency") or 1 for _, item in running if id(item) not in adjusted)
+        room = limit - held - len(adjustable)
+        waiting = interleave([[(record, item) for item in sorted((i for i in record["items"]
+                                                                  if i["status"] == "pending" and id(i) not in skipped),
+                                                                 key=lambda i: i.get("queued_at") or "")]
+                              for record in records if not record.get("cancel_requested") and record["id"] not in stalled])
+        admitted = waiting[:max(0, room)]
+        room -= len(admitted)
+        shares = spread(room, [share_cap(item, limit) for _, item in adjustable + admitted])
+        return list(zip(adjustable, shares)), list(zip(admitted, shares[len(adjustable):]))
+
+    def launch_item(self, record: Dict[str, Any], item: Dict[str, Any], concurrency: int, auto: bool) -> str:
         try:
-            concurrency = immediate if immediate is not None else item_share(item["suite"], free, item_trials(item))
+            suites.get(item["suite"])
             if not record.get("harness") and \
                     frozen_digest(Path(record["metacodes"]["bundle"])) != record["metacodes"]["digest"]:
                 raise ValueError("冻结的 metacodes 发行包已被修改，这个评测配置不再运行")
-            request = {**item["request"], "concurrency": concurrency,
-                       "auto_concurrency": record.get("auto_concurrency") is True}
+            request = {**item["request"], "concurrency": concurrency, "auto_concurrency": auto}
             features = item.get("features")
             if features is None:
                 features = run_features(record.get("features") or [], request.get("suite", suites.DEFAULT_SUITE))
@@ -896,7 +909,8 @@ class ProfileManager:
             record["next_run_seq"] = seq + 1
             item.setdefault("run_seqs", {})[launched["name"]] = seq
             item.pop("waiting", None)
-            item.update(status="running", run=launched["name"], started_at=now(), concurrency=concurrency)
+            item.update(status="running", run=launched["name"], started_at=now(), concurrency=concurrency,
+                        auto_concurrency=launched["auto_concurrency"])
             record["status"] = "running"
             record["started_at"] = record.get("started_at") or now()
             return "running"
@@ -1095,8 +1109,28 @@ def item_trials(item: Dict[str, Any]) -> int:
     return max(1, len(tasks) * int(attempts))
 
 
-def item_share(suite_id: str, free: int, trials: int) -> int:
-    return min(dataset_concurrency(suite_id, free), trials) if free >= 1 else 0
+def share_cap(item: Dict[str, Any], limit: int) -> int:
+    if not known_suite(item["suite"]):
+        return 1
+    return max(1, min(dataset_concurrency(item["suite"], limit), item_trials(item)))
+
+
+def spread(room: int, caps: List[int]) -> List[int]:
+    shares = [1] * len(caps)
+    while room > 0:
+        grown = False
+        for index, cap in enumerate(caps):
+            if room > 0 and shares[index] < cap:
+                shares[index] += 1
+                room -= 1
+                grown = True
+        if not grown:
+            break
+    return shares
+
+
+def interleave(queues: List[List[Any]]) -> List[Any]:
+    return [entry for row in itertools.zip_longest(*queues) for entry in row if entry is not None]
 
 
 def dataset_auto(suite_id: str, auto: bool) -> bool:
@@ -1108,16 +1142,6 @@ def version_label(record: Dict[str, Any]) -> Optional[str]:
         return harness_view(record["harness"])["label"]
     label = (record.get("metacodes") or {}).get("label")
     return "v" + label if label else None
-
-
-def profile_concurrency(record: Dict[str, Any]) -> int:
-    """The profile's concurrency; a profile from before it had one keeps
-    its latest dataset's."""
-    if type(record.get("concurrency")) is int and record["concurrency"] >= 1:
-        return record["concurrency"]
-    latest = next((i.get("concurrency") for i in reversed(record.get("items") or [])
-                   if type(i.get("concurrency")) is int and i["concurrency"] >= 1), None)
-    return latest or DEFAULT_CONCURRENCY
 
 
 def authoritative_map(record: Dict[str, Any]) -> Dict[tuple[str, str], str]:
@@ -1179,21 +1203,14 @@ def public(record: Dict[str, Any]) -> Dict[str, Any]:
     if value.get("harness"):
         value["harness"] = harness_view(value["harness"])
     value["profile_version_label"] = version_label(value)
-    value["concurrency"] = profile_concurrency(record)
-    value["auto_concurrency"] = record.get("auto_concurrency") is True
+    value.pop("concurrency", None)
+    value.pop("auto_concurrency", None)
     auth = authoritative_map(value)
     labels = submission_labels(value)
     value["authoritative"] = authoritative_dict(auth)
     for item in value.get("items") or []:
-        try:
-            item["auto_concurrency"] = dataset_auto(item["suite"], value["auto_concurrency"])
-        except ValueError:
-            item["auto_concurrency"] = False
         if item.get("status") == "pending":
-            try:
-                item["concurrency"] = item_share(item["suite"], value["concurrency"], item_trials(item))
-            except ValueError:
-                item["concurrency"] = min(value["concurrency"], item_trials(item))
+            item.pop("concurrency", None)
         item["submission_label"] = labels.get(item.get("submission"))
         item["authoritative"] = bool(item.get("run") and auth.get((item["suite"], item.get("model") or "")) == item.get("run"))
         if item.get("resumed_runs") and isinstance(item.get("request"), dict):

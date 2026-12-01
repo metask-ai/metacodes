@@ -355,6 +355,8 @@ footer{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;font-s
 
 .index-bar{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:16px 0 14px;flex-wrap:wrap}
 .index-bar .chips{padding:0}
+.concurrency-bar{display:flex;align-items:center;gap:12px;margin:16px 0 0;flex-wrap:wrap}
+.rename input[type=checkbox]{min-width:0;height:auto;padding:0}
 .index-controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .index-controls select,.task-sort{height:30px;padding:0 9px;background:var(--ground);color:var(--text);border:1px solid var(--control);border-radius:4px;font-size:12px}
 .compare-dock{display:flex;flex-direction:column;gap:10px;padding:12px 16px;border-radius:var(--radius);background:rgba(106,157,217,.1);border:1px solid rgba(106,157,217,.45);margin-bottom:16px}

@@ -347,8 +347,8 @@ class RunManager:
         # service replaces this with its own SetupManager's view. A launch
         # and such a setup exclude each other under self.lock.
         self.setup_running = SetupManager(self.config_path).mutating
-        # The id of the profile whose queue owns the executor, or None; a
-        # ProfileManager installs its view. A single launch waits for it.
+        # The id of an active profile, or None; a ProfileManager installs
+        # its view. A single launch waits until no profile is active.
         self.profile_guard = lambda: None
 
     def executor_facts(self, executor):
@@ -855,7 +855,7 @@ class RunManager:
             settings(self.config_path).get("model_prices", prices.OPENROUTER) != prices.OPENROUTER else \
             prices.price_for(model, prices.catalog(self.config_path.parent))
         with self.lock:
-            if any(run.get("status") in ACTIVE and (profile is None or run.get("profile") != profile) for run in self.runs()):
+            if any(run.get("status") in ACTIVE and (profile is None or not run.get("profile")) for run in self.runs()):
                 raise ValueError("已有评测正在运行，请等待完成或先停止")
             owner = self.profile_guard() if profile is None else None
             if owner:
