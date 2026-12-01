@@ -77,6 +77,8 @@ pub const RenderRegion = struct {
     const OVERLAY_REOPEN_DEBOUNCE_MS: i64 = 120;
 
     pub const resize_settle_ms: i64 = 300;
+    pub const cursor_report_wait_ms: i64 = 200;
+    const cursor_report_lost_ms: i64 = 2000;
 
     fd: c_int,
     cols: u16 = 80,
@@ -91,6 +93,9 @@ pub const RenderRegion = struct {
     anchor: reflow.Anchor = .{},
     // 终端变窄时是否重排已显示的行(term.detectReflow;xterm/GNU screen 裁剪不重排)。
     reflows: bool = true,
+    reflow_lowers_cursor: bool = false,
+    cursor_queries: u8 = 0,
+    cursor_asked_ms: i64 = 0,
     visible: bool = false,
     theme: Theme,
     color_cap: ColorCapability,
@@ -254,7 +259,7 @@ pub const RenderRegion = struct {
 
     pub fn enterExclusiveOverlay(self: *RenderRegion) void {
         self.lock();
-        self.observeResize();
+        _ = self.observeResize();
         // 立即边界:攒着的文本先写出(在对话框/查看器之前),区随后擦掉。
         self.paintLocked(.hidden, "");
         // 半行封口(text_pending_newline 时补 \n):旧 inline 模式为对齐 DECSC 存档点在行首。alt-screen 下
@@ -350,6 +355,7 @@ pub const RenderRegion = struct {
             .cols = sz.cols,
             .rows = sz.rows,
             .reflows = term.reflowFromEnv(),
+            .reflow_lowers_cursor = term.reflowLowersCursorFromEnv(),
             .theme = theme,
             .color_cap = cap,
             .use_unicode = themeUsesUnicode(theme),
@@ -413,7 +419,7 @@ pub const RenderRegion = struct {
         if (!self.mutex.tryLock()) return false;
         const text = self.pending_scroll.items;
         if (text.len == 0) return true;
-        self.observeResize();
+        _ = self.observeResize();
         var head_buf: [128]u8 = undefined;
         var head: std.Io.Writer = .fixed(&head_buf);
         if (self.region_drawn and self.prev_rows > 0) {
@@ -460,7 +466,15 @@ pub const RenderRegion = struct {
     /// 留到停稳后的那一帧;`.hidden`:只写文本,区擦掉不重画(马上要收起区的边界:leaveGenerating、
     /// 独占 overlay)。任一帧都满足待画请求。须已持锁。
     fn paintLocked(self: *RenderRegion, region: enum { as_needed, hidden }, extra: []const u8) void {
-        self.observeResize();
+        const resized = self.observeResize();
+        if (region == .as_needed and extra.len == 0) {
+            if (self.resizedAwaitingCursor(resized)) {
+                if (self.merge) |*m| m.sched.cancel();
+                return;
+            }
+        } else {
+            self.anchor.awaiting = null;
+        }
         const wanted = region == .as_needed and (self.region_dirty or self.region_drawn) and
             self.gen_app != null and self.inGeneration();
         const draw = wanted and !self.resizeSettling();
@@ -479,7 +493,7 @@ pub const RenderRegion = struct {
         self.frame_active = true;
         const framed = draw or self.region_drawn;
         if (framed) w.writeAll(ansi.sync.begin) catch {};
-        if (self.region_drawn) self.eraseRegion();
+        if (held_off) self.eraseForResize() else if (self.region_drawn) self.eraseRegion();
         self.sealResizedLine();
         for ([_][]const u8{ text, extra }) |part| {
             if (part.len == 0) continue;
@@ -713,7 +727,7 @@ pub const RenderRegion = struct {
         if (bytes.len == 0) return;
         self.lock();
         defer self.unlock();
-        if (!self.frame_active and self.pending_scroll.items.len > 0) self.paintLocked(.as_needed, "");
+        if (!self.frame_active and self.pending_scroll.items.len > 0) self.paintNowLocked();
         if (!self.frame_active) self.resetScratch();
         self.scratch.writer.writeAll(bytes) catch return;
         if (!self.frame_active) self.flushScratch();
@@ -724,10 +738,16 @@ pub const RenderRegion = struct {
     pub fn emitTerminalFmt(self: *RenderRegion, comptime fmt: []const u8, args: anytype) void {
         self.lock();
         defer self.unlock();
-        if (!self.frame_active and self.pending_scroll.items.len > 0) self.paintLocked(.as_needed, "");
+        if (!self.frame_active and self.pending_scroll.items.len > 0) self.paintNowLocked();
         if (!self.frame_active) self.resetScratch();
         self.scratch.writer.print(fmt, args) catch return;
         if (!self.frame_active) self.flushScratch();
+    }
+
+    fn paintNowLocked(self: *RenderRegion) void {
+        _ = self.observeResize();
+        self.anchor.awaiting = null;
+        self.paintLocked(.as_needed, "");
     }
 
     /// 将已经排版好的 scrollback 文本交给唯一 Renderer 输出。
@@ -771,16 +791,76 @@ pub const RenderRegion = struct {
     pub fn resizeWaitMs(self: *RenderRegion, idle_ms: i32) i32 {
         self.lock();
         defer self.unlock();
-        const settles_at = self.resize_settles_at orelse return idle_ms;
-        return @intCast(std.math.clamp(settles_at - self.clock_ms(), 0, idle_ms));
+        const now = self.clock_ms();
+        var wait: i64 = idle_ms;
+        if (self.resize_settles_at) |settles_at| wait = @min(wait, settles_at - now);
+        if (self.anchor.awaiting) |asked| wait = @min(wait, asked.due_ms - now);
+        return @intCast(std.math.clamp(wait, 0, idle_ms));
+    }
+
+    fn eraseForResize(self: *RenderRegion) void {
+        if (self.inGeneration()) self.eraseRegion() else self.clearInner();
     }
 
     pub fn followResize(self: *RenderRegion) void {
         self.lock();
         defer self.unlock();
         if (!self.inGeneration()) return;
-        self.observeResize();
+        if (self.resizedAwaitingCursor(self.observeResize())) return;
         if (self.region_drawn and self.resizeSettling()) self.paintLocked(.as_needed, "");
+    }
+
+    fn resizedAwaitingCursor(self: *RenderRegion, resized: bool) bool {
+        if (resized) self.askCursorAfterResize();
+        return self.awaitingCursor();
+    }
+
+    fn askCursorAfterResize(self: *RenderRegion) void {
+        if (!self.reflow_lowers_cursor or !(self.visible or self.region_drawn)) return;
+        if (self.anchor.rowsBelow(self.cols, self.reflows) == 0) return;
+        const now = self.clock_ms();
+        if (self.cursor_queries > 0 and now - self.cursor_asked_ms >= cursor_report_lost_ms) self.cursor_queries = 0;
+        self.anchor.awaiting = .{ .due_ms = now + cursor_report_wait_ms, .rows = self.rows, .cols = self.cols };
+        self.cursor_queries +|= 1;
+        self.cursor_asked_ms = now;
+        self.flush(ansi.cursor.query_position);
+    }
+
+    pub fn takeCursorReport(self: *RenderRegion, row: u16) bool {
+        self.lock();
+        defer self.unlock();
+        if (self.cursor_queries == 0) return false;
+        self.cursor_queries -= 1;
+        if (self.cursor_queries > 0) return true;
+        const asked = self.anchor.awaiting orelse return true;
+        const size = (self.size_override orelse term.getSize(self.fd)) orelse return true;
+        if (size.rows != asked.rows or size.cols != asked.cols) return true;
+        self.anchor.awaiting = null;
+        self.anchor.lowered = self.anchor.lowering(size.cols, self.reflows, size.rows, row);
+        self.paintAfterCursorWaitLocked();
+        return true;
+    }
+
+    pub fn takeCursorReportTimeout(self: *RenderRegion) bool {
+        self.lock();
+        defer self.unlock();
+        const asked = self.anchor.awaiting orelse return false;
+        if (self.clock_ms() < asked.due_ms) return false;
+        self.anchor.awaiting = null;
+        self.paintAfterCursorWaitLocked();
+        return true;
+    }
+
+    fn paintAfterCursorWaitLocked(self: *RenderRegion) void {
+        if (!self.inGeneration()) return;
+        if (self.region_drawn or self.region_dirty or self.pending_scroll.items.len > 0) self.paintLocked(.as_needed, "");
+    }
+
+    fn awaitingCursor(self: *RenderRegion) bool {
+        const asked = self.anchor.awaiting orelse return false;
+        if (self.clock_ms() < asked.due_ms) return true;
+        self.anchor.awaiting = null;
+        return false;
     }
 
     /// Move from the cursor of the last frame to column 1 of the region's top
@@ -797,9 +877,10 @@ pub const RenderRegion = struct {
     /// cursor's pre-resize position. Scrollback reflow makes the saved
     /// `pending_col` stale; discard that continuation and seal the old line
     /// after the fixed region has been erased.
-    fn observeResize(self: *RenderRegion) void {
-        if (!self.observeSize() or !self.inGeneration()) return;
-        self.invalidateContinuationForResize();
+    fn observeResize(self: *RenderRegion) bool {
+        if (!self.observeSize()) return false;
+        if (self.inGeneration()) self.invalidateContinuationForResize();
+        return true;
     }
 
     fn invalidateContinuationForResize(self: *RenderRegion) void {
@@ -1009,8 +1090,8 @@ pub const RenderRegion = struct {
     }
 
     fn renderFrameInner(self: *RenderRegion, app: *const app_mod.App, content: []const u8, cursor: usize) void {
-        _ = self.observeSize();
-        if (self.resizeSettling()) return self.clearInner();
+        if (self.resizedAwaitingCursor(self.observeSize())) return;
+        if (self.resizeSettling()) return self.eraseForResize();
         const w = &self.scratch.writer;
         const own_frame = !self.frame_active;
         if (own_frame) {
@@ -1998,7 +2079,7 @@ pub const RenderRegion = struct {
 
     fn resetScreenInFrame(self: *RenderRegion) void {
         if (self.inGeneration()) {
-            self.observeResize(); // the climb counts rows at the current width
+            _ = self.observeResize(); // the climb counts rows at the current width
             self.eraseRegion();
         } else {
             self.clearInner();
@@ -2057,7 +2138,7 @@ pub const RenderRegion = struct {
         self.lock();
         defer self.unlock();
         if (!self.inGeneration()) return;
-        self.observeResize();
+        _ = self.observeResize();
         self.hold_paint = true;
         self.flushGenAssistantLocked(); // 助手文本残行(markdown)先 flush
         self.flushLineBuf(); // 再把行缓冲残行(无尾随 \n 的末行)输出,别丢
@@ -2196,7 +2277,7 @@ pub const RenderRegion = struct {
     pub fn endScrollLine(self: *RenderRegion) void {
         self.lock();
         defer self.unlock();
-        self.observeResize();
+        _ = self.observeResize();
         self.hold_paint = true;
         self.flushGenAssistantLocked();
         self.flushLineBuf();

@@ -124,6 +124,7 @@ python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4
 | T13 提交回显 | 提交后用户输入留在 scrollback(❯ 行) |
 | T43/T44/T48/T49 缩窄不叠框 | 空闲框 100→60 列分四步缩窄:重排终端里只剩一个框(上方无旧横线、下方无旧 footer);裁剪终端(`XTERM_VERSION`,或启动探测里 XTVERSION 答 `XTerm(…)`、DA2 答 PuTTY 的 `0;136;0`)里框上方一行不丢 |
 | T50 拖动不漂框 | 满屏(8 行,banner 加框就超过一屏)时空闲框先缩 1 列、再每步 2 列连缩 6 次(间隔远小于停稳等待):框在第一下就擦掉、停稳后只画一次,回到原来的行,滚动历史里没有横线(POSIX;ConPTY 无 SIGWINCH,跳过) |
+| T51-T53 kitty 问光标位置 | kitty(`KITTY_WINDOW_ID`)里改宽度后程序问一次 `CSI 6n`:应答和等应答时敲的键一起到,应答不进输入框、键不丢,只剩一个框(T51);不回答时等 200 ms 照常擦框、停稳后画回(T52);别的终端不问(T53)(POSIX;ConPTY 无 SIGWINCH,跳过) |
 | startup_splash | 启动动画原地重绘、定格字标在 banner 上方且只用 Metask Lab 的字母、任意键跳过且这个键进输入框、启动期间(动画中、动画后 App.init 还在等、不播动画时)敲的键按序进输入框、env/config 开关、窄终端不播(帧字节类断言 Windows 跳过:ConPTY 重编码) |
 | thinking_display 思考显示 | 回答前的思考在底部活区里暗色滚动(只留最后 3 行),回答或工具调用一开始收成一行暗字 `✻ Thought for Ns`,思考正文不进滚动区;思考、工具、再思考各留一行;只思考不回答也留一行;思考中断流重发:摘要、作废提示、重发那次的摘要和回答依次出现;Ctrl+X Ctrl+O 的对话记录里有思考全文;离线(slow mock server) |
 | startup_suggestion | 启动建议的 `git log` 卡住(工作目录的 `.git/HEAD` 是没人写的 FIFO)时首个输入框 1.5 s 内出来、不出建议;一次提交的仓库照常出 `suggestion: explain or improve <文件>`(POSIX) |
@@ -145,6 +146,10 @@ python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4
   清过的行也算内容;两帧之间缩了 2 列以上,新框比旧框矮 2 行、又从旧框顶画起,每次上漂 2 行,到屏顶后
   横线(tmux 里是整份旧框)进了滚动历史 → SIGWINCH 经自唤醒管道当场叫醒读键循环,宽度一变先擦框,
   尺寸停稳 300 ms 再画一次。`screen.py` 重排时保留写过又被擦掉的行,模型才看得出这种漂移。
+- **kitty 里改窄后,旧框的上横线和提示行留在新框上面**(T51-T53,#953):kitty 0.51.1 重排时,光标下面的行
+  一溢出到滚动历史,光标就比它所在的行低(`kitty/resize.c` 记下光标的行号,之后滚屏不修正),往上爬会停在旧框中间
+  → kitty 里改尺寸后先问光标位置,光标下面剩的行比框在光标下的行少,就把差额加进上爬的行数。`screen.py` 不模拟
+  kitty 的这个行为,TTY 只测接线;重排本身在组件测试 `kitty_cursor_test.zig` 里用 vterm 的 `resizeLikeKitty` 测。
 - (澄清)中文 `�` 是旧 pty_probe 逐字节 write 拆断 UTF-8 所致,非 cc-zig bug。
 
 新增/改渲染逻辑后,跑本框架 + 真机确认。渲染架构见 `doc/TUI_STATE_ARCHITECTURE.md`。

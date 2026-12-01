@@ -242,3 +242,42 @@ test "vterm: wide characters take two cells and the cursor moves two columns" {
     try testing.expectEqual(vterm.Pos{ .row = 0, .col = 4 }, sc.cursor());
     try sc.expectLine(0, "a中b");
 }
+
+test "vterm's kitty re-wrap leaves the cursor below its line by the rows that overflowed after it, as kitty 0.51.1 does" {
+    var s = try vterm.Screen.init(testing.allocator, 23, 92, .{});
+    defer s.deinit();
+    for (0..12) |i| {
+        var buf: [96]u8 = undefined;
+        try s.feed(try std.fmt.bufPrint(&buf, "H{d:0>2} {s}\r\n", .{ i, "x" ** 85 }));
+    }
+    try s.feed("\r\n" ++ "─" ** 91 ++ "\r\n❯ Try probe\r\n" ++ "─" ** 91 ++ "\r\n ? for shortcuts");
+    try s.feed("\x1b[2A\r\x1b[2C");
+    try testing.expectEqual(vterm.Pos{ .row = 14, .col = 2 }, s.cursor());
+
+    try s.resizeLikeKitty(23, 88);
+    try testing.expectEqual(@as(?usize, 19), try s.findRow("❯ Try probe"));
+    try testing.expectEqual(vterm.Pos{ .row = 22, .col = 2 }, s.cursor());
+
+    try s.resizeLikeKitty(23, 92);
+    try testing.expectEqual(@as(?usize, 10), try s.findRow("❯ Try probe"));
+    try testing.expectEqual(vterm.Pos{ .row = 12, .col = 2 }, s.cursor());
+}
+
+test "vterm's kitty re-wrap keeps a cursor whose rows below fit, and one resting on a blank row after the content" {
+    var s = try vterm.Screen.init(testing.allocator, 23, 92, .{});
+    defer s.deinit();
+    for (0..4) |i| {
+        var buf: [96]u8 = undefined;
+        try s.feed(try std.fmt.bufPrint(&buf, "H{d:0>2} {s}\r\n", .{ i, "x" ** 85 }));
+    }
+    try s.feed("─" ** 91 ++ "\r\n❯ Try probe\r\n" ++ "─" ** 91 ++ "\r\n ? for shortcuts\x1b[2A\r\x1b[2C");
+    try s.resizeLikeKitty(23, 88);
+    try testing.expectEqual(@as(?usize, 10), try s.findRow("❯ Try probe"));
+    try testing.expectEqual(vterm.Pos{ .row = 10, .col = 2 }, s.cursor());
+
+    try s.feed("\x1b[2A\r\x1b[0J");
+    try testing.expectEqual(vterm.Pos{ .row = 8, .col = 0 }, s.cursor());
+    try s.resizeLikeKitty(23, 60);
+    try testing.expectEqual(vterm.Pos{ .row = 8, .col = 0 }, s.cursor());
+    try testing.expectEqual(@as(?usize, null), try s.findRow("❯"));
+}

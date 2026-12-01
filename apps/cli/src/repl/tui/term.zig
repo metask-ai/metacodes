@@ -17,6 +17,7 @@ pub const TerminalEnv = struct {
     sty: bool = false,
     zellij: bool = false,
     xterm: bool = false,
+    kitty_window: bool = false,
 
     pub const Multiplexer = enum { none, tmux, gnu_screen, zellij, remote_tmux };
 
@@ -29,6 +30,7 @@ pub const TerminalEnv = struct {
             .sty = nonEmpty("STY"),
             .zellij = value("ZELLIJ") != null,
             .xterm = nonEmpty("XTERM_VERSION"),
+            .kitty_window = nonEmpty("KITTY_WINDOW_ID"),
         };
     }
 
@@ -225,8 +227,31 @@ pub fn answersNameClippingTerminal(xtversion: []const u8, da2: []const u8) bool 
 
 var g_answers_name_clipping_terminal = false;
 
+pub const ProbedName = enum { unanswered, kitty, other };
+
+pub fn probedName(xtversion: []const u8) ProbedName {
+    if (xtversion.len == 0) return .unanswered;
+    return if (std.mem.startsWith(u8, xtversion, "kitty(")) .kitty else .other;
+}
+
+var g_probed_name: ProbedName = .unanswered;
+
 pub fn recordProbeAnswers(xtversion: []const u8, da2: []const u8) void {
     g_answers_name_clipping_terminal = answersNameClippingTerminal(xtversion, da2);
+    g_probed_name = probedName(xtversion);
+}
+
+pub fn reflowLowersCursorFromEnv() bool {
+    return reflowLowersCursorFor(TerminalEnv.fromProcess(), g_probed_name);
+}
+
+pub fn reflowLowersCursorFor(env: TerminalEnv, named: ProbedName) bool {
+    if (env.innerMultiplexer() != .none) return false;
+    return switch (named) {
+        .kitty => true,
+        .other => false,
+        .unanswered => env.kitty_window or (if (env.term) |t| std.mem.eql(u8, t, "xterm-kitty") else false),
+    };
 }
 
 pub fn reflowNeedsProbe() bool {
@@ -417,6 +442,28 @@ test "answersNameClippingTerminal: xterm's XTVERSION and PuTTY's DA2" {
     try testing.expect(!answersNameClippingTerminal("iTerm2 3.5.10", "0;95;0"));
     try testing.expect(!answersNameClippingTerminal("", "41;390;0"));
     try testing.expect(!answersNameClippingTerminal("", ""));
+}
+
+test "probedName: kitty names itself in its XTVERSION answer" {
+    try testing.expectEqual(ProbedName.kitty, probedName("kitty(0.51.1)"));
+    try testing.expectEqual(ProbedName.other, probedName("WezTerm 20240203-110809-5046fc22"));
+    try testing.expectEqual(ProbedName.other, probedName("XTerm(390)"));
+    try testing.expectEqual(ProbedName.other, probedName("tmux 3.5a"));
+    try testing.expectEqual(ProbedName.unanswered, probedName(""));
+}
+
+test "reflowLowersCursorFor: kitty by its answer, else by its TERM or window id, never inside a multiplexer" {
+    try testing.expect(reflowLowersCursorFor(.{ .term = "xterm-256color" }, .kitty));
+    try testing.expect(reflowLowersCursorFor(.{ .term = "xterm-kitty" }, .unanswered));
+    try testing.expect(reflowLowersCursorFor(.{ .term = "xterm-256color", .kitty_window = true }, .unanswered));
+    try testing.expect(!reflowLowersCursorFor(.{ .term = "xterm-kitty" }, .other));
+    try testing.expect(!reflowLowersCursorFor(.{ .term = "xterm-kitty", .kitty_window = true }, .other));
+    try testing.expect(!reflowLowersCursorFor(.{ .term = "xterm-256color" }, .unanswered));
+    try testing.expect(!reflowLowersCursorFor(.{}, .unanswered));
+    try testing.expect(!reflowLowersCursorFor(.{ .term = "tmux-256color", .tmux = true, .kitty_window = true }, .kitty));
+    try testing.expect(!reflowLowersCursorFor(.{ .term = "screen-256color", .kitty_window = true }, .unanswered));
+    try testing.expect(!reflowLowersCursorFor(.{ .term = "xterm-kitty", .zellij = true }, .unanswered));
+    try testing.expect(!reflowLowersCursorFor(.{ .term = "tmux-256color", .kitty_window = true }, .unanswered));
 }
 
 test "reflowFromEnv: the platform's console answer wins over the environment" {
