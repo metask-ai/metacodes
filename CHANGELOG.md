@@ -322,6 +322,20 @@ status, compatibility boundaries, and entry points are defined by
 - `/tools` respects the session's teams, TinyKG and preview switches.
   Built-in tool advertisement, discovery and name resolution share one offer check.
 
+- **`/model` keeps up with a Metask browser sign-in's model list during a
+  session, and a start that cannot fetch it keeps the last one.** The sign-in
+  read its gateway's `/v1/models` only at the start and at `/login`, so a
+  model the gateway added later was offered only after a restart, and a start
+  whose fetch failed silently fell back to the six compiled Claude models. The
+  TUI now fetches the list again in the background at an idle point once it is
+  10 minutes old (at the first idle point after a start without a fresh
+  answer, and a minute after a failed refresh), never waiting for the answer,
+  and takes it when it lands; an open picker relists. The last list taken
+  from the gateway is kept in `<state root>/cache/models/`, keyed by the
+  gateway and never by the rotating access token, and a start whose fetch
+  fails takes it. OpenRouter's listing, the other sign-ins and the Metask
+  API-key route are unchanged.
+
 - **Cancelling a task no longer can kill the whole process with SIGIO on
   Linux.** `std.Io.Threaded` cancels a blocked task by sending SIGIO to its
   thread, and each instance's `deinit` restores the SIGIO disposition it found

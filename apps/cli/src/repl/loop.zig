@@ -1660,6 +1660,12 @@ fn openRouterTick(app: *app_mod.App, region: *render_region_mod.RenderRegion) bo
     return picker_host.renote(app, .of(region));
 }
 
+fn metaskListTick(app: *app_mod.App, region: *render_region_mod.RenderRegion) bool {
+    if (!app.takeMetaskSessionList()) return false;
+    if (region.pickerOpen()) picker_host.relist(app, .of(region));
+    return true;
+}
+
 /// What the footer's MCP notice depends on, packed: a change means redraw.
 fn mcpFooterKey(app: *const app_mod.App) u64 {
     const status = app.mcp_status.snapshot();
@@ -2065,6 +2071,7 @@ fn readLineRaw(
                 if (openRouterTick(app, region)) redraw(region, &editor, app);
                 if (app.takeApiKeyCatalog()) redraw(region, &editor, app);
                 if (app.takeModelsRefresh()) redraw(region, &editor, app);
+                if (metaskListTick(app, region)) redraw(region, &editor, app);
                 if (region.teamworkChanged()) redraw(region, &editor, app);
             }
             if (rc <= 0) {

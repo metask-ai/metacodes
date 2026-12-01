@@ -116,6 +116,7 @@ const provider_config_doc = @import("metacodes-internal").provider.config_doc;
 const model_picker_mod = @import("repl/model_picker.zig");
 const route_strings_mod = @import("app/route_strings.zig");
 pub const route_state_mod = @import("app/route_state.zig");
+pub const metask_session_list_mod = @import("app/metask_session_list.zig");
 const sign_out_mod = @import("app/sign_out.zig");
 const presets_mod = @import("app/presets.zig");
 const teammate_route = @import("app/teammate_route.zig");
@@ -517,6 +518,7 @@ pub const App = struct {
     openrouter_failure: ?openrouter_catalog_mod.Failure = null,
     openrouter_background: bool = false,
     openrouter_retry_pause_ms: u32 = 2000,
+    metask_session_list: metask_session_list_mod.Schedule = .{},
     /// The REPL hosts this App: catalogs may refresh in the background
     /// (`InitOptions.models_cache`).
     background_catalogs: bool = false,
@@ -962,6 +964,7 @@ pub const App = struct {
             .startup_notice = options.startup_notice,
             .command_name = options.command_name,
             .openrouter_background = options.models_cache and std.c.getenv("METACODES_NO_PROBE") == null,
+            .metask_session_list = .{ .background = options.models_cache and std.c.getenv("METACODES_NO_PROBE") == null },
             // 本会话身份(路由 + transcript 目录)。`--session <id>` 显式指定(subprocess resume 复用
             // 挂起 session 的目录,task#20);否则 gen 新的。非法/非 24-char id 回退 gen。
             .session_id = if (config.session_id) |s|
@@ -1199,42 +1202,60 @@ pub const App = struct {
         }
 
         // Metask's authenticated catalog is authoritative for this session.
-        // Fetch it once with the bearer, project limits/capabilities into the
-        // provider host, and retain unknown fields as unknown rather than
-        // inheriting the historical static inventory.
+        // Fetch it with the bearer (or, when the gateway does not answer,
+        // take the copy kept from an earlier answer), project
+        // limits/capabilities into the provider host, and retain unknown
+        // fields as unknown rather than inheriting the historical static
+        // inventory.
+        errdefer app.metask_session_list.deinit(allocator);
         if (config.metask_oauth_selected) if (config.provider_profile) |profile_name| if (std.ascii.eqlIgnoreCase(profile_name, "metask")) metask_catalog: {
             if (app.oauth_session) |*session| if (session.tokens) |tokens| {
                 const gateway = (metask_oauth_mod.modelGateway(tokens.gateway_url) catch null) orelse {
                     @import("metacodes-internal").util.log.warn("catalog", "Metask gateway origin unavailable; keeping the compiled route", .{});
                     break :metask_catalog;
                 };
-                const models_url = std.fmt.allocPrint(app.allocator, "{s}/v1/models", .{gateway}) catch {
+                const models_url = metask_session_list_mod.modelsUrl(app.allocator, gateway) catch {
                     @import("metacodes-internal").util.log.warn("catalog", "Metask catalog URL allocation failed", .{});
                     break :metask_catalog;
                 };
                 defer app.allocator.free(models_url);
-                const fetched = @import("metacodes-internal").api.catalog_fetch.fetchModelPages(app.allocator, io, .{
+                app.metask_session_list.begin(app.allocator, gateway) catch |err| {
+                    @import("metacodes-internal").util.log.warn("catalog", "Metask model list refresh not set up: {s}", .{@errorName(err)});
+                };
+                const fetched: ?[]u8 = if (@import("metacodes-internal").api.catalog_fetch.fetchModelPages(app.allocator, io, .{
                     .url = models_url,
                     .bearer = tokens.access_token,
                     .timeout_ms = models_cache_mod.STARTUP_WAIT_MS,
-                }) catch |err| {
+                })) |answer| answer.body else |err| blk: {
                     @import("metacodes-internal").util.log.warn("catalog", "Metask /v1/models fetch failed: {s}", .{@errorName(err)});
-                    break :metask_catalog;
+                    break :blk null;
                 };
-                defer app.allocator.free(fetched.body);
+                defer if (fetched) |body| app.allocator.free(body);
+                const kept_list = if (fetched == null) metask_session_list_mod.kept(app.allocator, app.stateRoot(), models_url) else null;
+                defer if (kept_list) |body| app.allocator.free(body);
+                const now_ms = @import("metacodes-internal").util.time.nowMs();
+                app.metask_session_list.missedAtStart(now_ms);
+                const listing = fetched orelse kept_list orelse break :metask_catalog;
                 const host = app.providerHost() catch |err| {
                     @import("metacodes-internal").util.log.warn("catalog", "Metask provider host unavailable: {s}", .{@errorName(err)});
                     break :metask_catalog;
                 };
-                host.ingestMetask(gateway, fetched.body, .messages_and_chat) catch |err| {
+                if (host.ingestMetask(gateway, listing, .messages_and_chat)) |_| {
+                    if (fetched != null) {
+                        metask_session_list_mod.keep(app.allocator, app.stateRoot(), models_url, listing);
+                        app.metask_session_list.listedAt(now_ms);
+                    } else {
+                        @import("metacodes-internal").util.log.warn("catalog", "Metask's model list is the one kept from an earlier answer", .{});
+                    }
+                } else |err| {
                     @import("metacodes-internal").util.log.warn("catalog", "Metask model ingestion failed: {s}", .{@errorName(err)});
-                };
+                }
                 // The route selected before App construction was derived
                 // from this same gateway origin; re-seed it after the
                 // dynamic profile replacement so picker/turn-boundary
                 // state points at the new offer generation.
                 app.seedStartupSelection(host);
-                app.api_client.catalog.loadFromModelsListJson(fetched.body) catch |err| {
+                app.api_client.catalog.loadFromModelsListJson(listing) catch |err| {
                     @import("metacodes-internal").util.log.debug("catalog", "Metask client catalog parse failed: {s}", .{@errorName(err)});
                 };
                 app.syncClientCatalogs();
@@ -2185,6 +2206,7 @@ pub const App = struct {
         if (previous_route) |*route| route.deinit(app.allocator);
         if (previous_key) |key| app.retireApiKey(key);
         app.armMetaskRefresh(true);
+        app.keepMetaskSessionList(gateway, sign_in.models_json);
         // The session has no account key list (`/models` keys are napi's).
         app.resetApiKeyCatalog(.off);
         app.models_picker_key_index = null;
@@ -2197,6 +2219,17 @@ pub const App = struct {
         if (sign_in.effort) |effort| app.setReasoningEffort(effort) catch |err| {
             @import("metacodes-internal").util.log.warn("provider", "reasoning effort {s} not applied: {s}", .{ effort.name(), @errorName(err) });
         };
+    }
+
+    fn keepMetaskSessionList(app: *App, gateway: []const u8, models_json: []const u8) void {
+        app.metask_session_list.begin(app.allocator, gateway) catch |err| {
+            @import("metacodes-internal").util.log.warn("catalog", "Metask model list refresh not set up: {s}", .{@errorName(err)});
+            return;
+        };
+        app.metask_session_list.listedAt(@import("metacodes-internal").util.time.nowMs());
+        const models_url = metask_session_list_mod.modelsUrl(app.allocator, gateway) catch return;
+        defer app.allocator.free(models_url);
+        metask_session_list_mod.keep(app.allocator, app.stateRoot(), models_url, models_json);
     }
 
     /// `/login`'s durable and live sign-in as one transaction (#527). A
@@ -2608,6 +2641,7 @@ pub const App = struct {
             app.dropOAuthSession();
         };
         app.config.metask_oauth_selected = false;
+        app.metask_session_list.forget(app.allocator);
         if (app.metask_key_route) |*route| route.deinit(app.allocator);
         app.metask_key_route = null;
         app.resetApiKeyCatalog(.off);
@@ -2763,6 +2797,7 @@ pub const App = struct {
         // A refresh still in flight finishes (and frees itself) on its own thread.
         if (app.models_refresh) |refresh| refresh.release();
         if (app.openrouter_refresh) |refresh| refresh.release();
+        app.metask_session_list.deinit(app.allocator);
         if (app.metask_key_route) |*route| route.deinit(app.allocator);
         for (&app.parked_login_workers) |*slot| if (slot.*) |worker| {
             worker.cancel();
@@ -3054,7 +3089,8 @@ pub const App = struct {
         app.allocator.free(header.value);
     }
 
-    /// Take a finished background `/v1/models` refresh into the live catalog.
+    /// Take a finished background `/v1/models` refresh into the live catalog,
+    /// and start the Metask sign-in's list refresh when it is due.
     /// The REPL calls it where nothing is reading the catalog: before it
     /// reads input and before a turn. An answer for a route or credential the
     /// session has since left (a key picked in `/models`, another route) is
@@ -3062,6 +3098,89 @@ pub const App = struct {
     pub fn adoptModelCatalogRefresh(app: *App) void {
         app.adoptOpenRouterRefresh();
         _ = app.takeModelsRefresh();
+        if (app.takeMetaskSessionList()) app.refreshModelPicker() catch app.model_picker.markFailed();
+        app.startMetaskSessionList();
+    }
+
+    pub fn takeMetaskSessionList(app: *App) bool {
+        const refresh = app.metask_session_list.takeFinished() orelse return false;
+        defer refresh.release();
+        const now_ms = @import("metacodes-internal").util.time.nowMs();
+        const body = refresh.take() orelse {
+            app.metask_session_list.missedAt(now_ms);
+            return false;
+        };
+        defer std.heap.c_allocator.free(body);
+        const gateway = app.metaskSessionGateway() orelse return false;
+        if (!std.mem.eql(u8, gateway, refresh.gateway)) return false;
+        const log = @import("metacodes-internal").util.log;
+        const host = app.providerHost() catch |err| {
+            log.warn("catalog", "the refreshed Metask model list was not taken: {s}", .{@errorName(err)});
+            app.metask_session_list.missedAt(now_ms);
+            return false;
+        };
+        host.ingestMetask(gateway, body, .messages_and_chat) catch |err| {
+            log.warn("catalog", "the refreshed Metask model list was not taken ({s}); the picker keeps the previous one", .{@errorName(err)});
+            app.metask_session_list.missedAt(now_ms);
+            return false;
+        };
+        app.metask_session_list.listedAt(now_ms);
+        metask_session_list_mod.keep(app.allocator, app.stateRoot(), refresh.models_url, body);
+        if (!app.onMetaskSession()) return true;
+        app.seedStartupSelection(host);
+        var fresh = @import("metacodes-internal").api.catalog.Catalog.init(app.allocator);
+        fresh.loadFromModelsListJson(body) catch |err| {
+            fresh.deinit();
+            log.debug("catalog", "the refreshed Metask list is no client catalog: {s}", .{@errorName(err)});
+            return true;
+        };
+        app.api_client.catalog.deinit();
+        app.api_client.catalog = fresh;
+        app.refreshChildCatalogSnapshots() catch |err| {
+            log.warn("catalog", "child catalog snapshot refresh failed: {s}", .{@errorName(err)});
+        };
+        return true;
+    }
+
+    fn startMetaskSessionList(app: *App) void {
+        const now_ms = @import("metacodes-internal").util.time.nowMs();
+        if (!app.metask_session_list.due(now_ms)) return;
+        const gateway = app.metaskSessionGateway() orelse return;
+        const bearer = app.metaskSessionToken(gateway) orelse return;
+        defer {
+            std.crypto.secureZero(u8, bearer);
+            app.allocator.free(bearer);
+        }
+        const refresh = metask_session_list_mod.Refresh.start(gateway, bearer) catch |err| {
+            @import("metacodes-internal").util.log.debug("catalog", "Metask model list refresh not started: {s}", .{@errorName(err)});
+            app.metask_session_list.missedAt(now_ms);
+            return;
+        };
+        app.metask_session_list.track(refresh);
+    }
+
+    fn metaskSessionGateway(app: *const App) ?[]const u8 {
+        if (!app.config.metask_oauth_selected) return null;
+        return app.metask_session_list.gateway;
+    }
+
+    fn metaskSessionToken(app: *App, gateway: []const u8) ?[]u8 {
+        const owner = app.oauth_session_provider orelse return null;
+        if (!owner.eqlText("metask")) return null;
+        const session = if (app.oauth_session) |*held| held else return null;
+        session.mutex.lock();
+        defer session.mutex.unlock();
+        if (session.refreshing) return null;
+        const tokens = session.tokens orelse return null;
+        if (tokens.isExpiredAt(@import("metacodes-internal").util.time.nowUnix())) return null;
+        const token_gateway = (metask_oauth_mod.modelGateway(tokens.gateway_url) catch null) orelse return null;
+        if (!std.mem.eql(u8, token_gateway, gateway)) return null;
+        return app.allocator.dupe(u8, tokens.access_token) catch null;
+    }
+
+    fn onMetaskSession(app: *const App) bool {
+        const live = app.liveRoute() orelse return false;
+        return live.oauth and live.provider.eqlText("metask");
     }
 
     pub fn modelsRefreshRunning(app: *const App) bool {
