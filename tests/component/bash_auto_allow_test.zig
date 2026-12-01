@@ -40,10 +40,12 @@ const BYPASSES = [_][]const u8{
 };
 
 /// Read-only commands that must stay prompt-free.
-const READ_ONLY = [_][]const u8{
-    "git status",
-    "ls -la",
-    "rg foo src | head",
+const ReadOnly = struct { command: []const u8, powershell: bool };
+
+const READ_ONLY = [_]ReadOnly{
+    .{ .command = "git status", .powershell = true },
+    .{ .command = "ls -la", .powershell = false },
+    .{ .command = "rg foo src | head", .powershell = false },
 };
 
 /// The modes whose fallback for Bash is a prompt.
@@ -218,14 +220,17 @@ test "L2 Bash auto-allow: the reported bypasses ask in default, acceptEdits and 
 }
 
 test "L2 Bash auto-allow: read-only commands stay prompt-free" {
-    // Windows runs Bash through PowerShell or cmd, which the POSIX
-    // classification does not model: there every command asks.
-    const expected: Decision = if (cc.permission_bash_readonly.hostDialect() == .posix_sh) .allow else .ask;
     for (PROMPTING_MODES) |mode| {
         const permission = cc.permission.createContext(mode, std.testing.allocator);
-        for (READ_ONLY) |command| {
-            errdefer std.debug.print("mode={s} command={s}\n", .{ @tagName(mode), command });
-            try std.testing.expectEqual(expected, try decide(&permission, command));
+        for (READ_ONLY) |entry| {
+            const readonly = switch (cc.permission_bash_readonly.hostDialect()) {
+                .posix_sh => true,
+                .powershell => entry.powershell,
+                .cmd => false,
+            };
+            const expected: Decision = if (readonly) .allow else .ask;
+            errdefer std.debug.print("mode={s} command={s}\n", .{ @tagName(mode), entry.command });
+            try std.testing.expectEqual(expected, try decide(&permission, entry.command));
         }
     }
 }

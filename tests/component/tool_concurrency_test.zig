@@ -248,10 +248,11 @@ test "L2 并发: executeSlots 保留聚合大结果给 hook/UI 后置投影" {
 }
 
 test "L2 并发: per-input 分类(Bash readonly safe / 写 unsafe)" {
-    // Windows 的 Bash 跑 PowerShell/cmd:POSIX 只读判定不适用,一律串行。
+    // cmd 一律串行;PowerShell 只认它自己的只读命令(`git status` 是,`ls -la` 不是)。
     const posix = cc.permission_bash_readonly.hostDialect() == .posix_sh;
+    const not_cmd = cc.permission_bash_readonly.hostDialect() != .cmd;
     try std.testing.expectEqual(posix, tools.isConcurrencySafeInput("Bash", "{\"command\":\"ls -la\"}"));
-    try std.testing.expectEqual(posix, tools.isConcurrencySafeInput("Bash", "{\"command\":\"git status\"}"));
+    try std.testing.expectEqual(not_cmd, tools.isConcurrencySafeInput("Bash", "{\"command\":\"git status\"}"));
     try std.testing.expect(!tools.isConcurrencySafeInput("Bash", "{\"command\":\"rm -rf x\"}"));
     try std.testing.expect(!tools.isConcurrencySafeInput("Bash", "{\"command\":\"echo hi > f\"}"));
     try std.testing.expect(!tools.isConcurrencySafeInput("Bash", "{\"command\":\"find . -delete\"}"));

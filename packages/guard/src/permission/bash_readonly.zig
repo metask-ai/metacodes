@@ -31,13 +31,13 @@
 //! A command this module cannot classify is not read-only: the permission
 //! chain falls through to the mode fallback (ask) and tool_exec runs the call
 //! serially. On Windows the Bash tool runs through Git Bash when it is
-//! installed and is classified like `/bin/sh`; through PowerShell or cmd,
-//! whose quoting and operators this lexer does not model, nothing is
-//! read-only.
+//! installed and is classified like `/bin/sh`; through PowerShell it is
+//! classified by powershell_readonly.zig; through cmd nothing is read-only.
 
 const std = @import("std");
 const shell = @import("../core/shell.zig");
 const bash_parser = @import("bash_parser.zig");
+const powershell_readonly = @import("powershell_readonly.zig");
 const common = @import("../tools/common.zig");
 const util_json = @import("metacodes-base").util.json;
 
@@ -53,8 +53,9 @@ const MAX_WRAPPER_DEPTH: usize = 8;
 pub const Dialect = enum {
     /// `/bin/sh -c` (`/bin/bash -c` inside the macOS sandbox), or Git Bash on Windows.
     posix_sh,
-    /// PowerShell or cmd (Windows): never classified as read-only.
-    windows,
+    powershell,
+    /// cmd.exe (Windows without PowerShell): never classified as read-only.
+    cmd,
 };
 
 pub fn hostDialect() Dialect {
@@ -64,7 +65,8 @@ pub fn hostDialect() Dialect {
 pub fn dialectOf(kind: shell.ShellType) Dialect {
     return switch (kind) {
         .sh, .bash => .posix_sh,
-        .powershell, .cmd => .windows,
+        .powershell => .powershell,
+        .cmd => .cmd,
     };
 }
 
@@ -83,17 +85,23 @@ pub fn commandFromInput(gpa: std.mem.Allocator, args_json: []const u8) ?[]u8 {
 
 /// Read-only verdict for a Bash tool call's JSON arguments on this host.
 pub fn isReadonlyInput(args_json: []const u8) bool {
-    if (hostDialect() != .posix_sh) return false;
     var buf: [MAX_COMMAND_BYTES]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     const command = commandFromInput(fba.allocator(), args_json) orelse return false;
-    return isReadonly(.posix_sh, command);
+    return isReadonly(hostDialect(), command);
 }
 
 /// Whether `command` (already unescaped) only reads when run by `dialect`.
 pub fn isReadonly(dialect: Dialect, command: []const u8) bool {
-    if (dialect != .posix_sh) return false;
     if (command.len == 0 or command.len > MAX_COMMAND_BYTES) return false;
+    return switch (dialect) {
+        .posix_sh => posixIsReadonly(command),
+        .powershell => powershell_readonly.isReadonly(command),
+        .cmd => false,
+    };
+}
+
+fn posixIsReadonly(command: []const u8) bool {
     var values: [MAX_COMMAND_BYTES]u8 = undefined;
     var lexer = Lexer{ .src = command, .out = &values };
     return classifyScript(&lexer) catch false;
@@ -555,6 +563,21 @@ fn commandIsReadonly(words: []const Word, depth: usize, uses: *Uses) bool {
         },
         .wrapper => |kind| return wrapperIsReadonly(kind, args, depth, uses),
     }
+}
+
+pub const Native = enum { rg, git };
+
+/// Read-only verdict for `rg` or `git` given the literal argument values
+/// another shell passes to it.
+pub fn nativeIsReadonly(native: Native, values: []const []const u8) bool {
+    var words: [MAX_WORDS]Word = undefined;
+    if (values.len > words.len) return false;
+    for (values, words[0..values.len]) |value, *word| word.* = .{ .value = value };
+    const args = words[0..values.len];
+    return switch (native) {
+        .rg => rgIsReadonly(args),
+        .git => gitIsReadonly(args),
+    };
 }
 
 fn argumentsAreReadonly(kind: Arguments, args: []const Word) bool {
@@ -1502,8 +1525,9 @@ test "wrappers are parsed with their option grammar" {
     try testing.expect(readonly("command -v rm"));
 }
 
-test "windows dialect and oversized input are never read-only" {
-    try testing.expect(!isReadonly(.windows, "ls"));
+test "cmd dialect and oversized input are never read-only" {
+    try testing.expect(!isReadonly(.cmd, "dir"));
+    try testing.expect(!isReadonly(.cmd, "git status"));
     var big: [MAX_COMMAND_BYTES + 1]u8 = undefined;
     @memset(&big, 'a');
     @memcpy(big[0..3], "ls ");
@@ -1532,13 +1556,15 @@ test "isReadonlyInput reads the unescaped command on this host" {
     try testing.expect(!isReadonlyInput("ls"));
 }
 
-test "dialectOf: Git Bash is classified like /bin/sh, PowerShell and cmd never are" {
+test "dialectOf: Git Bash is classified like /bin/sh, PowerShell by its own grammar, cmd never" {
     try testing.expectEqual(Dialect.posix_sh, dialectOf(.sh));
     try testing.expectEqual(Dialect.posix_sh, dialectOf(.bash));
-    try testing.expectEqual(Dialect.windows, dialectOf(.powershell));
-    try testing.expectEqual(Dialect.windows, dialectOf(.cmd));
+    try testing.expectEqual(Dialect.powershell, dialectOf(.powershell));
+    try testing.expectEqual(Dialect.cmd, dialectOf(.cmd));
     try testing.expect(isReadonly(dialectOf(.bash), "rg -n foo src 2>/dev/null | head"));
     try testing.expect(!isReadonly(dialectOf(.bash), "rg -n foo src > /c/Users/me/out.txt"));
     try testing.expect(!isReadonly(dialectOf(.bash), "sed -i s/a/b/ C:/repo/f"));
-    try testing.expect(!isReadonly(dialectOf(.powershell), "rg -n foo src"));
+    try testing.expect(isReadonly(dialectOf(.powershell), "rg -n foo src"));
+    try testing.expect(!isReadonly(dialectOf(.powershell), "ls -la | head"));
+    try testing.expect(!isReadonly(dialectOf(.cmd), "rg -n foo src"));
 }

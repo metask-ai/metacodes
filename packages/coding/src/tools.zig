@@ -1405,11 +1405,12 @@ test "isConcurrencySafeInput: Bash readonly per-input" {
     try std.testing.expect(isConcurrencySafe("Read"));
     try std.testing.expect(!isConcurrencySafe("Write"));
     try std.testing.expect(!isConcurrencySafe("Edit"));
-    // 单命令只读 → safe(PowerShell/cmd 下 POSIX 只读判定不适用 → 串行)
+    // 单命令只读 → safe(cmd 下一律串行;PowerShell 只认它自己的只读命令)
     const posix = bash_readonly.hostDialect() == .posix_sh;
+    const not_cmd = bash_readonly.hostDialect() != .cmd;
     try std.testing.expectEqual(posix, isConcurrencySafeInput("Bash", "{\"command\":\"ls -la /tmp\"}"));
-    try std.testing.expectEqual(posix, isConcurrencySafeInput("Bash", "{\"command\":\"cat /etc/hosts\"}"));
-    try std.testing.expectEqual(posix, isConcurrencySafeInput("Bash", "{\"command\":\"git status\"}"));
+    try std.testing.expectEqual(not_cmd, isConcurrencySafeInput("Bash", "{\"command\":\"cat /etc/hosts\"}"));
+    try std.testing.expectEqual(not_cmd, isConcurrencySafeInput("Bash", "{\"command\":\"git status\"}"));
     try std.testing.expectEqual(posix, isConcurrencySafeInput("Bash", "{\"command\":\"find . -name x\"}"));
     // 写/破坏类 → unsafe
     try std.testing.expect(!isConcurrencySafeInput("Bash", "{\"command\":\"rm -rf /\"}"));
@@ -1421,9 +1422,9 @@ test "isConcurrencySafeInput: Bash readonly per-input" {
 }
 
 test "isConcurrencySafeInput: Bash compound 按最危险段" {
-    const posix = bash_readonly.hostDialect() == .posix_sh;
+    const not_cmd = bash_readonly.hostDialect() != .cmd;
     try std.testing.expect(!isConcurrencySafeInput("Bash", "{\"command\":\"ls && rm -rf x\"}"));
-    try std.testing.expectEqual(posix, isConcurrencySafeInput("Bash", "{\"command\":\"ls && cat f && git log\"}"));
+    try std.testing.expectEqual(not_cmd, isConcurrencySafeInput("Bash", "{\"command\":\"ls && cat f && git log\"}"));
     // JSON 转义的换行也是分隔符:判定看 unescape 后 shell 真正收到的字节。
     try std.testing.expect(!isConcurrencySafeInput("Bash", "{\"command\":\"ls\\nrm -rf x\"}"));
 }
