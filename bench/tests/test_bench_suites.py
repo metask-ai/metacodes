@@ -875,7 +875,7 @@ class SuiteLaunchTest(unittest.TestCase):
             "claude-code": ({"params": {"CLAUDE_CODE_VERSION": "2.1.333"}, "settings_file": wb.CLAUDE_CODE_SETTINGS,
                              "env": {**wb.CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": "max"}},
                             ["anthropic"], gateway + "/v1/messages"),
-            "codex": ({"params": {"CODEX_VERSION": "2.1.333", "CODEX_MODEL": "session-model", "reasoning_effort": "max"}},
+            "codex": ({"params": {"CODEX_VERSION": "2.1.333", "reasoning_effort": "max"}},
                       ["openai"], gateway + "/v1"),
             "pi": ({"params": {"PI_VERSION": "2.1.333", "PI_THINKING": "max"}}, ["openai"], gateway + "/v1"),
         }

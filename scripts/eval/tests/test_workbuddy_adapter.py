@@ -2548,6 +2548,7 @@ def _materialize_pinned_upstream(repo: Path) -> None:
             + overlay_installer._PROXY_PIPELINE_A2O_EVENTS_OLD
             + overlay_installer._PROXY_PIPELINE_A2O_FINISH_OLD
             + overlay_installer._PROXY_PIPELINE_PASSTHROUGH_OLD
+            + overlay_installer._PROXY_PIPELINE_RESPONSES_OLD
             + overlay_installer._PROXY_PIPELINE_REWRITE_OLD
             + overlay_installer._PROXY_PIPELINE_REWRITE_TAIL_OLD
             + overlay_installer._PROXY_PIPELINE_STREAM_STATE_OLD
@@ -2939,10 +2940,13 @@ with tempfile.TemporaryDirectory() as directory:
             self.skipTest("pinned WorkBuddy checkout is unavailable")
         overlay_installer.validate_installed_overlay(checkout)
         program = r'''
-import tempfile
+import json, tempfile
 from pathlib import Path
 from workbuddy_bench.agents.codex_agent import CodexAgent
 from workbuddy_bench.agents.pi_agent import PiAgent
+from workbuddy_bench.proxy.config import BackendConfig, ProxyConfig, ProxyMode, RouteConfig
+from workbuddy_bench.proxy.interceptors import RequestContext
+from workbuddy_bench.proxy.pipeline import Pipeline
 from workbuddy_bench.runner.harness_adapters import resolve_adapter
 
 for name in ("codex", "pi"):
@@ -2953,9 +2957,9 @@ common = {"model_params": {"max_output_tokens": 1024}, "instance_id": "i", "cont
 with tempfile.TemporaryDirectory() as directory:
     logs = Path(directory) / "task__abc" / "agent"
     logs.mkdir(parents=True)
-    codex = CodexAgent(logs, model_name="route-l2", CODEX_VERSION="0.172.0", CODEX_MODEL="glm-5",
+    codex = CodexAgent(logs, model_name="route-l2", CODEX_VERSION="0.172.0",
                        reasoning_effort="high", mount_path="/opt/codex", **common)
-    assert codex.model_name == "glm-5"
+    assert codex.model_name.split("/")[-1] == "route-l2"
     assert codex._get_env("OPENAI_BASE_URL") == "http://host.docker.internal:3456/v1"
     assert codex._get_env("OPENAI_API_KEY") == "task__abc::route-l2"
     assert codex.build_cli_flags() == "-c model_reasoning_effort=high"
@@ -2964,12 +2968,20 @@ with tempfile.TemporaryDirectory() as directory:
     assert provider["baseUrl"] == "http://host.docker.internal:3456/v1"
     assert provider["apiKey"] == "task__abc::route-l2"
     assert provider["models"] == [{"id": "route-l2", "reasoning": True}]
-    try:
-        CodexAgent(logs, model_name="route-l2", CODEX_VERSION="0.172.0", **common)
-    except ValueError as exc:
-        assert "CODEX_MODEL" in str(exc)
-    else:
-        raise AssertionError("codex without its backend model")
+route = RouteConfig(slug="route-l2", mode=ProxyMode.PASSTHROUGH,
+                    backend=BackendConfig(url="http://provider.invalid/v1"), backend_model="Qwen/Qwen3-Coder",
+                    client_protocol="openai", backend_protocol="openai",
+                    injected_params={"max_tokens": 1024})
+config = ProxyConfig(log_enabled=False)
+config.routes[route.slug] = route
+pipeline = Pipeline(config)
+for path, extra in (("/v1/responses", None), ("/v1/chat/completions", 1024)):
+    body = {"model": "route-l2", "input": "task", "stream": True}
+    context = RequestContext(path=path, raw_body=json.dumps(body).encode(), parsed_body=dict(body), route=route)
+    url, upstream = pipeline._prepare_upstream(context)
+    assert url == "http://provider.invalid" + path, url
+    assert upstream["model"] == "Qwen/Qwen3-Coder", upstream
+    assert upstream.get("max_tokens") == extra, upstream
 '''
         env = dict(os.environ)
         env["PYTHONPATH"] = str(checkout / "src")

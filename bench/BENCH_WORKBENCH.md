@@ -1579,8 +1579,8 @@ subclasses of the pinned Harbor's own, with `configs/harnesses/codex` and
 `configs/harnesses/pi`). The launch writes a transient harness version file
 `configs/harnesses/<harness>/versions/metacodes-<run>.yaml`:
 `CLAUDE_CODE_VERSION`, WorkBuddy's settings preset and environment and
-`CLAUDE_CODE_EFFORT_LEVEL` for Claude Code; `CODEX_VERSION`, `CODEX_MODEL`
-and `reasoning_effort` for Codex; `PI_VERSION` and `PI_THINKING` for Pi,
+`CLAUDE_CODE_EFFORT_LEVEL` for Claude Code; `CODEX_VERSION` and
+`reasoning_effort` for Codex; `PI_VERSION` and `PI_THINKING` for Pi,
 with the run's reasoning effort mapped as above (Claude Code takes `max`
 without one). `run.sh` builds the mount image
 `workbuddy-bench/harness/<harness>:<version>` when it is missing and keeps
@@ -1593,10 +1593,13 @@ No bundle is staged and no run image is built.
 The model goes through the WorkBuddy host proxy and the account route as a
 metacodes WorkBuddy run does: Claude Code on the Anthropic route, Codex and
 Pi on an OpenAI route at the gateway's `/v1`. Each agent sends
-`<trial>::<route>` as its key, which selects the route. Pi addresses the
-route by name and the proxy rewrites the model; Codex calls
-`/v1/responses`, which the proxy relays without rewriting, so it sends the
-account model id (`CODEX_MODEL`) instead. The WorkBuddy child runs without
+`<trial>::<route>` as its key, which selects the route, and names the route
+as its model; the proxy replaces it with the account model id. WorkBuddy's
+proxy does that only on `/chat/completions`, so the overlay patches it to
+replace the model of a `/responses` request too (without the chat
+parameters it injects there): Harbor's Codex sends only the last
+`/`-separated part of its model, which would cut an id such as
+`Qwen/Qwen3-Coder`, while a route name has no `/`. The WorkBuddy child runs without
 the host's agent credentials (`without_host_credentials`), as a Harbor
 harness run does.
 

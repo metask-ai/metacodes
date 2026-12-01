@@ -280,7 +280,7 @@ def harness_version_file(spec) -> dict:
                             "settings_file": CLAUDE_CODE_SETTINGS,
                             "env": {**CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": effort or "max"}}}
     if name == "codex":
-        params = {"CODEX_VERSION": version, "CODEX_MODEL": split_model(spec["model"])[1]}
+        params = {"CODEX_VERSION": version}
         return {"harness": {"params": {**params, "reasoning_effort": effort} if effort else params}}
     params = {"PI_VERSION": version}
     return {"harness": {"params": {**params, "PI_THINKING": effort} if effort else params}}
