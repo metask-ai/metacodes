@@ -567,14 +567,16 @@ was bound with stays. A transport's own refresh on a 401 `token_expired`,
 `invalid_api_key` or `invalid_token` is dropped when the route moved while it
 ran.
 
-The Metask sign-in in the store is shared by the processes on that state
-root. A refresh takes the store's cross-process lock (`bench-oauth.lock`) and
-re-reads the stored pair first: a pair another process stored and that is not
-expiring is adopted without a token request, and otherwise the stored refresh
-token, never one held only in memory, is exchanged. A `/login` revokes the
-Metask sign-in it replaces, which the gateway then answers with 401
-`invalid_api_key` in every other process still using it; their transports'
-refresh on that answer adopts the new stored sign-in and replays.
+Every OAuth sign-in in the store is shared by the processes on that state
+root. A refresh takes the store's cross-process lock (`bench-oauth.lock` for
+Metask, `<provider>.lock` for any other) and re-reads the stored pair first: a
+pair another process stored and that is not expiring is adopted without a
+token request, and otherwise the stored refresh token, never one held only in
+memory, is exchanged. A rotating provider therefore never sees a refresh token
+presented twice. A `/login` revokes the Metask sign-in it replaces, which the
+gateway then answers with 401 `invalid_api_key` in every other process still
+using it; their transports' refresh on that answer adopts the new stored
+sign-in and replays.
 
 A turn can wait between two requests for longer than a token lives (a
 permission prompt, a background job, a subagent), so the session's own clients

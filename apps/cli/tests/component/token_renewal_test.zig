@@ -1206,3 +1206,52 @@ test "L2 shared sign-in: a route on an API key that the gateway rejects is not s
     try std.testing.expectEqual(@as(usize, 1), metask.requestCount());
     try expectCatalogFetch(metask, 0);
 }
+
+fn houseOAuthApp(case: *Case, origin: []const u8) !*App {
+    const a = case.arena.allocator();
+    var route_config = try case.config(&.{ "metacodes", "--provider", "house-oauth", "--permission", "default" });
+    route_config.resolved_provider_id = "house-oauth";
+    route_config.provider_kind = .anthropic;
+    route_config.base_url = try std.fmt.allocPrint(a, "{s}/oauth/v1/messages", .{origin});
+    route_config.model = "oauth-model";
+    route_config.model_explicit = true;
+    const app = try App.initWithOptions(std.testing.allocator, case.io(), route_config, ACCESS_1, .{ .route_state = .{ .bound = .sign_in } });
+    errdefer app.deinit();
+    _ = try app.providerHost();
+    _ = try app.refreshRouteCredential();
+    return app;
+}
+
+test "L2 shared sign-in: two processes on a provider's own OAuth sign-in renew it once; the second adopts the token the first stored" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var server = try harness.MockServer.startCassette(&.{ TOKEN_ANSWER, MESSAGES_FINAL, MESSAGES_FINAL }, 0);
+    defer server.stop();
+    const a = case.arena.allocator();
+    const origin = try originOf(a, server);
+    try case.writeConfig(try houseOAuthDefinition(a, origin, origin));
+    try case.storeOAuthLogin("house-oauth", .{
+        .access_token = ACCESS_1,
+        .refresh_token = REFRESH_1,
+        .expires_in_seconds = 3600,
+    });
+    const first = try houseOAuthApp(&case, origin);
+    defer first.deinit();
+    const second = try houseOAuthApp(&case, origin);
+    defer second.deinit();
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+
+    leaveSecondsOnToken(first, REFRESH_MARGIN_SECONDS - 30);
+    var first_wait = PermissionWait{ .app = first, .seconds_left_after = null };
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, (try runOneTurn(first, &first_wait)).stop_reason);
+    leaveSecondsOnToken(second, REFRESH_MARGIN_SECONDS - 30);
+    var second_wait = PermissionWait{ .app = second, .seconds_left_after = null };
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, (try runOneTurn(second, &second_wait)).stop_reason);
+
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try expectTokenRequest(server, 0, "/token", REFRESH_1);
+    try expectRequest(server, 1, "/oauth/v1/messages", ACCESS_2);
+    try expectRequest(server, 2, "/oauth/v1/messages", ACCESS_2);
+    try std.testing.expectEqualStrings(REFRESH_2, second.oauth_session.?.tokens.?.refresh_token);
+}

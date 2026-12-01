@@ -234,6 +234,15 @@ status, compatibility boundaries, and entry points are defined by
   refresh token), and the request is sent again once. A sign-in removed by a
   sign-out, or one for another gateway, is not adopted; a route bound with a
   key never takes the sign-in's token.
+- **Processes sharing a provider's own OAuth sign-in no longer present a
+  refresh token another process already rotated away.** Only the Metask
+  store took the cross-process lock and re-read the stored pair before a
+  refresh; two processes on an OpenAI, Codex or custom OAuth sign-in each
+  exchanged the refresh token they had loaded, so the second sent one the
+  provider had already replaced (OpenAI answers `refresh_token_reused`).
+  Every store now takes its lock (`<provider>.lock` beside it) and the
+  refresh adopts or exchanges what is on disk.
+
 - **A gateway's in-stream 503 is retried with backoff instead of ending the
   run.** A proxy that reports its upstream's failure as
   `{"type":"api_error","upstream_status":503,...}` was read as a generic API

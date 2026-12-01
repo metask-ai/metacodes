@@ -216,7 +216,7 @@ pub const Session = struct {
         defer allocator.free(path_z);
         if (!pfs.exists(path_z)) return false;
         const lock = session.lockStore() catch return error.RemoveFailed;
-        defer if (lock) |fd| pfs.close(fd);
+        defer pfs.close(lock);
         pfs.unlinkPath(path_z) catch |err| switch (err) {
             error.NotFound => return false,
             else => return error.RemoveFailed,
@@ -325,7 +325,7 @@ pub const Session = struct {
         var tokens = try own(self.allocator, outcome, refresh, now_seconds, null);
         errdefer tokens.deinit(self.allocator);
         const lock = try self.lockStore();
-        defer if (lock) |fd| pfs.close(fd);
+        defer pfs.close(lock);
         try self.persist(tokens);
         self.adopt(tokens);
     }
@@ -493,33 +493,27 @@ pub const Session = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const lock = try self.lockStore();
-        defer if (lock) |fd| pfs.close(fd);
-        var previous = self.tokens;
-        var current_refresh = refresh_token;
+        defer pfs.close(lock);
         var stored: ?TokenSet = null;
         defer if (stored) |*tokens| tokens.deinit(self.allocator);
-        if (lock != null) {
-            const text = readFile(self.allocator, self.path) catch return error.NoTokens;
-            defer secureFree(self.allocator, text);
-            const record = try parseStored(self.allocator, text);
-            defer if (record.client_id) |id| self.allocator.free(id);
-            const disk = record.tokens;
-            stored = disk;
-            const cached = previous orelse return error.NoTokens;
-            if (!std.mem.eql(u8, cached.gateway_url orelse "", disk.gateway_url orelse "")) return self.detachGateway();
-            if ((!std.mem.eql(u8, disk.refresh_token, refresh_token) or !std.mem.eql(u8, disk.access_token, cached.access_token)) and
-                !disk.isExpiredAt(now_seconds))
-            {
-                self.continueWith(disk);
-                stored = null;
-                return;
-            }
-            current_refresh = disk.refresh_token;
-            previous = disk;
+        const text = readFile(self.allocator, self.path) catch return error.NoTokens;
+        defer secureFree(self.allocator, text);
+        const record = try parseStored(self.allocator, text);
+        defer if (record.client_id) |id| self.allocator.free(id);
+        const disk = record.tokens;
+        stored = disk;
+        const cached = self.tokens orelse return error.NoTokens;
+        if (!std.mem.eql(u8, cached.gateway_url orelse "", disk.gateway_url orelse "")) return self.detachGateway();
+        if ((!std.mem.eql(u8, disk.refresh_token, refresh_token) or !std.mem.eql(u8, disk.access_token, cached.access_token)) and
+            !disk.isExpiredAt(now_seconds))
+        {
+            self.continueWith(disk);
+            stored = null;
+            return;
         }
-        const outcome = try exchange.run(exchange.ctx, self.provider_id, current_refresh, arena.allocator());
+        const outcome = try exchange.run(exchange.ctx, self.provider_id, disk.refresh_token, arena.allocator());
 
-        var replacement = try own(self.allocator, outcome, current_refresh, now_seconds, previous);
+        var replacement = try own(self.allocator, outcome, disk.refresh_token, now_seconds, disk);
         errdefer replacement.deinit(self.allocator);
 
         // Persist *before* the new tokens become the live ones. A provider that
@@ -528,9 +522,9 @@ pub const Session = struct {
         // first means the worst case is a token that is saved but not yet in
         // memory, which the next load recovers.
         try self.persist(replacement);
-        if (stored) |disk| if (disk.gateway_url) |gateway| {
+        if (disk.gateway_url) |gateway| {
             if (!std.mem.eql(u8, gateway, replacement.gateway_url orelse "")) return self.detachGateway();
-        };
+        }
 
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -555,17 +549,23 @@ pub const Session = struct {
         writeAtomicPrivate(self.allocator, self.path, buffer.items) catch return error.PersistFailed;
     }
 
-    fn lockStore(self: *const Session) OAuthError!?pfs.Fd {
-        if (!self.provider_id.eqlText("metask")) return null;
-        return lockMetaskStore(self.allocator, self.path);
+    fn lockStore(self: *const Session) OAuthError!pfs.Fd {
+        return lockStoreFile(self.allocator, self.path);
     }
 };
 
-fn lockMetaskStore(allocator: std.mem.Allocator, path: []const u8) OAuthError!?pfs.Fd {
-    if (!std.mem.eql(u8, std.fs.path.basename(path), "metask.json")) return null;
+fn storeLockName(allocator: std.mem.Allocator, store_name: []const u8) error{OutOfMemory}![]u8 {
+    if (std.mem.eql(u8, store_name, "metask.json")) return allocator.dupe(u8, "bench-oauth.lock");
+    const stem = if (std.mem.endsWith(u8, store_name, ".json")) store_name[0 .. store_name.len - ".json".len] else store_name;
+    return std.fmt.allocPrint(allocator, "{s}.lock", .{stem});
+}
+
+fn lockStoreFile(allocator: std.mem.Allocator, path: []const u8) OAuthError!pfs.Fd {
     ensureParent(allocator, path) catch return error.PersistFailed;
     const parent = std.fs.path.dirname(path) orelse ".";
-    const lock_path = try std.fs.path.joinZ(allocator, &.{ parent, "bench-oauth.lock" });
+    const lock_name = try storeLockName(allocator, std.fs.path.basename(path));
+    defer allocator.free(lock_name);
+    const lock_path = try std.fs.path.joinZ(allocator, &.{ parent, lock_name });
     defer allocator.free(lock_path);
     const fd = pfs.open(lock_path, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
     if (fd < 0) return error.PersistFailed;
@@ -604,8 +604,8 @@ pub const StoredSnapshot = struct {
     }
 
     pub fn restore(self: *const StoredSnapshot) !void {
-        const lock = try lockMetaskStore(self.allocator, self.path);
-        defer if (lock) |fd| pfs.close(fd);
+        const lock = try lockStoreFile(self.allocator, self.path);
+        defer pfs.close(lock);
         if (self.contents) |bytes| {
             try ensureParent(self.allocator, self.path);
             try writeAtomicPrivate(self.allocator, self.path, bytes);
@@ -1043,6 +1043,11 @@ fn removePath(path: []const u8) void {
         const target = std.fmt.bufPrintZ(&buffer, "{s}{s}", .{ path, suffix }) catch continue;
         pfs.unlinkPath(target) catch {};
     }
+    const lock_name = storeLockName(testing.allocator, std.fs.path.basename(path)) catch return;
+    defer testing.allocator.free(lock_name);
+    const lock_path = std.fs.path.joinZ(testing.allocator, &.{ std.fs.path.dirname(path) orelse ".", lock_name }) catch return;
+    defer testing.allocator.free(lock_path);
+    pfs.unlinkPath(lock_path) catch {};
 }
 
 fn removeSession(session: *const Session) void {
@@ -1050,12 +1055,14 @@ fn removeSession(session: *const Session) void {
 }
 
 fn seed(a: std.mem.Allocator, session: *Session, expires_at: i64) !void {
-    session.adopt(.{
+    const tokens: TokenSet = .{
         .access_token = try a.dupe(u8, "access-0"),
         .refresh_token = try a.dupe(u8, "refresh-0"),
         .expires_at = expires_at,
         .token_type = try a.dupe(u8, "Bearer"),
-    });
+    };
+    try session.persist(tokens);
+    session.adopt(tokens);
 }
 
 test "a live access token is returned without touching the network" {
@@ -1265,6 +1272,41 @@ test "a rotated refresh token replaces the old one and is what the next refresh 
     a.free(second);
     // Presenting the dead token again is exactly the failure rotation causes.
     try testing.expectEqualStrings("refresh-1", fake.presented());
+}
+
+test "two processes on one sign-in of any provider refresh once: the second adopts what the first stored" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(testing.io, &root);
+    for ([_][]const u8{ "openai", "house-oauth", "metask" }) |provider| {
+        const name = try std.fmt.allocPrint(a, "{s}.json", .{provider});
+        defer a.free(name);
+        const path = try std.fs.path.join(a, &.{ root[0..root_len], name });
+        defer a.free(path);
+        var first = try Session.init(a, try Slug.parse(provider), path);
+        defer first.deinit();
+        try first.importOutcome(.{ .access_token = "access-0", .refresh_token = "refresh-0", .expires_in_seconds = 600 }, 0);
+        var second = try Session.init(a, try Slug.parse(provider), path);
+        defer second.deinit();
+        try testing.expect(try second.load());
+
+        var exchange = FakeExchange{};
+        const renewed = try first.accessToken(1000, exchange.exchange());
+        defer a.free(renewed);
+        try testing.expectEqualStrings("refresh-0", exchange.presented());
+        const adopted = try second.accessToken(1001, exchange.exchange());
+        defer a.free(adopted);
+        try testing.expectEqual(@as(usize, 1), exchange.calls);
+        try testing.expectEqualStrings(renewed, adopted);
+        try testing.expectEqualStrings("refresh-1", second.tokens.?.refresh_token);
+
+        const after_expiry = try second.accessToken(1001 + 3600, exchange.exchange());
+        defer a.free(after_expiry);
+        try testing.expectEqual(@as(usize, 2), exchange.calls);
+        try testing.expectEqualStrings("refresh-1", exchange.presented());
+    }
 }
 
 test "a running Metask session renews from the pair on disk and stops when the gateway changes" {
