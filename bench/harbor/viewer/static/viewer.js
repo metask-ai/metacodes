@@ -1434,15 +1434,17 @@ function runForm(c, refreshForm, dialog, close) {
     b.downloaded ? null : h('span', { class: 'tag warn', text: '未下载' }));
     return pill;
   });
-  const foldedBuilds = bundlePills.filter((pill, i) => bundles[i].kind === 'build' && !bundles[i].current && !chosenBundles.has(bundles[i].id));
-  const buildsToggle = foldedBuilds.length ? h('button', { type: 'button', class: 'pill', onclick: () => {
+  const foldable = (b) => b.kind === 'build' && !b.current && !chosenBundles.has(b.id);
+  const buildsToggle = bundles.some((b) => b.kind === 'build' && !b.current) ? h('button', { type: 'button', class: 'pill', onclick: () => {
     state.buildsOpen = !state.buildsOpen;
     foldBuilds();
   } }) : null;
   function foldBuilds() {
-    for (const pill of foldedBuilds) pill.hidden = !state.buildsOpen;
+    const folded = bundles.filter(foldable).length;
+    bundlePills.forEach((pill, i) => { pill.hidden = !state.buildsOpen && foldable(bundles[i]); });
+    buildsToggle.hidden = !state.buildsOpen && !folded;
     buildsToggle.setAttribute('aria-expanded', String(Boolean(state.buildsOpen)));
-    buildsToggle.textContent = state.buildsOpen ? '收起编译版本 ▴' : `其余 ${foldedBuilds.length} 个编译版本 ▾`;
+    buildsToggle.textContent = state.buildsOpen ? '收起编译版本 ▴' : `其余 ${folded} 个编译版本 ▾`;
   }
   if (buildsToggle) foldBuilds();
   const bundle = fixed
