@@ -157,6 +157,18 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **A request resent after a token refresh no longer reaches the gateway as
+  garbage.** When a Metask sign-in's access token had expired, the gateway
+  answered `401 token_expired`, metacodes refreshed the token and sent the
+  request again, and the gateway refused the second copy with `400 请求体必须是
+  JSON 且包含 model`; the turn stopped. Zig's `Request.sendBodyComplete` uses
+  the body it is given as its own write buffer, and over TLS it sends it a
+  record at a time, moving the unsent rest to the front after each record, so
+  the bytes held for the resend were no longer the request. The Messages and
+  Chat Completions clients both resent them. `http_connection.sendBodyComplete`
+  now writes the body through a writer with its own buffer and takes it as
+  `[]const u8`, so every request it sends can be sent again unchanged.
+
 - **Cancelling a task no longer can kill the whole process with SIGIO on
   Linux.** `std.Io.Threaded` cancels a blocked task by sending SIGIO to its
   thread, and each instance's `deinit` restores the SIGIO disposition it found

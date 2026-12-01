@@ -520,7 +520,7 @@ pub const OpenAIClient = struct {
         );
         registered = true;
         req_ptr.transfer_encoding = .{ .content_length = body.len };
-        http_connection.sendBodyComplete(req_ptr, @constCast(body)) catch |err| {
+        http_connection.sendBodyComplete(req_ptr, body) catch |err| {
             // 取消优先于传输层错误分类:cancel 关闭了 socket,写才失败的。
             if (client_mod.cancelled(abort)) return error.Aborted;
             return client_mod.requestTransportFailure("openai", rid, "sendBody", err);

@@ -1048,7 +1048,7 @@ fn postTokenForm(allocator: std.mem.Allocator, form: []const u8) ![]u8 {
         },
     }) catch return error.OAuthTokenExchangeFailed;
     defer req.deinit();
-    http_connection.sendBodyComplete(&req, @constCast(form)) catch return error.OAuthTokenExchangeFailed;
+    http_connection.sendBodyComplete(&req, form) catch return error.OAuthTokenExchangeFailed;
     var redirect_buf: [4096]u8 = undefined;
     const http_response = http_connection.receiveHead(&req, &redirect_buf) catch return error.OAuthTokenExchangeFailed;
     const status = ResponseStatus.capture(&http_response);
@@ -1264,7 +1264,7 @@ fn refreshOAuthCredential(allocator: std.mem.Allocator, old: *const OAuthCredent
     }) catch return error.OAuthRefreshFailed;
     defer req.deinit();
 
-    http_connection.sendBodyComplete(&req, @constCast(body)) catch return error.OAuthRefreshFailed;
+    http_connection.sendBodyComplete(&req, body) catch return error.OAuthRefreshFailed;
     var redirect_buf: [4096]u8 = undefined;
     const http_response = http_connection.receiveHead(&req, &redirect_buf) catch return error.OAuthRefreshFailed;
     const status = ResponseStatus.capture(&http_response);

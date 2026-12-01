@@ -193,7 +193,7 @@ test "#467 L2: a request sent through http_connection accepts only an uncompress
     {
         var request = try client.request(.POST, uri, .{ .keep_alive = false });
         defer request.deinit();
-        try http_connection.sendBodyComplete(&request, @constCast("{}"));
+        try http_connection.sendBodyComplete(&request, "{}");
         try std.testing.expectError(error.HttpContentEncodingUnsupported, request.receiveHead(&.{}));
     }
     const first = srv.requestAt(0) orelse return error.NoRequestCaptured;

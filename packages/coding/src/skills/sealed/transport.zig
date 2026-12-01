@@ -154,7 +154,7 @@ pub const Client = struct {
             return error.OutOfMemory;
         defer self.registry.unregister(@ptrCast(&request));
 
-        http_connection.sendBodyComplete(&request, @constCast(json)) catch return self.transportError(abort, &request);
+        http_connection.sendBodyComplete(&request, json) catch return self.transportError(abort, &request);
         var redirect: [4096]u8 = undefined;
         const response = http_connection.receiveHead(&request, &redirect) catch return self.transportError(abort, &request);
         const status = http_status.ResponseStatus.capture(&response).code;

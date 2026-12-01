@@ -20,6 +20,7 @@ test {
     _ = @import("component/gemini_thought_signature_test.zig");
     _ = @import("component/redirect_credential_test.zig");
     _ = @import("component/http_send_failure_test.zig");
+    _ = @import("component/tls_body_resend_test.zig");
     _ = @import("component/http_bodyless_answer_test.zig");
     _ = @import("component/connection_keepalive_test.zig");
     _ = @import("component/keep_server_open_test.zig");
