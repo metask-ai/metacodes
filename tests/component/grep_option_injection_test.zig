@@ -521,6 +521,8 @@ test "L2 Grep #460: accept_edits auto-allows Grep and a denied Bash request has 
     var jobs = try cc.job_registry.JobRegistry.init(a);
     defer jobs.deinit();
 
+    cc.shell.test_bash_tool_override = .{ .kind = .powershell, .path = "pwsh" };
+    defer cc.shell.test_bash_tool_override = null;
     var permission = cc.permission.createContext(.accept_edits, a);
     permission.no_interactive_prompt = true;
     var results = ToolResults{ .allocator = a };
