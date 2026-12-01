@@ -66,7 +66,7 @@ fn largeBody(allocator: std.mem.Allocator) ![]u8 {
 fn expectServed(client: *std.http.Client, uri: std.Uri) !void {
     var request = try client.request(.POST, uri, REQUEST_OPTIONS);
     defer request.deinit();
-    try http_connection.sendBodyComplete(&request, @constCast("{}"));
+    try http_connection.sendBodyComplete(&request, "{}");
     var redirect: [1024]u8 = undefined;
     const response = try request.receiveHead(&redirect);
     try std.testing.expectEqual(@as(u16, 200), cc.api_http_status.ResponseStatus.capture(&response).code);
@@ -76,12 +76,14 @@ fn expectServed(client: *std.http.Client, uri: std.Uri) !void {
 // closes such a connection itself and the helper is no longer needed.
 // The second half shows the helper's bodiless send recovering a pool that a
 // raw send left poisoned.
-test "L2 send failure: std pools the connection a failed send leaves behind; sendBodiless drops it" {
+fn stdPoolsFailedSend(transport: harness.Transport) !void {
     try requireSendFailingMidBody();
     const a = std.testing.allocator;
     var srv = try harness.MockServer.startResetDuringUpload(ANTHROPIC_SSE, 1);
     defer srv.stop();
-    const url = try srv.urlOwned(a);
+    const endpoint = try harness.Endpoint.open(transport, srv.port);
+    defer endpoint.close();
+    const url = try endpoint.urlOwned(a);
     defer a.free(url);
     const uri = try std.Uri.parse(url);
     const body = try largeBody(a);
@@ -91,6 +93,7 @@ test "L2 send failure: std pools the connection a failed send leaves behind; sen
     defer io_runtime.deinit();
     var client: std.http.Client = .{ .allocator = a, .io = io_runtime.io() };
     defer client.deinit();
+    try endpoint.trust(&client);
 
     {
         var request = try client.request(.POST, uri, REQUEST_OPTIONS);
@@ -112,12 +115,22 @@ test "L2 send failure: std pools the connection a failed send leaves behind; sen
     try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
 }
 
-test "L2 send failure: http_connection.sendBodyComplete closes the connection and the next request opens a new one" {
+test "L2 send failure: std pools the connection a failed send leaves behind; sendBodiless drops it" {
+    try stdPoolsFailedSend(.plain);
+}
+
+test "L2 send failure over TLS: std pools the connection a failed send leaves behind; sendBodiless drops it" {
+    try stdPoolsFailedSend(.tls);
+}
+
+fn helperClosesFailedSend(transport: harness.Transport) !void {
     try requireSendFailingMidBody();
     const a = std.testing.allocator;
     var srv = try harness.MockServer.startResetDuringUpload(ANTHROPIC_SSE, 1);
     defer srv.stop();
-    const url = try srv.urlOwned(a);
+    const endpoint = try harness.Endpoint.open(transport, srv.port);
+    defer endpoint.close();
+    const url = try endpoint.urlOwned(a);
     defer a.free(url);
     const uri = try std.Uri.parse(url);
     const body = try largeBody(a);
@@ -127,6 +140,7 @@ test "L2 send failure: http_connection.sendBodyComplete closes the connection an
     defer io_runtime.deinit();
     var client: std.http.Client = .{ .allocator = a, .io = io_runtime.io() };
     defer client.deinit();
+    try endpoint.trust(&client);
 
     {
         var request = try client.request(.POST, uri, REQUEST_OPTIONS);
@@ -138,6 +152,14 @@ test "L2 send failure: http_connection.sendBodyComplete closes the connection an
     try expectServed(&client, uri);
     try std.testing.expectEqual(@as(u32, 1), srv.uploadResets());
     try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+}
+
+test "L2 send failure: http_connection.sendBodyComplete closes the connection and the next request opens a new one" {
+    try helperClosesFailedSend(.plain);
+}
+
+test "L2 send failure over TLS: http_connection.sendBodyComplete closes the connection and the next request opens a new one" {
+    try helperClosesFailedSend(.tls);
 }
 
 /// One provider's reset request, then a small one that must open a stream.
@@ -162,7 +184,7 @@ fn expectProviderRecovers(provider: cc.api_provider.Provider, srv: *harness.Mock
     try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
 }
 
-test "L2 send failure: each provider client opens a new connection after an upload is reset" {
+fn providersRecoverFromReset(transport: harness.Transport) !void {
     try requireSendFailingMidBody();
     const a = std.testing.allocator;
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
@@ -174,10 +196,13 @@ test "L2 send failure: each provider client opens a new connection after an uplo
     {
         var srv = try harness.MockServer.startResetDuringUpload(ANTHROPIC_SSE, 1);
         defer srv.stop();
-        const url = try srv.urlOwned(a);
+        const endpoint = try harness.Endpoint.open(transport, srv.port);
+        defer endpoint.close();
+        const url = try endpoint.urlOwned(a);
         defer a.free(url);
         var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
         defer client.deinit();
+        try endpoint.trust(&client.http_client);
         _ = cc.api_last_error.take(&summary);
         const large_messages = [_]cc.types_mod.ApiMessage{
             .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = large }} },
@@ -202,21 +227,35 @@ test "L2 send failure: each provider client opens a new connection after an uplo
     {
         var srv = try harness.MockServer.startResetDuringUpload(OPENAI_SSE, 1);
         defer srv.stop();
-        const url = try srv.urlOwned(a);
+        const endpoint = try harness.Endpoint.open(transport, srv.port);
+        defer endpoint.close();
+        const url = try endpoint.urlOwned(a);
         defer a.free(url);
         var client = cc.api_openai.OpenAIClient.init(a, io_runtime.io(), "test-key", "gpt-4o", url);
         defer client.deinit();
+        try endpoint.trust(&client.http_client);
         try expectProviderRecovers(client.provider(), srv, large);
     }
     {
         var srv = try harness.MockServer.startResetDuringUpload(GEMINI_SSE, 1);
         defer srv.stop();
-        const url = try srv.urlOwned(a);
+        const endpoint = try harness.Endpoint.open(transport, srv.port);
+        defer endpoint.close();
+        const url = try endpoint.urlOwned(a);
         defer a.free(url);
         var client = cc.api_gemini.GeminiClient.init(a, io_runtime.io(), "test-key", "gemini-2.5-flash", url);
         defer client.deinit();
+        try endpoint.trust(&client.http_client);
         try expectProviderRecovers(client.provider(), srv, large);
     }
+}
+
+test "L2 send failure: each provider client opens a new connection after an upload is reset" {
+    try providersRecoverFromReset(.plain);
+}
+
+test "L2 send failure over TLS: each provider client opens a new connection after an upload is reset" {
+    try providersRecoverFromReset(.tls);
 }
 
 // The source guard: every request body or head in `src/` is sent through

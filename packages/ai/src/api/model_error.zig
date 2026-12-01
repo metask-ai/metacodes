@@ -32,6 +32,7 @@ const error_class = @import("error_class.zig");
 const last_error = @import("last_error.zig");
 const http_status = @import("http_status.zig");
 const util_json = @import("metacodes-base").util.json;
+const util_time = @import("metacodes-base").util.time;
 
 /// What kind of failure this was, from transport facts (HTTP status, stream
 /// shape) and the provider's technical error types. It never encodes billing:
@@ -153,6 +154,67 @@ pub const Detail = struct {
     }
 };
 
+pub const SendKind = enum { first, token_replay, transient_retry, cache_control_retry };
+
+pub const MAX_SENDS = 16;
+const SEND_CODE_CAP = 64;
+const SEND_REQUEST_ID_CAP = 96;
+
+pub const Send = struct {
+    kind: SendKind,
+    body_bytes: u64,
+    body_sha256: [32]u8,
+    sent_at_unix_ns: u64,
+    http_status: ?u16 = null,
+    code: Text(SEND_CODE_CAP) = .{},
+    request_id: Text(SEND_REQUEST_ID_CAP) = .{},
+
+    pub fn errorCode(self: *const Send) ?[]const u8 {
+        return self.code.optional();
+    }
+
+    pub fn serverRequestId(self: *const Send) ?[]const u8 {
+        return self.request_id.optional();
+    }
+};
+
+pub const Sends = struct {
+    items: []const Send,
+    total: u32,
+};
+
+const SendLog = struct {
+    buf: [MAX_SENDS]Send = undefined,
+    len: usize = 0,
+    total: u32 = 0,
+    next_kind: ?SendKind = null,
+
+    fn append(self: *SendLog, send: Send) void {
+        if (self.len == MAX_SENDS) {
+            std.mem.copyForwards(Send, self.buf[0 .. MAX_SENDS - 1], self.buf[1..]);
+            self.len -= 1;
+        }
+        self.buf[self.len] = send;
+        self.len += 1;
+        self.total +|= 1;
+    }
+
+    fn latest(self: *SendLog) ?*Send {
+        return if (self.len == 0) null else &self.buf[self.len - 1];
+    }
+
+    fn unanswered(self: *SendLog) ?*Send {
+        const send = self.latest() orelse return null;
+        return if (send.http_status == null) send else null;
+    }
+
+    fn noteCode(self: *SendLog, parsed: Parsed, secret: ?SecretPrint) void {
+        const send = self.latest() orelse return;
+        if (send.code.len > 0) return;
+        if (parsed.code orelse parsed.type_name) |value| send.code.set(value, secret);
+    }
+};
+
 const ResponseHead = struct {
     status_code: ?u16 = null,
     retry_after_ms: ?u64 = null,
@@ -167,6 +229,7 @@ pub const Capture = struct {
     attempts: u32 = 0,
     /// The credential of the latest request, to recognize it in what comes back.
     credential: ?SecretPrint = null,
+    sends: SendLog = .{},
 
     /// The Run's failure into `out`; `unknownFailure` when none was recorded.
     pub fn finish(self: *const Capture, out: *Detail) void {
@@ -224,6 +287,10 @@ pub fn noteResponseHead(status: u16, request_id: ?[]const u8, retry_after_ms: ?u
     capture.head = .{ .status_code = status, .retry_after_ms = retry_after_ms };
     capture.credential = SecretPrint.of(credential);
     if (request_id) |id| capture.head.request_id.set(id, capture.credential);
+    if (capture.sends.unanswered()) |send| {
+        send.http_status = status;
+        if (request_id) |id| send.request_id.set(id, capture.credential);
+    }
 }
 
 /// The provider accepted the request: earlier attempts' failures are over.
@@ -232,12 +299,42 @@ pub fn clearFailure() void {
     capture.has_failure = false;
 }
 
+pub fn beginSends() void {
+    const capture = active orelse return;
+    capture.sends = .{};
+}
+
+pub fn nextSendIs(kind: SendKind) void {
+    const capture = active orelse return;
+    capture.sends.next_kind = kind;
+}
+
+pub fn noteSend(body: []const u8) void {
+    const capture = active orelse return;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(body, &digest, .{});
+    const kind = capture.sends.next_kind orelse .first;
+    capture.sends.next_kind = null;
+    capture.sends.append(.{
+        .kind = kind,
+        .body_bytes = body.len,
+        .body_sha256 = digest,
+        .sent_at_unix_ns = @intCast(std.math.clamp(util_time.nowWallNs(), 0, std.math.maxInt(u64))),
+    });
+}
+
+pub fn sends() ?Sends {
+    const capture = active orelse return null;
+    return .{ .items = capture.sends.buf[0..capture.sends.len], .total = capture.sends.total };
+}
+
 /// A non-2xx answer whose head `noteResponseHead` has seen.
 pub fn noteHttpFailure(status: u16, body: []const u8) void {
     const capture = active orelse return;
     const secret = capture.credential;
     var scratch: [PARSE_SCRATCH_BYTES]u8 = undefined;
     const parsed = parseErrorPayload(&scratch, body);
+    capture.sends.noteCode(parsed, secret);
     const detail = capture.fresh();
     capture.withHead(detail);
     detail.http_status = status;
@@ -333,6 +430,7 @@ pub fn noteStreamError(payload: []const u8) void {
     const capture = active orelse return;
     var scratch: [PARSE_SCRATCH_BYTES]u8 = undefined;
     const parsed = parseErrorPayload(&scratch, payload);
+    capture.sends.noteCode(parsed, capture.credential);
     const detail = capture.fresh();
     capture.withHead(detail);
     fillUpstream(detail, parsed, capture.credential);
@@ -1084,4 +1182,76 @@ test "attempts count the current request only" {
     noteAttempt();
     noteTransportFailure(.connection, .retryable, "x");
     try testing.expectEqual(@as(u32, 1), finishFor(&capture).attempts);
+}
+
+test "sends record each body's size and digest, the head and the code that answered it, and why it went again" {
+    noteSend("outside any Run");
+    var capture = Capture{};
+    const scope = Scope.enter(&capture);
+    defer scope.exit();
+    const secret = "sk-ant-api03-sendlogsecretvalue";
+    beginSends();
+    noteSend("{\"model\":\"m\"}");
+    noteResponseHead(401, "req-first", null, secret);
+    noteHttpFailure(401, "{\"error\":{\"code\":\"token_expired\",\"message\":\"expired for " ++ secret ++ "\"}}");
+    nextSendIs(.token_replay);
+    noteSend("{\"model\":\"m\"}");
+    noteResponseHead(200, "req-replay", null, secret);
+
+    const log = sends().?;
+    try testing.expectEqual(@as(u32, 2), log.total);
+    try testing.expectEqual(@as(usize, 2), log.items.len);
+    const first = log.items[0];
+    const replay = log.items[1];
+    try testing.expectEqual(SendKind.first, first.kind);
+    try testing.expectEqual(SendKind.token_replay, replay.kind);
+    try testing.expectEqual(@as(u64, 13), first.body_bytes);
+    var expected: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("{\"model\":\"m\"}", &expected, .{});
+    try testing.expectEqualSlices(u8, &expected, &first.body_sha256);
+    try testing.expectEqualSlices(u8, &first.body_sha256, &replay.body_sha256);
+    try testing.expectEqual(@as(?u16, 401), first.http_status);
+    try testing.expectEqualStrings("token_expired", first.errorCode().?);
+    try testing.expectEqualStrings("req-first", first.serverRequestId().?);
+    try testing.expectEqual(@as(?u16, 200), replay.http_status);
+    try testing.expect(replay.errorCode() == null);
+    try testing.expectEqualStrings("req-replay", replay.serverRequestId().?);
+    try testing.expect(first.sent_at_unix_ns > 0);
+
+    beginSends();
+    try testing.expectEqual(@as(u32, 0), sends().?.total);
+    noteSend("next request");
+    try testing.expectEqual(SendKind.first, sends().?.items[0].kind);
+}
+
+test "a head answers only the send still waiting for one, and a stream error frame names its code" {
+    var capture = Capture{};
+    const scope = Scope.enter(&capture);
+    defer scope.exit();
+    beginSends();
+    noteSend("a");
+    noteResponseHead(200, null, null, "");
+    noteResponseHead(503, "late", null, "");
+    noteStreamError("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}");
+    const only = sends().?.items[0];
+    try testing.expectEqual(@as(?u16, 200), only.http_status);
+    try testing.expect(only.serverRequestId() == null);
+    try testing.expectEqualStrings("overloaded_error", only.errorCode().?);
+}
+
+test "a request that sends more than the log holds keeps the latest sends and counts them all" {
+    var capture = Capture{};
+    const scope = Scope.enter(&capture);
+    defer scope.exit();
+    beginSends();
+    for (0..MAX_SENDS + 3) |i| {
+        if (i > 0) nextSendIs(.transient_retry);
+        var body: [8]u8 = undefined;
+        noteSend(std.fmt.bufPrint(&body, "{d}", .{i}) catch unreachable);
+    }
+    const log = sends().?;
+    try testing.expectEqual(@as(u32, MAX_SENDS + 3), log.total);
+    try testing.expectEqual(@as(usize, MAX_SENDS), log.items.len);
+    try testing.expectEqual(@as(u64, 2), log.items[log.items.len - 1].body_bytes);
+    try testing.expectEqual(SendKind.transient_retry, log.items[0].kind);
 }

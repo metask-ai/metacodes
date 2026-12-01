@@ -92,17 +92,20 @@ fn expectWholeAnswer(a: std.mem.Allocator, provider: cc.api_provider.Provider, s
     try std.testing.expectEqual(@as(u32, 0), srv.gzipResponses());
 }
 
-test "#467 control: the mock compresses the body for a request that offers gzip" {
+fn mockCompressesWhenOffered(transport: harness.Transport) !void {
     const a = std.testing.allocator;
     var srv = try harness.MockServer.startCassetteGzipWhenAccepted(&.{OPENAI_SSE});
     defer srv.stop();
-    const url = try srv.urlOwned(a);
+    const endpoint = try harness.Endpoint.open(transport, srv.port);
+    defer endpoint.close();
+    const url = try endpoint.urlOwned(a);
     defer a.free(url);
 
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
     var client: std.http.Client = .{ .allocator = a, .io = io_rt.io() };
     defer client.deinit();
+    try endpoint.trust(&client);
     // std's defaults: this is the offer the provider clients used to make.
     var request = try client.request(.POST, try std.Uri.parse(url), .{ .keep_alive = false });
     defer request.deinit();
@@ -124,43 +127,84 @@ test "#467 control: the mock compresses the body for a request that offers gzip"
     try std.testing.expect(std.mem.indexOf(u8, headerValue(captured, "accept-encoding").?, "gzip") != null);
 }
 
-test "#467 L2: the Anthropic Messages stream is requested uncompressed and read whole" {
+test "#467 control: the mock compresses the body for a request that offers gzip" {
+    try mockCompressesWhenOffered(.plain);
+}
+
+test "#467 control over TLS: the mock compresses the body for a request that offers gzip" {
+    try mockCompressesWhenOffered(.tls);
+}
+
+const Wire = enum { anthropic, openai_chat, openai_responses, gemini };
+
+const Server = enum { gzip_when_accepted, gzip_unasked };
+
+fn sseFor(wire: Wire) []const u8 {
+    return switch (wire) {
+        .anthropic => ANTHROPIC_SSE,
+        .openai_chat, .openai_responses => OPENAI_SSE,
+        .gemini => GEMINI_SSE,
+    };
+}
+
+fn againstMock(transport: harness.Transport, server: Server, comptime wire: Wire, comptime check: anytype) !void {
     const a = std.testing.allocator;
-    var srv = try harness.MockServer.startCassetteGzipWhenAccepted(&.{ANTHROPIC_SSE});
+    const cassette = comptime [_][]const u8{sseFor(wire)};
+    var srv = switch (server) {
+        .gzip_when_accepted => try harness.MockServer.startCassetteGzipWhenAccepted(&cassette),
+        .gzip_unasked => try harness.MockServer.startCassetteGzipUnasked(&cassette),
+    };
     defer srv.stop();
-    const url = try srv.urlOwned(a);
+    const endpoint = try harness.Endpoint.open(transport, srv.port);
+    defer endpoint.close();
+    const url = try endpoint.urlOwned(a);
     defer a.free(url);
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
-    defer client.deinit();
-    try expectWholeAnswer(a, client.provider(), srv);
+    switch (wire) {
+        .anthropic => {
+            var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
+            defer client.deinit();
+            try endpoint.trust(&client.http_client);
+            try check(client.provider(), srv);
+        },
+        .openai_chat, .openai_responses => {
+            var client = cc.api_openai.OpenAIClient.init(a, io_rt.io(), "test-key", "deepseek-chat", url);
+            defer client.deinit();
+            if (wire == .openai_responses) client.protocol = .responses;
+            try endpoint.trust(&client.http_client);
+            try check(client.provider(), srv);
+        },
+        .gemini => {
+            var client = cc.api_gemini.GeminiClient.init(a, io_rt.io(), "test-key", "gemini-2.5-flash", url);
+            defer client.deinit();
+            try endpoint.trust(&client.http_client);
+            try check(client.provider(), srv);
+        },
+    }
+}
+
+fn readsWholeAnswer(provider: cc.api_provider.Provider, srv: *harness.MockServer) !void {
+    try expectWholeAnswer(std.testing.allocator, provider, srv);
+}
+
+test "#467 L2: the Anthropic Messages stream is requested uncompressed and read whole" {
+    try againstMock(.plain, .gzip_when_accepted, .anthropic, readsWholeAnswer);
 }
 
 test "#467 L2: the OpenAI chat stream is requested uncompressed and read whole" {
-    const a = std.testing.allocator;
-    var srv = try harness.MockServer.startCassetteGzipWhenAccepted(&.{OPENAI_SSE});
-    defer srv.stop();
-    const url = try srv.urlOwned(a);
-    defer a.free(url);
-    var io_rt = @import("platform").signal.threadedIo(a, .{});
-    defer io_rt.deinit();
-    var client = cc.api_openai.OpenAIClient.init(a, io_rt.io(), "test-key", "deepseek-chat", url);
-    defer client.deinit();
-    try expectWholeAnswer(a, client.provider(), srv);
+    try againstMock(.plain, .gzip_when_accepted, .openai_chat, readsWholeAnswer);
 }
 
 test "#467 L2: the Gemini stream is requested uncompressed and read whole" {
-    const a = std.testing.allocator;
-    var srv = try harness.MockServer.startCassetteGzipWhenAccepted(&.{GEMINI_SSE});
-    defer srv.stop();
-    const url = try srv.urlOwned(a);
-    defer a.free(url);
-    var io_rt = @import("platform").signal.threadedIo(a, .{});
-    defer io_rt.deinit();
-    var client = cc.api_gemini.GeminiClient.init(a, io_rt.io(), "test-key", "gemini-2.5-flash", url);
-    defer client.deinit();
-    try expectWholeAnswer(a, client.provider(), srv);
+    try againstMock(.plain, .gzip_when_accepted, .gemini, readsWholeAnswer);
+}
+
+test "#467 L2 over TLS: the Anthropic, OpenAI chat and Gemini streams are requested uncompressed and read whole" {
+    inline for ([_]Wire{ .anthropic, .openai_chat, .gemini }) |wire| {
+        errdefer std.debug.print("wire={s}\n", .{@tagName(wire)});
+        try againstMock(.tls, .gzip_when_accepted, wire, readsWholeAnswer);
+    }
 }
 
 /// A provider's stream request, answered with gzip it did not offer, must
@@ -176,24 +220,27 @@ fn expectRefusedAtHead(provider: cc.api_provider.Provider, srv: *harness.MockSer
     try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
 }
 
-test "#467 L2: a request sent through http_connection accepts only an uncompressed answer" {
+fn sendPathAcceptsIdentityOnly(transport: harness.Transport) !void {
     const a = std.testing.allocator;
     var srv = try harness.MockServer.startCassetteGzipUnasked(&.{OPENAI_SSE});
     defer srv.stop();
-    const url = try srv.urlOwned(a);
+    const endpoint = try harness.Endpoint.open(transport, srv.port);
+    defer endpoint.close();
+    const url = try endpoint.urlOwned(a);
     defer a.free(url);
     const uri = try std.Uri.parse(url);
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
     var client: std.http.Client = .{ .allocator = a, .io = io_rt.io() };
     defer client.deinit();
+    try endpoint.trust(&client);
 
     // A send with a body and std's default header, as the OAuth, telemetry
     // and catalog requests make: it says identity, and gzip is refused.
     {
         var request = try client.request(.POST, uri, .{ .keep_alive = false });
         defer request.deinit();
-        try http_connection.sendBodyComplete(&request, @constCast("{}"));
+        try http_connection.sendBodyComplete(&request, "{}");
         try std.testing.expectError(error.HttpContentEncodingUnsupported, request.receiveHead(&.{}));
     }
     const first = srv.requestAt(0) orelse return error.NoRequestCaptured;
@@ -212,45 +259,32 @@ test "#467 L2: a request sent through http_connection accepts only an uncompress
     try std.testing.expectEqual(@as(u32, 2), srv.gzipResponses());
 }
 
+test "#467 L2: a request sent through http_connection accepts only an uncompressed answer" {
+    try sendPathAcceptsIdentityOnly(.plain);
+}
+
+test "#467 L2 over TLS: a request sent through http_connection accepts only an uncompressed answer" {
+    try sendPathAcceptsIdentityOnly(.tls);
+}
+
 test "#467 L2: the Anthropic Messages stream refuses gzip it did not offer" {
-    const a = std.testing.allocator;
-    var srv = try harness.MockServer.startCassetteGzipUnasked(&.{ANTHROPIC_SSE});
-    defer srv.stop();
-    const url = try srv.urlOwned(a);
-    defer a.free(url);
-    var io_rt = @import("platform").signal.threadedIo(a, .{});
-    defer io_rt.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
-    defer client.deinit();
-    try expectRefusedAtHead(client.provider(), srv);
+    try againstMock(.plain, .gzip_unasked, .anthropic, expectRefusedAtHead);
 }
 
 test "#467 L2: the OpenAI chat and Responses streams refuse gzip they did not offer" {
-    const a = std.testing.allocator;
-    for ([_]cc.types_mod.OpenAIProtocol{ .chat_completions, .responses }) |protocol| {
-        errdefer std.debug.print("protocol={s}\n", .{@tagName(protocol)});
-        var srv = try harness.MockServer.startCassetteGzipUnasked(&.{OPENAI_SSE});
-        defer srv.stop();
-        const url = try srv.urlOwned(a);
-        defer a.free(url);
-        var io_rt = @import("platform").signal.threadedIo(a, .{});
-        defer io_rt.deinit();
-        var client = cc.api_openai.OpenAIClient.init(a, io_rt.io(), "test-key", "deepseek-chat", url);
-        defer client.deinit();
-        client.protocol = protocol;
-        try expectRefusedAtHead(client.provider(), srv);
+    inline for ([_]Wire{ .openai_chat, .openai_responses }) |wire| {
+        errdefer std.debug.print("wire={s}\n", .{@tagName(wire)});
+        try againstMock(.plain, .gzip_unasked, wire, expectRefusedAtHead);
     }
 }
 
 test "#467 L2: the Gemini stream refuses gzip it did not offer" {
-    const a = std.testing.allocator;
-    var srv = try harness.MockServer.startCassetteGzipUnasked(&.{GEMINI_SSE});
-    defer srv.stop();
-    const url = try srv.urlOwned(a);
-    defer a.free(url);
-    var io_rt = @import("platform").signal.threadedIo(a, .{});
-    defer io_rt.deinit();
-    var client = cc.api_gemini.GeminiClient.init(a, io_rt.io(), "test-key", "gemini-2.5-flash", url);
-    defer client.deinit();
-    try expectRefusedAtHead(client.provider(), srv);
+    try againstMock(.plain, .gzip_unasked, .gemini, expectRefusedAtHead);
+}
+
+test "#467 L2 over TLS: every model stream refuses gzip it did not offer" {
+    inline for ([_]Wire{ .anthropic, .openai_chat, .openai_responses, .gemini }) |wire| {
+        errdefer std.debug.print("wire={s}\n", .{@tagName(wire)});
+        try againstMock(.tls, .gzip_unasked, wire, expectRefusedAtHead);
+    }
 }
