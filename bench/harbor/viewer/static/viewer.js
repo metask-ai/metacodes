@@ -1436,20 +1436,47 @@ function runForm(c, refreshForm, dialog, close) {
   const chosenHarnesses = new Set((draft.harnesses || []).filter((id) => harnesses.some((x) => x.id === id)));
   const harnessVersions = draft.harnessVersions || (draft.harnessVersions = {});
   const versionOf = (id) => (harnessVersions[id] || '').trim();
-  const harnessRows = harnesses.map((x) => {
-    const version = h('input', { name: 'harness_version', type: 'text', maxlength: 64, value: harnessVersions[x.id] || '',
-      placeholder: '固定版本，例如 2.1.187', 'aria-label': x.label + ' 的固定版本',
-      oninput: () => { harnessVersions[x.id] = version.value; syncSubmit(); } });
-    const check = h('input', { type: 'checkbox', name: 'harnesses', value: x.id, onchange: () => {
-      if (check.checked) chosenHarnesses.add(x.id); else chosenHarnesses.delete(x.id);
-      draft.harnesses = harnesses.filter((y) => chosenHarnesses.has(y.id)).map((y) => y.id);
-      version.disabled = !check.checked;
-      drawHarness(); syncSubmit();
-    } });
-    check.checked = chosenHarnesses.has(x.id);
-    version.disabled = !check.checked;
-    return h('div', { class: 'harness-option' }, h('label', { class: 'task-option' }, check, h('span', { text: `${x.label}（Harbor 内置，${x.protocol}）` })), version);
-  });
+  const harnessRows = h('div', {});
+  function drawHarnessRows(releases) {
+    harnessRows.replaceChildren(...harnesses.map((x) => {
+      const known = (releases || {})[x.id] || {};
+      const versions = known.versions || [];
+      if (!harnessVersions[x.id] && known.latest) harnessVersions[x.id] = known.latest;
+      const listed = versions.includes(versionOf(x.id));
+      const custom = h('input', { name: 'harness_version', type: 'text', maxlength: 64, value: listed ? '' : harnessVersions[x.id] || '',
+        placeholder: '固定版本，例如 2.1.187', 'aria-label': x.label + ' 的固定版本', hidden: listed,
+        oninput: () => { harnessVersions[x.id] = custom.value; syncSubmit(); } });
+      const pick = h('select', { 'aria-label': x.label + ' 的版本', onchange: () => {
+        custom.hidden = pick.value !== '';
+        harnessVersions[x.id] = pick.value || custom.value;
+        syncSubmit();
+      } },
+      versions.map((v, i) => h('option', { value: v, selected: v === versionOf(x.id), text: i ? v : v + '（最新）' })),
+      h('option', { value: '', selected: !listed, text: '其他版本…' }));
+      const check = h('input', { type: 'checkbox', name: 'harnesses', value: x.id, onchange: () => {
+        if (check.checked) chosenHarnesses.add(x.id); else chosenHarnesses.delete(x.id);
+        draft.harnesses = harnesses.filter((y) => chosenHarnesses.has(y.id)).map((y) => y.id);
+        pick.disabled = custom.disabled = !check.checked;
+        drawHarness(); syncSubmit();
+      } });
+      check.checked = chosenHarnesses.has(x.id);
+      pick.disabled = custom.disabled = !check.checked;
+      const note = !releases ? '读取版本列表…' : known.error;
+      return h('div', { class: 'harness-option' },
+        h('label', { class: 'task-option' }, check, h('span', { text: `${x.label}（Harbor 内置，${x.protocol}）` })),
+        h('div', { class: 'harness-version' }, versions.length ? pick : null, custom, note ? h('small', { class: 'muted', text: note }) : null));
+    }));
+  }
+  drawHarnessRows(state.harnessReleases);
+  if (!state.harnessReleases && harnesses.length && c.can_run) {
+    state.harnessRequest = state.harnessRequest || api('/api/harness-versions').then((body) => body.harnesses || {},
+      (error) => Object.fromEntries(harnesses.map((x) => [x.id, { error: error.message }])));
+    state.harnessRequest.then((releases) => {
+      state.harnessRequest = null;
+      if (!Object.values(releases).some((x) => x.error)) state.harnessReleases = releases;
+      drawHarnessRows(releases); syncSubmit();
+    });
+  }
   const targets = () => [
     ...bundles.filter((b) => chosenBundles.has(b.id)).map((b) => ({ bundle: b.id })),
     ...harnesses.filter((x) => chosenHarnesses.has(x.id)).map((x) => ({ harness: { name: x.id, version: versionOf(x.id) } }))];
