@@ -4,6 +4,7 @@ const cc = @import("cc");
 const platform = @import("platform");
 
 const http_connection = cc.api_http_connection;
+const model_error = cc.api_model_error;
 
 const MOCK = "tests/_harness/mock_tls_gateway.py";
 const FIRST_TOKEN_HEX = "a" ** 64;
@@ -124,9 +125,22 @@ fn varyingText(allocator: std.mem.Allocator, bytes: usize) ![]u8 {
     return text.toOwnedSlice(allocator);
 }
 
+fn expectRecordedAsArrived(send: model_error.Send, kind: model_error.SendKind, arrived: Seen) !void {
+    try std.testing.expectEqual(kind, send.kind);
+    try std.testing.expectEqual(arrived.length, send.body_bytes);
+    try std.testing.expectEqualStrings(&arrived.sha256, &std.fmt.bytesToHex(send.body_sha256, .lower));
+}
+
 fn expectResentUnchanged(gateway: *Gateway, path: []const u8) !void {
     const refused = try gateway.nextRequest();
     const resent = try gateway.nextRequest();
+    const sent = model_error.sends() orelse return error.TestExpectedCapture;
+    try std.testing.expectEqual(@as(usize, 2), sent.items.len);
+    try expectRecordedAsArrived(sent.items[0], .first, refused);
+    try std.testing.expectEqual(@as(?u16, 401), sent.items[0].http_status);
+    try std.testing.expectEqualStrings("token_expired", sent.items[0].errorCode() orelse "");
+    try expectRecordedAsArrived(sent.items[1], .token_replay, resent);
+    try std.testing.expectEqual(@as(?u16, 200), sent.items[1].http_status);
     try std.testing.expectEqualStrings(path, refused.pathText());
     try std.testing.expectEqualStrings(path, resent.pathText());
     try std.testing.expect(refused.length > 4 * TLS_RECORD_PLAINTEXT_BYTES);
@@ -208,6 +222,9 @@ test "L2 TLS resend: the Messages client resends the same bytes after a 401 toke
     defer client.deinit();
     var refresh: Refresh = .{ .allocator = a, .token = try gateway.token(arena, REFRESHED_TOKEN_HEX) };
     client.setRefreshCallback(&refresh, Refresh.issue);
+    var capture: model_error.Capture = .{};
+    const scope = model_error.Scope.enter(&capture);
+    defer scope.exit();
 
     var response = try client.sendMessageStream(&messages, null, null);
     response.deinit();
@@ -240,6 +257,9 @@ test "L2 TLS resend: the Chat Completions client resends the same bytes after a 
     defer client.deinit();
     var refresh: Refresh = .{ .allocator = a, .token = try gateway.token(arena, REFRESHED_TOKEN_HEX) };
     client.setRefreshCallback(&refresh, Refresh.issue);
+    var capture: model_error.Capture = .{};
+    const scope = model_error.Scope.enter(&capture);
+    defer scope.exit();
 
     var handle = try client.provider().sendStream(&messages, null, null, null, null, null, "");
     handle.deinit();
