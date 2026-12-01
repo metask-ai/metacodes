@@ -12,6 +12,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **OpenSandbox sandboxes can use a Bench cache gateway as their egress
+  gateway.** `"gateway": {"forward": {"port": ..., "names": [...]}}` opens a
+  TLS entry for OpenSandbox forward mode: tunnels need the gateway's
+  `Bearer` token, go to the host named by SNI or `Host` (never the
+  `CONNECT` address), are refused for private ranges, and share the
+  gateway's cache (bench/BENCH_WORKBENCH.md).
 - **Embedded hosts can select `Grep` and `Glob` again.** The C ABI, the Zig
   `AgentRuntime` and the Python and Node SDKs accept `Glob` and `Grep` in an
   explicit tool list on every platform. When the user has no ripgrep, the

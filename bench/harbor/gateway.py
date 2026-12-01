@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import datetime as dt
+import hmac
+import ipaddress
 import json
 import os
 import re
+import secrets
 import signal
 import socket
 import struct
@@ -31,6 +35,12 @@ PEER_PORT = 3129
 SIBLING_PORT = 3131
 HTCP_PORT = 4827
 DOWNLOAD_PEER_PORT = 3145
+FORWARD_PORT = 3133
+FORWARD_BUMP_PORT = 3134
+FORWARD_HTTP_PORT = 3135
+FORWARD_TOKEN = "forward/authorization"
+PRIVATE_RANGES = ("0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 "
+                  "224.0.0.0/3 ::/128 ::1 fc00::/7 fe80::/10")
 PEER_NAME = "metacodes-gateway-peer"
 RECORD_LIMIT = 5 + 16 * 1024
 CHUNK = 64 * 1024
@@ -43,7 +53,7 @@ STATS_INTERVAL = 5.0
 DEFAULT_CACHE_MB = 100 * 1024
 CERTGEN = "/usr/lib/squid/security_file_certgen"
 COUNTERS = ("requests", "hits", "misses", "tunnels", "errors", "bytes_cached", "bytes_fetched",
-            "from_siblings", "from_parent", "from_local_caches", "for_peers")
+            "from_siblings", "from_parent", "from_local_caches", "for_peers", "for_sandboxes")
 APT_HOSTS = ("deb.debian.org", "security.debian.org", ".archive.ubuntu.com", "security.ubuntu.com", "ports.ubuntu.com")
 ROUTES_TTL = 30.0
 HIT_CODES = ("TCP_REFRESH_UNMODIFIED",)
@@ -376,6 +386,123 @@ def serve_dns(port: int, address: str) -> None:
             sock.sendto(answer, peer)
 
 
+def forward_reply(writer: asyncio.StreamWriter, status: str) -> None:
+    writer.write(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n".encode()
+                 + (b"Proxy-Authenticate: Bearer\r\n" if status.startswith("407") else b"") + b"\r\n")
+
+
+async def forward_target(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, token: bytes) -> Optional[str]:
+    lines = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
+    headers = {name.strip().lower(): value.strip() for name, _, value in (line.partition(":") for line in lines[1:])}
+    if not hmac.compare_digest(headers.get("proxy-authorization", "").encode("latin-1"), token):
+        forward_reply(writer, "407 Proxy Authentication Required")
+        return None
+    request = lines[0].split(" ")
+    if len(request) != 3 or request[0] != "CONNECT" or not re.fullmatch(r"[^\s/]+:[0-9]{1,5}", request[1]):
+        forward_reply(writer, "400 Bad Request")
+        return None
+    writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+    return request[1]
+
+
+async def forward_upstream(reader: asyncio.StreamReader, target: str, allowed: Iterable[str]):
+    host, _, port = target.rpartition(":")
+    if target in allowed:
+        return await asyncio.open_connection(host.strip("[]"), int(port)), b""
+    first = await reader.read(CHUNK)
+    if first[:1] != b"\x16":
+        return (await asyncio.open_connection("127.0.0.1", FORWARD_HTTP_PORT), first) if first else None
+    while True:
+        size = hello_size(first)
+        if size is None or len(first) >= min(size, RECORD_LIMIT):
+            break
+        chunk = await reader.read(RECORD_LIMIT - len(first))
+        if not chunk:
+            return None
+        first += chunk
+    name = hello_name(first)
+    if name is None:
+        return None
+    upstream = await asyncio.open_connection("127.0.0.1", FORWARD_BUMP_PORT)
+    upstream[1].write(f"CONNECT {name}:{port} HTTP/1.1\r\nHost: {name}:{port}\r\n\r\n".encode())
+    if (await upstream[0].readuntil(b"\r\n\r\n")).split(b" ", 2)[1:2] != [b"200"]:
+        upstream[1].close()
+        return None
+    return upstream, first
+
+
+async def forward_copy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        while True:
+            chunk = await reader.read(CHUNK)
+            if not chunk:
+                break
+            writer.write(chunk)
+            await writer.drain()
+        if writer.can_write_eof():
+            writer.write_eof()
+            return
+    except OSError:
+        pass
+    writer.close()
+
+
+async def forward_session(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, token: bytes,
+                          allowed: Iterable[str]) -> None:
+    upstream = None
+    try:
+        target = await asyncio.wait_for(forward_target(reader, writer, token), 30)
+        opened = target and await asyncio.wait_for(forward_upstream(reader, target, allowed), 30)
+        if opened:
+            (upstream_reader, upstream), first = opened
+            upstream.write(first)
+            await asyncio.gather(forward_copy(reader, upstream), forward_copy(upstream_reader, writer))
+    except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError):
+        pass
+    finally:
+        for stream in (upstream, writer):
+            if stream is not None:
+                stream.close()
+
+
+def ensure_forward_server(state: Path, names: List[str]) -> Path:
+    directory = state / "forward"
+    directory.mkdir(parents=True, exist_ok=True)
+    alt = ",".join(("IP:" if is_address(name) else "DNS:") + name for name in names)
+    recorded = directory / "names"
+    if not (directory / "cert.pem").is_file() or not recorded.is_file() or recorded.read_text(encoding="ascii") != alt:
+        sign(state, names[0], "serverAuth", alt, directory)
+        recorded.write_text(alt, encoding="ascii")
+    token = state / FORWARD_TOKEN
+    if not token.is_file():
+        token.write_text("Bearer " + secrets.token_urlsafe(32) + "\n", encoding="ascii")
+        token.chmod(0o600)
+    return directory
+
+
+def is_address(name: str) -> bool:
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
+async def forward_server(port: int, directory: Path, token: bytes, allowed: List[str]) -> None:
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    context.load_cert_chain(directory / "cert.pem", directory / "key.pem")
+    server = await asyncio.start_server(lambda reader, writer: forward_session(reader, writer, token, allowed),
+                                        "0.0.0.0", port, ssl=context, ssl_handshake_timeout=30, backlog=256)
+    async with server:
+        await server.serve_forever()
+
+
+def serve_forward(state: Path, names: List[str], allowed: List[str], port: int = FORWARD_PORT) -> None:
+    directory = ensure_forward_server(state, names)
+    token = (state / FORWARD_TOKEN).read_text(encoding="ascii").strip().encode("latin-1")
+    threading.Thread(target=asyncio.run, args=(forward_server(port, directory, token, allowed),), daemon=True).start()
+
+
 def outcome(code: str, method: str) -> Optional[str]:
     if method == "CONNECT" and not code.startswith("TCP_TUNNEL"):
         return None
@@ -399,9 +526,11 @@ def source(hierarchy: str, server: str = "", local_hosts: Iterable[str] = ()) ->
 
 
 class Stats:
-    def __init__(self, path: Path, peer_ports: Iterable[int] = (), local_hosts: Iterable[str] = ()):
+    def __init__(self, path: Path, peer_ports: Iterable[int] = (), local_hosts: Iterable[str] = (),
+                 sandbox_ports: Iterable[int] = ()):
         self.path = path
         self.peer_ports = {str(port) for port in peer_ports}
+        self.sandbox_ports = {str(port) for port in sandbox_ports}
         self.local_hosts = set(local_hosts)
         self.lock = threading.Lock()
         self.started_at = now_iso()
@@ -437,6 +566,8 @@ class Stats:
                 row[origin] += 1
             if port in self.peer_ports:
                 row["for_peers"] += 1
+            if port in self.sandbox_ports:
+                row["for_sandboxes"] += 1
             if kind == "hits":
                 row["bytes_cached"] += sent
             elif kind == "misses":
@@ -527,6 +658,7 @@ def ensure_ca(state: Path) -> str:
 def sign(state: Path, name: str, usage: str, alt: Optional[str], directory: Path) -> None:
     config = directory / "openssl.cnf"
     config.write_text("[req]\ndistinguished_name = dn\n[dn]\n[ext]\nbasicConstraints = critical,CA:FALSE\n"
+                      "subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid,issuer\n"
                       f"extendedKeyUsage = {usage}\n" + (f"subjectAltName = {alt}\n" if alt else ""), encoding="ascii")
     key, request, cert = directory / "key.pem", directory / "request.pem", directory / "cert.pem"
     subprocess.run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + name,
@@ -606,12 +738,28 @@ def peer_sections(state: Path, serve_peers: Optional[int], parent: Optional[str]
     return {"listen": listen, "access": access, "links": links}
 
 
+def forward_sections(state: Path) -> Dict[str, str]:
+    root = state.as_posix()
+    return {"listen": (f"http_port 127.0.0.1:{FORWARD_BUMP_PORT} name=forward ssl-bump generate-host-certificates=on "
+                       f"dynamic_cert_mem_cache_size=64MB tls-cert={root}/ca/ca.pem tls-key={root}/ca/ca.key\n"
+                       f"http_port 127.0.0.1:{FORWARD_HTTP_PORT} name=forward_http accel vhost allow-direct\n"),
+            "access": ("acl forward_in myportname forward forward_http\n"
+                       f"acl private_dst dst {PRIVATE_RANGES}\n"
+                       "acl address_host dstdom_regex -n -i ^[0-9.]+$ ^\\[?[0-9a-f.]*:[0-9a-f:.]*\\]?$\n"
+                       "http_access deny forward_in manager\nhttp_access deny forward_in address_host\n"
+                       "http_access deny forward_in private_dst\n"
+                       "http_access allow forward_in\n")}
+
+
 def squid_conf(state: Path, conf_dir: Path, cache_mb: int, port: int, log_port: int, http_port: int = HTTP_PORT,
                serve_peers: Optional[int] = None, parent: Optional[str] = None, siblings: Iterable[str] = (),
-               download_hosts: Iterable[str] = (), apt_cache: Optional[str] = None) -> str:
+               download_hosts: Iterable[str] = (), apt_cache: Optional[str] = None, forward: bool = False) -> str:
     siblings = list(siblings)
     trust = (state / "peers/trust.pem").as_posix() if siblings else SYSTEM_BUNDLE.as_posix()
     peers = peer_sections(state, serve_peers, parent, siblings, local_links(state, download_hosts, apt_cache))
+    if forward:
+        sections = forward_sections(state)
+        peers = {**peers, "listen": peers["listen"] + sections["listen"], "access": sections["access"] + peers["access"]}
     return SQUID_CONF.format(port=port, http_port=http_port, state=state.as_posix(), conf_dir=conf_dir.as_posix(),
                              certgen=CERTGEN, cache_mb=cache_mb, signed=SIGNED_HOSTS.pattern, blobs=BLOB_HOSTS.pattern,
                              python=sys.executable,
@@ -636,13 +784,26 @@ def peer(value: str) -> Tuple[str, str]:
     return name, address
 
 
+def forward_name(value: str) -> str:
+    if not (is_address(value) or DOMAIN.match(value.lower())):
+        raise argparse.ArgumentTypeError("expected an IP address or DNS name, got " + value)
+    return value.lower()
+
+
+def forward_allow(value: str) -> str:
+    host, _, port = value.rpartition(":")
+    if not (is_address(host.strip("[]")) and port.isdigit() and 1 <= int(port) <= 65535):
+        raise argparse.ArgumentTypeError("expected IP:PORT, got " + value)
+    return value
+
+
 def resolve(addresses: Iterable[str]) -> List[str]:
     return [socket.gethostbyname(address) for address in addresses]
 
 
 def prepare(state: Path, conf_dir: Path, domains: List[str], cache_mb: int, port: int, log_port: int,
             serve_peers: Optional[int] = None, parent: Optional[str] = None, siblings: Iterable[str] = (),
-            download_hosts: Iterable[str] = (), apt_cache: Optional[str] = None) -> Path:
+            download_hosts: Iterable[str] = (), apt_cache: Optional[str] = None, forward: bool = False) -> Path:
     download_hosts = list(download_hosts)
     siblings = list(siblings)
     peer_files(state, parent, siblings)
@@ -652,7 +813,7 @@ def prepare(state: Path, conf_dir: Path, domains: List[str], cache_mb: int, port
     (conf_dir / "cached-domains").write_text("".join(d + "\n" for d in domains), encoding="ascii")
     conf = conf_dir / "squid.conf"
     conf.write_text(squid_conf(state, conf_dir, cache_mb, port, log_port, serve_peers=serve_peers, parent=parent,
-                               download_hosts=download_hosts, apt_cache=apt_cache,
+                               download_hosts=download_hosts, apt_cache=apt_cache, forward=forward,
                                siblings=siblings), encoding="ascii")
     database = state / "ssl_db"
     if not database.is_dir():
@@ -681,7 +842,8 @@ def run(args) -> int:
     siblings = resolve(address for _, address in args.sibling or [])
     download_hosts = (args.download_host or []) if args.download_cache else []
     local_hosts = (["127.0.0.1"] if download_hosts else []) + ([args.apt_cache.rpartition(":")[0]] if args.apt_cache else [])
-    stats = Stats(state / STATS_FILE, [PEER_PORT, SIBLING_PORT], resolve(local_hosts))
+    stats = Stats(state / STATS_FILE, [PEER_PORT, SIBLING_PORT], resolve(local_hosts),
+                  [FORWARD_BUMP_PORT, FORWARD_HTTP_PORT])
     LogReceiver(stats, args.log_port).start()
     server = ThreadingHTTPServer(("0.0.0.0", args.stats_port), StatsHandler)
     server.daemon_threads = True
@@ -691,14 +853,18 @@ def run(args) -> int:
                     "siblings": [name for name, _ in args.sibling or []],
                     "parent_domains": (state / "peers/parent-domains").read_text(encoding="ascii").split()
                     if args.parent else None,
-                    "local_caches": {"download": args.download_cache, "apt": args.apt_cache}}
+                    "local_caches": {"download": args.download_cache, "apt": args.apt_cache},
+                    "forward": {"port": args.forward_port, "names": args.forward_name,
+                                "allowed": args.forward_allow or []} if args.forward_port else None}
     server.bundle = SYSTEM_BUNDLE.read_text(encoding="ascii").rstrip("\n") + "\n" + ca
     threading.Thread(target=server.serve_forever, daemon=True).start()
     conf = prepare(state, Path(args.conf_dir), domains, args.cache_mb, args.port, args.log_port,
                    serve_peers=args.serve_peers, parent=args.parent[1] if args.parent else None, siblings=siblings,
-                   download_hosts=download_hosts, apt_cache=args.apt_cache)
+                   download_hosts=download_hosts, apt_cache=args.apt_cache, forward=bool(args.forward_port))
     if download_hosts:
         serve_download_cache(state, DownloadRoutes(args.download_cache), DOWNLOAD_PEER_PORT)
+    if args.forward_port:
+        serve_forward(state, args.forward_name, args.forward_allow or [])
     squid = subprocess.Popen(["squid", "-N", "-f", str(conf)])
     if args.address:
         threading.Thread(target=serve_dns, args=(DNS_PORT, args.address), daemon=True).start()
@@ -745,8 +911,18 @@ def main(argv=None) -> int:
     parser.add_argument("--download-cache", help="URL of the executor's download cache: mirror files it routes are fetched through it")
     parser.add_argument("--download-host", action="append", help="a mirror host the download cache routes")
     parser.add_argument("--apt-cache", help="HOST:PORT of the executor's apt cache, asked for Debian and Ubuntu archives")
+    parser.add_argument("--forward-port", type=int, metavar="HOST_PORT",
+                        help=f"accept authenticated CONNECT tunnels from OpenSandbox egress on {FORWARD_PORT}, "
+                             "published as HOST_PORT (TLS)")
+    parser.add_argument("--forward-name", type=forward_name, action="append",
+                        help="an address or DNS name sandboxes reach the forward port by (certificate names)")
+    parser.add_argument("--forward-allow", type=forward_allow, action="append",
+                        help="IP:PORT tunnelled as is, without a hostname (for example the relay)")
     parser.add_argument("--cache", action="append", help="another domain to decrypt and cache (.example.com for subdomains)")
-    return run(parser.parse_args(argv))
+    args = parser.parse_args(argv)
+    if args.forward_port and not args.forward_name:
+        parser.error("--forward-port needs at least one --forward-name")
+    return run(args)
 
 
 if __name__ == "__main__":
