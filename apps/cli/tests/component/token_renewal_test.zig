@@ -1255,3 +1255,31 @@ test "L2 shared sign-in: two processes on a provider's own OAuth sign-in renew i
     try expectRequest(server, 2, "/oauth/v1/messages", ACCESS_2);
     try std.testing.expectEqualStrings(REFRESH_2, second.oauth_session.?.tokens.?.refresh_token);
 }
+
+test "L2 shared sign-in: a subagent's request the gateway rejects as revoked is sent again with the sign-in another process stored, and the session's next request carries it too" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    var gateway = try harness.MockServer.startHttpCassette(
+        &.{ GATEWAY_MODELS, try case.toolUse(.messages, "task", "Task", FOREGROUND_TASK), REVOKED_BODY, MESSAGES_FINAL, MESSAGES_FINAL },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK" },
+    );
+    defer gateway.stop();
+    var site = try harness.MockServer.startCassette(&.{TOKEN_ANSWER}, 0);
+    defer site.stop();
+    const app = try case.metaskAppWithSite(gateway, site, .messages);
+    defer app.deinit();
+    try storeSignInMadeElsewhere(&case, try originOf(case.arena.allocator(), gateway));
+
+    var wait = PermissionWait{ .app = app, .seconds_left_after = null };
+    const outcome = try runOneTurn(app, &wait);
+
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(@as(usize, 0), site.requestCount());
+    try std.testing.expectEqual(@as(usize, 5), gateway.requestCount());
+    try expectRequest(gateway, 1, "/v1/messages", ACCESS_1);
+    try expectRequest(gateway, 2, "/v1/messages", ACCESS_1);
+    try expectRequest(gateway, 3, "/v1/messages", ACCESS_2);
+    try expectRequest(gateway, 4, "/v1/messages", ACCESS_2);
+    try std.testing.expectEqualStrings(ACCESS_2, app.oauth_session.?.tokens.?.access_token);
+}

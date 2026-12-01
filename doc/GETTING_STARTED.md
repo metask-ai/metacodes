@@ -250,8 +250,8 @@ Set `METASK_SITE_URL` for a local control plane (`http://localhost:3000`);
 
 Gateway requests use both Anthropic Messages and OpenAI Chat routes. A sign-in
 token within two minutes of its expiry is refreshed before the session's next
-request, however long the turn has run (subagents and teammates keep the token
-they started with). A request
+request, however long the turn has run, and before each subagent's and
+teammate's request too. A request
 that receives `401` with `code=token_expired`, `invalid_api_key` or
 `invalid_token` is refreshed once and replayed: a sign-in another metacodes
 process stored meanwhile (a `/login` there revokes the one it replaces) is

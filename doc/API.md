@@ -218,15 +218,18 @@ token. Metask rotates refresh tokens; persistence happens before the new access
 token is used, and an `invalid_grant` is actionable as “log in again”. The
 gateway origin comes from `gateway_url` or `METASK_GATEWAY_URL` (an origin, not
 `/v1/messages`) and exposes both `/v1/messages` (Anthropic SSE) and
-`/v1/chat/completions` (OpenAI SSE). Before each request of the session's own
-agent, an access token within two minutes of its expiry is refreshed first; a
-fresh one costs no request, and a failed refresh sends the current token.
-Subagents and teammates carry the token they started with. On a pre-stream `401`
-whose JSON error code is `token_expired`, `invalid_api_key` (the sign-in was
-revoked, for example by a `/login` or `metacodes login` in another process,
-which revokes the sign-in it replaces) or `invalid_token`, the session's own
-Messages and Chat Completions clients on the Metask sign-in's route refresh
-once and replay the identical serialized request once. The refresh first
+`/v1/chat/completions` (OpenAI SSE). Before each request of the session's
+agent, its subagents and its in-process teammates, an access token within two
+minutes of its expiry is refreshed first; a fresh one costs no request, and a
+failed refresh sends the current token. A subagent or teammate that holds a
+token the sign-in has since renewed is given the current one. A teammate run
+as its own process (`--teammate-mode process`) keeps the token it was started
+with. On a pre-stream `401` whose JSON error code is `token_expired`,
+`invalid_api_key` (the sign-in was revoked, for example by a `/login` or
+`metacodes login` in another process, which revokes the sign-in it replaces)
+or `invalid_token`, those Messages and Chat Completions clients on the Metask
+sign-in's route refresh once and replay the identical serialized request
+once. The refresh first
 re-reads the stored sign-in under the store lock: a newer one for the same
 gateway is adopted without a token request, otherwise the stored refresh
 token is exchanged; when that is refused the request ends `Unauthorized`.
