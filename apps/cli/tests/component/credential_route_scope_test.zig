@@ -609,8 +609,8 @@ test "L2 credential scope: a gateway migration between selecting a login and ope
     try sendOneTurn(app);
     try std.testing.expect(sentBearer(first, 1, OAUTH_ACCESS_1));
     try std.testing.expectEqual(@as(usize, 0), second.requestCount());
-    const refresh = app.api_client.refresh_fn.?;
-    try std.testing.expectError(error.GatewayChanged, refresh(app.api_client.refresh_ctx.?, key));
+    const refresh = app.api_client.token_refresh.refresh_fn.?;
+    try std.testing.expectError(error.GatewayChanged, refresh(app.api_client.token_refresh.refresh_ctx.?, key));
     try std.testing.expectError(error.GatewayChanged, App.init(std.testing.allocator, io_runtime.io(), config, key));
     try std.testing.expectEqual(@as(usize, 0), second.requestCount());
 
@@ -1010,7 +1010,7 @@ test "L2 credential scope: another provider's expired-token answer is never retr
     const app = try deviceSessionApp(&case, try originOf(setup.allocator(), metask), io_runtime.io());
     defer app.deinit();
     try std.testing.expect(app.oauth_session_provider.?.eqlText("metask"));
-    try std.testing.expect(app.api_client.refresh_fn != null);
+    try std.testing.expect(app.api_client.token_refresh.refresh_fn != null);
 
     try std.testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
     const turn = sendOneTurn(app);
@@ -1023,7 +1023,7 @@ test "L2 credential scope: another provider's expired-token answer is never retr
     // Back on the sign-in's route, its token refreshes as before.
     const metask_offer = try offerIdText(app, "metask", "glm-5.3-flash", null);
     try std.testing.expect(cc.repl_picker_host.useSelector(app, &metask_offer) == .switched);
-    try std.testing.expect(app.api_client.refresh_fn != null);
+    try std.testing.expect(app.api_client.token_refresh.refresh_fn != null);
 }
 
 test "L2 credential scope: the Metask refresh never answers with another provider's sign-in" {
@@ -1049,8 +1049,8 @@ test "L2 credential scope: the Metask refresh never answers with another provide
     std.testing.allocator.free(token);
     try std.testing.expect(app.oauth_session_provider.?.eqlText("house-oauth"));
 
-    const refresh = app.api_client.refresh_fn.?;
-    try std.testing.expectError(error.NoTokens, refresh(app.api_client.refresh_ctx.?, METASK_ACCESS));
+    const refresh = app.api_client.token_refresh.refresh_fn.?;
+    try std.testing.expectError(error.NoTokens, refresh(app.api_client.token_refresh.refresh_ctx.?, METASK_ACCESS));
 }
 
 test "L2 credential scope: another provider's refresh token never reaches Metask's token endpoint" {
@@ -1082,8 +1082,8 @@ test "L2 credential scope: another provider's refresh token never reaches Metask
     std.testing.allocator.free(token);
 
     // Still installed: nothing rebound the clients.
-    const refresh = app.api_client.refresh_fn orelse return error.NoRefreshCallback;
-    if (refresh(app.api_client.refresh_ctx.?, OAUTH_ACCESS_1)) |answered| {
+    const refresh = app.api_client.token_refresh.refresh_fn orelse return error.NoRefreshCallback;
+    if (refresh(app.api_client.token_refresh.refresh_ctx.?, OAUTH_ACCESS_1)) |answered| {
         std.crypto.secureZero(u8, answered);
         std.testing.allocator.free(answered);
     } else |_| {}

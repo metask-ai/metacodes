@@ -1014,9 +1014,9 @@ pub const App = struct {
             app.openai_client.?.auth_scheme = config.auth_scheme;
             app.openai_client.?.reasoning_effort = config.reasoning_effort;
             app.openai_client.?.overrides = buildOverridesFromConfig(config);
-            app.openai_client.?.pre_send_renewal = app.tokenRenewalHook();
+            app.openai_client.?.token_refresh.setRenewal(app.tokenRenewalHook());
         }
-        app.api_client.pre_send_renewal = app.tokenRenewalHook();
+        app.api_client.token_refresh.setRenewal(app.tokenRenewalHook());
         // Gemini 后端:仅当 provider_kind==.gemini 才建(讲 generateContent 协议 + 有状态缓存)。
         if (config.provider_kind == .gemini) {
             app.gemini_client = gemini_mod.GeminiClient.init(allocator, io, api_key, config.model, config.base_url);
@@ -1559,11 +1559,9 @@ pub const App = struct {
             if (app.openai_client) |*client| client.setRefreshCallback(@ptrCast(app), refreshMetaskToken);
             return;
         }
-        app.api_client.refresh_fn = null;
-        app.api_client.refresh_ctx = null;
+        app.api_client.token_refresh.disarm();
         if (app.openai_client) |*client| {
-            client.refresh_fn = null;
-            client.refresh_ctx = null;
+            client.token_refresh.disarm();
         }
     }
 
@@ -4142,7 +4140,7 @@ pub const App = struct {
                     );
                     app.openai_client.?.dialect_resolver = app.api_client.dialect_resolver;
                     app.openai_client.?.overrides = buildOverridesFromConfig(app.config);
-                    app.openai_client.?.pre_send_renewal = app.tokenRenewalHook();
+                    app.openai_client.?.token_refresh.setRenewal(app.tokenRenewalHook());
                 },
                 .gemini => if (app.gemini_client == null) {
                     app.gemini_client = gemini_mod.GeminiClient.init(

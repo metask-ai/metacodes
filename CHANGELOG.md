@@ -76,6 +76,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Messages and OpenAI clients share OAuth token renewal and refresh state.**
+  Zig callers configure renewal through `client.token_refresh.setRenewal`,
+  and remove the 401 refresh callback with `client.token_refresh.disarm`.
+  Request bytes, replay behavior and token lifetimes are unchanged.
+
 - **Windows without Git Bash searches with Grep and Glob again.** When the
   Bash tool falls back to PowerShell or cmd, only a narrow set of PowerShell
   commands runs without approval and cmd asks for everything. The CLI and the
