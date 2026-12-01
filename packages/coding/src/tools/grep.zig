@@ -10,6 +10,7 @@ const read_state = @import("../core/read_state.zig");
 const ToolResultBody = @import("context.zig").ToolResultBody;
 const artifact_store = @import("metacodes-guard").core.tool_result_artifact;
 const result_spool = @import("result_spool.zig");
+const util_json = @import("metacodes-base").util.json;
 
 const STDERR_CAPTURE_BYTES: usize = 64 * 1024;
 
@@ -34,8 +35,11 @@ fn executeBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []const 
     }
 
     const allocator = ctx.allocator;
-    const pattern = common.extractJsonArg(args, "pattern") orelse return error.MissingPattern;
+    const pattern = try stringArg(allocator, args, "pattern") orelse return error.MissingPattern;
+    defer allocator.free(pattern);
     if (pattern.len == 0) return error.EmptyPattern;
+    const path_arg = try stringArg(allocator, args, "path");
+    defer if (path_arg) |value| allocator.free(value);
 
     // Searching a recovered result in place. `ReadArtifact` can only page byte
     // ranges, so answering "where is the failure in this 40MB log" costs
@@ -45,7 +49,7 @@ fn executeBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []const 
     // filename output is suppressed below and `files_with_matches` - the one
     // mode whose whole output *is* the path - is refused.
     const path = if (artifact_id) |id| blk: {
-        if (common.extractJsonArg(args, "path") != null) {
+        if (path_arg != null) {
             common.setErrorDetail(ctx.error_detail, allocator, "pass either path or artifact_id, not both", .{});
             return error.GrepTargetConflict;
         }
@@ -53,7 +57,7 @@ fn executeBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []const 
             common.setErrorDetail(ctx.error_detail, allocator, "artifact '{s}' is not searchable: {s}", .{ id, @errorName(err) });
             return err;
         };
-    } else try path_mod.normalizeChecked(allocator, common.extractJsonArg(args, "path") orelse ".", .{
+    } else try path_mod.normalizeChecked(allocator, path_arg orelse ".", .{
         .home = ctx.home_dir,
         .base_dir = ctx.cwd_abs,
         .resolve_relative = ctx.resolve_relative_paths,
@@ -128,7 +132,7 @@ fn executeBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []const 
         break;
     }
 
-    const outcome = classifyExit(spawned.exit_code, spawned.stdout.bytes, spawned.stderr.bytes);
+    const outcome = classifyExit(spawned.exit_code, spawned.stdout.bytes);
     if (outcome == .failed) {
         const detail = try spawned.stderr.readRangeAlloc(
             allocator,
@@ -201,11 +205,16 @@ pub const NOT_EMPTY_RESULT = "this is not a \"no matches\" result: matches may e
 
 pub const RipgrepOutcome = enum { matched, no_match, failed };
 
-pub fn classifyExit(exit_code: i32, stdout_bytes: u64, stderr_bytes: u64) RipgrepOutcome {
+pub fn classifyExit(exit_code: i32, stdout_bytes: u64) RipgrepOutcome {
     if (exit_code < 0 or exit_code > 2) return .failed;
     if (stdout_bytes != 0) return .matched;
-    if (exit_code == 2 and stderr_bytes != 0) return .failed;
+    if (exit_code == 2) return .failed;
     return .no_match;
+}
+
+pub fn stringArg(allocator: std.mem.Allocator, args: []const u8, name: []const u8) !?[]u8 {
+    const raw = common.extractJsonArg(args, name) orelse return null;
+    return try util_json.unescapeString(raw, allocator);
 }
 
 pub fn ripgrepPath(ctx: *const ToolContext) ![:0]const u8 {
@@ -279,8 +288,14 @@ fn buildOptionArgv(
         },
     }
     if (isTrue(common.extractJsonArg(args, "-i"))) try options.flag(allocator, "-i");
-    if (common.extractJsonArg(args, "type")) |value| try options.bound(allocator, "--type", value);
-    if (common.extractJsonArg(args, "glob")) |value| try options.bound(allocator, "--glob", value);
+    if (try stringArg(allocator, args, "type")) |value| {
+        defer allocator.free(value);
+        try options.bound(allocator, "--type", value);
+    }
+    if (try stringArg(allocator, args, "glob")) |value| {
+        defer allocator.free(value);
+        try options.bound(allocator, "--glob", value);
+    }
     // multiline：-U 启用多行模式
     if (isTrue(common.extractJsonArg(args, "multiline"))) {
         try options.flag(allocator, "-U");
@@ -387,8 +402,11 @@ pub const DEFAULT_HEAD_LIMIT: usize = 250;
 
 pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const allocator = ctx.allocator;
-    const pattern = common.extractJsonArg(args, "pattern") orelse return error.MissingPattern;
-    const path_raw = common.extractJsonArg(args, "path") orelse ".";
+    const pattern = try stringArg(allocator, args, "pattern") orelse return error.MissingPattern;
+    defer allocator.free(pattern);
+    const path_arg = try stringArg(allocator, args, "path");
+    defer if (path_arg) |value| allocator.free(value);
+    const path_raw = path_arg orelse ".";
     if (pattern.len == 0) return error.EmptyPattern;
 
     // 归一化路径(展开 ~、折叠 //、查 traversal)。execve 不经 shell,~ 必须自己展开。
@@ -473,7 +491,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         break;
     }
     defer allocator.free(spawned.stderr);
-    switch (classifyExit(spawned.exit_code, spawned.stdout.len, spawned.stderr.len)) {
+    switch (classifyExit(spawned.exit_code, spawned.stdout.len)) {
         .matched => {},
         .no_match => {
             allocator.free(spawned.stdout);
@@ -987,9 +1005,7 @@ test "GrepTool v39 repair ladder: double-escaped pattern auto-collapses" {
     defer pfs.unlinkPath(path.ptr) catch {};
 
     var abuf: [400]u8 = undefined;
-    // 生产形态:extractJsonArg 不做 JSON 反转义,模型按 JSON 规范写的 `\\(`
-    // (意图 `\(`)以**双反斜杠原始字节**抵达工具 → rg 视角=字面反斜杠+未闭合组。
-    const args = try std.fmt.bufPrint(&abuf, "{{\"pattern\":\"(?:validate\\\\()\",\"path\":\"{s}\",\"output_mode\":\"content\"}}", .{path});
+    const args = try std.fmt.bufPrint(&abuf, "{{\"pattern\":\"(?:validate\\\\\\\\()\",\"path\":\"{s}\",\"output_mode\":\"content\"}}", .{path});
     const r = try execute(&ctx, args);
     defer std.testing.allocator.free(r);
     try std.testing.expect(std.mem.indexOf(u8, r, "auto-repaired") != null);
@@ -1064,6 +1080,50 @@ test "Grep argv: model values never stand alone where ripgrep reads options (#46
     for (want_artifact, artifact.items.items) |want, have| try std.testing.expectEqualStrings(want, have);
 }
 
+test "Grep decodes JSON escapes in pattern and glob before ripgrep sees them" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "call foo 42\n" });
+    var ctx = ToolContext{ .allocator = a, .cwd_abs = root };
+    for ([_][]const u8{ "\\\\bfoo\\\\b", "foo \\\\d+" }) |pattern| {
+        const args = try std.fmt.allocPrint(a, "{{\"pattern\":\"{s}\",\"path\":\"{s}\",\"glob\":\"\\u002a.txt\",\"output_mode\":\"content\"}}", .{ pattern, root });
+        defer a.free(args);
+        const out = try execute(&ctx, args);
+        defer a.free(out);
+        errdefer std.debug.print("pattern={s} out={s}\n", .{ pattern, out });
+        try std.testing.expect(std.mem.indexOf(u8, out, "call foo 42") != null);
+    }
+}
+
+test "Grep reports unreadable files that hide every result as an error" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "secret.txt", .data = "needle\n" });
+    const file = try std.fmt.allocPrintSentinel(a, "{s}/secret.txt", .{root}, 0);
+    defer a.free(file);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(file.ptr, 0o000));
+    defer _ = pfs.chmod(file.ptr, 0o644);
+    const probe = pfs.open(file.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (probe >= 0) {
+        _ = pfs.close(probe);
+        return error.SkipZigTest;
+    }
+    var ctx = ToolContext{ .allocator = a, .cwd_abs = root };
+    var detail: ?[]const u8 = null;
+    defer if (detail) |bytes| a.free(bytes);
+    ctx.error_detail = &detail;
+    const args = try std.fmt.allocPrint(a, "{{\"pattern\":\"needle\",\"path\":\"{s}\"}}", .{root});
+    defer a.free(args);
+    try std.testing.expectError(error.GrepExecFailed, execute(&ctx, args));
+}
+
 test "Grep with an artifact store returns No matches found instead of an empty-capture error" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1092,13 +1152,12 @@ test "Grep with an artifact store returns No matches found instead of an empty-c
 }
 
 test "ripgrep exit classification never reports a failure as no matches" {
-    try std.testing.expectEqual(RipgrepOutcome.matched, classifyExit(0, 10, 0));
-    try std.testing.expectEqual(RipgrepOutcome.no_match, classifyExit(1, 0, 0));
-    try std.testing.expectEqual(RipgrepOutcome.no_match, classifyExit(2, 0, 0));
-    try std.testing.expectEqual(RipgrepOutcome.matched, classifyExit(2, 10, 5));
-    try std.testing.expectEqual(RipgrepOutcome.failed, classifyExit(2, 0, 5));
-    try std.testing.expectEqual(RipgrepOutcome.failed, classifyExit(-9, 10, 0));
-    try std.testing.expectEqual(RipgrepOutcome.failed, classifyExit(127, 0, 0));
+    try std.testing.expectEqual(RipgrepOutcome.matched, classifyExit(0, 10));
+    try std.testing.expectEqual(RipgrepOutcome.no_match, classifyExit(1, 0));
+    try std.testing.expectEqual(RipgrepOutcome.failed, classifyExit(2, 0));
+    try std.testing.expectEqual(RipgrepOutcome.matched, classifyExit(2, 10));
+    try std.testing.expectEqual(RipgrepOutcome.failed, classifyExit(-9, 10));
+    try std.testing.expectEqual(RipgrepOutcome.failed, classifyExit(127, 0));
 }
 
 test "Grep reports an rg that cannot run as an error, not as no matches" {

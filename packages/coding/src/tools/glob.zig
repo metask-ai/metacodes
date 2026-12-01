@@ -31,8 +31,11 @@ fn executeBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []const 
     }
 
     const allocator = ctx.allocator;
-    const pattern = common.extractJsonArg(args, "pattern") orelse return error.MissingPattern;
-    const path_raw = common.extractJsonArg(args, "path") orelse ".";
+    const pattern = try grep.stringArg(allocator, args, "pattern") orelse return error.MissingPattern;
+    defer allocator.free(pattern);
+    const path_arg = try grep.stringArg(allocator, args, "path");
+    defer if (path_arg) |value| allocator.free(value);
+    const path_raw = path_arg orelse ".";
     if (pattern.len == 0) return error.EmptyPattern;
     const path = try path_mod.normalizeChecked(allocator, path_raw, .{
         .home = ctx.home_dir,
@@ -76,7 +79,7 @@ fn executeBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []const 
     );
     defer spawned.deinit();
 
-    if (grep.classifyExit(spawned.exit_code, spawned.stdout.bytes, spawned.stderr.bytes) == .failed) {
+    if (grep.classifyExit(spawned.exit_code, spawned.stdout.bytes) == .failed) {
         const detail = try spawned.stderr.readRangeAlloc(
             allocator,
             0,
@@ -162,8 +165,11 @@ fn renderSummary(allocator: std.mem.Allocator, summary: CaptureSummary) ![]u8 {
 
 pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const allocator = ctx.allocator;
-    const pattern = common.extractJsonArg(args, "pattern") orelse return error.MissingPattern;
-    const path_raw = common.extractJsonArg(args, "path") orelse ".";
+    const pattern = try grep.stringArg(allocator, args, "pattern") orelse return error.MissingPattern;
+    defer allocator.free(pattern);
+    const path_arg = try grep.stringArg(allocator, args, "path");
+    defer if (path_arg) |value| allocator.free(value);
+    const path_raw = path_arg orelse ".";
     if (pattern.len == 0) return error.EmptyPattern;
     // 归一化(展开 ~、折叠、查 traversal)。替代旧 validateNoTraversal。
     const path = try path_mod.normalizeChecked(allocator, path_raw, .{
@@ -210,7 +216,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         null,
     );
     defer allocator.free(spawned.stderr);
-    if (grep.classifyExit(spawned.exit_code, spawned.stdout.len, spawned.stderr.len) == .failed) {
+    if (grep.classifyExit(spawned.exit_code, spawned.stdout.len) == .failed) {
         allocator.free(spawned.stdout);
         common.setErrorDetail(ctx.error_detail, allocator, "ripgrep failed (exit {d}): {s}; " ++ grep.NOT_EMPTY_RESULT, .{
             spawned.exit_code,
@@ -284,6 +290,22 @@ test "GlobTool returns valid json" {
     try std.testing.expect(result[result.len - 1] == '}');
     try std.testing.expect(std.mem.indexOf(u8, result, "\"filenames\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, result, "\"numFiles\":") != null);
+}
+
+test "GlobTool decodes JSON escapes so an escaped bracket matches literally" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "page[id].ts", .data = "x\n" });
+    var ctx = ToolContext{ .allocator = a, .cwd_abs = root };
+    const args = try std.fmt.allocPrint(a, "{{\"pattern\":\"page\\\\[id\\\\].ts\",\"path\":\"{s}\"}}", .{root});
+    defer a.free(args);
+    const out = try execute(&ctx, args);
+    defer a.free(out);
+    errdefer std.debug.print("out={s}\n", .{out});
+    try std.testing.expect(std.mem.indexOf(u8, out, "page[id].ts") != null);
 }
 
 test "GlobTool brace pattern (*.{ts,tsx})" {
