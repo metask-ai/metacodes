@@ -12,6 +12,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **Claude Code runs the WorkBuddy suites in Bench.** A Claude Code harness
+  profile may now include WorkBuddy Code, Security, Web and Office: the
+  trials run WorkBuddy-Bench's own Claude Code agent at the chosen CLI
+  version, with no metacodes bundle, through the same account route.
+  Codex CLI and Pi are still refused there, since WorkBuddy-Bench has no
+  agent for them. SSH nodes need protocol 13.
+
 - **The Bench cache gateway reuses the executor's download and apt caches.**
   Files the download cache already holds (mirror wheels, npm tarballs, Go
   modules, GitHub release assets, ...) and the Debian/Ubuntu packages in the
@@ -170,6 +177,14 @@ status, compatibility boundaries, and entry points are defined by
   route. Such a model is now offered on that route alone, and a model served
   on neither is still left out. The API-key route, whose transport is
   Messages, still lists only the models served there.
+
+- **A gateway's in-stream 503 is retried with backoff instead of ending the
+  run.** A proxy that reports its upstream's failure as
+  `{"type":"api_error","upstream_status":503,...}` was read as a generic API
+  error: it used the Run's two immediate re-sends, so a third 503 anywhere in
+  a long run stopped it with `api_error` (two Bench trials were invalid this
+  way). `upstream_status` now classifies the frame, so 503/529 go through the
+  provider's retry limit and backoff for each request.
 
 - `/tools` respects the session's teams, TinyKG and preview switches.
   Built-in tool advertisement, discovery and name resolution share one offer check.

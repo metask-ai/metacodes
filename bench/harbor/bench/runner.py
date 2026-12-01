@@ -754,7 +754,9 @@ class RunManager:
         if harness:
             harness = checked_harness(harness)
             if suite.runner == suites.WORKBUDDY:
-                raise ValueError(f"{harness_label(harness)} 只能跑 Harbor 评测集，WorkBuddy 评测集自己启动 metacodes")
+                from bench.harbor.suites import workbuddy
+                if harness["name"] not in workbuddy.HARNESSES:
+                    raise ValueError(f"{harness_label(harness)} 还不能跑 WorkBuddy 评测集：WorkBuddy-Bench 只接入了 Claude Code")
             if features:
                 raise ValueError(f"{harness_label(harness)} 不接受 metacodes 的高级功能")
             if request.get("max_tokens") is not None:

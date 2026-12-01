@@ -3,9 +3,10 @@
 This drives the existing pinned integration (scripts/eval/workbuddy): a
 checkout provisioned by `provision_checkout.sh` (pinned commit, metacodes
 overlay, locked `.venv`) and an official subset fetched by WorkBuddy's
-`scripts/dataset/fetch-dataset.sh`. Every run mounts an image of its own,
-staged by `stage_artifacts` from the run's metacodes bundle, the same bundle
-a Harbor run of that workbench uses. One launch writes a transient model and
+`scripts/dataset/fetch-dataset.sh`. Every metacodes run mounts an image of
+its own, staged by `stage_artifacts` from the run's metacodes bundle, the
+same bundle a Harbor run of that workbench uses; a Claude Code run mounts
+WorkBuddy's own Claude Code image of the chosen version. One launch writes a transient model and
 job configuration into that checkout, runs WorkBuddy's own runner
 (`uv run --frozen bash scripts/run.sh --job <slug>`) under the same durable
 worker as Harbor launches (record/spec/cancel/heartbeat), and removes the
@@ -39,7 +40,7 @@ try:
 except ImportError:
     fcntl = None
 
-from bench.harbor.command import split_model
+from bench.harbor.command import harness_effort, split_model
 from scripts.eval.workbuddy import WORKBUDDY_JUDGE_KEY_ENV, WORKBUDDY_PINNED_COMMIT
 
 CHECKOUT_ENV = "METACODES_WORKBUDDY_CHECKOUT"
@@ -60,6 +61,17 @@ FEATURE_PARAMS = {
     "stall_gate": "METACODES_STALL_GATE",
 }
 AGENT = Path("src/workbuddy_bench/agents/metacodes_agent.py")
+CLAUDE_CODE = "claude-code"
+HARNESSES = (CLAUDE_CODE,)
+CLAUDE_CODE_VERSIONS = Path("configs/harnesses/claude-code/versions")
+CLAUDE_CODE_SETTINGS = "configs/harnesses/claude-code/presets/settings/v2_1.json"
+CLAUDE_CODE_ENV = {
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "DISABLE_AUTOUPDATER": "1",
+    "DISABLE_TELEMETRY": "1",
+    "DISABLE_UPDATES": "1",
+    "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
+}
 OVERLAY_SOURCE = Path(__file__).resolve().parents[3] / "scripts" / "eval" / "workbuddy" / "overlay"
 
 
@@ -162,12 +174,15 @@ def job_documents(spec) -> Tuple[dict, dict]:
     # Account models are listed as `metask/<id>`; the gateway takes the id.
     model = model_document(split_model(spec["model"])[1], spec, max_output_tokens=spec.get("max_tokens"))
     params = {}
-    if spec.get("reasoning_effort"):
-        params["METACODES_REASONING_EFFORT"] = spec["reasoning_effort"]
-    for feature in spec.get("features") or []:
-        params[FEATURE_PARAMS[feature]] = True
-    # A run with its own mount image names it through its own harness version.
-    harness = "metacodes/" + slug(spec["name"]) if spec["workbuddy"].get("harness_image") else HARNESS
+    if spec.get("harness"):
+        harness = CLAUDE_CODE + "/" + slug(spec["name"])
+    else:
+        if spec.get("reasoning_effort"):
+            params["METACODES_REASONING_EFFORT"] = spec["reasoning_effort"]
+        for feature in spec.get("features") or []:
+            params[FEATURE_PARAMS[feature]] = True
+        # A run with its own mount image names it through its own harness version.
+        harness = "metacodes/" + slug(spec["name"]) if spec["workbuddy"].get("harness_image") else HARNESS
     job = {"model": slug(spec["name"]), "harness": harness, "dataset": dataset_rel(spec["workbuddy"]["subset"]),
            "harness_backend": "local", "model_connection": "local_proxy",
            "jobs_dir": str(Path(spec["jobs_dir"]) / spec["name"] / RESULTS_DIR),
@@ -226,7 +241,9 @@ def config_paths(spec) -> List[Path]:
     repo = Path(spec["workbuddy"]["checkout"])
     name = slug(spec["name"]) + ".yaml"
     paths = [repo / "configs" / "models" / name, repo / "configs" / "jobs" / name]
-    if spec["workbuddy"].get("harness_image"):
+    if spec.get("harness"):
+        paths.append(repo / CLAUDE_CODE_VERSIONS / name)
+    elif spec["workbuddy"].get("harness_image"):
         paths.append(repo / HARNESS_VERSIONS / name)
     if spec.get("workbuddy_judge"):
         paths.append(repo / "configs" / "models" / (judge_slug(spec) + ".yaml"))
@@ -245,6 +262,13 @@ def harness_version_document(repo: Path, image: str) -> str:
     return text.rstrip("\n") + "\n  mount:\n    images:\n      local: " + json.dumps(image) + "\n"
 
 
+def claude_code_version_document(spec) -> dict:
+    effort = harness_effort(CLAUDE_CODE, spec.get("reasoning_effort")) or "max"
+    return {"harness": {"params": {"CLAUDE_CODE_VERSION": spec["harness"]["version"]},
+                        "settings_file": CLAUDE_CODE_SETTINGS,
+                        "env": {**CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": effort}}}
+
+
 def launch(spec, env) -> Tuple[List[str], str, Dict[str, str]]:
     """Write the transient configs and the workbench job; return argv, cwd, env."""
     from bench.harbor.bench.runner import atomic_json, now
@@ -254,7 +278,9 @@ def launch(spec, env) -> Tuple[List[str], str, Dict[str, str]]:
     refresh_overlay(Path(wb["checkout"]))
     model, job = job_documents(spec)
     documents = [json.dumps(model, indent=2), json.dumps(job, indent=2)]
-    if wb.get("harness_image"):
+    if spec.get("harness"):
+        documents.append(json.dumps(claude_code_version_document(spec), indent=2))
+    elif wb.get("harness_image"):
         documents.append(harness_version_document(Path(wb["checkout"]), wb["harness_image"]).rstrip("\n"))
     if spec.get("workbuddy_judge"):
         documents.append(json.dumps(model_document(spec["workbuddy_judge"], spec, "openai", JUDGE_BASE_URL_ENV), indent=2))
@@ -266,7 +292,7 @@ def launch(spec, env) -> Tuple[List[str], str, Dict[str, str]]:
     root = Path(spec["jobs_dir"]) / spec["name"]
     atomic_json(root / "config.json", {
         "job_name": spec["name"], "runner": "workbuddy",
-        "agents": [{"name": "metacodes", "model_name": spec["model"]}],
+        "agents": [{"name": (spec.get("harness") or {}).get("name", "metacodes"), "model_name": spec["model"]}],
         "datasets": [{"name": "workbuddy/wb-bench-" + wb["subset"] + "-v1.0"}],
         "n_attempts": spec["attempts"], "n_concurrent_trials": spec["concurrency"]})
     atomic_json(root / "result.json", {"started_at": now(), "finished_at": None,

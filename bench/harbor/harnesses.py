@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Mapping, Optional, Tuple
 
 from harbor.agents.installed.claude_code import ClaudeCode
 from harbor.agents.installed.codex import Codex
@@ -17,7 +17,6 @@ from bench.harbor.profiling import TRUST_BUNDLE
 
 class RelayRouted:
     harness: str
-    efforts: Dict[str, str] = {}
 
     def __init__(
         self,
@@ -36,7 +35,7 @@ class RelayRouted:
         kwargs.pop("base_url", None)
         kwargs["extra_env"] = {**(kwargs.get("extra_env") or {}), "NODE_EXTRA_CA_CERTS": TRUST_BUNDLE}
         base_url = cmd.relay_base_url(metrics_proxy, Path(logs_dir).parent.name, self.harness)
-        effort = self.efforts.get(reasoning_effort, reasoning_effort) if reasoning_effort else None
+        effort = cmd.harness_effort(self.harness, reasoning_effort)
         super().__init__(logs_dir, *args, base_url=base_url, reasoning_effort=effort, skip_model_parsing=True, **kwargs)
 
     def _env_sources(self) -> Tuple[Mapping[str, str], ...]:
@@ -55,7 +54,6 @@ class RelayRouted:
 
 class ClaudeCodeHarness(RelayRouted, ClaudeCode):
     harness = "claude-code"
-    efforts = {"none": "low", "minimal": "low"}
 
     def _resolve_auth_env(self) -> dict[str, str]:
         env = super()._resolve_auth_env()
@@ -70,7 +68,6 @@ class CodexHarness(RelayRouted, Codex):
 
 class PiHarness(RelayRouted, Pi):
     harness = "pi"
-    efforts = {"none": "off"}
 
     def __init__(self, logs_dir: Path, *args: Any, **kwargs: Any):
         super().__init__(logs_dir, *args, model_api="openai-completions", **kwargs)

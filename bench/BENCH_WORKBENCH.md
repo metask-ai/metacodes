@@ -1569,7 +1569,21 @@ the latest; 其他版本… takes any version typed in, as does the form when th
 registry cannot be reached. The profile's id is derived
 from the name and version, so the same version is always the same profile;
 it has no bundle, frozen copy or advanced features, and a request that names
-a bundle, features or `max_tokens` with it is refused, as is a WorkBuddy suite.
+a bundle, features or `max_tokens` with it is refused.
+
+Claude Code also runs the WorkBuddy suites. WorkBuddy-Bench has its own
+Claude Code agent (`configs/harnesses/claude-code` in the checkout), so
+such a run uses WorkBuddy's runner, not Harbor's agent: the launch writes a
+transient harness version file `configs/harnesses/claude-code/versions/
+metacodes-<run>.yaml` with the chosen `CLAUDE_CODE_VERSION`, WorkBuddy's
+settings preset and environment, and `CLAUDE_CODE_EFFORT_LEVEL` set to the
+run's reasoning effort (mapped as above, `max` without one). `run.sh`
+builds the mount image `workbuddy-bench/harness/claude-code:<version>`
+when it is missing and keeps it for later runs of that version. No bundle
+is staged and no run image is built; the model goes through the WorkBuddy
+host proxy and the account route exactly as a metacodes WorkBuddy run.
+Codex CLI and Pi are refused on WorkBuddy suites: WorkBuddy-Bench has no
+agent for them.
 
 Each trial runs `bench/harbor/harnesses.py`, a thin subclass of
 Harbor's agent: the model goes without the Bench provider prefix and
@@ -1594,7 +1608,7 @@ The cost is recomputed from the trial's tokens at the run's OpenRouter price
 (none without one), not the harness's own estimate. Harbor writes the
 trajectory to `agent/trajectory.json` (ATIF), which the trial page reads as
 it does metacodes'; turns and tool calls come from it. On an SSH executor no
-bundle is shipped, and the node needs protocol 12.
+bundle is shipped, and the node needs protocol 13 (12 before Claude Code ran WorkBuddy suites).
 
 To compare traces, select a metacodes profile and a harness profile in the
 Profiles list and open 逐题对比; in each task row, every column after the

@@ -601,6 +601,36 @@ vm.runInContext(fs.readFileSync({json.dumps(str(self.VIEWER_JS))}, 'utf8'), ctx)
         proc = subprocess.run([node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=True)
         return json.loads(proc.stdout)
 
+    def test_run_form_folds_builds_that_are_neither_current_nor_chosen(self):
+        result = self._run_js("""
+Object.defineProperty(FakeNode.prototype, 'dataset', { get() { return this._dataset || (this._dataset = {}); } });
+const bundles = [
+  { id: 'cur', label: 'dev cur', kind: 'build', current: true, downloaded: true },
+  { id: 'r1', label: '0.14.0', kind: 'release', downloaded: true },
+  { id: 'b1', label: 'dev b1', kind: 'build', downloaded: true },
+  { id: 'b2', label: 'dev b2', kind: 'build', downloaded: true },
+  { id: 'b3', label: 'dev b3', kind: 'build', downloaded: true },
+];
+vm.runInContext('state', ctx).runDraft = { bundles: ['cur', 'b3'] };
+const form = vm.runInContext('runForm', ctx)({ can_run: true, bundles, executors: [], suites: [] }, () => {}, {}, {});
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const group = walk(form).find((n) => n.attrs && n.attrs['aria-label'] === 'metacodes 版本');
+const shown = () => group.children.filter((p) => !p.hidden).map((p) => p.textContent);
+const toggle = group.children[group.children.length - 1];
+const folded = shown();
+toggle.dispatch('click');
+const expanded = shown();
+group.children.find((p) => p.attrs.value === 'b1').dispatch('click');
+toggle.dispatch('click');
+const refolded = shown();
+const draft = vm.runInContext('state', ctx).runDraft.bundles;
+console.log(JSON.stringify({ folded, expanded, refolded, draft }));
+""")
+        self.assertEqual(result["folded"], ["dev cur编译当前", "0.14.0", "dev b3编译", "其余 2 个编译版本 ▾"])
+        self.assertEqual(result["expanded"], ["dev cur编译当前", "0.14.0", "dev b1编译", "dev b2编译", "dev b3编译", "收起编译版本 ▴"])
+        self.assertEqual(result["refolded"], ["dev cur编译当前", "0.14.0", "dev b1编译", "dev b3编译", "其余 1 个编译版本 ▾"])
+        self.assertEqual(result["draft"], ["cur", "b1", "b3"])
+
     def test_version_labels_are_displayed_as_supplied_by_the_server(self):
         result = self._run_js("""
 const label = vm.runInContext('versionLabel', ctx);
