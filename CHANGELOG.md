@@ -163,6 +163,9 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- `/tools` respects the session's teams, TinyKG and preview switches.
+  Built-in tool advertisement, discovery and name resolution share one offer check.
+
 - **Cancelling a task no longer can kill the whole process with SIGIO on
   Linux.** `std.Io.Threaded` cancels a blocked task by sending SIGIO to its
   thread, and each instance's `deinit` restores the SIGIO disposition it found
