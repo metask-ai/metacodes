@@ -131,6 +131,10 @@ def pending_setup(executor: Executor, probed: Optional[Dict],
         elif (peers.get("serve_port"), peers.get("parent"), sorted(peers.get("siblings") or [])) != \
                 (executor.gateway_serve_port, executor.gateway_parent, sorted(executor.gateway_siblings)):
             pending["gateway"] = "缓存网关的上级、兄弟节点或对外服务还不是当前配置"
+        elif ((peers.get("local_caches") or {}).get("download") is not None,
+              (peers.get("local_caches") or {}).get("apt") is not None) != \
+                (bool(executor.download_cache_routes()), "apt" in dict(executor.container_mirrors)):
+            pending["gateway"] = "缓存网关复用本机下载缓存、apt 缓存的设置还不是当前配置"
         elif executor.gateway_parent:
             parent = (configured or {}).get(executor.gateway_parent)
             domains = peers.get("parent_domains")

@@ -11,7 +11,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import ssl
 import threading
+import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -26,6 +30,7 @@ DNS_PORT = 53
 PEER_PORT = 3129
 SIBLING_PORT = 3131
 HTCP_PORT = 4827
+DOWNLOAD_PEER_PORT = 3145
 PEER_NAME = "metacodes-gateway-peer"
 RECORD_LIMIT = 5 + 16 * 1024
 CHUNK = 64 * 1024
@@ -38,7 +43,9 @@ STATS_INTERVAL = 5.0
 DEFAULT_CACHE_MB = 100 * 1024
 CERTGEN = "/usr/lib/squid/security_file_certgen"
 COUNTERS = ("requests", "hits", "misses", "tunnels", "errors", "bytes_cached", "bytes_fetched",
-            "from_siblings", "from_parent", "for_peers")
+            "from_siblings", "from_parent", "from_local_caches", "for_peers")
+APT_HOSTS = ("deb.debian.org", "security.debian.org", ".archive.ubuntu.com", "security.ubuntu.com", "ports.ubuntu.com")
+ROUTES_TTL = 30.0
 HIT_CODES = ("TCP_REFRESH_UNMODIFIED",)
 CACHED_DOMAINS = (
     "pypi.org", "files.pythonhosted.org",
@@ -90,7 +97,7 @@ refresh_pattern -i ^https?://[^/]+/.*/by-hash/ 129600 100% 525600 override-expir
 refresh_pattern -i \\.metacodes-store-id$ 129600 100% 525600 override-expire override-lastmod ignore-reload ignore-no-store ignore-private
 refresh_pattern -i /(Packages|Sources|Release|InRelease|Translation-[^/]*)(\\.(gz|bz2|xz|lzma))?$ 0 0% 0 refresh-ims
 refresh_pattern . 0 20% 4320
-{links}logformat metacodes %ts %rm %>rd %Ss %>Hs %<st %Sh %>lp
+{links}logformat metacodes %ts %rm %>rd %Ss %>Hs %<st %Sh %>lp %<a
 access_log tcp://127.0.0.1:{log_port} logformat=metacodes on-error=drop buffer-size=64KB
 cache_log stdio:/dev/stderr
 cache_store_log none
@@ -116,12 +123,115 @@ def store_id(url: str) -> Optional[str]:
     return f"{parts.scheme}://{parts.hostname}{parts.path}.metacodes-store-id"
 
 
+class DownloadRoutes:
+    def __init__(self, base: str, fetch=None, clock=time.monotonic):
+        self.base = base.rstrip("/")
+        self.fetch = fetch or self.read_stats
+        self.clock = clock
+        self.loaded_at: Optional[float] = None
+        self.routes: List[Tuple[str, str, "re.Pattern[str]"]] = []
+
+    def read_stats(self) -> Dict:
+        with urllib.request.urlopen(self.base + STATS_PATH, timeout=3) as response:
+            return json.loads(response.read(4 << 20))
+
+    def current(self) -> List[Tuple[str, str, "re.Pattern[str]"]]:
+        if self.loaded_at is None or self.clock() - self.loaded_at >= ROUTES_TTL:
+            self.loaded_at = self.clock()
+            try:
+                served = self.fetch()["routes"]
+                self.routes = [(row["upstream"].rstrip("/"), kind, re.compile(row["immutable"]))
+                               for kind, row in sorted(served.items())
+                               if isinstance(row, dict) and isinstance(row.get("upstream"), str)
+                               and isinstance(row.get("immutable"), str)]
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, re.error):
+                self.routes = []
+        return self.routes
+
+    def rewrite(self, url: str) -> Optional[str]:
+        for upstream, kind, immutable in self.current():
+            if url.startswith(upstream + "/"):
+                rest = url[len(upstream) + 1:]
+                if immutable.search(rest.partition("?")[0]):
+                    return f"{self.base}/{kind}/{rest}"
+        return None
+
+
+
 def serve_store_id(lines: Iterable[str], out) -> None:
     for line in lines:
         fields = line.split()
         found = store_id(fields[0]) if fields else None
         out.write(f"OK store-id={found}\n" if found else "ERR\n")
         out.flush()
+
+
+RELAYED_HEADERS = ("Content-Type", "Content-Length", "Last-Modified", "ETag", "Content-Range", "Accept-Ranges")
+ASKED_HEADERS = ("Accept", "User-Agent", "Range")
+
+
+class DownloadCacheHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "metacodes-gateway"
+
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        self.relay()
+
+    def do_HEAD(self):
+        self.relay()
+
+    def relay(self) -> None:
+        host = self.headers.get("Host") or ""
+        asked = [self.path] if self.path.startswith(("http://", "https://")) else \
+            [f"{scheme}://{host}{self.path}" for scheme in ("https", "http")]
+        target = next(filter(None, map(self.server.routes.rewrite, asked)), None)
+        if target is None:
+            self.answer(503)
+            return
+        headers = {name: self.headers[name] for name in ASKED_HEADERS if self.headers.get(name)}
+        request = urllib.request.Request(target, method=self.command, headers=headers)
+        try:
+            response = urllib.request.urlopen(request, timeout=60)
+        except urllib.error.HTTPError as error:
+            response = error
+        except OSError:
+            self.answer(503)
+            return
+        with response:
+            self.send_response(response.status)
+            for name in RELAYED_HEADERS:
+                if response.headers.get(name):
+                    self.send_header(name, response.headers[name])
+            if not response.headers.get("Content-Length"):
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            while True:
+                chunk = response.read(CHUNK)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+
+    def answer(self, status: int) -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+def serve_download_cache(state: Path, routes: DownloadRoutes, port: int) -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer(("127.0.0.1", port), DownloadCacheHandler)
+    server.daemon_threads = True
+    server.routes = routes
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(state / "peer-server/cert.pem"), str(state / "peer-server/key.pem"))
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
 
 
 def hello_size(data: bytes) -> Optional[int]:
@@ -264,7 +374,9 @@ def outcome(code: str, method: str) -> Optional[str]:
     return "misses"
 
 
-def source(hierarchy: str) -> Optional[str]:
+def source(hierarchy: str, server: str = "", local_hosts: Iterable[str] = ()) -> Optional[str]:
+    if server in set(local_hosts):
+        return "from_local_caches"
     if hierarchy.startswith("SIBLING"):
         return "from_siblings"
     if "PARENT" in hierarchy.partition("/")[0]:
@@ -273,9 +385,10 @@ def source(hierarchy: str) -> Optional[str]:
 
 
 class Stats:
-    def __init__(self, path: Path, peer_ports: Iterable[int] = ()):
+    def __init__(self, path: Path, peer_ports: Iterable[int] = (), local_hosts: Iterable[str] = ()):
         self.path = path
         self.peer_ports = {str(port) for port in peer_ports}
+        self.local_hosts = set(local_hosts)
         self.lock = threading.Lock()
         self.started_at = now_iso()
         self.dirty = False
@@ -296,12 +409,12 @@ class Stats:
         if len(fields) < 6:
             return
         _stamp, method, domain, status, _code, size = fields[:6]
-        hierarchy, port = (fields[6:8] + ["", ""])[:2]
+        hierarchy, port, server = (fields[6:9] + ["", "", ""])[:3]
         kind = outcome(status.partition("/")[0], method)
         if kind is None:
             return
         sent = int(size) if size.isdigit() else 0
-        origin = source(hierarchy) if kind == "misses" else None
+        origin = source(hierarchy, server, self.local_hosts) if kind == "misses" else None
         with self.lock:
             row = self.domains.setdefault(domain.lower(), {name: 0 for name in COUNTERS})
             row["requests"] += 1
@@ -429,9 +542,28 @@ def issue_client(state: Path, name: str, out) -> None:
         out.write((directory / "cert.pem").read_text(encoding="ascii") + (directory / "key.pem").read_text(encoding="ascii"))
 
 
-def peer_sections(state: Path, serve_peers: Optional[int], parent: Optional[str], siblings: List[str]) -> Dict[str, str]:
+def local_links(state: Path, download_hosts: Iterable[str], apt_cache: Optional[str]) -> str:
+    links = ""
+    download_hosts = list(download_hosts)
+    if download_hosts:
+        links += (f"acl download_hosts dstdomain {' '.join(download_hosts)}\n"
+                  f"cache_peer 127.0.0.1 parent {DOWNLOAD_PEER_PORT} 0 no-query no-digest connect-timeout=2 "
+                  f"name=download_cache tls tls-cafile={state.as_posix()}/ca/ca.pem tls-domain={PEER_NAME}\n"
+                  "cache_peer_access download_cache allow fetch download_hosts\n"
+                  "cache_peer_access download_cache deny all\nretry_on_error on\n")
+    if apt_cache:
+        host, _, port = apt_cache.rpartition(":")
+        links += (f"acl apt_hosts dstdomain {' '.join(APT_HOSTS)}\n"
+                  f"cache_peer {host} parent {port} 0 no-query no-digest connect-timeout=2 connect-fail-limit=2 "
+                  "name=apt_cache\ncache_peer_access apt_cache allow fetch apt_hosts\ncache_peer_access apt_cache deny all\n")
+    return links
+
+
+def peer_sections(state: Path, serve_peers: Optional[int], parent: Optional[str], siblings: List[str],
+                  local: str = "") -> Dict[str, str]:
     root = state.as_posix()
-    listen = access = links = ""
+    listen = access = ""
+    links = local
     if serve_peers:
         listen += (f"https_port {PEER_PORT} name=peers accel vhost allow-direct tls-cert={root}/peer-server/cert.pem "
                    f"tls-key={root}/peer-server/key.pem clientca={root}/ca/ca.pem\n")
@@ -461,13 +593,14 @@ def peer_sections(state: Path, serve_peers: Optional[int], parent: Optional[str]
 
 
 def squid_conf(state: Path, conf_dir: Path, cache_mb: int, port: int, log_port: int, http_port: int = HTTP_PORT,
-               serve_peers: Optional[int] = None, parent: Optional[str] = None, siblings: Iterable[str] = ()) -> str:
+               serve_peers: Optional[int] = None, parent: Optional[str] = None, siblings: Iterable[str] = (),
+               download_hosts: Iterable[str] = (), apt_cache: Optional[str] = None) -> str:
     siblings = list(siblings)
     trust = (state / "peers/trust.pem").as_posix() if siblings else SYSTEM_BUNDLE.as_posix()
+    peers = peer_sections(state, serve_peers, parent, siblings, local_links(state, download_hosts, apt_cache))
     return SQUID_CONF.format(port=port, http_port=http_port, state=state.as_posix(), conf_dir=conf_dir.as_posix(),
                              certgen=CERTGEN, cache_mb=cache_mb, signed=SIGNED_HOSTS.pattern, python=sys.executable,
-                             script=Path(__file__).resolve().as_posix(), log_port=log_port, trust=trust,
-                             **peer_sections(state, serve_peers, parent, siblings))
+                             script=Path(__file__).resolve().as_posix(), log_port=log_port, trust=trust, **peers)
 
 
 def peer_files(state: Path, parent: Optional[str], siblings: List[str]) -> None:
@@ -493,15 +626,18 @@ def resolve(addresses: Iterable[str]) -> List[str]:
 
 
 def prepare(state: Path, conf_dir: Path, domains: List[str], cache_mb: int, port: int, log_port: int,
-            serve_peers: Optional[int] = None, parent: Optional[str] = None, siblings: Iterable[str] = ()) -> Path:
+            serve_peers: Optional[int] = None, parent: Optional[str] = None, siblings: Iterable[str] = (),
+            download_hosts: Iterable[str] = (), apt_cache: Optional[str] = None) -> Path:
+    download_hosts = list(download_hosts)
     siblings = list(siblings)
     peer_files(state, parent, siblings)
-    if serve_peers:
+    if serve_peers or download_hosts:
         ensure_peer_server(state)
     conf_dir.mkdir(parents=True, exist_ok=True)
     (conf_dir / "cached-domains").write_text("".join(d + "\n" for d in domains), encoding="ascii")
     conf = conf_dir / "squid.conf"
     conf.write_text(squid_conf(state, conf_dir, cache_mb, port, log_port, serve_peers=serve_peers, parent=parent,
+                               download_hosts=download_hosts, apt_cache=apt_cache,
                                siblings=siblings), encoding="ascii")
     database = state / "ssl_db"
     if not database.is_dir():
@@ -528,7 +664,9 @@ def run(args) -> int:
     domains = unique_domains(args.cache or [])
     ca = ensure_ca(state)
     siblings = resolve(address for _, address in args.sibling or [])
-    stats = Stats(state / STATS_FILE, [PEER_PORT, SIBLING_PORT])
+    download_hosts = (args.download_host or []) if args.download_cache else []
+    local_hosts = (["127.0.0.1"] if download_hosts else []) + ([args.apt_cache.rpartition(":")[0]] if args.apt_cache else [])
+    stats = Stats(state / STATS_FILE, [PEER_PORT, SIBLING_PORT], resolve(local_hosts))
     LogReceiver(stats, args.log_port).start()
     server = ThreadingHTTPServer(("0.0.0.0", args.stats_port), StatsHandler)
     server.daemon_threads = True
@@ -537,11 +675,15 @@ def run(args) -> int:
     server.peers = {"serve_port": args.serve_peers, "parent": args.parent[0] if args.parent else None,
                     "siblings": [name for name, _ in args.sibling or []],
                     "parent_domains": (state / "peers/parent-domains").read_text(encoding="ascii").split()
-                    if args.parent else None}
+                    if args.parent else None,
+                    "local_caches": {"download": args.download_cache, "apt": args.apt_cache}}
     server.bundle = SYSTEM_BUNDLE.read_text(encoding="ascii").rstrip("\n") + "\n" + ca
     threading.Thread(target=server.serve_forever, daemon=True).start()
     conf = prepare(state, Path(args.conf_dir), domains, args.cache_mb, args.port, args.log_port,
-                   serve_peers=args.serve_peers, parent=args.parent[1] if args.parent else None, siblings=siblings)
+                   serve_peers=args.serve_peers, parent=args.parent[1] if args.parent else None, siblings=siblings,
+                   download_hosts=download_hosts, apt_cache=args.apt_cache)
+    if download_hosts:
+        serve_download_cache(state, DownloadRoutes(args.download_cache), DOWNLOAD_PEER_PORT)
     squid = subprocess.Popen(["squid", "-N", "-f", str(conf)])
     if args.address:
         threading.Thread(target=serve_dns, args=(DNS_PORT, args.address), daemon=True).start()
@@ -585,6 +727,9 @@ def main(argv=None) -> int:
     parser.add_argument("--parent", type=peer, help="NAME=HOST:PORT of the gateway to ask before the origin")
     parser.add_argument("--sibling", type=peer, action="append",
                         help="NAME=HOST of a gateway on the same LAN whose cache is asked first (HTCP)")
+    parser.add_argument("--download-cache", help="URL of the executor's download cache: mirror files it routes are fetched through it")
+    parser.add_argument("--download-host", action="append", help="a mirror host the download cache routes")
+    parser.add_argument("--apt-cache", help="HOST:PORT of the executor's apt cache, asked for Debian and Ubuntu archives")
     parser.add_argument("--cache", action="append", help="another domain to decrypt and cache (.example.com for subdomains)")
     return run(parser.parse_args(argv))
 
