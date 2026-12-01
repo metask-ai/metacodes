@@ -43,6 +43,7 @@ const http_status = @import("http_status.zig");
 const http_connection = @import("http_connection.zig");
 const no_redirects = http_status.no_redirects;
 const log = @import("metacodes-base").util.log;
+const sync = @import("platform").sync;
 const types = @import("../types.zig");
 const json_mod = @import("../json.zig");
 const util_json = @import("metacodes-base").util.json;
@@ -120,8 +121,10 @@ pub const OpenAIClient = struct {
     last_http_status: u16 = 0,
     refresh_ctx: ?*anyopaque = null,
     refresh_fn: ?RefreshFn = null,
+    pre_send_renewal: ?client_mod.PreSendRenewal = null,
     refresh_token_owned: ?[]u8 = null,
     refresh_token_history: std.ArrayList([]u8) = .empty,
+    refreshed_token_mutex: sync.Mutex = .{},
     last_retry_attempt: u32 = 0,
     /// Numbers the last head-phase overflow body carried (cleared on the next
     /// accepted response), for the agent loop's context recovery.
@@ -158,9 +161,36 @@ pub const OpenAIClient = struct {
     }
 
     fn replaceRefreshToken(self: *OpenAIClient, token: []u8) !void {
+        self.refreshed_token_mutex.lock();
+        defer self.refreshed_token_mutex.unlock();
+        try self.installRefreshedTokenLocked(token);
+    }
+
+    fn installRefreshedTokenLocked(self: *OpenAIClient, token: []u8) !void {
         if (self.refresh_token_owned) |old| try self.refresh_token_history.append(self.allocator, old);
         self.refresh_token_owned = token;
         self.credential = .{ .fixed = token };
+    }
+
+    fn renewCredentialBeforeSend(self: *OpenAIClient) void {
+        const renewal = self.pre_send_renewal orelse return;
+        const current = self.credential.lendable() orelse return;
+        const sent_to = self.base_url orelse "";
+        const token = (renewal.run(renewal.ctx, self.allocator, current) catch |err| {
+            log.warn("openai", "access token not renewed before sending ({s}); sending the current one", .{@errorName(err)});
+            return;
+        }) orelse return;
+        if (!self.adoptRenewedToken(token, current, sent_to)) secureFree(self.allocator, token);
+    }
+
+    fn adoptRenewedToken(self: *OpenAIClient, token: []u8, replaced: []const u8, sent_to: []const u8) bool {
+        self.refreshed_token_mutex.lock();
+        defer self.refreshed_token_mutex.unlock();
+        const live = self.credential.lendable() orelse return false;
+        if (live.ptr != replaced.ptr or live.len != replaced.len) return false;
+        if (!std.mem.eql(u8, sent_to, self.base_url orelse "")) return false;
+        self.installRefreshedTokenLocked(token) catch return false;
+        return true;
     }
 
     /// 本次请求的实际端点:显式 base_url 优先,否则按 protocol 选官方端点。
@@ -381,6 +411,7 @@ pub const OpenAIClient = struct {
         retry_hint: *client_mod.RetryHint,
     ) !StreamHandle {
         self.last_retry_attempt = 0;
+        self.renewCredentialBeforeSend();
         return self.doStream(body, abort, dialect, content_chunks, image_placeholder_ids, 0, retry_hint) catch |err| {
             if (err != error.TokenExpired) return err;
             // Refresh replaces fixed bytes the client owns; a Session's

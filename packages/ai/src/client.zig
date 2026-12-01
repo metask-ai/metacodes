@@ -739,6 +739,13 @@ pub fn reportStreamIncomplete(comptime module: []const u8, rid: log.RequestId) v
 /// state 类型擦除(指向 stdout_writer 等);headless 传 null。
 pub const RetryReporter = api_stream.RetryReporter;
 
+pub const PreSendRenewFn = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, current_access_token: []const u8) anyerror!?[]u8;
+
+pub const PreSendRenewal = struct {
+    ctx: *anyopaque,
+    run: PreSendRenewFn,
+};
+
 /// The caller cancelled this request. A transport error read after a cancel
 /// is the cancel's own doing (`Provider.cancel` shut the socket down), so the
 /// provider clients answer `error.Aborted` instead of a network failure.
@@ -819,8 +826,10 @@ pub const Client = struct {
     server_request_id_len: usize = 0,
     refresh_ctx: ?*anyopaque = null,
     refresh_fn: ?RefreshFn = null,
+    pre_send_renewal: ?PreSendRenewal = null,
     refresh_token_owned: ?[]u8 = null,
     refresh_token_history: std.ArrayList([]u8) = .empty,
+    refreshed_token_mutex: sync.Mutex = .{},
     last_retry_attempt: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, api_key: []const u8, model: []const u8) Client {
@@ -871,9 +880,36 @@ pub const Client = struct {
     }
 
     fn replaceRefreshToken(client: *Client, token: []u8) !void {
+        client.refreshed_token_mutex.lock();
+        defer client.refreshed_token_mutex.unlock();
+        try client.installRefreshedTokenLocked(token);
+    }
+
+    fn installRefreshedTokenLocked(client: *Client, token: []u8) !void {
         if (client.refresh_token_owned) |old| try client.refresh_token_history.append(client.allocator, old);
         client.refresh_token_owned = token;
         client.credential = .{ .fixed = token };
+    }
+
+    fn renewCredentialBeforeSend(client: *Client) void {
+        const renewal = client.pre_send_renewal orelse return;
+        const current = client.credential.lendable() orelse return;
+        const sent_to = client.base_url;
+        const token = (renewal.run(renewal.ctx, client.allocator, current) catch |err| {
+            log.warn("client", "access token not renewed before sending ({s}); sending the current one", .{@errorName(err)});
+            return;
+        }) orelse return;
+        if (!client.adoptRenewedToken(token, current, sent_to)) secureFree(client.allocator, token);
+    }
+
+    fn adoptRenewedToken(client: *Client, token: []u8, replaced: []const u8, sent_to: []const u8) bool {
+        client.refreshed_token_mutex.lock();
+        defer client.refreshed_token_mutex.unlock();
+        const live = client.credential.lendable() orelse return false;
+        if (live.ptr != replaced.ptr or live.len != replaced.len) return false;
+        if (!std.mem.eql(u8, sent_to, client.base_url)) return false;
+        client.installRefreshedTokenLocked(token) catch return false;
+        return true;
     }
 
     // ── P0:Provider vtable 包装(AnthropicProvider = Client 的 thunk)─────────
@@ -1255,6 +1291,7 @@ pub const Client = struct {
         max_tokens: u32,
     ) !RequestResult {
         client.last_retry_attempt = 0;
+        client.renewCredentialBeforeSend();
         // The error paths below return an error held in a variable, never a
         // literal `error.X`: in a function returning the 8 KiB RequestResult a
         // literal costs a constant that size (doc/PERF_MEMORY_PRINCIPLES.md §3g).
