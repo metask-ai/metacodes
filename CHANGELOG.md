@@ -90,6 +90,17 @@ status, compatibility boundaries, and entry points are defined by
   before `taskkill`. A command line it cannot read still leaves the process
   running.
 
+- **The SessionHost cron ordering tests no longer depend on thread timing.**
+  The #445 and #493 tests check that a due cron prompt waits for work queued
+  behind the current Run. They queued that work with a second call right
+  after the first submission, assuming the call lands before Run 1's two
+  loopback requests finish. On a loaded macOS runner it did not, so the
+  driver found an empty queue and a due job, the prompt ran as Run 2, and
+  the #445 test failed. SessionHost already runs queued work first: it pops
+  the queue before it checks cron, under the lock `submit` takes. Each test
+  now holds Run 1's last provider response until the queued work is in place,
+  so the ordering it checks no longer depends on scheduling.
+
 ## 0.15.0 — 2026-12-01
 
 ### Added
