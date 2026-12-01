@@ -126,7 +126,7 @@ def prepare(spec, env):
             account = Account(spec.get("account_state_dir"), spec.get("account_gateway"))
             env["METASK_API_KEY"] = account.credential(spec["model"], key_id=spec.get("account_key_id"))
             spec = {**spec, "account_gateway": account.gateway}
-        return with_run_image(spec), None, None
+        return (spec if spec.get("harness") else with_run_image(spec)), None, None
     problem = route_problem(spec)
     if problem:
         raise LaunchRefused(problem)

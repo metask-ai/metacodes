@@ -2008,7 +2008,7 @@ class ProfileTest(unittest.TestCase):
                                   ({'max_tokens': 4096}, 'max_tokens'),
                                   ({'harness': {'name': 'claude-code', 'version': 'latest'}}, '固定版本'),
                                   ({'harness': {'name': 'aider', 'version': '1.0'}}, '未知的 harness'),
-                                  ({'items': [{'suite': 'workbuddy-code', 'tasks': ['x']}]}, 'Harbor 评测集')):
+                                  ({'harness': {'name': 'codex', 'version': '0.130.0'}, 'items': [{'suite': 'workbuddy-code', 'tasks': ['x']}]}, '只接入了 Claude Code')):
             with self.subTest(override=override), self.assertRaisesRegex(ValueError, message):
                 self.client.request('api/profiles/run', self.harness_request(**override))
         self.assertEqual(self.manager.profiles.records(), [])

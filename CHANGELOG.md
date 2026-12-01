@@ -12,6 +12,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **Claude Code runs the WorkBuddy suites in Bench.** A Claude Code harness
+  profile may now include WorkBuddy Code, Security, Web and Office: the
+  trials run WorkBuddy-Bench's own Claude Code agent at the chosen CLI
+  version, with no metacodes bundle, through the same account route.
+  Codex CLI and Pi are still refused there, since WorkBuddy-Bench has no
+  agent for them. SSH nodes need protocol 13.
+
 - **The Bench cache gateway reuses the executor's download and apt caches.**
   Files the download cache already holds (mirror wheels, npm tarballs, Go
   modules, GitHub release assets, ...) and the Debian/Ubuntu packages in the

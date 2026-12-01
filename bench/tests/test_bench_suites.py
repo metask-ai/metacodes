@@ -53,9 +53,12 @@ model = json.loads((cwd / 'configs/models' / (slug + '.yaml')).read_text())
 jobs_dir = pathlib.Path(job['jobs_dir'])
 judge_path = cwd / 'configs/models' / (slug + '-judge.yaml')
 judge = json.loads(judge_path.read_text()) if judge_path.exists() else None
+family, version = job['harness'].split('/')
+version_path = cwd / 'configs/harnesses' / family / 'versions' / (version + '.yaml')
 spec = model['model']
 (jobs_dir.parent / 'observed.json').write_text(json.dumps({{
     'argv': args, 'cwd': str(cwd), 'job': job, 'model': model, 'judge': judge,
+    'harness_version': version_path.read_text() if version_path.is_file() else None,
     'base_url': os.environ.get(spec['backend_url_env']),
     'judge_base_url': os.environ.get(judge['model']['backend_url_env']) if judge else None,
     'key_matches': os.environ.get(spec['backend_key_env']) == os.environ.get('FAKE_EXPECT_ACCOUNT_KEY'),
@@ -860,6 +863,49 @@ class SuiteLaunchTest(unittest.TestCase):
         public = json.dumps(catalog) + "".join(p.read_text() for p in self.manager.records.iterdir())
         self.assertNotIn("session-access", public)
 
+    def test_claude_code_runs_a_workbuddy_suite_with_workbuddys_own_agent(self):
+        state, upstream, _ = session_fixture(self.root)
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        repo = workbuddy_checkout(self.root)
+        cfg = json.loads(self.manager.config_path.read_text())
+        cfg.update(auth_mode="metask", account_state_dir=str(state), workbuddy_checkout=str(repo))
+        atomic_json(self.manager.config_path, cfg)
+        request = {"suite": "workbuddy-code", "model": "metask/session-model", "tasks": ["bug_fix-easy-alpha"],
+                   "attempts": 1, "concurrency": 1}
+        with patch.dict(os.environ, {"METASK_SITE_URL": f"http://127.0.0.1:{upstream.server_port}",
+                                     "FAKE_EXPECT_ACCOUNT_KEY": "session-access"}):
+            for name in ("codex", "pi"):
+                with self.subTest(harness=name), self.assertRaisesRegex(ValueError, "只接入了 Claude Code"):
+                    self.manager.launch(request, harness={"name": name, "version": "1.0.0"})
+            run = self.manager.launch(request, harness={"name": "claude-code", "version": "2.1.333"})
+            final = wait_run(self.manager, run["name"])
+        self.assertEqual(final["status"], "finished", final)
+        self.assertEqual(final["harness"], {"name": "claude-code", "version": "2.1.333"})
+        self.assertNotIn("metacodes", final)
+        job_root = self.manager.jobs_dir / run["name"]
+        observed = json.loads((job_root / "observed.json").read_text())
+        slug = "metacodes-" + run["name"]
+        job = observed["job"]
+        self.assertEqual((job["harness"], job["model"]), ("claude-code/" + slug, slug))
+        self.assertNotIn("harness_params_override", job)
+        self.assertEqual(json.loads(observed["harness_version"]), {"harness": {
+            "params": {"CLAUDE_CODE_VERSION": "2.1.333"}, "settings_file": wb.CLAUDE_CODE_SETTINGS,
+            "env": {**wb.CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": "max"}}})
+        self.assertEqual(observed["base_url"], f"http://127.0.0.1:{upstream.server_port}/v1/messages")
+        self.assertTrue(observed["key_matches"])
+        self.assertEqual(json.loads((job_root / "config.json").read_text())["agents"][0]["name"], "claude-code")
+        self.assertFalse((repo / wb.CLAUDE_CODE_VERSIONS / (slug + ".yaml")).exists())
+        self.assertFalse((repo / "configs/jobs" / (slug + ".yaml")).exists())
+        self.assertEqual(self.client.request("api/job?name=" + run["name"])["summary"]["counts"]["pass"], 1)
+
+    def test_a_claude_code_version_file_maps_the_runs_reasoning_effort(self):
+        spec = {"harness": {"name": "claude-code", "version": "2.1.187"}}
+        for effort, level in ((None, "max"), ("minimal", "low"), ("high", "high")):
+            with self.subTest(effort=effort):
+                document = wb.claude_code_version_document({**spec, "reasoning_effort": effort})
+                self.assertEqual(document["harness"]["env"]["CLAUDE_CODE_EFFORT_LEVEL"], level)
+
     def test_a_judged_workbuddy_subset_runs_its_judge_on_the_account_route(self):
         state, upstream, _ = session_fixture(self.root)
         self.addCleanup(upstream.server_close)
@@ -897,6 +943,9 @@ class SuiteLaunchTest(unittest.TestCase):
         remote = executors.RemoteRun(spec).remote_spec()
         self.assertEqual(remote["workbuddy_judge"], "kimi-k3.1-pro")
         self.assertIsNone(remote["max_tokens"])
+        self.assertIsNone(remote["harness"])
+        claude = {"name": "claude-code", "version": "2.1.333"}
+        self.assertEqual(executors.RemoteRun({**spec, "harness": claude}).remote_spec()["harness"], claude)
         capped = executors.RemoteRun({**spec, "max_tokens": 32000}).remote_spec()
         self.assertEqual(capped["max_tokens"], 32000)
         model, job = wb.job_documents({**capped, "jobs_dir": "/j", "workbuddy": {"subset": "web"}})
