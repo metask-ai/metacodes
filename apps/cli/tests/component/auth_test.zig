@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
 // 可移植 env 写入走 platform.paths(POSIX setenv / Windows _putenv_s)。
 // 保留 POSIX 调用形状的薄壳,免改下面二十多个调用点。
@@ -13,7 +14,7 @@ const ppaths = @import("platform").paths;
 /// 每进程唯一的 auth fixture 目录 `<tmpRoot>/cc-zig-auth-l2-<pid>`(建好)。
 var auth_dir_buf: [512]u8 = undefined;
 fn authDir() [:0]const u8 {
-    const d = cc.util_fs.testing.perPidDir(&auth_dir_buf, "cc-zig-auth-l2");
+    const d = core.util_fs.testing.perPidDir(&auth_dir_buf, "cc-zig-auth-l2");
     _ = @import("platform").fs.mkdir(d.ptr, 0o755);
     return d;
 }
@@ -48,10 +49,10 @@ test "L2 auth: --auth-precedence parses into Config" {
         "oauth-first",
     };
     const config = cc.parseArgsForTest(&argv, a);
-    try std.testing.expectEqual(cc.types_mod.AuthPrecedence.oauth_first, config.auth_precedence);
+    try std.testing.expectEqual(core.types_mod.AuthPrecedence.oauth_first, config.auth_precedence);
 }
 
-fn drain(resp: *cc.client_mod.StreamResponse) !void {
+fn drain(resp: *core.client_mod.StreamResponse) !void {
     while (true) {
         const maybe = try resp.next();
         const ev = maybe orelse break;
@@ -73,10 +74,10 @@ test "L2 auth: stored OAuth resolves into Anthropic Authorization header" {
     const a = std.testing.allocator;
     var auth_path_buf: [512]u8 = undefined;
     const auth_path = authPath(&auth_path_buf, "oauth");
-    defer cc.util_fs.testing.rmrfBestEffort(authDir());
-    _ = unsetenv(cc.core_auth.METASK_API_KEY_ENV);
-    _ = setenv(cc.core_auth.AUTH_FILE_ENV, auth_path.ptr, 1);
-    defer _ = unsetenv(cc.core_auth.AUTH_FILE_ENV);
+    defer core.util_fs.testing.rmrfBestEffort(authDir());
+    _ = unsetenv(core.core_auth.METASK_API_KEY_ENV);
+    _ = setenv(core.core_auth.AUTH_FILE_ENV, auth_path.ptr, 1);
+    defer _ = unsetenv(core.core_auth.AUTH_FILE_ENV);
     defer {
         if (std.heap.c_allocator.dupeZ(u8, auth_path)) |z| {
             @import("platform").fs.unlinkPath(z.ptr) catch {};
@@ -84,17 +85,17 @@ test "L2 auth: stored OAuth resolves into Anthropic Authorization header" {
         } else |_| {}
     }
 
-    var creds = cc.core_auth.StoredCredentials{ .oauth = .{
+    var creds = core.core_auth.StoredCredentials{ .oauth = .{
         .access_token = try a.dupe(u8, "oauth-access-l2"),
         .refresh_token = try a.dupe(u8, "oauth-refresh-l2"),
         .expires_at = nowSeconds() + 3600,
     } };
     defer creds.deinit(a);
-    try cc.core_auth.saveToPath(a, auth_path, creds);
+    try core.core_auth.saveToPath(a, auth_path, creds);
 
-    var resolved = try cc.core_auth.resolveCredential(a, "", null, .api_key_first);
+    var resolved = try core.core_auth.resolveCredential(a, "", null, .api_key_first);
     defer resolved.deinit(a);
-    try std.testing.expectEqual(cc.core_auth.CredentialSource.stored_oauth, resolved.source);
+    try std.testing.expectEqual(core.core_auth.CredentialSource.stored_oauth, resolved.source);
 
     var srv = try harness.MockServer.start(OK_SSE, 0);
     defer srv.stop();
@@ -103,7 +104,7 @@ test "L2 auth: stored OAuth resolves into Anthropic Authorization header" {
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), resolved.bearer_token, "claude-3-5-haiku-20241022", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), resolved.bearer_token, "claude-3-5-haiku-20241022", url);
     defer client.deinit();
     var resp = try client.sendMessageStream(&.{}, null, null);
     try drain(&resp);
@@ -117,11 +118,11 @@ test "L2 auth: env API key wins by default, oauth-first is explicit override" {
     const a = std.testing.allocator;
     var auth_path_buf: [512]u8 = undefined;
     const auth_path = authPath(&auth_path_buf, "precedence");
-    defer cc.util_fs.testing.rmrfBestEffort(authDir());
-    _ = setenv(cc.core_auth.AUTH_FILE_ENV, auth_path.ptr, 1);
-    _ = setenv(cc.core_auth.METASK_API_KEY_ENV, "env-key-l2", 1);
-    defer _ = unsetenv(cc.core_auth.AUTH_FILE_ENV);
-    defer _ = unsetenv(cc.core_auth.METASK_API_KEY_ENV);
+    defer core.util_fs.testing.rmrfBestEffort(authDir());
+    _ = setenv(core.core_auth.AUTH_FILE_ENV, auth_path.ptr, 1);
+    _ = setenv(core.core_auth.METASK_API_KEY_ENV, "env-key-l2", 1);
+    defer _ = unsetenv(core.core_auth.AUTH_FILE_ENV);
+    defer _ = unsetenv(core.core_auth.METASK_API_KEY_ENV);
     defer {
         if (std.heap.c_allocator.dupeZ(u8, auth_path)) |z| {
             @import("platform").fs.unlinkPath(z.ptr) catch {};
@@ -129,22 +130,22 @@ test "L2 auth: env API key wins by default, oauth-first is explicit override" {
         } else |_| {}
     }
 
-    var creds = cc.core_auth.StoredCredentials{ .oauth = .{
+    var creds = core.core_auth.StoredCredentials{ .oauth = .{
         .access_token = try a.dupe(u8, "oauth-precedence-l2"),
         .refresh_token = try a.dupe(u8, "refresh-precedence-l2"),
         .expires_at = nowSeconds() + 3600,
     } };
     defer creds.deinit(a);
-    try cc.core_auth.saveToPath(a, auth_path, creds);
+    try core.core_auth.saveToPath(a, auth_path, creds);
 
-    var default_resolved = try cc.core_auth.resolveCredential(a, "", null, .api_key_first);
+    var default_resolved = try core.core_auth.resolveCredential(a, "", null, .api_key_first);
     defer default_resolved.deinit(a);
-    try std.testing.expectEqual(cc.core_auth.CredentialSource.env_api_key, default_resolved.source);
+    try std.testing.expectEqual(core.core_auth.CredentialSource.env_api_key, default_resolved.source);
     try std.testing.expectEqualStrings("env-key-l2", default_resolved.bearer_token);
 
-    var oauth_resolved = try cc.core_auth.resolveCredential(a, "", null, .oauth_first);
+    var oauth_resolved = try core.core_auth.resolveCredential(a, "", null, .oauth_first);
     defer oauth_resolved.deinit(a);
-    try std.testing.expectEqual(cc.core_auth.CredentialSource.stored_oauth, oauth_resolved.source);
+    try std.testing.expectEqual(core.core_auth.CredentialSource.stored_oauth, oauth_resolved.source);
     try std.testing.expectEqualStrings("oauth-precedence-l2", oauth_resolved.bearer_token);
 }
 
@@ -152,63 +153,63 @@ test "L2 auth: METASK_API_KEY from the layer below the environment is the enviro
     const a = std.testing.allocator;
     var auth_path_buf: [512]u8 = undefined;
     const auth_path = authPath(&auth_path_buf, "state-env-layer");
-    defer cc.util_fs.testing.rmrfBestEffort(authDir());
-    _ = unsetenv(cc.core_auth.METASK_API_KEY_ENV);
-    _ = setenv(cc.core_auth.AUTH_FILE_ENV, auth_path.ptr, 1);
-    defer _ = unsetenv(cc.core_auth.AUTH_FILE_ENV);
+    defer core.util_fs.testing.rmrfBestEffort(authDir());
+    _ = unsetenv(core.core_auth.METASK_API_KEY_ENV);
+    _ = setenv(core.core_auth.AUTH_FILE_ENV, auth_path.ptr, 1);
+    defer _ = unsetenv(core.core_auth.AUTH_FILE_ENV);
 
     // No stored login: the file's key is what `METASK_API_KEY` would be.
-    var from_file = try cc.core_auth.resolveCredentialWithEnvFallback(a, "", null, .api_key_first, "file-key-l2");
+    var from_file = try core.core_auth.resolveCredentialWithEnvFallback(a, "", null, .api_key_first, "file-key-l2");
     defer from_file.deinit(a);
-    try std.testing.expectEqual(cc.core_auth.CredentialSource.env_api_key, from_file.source);
+    try std.testing.expectEqual(core.core_auth.CredentialSource.env_api_key, from_file.source);
     try std.testing.expectEqualStrings("file-key-l2", from_file.bearer_token);
 
     // The process environment wins over the file.
-    _ = setenv(cc.core_auth.METASK_API_KEY_ENV, "process-key-l2", 1);
-    var from_process = try cc.core_auth.resolveCredentialWithEnvFallback(a, "", null, .api_key_first, "file-key-l2");
+    _ = setenv(core.core_auth.METASK_API_KEY_ENV, "process-key-l2", 1);
+    var from_process = try core.core_auth.resolveCredentialWithEnvFallback(a, "", null, .api_key_first, "file-key-l2");
     defer from_process.deinit(a);
     try std.testing.expectEqualStrings("process-key-l2", from_process.bearer_token);
-    _ = unsetenv(cc.core_auth.METASK_API_KEY_ENV);
+    _ = unsetenv(core.core_auth.METASK_API_KEY_ENV);
 
     // And it takes the environment key's place in the precedence, no other:
     // oauth-first still prefers a stored login.
-    var creds = cc.core_auth.StoredCredentials{ .oauth = .{
+    var creds = core.core_auth.StoredCredentials{ .oauth = .{
         .access_token = try a.dupe(u8, "oauth-state-env-l2"),
         .refresh_token = try a.dupe(u8, "refresh-state-env-l2"),
         .expires_at = nowSeconds() + 3600,
     } };
     defer creds.deinit(a);
-    try cc.core_auth.saveToPath(a, auth_path, creds);
+    try core.core_auth.saveToPath(a, auth_path, creds);
     defer {
         if (std.heap.c_allocator.dupeZ(u8, auth_path)) |z| {
             @import("platform").fs.unlinkPath(z.ptr) catch {};
             std.heap.c_allocator.free(z);
         } else |_| {}
     }
-    var default_resolved = try cc.core_auth.resolveCredentialWithEnvFallback(a, "", null, .api_key_first, "file-key-l2");
+    var default_resolved = try core.core_auth.resolveCredentialWithEnvFallback(a, "", null, .api_key_first, "file-key-l2");
     defer default_resolved.deinit(a);
     try std.testing.expectEqualStrings("file-key-l2", default_resolved.bearer_token);
-    var oauth_resolved = try cc.core_auth.resolveCredentialWithEnvFallback(a, "", null, .oauth_first, "file-key-l2");
+    var oauth_resolved = try core.core_auth.resolveCredentialWithEnvFallback(a, "", null, .oauth_first, "file-key-l2");
     defer oauth_resolved.deinit(a);
-    try std.testing.expectEqual(cc.core_auth.CredentialSource.stored_oauth, oauth_resolved.source);
+    try std.testing.expectEqual(core.core_auth.CredentialSource.stored_oauth, oauth_resolved.source);
 }
 
 test "L2 auth: ordinary environment credential remains compatible with process teammates" {
     const a = std.testing.allocator;
     var auth_path_buf: [512]u8 = undefined;
     const auth_path = authPath(&auth_path_buf, "runtime-scrub-missing");
-    defer cc.util_fs.testing.rmrfBestEffort(authDir());
+    defer core.util_fs.testing.rmrfBestEffort(authDir());
     const secret = "runtime-env-secret-l2";
-    _ = setenv(cc.core_auth.AUTH_FILE_ENV, auth_path.ptr, 1);
-    _ = setenv(cc.core_auth.METASK_API_KEY_ENV, secret, 1);
-    defer _ = unsetenv(cc.core_auth.AUTH_FILE_ENV);
-    defer _ = unsetenv(cc.core_auth.METASK_API_KEY_ENV);
+    _ = setenv(core.core_auth.AUTH_FILE_ENV, auth_path.ptr, 1);
+    _ = setenv(core.core_auth.METASK_API_KEY_ENV, secret, 1);
+    defer _ = unsetenv(core.core_auth.AUTH_FILE_ENV);
+    defer _ = unsetenv(core.core_auth.METASK_API_KEY_ENV);
 
-    var resolved = try cc.core_auth.resolveRuntimeCredential(a, "", null, .api_key_first);
+    var resolved = try core.core_auth.resolveRuntimeCredential(a, "", null, .api_key_first);
     defer resolved.deinit(a);
-    try std.testing.expectEqual(cc.core_auth.CredentialSource.env_api_key, resolved.source);
+    try std.testing.expectEqual(core.core_auth.CredentialSource.env_api_key, resolved.source);
     try std.testing.expectEqualStrings(secret, resolved.bearer_token);
-    const inherited = std.c.getenv(cc.core_auth.METASK_API_KEY_ENV) orelse
+    const inherited = std.c.getenv(core.core_auth.METASK_API_KEY_ENV) orelse
         return error.EnvironmentCredentialUnexpectedlyScrubbed;
     try std.testing.expectEqualStrings(secret, std.mem.span(inherited));
 
@@ -220,7 +221,7 @@ test "L2 auth: ordinary environment credential remains compatible with process t
     defer a.free(url);
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(
+    var client = core.client_mod.Client.initWithBaseUrl(
         a,
         io_runtime.io(),
         resolved.bearer_token,
@@ -242,9 +243,9 @@ test "L2 auth: inherited credential FD authenticates without secret in initial e
     const secret = "runtime-fd-secret-l2";
     var missing_auth_buf: [512]u8 = undefined;
     const missing_auth = authPath(&missing_auth_buf, "fd-missing");
-    defer cc.util_fs.testing.rmrfBestEffort(authDir());
-    _ = setenv(cc.core_auth.AUTH_FILE_ENV, missing_auth.ptr, 1);
-    defer _ = unsetenv(cc.core_auth.AUTH_FILE_ENV);
+    defer core.util_fs.testing.rmrfBestEffort(authDir());
+    _ = setenv(core.core_auth.AUTH_FILE_ENV, missing_auth.ptr, 1);
+    defer _ = unsetenv(core.core_auth.AUTH_FILE_ENV);
     const path = try std.fmt.allocPrint(a, "{s}/metacodes-auth-fd-l2-{d}", .{
         ppaths_local.tempDir(),
         @import("platform").process.currentPid(),
@@ -261,17 +262,17 @@ test "L2 auth: inherited credential FD authenticates without secret in initial e
 
     var fd_buf: [32]u8 = undefined;
     const fd_text = try std.fmt.bufPrintZ(&fd_buf, "{d}", .{fd});
-    _ = setenv(cc.core_auth.RUNTIME_API_KEY_FD_ENV, fd_text.ptr, 1);
-    _ = unsetenv(cc.core_auth.METASK_API_KEY_ENV);
-    defer _ = unsetenv(cc.core_auth.RUNTIME_API_KEY_FD_ENV);
+    _ = setenv(core.core_auth.RUNTIME_API_KEY_FD_ENV, fd_text.ptr, 1);
+    _ = unsetenv(core.core_auth.METASK_API_KEY_ENV);
+    defer _ = unsetenv(core.core_auth.RUNTIME_API_KEY_FD_ENV);
 
     // The inherited FD is explicit runtime authority and must win even when
     // the general stored-credential policy says oauth_first.
-    var resolved = try cc.core_auth.resolveRuntimeCredential(a, "", null, .oauth_first);
+    var resolved = try core.core_auth.resolveRuntimeCredential(a, "", null, .oauth_first);
     errdefer resolved.deinit(a);
-    try std.testing.expectEqual(cc.core_auth.CredentialSource.fd_api_key, resolved.source);
+    try std.testing.expectEqual(core.core_auth.CredentialSource.fd_api_key, resolved.source);
     try std.testing.expectEqualStrings(secret, resolved.bearer_token);
-    try std.testing.expect(std.c.getenv(cc.core_auth.RUNTIME_API_KEY_FD_ENV) != null);
+    try std.testing.expect(std.c.getenv(core.core_auth.RUNTIME_API_KEY_FD_ENV) != null);
     if (builtin.os.tag != .windows) {
         const flags = std.c.fcntl(fd, std.c.F.GETFD);
         try std.testing.expect(flags >= 0);
@@ -284,7 +285,7 @@ test "L2 auth: inherited credential FD authenticates without secret in initial e
     defer a.free(url);
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(
+    var client = core.client_mod.Client.initWithBaseUrl(
         a,
         io_runtime.io(),
         resolved.bearer_token,
@@ -318,17 +319,17 @@ test "L2 auth: runtime FD rejects an ambient second credential channel" {
 
     var fd_buf: [32]u8 = undefined;
     const fd_text = try std.fmt.bufPrintZ(&fd_buf, "{d}", .{fd});
-    _ = setenv(cc.core_auth.RUNTIME_API_KEY_FD_ENV, fd_text.ptr, 1);
-    _ = setenv(cc.core_auth.METASK_API_KEY_ENV, "ambient-secret", 1);
-    defer _ = unsetenv(cc.core_auth.RUNTIME_API_KEY_FD_ENV);
-    defer _ = unsetenv(cc.core_auth.METASK_API_KEY_ENV);
+    _ = setenv(core.core_auth.RUNTIME_API_KEY_FD_ENV, fd_text.ptr, 1);
+    _ = setenv(core.core_auth.METASK_API_KEY_ENV, "ambient-secret", 1);
+    defer _ = unsetenv(core.core_auth.RUNTIME_API_KEY_FD_ENV);
+    defer _ = unsetenv(core.core_auth.METASK_API_KEY_ENV);
 
     try std.testing.expectError(
         error.AmbiguousRuntimeCredentials,
-        cc.core_auth.resolveRuntimeCredential(std.testing.allocator, "", null, .api_key_first),
+        core.core_auth.resolveRuntimeCredential(std.testing.allocator, "", null, .api_key_first),
     );
-    try std.testing.expect(std.c.getenv(cc.core_auth.RUNTIME_API_KEY_FD_ENV) != null);
-    try std.testing.expect(std.c.getenv(cc.core_auth.METASK_API_KEY_ENV) != null);
+    try std.testing.expect(std.c.getenv(core.core_auth.RUNTIME_API_KEY_FD_ENV) != null);
+    try std.testing.expect(std.c.getenv(core.core_auth.METASK_API_KEY_ENV) != null);
     try std.testing.expect(pfs.lseek(fd, 0, .set) < 0);
 }
 
@@ -350,13 +351,13 @@ test "L2 auth: runtime FD rejects a METASK_API_KEY in the layer below the enviro
 
     var fd_buf: [32]u8 = undefined;
     const fd_text = try std.fmt.bufPrintZ(&fd_buf, "{d}", .{fd});
-    _ = setenv(cc.core_auth.RUNTIME_API_KEY_FD_ENV, fd_text.ptr, 1);
-    _ = unsetenv(cc.core_auth.METASK_API_KEY_ENV);
-    defer _ = unsetenv(cc.core_auth.RUNTIME_API_KEY_FD_ENV);
+    _ = setenv(core.core_auth.RUNTIME_API_KEY_FD_ENV, fd_text.ptr, 1);
+    _ = unsetenv(core.core_auth.METASK_API_KEY_ENV);
+    defer _ = unsetenv(core.core_auth.RUNTIME_API_KEY_FD_ENV);
 
     try std.testing.expectError(
         error.AmbiguousRuntimeCredentials,
-        cc.core_auth.resolveRuntimeCredentialWithEnvFallback(std.testing.allocator, "", null, .api_key_first, "file-secret"),
+        core.core_auth.resolveRuntimeCredentialWithEnvFallback(std.testing.allocator, "", null, .api_key_first, "file-secret"),
     );
     try std.testing.expect(pfs.lseek(fd, 0, .set) < 0);
 }
@@ -386,37 +387,37 @@ test "L2 auth: oversized runtime credential fails closed and closes inherited FD
 
     var fd_buf: [32]u8 = undefined;
     const fd_text = try std.fmt.bufPrintZ(&fd_buf, "{d}", .{fd});
-    _ = setenv(cc.core_auth.RUNTIME_API_KEY_FD_ENV, fd_text.ptr, 1);
-    _ = unsetenv(cc.core_auth.METASK_API_KEY_ENV);
-    defer _ = unsetenv(cc.core_auth.RUNTIME_API_KEY_FD_ENV);
+    _ = setenv(core.core_auth.RUNTIME_API_KEY_FD_ENV, fd_text.ptr, 1);
+    _ = unsetenv(core.core_auth.METASK_API_KEY_ENV);
+    defer _ = unsetenv(core.core_auth.RUNTIME_API_KEY_FD_ENV);
     test_owns_fd = false; // resolveRuntimeCredential consumes the descriptor.
 
     try std.testing.expectError(
         error.CredentialFdTooLarge,
-        cc.core_auth.resolveRuntimeCredential(a, "", null, .api_key_first),
+        core.core_auth.resolveRuntimeCredential(a, "", null, .api_key_first),
     );
-    try std.testing.expect(std.c.getenv(cc.core_auth.RUNTIME_API_KEY_FD_ENV) != null);
+    try std.testing.expect(std.c.getenv(core.core_auth.RUNTIME_API_KEY_FD_ENV) != null);
     try std.testing.expect(pfs.lseek(fd, 0, .set) < 0);
 }
 
 test "L2 auth: malformed runtime credential descriptor fails without mutating environment" {
-    _ = setenv(cc.core_auth.RUNTIME_API_KEY_FD_ENV, "not-a-descriptor", 1);
-    defer _ = unsetenv(cc.core_auth.RUNTIME_API_KEY_FD_ENV);
+    _ = setenv(core.core_auth.RUNTIME_API_KEY_FD_ENV, "not-a-descriptor", 1);
+    defer _ = unsetenv(core.core_auth.RUNTIME_API_KEY_FD_ENV);
     try std.testing.expectError(
         error.InvalidCredentialFd,
-        cc.core_auth.resolveRuntimeCredential(std.testing.allocator, "", null, .api_key_first),
+        core.core_auth.resolveRuntimeCredential(std.testing.allocator, "", null, .api_key_first),
     );
-    try std.testing.expect(std.c.getenv(cc.core_auth.RUNTIME_API_KEY_FD_ENV) != null);
+    try std.testing.expect(std.c.getenv(core.core_auth.RUNTIME_API_KEY_FD_ENV) != null);
 }
 
 test "L2 auth: stored API key wins over OAuth unless oauth-first is explicit" {
     const a = std.testing.allocator;
     var auth_path_buf: [512]u8 = undefined;
     const auth_path = authPath(&auth_path_buf, "stored-api-key-precedence");
-    defer cc.util_fs.testing.rmrfBestEffort(authDir());
-    _ = unsetenv(cc.core_auth.METASK_API_KEY_ENV);
-    _ = setenv(cc.core_auth.AUTH_FILE_ENV, auth_path.ptr, 1);
-    defer _ = unsetenv(cc.core_auth.AUTH_FILE_ENV);
+    defer core.util_fs.testing.rmrfBestEffort(authDir());
+    _ = unsetenv(core.core_auth.METASK_API_KEY_ENV);
+    _ = setenv(core.core_auth.AUTH_FILE_ENV, auth_path.ptr, 1);
+    defer _ = unsetenv(core.core_auth.AUTH_FILE_ENV);
     defer {
         if (std.heap.c_allocator.dupeZ(u8, auth_path)) |z| {
             @import("platform").fs.unlinkPath(z.ptr) catch {};
@@ -424,7 +425,7 @@ test "L2 auth: stored API key wins over OAuth unless oauth-first is explicit" {
         } else |_| {}
     }
 
-    var creds = cc.core_auth.StoredCredentials{
+    var creds = core.core_auth.StoredCredentials{
         .api_key = try a.dupe(u8, "stored-api-key-l2"),
         .oauth = .{
             .access_token = try a.dupe(u8, "oauth-stored-precedence-l2"),
@@ -433,16 +434,16 @@ test "L2 auth: stored API key wins over OAuth unless oauth-first is explicit" {
         },
     };
     defer creds.deinit(a);
-    try cc.core_auth.saveToPath(a, auth_path, creds);
+    try core.core_auth.saveToPath(a, auth_path, creds);
 
-    var default_resolved = try cc.core_auth.resolveCredential(a, "", null, .api_key_first);
+    var default_resolved = try core.core_auth.resolveCredential(a, "", null, .api_key_first);
     defer default_resolved.deinit(a);
-    try std.testing.expectEqual(cc.core_auth.CredentialSource.stored_api_key, default_resolved.source);
+    try std.testing.expectEqual(core.core_auth.CredentialSource.stored_api_key, default_resolved.source);
     try std.testing.expectEqualStrings("stored-api-key-l2", default_resolved.bearer_token);
 
-    var oauth_resolved = try cc.core_auth.resolveCredential(a, "", null, .oauth_first);
+    var oauth_resolved = try core.core_auth.resolveCredential(a, "", null, .oauth_first);
     defer oauth_resolved.deinit(a);
-    try std.testing.expectEqual(cc.core_auth.CredentialSource.stored_oauth, oauth_resolved.source);
+    try std.testing.expectEqual(core.core_auth.CredentialSource.stored_oauth, oauth_resolved.source);
     try std.testing.expectEqualStrings("oauth-stored-precedence-l2", oauth_resolved.bearer_token);
 }
 
@@ -450,10 +451,10 @@ test "L2 auth: expiring OAuth refreshes before request and persists replacement"
     const a = std.testing.allocator;
     var auth_path_buf: [512]u8 = undefined;
     const auth_path = authPath(&auth_path_buf, "refresh");
-    defer cc.util_fs.testing.rmrfBestEffort(authDir());
-    _ = unsetenv(cc.core_auth.METASK_API_KEY_ENV);
-    _ = setenv(cc.core_auth.AUTH_FILE_ENV, auth_path.ptr, 1);
-    defer _ = unsetenv(cc.core_auth.AUTH_FILE_ENV);
+    defer core.util_fs.testing.rmrfBestEffort(authDir());
+    _ = unsetenv(core.core_auth.METASK_API_KEY_ENV);
+    _ = setenv(core.core_auth.AUTH_FILE_ENV, auth_path.ptr, 1);
+    defer _ = unsetenv(core.core_auth.AUTH_FILE_ENV);
     defer {
         if (std.heap.c_allocator.dupeZ(u8, auth_path)) |z| {
             @import("platform").fs.unlinkPath(z.ptr) catch {};
@@ -461,13 +462,13 @@ test "L2 auth: expiring OAuth refreshes before request and persists replacement"
         } else |_| {}
     }
 
-    var creds = cc.core_auth.StoredCredentials{ .oauth = .{
+    var creds = core.core_auth.StoredCredentials{ .oauth = .{
         .access_token = try a.dupe(u8, "old-access-l2"),
         .refresh_token = try a.dupe(u8, "old refresh/l2"),
         .expires_at = nowSeconds() + 30,
     } };
     defer creds.deinit(a);
-    try cc.core_auth.saveToPath(a, auth_path, creds);
+    try core.core_auth.saveToPath(a, auth_path, creds);
 
     var token_srv = try harness.MockServer.start(
         \\{"access_token":"new-access-l2","refresh_token":"new-refresh-l2","token_type":"Bearer","expires_in":3600,"account_id":"acct-refresh"}
@@ -477,12 +478,12 @@ test "L2 auth: expiring OAuth refreshes before request and persists replacement"
     defer a.free(token_url);
     const token_url_z = try a.dupeZ(u8, token_url);
     defer a.free(token_url_z);
-    _ = setenv(cc.core_auth.OAUTH_TOKEN_URL_ENV, token_url_z.ptr, 1);
-    defer _ = unsetenv(cc.core_auth.OAUTH_TOKEN_URL_ENV);
+    _ = setenv(core.core_auth.OAUTH_TOKEN_URL_ENV, token_url_z.ptr, 1);
+    defer _ = unsetenv(core.core_auth.OAUTH_TOKEN_URL_ENV);
 
-    var resolved = try cc.core_auth.resolveCredential(a, "", null, .oauth_first);
+    var resolved = try core.core_auth.resolveCredential(a, "", null, .oauth_first);
     defer resolved.deinit(a);
-    try std.testing.expectEqual(cc.core_auth.CredentialSource.stored_oauth, resolved.source);
+    try std.testing.expectEqual(core.core_auth.CredentialSource.stored_oauth, resolved.source);
     try std.testing.expectEqualStrings("new-access-l2", resolved.bearer_token);
 
     const token_req = token_srv.lastRequest() orelse return error.NoRefreshRequestCaptured;
@@ -492,7 +493,7 @@ test "L2 auth: expiring OAuth refreshes before request and persists replacement"
     try std.testing.expect(std.mem.indexOf(u8, token_req.body(), "client_id=metacode-cli&") != null);
     try std.testing.expect(std.mem.indexOf(u8, token_req.body(), "refresh_token=old%20refresh%2Fl2") != null);
 
-    var loaded = try cc.core_auth.loadFromPath(a, auth_path);
+    var loaded = try core.core_auth.loadFromPath(a, auth_path);
     defer loaded.deinit(a);
     try std.testing.expectEqualStrings("new-access-l2", loaded.oauth.?.access_token);
     try std.testing.expectEqualStrings("new-refresh-l2", loaded.oauth.?.refresh_token);
@@ -504,7 +505,7 @@ test "L2 auth: expiring OAuth refreshes before request and persists replacement"
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), resolved.bearer_token, "claude-3-5-haiku-20241022", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), resolved.bearer_token, "claude-3-5-haiku-20241022", url);
     defer client.deinit();
     var resp = try client.sendMessageStream(&.{}, null, null);
     try drain(&resp);
@@ -518,11 +519,11 @@ test "L2 auth: invalid refresh grant surfaces login required without fallback" {
     const a = std.testing.allocator;
     var auth_path_buf: [512]u8 = undefined;
     const auth_path = authPath(&auth_path_buf, "invalid-grant");
-    defer cc.util_fs.testing.rmrfBestEffort(authDir());
-    _ = setenv(cc.core_auth.AUTH_FILE_ENV, auth_path.ptr, 1);
-    _ = setenv(cc.core_auth.METASK_API_KEY_ENV, "env-fallback-must-not-win", 1);
-    defer _ = unsetenv(cc.core_auth.AUTH_FILE_ENV);
-    defer _ = unsetenv(cc.core_auth.METASK_API_KEY_ENV);
+    defer core.util_fs.testing.rmrfBestEffort(authDir());
+    _ = setenv(core.core_auth.AUTH_FILE_ENV, auth_path.ptr, 1);
+    _ = setenv(core.core_auth.METASK_API_KEY_ENV, "env-fallback-must-not-win", 1);
+    defer _ = unsetenv(core.core_auth.AUTH_FILE_ENV);
+    defer _ = unsetenv(core.core_auth.METASK_API_KEY_ENV);
     defer {
         if (std.heap.c_allocator.dupeZ(u8, auth_path)) |z| {
             @import("platform").fs.unlinkPath(z.ptr) catch {};
@@ -530,13 +531,13 @@ test "L2 auth: invalid refresh grant surfaces login required without fallback" {
         } else |_| {}
     }
 
-    var creds = cc.core_auth.StoredCredentials{ .oauth = .{
+    var creds = core.core_auth.StoredCredentials{ .oauth = .{
         .access_token = try a.dupe(u8, "expired-access-l2"),
         .refresh_token = try a.dupe(u8, "revoked-refresh-l2"),
         .expires_at = nowSeconds() - 1,
     } };
     defer creds.deinit(a);
-    try cc.core_auth.saveToPath(a, auth_path, creds);
+    try core.core_auth.saveToPath(a, auth_path, creds);
 
     var token_srv = try harness.MockServer.startWithStatus(
         \\{"error":"invalid_grant","error_description":"revoked"}
@@ -546,10 +547,10 @@ test "L2 auth: invalid refresh grant surfaces login required without fallback" {
     defer a.free(token_url);
     const token_url_z = try a.dupeZ(u8, token_url);
     defer a.free(token_url_z);
-    _ = setenv(cc.core_auth.OAUTH_TOKEN_URL_ENV, token_url_z.ptr, 1);
-    defer _ = unsetenv(cc.core_auth.OAUTH_TOKEN_URL_ENV);
+    _ = setenv(core.core_auth.OAUTH_TOKEN_URL_ENV, token_url_z.ptr, 1);
+    defer _ = unsetenv(core.core_auth.OAUTH_TOKEN_URL_ENV);
 
-    try std.testing.expectError(error.OAuthLoginRequired, cc.core_auth.resolveCredential(a, "", null, .oauth_first));
+    try std.testing.expectError(error.OAuthLoginRequired, core.core_auth.resolveCredential(a, "", null, .oauth_first));
 }
 
 const CallbackInput = struct {
@@ -559,7 +560,7 @@ const CallbackInput = struct {
 };
 
 fn sendCallback(input: CallbackInput) void {
-    cc.util_time.sleepMs(150);
+    core.util_time.sleepMs(150);
     var buf: [1024]u8 = undefined;
     const req = std.fmt.bufPrint(
         &buf,
@@ -585,14 +586,14 @@ test "L2 auth: browser OAuth callback exchanges code for stored OAuth credential
     defer a.free(token_url);
     const token_url_z = try a.dupeZ(u8, token_url);
     defer a.free(token_url_z);
-    _ = setenv(cc.core_auth.OAUTH_TOKEN_URL_ENV, token_url_z.ptr, 1);
-    defer _ = unsetenv(cc.core_auth.OAUTH_TOKEN_URL_ENV);
-    _ = setenv(cc.core_auth.OAUTH_AUTHORIZE_URL_ENV, "http://127.0.0.1/authorize", 1);
-    defer _ = unsetenv(cc.core_auth.OAUTH_AUTHORIZE_URL_ENV);
+    _ = setenv(core.core_auth.OAUTH_TOKEN_URL_ENV, token_url_z.ptr, 1);
+    defer _ = unsetenv(core.core_auth.OAUTH_TOKEN_URL_ENV);
+    _ = setenv(core.core_auth.OAUTH_AUTHORIZE_URL_ENV, "http://127.0.0.1/authorize", 1);
+    defer _ = unsetenv(core.core_auth.OAUTH_AUTHORIZE_URL_ENV);
 
     const input = CallbackInput{ .port = port, .state = forced_state, .code = callback_code };
     const th = try std.Thread.spawn(.{}, sendCallback, .{input});
-    var creds = try cc.core_auth.loginWithBrowser(a, .{
+    var creds = try core.core_auth.loginWithBrowser(a, .{
         .open_browser = false,
         .port = port,
         .force_state = forced_state,
@@ -612,5 +613,5 @@ test "L2 auth: browser OAuth callback exchanges code for stored OAuth credential
 }
 
 fn nowSeconds() i64 {
-    return cc.util_time.nowUnix();
+    return core.util_time.nowUnix();
 }

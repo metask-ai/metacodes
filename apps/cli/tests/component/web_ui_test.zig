@@ -12,9 +12,10 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
-const agent_loop = cc.agent_loop;
-const EventJournal = cc.event_journal.EventJournal;
+const agent_loop = core.agent_loop;
+const EventJournal = core.event_journal.EventJournal;
 const WebBackend = cc.web_backend.WebBackend;
 const WebServer = cc.web_server.WebServer;
 const MsgQueue = cc.repl_msg_queue.MsgQueue;
@@ -52,7 +53,7 @@ const Fixture = struct {
     journal: EventJournal,
     wb: WebBackend,
     inbox: SubmissionQueue,
-    sig: cc.util_abort.AbortSignal,
+    sig: core.util_abort.AbortSignal,
     srv: *WebServer = undefined,
 
     fn init(a: std.mem.Allocator) Fixture {
@@ -60,7 +61,7 @@ const Fixture = struct {
             .journal = EventJournal.init(a),
             .wb = undefined, // 指向 journal,须在定址后接线(见 start)
             .inbox = SubmissionQueue.init(a),
-            .sig = cc.util_abort.AbortSignal.init(),
+            .sig = core.util_abort.AbortSignal.init(),
         };
     }
 
@@ -101,18 +102,18 @@ test "L2 web ①: agent_loop 文本流经 WebBackend 落 journal,SSE 读回带 i
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "m", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "m", url);
     defer client.deinit();
 
     var fx = Fixture.init(a);
     defer fx.deinit();
     try fx.start(a);
 
-    var conv = cc.conversation.Conversation.init(a);
+    var conv = core.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "hi");
 
-    const perm = cc.permission.createContext(.bypass_permissions, a);
+    const perm = core.permission.createContext(.bypass_permissions, a);
     const be = fx.wb.backend();
     const result = try agent_loop.run(&conv, client.provider(), &.{}, &perm, .{ .abort = &fx.sig }, &be, a);
     try std.testing.expectEqual(agent_loop.StopReason.end_turn, result.stop_reason);
@@ -138,14 +139,14 @@ test "L2 web ②: AskUserQuestion 经 HTTP /respond 回填 → 工具拿到答�
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "m", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "m", url);
     defer client.deinit();
 
     var fx = Fixture.init(a);
     defer fx.deinit();
     try fx.start(a);
 
-    var conv = cc.conversation.Conversation.init(a);
+    var conv = core.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "ask me");
 
@@ -169,7 +170,7 @@ test "L2 web ②: AskUserQuestion 经 HTTP /respond 回填 → 工具拿到答�
     const browser = try std.Thread.spawn(.{}, Browser.run, .{ fx.srv.port, a });
     defer browser.join();
 
-    const perm = cc.permission.createContext(.bypass_permissions, a);
+    const perm = core.permission.createContext(.bypass_permissions, a);
     const be = fx.wb.backend();
     const result = try agent_loop.run(
         &conv,
@@ -260,7 +261,7 @@ test "L2 web: /command 端点经 commandFn 入队 + extractStringKey" {
     defer inbox.deinit();
     var cmdbox = MsgQueue.init(a);
     defer cmdbox.deinit();
-    var sig = cc.util_abort.AbortSignal.init();
+    var sig = core.util_abort.AbortSignal.init();
     const S = struct {
         var box: *MsgQueue = undefined;
         fn state(_: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
@@ -391,7 +392,7 @@ test "L2 web: /interrupt 空闲期 409 不打 abort;生成期 200 打 abort" {
     defer wb.deinit();
     var inbox = SubmissionQueue.init(a);
     defer inbox.deinit();
-    var sig = cc.util_abort.AbortSignal.init();
+    var sig = core.util_abort.AbortSignal.init();
     var generating = std.atomic.Value(bool).init(false);
     const S = struct {
         fn state(_: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
@@ -444,7 +445,7 @@ test "L2 web:MAX_CONNS 连接上限——第 N+1 条被立即拒绝(close),存�
     while (opened < MAX) : (opened += 1) held[opened] = try pnet.connectLoopback(fx.srv.port);
     // 等 accept 线程消化完 backlog(connect 返回 ≠ 已 accept)。
     var waited: usize = 0;
-    while (fx.srv.live_conns.load(.acquire) < MAX and waited < 5000) : (waited += 10) cc.util_time.sleepMs(10);
+    while (fx.srv.live_conns.load(.acquire) < MAX and waited < 5000) : (waited += 10) core.util_time.sleepMs(10);
     try std.testing.expectEqual(MAX, fx.srv.live_conns.load(.acquire));
 
     // 第 MAX+1 条:server 应直接 close(recv 读到 EOF=0),且 live_conns 不增。
@@ -474,8 +475,8 @@ test "L2 web: 另一份 journal 的游标 → resync epoch_changed + 从头重�
     defer fx.deinit();
     try fx.start(a);
     const be = fx.wb.backend();
-    be.emitEvent(cc.session_id.SessionId.single, .{ .text_chunk = "first after restart" });
-    be.emitEvent(cc.session_id.SessionId.single, .{ .text_chunk = "second after restart" });
+    be.emitEvent(core.session_id.SessionId.single, .{ .text_chunk = "first after restart" });
+    be.emitEvent(core.session_id.SessionId.single, .{ .text_chunk = "second after restart" });
 
     // The old cursor (seq 0 of the previous journal) is behind this journal's
     // end, so only the epoch tells it apart: without it the server would
@@ -497,8 +498,8 @@ test "L2 web: 无 epoch 的旧式游标 → resync epoch_unknown + 从头重放,
     defer fx.deinit();
     try fx.start(a);
     const be = fx.wb.backend();
-    be.emitEvent(cc.session_id.SessionId.single, .{ .text_chunk = "event zero" });
-    be.emitEvent(cc.session_id.SessionId.single, .{ .text_chunk = "event one" });
+    be.emitEvent(core.session_id.SessionId.single, .{ .text_chunk = "event zero" });
+    be.emitEvent(core.session_id.SessionId.single, .{ .text_chunk = "event one" });
 
     const resp = try httpGetUntil(a, fx.srv.port, "/events?since=1", "event one");
     defer a.free(resp);
@@ -512,7 +513,7 @@ test "L2 web: 本 journal 的游标超出末尾 → resync cursor_ahead + 从头
     defer fx.deinit();
     try fx.start(a);
     const be = fx.wb.backend();
-    be.emitEvent(cc.session_id.SessionId.single, .{ .text_chunk = "fresh journal" });
+    be.emitEvent(core.session_id.SessionId.single, .{ .text_chunk = "fresh journal" });
 
     var path_buf: [96]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "/events?since=99&epoch={s}", .{&fx.journal.epochHex()});
@@ -527,8 +528,8 @@ test "L2 web: 本 journal 的游标照常续接,不 resync、不重放已见事�
     defer fx.deinit();
     try fx.start(a);
     const be = fx.wb.backend();
-    be.emitEvent(cc.session_id.SessionId.single, .{ .text_chunk = "seen before" });
-    be.emitEvent(cc.session_id.SessionId.single, .{ .text_chunk = "not seen yet" });
+    be.emitEvent(core.session_id.SessionId.single, .{ .text_chunk = "seen before" });
+    be.emitEvent(core.session_id.SessionId.single, .{ .text_chunk = "not seen yet" });
 
     var header_buf: [64]u8 = undefined;
     const header = try std.fmt.bufPrint(&header_buf, "Last-Event-ID: {s}-0\r\n", .{&fx.journal.epochHex()});

@@ -19,6 +19,13 @@ status, compatibility boundaries, and entry points are defined by
   entry (commit or version, target, ABI revision, SHA-256) and `fetch-bundle`
   downloads, verifies and unpacks the bundle it pins. The compatibility and
   maintenance rules are in `doc/RELEASE_AUTOMATION_DESIGN.md` §2b and §4.
+- **AgentCore Hosts can turn on progress updates (#1046).** ABI revision 30
+  adds `RuntimeConfigV1.progress_updates` (offset 80, taking one reserved
+  word; 0 or 1, default 0). With 1, a Run whose tool rounds stay silent for
+  three rounds and ten seconds gets the same bounded `[progress update]`
+  reminder the streaming CLI sends, so a Host that shows commentary hears from
+  the model during long multi-step work instead of only at the final answer.
+  The Zig, Rust, Python and Node bindings speak revision 30.
 
 ### Fixed
 

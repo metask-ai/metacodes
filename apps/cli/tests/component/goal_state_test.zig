@@ -8,6 +8,7 @@ const std = @import("std");
 const pfs = @import("platform").fs;
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
 fn ensureDir(path: []const u8) !void {
     var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
@@ -23,32 +24,32 @@ fn ensureDir(path: []const u8) !void {
 test "L2 goal: set active goal, account tokens, cross budget, persist and reload" {
     const a = std.testing.allocator;
     var dir_buf: [512]u8 = undefined;
-    const dir = cc.util_fs.testing.perPidDir(&dir_buf, "cc-zig-goal-l2");
+    const dir = core.util_fs.testing.perPidDir(&dir_buf, "cc-zig-goal-l2");
     try ensureDir(dir);
-    defer cc.util_fs.testing.rmrfBestEffort(dir);
+    defer core.util_fs.testing.rmrfBestEffort(dir);
 
-    var state = cc.core_goal.State.init(a);
+    var state = core.core_goal.State.init(a);
     defer state.deinit();
     try std.testing.expectError(error.InvalidBudget, state.setNew("bad budget", 0));
     try state.setNew("ship OAuth and loop", 12);
     const id = state.current.?.id;
-    var meter = cc.core_goal.Meter.init(&state);
+    var meter = core.core_goal.Meter.init(&state);
     meter.beginRun();
     _ = meter.charge(3, 2);
     try std.testing.expectEqual(@as(u64, 5), state.current.?.tokens_used);
     _ = meter.charge(4, 4);
     _ = meter.endRun();
-    try std.testing.expectEqual(cc.core_goal.Status.budget_limited, state.current.?.status);
+    try std.testing.expectEqual(core.core_goal.Status.budget_limited, state.current.?.status);
     try state.persistToDir(dir);
 
-    var loaded = cc.core_goal.State.init(a);
+    var loaded = core.core_goal.State.init(a);
     defer loaded.deinit();
     try loaded.loadFromDir(dir);
     try std.testing.expectEqualStrings("ship OAuth and loop", loaded.current.?.objective);
     try std.testing.expectEqualStrings(id[0..], loaded.current.?.id[0..]);
     try std.testing.expectEqual(@as(u64, 13), loaded.current.?.tokens_used);
     try std.testing.expectEqual(state.current.?.time_used_ms, loaded.current.?.time_used_ms);
-    try std.testing.expectEqual(cc.core_goal.Status.budget_limited, loaded.current.?.status);
+    try std.testing.expectEqual(core.core_goal.Status.budget_limited, loaded.current.?.status);
 }
 
 test "L2 loop: continuation gate rejects non-idle and non-active goal states" {
@@ -81,11 +82,11 @@ test "L2 loop: continuation gate rejects non-idle and non-active goal states" {
 test "L2 goal: clear removes persisted goal file" {
     const a = std.testing.allocator;
     var dir_buf: [512]u8 = undefined;
-    const dir = cc.util_fs.testing.perPidDir(&dir_buf, "cc-zig-goal-l2-clear");
+    const dir = core.util_fs.testing.perPidDir(&dir_buf, "cc-zig-goal-l2-clear");
     try ensureDir(dir);
-    defer cc.util_fs.testing.rmrfBestEffort(dir);
+    defer core.util_fs.testing.rmrfBestEffort(dir);
 
-    var state = cc.core_goal.State.init(a);
+    var state = core.core_goal.State.init(a);
     defer state.deinit();
     try state.setNew("temporary", null);
     try state.persistToDir(dir);
@@ -98,11 +99,11 @@ test "L2 goal: clear removes persisted goal file" {
 const UsageProbe = struct {
     tokens: u64 = 0,
 
-    fn backend(self: *UsageProbe) cc.ui_backend.UiBackend {
+    fn backend(self: *UsageProbe) core.ui_backend.UiBackend {
         return .{ .ctx = self, .emit = emit, .poll = poll };
     }
 
-    fn emit(raw: *anyopaque, _: cc.session_id.SessionId, event: cc.ui_event.CoreEvent) void {
+    fn emit(raw: *anyopaque, _: core.session_id.SessionId, event: core.ui_event.CoreEvent) void {
         const self: *UsageProbe = @ptrCast(@alignCast(raw));
         switch (event) {
             .usage => |u| self.tokens += u.input_tokens + u.output_tokens,
@@ -110,7 +111,7 @@ const UsageProbe = struct {
         }
     }
 
-    fn poll(_: *anyopaque, _: cc.session_id.SessionId) ?cc.ui_event.UiEvent {
+    fn poll(_: *anyopaque, _: core.session_id.SessionId) ?core.ui_event.UiEvent {
         return null;
     }
 };
@@ -134,22 +135,22 @@ const FINAL_TURN =
 fn runGoalTurns(
     a: std.mem.Allocator,
     srv: *harness.MockServer,
-    meter: *cc.core_goal.Meter,
+    meter: *core.core_goal.Meter,
     probe: *UsageProbe,
-) !cc.agent_loop.StopReason {
+) !core.agent_loop.StopReason {
     const url = try srv.urlOwned(a);
     defer a.free(url);
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "key", "model", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "key", "model", url);
     defer client.deinit();
-    var conv = cc.conversation.Conversation.init(a);
+    var conv = core.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "work on the goal");
-    var perm = cc.permission.createContext(.bypass_permissions, a);
+    var perm = core.permission.createContext(.bypass_permissions, a);
     perm.no_interactive_prompt = true;
     const be = probe.backend();
-    const result = try cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, .{
+    const result = try core.agent_loop.run(&conv, client.provider(), &.{}, &perm, .{
         .max_turns = 4,
         .goal_meter = meter,
     }, &be, a);
@@ -158,20 +159,20 @@ fn runGoalTurns(
 
 test "L2 goal: the agent loop charges every response to the active goal and asks once, at the next turn, to wrap up (issue #277)" {
     const a = std.testing.allocator;
-    var state = cc.core_goal.State.init(a);
+    var state = core.core_goal.State.init(a);
     defer state.deinit();
     try state.setNew("ship it", 30);
-    var meter = cc.core_goal.Meter.init(&state);
+    var meter = core.core_goal.Meter.init(&state);
     var probe = UsageProbe{};
 
     var srv = try harness.MockServer.startCassette(&.{ TOOL_TURN, FINAL_TURN }, 0);
     defer srv.stop();
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, try runGoalTurns(a, srv, &meter, &probe));
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try runGoalTurns(a, srv, &meter, &probe));
     // Charged exactly what the provider reported, the turn after the budget
     // ran out included.
     try std.testing.expect(probe.tokens > 30);
     try std.testing.expectEqual(probe.tokens, state.current.?.tokens_used);
-    try std.testing.expectEqual(cc.core_goal.Status.budget_limited, state.current.?.status);
+    try std.testing.expectEqual(core.core_goal.Status.budget_limited, state.current.?.status);
     // The first request carries no notice; the second carries it once.
     const first = (srv.requestAt(0) orelse return error.MissingRequest).body();
     const second = (srv.requestAt(1) orelse return error.MissingRequest).body();
@@ -181,10 +182,10 @@ test "L2 goal: the agent loop charges every response to the active goal and asks
 
 test "L2 goal: a Run that ends in a provider error is still charged, and a paused goal is not (issue #277)" {
     const a = std.testing.allocator;
-    var state = cc.core_goal.State.init(a);
+    var state = core.core_goal.State.init(a);
     defer state.deinit();
     try state.setNew("ship it", null);
-    var meter = cc.core_goal.Meter.init(&state);
+    var meter = core.core_goal.Meter.init(&state);
 
     // The second request is refused: the Run ends api_error after the first
     // turn was billed.
@@ -193,7 +194,7 @@ test "L2 goal: a Run that ends in a provider error is still charged, and a pause
     const statuses = [_][]const u8{ "HTTP/1.1 200 OK", "HTTP/1.1 400 Bad Request" };
     var failing = try harness.MockServer.startHttpCassette(&bodies, &statuses);
     defer failing.stop();
-    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, try runGoalTurns(a, failing, &meter, &probe));
+    try std.testing.expectEqual(core.agent_loop.StopReason.api_error, try runGoalTurns(a, failing, &meter, &probe));
     try std.testing.expect(probe.tokens > 0);
     try std.testing.expectEqual(probe.tokens, state.current.?.tokens_used);
     const charged = state.current.?.tokens_used;
@@ -202,7 +203,7 @@ test "L2 goal: a Run that ends in a provider error is still charged, and a pause
     var paused_probe = UsageProbe{};
     var final_only = try harness.MockServer.startCassette(&.{FINAL_TURN}, 0);
     defer final_only.stop();
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, try runGoalTurns(a, final_only, &meter, &paused_probe));
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try runGoalTurns(a, final_only, &meter, &paused_probe));
     try std.testing.expect(paused_probe.tokens > 0);
     try std.testing.expectEqual(charged, state.current.?.tokens_used);
 }

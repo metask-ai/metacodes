@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const core = @import("test_core");
 const harness = @import("harness");
 const ppaths = @import("platform").paths;
 const pfs = @import("platform").fs;
@@ -146,14 +147,14 @@ const Fixture = struct {
     }
 
     fn storeMetaskSession(self: *Fixture, gateway: []const u8, access: []const u8) !void {
-        var session = try cc.provider_oauth.Session.initHome(std.testing.allocator, self.state, cc.provider_ids.Slug.lit("metask"));
+        var session = try core.provider_oauth.Session.initHome(std.testing.allocator, self.state, core.provider_ids.Slug.lit("metask"));
         defer session.deinit();
         try session.importOutcome(.{
             .access_token = access,
             .refresh_token = "fake-metask-refresh-0100",
             .expires_in_seconds = 3600,
             .gateway_url = gateway,
-        }, cc.util_time.nowUnix());
+        }, core.util_time.nowUnix());
     }
 
     fn startSignedIn(self: *Fixture, gateway: []const u8, access: []const u8, options: cc.app_module.App.InitOptions) !*cc.app_module.App {
@@ -201,8 +202,8 @@ const Fixture = struct {
         const a = std.testing.allocator;
         const value = std.fmt.allocPrint(a, "Bearer {s}", .{api_key}) catch return null;
         defer a.free(value);
-        const key = cc.models_cache.Key.of(url, .{ .name = "authorization", .value = value });
-        return cc.models_cache.load(a, self.state, key, url, cc.util_time.nowUnix(), cc.models_cache.TTL_SECONDS);
+        const key = core.models_cache.Key.of(url, .{ .name = "authorization", .value = value });
+        return core.models_cache.load(a, self.state, key, url, core.util_time.nowUnix(), core.models_cache.TTL_SECONDS);
     }
 };
 
@@ -346,13 +347,13 @@ test "L2 startup: a stored login token lists the account's keys, still only when
     try fx.setup();
     defer fx.deinit();
     const a = std.testing.allocator;
-    var creds = cc.core_auth.StoredCredentials{ .oauth = .{
+    var creds = core.core_auth.StoredCredentials{ .oauth = .{
         .access_token = try a.dupe(u8, "login-token-l2"),
         .refresh_token = try a.dupe(u8, "login-refresh-l2"),
-        .expires_at = cc.util_time.nowUnix() + 3600,
+        .expires_at = core.util_time.nowUnix() + 3600,
     } };
     defer creds.deinit(a);
-    try cc.core_auth.saveDefault(a, fx.state, creds);
+    try core.core_auth.saveDefault(a, fx.state, creds);
 
     var srv = try harness.MockServer.startCassette(&.{ MODELS_A, KEYS }, 0);
     defer srv.stop();
@@ -403,8 +404,8 @@ test "L2 startup: a warm start answers from the stored copy and adopts the backg
     defer srv.stop();
     const url = try srv.urlOwned(a);
     defer a.free(url);
-    const key = cc.models_cache.Key.of(url, .{ .name = "authorization", .value = "Bearer test-key" });
-    try cc.models_cache.store(a, fx.state, key, url, MODELS_A, cc.util_time.nowUnix());
+    const key = core.models_cache.Key.of(url, .{ .name = "authorization", .value = "Bearer test-key" });
+    try core.models_cache.store(a, fx.state, key, url, MODELS_A, core.util_time.nowUnix());
 
     const app = try fx.start(url, .{ .models_cache = true });
     defer app.deinit();
@@ -435,8 +436,8 @@ test "L2 startup: an expired models copy is a cold start" {
     defer srv.stop();
     const url = try srv.urlOwned(a);
     defer a.free(url);
-    const key = cc.models_cache.Key.of(url, .{ .name = "authorization", .value = "Bearer test-key" });
-    try cc.models_cache.store(a, fx.state, key, url, MODELS_A, cc.util_time.nowUnix() - cc.models_cache.TTL_SECONDS - 60);
+    const key = core.models_cache.Key.of(url, .{ .name = "authorization", .value = "Bearer test-key" });
+    try core.models_cache.store(a, fx.state, key, url, MODELS_A, core.util_time.nowUnix() - core.models_cache.TTL_SECONDS - 60);
 
     const app = try fx.start(url, .{ .models_cache = true });
     defer app.deinit();
@@ -460,8 +461,8 @@ test "L2 startup: a refresh for a key the session has since left is dropped" {
     defer a.free(url);
     const keys_url = try std.fmt.allocPrintSentinel(fx.arena.allocator(), "http://127.0.0.1:{d}/api/v1/keys?page=1&page_size=100", .{srv.port}, 0);
     try fx.guard("METACODE_API_KEYS_URL", keys_url.ptr);
-    const key = cc.models_cache.Key.of(url, .{ .name = "authorization", .value = "Bearer test-key" });
-    try cc.models_cache.store(a, fx.state, key, url, MODELS_A, cc.util_time.nowUnix());
+    const key = core.models_cache.Key.of(url, .{ .name = "authorization", .value = "Bearer test-key" });
+    try core.models_cache.store(a, fx.state, key, url, MODELS_A, core.util_time.nowUnix());
 
     const app = try fx.start(url, .{ .models_cache = true });
     defer app.deinit();
@@ -502,7 +503,7 @@ test "L2 startup: the Metask sign-in list, once older than the refresh interval,
     try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
 
     srv.gateResponseAt(1);
-    app.metask_session_list.due_ms = cc.util_time.nowMs();
+    app.metask_session_list.due_ms = core.util_time.nowMs();
     app.adoptModelCatalogRefresh();
     try srv.waitUntilResponseGated();
     try std.testing.expect(app.metask_session_list.refresh != null);
@@ -530,7 +531,7 @@ test "L2 startup: the Metask sign-in list, once older than the refresh interval,
     try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
 }
 
-fn metaskOfferOn(app: *cc.app_module.App, model: []const u8, protocol: []const u8) !?cc.provider_ids.OfferId {
+fn metaskOfferOn(app: *cc.app_module.App, model: []const u8, protocol: []const u8) !?core.provider_ids.OfferId {
     const host = try app.providerHost();
     for (host.kernel.catalogSnapshot().items()) |offer| {
         if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, model) and std.mem.eql(u8, offer.protocol, protocol)) return offer.offer_id;
@@ -565,7 +566,7 @@ test "L2 startup: a background refresh of the Metask sign-in list keeps the rout
     try std.testing.expect(committed == .committed);
     try std.testing.expect(host.kernel.currentOfferId().?.eql(chat));
 
-    app.metask_session_list.due_ms = cc.util_time.nowMs();
+    app.metask_session_list.due_ms = core.util_time.nowMs();
     app.adoptModelCatalogRefresh();
     try waitMetaskList(app);
     app.adoptModelCatalogRefresh();

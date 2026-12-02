@@ -1590,6 +1590,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     addPlatform(b, addInternal(b, test_core_mod, false));
+    const cli_test_core_mod = b.createModule(.{
+        .root_source_file = b.path("tests/helpers/test_core.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    cli_test_core_mod.addImport("metacodes-internal", test_cc_mod.import_table.get("metacodes-internal").?);
     const test_harness_mod = b.createModule(.{
         .root_source_file = b.path("tests/_harness/mock_sse_server.zig"),
         .target = target,
@@ -2673,6 +2680,7 @@ pub fn build(b: *std.Build) void {
     });
     cli_suite_mod.addImport("harness", test_harness_mod);
     cli_suite_mod.addImport("cc", test_cc_mod);
+    cli_suite_mod.addImport("test_core", cli_test_core_mod);
     cli_suite_mod.addImport("tinykg_binary", test_tinykg_binary_mod);
     cli_suite_mod.addAnonymousImport("vterm_screen_parity", .{ .root_source_file = b.path("tests/fixtures/vterm/screen_parity.jsonl") });
     addPlatform(b, cli_suite_mod);
@@ -2846,7 +2854,10 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         m.addImport("harness", test_harness_mod); // 共享模块(见 integ 循环前注释:perf)
-        if (std.mem.startsWith(u8, f, "apps/cli/")) m.addImport("cc", test_cc_mod) else m.addImport("test_core", test_core_mod);
+        if (std.mem.startsWith(u8, f, "apps/cli/")) {
+            m.addImport("cc", test_cc_mod);
+            m.addImport("test_core", cli_test_core_mod);
+        } else m.addImport("test_core", test_core_mod);
         addPlatform(b, m); // 测试文件用 platform 的可移植 env/net 封装(setEnv、clientRoundtrip)
         const t = addRecordedTest(b, .{
             .name = "new-l2",
@@ -2915,6 +2926,7 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod);
         m.addImport("cc", test_cc_mod);
+        m.addImport("test_core", cli_test_core_mod);
         m.addImport("tinykg_binary", test_tinykg_binary_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
@@ -2941,6 +2953,7 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod);
         m.addImport("cc", test_cc_mod);
+        m.addImport("test_core", cli_test_core_mod);
         m.addImport("tinykg_binary", test_tinykg_binary_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
@@ -2967,6 +2980,7 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod);
         m.addImport("cc", test_cc_mod);
+        m.addImport("test_core", cli_test_core_mod);
         m.addImport("tinykg_binary", test_tinykg_binary_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
