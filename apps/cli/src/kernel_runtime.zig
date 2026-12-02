@@ -54,8 +54,8 @@ pub fn start(input: Input) StartError!void {
         .mcp_catalog_limits = null,
         .enable_teams = 0,
         .preview = input.preview_bits,
+        .progress_updates = 0,
         .settings = &settings,
-        .reserved = .{0},
     };
     var diagnostic: sdk.types.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
     var runtime: ?*sdk.types.RuntimeHandle = null;
