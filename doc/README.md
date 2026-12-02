@@ -104,6 +104,9 @@ Run `zig build gate:pr` to execute the single AGENTS.md pre-submit checklist.
 - [CI design](CI_DESIGN.md) — required checks, the change scope that skips
   suites a change cannot affect, and the merge queue that tests a batch of
   PRs once.
+- [The base package](BASE_PACKAGE.md) — `packages/base` as a versioned Zig
+  package: how to depend on it, what counts as a breaking change, and which
+  of its file-level state a host must pass to the kernel through the ABI.
 - [Package split proposal](PACKAGE_SPLIT_DESIGN.md) — the cuts the import
   graph allows in `coding/core` and `cli/repl`, and what a replay of the
   last 100 merges says they would save in test selection.

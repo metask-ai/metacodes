@@ -1,0 +1,138 @@
+# The base package
+
+`packages/base` is a Zig package of its own: `platform` (files, processes,
+signals, terminal, sockets, paths, threads) and `util` (logging, time, JSON,
+TOML, the state root, pricing, the toolchain lookup) plus the highlight
+adapter. It is the one part of the tree that the TUI keeps using as source
+after the repository split, because none of it is the agent runtime and none
+of it can go through the C ABI. Everything else the TUI needs from the kernel
+goes through the AgentCore ABI ([binary ABI](AGENTCORE_BINARY_ABI.md)).
+
+This document covers how to depend on the package, how its version moves, and
+which of its file-level state a host has to hand to the kernel when both carry
+their own copy.
+
+## 1. Depending on it
+
+The package is `packages/base/build.zig` and `packages/base/build.zig.zon`. Its
+only dependency is `lib/highlight-zig` (`hl`). It exports two modules:
+
+| Module | Root | Imports |
+|---|---|---|
+| `metacodes-base` | `src/root.zig` | `hl`, `platform` |
+| `platform` | `src/platform/platform.zig` | none |
+
+The modules set no target and no optimize mode; they take the importing
+root's. A consumer declares the package and imports both modules, as
+`tests/base_package_consumer` does:
+
+```zig
+const base = b.dependency("metacodes_base", .{});
+mod.addImport("metacodes-base", base.module("metacodes-base"));
+mod.addImport("platform", base.module("platform"));
+```
+
+`metacodes-base` re-exports `platform` as `@import("metacodes-base").platform`,
+and both imports are the same module, so their types are the same types.
+
+The main build uses the package the same way: the root `build.zig.zon`
+declares it as a path dependency, and `build.zig` takes `metacodes-base`,
+`platform` and the `hl` module the package wired from it (`basePackage`,
+`baseModule`, `hlModule`). There is no second module rooted at
+`packages/base/src/root.zig` or `platform.zig` for packages to import. Test
+and tool roots that compile one base file on its own (`test:platform`, the
+`test:base` root, the toolchain probe, the release contract tool) still name
+the file, since a root is not an import.
+
+`packages/base/src/code` is not part of either module. It is the
+`code_runtime` module, which compiles QuickJS from `vendor/quickjs`, and the
+main build wires it from the tree as before.
+
+`zig build layer:check` sees the package's modules: `layerWiring` maps a
+dependency's source path back to its path in the repository, so a module
+rooted in `packages/base` is checked against `layers.zon` whichever builder
+created it.
+
+## 2. The out-of-repo consumer
+
+`tests/base_package_consumer` is a program outside the repository's build: it
+declares `packages/base` as its dependency, sets `METACODES_LOG_FILE` with
+`platform.paths.setEnv`, logs one line through `util.log`, and reads the file
+back through `platform.fs`. `zig build test:base` (part of `test:units`)
+copies three directories into a fresh build directory, `packages/base`,
+`lib/highlight-zig` and the consumer, and runs `zig build run` there. Nothing
+else of the repository is present, so a base file that reaches outside the
+package, or a dependency the package does not declare, fails the step.
+
+## 3. Version
+
+The version is the `.version` of `packages/base/build.zig.zon`, and only
+there. It is SemVer and independent of the product version (`build.zig.zon`,
+`packages/base/src/version.zig`) and the AgentCore version (`sdk/VERSION`).
+
+The public surface is every `pub` declaration reachable from the two module
+roots, the module names, and the environment variables and files the package
+reads. A change is breaking when it:
+
+- removes or renames a declaration, or changes the type, parameters, error set
+  or ownership rules of one;
+- changes documented behavior a caller can observe: the log line format, the
+  variables `METACODES_LOG`, `METACODES_LOG_FILE`, `METACODES_HOME`, `RG_BIN`,
+  the state root's resolution order, the toolchain's lookup order;
+- renames a module, adds a dependency, or raises `minimum_zig_version`;
+- adds file-level state that the kernel reads and a host has to set (§4).
+
+Before 1.0 a breaking change raises the minor version and anything else the
+patch version, as `sdk/VERSION` does for AgentCore. The pull request that makes
+the change makes the bump. Until the TUI builds against a published base,
+every consumer is in this tree and the version only records intent; nothing
+checks the bump yet.
+
+## 4. File-level state
+
+Once the TUI links the AgentCore library, the process holds two copies of
+base: the TUI's and the one compiled into the library. Each has its own
+file-level variables. Environment variables are shared, because they belong to
+the process; anything a setter puts into memory reaches only the copy it
+was called on.
+
+Eleven files hold such state (`grep -rlE '^(pub )?var ' packages/base/src` at
+`4e673974`). They fall into three groups:
+
+- **Host only.** The kernel never reads it, or reads its own copy and gets the
+  right answer. Nothing to pass.
+- **The kernel reads a host setting.** The host has to pass the value through
+  the ABI's runtime configuration (`metask_agentcore_runtime_config_v1` in
+  `sdk/metask/agentcore.h`) or Session configuration.
+- **A process resource both copies use.** It is not a setting; two copies
+  each guard their own half of it.
+
+| File | State | Who sets it, who reads it | Group | ABI today |
+|---|---|---|---|---|
+| `util/log.zig` | default level, module filters, log file fd, `g_stderr_enabled`, request-id seed and counter, write mutex | Level and file come from `METACODES_LOG` and `METACODES_LOG_FILE` on the first log call in each copy. The CLI also calls `enableVerbose()` (`--verbose`) and `setStderrEnabled(false)` while the TUI owns the terminal (`apps/cli/src/main.zig`). Kernel packages and `packages/agentcore` log through it. | Kernel reads a host setting | Missing. A kernel copy that never sees `setStderrEnabled(false)` writes its log lines to stderr, into the TUI's screen. Needs the level and module filters, the log file, and whether stderr may be written (or a log sink callback). |
+| `util/state_root.zig` | `--state-dir` override, cached resolution | The CLI calls `setFlagOverride` and `resolve()` at startup and passes the root down. Core modules never call `resolve()`; they take `state_root` explicitly. | Kernel reads a host setting | Partial. A Session gets `workspace_home`, and the kernel keeps state at `<workspace_home>/.metacodes` (`legacyDefault`). A root chosen by `--state-dir`, `METACODES_HOME` or an install's `etc/metacodes/install.json` has no field. Needs an explicit state root. |
+| `util/pricing.zig` | the configured model price table | `apps/cli/src/app.zig` installs `model_prices` from the state root's `config.json`; `effectiveRates` is read by `agent_loop`, `usage`, `isolated_verifier` and `evaluation_backend` in `packages/coding`. | Kernel reads a host setting | Missing. Without it the kernel's costs use the built-in rates while the TUI shows the configured ones. Needs the price table. |
+| `util/toolchain.zig` | layout (`development`/`release`), cached ripgrep and kernel-binary paths | The CLI calls `setLayout` from its build options. The kernel's grep, glob, code map and find-symbol tools call `ripgrepPath`. | Host only | Not needed. The library's copy stays at `development`, whose order is `RG_BIN`, beside the library, `PATH`, beside the executable; the AgentCore bundle ships ripgrep beside the library. |
+| `platform/signal.zig` | `g_keep_broken_pipe_ignored` | The CLI calls `ignoreBrokenPipe()`; every `threadedIo` in the same copy then keeps SIGPIPE at `SIG_IGN`. The kernel creates `std.Io.Threaded` through `threadedIo` (AI clients, sandbox admission). | Kernel reads a host setting | Missing. The library's copy does not know the host's declaration, so each `threadedIo` it creates installs std's empty SIGPIPE handler for the whole process: the EINTR on blocked `recv`/`poll`/`waitpid` that the flag exists to prevent. Needs a flag saying the host keeps SIGPIPE ignored. |
+| `platform/process.zig` | `g_spawn_serial` (Windows), `g_fork_serial` (POSIX), `g_stdio_pipe_nonce`, `test_refuse_job_assignment` (tests) | Both copies spawn children: the TUI its editor and helpers, the kernel its tools, MCP servers and jobs. | Process resource | Not expressible as configuration. Each copy's lock only covers its own spawns, so a spawn in one copy can inherit pipe ends the other copy has open (POSIX: the gap between `pipe` and `FD_CLOEXEC` on macOS; Windows: inheritable handles). On Windows both copies count stdin pipe names from 0 under the same process id, and a name in use fails `CreateNamedPipeW` (one instance). Needs one owner: the kernel spawning for the host through the ABI, or spawns that need no lock (`pipe2`, `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) and a per-copy pipe-name prefix. |
+| `platform/terminal.zig` | Windows console code pages, console input buffer, win32-input-mode decoder, replay buffer, exit restore | The TUI. Kernel code reads the terminal only when no UI requester is set: `packages/guard/src/permission/prompt.zig` and `packages/coding/src/tools/ask_user.zig` fall back to `isatty(0)` and `readInput(0, …)`. | Host only | Not needed, provided the TUI always sets `on_ui_request`. A kernel copy reading stdin itself would bypass the TUI's replay buffer and decoder. |
+| `platform/paths.zig` | per-function UTF-8 buffers (Windows), `test_self_exe_override` (tests) | Every call rereads the environment into its own buffer. | Host only | Not needed. |
+| `platform/net.zig` | `wsa_started` | Each copy calls `WSAStartup` once; Windows counts the calls. | Host only | Not needed. |
+| `highlight/hl_adapter.zig` | `rule_mutex` around `hl`'s lazily built rule table | Each copy has its own `hl` and its own table. | Host only | Not needed. |
+| `tools/test_tmp.zig` | `dir_made` | Test builds only. | Host only | Not needed. |
+
+So the runtime configuration needs four additions before the TUI moves onto
+the ABI: log settings, an explicit state root, the model price table, and the
+SIGPIPE declaration. `process.zig` needs a code change, not a field.
+
+## 5. Open items
+
+- `packages/base/src/version.zig`, `version_info.zig` and
+  `release_contract.zig` are the product's version and release metadata, not
+  base facilities. They move to the product's side when the repositories
+  split.
+- Nothing checks the version bump yet (§3). A check that compares the public
+  declarations of the two roots against the base ref would make the rule
+  enforceable.
+- The CLI still imports base through `metacodes-internal`; it moves to the
+  package when the TUI is migrated.
