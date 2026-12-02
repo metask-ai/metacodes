@@ -12,6 +12,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **The Bash tool can run the bundled ripgrep.** When `rg` resolves beside the
+  executable or library (the release layout, AgentCore bundle or SDK package),
+  its directory is appended to `PATH` for Bash tool commands, so `rg` works in
+  the shell without a separate install. A tool already on the user's `PATH`
+  still wins.
 - **An image from an earlier Run no longer blocks a text-only model.** After
   `session_control->set_model` switches a Session to a model without image
   input, the user images already in the Conversation reach it as a short text
