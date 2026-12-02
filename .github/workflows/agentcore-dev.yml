@@ -93,4 +93,4 @@ jobs:
         if: steps.version.outputs.build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: ${{ matrix.python }} .agentcore-tools/scripts/agentcore_release.py --repo-root . fetch-bundle --lock "$RUNNER_TEMP/agentcore.lock.json" --out "$RUNNER_TEMP/fetched" --link-consumer
+        run: ${{ matrix.python }} .agentcore-tools/scripts/agentcore_release.py --repo-root . fetch-bundle --lock "$RUNNER_TEMP/agentcore.lock.json" --out "$RUNNER_TEMP/fetched" --link-consumer --wait-published 60

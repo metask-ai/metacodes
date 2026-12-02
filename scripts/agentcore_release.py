@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -619,6 +620,14 @@ def dev_artifact_name(commit: str, target: str) -> str:
 Candidates = Callable[[Pin, Path], Iterable[Path]]
 
 
+class DownloadRefused(CutError):
+    """An artifact is listed but `gh run download` refused it."""
+
+
+class NothingPublished(CutError):
+    """No candidate archive was found at all."""
+
+
 def gh_candidates(pin: Pin, work: Path, root: Path = ROOT) -> Iterable[Path]:
     if pin.version is not None:
         entry = contract.load_ledger(root).by_version(pin.version)
@@ -642,7 +651,7 @@ def gh_candidates(pin: Pin, work: Path, root: Path = ROOT) -> Iterable[Path]:
             continue
         yield from sorted(p for p in directory.iterdir() if p.name.endswith((".zip", ".tar.gz")))
     if refusals:
-        raise CutError(
+        raise DownloadRefused(
             f"{name} is published but could not be downloaded ({'; '.join(refusals)}); "
             "downloading an artifact needs an authenticated gh (GH_TOKEN or gh auth login)"
         )
@@ -746,7 +755,34 @@ def unpack_locked(archive: Path, lock: Lock, out: Path) -> Path:
     return destination
 
 
-def fetch_bundle(lock: Lock, out: Path, candidates: Candidates = gh_candidates) -> Path:
+def fetch_bundle(
+    lock: Lock,
+    out: Path,
+    candidates: Candidates = gh_candidates,
+    wait: float = 0.0,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> Path:
+    """`wait` > 0 is for the job that just uploaded the bundle: GitHub lists a
+    finalized artifact a few seconds late, so nothing published (or a listed
+    artifact that will not download yet) is asked again until `wait` seconds have
+    passed. Bytes other than the locked ones still fail at once."""
+    deadline = clock() + wait
+    delay = 2.0
+    while True:
+        try:
+            return _fetch_bundle_once(lock, out, candidates)
+        except (NothingPublished, DownloadRefused) as exc:
+            left = deadline - clock()
+            if left <= 0:
+                raise
+            pause = min(delay, left)
+            print(f"agentcore_release: {exc}; asking again in {pause:.0f}s", file=sys.stderr)
+            sleep(pause)
+            delay *= 2
+
+
+def _fetch_bundle_once(lock: Lock, out: Path, candidates: Candidates) -> Path:
     seen = []
     with tempfile.TemporaryDirectory() as scratch:
         for archive in candidates(lock.pin, Path(scratch)):
@@ -754,8 +790,9 @@ def fetch_bundle(lock: Lock, out: Path, candidates: Candidates = gh_candidates) 
             if digest == lock.sha256:
                 return unpack_locked(archive, lock, out)
             seen.append(f"{archive.name} has {digest}")
-    found = "; ".join(seen) if seen else "nothing was published"
-    raise CutError(f"no {lock.pin.label} has the locked SHA-256 {lock.sha256}: {found}")
+    if not seen:
+        raise NothingPublished(f"no {lock.pin.label} has the locked SHA-256 {lock.sha256}: nothing was published")
+    raise CutError(f"no {lock.pin.label} has the locked SHA-256 {lock.sha256}: {'; '.join(seen)}")
 
 
 def lock_remote(pin: Pin, candidates: Candidates = gh_candidates) -> Lock:
@@ -1141,6 +1178,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     locked.add_argument("--out", type=Path, required=True)
     locked.add_argument("--link-consumer", action="store_true", help=f"then link {CONSUMER_BUILD} against it")
     locked.add_argument("--zig", default="zig")
+    locked.add_argument("--wait-published", type=float, default=0.0, metavar="SECONDS",
+                        help="ask again for up to SECONDS while the bundle is not listed or not downloadable yet (the job that just uploaded it)")
     pin = commands.add_parser("lock", help="print the lock entry of a local archive or of a published bundle")
     source = pin.add_mutually_exclusive_group(required=True)
     source.add_argument("--archive", type=Path)
@@ -1189,7 +1228,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(rehearse(root, args.target, args.work))
         elif args.command == "fetch-bundle":
             lock = parse_lock(json.loads(args.lock.read_text(encoding="utf-8")))
-            bundle = fetch_bundle(lock, args.out.resolve(), lambda pin, work: gh_candidates(pin, work, root))
+            bundle = fetch_bundle(lock, args.out.resolve(), lambda pin, work: gh_candidates(pin, work, root), args.wait_published)
             print(bundle)
             if args.link_consumer:
                 subprocess.run(consumer_link_argv(bundle, args.zig, root), cwd=str(root), check=True)

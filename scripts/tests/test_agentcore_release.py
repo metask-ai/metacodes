@@ -1298,6 +1298,50 @@ class LockedBundleTest(unittest.TestCase):
         with self.assertRaisesRegex(common.CutError, "nothing was published"):
             release.fetch_bundle(self.lock(), self.tmp / "out", self.candidates())
 
+    def waiting(self, *answers):
+        """Candidates that answer in turn (archives, or an error to raise), and a fake clock."""
+        calls, naps, now = [], [], [0.0]
+
+        def found(pin, work):
+            answer = answers[min(len(calls), len(answers) - 1)]
+            calls.append(answer)
+            if isinstance(answer, Exception):
+                raise answer
+            yield from self.candidates(*answer)(pin, work)
+
+        def sleep(seconds):
+            naps.append(seconds)
+            now[0] += seconds
+        return found, calls, naps, dict(sleep=sleep, clock=lambda: now[0])
+
+    def test_the_uploading_job_waits_for_its_bundle_to_be_listed(self) -> None:
+        refused = release.DownloadRefused("listed but could not be downloaded")
+        found, calls, naps, timing = self.waiting((), refused, (self.archive,))
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            bundle = release.fetch_bundle(self.lock(), self.tmp / "out", found, wait=60, **timing)
+        release_archive.load_bundle(bundle, "agentcore")
+        self.assertEqual((len(calls), naps), (3, [2.0, 4.0]))
+        self.assertIn("nothing was published; asking again in 2s", err.getvalue())
+        self.assertIn("could not be downloaded; asking again in 4s", err.getvalue())
+
+    def test_waiting_is_bounded_and_ends_with_the_original_refusal(self) -> None:
+        found, calls, naps, timing = self.waiting(())
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            with self.assertRaisesRegex(common.CutError, "nothing was published"):
+                release.fetch_bundle(self.lock(), self.tmp / "out", found, wait=60, **timing)
+        self.assertEqual((len(calls), naps), (6, [2.0, 4.0, 8.0, 16.0, 30.0]))
+        found, calls, naps, timing = self.waiting(())
+        with self.assertRaisesRegex(common.CutError, "nothing was published"):
+            release.fetch_bundle(self.lock(), self.tmp / "out", found, **timing)
+        self.assertEqual((len(calls), naps), (1, []))
+
+    def test_waiting_never_accepts_other_bytes(self) -> None:
+        rebuilt = self.make_archive(overrides={"lib/libmetask_agentcore.a": "rebuilt\n"})
+        found, calls, naps, timing = self.waiting((rebuilt,), (self.archive,))
+        with self.assertRaisesRegex(common.CutError, f"{re.escape(rebuilt.name)} has "):
+            release.fetch_bundle(self.lock(), self.tmp / "out", found, wait=60, **timing)
+        self.assertEqual((len(calls), naps), (1, []))
+
     def test_the_lock_pins_target_revision_and_commit(self) -> None:
         cases = (
             ({"abi_revision": 27}, "lock pins revision 27"),
@@ -1426,6 +1470,7 @@ class DevelopmentWorkflowTest(unittest.TestCase):
         fetch = steps[upload + 1]["run"]
         self.assertIn(".agentcore-tools/scripts/agentcore_release.py --repo-root . fetch-bundle", fetch)
         self.assertIn("--link-consumer", fetch)
+        self.assertIn("--wait-published 60", fetch)
 
     def test_main_tools_are_checked_out_after_the_build(self) -> None:
         steps = self.job["steps"]

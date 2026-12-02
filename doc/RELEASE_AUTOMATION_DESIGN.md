@@ -247,7 +247,11 @@ commands) and with them writes the lock entry of the archive it built
 (`lock --archive`, also shown in the job summary) and runs
 `fetch-bundle --link-consumer` against the pushed commit's own consumer fixture: the published artifact is fetched over
 the same path a consumer uses, verified against the bytes built a step earlier,
-and linked. Tests: `LockedBundleTest` and `DevelopmentWorkflowTest` in
+and linked. GitHub lists a just-finalized artifact a few seconds late, so this
+step passes `--wait-published 60`: while nothing is listed, or a listed artifact
+will not download yet, it asks again with backoff (2, 4, 8, 16, 30 s); other
+bytes than the locked ones still fail at once. Consumers keep the default of no
+waiting. Tests: `LockedBundleTest` and `DevelopmentWorkflowTest` in
 `scripts/tests/test_agentcore_release.py`.
 
 **CI usage.** Three jobs per push, no PR CI job added. Each restores the Zig
