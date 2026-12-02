@@ -841,8 +841,8 @@ class LayoutTest(unittest.TestCase):
                 self.assertEqual((chosen.packages, chosen.package_tests), (("cli",), ("test:cli",)))
                 self.assertTrue(chosen.product and chosen.tty and chosen.integration and chosen.release)
                 self.assertFalse(chosen.sdk)
-        # AgentCore and its non-version SDK files narrow to test:agentcore and
-        # SDK bindings, skipping CLI integration, product, release and TTY.
+        # AgentCore and its non-version SDK files narrow to test:agentcore,
+        # SDK bindings and, since the CLI embeds the ABI, the CLI suites.
         for path in (
             "packages/agentcore/abi_v1.zig",
             "sdk/python/src/metacodes/client.py",
@@ -857,18 +857,15 @@ class LayoutTest(unittest.TestCase):
                 scope, reason = ci_scope.classify([path], layout=layout)
                 self.assertEqual(scope, "packages", reason)
                 chosen = ci_scope.select(scope, [("M", path)], layout)
-                self.assertEqual((chosen.packages, chosen.package_tests), (("agentcore",), ("test:agentcore",)))
-                self.assertTrue(chosen.sdk and chosen.units)
-                self.assertFalse(chosen.tty or chosen.integration or chosen.product or chosen.release or chosen.offline_eval)
+                self.assertEqual((chosen.packages, chosen.package_tests), (("agentcore", "cli"), ("test:agentcore", "test:cli")))
+                self.assertTrue(chosen.sdk and chosen.units and chosen.integration and chosen.product and chosen.release)
                 self.assertEqual(ci_scope.local_commands(scope, chosen, "zig"),
-                                 [["zig", "build", "test:agentcore", "test:contract"]])
-        # AgentCore plus a TTY case still runs TTY while skipping CLI integration/product.
+                                 [["zig", "build", "test:agentcore", "test:cli", "test:integration", "test:product", "test:contract"]])
         mixed_ac_tty = [("M", "packages/agentcore/abi_v1.zig"), ("M", "tests/tty/cases/test_layout.py")]
         scope, _ = ci_scope.classify([p for _, p in mixed_ac_tty], layout=layout)
         self.assertEqual(scope, "packages")
         chosen = ci_scope.select(scope, mixed_ac_tty, layout)
-        self.assertTrue(chosen.sdk and chosen.tty)
-        self.assertFalse(chosen.integration or chosen.product or chosen.release)
+        self.assertTrue(chosen.sdk and chosen.tty and chosen.integration and chosen.product and chosen.release)
         # sdk/zig/types.zig is imported by build.zig and release_manifest.zig;
         # fixtures and release metadata stay full.
         for path in ("sdk/zig/types.zig", "sdk/fixtures/skill-rsi-v1.json", "sdk/VERSION", "sdk/agentcore-releases.json", "sdk/README.md"):

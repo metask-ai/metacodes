@@ -756,6 +756,7 @@ jobs:
         env:
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           CLI_INTERNAL_GROWTH: ${{ contains(github.event.pull_request.labels.*.name, 'cli-internal-growth') }}
+          LAYER_WIDENING: ${{ contains(github.event.pull_request.labels.*.name, 'layer-widening') }}
         run: |
           case "$GITHUB_EVENT_NAME" in
             pull_request) base=HEAD^1 ;;
@@ -766,7 +767,7 @@ jobs:
               exit 0
               ;;
           esac
-          zig build layer:check -Dlayer-base="$base" -Dlayer-allow-cli-internal-growth="$CLI_INTERNAL_GROWTH" -Dlayer-summary="$GITHUB_STEP_SUMMARY"
+          zig build layer:check -Dlayer-base="$base" -Dlayer-allow-cli-internal-growth="$CLI_INTERNAL_GROWTH" -Dlayer-allow-widening="$LAYER_WIDENING" -Dlayer-summary="$GITHUB_STEP_SUMMARY"
       - name: Changelog section check unit tests
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true'
         run: python3 -m unittest scripts.tests.test_check_changelog_sections -v
