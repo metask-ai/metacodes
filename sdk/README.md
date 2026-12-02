@@ -30,8 +30,17 @@ accepts it only at the locked SHA-256, ABI revision, target and commit or
 version, and unpacks it. A patch version keeps the ABI revision, a minor may
 move it with migration notes, and while ABI v1 is experimental the match is
 exact ([doc/RELEASE_AUTOMATION_DESIGN.md](../doc/RELEASE_AUTOMATION_DESIGN.md)
-§2b, §4). Revision 29 is
+§2b, §4). Revision 30 is
 the Agent Runtime surface; it does not expose an independent Completion client.
+`RuntimeConfigV1.settings` (Revision 30) hands the library the process settings
+a Host resolves at startup: log level, module filter, log file and whether the
+library may write its log to stderr, the state root, the model price table, the
+install layout and the SIGPIPE policy. They are process-wide: the first create
+that passes them applies them, and a later create may only repeat them.
+`RuntimeConfigV1.preview` is one `PREVIEW_*` bit per preview feature. The header
+names the spellings of each permission mode, and every SDK parses them the same
+way (Zig `PermissionMode.parseName`, Python `permission_mode_code`, Node
+`permissionModeCode`, Rust `permission_mode_code`).
 `SessionCreateConfigV1.prompt_profile` edits the named system-prompt sections
 (replace the identity, add Host sections; governance sections stay locked) and
 is frozen into the Session and its checkpoints; `session_control->set_prompt_profile`

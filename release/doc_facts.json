@@ -104,6 +104,27 @@
       ]
     },
     {
+      "id": "runtime_settings_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(RuntimeSettingsV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_runtime_settings_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "`RuntimeSettingsV1` \\((\\d+) bytes\\)"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "`RuntimeSettingsV1` \\((\\d+) bytes\\)"
+        }
+      ]
+    },
+    {
       "id": "cli_version",
       "source": {
         "file": "build.zig.zon",

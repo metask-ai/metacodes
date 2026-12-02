@@ -23,7 +23,7 @@ from ._client import (
     UiRequest,
     tool,
 )
-from ._native import ABI_REVISION, BUILTIN_TOOLS, AgentCoreError, candidate_library_paths
+from ._native import ABI_REVISION, BUILTIN_TOOLS, AgentCoreError, candidate_library_paths, permission_mode_code
 
 __version__ = "0.18.1.dev0"
 
@@ -40,6 +40,7 @@ __all__ = [
     "Tool",
     "UiRequest",
     "candidate_library_paths",
+    "permission_mode_code",
     "tool",
     "__version__",
 ]

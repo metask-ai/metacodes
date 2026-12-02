@@ -173,8 +173,11 @@ jobs:
   # Where the macOS and Windows gates run (scripts/ci_pool_plan.py plan,
   # doc/CI_DESIGN.md §6): a platform's pool when .github/runner-pools.json
   # switches it on, the pull request's author is an organization member and a
-  # slot is free, the hosted legs otherwise, both on main's warm run. It reads the pools' occupancy from this repository's own
-  # runs with the run's read-only token, which a fork's pull request gets too
+  # slot is free, the hosted legs otherwise, both on main's warm run. A full
+  # pool still takes the gates, queued behind its running job, when a whole
+  # round of hosted jobs already waits. It reads the pools' and the hosted
+  # runners' occupancy from this repository's own runs with the run's
+  # read-only token, which a fork's pull request gets too
   # (vars and secrets it does not). It never fails: every doubt is `hosted`,
   # and an empty plan runs the hosted legs.
   runner-plan:
@@ -753,6 +756,7 @@ jobs:
         env:
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           CLI_INTERNAL_GROWTH: ${{ contains(github.event.pull_request.labels.*.name, 'cli-internal-growth') }}
+          LAYER_WIDENING: ${{ contains(github.event.pull_request.labels.*.name, 'layer-widening') }}
         run: |
           case "$GITHUB_EVENT_NAME" in
             pull_request) base=HEAD^1 ;;
@@ -763,7 +767,7 @@ jobs:
               exit 0
               ;;
           esac
-          zig build layer:check -Dlayer-base="$base" -Dlayer-allow-cli-internal-growth="$CLI_INTERNAL_GROWTH" -Dlayer-summary="$GITHUB_STEP_SUMMARY"
+          zig build layer:check -Dlayer-base="$base" -Dlayer-allow-cli-internal-growth="$CLI_INTERNAL_GROWTH" -Dlayer-allow-widening="$LAYER_WIDENING" -Dlayer-summary="$GITHUB_STEP_SUMMARY"
       - name: Changelog section check unit tests
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true'
         run: python3 -m unittest scripts.tests.test_check_changelog_sections -v
@@ -960,7 +964,8 @@ jobs:
     steps: *gates-steps
 
   # Follows the pool job of this run (scripts/ci_pool_plan.py watch): a VM
-  # that takes it within the pickup timeout is followed to the end; otherwise
+  # that takes it within the pickup timeout (behind a full pool, plus what is
+  # left of the running job's time limit) is followed to the end; otherwise
   # `fallback=true` hands the gates to the hosted legs. The required check
   # reads this job's outputs instead of waiting for the pool job, which a pool
   # that is down would keep queued for GitHub's 24 hours. It fails when the
@@ -969,7 +974,7 @@ jobs:
     name: macOS pool watch
     needs: [runner-plan]
     if: ${{ !cancelled() && (needs.runner-plan.outputs.macos_mode == 'self-hosted' || needs.runner-plan.outputs.macos_mode == 'both') }}
-    timeout-minutes: 120
+    timeout-minutes: 150
     runs-on: ubuntu-latest
     outputs:
       fallback: ${{ steps.watch.outputs.fallback }}

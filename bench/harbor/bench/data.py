@@ -234,7 +234,7 @@ def prepare_outcome(value):
     for item in value.get("items") or []:
         if not isinstance(item, dict) or item.get("status") not in PREPARE_ITEM_STATUSES:
             continue
-        items.append({"kind": "build" if item.get("kind") == "build" else "pull",
+        items.append({"kind": item["kind"] if item.get("kind") in ("build", "harness") else "pull",
                       "image": clip(item.get("image") or "", 300), "status": item["status"],
                       "seconds": number(item.get("seconds")), "attempts": number(item.get("attempts")),
                       "shared": item.get("shared") is True,

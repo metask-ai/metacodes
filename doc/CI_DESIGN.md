@@ -33,9 +33,9 @@ meaning its decision job failed, runs the step.
 | `SUITES` | `Change scope` job (`scripts/ci_scope.py`) | `false` for a documentation-only or Bench-only change: unrelated build, Lean, unit, integration, product and release steps are skipped. |
 | `BENCH_TESTS` | `Change scope` job | `true` for any change to `bench/**`, in any scope, and for full runs: runs the 16 Bench/Harbor Python unit suites (`bench/tests/run.py`) in parallel on all three platforms' `product` legs (and, for a Bench-only change, `scripts/lint.py` on Linux `checks`), without Zig or Lean. Like the other flags, an empty value runs the step. |
 | `BENCH_SMOKE` | `Change scope` job | `true` for changes that touch the Bench Python runtime, the package definition, manifests, `bench/bench_cli_smoke.py`, or delete Bench files, in any scope, and for full runs: the POSIX `product` legs run `python3 bench/bench_cli_smoke.py`, which pip-installs the package into a temporary directory and drives it against the metacodes release bundle pinned in `bench/tests/fixtures/metacodes-release.json`, without Zig. Pure Bench viewer static/test/doc edits leave it `false`. |
-| `TTY` | `Change scope` job | `false` for documentation, Bench-only, evaluation-harness, non-TTY script-test, or `packages` changes whose affected set excludes `cli` (such as `packages/agentcore/` and its SDK bindings) or touches only non-TUI CLI entrypoints (`apps/cli/src/web/`, `apps/cli/src/daemon/`): the TTY shards run nothing and end their names with `(skipped: <scope> scope)`, or `(skipped: release fast path)` on the fast path, so the PR's check list shows that they skipped. |
+| `TTY` | `Change scope` job | `false` for documentation, Bench-only, evaluation-harness, non-TTY script-test, or `packages` changes whose affected set excludes `cli` or touches only non-TUI CLI entrypoints (`apps/cli/src/web/`, `apps/cli/src/daemon/`): the TTY shards run nothing and end their names with `(skipped: <scope> scope)`, or `(skipped: release fast path)` on the fast path, so the PR's check list shows that they skipped. |
 | `SDK` | `Change scope` job | `false` when the change cannot affect `agentcore` (documentation, Bench-only, evaluation harness, CLI-only or teamwork-only changes, or TTY-only test changes): the `SDK bindings` jobs report success without running. They are not required, but they report under their own names so they can become required without holding unrelated PRs. Those jobs also rehearse a formal AgentCore release on the real build ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2a). |
-| `INTEGRATION` / `RELEASE` | `Change scope` job | `false` when a `packages` change does not affect `cli` (such as `agentcore`-only changes): the CLI integration suite and CLI release-layout/archive steps skip while `test:agentcore`, `test:contract` and `SDK bindings` run. |
+| `INTEGRATION` / `RELEASE` | `Change scope` job | `false` when a `packages` change does not affect `cli`: the CLI integration suite and CLI release-layout/archive steps skip while `test:agentcore`, `test:contract` and `SDK bindings` run. |
 | `DOC_REFERENCES` | `Change scope` job | Runs protocol path/pin validation on the Linux checks leg when a protocol-listed path changes, or the protocol's documentation path list changes. |
 | `RELEASE_DOCS` | `Change scope` job | Runs documents-only release staging, byte/inventory verification and notices checks on the Linux checks leg when a source in `release/documents.json` changes. Only this leg installs Zig for a narrow release-document change; it builds no application or Lean kernel. |
 
@@ -99,6 +99,12 @@ edits no baseline file and does not conflict with others doing the same. An
 urgent fix that needs a new use carries the `cli-internal-growth` label: CI
 then passes `-Dlayer-allow-cli-internal-growth=true`, and the gate still
 prints the added lines. Labelling a PR reruns CI with the new labels.
+A package's `allowed_dependencies` do not widen against the base either. A
+change to the layering itself, in a PR of its own, carries the
+`layer-widening` label: CI then passes `-Dlayer-allow-widening=true`, and the
+gate prints each dependency the PR newly allows instead of failing on it. The
+label waives nothing else; the baseline and the kernel budget still only
+shrink.
 
 The set is narrower than everything only if the declared dependencies are the
 real ones, so a package is **trusted** when no baseline entry involves it: no
@@ -771,7 +777,8 @@ already obeys it.
 
 **Where a run goes** (`runner-plan`, `scripts/ci_pool_plan.py plan`). With the
 run's read-only token it lists this repository's other CI jobs once, counts
-per platform those that hold or wait for one of its pool's VMs, and decides
+per platform those that hold or wait for one of its pool's VMs and those that
+hold or wait for a hosted runner of its kind (`macos-latest`), and decides
 each platform, first match wins:
 
 | Situation | Mode |
@@ -780,10 +787,28 @@ each platform, first match wins:
 | Release fast path, or a documentation-only change | `hosted` (the gates only check out) |
 | `main`'s warm run (§5) | `both`, so both cache lines stay warm |
 | Not a pull request, or its author is not an organization `MEMBER`, `OWNER` or `COLLABORATOR` | `hosted` |
+| Running pool jobs fill the slots, none waits for the pool, and at least as many hosted jobs wait as the organization runs at once (macOS: 5) | `self-hosted`, queued behind the running job |
 | Running plus waiting pool jobs fill the slots | `hosted` |
 | A pool job has waited longer than the pickup timeout | `hosted`: the pool may be down |
 | Otherwise | `self-hosted` |
 | Any error reading GitHub | `hosted` |
+
+**Queuing behind a busy pool.** A plan that finds the pool full would send
+the gates to the hosted legs, and that choice is final: GitHub cannot move a
+queued job to another runner or cancel one job of a run, and the required
+check waits for every hosted leg. On 2026-12-02 a batch of pull requests
+filled the organization's five hosted macOS runners: each pull request's
+three legs waited 26 to 120 minutes for a runner, while the pool, which runs
+the gates in about 27 minutes, sat idle between its jobs. So when a whole round of
+hosted macOS jobs already waits (as many as the organization runs at once)
+and nobody waits for the pool yet, the plan queues the gates behind the
+pool's running job instead, and sets the pickup timeout to the usual one plus
+what is left of that job's `timeout_minutes`: the running job ends by then
+whatever happens, so a pool that keeps working takes the gates before the
+watch gives up, and a pool that died mid-job costs at most that time before
+the hosted legs take over. At most one run queues behind the pool: the next
+plan sees it waiting and goes `hosted`. Windows' hosted runners do not queue,
+so its gates never queue behind its pool.
 
 **Falling back after dispatch.** Two runs can see the same free slot, and a
 pool can fail after a run chose it. `gates-macos-watch` and
@@ -810,7 +835,8 @@ reruns the pool job, the watch and the jobs that need it, and the gate decides
 on the new pool job instead of the old `vm_result`; a watch that falls back
 succeeds. Costs: the plan adds a few seconds before
 the macOS and Windows gates; a run on a pool keeps an ubuntu watch job beside
-it; a fallback after dispatch costs the pickup timeout; on the nightly `both`
+it; a fallback after dispatch costs the pickup timeout, behind a busy pool up
+to what is left of its running job's time limit as well; on the nightly `both`
 run the hosted legs start after the pool job ends, since they wait for the
 watch; a pool job no VM ever takes stays queued in its run until a VM takes
 it (and stands down) or GitHub's 24 hours pass, without affecting the

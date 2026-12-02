@@ -2829,7 +2829,8 @@ const SignalStorm = struct {
 
     fn run(self: *SignalStorm) void {
         while (!self.stop.load(.acquire)) {
-            psync.sleepMs(20);
+            const due = nowMs() + 20;
+            while (nowMs() < due and !self.stop.load(.acquire)) std.Thread.yield() catch {};
             _ = std.c.pthread_kill(self.target, std.posix.SIG.USR1);
             self.sent += 1;
         }

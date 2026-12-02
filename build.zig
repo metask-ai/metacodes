@@ -170,8 +170,8 @@ fn addPackages(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) v
     }
 }
 
-fn addAgentCorePackages(b: *std.Build, mod: *std.Build.Module) void {
-    const modules = packageModules(b, false);
+fn addAgentCorePackages(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) void {
+    const modules = packageModules(b, evaluation_shadow);
     for (modules, lower_packages) |dependency, name| {
         if (std.mem.eql(u8, name, "teamwork") or
             std.mem.eql(u8, name, "lsp") or
@@ -200,6 +200,28 @@ fn addAppInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool
     const internal = addInternal(b, mod, evaluation_shadow);
     addHlWithProjectHarnessActuation(b, internal, evaluation_shadow);
     mod.addImport("metacodes-runner", runnerModule(b, mod, internal));
+    const cli_agentcore = cliAgentCore(b, mod.resolved_target.?, evaluation_shadow);
+    mod.addImport("agentcore-sdk", cli_agentcore.sdk);
+    mod.addImport("agentcore-abi", cli_agentcore.abi);
+}
+
+const CliAgentCore = struct { sdk: *std.Build.Module, abi: *std.Build.Module };
+var g_cli_agentcore: [2]?CliAgentCore = .{ null, null };
+
+/// The ABI SDK and, until the CLI links a kernel release bundle, the ABI
+/// module over the same package modules as `metacodes-internal`.
+fn cliAgentCore(b: *std.Build, target: std.Build.ResolvedTarget, evaluation_shadow: bool) CliAgentCore {
+    const slot = &g_cli_agentcore[@intFromBool(evaluation_shadow)];
+    if (slot.*) |modules| return modules;
+    const types_mod = b.createModule(.{ .root_source_file = b.path("sdk/zig/types.zig") });
+    const protocol_mod = b.createModule(.{ .root_source_file = b.path("sdk/zig/protocol.zig") });
+    const sdk = b.createModule(.{ .root_source_file = b.path("sdk/zig/root.zig") });
+    sdk.addImport("metask_agentcore_types", types_mod);
+    sdk.addImport("metask_agentcore_protocol", protocol_mod);
+    const abi = b.createModule(.{ .root_source_file = b.path("packages/agentcore/abi_v1.zig"), .target = target, .link_libc = true });
+    wireAgentCoreAbiModule(b, abi, target, types_mod, protocol_mod, evaluation_shadow);
+    slot.* = .{ .sdk = sdk, .abi = abi };
+    return slot.*.?;
 }
 
 fn runnerModule(b: *std.Build, mod: *std.Build.Module, internal: *std.Build.Module) *std.Build.Module {
@@ -946,17 +968,28 @@ pub fn createAgentCoreAbiModule(b: *std.Build, options: AgentCoreAbiModuleOption
         .strip = options.strip,
         .link_libc = true,
     });
-    addHl(b, mod);
-    addAgentCorePackages(b, mod);
-    mod.addImport("metask_agentcore_types", options.types_mod);
-    mod.addImport("metask_agentcore_protocol", options.protocol_mod);
-    if (options.target.result.os.tag == .windows)
-        mod.linkSystemLibrary("advapi32", .{ .use_pkg_config = .no });
-    if (options.target.result.os.tag == .windows and options.target.result.abi == .msvc)
-        mod.addCSourceFile(.{ .file = b.path("packages/agentcore/windows_msvc_crt_shims.c"), .flags = &.{"-std=c11"} });
-    if (options.target.result.os.tag == .windows and options.target.result.abi == .gnu)
-        mod.addCSourceFile(.{ .file = b.path("packages/agentcore/windows_gnu_crt_shims.c"), .flags = &.{"-std=c11"} });
+    wireAgentCoreAbiModule(b, mod, options.target, options.types_mod, options.protocol_mod, false);
     return mod;
+}
+
+fn wireAgentCoreAbiModule(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    types_mod: *std.Build.Module,
+    protocol_mod: *std.Build.Module,
+    evaluation_shadow: bool,
+) void {
+    addHlWithProjectHarnessActuation(b, mod, evaluation_shadow);
+    addAgentCorePackages(b, mod, evaluation_shadow);
+    mod.addImport("metask_agentcore_types", types_mod);
+    mod.addImport("metask_agentcore_protocol", protocol_mod);
+    if (target.result.os.tag == .windows)
+        mod.linkSystemLibrary("advapi32", .{ .use_pkg_config = .no });
+    if (target.result.os.tag == .windows and target.result.abi == .msvc)
+        mod.addCSourceFile(.{ .file = b.path("packages/agentcore/windows_msvc_crt_shims.c"), .flags = &.{"-std=c11"} });
+    if (target.result.os.tag == .windows and target.result.abi == .gnu)
+        mod.addCSourceFile(.{ .file = b.path("packages/agentcore/windows_gnu_crt_shims.c"), .flags = &.{"-std=c11"} });
 }
 
 /// src/lib.zig, the whole metacodes-core graph. Its suite compiles every
@@ -1799,7 +1832,6 @@ pub fn build(b: *std.Build) void {
     });
     const agentcore_manifest_types_mod = agentcore_outputs.agentcore_manifest_types_mod;
     const agentcore_abi_test_mod = agentcore_outputs.agentcore_abi_test_mod;
-    const agentcore_sdk_mod = agentcore_outputs.agentcore_sdk_mod;
     const agentcore_package_test_step = agentcore_outputs.agentcore_package_test_step;
     const agentcore_shared_lib = agentcore_outputs.agentcore_shared_lib;
     const install_agentcore_header = agentcore_outputs.install_agentcore_header;
@@ -2453,7 +2485,7 @@ pub fn build(b: *std.Build) void {
     contract_mod.addImport("test_core", test_core_mod);
     contract_mod.addImport("agentcore_h", agentcore_h.createModule());
     contract_mod.addImport("agentcore_binary", b.createModule(.{ .root_source_file = b.path("scripts/agentcore_binary.zig") }));
-    contract_mod.addImport("agentcore-sdk", agentcore_sdk_mod);
+    contract_mod.addImport("agentcore-sdk", test_cc_mod.import_table.get("agentcore-sdk").?);
     addPlatform(b, contract_mod);
     const contract_test = addRecordedTest(b, .{
         .name = "contract",
@@ -3105,6 +3137,9 @@ fn addLayerCheck(b: *std.Build, gate_static_step: *std.Build.Step, units_test_st
     }
     if (b.option(bool, "layer-allow-cli-internal-growth", "layer:check: let apps/cli/src use metacodes-internal more often than the base (the PR's cli-internal-growth label)") orelse false) {
         layer_run.addArg("--allow-cli-internal-growth");
+    }
+    if (b.option(bool, "layer-allow-widening", "layer:check: let allowed_dependencies widen against the base (the PR's layer-widening label)") orelse false) {
+        layer_run.addArg("--allow-widening");
     }
     if (b.option([]const u8, "layer-summary", "layer:check: Markdown file to append the apps/cli/src count of metacodes-internal uses to")) |summary| {
         layer_run.addArgs(&.{ "--summary", summary });
