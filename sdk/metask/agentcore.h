@@ -1077,6 +1077,13 @@ typedef uint32_t (*metask_agentcore_runtime_create_fn_v1)(
     metask_agentcore_runtime **, metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_runtime_destroy_fn_v1)(
     metask_agentcore_runtime *, metask_agentcore_owned_bytes_v1 *);
+/* Revision 30: the library's process-wide child-process serial lock. A Host
+ * that creates child processes itself holds it from creating the pipes or
+ * inheritable handles a child receives until it has closed its copies of the
+ * child's ends, so neither side forks while the other's ends can leak. Any
+ * thread; never held across a call into the library. */
+typedef void (*metask_agentcore_lock_process_spawn_fn_v1)(void);
+typedef void (*metask_agentcore_unlock_process_spawn_fn_v1)(void);
 typedef uint32_t (*metask_agentcore_runtime_query_skill_catalog_fn_v1)(
     metask_agentcore_runtime *, const metask_agentcore_skill_catalog_query_v1 *,
     metask_agentcore_skill_catalog **, metask_agentcore_owned_bytes_v1 *,
@@ -1214,6 +1221,8 @@ typedef struct metask_agentcore_runtime_api_v1 {
     uint32_t reserved0;
     metask_agentcore_runtime_create_fn_v1 create;
     metask_agentcore_runtime_destroy_fn_v1 destroy;
+    metask_agentcore_lock_process_spawn_fn_v1 lock_process_spawn;
+    metask_agentcore_unlock_process_spawn_fn_v1 unlock_process_spawn;
 } metask_agentcore_runtime_api_v1;
 
 typedef struct metask_agentcore_session_api_v1 {
@@ -1328,6 +1337,8 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->runtime->reserved0 == 0 &&
            api->runtime->create != (metask_agentcore_runtime_create_fn_v1)0 &&
            api->runtime->destroy != (metask_agentcore_runtime_destroy_fn_v1)0 &&
+           api->runtime->lock_process_spawn != (metask_agentcore_lock_process_spawn_fn_v1)0 &&
+           api->runtime->unlock_process_spawn != (metask_agentcore_unlock_process_spawn_fn_v1)0 &&
            api->session != (const metask_agentcore_session_api_v1 *)0 &&
            ((uintptr_t)api->session % sizeof(void *)) == 0 &&
            api->session->struct_size == sizeof(*api->session) &&
@@ -1504,7 +1515,7 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_source_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_export_config_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_export_result_v1, 96);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_restore_config_v1, 64);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_api_v1, 24);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_api_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 88);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_api_v1, 32);

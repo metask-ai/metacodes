@@ -148,6 +148,14 @@ impl RuntimeApi {
     pub fn destroy(self) -> raw::metask_agentcore_runtime_destroy_fn_v1 {
         self.table().destroy
     }
+
+    pub fn lock_process_spawn(self) -> raw::metask_agentcore_lock_process_spawn_fn_v1 {
+        self.table().lock_process_spawn
+    }
+
+    pub fn unlock_process_spawn(self) -> raw::metask_agentcore_unlock_process_spawn_fn_v1 {
+        self.table().unlock_process_spawn
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -364,6 +372,8 @@ unsafe fn validate_runtime_api(ptr: *const raw::metask_agentcore_runtime_api_v1)
         && table.reserved0 == 0
         && table.create.is_some()
         && table.destroy.is_some()
+        && table.lock_process_spawn.is_some()
+        && table.unlock_process_spawn.is_some()
 }
 
 unsafe fn validate_session_api(ptr: *const raw::metask_agentcore_session_api_v1) -> bool {
@@ -820,7 +830,7 @@ mod tests {
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_APPLIED, 1);
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_SUPERSEDED, 2);
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_REJECTED, 3);
-        assert_eq!(size_of::<raw::metask_agentcore_runtime_api_v1>(), 24);
+        assert_eq!(size_of::<raw::metask_agentcore_runtime_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_session_api_v1>(), 56);
         assert_eq!(
             size_of::<raw::metask_agentcore_session_control_api_v1>(),

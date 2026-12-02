@@ -12,6 +12,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Bench tests cover the shipped WorkBuddy trace auditor and overlay.**
+  Kernel schema checks cover both auditor copies, and feature-flag alignment
+  runs on the kernel side so bench tests no longer read kernel source files.
+  The repository boundary guard also rejects those path literals in bench.
+
 - **AgentCore ABI revision 30: a Host sets the library's process settings.**
   `RuntimeConfigV1.settings` carries the log level, module filter, log file
   and stderr policy, the state root, model prices, the install layout and the
@@ -45,6 +50,11 @@ status, compatibility boundaries, and entry points are defined by
   reminder the streaming CLI sends, so a Host that shows commentary hears from
   the model during long multi-step work instead of only at the final answer.
   The Zig, Rust, Python and Node bindings speak revision 30.
+  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`.
+  The Runtime table adds `lock_process_spawn` and `unlock_process_spawn`, the
+  library's child-process serial lock, so a Host that creates its own child
+  processes never leaks a pipe into one of the library's children or the
+  other way round ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 
 ### Fixed
 
