@@ -220,6 +220,54 @@ fn parseLogSpec(spec: []const u8) !void {
     g_module_filters = Static.backing[0..n];
 }
 
+pub const ModuleFiltersError = error{ InvalidLogModules, OutOfMemory };
+
+pub fn parseModuleFilters(gpa: std.mem.Allocator, spec: []const u8) ModuleFiltersError![]const ModuleFilter {
+    if (spec.len == 0) return &.{};
+    var filters: std.ArrayList(ModuleFilter) = .empty;
+    errdefer {
+        for (filters.items) |filter| gpa.free(filter.name);
+        filters.deinit(gpa);
+    }
+    var it = std.mem.splitScalar(u8, spec, ',');
+    while (it.next()) |entry| {
+        const colon = std.mem.indexOfScalar(u8, entry, ':') orelse return error.InvalidLogModules;
+        const name = entry[0..colon];
+        if (name.len == 0 or std.mem.eql(u8, name, "*")) return error.InvalidLogModules;
+        const level = levelFromName(entry[colon + 1 ..]) orelse return error.InvalidLogModules;
+        const owned = try gpa.dupe(u8, name);
+        filters.append(gpa, .{ .name = owned, .level = level }) catch {
+            gpa.free(owned);
+            return error.OutOfMemory;
+        };
+    }
+    return filters.toOwnedSlice(gpa);
+}
+
+pub const Configuration = struct {
+    levels: ?struct { default: Level, modules: []const ModuleFilter } = null,
+    file_fd: ?pfs.Fd = null,
+    stderr_enabled: bool = true,
+};
+
+pub fn configure(configuration: Configuration) void {
+    initFromEnv();
+    lock();
+    defer unlock();
+    if (configuration.levels) |levels| {
+        g_default_level = levels.default;
+        g_module_filters = levels.modules;
+    }
+    if (configuration.file_fd) |fd| g_log_file_fd = fd;
+    g_stderr_enabled = configuration.stderr_enabled;
+}
+
+pub fn stderrEnabled() bool {
+    lock();
+    defer unlock();
+    return g_stderr_enabled;
+}
+
 fn effectiveLevel(module: []const u8) Level {
     for (g_module_filters) |f| {
         if (std.mem.eql(u8, f.name, module)) return f.level;

@@ -8,6 +8,7 @@ METACODES_PY_SDK_REQUIRE_LIB=1, which CI sets so a missing library fails.
 from __future__ import annotations
 
 import copy
+import ctypes
 import os
 import shutil
 import subprocess
@@ -65,6 +66,20 @@ class PythonSdkTest(unittest.TestCase):
         library = _native.load()
         self.assertEqual(library.api.abi_revision, metacodes.ABI_REVISION)
         self.assertEqual(library.api.struct_size, 80)
+
+    def test_revision_30_layouts_and_permission_mode_names(self) -> None:
+        self.assertEqual(ctypes.sizeof(_native.RuntimeConfig), 96)
+        self.assertEqual(_native.RuntimeConfig.settings.offset, 80)
+        self.assertEqual(ctypes.sizeof(_native.RuntimeSettings), 120)
+        self.assertEqual(_native.RuntimeSettings.signal_policy_code.offset, 80)
+        self.assertEqual(ctypes.sizeof(_native.ModelPrice), 72)
+        self.assertEqual(_native.PREVIEW_ALL, 0x1F)
+        self.assertEqual(metacodes.permission_mode_code("accept-edits"), 2)
+        self.assertEqual(metacodes.permission_mode_code("bypass"), 5)
+        self.assertEqual(metacodes.permission_mode_code("prompt"), 1)
+        self.assertIsNone(metacodes.permission_mode_code("plan"))
+        for code, name in _native.PERMISSION_MODE_NAMES.items():
+            self.assertEqual(metacodes.permission_mode_code(name), code)
 
     def test_text_run_returns_final_answer_and_usage(self) -> None:
         events = []

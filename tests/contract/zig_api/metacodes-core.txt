@@ -6066,6 +6066,7 @@ metacodes-core.context_caps.lookup: fn lookup(endpoint: []const u8, model: []con
 metacodes-core.context_caps.learnInputCap: fn learnInputCap(endpoint: []const u8, model: []const u8, cap: u64, source: Source) LearnOutcome
 metacodes-core.context_caps.noteAccepted: fn noteAccepted(endpoint: []const u8, model: []const u8, prompt_tokens: u64) AcceptOutcome
 metacodes-core.context_caps.configureStateRoot: fn configureStateRoot(root: []const u8) void
+metacodes-core.context_caps.configuredStateRoot: fn configuredStateRoot(buf: []u8) []const u8
 metacodes-core.context_caps.resetForTest: fn resetForTest() void
 metacodes-core.context_caps.setPersistPathForTest: fn setPersistPathForTest(path: ?[]const u8) void
 metacodes-core.kg_task_projection: file
@@ -10116,6 +10117,13 @@ metacodes-core.permission.ConfirmGate: struct
 metacodes-core.permission.ConfirmGate.ctx: *anyopaque
 metacodes-core.permission.ConfirmGate.requiresFn: *const fn (ctx: *anyopaque, tool_use_id: []const u8, tool_name: []const u8) bool
 metacodes-core.permission.ConfirmGate.requires: fn requires(self: ConfirmGate, tool_use_id: []const u8, tool_name: []const u8) bool
+metacodes-core.permission_mode: file
+metacodes-core.permission_mode.Mode = metacodes-core.types.PermissionMode
+metacodes-core.permission_mode.parseStrict: fn parseStrict(s: []const u8) ?Mode
+metacodes-core.permission_mode.parseName: fn parseName(s: []const u8) ?Mode
+metacodes-core.permission_mode.disabledReason: fn disabledReason(m: Mode) []const u8
+metacodes-core.permission_mode.parse: fn parse(s: []const u8) Mode
+metacodes-core.permission_mode.canonical: fn canonical(m: Mode) Mode
 metacodes-core.permission_decision: file
 metacodes-core.permission_decision.Decision = metacodes-core.permission.PermissionResult
 metacodes-core.permission_decision.ImportedSource = metacodes-core.permission.ImportedPermissionSource
@@ -13220,6 +13228,14 @@ metacodes-core.util_log.TestState.request_id_sequence: u32
 metacodes-core.util_log.snapshotForTest: fn snapshotForTest() TestState
 metacodes-core.util_log.setLogFileFdForTest: fn setLogFileFdForTest(fd: pfs.Fd) TestState
 metacodes-core.util_log.restoreForTest: fn restoreForTest(previous: TestState) void
+metacodes-core.util_log.ModuleFiltersError: const = error{ InvalidLogModules, OutOfMemory }
+metacodes-core.util_log.parseModuleFilters: fn parseModuleFilters(gpa: std.mem.Allocator, spec: []const u8) ModuleFiltersError![]const ModuleFilter
+metacodes-core.util_log.Configuration: struct
+metacodes-core.util_log.Configuration.levels: ?struct { default: Level, modules: []const ModuleFilter } = null
+metacodes-core.util_log.Configuration.file_fd: ?pfs.Fd = null
+metacodes-core.util_log.Configuration.stderr_enabled: bool = true
+metacodes-core.util_log.configure: fn configure(configuration: Configuration) void
+metacodes-core.util_log.stderrEnabled: fn stderrEnabled() bool
 metacodes-core.util_log.setStderrEnabled: fn setStderrEnabled(enabled: bool) void
 metacodes-core.util_log.debug: fn debug(module: []const u8, comptime fmt: []const u8, args: anytype) void
 metacodes-core.util_log.info: fn info(module: []const u8, comptime fmt: []const u8, args: anytype) void
@@ -13262,6 +13278,30 @@ metacodes-core.util_json.topLevelObjectField: fn topLevelObjectField(data: []con
 metacodes-core.util_json.topLevelStringField: fn topLevelStringField(data: []const u8, key: []const u8) ?[]const u8
 metacodes-core.util_json.topLevelBoolField: fn topLevelBoolField(data: []const u8, key: []const u8) ?bool
 metacodes-core.util_json.topLevelStringOrNumberField: fn topLevelStringOrNumberField(data: []const u8, key: []const u8) ?[]const u8
+metacodes-core.util_pricing: file
+metacodes-core.util_pricing.Rates: struct
+metacodes-core.util_pricing.Rates.input_per_mtok: f64
+metacodes-core.util_pricing.Rates.output_per_mtok: f64
+metacodes-core.util_pricing.Rates.cache_read_per_mtok: f64
+metacodes-core.util_pricing.Rates.cache_write_per_mtok: f64
+metacodes-core.util_pricing.DEFAULT_RATES: const Rates = .{ .input_per_mtok = 3.0, .output_per_mtok = 15.0, .cache_read_per_mtok = 0.30, .cache_write_per_mtok = 3.75, }
+metacodes-core.util_pricing.GLM_52_GUARDRAIL_RATES: const Rates = .{ .input_per_mtok = 3.0, .output_per_mtok = 15.0, .cache_read_per_mtok = 0.30, .cache_write_per_mtok = 3.75, }
+metacodes-core.util_pricing.GLM_52_GUARDRAIL_PROVENANCE: const = "metacodes_glm-5.2_conservative_sonnet4_usd_guardrail_2026-08-07_not_provider_bill"
+metacodes-core.util_pricing.rateFor: fn rateFor(model: []const u8) Rates
+metacodes-core.util_pricing.provenanceFor: fn provenanceFor(model: []const u8) []const u8
+metacodes-core.util_pricing.ModelPrice: struct
+metacodes-core.util_pricing.ModelPrice.model: []const u8
+metacodes-core.util_pricing.ModelPrice.rates: Rates
+metacodes-core.util_pricing.CONFIGURED_PROVENANCE: const = "user_config_model_prices"
+metacodes-core.util_pricing.installConfigured: fn installConfigured(prices: []const ModelPrice) void
+metacodes-core.util_pricing.installedConfigured: fn installedConfigured() []const ModelPrice
+metacodes-core.util_pricing.effectiveRates: fn effectiveRates(model: []const u8) Rates
+metacodes-core.util_pricing.effectiveProvenance: fn effectiveProvenance(model: []const u8) []const u8
+metacodes-core.util_pricing.ParseError: const = error{ InvalidModelPrices, OutOfMemory }
+metacodes-core.util_pricing.parseConfigured: fn parseConfigured(allocator: std.mem.Allocator, config_json: []const u8) ParseError!?[]ModelPrice
+metacodes-core.util_pricing.freeConfigured: fn freeConfigured(allocator: std.mem.Allocator, prices: []const ModelPrice) void
+metacodes-core.util_pricing.loadConfiguredFromHome: fn loadConfiguredFromHome(allocator: std.mem.Allocator, state_root: []const u8) ParseError!?[]ModelPrice
+metacodes-core.util_pricing.computeCost: fn computeCost(rates: Rates, input_tokens: u64, output_tokens: u64, cache_read: u64, cache_write: u64) f64
 metacodes-core.util_toolchain: file
 metacodes-core.util_toolchain.KernelName: enum
 metacodes-core.util_toolchain.KernelName.formal
@@ -13270,6 +13310,8 @@ metacodes-core.util_toolchain.Layout: enum
 metacodes-core.util_toolchain.Layout.development
 metacodes-core.util_toolchain.Layout.release
 metacodes-core.util_toolchain.setLayout: fn setLayout(layout: Layout) void
+metacodes-core.util_toolchain.adoptLayout: fn adoptLayout(layout: Layout) error{AlreadyResolved}!void
+metacodes-core.util_toolchain.resetLayoutForTest: fn resetLayoutForTest() void
 metacodes-core.util_toolchain.currentLayout: fn currentLayout() Layout
 metacodes-core.util_toolchain.test_ripgrep_override: var if (builtin.is_test) ?bool else void = if (builtin.is_test) null else {}
 metacodes-core.util_toolchain.test_ripgrep_path_override: var if (builtin.is_test) ?[:0]const u8 else void = if (builtin.is_test) null else {}
@@ -13310,5 +13352,7 @@ metacodes-core.util_state_root.Inputs.home: ?[]const u8 = null
 metacodes-core.util_state_root.resolveFrom: fn resolveFrom(inputs: Inputs, buf: []u8) Error!Resolved
 metacodes-core.util_state_root.prefixOf: fn prefixOf(exe_path: []const u8) ?[]const u8
 metacodes-core.util_state_root.setFlagOverride: fn setFlagOverride(dir: []const u8) Error!void
+metacodes-core.util_state_root.adoptFlagOverride: fn adoptFlagOverride(dir: []const u8) (Error || error{AlreadyResolved})!void
+metacodes-core.util_state_root.resetForTest: fn resetForTest() void
 metacodes-core.util_state_root.resolve: fn resolve() Error!Resolved
 metacodes-core.util_state_root.legacyDefault: fn legacyDefault(allocator: std.mem.Allocator, home: []const u8) error{OutOfMemory}![]u8

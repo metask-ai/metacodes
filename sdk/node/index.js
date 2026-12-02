@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const ABI_REVISION = 29;
+const ABI_REVISION = 30;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
@@ -21,6 +21,19 @@ const MAX_TURNS = 1000;
 const MAX_STREAM_RETRY_BUDGET = 8;
 const PROVIDERS = { anthropic: 1, openai: 2, gemini: 3 };
 const PERMISSION_MODES = { default: 1, accept_edits: 2, auto: 3, dont_ask: 4, full_access: 5 };
+const PERMISSION_MODE_NAMES = { 1: 'default', 2: 'acceptEdits', 3: 'auto', 4: 'dontAsk', 5: 'bypassPermissions' };
+const PERMISSION_MODE_SPELLINGS = {
+  default: 1, acceptEdits: 2, auto: 3, dontAsk: 4, bypassPermissions: 5,
+  accept_edits: 2, dont_ask: 4, bypass_permissions: 5, prompt: 1, bypass: 5,
+};
+
+function permissionModeCode(name) {
+  if (typeof name !== 'string' || name.length > 32) return null;
+  const exact = Object.hasOwn(PERMISSION_MODE_SPELLINGS, name) ? PERMISSION_MODE_SPELLINGS[name] : null;
+  if (exact !== null) return exact;
+  const snake = name.replaceAll('-', '_');
+  return Object.hasOwn(PERMISSION_MODE_SPELLINGS, snake) ? PERMISSION_MODE_SPELLINGS[snake] : null;
+}
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
 const OPENAI_PROTOCOL_RESPONSES = 1;
 const STOP_REASONS = {
@@ -543,5 +556,7 @@ module.exports = {
   Session,
   UiRequest,
   candidateLibraryPaths,
+  PERMISSION_MODE_NAMES,
+  permissionModeCode,
   tool,
 };

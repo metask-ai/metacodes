@@ -21,7 +21,7 @@ fn readGoal(
 }
 
 comptime {
-    if (wire.ABI_REVISION != 29 or
+    if (wire.ABI_REVISION != 30 or
         wire.MAX_STREAM_RETRY_BUDGET_V1 != 8 or
         wire.MAX_CREDENTIAL_BYTES_V1 != 16 * 1024 or
         wire.MAX_SUBMITTED_INPUTS_V1 != 64 or
@@ -668,12 +668,33 @@ pub fn main(init: std.process.Init) !void {
     };
     plugin_config.host_stream_tools = @ptrCast(&host_stream);
     plugin_config.host_stream_tool_count = 1;
+    const state_dir = try std.fs.path.join(a, &.{ workspace, "state" });
+    try std.Io.Dir.cwd().createDirPath(init.io, state_dir);
+    const log_path = try std.fs.path.join(a, &.{ workspace, "agentcore.log" });
+    var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+    settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+    settings.log_level_code = wire.LOG_LEVEL_INFO;
+    settings.log_file = sdk.bytesView(log_path);
+    settings.log_stderr_code = wire.LOG_STDERR_SUPPRESSED;
+    settings.state_dir = sdk.bytesView(state_dir);
+    settings.signal_policy_code = wire.SIGNAL_POLICY_SIGPIPE_IGNORED;
+    runtime_config.settings = &settings;
     try expectStatus(.ok, api.runtime().create()(
         &runtime_config,
         &plugin_config,
         &runtime,
         &diagnostic,
     ), diagnostic);
+    const library_log = try std.Io.Dir.cwd().readFileAlloc(init.io, log_path, a, .limited(1024 * 1024));
+    if (std.mem.indexOf(u8, library_log, "runtime settings applied") == null) return error.RuntimeSettingsNotApplied;
+    var changed_settings = settings;
+    changed_settings.log_level_code = wire.LOG_LEVEL_WARN;
+    var changed_config = runtime_config;
+    changed_config.settings = &changed_settings;
+    var refused_runtime: ?*wire.RuntimeHandle = null;
+    try expectStatus(.invalid_argument, api.runtime().create()(&changed_config, null, &refused_runtime, &diagnostic), diagnostic);
+    if (refused_runtime != null) return error.UnexpectedRuntime;
+    api.bufferRelease()(&diagnostic);
     defer if (runtime) |handle| {
         _ = api.runtime().destroy()(handle, &diagnostic);
     };
@@ -1249,7 +1270,7 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus(.ok, api.runtime().destroy()(runtime, &diagnostic), diagnostic);
     runtime = null;
 
-    std.debug.print("AgentCore source-free consumer: Revision 28 Agent Runtime, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
+    std.debug.print("AgentCore source-free consumer: Revision 30 Agent Runtime, runtime settings, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
 }
 
 /// Revision 25 (#336): one Session's provider credential, rotated twice

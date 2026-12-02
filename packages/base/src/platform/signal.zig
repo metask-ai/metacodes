@@ -30,6 +30,14 @@ pub fn ignoreBrokenPipe() void {
     setBrokenPipe(.{ .handler = std.posix.SIG.IGN });
 }
 
+pub fn keepsBrokenPipeIgnored() bool {
+    return g_keep_broken_pipe_ignored.load(.acquire);
+}
+
+pub fn forgetBrokenPipeForTest() void {
+    g_keep_broken_pipe_ignored.store(false, .release);
+}
+
 /// 子进程侧(fork 之后、execve 之前):把 SIGPIPE 恢复为默认。exec 会把**捕获**的信号复位为
 /// 默认,但**被忽略**的信号原样继承——父进程恒忽略 SIGPIPE,不复位的话子进程(以及它管道里的
 /// `yes`/`cat`)写已关闭管道时不会被 SIGPIPE 正常结束,而是拿 EPIPE 报错。只调 sigaction

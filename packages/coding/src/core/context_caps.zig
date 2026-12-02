@@ -200,6 +200,14 @@ pub fn configureStateRoot(root: []const u8) void {
     loaded = false;
 }
 
+pub fn configuredStateRoot(buf: []u8) []const u8 {
+    lock();
+    defer unlock();
+    const len = @min(state_root_len, buf.len);
+    @memcpy(buf[0..len], state_root_buf[0..len]);
+    return buf[0..len];
+}
+
 /// Test hook: empty the registry and disable persistence until
 /// `setPersistPathForTest` opts back in. Restores the same state on exit.
 pub fn resetForTest() void {

@@ -1,7 +1,7 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 29:
+C ABI v1 revision 30:
 
 - `metask/agentcore.h` — normative C11/C++17 layout declarations;
 - `zig/` — typed Zig consumer bindings;
@@ -20,8 +20,17 @@ C ABI v1 revision 29:
 
 Do not copy individual files into a release. Consume the complete generated bundle
 and validate its manifest, hashes, target, ABI version, exact 80-byte root, all
-seven mandatory typed tables, function slots, and reserved fields. Revision 29 is
+seven mandatory typed tables, function slots, and reserved fields. Revision 30 is
 the Agent Runtime surface; it does not expose an independent Completion client.
+`RuntimeConfigV1.settings` (Revision 30) hands the library the process settings
+a Host resolves at startup: log level, module filter, log file and whether the
+library may write its log to stderr, the state root, the model price table, the
+install layout and the SIGPIPE policy. They are process-wide: the first create
+that passes them applies them, and a later create may only repeat them.
+`RuntimeConfigV1.preview` is one `PREVIEW_*` bit per preview feature. The header
+names the spellings of each permission mode, and every SDK parses them the same
+way (Zig `PermissionMode.parseName`, Python `permission_mode_code`, Node
+`permissionModeCode`, Rust `permission_mode_code`).
 `SessionCreateConfigV1.prompt_profile` edits the named system-prompt sections
 (replace the identity, add Host sections; governance sections stay locked) and
 is frozen into the Session and its checkpoints; `session_control->set_prompt_profile`

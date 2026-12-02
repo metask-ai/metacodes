@@ -10,6 +10,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Changed
+
+- **AgentCore ABI revision 30: a Host sets the library's process settings.**
+  `RuntimeConfigV1.settings` carries the log level, module filter, log file
+  and stderr policy, the state root, model prices, the install layout and the
+  SIGPIPE policy into the library's own process state, and
+  `RuntimeConfigV1.preview` becomes one bit per preview feature. Hosts that
+  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+
 ### Fixed
 
 - **An image from an earlier Run no longer blocks a text-only model.** After

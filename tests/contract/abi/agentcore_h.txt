@@ -1,4 +1,4 @@
-agentcore.h sha256 814a8b99ab617a9f5401b578ee9172241b003c28eb682b60ee1660999240cb6c
+agentcore.h sha256 7fdf99fb3137885b82bfa00c0c382356766aa1a8890d05c6e85bd6924b1fb719
 
 opaque metask_agentcore_runtime
 
@@ -158,6 +158,30 @@ struct metask_agentcore_mcp_catalog_limits_v1 size 64 align 8
     24   8 max_issues: u64
     32  32 reserved: [4]u64
 
+struct metask_agentcore_model_price_v1 size 72 align 8
+     0   4 struct_size: u32
+     4   4 reserved0: u32
+     8  16 model: metask_agentcore_bytes_view_v1
+    24   8 input_per_mtok: f64
+    32   8 output_per_mtok: f64
+    40   8 cache_read_per_mtok: f64
+    48   8 cache_write_per_mtok: f64
+    56  16 reserved: [2]u64
+
+struct metask_agentcore_runtime_settings_v1 size 120 align 8
+     0   4 struct_size: u32
+     4   4 log_level_code: u32
+     8  16 log_modules: metask_agentcore_bytes_view_v1
+    24  16 log_file: metask_agentcore_bytes_view_v1
+    40  16 state_dir: metask_agentcore_bytes_view_v1
+    56   8 model_prices: [*c]const metask_agentcore_model_price_v1
+    64   8 model_price_count: u64
+    72   4 log_stderr_code: u32
+    76   4 install_layout_code: u32
+    80   4 signal_policy_code: u32
+    84   4 reserved0: u32
+    88  32 reserved: [4]u64
+
 struct metask_agentcore_runtime_config_v1 size 96 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
@@ -170,7 +194,8 @@ struct metask_agentcore_runtime_config_v1 size 96 align 8
     56   8 mcp_catalog_limits: [*c]const metask_agentcore_mcp_catalog_limits_v1
     64   8 enable_teams: u64
     72   8 preview: u64
-    80  16 reserved: [2]u64
+    80   8 settings: [*c]const metask_agentcore_runtime_settings_v1
+    88   8 reserved: [1]u64
 
 struct metask_agentcore_process_plugin_source_v1 size 48 align 8
      0   4 struct_size: u32
@@ -622,7 +647,7 @@ fn metask_agentcore_api_v1_discover: fn () [*c]const metask_agentcore_api_v1
 fn metask_agentcore_owned_bytes_v1_release: fn ([*c]const metask_agentcore_api_v1, [*c]metask_agentcore_owned_bytes_v1) void
 const METASK_AGENTCORE_H: *const [0]u8
 const METASK_AGENTCORE_ABI_V1 = 1
-const METASK_AGENTCORE_ABI_REVISION = 29
+const METASK_AGENTCORE_ABI_REVISION = 30
 const METASK_AGENTCORE_STATUS_OK = 0
 const METASK_AGENTCORE_STATUS_INVALID_ARGUMENT = 1
 const METASK_AGENTCORE_STATUS_OUT_OF_MEMORY = 2
@@ -666,6 +691,23 @@ const METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS = 2
 const METASK_AGENTCORE_PERMISSION_AUTO = 3
 const METASK_AGENTCORE_PERMISSION_DONT_ASK = 4
 const METASK_AGENTCORE_PERMISSION_FULL_ACCESS = 5
+const METASK_AGENTCORE_LOG_LEVEL_FROM_ENVIRONMENT = 0
+const METASK_AGENTCORE_LOG_LEVEL_DEBUG = 1
+const METASK_AGENTCORE_LOG_LEVEL_INFO = 2
+const METASK_AGENTCORE_LOG_LEVEL_WARN = 3
+const METASK_AGENTCORE_LOG_LEVEL_ERROR = 4
+const METASK_AGENTCORE_LOG_STDERR_ALLOWED = 0
+const METASK_AGENTCORE_LOG_STDERR_SUPPRESSED = 1
+const METASK_AGENTCORE_INSTALL_LAYOUT_DEVELOPMENT = 0
+const METASK_AGENTCORE_INSTALL_LAYOUT_RELEASE = 1
+const METASK_AGENTCORE_SIGNAL_POLICY_DEFAULT = 0
+const METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED = 1
+const METASK_AGENTCORE_PREVIEW_EXECUTE_CODE = 1
+const METASK_AGENTCORE_PREVIEW_TEAMWORK = 2
+const METASK_AGENTCORE_PREVIEW_COMMENT_GUARD = 4
+const METASK_AGENTCORE_PREVIEW_BACKGROUND_WATCHDOG = 8
+const METASK_AGENTCORE_PREVIEW_MONITOR_EVENTS = 16
+const METASK_AGENTCORE_PREVIEW_ALL = 31
 const METASK_AGENTCORE_SHELL_DISABLED = 1
 const METASK_AGENTCORE_SHELL_SANDBOXED = 2
 const METASK_AGENTCORE_SHELL_UNRESTRICTED = 3
@@ -702,6 +744,9 @@ const METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 = 16384
 const METASK_AGENTCORE_MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1 = 5000000
 const METASK_AGENTCORE_MAX_MODEL_CAPABILITIES_V1 = 256
 const METASK_AGENTCORE_MAX_MODEL_CAPABILITY_MODEL_BYTES_V1 = 256
+const METASK_AGENTCORE_MAX_MODEL_PRICES_V1 = 256
+const METASK_AGENTCORE_MAX_MODEL_PRICE_MODEL_BYTES_V1 = 256
+const METASK_AGENTCORE_MAX_LOG_MODULES_BYTES_V1 = 4096
 const METASK_AGENTCORE_MAX_SKILL_CATALOG_SKILLS_V1 = 1024
 const METASK_AGENTCORE_MAX_SKILL_CATALOG_DESCRIPTOR_BYTES_V1 = 4194304
 const METASK_AGENTCORE_MAX_SKILL_FILE_CONTENT_BYTES_V1 = 16777216

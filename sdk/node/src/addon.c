@@ -440,7 +440,7 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     config.builtin_tool_count = builtin.count;
     config.host_tools = host_tools;
     config.host_tool_count = host_count;
-    config.preview = preview ? 1 : 0;
+    config.preview = preview ? METASK_AGENTCORE_PREVIEW_ALL : 0;
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->runtime->create(&config, NULL, &runtime->handle, &diagnostic);
     free_list(&builtin);
