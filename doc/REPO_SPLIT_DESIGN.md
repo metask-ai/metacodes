@@ -96,7 +96,7 @@ grep -rlE '^(pub )?(threadlocal )?var ' packages/base/src | grep -v _test | sort
 | `util/state_root.zig` | `--state-dir` 覆盖和解析缓存 | `main.zig` 解析 `--state-dir` 后调 `setFlagOverride` | **是。** ABI 的 Session 配置现在只有 `workspace_root` 和 `workspace_home`，没有状态目录；不传的话内核按环境变量自己解析，`--state-dir` 对内核无效 |
 | `util/pricing.zig` | 用户配置的模型价格表 | App 启动时 `installConfigured` | **是**，或者由内核在创建 Runtime 时自己读状态目录里的 `config.json`（拿到状态目录后即可） |
 | `util/toolchain.zig` | 安装布局（开发/发布）、ripgrep 和形式化内核可执行文件的路径缓存 | `main.zig` 调 `setLayout` | **是**，至少要传布局；路径缓存是各自进程内的惰性缓存，不需要传 |
-| `platform/signal.zig` | “SIGPIPE 恒忽略”的声明 | CLI 启动时 `ignoreBrokenPipe` | **否。** 文件注释已写明：库被嵌入时信号策略归宿主。TUI 在自己那份里设置，内核那份保持 std 行为即可 |
+| `platform/signal.zig` | “SIGPIPE 恒忽略”的声明 | CLI 启动时 `ignoreBrokenPipe` | **是。** 内核自己也创建 `std.Io.Threaded`（如 `packages/ai/src/api/provider_factory.zig` 经 `platform.signal.threadedIo`），std 的 init 会把进程级 SIGPIPE 换成处理器，只有本份的 `g_keep_broken_pipe_ignored` 为真时才立刻改回 SIG_IGN。TUI 只设置自己那份的话，内核一建 provider 的 I/O 就丢掉“恒忽略”，向已关闭 socket 的写会让其他线程阻塞中的网络调用返回 EINTR（`signal.zig` 里 `threadedIo` 的注释记录了这类回归）。宿主要经 ABI 声明信号策略，内核创建 I/O 时遵守它 |
 | `platform/process.zig` | Windows 的 spawn 串行锁、POSIX 的 fork 串行锁、管道命名计数、最近一次 spawn 失败（threadlocal）、一个测试开关 | 模块内部 | **否，但要处理。** 两份锁互不知道对方：TUI 和内核在不同线程同时 fork 时，一边打开的管道可能漏进另一边的子进程，读端等不到 EOF（锁的注释描述的正是这种挂死）。需要让 TUI 的子进程创建走内核那份的锁（ABI 暴露 `fork_serial_lock/unlock`，或 TUI 经 ABI 让内核代为 spawn），在 §8 列为单独任务 |
 | `platform/terminal.zig` | Windows 控制台代码页、按键解码、输入回放缓冲、退出时恢复终端的模式 | TUI | **否。** 只有 TUI 用终端 |
 | `platform/paths.zig` | Windows 上 home、temp、状态目录、codex home、launcher、git bash 的 UTF-8 缓存 | 首次读取时惰性填充 | **否。** 只是环境变量的缓存，两份读到的值相同 |
@@ -104,7 +104,7 @@ grep -rlE '^(pub )?(threadlocal )?var ' packages/base/src | grep -v _test | sort
 | `highlight/hl_adapter.zig` | 高亮规则表的互斥锁 | 模块内部 | **否。** 两份各管自己的规则表 |
 | `tools/test_tmp.zig` | 测试临时目录是否已建 | 测试 | **否。** 只在测试里用 |
 
-需要经 ABI 传给内核的是前四项：日志、状态目录、价格表、安装布局。它们可以放进一个“运行时配置”结构，在创建 Runtime 时传入（§6.9）。`platform/process.zig` 的锁需要单独设计。
+需要经 ABI 传给内核的是五项：日志、状态目录、价格表、安装布局和信号策略。它们可以放进一个“运行时配置”结构，在创建 Runtime 时传入（§6.6）。`platform/process.zig` 的锁需要单独设计。
 
 `packages/coding/src/core/context_caps.zig` 的 `configureStateRoot` 不在 `base` 里，但性质相同：CLI 启动时设置状态目录，内核侧的上下文上限从这里读。它也要经同一个运行时配置传入。
 
@@ -190,7 +190,7 @@ EOF
 |---|---:|---|---|
 | `core.edit_hl_cache.EditHlCache` | 4 | `repl/tui/tui_backend.zig`、`repl/tui/widget/tool_card.zig` | 编辑卡片的语法高亮缓存。现在由内核在 Edit 工具执行时填，TUI 渲染时读。高亮只服务显示，改为 TUI 收到编辑事件后用 `base` 的 `highlight` 自己算，内核不再持有这份缓存（`agent_loop.Options.edit_hl_cache` 随之删除） |
 | `api.catalog.effortLabel` | 1 | `repl/tui/render_region.zig` | 推理强度的显示文字。挪到 TUI；强度的取值从 §6.3 的模型列表接口拿 |
-| `teamwork.progress` | 4 | `repl/teamwork.zig`、`repl/tui/render_region.zig`、`repl/tui/widget/agent_tree.zig` | teamwork 进度面板的显示模型（`Board`、`Snapshot`）。挪到 TUI；进度数据从 §6.7 的团队接口拿 |
+| `teamwork.progress` | 4 | `repl/teamwork.zig`、`repl/tui/render_region.zig`、`repl/tui/widget/agent_tree.zig` | 只迁走显示用的 `Board` 缓存。`Snapshot` 和事件类型还被 `packages/teamwork/src/runtime.zig` 用来构造事件，并由 `command.zig` 编码成运行器的 `teamwork.snapshot` / `teamwork.event` 输出，留在内核。TUI 从 §6.7 的团队接口拿数据，构造自己的显示模型 |
 | `api.metask_oauth.replacedNote` | 1 | `repl/loop.zig` | 换登录后提示“原来的登录被替换”的一句文字。挪到 TUI；是否替换由 §6.1 的登录接口返回 |
 
 ### 5.5 第 5 类：其他
@@ -279,7 +279,7 @@ grep -c '^const void \*metask_agentcore_get_api' sdk/metask/agentcore.h         
 
 ### 6.6 运行时配置（7 条，23 处）
 
-- **建议扩展 `metask_agentcore_runtime_config_v1`**（或新增一个 `runtime_settings` 结构）：状态目录、日志（级别、模块过滤、日志文件、禁止写 stderr）、价格表、安装布局、遥测开关，即 §4.3 要传的全部设置；Session 配置补默认权限模式和 preview 特性集。TUI 不再构造内核的 `types.Config`，改为把命令行参数映射到这两个结构。权限模式的名字和解析规则写进头文件的枚举，TUI 用同一份取值（`permission.mode.parse` / `parseStrict` / `canonical`）。
+- **建议扩展 `metask_agentcore_runtime_config_v1`**（或新增一个 `runtime_settings` 结构）：状态目录、日志（级别、模块过滤、日志文件、禁止写 stderr）、价格表、安装布局、信号策略、遥测开关，即 §4.3 要传的全部设置；Session 配置补默认权限模式和 preview 特性集。TUI 不再构造内核的 `types.Config`，改为把命令行参数映射到这两个结构。权限模式的名字和解析规则写进头文件的枚举，TUI 用同一份取值（`permission.mode.parse` / `parseStrict` / `canonical`）。
 - **实现**：`packages/ai/src/types.zig`（`Config`）、`packages/guard/src/permission/mode.zig`、`packages/coding/src/core/context_caps.zig`，以及 §4.3 列出的 `base` 文件。
 - **TUI 调用点**：`main.zig`（22 处：`parseArgsInto`、`parseArgs`、`parsePermMode`、`main`、`interactiveRepl`、`webSurface` 等）、`session_service.zig`、`web/submission.zig`、`repl/loop.zig`、`repl/model_command.zig`、`repl/dialogs.zig`、`repl/tui/{ui_state,render_region,event}.zig`、`repl/tui/widget/status_bar.zig`、`daemon/serve_multi.zig`、`web/session.zig`。
 
@@ -385,7 +385,7 @@ grep -rl '@import("cc")' apps/cli/tests | wc -l                                 
 | 编号 | 任务 | 对应 | 依赖 | 规模 |
 |---|---|---|---|---|
 | 3.0 | 在 `layers.zon` 和门禁里把 `apps/cli/src` 对 `metacodes-internal` 的引用数设成只减不增（现在 1331） | — | 无 | S |
-| 3.1 | 运行时配置：扩展 Runtime 和 Session 配置，传入 §4.3 的设置；解决 `platform/process.zig` 两份 fork 锁的问题 | §4.3、§6.6 | 2.6 | M |
+| 3.1 | 运行时配置：扩展 Runtime 和 Session 配置，传入 §4.3 的设置（含宿主声明的信号策略，内核创建 I/O 时遵守）；解决 `platform/process.zig` 两份 fork 锁的问题 | §4.3、§6.6 | 2.6 | M |
 | 3.2 | TUI、web、daemon 在 Zig 层换到 `AgentSession`，补齐 §7 的 46 个字段 | §6.4、§7 | 2.2 | L |
 | 3.3 | ABI：登录与凭据 | §6.1 | 3.1 | M |
 | 3.4 | ABI：provider 配置 | §6.2 | 3.1 | M |
@@ -395,7 +395,7 @@ grep -rl '@import("cc")' apps/cli/tests | wc -l                                 
 | 3.8 | ABI：后台任务、子 agent、团队和 teamwork | §6.7 | 3.2 | M |
 | 3.9 | ABI：MCP、Skill 和自定义 agent 的管理 | §6.8 | 3.1 | M |
 | 3.10 | ABI：KG | §6.9 | 3.2 | S |
-| 3.11 | 第 4、5 类：呈现逻辑搬到 TUI，三个通用函数下沉到 `base` | §5.4、§5.5 | 2.6 | S |
+| 3.11 | 第 4、5 类：呈现逻辑搬到 TUI（`teamwork.progress` 只迁 `Board` 显示缓存），三个通用函数下沉到 `base` | §5.4、§5.5 | 2.6 | S |
 | 3.12 | TUI 改成只依赖 ABI SDK 和 `base` 包：`cli` 的 `allowed_dependencies` 收到只剩这两项，引用数归零 | — | 3.3 到 3.11 | M |
 
 可以并行的：3.0 立刻可做。3.1 之后，3.3、3.4、3.9 可以同时开工（都在 `packages/ai` 或 `packages/coding`，但各自是独立的表）；3.5 依赖 3.4 的 provider 标识。3.2 是第 3 步的主路径，3.6、3.7、3.8、3.10 都等它。3.11 只依赖 `base` 包，随时可做。
