@@ -59,7 +59,9 @@ Scopes, narrowest first:
   domain in BUILD_DOMAINS. The rest of the change selects as above, and
   what the CI files affect runs as well.
 - `full`: anything else, every manual run, an empty diff, a `migration`
-  pull request (its test IDs are compared on a complete run), a package with
+  pull request (its test IDs are compared on a complete run), a changed
+  gates-linux step that runs with the test IDs recorded (only a full run
+  attests their sources against tests/test_ids/linux-sources.tsv), a package with
   a baseline entry or without its test step anywhere in the affected set,
   and any error: `suites=true`, `tty=true`.
 
@@ -126,6 +128,11 @@ BUILD_DOMAINS = {
     "build/release.zig": ("checks", "units", "release"),
 }
 GATE_JOBS = ("gates-linux", "gates-macos", "gates-macos-vm", "windows-gates", "windows-gates-vm")
+TEST_ID_JOB = "gates-linux"
+TEST_ID_LEGS = ("units", "product", "checks")
+TEST_ID_RECORD = "METACODES_TEST_IDS_DIR="
+TEST_ID_WRITERS = ("zig build", "zig test", "unittest", "scripts.tests", "scripts/tests", TEST_ID_RECORD)
+TEST_ID_SOURCES = "tests/test_ids/linux-sources.tsv"
 JOB_LEGS = {
     "gates-macos-watch": GATE_LEGS,
     "windows-gates-watch": GATE_LEGS,
@@ -302,7 +309,8 @@ def condition_tokens(condition: str) -> Optional[Tuple[str, ...]]:
 Value = Optional[object]
 
 
-def condition_value(tokens: Sequence[str], matrix: Callable[[str], Value], env: Callable[[str], Value]) -> Optional[bool]:
+def condition_value(tokens: Sequence[str], matrix: Callable[[str], Value], env: Callable[[str], Value],
+                    runner: Callable[[str], Value] = lambda name: None) -> Optional[bool]:
     position = 0
 
     def peek() -> Optional[str]:
@@ -348,6 +356,8 @@ def condition_value(tokens: Sequence[str], matrix: Callable[[str], Value], env: 
             return matrix(token[len("matrix."):])
         if token.startswith("env."):
             return env(token[len("env."):])
+        if token.startswith("runner."):
+            return runner(token[len("runner."):])
         return None
 
     def primary() -> Optional[bool]:
@@ -424,6 +434,7 @@ class StepRun:
 class Requirement:
     legs: FrozenSet[str]
     steps: Tuple[StepRun, ...] = ()
+    test_id_steps: Tuple[str, ...] = ()
 
 
 def changed_steps(before: Sequence[str], after: Sequence[str]) -> Optional[Tuple[FrozenSet[str], List[Tuple[str, ...]]]]:
@@ -441,6 +452,43 @@ def changed_steps(before: Sequence[str], after: Sequence[str]) -> Optional[Tuple
     return frozenset(legs), added
 
 
+def records_test_ids(step: Sequence[str], rows: Sequence[MatrixRow]) -> bool:
+    if not any(writer in line for line in step for writer in TEST_ID_WRITERS):
+        return False
+    tokens = step_condition(step)
+    if tokens is None:
+        return True
+    for row in rows:
+        values = dict(row)
+        if any(values.get(leg) is True for leg in TEST_ID_LEGS) and condition_value(
+                tokens, lambda key: values.get(key, False if key in GATE_LEGS else None), lambda name: None,
+                lambda name: "Linux" if name == "os" else None) is not False:
+            return True
+    return False
+
+
+def test_id_steps(before: Sequence[str], after: Sequence[str]) -> Tuple[str, ...]:
+    old, new = job_steps(before), job_steps(after)
+    if old is None or new is None or old[0] != new[0]:
+        return (f"the {TEST_ID_JOB} job settings",)
+
+    def recorded_from(steps: Sequence[Tuple[str, ...]]) -> int:
+        return next((index for index, step in enumerate(steps) if any(TEST_ID_RECORD in line for line in step)),
+                    len(steps))
+
+    rows = matrix_rows(old[0])
+    start = (recorded_from(old[1]), recorded_from(new[1]))
+    found: List[str] = []
+    matcher = difflib.SequenceMatcher(a=old[1], b=new[1], autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        changed = [step for index, step in enumerate(old[1][i1:i2], i1) if index >= start[0]]
+        changed += [step for index, step in enumerate(new[1][j1:j2], j1) if index >= start[1]]
+        found.extend(step_name(step) for step in changed if records_test_ids(step, rows))
+    return tuple(dict.fromkeys(found))
+
+
 def gate_job_legs(before: Sequence[str], after: Sequence[str]) -> FrozenSet[str]:
     found = changed_steps(before, after)
     return frozenset(GATE_LEGS) if found is None else found[0]
@@ -455,6 +503,7 @@ def workflow_requirement(before: str, after: str) -> Optional[Requirement]:
     aliasing = {job for job in old for anchor in anchors if any(f"*{anchor}" in line for line in old[job])} - changed
     legs: set = set()
     steps: List[StepRun] = []
+    recording = test_id_steps(old[TEST_ID_JOB], new[TEST_ID_JOB]) if TEST_ID_JOB in changed else ()
     for job in sorted(changed | aliasing):
         if job in GATE_JOBS and job in changed:
             found = changed_steps(old[job], new[job])
@@ -477,7 +526,7 @@ def workflow_requirement(before: str, after: str) -> Optional[Requirement]:
             legs |= set(JOB_LEGS[job])
         else:
             return None
-    return Requirement(frozenset(legs), tuple(steps))
+    return Requirement(frozenset(legs), tuple(steps), recording)
 
 
 def workflow_legs(before: str, after: str) -> Optional[FrozenSet[str]]:
@@ -502,6 +551,7 @@ def ci_requirement(changes: Sequence["Change"], before: Callable[[str], str],
                    after: Callable[[str], str]) -> Optional[Requirement]:
     legs = set()
     steps: List[StepRun] = []
+    recording: List[str] = []
     for status, path in changes:
         if not is_ci(path):
             continue
@@ -518,7 +568,8 @@ def ci_requirement(changes: Sequence["Change"], before: Callable[[str], str],
                 return None
             legs.update(found.legs)
             steps.extend(found.steps)
-    return Requirement(frozenset(legs), tuple(steps))
+            recording.extend(found.test_id_steps)
+    return Requirement(frozenset(legs), tuple(steps), tuple(recording))
 
 
 def skipped_step(requirement: Requirement, chosen: Dict[str, str], full: Dict[str, str]) -> Optional[str]:
@@ -1363,6 +1414,9 @@ def decide(
         scope, reason = classify(paths, [path for status, path in found if status == "D"],
                                  document_protocol=document_protocol, release_sources=release_sources,
                                  layout=loaded, requirement=needed)
+        if scope == "ci" and needed is not None and needed.test_id_steps:
+            return "full", (f"full scope: the changed step {needed.test_id_steps[0]!r} runs with the test IDs recorded, "
+                            f"and only a full run attests their sources against {TEST_ID_SOURCES}")
         if scope == "ci" and needed is not None:
             chosen = select(scope, found, loaded, release_sources, requirement=needed)
             skipped = skipped_step(needed, scope_outputs(scope, chosen), scope_outputs("full", select("full")))

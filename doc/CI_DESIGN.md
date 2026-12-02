@@ -157,6 +157,13 @@ scope decision; a CI file whose effect is not known takes the full scope.
   outputs: when the step can run there on a full run but cannot on this
   selection (a step gated on `COMPLETE`, or a step needing two legs on the
   macOS pool's single row), the change takes the full scope.
+  So does a changed `gates-linux` step that can write test IDs: at or after
+  **Record the executed test IDs**, able to run on Linux on the units,
+  product or checks row, with a command that runs tests (`zig build`,
+  `zig test`, `unittest`, `scripts/tests`), and any change to that job's
+  settings. Only a full run attests the recorded sources against
+  `tests/test_ids/linux-sources.tsv`, so a narrowed run would pass a
+  changed source and leave every later full run failing (#1056).
   The TTY jobs and their result jobs run TTY, `sdk-bindings` the SDK
   bindings, `merged-scopes` (nightly only) nothing more. Triggers,
   environment, permissions, an added or removed job, and the release fast
