@@ -241,6 +241,9 @@ status, compatibility boundaries, and entry points are defined by
   still refused with `STATUS_IMAGE_INPUT_UNSUPPORTED`, and an
   `ImageInputUnsupported` request failure is now classified as
   `invalid_request` instead of `unknown` (#988).
+- **Leaving no longer hangs on a Classic HTTP MCP server that sends the
+  session DELETE answer's head and not its body.** The unread body was
+  drained without the close deadline.
 - **Bench detects cache gateway configuration drift consistently.** Setup and
   monitoring share the gateway specification, including forward certificate
   names, allowed destinations and cache capacity. Older gateways without a

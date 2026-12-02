@@ -181,9 +181,12 @@ const ClassicServer = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     handlers: std.atomic.Value(u32) = .init(0),
     deletes: std.atomic.Value(u32) = .init(0),
+    delete_answer: DeleteAnswer = .none,
 
-    fn start(self: *ClassicServer) !void {
-        self.* = .{ .listener = try net.listenLoopback(0, 16) };
+    const DeleteAnswer = enum { none, head_only };
+
+    fn start(self: *ClassicServer, delete_answer: DeleteAnswer) !void {
+        self.* = .{ .listener = try net.listenLoopback(0, 16), .delete_answer = delete_answer };
         errdefer net.closeSocket(self.listener.sock);
         self.thread = try std.Thread.spawn(.{}, serve, .{self});
     }
@@ -236,6 +239,8 @@ const ClassicServer = struct {
             }
             if (std.mem.startsWith(u8, head, "DELETE ")) {
                 _ = self.deletes.fetchAdd(1, .acq_rel);
+                if (self.delete_answer == .head_only)
+                    _ = net.send(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n");
                 const held = Stopwatch.start();
                 while (!self.stopping.load(.acquire) and held.ms() < HOLD_MS) psync.sleepMs(10);
                 return;
@@ -282,9 +287,17 @@ const ClassicServer = struct {
 };
 
 test "L2 #671 /exit: a Classic HTTP MCP server that never answers the session DELETE does not hold the exit" {
+    try expectExitBoundedAfterDelete(.none);
+}
+
+test "L2 /exit: a Classic HTTP MCP server that answers the session DELETE with a head and no body does not hold the exit" {
+    try expectExitBoundedAfterDelete(.head_only);
+}
+
+fn expectExitBoundedAfterDelete(delete_answer: ClassicServer.DeleteAnswer) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var server: ClassicServer = undefined;
-    try server.start();
+    try server.start(delete_answer);
     defer server.stop();
     var ws: Workspace = undefined;
     try ws.init(null);
