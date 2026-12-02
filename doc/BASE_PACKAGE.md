@@ -96,8 +96,9 @@ file-level variables. Environment variables are shared, because they belong to
 the process; anything a setter puts into memory reaches only the copy it
 was called on.
 
-Eleven files hold such state (`grep -rlE '^(pub )?var ' packages/base/src` at
-`4e673974`). They fall into three groups:
+Eleven files hold such state
+(`grep -rlE '^(pub )?(threadlocal )?var ' packages/base/src | grep -v _test`
+at `4e673974`). They fall into three groups:
 
 - **Host only.** The kernel never reads it, or reads its own copy and gets the
   right answer. Nothing to pass.
@@ -112,18 +113,21 @@ Eleven files hold such state (`grep -rlE '^(pub )?var ' packages/base/src` at
 | `util/log.zig` | default level, module filters, log file fd, `g_stderr_enabled`, request-id seed and counter, write mutex | Level and file come from `METACODES_LOG` and `METACODES_LOG_FILE` on the first log call in each copy. The CLI also calls `enableVerbose()` (`--verbose`) and `setStderrEnabled(false)` while the TUI owns the terminal (`apps/cli/src/main.zig`). Kernel packages and `packages/agentcore` log through it. | Kernel reads a host setting | Missing. A kernel copy that never sees `setStderrEnabled(false)` writes its log lines to stderr, into the TUI's screen. Needs the level and module filters, the log file, and whether stderr may be written (or a log sink callback). |
 | `util/state_root.zig` | `--state-dir` override, cached resolution | The CLI calls `setFlagOverride` and `resolve()` at startup and passes the root down. Core modules never call `resolve()`; they take `state_root` explicitly. | Kernel reads a host setting | Partial. A Session gets `workspace_home`, and the kernel keeps state at `<workspace_home>/.metacodes` (`legacyDefault`). A root chosen by `--state-dir`, `METACODES_HOME` or an install's `etc/metacodes/install.json` has no field. Needs an explicit state root. |
 | `util/pricing.zig` | the configured model price table | `apps/cli/src/app.zig` installs `model_prices` from the state root's `config.json`; `effectiveRates` is read by `agent_loop`, `usage`, `isolated_verifier` and `evaluation_backend` in `packages/coding`. | Kernel reads a host setting | Missing. Without it the kernel's costs use the built-in rates while the TUI shows the configured ones. Needs the price table. |
-| `util/toolchain.zig` | layout (`development`/`release`), cached ripgrep and kernel-binary paths | The CLI calls `setLayout` from its build options. The kernel's grep, glob, code map and find-symbol tools call `ripgrepPath`. | Host only | Not needed. The library's copy stays at `development`, whose order is `RG_BIN`, beside the library, `PATH`, beside the executable; the AgentCore bundle ships ripgrep beside the library. |
+| `util/toolchain.zig` | layout (`development`/`release`), cached ripgrep and kernel-binary paths | The CLI calls `setLayout` from its build options. The kernel's grep, glob, code map and find-symbol tools call `ripgrepPath`. | Kernel reads a host setting | Missing. The layout only orders the ripgrep lookup. The library's copy stays at `development` (`RG_BIN`, beside the library, `PATH`, beside the executable, fixed fallbacks), so where no ripgrep sits beside the library it takes one from `PATH` before the release's pinned one beside the executable. Needs the layout. The cached paths are per copy and need nothing. |
 | `platform/signal.zig` | `g_keep_broken_pipe_ignored` | The CLI calls `ignoreBrokenPipe()`; every `threadedIo` in the same copy then keeps SIGPIPE at `SIG_IGN`. The kernel creates `std.Io.Threaded` through `threadedIo` (AI clients, sandbox admission). | Kernel reads a host setting | Missing. The library's copy does not know the host's declaration, so each `threadedIo` it creates installs std's empty SIGPIPE handler for the whole process: the EINTR on blocked `recv`/`poll`/`waitpid` that the flag exists to prevent. Needs a flag saying the host keeps SIGPIPE ignored. |
-| `platform/process.zig` | `g_spawn_serial` (Windows), `g_fork_serial` (POSIX), `g_stdio_pipe_nonce`, `test_refuse_job_assignment` (tests) | Both copies spawn children: the TUI its editor and helpers, the kernel its tools, MCP servers and jobs. | Process resource | Not expressible as configuration. Each copy's lock only covers its own spawns, so a spawn in one copy can inherit pipe ends the other copy has open (POSIX: the gap between `pipe` and `FD_CLOEXEC` on macOS; Windows: inheritable handles). On Windows both copies count stdin pipe names from 0 under the same process id, and a name in use fails `CreateNamedPipeW` (one instance). Needs one owner: the kernel spawning for the host through the ABI, or spawns that need no lock (`pipe2`, `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) and a per-copy pipe-name prefix. |
+| `platform/process.zig` | `g_spawn_serial` (Windows), `g_fork_serial` (POSIX), `g_stdio_pipe_nonce`, the last spawn failure (`threadlocal`), `test_refuse_job_assignment` (tests) | Both copies spawn children: the TUI its editor and helpers, the kernel its tools, MCP servers and jobs. | Process resource | Not expressible as configuration. Each copy's lock only covers its own spawns, so a spawn in one copy can inherit pipe ends the other copy has open (POSIX: the gap between `pipe` and `FD_CLOEXEC` on macOS; Windows: inheritable handles). On Windows both copies count stdin pipe names from 0 under the same process id, and a name in use fails `CreateNamedPipeW` (one instance). Needs one owner: the kernel spawning for the host through the ABI, or spawns that need no lock (`pipe2`, `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) and a per-copy pipe-name prefix. |
 | `platform/terminal.zig` | Windows console code pages, console input buffer, win32-input-mode decoder, replay buffer, exit restore | The TUI. Kernel code reads the terminal only when no UI requester is set: `packages/guard/src/permission/prompt.zig` and `packages/coding/src/tools/ask_user.zig` fall back to `isatty(0)` and `readInput(0, …)`. | Host only | Not needed, provided the TUI always sets `on_ui_request`. A kernel copy reading stdin itself would bypass the TUI's replay buffer and decoder. |
 | `platform/paths.zig` | per-function UTF-8 buffers (Windows), `test_self_exe_override` (tests) | Every call rereads the environment into its own buffer. | Host only | Not needed. |
 | `platform/net.zig` | `wsa_started` | Each copy calls `WSAStartup` once; Windows counts the calls. | Host only | Not needed. |
 | `highlight/hl_adapter.zig` | `rule_mutex` around `hl`'s lazily built rule table | Each copy has its own `hl` and its own table. | Host only | Not needed. |
 | `tools/test_tmp.zig` | `dir_made` | Test builds only. | Host only | Not needed. |
 
-So the runtime configuration needs four additions before the TUI moves onto
-the ABI: log settings, an explicit state root, the model price table, and the
-SIGPIPE declaration. `process.zig` needs a code change, not a field.
+So the runtime configuration needs five additions before the TUI moves onto
+the ABI: log settings, an explicit state root, the model price table, the
+install layout and the SIGPIPE declaration. `process.zig` needs a code change,
+not a field. The same analysis, with the state outside `base` that travels the
+same way (`packages/coding/src/core/context_caps.zig`'s `configureStateRoot`),
+is in the [repository split design](REPO_SPLIT_DESIGN.md) §4.3.
 
 ## 5. Open items
 
