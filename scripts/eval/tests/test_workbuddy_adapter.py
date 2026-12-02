@@ -2967,7 +2967,7 @@ with tempfile.TemporaryDirectory() as directory:
     provider = pi.models_document()["providers"]["workbuddy"]
     assert provider["baseUrl"] == "http://host.docker.internal:3456/v1"
     assert provider["apiKey"] == "task__abc::route-l2"
-    assert provider["models"] == [{"id": "route-l2", "reasoning": True}]
+    assert provider["models"] == [{"id": "route-l2", "reasoning": True, "compat": {"maxTokensField": "max_tokens"}}]
 route = RouteConfig(slug="route-l2", mode=ProxyMode.PASSTHROUGH,
                     backend=BackendConfig(url="http://provider.invalid/v1"), backend_model="Qwen/Qwen3-Coder",
                     client_protocol="openai", backend_protocol="openai",
