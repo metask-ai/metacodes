@@ -111,6 +111,44 @@ pub const Anchor = struct {
     }
 };
 
+pub const Advance = struct {
+    rows: u32 = 0,
+    col: u16 = 0,
+
+    pub fn through(self: Advance, bytes: []const u8, cols: u16) Advance {
+        const width: usize = @max(cols, 1);
+        var rows = self.rows;
+        var col: usize = self.col;
+        var i: usize = 0;
+        while (i < bytes.len) {
+            switch (bytes[i]) {
+                0x1b => {
+                    i += @max(escapeLen(bytes[i..]), 1);
+                    continue;
+                },
+                '\r' => col = 0,
+                '\n' => {
+                    rows +|= 1;
+                    col = 0;
+                },
+                else => |b| if (b >= 0x20) {
+                    const len = @min(std.unicode.utf8ByteSequenceLength(b) catch 1, bytes.len - i);
+                    const glyph = term.displayWidth(bytes[i .. i + len]);
+                    if (glyph > 0 and col + glyph > width) {
+                        rows +|= 1;
+                        col = 0;
+                    }
+                    col += glyph;
+                    i += len;
+                    continue;
+                },
+            }
+            i += 1;
+        }
+        return .{ .rows = rows, .col = clampWidth(col) };
+    }
+};
+
 const Row = struct {
     /// Widest column the row reached.
     width: usize,
@@ -324,4 +362,35 @@ test "a frame with nothing below its cursor is never lowered" {
     const dialog = Anchor.atEnd("╭" ++ "─" ** 62 ++ "╮\n│" ++ " " ** 62 ++ "│\n╰" ++ "─" ** 62 ++ "╯", 80);
     try testing.expectEqual(@as(u16, 0), dialog.rowsBelow(40, true));
     try testing.expectEqual(@as(u16, 0), dialog.lowering(40, true, 23, 23));
+}
+
+test "advance moves down one row per line feed and ends at column 0 after one" {
+    const moved = (Advance{}).through("first\nsecond\n", 80);
+    try testing.expectEqual(@as(u32, 2), moved.rows);
+    try testing.expectEqual(@as(u16, 0), moved.col);
+}
+
+test "advance wraps a line wider than the terminal and waits at the last column of a full one" {
+    const wrapped = (Advance{}).through("x" ** 100, 80);
+    try testing.expectEqual(@as(u32, 1), wrapped.rows);
+    try testing.expectEqual(@as(u16, 20), wrapped.col);
+    const full = (Advance{}).through("x" ** 80, 80);
+    try testing.expectEqual(@as(u32, 0), full.rows);
+    try testing.expectEqual(@as(u16, 80), full.col);
+    try testing.expectEqual(@as(u32, 1), full.through("\n", 80).rows);
+}
+
+test "advance skips escapes, restarts the row at a carriage return and counts wide glyphs twice" {
+    const styled = (Advance{}).through("\x1b[31mabc\x1b[0m\x1b]8;;https://x\x07de\rf", 80);
+    try testing.expectEqual(@as(u32, 0), styled.rows);
+    try testing.expectEqual(@as(u16, 1), styled.col);
+    const wide = (Advance{ .col = 78 }).through("中文", 80);
+    try testing.expectEqual(@as(u32, 1), wide.rows);
+    try testing.expectEqual(@as(u16, 2), wide.col);
+}
+
+test "advance continues a half line from its column" {
+    const moved = (Advance{ .col = 78 }).through("abcd\n", 80);
+    try testing.expectEqual(@as(u32, 2), moved.rows);
+    try testing.expectEqual(@as(u16, 0), moved.col);
 }

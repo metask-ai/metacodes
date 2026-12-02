@@ -112,6 +112,9 @@ pub const RenderRegion = struct {
     cols: u16 = 80,
     rows: u16 = 24,
     prev_rows: u16 = 0, // 上一帧固定区总行数;0=未画。eraseRegion 用它擦旧区。
+    above_box_floor: u16 = 0,
+    text_since_top: reflow.Advance = .{},
+    text_from_half_line: bool = false,
     overlay_region_height: u16 = 0, // enterExclusiveOverlay 捕获的 erase 前区高(viewer anchor 兜底用)
     // 回顶支点:上帧结束时光标在区内第几行、第几列,以及它上方每行的显示宽度(两期共用,
     // 两期时间互斥)。输入期 renderFrameInner/clearInner、生成期 eraseRegion 都从光标相对上移
@@ -297,6 +300,7 @@ pub const RenderRegion = struct {
             self.resetScratch();
             w.writeAll("\n") catch {};
             self.flushScratch();
+            self.text_since_top = self.text_since_top.through("\n", self.cols);
             self.text_pending_newline = false;
             self.pending_col = 0;
         }
@@ -539,6 +543,7 @@ pub const RenderRegion = struct {
             if (part.len == 0) continue;
             w.writeAll(part) catch {};
             self.updatePendingTail(part);
+            self.text_since_top = self.text_since_top.through(part, self.cols);
         }
         if (draw) self.drawGenRegion(self.gen_app.?);
         if (framed) w.writeAll(ansi.sync.end) catch {};
@@ -770,6 +775,7 @@ pub const RenderRegion = struct {
         if (!self.frame_active and self.pending_scroll.items.len > 0) self.paintNowLocked();
         if (!self.frame_active) self.resetScratch();
         self.scratch.writer.writeAll(bytes) catch return;
+        self.noteTextBelowTop(bytes);
         if (!self.frame_active) self.flushScratch();
     }
 
@@ -780,7 +786,9 @@ pub const RenderRegion = struct {
         defer self.unlock();
         if (!self.frame_active and self.pending_scroll.items.len > 0) self.paintNowLocked();
         if (!self.frame_active) self.resetScratch();
+        const start = self.scratch.writer.end;
         self.scratch.writer.print(fmt, args) catch return;
+        self.noteTextBelowTop(self.scratch.written()[start..]);
         if (!self.frame_active) self.flushScratch();
     }
 
@@ -800,6 +808,7 @@ pub const RenderRegion = struct {
             const changed = sz.cols != self.cols or sz.rows != self.rows;
             self.cols = sz.cols;
             self.rows = sz.rows;
+            if (changed) self.above_box_floor = 0;
             return changed;
         }
         return false;
@@ -914,6 +923,41 @@ pub const RenderRegion = struct {
         try w.writeAll("\r");
     }
 
+    fn noteTextBelowTop(self: *RenderRegion, bytes: []const u8) void {
+        if (self.visible or self.region_drawn) return;
+        self.text_since_top = self.text_since_top.through(bytes, self.cols);
+    }
+
+    fn takeTopDrop(self: *RenderRegion, sealed: bool) u16 {
+        const down = self.text_since_top.rows +| @intFromBool(sealed);
+        const drop = down -| @intFromBool(self.text_from_half_line);
+        self.text_since_top = .{};
+        self.text_from_half_line = false;
+        return @intCast(@min(drop, std.math.maxInt(u16)));
+    }
+
+    fn padAboveBox(self: *RenderRegion, rows_start: usize, drop: u16, above_box: u16, rows: u16) u16 {
+        const wanted = @min((self.above_box_floor -| drop) -| above_box, self.rows -| rows);
+        const added = self.insertBlankRows(rows_start, wanted);
+        self.above_box_floor = above_box +| added;
+        return added;
+    }
+
+    fn insertBlankRows(self: *RenderRegion, at: usize, count: u16) u16 {
+        if (count == 0) return 0;
+        const w = &self.scratch.writer;
+        const end = w.end;
+        var added: u16 = 0;
+        while (added < count) : (added += 1) {
+            w.writeAll("\r\n") catch {
+                w.end = end;
+                return 0;
+            };
+        }
+        std.mem.rotate(u8, w.buffer[at..w.end], end - at);
+        return added;
+    }
+
     /// Detect a terminal resize before any operation that relies on the
     /// cursor's pre-resize position. Scrollback reflow makes the saved
     /// `pending_col` stale; discard that continuation and seal the old line
@@ -946,6 +990,7 @@ pub const RenderRegion = struct {
         if (!self.resize_seal_pending) return;
         if (!self.frame_active) self.resetScratch();
         self.scratch.writer.writeAll("\n") catch {};
+        self.text_since_top = self.text_since_top.through("\n", self.cols);
         self.resize_seal_pending = false;
         if (!self.frame_active) self.flushScratch();
     }
@@ -1133,6 +1178,7 @@ pub const RenderRegion = struct {
     fn renderFrameInner(self: *RenderRegion, app: *const app_mod.App, content: []const u8, cursor: usize) void {
         if (self.resizedAwaitingCursor(self.observeSize())) return;
         if (self.resizeSettling()) return self.eraseForResize();
+        const drop = self.takeTopDrop(false);
         const w = &self.scratch.writer;
         const own_frame = !self.frame_active;
         if (own_frame) {
@@ -1182,6 +1228,7 @@ pub const RenderRegion = struct {
             new_rows += 1;
         }
 
+        const above_box = new_rows;
         // -- 上边框 --
         w.writeAll(ansi.clear.line) catch {};
         self.drawBorderLine(w, border_color, true, inner_w);
@@ -1270,7 +1317,8 @@ pub const RenderRegion = struct {
 
         // Agent switcher(区域2):footer 下方,占额外行。
         new_rows += self.drawAgentSwitcher(w, app);
-        // 此刻光标在 footer 行末 = 区内最后一行(行号 new_rows-1)。比上一帧矮时下方的旧行
+        const padded = self.padAboveBox(rows_start, drop, above_box, new_rows);
+        // 此刻光标在 footer 行末 = 区内最后一行(行号 new_rows+padded-1)。比上一帧矮时下方的旧行
         // 已由开头的 ED 0 清掉。
 
         // 3. 光标移到内容行(区内行号:TaskTab(0/1) + paste提示(0/1) + 上边框(1) + loc.vline)。
@@ -1293,8 +1341,8 @@ pub const RenderRegion = struct {
         // 4. show + 记不变式
         w.writeAll(ansi.cursor.show) catch {};
 
-        self.prev_rows = new_rows;
-        self.anchor = reflow.Anchor.measure(self.scratch.written()[rows_start..], target_row, cursor_col, self.cols);
+        self.prev_rows = new_rows + padded;
+        self.anchor = reflow.Anchor.measure(self.scratch.written()[rows_start..], target_row + padded, cursor_col, self.cols);
         self.visible = true;
         if (own_frame) {
             self.frame_active = false;
@@ -2081,6 +2129,8 @@ pub const RenderRegion = struct {
         self.prev_rows = 0;
         self.anchor = .{};
         self.visible = false;
+        self.text_since_top = .{};
+        self.text_from_half_line = false;
         if (own_frame) {
             self.frame_active = false;
             w.writeAll(ansi.sync.end) catch {};
@@ -2126,6 +2176,9 @@ pub const RenderRegion = struct {
             self.clearInner();
         }
         self.scratch.writer.writeAll(ansi.clear.screen_and_home) catch {};
+        self.above_box_floor = 0;
+        self.text_since_top = .{};
+        self.text_from_half_line = false;
         // The half-line went with the screen. Continuing it would start the
         // next text at the old column of an empty top row.
         self.text_pending_newline = false;
@@ -2192,6 +2245,7 @@ pub const RenderRegion = struct {
             self.resetScratch();
             w.writeAll("\n") catch {}; // 半行文本尾补换行,下一轮从干净行起
             self.flushScratch();
+            self.text_since_top = self.text_since_top.through("\n", self.cols);
             self.text_pending_newline = false;
             self.pending_col = 0;
         }
@@ -2642,6 +2696,8 @@ pub const RenderRegion = struct {
         self.writeErase(&self.scratch.writer) catch {};
         if (!self.frame_active) self.flushScratch(); // 帧内:由外层 frame 统一 flush(原子帧)
         self.region_drawn = false;
+        self.text_since_top = .{ .col = if (self.region_drawn_pending_nl) self.region_drawn_pending_col else 0 };
+        self.text_from_half_line = self.region_drawn_pending_nl;
     }
 
     /// eraseRegion 的字节,写进调用方给的 writer:不分配,panic 钩子给的是栈上的固定缓冲。
@@ -2672,6 +2728,7 @@ pub const RenderRegion = struct {
         if (!self.frame_active) self.resetScratch(); // 帧内:接续 frame(sync_begin + erase),勿清
         var nb: [16]u8 = undefined;
 
+        const drop = self.takeTopDrop(self.text_pending_newline);
         w.writeAll(ansi.cursor.hide) catch {};
         // 封口 + 快照续接点(供 eraseRegion 精确还原,不读 live flag)。
         self.region_drawn_pending_nl = self.text_pending_newline;
@@ -2722,6 +2779,7 @@ pub const RenderRegion = struct {
                 R += self.drawToolProgressCard(w, &g.tools.cards[ci]);
             }
         }
+        const gap_at = self.scratch.writer.end;
 
         // -- 待发送队列预览(每条 dim 灰,最多 3 条 + "+N more")--
         R += self.drawQueuePreview(w);
@@ -2784,8 +2842,9 @@ pub const RenderRegion = struct {
 
         // Agent switcher(区域2):footer 下方,占额外行(生成期 `↓ to manage` 进入)。
         R += self.drawAgentSwitcher(w, app);
+        const padded = self.padAboveBox(gap_at, drop, top_border_rownum, R);
 
-        // 光标在 footer 行末 = 区最后一行(第 R-1 行)。区下方的陈旧尾行已由开头的 ESC[0J 清净
+        // 光标在 footer 行末 = 区最后一行(第 R+padded-1 行)。区下方的陈旧尾行已由开头的 ESC[0J 清净
         // (单一机制),不再需要旧的 per-shrink 尾行擦除。
 
         // -- 光标落在 editor 编辑点,model picker 开着时落在它的过滤框(供 IME 候选窗对齐)--
@@ -2804,8 +2863,8 @@ pub const RenderRegion = struct {
 
         w.writeAll(ansi.cursor.show) catch {};
 
-        self.prev_rows = R;
-        self.anchor = reflow.Anchor.measure(self.scratch.written()[rows_start..], edit_row, cursor_col, self.cols);
+        self.prev_rows = R + padded;
+        self.anchor = reflow.Anchor.measure(self.scratch.written()[rows_start..], edit_row + padded, cursor_col, self.cols);
         self.region_drawn = true;
         if (!self.frame_active) self.flushScratch(); // 帧内:由外层 frame 统一 flush(原子帧)
     }

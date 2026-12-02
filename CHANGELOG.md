@@ -22,6 +22,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **The input box keeps its row while a reply runs.** It used to jump up
+  whenever the part above it got shorter: when the live thinking folded into
+  one line, when a tool card finished and when the reply ended. The rows that
+  go away above the box now stay as blank rows under the spinner and the tool
+  cards until new output fills them, so the box moves down only when the
+  history needs the room (#1042).
 - **The Bash tool can run the bundled ripgrep.** When `rg` resolves beside the
   executable or library (the release layout, AgentCore bundle or SDK package),
   its directory is appended to `PATH` for Bash tool commands, so `rg` works in
