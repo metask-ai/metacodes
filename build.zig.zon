@@ -27,5 +27,7 @@
         "CONTRIBUTING.md",
         "SECURITY.md",
     },
-    .dependencies = .{},
+    .dependencies = .{
+        .metacodes_base = .{ .path = "packages/base" },
+    },
 }

@@ -238,6 +238,25 @@ pub fn discardCount() u32 {
     return g_discards.load(.acquire);
 }
 
+var g_input_taken = std.atomic.Value(u64).init(0);
+
+pub fn inputBytesTaken() u64 {
+    return g_input_taken.load(.acquire);
+}
+
+fn noteTaken(n: isize) isize {
+    if (n > 0) _ = g_input_taken.fetchAdd(@intCast(n), .acq_rel);
+    return n;
+}
+
+fn unreadTerminalBytes(fd: c_int) u64 {
+    return @import("fs.zig").unreadBytes(fd) orelse 0;
+}
+
+fn noteFlushed(unread: u64) void {
+    _ = g_input_taken.fetchAdd(unread, .acq_rel);
+}
+
 /// Whether a discard on `fd` now throws input away.
 fn hasQueuedInput(fd: c_int) bool {
     return waitTerminal(fd, 0) > 0;
@@ -277,6 +296,10 @@ pub fn readInput(fd: c_int, buf: []u8) isize {
 
 /// readInput without the replay: what the terminal itself sends.
 fn readTerminal(fd: c_int, buf: []u8) isize {
+    return noteTaken(readTerminalUncounted(fd, buf));
+}
+
+fn readTerminalUncounted(fd: c_int, buf: []u8) isize {
     if (is_windows and fd == 0) {
         const h = GetStdHandle(STD_INPUT_HANDLE);
         var mode: win.DWORD = 0;
@@ -627,8 +650,12 @@ fn enterRawWith(fd: c_int, pending: PendingInput) ?SavedMode {
     raw.cc[@intFromEnum(std.c.V.MIN)] = 1;
     raw.cc[@intFromEnum(std.c.V.TIME)] = 0;
     const discards = pending == .discard and hasQueuedInput(fd);
+    const unread = if (discards) unreadTerminalBytes(fd) else 0;
     if (std.c.tcsetattr(fd, tcsaction(pending), &raw) != 0) return null;
-    if (discards) _ = g_discards.fetchAdd(1, .acq_rel);
+    if (discards) {
+        _ = g_discards.fetchAdd(1, .acq_rel);
+        noteFlushed(unread);
+    }
     return orig;
 }
 
@@ -698,7 +725,11 @@ fn restoreModeWith(fd: c_int, saved: SavedMode, pending: PendingInput) void {
         if (saved.stdin_fmode > 0) _ = _setmode(0, saved.stdin_fmode);
     } else {
         const discards = pending == .discard and hasQueuedInput(fd);
-        if (std.c.tcsetattr(fd, tcsaction(pending), &saved) == 0 and discards) _ = g_discards.fetchAdd(1, .acq_rel);
+        const unread = if (discards) unreadTerminalBytes(fd) else 0;
+        if (std.c.tcsetattr(fd, tcsaction(pending), &saved) == 0 and discards) {
+            _ = g_discards.fetchAdd(1, .acq_rel);
+            noteFlushed(unread);
+        }
     }
 }
 
@@ -731,7 +762,8 @@ pub fn setCooked(fd: c_int) void {
     t.lflag.ECHO = true;
     t.lflag.ICANON = true;
     t.lflag.ISIG = true;
-    _ = std.c.tcsetattr(fd, std.posix.TCSA.FLUSH, &t);
+    const unread = unreadTerminalBytes(fd);
+    if (std.c.tcsetattr(fd, std.posix.TCSA.FLUSH, &t) == 0) noteFlushed(unread);
 }
 
 // ============================================================================

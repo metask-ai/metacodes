@@ -87,6 +87,19 @@ imports to it, except for what `layer_baseline.zon` still lists. A change to
 a product package affects that package and every package that depends on it,
 directly or not. The scope job writes that set as `packages=`.
 
+`apps/cli/src` reaches the lower packages through `metacodes-internal`, and
+the repository split counts those uses as its progress
+([REPO_SPLIT_DESIGN.md](REPO_SPLIT_DESIGN.md) §5.1). `layer:check` counts the
+occurrences of `metacodes-internal` in the `.zig` files under
+`apps/cli/src`, prints the count and, given `-Dlayer-summary=<file>`, appends
+it to that Markdown file; CI passes the job summary. Given a base, the count
+may not exceed the base's: a PR that adds a use fails and the gate prints the
+added lines. The count is computed from both trees, so a PR that removes uses
+edits no baseline file and does not conflict with others doing the same. An
+urgent fix that needs a new use carries the `cli-internal-growth` label: CI
+then passes `-Dlayer-allow-cli-internal-growth=true`, and the gate still
+prints the added lines. Labelling a PR reruns CI with the new labels.
+
 The set is narrower than everything only if the declared dependencies are the
 real ones, so a package is **trusted** when no baseline entry involves it: no
 upward or deep import from or into one of its files, no package cycle it is
@@ -109,7 +122,7 @@ package (`apps/cli/tests/` is listed there, so they may use the harness),
 but a test inside a product package's directory counts as a change to that
 package. With `layer_baseline.zon` empty and `test:base`, `test:ai`,
 `test:kernel`, `test:guard`, `test:coding`, `test:session`, `test:teamwork`,
-`test:facade`, `test:agentcore` and `test:cli` declared in `build.zig`, every
+`test:facade`, `test:agentcore`, `test:runner` and `test:cli` declared in `build.zig`, every
 product package above `base` narrows to its affected closure under the
 `packages` scope; a change touching `base` affects every product package and
 stays in `full` scope so the native platform spawn suite (`METACODES_PROC_TEST`)

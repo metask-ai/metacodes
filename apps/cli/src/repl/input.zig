@@ -1139,7 +1139,7 @@ pub fn keyboardPolicyFor(env: TerminalEnv) KeyboardPolicy {
 }
 
 /// 启动探测的答案:终端答了 Kitty flags 查询。启动时、首次进 raw mode 之前写一次
-/// (app.resolveInteractiveTerminal);探测到期后才到的应答再把它从 false 改成 true 一次
+/// (session_theme.resolveInteractiveTerminal);探测到期后才到的应答再把它从 false 改成 true 一次
 /// (takeLateKeyboardAnswer),改的地方当场补发 enable,enable/restore/提示文案读到的始终一致。
 var g_kitty_answered = std.atomic.Value(bool).init(false);
 

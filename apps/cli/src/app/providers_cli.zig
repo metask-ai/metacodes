@@ -42,6 +42,7 @@ const model_probe = @import("metacodes-internal").api.model_probe;
 const dialect_registry = @import("metacodes-internal").api.dialects.registry;
 const state_env = @import("state_env.zig");
 const prompt = @import("terminal_prompt.zig");
+const App = @import("../app.zig").App;
 const time = @import("metacodes-internal").util.time;
 
 const Slug = ids.Slug;
@@ -1274,6 +1275,26 @@ pub fn isDefined(gpa: std.mem.Allocator, state_root: []const u8, id: Slug) bool 
     defer gpa.free(text);
     const section = (customSection(arena_state.allocator(), text) catch return false) orelse return false;
     return section.get(id.slice()) != null;
+}
+
+/// `/providers remove <id>`. A built-in provider loses its settings
+/// (`providers.<id>`). One the user defined goes the way `metacodes
+/// providers remove` takes it (`removeProvider`): its definition, settings,
+/// stored key and login, and a default on one of its models — so it does not
+/// come back at the next start. Its routes stay in this session's catalog
+/// until then: the host reads definitions once, when it starts.
+pub fn removeFromSession(app: *App, id: Slug) !Removal {
+    var store = try config_store.Store.initHome(app.allocator, app.stateRoot());
+    defer store.deinit();
+    if (isDefined(app.allocator, app.stateRoot(), id)) {
+        const removed = try removeProvider(app.allocator, app.stateRoot(), id);
+        if (removed.revision) |revision| try app.reapplyProviderConfiguration(&store, revision);
+        if (removed.default_forgotten) (try app.providerHost()).kernel.forgetGlobalSelection();
+        return removed;
+    }
+    const result = try config_store.removeProvider(&store, id, null);
+    try app.reapplyProviderConfiguration(&store, result.config_revision);
+    return .{ .settings = true, .revision = result.config_revision };
 }
 
 const ResolvedKey = struct {

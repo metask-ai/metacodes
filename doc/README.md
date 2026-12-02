@@ -109,6 +109,9 @@ Run `zig build gate:pr` to execute the single AGENTS.md pre-submit checklist.
   and steps, where each of the TUI's 488 `metacodes-internal` entries goes,
   the C ABI gaps, the TUI vs Session run-path difference, and the step 2/3
   task breakdown.
+- [The base package](BASE_PACKAGE.md) — `packages/base` as a versioned Zig
+  package: how to depend on it, what counts as a breaking change, and which
+  of its file-level state a host must pass to the kernel through the ABI.
 - [Package split proposal](PACKAGE_SPLIT_DESIGN.md) — the cuts the import
   graph allows in `coding/core` and `cli/repl`, and what a replay of the
   last 100 merges says they would save in test selection.

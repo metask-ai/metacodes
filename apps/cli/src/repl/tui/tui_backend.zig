@@ -711,6 +711,7 @@ pub const TuiBackend = struct {
             _ = input.adoptLateKeyboardAnswer(fd);
             _ = self.region.takeCursorReportTimeout();
             // ESC 待决时用短超时(40ms)→ 孤立 ESC 快速兑现为中断;否则常规 100ms tick。
+            if (!parser.pendingEsc() and paste == null) self.region.markInputTaken();
             const timeout_ms: i32 = if (parser.pendingEsc()) 40 else self.region.resizeWaitMs(100);
             const rc: i32 = switch (resize_wake.wait(fd, timeout_ms)) {
                 .resized => {

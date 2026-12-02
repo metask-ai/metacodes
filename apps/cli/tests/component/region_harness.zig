@@ -43,6 +43,7 @@ pub const AppFixture = struct {
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
     guards: [3]EnvGuard,
+    theme_before: cc.tui_theme.Theme,
     app: *App,
 
     pub fn create(gpa: std.mem.Allocator) !*AppFixture {
@@ -72,11 +73,13 @@ pub const AppFixture = struct {
         errdefer self.io_rt.deinit();
         self.app = try App.init(arena, self.io_rt.io(), config, "test-key");
         // Colour on, so SGR runs reach the screen and take part in comparisons.
-        self.app.theme = cc.tui_theme.select(.dark, .basic_16);
+        self.theme_before = cc.session_theme.theme;
+        cc.session_theme.theme = cc.tui_theme.select(.dark, .basic_16);
         return self;
     }
 
     pub fn destroy(self: *AppFixture) void {
+        cc.session_theme.theme = self.theme_before;
         self.app.deinit();
         self.io_rt.deinit();
         var i = self.guards.len;
