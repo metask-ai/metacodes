@@ -333,6 +333,33 @@ def manager_tls(origin, key):
     return context
 
 
+def issue_relay_certificate(directory: Path, alt_names: str) -> None:
+    ca_key, request, leaf = directory / "ca-key.pem", directory / "request.pem", directory / "cert.pem"
+    key = directory / "key.pem"
+    ca_config, leaf_config = directory / "ca.cnf", directory / "leaf.cnf"
+    ca_config.write_text("[req]\ndistinguished_name = dn\nx509_extensions = ca\n[dn]\n[ca]\n"
+                         "basicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\n"
+                         "subjectKeyIdentifier = hash\n", encoding="ascii")
+    # Zig 0.16 verifies dNSName SANs only; retain
+    # the IP SAN for other TLS clients as well.
+    leaf_config.write_text("[req]\ndistinguished_name = dn\n[dn]\n[leaf]\nbasicConstraints = critical,CA:FALSE\n"
+                           "keyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\n"
+                           "subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid,issuer\n"
+                           "subjectAltName = " + alt_names + "\n", encoding="ascii")
+    quiet = {"check": True, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    subprocess.run(["openssl", "req", "-x509", "-config", str(ca_config), "-newkey", "rsa:2048", "-sha256",
+                    "-days", "2", "-nodes", "-subj", "/CN=metacodes-bench-relay-ca",
+                    "-keyout", str(ca_key), "-out", str(directory / "ca.pem")], **quiet)
+    subprocess.run(["openssl", "req", "-new", "-config", str(leaf_config), "-newkey", "rsa:2048", "-nodes",
+                    "-subj", "/CN=metacodes-bench-relay", "-keyout", str(key), "-out", str(request)], **quiet)
+    subprocess.run(["openssl", "x509", "-req", "-in", str(request), "-CA", str(directory / "ca.pem"),
+                    "-CAkey", str(ca_key), "-set_serial", str(secrets.randbits(63) or 1),
+                    "-days", "2", "-sha256", "-extfile", str(leaf_config), "-extensions", "leaf", "-out", str(leaf)],
+                   **quiet)
+    for private in (ca_key, key):
+        private.chmod(0o600)
+
+
 class TimingRelay:
     def __init__(self, target, credential, metrics_dir, *, bind="172.17.0.1", port=0,
                  auth_header="Authorization", auth_prefix="Bearer ", tls=False, public_host=None,
@@ -627,20 +654,10 @@ class TimingRelay:
                 key = directory / "key.pem"
                 reused = self.ca_path.is_file() and key.is_file()
                 if not reused:
-                    config = directory / "openssl.cnf"
-                    # Zig 0.16 verifies dNSName SANs only; retain
-                    # the IP SAN for other TLS clients as well.
-                    config.write_text("[req]\ndistinguished_name = dn\nx509_extensions = relay\n[dn]\n[relay]\n"
-                                      "basicConstraints = critical,CA:TRUE\n"
-                                      "subjectAltName = " + subject_alt_names(public_host, bind) + "\n",
-                                      encoding="ascii")
-                    subprocess.run(["openssl", "req", "-x509", "-config", str(config), "-newkey", "rsa:2048",
-                                    "-sha256", "-days", "2", "-nodes", "-subj", "/CN=metacodes-bench-relay",
-                                    "-keyout", str(key), "-out", str(self.ca_path)],
-                                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    key.chmod(0o600)
+                    issue_relay_certificate(directory, subject_alt_names(public_host, bind))
+                served = directory / "cert.pem"
                 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                context.load_cert_chain(str(self.ca_path), str(key))
+                context.load_cert_chain(str(served if served.is_file() else self.ca_path), str(key))
                 # Handshakes run in request threads, so an idle TCP probe
                 # cannot stop other trials or block relay shutdown.
                 self.tls_context = context
