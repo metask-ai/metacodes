@@ -1004,16 +1004,10 @@ fn renderEditDiffImpl(alloc: std.mem.Allocator, th: Theme, output_text: []const 
     const explicit_lang = extractField(output_text, "lang");
     const lang = if (explicit_lang) |l| l else langFromPath(fpath);
 
-    var hl_opt: ?highlight.Highlights = null;
+    var hl_opt = highlightHunk(alloc, unescaped, explicit_lang, fpath);
     defer if (hl_opt) |*h| h.deinit();
-    if (firstFileNewSide(alloc, unescaped)) |new_side| {
-        defer alloc.free(new_side);
-        hl_opt = if (explicit_lang) |l|
-            hl_adapter.highlightFileByName(alloc, new_side, l) catch null
-        else
-            hl_adapter.highlightFileByPath(alloc, new_side, fpath) catch null;
-    } else |_| {}
-    const hl_ptr: ?*const highlight.Highlights = if (hl_opt) |*h| h else null;
+    var in_first_file = true;
+    var seen_body = false;
 
     const limit: u16 = if (opts.verbose or opts.transcript) std.math.maxInt(u16) else opts.max_output_lines;
     var shown: u16 = 0;
@@ -1028,11 +1022,18 @@ fn renderEditDiffImpl(alloc: std.mem.Allocator, th: Theme, output_text: []const 
         const line = unescaped[pos..eol];
         pos = eol + 1;
 
-        if (std.mem.startsWith(u8, line, "+++") or std.mem.startsWith(u8, line, "---")) continue;
-        if (std.mem.startsWith(u8, line, "@@")) {
-            parseHunkHeader(line, &old_ln, &new_ln); // 设置本 hunk 起始行号
+        if (std.mem.startsWith(u8, line, "+++") or std.mem.startsWith(u8, line, "---")) {
+            if (seen_body) in_first_file = false;
             continue;
         }
+        if (std.mem.startsWith(u8, line, "@@")) {
+            parseHunkHeader(line, &old_ln, &new_ln); // 设置本 hunk 起始行号
+            if (hl_opt) |*h| h.deinit();
+            hl_opt = if (in_first_file) highlightHunk(alloc, unescaped[@min(pos, unescaped.len)..], explicit_lang, fpath) else null;
+            new_side_ln = 0;
+            continue;
+        }
+        seen_body = true;
         const kind: DiffLineKind = if (line.len > 0 and line[0] == '+')
             .add
         else if (line.len > 0 and line[0] == '-')
@@ -1049,6 +1050,7 @@ fn renderEditDiffImpl(alloc: std.mem.Allocator, th: Theme, output_text: []const 
             .del => old_ln,
             .ctx => new_ln,
         };
+        const hl_ptr: ?*const highlight.Highlights = if (hl_opt) |*h| h else null;
         try appendDiffLine(alloc, th, out, kind, num, line, lang, opts.cols, plain, hl_ptr, new_side_ln);
         switch (kind) {
             .add => new_ln += 1,
@@ -1069,19 +1071,22 @@ fn renderEditDiffImpl(alloc: std.mem.Allocator, th: Theme, output_text: []const 
     }
 }
 
-fn firstFileNewSide(alloc: std.mem.Allocator, diff: []const u8) ![]u8 {
+fn highlightHunk(alloc: std.mem.Allocator, rest: []const u8, explicit_lang: ?[]const u8, fpath: []const u8) ?highlight.Highlights {
+    const new_side = hunkNewSide(alloc, rest) catch return null;
+    defer alloc.free(new_side);
+    return if (explicit_lang) |l|
+        hl_adapter.highlightFileByName(alloc, new_side, l) catch null
+    else
+        hl_adapter.highlightFileByPath(alloc, new_side, fpath) catch null;
+}
+
+fn hunkNewSide(alloc: std.mem.Allocator, rest: []const u8) ![]u8 {
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(alloc);
-    var in_body = false;
-    var lines = std.mem.splitScalar(u8, diff, '\n');
+    var lines = std.mem.splitScalar(u8, rest, '\n');
     while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "+++") or std.mem.startsWith(u8, line, "---")) {
-            if (in_body) break;
-            continue;
-        }
-        if (std.mem.startsWith(u8, line, "@@")) continue;
+        if (std.mem.startsWith(u8, line, "@@") or std.mem.startsWith(u8, line, "+++") or std.mem.startsWith(u8, line, "---")) break;
         if (line.len == 0 and lines.peek() == null) break;
-        in_body = true;
         if (line.len > 0 and line[0] == '-') continue;
         try text.appendSlice(alloc, if (line.len > 0) line[1..] else line);
         try text.append(alloc, '\n');
@@ -2181,6 +2186,13 @@ test "renderResult: Edit diff +绿 -红 着色" {
     try testing.expect(std.mem.indexOf(u8, s, th.danger) != null);
     // 行号列出现(新格式)。
     try capture.expectContains(s, "1");
+}
+
+test "renderResult: a block comment opened in one hunk does not color the next hunk" {
+    const out_json = "{\"success\":true,\"file_path\":\"/x.c\",\"gitDiff\":\"--- a/x.c\\n+++ b/x.c\\n@@ -1,1 +1,1 @@\\n+/* open\\n@@ -40,1 +40,1 @@\\n+int x = 1;\\n\"}";
+    const s = try renderResult(testing.allocator, theme_mod.dark, "Edit", "{\"file_path\":\"/x.c\"}", out_json, .ok, 100, .{ .transcript = true });
+    defer testing.allocator.free(s);
+    try testing.expect(std.mem.indexOf(u8, s, theme_mod.dark.syntax.keyword ++ "int") != null);
 }
 
 test "renderResult: diff 背景色块(truecolor)+ 行号 + del DIM" {
