@@ -37,6 +37,10 @@ a Host resolves at startup: log level, module filter, log file and whether the
 library may write its log to stderr, the state root, the model price table, the
 install layout and the SIGPIPE policy. They are process-wide: the first create
 that passes them applies them, and a later create may only repeat them.
+The Runtime table's `lock_process_spawn` and `unlock_process_spawn` are the
+library's process-wide child-process serial lock: a Host that creates child
+processes itself holds it from creating a child's pipes or inheritable handles
+until it has closed its copies of the child's ends.
 `RuntimeConfigV1.preview` is one `PREVIEW_*` bit per preview feature. The header
 names the spellings of each permission mode, and every SDK parses them the same
 way (Zig `PermissionMode.parseName`, Python `permission_mode_code`, Node

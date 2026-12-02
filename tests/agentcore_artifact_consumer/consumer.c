@@ -836,6 +836,8 @@ int main(int argc, char **argv) {
     if (raw_api != api || api->buffer_release != raw_api->buffer_release ||
         api->runtime->create != raw_api->runtime->create ||
         api->runtime->destroy != raw_api->runtime->destroy ||
+        api->runtime->lock_process_spawn != raw_api->runtime->lock_process_spawn ||
+        api->runtime->unlock_process_spawn != raw_api->runtime->unlock_process_spawn ||
         api->session->create != raw_api->session->create ||
         api->session->destroy != raw_api->session->destroy ||
         api->session->run_input != raw_api->session->run_input ||
@@ -895,6 +897,8 @@ int main(int argc, char **argv) {
     plugin_config.struct_size = sizeof(plugin_config);
     plugin_config.host_stream_tools = &stream_tool;
     plugin_config.host_stream_tool_count = 1;
+    api->runtime->lock_process_spawn();
+    api->runtime->unlock_process_spawn();
     metask_agentcore_runtime *runtime = NULL;
     if (api->runtime->create(
             &runtime_config, &plugin_config, &runtime, &diagnostic) !=
