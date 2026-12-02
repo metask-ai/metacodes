@@ -277,6 +277,27 @@
           "regex": "The Runtime table \\((\\d+) bytes"
         }
       ]
+    },
+    {
+      "id": "auth_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(AuthApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_auth_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 80 \\| `auth` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Auth table \\((\\d+) bytes"
+        }
+      ]
     }
   ]
 }

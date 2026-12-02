@@ -136,7 +136,7 @@ pub fn validateManifest(manifest: Manifest, expected: Expected) Error!void {
     if (manifest.build.strip != expected.strip) return error.StripMismatch;
     if (manifest.contract.binary_abi_version != 1 or
         manifest.contract.binary_abi_revision != 30 or
-        manifest.contract.binary_abi_table_size != 80)
+        manifest.contract.binary_abi_table_size != 88)
         return error.AbiMismatch;
     if (!std.mem.eql(u8, manifest.contract.binary_abi_status, "experimental")) return error.AbiStatusMismatch;
     const expected_link_inputs: []const []const u8 = if (std.mem.eql(u8, expected.os, "windows"))
@@ -322,7 +322,7 @@ fn validManifest() Manifest {
             .binary_abi_status = "experimental",
             .binary_abi_version = 1,
             .binary_abi_revision = 30,
-            .binary_abi_table_size = 80,
+            .binary_abi_table_size = 88,
         },
         .shared_library = valid_shared_library,
         .runtime_assets = &valid_runtime_assets,

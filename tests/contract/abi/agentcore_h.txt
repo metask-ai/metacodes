@@ -1,10 +1,12 @@
-agentcore.h sha256 faf8c5c7aa1cd171eaea783f1ade0fb54e56cdd4355dc9a1f7949241831b1030
+agentcore.h sha256 42907573ef2adc0fa0753fe86b7fbb06ee88d0d2cf9d16ea69b3a650da1ce7b4
 
 opaque metask_agentcore_runtime
 
 opaque metask_agentcore_session
 
 opaque metask_agentcore_skill_catalog
+
+opaque metask_agentcore_login
 
 struct metask_agentcore_bytes_view_v1 size 16 align 8
      0   8 ptr: [*c]const u8
@@ -563,6 +565,24 @@ typedef metask_agentcore_team_describe_fn_v1 = ?*const fn (?*metask_agentcore_se
 
 typedef metask_agentcore_team_poll_fn_v1 = ?*const fn (?*metask_agentcore_session, [*c]metask_agentcore_owned_bytes_v1, [*c]metask_agentcore_owned_bytes_v1) u32
 
+typedef metask_agentcore_auth_status_fn_v1 = ?*const fn (?*metask_agentcore_runtime, [*c]metask_agentcore_owned_bytes_v1, [*c]metask_agentcore_owned_bytes_v1) u32
+
+typedef metask_agentcore_auth_begin_login_fn_v1 = ?*const fn (?*metask_agentcore_runtime, metask_agentcore_bytes_view_v1, [*c]?*metask_agentcore_login, [*c]metask_agentcore_owned_bytes_v1) u32
+
+typedef metask_agentcore_auth_poll_login_fn_v1 = ?*const fn (?*metask_agentcore_login, [*c]metask_agentcore_owned_bytes_v1, [*c]metask_agentcore_owned_bytes_v1) u32
+
+typedef metask_agentcore_auth_submit_login_input_fn_v1 = ?*const fn (?*metask_agentcore_login, metask_agentcore_bytes_view_v1, [*c]metask_agentcore_owned_bytes_v1) u32
+
+typedef metask_agentcore_auth_complete_login_fn_v1 = ?*const fn (?*metask_agentcore_login, metask_agentcore_bytes_view_v1, [*c]metask_agentcore_owned_bytes_v1, [*c]metask_agentcore_owned_bytes_v1) u32
+
+typedef metask_agentcore_auth_cancel_login_fn_v1 = ?*const fn (?*metask_agentcore_login, [*c]metask_agentcore_owned_bytes_v1) u32
+
+typedef metask_agentcore_auth_release_login_fn_v1 = ?*const fn (?*metask_agentcore_login) void
+
+typedef metask_agentcore_auth_logout_fn_v1 = ?*const fn (?*metask_agentcore_runtime, metask_agentcore_bytes_view_v1, [*c]metask_agentcore_owned_bytes_v1, [*c]metask_agentcore_owned_bytes_v1) u32
+
+typedef metask_agentcore_auth_import_token_response_fn_v1 = ?*const fn (?*metask_agentcore_runtime, metask_agentcore_bytes_view_v1, metask_agentcore_bytes_view_v1, [*c]metask_agentcore_owned_bytes_v1, [*c]metask_agentcore_owned_bytes_v1) u32
+
 typedef metask_agentcore_buffer_release_fn_v1 = ?*const fn ([*c]metask_agentcore_owned_bytes_v1) void
 
 struct metask_agentcore_runtime_api_v1 size 40 align 8
@@ -626,7 +646,20 @@ struct metask_agentcore_team_api_v1 size 24 align 8
      8   8 describe: metask_agentcore_session_describe_fn_v1
     16   8 poll: metask_agentcore_session_describe_fn_v1
 
-struct metask_agentcore_api_v1 size 80 align 8
+struct metask_agentcore_auth_api_v1 size 80 align 8
+     0   4 struct_size: u32
+     4   4 reserved0: u32
+     8   8 status: metask_agentcore_runtime_describe_mcp_fn_v1
+    16   8 begin_login: metask_agentcore_auth_begin_login_fn_v1
+    24   8 poll_login: metask_agentcore_auth_poll_login_fn_v1
+    32   8 submit_login_input: metask_agentcore_auth_submit_login_input_fn_v1
+    40   8 complete_login: metask_agentcore_auth_complete_login_fn_v1
+    48   8 cancel_login: metask_agentcore_auth_cancel_login_fn_v1
+    56   8 release_login: metask_agentcore_auth_release_login_fn_v1
+    64   8 logout: metask_agentcore_auth_logout_fn_v1
+    72   8 import_token_response: metask_agentcore_auth_import_token_response_fn_v1
+
+struct metask_agentcore_api_v1 size 88 align 8
      0   4 struct_size: u32
      4   4 abi_version: u32
      8   4 abi_revision: u32
@@ -639,6 +672,7 @@ struct metask_agentcore_api_v1 size 80 align 8
     56   8 mcp: [*c]const metask_agentcore_mcp_api_v1
     64   8 goal: [*c]const metask_agentcore_goal_api_v1
     72   8 team: [*c]const metask_agentcore_team_api_v1
+    80   8 auth: [*c]const metask_agentcore_auth_api_v1
 
 fn metask_agentcore_get_api: fn (u32) ?*const anyopaque
 
@@ -747,6 +781,7 @@ const METASK_AGENTCORE_MAX_RUN_INPUT_PARTS_V1 = 64
 const METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1 = 64
 const METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1 = 16777216
 const METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 = 16384
+const METASK_AGENTCORE_MAX_AUTH_REQUEST_BYTES_V1 = 4096
 const METASK_AGENTCORE_MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1 = 5000000
 const METASK_AGENTCORE_MAX_MODEL_CAPABILITIES_V1 = 256
 const METASK_AGENTCORE_MAX_MODEL_CAPABILITY_MODEL_BYTES_V1 = 256

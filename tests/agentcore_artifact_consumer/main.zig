@@ -765,6 +765,7 @@ pub fn main(init: std.process.Init) !void {
     defer if (runtime) |handle| {
         _ = api.runtime().destroy()(handle, &diagnostic);
     };
+    try exerciseAuth(a, api, runtime.?, state_dir);
     var mcp_configuration = std.mem.zeroes(wire.McpConfigurationV1);
     mcp_configuration.struct_size = @sizeOf(wire.McpConfigurationV1);
     mcp_configuration.desired_revision = 1;
@@ -1337,7 +1338,7 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus(.ok, api.runtime().destroy()(runtime, &diagnostic), diagnostic);
     runtime = null;
 
-    std.debug.print("AgentCore source-free consumer: Revision 30 Agent Runtime, runtime settings, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
+    std.debug.print("AgentCore source-free consumer: Revision 30 Agent Runtime, runtime settings, auth status, login and logout, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
 }
 
 /// Revision 25 (#336): one Session's provider credential, rotated twice
@@ -1535,6 +1536,39 @@ fn describePermission(a: std.mem.Allocator, api: sdk.Api, session: ?*wire.Sessio
     }));
     defer decoded.deinit();
     return .{ .mode = decoded.value.permission_mode, .generation = decoded.value.policy_generation };
+}
+
+fn authJson(a: std.mem.Allocator, api: sdk.Api, owned: *wire.OwnedBytesV1) !std.json.Value {
+    defer api.bufferRelease()(owned);
+    const bytes = try sdk.borrowedBytes(.{ .ptr = owned.ptr, .len = owned.len });
+    return std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+}
+
+fn exerciseAuth(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, state_dir: []const u8) !void {
+    const auth = api.auth();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    try expectStatus(.ok, auth.status()(runtime, &out, &diagnostic), diagnostic);
+    const status = try authJson(a, api, &out);
+    if (!std.mem.eql(u8, status.object.get("state_root").?.string, state_dir)) return error.AuthStateRootMismatch;
+    if (status.object.get("metask").?.object.get("session").? != .null) return error.UnexpectedSignIn;
+    if (status.object.get("providers").?.array.items.len == 0) return error.NoProviders;
+
+    var login: ?*wire.LoginHandle = null;
+    try expectStatus(.ok, auth.beginLogin()(runtime, sdk.bytesView("{\"provider\":\"deepseek\",\"method\":\"api_key\"}"), &login, &diagnostic), diagnostic);
+    defer auth.releaseLogin()(login);
+    try expectStatus(.ok, auth.pollLogin()(login, &out, &diagnostic), diagnostic);
+    if (!std.mem.eql(u8, (try authJson(a, api, &out)).object.get("state").?.string, "awaiting_input")) return error.LoginNotAwaitingInput;
+    try expectStatus(.ok, auth.cancelLogin()(login, &diagnostic), diagnostic);
+    try expectStatus(.ok, auth.pollLogin()(login, &out, &diagnostic), diagnostic);
+    if (!std.mem.eql(u8, (try authJson(a, api, &out)).object.get("state").?.string, "cancelled")) return error.LoginNotCancelled;
+    try expectStatus(.invalid_state, auth.submitLoginInput()(login, sdk.bytesView("sk-consumer-key"), &diagnostic), diagnostic);
+    api.bufferRelease()(&diagnostic);
+
+    try expectStatus(.ok, auth.logout()(runtime, sdk.bytesView("{\"provider\":\"metask\"}"), &out, &diagnostic), diagnostic);
+    const logout = try authJson(a, api, &out);
+    if (!std.mem.eql(u8, logout.object.get("revocation").?.string, "nothing_stored")) return error.UnexpectedRevocation;
 }
 
 fn expectStatus(expected: sdk.Status, actual_code: u32, diagnostic: wire.OwnedBytesV1) !void {

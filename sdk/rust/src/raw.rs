@@ -95,6 +95,7 @@ pub const METASK_AGENTCORE_MAX_RUN_INPUT_PARTS_V1: u32 = 64;
 pub const METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1: u32 = 64;
 pub const METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1: u32 = 16777216;
 pub const METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1: u32 = 16384;
+pub const METASK_AGENTCORE_MAX_AUTH_REQUEST_BYTES_V1: u32 = 4096;
 pub const METASK_AGENTCORE_MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1: u32 = 5000000;
 pub const METASK_AGENTCORE_MAX_MODEL_CAPABILITIES_V1: u32 = 256;
 pub const METASK_AGENTCORE_MAX_MODEL_CAPABILITY_MODEL_BYTES_V1: u32 = 256;
@@ -255,6 +256,11 @@ pub struct metask_agentcore_session {
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct metask_agentcore_skill_catalog {
+    _unused: [u8; 0],
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct metask_agentcore_login {
     _unused: [u8; 0],
 }
 #[repr(C)]
@@ -2322,6 +2328,68 @@ pub type metask_agentcore_team_poll_fn_v1 = ::std::option::Option<
         arg3: *mut metask_agentcore_owned_bytes_v1,
     ) -> u32,
 >;
+pub type metask_agentcore_auth_status_fn_v1 = ::std::option::Option<
+    unsafe extern "C" fn(
+        arg1: *mut metask_agentcore_runtime,
+        arg2: *mut metask_agentcore_owned_bytes_v1,
+        arg3: *mut metask_agentcore_owned_bytes_v1,
+    ) -> u32,
+>;
+pub type metask_agentcore_auth_begin_login_fn_v1 = ::std::option::Option<
+    unsafe extern "C" fn(
+        arg1: *mut metask_agentcore_runtime,
+        arg2: metask_agentcore_bytes_view_v1,
+        arg3: *mut *mut metask_agentcore_login,
+        arg4: *mut metask_agentcore_owned_bytes_v1,
+    ) -> u32,
+>;
+pub type metask_agentcore_auth_poll_login_fn_v1 = ::std::option::Option<
+    unsafe extern "C" fn(
+        arg1: *mut metask_agentcore_login,
+        arg2: *mut metask_agentcore_owned_bytes_v1,
+        arg3: *mut metask_agentcore_owned_bytes_v1,
+    ) -> u32,
+>;
+pub type metask_agentcore_auth_submit_login_input_fn_v1 = ::std::option::Option<
+    unsafe extern "C" fn(
+        arg1: *mut metask_agentcore_login,
+        arg2: metask_agentcore_bytes_view_v1,
+        arg3: *mut metask_agentcore_owned_bytes_v1,
+    ) -> u32,
+>;
+pub type metask_agentcore_auth_complete_login_fn_v1 = ::std::option::Option<
+    unsafe extern "C" fn(
+        arg1: *mut metask_agentcore_login,
+        arg2: metask_agentcore_bytes_view_v1,
+        arg3: *mut metask_agentcore_owned_bytes_v1,
+        arg4: *mut metask_agentcore_owned_bytes_v1,
+    ) -> u32,
+>;
+pub type metask_agentcore_auth_cancel_login_fn_v1 = ::std::option::Option<
+    unsafe extern "C" fn(
+        arg1: *mut metask_agentcore_login,
+        arg2: *mut metask_agentcore_owned_bytes_v1,
+    ) -> u32,
+>;
+pub type metask_agentcore_auth_release_login_fn_v1 =
+    ::std::option::Option<unsafe extern "C" fn(arg1: *mut metask_agentcore_login)>;
+pub type metask_agentcore_auth_logout_fn_v1 = ::std::option::Option<
+    unsafe extern "C" fn(
+        arg1: *mut metask_agentcore_runtime,
+        arg2: metask_agentcore_bytes_view_v1,
+        arg3: *mut metask_agentcore_owned_bytes_v1,
+        arg4: *mut metask_agentcore_owned_bytes_v1,
+    ) -> u32,
+>;
+pub type metask_agentcore_auth_import_token_response_fn_v1 = ::std::option::Option<
+    unsafe extern "C" fn(
+        arg1: *mut metask_agentcore_runtime,
+        arg2: metask_agentcore_bytes_view_v1,
+        arg3: metask_agentcore_bytes_view_v1,
+        arg4: *mut metask_agentcore_owned_bytes_v1,
+        arg5: *mut metask_agentcore_owned_bytes_v1,
+    ) -> u32,
+>;
 pub type metask_agentcore_lock_process_spawn_fn_v1 =
     ::std::option::Option<unsafe extern "C" fn()>;
 pub type metask_agentcore_unlock_process_spawn_fn_v1 =
@@ -2561,6 +2629,50 @@ const _: () = {
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct metask_agentcore_auth_api_v1 {
+    pub struct_size: u32,
+    pub reserved0: u32,
+    pub status: metask_agentcore_auth_status_fn_v1,
+    pub begin_login: metask_agentcore_auth_begin_login_fn_v1,
+    pub poll_login: metask_agentcore_auth_poll_login_fn_v1,
+    pub submit_login_input: metask_agentcore_auth_submit_login_input_fn_v1,
+    pub complete_login: metask_agentcore_auth_complete_login_fn_v1,
+    pub cancel_login: metask_agentcore_auth_cancel_login_fn_v1,
+    pub release_login: metask_agentcore_auth_release_login_fn_v1,
+    pub logout: metask_agentcore_auth_logout_fn_v1,
+    pub import_token_response: metask_agentcore_auth_import_token_response_fn_v1,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of metask_agentcore_auth_api_v1"]
+        [::std::mem::size_of::<metask_agentcore_auth_api_v1>() - 80usize];
+    ["Alignment of metask_agentcore_auth_api_v1"]
+        [::std::mem::align_of::<metask_agentcore_auth_api_v1>() - 8usize];
+    ["Offset of field: metask_agentcore_auth_api_v1::struct_size"]
+        [::std::mem::offset_of!(metask_agentcore_auth_api_v1, struct_size) - 0usize];
+    ["Offset of field: metask_agentcore_auth_api_v1::reserved0"]
+        [::std::mem::offset_of!(metask_agentcore_auth_api_v1, reserved0) - 4usize];
+    ["Offset of field: metask_agentcore_auth_api_v1::status"]
+        [::std::mem::offset_of!(metask_agentcore_auth_api_v1, status) - 8usize];
+    ["Offset of field: metask_agentcore_auth_api_v1::begin_login"]
+        [::std::mem::offset_of!(metask_agentcore_auth_api_v1, begin_login) - 16usize];
+    ["Offset of field: metask_agentcore_auth_api_v1::poll_login"]
+        [::std::mem::offset_of!(metask_agentcore_auth_api_v1, poll_login) - 24usize];
+    ["Offset of field: metask_agentcore_auth_api_v1::submit_login_input"]
+        [::std::mem::offset_of!(metask_agentcore_auth_api_v1, submit_login_input) - 32usize];
+    ["Offset of field: metask_agentcore_auth_api_v1::complete_login"]
+        [::std::mem::offset_of!(metask_agentcore_auth_api_v1, complete_login) - 40usize];
+    ["Offset of field: metask_agentcore_auth_api_v1::cancel_login"]
+        [::std::mem::offset_of!(metask_agentcore_auth_api_v1, cancel_login) - 48usize];
+    ["Offset of field: metask_agentcore_auth_api_v1::release_login"]
+        [::std::mem::offset_of!(metask_agentcore_auth_api_v1, release_login) - 56usize];
+    ["Offset of field: metask_agentcore_auth_api_v1::logout"]
+        [::std::mem::offset_of!(metask_agentcore_auth_api_v1, logout) - 64usize];
+    ["Offset of field: metask_agentcore_auth_api_v1::import_token_response"]
+        [::std::mem::offset_of!(metask_agentcore_auth_api_v1, import_token_response) - 72usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct metask_agentcore_api_v1 {
     pub struct_size: u32,
     pub abi_version: u32,
@@ -2574,10 +2686,11 @@ pub struct metask_agentcore_api_v1 {
     pub mcp: *const metask_agentcore_mcp_api_v1,
     pub goal: *const metask_agentcore_goal_api_v1,
     pub team: *const metask_agentcore_team_api_v1,
+    pub auth: *const metask_agentcore_auth_api_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of metask_agentcore_api_v1"][::std::mem::size_of::<metask_agentcore_api_v1>() - 80usize];
+    ["Size of metask_agentcore_api_v1"][::std::mem::size_of::<metask_agentcore_api_v1>() - 88usize];
     ["Alignment of metask_agentcore_api_v1"]
         [::std::mem::align_of::<metask_agentcore_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_api_v1::struct_size"]
@@ -2604,6 +2717,8 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_api_v1, goal) - 64usize];
     ["Offset of field: metask_agentcore_api_v1::team"]
         [::std::mem::offset_of!(metask_agentcore_api_v1, team) - 72usize];
+    ["Offset of field: metask_agentcore_api_v1::auth"]
+        [::std::mem::offset_of!(metask_agentcore_api_v1, auth) - 80usize];
 };
 unsafe extern "C" {
     pub fn metask_agentcore_get_api(requested_abi: u32) -> *const ::std::os::raw::c_void;

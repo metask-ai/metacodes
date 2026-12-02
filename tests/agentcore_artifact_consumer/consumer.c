@@ -838,6 +838,9 @@ int main(int argc, char **argv) {
         api->runtime->destroy != raw_api->runtime->destroy ||
         api->runtime->lock_process_spawn != raw_api->runtime->lock_process_spawn ||
         api->runtime->unlock_process_spawn != raw_api->runtime->unlock_process_spawn ||
+        api->auth != raw_api->auth ||
+        api->auth->status != raw_api->auth->status ||
+        api->auth->import_token_response != raw_api->auth->import_token_response ||
         api->session->create != raw_api->session->create ||
         api->session->destroy != raw_api->session->destroy ||
         api->session->run_input != raw_api->session->run_input ||
@@ -899,6 +902,13 @@ int main(int argc, char **argv) {
     plugin_config.host_stream_tool_count = 1;
     api->runtime->lock_process_spawn();
     api->runtime->unlock_process_spawn();
+    metask_agentcore_owned_bytes_v1 auth_status = {0};
+    if (api->auth->status(NULL, &auth_status, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
+        auth_status.ptr != NULL) {
+        return release_error(api, &diagnostic, 28);
+    }
+    api->buffer_release(&diagnostic);
     metask_agentcore_runtime *runtime = NULL;
     if (api->runtime->create(
             &runtime_config, &plugin_config, &runtime, &diagnostic) !=

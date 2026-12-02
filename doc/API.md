@@ -2039,10 +2039,10 @@ The source-free bundle is one coordinate root: `sdk/metask/agentcore.h`
 library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
 `metask_agentcore_get_api(METASK_AGENTCORE_ABI_V1)` and must validate ABI revision 30,
-the exact 80-byte root, all seven mandatory typed tables, reserved zeros, function
+the exact 88-byte root, all eight mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
-What the seven tables cover, provider protocol selection, the `on_event`
+What the eight tables cover, signing in and out through the `auth` table, provider protocol selection, the `on_event`
 observation stream and its visible-output tags, input submitted to an active
 Run (`session->submit_input`, the `input_adopted` event and the `RunResultV1`
 input counts), automatic compaction inside a Run (the model window, a

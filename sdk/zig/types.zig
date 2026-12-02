@@ -303,6 +303,7 @@ pub const MAX_SUBMITTED_INPUTS_V1: u64 = 64;
 pub const MAX_SUBMITTED_INPUT_BYTES_V1: u64 = 16 * 1024 * 1024;
 /// Revision 25: the longest credential `session.update_credential` accepts.
 pub const MAX_CREDENTIAL_BYTES_V1: u64 = 16 * 1024;
+pub const MAX_AUTH_REQUEST_BYTES_V1: u64 = 4 * 1024;
 /// Base64 payload cap for one image part. This is exactly the standard base64
 /// encoding of the Read tool's 3.75 MB raw-image limit, so an image that the
 /// built-in Read tool can attach is also submittable through the ABI.
@@ -500,6 +501,7 @@ pub const HOST_SINK_CLOSED: u32 = 4;
 pub const RuntimeHandle = opaque {};
 pub const SessionHandle = opaque {};
 pub const SkillCatalogHandle = opaque {};
+pub const LoginHandle = opaque {};
 
 pub const BytesViewV1 = extern struct {
     ptr: ?[*]const u8,
@@ -1523,6 +1525,51 @@ pub const TeamPollFnV1 = *const fn (
     out_input_json: ?*OwnedBytesV1,
     out_diagnostic: ?*OwnedBytesV1,
 ) callconv(.c) u32;
+pub const AuthStatusFnV1 = *const fn (
+    runtime: ?*RuntimeHandle,
+    out_status_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const AuthBeginLoginFnV1 = *const fn (
+    runtime: ?*RuntimeHandle,
+    request_json: BytesViewV1,
+    out_login: ?*?*LoginHandle,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const AuthPollLoginFnV1 = *const fn (
+    login: ?*LoginHandle,
+    out_state_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const AuthSubmitLoginInputFnV1 = *const fn (
+    login: ?*LoginHandle,
+    input: BytesViewV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const AuthCompleteLoginFnV1 = *const fn (
+    login: ?*LoginHandle,
+    request_json: BytesViewV1,
+    out_result_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const AuthCancelLoginFnV1 = *const fn (
+    login: ?*LoginHandle,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const AuthReleaseLoginFnV1 = *const fn (login: ?*LoginHandle) callconv(.c) void;
+pub const AuthLogoutFnV1 = *const fn (
+    runtime: ?*RuntimeHandle,
+    request_json: BytesViewV1,
+    out_result_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const AuthImportTokenResponseFnV1 = *const fn (
+    runtime: ?*RuntimeHandle,
+    request_json: BytesViewV1,
+    token_response: BytesViewV1,
+    out_result_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
 /// Releases only library-owned diagnostics, never Host-owned tool or UI
 /// callback buffers.
 pub const BufferReleaseFnV1 = *const fn (?*OwnedBytesV1) callconv(.c) void;
@@ -1604,6 +1651,7 @@ pub const ApiV1 = extern struct {
     mcp: ?*const McpApiV1,
     goal: ?*const GoalApiV1,
     team: ?*const TeamApiV1,
+    auth: ?*const AuthApiV1,
 };
 
 /// Revision 24 (issue #277): the Session's host-scheduled team.
@@ -1612,6 +1660,20 @@ pub const TeamApiV1 = extern struct {
     reserved0: u32,
     describe: ?TeamDescribeFnV1,
     poll: ?TeamPollFnV1,
+};
+
+pub const AuthApiV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    status: ?AuthStatusFnV1,
+    begin_login: ?AuthBeginLoginFnV1,
+    poll_login: ?AuthPollLoginFnV1,
+    submit_login_input: ?AuthSubmitLoginInputFnV1,
+    complete_login: ?AuthCompleteLoginFnV1,
+    cancel_login: ?AuthCancelLoginFnV1,
+    release_login: ?AuthReleaseLoginFnV1,
+    logout: ?AuthLogoutFnV1,
+    import_token_response: ?AuthImportTokenResponseFnV1,
 };
 
 test "ABI v1 public layouts are fixed on supported 64-bit targets" {
@@ -1676,9 +1738,11 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(GoalUpdateV1, "objective"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(GoalUpdateV1, "token_budget"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(GoalUpdateV1, "action_code"));
-    try std.testing.expectEqual(@as(usize, 80), @sizeOf(ApiV1));
+    try std.testing.expectEqual(@as(usize, 88), @sizeOf(ApiV1));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(ApiV1, "goal"));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(ApiV1, "team"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(ApiV1, "auth"));
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(AuthApiV1));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(RunContextV1, "session"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(RunContextV1, "run_id"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RunContextV1, "session_id"));

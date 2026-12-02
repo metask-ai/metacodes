@@ -63,7 +63,10 @@ stays 80 bytes. Revision 29 added the explicit preview opt-in. Revision 30
 adds the progress-update opt-in (#1046), turns the preview opt-in into one bit
 per preview feature and adds the process-wide Runtime settings (see "Runtime
 settings") and the child-process serial lock (see "Child-process serial
-lock"), which grows the Runtime table from 24 to 40 bytes. Revision 16 stays
+lock"), which grows the Runtime table from 24 to 40 bytes, and an eighth
+root table, `auth`, through which a Host signs in, reads what is stored and
+signs out (see "Sign-in and stored credentials"), which grows the root from 80
+to 88 bytes. Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
 stays removed. This is not a general v1 stability promise.
@@ -75,18 +78,20 @@ revision cut while v1 remains experimental.
 
 The current experimental bundle is **ABI v1 revision 30**. Revision 30 is a
 hard-cut replacement for every earlier revision. The root is no longer a
-capability-tagged flat table. It is an 80-byte exact layout containing the
-stable 16-byte discovery prefix, `buffer_release`, and seven non-null typed
+capability-tagged flat table. It is an 88-byte exact layout containing the
+stable 16-byte discovery prefix, `buffer_release`, and eight non-null typed
 table pointers. Every table is mandatory at discovery; consumers simply avoid
 calling domains they do not use. There is no `query_interface`, string ID,
 optional-capability negotiation, or compatibility shim:
 
-- `metask_agentcore_api_v1` is 80 bytes and requires `abi_revision == 30`;
-- Runtime, Session, Session Control, Skill, MCP, Goal, and Team tables are
-  respectively 40, 56, 88, 32, 40, 40, and 24 bytes;
-- the root plus child tables expose 34 functions: root `buffer_release` and
-  33 domain slots;
+- `metask_agentcore_api_v1` is 88 bytes and requires `abi_revision == 30`;
+- Runtime, Session, Session Control, Skill, MCP, Goal, Team, and Auth tables
+  are respectively 40, 56, 88, 32, 40, 40, 24, and 80 bytes;
+- the root plus child tables expose 43 functions: root `buffer_release` and
+  42 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
+  one `auth->submit_login_input` input and one imported token response,
+  `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
   and `MAX_STREAM_RETRY_BUDGET_V1` (8) one Run's stream retry budget;
 - `RuntimeConfigV1`, `SessionHostConfigV1`, `SessionCreateConfigV1`,
   `SessionRestoreConfigV1`, `RunInputV1`, and `RunResultV1` are respectively
@@ -187,7 +192,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 
 | Offset | Field | Contract |
 |---:|---|---|
-| 0 | `struct_size` | exactly 80 |
+| 0 | `struct_size` | exactly 88 |
 | 4 | `abi_version` | exactly 1 |
 | 8 | `abi_revision` | exactly 30 |
 | 12 | `reserved0` | zero |
@@ -199,6 +204,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 56 | `mcp` | non-null 40-byte table |
 | 64 | `goal` | non-null 40-byte table |
 | 72 | `team` | non-null 24-byte table |
+| 80 | `auth` | non-null 80-byte table |
 
 Each child begins with `{uint32_t struct_size, uint32_t reserved0}` followed by
 these mandatory slots in this order:
@@ -212,10 +218,11 @@ these mandatory slots in this order:
 | MCP | `apply_configuration`, `refresh`, `describe`, `update_selection` |
 | Goal | `get`, `set`, `update`, `clear` |
 | Team | `describe`, `poll` |
+| Auth | `status`, `begin_login`, `poll_login`, `submit_login_input`, `complete_login`, `cancel_login`, `release_login`, `logout`, `import_token_response` |
 
 A validator first checks non-null root alignment and only the stable
 `struct_size`/`abi_version` prefix. It may read later root fields only after the
-exact 80-byte/version check, and may dereference a child only after that child
+exact 88-byte/version check, and may dereference a child only after that child
 pointer is non-null and aligned. Wrong revision, reserved values, child sizes,
 or any null slot reject the entire discovery. The 280-byte Revision 13 root and
 the 64-byte Revision 14 through 22 roots and the 72-byte Revision 23 root
@@ -234,7 +241,8 @@ nonzero reserved word. A Revision 28 library likewise rejects a nonzero
 `RuntimeConfigV1.preview`, and a Revision 29 library a nonzero
 `RuntimeConfigV1.settings` or any `preview` other than 0 or 1; a Revision 29
 Runtime table is 16 bytes short of Revision 30's 40, which ends with
-`lock_process_spawn` and `unlock_process_spawn`. Equal sizes never waive the
+`lock_process_spawn` and `unlock_process_spawn`, and every root before the
+`auth` table is 8 bytes short of Revision 30's 88. Equal sizes never waive the
 exact revision check.
 
 A future stability freeze first requires closure of the open items tracked in
@@ -2657,6 +2665,57 @@ The Windows stdin named pipes the library creates are named after the process,
 the address of the copy's counter and the counter, so two copies of `base` in
 one process never create the same name.
 
+### Sign-in and stored credentials
+
+The `auth` table lets a Host sign the user in, see what is stored and sign
+out, with the same code and files the `metacodes` CLI uses. Every call takes
+a Runtime only as proof that the Runtime settings were applied: the files are
+the state root's (`RuntimeSettingsV1.state_dir`, else `METACODES_HOME` and the
+CLI's other sources), and a process without one gets `INVALID_STATE`. Requests
+and results are UTF-8 JSON; a request is at most `MAX_AUTH_REQUEST_BYTES_V1`,
+an empty request takes every default, and an unknown field or provider is
+`INVALID_ARGUMENT`. No result, poll, diagnostic or log line carries a token, a
+key, a device code or a PKCE verifier.
+
+| Slot | Request | Result |
+|---|---|---|
+| `status(runtime, out_status_json, out_error)` | none | `{"state_root", "metask": {"session": null \| {"path","gateway","expires_at"}, "auth_file": {"path","state": "absent"\|"stored"\|"unreadable", "model","effort","api_key","browser_sign_in"}, "api_key_env"}, "providers": [{"id","label","sign_in": null \| {"path","expires_at"}, "key": null \| {"state","path","obtained","label","expires_at","stored_at"}, "methods": ["browser","device_code","api_key"]}]}` |
+| `begin_login(runtime, request_json, out_login, out_error)` | `{"provider": "metask", "method": "browser"\|"device_code"\|"api_key", "open_browser": true, "client_id": null, "key_page": null, "port": null}` | a login handle |
+| `poll_login(login, out_state_json, out_error)` | none | `{"provider","method","state","transcript","accepts_pasted_address","paste_refusal","failure","failure_cause","account","gateway","models_json"}` |
+| `submit_login_input(login, input, out_error)` | the pasted callback address, or the API key | none |
+| `complete_login(login, request_json, out_result_json, out_error)` | `{"model": "<id>", "effort": "<level>"\|null}` | `{"provider":"metask","replaced","default_forgotten","default_error"}` |
+| `cancel_login(login, out_error)` | none | none |
+| `release_login(login)` | none | none |
+| `logout(runtime, request_json, out_result_json, out_error)` | `{"provider": "metask"}` | Metask: `{"removed": {"session","auth_file","key"}, "revocation", "default_cleared", "default_error", "api_key_env"}`; another provider: `{"removed": {"key","sign_in"}, "revocation", "key_manage_url"}` |
+| `import_token_response(runtime, request_json, token_response, out_result_json, out_error)` | `{"provider": "metask", "client_id": null}` plus the token endpoint's answer | `{"provider","replaced"}` |
+
+`begin_login` starts the sign-in on a library thread and returns at once: the
+browser sign-in with PKCE on a loopback port (`port` replaces the registered
+one; 0 lets the system choose), the device code, or, for `api_key`, a handle
+that waits for the key. Nothing in the table blocks on the user. The Host
+polls: `state` is `running`, `awaiting_input` (an `api_key` sign-in without
+its key), `awaiting_completion` (a Metask sign-in that has its token and its
+gateway's model list), `succeeded`, `failed` (with `failure` and, for a
+failed store, `failure_cause`) or `cancelled`. `transcript` holds the lines to
+show the user: the address to open or the code to enter. While
+`accepts_pasted_address` is true, `submit_login_input` takes the address the
+browser on another computer ended on; a refused one is named in
+`paste_refusal`. In `awaiting_input` it takes the key, which is checked with
+the provider and stored. Input in any other state is `INVALID_STATE`.
+
+A provider's sign-in stores its own result. A Metask sign-in stores nothing
+until `complete_login` names the model (from `models_json`) and reasoning
+level: it stores the session and the choice, forgets a stored `/model`
+default, and revokes the Metask session it replaced, reporting the outcome as
+`replaced` (`nothing_replaced`, `revoked`, `failed`, `timed_out`,
+`other_site`). `cancel_login` may be called from any thread and ends the wait
+at its next check; `release_login` cancels and frees the handle, after which
+the handle is invalid. Calls on one handle are otherwise serialized by the
+Host. `logout` revokes at the server first, then removes the stored files;
+`revocation` is `revoked`, `nothing_stored`, `not_offered`, `failed` or
+`timed_out`. `import_token_response` stores a token response obtained
+elsewhere for a provider that signs in with OAuth.
+
 ### Callback and concurrency matrix
 
 | Path | Concurrency/ordering | Failure semantics |
@@ -2948,13 +3007,14 @@ Revision 30's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract
 would need separately specified layouts and consumer gates.
 
-Revision 30 has no root capability mask. The seven typed table pointers and
+Revision 30 has no root capability mask. The eight typed table pointers and
 their exact layouts are the complete ABI surface and are all mandatory.
 Concrete Runtime and Session configuration still determines which tools and
 callbacks are active; that configuration is not ABI capability negotiation.
 
 ABI v1 deliberately does not add a slash/Command ABI, in-place active-Run
-resume, asynchronous UI continuations, ABI-level asynchronous operations,
+resume, asynchronous UI continuations, ABI-level asynchronous operations other
+than a sign-in's handle (see "Sign-in and stored credentials"),
 strict Workspace security, Workbench `Output`/`FileChange`/plan-progress models, or a
 multi-platform universal bundle. Those are separate contracts, not hidden
 behavior in the library facade. This does not remove Bash's existing
