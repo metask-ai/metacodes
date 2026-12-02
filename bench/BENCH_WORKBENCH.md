@@ -1584,10 +1584,12 @@ viewer) is read-only. The service receipt is
 
 The workbench updates while benchmarks run. The version a run evaluates is
 its frozen bundle, and each run's worker is a process of its own that runs
-the workbench files it started with (extracted per content digest under
-`<state root>/bench/runtime/`, never removed), so neither depends on the
-service. After upgrading the binary, `metacodes-bench` (with the same jobs
-directory and state directory) finds the service of the previous build,
+the workbench files it started with: the service and its workers run from a
+copy of the package taken per content digest under
+`<state root>/bench/runtime/` (never removed), so upgrading the installed
+package in place does not change the files of a running worker, and neither
+depends on the service. After upgrading the package, `metacodes-bench` (with
+the same jobs directory and state directory) finds the service of the previous build,
 stops it and starts this build's on the same bind, port and public URL; the
 receipt records the build as `runtime`. Other commands (`run`, `info`, …)
 keep using the running service. Active workers continue through the restart,

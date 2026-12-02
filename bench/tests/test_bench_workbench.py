@@ -1819,8 +1819,12 @@ class ServiceReuseTest(unittest.TestCase):
             stop.assert_called_once()
             self.assertEqual(popen.call_args.kwargs['env']['TMPDIR'], str(root / 'tmp'))
             self.assertTrue((root / 'tmp').is_dir())
+            runtime = executors.local_runtime(root / 'runtime')
+            self.assertTrue((runtime / 'bench/harbor/viewer/server.py').is_file())
+            self.assertEqual((popen.call_args.kwargs['env']['PYTHONPATH'], popen.call_args.kwargs['cwd']),
+                             (str(runtime), str(runtime)))
             receipt = json.loads((root / 'service.json').read_text())
-            self.assertEqual(receipt, {**started, 'tmpdir': str(root / 'tmp'), 'runtime': str(cli.RUNTIME_ROOT)})
+            self.assertEqual(receipt, {**started, 'tmpdir': str(root / 'tmp'), 'runtime': str(runtime)})
 
     def test_opening_with_another_build_replaces_the_service_and_other_commands_reuse_it(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1829,7 +1833,8 @@ class ServiceReuseTest(unittest.TestCase):
             catalog = {'service': 'metacodes-bench', 'config_path': str(self.CONFIG.resolve())}
             receipt = {'url': 'http://127.0.0.1:1/', 'listen_url': 'http://127.0.0.1:1/', 'bind': '127.0.0.1',
                        'jobs_dir': jobs, 'store': self.STORE, 'tmpdir': str(root / 'tmp')}
-            cases = (('open', str(cli.RUNTIME_ROOT), False), ('open', '/state/bench/runtime/older', True),
+            current = str(executors.local_runtime(root / 'runtime'))
+            cases = (('open', current, False), ('open', '/state/bench/runtime/older', True),
                      ('open', None, True), ('run', '/state/bench/runtime/older', False))
             for action, runtime, replaced in cases:
                 saved = {**receipt, 'runtime': runtime} if runtime else receipt

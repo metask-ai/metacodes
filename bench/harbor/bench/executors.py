@@ -1162,6 +1162,25 @@ def runtime_files() -> Tuple[Path, List[str]]:
     return package.parent, names
 
 
+def local_runtime(directory: Path) -> Path:
+    root, names = runtime_files()
+    target = Path(directory) / tree_digest(root, names)
+    if (target / ".complete").is_file():
+        return target
+    staging = target.with_name(f"{target.name}.tmp-{uuid.uuid4().hex[:8]}")
+    for name in names:
+        (staging / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / name, staging / name)
+    (staging / ".complete").touch()
+    try:
+        staging.rename(target)
+    except OSError:
+        shutil.rmtree(staging, ignore_errors=True)
+        if not (target / ".complete").is_file():
+            raise
+    return target
+
+
 def ship_runtime(executor: SshExecutor, log=print, **kwargs) -> str:
     root, names = runtime_files()
     generated = [(NODE_COMMAND, NODE_LAUNCHER)]

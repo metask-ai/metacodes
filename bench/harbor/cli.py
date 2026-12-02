@@ -28,7 +28,8 @@ from pathlib import Path
 from bench.harbor import suites
 from bench.harbor.bench.client import Client
 from bench.harbor.bench.runner import ACTIVE, RunManager, atomic_json, configured_provider_ids, runtime_env, settings
-from bench.harbor.bench.workbench import RUNTIME_ROOT, open_local
+from bench.harbor.bench import executors
+from bench.harbor.bench.workbench import open_local
 from bench.harbor.store import config as store_config
 
 
@@ -153,7 +154,8 @@ def ensure_service(args, root, config, jobs_dir, store):
     temporary = root / "tmp"
     client = receipt_client(saved, config) if saved.get("jobs_dir") == str(jobs_dir) else None
     reusable = same_service(saved, jobs_dir, store) and saved.get("tmpdir") == str(temporary)
-    same_build = args.action != "open" or saved.get("runtime") == str(RUNTIME_ROOT)
+    runtime = executors.local_runtime(root / "runtime")
+    same_build = args.action != "open" or saved.get("runtime") == str(runtime)
     if client and reusable and same_build and not client.legacy_token:
         return client
     # A running service whose store changed (or that predates it), that
@@ -174,9 +176,9 @@ def ensure_service(args, root, config, jobs_dir, store):
     if public_url:
         command += ["--public-url", public_url]
     temporary.mkdir(mode=0o700, exist_ok=True)
-    env = {**runtime_env(), "TMPDIR": str(temporary)}
+    env = {**runtime_env(), "TMPDIR": str(temporary), "PYTHONPATH": str(runtime)}
     with (root / "service.log").open("ab") as log:
-        process = subprocess.Popen(command, env=env, cwd=str(Path(__file__).resolve().parents[2]),
+        process = subprocess.Popen(command, env=env, cwd=str(runtime),
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
@@ -186,7 +188,7 @@ def ensure_service(args, root, config, jobs_dir, store):
             client = Client(value["url"], value.get("listen_url"))
             try:
                 client.request("api/workbench")
-                atomic_json(ready, {**value, "tmpdir": str(temporary), "runtime": str(RUNTIME_ROOT)})
+                atomic_json(ready, {**value, "tmpdir": str(temporary), "runtime": str(runtime)})
                 ready.chmod(0o600)
                 handshake.unlink(missing_ok=True)
                 threading.Thread(target=process.wait, daemon=True).start()
