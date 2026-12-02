@@ -207,7 +207,7 @@ pub fn adoptFlagOverride(dir: []const u8) (Error || error{AlreadyResolved})!void
     defer _ = init_mutex.unlock();
     if (cached) |result| {
         const resolved = result catch return error.AlreadyResolved;
-        if (resolved.source == .flag and std.mem.eql(u8, resolved.path, dir)) return;
+        if (std.mem.eql(u8, resolved.path, dir)) return;
         return error.AlreadyResolved;
     }
     flag_override = try absoluteInto(dir, &flag_override_buf);
