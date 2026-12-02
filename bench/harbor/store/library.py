@@ -101,24 +101,29 @@ class StoreLibrary:
             return sorted(row[0] for row in tx.query("SELECT name FROM jobs"))
 
     def _views(self, names: Optional[List[str]], with_rows: bool) -> Dict[str, Dict[str, Any]]:
+        return {name: view for name, (_, view) in self.stored_views(names, with_rows).items()}
+
+    def stored_views(self, names: Optional[List[str]], with_rows: bool = True) -> Dict[str, Tuple[str, Dict[str, Any]]]:
+        if names is not None and not names:
+            return {}
         moment = dt.datetime.now(dt.timezone.utc)
         with self.store.read() as tx:
             if names is None:
-                headers = tx.query("SELECT name, header_json FROM jobs")
+                headers = tx.query("SELECT name, source_dir, header_json FROM jobs")
                 trials = tx.query("SELECT job, name, row_json FROM trials")
             else:
-                headers, trials = [], []
-                for name in names:
-                    headers += tx.query("SELECT name, header_json FROM jobs WHERE name = ?", (name,))
-                    trials += tx.query("SELECT job, name, row_json FROM trials WHERE job = ?", (name,))
+                names = sorted(set(names))
+                marks = ", ".join("?" * len(names))
+                headers = tx.query(f"SELECT name, source_dir, header_json FROM jobs WHERE name IN ({marks})", names)
+                trials = tx.query(f"SELECT job, name, row_json FROM trials WHERE job IN ({marks})", names)
         rows: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
         for job, key, row_json in trials:
             rows.setdefault(job, []).append((key, _refresh(json.loads(row_json), moment)))
         views = {}
-        for name, header_json in headers:
+        for name, source, header_json in headers:
             # data.trial_dirs' order: by name, then by path (the key).
             job_rows = [row for _, row in sorted(rows.get(name, []), key=lambda item: (item[1]["trial"], item[0]))]
-            views[name] = data.assemble_view(json.loads(header_json), job_rows, with_rows)
+            views[name] = (source, data.assemble_view(json.loads(header_json), job_rows, with_rows))
         return views
 
     def job_view(self, name: Any, with_rows: bool = True) -> Optional[Dict[str, Any]]:
