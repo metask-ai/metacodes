@@ -240,6 +240,7 @@ const LIBRARY = Library{
         "apps/cli/src/app.zig",
         "apps/cli/src/session_service.zig",
         "apps/cli/src/session_intent.zig",
+        "packages/runner/",
     },
     .unbaselined = &.{ "packages/kernel/src/", "packages/coding/src/core/", "packages/guard/src/core/", "packages/ai/src/core/", "packages/session/src/core/" },
     .baseline = &.{},
@@ -399,7 +400,7 @@ const Internal = struct {
 
     const name = "metacodes-internal";
     const root = "src/internal.zig";
-    const package_names = [_][]const u8{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork" };
+    const package_names = [_][]const u8{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "runner" };
 
     const Package = struct {
         module: []const u8,
