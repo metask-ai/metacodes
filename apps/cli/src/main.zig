@@ -224,6 +224,7 @@ pub const repl_headless = @import("repl/headless.zig");
 pub const repl_next_step = @import("repl/next_step.zig"); // pub: the component test reads the route a /model pick moved to
 pub const repl_stream_json = @import("repl/stream_json_backend.zig");
 pub const repl_loop = @import("repl/loop.zig");
+pub const repl_cmd_output = @import("repl/cmd_output.zig");
 pub const app_module = @import("app.zig");
 pub const teamwork_command = @import("metacodes-internal").teamwork.command;
 pub const teamwork_config = @import("metacodes-internal").teamwork.config;

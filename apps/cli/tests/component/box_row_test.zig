@@ -1,4 +1,5 @@
 const std = @import("std");
+const cc = @import("cc");
 const harness = @import("region_harness.zig");
 
 const testing = std.testing;
@@ -115,7 +116,7 @@ test "text that fills the rows the box left above it moves the box down only pas
     try testing.expectEqual(@as(usize, 1), try t.screen.screenCount("first"));
 }
 
-fn feedOutside(t: *harness.Term, bytes: []const u8) !void {
+fn printCommandOutput(t: *harness.Term, bytes: []const u8) !void {
     try t.sync();
     var rest = bytes;
     while (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
@@ -124,7 +125,7 @@ fn feedOutside(t: *harness.Term, bytes: []const u8) !void {
         rest = rest[nl + 1 ..];
     }
     try t.screen.feed(rest);
-    t.region.noteOutsideText(bytes);
+    cc.repl_cmd_output.print("{s}", .{bytes});
 }
 
 fn foldedReply(t: *harness.Term, app: *harness.App) !usize {
@@ -148,6 +149,8 @@ test "command output printed outside the renderer fills the blank rows before it
     const app = fixture.app;
     const t = try harness.Term.create(gpa, .{ .rows = 30, .cols = 80 });
     defer t.destroy();
+    cc.repl_loop.watchCommandOutput(&t.region);
+    defer cc.repl_cmd_output.watch(null);
 
     const folded = try foldedReply(t, app);
     t.region.leaveGenerating(app);
@@ -156,13 +159,13 @@ test "command output printed outside the renderer fills the blank rows before it
 
     t.region.endInput();
     t.region.clear();
-    try feedOutside(t, "> /cost\n");
+    try printCommandOutput(t, "> /cost\n");
     drawInputBox(t, app);
     _ = try expectHeld(t, folded, "one line of command output");
 
     t.region.endInput();
     t.region.clear();
-    try feedOutside(t, "> /status\nmodel: x\nroute: y\nkey: z\nTotal: 5\n");
+    try printCommandOutput(t, "> /status\nmodel: x\nroute: y\nkey: z\nTotal: 5\n");
     drawInputBox(t, app);
     const prompt = try promptRow(t);
     const last = (try t.screen.findRow("Total: 5")) orelse return error.TestExpectedEqual;
@@ -207,4 +210,21 @@ test "at the bottom of a full screen the box keeps its row and no history line i
     try t.sync();
     const seen = (try t.screen.historyCount("history line 19")) + (try t.screen.screenCount("history line 19"));
     try testing.expectEqual(@as(usize, 1), seen);
+}
+
+test "an overlay on the alternate screen keeps the blank rows and a dialog on the main screen drops them" {
+    const fixture = try harness.AppFixture.create(gpa);
+    defer fixture.destroy();
+    const app = fixture.app;
+    const t = try harness.Term.create(gpa, .{ .rows = 30, .cols = 80 });
+    defer t.destroy();
+
+    const folded = try foldedReply(t, app);
+    t.region.enterExclusiveOverlay(.alternate);
+    t.region.exitExclusiveOverlay(app);
+    _ = try expectHeld(t, folded, "the transcript viewer closed");
+
+    t.region.enterExclusiveOverlay(.main);
+    t.region.exitExclusiveOverlay(app);
+    try testing.expectEqual(folded - 2, try promptRow(t));
 }

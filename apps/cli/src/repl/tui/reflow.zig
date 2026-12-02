@@ -198,8 +198,9 @@ fn clampWidth(width: usize) u16 {
 }
 
 /// Bytes of the escape sequence at `s[0] == ESC`: CSI up to its final byte;
-/// OSC, DCS, SOS, PM and APC up to BEL or ST; an escape with intermediate
-/// bytes (`ESC ( B`) up to its final byte; anything else two bytes.
+/// OSC up to BEL or ST; DCS, SOS, PM and APC up to ST; an escape with
+/// intermediate bytes (`ESC ( B`) up to its final byte, or up to the byte
+/// that cannot end it; anything else two bytes.
 fn escapeLen(s: []const u8) usize {
     if (s.len < 2) return s.len;
     switch (s[1]) {
@@ -213,7 +214,7 @@ fn escapeLen(s: []const u8) usize {
         ']', 'P', 'X', '^', '_' => {
             var j: usize = 2;
             while (j < s.len) : (j += 1) {
-                if (s[j] == 0x07) return j + 1;
+                if (s[1] == ']' and s[j] == 0x07) return j + 1;
                 if (s[j] == 0x1b and j + 1 < s.len and s[j + 1] == '\\') return j + 2;
             }
             return s.len;
@@ -221,7 +222,7 @@ fn escapeLen(s: []const u8) usize {
         0x20...0x2f => {
             var j: usize = 2;
             while (j < s.len and s[j] >= 0x20 and s[j] <= 0x2f) : (j += 1) {}
-            return @min(j + 1, s.len);
+            return if (j < s.len and s[j] >= 0x30 and s[j] <= 0x7e) j + 1 else j;
         },
         else => return 2,
     }
@@ -421,7 +422,7 @@ test "advance counts VT and FF as a line down and a backspace as a column back" 
 }
 
 test "advance skips charset designations and DCS, SOS, PM and APC strings" {
-    const moved = (Advance{}).through("\x1b(Bab\x1bPq#0;2\x1b\\cd\x1b_hidden\x07e", 80);
+    const moved = (Advance{}).through("\x1b(Bab\x1bPq#0;2\x07\x1b\\cd\x1b_hid\x07den\x1b\\e\x1b(\x1b[31mfg", 80);
     try testing.expectEqual(@as(u32, 0), moved.rows);
-    try testing.expectEqual(@as(u16, 5), moved.col);
+    try testing.expectEqual(@as(u16, 7), moved.col);
 }

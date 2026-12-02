@@ -289,7 +289,9 @@ pub const RenderRegion = struct {
         return !input_idle or (now_ms - prev_ms) < OVERLAY_REOPEN_DEBOUNCE_MS;
     }
 
-    pub fn enterExclusiveOverlay(self: *RenderRegion) void {
+    pub const OverlayScreen = enum { main, alternate };
+
+    pub fn enterExclusiveOverlay(self: *RenderRegion, screen: OverlayScreen) void {
         self.lock();
         _ = self.observeResize();
         // 立即边界:攒着的文本先写出(在对话框/查看器之前),区随后擦掉。
@@ -313,7 +315,7 @@ pub const RenderRegion = struct {
         self.region_drawn = false;
         self.prev_rows = 0;
         self.anchor = .{};
-        self.above_box_floor = 0;
+        if (screen == .main) self.above_box_floor = 0;
     }
 
     /// **DEAD since 2026-06-13 alt-screen 切换**:旧 inline 模式的区顶 anchor 兜底(DSR 不可用时用)。
@@ -923,6 +925,12 @@ pub const RenderRegion = struct {
         const up = self.anchor.climb(self.cols, self.reflows);
         if (up > 0) try w.writeAll(ansi.cursor.up(up, &nbuf));
         try w.writeAll("\r");
+    }
+
+    pub fn forgetKeptRows(self: *RenderRegion) void {
+        self.lock();
+        defer self.unlock();
+        self.above_box_floor = 0;
     }
 
     pub fn noteOutsideText(self: *RenderRegion, bytes: []const u8) void {
@@ -2787,10 +2795,10 @@ pub const RenderRegion = struct {
             }
         }
         const gap_at = self.scratch.writer.end;
-        const live_rows = R;
 
         // -- 待发送队列预览(每条 dim 灰,最多 3 条 + "+N more")--
         R += self.drawQueuePreview(w);
+        const live_rows = R;
 
         // -- agent 进度树 + Task 清单面板(输入框上方)--
         R += self.drawPanel(w, app);
