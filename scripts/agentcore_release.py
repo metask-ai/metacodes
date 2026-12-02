@@ -785,11 +785,16 @@ def fetch_bundle(
 def _fetch_bundle_once(lock: Lock, out: Path, candidates: Candidates) -> Path:
     seen = []
     with tempfile.TemporaryDirectory() as scratch:
-        for archive in candidates(lock.pin, Path(scratch)):
-            digest = release_archive.sha256_file(archive)
-            if digest == lock.sha256:
-                return unpack_locked(archive, lock, out)
-            seen.append(f"{archive.name} has {digest}")
+        try:
+            for archive in candidates(lock.pin, Path(scratch)):
+                digest = release_archive.sha256_file(archive)
+                if digest == lock.sha256:
+                    return unpack_locked(archive, lock, out)
+                seen.append(f"{archive.name} has {digest}")
+        except DownloadRefused as exc:
+            if not seen:
+                raise
+            seen.append(str(exc))
     if not seen:
         raise NothingPublished(f"no {lock.pin.label} has the locked SHA-256 {lock.sha256}: nothing was published")
     raise CutError(f"no {lock.pin.label} has the locked SHA-256 {lock.sha256}: {'; '.join(seen)}")

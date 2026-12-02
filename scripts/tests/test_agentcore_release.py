@@ -1342,6 +1342,16 @@ class LockedBundleTest(unittest.TestCase):
             release.fetch_bundle(self.lock(), self.tmp / "out", found, wait=60, **timing)
         self.assertEqual((len(calls), naps), (1, []))
 
+        def other_bytes_then_refused(pin, work):
+            calls.append(None)
+            yield from self.candidates(rebuilt)(pin, work)
+            raise release.DownloadRefused("another run could not be downloaded")
+        calls.clear()
+        with self.assertRaisesRegex(common.CutError, f"{re.escape(rebuilt.name)} has .*could not be downloaded") as raised:
+            release.fetch_bundle(self.lock(), self.tmp / "out", other_bytes_then_refused, wait=60, **timing)
+        self.assertNotIsInstance(raised.exception, release.DownloadRefused)
+        self.assertEqual((len(calls), naps), (1, []))
+
     def test_the_lock_pins_target_revision_and_commit(self) -> None:
         cases = (
             ({"abi_revision": 27}, "lock pins revision 27"),
