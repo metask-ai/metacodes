@@ -2042,6 +2042,7 @@ fn readLineRaw(
             _ = input.reconcileAfterResume(fd);
             if (input.adoptLateKeyboardAnswer(fd)) redraw(region, &editor, app);
             if (resize_wake.take() or region.takeResizeSettled() or region.takeCursorReportTimeout()) redraw(region, &editor, app);
+            if (!parser.pendingEsc()) region.markInputTaken();
             const wait_ms: i32 = if (parser.pendingEsc()) 200 else region.resizeWaitMs(200);
             const rc: i32 = switch (resize_wake.wait(fd, wait_ms)) {
                 .resized => continue,

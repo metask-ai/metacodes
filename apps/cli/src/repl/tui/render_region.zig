@@ -204,6 +204,7 @@ pub const RenderRegion = struct {
     clock_ms: *const fn () i64 = util_time.nowMs,
     teamwork_board: ?*teamwork_progress.Board = null,
     teamwork_revision: u64 = 0,
+    input_marks: bool = false,
 
     fn lock(self: *RenderRegion) void {
         _ = self.mutex.lock();
@@ -387,7 +388,19 @@ pub const RenderRegion = struct {
             .use_unicode = themeUsesUnicode(theme),
             .scratch = std.Io.Writer.Allocating.init(allocator),
             .allocator = allocator,
+            .input_marks = std.c.getenv("METACODES_TTY_INPUT_MARKS") != null,
         };
+    }
+
+    pub fn markInputTaken(self: *RenderRegion) void {
+        if (!self.input_marks) return;
+        self.lock();
+        defer self.unlock();
+        if (self.frame_active or self.hold_paint or self.paintPending() or self.pending_scroll.items.len > 0) return;
+        if (self.resize_settles_at != null or self.anchor.awaiting != null) return;
+        var buf: [64]u8 = undefined;
+        const taken = @import("metacodes-internal").platform.terminal.inputBytesTaken();
+        self.flush(std.fmt.bufPrint(&buf, "\x1b]7717;input-taken;{d};{d};{d}\x07", .{ taken, self.rows, self.cols }) catch return);
     }
 
     /// Color capability and glyph capability are independent. Windows ConPTY

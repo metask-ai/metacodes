@@ -1,5 +1,5 @@
 """T06/T12:窄终端长行软折 / resize 自适应。"""
-from tty_driver import IS_WINDOWS, idle_footer, run
+from tty_driver import IS_WINDOWS, READY, idle_footer, run
 from asserts import TTYAssert
 
 try:
@@ -374,3 +374,14 @@ def test_T15_resize_during_ask_question_keeps_waiting(bin_path):
     if result.get("is_error") or "Teal" not in text:
         a._fail(f"resize 之后按 Enter 没有选中第一个选项:tool_result={text!r}")
     a.assert_box_at_bottom()
+
+
+def test_a_case_that_ends_on_a_resize_gets_the_redrawn_box(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("ConPTY redraws a resize itself")
+    for resize in ("resize:24x60", "resize-now:24x60"):
+        resizes = []
+        raw = run(bin_path, [READY, "type:abc", resize], term_size=(24, 80), resizes=resizes)
+        a = TTYAssert(raw, resizes=resizes)
+        a.assert_box_present()
+        assert any("❯ abc" in a.final.line_text(r) for r in range(a.final.rows)), (resize, a.final.line_text(a.content_row() or 0))

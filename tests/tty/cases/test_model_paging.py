@@ -92,8 +92,8 @@ def test_picker_page_down_moves_a_page(bin_path):
 
 def test_models_menu_reaches_the_last_of_many_models(bin_path):
     # `/models`: the key list (one fallback key here), then the model list.
-    text = _run(bin_path, [READY, "type:/models", wait_for("API keys"), "key:enter",
-                           wait_for("Models for selected API key"), "key:end", wait_for(f"[{COUNT}/{COUNT}]")])
+    text = _run(bin_path, [READY, "type:/models", wait_for("API keys for this account (1)"), "key:enter",
+                           wait_for(f"Models for selected API key ({COUNT})"), "key:end", wait_for(f"[{COUNT}/{COUNT}]")])
     assert f"Models for selected API key ({COUNT})" in text, text
     assert f"> m-{COUNT}" in text.replace(">  ", "> "), "/models 选不到最后一个模型:\n" + text
     assert "more from server" not in text, "/models 仍在第 8 项截断:\n" + text

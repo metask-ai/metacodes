@@ -20,6 +20,8 @@
   - `waitbytes:ESCAPED:N` = 等原始字节流出现某序列(\\xNN 转义,至多 N 秒),命中即返回、
     不 settle;等不到抛 AssertionError。给"动画进行中"这类没有稳定屏幕文本可等的时刻用。
   两后端共享同一份实现(_Capture),只有"读一片字节"原语按平台实现——语义永不分叉。
+  POSIX 上程序还会在输入循环要阻塞时发输入标记(README「输入事件」):按键、启动、命中后、
+  收尾的等待在标记到达时立即结束,上面的静默阈值只在标记不来时兜底。
 
 空闲期(不在生成)按 Enter 提交命令之后,**不要用 sleep: 等结果**,用 wait_for()/submit():
   - 空闲期没有 spinner,流的静默不代表画面已到。hosted Windows runner 上 ConPTY 回显慢,
@@ -38,6 +40,7 @@
 """
 import atexit
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -70,6 +73,8 @@ TAIL_MAX = 6.0
 # 关掉终端后等子进程退出的上限。以前是无超时 waitpid:一个不退出的子进程会把整个 runner
 # 挂死,在 CI 上吃满 job 超时(#222)。超时即 SIGKILL 并让该用例失败——不退出本身就是 bug。
 EXIT_GRACE = 15.0
+INPUT_MARKS = not IS_WINDOWS
+KEY_GAP = 0.03
 # 用例里等屏幕条件的上限。成功路径命中即返回,上限给足不增加耗时;只有失败路径等满,
 # 然后由用例的断言给出屏幕 diff。
 WAIT_S = 20
@@ -169,6 +174,49 @@ class _KeepaliveFilter:
         return c
 
 
+class _InputMarks:
+    PATTERN = re.compile(rb"\x1b\]7717;input-taken;(\d+);(\d+);(\d+)\x07")
+    HEAD = b"\x1b]7717;input-taken;"
+
+    def __init__(self):
+        self._carry = b""
+        self.seen = []
+
+    def feed(self, data, offset):
+        buf = self._carry + data
+        self._carry = b""
+        kept = bytearray()
+        start = 0
+        for m in self.PATTERN.finditer(buf):
+            kept += buf[start:m.start()]
+            self.seen.append((offset + len(kept), int(m.group(1)), (int(m.group(2)), int(m.group(3)))))
+            start = m.end()
+        rest = buf[start:]
+        cut = self._partial_tail(rest)
+        self._carry = rest[cut:]
+        kept += rest[:cut]
+        return bytes(kept)
+
+    def _partial_tail(self, buf):
+        at = buf.rfind(b"\x1b", max(0, len(buf) - len(self.HEAD) - 20))
+        if at < 0:
+            return len(buf)
+        tail = buf[at:]
+        if self.HEAD.startswith(tail) or (tail.startswith(self.HEAD) and tail[len(self.HEAD):].replace(b";", b"").isdigit()):
+            return at
+        return len(buf)
+
+    def flush(self):
+        c, self._carry = self._carry, b""
+        return c
+
+    def caught_up(self, written, size, at_or_after=0):
+        if not self.seen:
+            return False
+        pos, taken, drawn_for = self.seen[-1]
+        return pos >= at_or_after and taken >= written and drawn_for == size
+
+
 class _Capture:
     """输出捕获 + 全部等待原语(两后端共享同一份实现)。
 
@@ -193,6 +241,20 @@ class _Capture:
         self.eof = False
         self._screen = None
         self._fed = 0
+        self.marks = _InputMarks()
+        self.size = (rows, cols)
+        self.written = 0
+        self.last_write = 0.0
+
+    def note_written(self, n):
+        self.written += n
+        self.last_write = time.monotonic()
+
+    def input_taken(self, at_or_after=0):
+        return INPUT_MARKS and self.marks.caught_up(self.written, self.size, at_or_after)
+
+    def key_settled(self):
+        return self.input_taken() and time.monotonic() - self.last_write >= KEY_GAP
 
     def _pump(self, slice_s):
         """读一片。返回 True 当且仅当收到了新字节。"""
@@ -201,7 +263,9 @@ class _Capture:
         data = self._read_once(slice_s)
         if data is None:
             self.eof = True
+            self.out.extend(self.marks.flush())
             return False
+        data = self.marks.feed(data, len(self.out))
         if data:
             self.out.extend(data)
             if self.timeline is not None:
@@ -209,14 +273,18 @@ class _Capture:
             return True
         return False
 
-    def drain(self, timeout):
-        """严格 drain:持续收字节直到窗口睡满(strictsleep/resize/settle-after-hit)。"""
+    def drain(self, timeout, until=None):
+        """严格 drain:持续收字节直到窗口睡满(strictsleep/resize);给了 until 则它成立即返回。"""
+        until = until if INPUT_MARKS else None
         end = time.time() + timeout
         while time.time() < end and not self.eof:
-            self._pump(0.05)
+            if until is not None and until():
+                return
+            self._pump(0.05 if until is None else 0.01)
 
-    def drain_settle(self, timeout, quiet):
-        """settle drain:至多 timeout 秒;连续 quiet 秒无新字节即提前返回。"""
+    def drain_settle(self, timeout, quiet, until=None):
+        """settle drain:至多 timeout 秒;连续 quiet 秒无新字节、或给了 until 且它成立即提前返回。"""
+        until = until if INPUT_MARKS else None
         start = time.time()
         end = start + timeout
         last = start
@@ -224,12 +292,19 @@ class _Capture:
             now = time.time()
             if now >= end or self.eof or (now - last) >= quiet:
                 return
-            if self._pump(0.05):
+            if until is not None and until():
+                return
+            if self._pump(0.05 if until is None else 0.01):
                 last = time.time()
+
+    def settle_after_hit(self):
+        hit = len(self.out)
+        self.drain(SETTLE_AFTER_HIT, until=lambda: self.input_taken(hit))
 
     def finish(self):
         """收尾:两后端共用,见 TAIL_QUIET/TAIL_MAX。"""
-        self.drain_settle(TAIL_MAX, TAIL_QUIET)
+        end = len(self.out)
+        self.drain_settle(TAIL_MAX, TAIL_QUIET, until=lambda: self.input_taken(end))
 
     def screen_has(self, pattern):
         """渲染后的屏幕任一行含 pattern(增量喂持久 Screen;feed 自带跨块残留缓冲)。"""
@@ -254,7 +329,7 @@ class _Capture:
         end = time.time() + timeout
         while True:
             if self.screen_has_line(text):
-                self.drain(SETTLE_AFTER_HIT)
+                self.settle_after_hit()
                 return True
             if time.time() >= end or self.eof:
                 return False
@@ -275,7 +350,7 @@ class _Capture:
         end = time.time() + timeout
         while True:
             if self.screen_has(pattern):
-                self.drain(SETTLE_AFTER_HIT)
+                self.settle_after_hit()
                 return True
             if time.time() >= end or self.eof:
                 return False
@@ -333,6 +408,8 @@ def _build_env(base_url, env):
     # 启动动画(tui/splash.zig)会在 banner 前占 ~1.5s 并原地重绘数十帧;布局类用例断言的是
     # 它之后的画面。默认关,test_startup_splash 经 env 参数传 None 打开。
     full_env["METACODES_NO_STARTUP_ANIMATION"] = "1"
+    if INPUT_MARKS:
+        full_env["METACODES_TTY_INPUT_MARKS"] = "1"
     # Offline UI tests use a dead base_url and never send a real model request.
     # OAuth removed the old built-in token fallback, so provide a dummy bearer
     # only for that offline path. Live model tests pass base_url=None and must
@@ -386,14 +463,15 @@ def _drive(key_events, write, cap, set_size, per_key_drain, signal_child=None, s
             text = ev[5:]
             for ch in text:
                 write(ch.encode("utf-8"))
-                cap.drain_settle(per_key_drain, QUIET_KEY)
+                cap.drain_settle(per_key_drain, QUIET_KEY, until=cap.key_settled)
         elif ev.startswith("key:"):
             name = ev[4:]
             write(SPECIAL.get(name, b""))
-            cap.drain_settle(per_key_drain, QUIET_KEY)
+            cap.drain_settle(per_key_drain, QUIET_KEY, until=cap.key_settled)
         elif ev.startswith("resize-now:"):
             r2, c2 = ev[11:].split("x")
             set_size(int(r2), int(c2))
+            cap.size = (int(r2), int(c2))
             if cap.resizes is not None:
                 cap.resizes.append((len(cap.out), int(r2), int(c2)))
             cap.drain(0.02)
@@ -419,12 +497,13 @@ def _drive(key_events, write, cap, set_size, per_key_drain, signal_child=None, s
             spec = ev[7:]
             r2, c2 = spec.split("x")
             set_size(int(r2), int(c2))
+            cap.size = (int(r2), int(c2))
             if cap.resizes is not None:
                 cap.resizes.append((len(cap.out), int(r2), int(c2)))
             cap.drain(0.2)
         elif ev.startswith("raw:"):
             write(ev[4:].encode("latin-1", "ignore").decode("unicode_escape").encode("latin-1"))
-            cap.drain_settle(per_key_drain, QUIET_KEY)
+            cap.drain_settle(per_key_drain, QUIET_KEY, until=cap.key_settled)
         elif ev.startswith("select:"):
             text, _, t = ev[7:].rpartition(":")
             _drag_over(cap, write, text, float(t))
@@ -604,6 +683,7 @@ def _run_posix(bin_path, key_events, term_size, full_env,
                 except OSError:
                     return
                 if sent:
+                    cap.note_written(sent)
                     pending = pending[sent:]
                     stalled_since = time.monotonic()
                     continue
@@ -646,7 +726,7 @@ def _run_posix(bin_path, key_events, term_size, full_env,
 
     terminal_open = True
     try:
-        cap.drain(startup_drain)
+        cap.drain(startup_drain, until=cap.input_taken)
         _drive(key_events, write, cap, set_size, per_key_drain, signal_child=stop_continue, send_signal=send_signal)
         cap.finish()
         terminal_open = False

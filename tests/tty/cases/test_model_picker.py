@@ -244,7 +244,7 @@ def test_picker_ctrl_c_closes_it_and_keeps_the_draft(bin_path):
         bin_path,
         [READY, "type:explain this", "sleep:0.3", "key:ctrl_o", wait_for(OPEN),
          "key:ctrl_c", wait_for("kept "),
-         "key:ctrl_c", wait_for("Press Ctrl-C again to exit")],
+         "key:ctrl_c", wait_for("Press Ctrl-C again to exit"), IDLE],
         per_key_drain=0.08,
     )
     a, text = _screen(raw)
