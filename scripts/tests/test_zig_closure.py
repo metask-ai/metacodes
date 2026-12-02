@@ -180,6 +180,15 @@ class ClosureTest(unittest.TestCase):
         self.assertEqual(zig_closure.reaching(closures, []), {"c"})
 
 
+def base_package_roots() -> set[str]:
+    base = ROOT / "packages" / "base"
+    build = (base / "build.zig").read_text(encoding="utf-8")
+    dependencies = dict(re.findall(r'\.(\w+) = \.\{ \.path = "([^"]+)" \}', (base / "build.zig.zon").read_text(encoding="utf-8")))
+    roots = [base / path for path in re.findall(r'\bb\.path\("([^"]+)"\)', build)]
+    roots += [base / dependencies[name] / path for name, path in re.findall(r'b\.dependency\("(\w+)", \.\{\}\)\.path\("([^"]+)"\)', build)]
+    return {root.resolve().relative_to(ROOT).as_posix() for root in roots}
+
+
 def tracked_tree() -> ci_scope.SuiteGraph:
     layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None))
     return ci_scope.suite_graph(*ci_scope.tree_sources(ROOT, None), layout)
@@ -241,11 +250,12 @@ class RepositoryTest(unittest.TestCase):
     def test_the_module_and_binary_roots_are_the_ones_build_zig_wires(self) -> None:
         build = "\n".join(path.read_text(encoding="utf-8")
                            for path in [ROOT / "build.zig", *sorted((ROOT / "build").glob("*.zig"))])
+        packaged = base_package_roots()
         for name, root in ci_scope.TEST_MODULES.items():
             with self.subTest(module=name):
                 self.assertIn(f'"{name}"', build)
                 if root is not None:
-                    self.assertIn(f'b.path("{root}")', build)
+                    self.assertTrue(f'b.path("{root}")' in build or root in packaged, root)
         for name, root in ci_scope.TEST_BINARIES.items():
             with self.subTest(binary=name):
                 self.assertIn(f'.name = "{name}"', build)

@@ -1,0 +1,14 @@
+.{
+    .name = .base_package_consumer,
+    .version = "0.0.0",
+    .fingerprint = 0xa0d7ceec14c96dfa,
+    .minimum_zig_version = "0.16.0",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "main.zig",
+    },
+    .dependencies = .{
+        .metacodes_base = .{ .path = "../packages/base" },
+    },
+}

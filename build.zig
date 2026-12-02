@@ -10,10 +10,9 @@ pub const checks = @import("build/checks.zig");
 pub const eval = @import("build/eval.zig");
 
 // highlight-zig 轻量高亮库(Y2:已取代 tree-sitter 做 diff 高亮)。纯 Zig + 嵌入 rules_blob.zlib,
-// 零 C 依赖,200+ 语言。作为 git submodule 位于 lib/highlight-zig(独立 repo
-// github.com/shuzuan-org/highlight-zig),纯 Zig 模块方式消费其源(每个 root 各按自身
-// optimize 编译;未用的 import 零成本)。tree-sitter 已于 2026-07-13 整体移除。
-var g_hl_mod: ?*std.Build.Module = null;
+// 零 C 依赖,200+ 语言。位于 lib/highlight-zig(独立 repo github.com/shuzuan-org/highlight-zig),
+// 是 packages/base 包声明的依赖;主构建经 base 包取 metacodes-base、platform 和同一个 hl 模块
+// (doc/BASE_PACKAGE.md)。tree-sitter 已于 2026-07-13 整体移除。
 var g_code_mod: ?*std.Build.Module = null;
 var g_formal_kernel_sha256: ?[]const u8 = null;
 var g_project_kernel_sha256: ?[]const u8 = null;
@@ -24,10 +23,17 @@ fn addHl(b: *std.Build, mod: *std.Build.Module) void {
 }
 
 fn hlModule(b: *std.Build) *std.Build.Module {
-    if (g_hl_mod == null) {
-        g_hl_mod = b.createModule(.{ .root_source_file = b.path("lib/highlight-zig/src/lib.zig") });
-    }
-    return g_hl_mod.?;
+    return baseModule(b).import_table.get("hl").?;
+}
+
+var g_base_package: ?*std.Build.Dependency = null;
+fn basePackage(b: *std.Build) *std.Build.Dependency {
+    if (g_base_package == null) g_base_package = b.dependency("metacodes_base", .{});
+    return g_base_package.?;
+}
+
+fn baseModule(b: *std.Build) *std.Build.Module {
+    return basePackage(b).module("metacodes-base");
 }
 
 fn codeModule(b: *std.Build) *std.Build.Module {
@@ -86,12 +92,8 @@ fn addHlWithProjectHarnessActuation(
 
 // platform —— 可移植系统抽象层(sync/process/fs/signal/rng/paths)。作为命名模块暴露,
 // 让 test:lsp 隔离模块(根在 packages/coding/src/lsp/,无法相对 import 上层 ../platform/)也能用。
-var g_platform_mod: ?*std.Build.Module = null;
 pub fn addPlatform(b: *std.Build, mod: *std.Build.Module) void {
-    if (g_platform_mod == null) {
-        g_platform_mod = b.createModule(.{ .root_source_file = b.path("packages/base/src/platform/platform.zig") });
-    }
-    mod.addImport("platform", g_platform_mod.?);
+    mod.addImport("platform", basePackage(b).module("platform"));
 }
 
 const lower_packages = [_][]const u8{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork" };
@@ -126,6 +128,10 @@ pub fn packageModules(b: *std.Build, evaluation_shadow: bool) PackageModules {
     if (slot.*) |modules| return modules;
     var modules: PackageModules = undefined;
     for (&modules, 0..) |*module, index| {
+        if (index == packageIndex("base")) {
+            module.* = baseModule(b);
+            continue;
+        }
         module.* = b.createModule(.{ .root_source_file = packageRoot(b, index) });
         wirePackageFile(b, module.*, index, modules[0..index], evaluation_shadow);
     }
@@ -240,6 +246,18 @@ pub fn addRecordedTest(b: *std.Build, options: std.Build.TestOptions) *std.Build
 /// A nested `zig build` is part of the caller's build graph, so it must honor
 /// the caller-selected local and global caches instead of creating an implicit
 /// second cache under the consumer fixture.
+fn addBasePackageConsumer(b: *std.Build) *std.Build.Step {
+    const tree = b.addWriteFiles();
+    _ = tree.addCopyDirectory(b.path("packages/base"), "packages/base", .{});
+    _ = tree.addCopyDirectory(b.path("lib/highlight-zig"), "lib/highlight-zig", .{});
+    _ = tree.addCopyDirectory(b.path("tests/base_package_consumer"), "consumer", .{});
+    const run = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "run" });
+    addNestedBuildCacheArgs(b, run);
+    run.addArg("--build-file");
+    run.addFileArg(tree.getDirectory().path(b, "consumer/build.zig"));
+    return &run.step;
+}
+
 pub fn addNestedBuildCacheArgs(b: *std.Build, run: *std.Build.Step.Run) void {
     run.addArgs(&.{
         "--cache-dir",
@@ -2183,7 +2201,7 @@ pub fn build(b: *std.Build) void {
     const cli_test_step = b.step("test:cli", "Run the cli package's tests: apps/cli/src inline tests, the picker root and apps/cli/tests (part of `test:units`)");
     units_test_step.dependOn(cli_test_step);
     const package_test_steps = [lower_packages.len]*std.Build.Step{
-        b.step("test:base", "Run the base package's inline tests and the platform and release-contract roots (part of `test:units`)"),
+        b.step("test:base", "Run the base package's inline tests, the platform and release-contract roots and the out-of-repo package consumer (part of `test:units`)"),
         b.step("test:lsp", "Run the lsp package's inline tests (part of `test:units`)"),
         b.step("test:ai", "Run the ai package's inline tests and the provider root (part of `test:units`)"),
         b.step("test:kernel", "Run the kernel package's tests, fake provider and fake tools only (part of `test:units`)"),
@@ -2222,6 +2240,7 @@ pub fn build(b: *std.Build) void {
     package_test_steps[packageIndex("coding")].dependOn(mcp_test_step);
     cli_test_step.dependOn(picker_test_step);
     package_test_steps[packageIndex("base")].dependOn(platform_test_step);
+    package_test_steps[packageIndex("base")].dependOn(addBasePackageConsumer(b));
     const tinykg_contract_test_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
         "-m",
@@ -3104,8 +3123,17 @@ fn addModuleWiring(
 
 fn sourcePath(b: *std.Build, module: *std.Build.Module) ?[]const u8 {
     const file = module.root_source_file orelse return null;
-    return switch (file) {
-        .src_path => |source| if (source.owner == b) std.mem.replaceOwned(u8, b.allocator, source.sub_path, "\\", "/") catch @panic("OOM") else null,
-        else => null,
+    const repo_path = switch (file) {
+        .src_path => |source| if (source.owner == b) source.sub_path else dependencyRepoPath(b, source.owner, source.sub_path) orelse return null,
+        .dependency => |source| dependencyRepoPath(b, source.dependency.builder, source.sub_path) orelse return null,
+        else => return null,
     };
+    return std.mem.replaceOwned(u8, b.allocator, repo_path, "\\", "/") catch @panic("OOM");
+}
+
+fn dependencyRepoPath(b: *std.Build, owner: *std.Build, sub_path: []const u8) ?[]const u8 {
+    const absolute = owner.build_root.join(b.allocator, &.{sub_path}) catch @panic("OOM");
+    const repo_path = std.fs.path.relative(b.allocator, ".", &b.graph.environ_map, b.build_root.path orelse ".", absolute) catch @panic("OOM");
+    if (std.fs.path.isAbsolute(repo_path) or std.mem.startsWith(u8, repo_path, "..")) return null;
+    return repo_path;
 }
