@@ -312,10 +312,20 @@ function localView(build) {
   const root = h('div', {});
   function redraw() {
     const prev = new Map([...(root.querySelectorAll ? root.querySelectorAll('details[data-key]') : [])].map((d) => [d.dataset.key, d.open]));
+    const prevScroll = new Map([...(root.querySelectorAll ? root.querySelectorAll('[data-scroll-key]') : [])].map((el) => [el.dataset.scrollKey, [el.scrollTop, el.scrollLeft]]));
     state.editing = false;
-    root.replaceChildren(...[build(redraw)].flat(Infinity).filter(Boolean));
+    root.replaceChildren(...[build(redraw, root)].flat(Infinity).filter(Boolean));
     for (const d of (root.querySelectorAll ? root.querySelectorAll('details[data-key]') : [])) {
       if (prev.has(d.dataset.key)) d.open = prev.get(d.dataset.key);
+    }
+    for (const el of (root.querySelectorAll ? root.querySelectorAll('[data-scroll-key]') : [])) {
+      const saved = prevScroll.get(el.dataset.scrollKey);
+      if (saved) {
+        el.scrollTop = saved[0];
+        el.scrollLeft = saved[1];
+      } else if (el._restoreScrollTop) {
+        el.scrollTop = el._restoreScrollTop;
+      }
     }
   }
   redraw();
@@ -347,6 +357,7 @@ async function render() {
     else node = await renderCompare(r.jobs, r.profile);
     // Keep open <details> and scroll position across a live refresh.
     const open = new Set([...document.querySelectorAll('#app details[open]')].map((d) => d.dataset.key));
+    const tcScrolls = new Map([...document.querySelectorAll('#app .tc-steps[data-col-key]')].map((el) => [el.dataset.colKey, el.scrollTop]));
     const oldChart = $('.trace-chart');
     const newChart = node.querySelector('.trace-chart');
     const sameTrace = oldChart && newChart && oldChart.dataset.scope === newChart.dataset.scope;
@@ -355,6 +366,9 @@ async function render() {
     const focusKey = sameTrace && oldChart.contains(focused) ? focused.dataset.key : null;
     const focusScroller = sameTrace && oldChart.parentElement === focused;
     $('#app').replaceChildren(node);
+    for (const el of document.querySelectorAll('#app .tc-steps[data-col-key]')) {
+      if (tcScrolls.has(el.dataset.colKey)) el.scrollTop = tcScrolls.get(el.dataset.colKey);
+    }
     if (sameTrace) {
       newChart.parentElement.scrollLeft = scrollLeft;
       const target = focusScroller ? newChart.parentElement : focusKey && newChart.querySelector(`[data-key="${CSS.escape(focusKey)}"]`);
@@ -1257,7 +1271,7 @@ async function renderProfile(id) {
             h('a', { class: 'button accent sm', href, text: '打开完整任务页（轨迹 / 测试 / 上下文）↗' }),
             h('a', {
               class: 'button sm',
-              href: taskTraceHref(sel.task, { job: sel.job, mode: sel.attempts.length > 1 ? 'intra' : null }),
+              href: taskTraceHref(sel.task, { job: sel.job, suite: sel.suite, mode: sel.attempts.length > 1 ? 'intra' : null }),
               text: sel.attempts.length > 1 ? '多维轨迹对比' : '跨 Harness 轨迹对比',
             })) : null));
     }
@@ -1372,12 +1386,12 @@ async function renderProfileTask(profileId, jobName, taskName, trialName) {
   const nav = h('div', { class: 'header-actions' },
     group.attempts.length > 1 ? h('a', {
       class: 'button accent sm',
-      href: taskTraceHref(taskName, { job: jobName, trial: chosen?.trial, mode: 'intra' }),
+      href: taskTraceHref(taskName, { job: jobName, trial: chosen?.trial, suite: group.suite, mode: 'intra' }),
       text: `对比多次尝试 (${group.attempts.length})`,
     }) : null,
     h('a', {
       class: 'button sm',
-      href: taskTraceHref(taskName, { job: jobName, trial: chosen?.trial }),
+      href: taskTraceHref(taskName, { job: jobName, trial: chosen?.trial, suite: group.suite }),
       text: '跨 Harness 对比轨迹',
     }),
     h('span', { class: 'muted num', text: index >= 0 ? `${index + 1} / ${ordered.length}` : '历史结果' }),
@@ -1401,7 +1415,7 @@ async function renderProfileTask(profileId, jobName, taskName, trialName) {
   if (chosen) {
     const t = await api(withPrice(`/api/trial?job=${encodeURIComponent(jobName)}&trial=${encodeURIComponent(chosen.trial)}`));
     state.live = t.row.status === 'running' || profileActive(b);
-    parts.push(...trialBody(t, jobName));
+    parts.push(...trialBody(t, jobName, group.suite));
   } else {
     state.live = profileActive(b);
   }
@@ -2293,7 +2307,7 @@ function usagePanel(title, counts, empty) {
     : h('div', { class: 'empty', text: empty }));
 }
 
-function identityPanel(t, jobName) {
+function identityPanel(t, jobName, suite = null) {
   const session = t.session_id || '未记录';
   const text = `job ${jobName}\ntrial ${t.row.trial}\nsession ${session}`;
   const copy = h('button', { type: 'button', class: 'button sm', onclick: async () => {
@@ -2306,11 +2320,11 @@ function identityPanel(t, jobName) {
       h('dt', { text: '作业' }), h('dd', { class: 'mono', text: jobName }),
       h('dt', { text: 'Trial' }), h('dd', { class: 'mono', text: t.row.trial }))),
   h('div', { class: 'row-actions' },
-    h('a', { class: 'button accent sm', href: taskTraceHref(t.row.task, { job: jobName, trial: t.row.trial }), text: '对比同题 Trace' }),
+    h('a', { class: 'button accent sm', href: taskTraceHref(t.row.task, { job: jobName, trial: t.row.trial, suite: suite || t.suite || null }), text: '对比同题 Trace' }),
     copy));
 }
 
-function trialBody(t, jobName) {
+function trialBody(t, jobName, suite = null) {
   const r = t.row;
   const metrics = h('section', { class: 'metrics' },
     h('div', { class: 'metric lead' }, h('span', { text: '结局' }), h('strong', {}, badge(r.status)), h('small', { text: r.cause || (r.reward === null ? '' : 'reward ' + r.reward) })),
@@ -2323,7 +2337,7 @@ function trialBody(t, jobName) {
     metric('TTFT（均值）', ttft(r.ttft_ms), `P50 ${ttft(r.ttft_p50_ms)} · P95 ${ttft(r.ttft_p95_ms)}`),
     metric('估算成本', usd(r.cost_usd), t.pricing?.label || PRICE_LABELS[state.priceSchedule]),
     metric('用时', dur(r.lifecycle ? r.lifecycle.total_s : r.elapsed_s), timeTitle(r)));
-  const parts = [metrics, identityPanel(t, jobName)];
+  const parts = [metrics, identityPanel(t, jobName, suite)];
   const breakdown = priceStrip(t.costs_by_schedule, t.pricing?.schedule || state.priceSchedule, 'cost_usd', true);
   if (breakdown) parts.push(panel('多口径成本对照', t.pricing?.label || null, h('div', { class: 'panel-body' }, breakdown)));
   if (t.exception_message) parts.push(h('div', { class: 'callout', text: `${r.exception}: ${t.exception_message}` }));
@@ -2444,6 +2458,7 @@ function defaultTraceSelection(groups, routeReq) {
       const picks = [{ job: first.job, trial: first.trial }];
       for (const g of groups) {
         if (g === startGroup) continue;
+        if (startGroup?.suite && g.suite && g.suite !== startGroup.suite) continue;
         const rep = representativeTrial(g.trials);
         if (rep) picks.push({ job: rep.job, trial: rep.trial });
         if (picks.length >= 3) break;
@@ -2486,50 +2501,98 @@ function traceVerifierTag(trial) {
   return STATUS[trial.status] || trial.status;
 }
 
+function traceCacheFingerprint(trial, seq) {
+  if (!trial || trial.status === 'running') return 'live:' + seq;
+  return [
+    trial.status,
+    trial.step_count ?? (trial.spans || []).length,
+    trial.turns ?? '',
+    trial.tool_calls ?? '',
+    trial.total_tokens ?? '',
+    trial.finished_at ?? '',
+  ].join('|');
+}
+function traceCacheSet(key, value) {
+  if (state.traceTrialCache.has(key)) state.traceTrialCache.delete(key);
+  state.traceTrialCache.set(key, value);
+  while (state.traceTrialCache.size > 60) {
+    state.traceTrialCache.delete(state.traceTrialCache.keys().next().value);
+  }
+}
+function syncTraceHighlight(rootNode, activeStepId, syncStep, pickKeys) {
+  if (!rootNode || !rootNode.querySelectorAll) return;
+  const target = activeStepId === null || activeStepId === undefined ? null : String(activeStepId);
+  const pickedSet = new Set(pickKeys || []);
+  for (const el of rootNode.querySelectorAll('.tc-step[data-step-id]')) {
+    el.classList.toggle('act', Boolean(syncStep && target !== null && el.dataset.stepId === target));
+  }
+  for (const el of rootNode.querySelectorAll('.tc-mini-pill[data-step-id]')) {
+    el.classList.toggle('act', Boolean(syncStep && target !== null && el.dataset.stepId === target));
+  }
+  for (const el of rootNode.querySelectorAll('.tc-span[data-step-id]')) {
+    el.classList.toggle('active', Boolean(target !== null && el.dataset.stepId === target && pickedSet.has(el.dataset.trialKey)));
+  }
+}
+
 async function renderTraceCompare(routeReq) {
   navCurrent('overview');
   const schedule = state.priceSchedule;
-  const cacheKeyOf = (job, trial) => `${schedule}\0${job}\0${trial}`;
-  const loadTrial = async (job, trial) => {
-    const ck = cacheKeyOf(job, trial);
+  const seq = ++state.traceSeq;
+  const cacheKeyOf = (job, trial, metaTrial) => `${schedule}\0${job}\0${trial}\0${traceCacheFingerprint(metaTrial, seq)}`;
+  const loadTrial = async (job, trial, metaTrial) => {
+    const ck = cacheKeyOf(job, trial, metaTrial);
     if (state.traceTrialCache.has(ck)) return state.traceTrialCache.get(ck);
     const detail = await api(withPrice(`/api/trial?job=${encodeURIComponent(job)}&trial=${encodeURIComponent(trial)}`));
-    state.traceTrialCache.set(ck, detail);
+    traceCacheSet(ck, detail);
     return detail;
   };
 
   let taskName = routeReq.task;
   const preloaded = new Map();
   if (!taskName && routeReq.picks?.length) {
-    const loaded = await Promise.all(routeReq.picks.map((p) => loadTrial(p.job, p.trial)));
+    const loaded = await Promise.all(routeReq.picks.map((p) => loadTrial(p.job, p.trial, null)));
     loaded.forEach((d, idx) => preloaded.set(traceKey(routeReq.picks[idx].job, routeReq.picks[idx].trial), d));
     taskName = loaded[0]?.row?.task || null;
   }
   if (!taskName) throw new Error('缺少对比题目');
 
+  const preloadedSuites = [...new Set([...preloaded.values()].map((d) => d?.suite).filter(Boolean))];
+  const effectiveSuite = routeReq.suite || (!routeReq.task && preloadedSuites.length === 1 ? preloadedSuites[0] : null);
+
   const queryParts = ['task=' + encodeURIComponent(taskName)];
-  if (routeReq.suite) queryParts.push('suite=' + encodeURIComponent(routeReq.suite));
+  if (effectiveSuite) queryParts.push('suite=' + encodeURIComponent(effectiveSuite));
   if (routeReq.model) queryParts.push('model=' + encodeURIComponent(routeReq.model));
-  let indexData = await api(withPrice('/api/task-traces?' + queryParts.join('&'))).catch(() => null);
+  let indexError = null;
+  let indexData = await api(withPrice('/api/task-traces?' + queryParts.join('&'))).catch((err) => {
+    indexError = err;
+    return null;
+  });
   const groups = (indexData?.groups || []).map((g) => ({ ...g, trials: [...g.trials] }));
 
-  for (const p of routeReq.picks || []) {
+  const fallbackPicks = [...(routeReq.picks || [])];
+  if (routeReq.job && routeReq.trial && !fallbackPicks.some((p) => p.job === routeReq.job && p.trial === routeReq.trial)) {
+    fallbackPicks.push({ job: routeReq.job, trial: routeReq.trial });
+  }
+  for (const p of fallbackPicks) {
     const k = traceKey(p.job, p.trial);
     const exists = groups.some((g) => g.trials.some((t) => traceKey(t.job, t.trial) === k));
     if (!exists) {
-      const detail = preloaded.get(k) || await loadTrial(p.job, p.trial);
+      const detail = preloaded.get(k) || await loadTrial(p.job, p.trial, null).catch(() => null);
+      if (!detail) continue;
       const jobMeta = await api('/api/job?name=' + encodeURIComponent(p.job)).catch(() => ({ name: p.job }));
       const r = detail.row;
+      const suiteId = jobMeta.suite || detail.suite || null;
+      const suiteName = jobMeta.suite_name || detail.suite_name || jobMeta.dataset || null;
       groups.push({
-        id: 'job::' + p.job,
+        id: `job::${p.job}::${suiteId || ''}`,
         label: jobTitle(jobMeta),
         version_label: jobMeta.profile_version_label || detail.agent?.name || null,
         harness_name: jobMeta.profile_harness || detail.agent?.name || null,
         profile: jobMeta.profile || null,
         features: jobMeta.profile_features || [],
         model: jobMeta.model || r.model || null,
-        suite: jobMeta.suite || null,
-        suite_name: jobMeta.suite_name || jobMeta.dataset || null,
+        suite: suiteId,
+        suite_name: suiteName,
         started_at: jobMeta.started_at || r.started_at || null,
         authoritative: Boolean(jobMeta.authoritative),
         jobs: [p.job],
@@ -2551,11 +2614,36 @@ async function renderTraceCompare(routeReq) {
     }
   }
 
+  for (const g of groups) {
+    for (const t of g.trials) {
+      const k = traceKey(t.job, t.trial);
+      const d = preloaded.get(k);
+      if (d && d.row?.status === t.status && (d.steps || []).length === (t.step_count ?? (t.spans || []).length)) {
+        traceCacheSet(cacheKeyOf(t.job, t.trial, t), d);
+      }
+    }
+  }
+
   state.live = groups.some((g) => g.trials.some((t) => t.status === 'running'));
   $('#title').textContent = '轨迹对比 · ' + taskName;
-  const firstSuite = groups.find((g) => g.suite_name)?.suite_name;
-  crumbs([{ text: 'Profiles', href: '#/' }, { text: '多维轨迹对比' }, firstSuite ? { text: firstSuite } : null, { text: taskName }].filter(Boolean));
+  const availableSuites = indexData?.suites || [];
+  const visibleSuites = [...new Set(groups.map((g) => g.suite).filter(Boolean))];
+  const multiSuite = visibleSuites.length > 1;
+  const activeSuiteLabel = effectiveSuite
+    ? (availableSuites.find((s) => s.id === effectiveSuite)?.name || groups.find((g) => g.suite === effectiveSuite)?.suite_name || effectiveSuite)
+    : (multiSuite ? '全部评测集' : groups.find((g) => g.suite_name)?.suite_name);
+  crumbs([{ text: 'Profiles', href: '#/' }, { text: '多维轨迹对比' }, activeSuiteLabel ? { text: activeSuiteLabel } : null, { text: taskName }].filter(Boolean));
   if (!groups.length) {
+    if (effectiveSuite && availableSuites.length) {
+      return panel('多维轨迹对比', taskName, h('div', { class: 'empty' },
+        h('div', { text: `评测集「${activeSuiteLabel || effectiveSuite}」下没有题目「${taskName}」的轨迹记录。` }),
+        h('div', { style: 'margin-top:10px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap' },
+          h('a', { class: 'button accent sm', href: taskTraceHref(taskName, { model: routeReq.model }), text: '查看全部评测集' }),
+          ...availableSuites.map((s) => h('a', { class: 'button sm', href: taskTraceHref(taskName, { suite: s.id, model: routeReq.model }), text: s.name })))));
+    }
+    if (indexError && indexError.message && indexError.message !== 'no such task') {
+      throw indexError;
+    }
     return panel('多维轨迹对比', taskName, h('div', { class: 'empty', text: `没有找到题目「${taskName}」的轨迹记录。` }));
   }
 
@@ -2572,9 +2660,16 @@ async function renderTraceCompare(routeReq) {
       expandOutputs: false,
       activeStepId: null,
       scrollTargetStep: null,
+      colScroll: {},
     };
   }
   const viewState = state.traceState[stateKey];
+  if (!viewState.colScroll) viewState.colScroll = {};
+  if (typeof document !== 'undefined' && document.querySelectorAll) {
+    for (const el of document.querySelectorAll('#app .tc-steps[data-col-key]')) {
+      viewState.colScroll[el.dataset.colKey] = el.scrollTop;
+    }
+  }
   const entryByKey = new Map();
   const groupColors = new Map();
   groups.forEach((g, idx) => {
@@ -2593,39 +2688,47 @@ async function renderTraceCompare(routeReq) {
   const taskIdx = tasks.indexOf(taskName);
   const prevTask = taskIdx > 0 ? tasks[taskIdx - 1] : null;
   const nextTask = taskIdx >= 0 && taskIdx < tasks.length - 1 ? tasks[taskIdx + 1] : null;
-  const switchTask = (nextName) => {
+  const switchTask = (nextName, nextSuite = effectiveSuite) => {
     location.hash = taskTraceHref(nextName, {
       mode: viewState.harnessFilter !== 'all' ? 'intra' : routeReq.mode,
       jobs: routeReq.jobs,
-      suite: routeReq.suite,
+      suite: nextSuite || null,
       model: routeReq.model,
     });
   };
 
-  const seq = ++state.traceSeq;
   const failedLoads = new Map();
 
-  return localView((redraw) => {
+  return localView((redraw, viewRoot) => {
     const missing = viewState.picks.filter((p) => {
-      const ck = cacheKeyOf(p.job, p.trial);
+      const meta = entryByKey.get(traceKey(p.job, p.trial));
+      const ck = cacheKeyOf(p.job, p.trial, meta?.trial);
       return !state.traceTrialCache.has(ck) && !failedLoads.has(ck);
     });
     if (missing.length) {
-      Promise.all(missing.map((p) => loadTrial(p.job, p.trial).catch((err) => {
-        failedLoads.set(cacheKeyOf(p.job, p.trial), err.message || '读取失败');
-      }))).then(() => {
+      Promise.all(missing.map((p) => {
+        const meta = entryByKey.get(traceKey(p.job, p.trial));
+        return loadTrial(p.job, p.trial, meta?.trial).catch((err) => {
+          failedLoads.set(cacheKeyOf(p.job, p.trial, meta?.trial), err.message || '读取失败');
+        });
+      })).then(() => {
         if (state.traceSeq === seq) redraw();
       });
     }
 
     const pickKeys = viewState.picks.map((p) => traceKey(p.job, p.trial));
-    const selectedEntries = viewState.picks.map((p) => ({
-      ...p,
-      key: traceKey(p.job, p.trial),
-      meta: entryByKey.get(traceKey(p.job, p.trial)),
-      detail: state.traceTrialCache.get(cacheKeyOf(p.job, p.trial)) || null,
-      error: failedLoads.get(cacheKeyOf(p.job, p.trial)) || null,
-    }));
+    const selectedEntries = viewState.picks.map((p) => {
+      const k = traceKey(p.job, p.trial);
+      const meta = entryByKey.get(k);
+      const ck = cacheKeyOf(p.job, p.trial, meta?.trial);
+      return {
+        ...p,
+        key: k,
+        meta,
+        detail: state.traceTrialCache.get(ck) || null,
+        error: failedLoads.get(ck) || null,
+      };
+    });
 
     const setPickToggle = (job, trial) => {
       const k = traceKey(job, trial);
@@ -2644,8 +2747,25 @@ async function renderTraceCompare(routeReq) {
       viewState.picks = [{ job, trial }, ...rest].slice(0, 3);
       redraw();
     };
+    const jumpToStepInPlace = (stepId, colKey = null) => {
+      viewState.activeStepId = stepId;
+      syncTraceHighlight(viewRoot, stepId, viewState.syncStep, pickKeys);
+      const targetId = String(stepId);
+      const allCols = viewRoot?.querySelectorAll ? [...viewRoot.querySelectorAll('.tc-steps[data-col-key]')] : [];
+      const scopedCols = (!viewState.syncStep && colKey) ? allCols.filter((c) => c.dataset.colKey === colKey) : allCols;
+      for (const col of scopedCols) {
+        const stepsInCol = col.querySelectorAll ? [...col.querySelectorAll('.tc-step[data-step-id]')] : [];
+        for (const el of stepsInCol) {
+          if (el.dataset.stepId === targetId) el.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+        }
+      }
+    };
     const ensurePickedAndJump = (job, trial, stepId) => {
       const k = traceKey(job, trial);
+      if (pickKeys.includes(k) && viewState.subTab === 'steps') {
+        jumpToStepInPlace(stepId, k);
+        return;
+      }
       if (!pickKeys.includes(k)) {
         if (viewState.picks.length >= 3) viewState.picks.splice(2, 1);
         viewState.picks.push({ job, trial });
@@ -2673,13 +2793,19 @@ async function renderTraceCompare(routeReq) {
       'aria-label': '切换题目',
       onchange: (e) => switchTask(e.target.value),
     }, tasks.map((name) => h('option', { value: name, selected: name === taskName, text: name }))) : h('span', { class: 'mono', text: taskName });
+    const suitePicker = availableSuites.length > 1 ? h('select', {
+      class: 'tc-select',
+      'aria-label': '按评测集筛选',
+      onchange: (e) => switchTask(taskName, e.target.value || null),
+    }, h('option', { value: '', selected: !effectiveSuite, text: `全部评测集 (${availableSuites.length})` }),
+    ...availableSuites.map((s) => h('option', { value: s.id, selected: s.id === effectiveSuite, text: s.name }))) : null;
 
     const topBar = h('section', { class: 'tc-bar' },
       h('div', { class: 'tc-bar-left' },
         taskPicker,
         tasks.length > 1 ? h('button', { type: 'button', class: 'button sm', disabled: !prevTask, onclick: () => prevTask && switchTask(prevTask) }, '← 上一题') : null,
         tasks.length > 1 ? h('button', { type: 'button', class: 'button sm', disabled: !nextTask, onclick: () => nextTask && switchTask(nextTask) }, '下一题 →') : null,
-        firstSuite ? h('span', { class: 'tag', text: firstSuite }) : null,
+        suitePicker || (activeSuiteLabel ? h('span', { class: 'tag', text: activeSuiteLabel }) : null),
         h('span', { class: 'tag', text: `${groups.length} 组 · ${allTrials.length} 次运行` })),
       h('div', { class: 'tc-bar-right' },
         h('button', {
@@ -2746,7 +2872,8 @@ async function renderTraceCompare(routeReq) {
           redraw();
         },
       }, h('i', { class: 'dot round', style: `background:${groupColors.get(g.id)};margin-right:5px` }),
-      `${g.label} `, h('span', { class: 'mono faint', text: `${g.passed}/${g.valid || g.total}` }))));
+      multiSuite && g.suite_name ? `${g.label} · ${g.suite_name} ` : `${g.label} `,
+      h('span', { class: 'mono faint', text: `${g.passed}/${g.valid || g.total}` }))));
 
     const scaleToggle = h('div', { class: 'filters' },
       h('button', { type: 'button', class: viewState.scale === 'step' ? 'on' : null, onclick: () => { viewState.scale = 'step'; redraw(); } }, '按步骤对齐'),
@@ -2770,6 +2897,7 @@ async function renderTraceCompare(routeReq) {
           h('i', { class: 'dot round', style: `background:${col}` }),
           h('b', { text: g.label }),
           g.version_label ? h('span', { class: 'tag mono', text: g.version_label }) : null,
+          multiSuite && g.suite_name ? h('span', { class: 'tag', text: g.suite_name }) : null,
           g.model ? h('span', { class: 'muted mono', text: g.model }) : null,
           h('span', { class: 'muted', text: `${g.passed}/${g.valid || g.total} 通过 · 共 ${g.trials.length} 条泳道` })),
         g.trials.length >= 2 ? h('button', {
@@ -2798,6 +2926,8 @@ async function renderTraceCompare(routeReq) {
           return h('button', {
             type: 'button',
             class: `tc-span sp-${sp.kind}` + (isActive ? ' active' : ''),
+            'data-step-id': String(sp.id),
+            'data-trial-key': k,
             style: `width:${widthPx}px`,
             title: tip,
             text: `#${sp.id} ${sp.label}`,
@@ -2870,6 +3000,7 @@ async function renderTraceCompare(routeReq) {
                 selectedEntries.length > 1 ? h('button', { type: 'button', class: 'button sm', 'aria-label': '移出此列', onclick: () => setPickToggle(entry.job, entry.trial) }, '×') : null)),
             h('div', { class: 'tc-col-sub' },
               g.version_label ? h('span', { class: 'mono', text: g.version_label }) : null,
+              multiSuite && g.suite_name ? h('span', { text: g.suite_name }) : null,
               r.model || g.model ? h('span', { class: 'mono', text: r.model || g.model }) : null,
               h('a', { href: `#/job/${encodeURIComponent(entry.job)}/${encodeURIComponent(entry.trial)}`, text: '单次 Trial 详情 ↗' })),
             h('div', { class: 'tc-kpis' },
@@ -2901,12 +3032,9 @@ async function renderTraceCompare(routeReq) {
             return h('button', {
               type: 'button',
               class: 'tc-mini-pill' + (hasErr ? ' err' : isDiv ? ' div' : '') + (isAct ? ' act' : ''),
+              'data-step-id': String(s.id),
               text: `#${s.id} ${firstTool}`,
-              onclick: () => {
-                viewState.activeStepId = s.id;
-                viewState.scrollTargetStep = s.id;
-                redraw();
-              },
+              onclick: () => jumpToStepInPlace(s.id, entry.key),
             });
           })) : null;
 
@@ -2939,10 +3067,11 @@ async function renderTraceCompare(routeReq) {
             return h('article', {
               class: 'tc-step' + (hasErr ? ' err' : isDiv ? ' div' : '') + (isAct ? ' act' : ''),
               'data-step-id': String(s.id),
-              onclick: () => {
+              onclick: (event) => {
+                if (event?.target?.closest?.('details, summary, a, button')) return;
                 if (viewState.activeStepId !== s.id) {
                   viewState.activeStepId = s.id;
-                  redraw();
+                  syncTraceHighlight(viewRoot, s.id, viewState.syncStep, pickKeys);
                 }
               },
             },
@@ -2957,9 +3086,15 @@ async function renderTraceCompare(routeReq) {
             ...unmatched.map((o) => h('pre', { class: 'tc-pre' + (o.is_error ? ' err' : ''), text: o.content })));
           });
 
-          const stepList = h('div', { class: 'tc-steps' },
-            d.exception_message ? h('div', { class: 'callout', style: 'margin-bottom:0', text: `${r.exception || 'Exception'}: ${d.exception_message}` }) : null,
-            stepCards.length ? stepCards : h('div', { class: 'empty', text: steps.length ? '当前筛选下没有报错或分叉步骤' : '此 Trial 没有记录步骤轨迹' }));
+          const stepList = h('div', {
+            class: 'tc-steps',
+            'data-col-key': entry.key,
+            'data-scroll-key': entry.key,
+            onscroll: (e) => { viewState.colScroll[entry.key] = e.currentTarget.scrollTop; },
+          },
+          d.exception_message ? h('div', { class: 'callout', style: 'margin-bottom:0', text: `${r.exception || 'Exception'}: ${d.exception_message}` }) : null,
+          stepCards.length ? stepCards : h('div', { class: 'empty', text: steps.length ? '当前筛选下没有报错或分叉步骤' : '此 Trial 没有记录步骤轨迹' }));
+          stepList._restoreScrollTop = viewState.colScroll[entry.key] || 0;
 
           return h('div', { class: 'tc-col' }, colHead, minimap, stepList);
         }));
@@ -2968,7 +3103,7 @@ async function renderTraceCompare(routeReq) {
         const targetId = String(viewState.scrollTargetStep);
         viewState.scrollTargetStep = null;
         setTimeout(() => {
-          const targets = colsNode.querySelectorAll ? colsNode.querySelectorAll(`[data-step-id="${targetId}"]`) : [];
+          const targets = colsNode.querySelectorAll ? [...colsNode.querySelectorAll('.tc-step[data-step-id]')].filter((el) => el.dataset.stepId === targetId) : [];
           for (const el of targets) el.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
         }, 0);
       }
@@ -3370,20 +3505,22 @@ async function renderCompare(names, profileId) {
         const [cls, label] = TREND_INFO[x.kind];
         const rowCls = x.kind === 'gain' ? 'gain' : x.kind === 'regress' ? 'regress' : x.changed ? 'diff' : null;
         const allJobNames = [...new Set(x.rows.map((r, i) => r?.job || jobs[i].name).filter(Boolean))];
+        const rowSuites = [...new Set(x.rows.map((r, i) => r ? jobs[i].suite : null).filter(Boolean))];
+        const sharedSuite = rowSuites.length === 1 ? rowSuites[0] : null;
         return h('tr', { class: rowCls },
           h('td', { class: 'mono' }, h('div', { class: 'cmp3-task-cell' },
             h('span', { text: x.task }),
-            h('a', { class: 'cmp3-trace', href: taskTraceHref(x.task, { jobs: allJobNames }), text: '多维轨迹对比 →' }))),
+            h('a', { class: 'cmp3-trace', href: taskTraceHref(x.task, { jobs: allJobNames, suite: sharedSuite }), text: '多维轨迹对比 →' }))),
           ...x.rows.map((r, i) => {
             if (!r) return h('td', {}, dash());
             const attempts = attemptsByJob[i].get(x.task) || [r];
             const info = [r.tests ? `${r.tests.passed}/${r.tests.total}` : null, compact(r.total_tokens), dur(r.elapsed_s)].filter(Boolean).join(' · ');
             const attStrip = attempts.length > 1 ? h('div', { class: 'cmp3-attempts' },
               h('span', { class: 'attempt-strip' }, attempts.map((a) => h('a', {
-                href: taskTraceHref(x.task, { job: a.job || jobs[i].name, trial: a.trial, mode: 'intra' }),
+                href: taskTraceHref(x.task, { job: a.job || jobs[i].name, trial: a.trial, suite: jobs[i].suite, mode: 'intra' }),
                 title: `第 ${a.attempt_number || 1} 次 · ${STATUS[a.status] || a.status}（点击对比同 Harness 多次尝试）`,
               }, h('i', { class: 'attempt-sq s-' + a.status })))),
-              h('a', { class: 'cmp3-trace', href: taskTraceHref(x.task, { job: r.job || jobs[i].name, mode: 'intra' }), text: `同组 ${attempts.length} 次` })) : null;
+              h('a', { class: 'cmp3-trace', href: taskTraceHref(x.task, { job: r.job || jobs[i].name, suite: jobs[i].suite, mode: 'intra' }), text: `同组 ${attempts.length} 次` })) : null;
             const trace = i > 0 && x.rows[0] ? h('a', { class: 'cmp3-trace', href: traceHref({ job: x.rows[0].job || jobs[0].name, trial: x.rows[0].trial }, { job: r.job || jobs[i].name, trial: r.trial }),
               text: '轨迹对比', title: `${titleOf(jobs[0])} 与 ${titleOf(jobs[i])} 的轨迹并排对比` }) : null;
             return h('td', {}, h('div', { class: 'cmp3-cell' },

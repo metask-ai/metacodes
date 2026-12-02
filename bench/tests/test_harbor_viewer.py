@@ -559,6 +559,105 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(by_label["cc-job"]["trials"][0]["spans"][0]["label"], "Bash")
         self.assertIsNone(wb.task_traces("missing-task"))
 
+    def test_task_traces_aggregates_remote_worker_with_independent_db(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        wb = Workbench(data.Library([root]))
+        self.addCleanup(wb.close)
+        remote_run = {
+            "name": "remote-job",
+            "model": "m1",
+            "suite": "terminal-bench-2.1",
+            "status": "finished",
+            "result_owner": "ssh-worker-1",
+            "worker_summary": {
+                "store_id": "remote-store-other",
+                "source": "/remote/jobs/remote-job",
+                "view": {"name": "remote-job", "dataset": "terminal-bench/terminal-bench-2-1",
+                         "model": "m1", "agent": "MetacodesAgent", "started_at": "2026-11-20T10:00:00Z"},
+                "tasks": {"fix-git": {"trials": 2, "counts": {"pass": 1, "fail": 1, "running": 0}}},
+            },
+        }
+        remote_rows = [
+            {"trial": "fix-git__r1", "task": "fix-git", "status": "pass", "turns": 4, "tool_calls": 5,
+             "total_tokens": 1200, "cost_usd": 0.02, "elapsed_s": 12.0, "started_at": "2026-11-20T10:00:01Z",
+             "phases": {"agent": 10.0}},
+            {"trial": "fix-git__r2", "task": "fix-git", "status": "fail", "turns": 7, "tool_calls": 9,
+             "total_tokens": 2400, "cost_usd": 0.04, "elapsed_s": 24.0, "started_at": "2026-11-20T10:01:01Z",
+             "phases": {"agent": 20.0}},
+        ]
+        remote_details = {
+            "fix-git__r1": {"row": remote_rows[0], "steps": [{"id": 1, "source": "agent", "message": "ok",
+                            "tool_calls": [{"id": "c1", "name": "bash", "arguments": "git reflog", "elapsed_ms": 80}],
+                            "observations": [{"call": "c1", "content": "ok", "is_error": False}]}]},
+            "fix-git__r2": {"row": remote_rows[1], "steps": [{"id": 1, "source": "agent", "message": "bad",
+                            "tool_calls": [{"id": "c2", "name": "edit", "arguments": ".git/HEAD", "elapsed_ms": 50}],
+                            "observations": [{"call": "c2", "content": "err", "is_error": True}]}]},
+        }
+
+        def fake_worker_read(run, op, trial=None):
+            if op == "job":
+                return {**remote_run["worker_summary"]["view"], "rows": remote_rows}
+            return remote_details.get(trial)
+
+        with patch.object(wb, "result_records", return_value={"remote-job": remote_run}), \
+             patch.object(wb, "worker_read", side_effect=fake_worker_read):
+            result = wb.task_traces("fix-git")
+        self.assertIsNotNone(result)
+        self.assertIn("fix-git", result["tasks"])
+        self.assertEqual(len(result["groups"]), 1)
+        group = result["groups"][0]
+        self.assertEqual(group["suite"], "terminal-bench-2.1")
+        self.assertEqual((group["passed"], group["valid"], group["total"]), (1, 2, 2))
+        self.assertEqual([t["trial"] for t in group["trials"]], ["fix-git__r1", "fix-git__r2"])
+        self.assertEqual([t["attempt_number"] for t in group["trials"]], [1, 2])
+        self.assertEqual([t["spans"][0]["kind"] for t in group["trials"]], ["tool", "error"])
+
+        with patch.object(wb, "result_records", return_value={"remote-job": remote_run}), \
+             patch.object(wb, "worker_read", side_effect=results.WorkerUnavailable("offline")):
+            with self.assertRaises(results.WorkerUnavailable):
+                wb.task_traces("fix-git")
+
+    def test_task_traces_isolates_same_profile_and_model_across_suites(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        j20 = _job(root, "tb20-run", "m1", planned=1)
+        _write(j20 / "config.json", {
+            "agents": [{"name": "bench.harbor.metacodes_agent:MetacodesAgent", "model_name": "m1"}],
+            "datasets": [{"name": "terminal-bench@2.0"}],
+            "n_attempts": 1, "n_concurrent_trials": 1,
+        })
+        _trial(j20, "fix-git__tb20", reward=0.0, steps=[{"step_id": 1, "source": "agent", "message": "tb20"}])
+        j21 = _job(root, "tb21-run", "m1", planned=1)
+        _trial(j21, "fix-git__tb21", reward=1.0, steps=[{"step_id": 1, "source": "agent", "message": "tb21"}])
+        profile_rec = {
+            "id": "prof-same", "name": "MetaCodes v0.14", "created_at": "2026-11-20T08:00:00Z",
+            "metacodes": {"label": "v0.14.0"}, "features": [],
+            "items": [
+                {"index": 0, "submission": "s1", "suite": "terminal-bench-2.0", "model": "m1", "run": "tb20-run", "status": "finished"},
+                {"index": 1, "submission": "s2", "suite": "terminal-bench-2.1", "model": "m1", "run": "tb21-run", "status": "finished"},
+            ],
+        }
+        receipts = {
+            "tb20-run": {"name": "tb20-run", "profile": "prof-same", "suite": "terminal-bench-2.0", "model": "m1", "status": "finished"},
+            "tb21-run": {"name": "tb21-run", "profile": "prof-same", "suite": "terminal-bench-2.1", "model": "m1", "status": "finished"},
+        }
+        wb = Workbench(data.Library([root]))
+        self.addCleanup(wb.close)
+        with patch.object(wb, "profile_records", return_value=[profile_rec]), \
+             patch.object(wb, "result_records", return_value=receipts):
+            both = wb.task_traces("fix-git")
+            only21 = wb.task_traces("fix-git", suite="terminal-bench-2.1")
+        self.assertEqual(len(both["suites"]), 2)
+        self.assertEqual(len(both["groups"]), 2)
+        by_suite = {g["suite"]: g for g in both["groups"]}
+        self.assertNotEqual(by_suite["terminal-bench-2.0"]["id"], by_suite["terminal-bench-2.1"]["id"])
+        self.assertEqual((by_suite["terminal-bench-2.0"]["passed"], by_suite["terminal-bench-2.0"]["total"]), (0, 1))
+        self.assertEqual((by_suite["terminal-bench-2.1"]["passed"], by_suite["terminal-bench-2.1"]["total"]), (1, 1))
+        self.assertEqual(len(only21["groups"]), 1)
+        self.assertEqual(len(only21["suites"]), 2)
+        self.assertEqual(only21["groups"][0]["suite"], "terminal-bench-2.1")
+
     def test_escapes_and_unknown_paths_are_404(self):
         for path in ("/api/job?name=..", "/api/trial?job=pilot&trial=..%2F..%2Fetc",
                      "/api/trial?job=..&trial=pilot", "/api/task-traces?task=..",
@@ -586,7 +685,14 @@ class FakeNode {{
     this.children = [];
     this.attrs = {{}};
     this.style = {{}};
-    this.classList = {{ toggle() {{}} }};
+    this.classList = {{
+      toggle: (cls, force) => {{
+        const parts = new Set((this.className || '').split(' ').filter(Boolean));
+        if (force === undefined ? !parts.has(cls) : force) parts.add(cls);
+        else parts.delete(cls);
+        this.className = [...parts].join(' ');
+      }},
+    }};
     this._value = '';
     this._listeners = {{}};
   }}
@@ -604,7 +710,7 @@ class FakeNode {{
   setAttribute(k, v) {{ this.attrs[k] = v; if (k === 'value') this._value = v; if (k === 'selected') this.selected = true; if (k === 'checked') this.checked = true; }}
   removeAttribute(k) {{ delete this.attrs[k]; delete this[k]; }}
   addEventListener(type, fn) {{ (this._listeners[type] = this._listeners[type] || []).push(fn); }}
-  dispatch(type) {{ for (const fn of this._listeners[type] || []) fn({{ target: this, currentTarget: this, stopPropagation() {{}} }}); }}
+  dispatch(type, extra = {{}}) {{ for (const fn of this._listeners[type] || []) fn({{ target: this, currentTarget: this, stopPropagation() {{}}, ...extra }}); }}
   get value() {{
     if (this.tagName === 'select') {{
       const picked = this.children.find((c) => c.selected) || this.children[0];
@@ -1433,6 +1539,149 @@ ctx.api = async () => {
         self.assertTrue(result["hasDivergenceTag"])
         self.assertIn("test_b", result["firstTestRow"])
         self.assertTrue(result["cachedReused"])
+
+    def test_trace_compare_invalidates_running_cache_and_preserves_step_scroll(self):
+        result = self._run_js("""
+(async () => {
+  const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+  Object.defineProperty(FakeNode.prototype, 'dataset', {
+    get() {
+      const out = {};
+      for (const [k, v] of Object.entries(this.attrs || {})) {
+        if (!k.startsWith('data-')) continue;
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        out[camel] = v;
+      }
+      return out;
+    },
+  });
+  FakeNode.prototype.querySelectorAll = function (sel) {
+    const all = walk(this);
+    if (sel === 'details[data-key]') return all.filter((n) => n.tagName === 'details' && 'data-key' in (n.attrs || {}));
+    if (sel === '[data-scroll-key]') return all.filter((n) => 'data-scroll-key' in (n.attrs || {}));
+    if (sel === '.tc-steps[data-col-key]') return all.filter((n) => (n.className || '').split(' ').includes('tc-steps') && 'data-col-key' in (n.attrs || {}));
+    if (sel === '.tc-step[data-step-id]') return all.filter((n) => (n.className || '').split(' ').includes('tc-step') && 'data-step-id' in (n.attrs || {}));
+    if (sel === '.tc-mini-pill[data-step-id]') return all.filter((n) => (n.className || '').split(' ').includes('tc-mini-pill') && 'data-step-id' in (n.attrs || {}));
+    if (sel === '.tc-span[data-step-id]') return all.filter((n) => (n.className || '').split(' ').includes('tc-span') && 'data-step-id' in (n.attrs || {}));
+    return [];
+  };
+
+  ctx.location.hash = '#/trace/task/fix-git';
+  let phase = 1;
+  let trialFetches = 0;
+  const makeSteps = (n) => Array.from({ length: n }, (_, i) => ({
+    id: i + 1, source: 'agent', message: 'step ' + (i + 1), reasoning: 'thought ' + (i + 1),
+    tool_calls: [{ id: 'c' + i, name: 'bash', arguments: 'echo ' + (i + 1), elapsed_ms: 50 }],
+    observations: [{ call: 'c' + i, content: 'ok', is_error: false }],
+  }));
+  const makeSpans = (n) => Array.from({ length: n }, (_, i) => ({
+    id: i + 1, source: 'agent', kind: 'tool', label: 'bash', tools: ['bash'], tool_count: 1, errors: 0, elapsed_ms: 50,
+  }));
+
+  ctx.api = async (url) => {
+    if (url.startsWith('/api/task-traces')) {
+      const status = phase === 1 ? 'running' : 'pass';
+      const count = phase === 1 ? 2 : 3;
+      return {
+        task: 'fix-git',
+        tasks: ['fix-git'],
+        suites: [{ id: 'terminal-bench-2.1', name: 'Terminal-Bench 2.1' }],
+        groups: [{
+          id: 'p1::m1::terminal-bench-2.1', label: 'MetaCodes', model: 'm1',
+          suite: 'terminal-bench-2.1', suite_name: 'Terminal-Bench 2.1',
+          jobs: ['j1'], passed: status === 'pass' ? 1 : 0, valid: status === 'pass' ? 1 : 0, total: 1,
+          trials: [{
+            job: 'j1', trial: 'fix-git__a1', attempt_number: 1, first_attempt: true, status,
+            turns: count, tool_calls: count, total_tokens: count * 1000, cost_usd: 0.01, elapsed_s: count * 10,
+            step_count: count, spans: makeSpans(count),
+          }],
+        }],
+      };
+    }
+    if (url.startsWith('/api/trial')) {
+      trialFetches += 1;
+      const status = phase === 1 ? 'running' : 'pass';
+      const count = phase === 1 ? 2 : 3;
+      return {
+        row: { task: 'fix-git', trial: 'fix-git__a1', status, turns: count, tool_calls: count, total_tokens: count * 1000, cost_usd: 0.01, elapsed_s: count * 10, phases: { agent: 10 } },
+        steps: makeSteps(count),
+        tools: [['bash', count]],
+        tests: null,
+        requests: [],
+        tool_timing: [],
+        time_split: {},
+      };
+    }
+    throw new Error('unexpected url: ' + url);
+  };
+
+  const r1 = await vm.runInContext('renderTraceCompare(route())', ctx);
+  await new Promise((r) => setTimeout(r, 10));
+  const stepsPhase1 = walk(r1).filter((n) => (n.className || '').split(' ').includes('tc-step')).length;
+  const fetchesPhase1 = trialFetches;
+
+  phase = 2;
+  const r2 = await vm.runInContext('renderTraceCompare(route())', ctx);
+  await new Promise((r) => setTimeout(r, 10));
+  const stepsPhase2 = walk(r2).filter((n) => (n.className || '').split(' ').includes('tc-step')).length;
+  const fetchesPhase2 = trialFetches;
+
+  const r3 = await vm.runInContext('renderTraceCompare(route())', ctx);
+  await new Promise((r) => setTimeout(r, 10));
+  const fetchesPhase3 = trialFetches;
+
+  const stepsBox = walk(r3).find((n) => (n.className || '').split(' ').includes('tc-steps'));
+  stepsBox.scrollTop = 800;
+  const step2 = walk(r3).find((n) => (n.className || '').split(' ').includes('tc-step') && n.attrs['data-step-id'] === '2');
+  step2.dispatch('click', { target: { closest: () => null } });
+  const sameBoxAfterStepClick = walk(r3).find((n) => (n.className || '').split(' ').includes('tc-steps')) === stepsBox;
+  const scrollAfterStepClick = stepsBox.scrollTop;
+  const step2Active = (step2.className || '').split(' ').includes('act');
+
+  const step3 = walk(r3).find((n) => (n.className || '').split(' ').includes('tc-step') && n.attrs['data-step-id'] === '3');
+  step3.dispatch('click', { target: { closest: (sel) => sel.includes('summary') ? {} : null } });
+  const step3IgnoredSummary = !(step3.className || '').split(' ').includes('act');
+
+  const expandBtn = walk(r3).find((n) => n.tagName === 'button' && n.textContent === '展开全部输出');
+  expandBtn.dispatch('click');
+  const scrollAfterRedraw = walk(r3).find((n) => (n.className || '').split(' ').includes('tc-steps')).scrollTop;
+
+  ctx.location.hash = '#/trace/task/fix-git?job=remote-only&trial=fix-git__r1';
+  ctx.api = async (url) => {
+    if (url.startsWith('/api/task-traces')) throw new Error('no such task');
+    if (url.startsWith('/api/trial')) {
+      return {
+        suite: 'terminal-bench-2.1', suite_name: 'Terminal-Bench 2.1',
+        row: { task: 'fix-git', trial: 'fix-git__r1', status: 'pass', turns: 1, tool_calls: 1, total_tokens: 500, cost_usd: 0.01, elapsed_s: 5, phases: { agent: 4 } },
+        steps: makeSteps(1),
+        tools: [['bash', 1]],
+        tests: null, requests: [], tool_timing: [], time_split: {},
+      };
+    }
+    if (url.startsWith('/api/job')) return { name: 'remote-only', suite: 'terminal-bench-2.1', suite_name: 'Terminal-Bench 2.1' };
+    throw new Error('unexpected url: ' + url);
+  };
+  const rFallback = await vm.runInContext('renderTraceCompare(route())', ctx);
+  await new Promise((r) => setTimeout(r, 10));
+  const fallbackLanes = walk(rFallback).filter((n) => (n.className || '').split(' ').includes('tc-lane')).length;
+
+  console.log(JSON.stringify({
+    stepsPhase1, fetchesPhase1, stepsPhase2, fetchesPhase2, fetchesPhase3,
+    sameBoxAfterStepClick, scrollAfterStepClick, step2Active, step3IgnoredSummary, scrollAfterRedraw, fallbackLanes,
+  }));
+})();
+""")
+        self.assertEqual(result["stepsPhase1"], 2)
+        self.assertEqual(result["fetchesPhase1"], 1)
+        self.assertEqual(result["stepsPhase2"], 3)
+        self.assertEqual(result["fetchesPhase2"], 2)
+        self.assertEqual(result["fetchesPhase3"], 2)
+        self.assertTrue(result["sameBoxAfterStepClick"])
+        self.assertEqual(result["scrollAfterStepClick"], 800)
+        self.assertTrue(result["step2Active"])
+        self.assertTrue(result["step3IgnoredSummary"])
+        self.assertEqual(result["scrollAfterRedraw"], 800)
+        self.assertEqual(result["fallbackLanes"], 1)
 
 
 if __name__ == "__main__":

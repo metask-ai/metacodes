@@ -914,20 +914,25 @@ class Workbench:
         schedule = prices.parse_schedule(price)
         self.library.maybe_sync()
         raw = self.library.task_trials(task)
-        if not raw:
-            return None
         receipts = self.result_records()
         hidden = self.library.worker_only()
         by_id, by_job = _profile_lookup(self.profile_records())
         openrouter_models = self._openrouter_models()
-        buckets: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        store_id = self.library.store.identity()
+        buckets: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
         suites_seen: Dict[str, str] = {}
         models_seen = set()
+        remote_tasks = set()
         seen_visible = False
-        for job_name, (header, items) in raw.items():
-            run = receipts.get(job_name)
-            if not run and job_name in hidden:
-                continue
+        unavailable_error: Optional[results.WorkerUnavailable] = None
+
+        def bare_task(name: Any) -> Optional[str]:
+            if not isinstance(name, str) or not name:
+                return None
+            return name.split("/", 1)[1] if "/" in name else name
+
+        def add_job_items(job_name: str, header: Dict[str, Any], items, run: Optional[Dict[str, Any]]) -> None:
+            nonlocal seen_visible
             seen_visible = True
             suite_info = suites.label((run or {}).get("suite")) or suites.label(suites.infer(header.get("dataset")))
             job_suite = suite_info.get("suite")
@@ -938,19 +943,19 @@ class Workbench:
             if job_model:
                 models_seen.add(job_model)
             if suite and job_suite != suite:
-                continue
+                return
             if model and job_model != model:
-                continue
+                return
             meta = _attach_profile({"name": job_name, "profile": (run or {}).get("profile")}, by_id, by_job)
             harness = harness_view((run or {}).get("harness"))
             metacodes = (run or {}).get("metacodes")
             agent = header.get("agent")
             profile_id = meta.get("profile")
-            group_key = ("profile", profile_id, job_model or "") if profile_id else ("job", job_name, job_model or "")
+            suite_part = job_suite or job_suite_name or ""
+            group_key = ("profile", profile_id, job_model or "", suite_part) if profile_id else ("job", job_name, job_model or "", suite_part)
             group_id = (
-                f"{profile_id}::{job_model}" if profile_id and job_model
-                else profile_id if profile_id
-                else f"job::{job_name}"
+                f"{profile_id}::{job_model or ''}::{suite_part}" if profile_id
+                else f"job::{job_name}::{suite_part}"
             )
             harness_name = (
                 meta.get("profile_harness")
@@ -1022,7 +1027,73 @@ class Workbench:
                     "step_count": len(detail.get("steps") or []),
                     "spans": _lane_spans(detail),
                 })
+
+        covered_jobs = set()
+        for job_name, (header, items) in raw.items():
+            run = receipts.get(job_name)
+            if not run and job_name in hidden:
+                continue
+            if run and run.get("result_owner"):
+                snapshot = run.get("worker_summary") or {}
+                if not snapshot or snapshot.get("store_id") != store_id:
+                    continue
+                with self.library.store.read() as tx:
+                    source = tx.one("SELECT source_dir FROM jobs WHERE name = ?", (job_name,))
+                if not source or source[0] != snapshot.get("source"):
+                    continue
+            covered_jobs.add(job_name)
+            add_job_items(job_name, header, items, run)
+
+        for job_name, run in receipts.items():
+            if not run.get("result_owner"):
+                continue
+            snapshot = run.get("worker_summary") or {}
+            snapshot_view = snapshot.get("view") or {}
+            snapshot_tasks = snapshot.get("tasks") or {}
+            remote_tasks.update(snapshot_tasks.keys())
+            declared_tasks = [bare_task(t) for t in (run.get("tasks") or [])]
+            known_tasks = set(snapshot_tasks.keys()) | {t for t in declared_tasks if t}
+            if job_name in covered_jobs or task not in known_tasks:
+                continue
+            suite_info = suites.label(run.get("suite")) or suites.label(suites.infer(snapshot_view.get("dataset")))
+            job_suite = suite_info.get("suite")
+            job_suite_name = suite_info.get("suite_name") or snapshot_view.get("dataset")
+            job_model = run.get("model") or snapshot_view.get("model")
+            if job_suite:
+                suites_seen[job_suite] = job_suite_name or job_suite
+            if job_model:
+                models_seen.add(job_model)
+            if (suite and job_suite != suite) or (model and job_model != model):
+                if task in snapshot_tasks:
+                    seen_visible = True
+                continue
+            try:
+                worker_view = self.worker_read(run, "job")
+            except results.WorkerUnavailable as exc:
+                unavailable_error = unavailable_error or exc
+                continue
+            if not worker_view:
+                continue
+            matching_rows = [r for r in (worker_view.get("rows") or []) if r.get("task") == task]
+            if not matching_rows:
+                continue
+            remote_tasks.add(task)
+            matching_rows.sort(key=lambda r: r.get("trial") or "")
+            matching_rows.sort(key=data.trial_order)
+            remote_items = []
+            for idx, row in enumerate(matching_rows, 1):
+                if row.get("attempt_number") is None:
+                    row = {**row, "attempt_number": idx, "first_attempt": idx == 1}
+                try:
+                    detail = self.worker_read(run, "trial", row["trial"]) or {}
+                except results.WorkerUnavailable:
+                    detail = {}
+                remote_items.append((row["trial"], row, detail))
+            add_job_items(job_name, worker_view, remote_items, run)
+
         if not seen_visible:
+            if unavailable_error is not None:
+                raise unavailable_error
             return None
         groups = []
         for group in buckets.values():
@@ -1037,11 +1108,12 @@ class Workbench:
             group["valid"] = valid
             group["total"] = len(group["trials"])
             groups.append(group)
-        groups.sort(key=lambda g: g["label"])
+        groups.sort(key=lambda g: (g["label"], g.get("suite") or ""))
         groups.sort(
             key=lambda g: (1 if g["profile"] else 0, 1 if g["authoritative"] else 0, g["started_at"] or ""),
             reverse=True,
         )
+        all_tasks = sorted(set(self.library.task_names(hidden - set(receipts))) | remote_tasks)
         return {
             "task": task,
             "pricing": {
@@ -1051,7 +1123,7 @@ class Workbench:
             },
             "suites": [{"id": sid, "name": sname} for sid, sname in sorted(suites_seen.items())],
             "models": sorted(models_seen),
-            "tasks": self.library.task_names(hidden - set(receipts)),
+            "tasks": all_tasks,
             "groups": groups,
         }
 
