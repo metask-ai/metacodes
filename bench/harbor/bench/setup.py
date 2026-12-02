@@ -35,7 +35,6 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path, PurePosixPath
-from urllib.parse import urlsplit
 from typing import Callable, Dict, List, Optional
 
 from bench.harbor import gateway as gateway_script
@@ -1582,42 +1581,38 @@ def volume_file(s: Setup, path: str) -> str:
 
 def gateway_peers(s: Setup) -> Dict:
     executor = s.executor
-    plan = {"args": [], "ports": [], "files": {}, "digest": [], "notes": [], "skipped": []}
-    if executor.gateway_cache_gb:
-        plan["args"].append(f"--cache-mb {executor.gateway_cache_gb * 1024}")
-        plan["digest"].append(["cache_gb", executor.gateway_cache_gb])
-    if executor.gateway_docker:
-        plan["ports"].append(f"-p {executor.metrics_bind}:{executors.GATEWAY_PORT}:{executors.GATEWAY_PORT}")
-        plan["digest"].append(["docker", executor.metrics_bind])
+    spec = executors.gateway_spec(executor)
+    plan = {"args": [], "ports": [], "files": {}, "digest": [spec], "notes": [], "skipped": []}
+    if spec["cache_gb"]:
+        plan["args"].append(f"--cache-mb {spec['cache_gb'] * 1024}")
+    if spec["docker"]:
+        plan["ports"].append(f"-p {spec['docker']}:{executors.GATEWAY_PORT}:{executors.GATEWAY_PORT}")
     reused = []
-    routed = executor.download_cache_routes()
-    if routed:
-        plan["args"].append("--download-cache " + shlex.quote(executor.download_cache_url))
+    local = spec["local_caches"]
+    if local["download"]:
+        plan["args"].append("--download-cache " + shlex.quote(local["download"]))
         plan["args"] += ["--download-host " + shlex.quote(host)
-                         for host in dict.fromkeys(urlsplit(url).hostname for url in routed.values()) if host]
+                         for host in local["download_hosts"]]
         reused.append("下载缓存")
-    if "apt" in dict(executor.container_mirrors):
-        plan["args"].append("--apt-cache " + shlex.quote(f"{executor.metrics_bind}:{executors.APT_CACHE_PORT}"))
+    if local["apt"]:
+        plan["args"].append("--apt-cache " + shlex.quote(local["apt"]))
         reused.append("apt 缓存")
     if reused:
-        plan["digest"].append(["local", plan["args"][:]])
         plan["notes"].append("复用本机的" + "、".join(reused) + "：未命中时先从它们取")
-    if executor.gateway_serve_port:
-        plan["args"].append(f"--serve-peers {executor.gateway_serve_port}")
-        plan["ports"].append(f"-p 0.0.0.0:{executor.gateway_serve_port}:{gateway_script.PEER_PORT}")
-        plan["digest"].append(["serve", executor.gateway_serve_port])
+    if spec["serve_port"]:
+        plan["args"].append(f"--serve-peers {spec['serve_port']}")
+        plan["ports"].append(f"-p 0.0.0.0:{spec['serve_port']}:{gateway_script.PEER_PORT}")
         plan["notes"].append(f"对其他网关开放 {executor.gateway_serve_port} 端口（TLS + 客户端证书）")
-    if executor.gateway_forward_port:
-        plan["args"] += ([f"--forward-port {executor.gateway_forward_port}"]
-                         + ["--forward-name " + shlex.quote(n) for n in executor.gateway_forward_names]
-                         + ["--forward-allow " + shlex.quote(a) for a in executor.gateway_forward_allow])
-        plan["ports"].append(f"-p 0.0.0.0:{executor.gateway_forward_port}:{gateway_script.FORWARD_PORT}")
-        plan["digest"].append(["forward", executor.gateway_forward_port, list(executor.gateway_forward_names),
-                               list(executor.gateway_forward_allow)])
+    forward = spec["forward"]
+    if forward:
+        plan["args"] += ([f"--forward-port {forward['port']}"]
+                         + ["--forward-name " + shlex.quote(n) for n in forward["names"]]
+                         + ["--forward-allow " + shlex.quote(a) for a in forward["allow"]])
+        plan["ports"].append(f"-p 0.0.0.0:{forward['port']}:{gateway_script.FORWARD_PORT}")
         plan["notes"].append(f"OpenSandbox 沙箱经 https://{executor.gateway_forward_names[0]}:{executor.gateway_forward_port} "
                              f"转发（令牌在网关的 {GATEWAY_STATE}/{gateway_script.FORWARD_TOKEN}）")
-    if executor.gateway_parent:
-        parent = peer_executor(s, executor.gateway_parent, "parent")
+    if spec["parent"]:
+        parent = peer_executor(s, spec["parent"], "parent")
         ca = peer_ca(s, parent)
         if ca is None:
             raise Failed(f"读不到上级网关 {parent.name} 的 CA；先运行 metacodes bench setup --executor {parent.name}")
@@ -1656,6 +1651,8 @@ def gateway_peers(s: Setup) -> Dict:
         plan["notes"].append("局域网兄弟节点 " + "、".join(n for n in executor.gateway_siblings if n not in plan["skipped"]))
     if plan["skipped"]:
         plan["notes"].append("兄弟节点 " + "、".join(plan["skipped"]) + " 的网关还没启动，暂未加入；它们配置好后再对本机运行一次 setup")
+    installed = {**spec, "siblings": [name for name in spec["siblings"] if name not in plan["skipped"]]}
+    plan["args"].append("--spec-json " + shlex.quote(json.dumps(installed, sort_keys=True, separators=(",", ":"))))
     return plan
 
 

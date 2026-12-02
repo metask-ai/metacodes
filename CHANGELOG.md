@@ -12,6 +12,10 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **Bench detects cache gateway configuration drift consistently.** Setup and
+  monitoring share the gateway specification, including forward certificate
+  names, allowed destinations and cache capacity. Older gateways without a
+  configuration echo now request setup instead of appearing current.
 - **WorkBuddy rejects unregistered harnesses before launch.** Each supported
   harness has an explicit settings builder; unknown names no longer receive
   Pi settings. Model protocols follow the shared Bench harness registry.

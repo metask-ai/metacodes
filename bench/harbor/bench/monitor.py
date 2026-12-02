@@ -130,17 +130,17 @@ def pending_setup(executor: Executor, probed: Optional[Dict],
     elif executor.gateway:
         missing = sorted(set(executor.gateway_domains()) - set(gateway.get("cached_domains") or []))
         peers = gateway.get("peers") or {}
+        expected_spec = executors.gateway_spec(executor)
+        installed_spec = peers.get("spec")
+        changed = sorted(key for key in set(expected_spec) | set(installed_spec or {})
+                         if key not in (installed_spec or {}) or key not in expected_spec
+                         or installed_spec[key] != expected_spec[key]) if isinstance(installed_spec, dict) else []
         if missing:
             pending["gateway"] = "缓存网关还没有缓存 " + "、".join(missing)
-        elif (peers.get("serve_port"), peers.get("parent"), sorted(peers.get("siblings") or [])) != \
-                (executor.gateway_serve_port, executor.gateway_parent, sorted(executor.gateway_siblings)):
-            pending["gateway"] = "缓存网关的上级、兄弟节点或对外服务还不是当前配置"
-        elif peers.get("forward_port") != executor.gateway_forward_port:
-            pending["gateway"] = "缓存网关的 OpenSandbox 沙箱转发入口还不是当前配置"
-        elif ((peers.get("local_caches") or {}).get("download") is not None,
-              (peers.get("local_caches") or {}).get("apt") is not None) != \
-                (bool(executor.download_cache_routes()), "apt" in dict(executor.container_mirrors)):
-            pending["gateway"] = "缓存网关复用本机下载缓存、apt 缓存的设置还不是当前配置"
+        elif not isinstance(installed_spec, dict):
+            pending["gateway"] = "缓存网关没有回显配置，请重新配置"
+        elif changed:
+            pending["gateway"] = "缓存网关的 " + "、".join(changed) + " 还不是当前配置"
         elif executor.gateway_parent:
             parent = (configured or {}).get(executor.gateway_parent)
             domains = peers.get("parent_domains")
