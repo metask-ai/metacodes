@@ -131,6 +131,7 @@ class Store:
         self._lock = threading.Lock()
         self._ephemeral_dir = ephemeral_dir
         self._psycopg = None
+        self._identity: Optional[str] = None
         if isinstance(config, PostgresConfig):
             try:
                 import psycopg  # noqa: F401 - optional dependency, PostgreSQL only
@@ -201,9 +202,10 @@ class Store:
                     raise
                 connection.execute("COMMIT")
             else:
+                reading = snapshot and not write
+                connection.isolation_level = self._psycopg.IsolationLevel.REPEATABLE_READ if reading else None
+                connection.read_only = True if reading else None
                 with connection.transaction():
-                    if snapshot and not write:  # first statement of the transaction
-                        connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                     yield Tx(self, connection)
 
     def read(self) -> Any:
@@ -256,8 +258,10 @@ class Store:
             return {table: int(tx.one(f"SELECT COUNT(*) FROM {table}")[0]) for table, _ in schema.TABLES}
 
     def identity(self) -> str:
-        with self.read() as tx:
-            return tx.one("SELECT value FROM store_meta WHERE key = 'store_id'")[0]
+        if self._identity is None:
+            with self.read() as tx:
+                self._identity = tx.one("SELECT value FROM store_meta WHERE key = 'store_id'")[0]
+        return self._identity
 
     def same_database(self, other: "Store") -> bool:
         if self.dialect != other.dialect:

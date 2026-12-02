@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing = std.testing;
 const cc = @import("cc");
+const core = @import("test_core");
 
 const tool_card = cc.tool_card;
 const capture = cc.tui_test_capture;
@@ -8,7 +9,7 @@ const theme_mod = cc.tui_theme;
 
 test "registered tools are visible except for the exact opt-outs" {
     const a = testing.allocator;
-    for (cc.tools.registry) |entry| {
+    for (core.tools.registry) |entry| {
         const hidden = std.mem.eql(u8, entry.name, "AskUserQuestion") or
             std.mem.eql(u8, entry.name, "Skill") or
             std.mem.eql(u8, entry.name, "TaskGet") or

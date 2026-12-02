@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from bench.harbor import live_concurrency, trial_lifecycle
 from bench.harbor.bench import data, executors, images, remote
-from scripts.eval.tests.posix_only import POSIX, requires_posix_exec
+from bench.tests.posix_only import POSIX, requires_posix_exec
 from bench.tests.test_bench_images import FAKE_DOCKER, write_task
 
 
@@ -721,7 +721,7 @@ class RemoteControlTest(unittest.TestCase):
 
     def test_an_unexpected_prepare_failure_is_reported_as_the_run_error(self):
         def prepare(stop):
-            raise ModuleNotFoundError("No module named 'scripts.eval.workbuddy.install_overlay'")
+            raise ModuleNotFoundError("No module named 'bench.workbuddy.install_overlay'")
 
         stdin = types.SimpleNamespace(buffer=io.BytesIO(b""))
         out = io.StringIO()
@@ -731,7 +731,7 @@ class RemoteControlTest(unittest.TestCase):
         errors = [e for e in map(json.loads, out.getvalue().splitlines()) if e.get("event") == "error"]
         self.assertEqual(code, 2)
         self.assertEqual([e["message"] for e in errors],
-                         ["准备评测时出错：ModuleNotFoundError: No module named 'scripts.eval.workbuddy.install_overlay'"])
+                         ["准备评测时出错：ModuleNotFoundError: No module named 'bench.workbuddy.install_overlay'"])
 
 
 class RemoteSessionTest(unittest.TestCase):

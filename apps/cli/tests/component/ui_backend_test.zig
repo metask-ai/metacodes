@@ -12,17 +12,18 @@
 const std = @import("std");
 const testing = std.testing;
 const cc = @import("cc");
+const core = @import("test_core");
 const pfs = @import("platform").fs; // 可移植文件 IO(std.c.open 的 O 在 Windows 是 void)
 const ppaths = @import("platform").paths;
 
-const ui_event = cc.ui_event;
-const ui_backend = cc.ui_backend;
+const ui_event = core.ui_event;
+const ui_backend = core.ui_backend;
 const tui_backend = cc.tui_backend;
 const render_region = cc.tui_render_region;
 const theme_mod = cc.tui_theme;
 const msg_queue = cc.repl_msg_queue;
 const history_mod = cc.repl_history;
-const abort = cc.util_abort;
+const abort = core.util_abort;
 
 const CoreEvent = ui_event.CoreEvent;
 const UiEvent = ui_event.UiEvent;
@@ -384,7 +385,7 @@ test "TuiBackend.deinit: the box no longer shows the draft when its buffers are 
 // 必须和旧 agent_loop 直 print 逐字节一致。
 // ---------------------------------------------------------------------------
 
-const writer_backend = cc.writer_backend;
+const writer_backend = core.writer_backend;
 
 const CaptureSink = struct {
     buf: std.ArrayList(u8) = .empty,

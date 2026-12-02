@@ -3068,6 +3068,15 @@ fn maybePrepareTeamwork(init: std.process.Init, arena: std.mem.Allocator, leadin
     return prepared;
 }
 
+const bench_moved =
+    \\Bench is now its own program, metacodes-bench, and no longer part of metacodes.
+    \\Install it with
+    \\  python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"
+    \\then run metacodes-bench (same actions and options as metacodes bench had).
+    \\See bench/BENCH_WORKBENCH.md.
+    \\
+;
+
 fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, leading: u8) !?u8 {
     var args = argsIter(init);
     defer args.deinit();
@@ -3085,8 +3094,11 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     if (std.mem.eql(u8, cmd, "install")) return runInstall(&args, allocator, init.io);
     // `update` repairs an install whose state root may be broken, like `doctor`.
     if (std.mem.eql(u8, cmd, "update")) return runUpdate(&args, init, allocator);
+    if (std.mem.eql(u8, cmd, "bench")) {
+        std.debug.print("{s}", .{bench_moved});
+        return 2;
+    }
     const state_dir = hostStateRoot() catch return 2;
-    if (std.mem.eql(u8, cmd, "bench")) return @import("app/bench_cli.zig").run(&args, allocator, init.io, state_dir);
     if (state_dir.len > 0) @import("metacodes-internal").core.context_caps.configureStateRoot(state_dir);
     if (std.mem.eql(u8, cmd, "kgd")) return runKgd(&args, allocator);
     if (std.mem.eql(u8, cmd, "kg")) return runKg(&args, allocator);
@@ -5885,10 +5897,6 @@ fn printHelp() void {
         \\  teamwork status <id> [--json] | teamwork resume <id> --approve
         \\                        Approved SWE loop with required sandbox; teamwork --help for options
         \\  --version             Print version and build identity and exit (--json: one JSON document)
-        \\  bench [open|info|list|run|prepare|setup|db] [--url <workbench>] [--no-open]
-        \\                        Open Bench workbench; pick a benchmark suite, tasks and model, run evaluations.
-        \\                        bench run [--suite <id>] [--executor <name>] --task <name> --wait prints the result link.
-        \\                        bench setup prepares an execution machine; bench db status|import|migrate.
         \\  doctor [--json | --plain] [--strict]
         \\                        Report where ripgrep and TinyKG resolve from and whether they match this build
         \\  terminal-setup [--dry-run | --restore] [--terminal <name>] [--keybindings <file>]

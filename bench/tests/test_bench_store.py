@@ -831,7 +831,7 @@ class CliTest(StoreCase):
     def bench(self, *argv):
         output = io.StringIO()
         with redirect_stdout(output):
-            code = cli.main(["--state-root", str(self.temp / "state"), *argv])
+            code = cli.main(["--state-dir", str(self.temp / "state"), *argv])
         return code, output.getvalue()
 
     def test_worker_list_reads_its_original_jobs_without_manager_receipts(self):
@@ -1166,6 +1166,49 @@ class IncrementalTest(StoreCase):
         # The trial page resolves the name like data.Library: first by path.
         self.assertEqual(normal(library.trial_detail("bench-wb", "same-task__x")), normal(data.trial_detail(first)))
         self.assertEqual(library.trial_detail("bench-wb", "task__x"), None)
+
+    def counted_transactions(self, store):
+        opened = []
+        original = store.transaction
+
+        def counted(*args, **kwargs):
+            opened.append(kwargs)
+            return original(*args, **kwargs)
+
+        return opened, patch.object(store, "transaction", counted)
+
+    def test_an_unchanged_sync_reads_all_runs_and_profiles_in_one_transaction_each(self):
+        records, profiles = self.root / ".bench-runs", self.root / ingest.PROFILES_DIR
+        for i in range(5):
+            atomic_json(records / f"bench-{i}.json", {"name": f"bench-{i}", "status": "failed", "exit_code": 1})
+            atomic_json(records / f"bench-{i}.spec", {"name": f"bench-{i}"})
+            atomic_json(profiles / f"profile-{i}.json", {"id": f"profile-{i}", "status": "finished", "items": []})
+        store = self.sqlite()
+        first = ingest.ingest_root(store, self.root)
+        self.assertEqual((first.runs_written, first.profiles_written), (5, 5))
+        opened, counting = self.counted_transactions(store)
+        with counting:
+            again = ingest.ingest_root(store, self.root)
+        self.assertEqual((again.runs_written, again.profiles_written), (0, 0))
+        self.assertEqual(len(opened), 2)
+
+    def test_stored_views_load_many_jobs_in_one_transaction(self):
+        frozen_time(self)
+        build_fixture(self.root)
+        store = self.sqlite()
+        library = StoreLibrary(store, [self.root])
+        library.sync()
+        names = library.job_names()
+        self.assertGreater(len(names), 2)
+        expected = {name: library.job_view(name) for name in names}
+        opened, counting = self.counted_transactions(store)
+        with counting:
+            stored = library.stored_views(names)
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(normal({name: view for name, (_, view) in stored.items()}), normal(expected))
+        self.assertEqual({name: source for name, (source, _) in stored.items()},
+                         {name: str((self.root / name).resolve()) for name in names})
+        self.assertEqual(library.stored_views([]), {})
 
 
 class MigrationDuringRunTest(StoreCase):

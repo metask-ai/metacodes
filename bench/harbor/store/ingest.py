@@ -691,13 +691,15 @@ def ingest_runs(store: Store, records_dir: Path) -> int:
         paths = sorted(p for p in records_dir.glob("*.json") if p.is_file() and not p.is_symlink())
     except OSError:
         return 0
+    with store.read() as tx:
+        stored = {row[0]: row[1:] for row in tx.query(f"SELECT name, {RUN_STATE} FROM runs")}
     for path in paths:
         record = data.read_json(path)
         if not isinstance(record, dict) or not data.NAME.fullmatch(str(record.get("name", ""))):
             continue
         if record["name"] != path.stem or record.get("status") not in schema.RUN_STATUSES:
             continue
-        written += ingest_run(store, records_dir, record)
+        written += _write_run(store, records_dir, record, stored.get(record["name"]))
     return written
 
 
@@ -711,12 +713,18 @@ def _small_file(path: Path) -> Optional[Tuple[bytes, Stat]]:
     return (read.content, read.stat) if read.content is not None else None
 
 
+RUN_STATE = "record_json, spec_sha256, log_sha256, log_size, log_mtime_ns"
+
+
 def ingest_run(store: Store, records_dir: Path, record: Dict[str, Any]) -> int:
+    with store.read() as tx:
+        existing = tx.one(f"SELECT {RUN_STATE} FROM runs WHERE name = ?", (record["name"],))
+    return _write_run(store, records_dir, record, existing)
+
+
+def _write_run(store: Store, records_dir: Path, record: Dict[str, Any], existing: Optional[Tuple[Any, ...]]) -> int:
     name = record["name"]
     record_json = _json(record)
-    with store.read() as tx:
-        existing = tx.one("SELECT record_json, spec_sha256, log_sha256, log_size, log_mtime_ns FROM runs WHERE name = ?",
-                          (name,))
     log_path = records_dir / (name + ".log")
     try:
         log_info = os.lstat(log_path) if log_path.is_file() and not log_path.is_symlink() else None
@@ -765,6 +773,8 @@ def ingest_profiles(store: Store, profiles_dir: Path) -> int:
         paths = sorted(p for p in Path(profiles_dir).glob("*.json") if p.is_file() and not p.is_symlink())
     except OSError:
         return 0
+    with store.read() as tx:
+        stored = dict(tx.query("SELECT id, record_json FROM profiles"))
     for path in paths:
         record = data.read_json(path)
         if not isinstance(record, dict) or record.get("id") != path.stem or not safe_name(record.get("id")):
@@ -772,9 +782,7 @@ def ingest_profiles(store: Store, profiles_dir: Path) -> int:
         if record.get("status") not in schema.PROFILE_STATUSES:
             continue
         record_json = _json(record)
-        with store.read() as tx:
-            existing = tx.one("SELECT record_json FROM profiles WHERE id = ?", (record["id"],))
-        if existing is not None and existing[0] == record_json:
+        if stored.get(record["id"]) == record_json:
             continue
         metacodes = record.get("metacodes") if isinstance(record.get("metacodes"), dict) else {}
         values = {"id": record["id"], "status": record["status"], "name": _text(record.get("name")),

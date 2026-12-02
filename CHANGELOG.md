@@ -10,6 +10,18 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Changed
+
+- **Bench is its own program, `metacodes-bench`.** The workbench no longer
+  ships inside the `metacodes` binary: install the `bench/` Python package
+  (`python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"`)
+  and run `metacodes-bench` with the same actions and options as before, plus
+  `--state-dir` and `--metacodes <path>`. It keeps using `<state root>/bench`,
+  so existing jobs and settings carry over. `metacodes bench` now prints these
+  instructions and exits with status 2. `metacodes-bench setup --executor`
+  ships the bench package to SSH nodes; a node set up earlier keeps working
+  until setup replaces it. Bench depends on metacodes only through a release
+  bundle, published or built from a git revision of `source_repo`.
 ### Added
 
 - **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
@@ -19,6 +31,13 @@ status, compatibility boundaries, and entry points are defined by
   entry (commit or version, target, ABI revision, SHA-256) and `fetch-bundle`
   downloads, verifies and unpacks the bundle it pins. The compatibility and
   maintenance rules are in `doc/RELEASE_AUTOMATION_DESIGN.md` §2b and §4.
+- **AgentCore Hosts can turn on progress updates (#1046).** ABI revision 30
+  adds `RuntimeConfigV1.progress_updates` (offset 80, taking one reserved
+  word; 0 or 1, default 0). With 1, a Run whose tool rounds stay silent for
+  three rounds and ten seconds gets the same bounded `[progress update]`
+  reminder the streaming CLI sends, so a Host that shows commentary hears from
+  the model during long multi-step work instead of only at the final answer.
+  The Zig, Rust, Python and Node bindings speak revision 30.
 
 ### Changed
 
@@ -32,6 +51,13 @@ status, compatibility boundaries, and entry points are defined by
   `util.path`, `util.spawn`); the old names still point there.
 ### Fixed
 
+- **A Host that cancels a permission request no longer poisons the AgentCore
+  Session (#1024).** `UI_CANCELLED` on a permission request now denies only
+  that tool call: the model receives the recoverable "did not run, cancelled
+  before anyone answered" tool error, `permission_provenance` reports
+  `user_cancelled`, the Run ends normally and the Session takes its next Run.
+  Before, the Run failed with `CALLBACK_FAILED` and the Session refused every
+  later Run.
 - **The Bash tool can run the bundled ripgrep.** When `rg` resolves beside the
   executable or library (the release layout, AgentCore bundle or SDK package),
   its directory is appended to `PATH` for Bash tool commands, so `rg` works in
@@ -58,6 +84,17 @@ status, compatibility boundaries, and entry points are defined by
   and a child that echoes large input cannot deadlock the two pipes. Input
   delivery counts toward the deadline, and capture errors stop and reap the
   child before returning.
+
+- **A signal no longer fails a command metacodes runs and captures.** Hooks,
+  plugin calls, formal kernels, sandbox checks and the CLI's update and
+  install steps run their command through one capture routine on POSIX.
+  std.Io's handlers and the REPL's terminal-resize handler do not restart
+  interrupted calls, so a signal that reached the waiting thread made the
+  capture report a read error while the command was still running, or close
+  the command's input after the first 64 KiB while the command could still
+  exit 0. Capture retries an interrupted wait, read or write within the same
+  time limit. Reading `/dev/urandom` retries an interrupted read the same way
+  instead of reporting the entropy source as unavailable.
 
 - **A token endpoint that stops answering no longer holds the session.**
   Renewing an OAuth access token (before a request, after the gateway's

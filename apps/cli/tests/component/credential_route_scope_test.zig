@@ -37,10 +37,11 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
 const App = cc.app_module.App;
-const Slug = cc.provider_ids.Slug;
+const Slug = core.provider_ids.Slug;
 
 const SESSION_KEY = "fake-session-key-0001";
 const RELAY_KEY = "fake-relay-key-0002";
@@ -152,7 +153,7 @@ const Case = struct {
     }
 
     /// The config `main` hands `App.init` for `argv`.
-    fn config(self: *Case, argv: []const [*:0]const u8) !cc.types_mod.Config {
+    fn config(self: *Case, argv: []const [*:0]const u8) !core.types_mod.Config {
         var parsed = cc.parseArgsForTest(argv, self.arena.allocator());
         try std.testing.expect(parsed.parse_error == null);
         parsed.state_root = self.root;
@@ -165,18 +166,18 @@ const Case = struct {
         const a = std.testing.allocator;
         const path = try std.fs.path.join(a, &.{ self.root, "auth.json" });
         defer a.free(path);
-        var creds = cc.core_auth.StoredCredentials{ .oauth = .{
+        var creds = core.core_auth.StoredCredentials{ .oauth = .{
             .access_token = try a.dupe(u8, LOGIN_TOKEN),
             .refresh_token = try a.dupe(u8, "fake-login-refresh"),
-            .expires_at = cc.util_time.nowUnix() + 3600,
+            .expires_at = core.util_time.nowUnix() + 3600,
         } };
         defer creds.deinit(a);
-        try cc.core_auth.saveToPath(a, path, creds);
+        try core.core_auth.saveToPath(a, path, creds);
     }
 
     /// A stored OAuth login for `provider`, as `login --provider` leaves it.
-    fn storeOAuthLogin(self: *Case, provider: []const u8, outcome: cc.provider_oauth.RefreshOutcome, now: i64) !void {
-        var session = try cc.provider_oauth.Session.initHome(std.testing.allocator, self.root, try Slug.parse(provider));
+    fn storeOAuthLogin(self: *Case, provider: []const u8, outcome: core.provider_oauth.RefreshOutcome, now: i64) !void {
+        var session = try core.provider_oauth.Session.initHome(std.testing.allocator, self.root, try Slug.parse(provider));
         defer session.deinit();
         try session.importOutcome(outcome, now);
     }
@@ -243,8 +244,8 @@ fn pickApiKey(app: *cc.app_module.App, index: usize) !void {
 }
 
 fn sendOneTurn(app: *App) !void {
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = try app.provider().sendStream(&messages, null, null, null, null, null, "");
     defer handle.deinit();
@@ -256,7 +257,7 @@ fn sendOneTurn(app: *App) !void {
 
 /// The rendered id of `provider`'s offer for `model` on the Messages wire,
 /// bound to the account `credential` (or to none).
-fn offerIdText(app: *App, provider: []const u8, model: []const u8, credential: ?[]const u8) ![cc.provider_ids.OFFER_ID_TEXT_LEN]u8 {
+fn offerIdText(app: *App, provider: []const u8, model: []const u8, credential: ?[]const u8) ![core.provider_ids.OFFER_ID_TEXT_LEN]u8 {
     const host = try app.providerHost();
     for (host.kernel.catalogSnapshot().items()) |offer| {
         if (!offer.provider_id.eqlText(provider)) continue;
@@ -444,15 +445,15 @@ test "L2 credential scope: a provider's pool holds only that provider's members"
     try case.setEnv("RELAY_A_KEY_WORK", POOL_WORK_KEY);
     try case.setEnv("RELAY_A_KEY_PERSONAL", POOL_PERSONAL_KEY);
 
-    var document = try cc.provider_config_doc.parse(std.testing.allocator, text);
+    var document = try core.provider_config_doc.parse(std.testing.allocator, text);
     defer document.deinit();
-    var buffer: [cc.provider_config_doc.MAX_POOL_CREDENTIALS]cc.provider_credential.PoolEntry = undefined;
+    var buffer: [core.provider_config_doc.MAX_POOL_CREDENTIALS]core.provider_credential.PoolEntry = undefined;
     // Both providers call their account `work`; each pool is its own.
-    const pool = App.credentialPoolFrom(&document, Slug.lit("relay-b"), &buffer, cc.provider_credential.EnvLookup.empty());
+    const pool = App.credentialPoolFrom(&document, Slug.lit("relay-b"), &buffer, core.provider_credential.EnvLookup.empty());
     try std.testing.expectEqual(@as(usize, 1), pool.len);
     try std.testing.expect(pool[0].provider_id.eqlText("relay-b"));
     try std.testing.expectEqualStrings(POOL_PERSONAL_KEY, pool[0].secret);
-    try std.testing.expectEqual(@as(usize, 0), App.credentialPoolFrom(&document, Slug.lit("deepseek"), &buffer, cc.provider_credential.EnvLookup.empty()).len);
+    try std.testing.expectEqual(@as(usize, 0), App.credentialPoolFrom(&document, Slug.lit("deepseek"), &buffer, core.provider_credential.EnvLookup.empty()).len);
 }
 
 // ── a switch that cannot bind ────────────────────────────────────────────────
@@ -479,7 +480,7 @@ test "L2 credential scope: a switch that cannot bind leaves the kernel and the O
     const allocator = case.arena.allocator();
     try case.setEnv("METACODES_NO_PROBE", "1");
     // A login whose access token has expired: the switch has to refresh it.
-    const now = cc.util_time.nowUnix();
+    const now = core.util_time.nowUnix();
     try case.storeOAuthLogin("house-oauth", .{
         .access_token = OAUTH_ACCESS_1,
         .refresh_token = "fake-oauth-refresh-1",
@@ -538,7 +539,7 @@ fn deviceSessionApp(case: *Case, metask_origin: []const u8, io: std.Io) !*App {
 
 fn deviceSessionAppOn(case: *Case, metask_origin: []const u8, io: std.Io, selected_offer: ?[]const u8) !*App {
     try case.setEnv("RELAY_TOKEN", RELAY_KEY);
-    const now = cc.util_time.nowUnix();
+    const now = core.util_time.nowUnix();
     try case.storeOAuthLogin("metask", .{
         .access_token = METASK_ACCESS,
         .refresh_token = "fake-metask-refresh",
@@ -579,14 +580,14 @@ test "L2 credential scope: a gateway migration between selecting a login and ope
     const first_origin = try originOf(a, first);
     const second_origin = try originOf(a, second);
     try case.setEnv("METASK_SITE_URL", (try a.dupeZ(u8, first_origin)).ptr);
-    const now = cc.util_time.nowUnix();
+    const now = core.util_time.nowUnix();
     try case.storeOAuthLogin("metask", .{
         .access_token = OAUTH_ACCESS_1,
         .refresh_token = "fake-first",
         .expires_in_seconds = 3600,
         .gateway_url = first_origin,
     }, now);
-    var login: ?cc.provider_oauth.Session = try cc.provider_oauth.Session.initHome(std.testing.allocator, case.root, Slug.lit("metask"));
+    var login: ?core.provider_oauth.Session = try core.provider_oauth.Session.initHome(std.testing.allocator, case.root, Slug.lit("metask"));
     defer if (login) |*session| session.deinit();
     try std.testing.expect(try login.?.load());
     const key = try a.dupe(u8, login.?.tokens.?.access_token);
@@ -634,10 +635,10 @@ test "L2 credential scope: a gateway migration between selecting a login and ope
 /// Commit `provider`'s offer for `model` on the Messages wire (bound to the
 /// account `credential`, or to none) in `scope`, as the picker does after Tab
 /// set the scope.
-fn commitIn(app: *App, provider: []const u8, model: []const u8, credential: ?[]const u8, scope: cc.provider_selection.Scope) !void {
+fn commitIn(app: *App, provider: []const u8, model: []const u8, credential: ?[]const u8, scope: core.provider_selection.Scope) !void {
     const rendered = try offerIdText(app, provider, model, credential);
     const host = try app.providerHost();
-    const offer = host.kernel.catalogSnapshot().find(try cc.provider_ids.OfferId.parse(&rendered)) orelse return error.OfferMissing;
+    const offer = host.kernel.catalogSnapshot().find(try core.provider_ids.OfferId.parse(&rendered)) orelse return error.OfferMissing;
     const outcome = try app.commitModelSelection(.{
         .offer_id = offer.offer_id,
         .offer_revision = offer.offer_revision,
@@ -668,7 +669,7 @@ test "L2 credential scope: a Metask sign-in stored for the session's gateway is 
     try std.testing.expect(app.oauth_session != null);
     try std.testing.expectEqualStrings(METASK_ACCESS, app.api_key);
 
-    const now = cc.util_time.nowUnix();
+    const now = core.util_time.nowUnix();
     try case.storeOAuthLogin("metask", .{
         .access_token = "fake-metask-access-0010",
         .refresh_token = "fake-metask-refresh-0010",
@@ -732,7 +733,7 @@ test "L2 credential scope: a gateway model served only on Chat Completions is li
     try std.testing.expectEqual(@as(usize, 2), both);
 }
 
-fn expectCurrentRoute(app: *App, offer: cc.provider_ids.OfferId) !void {
+fn expectCurrentRoute(app: *App, offer: core.provider_ids.OfferId) !void {
     const host = try app.providerHost();
     try std.testing.expect(host.kernel.sessionSelection() == null);
     try std.testing.expect(host.kernel.currentOfferId().?.eql(offer));
@@ -765,7 +766,7 @@ test "L2 credential scope: a pick for every future session is this session's cur
     const app = try deviceSessionAppOn(&case, metask_origin, io_runtime.io(), &started_on_text);
     defer app.deinit();
     const host = try app.providerHost();
-    const relay_offer = try cc.provider_ids.OfferId.parse(&(try offerIdText(app, "relay", "relay-model", null)));
+    const relay_offer = try core.provider_ids.OfferId.parse(&(try offerIdText(app, "relay", "relay-model", null)));
     try std.testing.expect(host.kernel.sessionSelection() != null);
     const started_on = host.kernel.currentOfferId() orelse return error.NoStartupSelection;
     try std.testing.expect(!started_on.eql(relay_offer));
@@ -798,7 +799,7 @@ test "L2 credential scope: a pick for every future session takes the turn's toke
     // Then the relay with Tab on "every future session". The clients move to
     // it.
     try commitIn(app, "relay", "relay-model", null, .global);
-    try expectCurrentRoute(app, try cc.provider_ids.OfferId.parse(&(try offerIdText(app, "relay", "relay-model", null))));
+    try expectCurrentRoute(app, try core.provider_ids.OfferId.parse(&(try offerIdText(app, "relay", "relay-model", null))));
     try std.testing.expect(!(try app.restoreSessionSelection()));
     // The next turn: its token refresh, then the request.
     const replaced = try app.refreshRouteCredential();
@@ -830,7 +831,7 @@ test "L2 credential scope: a pick for one turn does not follow the session to it
         .access_token = OAUTH_ACCESS_1,
         .refresh_token = "fake-oauth-refresh-1",
         .expires_in_seconds = 3600,
-    }, cc.util_time.nowUnix());
+    }, core.util_time.nowUnix());
 
     const argv = [_][*:0]const u8{ "metacodes", "--base-url", UNREACHABLE_ORIGIN ++ "/v1/messages", "--model", "claude-sonnet-4-6" };
     const config = try case.config(&argv);
@@ -876,7 +877,7 @@ test "L2 credential scope: the turn's token refresh keeps the account the route 
         .access_token = OAUTH_ACCESS_1,
         .refresh_token = "fake-oauth-refresh-1",
         .expires_in_seconds = 3600,
-    }, cc.util_time.nowUnix());
+    }, core.util_time.nowUnix());
 
     const argv = [_][*:0]const u8{ "metacodes", "--base-url", UNREACHABLE_ORIGIN ++ "/v1/messages", "--model", "claude-sonnet-4-6" };
     const config = try case.config(&argv);
@@ -917,7 +918,7 @@ test "L2 credential scope: a start on a provider's own sign-in renews it at the 
         .access_token = OAUTH_ACCESS_1,
         .refresh_token = "fake-oauth-refresh-1",
         .expires_in_seconds = 10,
-    }, cc.util_time.nowUnix() - 3600);
+    }, core.util_time.nowUnix() - 3600);
 
     const argv = [_][*:0]const u8{ "metacodes", "--provider", "house-oauth" };
     var config = try case.config(&argv);
@@ -969,7 +970,7 @@ test "L2 credential scope: a pick bound with a provider's sign-in renews it at t
         .access_token = OAUTH_ACCESS_1,
         .refresh_token = "fake-oauth-refresh-1",
         .expires_in_seconds = 10,
-    }, cc.util_time.nowUnix() - 3600);
+    }, core.util_time.nowUnix() - 3600);
 
     const argv = [_][*:0]const u8{ "metacodes", "--base-url", UNREACHABLE_ORIGIN ++ "/v1/messages", "--model", "claude-sonnet-4-6" };
     const config = try case.config(&argv);
@@ -1044,7 +1045,7 @@ test "L2 credential scope: the Metask refresh never answers with another provide
     // switch to it does, while the Metask refresh is still installed.
     const host = try app.providerHost();
     const other = host.registry.findById(Slug.lit("house-oauth")).?;
-    const token = (try app.oauthAccessToken(other, cc.util_time.nowUnix())).?;
+    const token = (try app.oauthAccessToken(other, core.util_time.nowUnix())).?;
     std.crypto.secureZero(u8, token);
     std.testing.allocator.free(token);
     try std.testing.expect(app.oauth_session_provider.?.eqlText("house-oauth"));
@@ -1077,7 +1078,7 @@ test "L2 credential scope: another provider's refresh token never reaches Metask
     // request on its route carried when it came back 401 `token_expired`.
     const host = try app.providerHost();
     const other = host.registry.findById(Slug.lit("house-oauth")).?;
-    const token = (try app.oauthAccessToken(other, cc.util_time.nowUnix())).?;
+    const token = (try app.oauthAccessToken(other, core.util_time.nowUnix())).?;
     std.crypto.secureZero(u8, token);
     std.testing.allocator.free(token);
 
@@ -1126,12 +1127,12 @@ test "L2 credential scope: a token refreshed while the route moved is not sent o
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), SESSION_KEY, "claude-sonnet-4-6", first_url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), SESSION_KEY, "claude-sonnet-4-6", first_url);
     defer client.deinit();
-    var mover = RouteMover(cc.client_mod.Client){ .client = &client, .to = moved_url, .move = true };
-    client.setRefreshCallback(@ptrCast(&mover), RouteMover(cc.client_mod.Client).refresh);
+    var mover = RouteMover(core.client_mod.Client){ .client = &client, .to = moved_url, .move = true };
+    client.setRefreshCallback(@ptrCast(&mover), RouteMover(core.client_mod.Client).refresh);
 
-    const empty: []const cc.types_mod.ApiMessage = &.{};
+    const empty: []const core.types_mod.ApiMessage = &.{};
     if (client.sendMessageStream(empty, null, null)) |sent| {
         var response = sent;
         response.deinit();
@@ -1186,13 +1187,13 @@ test "L2 credential scope: an OpenAI-wire token refreshed while the route moved 
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var client = cc.api_openai.OpenAIClient.init(a, io_runtime.io(), SESSION_KEY, "relay-model", first_url);
+    var client = core.api_openai.OpenAIClient.init(a, io_runtime.io(), SESSION_KEY, "relay-model", first_url);
     defer client.deinit();
-    var mover = RouteMover(cc.api_openai.OpenAIClient){ .client = &client, .to = moved_url, .move = true };
-    client.setRefreshCallback(@ptrCast(&mover), RouteMover(cc.api_openai.OpenAIClient).refresh);
+    var mover = RouteMover(core.api_openai.OpenAIClient){ .client = &client, .to = moved_url, .move = true };
+    client.setRefreshCallback(@ptrCast(&mover), RouteMover(core.api_openai.OpenAIClient).refresh);
 
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     if (client.provider().sendStream(&messages, null, null, null, null, null, "")) |sent| {
         var handle = sent;

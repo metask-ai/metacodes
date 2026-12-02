@@ -19,7 +19,7 @@ from bench.harbor.profiling import StreamMetrics, TimingRelay, routed_config, us
 from bench.harbor.bench import data
 from bench.harbor.bench.workbench import Workbench
 from bench.harbor.viewer import server
-from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
+from bench.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
 from bench.tests.test_harbor_viewer import _job, _trial, _write
 
 

@@ -3,7 +3,7 @@
 A web workbench over Harbor job directories: launch selected tasks/models,
 watch progress, then inspect how each task ended and why.
 
-The supported CLI is [`metacodes bench`](../../BENCH_WORKBENCH.md).
+The supported CLI is [`metacodes-bench`](../../BENCH_WORKBENCH.md).
 The server can still be started directly in read-only mode:
 
 ```sh

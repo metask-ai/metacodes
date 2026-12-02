@@ -21,6 +21,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
 const App = cc.app_module.App;
@@ -119,7 +120,7 @@ const Case = struct {
         self.arena.deinit();
     }
 
-    fn config(self: *Case) !cc.types_mod.Config {
+    fn config(self: *Case) !core.types_mod.Config {
         const argv = [_][*:0]const u8{"metacodes"};
         var parsed = cc.parseArgsForTest(&argv, self.arena.allocator());
         try std.testing.expect(parsed.parse_error == null);
@@ -129,8 +130,8 @@ const Case = struct {
 };
 
 fn sendOneTurn(app: *App) !void {
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = try app.provider().sendStream(&messages, null, null, null, null, null, "");
     defer handle.deinit();
@@ -182,7 +183,7 @@ fn deepseekRoute(app: *App, model: []const u8) !cc.repl_model_picker.Commit {
 /// would get. A commit binds DeepSeek's endpoint again, so this follows
 /// every commit.
 fn sendToMock(app: *App, endpoint: []const u8) !void {
-    try std.testing.expectEqual(cc.types_mod.ProviderKind.openai, app.config.provider_kind);
+    try std.testing.expectEqual(core.types_mod.ProviderKind.openai, app.config.provider_kind);
     if (app.openai_client) |*client| {
         try std.testing.expectEqualStrings("https://api.deepseek.com/chat/completions", client.base_url orelse "");
         client.base_url = endpoint;
@@ -223,7 +224,7 @@ test "L2 picker: a reasoning level chosen on the line under the list is the one 
     // Enter applies the route with the value shown.
     try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
     try std.testing.expectEqualStrings("relay-reasoner", app.activeModel());
-    try std.testing.expectEqual(@as(?cc.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
 
     try sendOneTurn(app);
     const captured = gateway.lastRequest() orelse return error.NoRequestCaptured;
@@ -252,7 +253,7 @@ test "L2 picker: the level the session runs with starts selected and survives th
     // The relay offers `max`, so it is already the selected value.
     try std.testing.expectEqualStrings("max", shownLevel(app).?);
     try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
-    try std.testing.expectEqual(@as(?cc.types_mod.ReasoningEffort, .max), app.config.reasoning_effort);
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .max), app.config.reasoning_effort);
 
     try sendOneTurn(app);
     const captured = gateway.lastRequest() orelse return error.NoRequestCaptured;
@@ -275,7 +276,7 @@ test "L2 picker: DeepSeek starts at the level it documents as its default, high,
     // DeepSeek's chat route bound with no level, as `/model use` binds it:
     // the request names none, and DeepSeek thinks at its own default.
     try std.testing.expect(try app.commitModelSelection(try deepseekRoute(app, "deepseek-v4-pro")) == .committed);
-    try std.testing.expectEqual(@as(?cc.types_mod.ReasoningEffort, null), app.config.reasoning_effort);
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, null), app.config.reasoning_effort);
     try sendToMock(app, endpoint);
     try sendOneTurn(app);
     const unnamed = deepseek.lastRequest() orelse return error.NoRequestCaptured;
@@ -289,7 +290,7 @@ test "L2 picker: DeepSeek starts at the level it documents as its default, high,
     try std.testing.expectEqualStrings("deepseek-v4-pro", app.model_picker.focusedOffer().?.request_model_id);
     try std.testing.expectEqualStrings("high", shownLevel(app).?);
     try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
-    try std.testing.expectEqual(@as(?cc.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
     try std.testing.expect(std.mem.indexOf(u8, app.model_picker.notice(), "for this session · reasoning high") != null);
 
     try sendToMock(app, endpoint);
@@ -323,7 +324,7 @@ test "L2 picker: a level turned off on DeepSeek stays off when /model opens agai
     try std.testing.expectEqualStrings("deepseek-v4-pro", app.model_picker.focusedOffer().?.request_model_id);
     try std.testing.expectEqualStrings("none", shownLevel(app).?);
     try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
-    try std.testing.expectEqual(@as(?cc.types_mod.ReasoningEffort, .none), app.config.reasoning_effort);
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .none), app.config.reasoning_effort);
 
     try sendToMock(app, endpoint);
     try sendOneTurn(app);

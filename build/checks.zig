@@ -21,6 +21,7 @@ pub const Outputs = struct {
     builtin_egress_test_cmd: *std.Build.Step.Run,
     http_answer_test_cmd: *std.Build.Step.Run,
     keep_server_open_test_cmd: *std.Build.Step.Run,
+    bench_boundary_test_cmd: *std.Build.Step.Run,
     model_name_test_cmd: *std.Build.Step.Run,
     test_ids_check_cmd: *std.Build.Step.Run,
 };
@@ -112,6 +113,16 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const keep_server_open_test_step = b.step("test:keep-server-open", "Test that every request in src that closes its own connection asks the server to keep it open");
     keep_server_open_test_step.dependOn(&keep_server_open_test_cmd.step);
     units_test_step.dependOn(&keep_server_open_test_cmd.step);
+    const bench_boundary_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_bench_boundary_discipline",
+        "-v",
+    });
+    const bench_boundary_test_step = b.step("test:bench-boundary", "Test that bench/ and the rest of the repository neither import nor embed each other's files");
+    bench_boundary_test_step.dependOn(&bench_boundary_test_cmd.step);
+    units_test_step.dependOn(&bench_boundary_test_cmd.step);
     const model_name_test_mod = b.createModule(.{
         .root_source_file = b.path("tests/model_name_sources.zig"),
         .target = target,
@@ -218,6 +229,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .builtin_egress_test_cmd = builtin_egress_test_cmd,
         .http_answer_test_cmd = http_answer_test_cmd,
         .keep_server_open_test_cmd = keep_server_open_test_cmd,
+        .bench_boundary_test_cmd = bench_boundary_test_cmd,
         .model_name_test_cmd = model_name_test_cmd,
         .test_ids_check_cmd = test_ids_check_cmd,
     };
