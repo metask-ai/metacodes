@@ -1,4 +1,4 @@
-agentcore.h sha256 257b0acf8fe27611c9060327a8432ef1cdfcf247f0cd990aca8961afca3795ce
+agentcore.h sha256 faf8c5c7aa1cd171eaea783f1ade0fb54e56cdd4355dc9a1f7949241831b1030
 
 opaque metask_agentcore_runtime
 
@@ -501,6 +501,10 @@ typedef metask_agentcore_runtime_create_fn_v1 = ?*const fn ([*c]const metask_age
 
 typedef metask_agentcore_runtime_destroy_fn_v1 = ?*const fn (?*metask_agentcore_runtime, [*c]metask_agentcore_owned_bytes_v1) u32
 
+typedef metask_agentcore_lock_process_spawn_fn_v1 = ?*const fn () void
+
+typedef metask_agentcore_unlock_process_spawn_fn_v1 = ?*const fn () void
+
 typedef metask_agentcore_runtime_query_skill_catalog_fn_v1 = ?*const fn (?*metask_agentcore_runtime, [*c]const metask_agentcore_skill_catalog_query_v1, [*c]?*metask_agentcore_skill_catalog, [*c]metask_agentcore_owned_bytes_v1, [*c]metask_agentcore_owned_bytes_v1) u32
 
 typedef metask_agentcore_skill_catalog_release_fn_v1 = ?*const fn (?*metask_agentcore_skill_catalog, [*c]metask_agentcore_owned_bytes_v1) u32
@@ -561,11 +565,13 @@ typedef metask_agentcore_team_poll_fn_v1 = ?*const fn (?*metask_agentcore_sessio
 
 typedef metask_agentcore_buffer_release_fn_v1 = ?*const fn ([*c]metask_agentcore_owned_bytes_v1) void
 
-struct metask_agentcore_runtime_api_v1 size 24 align 8
+struct metask_agentcore_runtime_api_v1 size 40 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 create: metask_agentcore_runtime_create_fn_v1
     16   8 destroy: metask_agentcore_runtime_destroy_fn_v1
+    24   8 lock_process_spawn: metask_agentcore_lock_process_spawn_fn_v1
+    32   8 unlock_process_spawn: metask_agentcore_lock_process_spawn_fn_v1
 
 struct metask_agentcore_session_api_v1 size 56 align 8
      0   4 struct_size: u32

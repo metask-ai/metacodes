@@ -744,6 +744,8 @@ pub fn main(init: std.process.Init) !void {
     settings.state_dir = sdk.bytesView(state_dir);
     settings.signal_policy_code = wire.SIGNAL_POLICY_SIGPIPE_IGNORED;
     runtime_config.settings = &settings;
+    api.runtime().lockProcessSpawn()();
+    api.runtime().unlockProcessSpawn()();
     try expectStatus(.ok, api.runtime().create()(
         &runtime_config,
         &plugin_config,

@@ -45,6 +45,11 @@ status, compatibility boundaries, and entry points are defined by
   reminder the streaming CLI sends, so a Host that shows commentary hears from
   the model during long multi-step work instead of only at the final answer.
   The Zig, Rust, Python and Node bindings speak revision 30.
+  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`.
+  The Runtime table adds `lock_process_spawn` and `unlock_process_spawn`, the
+  library's child-process serial lock, so a Host that creates its own child
+  processes never leaks a pipe into one of the library's children or the
+  other way round ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 
 ### Fixed
 

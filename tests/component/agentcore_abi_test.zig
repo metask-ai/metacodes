@@ -17421,3 +17421,67 @@ test "Zig SDK permission mode names agree with the kernel's parser" {
         try std.testing.expectEqual(expected, wire.PermissionMode.parseName(expected.canonicalName()).?);
     }
 }
+
+const KernelSpawner = struct {
+    stop: *std.atomic.Value(bool),
+    spawned: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    failure: ?anyerror = null,
+
+    fn run(self: *KernelSpawner) void {
+        const argv: []const ?[*:0]const u8 = &.{ "/bin/sh", "-c", "sleep 0.3", null };
+        while (!self.stop.load(.acquire)) {
+            const captured = @import("platform").process.capture(argv, std.heap.page_allocator, .{ .timeout_ms = 10_000 }) catch |err| {
+                self.failure = err;
+                return;
+            };
+            std.heap.page_allocator.free(captured.stdout);
+            std.heap.page_allocator.free(captured.stderr);
+            _ = self.spawned.fetchAdd(1, .monotonic);
+        }
+    }
+};
+
+fn hostPipeReachesEof(api: sdk.Api) !bool {
+    api.runtime().lockProcessSpawn()();
+    var fds: [2]std.c.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) {
+        api.runtime().unlockProcessSpawn()();
+        return error.PipeFailed;
+    }
+    sync.sleepMs(2);
+    for (fds) |fd| _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    api.runtime().unlockProcessSpawn()();
+    defer _ = std.c.close(fds[0]);
+    _ = std.c.close(fds[1]);
+    var pfd = [_]std.c.pollfd{.{ .fd = fds[0], .events = std.c.POLL.IN, .revents = 0 }};
+    if (std.c.poll(&pfd, 1, 100) != 1) return false;
+    var byte: [1]u8 = undefined;
+    return std.c.read(fds[0], &byte, 1) == 0;
+}
+
+test "L2 Host and kernel create child processes at the same time without leaking pipes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var stop = std.atomic.Value(bool).init(false);
+    var spawners: [4]KernelSpawner = undefined;
+    var threads: [4]std.Thread = undefined;
+    for (&spawners, &threads) |*spawner, *thread| {
+        spawner.* = .{ .stop = &stop };
+        thread.* = try std.Thread.spawn(.{}, KernelSpawner.run, .{spawner});
+    }
+    var leaked: usize = 0;
+    var windows: usize = 0;
+    while (windows < 200) : (windows += 1) {
+        if (!try hostPipeReachesEof(api)) leaked += 1;
+    }
+    stop.store(true, .release);
+    var spawned: u32 = 0;
+    for (&spawners, &threads) |*spawner, thread| {
+        thread.join();
+        if (spawner.failure) |err| return err;
+        spawned += spawner.spawned.load(.monotonic);
+    }
+    try std.testing.expect(spawned > 0);
+    try std.testing.expectEqual(@as(usize, 0), leaked);
+}
