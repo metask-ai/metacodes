@@ -384,7 +384,7 @@ grep -rl '@import("cc")' apps/cli/tests | wc -l                                 
 
 | 编号 | 任务 | 对应 | 依赖 | 规模 |
 |---|---|---|---|---|
-| 3.0 | 在 `layers.zon` 和门禁里把 `apps/cli/src` 对 `metacodes-internal` 的引用数设成只减不增（现在 1331） | — | 无 | S |
+| 3.0 | 在 `layer:check` 里把 `apps/cli/src` 对 `metacodes-internal` 的引用数设成只减不增（现在 1331）：和 PR 的 base 比，`cli-internal-growth` 标签放行紧急修复（`doc/CI_DESIGN.md` §2） | — | 无 | S |
 | 3.1 | 运行时配置：扩展 Runtime 和 Session 配置，传入 §4.3 的设置（含宿主声明的信号策略，内核创建 I/O 时遵守）；解决 `platform/process.zig` 两份 fork 锁的问题 | §4.3、§6.6 | 2.6 | M |
 | 3.2 | TUI、web、daemon 在 Zig 层换到 `AgentSession`，补齐 §7 的 46 个字段 | §6.4、§7 | 2.2 | L |
 | 3.3 | ABI：登录与凭据 | §6.1 | 3.1 | M |

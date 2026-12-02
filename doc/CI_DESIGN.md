@@ -87,6 +87,19 @@ imports to it, except for what `layer_baseline.zon` still lists. A change to
 a product package affects that package and every package that depends on it,
 directly or not. The scope job writes that set as `packages=`.
 
+`apps/cli/src` reaches the lower packages through `metacodes-internal`, and
+the repository split counts those uses as its progress
+([REPO_SPLIT_DESIGN.md](REPO_SPLIT_DESIGN.md) §5.1). `layer:check` counts the
+occurrences of `metacodes-internal` in the `.zig` files under
+`apps/cli/src`, prints the count and, given `-Dlayer-summary=<file>`, appends
+it to that Markdown file; CI passes the job summary. Given a base, the count
+may not exceed the base's: a PR that adds a use fails and the gate prints the
+added lines. The count is computed from both trees, so a PR that removes uses
+edits no baseline file and does not conflict with others doing the same. An
+urgent fix that needs a new use carries the `cli-internal-growth` label: CI
+then passes `-Dlayer-allow-cli-internal-growth=true`, and the gate still
+prints the added lines. Labelling a PR reruns CI with the new labels.
+
 The set is narrower than everything only if the declared dependencies are the
 real ones, so a package is **trusted** when no baseline entry involves it: no
 upward or deep import from or into one of its files, no package cycle it is
