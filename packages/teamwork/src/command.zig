@@ -590,7 +590,7 @@ pub const Background = struct {
     }
 };
 
-pub fn startInteractive(app: AppHost, workspace: []const u8, text: []const u8, prompter: interview.Prompter, board: *progress.Board) !Interactive {
+pub fn startInteractive(app: AppHost, workspace: []const u8, text: []const u8, prompter: interview.Prompter, display: progress.Display) !Interactive {
     const view = app.view();
     if (!view.seat.preview.teamwork) return error.PreviewDisabled;
     if (!runtime.platform_supported) return error.UnsupportedPlatform;
@@ -611,7 +611,7 @@ pub fn startInteractive(app: AppHost, workspace: []const u8, text: []const u8, p
     try checkClaudeState(arena, host.view, cfg, repo);
     var deps = host.deps();
     deps.cli_approval = .{ .config_json = try policyJson(arena, cfg), .host_sha256 = try host.policyFingerprint(arena) };
-    deps.observer = board.observer();
+    deps.observer = display.observer;
     const options: runtime.StartOptions = .{ .state_root = view.seat.state_root, .run_id = job.id, .workspace = repo };
 
     const terms = try approvalTerms(arena, cfg, repo);
@@ -635,7 +635,7 @@ pub fn startInteractive(app: AppHost, workspace: []const u8, text: []const u8, p
     const approved = verdict orelse return .{ .rejected = job.id };
     job.manager_options = host.claudeCodeOptions();
     job.run = try runtime.Run.start(gpa, deps, .{ .text = approved.text, .source = approved.source }, cfg, options);
-    try board.publish(.ofRun(job.run.?.status()));
+    try display.show(.ofRun(job.run.?.status()));
     job.thread = try platform.thread.spawn(.full, Background.drive, .{job});
     started = true;
     return .{ .started = job };

@@ -15,6 +15,7 @@ metacodes-core.util_fs.testing.isFixturePath: fn isFixturePath(path: []const u8,
 metacodes-core.util_fs.testing.tmpRoot: fn tmpRoot(buf: []u8) []const u8
 metacodes-core.util_fs.testing.perPidDir: fn perPidDir(buf: []u8, tag: []const u8) [:0]const u8
 metacodes-core.util_fs.testing.uniqueDir: fn uniqueDir(buf: []u8, tag: []const u8) [:0]const u8
+metacodes-core.util_fs.writeAtomicPrivate: fn writeAtomicPrivate(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) !void
 metacodes-core.plugin: file
 metacodes-core.plugin.contract: file
 metacodes-core.plugin.contract.SCHEMA_VERSION: const u32 = 1
@@ -330,7 +331,6 @@ metacodes-core.agent_loop.Options.verbose: bool = false
 metacodes-core.agent_loop.Options.abort: ?*const AbortSignal = null
 metacodes-core.agent_loop.Options.background_request: ?*const std.atomic.Value(bool) = null
 metacodes-core.agent_loop.Options.read_state: ?*ReadState = null
-metacodes-core.agent_loop.Options.edit_hl_cache: ?*@import("edit_hl_cache.zig").EditHlCache = null
 metacodes-core.agent_loop.Options.lsp: ?*@import("service.zig").Service = null
 metacodes-core.agent_loop.Options.auto_compact_threshold: ?usize = null
 metacodes-core.agent_loop.Options.image_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST
@@ -3768,22 +3768,6 @@ metacodes-core.read_state.StatInfo.mtime_ns: i128
 metacodes-core.read_state.StatInfo.size: u64
 metacodes-core.read_state.statFd: fn statFd(fd: pfs.Fd) !StatInfo
 metacodes-core.read_state.statPath: fn statPath(path: []const u8) !StatInfo
-metacodes-core.edit_hl_cache: file
-metacodes-core.edit_hl_cache.Entry: struct
-metacodes-core.edit_hl_cache.Entry.old: []u8
-metacodes-core.edit_hl_cache.Entry.new: []u8
-metacodes-core.edit_hl_cache.Entry.seq: u64
-metacodes-core.edit_hl_cache.CAP_BYTES: const usize = 1 << 20
-metacodes-core.edit_hl_cache.MAX_ENTRIES: const usize = 16
-metacodes-core.edit_hl_cache.EditHlCache: struct
-metacodes-core.edit_hl_cache.EditHlCache.allocator: std.mem.Allocator
-metacodes-core.edit_hl_cache.EditHlCache.map: std.StringHashMap(Entry)
-metacodes-core.edit_hl_cache.EditHlCache.mutex: sync.Mutex = .{}
-metacodes-core.edit_hl_cache.EditHlCache.next_seq: u64 = 0
-metacodes-core.edit_hl_cache.EditHlCache.init: fn init(allocator: std.mem.Allocator) EditHlCache
-metacodes-core.edit_hl_cache.EditHlCache.deinit: fn deinit(self: *EditHlCache) void
-metacodes-core.edit_hl_cache.EditHlCache.put: fn put(self: *EditHlCache, tool_id: []const u8, old: []const u8, new: []const u8) void
-metacodes-core.edit_hl_cache.EditHlCache.get: fn get(self: *EditHlCache, tool_id: []const u8) ?Entry
 metacodes-core.task_store: file
 metacodes-core.task_store.LedgerCounts: struct
 metacodes-core.task_store.LedgerCounts.open: usize
@@ -5921,27 +5905,15 @@ metacodes-core.teamwork_progress.Observer: struct
 metacodes-core.teamwork_progress.Observer.ctx: *anyopaque
 metacodes-core.teamwork_progress.Observer.notifyFn: *const fn (ctx: *anyopaque, event: *const Event) void
 metacodes-core.teamwork_progress.Observer.notify: fn notify(self: Observer, event: *const Event) void
+metacodes-core.teamwork_progress.Display: struct
+metacodes-core.teamwork_progress.Display.observer: Observer
+metacodes-core.teamwork_progress.Display.ctx: *anyopaque
+metacodes-core.teamwork_progress.Display.showFn: *const fn (ctx: *anyopaque, snapshot: Snapshot) error{OutOfMemory}!void
+metacodes-core.teamwork_progress.Display.show: fn show(self: Display, snapshot: Snapshot) error{OutOfMemory}!void
 metacodes-core.teamwork_progress.snapshot_line_type: const = "teamwork.snapshot"
 metacodes-core.teamwork_progress.event_line_type: const = "teamwork.event"
 metacodes-core.teamwork_progress.writeSnapshotLine: fn writeSnapshotLine(w: *std.Io.Writer, snapshot: Snapshot) std.Io.Writer.Error!void
 metacodes-core.teamwork_progress.writeEventLine: fn writeEventLine(w: *std.Io.Writer, event: *const Event) std.Io.Writer.Error!void
-metacodes-core.teamwork_progress.Board: struct
-metacodes-core.teamwork_progress.Board.gpa: std.mem.Allocator
-metacodes-core.teamwork_progress.Board.mutex: sync.Mutex = .{}
-metacodes-core.teamwork_progress.Board.revision: std.atomic.Value(u64) = .init(0)
-metacodes-core.teamwork_progress.Board.held: ?Held = null
-metacodes-core.teamwork_progress.Board.Copy: struct
-metacodes-core.teamwork_progress.Board.Copy.gpa: std.mem.Allocator
-metacodes-core.teamwork_progress.Board.Copy.held: Held
-metacodes-core.teamwork_progress.Board.Copy.snapshot: fn snapshot(self: *const Copy) Snapshot
-metacodes-core.teamwork_progress.Board.Copy.deinit: fn deinit(self: *Copy) void
-metacodes-core.teamwork_progress.Board.init: fn init(gpa: std.mem.Allocator) Board
-metacodes-core.teamwork_progress.Board.deinit: fn deinit(self: *Board) void
-metacodes-core.teamwork_progress.Board.observer: fn observer(self: *Board) Observer
-metacodes-core.teamwork_progress.Board.publish: fn publish(self: *Board, snapshot: Snapshot) error{OutOfMemory}!void
-metacodes-core.teamwork_progress.Board.clear: fn clear(self: *Board) void
-metacodes-core.teamwork_progress.Board.currentRevision: fn currentRevision(self: *const Board) u64
-metacodes-core.teamwork_progress.Board.read: fn read(self: *Board, gpa: std.mem.Allocator) error{OutOfMemory}!?Copy
 metacodes-core.teamwork_interview: file
 metacodes-core.teamwork_interview.RequestSource = metacodes-core.teamwork_runtime.RequestSource
 metacodes-core.teamwork_interview.Segments: struct
@@ -9378,7 +9350,6 @@ metacodes-core.tools.ToolContext.memdir_abs: []const u8 = ""
 metacodes-core.tools.ToolContext.error_detail: ?*?[]const u8 = null
 metacodes-core.tools.ToolContext.pending_request: ?*?PendingRequest = null
 metacodes-core.tools.ToolContext.read_state: ?*ReadState = null
-metacodes-core.tools.ToolContext.edit_hl_cache: ?*@import("edit_hl_cache.zig").EditHlCache = null
 metacodes-core.tools.ToolContext.lsp: ?*@import("service.zig").Service = null
 metacodes-core.tools.ToolContext.swarm: ?*@import("context.zig").SwarmContext = null
 metacodes-core.tools.ToolContext.jobs: ?*JobRegistry = null

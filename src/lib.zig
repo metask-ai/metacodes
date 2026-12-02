@@ -73,7 +73,6 @@ pub const project_rule_activation = @import("metacodes-coding").core.project_rul
 pub const message_repair = @import("metacodes-coding").core.message_repair;
 pub const tool_error = @import("metacodes-coding").core.tool_error;
 pub const read_state = @import("metacodes-coding").core.read_state;
-pub const edit_hl_cache = @import("metacodes-coding").core.edit_hl_cache;
 pub const task_store = @import("metacodes-coding").core.task_store;
 pub const job_registry = @import("metacodes-coding").core.job_registry;
 pub const job_notification = @import("metacodes-coding").core.job_notification;

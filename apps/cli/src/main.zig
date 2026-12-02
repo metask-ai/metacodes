@@ -165,6 +165,7 @@ pub const types_mod = types;
 pub const json_mod = @import("metacodes-internal").json;
 pub const util_abort = @import("metacodes-internal").util.abort;
 pub const util_fs = @import("metacodes-internal").util.fs;
+pub const util_path = @import("metacodes-internal").util.path;
 pub const util_file_lock = @import("metacodes-internal").util.file_lock;
 pub const conversation = @import("metacodes-internal").core.conversation;
 pub const message = @import("metacodes-internal").core.message;
@@ -235,7 +236,6 @@ pub const core_auth = auth;
 pub const core_read_state = @import("metacodes-internal").core.read_state;
 pub const core_context_caps = @import("metacodes-internal").core.context_caps;
 pub const core_context_pressure = @import("metacodes-internal").core.context_pressure;
-pub const core_edit_hl_cache = @import("metacodes-internal").core.edit_hl_cache;
 pub const tool_exec = @import("metacodes-internal").core.tool_exec;
 pub const file_change = @import("metacodes-internal").core.file_change;
 pub const file_reference = @import("metacodes-internal").core.file_reference;
@@ -261,7 +261,6 @@ pub const teamwork_command = @import("metacodes-internal").teamwork.command;
 pub const teamwork_runtime = @import("metacodes-internal").teamwork.runtime;
 pub const teamwork_config = @import("metacodes-internal").teamwork.config;
 pub const teamwork_types = @import("metacodes-internal").teamwork.types;
-pub const teamwork_progress = @import("metacodes-internal").teamwork.progress;
 // Integration binds the MCP server here; all preparation and lifecycle
 // ownership remain in teamwork_command (stdin/stdout belong to the callback).
 pub const teamwork_mcp_server = @import("metacodes-internal").teamwork.mcp_server;
@@ -6269,6 +6268,7 @@ test "the sign-in hints name the command that was run, the default sign-in first
 test {
     _ = &@import("repl/stream_json_backend.zig");
     _ = &@import("repl/teamwork.zig");
+    _ = &@import("repl/teamwork_board.zig");
     _ = &@import("app.zig");
     _ = &@import("app/route_strings.zig");
     _ = &@import("app/mcp_startup.zig");

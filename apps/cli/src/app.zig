@@ -594,7 +594,7 @@ pub const App = struct {
     // 这是 GUI 集成时的优化,非 M6 的活——此处仅画线,非已实现的物理共享。
     //
     // ── SessionContext 区(每会话独立可变;就是"一个 App = 一个 session"的本体)────
-    // conversation / read_state / edit_hl_cache / jobs / agent_jobs / tasks / cron_registry /
+    // conversation / read_state / jobs / agent_jobs / tasks / cron_registry /
     // mcp_sessions / worktree_stack / abort / permission_ctx / session_rules /
     // usage / transcript_writer / active_skill /
     // cwd_abs / project_dir / system_prompt。
@@ -656,9 +656,6 @@ pub const App = struct {
     /// canonical registries; AgentLoop remains the sole orchestration owner.
     plugin_snapshot: ?*plugin_mod.runtime.Snapshot = null,
     read_state: ReadState,
-    /// Edit/Write 旁路高亮缓存(tool_id → 新旧全文)。供 diff 工具卡 hl-zig 着色;
-    /// 不进对话历史。session 退出 deinit。
-    edit_hl_cache: @import("metacodes-internal").core.edit_hl_cache.EditHlCache,
     /// LSP 服务(默认开;`--no-lsp` 或创建失败时为 null)。Edit/Write finalizeWrite 取诊断,
     /// Read-outline 取符号。session 退出 shutdown。
     lsp_service: ?*@import("metacodes-internal").lsp.service.Service = null,
@@ -928,7 +925,6 @@ pub const App = struct {
             .skill_runtime = skill_cli_adapter.Runtime.init(allocator, io),
             .skill_overrides = skill_overrides_mod.Overrides.init(allocator),
             .read_state = ReadState.init(allocator),
-            .edit_hl_cache = @import("metacodes-internal").core.edit_hl_cache.EditHlCache.init(allocator),
             .tasks = TaskStore.init(allocator),
             .goal_state = GoalState.init(allocator),
             .loop_enabled = false,
@@ -1055,7 +1051,7 @@ pub const App = struct {
         };
         // 缓存 project root(供 ${CLAUDE_PROJECT_DIR} 替换)
         if (cwd_for_skills) |cwd| {
-            app.project_dir = @import("metacodes-internal").skills.skill.findRepoRoot(allocator, cwd) catch null;
+            app.project_dir = @import("metacodes-internal").util.path.findRepoRoot(allocator, cwd) catch null;
             app.cwd_abs = allocator.dupe(u8, cwd) catch null;
         }
 
@@ -2798,7 +2794,6 @@ pub const App = struct {
         app.skill_changed.deinit(app.allocator);
         app.skill_overrides.deinit();
         app.read_state.deinit();
-        app.edit_hl_cache.deinit();
         if (app.lsp_service) |svc| svc.shutdown(); // 关所有 language server + reaper 线程
         app.tasks.deinit();
         app.goal_state.deinit();
@@ -5660,7 +5655,7 @@ pub const App = struct {
         log.warn("workspace", "working directory renamed: {s} -> {s}", .{ app.cwdAbs(), resolved });
         // project_dir 沿 cwd 上溯 .git;旧值可能就在改名的目录下。
         if (app.project_dir) |old| app.retireWorkspaceString(old);
-        app.project_dir = @import("metacodes-internal").skills.skill.findRepoRoot(app.allocator, resolved) catch null;
+        app.project_dir = @import("metacodes-internal").util.path.findRepoRoot(app.allocator, resolved) catch null;
         const old_root = app.cwd_abs;
         app.cwd_abs = resolved;
         // permission match_ctx 借的是 cwd_abs 的切片,settings 的 project 层按 project_dir 找:

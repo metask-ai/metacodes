@@ -148,6 +148,14 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **The kernel no longer keeps display state for the TUI.** The edit card
+  highlights the new side of the `gitDiff` it is given, so
+  `agent_loop.Options.edit_hl_cache`, `ToolContext.edit_hl_cache` and the
+  `edit_hl_cache` module are gone. `teamwork_progress.Board` moved into the
+  CLI; `teamwork.command.startInteractive` takes a `teamwork_progress.Display`
+  instead. `writeAtomicPrivate`, `findRepoRoot` and the stdout capture behind
+  `spawnCaptureStdoutAbortableTimed` now live in `base` (`util.fs`,
+  `util.path`, `util.spawn`); the old names still point there.
 - **Messages and OpenAI clients share OAuth token renewal and refresh state.**
   Zig callers configure renewal through `client.token_refresh.setRenewal`,
   and remove the 401 refresh callback with `client.token_refresh.disarm`.

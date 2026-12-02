@@ -33,7 +33,7 @@ fn rmDir(p: []const u8) void {
 fn currentProjectRoot(allocator: std.mem.Allocator) ![]u8 {
     const cwd = try cc.util_fs.getCwd(allocator);
     defer allocator.free(cwd);
-    return try cc.skills.findRepoRoot(allocator, cwd);
+    return try cc.util_path.findRepoRoot(allocator, cwd);
 }
 
 test "Subagents E2E: 3 builtins injected on init" {
