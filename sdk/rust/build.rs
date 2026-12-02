@@ -120,7 +120,7 @@ mod tests {
     #[test]
     fn accepts_target_and_link_directives() {
         assert!(parse_link_config(
-            "target=x86_64-pc-windows-msvc\nlibrary=advapi32\nlibrary=crypt32\n",
+            "target=x86_64-pc-windows-msvc\nlibrary=advapi32\nlibrary=crypt32\nlibrary=ws2_32\n",
             "x86_64-pc-windows-msvc",
         )
         .is_ok());

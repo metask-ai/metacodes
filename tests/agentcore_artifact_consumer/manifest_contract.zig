@@ -117,7 +117,7 @@ pub const fixed_artifact_files = [_][]const u8{
 };
 
 pub const default_system_link_inputs = [_][]const u8{};
-pub const windows_system_link_inputs = [_][]const u8{ "advapi32", "crypt32" };
+pub const windows_system_link_inputs = [_][]const u8{ "advapi32", "crypt32", "ws2_32" };
 
 pub fn validateManifest(manifest: Manifest, expected: Expected) Error!void {
     if (manifest.schema_version != 1) return error.InvalidSchema;
@@ -396,7 +396,7 @@ test "manifest requires target-specific system link inputs" {
 
     windows.link.system_libraries = &default_system_link_inputs;
     try std.testing.expectError(error.LinkInputsMismatch, validateManifest(windows, expected));
-    const extra = [_][]const u8{ "advapi32", "crypt32", "user32" };
+    const extra = [_][]const u8{ "advapi32", "crypt32", "ws2_32", "user32" };
     windows.link.system_libraries = &extra;
     try std.testing.expectError(error.LinkInputsMismatch, validateManifest(windows, expected));
 }

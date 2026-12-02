@@ -64,6 +64,10 @@ empty `### Migration`.
 - Initialize `RuntimeConfigV1.progress_updates` to 0 and `settings` to null
   (or zero the struct) unless you use them; `RuntimeConfigV1` keeps its 96
   bytes and has no reserved word left.
+- A Windows consumer of the static library links `ws2_32` too: the sign-in's
+  loopback callback server uses Winsock. The manifest's
+  `link.system_libraries` lists it, so a build that reads them (the Zig SDK's
+  `build.zig`, the Rust crate) needs no change.
 - A hand-written root validator expects 88 bytes and a non-null 80-byte
   `auth` table at offset 80 with all nine slots; the header's
   `metask_agentcore_api_v1_is_compatible` and every SDK do so already.
