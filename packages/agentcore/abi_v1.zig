@@ -1829,7 +1829,7 @@ const AbiSession = struct {
                     .user_cancelled,
                     null,
                 );
-                return error.UiCancelled;
+                return error.UiRequestCancelled;
             },
             wire.UI_ANSWERED => blk: {
                 if (response.len > wire.MAX_UI_RESPONSE_BYTES_V1) {
@@ -10163,7 +10163,7 @@ test "Revision 6 AgentCore Permission callback binds grants and preserves typed 
         ) == null,
     );
     try std.testing.expectError(
-        error.UiCancelled,
+        error.UiRequestCancelled,
         AbiSession.requestUi(&fake, .{
             .session_id = native_session.session_id,
             .run_id = 6,
