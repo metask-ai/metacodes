@@ -760,7 +760,7 @@ fn spawnPipesWindows(argv: []const ?[*:0]const u8, options: PipeSpawnOptions) Ca
     const inherit_handles = handle_storage[0..if (stderr_handle != null) 3 else 2];
     const process_result = createProcessWithHandleListEnv(
         cmdline.ptr,
-        .{ .create_unicode_environment = env_block != null },
+        .{ .create_no_window = true, .create_unicode_environment = env_block != null },
         cwd_ptr,
         if (env_block) |block| @ptrCast(block.ptr) else null,
         &si,
@@ -836,7 +836,7 @@ pub fn spawnToFilesWithEnv(
     cwd: ?[]const u8,
     inherit_env: bool,
 ) CaptureError!ProcHandle {
-    return spawnToFilesStopping(argv, out_fd, err_fd, cwd, inherit_env, .best_effort);
+    return spawnToFilesStopping(argv, out_fd, err_fd, cwd, inherit_env, null, .best_effort);
 }
 
 /// `.required`: the Windows child runs only inside its own Job Object, so
@@ -850,6 +850,7 @@ pub fn spawnToFilesStopping(
     err_fd: c_int,
     cwd: ?[]const u8,
     inherit_env: bool,
+    env: ?[]const [:0]const u8,
     tree_stop: TreeStop,
 ) CaptureError!ProcHandle {
     last_spawn_failure = null;
@@ -862,6 +863,11 @@ pub fn spawnToFilesStopping(
         const a = std.heap.page_allocator;
         const cmdline = buildWindowsCmdline(a, argv) catch return error.SpawnFailed;
         defer a.free(cmdline);
+        const env_block: ?[]u16 = if (env) |entries|
+            (buildWindowsEnvBlock(a, entries) catch return error.SpawnFailed)
+        else
+            null;
+        defer if (env_block) |block| a.free(block);
         // 缺陷 B 修复:cwd 转 UTF-16。
         const cwd_w: ?[:0]u16 = if (cwd) |c| (std.unicode.utf8ToUtf16LeAllocZ(a, c) catch return error.SpawnFailed) else null;
         defer if (cwd_w) |w| a.free(w);
@@ -900,7 +906,15 @@ pub fn spawnToFilesStopping(
         appendUniqueHandle(&inherit_handles, &inherit_count, nul_r);
         var pi = std.mem.zeroes(win.PROCESS.INFORMATION);
         const cwd_ptr: ?win.LPCWSTR = if (cwd_w) |w| w.ptr else null;
-        const process_result = createProcessWithHandleList(cmdline.ptr, .{ .create_no_window = true, .create_suspended = true }, cwd_ptr, &si, &pi, inherit_handles[0..inherit_count]) catch {
+        const process_result = createProcessWithHandleListEnv(
+            cmdline.ptr,
+            .{ .create_no_window = true, .create_suspended = true, .create_unicode_environment = env_block != null },
+            cwd_ptr,
+            if (env_block) |block| @ptrCast(block.ptr) else null,
+            &si,
+            &pi,
+            inherit_handles[0..inherit_count],
+        ) catch {
             win.CloseHandle(nul_r);
             _ = SetHandleInformation(out_h, HANDLE_FLAG_INHERIT, 0);
             _ = SetHandleInformation(err_h, HANDLE_FLAG_INHERIT, 0);
@@ -932,6 +946,20 @@ pub fn spawnToFilesStopping(
         win.CloseHandle(pi.hThread);
         return proc;
     }
+    var envp_storage: ?[]?[*:0]const u8 = null;
+    defer if (envp_storage) |storage| std.heap.page_allocator.free(storage);
+    if (env) |entries| {
+        const storage = std.heap.page_allocator.alloc(?[*:0]const u8, entries.len + 1) catch return error.SpawnFailed;
+        for (entries, 0..) |entry, index| storage[index] = entry.ptr;
+        storage[entries.len] = null;
+        envp_storage = storage;
+    }
+    const envp: [*:null]const ?[*:0]const u8 = if (envp_storage) |storage|
+        @ptrCast(storage.ptr)
+    else if (inherit_env)
+        @ptrCast(std.c.environ)
+    else
+        &.{null};
     g_fork_serial.lock();
     const report = ReportPipe.open() orelse {
         g_fork_serial.unlock();
@@ -951,7 +979,7 @@ pub fn spawnToFilesStopping(
         const in_fd = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
         // out_fd/err_fd 是调用方开的落盘文件:父进程关着 stdio 时它们也可能落在 0..2。
         wireStdioOrExit(.{ in_fd, out_fd, err_fd }, report.wr);
-        execChild(argv, inherit_env, cwd, report.wr);
+        execChildEnvp(argv, envp, cwd, report.wr);
     }
     _ = std.c.close(report.wr);
     _ = std.c.setpgid(pid, pid);
@@ -2018,7 +2046,7 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
 
     var pi = std.mem.zeroes(win.PROCESS.INFORMATION);
     const cwd_ptr: ?win.LPCWSTR = if (cwd_w) |w| w.ptr else null;
-    const process_result = createProcessWithHandleList(cmdline.ptr, .{ .create_suspended = true }, cwd_ptr, &si, &pi, inherit_handles[0..inherit_count]) catch {
+    const process_result = createProcessWithHandleList(cmdline.ptr, .{ .create_no_window = true, .create_suspended = true }, cwd_ptr, &si, &pi, inherit_handles[0..inherit_count]) catch {
         win.CloseHandle(out_rd);
         win.CloseHandle(out_wr);
         if (err_rd) |h| win.CloseHandle(h);
@@ -2273,6 +2301,31 @@ test "spawned children get the default SIGPIPE back while the parent ignores it"
     defer a.free(r.stderr);
     try std.testing.expect(std.mem.indexOf(u8, r.stdout, "survived") == null);
 }
+
+test "capture and spawnPipes children on Windows do not share the parent's console" {
+    if (!is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const before = ConsoleCodePage.GetConsoleOutputCP();
+    if (before == 0) return error.SkipZigTest;
+    defer _ = ConsoleCodePage.SetConsoleOutputCP(before);
+    const other: [*:0]const u8 = if (before == 437) "chcp 850" else "chcp 437";
+    const a = std.testing.allocator;
+    const r = try capture(&.{ "cmd.exe", "/c", other, null }, a, .{ .timeout_ms = 10_000 });
+    a.free(r.stdout);
+    a.free(r.stderr);
+    try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+    try std.testing.expectEqual(before, ConsoleCodePage.GetConsoleOutputCP());
+
+    const child = try spawnPipes(&.{ "cmd.exe", "/c", other, null }, true, null);
+    defer child.closeStdout();
+    defer child.closeStdin();
+    while (child.tryWait() == .running) Sleep(10);
+    try std.testing.expectEqual(before, ConsoleCodePage.GetConsoleOutputCP());
+}
+
+const ConsoleCodePage = struct {
+    extern "kernel32" fn GetConsoleOutputCP() callconv(.winapi) win.UINT;
+    extern "kernel32" fn SetConsoleOutputCP(code_page: win.UINT) callconv(.winapi) win.BOOL;
+};
 
 test "captureStdout 便捷+非零 exit" {
     if (!procSpawnTestsEnabled()) return error.SkipZigTest;

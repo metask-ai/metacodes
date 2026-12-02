@@ -265,6 +265,16 @@ def make_handler(workbench: Workbench, public_url=None):
                 self.send_found(workbench.job(query.get("name", ""), price=query.get("price")), "no such job")
             elif path == "/api/trial":
                 self.send_found(workbench.trial(query.get("job", ""), query.get("trial", ""), price=query.get("price")), "no such trial")
+            elif path == "/api/task-traces":
+                self.send_found(
+                    workbench.task_traces(
+                        query.get("task", ""),
+                        suite=query.get("suite") or None,
+                        model=query.get("model") or None,
+                        price=query.get("price"),
+                    ),
+                    "no such task",
+                )
             elif path == "/api/job.csv":
                 view = workbench.job(query.get("name", ""), price=query.get("price"))
                 if view is None:

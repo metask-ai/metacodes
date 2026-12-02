@@ -1,6 +1,6 @@
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const SpanFile = harness.span_file.SpanFile;
 const Span = harness.span_file.Span;

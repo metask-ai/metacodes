@@ -1,7 +1,7 @@
 //! L2: omitted callbacks still consume the ordinary AgentLoop turn budget.
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const PLAN = cc.harnessmm.OPEN ++
     \\{"schema_version":1,"root":{"tool":"Bash","arguments":{"command":"printf root"}},"nodes":[{"id":"A","after":"root","tool":"Bash","arguments":{"command":"printf one"},"guard":{"kind":"exit_zero"}},{"id":"B","after":"A","tool":"Bash","arguments":{"command":"printf two"},"guard":{"kind":"exit_zero"}}]}

@@ -1,7 +1,7 @@
 //! Installed-product consumers; every provider response is a local cassette.
 const std = @import("std");
 const builtin = @import("builtin");
-const cc = @import("cc");
+const cc = @import("test_core");
 const harness = @import("harness");
 const pfs = @import("platform").fs;
 const testing = std.testing;

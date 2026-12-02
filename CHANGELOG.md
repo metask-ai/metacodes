@@ -10,8 +10,24 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Changed
+
+- **The kernel no longer keeps display state for the TUI.** The edit card
+  highlights the new side of each hunk in the `gitDiff` it is given, so
+  `agent_loop.Options.edit_hl_cache`, `ToolContext.edit_hl_cache` and the
+  `edit_hl_cache` module are gone. `teamwork_progress.Board` moved into the
+  CLI; `teamwork.command.startInteractive` takes a `teamwork_progress.Display`
+  instead. `writeAtomicPrivate`, `findRepoRoot` and the stdout capture behind
+  `spawnCaptureStdoutAbortableTimed` now live in `base` (`util.fs`,
+  `util.path`, `util.spawn`); the old names still point there.
+
 ### Fixed
 
+- **The Bash tool can run the bundled ripgrep.** When `rg` resolves beside the
+  executable or library (the release layout, AgentCore bundle or SDK package),
+  its directory is appended to `PATH` for Bash tool commands, so `rg` works in
+  the shell without a separate install. A tool already on the user's `PATH`
+  still wins.
 - **An image from an earlier Run no longer blocks a text-only model.** After
   `session_control->set_model` switches a Session to a model without image
   input, the user images already in the Conversation reach it as a short text
@@ -148,14 +164,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
-- **The kernel no longer keeps display state for the TUI.** The edit card
-  highlights the new side of the `gitDiff` it is given, so
-  `agent_loop.Options.edit_hl_cache`, `ToolContext.edit_hl_cache` and the
-  `edit_hl_cache` module are gone. `teamwork_progress.Board` moved into the
-  CLI; `teamwork.command.startInteractive` takes a `teamwork_progress.Display`
-  instead. `writeAtomicPrivate`, `findRepoRoot` and the stdout capture behind
-  `spawnCaptureStdoutAbortableTimed` now live in `base` (`util.fs`,
-  `util.path`, `util.spawn`); the old names still point there.
 - **Messages and OpenAI clients share OAuth token renewal and refresh state.**
   Zig callers configure renewal through `client.token_refresh.setRenewal`,
   and remove the 401 refresh callback with `client.token_refresh.disarm`.

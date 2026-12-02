@@ -5,7 +5,7 @@
 //! and invokes the same typed activation used by AgentCore.
 
 const std = @import("std");
-const cc = @import("cc");
+const cc = @import("test_core");
 const pfs = @import("platform").fs;
 
 const Runtime = cc.skills_cli_adapter.Runtime;

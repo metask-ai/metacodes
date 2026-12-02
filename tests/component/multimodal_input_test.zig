@@ -14,7 +14,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const agent_loop = cc.agent_loop;
 const msg_mod = cc.message;

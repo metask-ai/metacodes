@@ -13244,6 +13244,8 @@ metacodes-core.util_toolchain.setLayout: fn setLayout(layout: Layout) void
 metacodes-core.util_toolchain.currentLayout: fn currentLayout() Layout
 metacodes-core.util_toolchain.test_ripgrep_override: var if (builtin.is_test) ?bool else void = if (builtin.is_test) null else {}
 metacodes-core.util_toolchain.test_ripgrep_path_override: var if (builtin.is_test) ?[:0]const u8 else void = if (builtin.is_test) null else {}
+metacodes-core.util_toolchain.test_bundled_tools_dir_override: var if (builtin.is_test) ?[]const u8 else void = if (builtin.is_test) null else {}
+metacodes-core.util_toolchain.bundledToolsDir: fn bundledToolsDir() ?[]const u8
 metacodes-core.util_toolchain.RipgrepSource: enum
 metacodes-core.util_toolchain.RipgrepSource.env
 metacodes-core.util_toolchain.RipgrepSource.path
