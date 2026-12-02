@@ -12,6 +12,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Bench tests cover the shipped WorkBuddy trace auditor and overlay.**
+  Kernel schema checks cover both auditor copies, and feature-flag alignment
+  runs on the kernel side so bench tests no longer read kernel source files.
+  The repository boundary guard also rejects those path literals in bench.
+
 - **Bench is its own program, `metacodes-bench`.** The workbench no longer
   ships inside the `metacodes` binary: install the `bench/` Python package
   (`python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"`)
