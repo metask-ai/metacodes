@@ -374,7 +374,7 @@ def finish(spec):
 
 # environment_preflight.DEFAULT_HARNESS_IMAGE: the shared split-mount image
 # run.sh derives when a run names no image of its own.
-HARNESS_IMAGE = "workbuddy-bench/harness/metacodes:0.1.0"
+HARNESS_IMAGE = "workbuddy-bench/harness/" + HARNESS.replace("/", ":")
 HARNESS_CONTEXT = Path("configs/harnesses/metacodes/docker")
 HARNESS_VERSIONS = Path("configs/harnesses/metacodes/versions")
 # (component, SPDX, file under the bundle's share/licenses)

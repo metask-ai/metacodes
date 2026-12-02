@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BENCH = "bench"
 EMBED = re.compile(r'@embedFile\("([^"]+)"\)')
 BUILD_PATH = re.compile(r'\bb\.path\("([^"]+)"\)')
+KERNEL_SOURCE_ROOTS = {"apps", "packages", "scripts"}
 
 
 def tracked_files(root: Path) -> List[str]:
@@ -39,6 +40,21 @@ def zig_references(path: Path, root: Path, source: str) -> Iterable[Path]:
     yield from ((root / target).resolve() for target in BUILD_PATH.findall(source))
 
 
+def repository_path_literals(source: str, repository_roots: Set[str]) -> Set[str]:
+    tree = ast.parse(source)
+    candidates = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            candidates.append(node.right)
+        elif isinstance(node, ast.Call):
+            name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
+            if name in {"Path", "PurePath", "PurePosixPath", "PureWindowsPath", "open", "join", "joinpath"}:
+                candidates.extend(node.args)
+    return {node.value for node in candidates
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            and node.value.replace("\\", "/").split("/")[0] in repository_roots}
+
+
 def crossings(root: Path, files: List[str]) -> List[str]:
     root = root.resolve()
     bench = root / BENCH
@@ -48,9 +64,12 @@ def crossings(root: Path, files: List[str]) -> List[str]:
         path = root / name
         inside = name.startswith(BENCH + "/")
         if name.endswith(".py"):
-            roots = imported_roots(path.read_text(encoding="utf-8", errors="replace"))
+            source = path.read_text(encoding="utf-8", errors="replace")
+            roots = imported_roots(source)
             if inside:
                 found += [f"{name} imports {other}" for other in sorted(roots & repository_roots)]
+                found += [f"{name} references repository path {target}"
+                          for target in sorted(repository_path_literals(source, repository_roots & KERNEL_SOURCE_ROOTS))]
             elif BENCH in roots:
                 found.append(f"{name} imports bench")
         elif name.endswith(".zig") and not inside:
@@ -68,12 +87,13 @@ class BenchBoundaryTest(unittest.TestCase):
     def test_every_crossing_is_found(self) -> None:
         sources = {
             "bench/harbor/cli.py": "from scripts.eval import model\nimport json\nfrom bench.harbor import x\n",
-            "bench/tests/test_x.py": "import tests.tty.tty_driver\n",
+            "bench/tests/test_x.py": 'import tests.tty.tty_driver\n(root / "apps" / "cli" / "src" / "main.zig").read_text()\nPath("packages/ai/src/types.zig").read_text()\n',
             "bench/workbuddy/overlay/agent.py": "from workbuddy_bench import agents\n",
             "scripts/eval/run.py": "import bench.harbor.cli\n",
             "scripts/eval/ok.py": "from scripts.eval import model\n",
             "scripts/eval/model.py": "",
             "tests/tty/tty_driver.py": "",
+            "packages/ai/src/types.zig": "",
             "apps/cli/src/assets.zig": '.{ .bytes = @embedFile("../../../bench/harbor/cli.py") }\n',
             "build.zig": 'b.createModule(.{ .root_source_file = b.path("bench/assets.zig") });\n',
             "bench/assets.zig": "",
@@ -89,10 +109,26 @@ class BenchBoundaryTest(unittest.TestCase):
         self.assertEqual(sorted(found), sorted([
             "bench/harbor/cli.py imports scripts",
             "bench/tests/test_x.py imports tests",
+            "bench/tests/test_x.py references repository path apps",
+            "bench/tests/test_x.py references repository path packages/ai/src/types.zig",
             "scripts/eval/run.py imports bench",
             "apps/cli/src/assets.zig reads bench/harbor/cli.py",
             "build.zig reads bench/assets.zig",
         ]))
+
+    def test_bench_cannot_read_kernel_source_through_path_literals(self) -> None:
+        roots = {"apps", "packages", "scripts"}
+        for source, expected in (
+            ('(root / "apps" / "cli" / "src" / "main.zig").read_text()', {"apps"}),
+            ('(root / "packages/ai/src/types.zig").read_text()', {"packages/ai/src/types.zig"}),
+            ('Path("packages\\\\ai\\\\src\\\\types.zig").read_bytes()', {"packages\\ai\\src\\types.zig"}),
+            ('(root / "workbuddy" / "trace.py").read_text()', set()),
+            ('message = "supports apps and packages"', set()),
+            ('url = "packages/ab/cd/demo.tar.gz"', set()),
+            ('marker = "apps/cli/src/main.zig"', set()),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(repository_path_literals(source, roots), expected)
 
 
 if __name__ == "__main__":

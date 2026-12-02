@@ -1640,11 +1640,13 @@ test "teamwork interview L2: a skip-interview request is recorded as such and su
 
 const Recorder = struct {
     text: std.ArrayList(u8) = .empty,
-    board: progress.Board = .init(testing.allocator),
+    goal: std.ArrayList(u8) = .empty,
+    phase: ?progress.Phase = null,
+    spent_usd: f64 = 0,
 
     fn deinit(self: *Recorder) void {
         self.text.deinit(testing.allocator);
-        self.board.deinit();
+        self.goal.deinit(testing.allocator);
     }
 
     fn observer(self: *Recorder) progress.Observer {
@@ -1662,7 +1664,10 @@ const Recorder = struct {
             .phase => |phase| w.print("phase {s}>{s}", .{ @tagName(phase.from), @tagName(phase.to) }) catch unreachable,
         }
         w.print(" @{s} {d}/{d}\n", .{ @tagName(snapshot.phase), snapshot.seatsDone(), snapshot.seats.len }) catch unreachable;
-        self.board.observer().notify(event);
+        self.phase = snapshot.phase;
+        self.spent_usd = snapshot.budget.spent_usd;
+        self.goal.clearRetainingCapacity();
+        self.goal.appendSlice(testing.allocator, snapshot.goal) catch unreachable;
     }
 };
 
@@ -1694,13 +1699,9 @@ test "teamwork progress L2: the host observer gets every seat and phase change, 
     defer dir.deinit(testing.allocator);
     const interviewer = types.SeatId.parse(interview.interviewer_seat) catch unreachable;
     try testing.expectEqual(types.SeatStatus.needs_you, (try dir.readSeatRecord(interviewer)).status);
-    {
-        var waiting = (try recorder.board.read(testing.allocator)).?;
-        defer waiting.deinit();
-        try testing.expectEqual(progress.Phase.interviewing, waiting.snapshot().phase);
-        try testing.expectEqualStrings("add a feature", waiting.snapshot().goal);
-        try testing.expectEqual(@as(f64, 0.25), waiting.snapshot().budget.spent_usd);
-    }
+    try testing.expectEqual(progress.Phase.interviewing, recorder.phase.?);
+    try testing.expectEqualStrings("add a feature", recorder.goal.items);
+    try testing.expectEqual(@as(f64, 0.25), recorder.spent_usd);
     try interview.finishApproval(testing.allocator, deps, cfg, fx.options(), "add a feature\n");
     try testing.expectEqual(types.SeatStatus.done, (try dir.readSeatRecord(interviewer)).status);
 
@@ -1726,11 +1727,9 @@ test "teamwork progress L2: the host observer gets every seat and phase change, 
         \\phase merging>done @done 2/2
         \\
     , recorder.text.items);
-    var final = (try recorder.board.read(testing.allocator)).?;
-    defer final.deinit();
-    try testing.expectEqual(progress.Phase.done, final.snapshot().phase);
-    try testing.expectEqual(@as(f64, 0.75), final.snapshot().budget.spent_usd);
-    try testing.expectEqualStrings("Add feature.txt.", final.snapshot().goal);
+    try testing.expectEqual(progress.Phase.done, recorder.phase.?);
+    try testing.expectEqual(@as(f64, 0.75), recorder.spent_usd);
+    try testing.expectEqualStrings("Add feature.txt.", recorder.goal.items);
 }
 
 test "teamwork progress L2: an interview that spends the budget never leaves its seat waiting on the user" {

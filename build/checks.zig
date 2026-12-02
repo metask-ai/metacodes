@@ -118,6 +118,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         "-m",
         "unittest",
         "scripts.tests.test_bench_boundary_discipline",
+        "scripts.tests.test_bench_feature_contract",
         "-v",
     });
     const bench_boundary_test_step = b.step("test:bench-boundary", "Test that bench/ and the rest of the repository neither import nor embed each other's files");

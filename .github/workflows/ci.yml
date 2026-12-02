@@ -602,7 +602,7 @@ jobs:
         run: zig build test:product-runtime -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
       - name: Bench unit suites
         if: matrix.product && env.FAST_PATH != 'true' && env.BENCH_TESTS != 'false'
-        run: python3 bench/tests/run.py --jobs 4 -v
+        run: python3 -m unittest scripts.tests.test_bench_feature_contract && python3 bench/tests/run.py --jobs 4 -v
       - name: Bench CLI smoke
         if: matrix.product && env.FAST_PATH != 'true' && env.BENCH_SMOKE != 'false'
         run: python3 bench/bench_cli_smoke.py
@@ -878,7 +878,11 @@ jobs:
   # its name. They run unless the plan sent the gates to the pool and a VM
   # took them: at once on `hosted` or an empty plan, beside the pool job on
   # `both`, and on `self-hosted` only when the watch fell back (§6). The
-  # Windows legs (`windows-gates`) do the same.
+  # Windows legs (`windows-gates`) do the same. A leg whose steps would only
+  # check out (the release fast path, or a documentation-only or Bench-only
+  # change it runs no Bench step for) reports from Linux instead of waiting
+  # for a macOS runner; `units-checks` always runs the version state gate and
+  # stays on macOS.
   gates-macos:
     name: Gates (macOS) / ${{ matrix.leg }}
     timeout-minutes: 45
@@ -893,7 +897,7 @@ jobs:
             product: true
           - leg: release
             release: true
-    runs-on: macos-latest
+    runs-on: ${{ !matrix.checks && (needs.release-fast-path.outputs.fast == 'true' || (needs.scope.outputs.suites == 'false' && (matrix.release || (needs.scope.outputs.bench_tests == 'false' && needs.scope.outputs.bench_smoke == 'false')))) && 'ubuntu-latest' || 'macos-latest' }}
     needs: [release-fast-path, scope, runner-plan, gates-macos-watch]
     if: ${{ !cancelled() && (needs.runner-plan.outputs.macos_mode != 'self-hosted' || needs.gates-macos-watch.outputs.fallback == 'true') }}
     env:
@@ -1002,6 +1006,7 @@ jobs:
     # job itself always runs and reports under its own name, like the
     # required jobs (doc/CI_DESIGN.md §1), so it can be made required
     # without holding documentation-only PRs.
+    # With nothing to run, the macOS row reports from Linux.
     needs: scope
     if: ${{ !cancelled() }}
     timeout-minutes: 45
@@ -1015,7 +1020,7 @@ jobs:
           - os: macOS
             runner: macos-latest
             target: aarch64-macos
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.os == 'macOS' && needs.scope.outputs.sdk == 'false' && 'ubuntu-latest' || matrix.runner }}
     env:
       SDK: ${{ needs.scope.outputs.sdk }}
     steps:
@@ -1466,7 +1471,7 @@ jobs:
       - name: Bench unit suites
         if: matrix.product && env.FAST_PATH != 'true' && env.BENCH_TESTS != 'false'
         shell: cmd
-        run: python bench/tests/run.py --jobs 4 -v
+        run: python -m unittest scripts.tests.test_bench_feature_contract && python bench/tests/run.py --jobs 4 -v
       # Evidence for the next line-ending incident: if the suite itself rewrites
       # tracked files with CRLF, this lists them; the step never fails.
       - name: Line endings after the suite

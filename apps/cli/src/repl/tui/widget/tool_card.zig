@@ -39,10 +39,6 @@ pub const RenderOpts = struct {
     verbose: bool = false,
     /// transcript 历史视图(对齐 cc isTranscriptMode):语义同 verbose(展开)。
     transcript: bool = false,
-    /// Edit/Write diff 的 hl-zig 高亮缓存(按 tool_id 取新旧全文)。null → 退回关键字表。
-    edit_hl_cache: ?*@import("metacodes-internal").core.edit_hl_cache.EditHlCache = null,
-    /// 本次 tool_use id(查 edit_hl_cache 用)。
-    tool_id: []const u8 = "",
 };
 
 pub const ResultKind = enum { ok, err };
@@ -60,7 +56,7 @@ const CardPolicy = union(enum) {
     generic_live,
 };
 
-fn classifyCard(tool_name: []const u8) CardPolicy {
+pub fn classifyCard(tool_name: []const u8) CardPolicy {
     const policies = .{
         .{ "AskUserQuestion", CardPolicy.hidden_all },
         .{ "Skill", CardPolicy.hidden_all },
@@ -613,7 +609,7 @@ fn renderResultBody(
     }
     if (policy == .specialized and policy.specialized == .apply_patch) {
         // 多文件 patch:结果 gitDiff 逐文件拼接。摘要行 A/M/D 计数 + diff 渲染(+/-)。
-        // hl-zig 高亮仅覆盖首个改动文件(edit_hl_cache 单对);其余按纯 +/- 着色。
+        // hl-zig 高亮仅覆盖首个改动文件;其余按纯 +/- 着色。
         const a_n = extractJsonNumberField(output_text, "added") orelse 0;
         const m_n = extractJsonNumberField(output_text, "modified") orelse 0;
         const d_n = extractJsonNumberField(output_text, "deleted") orelse 0;
@@ -1008,20 +1004,10 @@ fn renderEditDiffImpl(alloc: std.mem.Allocator, th: Theme, output_text: []const 
     const explicit_lang = extractField(output_text, "lang");
     const lang = if (explicit_lang) |l| l else langFromPath(fpath);
 
-    // Y2:hl-zig 轻量高亮(替换 tree-sitter)。从旁路缓存按 tool_id 取新文件全文 → tokenize → 按行 span。
-    // 命中失败/不支持语言/tokenize 失败 → hl_opt 保持 null,appendDiffLine 退回关键字表(零回归)。
-    var hl_opt: ?highlight.Highlights = null;
+    var hl_opt = highlightHunk(alloc, unescaped, explicit_lang, fpath);
     defer if (hl_opt) |*h| h.deinit();
-    if (opts.edit_hl_cache) |cache| {
-        if (cache.get(opts.tool_id)) |entry| {
-            // 显式 lang 字段(如 NotebookEdit)优先按名查,否则按文件扩展名。
-            hl_opt = if (explicit_lang) |l|
-                hl_adapter.highlightFileByName(alloc, entry.new, l) catch null
-            else
-                hl_adapter.highlightFileByPath(alloc, entry.new, fpath) catch null;
-        }
-    }
-    const hl_ptr: ?*const highlight.Highlights = if (hl_opt) |*h| h else null;
+    var in_first_file = true;
+    var seen_body = false;
 
     const limit: u16 = if (opts.verbose or opts.transcript) std.math.maxInt(u16) else opts.max_output_lines;
     var shown: u16 = 0;
@@ -1030,32 +1016,42 @@ fn renderEditDiffImpl(alloc: std.mem.Allocator, th: Theme, output_text: []const 
     // 行号跟踪:从 @@ -old_start,+new_start @@ 解析,逐行推进。
     var old_ln: usize = 0;
     var new_ln: usize = 0;
+    var new_side_ln: usize = 0;
     while (pos < unescaped.len) {
         const eol = std.mem.indexOfScalarPos(u8, unescaped, pos, '\n') orelse unescaped.len;
         const line = unescaped[pos..eol];
         pos = eol + 1;
 
-        if (std.mem.startsWith(u8, line, "+++") or std.mem.startsWith(u8, line, "---")) continue;
-        if (std.mem.startsWith(u8, line, "@@")) {
-            parseHunkHeader(line, &old_ln, &new_ln); // 设置本 hunk 起始行号
+        if (std.mem.startsWith(u8, line, "+++") or std.mem.startsWith(u8, line, "---")) {
+            if (seen_body) in_first_file = false;
             continue;
         }
-        total += 1;
-        if (opts.collapsed and shown >= limit) continue;
-
+        if (std.mem.startsWith(u8, line, "@@")) {
+            parseHunkHeader(line, &old_ln, &new_ln); // 设置本 hunk 起始行号
+            if (hl_opt) |*h| h.deinit();
+            hl_opt = if (in_first_file) highlightHunk(alloc, unescaped[@min(pos, unescaped.len)..], explicit_lang, fpath) else null;
+            new_side_ln = 0;
+            continue;
+        }
+        seen_body = true;
         const kind: DiffLineKind = if (line.len > 0 and line[0] == '+')
             .add
         else if (line.len > 0 and line[0] == '-')
             .del
         else
             .ctx;
+        if (kind != .del) new_side_ln += 1;
+        total += 1;
+        if (opts.collapsed and shown >= limit) continue;
+
         // 行号:add 用 new、del 用 old、ctx 两者都推进(gutter 显对应侧)。
         const num: usize = switch (kind) {
             .add => new_ln,
             .del => old_ln,
             .ctx => new_ln,
         };
-        try appendDiffLine(alloc, th, out, kind, num, line, lang, opts.cols, plain, hl_ptr);
+        const hl_ptr: ?*const highlight.Highlights = if (hl_opt) |*h| h else null;
+        try appendDiffLine(alloc, th, out, kind, num, line, lang, opts.cols, plain, hl_ptr, new_side_ln);
         switch (kind) {
             .add => new_ln += 1,
             .del => old_ln += 1,
@@ -1075,6 +1071,29 @@ fn renderEditDiffImpl(alloc: std.mem.Allocator, th: Theme, output_text: []const 
     }
 }
 
+fn highlightHunk(alloc: std.mem.Allocator, rest: []const u8, explicit_lang: ?[]const u8, fpath: []const u8) ?highlight.Highlights {
+    const new_side = hunkNewSide(alloc, rest) catch return null;
+    defer alloc.free(new_side);
+    return if (explicit_lang) |l|
+        hl_adapter.highlightFileByName(alloc, new_side, l) catch null
+    else
+        hl_adapter.highlightFileByPath(alloc, new_side, fpath) catch null;
+}
+
+fn hunkNewSide(alloc: std.mem.Allocator, rest: []const u8) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, rest, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "@@") or std.mem.startsWith(u8, line, "+++") or std.mem.startsWith(u8, line, "---")) break;
+        if (line.len == 0 and lines.peek() == null) break;
+        if (line.len > 0 and line[0] == '-') continue;
+        try text.appendSlice(alloc, if (line.len > 0) line[1..] else line);
+        try text.append(alloc, '\n');
+    }
+    return text.toOwnedSlice(alloc);
+}
+
 const DiffLineKind = enum { add, del, ctx };
 
 /// 渲染一条 diff 行:`<行号> <bg 色块>{sign+content}<reset>`。
@@ -1085,7 +1104,7 @@ const DiffLineKind = enum { add, del, ctx };
 /// 成矩形;否则纯前景(basic_16/mono),不填充空块。
 /// 前导 "  " 缩进交给 appendWithGutter 处理(它剥掉重套 ⎿,占 5 列)。cols 为终端宽,
 /// 内容区可用宽 = cols - 5(gutter 缩进)。
-fn appendDiffLine(alloc: std.mem.Allocator, th: Theme, out: *std.ArrayList(u8), kind: DiffLineKind, num: usize, line: []const u8, lang: []const u8, cols: u16, plain: bool, hl: ?*const highlight.Highlights) !void {
+fn appendDiffLine(alloc: std.mem.Allocator, th: Theme, out: *std.ArrayList(u8), kind: DiffLineKind, num: usize, line: []const u8, lang: []const u8, cols: u16, plain: bool, hl: ?*const highlight.Highlights, hl_line: usize) !void {
     // plain(Write 纯新建):无 +/- sign、无 add 背景——只 `行号 内容`(对齐 cc DIFF#8b)。
     if (plain) {
         const content = if (line.len > 0 and (line[0] == '+' or line[0] == '-' or line[0] == ' '))
@@ -1098,7 +1117,7 @@ fn appendDiffLine(alloc: std.mem.Allocator, th: Theme, out: *std.ArrayList(u8), 
         try out.appendSlice(alloc, th.dim);
         try out.appendSlice(alloc, num_str);
         try out.appendSlice(alloc, th.reset);
-        try colorLineContent(alloc, th, out, content, lang, "", hl, num, kind);
+        try colorLineContent(alloc, th, out, content, lang, "", hl, hl_line, kind);
         try out.appendSlice(alloc, th.reset);
         try out.append(alloc, '\n');
         return;
@@ -1140,7 +1159,7 @@ fn appendDiffLine(alloc: std.mem.Allocator, th: Theme, out: *std.ArrayList(u8), 
     try base_buf.appendSlice(alloc, bg);
     if (kind == .del) try base_buf.appendSlice(alloc, th.dim);
     try out.appendSlice(alloc, base_buf.items); // 内容前先铺一次 base(sign 后的起点)
-    try colorLineContent(alloc, th, out, content, lang, base_buf.items, hl, num, kind);
+    try colorLineContent(alloc, th, out, content, lang, base_buf.items, hl, hl_line, kind);
 
     // 行尾填充:仅当有背景色(256/truecolor)。padEnd 到内容区可用宽(cols - 5 gutter 缩进),
     // 让背景铺满成矩形。已写显示宽 = 行号 5 + sign 1 + content 显示宽。
@@ -1157,9 +1176,9 @@ fn appendDiffLine(alloc: std.mem.Allocator, th: Theme, out: *std.ArrayList(u8), 
     try out.append(alloc, '\n');
 }
 
-/// 给 diff 行内容着色。优先 hl-zig span(add/ctx 行,缓存命中且行文本字节匹配),
-/// 否则退回关键字表 highlightCodeLine(del 行/无缓存/不匹配 → 零回归)。
-/// num = 该行行号(add/ctx 的 new 行号);base = token 间重铺的底色(含 bg + del 的 dim)。
+/// 给 diff 行内容着色。优先 hl-zig span(add/ctx 行,且行文本与高亮源字节匹配),
+/// 否则退回关键字表 highlightCodeLine(del 行/无高亮/不匹配 → 零回归)。
+/// hl_line = 该行在新侧文本里的行号;base = token 间重铺的底色(含 bg + del 的 dim)。
 fn colorLineContent(
     alloc: std.mem.Allocator,
     th: Theme,
@@ -1168,15 +1187,14 @@ fn colorLineContent(
     lang: []const u8,
     base: []const u8,
     hl: ?*const highlight.Highlights,
-    num: usize,
+    hl_line: usize,
     kind: DiffLineKind,
 ) !void {
-    // hl-zig span 路径:仅 add/ctx(在新文件,有 new 行号)且行文本与缓存内容字节相等。
     if (hl) |h| {
         if (kind != .del) {
-            if (h.textForLine(num)) |file_line| {
+            if (h.textForLine(hl_line)) |file_line| {
                 if (std.mem.eql(u8, file_line, content)) {
-                    try renderSpans(alloc, th, out, content, h.spansForLine(num), base);
+                    try renderSpans(alloc, th, out, content, h.spansForLine(hl_line), base);
                     return;
                 }
             }
@@ -2170,6 +2188,13 @@ test "renderResult: Edit diff +绿 -红 着色" {
     try capture.expectContains(s, "1");
 }
 
+test "renderResult: a block comment opened in one hunk does not color the next hunk" {
+    const out_json = "{\"success\":true,\"file_path\":\"/x.c\",\"gitDiff\":\"--- a/x.c\\n+++ b/x.c\\n@@ -1,1 +1,1 @@\\n+/* open\\n@@ -40,1 +40,1 @@\\n+int x = 1;\\n\"}";
+    const s = try renderResult(testing.allocator, theme_mod.dark, "Edit", "{\"file_path\":\"/x.c\"}", out_json, .ok, 100, .{ .transcript = true });
+    defer testing.allocator.free(s);
+    try testing.expect(std.mem.indexOf(u8, s, theme_mod.dark.syntax.keyword ++ "int") != null);
+}
+
 test "renderResult: diff 背景色块(truecolor)+ 行号 + del DIM" {
     const th = theme_mod.select(.dark, .truecolor);
     const out_json = "{\"success\":true,\"path\":\"/x.zig\",\"gitDiff\":\"--- a/x.zig\\n+++ b/x.zig\\n@@ -1,1 +1,1 @@\\n-const b = 2;\\n+const b = 20;\\n\"}";
@@ -2181,7 +2206,6 @@ test "renderResult: diff 背景色块(truecolor)+ 行号 + del DIM" {
     // del 行整体 DIM(\x1b[2m,防删除色被语法盖)。
     try testing.expect(std.mem.indexOf(u8, s, th.dim) != null);
     // 行内语法高亮(truecolor theme):const→keyword RGB 紫(#C586C0),20→number RGB(#B5CEA8)。
-    // (此用例无 edit_hl_cache → 走关键字表 fallback,高亮色现也从 th.syntax 取,故是 truecolor RGB。)
     try testing.expect(std.mem.indexOf(u8, s, "38;2;197;134;192") != null); // keyword 紫
     try testing.expect(std.mem.indexOf(u8, s, "38;2;181;206;168") != null); // number(20)绿
 }
@@ -2993,34 +3017,7 @@ test "an ApplyPatch start line keeps file names on one line and out of the termi
     try testing.expectEqualStrings("* ApplyPatch\n", empty);
 }
 
-test "registered tools are visible except for the exact opt-outs" {
-    const a = testing.allocator;
-    const registry = @import("metacodes-internal").tools_root.registry;
-    for (registry) |entry| {
-        const hidden = std.mem.eql(u8, entry.name, "AskUserQuestion") or
-            std.mem.eql(u8, entry.name, "Skill") or
-            std.mem.eql(u8, entry.name, "TaskGet") or
-            std.mem.eql(u8, entry.name, "TaskList") or
-            std.mem.eql(u8, entry.name, "TaskOutput") or
-            std.mem.eql(u8, entry.name, "TaskBatch");
-        const start_only = std.mem.eql(u8, entry.name, "Task");
-        const result_only = std.mem.eql(u8, entry.name, "TaskCreate") or
-            std.mem.eql(u8, entry.name, "TaskUpdate") or
-            std.mem.eql(u8, entry.name, "TaskStop");
-        try testing.expectEqual(!hidden and !result_only, showStartCard(entry.name));
-        try testing.expectEqual(if (hidden or start_only) ResultRenderMode.hidden else .summary, resultRenderMode(entry.name));
-        const generic = classifyCard(entry.name) == .generic_live;
-        const content = if (generic) "{\"status\":\"ok\\u001b[2J\\u0007\"}" else "ok";
-        const output = try renderResult(a, theme_mod.monochrome, entry.name, "{}", content, .ok, 0, .{});
-        defer a.free(output);
-        try testing.expectEqual(hidden or start_only, output.len == 0);
-        if (generic) {
-            try capture.expectContains(output, "status: ok");
-            try testing.expect(std.mem.indexOfScalar(u8, output, 0x1b) == null);
-            try testing.expect(std.mem.indexOfScalar(u8, output, 0x07) == null);
-            try testing.expect(std.mem.indexOf(u8, output, "{\"status\"") == null);
-        }
-    }
+test "the opt-out tools show no card at all" {
     for ([_][]const u8{ "AskUserQuestion", "Skill", "TaskGet", "TaskList", "TaskOutput", "TaskBatch" }) |name| {
         try testing.expect(classifyCard(name) == .hidden_all);
         try testing.expect(!showStartCard(name));

@@ -45,7 +45,7 @@ Scopes, narrowest first:
   then is the declared dependency graph the real one, so the unit step runs
   `package_tests` (those steps) instead of `test:units`; integration,
   product, TTY and the contract snapshots still run. A test kept inside a
-  product package's directory (`apps/cli/tests/`, in the `tests` package of
+  product package's directory (`apps/cli/tests/`, in the `cli_tests` package of
   layers.zon) is that package's change: its `test:<package>` runs it.
   Within those steps each package's inline test binary runs only the tests
   of the files whose import closure (scripts/zig_closure.py) reaches a
@@ -156,7 +156,7 @@ TTY_COVERAGE = "tests/tty/coverage.json"
 TTY_COVERAGE_MAX_AGE_DAYS = 14
 TTY_UNRELATED_TESTS = ("tests/component/", "tests/contract/", "tests/integration/", "tests/test_ids/")
 TESTS_PACKAGE = "tests"
-TEST_PACKAGES = ("testing", TESTS_PACKAGE)
+TEST_PACKAGES = ("testing", TESTS_PACKAGE, "cli_tests")
 CLI_NO_TTY_PREFIXES = ("apps/cli/src/web/", "apps/cli/src/daemon/")
 PROVIDER_TTY_FILES = (
     "packages/runner/src/model_picker.zig",
@@ -1446,7 +1446,10 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
     every changed script suite, which CI runs on a checks-leg step of its own
     when build.zig does not. The rest of the AGENTS.md checklist runs on its
     own."""
-    bench = [[sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"]] if selection.bench_tests else []
+    bench = [
+        [sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract"],
+        [sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"],
+    ] if selection.bench_tests else []
     if selection.bench_smoke and not windows:
         bench.append([sys.executable, "bench/bench_cli_smoke.py"])
     if not selection.suites:
