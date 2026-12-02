@@ -211,7 +211,6 @@ pub const telemetry = @import("metacodes-internal").telemetry.telemetry;
 pub const core_goal = @import("metacodes-internal").core.goal;
 pub const core_auth = auth;
 pub const core_read_state = @import("metacodes-internal").core.read_state;
-pub const core_edit_hl_cache = @import("metacodes-internal").core.edit_hl_cache;
 pub const tool_exec = @import("metacodes-internal").core.tool_exec;
 pub const output_semantics = @import("metacodes-internal").core.output_semantics;
 pub const message_repair = @import("metacodes-internal").core.message_repair;
@@ -6191,6 +6190,7 @@ test "the sign-in hints name the command that was run, the default sign-in first
 
 test {
     _ = &@import("repl/teamwork.zig");
+    _ = &@import("repl/teamwork_board.zig");
     _ = &@import("app/install.zig");
     _ = &@import("app/invocation.zig");
     _ = &@import("app/release_source.zig");

@@ -31,7 +31,7 @@
 //! 字段场景 N/A;③ 与 codex 的**故意语义分歧**:codex Add File 撞已存在文件会覆盖、失败后留部分改动,
 //! 本实现 Add 撞已存在→报错、phase-1 失败→零落盘(更安全)。见 doc/E2E gap matrix。
 //!
-//! **复用**:path 归一化 / read_state 刷新 / patch.zig 的 gitDiff 生成 / edit_hl_cache(首文件高亮)。
+//! **复用**:path 归一化 / read_state 刷新 / patch.zig 的 gitDiff 生成。
 
 const std = @import("std");
 const pfs = @import("platform").fs;
@@ -540,16 +540,6 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             publishPlanChange(ctx, arena, pl, if (pl.kind == .delete) .failed else .partial);
             for (plans.items[plan_index + 1 ..]) |*rest| publishPlanChange(ctx, arena, rest, .rejected);
             return err;
-        }
-    }
-
-    // 首个修改文件存 edit_hl_cache(供工具卡 hl-zig 高亮;多文件仅首个)。
-    if (ctx.edit_hl_cache) |cache| {
-        for (plans.items) |pl| {
-            if (pl.kind == .add or pl.kind == .update or pl.kind == .move) {
-                cache.put(ctx.progress_tool_id, pl.old_content, pl.new_content);
-                break;
-            }
         }
     }
 
