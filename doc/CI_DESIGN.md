@@ -559,7 +559,15 @@ What it costs:
   (three gate legs and `SDK bindings (macOS)`), so macOS groups the flags
   instead of giving each its own runner. Runs that overlap can still queue
   macOS jobs; the self-hosted pool (§6), when it is on, takes the gates off
-  that limit.
+  that limit. A macOS job that would only check out reports from
+  `ubuntu-latest` under the same name instead of holding one of the five:
+  the `release` leg on the release fast path or a documentation-only or
+  Bench-only change, the `product` leg there too unless `BENCH_TESTS` or
+  `BENCH_SMOKE` is on, and `SDK bindings (macOS)` when `SDK` is `false`.
+  `units-checks` always runs the version state gate and stays on macOS. An
+  empty switch keeps the job on macOS; `scripts/tests/test_ci_scope.py` checks
+  that a moved leg runs the same steps on Linux that it would on macOS, and
+  only setup ones.
 - **Cache lines.** Each gate leg keeps its own Zig cache line
   (`gates-<leg>`, §5), since each builds a different share of the graph. The
   TTY shards build the same binaries and share one.
