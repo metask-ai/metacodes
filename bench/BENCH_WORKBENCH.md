@@ -1735,12 +1735,15 @@ npm registry the run's task containers use (`NPM_CONFIG_REGISTRY` of the
 compose overlay, the download cache when it answers), and keeps the result
 with one launcher per command in `~/.cache/metacodes-bench/harnesses/<harness>-<version>`.
 A flock lets one Harbor process build it while the others wait. Install
-copies that directory to `/opt/metacodes-harness` and links the launchers
-into `/usr/local/bin`; Harbor then finds the requested version and skips its
-own install (nvm from GitHub, Node from nodejs.org, the Claude Code
-bootstrap from downloads.claude.ai). When the preparation failed or the
-copy does not run in the task image (musl, an old glibc), Harbor installs
-the harness itself, as before. The trial page lists the step as 安装 harness.
+copies that directory to `/opt/metacodes-harness` and links each launcher
+into `/usr/local/bin` where the image has no such command; Harbor then finds
+the requested version and skips its own install (nvm from GitHub, Node from
+nodejs.org, the Claude Code bootstrap from downloads.claude.ai). When the
+preparation failed, Harbor installs the harness itself, as before. When the
+copy reports another version or does not run in the task image (musl, an
+old glibc), install first removes the links it made, the copy and the empty
+`~/.nvm/nvm.sh` it wrote, so Harbor's own install (npm on Alpine) does not
+collide with them. The trial page lists the step as 安装 harness.
 
 To compare traces, select a metacodes profile and a harness profile in the
 Profiles list and open 逐题对比; in each task row, every column after the

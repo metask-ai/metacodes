@@ -13,6 +13,8 @@ from typing import Optional
 
 ROOT = Path.home() / ".cache" / "metacodes-bench" / "harnesses"
 REMOTE = PurePosixPath("/opt/metacodes-harness")
+BIN = PurePosixPath("/usr/local/bin")
+NVM_SHIM = ": metacodes-harness"
 NODE_IMAGE = "node:22-bookworm-slim"
 COMPLETE = ".complete"
 LAUNCHERS = "launch"
@@ -147,16 +149,33 @@ def prepare(spec: Harness, registry: Optional[str], runner=subprocess.run) -> di
     return {"status": "built"}
 
 
+def launcher_targets(body: str) -> str:
+    return (f"for launcher in {shlex.quote(str(REMOTE / LAUNCHERS))}/*; do "
+            f"target={shlex.quote(str(BIN))}/\"$(basename \"$launcher\")\"; {body}; done")
+
+
 async def place(agent, environment, spec: Optional[Harness]) -> bool:
     if spec is None or not prepared(spec):
         return False
     remote = shlex.quote(str(REMOTE))
     await agent.exec_as_root(environment, command=f"rm -rf {remote} && mkdir -p {remote}")
     await environment.upload_dir(spec.directory, str(REMOTE))
+    link = 'if [ ! -e "$target" ] && [ ! -L "$target" ]; then ln -s "$launcher" "$target"; fi'
     await agent.exec_as_root(
         environment,
-        command=(f"chmod -R a+rX {remote} && mkdir -p /usr/local/bin && "
-                 f"for launcher in {remote}/{LAUNCHERS}/*; do ln -sf \"$launcher\" /usr/local/bin/; done"))
+        command=f"chmod -R a+rX {remote} && mkdir -p {shlex.quote(str(BIN))} && {launcher_targets(link)}")
     await agent.exec_as_agent(
-        environment, command='[ -e "$HOME/.nvm/nvm.sh" ] || { mkdir -p "$HOME/.nvm" && : > "$HOME/.nvm/nvm.sh"; }')
+        environment,
+        command=(f'[ -e "$HOME/.nvm/nvm.sh" ] || {{ mkdir -p "$HOME/.nvm" && '
+                 f'echo {shlex.quote(NVM_SHIM)} > "$HOME/.nvm/nvm.sh"; }}'))
     return True
+
+
+async def withdraw(agent, environment) -> None:
+    unlink = 'if [ "$(readlink "$target")" = "$launcher" ]; then rm -f "$target"; fi'
+    await agent.exec_as_root(
+        environment, command=f"{launcher_targets(unlink)}; rm -rf {shlex.quote(str(REMOTE))}")
+    await agent.exec_as_agent(
+        environment,
+        command=(f'if [ "$(cat "$HOME/.nvm/nvm.sh" 2>/dev/null)" = {shlex.quote(NVM_SHIM)} ]; then '
+                 'rm -f "$HOME/.nvm/nvm.sh"; rmdir "$HOME/.nvm" 2>/dev/null || true; fi'))

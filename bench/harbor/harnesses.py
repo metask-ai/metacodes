@@ -56,9 +56,10 @@ class RelayRouted:
         await ensure_ca_bundle(self, environment)
         await trust_relay(self, environment, self._metrics_ca)
         spec = harness_install.harness(self.harness, self._version)
-        if (await harness_install.place(self, environment, spec) and not self.mcp_servers
-                and await self.is_requested_version_installed(environment)):
-            return
+        if await harness_install.place(self, environment, spec):
+            if not self.mcp_servers and await self.is_requested_version_installed(environment):
+                return
+            await harness_install.withdraw(self, environment)
         await super().install(environment)
 
     def populate_context_post_run(self, context: AgentContext) -> None:

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 import types
@@ -100,39 +102,143 @@ class PrepareTest(unittest.TestCase):
         self.assertEqual([], [p for p in harness_install.ROOT.iterdir() if p.name.startswith(".")])
 
 
-class FakeEnvironment:
-    def __init__(self):
-        self.uploads = []
+class Container:
+    def __init__(self, root):
+        self.home = root / "home"
+        self.home.mkdir()
 
     async def upload_dir(self, source, target):
-        self.uploads.append((Path(source), target))
+        shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True)
 
-
-class FakeAgent:
-    def __init__(self):
-        self.commands = []
+    def run(self, command):
+        done = subprocess.run(["sh", "-c", command], capture_output=True, text=True,
+                              env={**os.environ, "HOME": str(self.home)})
+        if done.returncode:
+            raise RuntimeError(done.stderr)
 
     async def exec_as_root(self, environment, command):
-        self.commands.append(("root", command))
+        self.run(command)
 
     async def exec_as_agent(self, environment, command):
-        self.commands.append(("agent", command))
+        self.run(command)
 
 
+@unittest.skipUnless(POSIX, "runs the container commands with sh")
 class PlaceTest(unittest.TestCase):
-    def test_copies_a_prepared_harness_and_links_its_launchers(self):
-        with tempfile.TemporaryDirectory() as temporary, patch.object(harness_install, "ROOT", Path(temporary)):
-            spec = harness_install.harness("claude-code", "2.1.334")
-            agent, environment = FakeAgent(), FakeEnvironment()
-            self.assertFalse(asyncio.run(harness_install.place(agent, environment, spec)))
-            self.assertEqual([], environment.uploads)
-            spec.directory.mkdir(parents=True)
-            (spec.directory / harness_install.COMPLETE).touch()
-            self.assertTrue(asyncio.run(harness_install.place(agent, environment, spec)))
-            self.assertEqual([(spec.directory, "/opt/metacodes-harness")], environment.uploads)
-            self.assertIn("ln -sf", agent.commands[1][1])
-            self.assertIn("/usr/local/bin/", agent.commands[1][1])
-            self.assertEqual("agent", agent.commands[2][0])
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        for name, value in (("ROOT", self.root / "cache"), ("REMOTE", self.root / "opt"), ("BIN", self.root / "bin")):
+            patcher = patch.object(harness_install, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.spec = harness_install.harness("claude-code", "2.1.334")
+        launch = self.spec.directory / harness_install.LAUNCHERS
+        launch.mkdir(parents=True)
+        for name in ("claude", "helper"):
+            (launch / name).write_text("#!/bin/sh\n")
+        (self.spec.directory / harness_install.COMPLETE).touch()
+        harness_install.BIN.mkdir()
+        (harness_install.BIN / "claude").write_text("image's own claude")
+        self.container = Container(self.root)
+
+    def place(self):
+        return asyncio.run(harness_install.place(self.container, self.container, self.spec))
+
+    def test_an_unprepared_harness_is_left_to_harbor(self):
+        self.assertFalse(asyncio.run(harness_install.place(self.container, self.container,
+                                                           harness_install.harness("codex", "9.9.9"))))
+        self.assertFalse(harness_install.REMOTE.exists())
+
+    def test_links_only_commands_the_image_lacks(self):
+        self.assertTrue(self.place())
+        self.assertEqual("image's own claude", (harness_install.BIN / "claude").read_text())
+        self.assertEqual(str(harness_install.REMOTE / "launch" / "helper"),
+                         os.readlink(harness_install.BIN / "helper"))
+        self.assertEqual(harness_install.NVM_SHIM, (self.container.home / ".nvm/nvm.sh").read_text().strip())
+
+    def test_withdraw_restores_what_the_image_had_before_harbor_installs(self):
+        self.place()
+        asyncio.run(harness_install.withdraw(self.container, self.container))
+        self.assertEqual(["claude"], sorted(p.name for p in harness_install.BIN.iterdir()))
+        self.assertEqual("image's own claude", (harness_install.BIN / "claude").read_text())
+        self.assertFalse(harness_install.REMOTE.exists())
+        self.assertFalse((self.container.home / ".nvm").exists())
+
+    def test_withdraw_keeps_an_nvm_the_image_already_had(self):
+        (self.container.home / ".nvm").mkdir()
+        (self.container.home / ".nvm/nvm.sh").write_text("real nvm")
+        self.place()
+        asyncio.run(harness_install.withdraw(self.container, self.container))
+        self.assertEqual("real nvm", (self.container.home / ".nvm/nvm.sh").read_text())
+
+
+INSTALL_PROBE = r'''
+import asyncio, json, sys, tempfile
+from pathlib import Path
+from bench.harbor import harness_install
+from bench.harbor.harnesses import CodexHarness
+
+harness_install.ROOT = Path(tempfile.mkdtemp())
+spec = harness_install.harness("codex", "0.173.0")
+spec.directory.mkdir()
+(spec.directory / harness_install.COMPLETE).touch()
+
+class Done:
+    return_code, stderr = 0, ""
+    def __init__(self, stdout):
+        self.stdout = stdout
+
+class Container:
+    default_user = None
+    def __init__(self, version):
+        self.version, self.seen = version, []
+    async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
+        self.seen.append(command)
+        return Done(self.version if "codex --version" in command else "")
+    async def upload_file(self, source, target):
+        pass
+    async def upload_dir(self, source, target):
+        self.seen.append("upload " + target)
+
+result = {}
+for version in ("codex-cli 0.173.0", "codex-cli 0.172.0"):
+    logs = Path(tempfile.mkdtemp()) / "fix-git__abc" / "agent"
+    logs.mkdir(parents=True)
+    (logs.parent / "ca.pem").write_text("ca")
+    agent = CodexHarness(logs_dir=logs, model_name="glm-5", version="0.173.0",
+                         metrics_proxy="https://172.17.0.1:9", metrics_ca=str(logs.parent / "ca.pem"))
+    container = Container(version)
+    asyncio.run(agent.install(container))
+    result[version] = container.seen
+print(json.dumps(result))
+'''
+
+
+class HarborInstallTest(unittest.TestCase):
+    def test_a_copy_that_reports_another_version_is_withdrawn_before_harbor_installs(self):
+        from bench.tests.test_bench_profiles import harbor_python
+        python = harbor_python()
+        if not python or subprocess.run([python, "-c", "import harbor.agents.installed.codex"],
+                                        capture_output=True).returncode:
+            self.skipTest("Harbor is not installed")
+        repo = str(Path(__file__).resolve().parents[2])
+        done = subprocess.run([python, "-c", INSTALL_PROBE], capture_output=True, text=True, cwd=repo,
+                              env={**os.environ, "PYTHONPATH": repo})
+        self.assertEqual(0, done.returncode, done.stderr[-2000:])
+        seen = json.loads(done.stdout.splitlines()[-1])
+
+        def index(commands, text):
+            return next(i for i, command in enumerate(commands) if text in command)
+
+        matching = seen["codex-cli 0.173.0"]
+        self.assertIn("upload /opt/metacodes-harness", matching)
+        self.assertFalse(any("npm install -g @openai/codex" in command for command in matching))
+        self.assertFalse(any("readlink" in command for command in matching))
+        other = seen["codex-cli 0.172.0"]
+        self.assertLess(index(other, "codex --version"), index(other, "readlink"))
+        self.assertLess(index(other, "readlink"), index(other, "npm install -g @openai/codex@0.173.0"))
 
 
 if __name__ == "__main__":
