@@ -61,6 +61,15 @@ status, compatibility boundaries, and entry points are defined by
   library's child-process serial lock, so a Host that creates its own child
   processes never leaks a pipe into one of the library's children or the
   other way round ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **`metacodes-runner`, a headless runner without the terminal UI.** `zig
+  build runner` installs `bin/metacodes-runner`. It takes the
+  print-mode options of `metacodes` (`-p`, `-` for stdin, `--json
+  --stream-json`, `--provider`, `--model`, `--permission`, `--preview`,
+  `teamwork run`, `--version`) and runs the same startup code, now in the
+  `runner` package below `cli`; an interactive session, `--web` and `serve`
+  are refused with exit code 2. The contract tests run every fixed headless
+  scenario through both executables against the same snapshots
+  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md)).
 
 ### Changed
 
