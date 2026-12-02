@@ -56,6 +56,17 @@ status, compatibility boundaries, and entry points are defined by
   delivery counts toward the deadline, and capture errors stop and reap the
   child before returning.
 
+- **A signal no longer fails a command metacodes runs and captures.** Hooks,
+  plugin calls, formal kernels, sandbox checks and the CLI's update and
+  install steps run their command through one capture routine on POSIX.
+  std.Io's handlers and the REPL's terminal-resize handler do not restart
+  interrupted calls, so a signal that reached the waiting thread made the
+  capture report a read error while the command was still running, or close
+  the command's input after the first 64 KiB while the command could still
+  exit 0. Capture retries an interrupted wait, read or write within the same
+  time limit. Reading `/dev/urandom` retries an interrupted read the same way
+  instead of reporting the entropy source as unavailable.
+
 - **A token endpoint that stops answering no longer holds the session.**
   Renewing an OAuth access token (before a request, after the gateway's
   `401 token_expired`, or at a turn boundary or pick) had no connect, head or
