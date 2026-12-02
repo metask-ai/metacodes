@@ -648,7 +648,6 @@ pub fn buildRunOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) age
         // 出评估 trace 的宿主自补:headless 全部接;主 REPL run 只接 delivery_cadence
         // (脚本化 e2e 走 REPL)。session_api_parity_test 钉住此排除。
         .read_state = &app.read_state,
-        .edit_hl_cache = &app.edit_hl_cache,
         .lsp = app.lsp_service,
         .jobs = if (app.jobs) |*j| j else null,
         .job_notifications = if (app.jobs) |*j| j else null,

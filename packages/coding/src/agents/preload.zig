@@ -187,8 +187,7 @@ fn injectGitStatus(allocator: std.mem.Allocator, out: *std.Io.Writer.Allocating,
     defer allocator.free(cwd_z);
     const argv_full = [_]?[*:0]const u8{ "/usr/bin/env", "git", "-C", cwd_z.ptr, "status", "--porcelain", null };
 
-    const common = @import("metacodes-guard").tools.common;
-    const status_out = common.spawnCaptureStdoutAbortableTimed(argv_full[0..], allocator, opts.abort, 5_000) catch return;
+    const status_out = @import("metacodes-base").util.spawn.captureStdout(argv_full[0..], allocator, opts.abort, 5_000, 0) catch return;
     defer allocator.free(status_out);
 
     try out.writer.writeAll("\n\n# Git status (parent session snapshot)\n\n");
@@ -271,7 +270,7 @@ test "buildSubagentContext: skip_codebase_context omits CLAUDE.md/git" {
     defer d.deinit(a);
     const cwd = try @import("metacodes-base").util.fs.getCwd(a);
     defer a.free(cwd);
-    const project_dir = try @import("../skills/skill.zig").findRepoRoot(a, cwd);
+    const project_dir = try @import("metacodes-base").util.path.findRepoRoot(a, cwd);
     defer a.free(project_dir);
 
     const ctx = try buildSubagentContext(a, &d, .{
