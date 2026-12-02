@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
 
@@ -60,7 +61,7 @@ const Home = struct {
         return self.tmp.dir.readFileAlloc(testing.io, ".metacodes/config.json", a, .limited(1 << 20));
     }
 
-    fn run(self: *Home, args: []const []const u8) !cc.tools_common.SpawnOut {
+    fn run(self: *Home, args: []const []const u8) !core.tools_common.SpawnOut {
         const a = self.arena_state.allocator();
         const script = "export HOME=\"$1\" METACODES_HOME=\"$2\" METACODES_NO_PROBE=1 METACODES_KG_AUTOSTART=0; cd \"$1\" || exit 99; shift 2; exec \"$@\"";
         var argv: std.ArrayList(?[*:0]const u8) = .empty;
@@ -68,10 +69,10 @@ const Home = struct {
             try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         try argv.append(a, null);
-        return cc.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 30_000, null, cc.tools_common.MAX_SPAWN_CAPTURE_BYTES, null);
+        return core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 30_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, null);
     }
 
-    fn expectRun(self: *Home, args: []const []const u8, code: i32, stdout_has: []const []const u8, stderr_has: []const []const u8) !cc.tools_common.SpawnOut {
+    fn expectRun(self: *Home, args: []const []const u8, code: i32, stdout_has: []const []const u8, stderr_has: []const []const u8) !core.tools_common.SpawnOut {
         const out = try self.run(args);
         errdefer std.debug.print("metacodes mcp {s}…: exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ args[0], out.exit_code, out.stdout, out.stderr });
         try testing.expectEqual(code, out.exit_code);
@@ -196,8 +197,8 @@ test "L2 mcp add --url names the login step; mcp list says 'not logged in'; mcp 
     const listed = try home.expectRun(&.{ "list", "--no-check" }, 0, &.{ "web  http  https://mcp.example.test/mcp  auth: not logged in (if the server requires it: metacodes mcp login web)", configured_in }, &.{});
     try testing.expect(std.mem.indexOf(u8, listed.stdout, "auth: none") == null);
 
-    const login_path = try cc.mcp_oauth.storePath(a, home.state_root, "web", web_url);
-    try cc.mcp_oauth.saveRecord(testing.allocator, login_path, .{
+    const login_path = try core.mcp_oauth.storePath(a, home.state_root, "web", web_url);
+    try core.mcp_oauth.saveRecord(testing.allocator, login_path, .{
         .server = "web",
         .url = web_url,
         .resource = web_url,

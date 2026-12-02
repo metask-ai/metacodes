@@ -2,10 +2,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
 
-const ui_request = cc.ui_request;
+const ui_request = core.ui_request;
 
 const FINAL_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_final\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -103,7 +104,7 @@ const Home = struct {
         var waited_ms: u32 = 0;
         while (waited_ms < 5000) : (waited_ms += 20) {
             if (try self.commandRan()) return true;
-            cc.util_time.sleepMs(20);
+            core.util_time.sleepMs(20);
         }
         return self.commandRan();
     }
@@ -172,7 +173,7 @@ const Session = struct {
         self.arena.deinit();
     }
 
-    fn turn(self: *Session, host: *Host) !cc.agent_loop.StopReason {
+    fn turn(self: *Session, host: *Host) !core.agent_loop.StopReason {
         const app = self.app;
         try app.conversation.appendText(.user, "carry on with the task");
         var options = cc.session_service.buildRunOptions(app, null);
@@ -180,9 +181,9 @@ const Session = struct {
         options.ui_requester = host.requester();
         app.permission_ctx.ui_requester = host.requester();
         defer app.permission_ctx.ui_requester = null;
-        var render = cc.writer_backend.WriterBackend.initNull();
+        var render = core.writer_backend.WriterBackend.initNull();
         const backend = render.backend();
-        const result = try cc.agent_loop.run(
+        const result = try core.agent_loop.run(
             &app.conversation,
             app.provider(),
             app.tool_defs,
@@ -245,7 +246,7 @@ fn expectMonitorCase(case: MonitorCase) !void {
 
     const answers = [_]ui_request.PermissionChoice{case.answer};
     var host = Host{ .home = &home, .answers = &answers };
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, try session.turn(&host));
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try session.turn(&host));
     const ran = if (case.runs) try home.waitForCommand() else try home.commandRan();
     const jobs = monitorJobs(session.app);
     errdefer std.debug.print("mode={s} answer={s}: asked {d} time(s), command ran={}, jobs={d}\n", .{
@@ -354,7 +355,7 @@ fn expectWorktreeCase(case: WorktreeCase) !void {
     defer a.free(original_root);
 
     var host = Host{ .home = &home, .answers = case.answers };
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, try session.turn(&host));
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try session.turn(&host));
     const root = session.app.cwdAbs();
     errdefer std.debug.print("mode={s} then_exit={}: asked {d} time(s) [{s}] [{s}], working root {s}\n", .{
         case.mode,

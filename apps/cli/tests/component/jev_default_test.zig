@@ -23,11 +23,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const tinykg_binary = @import("tinykg_binary");
 
 const testing = std.testing;
-const jev = cc.jev_runtime;
+const jev = core.jev_runtime;
 
 const END_TURN_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -123,7 +124,7 @@ fn expectBuiltinAdvisor(app: *cc.app_module.App) anyerror!void {
     const runtime = app.jev orelse return error.TestExpectedAdvisor;
     const expected_url = jev.BUILTIN_DEFAULT.url.? ++ "/v1/systemone";
     try std.testing.expectEqualStrings(expected_url, runtime.client.url);
-    try std.testing.expectEqual(cc.jev_advisor.Mode.advisory, runtime.advisor.mode);
+    try std.testing.expectEqual(core.jev_advisor.Mode.advisory, runtime.advisor.mode);
     try std.testing.expect(runtime.advisor.actuates());
     // Only the recall gate is advised; the other surfaces run as with no
     // advisor (the narrowing itself is proven in jev_memory_plane_test.zig).
@@ -136,7 +137,7 @@ fn expectBuiltinAdvisorAllSurfaces(app: *cc.app_module.App) anyerror!void {
     const runtime = app.jev orelse return error.TestExpectedAdvisor;
     const expected_url = jev.BUILTIN_DEFAULT.url.? ++ "/v1/systemone";
     try std.testing.expectEqualStrings(expected_url, runtime.client.url);
-    try std.testing.expectEqual(cc.jev_advisor.Mode.advisory, runtime.advisor.mode);
+    try std.testing.expectEqual(core.jev_advisor.Mode.advisory, runtime.advisor.mode);
     try std.testing.expect(runtime.advisor.surfaces.eql(.initFull()));
 }
 
@@ -150,7 +151,7 @@ fn expectNoAdvisor(app: *cc.app_module.App) anyerror!void {
 fn expectNamedAdvisor(app: *cc.app_module.App) anyerror!void {
     const runtime = app.jev orelse return error.TestExpectedAdvisor;
     try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/systemone", runtime.client.url);
-    try std.testing.expectEqual(cc.jev_advisor.Mode.shadow, runtime.advisor.mode);
+    try std.testing.expectEqual(core.jev_advisor.Mode.shadow, runtime.advisor.mode);
 }
 
 fn tmpRoot(tmp: *std.testing.TmpDir, buf: []u8) ![]const u8 {
@@ -286,13 +287,13 @@ const CliCase = struct {
         for ([_][]const u8{ self.cli, "--state-dir", self.state }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         try argv.append(a, null);
-        const out = try cc.tools_common.spawnCaptureWithStderrTimed(
+        const out = try core.tools_common.spawnCaptureWithStderrTimed(
             argv.items,
             a,
             null,
             60_000,
             null,
-            cc.tools_common.MAX_SPAWN_CAPTURE_BYTES,
+            core.tools_common.MAX_SPAWN_CAPTURE_BYTES,
             self.work,
         );
         return .{ .exit_code = out.exit_code, .stdout = out.stdout, .stderr = out.stderr };
@@ -359,7 +360,7 @@ const KgRun = struct {
             .query = "How does the zorblax parser treat tab characters in indentation?",
         };
         {
-            var kg = try cc.kg_client.KgClient.init(testing.allocator, .{
+            var kg = try core.kg_client.KgClient.init(testing.allocator, .{
                 .state_root = "/tmp",
                 .domain = self.domain,
                 .config_bin = self.kg_bin,

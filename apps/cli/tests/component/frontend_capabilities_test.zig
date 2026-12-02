@@ -19,10 +19,11 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const pfs = @import("platform").fs;
 const pnet = @import("platform").net;
 
-const EventJournal = cc.event_journal.EventJournal;
+const EventJournal = core.event_journal.EventJournal;
 const WebBackend = cc.web_backend.WebBackend;
 const WebServer = cc.web_server.WebServer;
 
@@ -33,7 +34,7 @@ fn waitFor(journal: *EventJournal, needle: []const u8, count: usize) !void {
     var waited: u64 = 0;
     while (waited < 10_000) : (waited += 20) {
         if (try countLines(journal, needle) >= count) return;
-        cc.util_time.sleepMs(20);
+        core.util_time.sleepMs(20);
     }
     std.debug.print("journal never showed {d}x {s}\n", .{ count, needle });
     return error.JournalTimeout;
@@ -76,7 +77,7 @@ fn newestRequestId(journal: *EventJournal) !u64 {
 fn request(a: std.mem.Allocator, port: u16, method: []const u8, path: []const u8, body: []const u8, until: ?[]const u8) ![]u8 {
     const raw = try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {d}\r\n\r\n{s}", .{ method, path, body.len, body });
     defer a.free(raw);
-    const deadline = cc.util_time.nowMs() + 10_000;
+    const deadline = core.util_time.nowMs() + 10_000;
     const conn = pnet.connectLoopback(port) catch return error.ConnectFailed;
     defer pnet.closeSocket(conn);
     pnet.setRecvTimeoutMs(conn, 500);
@@ -85,14 +86,14 @@ fn request(a: std.mem.Allocator, port: u16, method: []const u8, path: []const u8
         const n = pnet.send(conn, raw[pos..]);
         if (n > 0) {
             pos += @intCast(n);
-        } else if (n == 0 or !pnet.recvRetriable() or cc.util_time.nowMs() > deadline) {
+        } else if (n == 0 or !pnet.recvRetriable() or core.util_time.nowMs() > deadline) {
             return error.WriteFailed;
         }
     }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     var chunk: [4096]u8 = undefined;
-    while (cc.util_time.nowMs() <= deadline) {
+    while (core.util_time.nowMs() <= deadline) {
         const n = pnet.recv(conn, &chunk);
         if (n == 0) break;
         if (n < 0) {
@@ -121,7 +122,7 @@ const NoState = struct {
 /// A tool asking for a custom UI on its own thread, as a tool does: the call
 /// blocks until the frontend answers.
 const CustomAsk = struct {
-    requester: cc.ui_request.UiRequester,
+    requester: core.ui_request.UiRequester,
     kind: []const u8,
     thread: std.Thread = undefined,
     answer: ?[]u8 = null,
@@ -147,17 +148,17 @@ const CustomAsk = struct {
 
 /// `ToolContext.requestUiCustom` through `requester`; the answer is
 /// testing.allocator's.
-fn ask(requester: cc.ui_request.UiRequester, kind: []const u8) ![]u8 {
+fn ask(requester: core.ui_request.UiRequester, kind: []const u8) ![]u8 {
     return askReporting(requester, kind, null);
 }
 
 /// `ask`, also handing back (testing.allocator's) the error detail the model
 /// would read when the request fails.
-fn askReporting(requester: cc.ui_request.UiRequester, kind: []const u8, detail_out: ?*?[]u8) ![]u8 {
+fn askReporting(requester: core.ui_request.UiRequester, kind: []const u8, detail_out: ?*?[]u8) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var detail: ?[]const u8 = null;
-    const ctx = cc.tool_context.ToolContext{ .allocator = arena.allocator(), .ui_requester = requester, .error_detail = &detail };
+    const ctx = core.tool_context.ToolContext{ .allocator = arena.allocator(), .ui_requester = requester, .error_detail = &detail };
     const answer = ctx.requestUiCustom(arena.allocator(), kind, "{\"clips\":[1,2]}") catch |err| {
         if (detail_out) |out| out.* = if (detail) |text| try std.testing.allocator.dupe(u8, text) else null;
         return err;
@@ -168,7 +169,7 @@ fn askReporting(requester: cc.ui_request.UiRequester, kind: []const u8, detail_o
 /// Aborts `signal` after 5 s unless stopped first, so a request that should
 /// have been answered at once but was announced fails instead of hanging.
 const Watchdog = struct {
-    signal: *cc.util_abort.AbortSignal,
+    signal: *core.util_abort.AbortSignal,
     done: std.atomic.Value(bool) = .init(false),
     thread: std.Thread = undefined,
 
@@ -178,7 +179,7 @@ const Watchdog = struct {
 
     fn run(self: *Watchdog) void {
         var waited: u64 = 0;
-        while (waited < 5_000 and !self.done.load(.acquire)) : (waited += 20) cc.util_time.sleepMs(20);
+        while (waited < 5_000 and !self.done.load(.acquire)) : (waited += 20) core.util_time.sleepMs(20);
         if (!self.done.load(.acquire)) self.signal.abort(.user_interrupt);
     }
 
@@ -194,7 +195,7 @@ test "L2 web: custom kinds reach the frontend only as declared, by exact version
     defer journal.deinit();
     var wb = WebBackend.init(a, &journal);
     defer wb.deinit();
-    var signal = cc.util_abort.AbortSignal.init();
+    var signal = core.util_abort.AbortSignal.init();
     wb.abort = &signal;
     var inbox = cc.web_submission.SubmissionQueue.init(a);
     defer inbox.deinit();
@@ -382,9 +383,9 @@ test "L2 SessionHost: AskUserQuestion and permission prompts are routed by the d
     defer a.free(url);
 
     const tools = [_][]const u8{ "AskUserQuestion", "Write" };
-    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &tools });
+    const runtime = try core.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &tools });
     defer runtime.destroy() catch unreachable;
-    var host = cc.session_host.SessionHost.init(a, runtime, .{});
+    var host = core.session_host.SessionHost.init(a, runtime, .{});
     defer host.deinit();
     const hosted = try host.open(.{ .config = .{
         .provider_kind = .anthropic,

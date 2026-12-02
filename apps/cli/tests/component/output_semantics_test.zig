@@ -11,8 +11,9 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
-const output_semantics = cc.output_semantics;
+const output_semantics = core.output_semantics;
 const Disposition = output_semantics.Disposition;
 
 fn textSseAlloc(
@@ -98,7 +99,7 @@ const SegmentCapture = struct {
         self.closed.deinit(self.allocator);
     }
 
-    fn emit(ctx: *anyopaque, _: cc.session_id.SessionId, ev: cc.ui_event.CoreEvent) void {
+    fn emit(ctx: *anyopaque, _: core.session_id.SessionId, ev: core.ui_event.CoreEvent) void {
         const self: *SegmentCapture = @ptrCast(@alignCast(ctx));
         switch (ev) {
             .output_segment_begin => |b| {
@@ -134,11 +135,11 @@ const SegmentCapture = struct {
         }
     }
 
-    fn poll(_: *anyopaque, _: cc.session_id.SessionId) ?cc.ui_event.UiEvent {
+    fn poll(_: *anyopaque, _: core.session_id.SessionId) ?core.ui_event.UiEvent {
         return null;
     }
 
-    fn backend(self: *SegmentCapture) cc.ui_backend.UiBackend {
+    fn backend(self: *SegmentCapture) core.ui_backend.UiBackend {
         return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
     }
 
@@ -156,7 +157,7 @@ const SegmentCapture = struct {
 const Scenario = struct {
     capture: SegmentCapture,
     ledger: output_semantics.Ledger,
-    result: cc.agent_loop.RunResult,
+    result: core.agent_loop.RunResult,
 
     fn deinit(self: *Scenario) void {
         self.capture.deinit();
@@ -168,7 +169,7 @@ fn runCassette(
     allocator: std.mem.Allocator,
     responses: []const []const u8,
     root: []const u8,
-    abort: ?*cc.util_abort.AbortSignal,
+    abort: ?*core.util_abort.AbortSignal,
     max_stream_turn_retries: u8,
 ) !Scenario {
     return runCassetteRouted(allocator, responses, root, abort, max_stream_turn_retries, null);
@@ -180,7 +181,7 @@ fn runCassetteRouted(
     allocator: std.mem.Allocator,
     responses: []const []const u8,
     root: []const u8,
-    abort: ?*cc.util_abort.AbortSignal,
+    abort: ?*core.util_abort.AbortSignal,
     max_stream_turn_retries: u8,
     required_first_tool: ?[]const u8,
 ) !Scenario {
@@ -191,16 +192,16 @@ fn runCassetteRouted(
 
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "key", "model", url);
+    var client = core.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "key", "model", url);
     defer client.deinit();
 
-    var conversation = cc.conversation.Conversation.init(allocator);
+    var conversation = core.conversation.Conversation.init(allocator);
     defer conversation.deinit();
     try conversation.appendText(.user, "do the work");
 
-    var permission = cc.permission.createContext(.bypass_permissions, allocator);
+    var permission = core.permission.createContext(.bypass_permissions, allocator);
     permission.no_interactive_prompt = true;
-    const defs = try cc.tools.toToolDefinitions(allocator);
+    const defs = try core.tools.toToolDefinitions(allocator);
     defer allocator.free(defs);
     if (required_first_tool) |tool_name| {
         for (defs) |*d| {
@@ -214,7 +215,7 @@ fn runCassetteRouted(
     errdefer ledger.deinit();
     const backend = capture.backend();
 
-    const result = try cc.agent_loop.run(
+    const result = try core.agent_loop.run(
         &conversation,
         client.provider(),
         defs,
@@ -256,7 +257,7 @@ test "L2 输出语义:工具调用前的文本是 commentary,end_turn 的文本�
     var scenario = try runCassette(a, &.{ turn1, turn2 }, root, null, 2);
     defer scenario.deinit();
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, scenario.result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, scenario.result.stop_reason);
     try std.testing.expect(!scenario.capture.unbalanced);
     try std.testing.expectEqual(@as(usize, 2), scenario.capture.closed.items.len);
 
@@ -300,7 +301,7 @@ test "L2 输出语义:max_tokens 续写的多段合成一个 final" {
     var scenario = try runCassette(a, &.{ cut, rest }, root, null, 2);
     defer scenario.deinit();
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, scenario.result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, scenario.result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), scenario.capture.closed.items.len);
 
     const cut_seg = scenario.capture.closed.items[0];
@@ -342,7 +343,7 @@ test "L2 输出语义:没有续写的 Run 结果行 continuations 为 0" {
     var scenario = try runCassette(a, &.{whole}, root, null, 0);
     defer scenario.deinit();
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, scenario.result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, scenario.result.stop_reason);
     try std.testing.expectEqual(@as(u32, 0), scenario.result.continuations);
     const usage = cc.app_module.UsageTotals{};
     const line = try cc.repl_headless.buildResultLine(a, "whole answer", "final", null, null, &.{}, scenario.result, &usage, "m");
@@ -361,7 +362,7 @@ test "L2 输出语义:中断产出的文本是 partial,永远不是 final" {
 
     // Abort before the run starts: the loop stops at the first checkpoint with
     // no visible output, which must still not be reported as an answer.
-    var abort = cc.util_abort.AbortSignal.init();
+    var abort = core.util_abort.AbortSignal.init();
     abort.abort(.user_ctrl_c);
     const only = try textSseAlloc(a, "m1", "unreachable", "end_turn");
     defer a.free(only);
@@ -369,7 +370,7 @@ test "L2 输出语义:中断产出的文本是 partial,永远不是 final" {
     var scenario = try runCassette(a, &.{only}, root, &abort, 2);
     defer scenario.deinit();
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.aborted, scenario.result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.aborted, scenario.result.stop_reason);
     try std.testing.expect(scenario.ledger.finalText() == null);
     // An aborted Run never claims a completed result — that is the whole point.
     for (scenario.capture.closed.items) |c| {
@@ -485,7 +486,7 @@ test "L2 输出语义:required_first 修复轮的文本是 commentary,段协议�
     var scenario = try runCassetteRouted(a, &.{ premature, comply, answer }, root, null, 2, "Read");
     defer scenario.deinit();
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, scenario.result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, scenario.result.stop_reason);
     try std.testing.expect(!scenario.capture.unbalanced);
     try std.testing.expectEqual(@as(usize, 3), scenario.capture.closed.items.len);
 
@@ -525,7 +526,7 @@ test "L2 输出语义:required_first 修复额度耗尽 fail-closed,partial 正�
     defer scenario.deinit();
 
     // MAX_REQUIRED_FIRST_REPAIRS=2:两次修复后第三次违约 fail-closed。
-    try std.testing.expectEqual(cc.agent_loop.StopReason.tool_loop, scenario.result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.tool_loop, scenario.result.stop_reason);
     try std.testing.expect(!scenario.capture.unbalanced);
     try std.testing.expectEqual(@as(usize, 3), scenario.capture.closed.items.len);
     try std.testing.expectEqual(Disposition.commentary, scenario.capture.closed.items[0].disposition);

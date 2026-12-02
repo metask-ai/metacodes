@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const core = @import("test_core");
 
 fn parseErr(config: anytype, needle: []const u8) !void {
     try std.testing.expect(config.parse_error != null);
@@ -101,8 +102,8 @@ test "every overlay VALUE flag parses with a legitimate value" {
     const config = cc.parseArgsForTest(&argv, a);
     try std.testing.expect(config.parse_error == null);
     try std.testing.expectEqual(@as(?u32, 32768), config.max_tokens);
-    try std.testing.expectEqual(@as(?cc.types_mod.ReasoningEffort, .high), config.reasoning_effort);
-    try std.testing.expectEqual(cc.types_mod.PermissionMode.bypass_permissions, config.permission_mode);
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), config.reasoning_effort);
+    try std.testing.expectEqual(core.types_mod.PermissionMode.bypass_permissions, config.permission_mode);
     a.free(config.model);
     a.free(config.model_display_name.?);
     a.free(config.disallowed_tools.?);
