@@ -535,6 +535,72 @@ class CiChangeTest(unittest.TestCase):
         self.assertEqual(scope, "full")
         self.assertIn("Units and product together", reason)
 
+    def test_a_changed_step_that_records_test_ids_takes_the_full_scope(self) -> None:
+        current = WORKFLOW.read_text(encoding="utf-8")
+        contract = "python3 -m unittest scripts.tests.test_bench_feature_contract && "
+        self.assertEqual(current.count(contract), 1)
+        for name, before, after in (
+                ("Bench unit suites", current.replace(contract, ""), current),
+                ("Native platform modules", current, current.replace(
+                    "--test-runner scripts/recording_test_runner.zig", "--test-runner scripts/recording_test_runner.zig ", 1)),
+                ("Record the executed test IDs", current, current.replace(
+                    "(matrix.units || matrix.product || matrix.checks)", "(matrix.units || matrix.checks)", 1)),
+                *((f"Python floor on {spelling}", current, current.replace(
+                    "      - name: Bench unit suites\n",
+                    f"      - name: Python floor on {spelling}\n"
+                    f"        if: matrix.product && runner.os == '{spelling}' && env.FAST_PATH != 'true' && env.SUITES != 'false'\n"
+                    "        run: python3 -m unittest scripts.tests.test_python_floor\n"
+                    "      - name: Bench unit suites\n", 1)) for spelling in ("Linux", "linux", "LINUX"))):
+            with self.subTest(step=name):
+                self.assertNotEqual(before, after)
+                changes = [("M", ci_scope.CI_WORKFLOW_PATH)]
+                scope, reason = ci_scope.decide(
+                    "pull_request", "base", "candidate", lambda base, candidate: changes,
+                    requirement=lambda found: ci_scope.ci_requirement(found, lambda path: before, lambda path: after))
+                self.assertEqual(scope, "full")
+                self.assertIn(repr(name), reason)
+                self.assertIn(ci_scope.TEST_ID_SOURCES, reason)
+
+    def test_a_changed_step_that_cannot_record_test_ids_keeps_the_ci_scope(self) -> None:
+        before = WORKFLOW.read_text(encoding="utf-8")
+        for name, old, new in (
+                ("before the Record step", "        run: zig build gate:static\n",
+                 "        run: zig build gate:static --summary all\n"),
+                ("release leg only", "run: zig build --prefix \"$RELEASE_WORK_DIR/install-prefix\" &&",
+                 "run: zig build --prefix \"$RELEASE_WORK_DIR/install-prefix\" --summary all &&"),
+                ("no test runner", "        run: python3 scripts/lint.py\n",
+                 "        run: python3 scripts/lint.py --verbose\n")):
+            with self.subTest(change=name):
+                self.assertLess(before.index(old), before.index("\n  gates-macos:\n"))
+                scope, reason = self.decide_workflow(before.replace(old, new, 1))
+                self.assertEqual(scope, "ci", reason)
+
+    def test_only_a_linux_step_on_a_recording_leg_records_test_ids(self) -> None:
+        jobs = ci_scope.workflow_jobs(WORKFLOW.read_text(encoding="utf-8"))
+        header, _ = ci_scope.job_steps(jobs[ci_scope.TEST_ID_JOB])
+        rows = ci_scope.matrix_rows(header)
+
+        def step(condition: str, command: str = "zig build test:units") -> tuple:
+            return ("      - name: Step", f"        if: {condition}", f"        run: {command}")
+
+        self.assertTrue(ci_scope.records_test_ids(step("matrix.units"), rows))
+        self.assertTrue(ci_scope.records_test_ids(step("matrix.checks && runner.os == 'Linux'"), rows))
+        self.assertTrue(ci_scope.records_test_ids(step("matrix.product && (env.X == 'a'"), rows))
+        self.assertFalse(ci_scope.records_test_ids(step("matrix.units && runner.os == 'macOS'"), rows))
+        self.assertTrue(ci_scope.records_test_ids(step("matrix.units && runner.os == 'linux'"), rows))
+        self.assertFalse(ci_scope.records_test_ids(step("matrix.units && runner.os != 'LINUX'"), rows))
+        self.assertFalse(ci_scope.records_test_ids(step("matrix.release"), rows))
+        self.assertFalse(ci_scope.records_test_ids(step("matrix.units", "python3 scripts/lint.py"), rows))
+        self.assertTrue(ci_scope.records_test_ids(("      - name: Step", "        run: python3 -m unittest x"), rows))
+
+    def test_a_changed_test_id_job_setting_takes_the_full_scope(self) -> None:
+        before = WORKFLOW.read_text(encoding="utf-8")
+        after = before.replace('      ZIG_BUILD_JOBS: "8"\n', '      ZIG_BUILD_JOBS: "4"\n', 1)
+        self.assertNotEqual(before, after)
+        scope, reason = self.decide_workflow(after)
+        self.assertEqual(scope, "full")
+        self.assertIn("the gates-linux job settings", reason)
+
     def test_every_gate_step_a_full_run_runs_still_runs_on_the_ci_scope(self) -> None:
         workflow = load_workflow()
         before = WORKFLOW.read_text(encoding="utf-8")
