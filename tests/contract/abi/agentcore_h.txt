@@ -1,4 +1,4 @@
-agentcore.h sha256 814a8b99ab617a9f5401b578ee9172241b003c28eb682b60ee1660999240cb6c
+agentcore.h sha256 0ca7edf5350f94c7ab86a9bf3fe00ed59829725d8aa397eff267bf4953e5ca82
 
 opaque metask_agentcore_runtime
 
@@ -170,7 +170,8 @@ struct metask_agentcore_runtime_config_v1 size 96 align 8
     56   8 mcp_catalog_limits: [*c]const metask_agentcore_mcp_catalog_limits_v1
     64   8 enable_teams: u64
     72   8 preview: u64
-    80  16 reserved: [2]u64
+    80   8 progress_updates: u64
+    88   8 reserved: [1]u64
 
 struct metask_agentcore_process_plugin_source_v1 size 48 align 8
      0   4 struct_size: u32
@@ -622,7 +623,7 @@ fn metask_agentcore_api_v1_discover: fn () [*c]const metask_agentcore_api_v1
 fn metask_agentcore_owned_bytes_v1_release: fn ([*c]const metask_agentcore_api_v1, [*c]metask_agentcore_owned_bytes_v1) void
 const METASK_AGENTCORE_H: *const [0]u8
 const METASK_AGENTCORE_ABI_V1 = 1
-const METASK_AGENTCORE_ABI_REVISION = 29
+const METASK_AGENTCORE_ABI_REVISION = 30
 const METASK_AGENTCORE_STATUS_OK = 0
 const METASK_AGENTCORE_STATUS_INVALID_ARGUMENT = 1
 const METASK_AGENTCORE_STATUS_OUT_OF_MEMORY = 2

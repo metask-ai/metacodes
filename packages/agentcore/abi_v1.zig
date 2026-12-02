@@ -5790,7 +5790,7 @@ fn runtimeCreateImpl(
     emptyError(out_error);
     const config = config_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "runtime config is required", out_error);
     const out = out_runtime orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_runtime is required", out_error);
-    if (config.struct_size != @sizeOf(wire.RuntimeConfigV1) or config.reserved0 != 0 or config.preview > 1 or !allZero(config.reserved))
+    if (config.struct_size != @sizeOf(wire.RuntimeConfigV1) or config.reserved0 != 0 or config.preview > 1 or config.progress_updates > 1 or !allZero(config.reserved))
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid RuntimeConfigV1", out_error);
 
     var scratch = std.heap.ArenaAllocator.init(allocator);
@@ -5951,6 +5951,7 @@ fn runtimeCreateImpl(
         // Issue #277: nonzero admits the team tools into the catalog.
         .enable_teams = config.enable_teams != 0,
         .preview = if (config.preview == 1) .all else .none,
+        .progress_updates = config.progress_updates == 1,
     }) catch |err| {
         if (err == error.ToolDependencyUnavailable)
             return fail(
@@ -9025,7 +9026,7 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 29), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 30), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 80), api.struct_size);
     try std.testing.expectEqual(@as(u32, 56), api.session.?.struct_size);
     try std.testing.expect(api.session.?.update_credential != null);
