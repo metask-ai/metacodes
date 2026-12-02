@@ -94,9 +94,11 @@ on this setting.
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
-AgentCore ABI revision 30 exposes `RuntimeConfigV1.preview` (0 or 1, default
-0), where 1 enables every feature; Python uses `Runtime(preview=True)` and
-Node.js uses `new Runtime({ preview: true })`. The SDKs include `ExecuteCode`
+AgentCore ABI revision 30 exposes `RuntimeConfigV1.preview` as one bit per
+feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
+`_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
+bit; default 0); Python's `Runtime(preview=True)` and Node.js's
+`new Runtime({ preview: true })` set every bit. The SDKs include `ExecuteCode`
 when enabled. Selecting a preview built-in by name while its feature is
 disabled is rejected.
 
@@ -486,7 +488,7 @@ independently of the approved task configuration. `Run.start`, `reopen`,
 hosts project the resolved `app.config.preview.features()` and propagate it into native
 seat and verifier subagents and worker launch admission. Third-party Claude
 Code is gated before probing/launch; it is not passed metacodes-only flags.
-This increment adds no AgentCore ABI field: the shared revision-29 preview
+This increment adds no AgentCore ABI field: the shared revision-30 preview
 setting and SDK bindings come from the preview framework dependency.
 
 Configuration precedence is `<state root>/config.json`'s `teamwork` object,
@@ -1396,7 +1398,7 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `WorkspaceConfig.additional_dirs` widens exactly what the workspace root grants:
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
-AgentCore revision 29 does not carry them.
+AgentCore revision 30 does not carry them.
 
 ### Permission modes the settings disable
 

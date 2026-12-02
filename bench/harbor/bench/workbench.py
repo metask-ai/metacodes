@@ -558,7 +558,7 @@ class Workbench:
         return {**value, "detail_source": "worker"}
 
     def job_view(self, name, with_rows=True, runs=None, *, aggregate=False, price=prices.RECORDED, openrouter_models=None,
-                 stored=None) -> Optional[Dict[str, Any]]:
+                 stored=None, hidden=None) -> Optional[Dict[str, Any]]:
         if not isinstance(name, str) or not data.NAME.fullmatch(name):
             return None
         if isinstance(runs, dict):
@@ -576,7 +576,7 @@ class Workbench:
                 view = self.worker_read(run, "job", stored=stored)
             if view is not None:
                 view["result_owner"] = run["result_owner"]
-        elif not run and self.library.worker_only(name):
+        elif not run and (name in hidden if hidden is not None else self.library.worker_only(name)):
             return None
         else:
             found = (self.library.stored_views([name]) if stored is None else stored).get(name)
@@ -618,6 +618,14 @@ class Workbench:
         if not with_rows:
             view.pop("rows", None)
         return view
+
+    def aggregate_views(self, names, runs):
+        names = sorted(set(names))
+        hidden = self.library.worker_only()
+        stored = self.library.stored_views([n for n in names if not (runs.get(n) or {}).get("result_owner")
+                                            and data.NAME.fullmatch(n)])
+        views = (self.job_view(name, True, runs, aggregate=True, stored=stored, hidden=hidden) for name in names)
+        return [view for view in views if view]
 
     def profile_records(self):
         found = {r["id"]: r for r in self.library.profile_records() if isinstance(r, dict) and r.get("id")}
@@ -676,7 +684,7 @@ class Workbench:
         receipts.update((r["name"], r) for r in runs)
         openrouter_models = self._openrouter_models()
         names = set(self.library.job_names()).union(n for n, r in receipts.items() if r.get("worker_summary"))
-        base_jobs = [view for view in (self.job_view(name, True, receipts, aggregate=True, price=prices.RECORDED) for name in sorted(names)) if view]
+        base_jobs = self.aggregate_views(names, receipts)
         base_views = {view["name"]: view for view in base_jobs}
         jobs = [_reprice_view(view, receipts.get(view["name"]), schedule, openrouter_models) for view in base_jobs]
         jobs.sort(key=lambda view: view["started_at"] or "", reverse=True)
@@ -736,11 +744,8 @@ class Workbench:
         runs = self.result_records()
         openrouter_models = self._openrouter_models()
         names = set(self.library.job_names()).union(n for n, r in runs.items() if r.get("worker_summary"))
-        base_views = [
-            view
-            for view in (self.job_view(name, True, runs, aggregate=True, price=prices.RECORDED) for name in sorted(names))
-            if view and view.get("suite") == suite_id and not view["running"]
-        ]
+        base_views = [view for view in self.aggregate_views(names, runs)
+                      if view.get("suite") == suite_id and not view["running"]]
         records = self.profile_records()
         by_id, by_job = _profile_lookup(records)
         auth_runs = {}

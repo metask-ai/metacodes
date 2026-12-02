@@ -9,7 +9,7 @@ Zig；嵌入的 QuickJS 只负责执行模型编写的 JavaScript，不直接执
 或 `--no-preview` 可覆盖已保存的开启设置。子 agent 继承该设置。
 关闭时工具菜单不包含 ExecuteCode，猜测名称直接调用也会在创建 VM 前被拒绝。
 SDK 使用 Python `Runtime(preview=True)`、Node.js `new Runtime({preview: true})`，
-或 AgentCore ABI revision 29 的 `RuntimeConfigV1.preview = 1`（这三者开启全部 preview 特性）。
+或 AgentCore ABI revision 30 的 `RuntimeConfigV1.preview` 置上 `METASK_AGENTCORE_PREVIEW_EXECUTE_CODE` 位（前两者开启全部 preview 特性，ABI 按位只开对应特性）。
 Zig 源码嵌入方设置 `RuntimeConfig.preview = .{ .execute_code = true }`。仅按名称选择工具
 不能开启 preview；Session 工具选择、权限、sandbox 和预算检查仍然有效。
 

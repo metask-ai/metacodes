@@ -1356,6 +1356,8 @@ class OrphanReceiptTest(unittest.TestCase):
         while time.monotonic() < deadline:
             receipt = data.read_json(self.path)
             if receipt.get('stop_pending') and not self.manager._is_reaping(self.name):
+                receipt = data.read_json(self.path)
+                self.assertTrue(receipt.get('stop_pending'))
                 self.assertEqual(receipt['status'], 'cancelling')
                 self.assertNotIn('finished_at', receipt)
                 return receipt
