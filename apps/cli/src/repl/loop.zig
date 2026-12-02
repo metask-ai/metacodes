@@ -5018,13 +5018,7 @@ fn printReport(app: *const app_mod.App, comptime write: fn (*std.Io.Writer, *con
 /// The official name of a permission mode (`acceptEdits`, …), with the
 /// historic aliases folded in.
 fn modeName(m: types_mod.PermissionMode) []const u8 {
-    return switch (@import("metacodes-internal").permission.mode.canonical(m)) {
-        .default, .prompt => "default",
-        .accept_edits => "acceptEdits",
-        .auto => "auto",
-        .dont_ask => "dontAsk",
-        .bypass_permissions, .bypass => "bypassPermissions",
-    };
+    return @import("../permission_names.zig").canonicalName(m);
 }
 
 /// `/help` as text (non-interactive sessions, and the source the dialog's

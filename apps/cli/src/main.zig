@@ -42,6 +42,7 @@ pub const kgd_runtime_exports = @import("metacodes-internal").kg.kgd.runtime; //
 pub const kg_autostart = @import("metacodes-runner").app.kg_autostart; // pub: the component test drives the host start against a squatted port
 const kgd_runtime = @import("metacodes-internal").kg.kgd.runtime;
 const build_options = @import("build_info");
+pub const kernel_runtime = @import("kernel_runtime.zig");
 
 pub const VERSION = @import("metacodes-internal").version.semver;
 
@@ -1337,11 +1338,6 @@ pub fn main(init: std.process.Init) !void {
     platform_term.initConsoleUtf8();
     defer platform_term.restoreConsoleCp();
 
-    // The release layout resolves rg beside the executable before PATH (#79);
-    // the library learns the layout here, before anything — `doctor`
-    // included — can resolve it.
-    @import("metacodes-internal").util.toolchain.setLayout(if (build_options.release_layout) .release else .development);
-
     // `metacodes --help` (or `-h`) answers before the rest of startup. The
     // state-dir option, subcommand dispatch and the full Config change nothing
     // about that answer but map code and data the help never uses, and the
@@ -1484,7 +1480,6 @@ pub fn main(init: std.process.Init) !void {
         @import("metacodes-internal").util.fs.mkdirParents(config.state_root) catch |err| {
             std.debug.print("warning: cannot create the state root {s} ({s}); sessions, credentials and memory will not persist\n", .{ config.state_root, @errorName(err) });
         };
-        @import("metacodes-internal").core.context_caps.configureStateRoot(config.state_root);
     }
 
     // `--resume <id>` binds the App to the stored session before it is built,
@@ -1722,6 +1717,14 @@ pub fn main(init: std.process.Init) !void {
     const interactive_tui = interactiveRepl(config);
     const quiet_stderr = interactive_tui and !config.verbose and platform_term.isatty(2);
     if (quiet_stderr) log.setStderrEnabled(false);
+    const preview_setting = @import("metacodes-internal").core.file_config.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
+    kernel_runtime.start(.{
+        .state_dir = config.state_root,
+        .release_layout = build_options.release_layout,
+        .verbose = config.verbose,
+        .quiet_stderr = quiet_stderr,
+        .preview_bits = kernel_runtime.previewBits(preview_setting.features()),
+    }) catch std.process.exit(2);
     if (quiet_stderr) warnLocalConfig(allocator, &local_config, .log);
     // The REPL shows its prompt while MCP servers connect and TinyKG comes
     // up, and joins both before its first request; every other frontend
@@ -3090,6 +3093,8 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     // `doctor` diagnoses a broken state root instead of refusing to start,
     // `install` creates one, and `update` must be able to repair either:
     // none of them needs this process's own.
+    const repairs_state_root = std.mem.eql(u8, cmd, "doctor") or std.mem.eql(u8, cmd, "install") or std.mem.eql(u8, cmd, "update");
+    if (repairs_state_root) kernel_runtime.start(.{ .release_layout = build_options.release_layout }) catch return 2;
     if (std.mem.eql(u8, cmd, "doctor")) return runDoctor(&args, allocator, init.io);
     if (std.mem.eql(u8, cmd, "install")) return runInstall(&args, allocator, init.io);
     // `update` repairs an install whose state root may be broken, like `doctor`.
@@ -3099,7 +3104,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
         return 2;
     }
     const state_dir = hostStateRoot() catch return 2;
-    if (state_dir.len > 0) @import("metacodes-internal").core.context_caps.configureStateRoot(state_dir);
+    kernel_runtime.start(.{ .state_dir = state_dir, .release_layout = build_options.release_layout }) catch return 2;
     if (std.mem.eql(u8, cmd, "kgd")) return runKgd(&args, allocator);
     if (std.mem.eql(u8, cmd, "kg")) return runKg(&args, allocator);
     if (std.mem.eql(u8, cmd, "sealed")) return @import("app/sealed_cli.zig").run(&args, allocator, init.io, state_dir);
@@ -5231,7 +5236,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 setParseError(config, allocator, "missing value for {s}", .{arg});
                 return;
             };
-            config.permission_mode = @import("metacodes-internal").permission.mode.parseStrict(m) orelse {
+            config.permission_mode = @import("permission_names.zig").parseStrict(m) orelse {
                 setParseError(config, allocator, "invalid permission mode '{s}'", .{m});
                 return;
             };
@@ -5877,7 +5882,7 @@ fn readFileAll(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
 }
 
 fn parsePermMode(s: []const u8) types.PermissionMode {
-    return @import("metacodes-internal").permission.mode.parse(s);
+    return @import("permission_names.zig").parse(s);
 }
 
 /// 累加一个 \x00 分隔的列表(--add-dir / --plugin-dir 可重复)。返回新分配的串,
@@ -6205,6 +6210,8 @@ test {
     _ = &@import("app/terminal_setup/setup.zig");
     _ = &@import("app/terminal_setup/cli.zig");
     _ = &@import("session_service.zig");
+    _ = &@import("kernel_runtime.zig");
+    _ = &@import("permission_names.zig");
     _ = &@import("repl/loop.zig");
     _ = &@import("repl/replay.zig");
     _ = &@import("repl/input.zig");
