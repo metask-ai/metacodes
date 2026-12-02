@@ -9,6 +9,7 @@ a pull request and a legacy merge queue group."""
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import os
 import re
@@ -1594,6 +1595,14 @@ def gate_step_selected(step: dict, leg: dict, os_name: str, **env: str) -> bool:
                      {"__builtins__": {}, "failure": lambda: False, "always": lambda: True}, {}))
 
 
+def runner_selected(expression: str, values: dict) -> str:
+    body = re.fullmatch(r"\$\{\{ (.*) \}\}", expression).group(1)
+    condition = re.sub(r"\b(?:needs\.[\w-]+\.outputs|matrix)\.\w+",
+                       lambda match: repr(values.get(match.group(), None)), body)
+    condition = re.sub(r"!(?!=)", " not ", condition)
+    return eval(condition.replace("&&", " and ").replace("||", " or "), {"__builtins__": {}}, {})
+
+
 class WorkflowTest(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = load_workflow()
@@ -1632,6 +1641,52 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("github.event_name == 'pull_request'", job["if"])
         self.assertIn('.result == "success"', job["steps"][0]["run"])
         self.assertIn("ci_evidence.py", job["steps"][2]["run"])
+
+    def test_a_macos_leg_reports_from_linux_only_when_it_would_just_check_out(self) -> None:
+        job = self.jobs["gates-macos"]
+        setup = {"Release fast path", "Change scope", CHECKOUT, "Install Python development dependencies"}
+        scopes = {
+            "docs": ci_scope.scope_outputs("docs", ci_scope.select("docs")),
+            "bench viewer": ci_scope.scope_outputs("bench", ci_scope.select("bench", [("M", "bench/viewer/app.js")])),
+            "bench runtime": ci_scope.scope_outputs("bench", ci_scope.select("bench", [("M", "bench/harbor/cli.py")])),
+            "full": ci_scope.scope_outputs("full", ci_scope.select("full")),
+            "failed": {},
+        }
+        linux = set()
+        for (name, outputs), fast in itertools.product(scopes.items(), ("", "true")):
+            values = {f"needs.scope.outputs.{key}": value for key, value in outputs.items()}
+            values["needs.release-fast-path.outputs.fast"] = fast
+            env = {key: outputs.get(key.lower(), "") for key in GATE_ENV}
+            env["FAST_PATH"] = fast
+            for row in job["strategy"]["matrix"]["include"]:
+                with self.subTest(scope=name, fast=fast, leg=row["leg"]):
+                    runner = runner_selected(job["runs-on"], {**values, **{f"matrix.{k}": v for k, v in row.items()}})
+                    if runner == "macos-latest":
+                        continue
+                    self.assertEqual(runner, "ubuntu-latest")
+                    linux.add((name, fast, row["leg"]))
+                    steps = {step.get("name") or step["uses"] for step in job["steps"]
+                             if gate_step_selected(step, row, "macOS", **env)}
+                    self.assertLessEqual(steps, setup)
+                    self.assertEqual(steps, {step.get("name") or step["uses"] for step in job["steps"]
+                                             if gate_step_selected(step, row, "Linux", **env)})
+        self.assertIn(("docs", "", "product"), linux)
+        self.assertIn(("docs", "", "release"), linux)
+        self.assertIn(("bench viewer", "", "release"), linux)
+        self.assertIn(("full", "true", "product"), linux)
+        self.assertNotIn(("bench viewer", "", "product"), linux)
+        self.assertFalse({key for key in linux if key[2] == "units-checks" or key[0] in ("full", "failed") and not key[1]})
+
+    def test_the_sdk_macos_row_reports_from_linux_only_when_it_runs_nothing(self) -> None:
+        job = self.jobs["sdk-bindings"]
+        for step in job["steps"]:
+            if step.get("name") != "Change scope":
+                self.assertIn("env.SDK != 'false'", step.get("if", ""), step.get("name") or step.get("uses"))
+        for row in job["strategy"]["matrix"]["include"]:
+            for sdk, expected in (("false", "ubuntu-latest"), ("true", row["runner"]), ("", row["runner"])):
+                with self.subTest(os=row["os"], sdk=sdk):
+                    values = {"needs.scope.outputs.sdk": sdk, **{f"matrix.{k}": v for k, v in row.items()}}
+                    self.assertEqual(runner_selected(job["runs-on"], values), expected)
 
     def test_every_leg_reads_its_scope(self) -> None:
         for job, var in LEG_JOBS:
