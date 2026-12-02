@@ -397,7 +397,7 @@ pub const lean_runtime_licenses = [_][]const u8{
     "share/licenses/libuv-LICENSE-extra",
 };
 
-pub const MAX_EXPECTED_FILES: usize = 24;
+pub const MAX_EXPECTED_FILES: usize = 25;
 
 /// The whitelist for a target, sorted by path. `changelog_name` is
 /// `share/doc/CHANGELOG-<version>.md`, formatted by the caller into memory it
@@ -421,6 +421,7 @@ pub fn expectedFiles(
     const fixed = [_][]const u8{
         if (is_windows) "bin/metacodes.exe" else "bin/metacodes",
         if (is_windows) "bin/metacodes-fs-helper.exe" else "bin/metacodes-fs-helper",
+        if (is_windows) "bin/metacodes-runner.exe" else "bin/metacodes-runner",
         if (is_windows) "bin/rg.exe" else "bin/rg",
         formal,
         formal_provenance,
@@ -471,6 +472,7 @@ const digest_g = "0" ** 64;
 const linux_files = [_]FileEntry{
     .{ .path = "bin/metacodes", .sha256 = digest_a },
     .{ .path = "bin/metacodes-fs-helper", .sha256 = digest_a },
+    .{ .path = "bin/metacodes-runner", .sha256 = digest_a },
     .{ .path = "bin/rg", .sha256 = digest_b },
     .{ .path = "libexec/metacodes/metacodes-formal-kernel", .sha256 = digest_e },
     .{ .path = "libexec/metacodes/metacodes-formal-kernel.build-receipt.json", .sha256 = digest_d },
@@ -631,6 +633,7 @@ test "a valid Windows manifest names the .exe files and their sidecars" {
         const renames = [_][2][]const u8{
             .{ "bin/metacodes", "bin/metacodes.exe" },
             .{ "bin/metacodes-fs-helper", "bin/metacodes-fs-helper.exe" },
+            .{ "bin/metacodes-runner", "bin/metacodes-runner.exe" },
             .{ "bin/rg", "bin/rg.exe" },
             .{ "libexec/metacodes/metacodes-formal-kernel", "libexec/metacodes/metacodes-formal-kernel.exe" },
             .{ "libexec/metacodes/metacodes-formal-kernel.build-receipt.json", "libexec/metacodes/metacodes-formal-kernel.exe.build-receipt.json" },

@@ -1310,6 +1310,7 @@ pub fn build(b: *std.Build) void {
         .root_module = runner_mod,
     });
     const install_runner = b.addInstallArtifact(runner_exe, .{});
+    b.getInstallStep().dependOn(&install_runner.step);
     const runner_step = b.step("runner", "Build and install the headless runner, bin/metacodes-runner");
     runner_step.dependOn(&install_runner.step);
 

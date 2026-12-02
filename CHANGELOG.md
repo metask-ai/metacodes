@@ -70,6 +70,12 @@ status, compatibility boundaries, and entry points are defined by
   are refused with exit code 2. The contract tests run every fixed headless
   scenario through both executables against the same snapshots
   ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md)).
+- **Release units ship `bin/metacodes-runner`, and Bench can run it.** `zig
+  build` and every release unit now carry the runner beside the CLI
+  (release/LAYOUT.md); `release:verify` checks that both executables report
+  the same `--version --json`. The Harbor agent takes
+  `--ak executable=metacodes-runner` (or `METACODES_HARBOR_EXECUTABLE`) to run
+  trials on it; the default stays `metacodes`.
 
 ### Changed
 

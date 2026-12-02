@@ -24,7 +24,15 @@ update offer, the theme and splash, `--web`, `serve` and the interactive
 session. `metacodes -p …` and `metacodes-runner -p …` therefore run the same
 code.
 
-`zig build runner` builds it and installs it as `bin/metacodes-runner`.
+`zig build` installs it as `bin/metacodes-runner` beside `bin/metacodes`
+(`zig build runner` builds only the runner), and every release unit ships it
+([release/LAYOUT.md](../release/LAYOUT.md)); `release:verify` checks that its
+`--version --json` is byte-identical to the CLI's.
+
+Bench selects it per job: `--ak executable=metacodes-runner` on the Harbor
+agent, or `METACODES_HARBOR_EXECUTABLE=metacodes-runner`; the default is
+still `metacodes`. The adapter smoke takes the same choice,
+`python3 -m bench.harbor.smoke --bundle <prefix> --executable metacodes-runner`.
 
 ## Command line
 

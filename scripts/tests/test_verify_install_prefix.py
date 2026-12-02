@@ -16,12 +16,12 @@ KERNELS_ABSENT = [
 
 
 DEFAULT_FILES = (
-    "bin/metacodes", "bin/metacodes-fs-helper", "bin/rg", "share/licenses/ripgrep-LICENSE-MIT",
+    "bin/metacodes", "bin/metacodes-fs-helper", "bin/metacodes-runner", "bin/rg", "share/licenses/ripgrep-LICENSE-MIT",
     "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.provenance.json",
 )
 
 RELEASE_FILES = (
-    "bin/metacodes", "bin/metacodes-fs-helper", "bin/rg", "share/licenses/ripgrep-LICENSE-MIT", "share/licenses/metacodes-LICENSE",
+    "bin/metacodes", "bin/metacodes-fs-helper", "bin/metacodes-runner", "bin/rg", "share/licenses/ripgrep-LICENSE-MIT", "share/licenses/metacodes-LICENSE",
     "share/licenses/tinykg-LICENSE", "share/licenses/THIRD_PARTY_NOTICES.md", "share/doc/README.md",
     "share/licenses/lean4-LICENSE", "share/licenses/gmp-COPYING.LESSERv3", "share/licenses/gmp-COPYINGv3",
     "share/licenses/gmp-COPYINGv2", "share/licenses/libuv-LICENSE", "share/licenses/libuv-LICENSE-extra",
@@ -73,19 +73,19 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertEqual(check(root), ["missing: bin/metacodes-fs-helper"])
 
     def test_prefix_without_vendored_ripgrep_is_accepted_only_when_asked(self):
-        root = self._make(("bin/metacodes", "bin/metacodes-fs-helper", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.provenance.json"))
+        root = self._make(("bin/metacodes", "bin/metacodes-fs-helper", "bin/metacodes-runner", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.provenance.json"))
         self.assertIn("missing: bin/rg", check(root))
         self.assertIn("missing: share/licenses/ripgrep-LICENSE-MIT", check(root))
         self.assertEqual(check(root, ripgrep=False), [])
 
     def test_extra_and_missing_are_named(self):
-        root = self._make(("bin/metacodes", "bin/metacodes-fs-helper", "bin/rg", "share/licenses/ripgrep-LICENSE-MIT", "vendor/tinykg/tinykg", "extra.txt"))
+        root = self._make(("bin/metacodes", "bin/metacodes-fs-helper", "bin/metacodes-runner", "bin/rg", "share/licenses/ripgrep-LICENSE-MIT", "vendor/tinykg/tinykg", "extra.txt"))
         findings = check(root)
         self.assertIn("missing: vendor/tinykg/tinykg.provenance.json", findings)
         self.assertIn("unexpected: extra.txt", findings)
 
     def test_windows_names(self):
-        root = self._make(("bin/metacodes.exe", "bin/metacodes-fs-helper.exe", "bin/rg.exe", "share/licenses/ripgrep-LICENSE-MIT", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
+        root = self._make(("bin/metacodes.exe", "bin/metacodes-fs-helper.exe", "bin/metacodes-runner.exe", "bin/rg.exe", "share/licenses/ripgrep-LICENSE-MIT", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
         self.assertEqual(check(root), [])
         (root / "bin/metacodes-fs-helper.exe").unlink()
         self.assertEqual(check(root), ["missing: bin/metacodes-fs-helper.exe"])
@@ -156,6 +156,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         renames = {
             "bin/metacodes": "bin/metacodes.exe", "bin/rg": "bin/rg.exe", "vendor/tinykg/tinykg": "vendor/tinykg/tinykg.exe",
             "bin/metacodes-fs-helper": "bin/metacodes-fs-helper.exe",
+            "bin/metacodes-runner": "bin/metacodes-runner.exe",
             "vendor/tinykg/tinykgd": "vendor/tinykg/tinykgd.exe",
         }
         files = []
