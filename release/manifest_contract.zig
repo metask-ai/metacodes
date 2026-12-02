@@ -151,6 +151,7 @@ pub const Error = error{
     FilesNotSorted,
     PrimaryExecutableInvalid,
     RipgrepComponentInvalid,
+    BusyboxComponentInvalid,
     TinykgComponentInvalid,
     TinykgdComponentInvalid,
     KernelComponentInvalid,
@@ -251,11 +252,13 @@ pub fn validateComponents(components: []const Component, files: []const FileEntr
     const is_windows = std.mem.eql(u8, os, "windows");
     const metacodes_path: []const u8 = if (is_windows) "bin/metacodes.exe" else "bin/metacodes";
     const ripgrep_path: []const u8 = if (is_windows) "bin/rg.exe" else "bin/rg";
+    const busybox_path: []const u8 = if (is_windows) "bin/busybox.exe" else "bin/busybox";
     const tinykg_path: []const u8 = if (is_windows) "vendor/tinykg/tinykg.exe" else "vendor/tinykg/tinykg";
     const tinykgd_path: []const u8 = if (is_windows) "vendor/tinykg/tinykgd.exe" else "vendor/tinykg/tinykgd";
 
     var primary_count: usize = 0;
     var ripgrep_count: usize = 0;
+    var busybox_count: usize = 0;
     var tinykg_count: usize = 0;
     var tinykgd_count: usize = 0;
     var kernel_counts = [_]usize{0} ** kernels.len;
@@ -274,6 +277,12 @@ pub fn validateComponents(components: []const Component, files: []const FileEntr
             if (component.revision == null or component.upstream == null or component.license == null) return error.RipgrepComponentInvalid;
             const license_path = component.license_path orelse return error.RipgrepComponentInvalid;
             if (fileSha256(files, license_path) == null) return error.RipgrepComponentInvalid;
+        } else if (runtime_asset and std.mem.eql(u8, component.name, "busybox")) {
+            busybox_count += 1;
+            if (!std.mem.eql(u8, component.path, busybox_path)) return error.BusyboxComponentInvalid;
+            if (component.revision == null or component.upstream == null or component.license == null) return error.BusyboxComponentInvalid;
+            const license_path = component.license_path orelse return error.BusyboxComponentInvalid;
+            if (fileSha256(files, license_path) == null) return error.BusyboxComponentInvalid;
         } else if (runtime_asset and std.mem.eql(u8, component.name, "tinykg")) {
             tinykg_count += 1;
             if (!std.mem.eql(u8, component.path, tinykg_path)) return error.TinykgComponentInvalid;
@@ -302,6 +311,7 @@ pub fn validateComponents(components: []const Component, files: []const FileEntr
     }
     if (primary_count != 1) return error.PrimaryExecutableInvalid;
     if (ripgrep_count != 1) return error.RipgrepComponentInvalid;
+    if (busybox_count != @intFromBool(shipsBusybox(os))) return error.BusyboxComponentInvalid;
     if (tinykg_count != 1) return error.TinykgComponentInvalid;
     if (tinykgd_count != 1) return error.TinykgdComponentInvalid;
     for (kernel_counts) |count| if (count != 1) return error.KernelComponentInvalid;
@@ -397,7 +407,11 @@ pub const lean_runtime_licenses = [_][]const u8{
     "share/licenses/libuv-LICENSE-extra",
 };
 
-pub const MAX_EXPECTED_FILES: usize = 24;
+pub const MAX_EXPECTED_FILES: usize = 26;
+
+pub fn shipsBusybox(os: []const u8) bool {
+    return std.mem.eql(u8, os, "linux") or std.mem.eql(u8, os, "windows");
+}
 
 /// The whitelist for a target, sorted by path. `changelog_name` is
 /// `share/doc/CHANGELOG-<version>.md`, formatted by the caller into memory it
@@ -447,6 +461,11 @@ pub fn expectedFiles(
         buffer[count] = path;
         count += 1;
     }
+    if (shipsBusybox(os)) {
+        buffer[count] = if (is_windows) "bin/busybox.exe" else "bin/busybox";
+        buffer[count + 1] = "share/licenses/busybox-LICENSE";
+        count += 2;
+    }
     std.mem.sort([]const u8, buffer[0..count], {}, lessThanPath);
     return buffer[0..count];
 }
@@ -468,7 +487,10 @@ const digest_e = "e" ** 64;
 const digest_f = "f" ** 64;
 const digest_g = "0" ** 64;
 
+const digest_h = "1" ** 64;
+
 const linux_files = [_]FileEntry{
+    .{ .path = "bin/busybox", .sha256 = digest_h },
     .{ .path = "bin/metacodes", .sha256 = digest_a },
     .{ .path = "bin/metacodes-fs-helper", .sha256 = digest_a },
     .{ .path = "bin/rg", .sha256 = digest_b },
@@ -480,6 +502,7 @@ const linux_files = [_]FileEntry{
     .{ .path = "share/doc/CHANGELOG-0.1.0.md", .sha256 = digest_d },
     .{ .path = "share/doc/README.md", .sha256 = digest_d },
     .{ .path = "share/licenses/THIRD_PARTY_NOTICES.md", .sha256 = digest_d },
+    .{ .path = "share/licenses/busybox-LICENSE", .sha256 = digest_d },
     .{ .path = "share/licenses/gmp-COPYING.LESSERv3", .sha256 = digest_d },
     .{ .path = "share/licenses/gmp-COPYINGv2", .sha256 = digest_d },
     .{ .path = "share/licenses/gmp-COPYINGv3", .sha256 = digest_d },
@@ -497,7 +520,7 @@ const linux_files = [_]FileEntry{
 
 const kernel_license = "MIT AND Apache-2.0 AND (LGPL-3.0-or-later OR GPL-2.0-or-later)";
 
-fn linuxComponents(version: []const u8) [6]Component {
+fn linuxComponents(version: []const u8) [7]Component {
     return .{
         .{ .role = "primary_executable", .name = "metacodes", .path = "bin/metacodes", .sha256 = digest_a, .version = version },
         .{
@@ -560,6 +583,18 @@ fn linuxComponents(version: []const u8) [6]Component {
             .license_path = "share/licenses/THIRD_PARTY_NOTICES.md",
             .provenance_path = "libexec/metacodes/metacodes-project-kernel.provenance.json",
             .purpose = "Lean project-rule gate",
+        },
+        .{
+            .role = "runtime_asset",
+            .name = "busybox",
+            .path = "bin/busybox",
+            .sha256 = digest_h,
+            .version = "1.37.0",
+            .revision = "1:1.37.0-6+b9",
+            .upstream = "https://salsa.debian.org/installer-team/busybox",
+            .license = "GPL-2.0-only",
+            .license_path = "share/licenses/busybox-LICENSE",
+            .purpose = "fallback shell for the Bash tool",
         },
     };
 }
@@ -632,6 +667,7 @@ test "a valid Windows manifest names the .exe files and their sidecars" {
             .{ "bin/metacodes", "bin/metacodes.exe" },
             .{ "bin/metacodes-fs-helper", "bin/metacodes-fs-helper.exe" },
             .{ "bin/rg", "bin/rg.exe" },
+            .{ "bin/busybox", "bin/busybox.exe" },
             .{ "libexec/metacodes/metacodes-formal-kernel", "libexec/metacodes/metacodes-formal-kernel.exe" },
             .{ "libexec/metacodes/metacodes-formal-kernel.build-receipt.json", "libexec/metacodes/metacodes-formal-kernel.exe.build-receipt.json" },
             .{ "libexec/metacodes/metacodes-formal-kernel.provenance.json", "libexec/metacodes/metacodes-formal-kernel.exe.provenance.json" },
@@ -658,6 +694,7 @@ test "a valid Windows manifest names the .exe files and their sidecars" {
     components[4].provenance_path = "libexec/metacodes/metacodes-formal-kernel.exe.provenance.json";
     components[5].path = "libexec/metacodes/metacodes-project-kernel.exe";
     components[5].provenance_path = "libexec/metacodes/metacodes-project-kernel.exe.provenance.json";
+    components[6].path = "bin/busybox.exe";
     var manifest = validManifest(&components, &files);
     manifest.target = .{ .id = "x86_64-windows-gnu", .architecture = "x86_64", .os = "windows", .abi = "gnu", .zig_target = "x86_64-windows-gnu" };
     var expected = expectedStable();
@@ -796,21 +833,21 @@ test "file rules each have their own error" {
     try validateFiles(&linux_files, paths);
 
     var files = linux_files;
-    files[0].sha256 = "ABCD";
+    files[1].sha256 = "ABCD";
     try testing.expectError(error.InvalidDigest, validateFiles(&files, paths));
 
     files = linux_files;
-    files[1].path = "bin/metacodes";
+    files[2].path = "bin/metacodes";
     try testing.expectError(error.DuplicateFile, validateFiles(&files, paths));
 
     files = linux_files;
-    const swapped = files[0];
-    files[0] = files[1];
-    files[1] = swapped;
+    const swapped = files[1];
+    files[1] = files[2];
+    files[2] = swapped;
     try testing.expectError(error.FilesNotSorted, validateFiles(&files, paths));
 
     files = linux_files;
-    files[8].path = "share/doc/EXTRA.md";
+    files[9].path = "share/doc/EXTRA.md";
     try testing.expectError(error.UnexpectedFile, validateFiles(&files, paths));
 
     // Every v2 runtime asset is required: dropping the daemon is not a release.
@@ -894,13 +931,24 @@ test "component rules each have their own error" {
     try testing.expectError(error.KernelComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
 
     components = base;
+    components[6].path = "bin/rg";
+    components[6].sha256 = digest_b;
+    try testing.expectError(error.BusyboxComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
+    components = base;
+    components[6].license_path = "share/licenses/absent";
+    try testing.expectError(error.BusyboxComponentInvalid, validateComponents(&components, &linux_files, "linux", "0.1.0"));
+    try testing.expectError(error.BusyboxComponentInvalid, validateComponents(base[0..6], &linux_files, "linux", "0.1.0"));
+    try testing.expectError(error.BusyboxComponentInvalid, validateComponents(&base, &linux_files, "macos", "0.1.0"));
+    try validateComponents(base[0..6], &linux_files, "macos", "0.1.0");
+
+    components = base;
     components[1].name = "fd";
     try testing.expectError(error.UnknownComponent, validateComponents(&components, &linux_files, "linux", "0.1.0"));
 
-    try testing.expectError(error.RipgrepComponentInvalid, validateComponents(&.{ base[0], base[2], base[3], base[4], base[5] }, &linux_files, "linux", "0.1.0"));
-    try testing.expectError(error.TinykgComponentInvalid, validateComponents(&.{ base[0], base[1], base[3], base[4], base[5] }, &linux_files, "linux", "0.1.0"));
-    try testing.expectError(error.TinykgdComponentInvalid, validateComponents(&.{ base[0], base[1], base[2], base[4], base[5] }, &linux_files, "linux", "0.1.0"));
-    try testing.expectError(error.KernelComponentInvalid, validateComponents(&.{ base[0], base[1], base[2], base[3], base[4] }, &linux_files, "linux", "0.1.0"));
+    try testing.expectError(error.RipgrepComponentInvalid, validateComponents(&.{ base[0], base[2], base[3], base[4], base[5], base[6] }, &linux_files, "linux", "0.1.0"));
+    try testing.expectError(error.TinykgComponentInvalid, validateComponents(&.{ base[0], base[1], base[3], base[4], base[5], base[6] }, &linux_files, "linux", "0.1.0"));
+    try testing.expectError(error.TinykgdComponentInvalid, validateComponents(&.{ base[0], base[1], base[2], base[4], base[5], base[6] }, &linux_files, "linux", "0.1.0"));
+    try testing.expectError(error.KernelComponentInvalid, validateComponents(&.{ base[0], base[1], base[2], base[3], base[4], base[6] }, &linux_files, "linux", "0.1.0"));
     try testing.expectError(error.PrimaryExecutableInvalid, validateComponents(base[1..], &linux_files, "linux", "0.1.0"));
 }
 
@@ -951,14 +999,21 @@ test "the expected file list is sorted and target-specific" {
     const linux = expectedFiles("linux", "share/doc/CHANGELOG-0.1.0.md", true, &buffer, &storage);
     try testing.expectEqual(MAX_EXPECTED_FILES, linux.len);
     for (linux[1..], 0..) |path, index| try testing.expect(std.mem.order(u8, linux[index], path) == .lt);
-    try testing.expectEqualStrings("bin/metacodes", linux[0]);
+    try testing.expectEqualStrings("bin/busybox", linux[0]);
+    try testing.expectEqualStrings("bin/metacodes", linux[1]);
     for (linux, linux_files) |path, file| try testing.expectEqualStrings(file.path, path);
     var windows_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var windows_storage: PathStorage = undefined;
     const windows = expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, &windows_buffer, &windows_storage);
-    try testing.expectEqualStrings("bin/metacodes-fs-helper.exe", windows[0]);
-    try testing.expectEqualStrings("bin/metacodes.exe", windows[1]);
-    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe", windows[3]);
-    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe.build-receipt.json", windows[4]);
+    try testing.expectEqualStrings("bin/busybox.exe", windows[0]);
+    try testing.expectEqualStrings("bin/metacodes-fs-helper.exe", windows[1]);
+    try testing.expectEqualStrings("bin/metacodes.exe", windows[2]);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe", windows[4]);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe.build-receipt.json", windows[5]);
     try testing.expectEqualStrings("vendor/tinykg/tinykgd.exe", windows[windows.len - 2]);
+    var macos_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
+    var macos_storage: PathStorage = undefined;
+    const macos = expectedFiles("macos", "share/doc/CHANGELOG-0.1.0.md", true, &macos_buffer, &macos_storage);
+    try testing.expectEqual(MAX_EXPECTED_FILES - 2, macos.len);
+    for (macos) |path| try testing.expect(std.mem.indexOf(u8, path, "busybox") == null);
 }

@@ -315,8 +315,12 @@ then `C:\Program Files\Git\bin\bash.exe` (or the `Program Files (x86)`
 one), then the `bin\bash.exe` of the Git install whose `git.exe` is on
 `PATH`. Each command runs with Git's `/mingw64/bin` and `/usr/bin` first on
 `PATH`, and read-only commands such as `rg -n foo src` run without a
-prompt, as on macOS and Linux. Without Git Bash they run through PowerShell
-7, Windows PowerShell or cmd. In PowerShell, read-only searches such as
+prompt, as on macOS and Linux. Without Git Bash they run through the
+BusyBox `sh` that ships beside `metacodes.exe` (`bin\busybox.exe`), whose
+built-in `grep`, `sed`, `find` and other tools take precedence over
+Windows programs of the same name; its read-only commands run without a
+prompt as in Git Bash. Without either, they run through PowerShell 7,
+Windows PowerShell or cmd. In PowerShell, read-only searches such as
 `Get-ChildItem -Recurse -Filter *.zig src | Select-String -SimpleMatch -Pattern x`,
 `Get-Content`, `rg` and read-only `git` subcommands run without a prompt;
 scripts, variables, redirection to a file and every other cmdlet ask. In cmd
@@ -324,6 +328,10 @@ every command asks. Pinned check commands
 (`--host-check`, Teamwork checks) run in the same shell as Bash, because the
 model reruns a failed check there. Hooks and skill `!` lines keep PowerShell
 or cmd either way. metacodes picks the shells once per process.
+
+On Linux the same shipped BusyBox (`bin/busybox`) runs Bash, hooks and
+checks when the host has no `/bin/sh`, as in distroless images. macOS always
+has `/bin/sh` and the macOS units ship no BusyBox.
 
 When capturing Git Bash output through pipes, metacodes uses a Windows Job
 Object so cancellation can stop both the shell and its command. A host that

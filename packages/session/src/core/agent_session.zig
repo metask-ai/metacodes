@@ -260,7 +260,7 @@ test "an explicit builtin_tools list selects Glob and Grep on every shell when r
     const toolchain = @import("metacodes-base").util.toolchain;
     defer shell.test_bash_tool_override = null;
     defer toolchain.test_ripgrep_override = null;
-    for ([_]shell.ShellType{ .sh, .bash, .powershell, .cmd }) |kind| {
+    for ([_]shell.ShellType{ .sh, .bash, .busybox, .powershell, .cmd }) |kind| {
         shell.test_bash_tool_override = .{ .kind = kind, .path = "shell" };
         toolchain.test_ripgrep_override = true;
         const runtime = try AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{ "Read", "Glob", "Grep" } });

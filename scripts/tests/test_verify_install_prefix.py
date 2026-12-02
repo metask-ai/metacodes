@@ -78,6 +78,25 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertIn("missing: share/licenses/ripgrep-LICENSE-MIT", check(root))
         self.assertEqual(check(root, ripgrep=False), [])
 
+    def test_a_linux_unit_ships_busybox_and_a_macos_unit_does_not(self):
+        root = self._make(DEFAULT_FILES)
+        (root / "bin/metacodes").write_bytes(b"\x7fELF\x02\x01\x01")
+        self.assertEqual(check(root), ["missing: bin/busybox", "missing: share/licenses/busybox-LICENSE"])
+        self._make_in(root, ("bin/busybox", "share/licenses/busybox-LICENSE"))
+        self.assertEqual(check(root), [])
+        (root / "bin/metacodes").write_bytes(b"\xcf\xfa\xed\xfe")
+        self.assertEqual(check(root), ["unexpected: bin/busybox", "unexpected: share/licenses/busybox-LICENSE"])
+
+    def test_a_windows_unit_ships_busybox_exe(self):
+        root = self._make(("bin/metacodes.exe", "bin/metacodes-fs-helper.exe", "bin/rg.exe", "share/licenses/ripgrep-LICENSE-MIT", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
+        self.assertEqual(check(root), ["missing: bin/busybox.exe", "missing: share/licenses/busybox-LICENSE"])
+
+    def _make_in(self, root, names):
+        for name in names:
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+
     def test_extra_and_missing_are_named(self):
         root = self._make(("bin/metacodes", "bin/metacodes-fs-helper", "bin/rg", "share/licenses/ripgrep-LICENSE-MIT", "vendor/tinykg/tinykg", "extra.txt"))
         findings = check(root)
@@ -85,7 +104,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertIn("unexpected: extra.txt", findings)
 
     def test_windows_names(self):
-        root = self._make(("bin/metacodes.exe", "bin/metacodes-fs-helper.exe", "bin/rg.exe", "share/licenses/ripgrep-LICENSE-MIT", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
+        root = self._make(("bin/metacodes.exe", "bin/metacodes-fs-helper.exe", "bin/rg.exe", "share/licenses/ripgrep-LICENSE-MIT", "bin/busybox.exe", "share/licenses/busybox-LICENSE", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
         self.assertEqual(check(root), [])
         (root / "bin/metacodes-fs-helper.exe").unlink()
         self.assertEqual(check(root), ["missing: bin/metacodes-fs-helper.exe"])
@@ -164,7 +183,7 @@ class VerifyInstallPrefixTest(unittest.TestCase):
             for stem in ("metacodes-formal-kernel", "metacodes-project-kernel"):
                 name = name.replace(f"libexec/metacodes/{stem}", f"libexec/metacodes/{stem}.exe")
             files.append(name)
-        root = self._make(files)
+        root = self._make(files + ["bin/busybox.exe", "share/licenses/busybox-LICENSE"])
         self.assertEqual(check(root, release=True), [])
 
     def _kernel_report(self, root, **kernel):

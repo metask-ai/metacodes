@@ -32,6 +32,7 @@ from pathlib import Path
 
 ALLOWED_ENTRIES = frozenset(("bin", "bin/metacodes", "bin/metacodes.exe", "bin/metacodes-fs-helper", "bin/metacodes-fs-helper.exe", "vendor", "vendor/tinykg", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
 RIPGREP_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/ripgrep-LICENSE-MIT", "bin/rg", "bin/rg.exe"))
+BUSYBOX_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/busybox-LICENSE", "bin/busybox", "bin/busybox.exe"))
 # release:stage adds the unit's own licence, TinyKG's, the notices, the docs,
 # the TinyKG daemon, both Lean kernels with their sidecars and the licences of
 # the Lean runtime they link, and, after release:manifest, manifest.json
@@ -80,6 +81,16 @@ DOCTOR_ENV_OVERRIDES = (
 )
 
 
+def ships_busybox(prefix: Path, actual: set[str]) -> bool:
+    if "bin/metacodes.exe" in actual:
+        return True
+    try:
+        with (prefix / "bin" / "metacodes").open("rb") as handle:
+            return handle.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
 def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str]:
     actual = set()
     if prefix.exists():
@@ -88,6 +99,9 @@ def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str
     expected = set(ALLOWED_ENTRIES)
     if ripgrep:
         expected.update(RIPGREP_ENTRIES)
+    busybox = ships_busybox(prefix, actual)
+    if busybox:
+        expected.update(BUSYBOX_ENTRIES)
     if release:
         expected.update(RELEASE_ENTRIES)
         changelogs = sorted(p for p in actual if p.startswith(RELEASE_CHANGELOG_PREFIX) and p.endswith(".md"))
@@ -105,6 +119,8 @@ def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str
             expected.remove("bin/rg")
         else:
             expected.remove("bin/rg.exe")
+    if busybox:
+        expected.remove("bin/busybox" if "bin/metacodes.exe" in actual else "bin/busybox.exe")
     windows = any(p.endswith(".exe") for p in actual if p.startswith("vendor/tinykg/"))
     if windows:
         expected.remove("vendor/tinykg/tinykg")

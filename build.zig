@@ -487,6 +487,34 @@ fn ripgrepBundleInfo(b: *std.Build, target: std.Target) RipgrepBundleInfo {
     return .{ .version = parsed.upstream_release, .revision = parsed.upstream_revision, .sha256 = sha256, .path = path };
 }
 
+const BusyboxBundleInfo = struct {
+    sha256: ?[]const u8,
+    path: ?[]const u8,
+};
+
+fn busyboxBundleInfo(b: *std.Build, target: std.Target) BusyboxBundleInfo {
+    const Manifest = struct {
+        artifacts: []const struct { sha256: []const u8, path: []const u8, targets: []const []const u8 },
+    };
+    const parsed = parseJsonFile(b, Manifest, "vendor/busybox/manifest.json");
+    const family = b.fmt("{s}-{s}", .{ @tagName(target.cpu.arch), @tagName(target.os.tag) });
+    for (parsed.artifacts) |artifact| {
+        for (artifact.targets) |candidate| {
+            if (std.mem.eql(u8, candidate, family)) return .{ .sha256 = artifact.sha256, .path = artifact.path };
+        }
+    }
+    return .{ .sha256 = null, .path = null };
+}
+
+fn wirePinnedBusyboxTestInput(b: *std.Build, run: *std.Build.Step.Run, busybox: BusyboxBundleInfo) void {
+    const path = busybox.path orelse {
+        run.setEnvironmentVariable("METACODES_TEST_PINNED_BUSYBOX", "unavailable");
+        return;
+    };
+    run.setEnvironmentVariable("METACODES_TEST_PINNED_BUSYBOX", b.pathFromRoot(b.fmt("vendor/busybox/{s}", .{path})));
+    run.setEnvironmentVariable("METACODES_TEST_PINNED_BUSYBOX_SHA256", busybox.sha256.?);
+}
+
 const TinyKgContractInfo = struct { version: []const u8, source_commit: []const u8 };
 
 fn tinyKgContractInfo(b: *std.Build) TinyKgContractInfo {
@@ -1118,6 +1146,7 @@ const AggregateSuiteInputs = struct {
     tinykgd: ?StagedTinyKgd,
     lean_kernels: StagedLeanKernels,
     ripgrep: RipgrepBundleInfo,
+    busybox: BusyboxBundleInfo,
 };
 
 fn wireAggregateSuiteInputs(b: *std.Build, run: *std.Build.Step.Run, inputs: AggregateSuiteInputs) void {
@@ -1127,6 +1156,7 @@ fn wireAggregateSuiteInputs(b: *std.Build, run: *std.Build.Step.Run, inputs: Agg
     wireTinyKgdTestInput(run, inputs.tinykgd);
     wireLeanKernelTestInputs(run, inputs.lean_kernels);
     wirePinnedRipgrepTestInput(b, run, inputs.ripgrep);
+    wirePinnedBusyboxTestInput(b, run, inputs.busybox);
 }
 
 /// Runs an aggregate suite as `shards` processes; the returned step is the
@@ -1467,7 +1497,7 @@ pub fn build(b: *std.Build) void {
     const ripgrep_bundle = ripgrepBundleInfo(b, target.result);
     const release_stage_step = b.step(
         "release:stage",
-        "Install the release layout (bin/metacodes, bin/rg, libexec/metacodes kernels, vendor/tinykg CLI + daemon, share/licenses); requires -Drelease-layout=true, a Lean toolchain and pinned kernel digests, and fails closed for a target without vendored runtime assets",
+        "Install the release layout (bin/metacodes, bin/rg, bin/busybox on Linux and Windows, libexec/metacodes kernels, vendor/tinykg CLI + daemon, share/licenses); requires -Drelease-layout=true, a Lean toolchain and pinned kernel digests, and fails closed for a target without vendored runtime assets",
     );
     // Shared file-copy steps: the docs gate exercises exactly the release's
     // documents, without depending on install, executables or Lean kernels.
@@ -1537,6 +1567,30 @@ pub fn build(b: *std.Build) void {
         );
         release_stage_step.dependOn(&b.addFail(b.fmt(
             "no vendored ripgrep for {s}; this target is outside the release matrix until #86",
+            .{target_family},
+        )).step);
+    }
+
+    const busybox_bundle = busyboxBundleInfo(b, target.result);
+    if (busybox_bundle.sha256 != null) {
+        const stage_busybox = b.addSystemCommand(&.{
+            if (@import("builtin").os.tag == .windows) "python" else "python3",
+            "scripts/stage_busybox_binary.py",
+            @tagName(target.result.cpu.arch),
+            @tagName(target.result.os.tag),
+            b.getInstallPath(.bin, ""),
+        });
+        stage_busybox.setCwd(b.path("."));
+        const install_busybox_license = b.addInstallFileWithDir(
+            b.path("vendor/busybox/LICENSE"),
+            .{ .custom = "share/licenses" },
+            "busybox-LICENSE",
+        );
+        b.getInstallStep().dependOn(&stage_busybox.step);
+        b.getInstallStep().dependOn(&install_busybox_license.step);
+    } else if (target.result.os.tag == .linux or target.result.os.tag == .windows) {
+        release_stage_step.dependOn(&b.addFail(b.fmt(
+            "no vendored busybox for {s}; a Linux or Windows release ships one",
             .{target_family},
         )).step);
     }
@@ -2650,6 +2704,7 @@ pub fn build(b: *std.Build) void {
         .tinykgd = staged_tinykgd,
         .lean_kernels = staged_lean_kernels,
         .ripgrep = ripgrep_bundle,
+        .busybox = busybox_bundle,
     };
     const run_integration_reporter = addAggregateSuiteRun(b, integration_suite_test, "tests/", integration_test_shards, core_shard_reporter, aggregate_suite_inputs);
     spike_step.dependOn(run_integration_reporter);

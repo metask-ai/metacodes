@@ -34,8 +34,8 @@ to apply these built-in offer gates, including platform registration.
 ToolSearch additionally applies the request, policy and provider capability
 filters; name resolution keeps teams and TinyKG names available.
 
-On Windows, when the Bash tool runs PowerShell or cmd because Git Bash is not
-installed, the CLI and the Zig `AgentRuntime`'s default `coding` and
+On Windows, when the Bash tool runs PowerShell or cmd because neither Git
+Bash nor the BusyBox shipped beside the executable is available, the CLI and the Zig `AgentRuntime`'s default `coding` and
 `offline-coding` profiles add `Grep` and `Glob`, provided ripgrep resolves.
 They run the bundled ripgrep, are read tools like Read (no approval inside the
 workspace), return `No matches found` for an empty search and report a ripgrep

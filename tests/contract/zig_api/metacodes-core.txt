@@ -9731,6 +9731,7 @@ metacodes-core.tools.descriptions.describeCodeMap: fn describeCodeMap(allocator:
 metacodes-core.tools.descriptions.BashHost: enum
 metacodes-core.tools.descriptions.BashHost.posix_sh
 metacodes-core.tools.descriptions.BashHost.git_bash
+metacodes-core.tools.descriptions.BashHost.busybox
 metacodes-core.tools.descriptions.BashHost.windows_shell
 metacodes-core.tools.descriptions.describeBash: fn describeBash(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8
 metacodes-core.tools.descriptions.describeBashFor: fn describeBashFor(allocator: std.mem.Allocator, ctx: *const PromptContext, host: BashHost) anyerror![]u8
@@ -13273,6 +13274,9 @@ metacodes-core.util_toolchain.setLayout: fn setLayout(layout: Layout) void
 metacodes-core.util_toolchain.currentLayout: fn currentLayout() Layout
 metacodes-core.util_toolchain.test_ripgrep_override: var if (builtin.is_test) ?bool else void = if (builtin.is_test) null else {}
 metacodes-core.util_toolchain.test_ripgrep_path_override: var if (builtin.is_test) ?[:0]const u8 else void = if (builtin.is_test) null else {}
+metacodes-core.util_toolchain.test_busybox_path_override: var if (builtin.is_test) ?[:0]const u8 else void = if (builtin.is_test) null else {}
+metacodes-core.util_toolchain.busyboxPath: fn busyboxPath() ?[:0]const u8
+metacodes-core.util_toolchain.busyboxBeside: fn busyboxBeside(exe_path: []const u8, buf: []u8) ?[:0]const u8
 metacodes-core.util_toolchain.RipgrepSource: enum
 metacodes-core.util_toolchain.RipgrepSource.env
 metacodes-core.util_toolchain.RipgrepSource.path

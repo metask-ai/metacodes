@@ -12,6 +12,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **The Bash tool has a shell on Windows without Git Bash and on Linux
+  without `/bin/sh`.** Linux and Windows release units ship a pinned BusyBox
+  as `bin/busybox[.exe]` (Debian `busybox-static` 1.37.0 for Linux,
+  busybox-w32 FRP-6354 for Windows; GPL-2.0-only, licence under
+  `share/licenses/busybox-LICENSE`). On Windows the Bash tool now tries Git
+  Bash, then this BusyBox `sh`, then PowerShell and cmd; on Linux it runs
+  Bash, hooks and checks when `/bin/sh` is missing. BusyBox's own `grep`,
+  `find`, `sort` and other applets take precedence over programs of the same
+  name, so read-only classification describes the program that runs, and the
+  release manifest lists BusyBox as a component on those targets.
 - **An image from an earlier Run no longer blocks a text-only model.** After
   `session_control->set_model` switches a Session to a model without image
   input, the user images already in the Conversation reach it as a short text

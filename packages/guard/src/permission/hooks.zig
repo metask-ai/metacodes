@@ -856,7 +856,7 @@ fn runOneHookFull(alloc: std.mem.Allocator, cmd: []const u8, stdin_json: []const
     const sys_shell = shell_mod.detectDefault();
     const cmd_z = shell_mod.wrapCommand(alloc, sys_shell, cmd) catch return .{};
     defer alloc.free(cmd_z);
-    var argv: [6]?[*:0]const u8 = undefined;
+    var argv: shell_mod.ExecArgs = undefined;
     shell_mod.deriveExecArgs(sys_shell, cmd_z.ptr, &argv);
     // 走可移植 platform/process.capture(POSIX fork / Windows CreateProcessW+git-bash):喂 stdin
     // JSON、捕 stdout(≤4KB)、继承 env(hook 需 $HOME/$PATH)。**timeout_partial 安全语义**:慢但已

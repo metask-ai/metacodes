@@ -111,6 +111,58 @@ pub var test_ripgrep_override: if (builtin.is_test) ?bool else void =
 pub var test_ripgrep_path_override: if (builtin.is_test) ?[:0]const u8 else void =
     if (builtin.is_test) null else {};
 
+const BUSYBOX_NAME = if (is_windows) "busybox.exe" else "busybox";
+var busybox_buf: [std.fs.max_path_bytes]u8 = undefined;
+var busybox_initialized = false;
+var busybox_cached: ?[:0]const u8 = null;
+
+pub var test_busybox_path_override: if (builtin.is_test) ?[:0]const u8 else void =
+    if (builtin.is_test) null else {};
+
+pub fn busyboxPath() ?[:0]const u8 {
+    if (comptime builtin.is_test) {
+        if (test_busybox_path_override) |forced| return forced;
+    }
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    if (!busybox_initialized) {
+        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+        busybox_cached = if (@import("platform").paths.selfExeRealPath(&exe_buf)) |exe|
+            busyboxBeside(exe, &busybox_buf)
+        else
+            null;
+        busybox_initialized = true;
+    }
+    return busybox_cached;
+}
+
+pub fn busyboxBeside(exe_path: []const u8, buf: []u8) ?[:0]const u8 {
+    const exe_dir = std.fs.path.dirname(exe_path) orelse return null;
+    const candidate = std.fmt.bufPrintZ(buf, "{s}{c}{s}", .{ exe_dir, std.fs.path.sep, BUSYBOX_NAME }) catch return null;
+    return if (pfs.exists(candidate.ptr)) candidate else null;
+}
+
+test "busybox is found only beside the executable" {
+    const sep = std.fs.path.sep_str;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "prefix/bin");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = try std.fmt.bufPrint(&exe_buf, "{s}" ++ sep ++ "prefix" ++ sep ++ "bin" ++ sep ++ "metacodes", .{root});
+    var out: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expect(busyboxBeside(exe, &out) == null);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "prefix/" ++ BUSYBOX_NAME, .data = "busybox" });
+    try std.testing.expect(busyboxBeside(exe, &out) == null);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "prefix/bin/" ++ BUSYBOX_NAME, .data = "busybox" });
+    var expect_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&expect_buf, "{s}" ++ sep ++ "prefix" ++ sep ++ "bin" ++ sep ++ BUSYBOX_NAME, .{root}),
+        busyboxBeside(exe, &out) orelse return error.TestUnexpectedResult,
+    );
+}
+
 pub const RipgrepSource = enum { env, path, adjacent, fallback };
 const Step = enum { env, path, adjacent, library, fallbacks };
 fn resolutionOrder(layout: Layout) []const Step {

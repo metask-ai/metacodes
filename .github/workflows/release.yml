@@ -217,7 +217,7 @@ jobs:
         run: python3 -m pip install --break-system-packages -r requirements-dev.txt
       - &verify-release-assets
         name: Vendored runtime assets are attested
-        run: python3 scripts/verify_tinykg_binary.py && python3 scripts/verify_ripgrep_binary.py
+        run: python3 scripts/verify_tinykg_binary.py && python3 scripts/verify_ripgrep_binary.py && python3 scripts/verify_busybox_binary.py
       # The suite's Glob and Grep tests resolve rg from PATH, as in ci.yml. The
       # arm64 Linux image ships none, and its first dry run failed those tests
       # with RipgrepNotFound (#307). There the vendored, attested binary the
@@ -420,7 +420,7 @@ jobs:
         run: python -m pip install -r requirements-dev.txt
       - name: Vendored runtime assets are attested
         shell: cmd
-        run: python scripts\verify_tinykg_binary.py && python scripts\verify_ripgrep_binary.py
+        run: python scripts\verify_tinykg_binary.py && python scripts\verify_ripgrep_binary.py && python scripts\verify_busybox_binary.py
       # See build-posix: the Windows unit ships both Lean kernels too.
       - name: Install pinned elan
         shell: bash

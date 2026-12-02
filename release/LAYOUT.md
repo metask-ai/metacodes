@@ -23,6 +23,7 @@ metacodes-<version>-<target-id>/
 ├── bin/
 │   ├── metacodes[.exe]                 role=primary_executable
 │   ├── metacodes-fs-helper[.exe]       trusted native filesystem executor
+│   ├── busybox[.exe]                   role=runtime_asset (fallback shell; Linux and Windows units only)
 │   └── rg[.exe]                        role=runtime_asset (ripgrep, Glob/Grep)
 ├── libexec/metacodes/
 │   ├── metacodes-formal-kernel[.exe]   role=runtime_asset (formal_kernel)
@@ -37,6 +38,7 @@ metacodes-<version>-<target-id>/
 ├── share/licenses/
 │   ├── metacodes-LICENSE               the repository LICENSE (MIT)
 │   ├── ripgrep-LICENSE-MIT             vendor/ripgrep/LICENSE-MIT
+│   ├── busybox-LICENSE                 vendor/busybox/LICENSE (GPL-2.0-only; Linux and Windows units only)
 │   ├── tinykg-LICENSE                  vendor/tinykg/LICENSE (Apache-2.0)
 │   ├── lean4-LICENSE, gmp-COPYING.LESSERv3, gmp-COPYINGv3, gmp-COPYINGv2,
 │   │   libuv-LICENSE, libuv-LICENSE-extra   vendor/lean-runtime/ (runtime linked into the kernels)
@@ -52,6 +54,7 @@ metacodes-<version>-<target-id>/
 | `bin/metacodes[.exe]` | the product | `zig build` (the executable is always `ReleaseSmall`, see `build.zig`; `-Doptimize` only affects the test binaries) | `--version --json` must be a strict subset of the manifest (`release:verify`) |
 | `bin/metacodes-fs-helper[.exe]` | native sandbox executor | built from the same source revision with `zig build sandbox:helper` | required by the file whitelist and digest in `files[]`; native tool L2 tests exercise the real helper |
 | `bin/rg[.exe]` | runtime asset | `scripts/stage_ripgrep_binary.py` from `vendor/ripgrep/manifest.json` | digest in `files[]` and `components[]`; `doctor --strict` resolves it here under the release layout |
+| `bin/busybox[.exe]` | runtime asset (Linux and Windows units) | `scripts/stage_busybox_binary.py` from `vendor/busybox/manifest.json` | digest in `files[]` and `components[]` (`release/manifest_contract.zig` requires it exactly on Linux and Windows); the Bash tool's shell after Git Bash on Windows and when `/bin/sh` is missing on Linux, found only beside the physical executable |
 | `vendor/tinykg/tinykg[.exe]` | runtime asset | `scripts/stage_tinykg_binary.py` from `vendor/tinykg/manifest.json` | digest; `doctor --strict`; `tinykg version` equals `components[tinykg].version` (`release:verify`) |
 | `vendor/tinykg/tinykg.provenance.json` | staging receipt | same script | listed in `files[]`; `components[tinykg].provenance_path` |
 | `vendor/tinykg/tinykgd[.exe]` + receipt | runtime asset | the same bundle, role `daemon` | digest pinned by the executable under the release layout; `doctor --strict`; same version and source commit as `tinykg` (`release/manifest_contract.zig`) |

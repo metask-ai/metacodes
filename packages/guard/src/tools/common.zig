@@ -464,7 +464,7 @@ pub fn captureBashCommand(
     const shell = shell_mod.detectBashTool();
     const cmd_z = try shell_mod.wrapCommand(allocator, shell, command);
     defer allocator.free(cmd_z);
-    var argv: [6]?[*:0]const u8 = undefined;
+    var argv: shell_mod.ExecArgs = undefined;
     shell_mod.deriveExecArgs(shell, cmd_z.ptr, &argv);
     return captureTimed(&argv, allocator, abort, timeout_ms, tick_fn, max_bytes, cwd, if (shell.kind == .bash) .required else .best_effort);
 }

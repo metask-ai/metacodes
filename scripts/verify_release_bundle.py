@@ -380,7 +380,7 @@ KERNEL_LICENSE = "MIT AND Apache-2.0 AND (LGPL-3.0-or-later OR GPL-2.0-or-later)
 LEAN_RUNTIME_LICENSES = (
     "gmp-COPYING.LESSERv3", "gmp-COPYINGv2", "gmp-COPYINGv3", "lean4-LICENSE", "libuv-LICENSE", "libuv-LICENSE-extra",
 )
-NOTICES = b"ripgrep, TinyKG (tinykg CLI and tinykgd daemon), metacodes-formal-kernel and metacodes-project-kernel"
+NOTICES = b"ripgrep, BusyBox, TinyKG (tinykg CLI and tinykgd daemon), metacodes-formal-kernel and metacodes-project-kernel"
 
 
 def _fixture(root: Path) -> dict:
@@ -389,6 +389,7 @@ def _fixture(root: Path) -> dict:
         "bin/metacodes": b"metacodes",
         "bin/metacodes-fs-helper": b"sandbox-helper",
         "bin/rg": b"rg",
+        "bin/busybox": b"busybox",
         "libexec/metacodes/metacodes-formal-kernel": b"formal",
         "libexec/metacodes/metacodes-formal-kernel.provenance.json": b"{}",
         "libexec/metacodes/metacodes-formal-kernel.build-receipt.json": b"{}",
@@ -400,6 +401,7 @@ def _fixture(root: Path) -> dict:
         "vendor/tinykg/tinykgd.provenance.json": b"{}",
         "share/licenses/metacodes-LICENSE": b"MIT",
         "share/licenses/ripgrep-LICENSE-MIT": b"MIT",
+        "share/licenses/busybox-LICENSE": b"GPL-2.0",
         "share/licenses/tinykg-LICENSE": b"Apache",
         "share/licenses/THIRD_PARTY_NOTICES.md": NOTICES,
         "share/doc/README.md": b"# metacodes",
@@ -446,6 +448,11 @@ def _fixture(root: Path) -> dict:
                 "sha256": digests["libexec/metacodes/metacodes-project-kernel"], "version": "metacodes-project-harness-kernel-v3",
                 "license": KERNEL_LICENSE, "license_path": "share/licenses/THIRD_PARTY_NOTICES.md",
                 "provenance_path": "libexec/metacodes/metacodes-project-kernel.provenance.json", "purpose": "Lean project-rule gate",
+            },
+            {
+                "role": "runtime_asset", "name": "busybox", "path": "bin/busybox", "sha256": digests["bin/busybox"], "version": "1.37.0",
+                "revision": "1:1.37.0-6+b9", "upstream": "https://salsa.debian.org/installer-team/busybox", "license": "GPL-2.0-only",
+                "license_path": "share/licenses/busybox-LICENSE", "purpose": "fallback shell for the Bash tool",
             },
         ],
         "compatibility": {

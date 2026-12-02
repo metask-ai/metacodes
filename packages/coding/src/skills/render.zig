@@ -496,7 +496,7 @@ fn runInjection(allocator: std.mem.Allocator, cmd: []const u8, opts: RenderOptio
     const sys_shell = shell_mod.detectDefault();
     const cmd_z = try shell_mod.wrapCommand(allocator, sys_shell, eff_cmd);
     defer allocator.free(cmd_z);
-    var argv: [6]?[*:0]const u8 = undefined;
+    var argv: shell_mod.ExecArgs = undefined;
     shell_mod.deriveExecArgs(sys_shell, cmd_z.ptr, &argv);
 
     log.debug("skill.inject", "running: {s}", .{cmd});

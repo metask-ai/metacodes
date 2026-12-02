@@ -51,7 +51,7 @@ const MAX_WRAPPER_DEPTH: usize = 8;
 
 /// The shell grammar the Bash tool's command is run through.
 pub const Dialect = enum {
-    /// `/bin/sh -c` (`/bin/bash -c` inside the macOS sandbox), or Git Bash on Windows.
+    /// `/bin/sh -c` (`/bin/bash -c` inside the macOS sandbox), Git Bash on Windows, or the bundled BusyBox sh.
     posix_sh,
     powershell,
     /// cmd.exe (Windows without PowerShell): never classified as read-only.
@@ -64,7 +64,7 @@ pub fn hostDialect() Dialect {
 
 pub fn dialectOf(kind: shell.ShellType) Dialect {
     return switch (kind) {
-        .sh, .bash => .posix_sh,
+        .sh, .bash, .busybox => .posix_sh,
         .powershell => .powershell,
         .cmd => .cmd,
     };

@@ -491,7 +491,7 @@ pub const JobRegistry = struct {
         const shell = shell_mod.detectBashTool();
         const cmd_z = try shell_mod.wrapCommand(self.allocator, shell, command);
         defer self.allocator.free(cmd_z);
-        var argv: [6]?[*:0]const u8 = undefined;
+        var argv: shell_mod.ExecArgs = undefined;
         shell_mod.deriveExecArgs(shell, cmd_z.ptr, &argv);
         const proc = process.spawnToFilesStopping(argv[0..], out_fd, err_fd, cwd, true, supervision.treeStop()) catch |e| return switch (e) {
             // 子进程自己交代的失败原样上抛:Bash 据此告诉模型是 cwd 没了还是 shell 起不来,

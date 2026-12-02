@@ -511,6 +511,9 @@ jobs:
       - name: ripgrep binary-contract unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
         run: python3 -m unittest scripts.tests.test_stage_ripgrep_binary -v
+      - name: BusyBox binary-contract unit tests
+        if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
+        run: python3 -m unittest scripts.tests.test_stage_busybox_binary -v
       - name: Trajectory audit unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
         run: python3 -m unittest scripts.tests.test_audit_trajectories -v
@@ -520,6 +523,7 @@ jobs:
         run: |
           python3 scripts/verify_tinykg_binary.py
           python3 scripts/verify_ripgrep_binary.py
+          python3 scripts/verify_busybox_binary.py
           zig build tinykg:stage
       # One binary from the platform root, whose test block references every
       # module: a per-module list here missed terminal.zig and timezone.zig.
@@ -1370,7 +1374,7 @@ jobs:
       - name: Verify native bundle and fresh-store contract
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd
-        run: python scripts/verify_tinykg_binary.py && python scripts/verify_ripgrep_binary.py && zig build tinykg:stage
+        run: python scripts/verify_tinykg_binary.py && python scripts/verify_ripgrep_binary.py && python scripts/verify_busybox_binary.py && zig build tinykg:stage
       # The Windows release unit ships both Lean kernels too (manifest v2), and
       # the suite builds them, so both legs provision the same pinned elan and
       # Lean cache as `gates-linux`; the kernel scripts run under Git Bash
