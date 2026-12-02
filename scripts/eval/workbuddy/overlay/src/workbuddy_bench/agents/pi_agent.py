@@ -28,7 +28,8 @@ class PiAgent(Pi):
         await link_mounted(self, environment, self._mount_path, "pi")
 
     def models_document(self) -> dict:
-        model = {"id": self._connection["route"], "reasoning": self._thinking not in (None, "off")}
+        model = {"id": self._connection["route"], "reasoning": self._thinking not in (None, "off"),
+                 "compat": {"maxTokensField": "max_tokens"}}
         return {"providers": {PROVIDER: {"baseUrl": self._connection["base_url"], "apiKey": self._connection["token"],
                                          "api": "openai-completions", "models": [model]}}}
 
