@@ -222,7 +222,7 @@ fn cliAgentCore(b: *std.Build, target: std.Build.ResolvedTarget, evaluation_shad
     const sdk = b.createModule(.{ .root_source_file = b.path("sdk/zig/root.zig") });
     sdk.addImport("metask_agentcore_types", types_mod);
     sdk.addImport("metask_agentcore_protocol", protocol_mod);
-    const abi = b.createModule(.{ .root_source_file = b.path("packages/agentcore/abi_v1.zig"), .link_libc = true });
+    const abi = b.createModule(.{ .root_source_file = b.path("packages/agentcore/abi_v1.zig"), .target = target, .link_libc = true });
     wireAgentCoreAbiModule(b, abi, target, types_mod, protocol_mod, evaluation_shadow);
     slot.* = .{ .sdk = sdk, .abi = abi };
     return slot.*.?;
