@@ -8,6 +8,7 @@ pub const files = [_]File{
     .{ .path = "bench/harbor/profiling.py", .bytes = @embedFile("harbor/profiling.py") },
     .{ .path = "bench/harbor/metacodes_agent.py", .bytes = @embedFile("harbor/metacodes_agent.py") },
     .{ .path = "bench/harbor/harnesses.py", .bytes = @embedFile("harbor/harnesses.py") },
+    .{ .path = "bench/harbor/harness_install.py", .bytes = @embedFile("harbor/harness_install.py") },
     .{ .path = "bench/harbor/live_concurrency.py", .bytes = @embedFile("harbor/live_concurrency.py") },
     .{ .path = "bench/harbor/trial_lifecycle.py", .bytes = @embedFile("harbor/trial_lifecycle.py") },
     .{ .path = "bench/harbor/download_cache.py", .bytes = @embedFile("harbor/download_cache.py") },

@@ -10,6 +10,7 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
 from bench.harbor import command as cmd
+from bench.harbor import harness_install
 from bench.harbor.bench.prices import compute_cost
 from bench.harbor.metacodes_agent import ensure_ca_bundle, trust_relay
 from bench.harbor.profiling import TRUST_BUNDLE
@@ -54,6 +55,10 @@ class RelayRouted:
     async def install(self, environment: BaseEnvironment) -> None:
         await ensure_ca_bundle(self, environment)
         await trust_relay(self, environment, self._metrics_ca)
+        spec = harness_install.harness(self.harness, self._version)
+        if (await harness_install.place(self, environment, spec) and not self.mcp_servers
+                and await self.is_requested_version_installed(environment)):
+            return
         await super().install(environment)
 
     def populate_context_post_run(self, context: AgentContext) -> None:

@@ -2191,9 +2191,9 @@ function prepareCase(life) {
 function prepareItems(prepare) {
   if (!prepare || !prepare.items.length) return null;
   return h('div', { class: 'table-scroll' }, h('table', {},
-    h('thead', {}, h('tr', {}, ['准备动作', '镜像', '结果', '用时'].map((x, i) => h('th', { class: i === 3 ? 'num' : null, text: x })))),
+    h('thead', {}, h('tr', {}, ['准备动作', '镜像或 harness', '结果', '用时'].map((x, i) => h('th', { class: i === 3 ? 'num' : null, text: x })))),
     h('tbody', {}, prepare.items.map((x) => h('tr', {},
-      h('td', { text: x.kind === 'build' ? '构建' : '拉取' }),
+      h('td', { text: { build: '构建', harness: '安装 harness' }[x.kind] || '拉取' }),
       h('td', {}, h('span', { class: 'mono', text: x.image }), x.error ? h('span', { class: 'sub flag', text: x.error }) : null),
       h('td', { class: x.status === 'failed' ? 'flag' : null, text: (PREPARE_RESULTS[x.status] || x.status) + (x.shared ? '（与同镜像的题共用）' : '')
         + (x.attempts > 1 ? (x.status === 'failed' ? ` · 试了 ${x.attempts} 次` : ` · 第 ${x.attempts} 次成功`) : '') }),
