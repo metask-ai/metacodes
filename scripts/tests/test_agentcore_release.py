@@ -1337,6 +1337,60 @@ class LockedBundleTest(unittest.TestCase):
         self.assertIn("-Dexpected-strip=true", argv)
 
 
+class MaintenanceLineTest(Tree):
+    """A `release/X.Y` branch from a release tag delivers development bundles."""
+
+    WORKFLOW = "name: AgentCore development bundles\n"
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.root / rc.CHANGELOG).write_text("# Changelog\n\n## Unreleased\n", encoding="utf-8")
+        self.commit("docs: changelog")
+        release.apply_cut(self.root, "0.13.0", "0.10.0", "2026-11-01")
+        rc.apply_version(self.root, "0.10.0")
+        self.commit("release: 0.10.0")
+        git(self.root, "tag", "0.10.0")
+        rc.apply_version(self.root, "0.11.0-dev")
+        release.apply_reopen(self.root, release.reopen_target(self.root, "minor"))
+        self.commit("chore: reopen 0.11.0-dev")
+
+    def gate(self) -> str:
+        return check_version_state.check(self.root, "release/0.13", {})
+
+    def test_the_branch_starts_at_the_tag_that_built_the_newest_patch(self) -> None:
+        self.assertEqual(rc.maintenance_base(self.root, "0.13"), ("0.10.0", "0.13.0"))
+        for minor, message in (("0.12", "no AgentCore 0.12.Z"), ("0.13.0", "X.Y"), ("v0.13", "X.Y")):
+            with self.subTest(minor=minor), self.assertRaisesRegex(common.CutError, message):
+                rc.maintenance_base(self.root, minor)
+
+    def test_a_fix_on_the_bare_tag_cannot_ship(self) -> None:
+        git(self.root, "switch", "-q", "-c", "release/0.13", "0.10.0")
+        self.commit_fix()
+        self.assertIn("mid-flight", self.gate())
+
+    def test_an_opened_line_takes_fixes_and_builds_their_bundles(self) -> None:
+        git(self.root, "switch", "-q", "-c", "release/0.13", "0.10.0")
+        repinned = []
+        self.assertEqual(rc.open_maintenance(self.root, "0.10.0", "0.13.0", self.WORKFLOW, repinned.append), ("0.10.1-dev", "0.13.1-dev"))
+        self.assertEqual(repinned, [self.root])
+        self.assertEqual(contract.sdk_version(self.root), "0.13.1-dev")
+        self.assertEqual((self.root / rc.DEV_WORKFLOW).read_text(encoding="utf-8"), self.WORKFLOW)
+        self.assertIn("## Unreleased", contract.text_of((self.root / contract.SDK_CHANGELOG).read_bytes()))
+        self.commit("chore: open maintenance line release/0.13")
+        self.commit_fix()
+        self.assertEqual(self.gate(), "")
+        self.assertEqual(release.state_findings(self.root, "0.10.1-dev", "0.10.0"), [])
+
+    def test_a_tag_whose_newest_agentcore_is_another_is_refused(self) -> None:
+        git(self.root, "switch", "-q", "-c", "release/0.12", "0.10.0")
+        with self.assertRaisesRegex(common.CutError, "does not carry AgentCore 0.12.4"):
+            rc.open_maintenance(self.root, "0.10.0", "0.12.4", self.WORKFLOW, lambda root: None)
+
+    def commit_fix(self) -> None:
+        (self.root / "src" / "lib.zig").write_text("pub const x = 3;\n", encoding="utf-8")
+        self.commit("fix: a patch for the maintained line")
+
+
 class DevelopmentWorkflowTest(unittest.TestCase):
     def setUp(self) -> None:
         import yaml
@@ -1358,8 +1412,16 @@ class DevelopmentWorkflowTest(unittest.TestCase):
         self.assertEqual(release.dev_artifact_name("${{ github.sha }}", "${{ matrix.target }}"), self.job["env"]["ARTIFACT"])
         self.assertEqual(steps[upload]["with"]["retention-days"], 90)
         fetch = steps[upload + 1]["run"]
-        self.assertIn("agentcore_release.py fetch-bundle", fetch)
+        self.assertIn(".agentcore-tools/scripts/agentcore_release.py --repo-root . fetch-bundle", fetch)
         self.assertIn("--link-consumer", fetch)
+
+    def test_main_tools_are_checked_out_after_the_build(self) -> None:
+        steps = self.job["steps"]
+        names = [step.get("name", step.get("uses", "")) for step in steps]
+        tools = next(i for i, step in enumerate(steps) if step.get("with", {}).get("path") == ".agentcore-tools")
+        self.assertEqual(steps[tools]["with"]["ref"], "${{ github.event.repository.default_branch }}")
+        self.assertLess(names.index("Build the AgentCore archive"), tools)
+        self.assertLess(tools, names.index("Lock entry"))
 
 
 class IntelReleaseWorkflowTest(unittest.TestCase):

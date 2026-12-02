@@ -22,6 +22,10 @@ Cut (`release_cut.py [--level auto|patch|minor|major] [--force-level]`):
 Reopen (`release_cut.py --reopen [--reopen-level patch|minor]`): the mirror
 image after the release PR merged and stage B tagged it, for AgentCore too.
 
+Maintenance (`release_cut.py --maintenance X.Y`): a local `release/X.Y` branch
+from the tag that built AgentCore X.Y's newest patch, reopened at the next
+patch `-dev` with main's `agentcore-dev.yml`, for a maintainer to push.
+
 Every external command is an argv list (no shell); the PR body goes through
 `--body-file`. Python 3.9, stdlib only. Pure functions are tested in
 scripts/tests/test_release_cut.py; the git/gh calls are thin and argv-only.
@@ -30,11 +34,12 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agentcore_contract  # noqa: E402  (same directory, stdlib only)
@@ -396,6 +401,54 @@ def cmd_reopen(root: Path, reopen_level: str, dry_run: bool, agentcore_reopen_le
     return 0
 
 
+MINOR_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+DEV_WORKFLOW = ".github/workflows/agentcore-dev.yml"
+
+
+def maintenance_base(root: Path, minor: str) -> Tuple[str, str]:
+    if not MINOR_RE.match(minor):
+        raise CutError(f"--maintenance takes AgentCore's X.Y, not {minor!r}")
+    line = [entry for entry in agentcore_contract.load_ledger(root).releases if entry.version.rsplit(".", 1)[0] == minor]
+    if not line:
+        raise CutError(f"{agentcore_contract.LEDGER} has no AgentCore {minor}.Z release to maintain")
+    return line[-1].built_by, line[-1].version
+
+
+def open_maintenance(root: Path, tag: str, agentcore: str, workflow: str, repin: Callable[[Path], None] = repin_fingerprint) -> Tuple[str, str]:
+    latest = agentcore_contract.load_ledger(root).latest
+    if latest is None or latest.version != agentcore:
+        raise CutError(f"tag {tag} does not carry AgentCore {agentcore} as its newest release")
+    target = next_dev(tag, "patch")
+    agentcore_target = agentcore_release.reopen_target(root, "patch")
+    apply_version(root, target)
+    write(root, CHANGELOG, ensure_unreleased(read(root, CHANGELOG)))
+    agentcore_release.apply_reopen(root, agentcore_target)
+    (root / DEV_WORKFLOW).parent.mkdir(parents=True, exist_ok=True)
+    write(root, DEV_WORKFLOW, workflow)
+    repin(root)
+    return target, agentcore_target
+
+
+def cmd_maintenance(root: Path, minor: str, dry_run: bool) -> int:
+    require_clean_main(root)
+    tag, agentcore = maintenance_base(root, minor)
+    branch = f"release/{minor}"
+    if run(["git", "ls-remote", "--heads", "origin", branch], root).strip():
+        raise CutError(f"{branch} already exists on origin")
+    workflow = read(root, DEV_WORKFLOW)
+    print(f"opening {branch} at tag {tag}, which built AgentCore {agentcore}")
+    if dry_run:
+        print("[dry-run] no branch created")
+        return 0
+    run(["git", "switch", "-q", "-c", branch, tag], root)
+    target, agentcore_target = open_maintenance(root, tag, agentcore, workflow)
+    run(["git", "add", "-u"], root)
+    run(["git", "add", DEV_WORKFLOW], root)
+    run(["git", "commit", "-q", "-m", f"chore: open maintenance line {branch} at {target}, AgentCore {agentcore_target}"], root)
+    print(f"{branch} reopened at {target}, AgentCore at {agentcore_target}; publish it with: git push origin {branch}")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--level", choices=("auto", "patch", "minor", "major"), default="auto")
@@ -404,6 +457,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--reopen-level", choices=("patch", "minor"), default="patch")
     parser.add_argument("--agentcore-level", choices=("auto", "patch", "minor", "major"), default="auto", help="raise AgentCore's derived level; refused when it is unchanged")
     parser.add_argument("--agentcore-reopen-level", choices=("patch", "minor"), default="patch")
+    parser.add_argument("--maintenance", metavar="X.Y", help="open release/X.Y for AgentCore X.Y from the tag that built its newest patch")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--repo-root", default=str(ROOT))
     args = parser.parse_args(argv)
@@ -415,6 +469,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
     try:
+        if args.maintenance:
+            return cmd_maintenance(root, args.maintenance, args.dry_run)
         if args.reopen:
             return cmd_reopen(root, args.reopen_level, args.dry_run, args.agentcore_reopen_level)
         return cmd_cut(root, args.level, args.force_level, args.dry_run, args.agentcore_level)

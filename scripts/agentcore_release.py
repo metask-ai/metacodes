@@ -629,13 +629,23 @@ def gh_candidates(pin: Pin, work: Path, root: Path = ROOT) -> Iterable[Path]:
         yield work / name
         return
     query = f"repos/{pin.repository}/actions/workflows/{DEV_WORKFLOW}/runs?head_sha={pin.commit}&per_page=100"
+    name = dev_artifact_name(pin.commit, pin.target)
+    refusals = []
     for run in gh_json(["api", query])["workflow_runs"]:
+        listed = gh_json(["api", f"repos/{pin.repository}/actions/runs/{run['id']}/artifacts?name={name}"])["artifacts"]
+        if not any(not artifact["expired"] for artifact in listed):
+            continue
         directory = work / str(run["id"])
-        name = dev_artifact_name(pin.commit, pin.target)
         downloaded = subprocess.run(["gh", "run", "download", str(run["id"]), "-R", pin.repository, "--name", name, "--dir", str(directory)], capture_output=True)
         if downloaded.returncode != 0:
+            refusals.append(f"run {run['id']}: {downloaded.stderr.decode('utf-8', 'replace').strip()}")
             continue
         yield from sorted(p for p in directory.iterdir() if p.name.endswith((".zip", ".tar.gz")))
+    if refusals:
+        raise CutError(
+            f"{name} is published but could not be downloaded ({'; '.join(refusals)}); "
+            f"GH_TOKEN needs Actions read access to {pin.repository}"
+        )
 
 
 def archive_manifest(archive: Path) -> Tuple[str, dict, Dict[str, bytes]]:

@@ -181,10 +181,27 @@ new secret, package registry or organization setting. An artifact cannot be
 changed after upload, and the lock's SHA-256 pins the archive, so a rerun that
 produced other bytes is never taken for the locked one. Artifacts are kept 90
 days (`retention-days: 90`, the repository's maximum). A consumer that needs
-the same AgentCore for longer moves its lock to a formal version. Reading an
-artifact needs a GitHub token, as every Actions artifact download does: another
-repository's CI passes its own `GITHUB_TOKEN` to `gh` (`GH_TOKEN`), a developer
-uses their `gh auth login`.
+the same AgentCore for longer moves its lock to a formal version.
+
+**Credentials.** Anyone can list a public repository's artifacts, but
+downloading one needs a token with Actions read access to
+`metask-ai/metacodes`. A developer's `gh auth login` has it. Another
+repository's `GITHUB_TOKEN` does not: it is scoped to the repository whose
+workflow runs, and `fetch-bundle` then stops with "could not be downloaded …
+GH_TOKEN needs Actions read access". A consumer's CI keeps such a token as a
+secret and passes it as `GH_TOKEN`:
+
+```yaml
+- env:
+    GH_TOKEN: ${{ secrets.METACODES_ACTIONS_READ_TOKEN }}
+  run: python3 metacodes/scripts/agentcore_release.py --repo-root metacodes fetch-bundle --lock agentcore.lock.json --out "$RUNNER_TEMP/agentcore"
+```
+
+`METACODES_ACTIONS_READ_TOKEN` is a fine-grained personal access token with
+resource owner `metask-ai`, repository `metacodes` and the single permission
+Actions: read-only, or an installation token of a GitHub App with that
+permission (`actions/create-github-app-token`). A formal version is a release
+asset and downloads with any token.
 
 **The lock entry.** One JSON object per platform, the shape `parse_lock` in
 `scripts/agentcore_release.py` accepts and nothing else:
@@ -202,9 +219,10 @@ uses their `gh auth login`.
 
 A formal release has `"version": "X.Y.Z"` in place of `commit`.
 
-**Commands.** From a checkout of this repository (a consumer's CI can check out
-`scripts/` and `sdk/agentcore-releases.json` sparsely; Python 3.9, stdlib and
-`gh`):
+**Commands.** From a checkout of this repository's `main` (a consumer's CI can
+check out `scripts/` and `sdk/agentcore-releases.json` sparsely; Python 3.9,
+stdlib and `gh`). The commands work for any commit, so the newest `main` is
+the one to run:
 
 ```sh
 # the entry for a published commit or version (downloads and verifies it)
@@ -226,9 +244,11 @@ It prints the unpacked bundle root, `<dir>/metask-agentcore-<version>-<target>`.
 (the source-free Zig, C and C++ link probes) against that root with the
 manifest's target, optimize mode and strip setting.
 
-**Proved on every push.** After the upload, each job writes the lock entry of
-the archive it built (`lock --archive`, also shown in the job summary) and runs
-`fetch-bundle --link-consumer` with it: the published artifact is fetched over
+**Proved on every push.** After the upload, each job checks out `main`'s
+`scripts/` (so a maintenance branch cut from an old tag runs the current
+commands) and with them writes the lock entry of the archive it built
+(`lock --archive`, also shown in the job summary) and runs
+`fetch-bundle --link-consumer` against the pushed commit's own consumer fixture: the published artifact is fetched over
 the same path a consumer uses, verified against the bytes built a step earlier,
 and linked. Tests: `LockedBundleTest` and `DevelopmentWorkflowTest` in
 `scripts/tests/test_agentcore_release.py`.
@@ -265,8 +285,9 @@ when the change can affect the SDK. What is reused is the Zig cache.
 | A minor version may move the ABI revision and then carries migration notes | `apply_cut` refuses a moved revision without a `### Migration` entry in `sdk/CHANGELOG.md`, and the release notes print it (`AbiBumpTest.test_the_cut_records_the_new_mapping_and_needs_migration`, `NotesTest`) |
 | While ABI v1 is experimental a consumer matches exactly: the bundle by SHA-256, the revision by equality | `fetch-bundle` (`LockedBundleTest`); at load time the Zig, Rust, Python and Node bindings refuse a library whose revision differs from theirs. A C or C++ consumer must call `metask_agentcore_api_v1_is_compatible` itself: nothing enforces that it does |
 | Every commit of `main` and of `release/X.Y` has a lockable bundle | `agentcore-dev.yml` (`DevelopmentWorkflowTest`) |
+| A `release/X.Y` branch takes fixes and publishes their bundles | `release_cut.py --maintenance X.Y` reopens it at the next patch `-dev` with `agentcore-dev.yml` (`MaintenanceLineTest`) |
 | A patch on `release/X.Y` keeps that line's ABI revision | Not enforced before the split: the version state gate checks that the five mirrors agree, not that they equal the line's. A consumer's own revision check (MetaWork's `supportedAbiRevision`) catches a moved one when it updates its lock, and the cut that releases the patch refuses it (`validated`) |
-| Maintenance branches, patch releases and end of maintenance (§4) | Not automated: a maintainer follows §4 |
+| When to open or end a maintenance line, and its formal patch release (§4) | Not automated: a maintainer follows §4 |
 | AgentCore's own tags after the split | Not enforced until the split; the name is fixed below |
 
 **Tags after the split.** The kernel repository tags AgentCore releases
@@ -499,14 +520,21 @@ maintenance line instead.
 exists only while a consumer's lock is on `X.Y` and needs a fix there. The main
 project opens no maintenance line of its own.
 
-**Opening one.** A maintainer creates `release/X.Y` from the main-project tag that
-built the newest AgentCore `X.Y.Z` (its `main_releases[0]` in
-`sdk/agentcore-releases.json`) and pushes it:
+**Opening one.** On an up-to-date `main`, a maintainer runs
 
 ```sh
-git switch -c release/0.18 0.15.0
+python3 scripts/release_cut.py --maintenance 0.18
 git push origin release/0.18
 ```
+
+It creates `release/0.18` from the main-project tag that built the newest
+AgentCore `0.18.Z` (its `main_releases[0]` in `sdk/agentcore-releases.json`,
+`0.15.0` for `0.18.0`) and commits one change on it: the main project reopened
+at the next patch (`0.15.1-dev`), AgentCore at `0.18.(Z+1)-dev`, an empty
+`## Unreleased` in both changelogs, the implementation fingerprint repinned,
+and `main`'s `agentcore-dev.yml`, which the old tag does not have. A branch
+left at the tag's final versions would fail the version state gate on its first
+fix, and `agentcore-dev.yml` builds nothing for a final version.
 
 **Delivering a patch.** The fix lands on `main` first, then a PR into
 `release/X.Y` carries it (`git cherry-pick -x`). PR CI runs on it as on any PR.
@@ -596,6 +624,7 @@ further PRs. The branch is kept, not deleted, so its commits stay reachable.
 | `doc/RELEASE_RUNNER.md` | replace "Enabling the tag trigger" TODO with the stage C description |
 | `CHANGELOG.md` | keep; the `## Unreleased` block becomes a hard requirement for a cut |
 | `.github/workflows/agentcore-dev.yml` (new, §2b) | a development bundle for every `main` and `release/X.Y` commit, fetched back by its lock and linked |
+| `scripts/release_cut.py --maintenance` (§4) | open a `release/X.Y` maintenance line, reopened and carrying `agentcore-dev.yml` |
 | `scripts/agentcore_release.py` `lock`, `fetch-bundle` (§2b) | the lock entry; download, verify and unpack a locked bundle, then optionally link the consumer fixture |
 
 ## 9. Gaps in the current mechanism this design closes
