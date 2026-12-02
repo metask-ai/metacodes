@@ -12,6 +12,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **Bench detects cache gateway configuration drift consistently.** Setup and
+  monitoring share the gateway specification, including forward certificate
+  names, allowed destinations and cache capacity. Older gateways without a
+  configuration echo now request setup instead of appearing current.
+
 - **Large subprocess input no longer blocks capture deadlines or output.**
   Hooks and other capture callers feed stdin while collecting stdout and
   stderr, so a child that ignores input can still time out or be cancelled,
@@ -253,11 +258,6 @@ status, compatibility boundaries, and entry points are defined by
     as if it ran.
 
 ### Fixed
-
-- **Bench detects cache gateway configuration drift consistently.** Setup and
-  monitoring share the gateway specification, including forward certificate
-  names, allowed destinations and cache capacity. Older gateways without a
-  configuration echo now request setup instead of appearing current.
 
 - **`/model` lists a Metask gateway model that is served only on Chat
   Completions.** The sign-in gateway's `/v1/models` says per model which
