@@ -2799,6 +2799,90 @@ test "capture: stdin larger than a pipe buffer reaches the child" {
     try std.testing.expect(!r.timed_out);
 }
 
+fn ignoreInterruptSignal(_: std.posix.SIG) callconv(.c) void {}
+
+const SignalStorm = struct {
+    target: std.c.pthread_t,
+    stop: std.atomic.Value(bool) = .init(false),
+    sent: usize = 0,
+    previous: std.posix.Sigaction = undefined,
+    thread: ?std.Thread = null,
+
+    fn start(self: *SignalStorm) !void {
+        const action: std.posix.Sigaction = .{
+            .handler = .{ .handler = ignoreInterruptSignal },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.USR1, &action, &self.previous);
+        self.thread = @import("thread.zig").spawn(.waiter, run, .{self}) catch |e| {
+            std.posix.sigaction(std.posix.SIG.USR1, &self.previous, null);
+            return e;
+        };
+    }
+
+    fn finish(self: *SignalStorm) void {
+        self.stop.store(true, .release);
+        if (self.thread) |thread| thread.join();
+        std.posix.sigaction(std.posix.SIG.USR1, &self.previous, null);
+    }
+
+    fn run(self: *SignalStorm) void {
+        while (!self.stop.load(.acquire)) {
+            psync.sleepMs(20);
+            _ = std.c.pthread_kill(self.target, std.posix.SIG.USR1);
+            self.sent += 1;
+        }
+    }
+};
+
+test "capture: a signal without SA_RESTART while waiting on a running child does not fail the capture" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var storm = SignalStorm{ .target = std.c.pthread_self() };
+    try storm.start();
+    const result = capture(&.{ "/bin/sh", "-c", "sleep 0.5; echo done", null }, a, .{ .timeout_ms = 10_000 });
+    storm.finish();
+    const r = try result;
+    defer a.free(r.stdout);
+    defer a.free(r.stderr);
+    try std.testing.expect(storm.sent >= 5);
+    try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+    try std.testing.expectEqualStrings("done\n", r.stdout);
+}
+
+test "capture: a signal without SA_RESTART while feeding stdin does not truncate it" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const input = try a.alloc(u8, 256 * 1024);
+    defer a.free(input);
+    @memset(input, 'x');
+    var storm = SignalStorm{ .target = std.c.pthread_self() };
+    try storm.start();
+    const result = capture(&.{ "/bin/sh", "-c", "sleep 0.5; wc -c", null }, a, .{ .stdin_data = input, .timeout_ms = 10_000 });
+    storm.finish();
+    const r = try result;
+    defer a.free(r.stdout);
+    defer a.free(r.stderr);
+    try std.testing.expect(storm.sent >= 5);
+    try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+    try std.testing.expectEqualStrings("262144", std.mem.trim(u8, r.stdout, " \t\n"));
+}
+
+test "capture: signals without SA_RESTART do not extend the timeout" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var storm = SignalStorm{ .target = std.c.pthread_self() };
+    try storm.start();
+    const began = nowMs();
+    const result = capture(&.{ "/bin/sh", "-c", "sleep 10", null }, a, .{ .timeout_ms = 400 });
+    const elapsed = nowMs() - began;
+    storm.finish();
+    try std.testing.expectError(error.Timeout, result);
+    try std.testing.expect(storm.sent >= 5);
+    try std.testing.expect(elapsed < 3000);
+}
+
 test "Windows capture refuses to run the command when job assignment fails" {
     if (!is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});

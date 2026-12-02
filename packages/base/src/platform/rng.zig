@@ -9,6 +9,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const pfs = @import("fs.zig");
+
 const is_windows = builtin.os.tag == .windows;
 const win = std.os.windows;
 
@@ -29,6 +31,7 @@ pub fn randomBytes(buf: []u8) bool {
     var off: usize = 0;
     while (off < buf.len) {
         const n = std.c.read(fd, buf.ptr + off, buf.len - off);
+        if (n < 0 and pfs.lastErrnoIs(.INTR)) continue;
         if (n <= 0) return false; // EOF/错误：熵源异常
         off += @intCast(n);
     }
