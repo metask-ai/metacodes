@@ -61,7 +61,9 @@ disposition, the new `thinking_discarded` observation event and the existing
 `retry_notice`. No table, struct, or descriptor changes size, and the root
 stays 80 bytes. Revision 29 added the explicit preview opt-in, and Revision 30
 turns it into one bit per preview feature and adds the process-wide Runtime
-settings (see "Runtime settings"). Revision 16 stays
+settings (see "Runtime settings") and the child-process serial lock (see
+"Child-process serial lock"), which grows the Runtime table from 24 to 40
+bytes. Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
 stays removed. This is not a general v1 stability promise.
@@ -81,9 +83,9 @@ optional-capability negotiation, or compatibility shim:
 
 - `metask_agentcore_api_v1` is 80 bytes and requires `abi_revision == 30`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, and Team tables are
-  respectively 24, 56, 88, 32, 40, 40, and 24 bytes;
-- the root plus child tables expose 32 functions: root `buffer_release` and
-  31 domain slots;
+  respectively 40, 56, 88, 32, 40, 40, and 24 bytes;
+- the root plus child tables expose 34 functions: root `buffer_release` and
+  33 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   and `MAX_STREAM_RETRY_BUDGET_V1` (8) one Run's stream retry budget;
 - `RuntimeConfigV1`, `SessionHostConfigV1`, `SessionCreateConfigV1`,
@@ -180,7 +182,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 8 | `abi_revision` | exactly 30 |
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
-| 24 | `runtime` | non-null 24-byte table |
+| 24 | `runtime` | non-null 40-byte table |
 | 32 | `session` | non-null 56-byte table |
 | 40 | `session_control` | non-null 88-byte table |
 | 48 | `skill` | non-null 32-byte table |
@@ -193,7 +195,7 @@ these mandatory slots in this order:
 
 | Table | Ordered function slots |
 |---|---|
-| Runtime | `create`, `destroy` |
+| Runtime | `create`, `destroy`, `lock_process_spawn`, `unlock_process_spawn` |
 | Session | `create`, `destroy`, `run_input`, `abort`, `submit_input`, `update_credential` |
 | Session Control | `restore`, `describe`, `set_model`, `update_permission_rules`, `compact`, `abort_compact`, `export_checkpoint`, `set_prompt_profile`, `update_permission_mode`, `rewind_to_user_message` |
 | Skill | `resolve_catalog`, `release_catalog`, `bind_policy` |
@@ -220,8 +222,10 @@ words. Likewise a Revision 27 root has Revision 28's sizes, and a Revision 27
 library would reject a nonzero `RunOptionsV1.stream_retry_budget` as a
 nonzero reserved word. A Revision 28 library likewise rejects a nonzero
 `RuntimeConfigV1.preview`, and a Revision 29 library a nonzero
-`RuntimeConfigV1.settings` or any `preview` other than 0 or 1; equal sizes never
-waive the exact revision check.
+`RuntimeConfigV1.settings` or any `preview` other than 0 or 1; a Revision 29
+Runtime table is 16 bytes short of Revision 30's 40, which ends with
+`lock_process_spawn` and `unlock_process_spawn`. Equal sizes never waive the
+exact revision check.
 
 A future stability freeze first requires closure of the open items tracked in
 `doc/AGENTCORE_V1_EXPERIMENTAL_LEDGER.md` (every group A item closed; every
@@ -2615,6 +2619,33 @@ Host tool `execute` receives a borrowed `RunContext` and the provider-produced
 tool arguments JSON. The context, its `session_id` view, and arguments view do
 not remain valid after the callback returns.
 
+### Child-process serial lock
+
+A process that forks while another thread has a pipe open without
+close-on-exec hands that pipe's end to the child; a long-lived child then
+holds a write end its reader waits on, and that reader never sees EOF. The
+library avoids this for its own children by holding one serial lock from
+creating the pipes (or, on Windows, the inheritable handles) a child receives
+until the parent has closed its copies of the child's ends, since macOS has no
+`pipe2` and creating a pipe and marking it close-on-exec are two steps. A Host
+that creates child processes itself, or that carries its own copy of the
+library's `base` package, has a lock of its own the library cannot see.
+
+Revision 30's Runtime table ends with `lock_process_spawn` and
+`unlock_process_spawn`, both `void (*)(void)`. They take and release the
+library's serial lock: process-wide, no Runtime needed, callable from any
+thread, never re-entrant, and never held across a call into the library or
+from inside a library callback. A Host holds it around the same window as the
+library does, from creating a child's pipes or inheritable handles until it
+has closed its copies of the child's ends, and releases it before it waits for
+or talks to the child. A Host built on the Zig `base` package passes them to
+`platform.process.shareSpawnLock`, after which every spawn of that copy takes
+the library's lock instead of its own.
+
+The Windows stdin named pipes the library creates are named after the process,
+the address of the copy's counter and the counter, so two copies of `base` in
+one process never create the same name.
+
 ### Callback and concurrency matrix
 
 | Path | Concurrency/ordering | Failure semantics |
@@ -2631,6 +2662,7 @@ not remain valid after the callback returns.
 | `update_permission_mode` | An idle-Session mutation like `update_permission_rules`; never concurrent with a Run (including from its callbacks), compact, checkpoint, or another mutation | Busy Session returns `STATUS_BUSY`; any refusal leaves mode, policy generation and grants unchanged |
 | `goal->get` | Like `describe`: never concurrent with a Run, compact, checkpoint, or mutation | Busy Session returns `STATUS_BUSY`; a Run reports goal changes as `goal_updated` events instead |
 | `goal->set`, `update`, `clear` | Idle-Session mutations like `set_prompt_profile` | Busy Session returns `STATUS_BUSY`; every refusal leaves the goal unchanged |
+| `lock_process_spawn`, `unlock_process_spawn` | Any thread, any time, independent of Runtimes and Sessions; each lock is paired with one unlock on the same thread | Cannot fail; holding the lock across a library call or from a callback can deadlock the library's own spawns |
 
 User input that arrives while a Run is active goes to that Run through
 `session_submit_input` (see "Active-Run input"); a Host that wants it to start

@@ -17,8 +17,11 @@ status, compatibility boundaries, and entry points are defined by
   and stderr policy, the state root, model prices, the install layout and the
   SIGPIPE policy into the library's own process state, and
   `RuntimeConfigV1.preview` becomes one bit per preview feature. Hosts that
-  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`
-  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`.
+  The Runtime table adds `lock_process_spawn` and `unlock_process_spawn`, the
+  library's child-process serial lock, so a Host that creates its own child
+  processes never leaks a pipe into one of the library's children or the
+  other way round ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 
 ### Fixed
 

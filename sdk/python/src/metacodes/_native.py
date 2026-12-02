@@ -426,6 +426,7 @@ SessionUpdateRulesFn = ctypes.CFUNCTYPE(
 SessionUpdateModeFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.c_uint32, _DIAG)
 SessionRewindFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.c_uint64, _DIAG)
 BufferReleaseFn = ctypes.CFUNCTYPE(None, ctypes.POINTER(OwnedBytes))
+ProcessSpawnLockFn = ctypes.CFUNCTYPE(None)
 
 
 class RuntimeApi(ctypes.Structure):
@@ -434,6 +435,8 @@ class RuntimeApi(ctypes.Structure):
         ("reserved0", ctypes.c_uint32),
         ("create", RuntimeCreateFn),
         ("destroy", RuntimeDestroyFn),
+        ("lock_process_spawn", ProcessSpawnLockFn),
+        ("unlock_process_spawn", ProcessSpawnLockFn),
     ]
 
 

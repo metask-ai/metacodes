@@ -1524,12 +1524,16 @@ pub const TeamPollFnV1 = *const fn (
 /// Releases only library-owned diagnostics, never Host-owned tool or UI
 /// callback buffers.
 pub const BufferReleaseFnV1 = *const fn (?*OwnedBytesV1) callconv(.c) void;
+pub const LockProcessSpawnFnV1 = *const fn () callconv(.c) void;
+pub const UnlockProcessSpawnFnV1 = *const fn () callconv(.c) void;
 
 pub const RuntimeApiV1 = extern struct {
     struct_size: u32,
     reserved0: u32,
     create: ?RuntimeCreateFnV1,
     destroy: ?RuntimeDestroyFnV1,
+    lock_process_spawn: ?LockProcessSpawnFnV1,
+    unlock_process_spawn: ?UnlockProcessSpawnFnV1,
 };
 
 pub const SessionApiV1 = extern struct {
@@ -1653,7 +1657,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(CheckpointExportConfigV1));
     try std.testing.expectEqual(@as(usize, 96), @sizeOf(CheckpointExportResultV1));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(SessionRestoreConfigV1));
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(RuntimeApiV1));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(RuntimeApiV1));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeApiV1, "lock_process_spawn"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(RuntimeApiV1, "unlock_process_spawn"));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(SessionApiV1));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(SessionControlApiV1));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(SkillApiV1));

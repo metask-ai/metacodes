@@ -211,6 +211,12 @@ pub const RuntimeApi = struct {
     pub fn destroy(self: RuntimeApi) types.RuntimeDestroyFnV1 {
         return self.raw.destroy.?;
     }
+    pub fn lockProcessSpawn(self: RuntimeApi) types.LockProcessSpawnFnV1 {
+        return self.raw.lock_process_spawn.?;
+    }
+    pub fn unlockProcessSpawn(self: RuntimeApi) types.UnlockProcessSpawnFnV1 {
+        return self.raw.unlock_process_spawn.?;
+    }
 };
 
 pub const SessionApi = struct {
@@ -474,7 +480,8 @@ fn validateRuntimeApi(raw: ?*const types.RuntimeApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.RuntimeApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.RuntimeApiV1) and api.reserved0 == 0 and
-        api.create != null and api.destroy != null;
+        api.create != null and api.destroy != null and
+        api.lock_process_spawn != null and api.unlock_process_spawn != null;
 }
 
 fn validateSessionApi(raw: ?*const types.SessionApiV1) bool {

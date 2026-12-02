@@ -2322,6 +2322,10 @@ pub type metask_agentcore_team_poll_fn_v1 = ::std::option::Option<
         arg3: *mut metask_agentcore_owned_bytes_v1,
     ) -> u32,
 >;
+pub type metask_agentcore_lock_process_spawn_fn_v1 =
+    ::std::option::Option<unsafe extern "C" fn()>;
+pub type metask_agentcore_unlock_process_spawn_fn_v1 =
+    ::std::option::Option<unsafe extern "C" fn()>;
 pub type metask_agentcore_buffer_release_fn_v1 =
     ::std::option::Option<unsafe extern "C" fn(arg1: *mut metask_agentcore_owned_bytes_v1)>;
 #[repr(C)]
@@ -2331,11 +2335,13 @@ pub struct metask_agentcore_runtime_api_v1 {
     pub reserved0: u32,
     pub create: metask_agentcore_runtime_create_fn_v1,
     pub destroy: metask_agentcore_runtime_destroy_fn_v1,
+    pub lock_process_spawn: metask_agentcore_lock_process_spawn_fn_v1,
+    pub unlock_process_spawn: metask_agentcore_unlock_process_spawn_fn_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_runtime_api_v1"]
-        [::std::mem::size_of::<metask_agentcore_runtime_api_v1>() - 24usize];
+        [::std::mem::size_of::<metask_agentcore_runtime_api_v1>() - 40usize];
     ["Alignment of metask_agentcore_runtime_api_v1"]
         [::std::mem::align_of::<metask_agentcore_runtime_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_runtime_api_v1::struct_size"]
@@ -2346,6 +2352,10 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_runtime_api_v1, create) - 8usize];
     ["Offset of field: metask_agentcore_runtime_api_v1::destroy"]
         [::std::mem::offset_of!(metask_agentcore_runtime_api_v1, destroy) - 16usize];
+    ["Offset of field: metask_agentcore_runtime_api_v1::lock_process_spawn"]
+        [::std::mem::offset_of!(metask_agentcore_runtime_api_v1, lock_process_spawn) - 24usize];
+    ["Offset of field: metask_agentcore_runtime_api_v1::unlock_process_spawn"]
+        [::std::mem::offset_of!(metask_agentcore_runtime_api_v1, unlock_process_spawn) - 32usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

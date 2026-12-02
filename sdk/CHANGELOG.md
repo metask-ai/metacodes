@@ -23,6 +23,14 @@ empty `### Migration`.
   on the first `runtime->create` that passes them and writes one
   `runtime settings applied` info line; a later create may pass equal settings,
   different ones are `INVALID_ARGUMENT`.
+- The Runtime table (40 bytes, Revision 30) ends with `lock_process_spawn` and
+  `unlock_process_spawn`: the library's process-wide child-process serial
+  lock, which a Host takes while it creates its own children's pipes or
+  inheritable handles so neither side forks into the other's window. The Zig
+  SDK exposes them as `RuntimeApi.lockProcessSpawn`/`unlockProcessSpawn`,
+  Rust as `RuntimeApi::lock_process_spawn`/`unlock_process_spawn`. The
+  library's Windows stdin pipe names now include the address of their
+  counter, so two copies of `base` in one process never collide.
 - The header names each permission mode's spellings; the Zig SDK's
   `PermissionMode` (`parseName`, `canonicalName`, `fromCode`), Python's
   `permission_mode_code`, Node's `permissionModeCode` and Rust's
@@ -41,6 +49,9 @@ empty `### Migration`.
 
 - Pin the revision-30 library, manifest, header and SDK together; a
   revision-29 consumer is refused at discovery.
+- A hand-written Runtime table or validator expects 40 bytes and the two
+  lock slots; the header's `metask_agentcore_api_v1_is_compatible` and every
+  SDK do so already.
 - Initialize `RuntimeConfigV1.settings` to null (or zero the struct) unless
   you pass settings; `reserved` is now one word at offset 88.
 - A Host that set `preview = 1` to enable every preview feature sets

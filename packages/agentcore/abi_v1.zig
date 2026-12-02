@@ -8741,6 +8741,8 @@ const runtime_api_v1 = wire.RuntimeApiV1{
     .reserved0 = 0,
     .create = runtimeCreate,
     .destroy = runtimeDestroy,
+    .lock_process_spawn = process.localSpawnSerialLock,
+    .unlock_process_spawn = process.localSpawnSerialUnlock,
 };
 
 const session_api_v1 = wire.SessionApiV1{
