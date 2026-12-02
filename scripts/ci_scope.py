@@ -188,6 +188,7 @@ TTY_BINARY = "apps/cli/src/main.zig"
 TEST_SOURCES = ("tests/", "apps/cli/tests/")
 TEST_MODULES: Dict[str, Optional[str]] = {
     "cc": TTY_BINARY,
+    "test_core": "tests/helpers/test_core.zig",
     "harness": "tests/_harness/mock_sse_server.zig",
     "platform": "packages/base/src/platform/platform.zig",
     "tinykg_binary": "tests/component/tinykg_binary.zig",
@@ -208,7 +209,7 @@ TEST_BINARIES = {
     "metacodes-debug": TTY_BINARY,
     "mock_mcp_server": "tests/_harness/mock_mcp_server.zig",
     "selfexe_probe": "tests/_harness/selfexe_probe.zig",
-    "update_unit_probe": "tests/_harness/update_unit_probe.zig",
+    "update_unit_probe": "apps/cli/tests/_harness/update_unit_probe.zig",
 }
 TEST_ENVIRONMENT = {"METACODES_TEST_CLI_BIN": TTY_BINARY}
 SKIP_FILES_ENV = "METACODES_TEST_SKIP_FILES"

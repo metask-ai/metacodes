@@ -23,7 +23,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const http_connection = cc.api_http_connection;
 
