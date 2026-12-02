@@ -132,7 +132,6 @@ jobs:
       offline_eval: ${{ steps.decide.outputs.offline_eval }}
       bench_tests: ${{ steps.decide.outputs.bench_tests }}
       bench_smoke: ${{ steps.decide.outputs.bench_smoke }}
-      workbuddy_tests: ${{ steps.decide.outputs.workbuddy_tests }}
       replay: ${{ steps.decide.outputs.replay }}
       packages: ${{ steps.decide.outputs.packages }}
       package_tests: ${{ steps.decide.outputs.package_tests }}
@@ -262,7 +261,6 @@ jobs:
       OFFLINE_EVAL: ${{ needs.scope.outputs.offline_eval }}
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
-      WORKBUDDY_TESTS: ${{ needs.scope.outputs.workbuddy_tests }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
       METACODES_TEST_SKIP_FILES: ${{ needs.scope.outputs.skip_tests }}
       METACODES_TEST_SELECTION: ${{ needs.scope.outputs.test_selection }}
@@ -315,7 +313,7 @@ jobs:
       # hash, so a restored directory is always safe; test execution is not
       # affected because test Run steps are has_side_effects in build.zig.
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        if: env.FAST_PATH != 'true' && (env.SUITES != 'false' || (runner.os == 'Linux' && matrix.checks && env.RELEASE_DOCS != 'false') || (matrix.product && env.BENCH_SMOKE == 'true'))
+        if: env.FAST_PATH != 'true' && (env.SUITES != 'false' || (runner.os == 'Linux' && matrix.checks && env.RELEASE_DOCS != 'false'))
         with:
           version: 0.16.0
           use-cache: false
@@ -325,7 +323,7 @@ jobs:
       # prefix of what main saves (its run ID follows), so the newest wins.
       # Each leg builds a different share of the graph and keeps its own line.
       - name: Restore the Zig cache main saved
-        if: env.WARM_CACHE != 'true' && env.POOL_JOB != 'true' && env.FAST_PATH != 'true' && (env.SUITES != 'false' || (runner.os == 'Linux' && matrix.checks && env.RELEASE_DOCS != 'false') || (matrix.product && env.BENCH_SMOKE == 'true'))
+        if: env.WARM_CACHE != 'true' && env.POOL_JOB != 'true' && env.FAST_PATH != 'true' && (env.SUITES != 'false' || (runner.os == 'Linux' && matrix.checks && env.RELEASE_DOCS != 'false'))
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
@@ -540,7 +538,7 @@ jobs:
       # this repository's overlay and `uv sync`s it; the product part below
       # inherits METACODES_WORKBUDDY_CHECKOUT through zig build.
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
-        if: matrix.product && env.FAST_PATH != 'true' && ((env.SUITES != 'false' && env.OFFLINE_EVAL != 'false') || (runner.os == 'Linux' && env.SUITES == 'false' && env.WORKBUDDY_TESTS == 'true'))
+        if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.OFFLINE_EVAL != 'false'
         with:
           version: "0.11.19"
       - name: Provision the pinned WorkBuddy-Bench checkout
@@ -600,23 +598,11 @@ jobs:
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL == 'false'
         run: zig build test:product-runtime -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
       - name: Bench unit suites
-        if: matrix.product && env.FAST_PATH != 'true' && env.SUITES == 'false' && env.BENCH_TESTS == 'true'
-        run: python3 scripts/eval/tests/run_shard.py --bench-only --jobs 4 -v
+        if: matrix.product && env.FAST_PATH != 'true' && env.BENCH_TESTS != 'false'
+        run: python3 bench/tests/run.py --jobs 4 -v
       - name: Bench CLI smoke
-        if: matrix.product && env.FAST_PATH != 'true' && env.SUITES == 'false' && env.BENCH_SMOKE == 'true'
-        run: |
-          zig fmt --check bench/assets.zig scripts/workbuddy_assets.zig
-          zig build test:bench-smoke -j"$ZIG_BUILD_JOBS" --summary all
-      - name: WorkBuddy suites
-        if: matrix.product && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES == 'false' && env.WORKBUDDY_TESTS == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          checkout_dir=$(mktemp -d "$RUNNER_TEMP/workbuddy-bench.XXXXXX")
-          METACODES_WORKBUDDY_CHECKOUT=$(scripts/eval/workbuddy/provision_checkout.sh "$checkout_dir")
-          export METACODES_WORKBUDDY_CHECKOUT
-          zig build install
-          METACODES_NATIVE_E2E_BIN="$PWD/zig-out/bin/metacodes" python3 -m unittest discover -s scripts/eval/tests -t . -p 'test_workbuddy*.py' -v
+        if: matrix.product && env.FAST_PATH != 'true' && env.BENCH_SMOKE != 'false'
+        run: python3 bench/bench_cli_smoke.py
       - name: ReleaseSafe core gate
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PACKAGE_TESTS == ''
         run: zig build test:lib -Doptimize=ReleaseSafe
@@ -868,7 +854,7 @@ jobs:
       # after night. A failed leg saves nothing and the previous night's entry
       # stays. Cache keys are immutable, hence the run ID in each.
       - name: Save the Zig cache for pull requests
-        if: env.WARM_CACHE == 'true' && env.POOL_JOB != 'true' && env.FAST_PATH != 'true' && (env.SUITES != 'false' || (runner.os == 'Linux' && matrix.checks && env.RELEASE_DOCS != 'false') || (matrix.product && env.BENCH_SMOKE == 'true'))
+        if: env.WARM_CACHE == 'true' && env.POOL_JOB != 'true' && env.FAST_PATH != 'true' && (env.SUITES != 'false' || (runner.os == 'Linux' && matrix.checks && env.RELEASE_DOCS != 'false'))
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
@@ -913,7 +899,6 @@ jobs:
       OFFLINE_EVAL: ${{ needs.scope.outputs.offline_eval }}
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
-      WORKBUDDY_TESTS: ${{ needs.scope.outputs.workbuddy_tests }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
       METACODES_TEST_SKIP_FILES: ${{ needs.scope.outputs.skip_tests }}
       METACODES_TEST_SELECTION: ${{ needs.scope.outputs.test_selection }}
@@ -960,7 +945,6 @@ jobs:
       OFFLINE_EVAL: ${{ needs.scope.outputs.offline_eval }}
       BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       BENCH_SMOKE: ${{ needs.scope.outputs.bench_smoke }}
-      WORKBUDDY_TESTS: ${{ needs.scope.outputs.workbuddy_tests }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
       METACODES_TEST_SKIP_FILES: ${{ needs.scope.outputs.skip_tests }}
       METACODES_TEST_SELECTION: ${{ needs.scope.outputs.test_selection }}
@@ -1470,9 +1454,9 @@ jobs:
         shell: cmd
         run: zig build test:product-runtime -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
       - name: Bench unit suites
-        if: matrix.product && env.FAST_PATH != 'true' && env.SUITES == 'false' && env.BENCH_TESTS == 'true'
+        if: matrix.product && env.FAST_PATH != 'true' && env.BENCH_TESTS != 'false'
         shell: cmd
-        run: python scripts/eval/tests/run_shard.py --bench-only --jobs 4 -v
+        run: python bench/tests/run.py --jobs 4 -v
       # Evidence for the next line-ending incident: if the suite itself rewrites
       # tracked files with CRLF, this lists them; the step never fails.
       - name: Line endings after the suite

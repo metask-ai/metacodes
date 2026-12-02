@@ -3475,7 +3475,7 @@ function dockerPanel(m) {
 }
 function cachesPanel(m) {
   const { apt = {}, download = {}, gateway = {}, images = {} } = m.caches || {};
-  const setup = `运行 metacodes bench setup --executor ${m.executor.name}`;
+  const setup = `运行 metacodes-bench setup --executor ${m.executor.name}`;
   const aptBody = apt.answering ? h('dl', { class: 'kv' },
     h('dt', { text: '命中率' }), h('dd', { text: hitText(apt.hit_rate, apt.hits, apt.requests) + (apt.log_truncated ? '（只统计了日志的最后 64 MiB）' : '') }),
     h('dt', { text: '未命中（回源）' }), h('dd', { text: `${int(apt.misses)} 次 · 错误 ${int(apt.errors)} 次` }),

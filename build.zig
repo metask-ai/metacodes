@@ -78,8 +78,6 @@ fn addHlWithProjectHarnessActuation(
 ) void {
     mod.addImport("hl", hlModule(b));
     mod.addImport("code_runtime", codeModule(b));
-    mod.addImport("bench_assets", b.createModule(.{ .root_source_file = b.path("bench/assets.zig") }));
-    mod.addImport("workbuddy_assets", b.createModule(.{ .root_source_file = b.path("scripts/workbuddy_assets.zig") }));
     addPlatform(b, mod); // platform 底座与 hl 同套模块（凡编译 app 代码者都需要）
     addProjectHarnessOptions(b, mod, evaluation_shadow);
 }
@@ -195,8 +193,6 @@ fn addInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) *
 fn addAppInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) void {
     const internal = addInternal(b, mod, evaluation_shadow);
     addHlWithProjectHarnessActuation(b, internal, evaluation_shadow);
-    mod.addImport("bench_assets", internal.import_table.get("bench_assets").?);
-    mod.addImport("workbuddy_assets", internal.import_table.get("workbuddy_assets").?);
 }
 
 pub fn addTestRunArtifact(
@@ -2168,7 +2164,7 @@ pub fn build(b: *std.Build) void {
     const product_runtime_step = b.step("test:product-runtime", "Run product runtime smokes for a change outside the evaluation harness");
     const eval_test_step = b.step("test:eval", "Test the harness evaluation framework");
     const bench_test_step = b.step("test:bench", "Run the Bench/Harbor Python unit suites");
-    const bench_smoke_step = b.step("test:bench-smoke", "Run the Bench CLI smoke against the built binary");
+    const bench_smoke_step = b.step("test:bench-smoke", "Run the Bench CLI smoke: the installed bench package against the pinned metacodes release bundle");
     product_test_step.dependOn(product_runtime_step);
     product_test_step.dependOn(eval_test_step);
     test_step.dependOn(units_test_step);
@@ -2288,6 +2284,7 @@ pub fn build(b: *std.Build) void {
     const builtin_egress_test_cmd = checks_outputs.builtin_egress_test_cmd;
     const http_answer_test_cmd = checks_outputs.http_answer_test_cmd;
     const keep_server_open_test_cmd = checks_outputs.keep_server_open_test_cmd;
+    const bench_boundary_test_cmd = checks_outputs.bench_boundary_test_cmd;
     const model_name_test_cmd = checks_outputs.model_name_test_cmd;
     const test_ids_check_cmd = checks_outputs.test_ids_check_cmd;
     const gate_fmt = b.addFmt(.{ .paths = &.{ "build.zig", "build", "src", "apps", "packages", "tests" }, .check = true });
@@ -2330,6 +2327,7 @@ pub fn build(b: *std.Build) void {
     gate_static_step.dependOn(&builtin_egress_test_cmd.step);
     gate_static_step.dependOn(&http_answer_test_cmd.step);
     gate_static_step.dependOn(&keep_server_open_test_cmd.step);
+    gate_static_step.dependOn(&bench_boundary_test_cmd.step);
     gate_static_step.dependOn(&model_name_test_cmd.step);
     gate_static_step.dependOn(&test_ids_check_cmd.step);
     gate_static_step.dependOn(&gate_diff_check.step);

@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "metacodes-bench"
+dynamic = ["version"]
+description = "Bench workbench for evaluating metacodes release bundles and other coding agents"
+requires-python = ">=3.9"
+
+[project.scripts]
+metacodes-bench = "bench.harbor.cli:entry"
+
+[tool.setuptools]
+package-dir = { "bench" = "." }
+include-package-data = false
+packages = [
+  "bench",
+  "bench.harbor",
+  "bench.harbor.adapters",
+  "bench.harbor.bench",
+  "bench.harbor.store",
+  "bench.harbor.suites",
+  "bench.harbor.viewer",
+  "bench.workbuddy",
+]
+
+[tool.setuptools.dynamic]
+version = { attr = "bench.VERSION" }
+
+[tool.setuptools.package-data]
+"*" = ["**/*"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["tests/**", "**/__pycache__/**", "**/*.pyc", "build/**", "*.egg-info/**"]

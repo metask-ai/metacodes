@@ -831,7 +831,7 @@ class CliTest(StoreCase):
     def bench(self, *argv):
         output = io.StringIO()
         with redirect_stdout(output):
-            code = cli.main(["--state-root", str(self.temp / "state"), *argv])
+            code = cli.main(["--state-dir", str(self.temp / "state"), *argv])
         return code, output.getvalue()
 
     def test_worker_list_reads_its_original_jobs_without_manager_receipts(self):
