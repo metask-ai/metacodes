@@ -97,13 +97,29 @@ const SUBSYSTEMS = [_]Subsystem{
     },
     .{
         // The picker is a *client* of the control plane: the provider kernel
-        // and the terminal theme, and nothing else. Not `App`, not a client.
+        // and, for its view, the terminal theme, and nothing else. Not `App`,
+        // not a client.
         .name = "model picker",
-        .dir = "apps/cli/src/repl",
+        .dir = "packages/runner/src",
         .recursive = false,
-        .only = &.{ "model_picker.zig", "model_picker_view.zig" },
+        .only = &.{"model_picker.zig"},
         .modules = &.{ "std", "platform" },
         .reaches = &.{
+            "packages/ai/src/provider/ids.zig",
+            "packages/ai/src/provider/offer.zig",
+            "packages/ai/src/provider/controls.zig",
+            "packages/ai/src/provider/selection.zig",
+            "packages/ai/src/provider/control_plane.zig",
+        },
+    },
+    .{
+        .name = "model picker view",
+        .dir = "apps/cli/src/repl",
+        .recursive = false,
+        .only = &.{"model_picker_view.zig"},
+        .modules = &.{ "std", "platform" },
+        .reaches = &.{
+            "packages/runner/src/model_picker.zig",
             "apps/cli/src/repl/tui/ansi.zig",
             "apps/cli/src/repl/tui/theme.zig",
             "apps/cli/src/repl/tui/term.zig",
@@ -237,7 +253,6 @@ const LIBRARY = Library{
         "apps/cli/src/daemon/",
         "apps/cli/src/app/",
         "apps/cli/src/main.zig",
-        "apps/cli/src/app.zig",
         "apps/cli/src/session_service.zig",
         "apps/cli/src/session_intent.zig",
         "packages/runner/",
@@ -1186,7 +1201,7 @@ test "the real library's application side is the one #448 names" {
         "apps/cli/src/daemon/main.zig",
         "apps/cli/src/app/config.zig",
         "apps/cli/src/main.zig",
-        "apps/cli/src/app.zig",
+        "packages/runner/src/app.zig",
         "apps/cli/src/session_service.zig",
         "apps/cli/src/session_intent.zig",
     }) |path| try std.testing.expect(isAppSide(LIBRARY, path));

@@ -20,7 +20,17 @@ C ABI v1 revision 30:
 
 Do not copy individual files into a release. Consume the complete generated bundle
 and validate its manifest, hashes, target, ABI version, exact 80-byte root, all
-seven mandatory typed tables, function slots, and reserved fields. Revision 30 is
+seven mandatory typed tables, function slots, and reserved fields. Pin the bundle
+in a lock entry, per platform: a formal release by its version, any commit of
+`main` or of a `release/X.Y` maintenance branch by its commit, whose development
+bundle `.github/workflows/agentcore-dev.yml` publishes for 90 days.
+`python3 scripts/agentcore_release.py lock --commit <commit> --target <target>`
+prints the entry; `fetch-bundle --lock <file> --out <dir>` downloads the bundle,
+accepts it only at the locked SHA-256, ABI revision, target and commit or
+version, and unpacks it. A patch version keeps the ABI revision, a minor may
+move it with migration notes, and while ABI v1 is experimental the match is
+exact ([doc/RELEASE_AUTOMATION_DESIGN.md](../doc/RELEASE_AUTOMATION_DESIGN.md)
+§2b, §4). Revision 30 is
 the Agent Runtime surface; it does not expose an independent Completion client.
 `RuntimeConfigV1.settings` (Revision 30) hands the library the process settings
 a Host resolves at startup: log level, module filter, log file and whether the

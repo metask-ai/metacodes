@@ -120,7 +120,11 @@ macOS 套件设 `METACODES_TEST_REQUIRE_TLS=1`,缺工具也算失败。Windows �
 
 组件测试按「用到的最高一层」放:用到 cli 的(`cc` 里来自 `apps/cli/src` 的声明、`main.zig`
 里的 `parseArgsForTest` 等函数,或经 `METACODES_TEST_CLI_BIN` 只测 CLI 自身的 help、preset)放
-`apps/cli/tests/component/`,其余留在 `tests/component/`。`apps/cli/tests/` 在 `layers.zon` 里属于
+`apps/cli/tests/component/`,其余留在 `tests/component/`。两边的根模块不同:`apps/cli/tests/` 用
+`@import("cc")`,根是 `apps/cli/src/main.zig`;`tests/component/`、`tests/integration/`、`tests/contract/`
+和 `tests/helpers/` 用 `@import("test_core")`,根是 `tests/helpers/test_core.zig`,只经
+`metacodes-internal` 导出内核侧的名字,编译不依赖 `apps/cli/`。只给 CLI 用的 harness 放
+`apps/cli/tests/_harness/`。`apps/cli/tests/` 在 `layers.zon` 里属于
 `tests` 包(可以用 harness),但只改它的 PR 由 `scripts/ci_scope.py` 算作 cli 包的改动,跑 `test:cli`。
 
 TUI 渲染的组件测试断言"终端最后显示什么",不断言字节序:`apps/cli/tests/component/vterm.zig` 是

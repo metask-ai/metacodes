@@ -564,8 +564,72 @@ fn checkpointLimits() wire.CheckpointLimitsV1 {
     return limits;
 }
 
+const settings_child_flag = "--runtime-settings-child";
+const has_sigpipe = @import("builtin").os.tag != .windows;
+
+fn runtimeSettingsChild(log_path: []const u8) !void {
+    if (has_sigpipe) {
+        const default_action: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        std.posix.sigaction(std.posix.SIG.PIPE, &default_action, null);
+    }
+    const api = try sdk.Api.discover();
+    var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+    settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+    settings.log_level_code = wire.LOG_LEVEL_ERROR;
+    settings.log_stderr_code = wire.LOG_STDERR_SUPPRESSED;
+    settings.log_file = sdk.bytesView(log_path);
+    settings.signal_policy_code = wire.SIGNAL_POLICY_SIGPIPE_IGNORED;
+    var config = std.mem.zeroes(wire.RuntimeConfigV1);
+    config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    config.settings = &settings;
+    var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&diagnostic);
+    var runtime: ?*wire.RuntimeHandle = null;
+    try expectStatus(.ok, api.runtime().create()(&config, null, &runtime, &diagnostic), diagnostic);
+    try expectStatus(.ok, api.runtime().destroy()(runtime.?, &diagnostic), diagnostic);
+    if (!has_sigpipe) return;
+    var current: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.PIPE, null, &current);
+    if (current.handler.handler != std.posix.SIG.IGN) return error.SigpipeNotIgnoredAfterDestroy;
+    var fds: [2]std.c.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.PipeFailed;
+    _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    const byte = [_]u8{'x'};
+    if (std.c.write(fds[1], &byte, 1) != -1) return error.WriteToClosedPipeSucceeded;
+}
+
+fn verifyRuntimeSettingsInFreshProcess(init: std.process.Init, a: std.mem.Allocator, workspace: []const u8) !void {
+    const self_path = try std.process.executablePathAlloc(init.io, a);
+    const log_path = try std.fs.path.join(a, &.{ workspace, "settings-child.log" });
+    var environ = try init.environ_map.clone(a);
+    try environ.put("METACODES_LOG", "info");
+    const result = try std.process.run(a, init.io, .{
+        .argv = &.{ self_path, settings_child_flag, log_path },
+        .environ_map = &environ,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    });
+    switch (result.term) {
+        .exited => |code| if (code != 0) {
+            std.debug.print("runtime settings child exited {d}: {s}\n", .{ code, result.stderr });
+            return error.RuntimeSettingsChildFailed;
+        },
+        else => {
+            std.debug.print("runtime settings child stopped: {any}\n", .{result.term});
+            return error.RuntimeSettingsChildFailed;
+        },
+    }
+    if (result.stderr.len != 0) {
+        std.debug.print("runtime settings child wrote to stderr despite ERROR + SUPPRESSED: {s}\n", .{result.stderr});
+        return error.RuntimeSettingsChildWroteStderr;
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
+    const argv = try init.minimal.args.toSlice(a);
+    if (argv.len == 3 and std.mem.eql(u8, argv[1], settings_child_flag)) return runtimeSettingsChild(argv[2]);
     const api = try sdk.Api.discover();
     if (api.raw.abi_revision != wire.ABI_REVISION) return error.UnexpectedRevision;
     if (sdk.metask_agentcore_get_api(2) != null) return error.UnexpectedAbi;
@@ -577,6 +641,7 @@ pub fn main(init: std.process.Init) !void {
     const workspace = try std.fs.path.join(a, &.{ process_root, workspace_name });
     try std.Io.Dir.cwd().createDirPath(init.io, workspace);
     defer std.Io.Dir.cwd().deleteTree(init.io, workspace) catch {};
+    try verifyRuntimeSettingsInFreshProcess(init, a, workspace);
     const file_name = "artifact-read.txt";
     const file_path = try std.fs.path.join(a, &.{ workspace, file_name });
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = file_path, .data = "artifact-read-ok" });

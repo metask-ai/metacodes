@@ -127,6 +127,18 @@ pub var test_ripgrep_override: if (builtin.is_test) ?bool else void =
 pub var test_ripgrep_path_override: if (builtin.is_test) ?[:0]const u8 else void =
     if (builtin.is_test) null else {};
 
+pub var test_bundled_tools_dir_override: if (builtin.is_test) ?[]const u8 else void =
+    if (builtin.is_test) null else {};
+
+pub fn bundledToolsDir() ?[]const u8 {
+    if (comptime builtin.is_test) {
+        if (test_bundled_tools_dir_override) |forced| return forced;
+    }
+    const resolution = ripgrepResolution() catch return null;
+    if (resolution.source != .adjacent) return null;
+    return std.fs.path.dirname(resolution.path);
+}
+
 pub const RipgrepSource = enum { env, path, adjacent, fallback };
 const Step = enum { env, path, adjacent, library, fallbacks };
 fn resolutionOrder(layout: Layout) []const Step {

@@ -655,10 +655,11 @@ Host that links the library has no other way to reach. Null leaves them as
 the library resolves them from the environment.
 
 They are process-wide, not per Runtime. The first `runtime->create` that
-passes settings validates every field, then applies them before it builds the
-Runtime; a later create may pass equal settings, and different ones are
-`INVALID_ARGUMENT` that change nothing. A create that fails on its settings
-applies none of them.
+passes settings validates every field, then applies them before anything else
+in that create, so before the library creates any I/O or writes any log line;
+they stay applied if that create then fails for another reason. A later create
+may pass equal settings, and different ones are `INVALID_ARGUMENT` that change
+nothing. A create that fails on its settings applies none of them.
 
 `RuntimeSettingsV1` (120 bytes):
 
@@ -673,7 +674,7 @@ applies none of them.
 | 64 | `model_price_count` | at most `MAX_MODEL_PRICES_V1` (256); zero installs no configured price |
 | 72 | `log_stderr_code` | `LOG_STDERR_ALLOWED` (0) or `LOG_STDERR_SUPPRESSED` (1), which keeps the library's log off stderr while a Host draws on the terminal |
 | 76 | `install_layout_code` | `INSTALL_LAYOUT_DEVELOPMENT` (0) or `INSTALL_LAYOUT_RELEASE` (1), which looks for bundled executables (ripgrep) beside the executable before `PATH`; a layout the process already resolved differently is `INVALID_ARGUMENT` |
-| 80 | `signal_policy_code` | `SIGNAL_POLICY_DEFAULT` (0) or `SIGNAL_POLICY_SIGPIPE_IGNORED` (1): the Host declares SIGPIPE ignored for the process, and every `std.Io.Threaded` the library creates keeps it ignored instead of installing std's handler. It cannot be withdrawn |
+| 80 | `signal_policy_code` | `SIGNAL_POLICY_DEFAULT` (0) or `SIGNAL_POLICY_SIGPIPE_IGNORED` (1): the Host declares SIGPIPE ignored for the process, and every `std.Io.Threaded` the library creates keeps it ignored instead of installing std's handler, and destroying a Runtime leaves it ignored. It must come with the first create: once the library has created I/O without it, the declaration is `INVALID_ARGUMENT`. It cannot be withdrawn |
 | 84 | `reserved0` | zero |
 | 88 | `reserved[4]` | zero |
 
@@ -2914,6 +2915,24 @@ compatibility. After v1 is genuinely stabilized, later layout, function-table,
 or control-message extensions require `metask_agentcore_get_api(2)` and v2
 types. Assigning a meaning or non-zero value to a reserved field is always an
 explicit wire-contract decision, never an inferred compatible extension.
+
+How revisions map to AgentCore versions and how a consumer pins a bundle
+([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2b, which
+names the script or test enforcing each rule):
+
+- A patch version never changes `abi_revision`: a consumer upgrades within a
+  minor by changing only its lock.
+- A minor version may change it, and then `sdk/CHANGELOG.md` carries a
+  `### Migration` entry for that release.
+- While v1 is experimental a consumer matches exactly. Its lock pins one
+  bundle by SHA-256 and the revision that bundle implements; a development
+  bundle (`X.Y.Z-dev+<commit12>`, published for every `main` commit) may
+  replace an unreleased revision's wire shape in place, so only the digest
+  identifies it. The Zig, Rust, Python and Node bindings refuse a library of
+  another revision; a C or C++ consumer calls
+  `metask_agentcore_api_v1_is_compatible` itself.
+- A consumer's locked minor `X.Y` receives patch fixes on a `release/X.Y`
+  branch (§4 of the release design).
 
 Revision 30's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract

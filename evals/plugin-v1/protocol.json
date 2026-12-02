@@ -154,7 +154,7 @@
     "packages/coding/src/plugin/root.zig",
     "packages/ai/src/types.zig",
     "apps/cli/src/main.zig",
-    "apps/cli/src/app.zig",
+    "packages/runner/src/app.zig",
     "packages/ai/src/api/capability_activation.zig",
     "packages/ai/src/api/dialect.zig",
     "packages/ai/src/api/dialects/claude.zig",

@@ -168,8 +168,8 @@ TTY_UNRELATED_TESTS = ("tests/component/", "tests/contract/", "tests/integration
 TESTS_PACKAGE = "tests"
 TEST_PACKAGES = ("testing", TESTS_PACKAGE)
 CLI_NO_TTY_PREFIXES = ("apps/cli/src/web/", "apps/cli/src/daemon/", "apps/cli/src/app/bench_cli.zig")
-CLI_PROVIDER_TTY_FILES = (
-    "apps/cli/src/repl/model_picker.zig",
+PROVIDER_TTY_FILES = (
+    "packages/runner/src/model_picker.zig",
     "apps/cli/src/repl/model_picker_view.zig",
     "apps/cli/src/repl/next_step.zig",
 )
@@ -188,6 +188,7 @@ TTY_BINARY = "apps/cli/src/main.zig"
 TEST_SOURCES = ("tests/", "apps/cli/tests/")
 TEST_MODULES: Dict[str, Optional[str]] = {
     "cc": TTY_BINARY,
+    "test_core": "tests/helpers/test_core.zig",
     "harness": "tests/_harness/mock_sse_server.zig",
     "platform": "packages/base/src/platform/platform.zig",
     "tinykg_binary": "tests/component/tinykg_binary.zig",
@@ -208,7 +209,7 @@ TEST_BINARIES = {
     "metacodes-debug": TTY_BINARY,
     "mock_mcp_server": "tests/_harness/mock_mcp_server.zig",
     "selfexe_probe": "tests/_harness/selfexe_probe.zig",
-    "update_unit_probe": "tests/_harness/update_unit_probe.zig",
+    "update_unit_probe": "apps/cli/tests/_harness/update_unit_probe.zig",
 }
 TEST_ENVIRONMENT = {"METACODES_TEST_CLI_BIN": TTY_BINARY}
 SKIP_FILES_ENV = "METACODES_TEST_SKIP_FILES"
@@ -1089,7 +1090,7 @@ def path_tty_domains(
             return ("mcp", "smoke")
         if package == "coding" and path.startswith("packages/coding/src/kg/"):
             return ("kg", "smoke")
-        if package == "cli" and path in CLI_PROVIDER_TTY_FILES:
+        if path in PROVIDER_TTY_FILES:
             return ("provider", "smoke")
         return None
     return None

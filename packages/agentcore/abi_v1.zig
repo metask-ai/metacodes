@@ -5823,6 +5823,10 @@ fn runtimeCreateImpl(
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid RuntimeConfigV1", out_error);
     const preview = previewFeatures(config.preview) orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "RuntimeConfigV1.preview has a bit no preview feature defines", out_error);
+    if (config.settings) |settings| runtime_settings.apply(settings) catch |err| switch (err) {
+        error.OutOfMemory => return fail(wire.STATUS_OUT_OF_MEMORY, runtime_settings.message(err), out_error),
+        else => return fail(wire.STATUS_INVALID_ARGUMENT, runtime_settings.message(err), out_error),
+    };
 
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
@@ -5973,10 +5977,6 @@ fn runtimeCreateImpl(
     defer if (!keep_mcp_manager) {
         self.mcp_manager.?.deinit();
         self.mcp_manager = null;
-    };
-    if (config.settings) |settings| runtime_settings.apply(settings) catch |err| switch (err) {
-        error.OutOfMemory => return fail(wire.STATUS_OUT_OF_MEMORY, runtime_settings.message(err), out_error),
-        else => return fail(wire.STATUS_INVALID_ARGUMENT, runtime_settings.message(err), out_error),
     };
     self.core_runtime = core.agent_session.AgentRuntime.create(allocator, .{
         .builtin_tools = builtin_names,

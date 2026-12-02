@@ -17186,6 +17186,10 @@ test "L2 RuntimeSettingsV1.signal_policy_code keeps SIGPIPE ignored across the l
     abi.runtime_settings.resetForTest();
     var settings = runtimeSettings();
     settings.signal_policy_code = wire.SIGNAL_POLICY_SIGPIPE_IGNORED;
+    signal.markIoRestoresBrokenPipeForTest();
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expect(!signal.keepsBrokenPipeIgnored());
+    signal.forgetBrokenPipeForTest();
     try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
     try std.testing.expect(signal.keepsBrokenPipeIgnored());
     var io = signal.threadedIo(std.testing.allocator, .{});

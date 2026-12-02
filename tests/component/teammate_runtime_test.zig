@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const team = cc.swarm_team;
 const mailbox = cc.swarm_mailbox;

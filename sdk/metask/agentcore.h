@@ -552,13 +552,16 @@ typedef struct {
 } metask_agentcore_model_price_v1;
 
 /* Revision 30: settings of the library's process state, borrowed for the
- * runtime->create call. They are process-wide, not per Runtime: a create that
- * passes settings validates all of them, then applies them before building the
- * Runtime and replaces whatever an earlier create applied; null settings
- * change nothing. Nothing is applied when create fails on them.
+ * runtime->create call. They are process-wide, not per Runtime. The first
+ * create that passes settings validates all of them and applies them before
+ * anything else in that create, so before the library creates any I/O; they
+ * stay applied if the create then fails for another reason. A later create may
+ * pass equal settings; different ones are INVALID_ARGUMENT and change nothing.
+ * Null settings change nothing. Nothing is applied when create fails on them.
  * - log_level_code: LOG_LEVEL_FROM_ENVIRONMENT keeps METACODES_LOG; another
- *   code sets the default level. log_modules is then a comma-separated list of
- *   module=level entries (debug, info, warn, error), and must be empty with
+ *   code sets the default level before the library writes any log line.
+ *   log_modules is then a comma-separated list of module:level entries
+ *   (debug, info, warn, error), and must be empty with
  *   LOG_LEVEL_FROM_ENVIRONMENT.
  * - log_file: empty keeps METACODES_LOG_FILE; otherwise an absolute path the
  *   library appends its log to (created 0644). A file the library cannot open
@@ -567,12 +570,14 @@ typedef struct {
  *   to stderr, as a Host that draws on the terminal needs.
  * - state_dir: empty resolves the state root from the environment; otherwise
  *   the absolute state root the library reads and writes.
- * - model_prices: replaces the configured price table; zero entries clear it.
+ * - model_prices: the configured price table; zero entries install none.
  * - install_layout_code: INSTALL_LAYOUT_RELEASE resolves bundled executables
  *   (ripgrep) beside the executable before PATH.
  * - signal_policy_code: SIGNAL_POLICY_SIGPIPE_IGNORED declares SIGPIPE
- *   ignored for the process; every I/O the library creates keeps it ignored.
- *   It cannot be withdrawn by a later create. */
+ *   ignored for the process; every I/O the library creates keeps it ignored,
+ *   and destroying it leaves SIGPIPE ignored. It must come with the first
+ *   create: once the library has created I/O without it, the declaration is
+ *   INVALID_ARGUMENT. It cannot be withdrawn. */
 typedef struct {
     uint32_t struct_size;
     uint32_t log_level_code;

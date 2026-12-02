@@ -228,7 +228,7 @@ class RepositoryTest(unittest.TestCase):
         cases = (
             ("packages/coding/src/core/agent_loop.zig", "tests/component/execute_code_test.zig"),
             ("packages/coding/src/tools/task_batch.zig", "tests/component/task_batch_test.zig"),
-            ("apps/cli/src/repl/model_picker.zig", "apps/cli/tests/component/picker_reasoning_test.zig"),
+            ("packages/runner/src/model_picker.zig", "apps/cli/tests/component/picker_reasoning_test.zig"),
             ("tests/_harness/mock_sse_server.zig", "tests/integration/http_stream_e2e_test.zig"),
         )
         for changed, user in cases:
