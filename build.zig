@@ -232,6 +232,7 @@ fn runnerModule(b: *std.Build, mod: *std.Build.Module, internal: *std.Build.Modu
         .link_libc = mod.link_libc,
     });
     runner.addImport("metacodes-internal", internal);
+    if (mod.import_table.get("build_info")) |build_info| runner.addImport("build_info", build_info);
     return runner;
 }
 
@@ -1687,7 +1688,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    addPlatform(b, addInternal(b, install_probe_root_mod, false));
+    const install_probe_internal = addInternal(b, install_probe_root_mod, false);
+    addPlatform(b, install_probe_internal);
+    install_probe_root_mod.addImport("metacodes-runner", runnerModule(b, install_probe_root_mod, install_probe_internal));
     const update_unit_probe_mod = b.createModule(.{
         .root_source_file = b.path("apps/cli/tests/_harness/update_unit_probe.zig"),
         .target = target,

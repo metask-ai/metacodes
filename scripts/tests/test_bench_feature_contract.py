@@ -15,7 +15,7 @@ class BenchFeatureContractTest(unittest.TestCase):
                         and any(isinstance(target, ast.Name) and target.id == "ADVANCED_FEATURES"
                                 for target in node.targets))
         self.assertTrue(features)
-        main = (ROOT / "apps/cli/src/main.zig").read_text(encoding="utf-8")
+        main = (ROOT / "packages/runner/src/startup.zig").read_text(encoding="utf-8")
         types = (ROOT / "packages/ai/src/types.zig").read_text(encoding="utf-8")
         preview = types.split("pub const PreviewFeature = enum {", 1)[1].split("pub fn", 1)[0]
         for name, entry in features.items():

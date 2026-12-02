@@ -170,7 +170,7 @@ CLI_NO_TTY_PREFIXES = ("apps/cli/src/web/", "apps/cli/src/daemon/")
 PROVIDER_TTY_FILES = (
     "packages/runner/src/model_picker.zig",
     "apps/cli/src/repl/model_picker_view.zig",
-    "apps/cli/src/repl/next_step.zig",
+    "packages/runner/src/next_step.zig",
 )
 AGENTCORE_SDK_PREFIXES = ("sdk/python/", "sdk/node/", "sdk/rust/")
 AGENTCORE_SDK_FILES = (

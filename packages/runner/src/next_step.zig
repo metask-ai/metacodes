@@ -36,10 +36,10 @@
 const std = @import("std");
 const model_error = @import("metacodes-internal").api.model_error;
 const auth = @import("metacodes-internal").core.auth;
-const app_mod = @import("metacodes-runner").app_root;
+const app_mod = @import("app.zig");
 const profile_mod = @import("metacodes-internal").provider.profile;
 const provider_host_mod = @import("metacodes-internal").provider.host;
-const state_env = @import("metacodes-runner").app.state_env;
+const state_env = @import("app/state_env.zig");
 const codex_usage = @import("metacodes-internal").api.codex_usage;
 
 /// Where the line is shown.

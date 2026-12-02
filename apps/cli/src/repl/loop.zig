@@ -1407,7 +1407,7 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     // that ran out, says what helps instead of /retry (next_step.zig).
     if (result.stop_reason == .api_error) {
         const last_error = @import("metacodes-internal").api.last_error;
-        const next_step = @import("next_step.zig");
+        const next_step = @import("metacodes-runner").next_step;
         const next_owned: ?[]u8 = if (model_failure) |*failure|
             next_step.forFailure(allocator, app, failure, .interactive) catch null
         else

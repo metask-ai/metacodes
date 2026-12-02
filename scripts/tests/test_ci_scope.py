@@ -1901,7 +1901,7 @@ class WorkflowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             for relative in ("scripts/tests/test_bench_feature_contract.py", "bench/harbor/command.py",
-                             "apps/cli/src/main.zig", "packages/ai/src/types.zig"):
+                             "packages/runner/src/startup.zig", "packages/ai/src/types.zig"):
                 target = root / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text((ROOT / relative).read_text(encoding="utf-8"), encoding="utf-8")

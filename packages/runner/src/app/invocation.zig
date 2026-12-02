@@ -6,7 +6,7 @@
 //! Argv[0] cannot tell installs apart: the launcher `metacodes install` writes
 //! is a `/bin/sh` script that `exec`s `<prefix>/bin/metacodes`, so every
 //! install starts as `…/bin/metacodes`. The launcher therefore exports its own
-//! path (`$0`) as `METACODES_LAUNCHER` (install.zig `launcherBody`). Every
+//! path (`$0`) as `METACODES_LAUNCHER` (launcher.zig `launcherBody`). Every
 //! process a session starts inherits that variable, and it is not removed
 //! (Zig 0.16 borrows the startup environment block; see core/auth.zig), so it
 //! is believed only when the file it names is a launcher `metacodes install`
@@ -20,11 +20,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const pfs = @import("metacodes-internal").platform.fs;
-const install = @import("install.zig");
+const launcher_script = @import("launcher.zig");
 
 const is_windows = builtin.os.tag == .windows;
 
-pub const default_command = @import("metacodes-runner").app_root.default_command;
+pub const default_command = @import("../app.zig").default_command;
 
 /// The largest file read as a launcher (`metacodes install` reads as much).
 const max_launcher_bytes = 64 << 10;
@@ -71,13 +71,13 @@ pub fn nameOf(path: []const u8) ?[]const u8 {
 }
 
 /// Whether `launcher` is a launcher `metacodes install` wrote whose target is
-/// `self_exe` (`install.launcherTarget`, any form it has written).
+/// `self_exe` (`launcher.launcherTarget`, any form it has written).
 fn launcherRuns(scratch: std.mem.Allocator, launcher: []const u8, self_exe: []const u8) bool {
     var arena_state = std.heap.ArenaAllocator.init(scratch);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const body = readLauncher(arena, launcher) orelse return false;
-    const target = (install.launcherTarget(arena, body) catch return false) orelse return false;
+    const target = (launcher_script.launcherTarget(arena, body) catch return false) orelse return false;
     if (std.mem.eql(u8, target, self_exe)) return true;
     // The installer writes the physical path; a directory on it that has
     // become a symlink since still leads here.
@@ -163,7 +163,7 @@ const Layout = struct {
     /// `local/bin/<name>`, written as `metacodes install` writes a launcher.
     fn launcher(self: *const Layout, arena: std.mem.Allocator, name: []const u8, executable: []const u8) ![]const u8 {
         const sub_path = try std.fs.path.join(arena, &.{ "local/bin", name });
-        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = sub_path, .data = try install.launcherBody(arena, executable) });
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = sub_path, .data = try launcher_script.launcherBody(arena, executable) });
         return self.path(arena, sub_path);
     }
 };
