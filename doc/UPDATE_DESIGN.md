@@ -555,7 +555,7 @@ under the lock.
 | `apps/cli/src/main.zig` | the subcommand, its usage text and error hints, and the new install options |
 | `scripts/install.sh`, `scripts/install.ps1` | pass `--release-base`, `--checkout` and `-ReleaseBase` to units that know them |
 | `apps/cli/src/app/archive_fixture.zig` | test-only `.tar.gz` and `.zip` writers (and raw tar headers for hard links and devices) |
-| `tests/_harness/update_unit_probe.zig`, `apps/cli/src/install_root.zig` | the fixture unit executable of §11 and the module root that gives it the installer |
+| `apps/cli/tests/_harness/update_unit_probe.zig`, `apps/cli/src/install_root.zig` | the fixture unit executable of §11 and the module root that gives it the installer |
 | `apps/cli/tests/component/update_test.zig`, `apps/cli/tests/component/kgd_e2e_test.zig` | the L2 evidence of §11 |
 | `doc/INSTALL_DESIGN.md`, `doc/API.md` (CLI surface), `doc/GETTING_STARTED.md`, `README.md`, `CHANGELOG.md` | document `update` and `update_source`; correct the §4 sentence (§6.1) |
 

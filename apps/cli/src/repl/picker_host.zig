@@ -21,12 +21,12 @@
 //! goes.
 
 const std = @import("std");
-const app_mod = @import("../app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const ui_state = @import("tui/ui_state.zig");
-const picker_mod = @import("model_picker.zig");
+const picker_mod = @import("metacodes-runner").model_picker;
 const view_mod = @import("model_picker_view.zig");
 const provider_host_mod = @import("metacodes-internal").provider.host;
-const state_env = @import("../app/state_env.zig");
+const state_env = @import("metacodes-runner").app.state_env;
 const util_time = @import("metacodes-internal").util.time;
 const RenderRegion = @import("tui/render_region.zig").RenderRegion;
 

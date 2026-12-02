@@ -1,4 +1,4 @@
-"""One-click setup of a Bench execution machine (`metacodes bench setup`).
+"""One-click setup of a Bench execution machine (`metacodes-bench setup`).
 
 Each step checks first, installs only what is missing, then verifies, and
 logs every command it runs. `dry_run` executes the read-only checks and lists
@@ -718,7 +718,7 @@ def published_releases() -> List[str]:
         return list(versions)
 
 
-CHECKOUT_MARKERS = ("bench/assets.zig", "scripts/bench_assets.zig")
+CHECKOUT_MARKER = "apps/cli/src/main.zig"
 
 
 def find_checkout(s: Setup):
@@ -730,7 +730,7 @@ def find_checkout(s: Setup):
         candidates += list(Path(binary).resolve().parents)
     for candidate in candidates:
         zon = candidate / "build.zig.zon"
-        if zon.is_file() and (candidate / "build.zig").is_file() and any((candidate / marker).is_file() for marker in CHECKOUT_MARKERS):
+        if zon.is_file() and (candidate / "build.zig").is_file() and (candidate / CHECKOUT_MARKER).is_file():
             return candidate.resolve()
     return None
 
@@ -836,7 +836,7 @@ def step_bundle(s: Setup):
         checkout = find_checkout(s)
         if checkout is None:
             raise Manual(f"当前 metacodes 版本 {version or '未知'} 没有对应的发行包，也找不到源码目录",
-                         "metacodes bench setup --bundle-version <X.Y.Z>   # 或 --source <checkout>，或 metacodes bench --bundle <dir>")
+                         "metacodes-bench setup --bundle-version <X.Y.Z>   # 或 --source <checkout>，或 metacodes-bench --bundle <dir>")
         path, source = build_overlay(s, checkout, bundles)
 
     def change(cfg):
@@ -847,25 +847,19 @@ def step_bundle(s: Setup):
 
 
 def step_node(s: Setup):
-    """Make the executor a Bench node: ship the Linux bundle and install its
-    `metacodes` as <state_dir>/bin/metacodes (and ~/.local/bin/metacodes when
-    that name is free), then ask the node to describe itself."""
+    """Make the executor a Bench node: ship this bench package with its
+    launcher and install it as <state_dir>/bin/metacodes-bench (and
+    ~/.local/bin/metacodes-bench when that name is free), then ask the node
+    to describe itself."""
     s.require_shell()
-    bundle = s.cfg.get("bundle")
     node = s.executor.node
-    if not bundle or not Path(bundle).is_dir():
-        if s.dry_run:
-            s.note_action(f"复制 Linux 发行包到 {s.executor.name}:{s.executor.remote('bundles')}/，安装 {node}")
-            return "planned", "发行包就绪后安装"
-        raise Failed("需要先配置 Linux 发行包")
     if s.dry_run:
-        s.note_action(f"tar | ssh {s.executor.destination} 解压到 {s.executor.remote('bundles', '<digest>')}")
-        s.note_action(f"ln -sfn <发行包>/bin/metacodes {node}；~/.local/bin/metacodes 未被占用时也指向它")
-        return "planned", "发行包将按内容摘要复制，并安装为执行机器上的 metacodes 节点"
-    remote_bundle = executors.ship_bundle(s.executor, Path(bundle), log=s.log, runner=s.runner, popen=s.popen)
+        s.note_action(f"tar | ssh {s.executor.destination} 解压到 {s.executor.remote('runtime', '<digest>')}")
+        s.note_action(f"ln -sfn <bench 包>/metacodes-bench {node}；~/.local/bin/metacodes-bench 未被占用时也指向它")
+        return "planned", "bench 包将按内容摘要复制，并安装为执行机器上的 Bench 节点"
+    candidate = executors.ship_runtime(s.executor, log=s.log, runner=s.runner, popen=s.popen)
     # The candidate answers first, by its own path; the entry other runs and
     # copy-backs use is switched (atomically) only once it qualifies.
-    candidate = remote_bundle + "/bin/metacodes"
     done = s.run(executors.node_argv(s.executor, "info", "--json", "--peer", executors.workbench_name(),
                                      binary=candidate), mutate=False, timeout=300)
     try:
@@ -875,18 +869,18 @@ def step_node(s: Setup):
     problem = executors.node_problem(s.executor, {"node": info if isinstance(info, dict) else {}})
     if done.returncode != 0 or problem:
         raise Failed((problem or f"节点自检失败（退出码 {done.returncode}）") +
-                     f"。发行包 {bundle} 里的 metacodes 不支持当前的节点协议，原有节点保持不变；"
-                     "请换用与工作台同一版本构建的 Linux 发行包（metacodes bench --bundle <目录>）后重试")
+                     "。原有节点保持不变；请确认执行机器上有 Python 3.9+（executor 的 python）后重试")
     q = shlex.quote
+    name = executors.NODE_COMMAND
     parent = q(str(PurePosixPath(node).parent))
-    link = (f"set -e; mkdir -p {parent}; target=$(cd {q(remote_bundle)}/bin && pwd)/metacodes; "
+    link = (f"set -e; mkdir -p {parent}; target=$(cd {q(str(PurePosixPath(candidate).parent))} && pwd)/{name}; "
             f"ln -sfn \"$target\" {q(node)}.tmp-$$; mv -f {q(node)}.tmp-$$ {q(node)}; "
-            f"node=$(cd {parent} && pwd)/metacodes; l=\"$HOME/.local/bin/metacodes\"; "
+            f"node=$(cd {parent} && pwd)/{name}; l=\"$HOME/.local/bin/{name}\"; "
             "if [ ! -e \"$l\" ] && [ ! -L \"$l\" ]; then mkdir -p \"$HOME/.local/bin\"; ln -s \"$node\" \"$l\"; fi; "
             "if [ \"$(readlink \"$l\" 2>/dev/null)\" = \"$node\" ]; then echo path=1; fi")
     linked = s.sh(link, mutate=True, check=True)
-    where = "~/.local/bin/metacodes" if "path=1" in (linked.stdout or "") else node
-    return "done", f"metacodes {info['version']} 节点（{where}，{info['host']}），发行包 {remote_bundle}"
+    where = f"~/.local/bin/{name}" if "path=1" in (linked.stdout or "") else node
+    return "done", f"Bench {info['version']} 节点（{where}，{info['host']}），bench 包 {PurePosixPath(candidate).parent}"
 
 
 UPGRADE_LABELS = {"unsupported": "由启动它的旧版驱动跑完", "refused": "这次没有换驱动",
@@ -901,7 +895,7 @@ def step_runs(s: Setup):
     s.require_shell()
     runs = s.executor.remote("runs")
     if s.dry_run:
-        s.note_action(f"metacodes bench node upgrade {runs}：正在运行的评测换用新版本的驱动，不中断")
+        s.note_action(f"metacodes-bench node upgrade {runs}：正在运行的评测换用新版本的驱动，不中断")
         return "planned", "正在运行的评测将换用新版本的驱动"
     done = s.run(executors.node_argv(s.executor, "upgrade", runs), mutate=True, timeout=600)
     outcomes = []
@@ -1615,11 +1609,11 @@ def gateway_peers(s: Setup) -> Dict:
         parent = peer_executor(s, spec["parent"], "parent")
         ca = peer_ca(s, parent)
         if ca is None:
-            raise Failed(f"读不到上级网关 {parent.name} 的 CA；先运行 metacodes bench setup --executor {parent.name}")
+            raise Failed(f"读不到上级网关 {parent.name} 的 CA；先运行 metacodes-bench setup --executor {parent.name}")
         target = f"{parent.host}:{parent.gateway_serve_port}"
         accepted = parent_domains(s, parent)
         if accepted is None:
-            raise Failed(f"读不到上级网关 {parent.name} 缓存的域名；先运行 metacodes bench setup --executor {parent.name}")
+            raise Failed(f"读不到上级网关 {parent.name} 缓存的域名；先运行 metacodes-bench setup --executor {parent.name}")
         plan["files"]["parent-domains"] = accepted
         if volume_file(s, "peers/parent-ca.pem") == ca.strip() and "BEGIN CERTIFICATE" in volume_file(s, "peers/client.pem"):
             plan["files"]["parent-ca.pem"] = ca
@@ -1628,7 +1622,7 @@ def gateway_peers(s: Setup) -> Dict:
                                             f"issue-client {shlex.quote(executor.name)}")
             cert, marker, key = issued.partition("-----BEGIN PRIVATE KEY-----")
             if "BEGIN CERTIFICATE" not in cert or not marker:
-                raise Failed(f"上级网关 {parent.name} 没有签发客户端证书；先运行 metacodes bench setup --executor {parent.name}")
+                raise Failed(f"上级网关 {parent.name} 没有签发客户端证书；先运行 metacodes-bench setup --executor {parent.name}")
             plan["files"].update({"parent-ca.pem": ca, "client.pem": cert, "client.key": marker + key})
         plan["args"].append("--parent " + shlex.quote(parent.name + "=" + target))
         plan["digest"].append(["parent", target, ca, accepted])
@@ -1938,7 +1932,7 @@ def plan(s: Setup):
                   ("docker_gateway", "Docker 拉镜像经缓存网关", step_docker_gateway)]
     steps += [("openssl", "OpenSSL", step_openssl), ("bundle", "Linux 发行包", step_bundle)]
     if s.remote:
-        steps += [("node", "metacodes 节点", step_node),
+        steps += [("node", "Bench 节点", step_node),
                   ("runs", "正在运行的评测（换用新驱动）", step_runs),
                   ("egress", "容器出网（经工作台）", step_egress),
                   ("workbench_harbor", "工作台 Harbor（注册表评测集）", step_workbench_harbor)]

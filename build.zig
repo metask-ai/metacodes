@@ -84,8 +84,6 @@ fn addHlWithProjectHarnessActuation(
 ) void {
     mod.addImport("hl", hlModule(b));
     mod.addImport("code_runtime", codeModule(b));
-    mod.addImport("bench_assets", b.createModule(.{ .root_source_file = b.path("bench/assets.zig") }));
-    mod.addImport("workbuddy_assets", b.createModule(.{ .root_source_file = b.path("scripts/workbuddy_assets.zig") }));
     addPlatform(b, mod); // platform 底座与 hl 同套模块（凡编译 app 代码者都需要）
     addProjectHarnessOptions(b, mod, evaluation_shadow);
 }
@@ -201,8 +199,6 @@ fn addInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) *
 fn addAppInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) void {
     const internal = addInternal(b, mod, evaluation_shadow);
     addHlWithProjectHarnessActuation(b, internal, evaluation_shadow);
-    mod.addImport("bench_assets", internal.import_table.get("bench_assets").?);
-    mod.addImport("workbuddy_assets", internal.import_table.get("workbuddy_assets").?);
     mod.addImport("metacodes-runner", runnerModule(b, mod, internal));
     const cli_agentcore = cliAgentCore(b, mod.resolved_target.?, evaluation_shadow);
     mod.addImport("agentcore-sdk", cli_agentcore.sdk);
@@ -1616,6 +1612,20 @@ pub fn build(b: *std.Build) void {
         addAppInternal(b, m2, false);
         break :blk m2;
     };
+    const test_core_mod = b.createModule(.{
+        .root_source_file = b.path("tests/helpers/test_core.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addPlatform(b, addInternal(b, test_core_mod, false));
+    const cli_test_core_mod = b.createModule(.{
+        .root_source_file = b.path("tests/helpers/test_core.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    cli_test_core_mod.addImport("metacodes-internal", test_cc_mod.import_table.get("metacodes-internal").?);
     const test_harness_mod = b.createModule(.{
         .root_source_file = b.path("tests/_harness/mock_sse_server.zig"),
         .target = target,
@@ -1679,7 +1689,7 @@ pub fn build(b: *std.Build) void {
     });
     addPlatform(b, addInternal(b, install_probe_root_mod, false));
     const update_unit_probe_mod = b.createModule(.{
-        .root_source_file = b.path("tests/_harness/update_unit_probe.zig"),
+        .root_source_file = b.path("apps/cli/tests/_harness/update_unit_probe.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -2124,7 +2134,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    addPlatform(b, addInternal(b, picker_test_mod, false));
+    const picker_internal = addInternal(b, picker_test_mod, false);
+    addPlatform(b, picker_internal);
+    picker_test_mod.addImport("metacodes-runner", runnerModule(b, picker_test_mod, picker_internal));
     const picker_test = addRecordedTest(b, .{ .name = "picker-test", .root_module = picker_test_mod });
     const picker_test_step = b.step("test:picker", "Test the cross-UI model picker in isolation (issue #16)");
     picker_test_step.dependOn(&addTestRunArtifact(b, picker_test).step);
@@ -2230,7 +2242,7 @@ pub fn build(b: *std.Build) void {
     const product_runtime_step = b.step("test:product-runtime", "Run product runtime smokes for a change outside the evaluation harness");
     const eval_test_step = b.step("test:eval", "Test the harness evaluation framework");
     const bench_test_step = b.step("test:bench", "Run the Bench/Harbor Python unit suites");
-    const bench_smoke_step = b.step("test:bench-smoke", "Run the Bench CLI smoke against the built binary");
+    const bench_smoke_step = b.step("test:bench-smoke", "Run the Bench CLI smoke: the installed bench package against the pinned metacodes release bundle");
     product_test_step.dependOn(product_runtime_step);
     product_test_step.dependOn(eval_test_step);
     test_step.dependOn(units_test_step);
@@ -2353,6 +2365,7 @@ pub fn build(b: *std.Build) void {
     const builtin_egress_test_cmd = checks_outputs.builtin_egress_test_cmd;
     const http_answer_test_cmd = checks_outputs.http_answer_test_cmd;
     const keep_server_open_test_cmd = checks_outputs.keep_server_open_test_cmd;
+    const bench_boundary_test_cmd = checks_outputs.bench_boundary_test_cmd;
     const model_name_test_cmd = checks_outputs.model_name_test_cmd;
     const test_ids_check_cmd = checks_outputs.test_ids_check_cmd;
     const gate_fmt = b.addFmt(.{ .paths = &.{ "build.zig", "build", "src", "apps", "packages", "tests" }, .check = true });
@@ -2395,6 +2408,7 @@ pub fn build(b: *std.Build) void {
     gate_static_step.dependOn(&builtin_egress_test_cmd.step);
     gate_static_step.dependOn(&http_answer_test_cmd.step);
     gate_static_step.dependOn(&keep_server_open_test_cmd.step);
+    gate_static_step.dependOn(&bench_boundary_test_cmd.step);
     gate_static_step.dependOn(&model_name_test_cmd.step);
     gate_static_step.dependOn(&test_ids_check_cmd.step);
     gate_static_step.dependOn(&gate_diff_check.step);
@@ -2468,7 +2482,7 @@ pub fn build(b: *std.Build) void {
         .strip = true,
     });
     contract_mod.addImport("harness", test_harness_mod);
-    contract_mod.addImport("cc", test_cc_mod);
+    contract_mod.addImport("test_core", test_core_mod);
     contract_mod.addImport("agentcore_h", agentcore_h.createModule());
     contract_mod.addImport("agentcore_binary", b.createModule(.{ .root_source_file = b.path("scripts/agentcore_binary.zig") }));
     contract_mod.addImport("agentcore-sdk", test_cc_mod.import_table.get("agentcore-sdk").?);
@@ -2582,7 +2596,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    kg_transport_probe_mod.addImport("cc", test_cc_mod);
+    kg_transport_probe_mod.addImport("test_core", test_core_mod);
     addPlatform(b, kg_transport_probe_mod);
     const kg_transport_probe = b.addExecutable(.{
         .name = "kg-daemon-transport-probe",
@@ -2672,7 +2686,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     integration_suite_mod.addImport("harness", test_harness_mod);
-    integration_suite_mod.addImport("cc", test_cc_mod);
+    integration_suite_mod.addImport("test_core", test_core_mod);
     addPlatform(b, integration_suite_mod);
     const integration_suite_test = addAggregateSuite(b, "integration-suite", integration_suite_mod, tfilter);
     const aggregate_suite_inputs: AggregateSuiteInputs = .{
@@ -2696,6 +2710,7 @@ pub fn build(b: *std.Build) void {
     });
     cli_suite_mod.addImport("harness", test_harness_mod);
     cli_suite_mod.addImport("cc", test_cc_mod);
+    cli_suite_mod.addImport("test_core", cli_test_core_mod);
     cli_suite_mod.addImport("tinykg_binary", test_tinykg_binary_mod);
     cli_suite_mod.addAnonymousImport("vterm_screen_parity", .{ .root_source_file = b.path("tests/fixtures/vterm/screen_parity.jsonl") });
     addPlatform(b, cli_suite_mod);
@@ -2769,7 +2784,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         m.addImport("harness", test_harness_mod);
-        m.addImport("cc", test_cc_mod);
+        m.addImport("test_core", test_core_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
             .name = "skill-runtime",
@@ -2869,7 +2884,10 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         m.addImport("harness", test_harness_mod); // 共享模块(见 integ 循环前注释:perf)
-        m.addImport("cc", test_cc_mod);
+        if (std.mem.startsWith(u8, f, "apps/cli/")) {
+            m.addImport("cc", test_cc_mod);
+            m.addImport("test_core", cli_test_core_mod);
+        } else m.addImport("test_core", test_core_mod);
         addPlatform(b, m); // 测试文件用 platform 的可移植 env/net 封装(setEnv、clientRoundtrip)
         const t = addRecordedTest(b, .{
             .name = "new-l2",
@@ -2889,7 +2907,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         m.addImport("harness", test_harness_mod);
-        m.addImport("cc", test_cc_mod);
+        m.addImport("test_core", test_core_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
             .name = "agentdef-fields",
@@ -2915,7 +2933,7 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
             });
             m.addImport("harness", test_harness_mod); // 共享模块(见 integ 循环前注释:perf)
-            m.addImport("cc", test_cc_mod);
+            m.addImport("test_core", test_core_mod);
             addPlatform(b, m); // 测试文件用 platform 的可移植 env/net 封装
             const t = addRecordedTest(b, .{
                 .name = "mem-l2",
@@ -2938,6 +2956,7 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod);
         m.addImport("cc", test_cc_mod);
+        m.addImport("test_core", cli_test_core_mod);
         m.addImport("tinykg_binary", test_tinykg_binary_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
@@ -2964,6 +2983,7 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod);
         m.addImport("cc", test_cc_mod);
+        m.addImport("test_core", cli_test_core_mod);
         m.addImport("tinykg_binary", test_tinykg_binary_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
@@ -2990,6 +3010,7 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod);
         m.addImport("cc", test_cc_mod);
+        m.addImport("test_core", cli_test_core_mod);
         m.addImport("tinykg_binary", test_tinykg_binary_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{

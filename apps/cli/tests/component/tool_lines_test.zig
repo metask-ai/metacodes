@@ -1,6 +1,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const region_harness = @import("region_harness.zig");
 
@@ -159,9 +160,9 @@ const Fixture = struct {
         try app.conversation.appendText(.user, "go");
         var options = cc.session_service.buildRunOptions(app, null);
         options.max_turns = 3;
-        const result = try cc.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
+        const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
         t.region.leaveGenerating(app);
-        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+        try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
         try std.testing.expectEqual(@as(usize, 2), self.server.requestCount());
         return t.transcriptAlloc(.{});
     }

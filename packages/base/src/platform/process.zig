@@ -836,7 +836,7 @@ pub fn spawnToFilesWithEnv(
     cwd: ?[]const u8,
     inherit_env: bool,
 ) CaptureError!ProcHandle {
-    return spawnToFilesStopping(argv, out_fd, err_fd, cwd, inherit_env, .best_effort);
+    return spawnToFilesStopping(argv, out_fd, err_fd, cwd, inherit_env, null, .best_effort);
 }
 
 /// `.required`: the Windows child runs only inside its own Job Object, so
@@ -850,6 +850,7 @@ pub fn spawnToFilesStopping(
     err_fd: c_int,
     cwd: ?[]const u8,
     inherit_env: bool,
+    env: ?[]const [:0]const u8,
     tree_stop: TreeStop,
 ) CaptureError!ProcHandle {
     last_spawn_failure = null;
@@ -862,6 +863,11 @@ pub fn spawnToFilesStopping(
         const a = std.heap.page_allocator;
         const cmdline = buildWindowsCmdline(a, argv) catch return error.SpawnFailed;
         defer a.free(cmdline);
+        const env_block: ?[]u16 = if (env) |entries|
+            (buildWindowsEnvBlock(a, entries) catch return error.SpawnFailed)
+        else
+            null;
+        defer if (env_block) |block| a.free(block);
         // 缺陷 B 修复:cwd 转 UTF-16。
         const cwd_w: ?[:0]u16 = if (cwd) |c| (std.unicode.utf8ToUtf16LeAllocZ(a, c) catch return error.SpawnFailed) else null;
         defer if (cwd_w) |w| a.free(w);
@@ -900,7 +906,15 @@ pub fn spawnToFilesStopping(
         appendUniqueHandle(&inherit_handles, &inherit_count, nul_r);
         var pi = std.mem.zeroes(win.PROCESS.INFORMATION);
         const cwd_ptr: ?win.LPCWSTR = if (cwd_w) |w| w.ptr else null;
-        const process_result = createProcessWithHandleList(cmdline.ptr, .{ .create_no_window = true, .create_suspended = true }, cwd_ptr, &si, &pi, inherit_handles[0..inherit_count]) catch {
+        const process_result = createProcessWithHandleListEnv(
+            cmdline.ptr,
+            .{ .create_no_window = true, .create_suspended = true, .create_unicode_environment = env_block != null },
+            cwd_ptr,
+            if (env_block) |block| @ptrCast(block.ptr) else null,
+            &si,
+            &pi,
+            inherit_handles[0..inherit_count],
+        ) catch {
             win.CloseHandle(nul_r);
             _ = SetHandleInformation(out_h, HANDLE_FLAG_INHERIT, 0);
             _ = SetHandleInformation(err_h, HANDLE_FLAG_INHERIT, 0);
@@ -932,6 +946,20 @@ pub fn spawnToFilesStopping(
         win.CloseHandle(pi.hThread);
         return proc;
     }
+    var envp_storage: ?[]?[*:0]const u8 = null;
+    defer if (envp_storage) |storage| std.heap.page_allocator.free(storage);
+    if (env) |entries| {
+        const storage = std.heap.page_allocator.alloc(?[*:0]const u8, entries.len + 1) catch return error.SpawnFailed;
+        for (entries, 0..) |entry, index| storage[index] = entry.ptr;
+        storage[entries.len] = null;
+        envp_storage = storage;
+    }
+    const envp: [*:null]const ?[*:0]const u8 = if (envp_storage) |storage|
+        @ptrCast(storage.ptr)
+    else if (inherit_env)
+        @ptrCast(std.c.environ)
+    else
+        &.{null};
     g_fork_serial.lock();
     const report = ReportPipe.open() orelse {
         g_fork_serial.unlock();
@@ -951,7 +979,7 @@ pub fn spawnToFilesStopping(
         const in_fd = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
         // out_fd/err_fd 是调用方开的落盘文件:父进程关着 stdio 时它们也可能落在 0..2。
         wireStdioOrExit(.{ in_fd, out_fd, err_fd }, report.wr);
-        execChild(argv, inherit_env, cwd, report.wr);
+        execChildEnvp(argv, envp, cwd, report.wr);
     }
     _ = std.c.close(report.wr);
     _ = std.c.setpgid(pid, pid);
@@ -2769,6 +2797,90 @@ test "capture: stdin larger than a pipe buffer reaches the child" {
     if (r.exit_code != 0) std.debug.print("exit {d}, stderr: {s}\n", .{ r.exit_code, r.stderr });
     try std.testing.expectEqual(@as(i32, 0), r.exit_code);
     try std.testing.expect(!r.timed_out);
+}
+
+fn ignoreInterruptSignal(_: std.posix.SIG) callconv(.c) void {}
+
+const SignalStorm = struct {
+    target: std.c.pthread_t,
+    stop: std.atomic.Value(bool) = .init(false),
+    sent: usize = 0,
+    previous: std.posix.Sigaction = undefined,
+    thread: ?std.Thread = null,
+
+    fn start(self: *SignalStorm) !void {
+        const action: std.posix.Sigaction = .{
+            .handler = .{ .handler = ignoreInterruptSignal },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.USR1, &action, &self.previous);
+        self.thread = @import("thread.zig").spawn(.waiter, run, .{self}) catch |e| {
+            std.posix.sigaction(std.posix.SIG.USR1, &self.previous, null);
+            return e;
+        };
+    }
+
+    fn finish(self: *SignalStorm) void {
+        self.stop.store(true, .release);
+        if (self.thread) |thread| thread.join();
+        std.posix.sigaction(std.posix.SIG.USR1, &self.previous, null);
+    }
+
+    fn run(self: *SignalStorm) void {
+        while (!self.stop.load(.acquire)) {
+            psync.sleepMs(20);
+            _ = std.c.pthread_kill(self.target, std.posix.SIG.USR1);
+            self.sent += 1;
+        }
+    }
+};
+
+test "capture: a signal without SA_RESTART while waiting on a running child does not fail the capture" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var storm = SignalStorm{ .target = std.c.pthread_self() };
+    try storm.start();
+    const result = capture(&.{ "/bin/sh", "-c", "sleep 0.5; echo done", null }, a, .{ .timeout_ms = 10_000 });
+    storm.finish();
+    const r = try result;
+    defer a.free(r.stdout);
+    defer a.free(r.stderr);
+    try std.testing.expect(storm.sent >= 5);
+    try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+    try std.testing.expectEqualStrings("done\n", r.stdout);
+}
+
+test "capture: a signal without SA_RESTART while feeding stdin does not truncate it" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const input = try a.alloc(u8, 256 * 1024);
+    defer a.free(input);
+    @memset(input, 'x');
+    var storm = SignalStorm{ .target = std.c.pthread_self() };
+    try storm.start();
+    const result = capture(&.{ "/bin/sh", "-c", "sleep 0.5; wc -c", null }, a, .{ .stdin_data = input, .timeout_ms = 10_000 });
+    storm.finish();
+    const r = try result;
+    defer a.free(r.stdout);
+    defer a.free(r.stderr);
+    try std.testing.expect(storm.sent >= 5);
+    try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+    try std.testing.expectEqualStrings("262144", std.mem.trim(u8, r.stdout, " \t\n"));
+}
+
+test "capture: signals without SA_RESTART do not extend the timeout" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var storm = SignalStorm{ .target = std.c.pthread_self() };
+    try storm.start();
+    const began = nowMs();
+    const result = capture(&.{ "/bin/sh", "-c", "sleep 10", null }, a, .{ .timeout_ms = 400 });
+    const elapsed = nowMs() - began;
+    storm.finish();
+    try std.testing.expectError(error.Timeout, result);
+    try std.testing.expect(storm.sent >= 5);
+    try std.testing.expect(elapsed < 3000);
 }
 
 test "Windows capture refuses to run the command when job assignment fails" {

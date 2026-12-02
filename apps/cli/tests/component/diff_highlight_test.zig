@@ -5,10 +5,11 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const core = @import("test_core");
 
 const tool_card = cc.tool_card;
 const theme_mod = cc.tui_theme;
-const EditHlCache = cc.core_edit_hl_cache.EditHlCache;
+const EditHlCache = core.core_edit_hl_cache.EditHlCache;
 
 // ANSI 色常量(与 groupColor 复刻的 ansi.sgr 一致)。
 const MAGENTA = "\x1b[35m"; // keyword

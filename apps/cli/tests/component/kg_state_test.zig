@@ -7,14 +7,15 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const core = @import("test_core");
 const platform = @import("platform");
 const pfs = platform.fs;
 const paths = platform.paths;
 const net = platform.net;
 const tinykg_binary = @import("tinykg_binary");
 
-const KgClient = cc.kg_client.KgClient;
-const DegradedKind = cc.kg_client.DegradedKind;
+const KgClient = core.kg_client.KgClient;
+const DegradedKind = core.kg_client.DegradedKind;
 
 const BUILD_ID = "sha256:" ++ ("a" ** 64);
 const VALID_CONFIG = "{\"url\":\"http://127.0.0.1:1\",\"api_key\":\"k\",\"expected_build_id\":\"" ++ BUILD_ID ++ "\"}";
@@ -258,7 +259,7 @@ test "KgState: transport ready() reports a degraded daemon and a refused connect
     const thread = try std.Thread.spawn(.{}, ReadyResponder.serve, .{&responder});
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{responder.listener.port});
     defer a.free(url);
-    var transport = try cc.kg_transport.WebTransport.init(a, .{
+    var transport = try core.kg_transport.WebTransport.init(a, .{
         .io = io,
         .url = url,
         .api_key = "k",
@@ -271,7 +272,7 @@ test "KgState: transport ready() reports a degraded daemon and a refused connect
     try std.testing.expect(readiness.degraded);
     try std.testing.expect(!readiness.ready);
 
-    var refused = try cc.kg_transport.WebTransport.init(a, .{
+    var refused = try core.kg_transport.WebTransport.init(a, .{
         .io = io,
         .url = "http://127.0.0.1:1",
         .api_key = "k",
@@ -294,7 +295,7 @@ test "KgState: an actor without /api/ready is reported as supported=false, not d
     const thread = try std.Thread.spawn(.{}, ReadyResponder.serve, .{&responder});
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{responder.listener.port});
     defer a.free(url);
-    var transport = try cc.kg_transport.WebTransport.init(a, .{
+    var transport = try core.kg_transport.WebTransport.init(a, .{
         .io = io,
         .url = url,
         .api_key = "k",
@@ -318,8 +319,8 @@ test "KgState: a degraded KG tool result carries kind and hint" {
     var client = try initClient(a, home.root());
     defer client.deinit();
     client.ensureReady();
-    var ctx = cc.tools.ToolContext{ .allocator = a, .kg = &client };
-    var outcome = try cc.tools.dispatch(&ctx, "KgRemember", "{\"text\":\"x\"}");
+    var ctx = core.tools.ToolContext{ .allocator = a, .kg = &client };
+    var outcome = try core.tools.dispatch(&ctx, "KgRemember", "{\"text\":\"x\"}");
     defer outcome.deinit(a);
     const bytes = switch (outcome) {
         .ok => |body| switch (body) {
@@ -335,8 +336,8 @@ test "KgState: a degraded KG tool result carries kind and hint" {
 
 test "KgState: doctor reports the KG diagnosis without letting it decide health" {
     const a = std.testing.allocator;
-    const unresolved = cc.doctor.Check{ .name = "tinykg", .resolved_path = null, .sha256 = null, .expected_sha256 = null, .match = null, .source = null, .provenance = null };
-    var without = cc.doctor.Report{ .checks = .{
+    const unresolved = core.doctor.Check{ .name = "tinykg", .resolved_path = null, .sha256 = null, .expected_sha256 = null, .match = null, .source = null, .provenance = null };
+    var without = core.doctor.Report{ .checks = .{
         .{ .name = "ripgrep", .resolved_path = null, .sha256 = null, .expected_sha256 = null, .match = null, .source = null, .provenance = null },
         unresolved,
         .{ .name = "formal_kernel", .resolved_path = null, .sha256 = null, .expected_sha256 = null, .match = null, .source = null, .provenance = null },
@@ -344,7 +345,7 @@ test "KgState: doctor reports the KG diagnosis without letting it decide health"
         .{ .name = "tinykgd", .resolved_path = null, .sha256 = null, .expected_sha256 = null, .match = null, .source = null, .provenance = null },
     }, .kg = null };
     defer without.deinit(a);
-    var with = cc.doctor.Report{ .checks = without.checks, .kg = .{
+    var with = core.doctor.Report{ .checks = without.checks, .kg = .{
         .state = try a.dupe(u8, "daemon_unreachable"),
         .transport = try a.dupe(u8, "daemon"),
         .config = try a.dupe(u8, "/home/x/.metacodes/kg/daemon.json"),
@@ -356,14 +357,14 @@ test "KgState: doctor reports the KG diagnosis without letting it decide health"
 
     var json: std.Io.Writer.Allocating = .init(a);
     defer json.deinit();
-    try cc.doctor.writeJson(&json.writer, &with);
+    try core.doctor.writeJson(&json.writer, &with);
     const json_bytes = try json.toOwnedSlice();
     defer a.free(json_bytes);
     try std.testing.expect(std.mem.indexOf(u8, json_bytes, "\"kg\":{\"state\":\"daemon_unreachable\",\"transport\":\"daemon\"") != null);
 
     var text: std.Io.Writer.Allocating = .init(a);
     defer text.deinit();
-    try cc.doctor.writeText(&text.writer, &with);
+    try core.doctor.writeText(&text.writer, &with);
     const text_bytes = try text.toOwnedSlice();
     defer a.free(text_bytes);
     try std.testing.expect(std.mem.indexOf(u8, text_bytes, "tinykg_daemon daemon_unreachable transport=daemon config=/home/x/.metacodes/kg/daemon.json hint=start tinykgd") != null);

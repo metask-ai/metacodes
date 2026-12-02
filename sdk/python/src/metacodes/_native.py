@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 ABI_V1 = 1
-ABI_REVISION = 29
+ABI_REVISION = 30
 
 # Status codes (METASK_AGENTCORE_STATUS_*).
 STATUS_NAMES = {
@@ -161,7 +161,8 @@ class RuntimeConfig(ctypes.Structure):
         ("mcp_catalog_limits", ctypes.c_void_p),
         ("enable_teams", ctypes.c_uint64),
         ("preview", ctypes.c_uint64),
-        ("reserved", ctypes.c_uint64 * 2),
+        ("progress_updates", ctypes.c_uint64),
+        ("reserved", ctypes.c_uint64 * 1),
     ]
 
 

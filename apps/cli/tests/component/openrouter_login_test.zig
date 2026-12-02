@@ -22,16 +22,17 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
 const ppaths = @import("platform").paths;
 const net = @import("platform").net;
 
 const testing = std.testing;
-const oauth_login = cc.api_oauth_login;
-const provider_login = cc.api_provider_login;
-const openrouter_login = cc.api_openrouter_login;
-const key_store = cc.provider_api_key_store;
-const Slug = cc.provider_ids.Slug;
+const oauth_login = core.api_oauth_login;
+const provider_login = core.api_provider_login;
+const openrouter_login = core.api_openrouter_login;
+const key_store = core.provider_api_key_store;
+const Slug = core.provider_ids.Slug;
 const App = cc.app_module.App;
 
 const OPENROUTER = Slug.lit("openrouter");
@@ -128,7 +129,7 @@ const Case = struct {
         self.arena.deinit();
     }
 
-    fn config(self: *Case, argv: []const [*:0]const u8) !cc.types_mod.Config {
+    fn config(self: *Case, argv: []const [*:0]const u8) !core.types_mod.Config {
         var parsed = cc.parseArgsForTest(argv, self.arena.allocator());
         try testing.expect(parsed.parse_error == null);
         parsed.state_root = self.root;
@@ -155,7 +156,7 @@ const Instructions = struct {
         var spins: usize = 0;
         while (spins < 500) : (spins += 1) {
             if (self.ready.load(.acquire)) return true;
-            cc.util_time.sleepMs(10);
+            core.util_time.sleepMs(10);
         }
         return false;
     }
@@ -250,7 +251,7 @@ fn headerValue(captured: harness.CapturedRequest, name: []const u8) ?[]const u8 
 
 /// OpenRouter's sign-in as `/login openrouter` prepares it.
 fn prepared(case: *Case) !provider_login.KeyGrantPrepared {
-    var registry = try cc.provider_registry.ProviderRegistry.initWithBuiltins(testing.allocator);
+    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(testing.allocator);
     defer registry.deinit();
     const flow = try provider_login.prepareFlow(registry.find("openrouter").?, .{ .state_root = case.root, .open_browser = false, .port = 0 }, null);
     return flow.key_grant;
@@ -270,9 +271,9 @@ const FlowRun = struct {
 
     /// Join the flow if it ends within five seconds; otherwise end it through
     /// `abort` and say so, rather than hang the run on a wait that never ends.
-    fn finish(self: *FlowRun, thread: std.Thread, abort: *cc.util_abort.AbortSignal) !void {
+    fn finish(self: *FlowRun, thread: std.Thread, abort: *core.util_abort.AbortSignal) !void {
         var spins: usize = 0;
-        while (spins < 500 and !self.done.load(.acquire)) : (spins += 1) cc.util_time.sleepMs(10);
+        while (spins < 500 and !self.done.load(.acquire)) : (spins += 1) core.util_time.sleepMs(10);
         if (!self.done.load(.acquire)) {
             abort.abort(.user_interrupt);
             thread.join();
@@ -296,7 +297,7 @@ test "L2 OpenRouter: the browser sign-in takes only its own state back, trades c
     var instructions = Instructions{ .allocator = testing.allocator };
     defer instructions.deinit();
     // A failed check below still ends the flow's wait (100 ms steps).
-    var abort = cc.util_abort.AbortSignal.init();
+    var abort = core.util_abort.AbortSignal.init();
     var run = FlowRun{ .prepared = try prepared(&case), .io = io_runtime.io(), .notify = instructions.notify() };
     run.prepared.options.abort_signal = &abort;
     try testing.expectEqualStrings(origin, run.prepared.origin);
@@ -345,7 +346,7 @@ test "L2 OpenRouter: the browser sign-in takes only its own state back, trades c
     var challenge_buf: [64]u8 = undefined;
     try testing.expectEqualStrings(challenge, challengeOf(&challenge_buf, verifier));
     try testing.expect(headerValue(exchange, "authorization") == null);
-    try testing.expectEqualStrings("metacodes/" ++ cc.VERSION, headerValue(exchange, "user-agent") orelse "");
+    try testing.expectEqualStrings("metacodes/" ++ core.VERSION, headerValue(exchange, "user-agent") orelse "");
     // The description: the new key, on the key page.
     const described = server.requestAt(1).?;
     try testing.expectEqualStrings("GET /api/v1/key HTTP/1.1", requestLine(described));
@@ -354,7 +355,7 @@ test "L2 OpenRouter: the browser sign-in takes only its own state back, trades c
     var stored = (try key_store.load(testing.allocator, case.root, OPENROUTER)).?;
     defer stored.deinit();
     try testing.expectEqualStrings(KEY, stored.secret);
-    try testing.expectEqual(cc.provider_credential.CredentialKind.api_key, stored.kind);
+    try testing.expectEqual(core.provider_credential.CredentialKind.api_key, stored.kind);
     try testing.expectEqual(key_store.Obtained.browser_sign_in, stored.meta.obtained.?);
     try testing.expect(stored.meta.described);
     try testing.expectEqualStrings("sk-or-v1-0e6...1c96", stored.meta.label.?);
@@ -379,7 +380,7 @@ test "L2 OpenRouter: over SSH the browser sign-in names the ssh -L forward for t
 
     var instructions = Instructions{ .allocator = testing.allocator };
     defer instructions.deinit();
-    var abort = cc.util_abort.AbortSignal.init();
+    var abort = core.util_abort.AbortSignal.init();
     var run = FlowRun{ .prepared = try prepared(&case), .io = io_runtime.io(), .notify = instructions.notify() };
     run.prepared.options.abort_signal = &abort;
     var thread = try std.Thread.spawn(.{}, FlowRun.run, .{&run});
@@ -417,7 +418,7 @@ test "L2 OpenRouter: a refusal ends the sign-in at once, with or without a state
     for ([_]bool{ false, true }) |with_state| {
         var instructions = Instructions{ .allocator = testing.allocator };
         defer instructions.deinit();
-        var abort = cc.util_abort.AbortSignal.init();
+        var abort = core.util_abort.AbortSignal.init();
         var run = FlowRun{ .prepared = try prepared(&case), .io = io_runtime.io(), .notify = instructions.notify() };
         run.prepared.options.abort_signal = &abort;
         var thread = try std.Thread.spawn(.{}, FlowRun.run, .{&run});
@@ -463,7 +464,7 @@ test "L2 OpenRouter: an expired or refused code says which, and stores nothing" 
         var server = try harness.MockServer.startRepeatingStatus(expectation.body, "HTTP/1.1 403 Forbidden", "");
         defer server.stop();
         const origin = try case.openRouterAt(server);
-        var pending = try openrouter_login.Pending.begin(testing.allocator, origin, cc.provider_registry.openrouter.KEY_GRANT);
+        var pending = try openrouter_login.Pending.begin(testing.allocator, origin, core.provider_registry.openrouter.KEY_GRANT);
         defer pending.deinit();
         var flow = try prepared(&case);
         flow.pasted = .{ .code = "pasted-code", .verifier = pending.verifier() };
@@ -509,7 +510,7 @@ test "L2 OpenRouter: on another device the page shows the code; the code pasted 
 /// `login --provider openrouter --api-key-stdin` prepare it, against the host
 /// a session builds (the override moved its key page too).
 fn pasteKey(case: *Case, io: std.Io, key: []const u8) !void {
-    const host = try cc.provider_host.Host.create(testing.allocator);
+    const host = try core.provider_host.Host.create(testing.allocator);
     defer host.destroy();
     openrouter_login.applyOriginOverride(host);
     const profile = host.registry.find("openrouter").?;
@@ -565,7 +566,7 @@ test "L2 OpenRouter: the origin override moves every address, requests included,
     const flow = try prepared(&case);
     try testing.expectEqualStrings(origin, flow.origin);
     // The requests': the host's profile is moved there too.
-    const host = try cc.provider_host.Host.create(testing.allocator);
+    const host = try core.provider_host.Host.create(testing.allocator);
     defer host.destroy();
     openrouter_login.applyOriginOverride(host);
     try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/api/v1", .{origin}), host.registry.find("openrouter").?.channels[0].base_url);
@@ -580,7 +581,7 @@ test "L2 OpenRouter: the origin override moves every address, requests included,
     // Not a host other than the loopback over plain HTTP: the profile's own.
     try case.setEnv(openrouter_login.ORIGIN_ENV, "http://openrouter.example.com");
     try testing.expectEqualStrings("https://openrouter.ai", (try prepared(&case)).origin);
-    const unmoved = try cc.provider_host.Host.create(testing.allocator);
+    const unmoved = try core.provider_host.Host.create(testing.allocator);
     defer unmoved.destroy();
     openrouter_login.applyOriginOverride(unmoved);
     try testing.expectEqualStrings("https://openrouter.ai/api/v1", unmoved.registry.find("openrouter").?.channels[0].base_url);
@@ -591,7 +592,7 @@ test "L2 OpenRouter: logging out removes the key and names the page its owner de
     try case.init();
     defer case.deinit();
     const a = case.arena.allocator();
-    const grant = cc.provider_registry.openrouter.KEY_GRANT;
+    const grant = core.provider_registry.openrouter.KEY_GRANT;
     try key_store.saveWithMeta(testing.allocator, case.root, OPENROUTER, .api_key, KEY, null, .{ .obtained = .browser_sign_in }, 1);
 
     // Before a new sign-in replaces it: the old key's page.
@@ -637,10 +638,10 @@ test "L2 OpenRouter: the stored key starts an OpenRouter session and reaches its
     var server = try harness.MockServer.start(OPENAI_SSE, 0);
     defer server.stop();
     const origin = try case.openRouterAt(server);
-    const host = try cc.provider_host.Host.create(testing.allocator);
+    const host = try core.provider_host.Host.create(testing.allocator);
     defer host.destroy();
     openrouter_login.applyOriginOverride(host);
-    const outcome = try cc.provider_startup.resolve(testing.allocator, &host.registry, .{ .provider = "openrouter" });
+    const outcome = try core.provider_startup.resolve(testing.allocator, &host.registry, .{ .provider = "openrouter" });
     var route = switch (outcome) {
         .route => |value| value,
         .failure => return error.RouteNotResolved,
@@ -652,13 +653,13 @@ test "L2 OpenRouter: the stored key starts an OpenRouter session and reaches its
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var client = cc.api_openai.OpenAIClient.init(testing.allocator, io_runtime.io(), secret, route.request_model_id, route.endpoint_url);
+    var client = core.api_openai.OpenAIClient.init(testing.allocator, io_runtime.io(), secret, route.request_model_id, route.endpoint_url);
     defer client.deinit();
     client.protocol = route.openai_protocol;
     client.auth_scheme = route.auth_scheme;
     client.declared_dialect = route.dialect;
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = try client.provider().sendStream(&messages, null, null, null, null, null, "");
     while (try handle.next()) |event| switch (event) {
@@ -688,7 +689,7 @@ const LISTING =
     \\]}
 ;
 
-fn openRouterOffers(host: *cc.provider_host.Host) usize {
+fn openRouterOffers(host: *core.provider_host.Host) usize {
     var count: usize = 0;
     for (host.kernel.catalogSnapshot().items()) |item| {
         if (item.provider_id.eqlText("openrouter")) count += 1;
@@ -707,20 +708,20 @@ test "L2 OpenRouter: the account's listing is fetched with the key, kept, and a 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
 
-    const host = try cc.provider_host.Host.create(testing.allocator);
+    const host = try core.provider_host.Host.create(testing.allocator);
     defer host.destroy();
     openrouter_login.applyOriginOverride(host);
     // Before: only the compiled router model.
     try testing.expectEqual(@as(usize, 1), openRouterOffers(host));
-    const listing_url = try cc.api_openrouter_catalog.listingUrl(a);
+    const listing_url = try core.api_openrouter_catalog.listingUrl(a);
     try testing.expect(std.mem.startsWith(u8, listing_url, origin));
-    try testing.expectEqual(@as(usize, 2), try cc.api_openrouter_catalog.refresh(testing.allocator, io_runtime.io(), case.root, KEY, host));
+    try testing.expectEqual(@as(usize, 2), try core.api_openrouter_catalog.refresh(testing.allocator, io_runtime.io(), case.root, KEY, host));
     const fetched = server.lastRequest().?;
     try testing.expectEqualStrings("GET /api/v1/models/user HTTP/1.1", requestLine(fetched));
     try testing.expectEqualStrings("Bearer " ++ KEY, headerValue(fetched, "authorization").?);
     // The batch-only and the tool-less models are left out.
     try testing.expectEqual(@as(usize, 2), openRouterOffers(host));
-    var pinned: ?cc.provider_ids.OfferId = null;
+    var pinned: ?core.provider_ids.OfferId = null;
     for (host.kernel.catalogSnapshot().items()) |item| {
         if (!item.provider_id.eqlText("openrouter")) continue;
         try testing.expect(item.channel_id.eqlText("auto"));
@@ -729,26 +730,26 @@ test "L2 OpenRouter: the account's listing is fetched with the key, kept, and a 
     }
 
     // A later start: the kept copy, no request, the same offer ids.
-    const later = try cc.provider_host.Host.create(testing.allocator);
+    const later = try core.provider_host.Host.create(testing.allocator);
     defer later.destroy();
     openrouter_login.applyOriginOverride(later);
-    try testing.expectEqual(cc.api_openrouter_catalog.Kept.fresh, cc.api_openrouter_catalog.adoptKept(later, testing.allocator, case.root));
+    try testing.expectEqual(core.api_openrouter_catalog.Kept.fresh, core.api_openrouter_catalog.adoptKept(later, testing.allocator, case.root));
     try testing.expectEqual(@as(usize, 1), server.requestCount());
     try testing.expectEqual(@as(usize, 2), openRouterOffers(later));
     try testing.expect(later.kernel.catalogSnapshot().find(pinned.?) != null);
 }
 
 const PinnedDefault = struct {
-    offer_id: cc.provider_ids.OfferId,
-    revision: cc.provider_ids.OfferRevision,
+    offer_id: core.provider_ids.OfferId,
+    revision: core.provider_ids.OfferRevision,
 };
 
 fn pinOpenRouterDefault(case: *Case, io: std.Io, model: []const u8) !PinnedDefault {
     const a = case.arena.allocator();
-    const host = try cc.provider_host.Host.create(testing.allocator);
+    const host = try core.provider_host.Host.create(testing.allocator);
     defer host.destroy();
     openrouter_login.applyOriginOverride(host);
-    _ = try cc.api_openrouter_catalog.refresh(testing.allocator, io, case.root, KEY, host);
+    _ = try core.api_openrouter_catalog.refresh(testing.allocator, io, case.root, KEY, host);
     var found: ?PinnedDefault = null;
     for (host.kernel.catalogSnapshot().items()) |item| {
         if (item.provider_id.eqlText("openrouter") and std.mem.eql(u8, item.request_model_id, model))
@@ -756,11 +757,11 @@ fn pinOpenRouterDefault(case: *Case, io: std.Io, model: []const u8) !PinnedDefau
     }
     const pinned = found orelse return error.ModelNotListed;
     const config_path = try std.fs.path.join(a, &.{ case.root, "config.json" });
-    var store = try cc.provider_config_store.Store.initPath(testing.allocator, config_path);
+    var store = try core.provider_config_store.Store.initPath(testing.allocator, config_path);
     defer store.deinit();
-    _ = try cc.provider_config_store.setGlobalSelection(
+    _ = try core.provider_config_store.setGlobalSelection(
         &store,
-        cc.provider_selection.RuntimeSelection.pinned(pinned.offer_id, pinned.revision, .global),
+        core.provider_selection.RuntimeSelection.pinned(pinned.offer_id, pinned.revision, .global),
         null,
         "openrouter-default",
     );
@@ -770,7 +771,7 @@ fn pinOpenRouterDefault(case: *Case, io: std.Io, model: []const u8) !PinnedDefau
 fn dropKeptListing(case: *Case) !void {
     const models = try std.fs.path.join(case.arena.allocator(), &.{ case.root, "cache", "models" });
     try std.Io.Dir.cwd().deleteTree(testing.io, models);
-    try testing.expectEqual(cc.api_openrouter_catalog.Kept.none, cc.api_openrouter_catalog.keptAge(testing.allocator, case.root));
+    try testing.expectEqual(core.api_openrouter_catalog.Kept.none, core.api_openrouter_catalog.keptAge(testing.allocator, case.root));
 }
 
 test "L2 OpenRouter: a stored default on an OpenRouter model starts with no listing kept: the start downloads the listing first" {
@@ -799,7 +800,7 @@ test "L2 OpenRouter: a stored default on an OpenRouter model starts with no list
     const fetched = server.lastRequest().?;
     try testing.expectEqualStrings("GET /api/v1/models/user HTTP/1.1", requestLine(fetched));
     try testing.expectEqualStrings("Bearer " ++ KEY, headerValue(fetched, "authorization").?);
-    try testing.expect(cc.api_openrouter_catalog.keptAge(testing.allocator, case.root) == .fresh);
+    try testing.expect(core.api_openrouter_catalog.keptAge(testing.allocator, case.root) == .fresh);
 }
 
 test "L2 OpenRouter: a start downloads a missing listing only with no probe barred, a key set and nothing kept, and says why it failed" {
@@ -831,7 +832,7 @@ test "L2 OpenRouter: a start downloads a missing listing only with no probe barr
     try key_store.saveWithMeta(testing.allocator, case.root, OPENROUTER, .api_key, KEY, null, .{ .obtained = .browser_sign_in }, 1);
     try testing.expectEqual(@as(usize, 1), listing_server.requestCount());
 
-    const answers = [_]struct { status: []const u8, failure: cc.api_openrouter_catalog.Failure }{
+    const answers = [_]struct { status: []const u8, failure: core.api_openrouter_catalog.Failure }{
         .{ .status = "HTTP/1.1 500 Internal Server Error", .failure = .server_error },
         .{ .status = "HTTP/1.1 401 Unauthorized", .failure = .refused },
     };
@@ -842,7 +843,7 @@ test "L2 OpenRouter: a start downloads a missing listing only with no probe barr
         const outcome = cc.fetchMissingOpenRouterListing(a, config);
         try testing.expect(outcome == .failed);
         try testing.expectEqual(answer.failure, outcome.failed);
-        try testing.expect(cc.api_openrouter_catalog.keptAge(testing.allocator, case.root) == .none);
+        try testing.expect(core.api_openrouter_catalog.keptAge(testing.allocator, case.root) == .none);
     }
 }
 
@@ -859,8 +860,8 @@ fn relayConfig(a: std.mem.Allocator, origin: []const u8) ![]const u8 {
 }
 
 fn sendHi(app: *App) !void {
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = try app.provider().sendStream(&messages, null, null, null, null, null, "");
     while (try handle.next()) |event| switch (event) {
@@ -925,7 +926,7 @@ test "L2 OpenRouter: /model lists the account's models; switching to and from th
     try testing.expectEqualStrings("metacodes", headerValue(chat, "x-openrouter-title") orelse "");
     try testing.expectEqualStrings("cli-agent", headerValue(chat, "x-openrouter-categories") orelse "");
     try testing.expect(headerValue(chat, "x-openrouter-app-visibility") == null);
-    try testing.expectEqualStrings("metacodes/" ++ cc.VERSION, headerValue(chat, "user-agent") orelse "");
+    try testing.expectEqualStrings("metacodes/" ++ core.VERSION, headerValue(chat, "user-agent") orelse "");
 
     // Away to the user's relay: its key, and OpenRouter's stays behind.
     try pick(app, "relay-model", "house-relay");
@@ -963,11 +964,11 @@ fn appWithOpenRouterKey(case: *Case, io: std.Io) !*App {
 }
 
 fn waitForFetch(app: *App) !App.OpenRouterChange {
-    const deadline = cc.util_time.nowMs() + 10_000;
-    while (cc.util_time.nowMs() < deadline) {
-        const change = app.takeOpenRouterRefresh(cc.util_time.nowMs());
+    const deadline = core.util_time.nowMs() + 10_000;
+    while (core.util_time.nowMs() < deadline) {
+        const change = app.takeOpenRouterRefresh(core.util_time.nowMs());
         if (app.openrouter_refresh == null) return change;
-        cc.util_time.sleepMs(10);
+        core.util_time.sleepMs(10);
     }
     return error.FetchNeverFinished;
 }
@@ -996,7 +997,7 @@ test "L2 OpenRouter: a sign-in's list downloads in the background; /model says s
     try testing.expectEqualStrings("OpenRouter", waiting.name());
     for ("kimi-k3") |byte| _ = picker_host.onKey(app, &ui, .{ .char = byte }, .unguarded);
     try testing.expect(app.model_picker.focusedOffer() == null);
-    try testing.expect(!app.takeOpenRouterRefresh(cc.util_time.nowMs()).listed);
+    try testing.expect(!app.takeOpenRouterRefresh(core.util_time.nowMs()).listed);
     try testing.expect(!picker_host.renote(app, .unguarded));
 
     server.releaseGatedResponse();
@@ -1008,10 +1009,10 @@ test "L2 OpenRouter: a sign-in's list downloads in the background; /model says s
     try testing.expectEqual(@as(usize, 1), server.requestCount());
     try testing.expectEqualStrings("GET /api/v1/models/user HTTP/1.1", requestLine(server.lastRequest().?));
     try testing.expectEqualStrings("Bearer " ++ KEY, headerValue(server.lastRequest().?, "authorization").?);
-    const later = try cc.provider_host.Host.create(testing.allocator);
+    const later = try core.provider_host.Host.create(testing.allocator);
     defer later.destroy();
     openrouter_login.applyOriginOverride(later);
-    try testing.expectEqual(cc.api_openrouter_catalog.Kept.fresh, cc.api_openrouter_catalog.adoptKept(later, testing.allocator, case.root));
+    try testing.expectEqual(core.api_openrouter_catalog.Kept.fresh, core.api_openrouter_catalog.adoptKept(later, testing.allocator, case.root));
 }
 
 test "L2 OpenRouter: a dropped connection is tried once more; failing again, /model says why and Ctrl+R fetches again (#572)" {
@@ -1089,12 +1090,12 @@ test "L2 OpenRouter: a fetch that only updates a kept list says nothing in /mode
 
     try app.startOpenRouterRefresh(false);
     try server.waitUntilResponseGated();
-    try testing.expect(app.openRouterListNote(cc.util_time.nowMs()) == null);
+    try testing.expect(app.openRouterListNote(core.util_time.nowMs()) == null);
     try app.startOpenRouterRefresh(true);
-    try testing.expect(app.openRouterListNote(cc.util_time.nowMs()).?.state == .downloading);
+    try testing.expect(app.openRouterListNote(core.util_time.nowMs()).?.state == .downloading);
     server.releaseGatedResponse();
     try testing.expect((try waitForFetch(app)).listed);
-    try testing.expect(app.openRouterListNote(cc.util_time.nowMs()) == null);
+    try testing.expect(app.openRouterListNote(core.util_time.nowMs()) == null);
 }
 
 test "L2 OpenRouter: a fetch with no new byte for a minute is said to have stalled, and still taken when it comes (#572)" {
@@ -1113,7 +1114,7 @@ test "L2 OpenRouter: a fetch with no new byte for a minute is said to have stall
 
     try app.startOpenRouterRefresh(true);
     try server.waitUntilResponseGated();
-    const started = cc.util_time.nowMs();
+    const started = core.util_time.nowMs();
     try testing.expect(app.openRouterListNote(started).?.state == .downloading);
     const later = started + App.OPENROUTER_STALL_MS + 1;
     _ = app.takeOpenRouterRefresh(later);
@@ -1122,7 +1123,7 @@ test "L2 OpenRouter: a fetch with no new byte for a minute is said to have stall
     try testing.expect(stalled.retryable());
     server.releaseGatedResponse();
     try testing.expect((try waitForFetch(app)).listed);
-    try testing.expect(app.openRouterListNote(cc.util_time.nowMs()) == null);
+    try testing.expect(app.openRouterListNote(core.util_time.nowMs()) == null);
 }
 
 test "L2 catalog fetch: an answer cut off partway is Interrupted, not a parse error, and the bytes that came are counted (#572)" {
@@ -1135,7 +1136,7 @@ test "L2 catalog fetch: an answer cut off partway is Interrupted, not a parse er
         const url = try proxy.urlOwned(a);
         defer a.free(url);
         var received: std.atomic.Value(u64) = .init(0);
-        try testing.expectError(error.Interrupted, cc.api_catalog_fetch.fetch(a, io_runtime.io(), .{ .url = url, .progress = &received }));
+        try testing.expectError(error.Interrupted, core.api_catalog_fetch.fetch(a, io_runtime.io(), .{ .url = url, .progress = &received }));
         try testing.expectEqual(@as(u64, 100), received.load(.monotonic));
     }
     var whole = try harness.LossyProxy.start(LISTING, .{ .content_type = "application/json", .framing = .content_length });
@@ -1143,7 +1144,7 @@ test "L2 catalog fetch: an answer cut off partway is Interrupted, not a parse er
     const url = try whole.urlOwned(a);
     defer a.free(url);
     var received: std.atomic.Value(u64) = .init(0);
-    const answer = try cc.api_catalog_fetch.fetch(a, io_runtime.io(), .{ .url = url, .progress = &received });
+    const answer = try core.api_catalog_fetch.fetch(a, io_runtime.io(), .{ .url = url, .progress = &received });
     defer a.free(answer.body);
     try testing.expectEqualStrings(LISTING, answer.body);
     try testing.expectEqual(@as(u64, LISTING.len), received.load(.monotonic));

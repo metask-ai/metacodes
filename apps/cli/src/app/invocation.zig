@@ -24,7 +24,7 @@ const install = @import("install.zig");
 
 const is_windows = builtin.os.tag == .windows;
 
-pub const default_command = @import("../app.zig").default_command;
+pub const default_command = @import("metacodes-runner").app_root.default_command;
 
 /// The largest file read as a launcher (`metacodes install` reads as much).
 const max_launcher_bytes = 64 << 10;
