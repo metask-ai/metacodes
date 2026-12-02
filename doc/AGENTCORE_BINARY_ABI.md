@@ -2692,7 +2692,8 @@ key, a device code or a PKCE verifier.
 `begin_login` starts the sign-in on a library thread and returns at once: the
 browser sign-in with PKCE on a loopback port (`port` replaces the registered
 one; 0 lets the system choose), the device code, or, for `api_key`, a handle
-that waits for the key. Nothing in the table blocks on the user. The Host
+that waits for the key. Metask takes `browser` and `device_code`; `api_key`
+is for a provider whose `status` lists it among its `methods`. Nothing in the table blocks on the user. The Host
 polls: `state` is `running`, `awaiting_input` (an `api_key` sign-in without
 its key), `awaiting_completion` (a Metask sign-in that has its token and its
 gateway's model list), `succeeded`, `failed` (with `failure` and, for a
@@ -2704,8 +2705,10 @@ browser on another computer ended on; a refused one is named in
 the provider and stored. Input in any other state is `INVALID_STATE`.
 
 A provider's sign-in stores its own result. A Metask sign-in stores nothing
-until `complete_login` names the model (from `models_json`) and reasoning
-level: it stores the session and the choice, forgets a stored `/model`
+until `complete_login` names the model and reasoning level: a model
+`models_json` lists as served on `/v1/messages` and a level that model offers,
+anything else being `INVALID_ARGUMENT` with the sign-in still waiting. A
+sign-in cancelled while it waits is `cancelled` and stores nothing. It stores the session and the choice, forgets a stored `/model`
 default, and revokes the Metask session it replaced, reporting the outcome as
 `replaced` (`nothing_replaced`, `revoked`, `failed`, `timed_out`,
 `other_site`). `cancel_login` may be called from any thread and ends the wait

@@ -18,6 +18,7 @@ const api_key_store = @import("metacodes-ai").provider.api_key_store;
 const provider_ids = @import("metacodes-ai").provider.ids;
 const config_store = @import("metacodes-ai").provider.config_store;
 const types = @import("metacodes-ai").types;
+const catalog_mod = @import("metacodes-ai").api.catalog;
 
 const allocator = std.heap.c_allocator;
 const Slug = provider_ids.Slug;
@@ -377,7 +378,7 @@ fn stateOf(login: *Login) State {
     if (login.completed) return .succeeded;
     return switch (login.stage) {
         .key => if (login.cancelled) .cancelled else .awaiting_input,
-        .metask => |worker| switch (worker.currentState()) {
+        .metask => |worker| if (login.cancelled) .cancelled else switch (worker.currentState()) {
             .idle, .signing_in => .running,
             .models_ready => .awaiting_completion,
             .failed => .failed,
@@ -505,6 +506,7 @@ pub fn completeLogin(login: *Login, request_json: []const u8, failure: *Failure)
         types.ReasoningEffort.parse(name) orelse return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "unknown reasoning effort")
     else
         null;
+    try requireOffered(worker.models_json orelse "", request.model, effort, failure);
     if (login.token_json == null) login.token_json = worker.takeTokenJson();
     const token_json = login.token_json orelse return refuse(failure, wire.STATUS_INVALID_STATE, "the sign-in holds no token response");
 
@@ -526,6 +528,22 @@ pub fn completeLogin(login: *Login, request_json: []const u8, failure: *Failure)
     defer out.deinit();
     writeCompletion(&out, outcome, forgotten) catch return outOfMemory(failure);
     return out.finish() catch outOfMemory(failure);
+}
+
+fn requireOffered(models_json: []const u8, model: []const u8, effort: ?types.ReasoningEffort, failure: *Failure) Error!void {
+    var catalog = catalog_mod.Catalog.init(allocator);
+    defer catalog.deinit();
+    catalog.loadFromModelsListJson(models_json) catch {};
+    catalog.dropMessagesUnsupported();
+    const entry = for (catalog.entries.items) |candidate| {
+        if (std.mem.eql(u8, candidate.model_id, model)) break candidate;
+    } else return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "model is not one models_json lists for /v1/messages");
+    const chosen = effort orelse return;
+    var options_buf: catalog_mod.ReasoningOptions = undefined;
+    for (catalog_mod.reasoningOptions(entry.reasoning_mask, &options_buf)) |offered| {
+        if (offered == chosen) return;
+    }
+    return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "effort is not one this model offers");
 }
 
 fn recordChoice(root: []const u8, model: []const u8, effort: ?types.ReasoningEffort) !void {
@@ -582,7 +600,10 @@ pub fn cancelLogin(login: *Login) void {
     defer _ = login.mutex.unlock();
     switch (login.stage) {
         .key => login.cancelled = true,
-        .metask => |worker| worker.cancel(),
+        .metask => |worker| {
+            worker.cancel();
+            login.cancelled = true;
+        },
         .flow => |worker| worker.cancel(),
     }
 }

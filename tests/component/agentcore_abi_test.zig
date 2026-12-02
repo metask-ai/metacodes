@@ -17493,7 +17493,7 @@ test "L2 Host and kernel create child processes at the same time without leaking
 }
 
 const AUTH_DEVICE_GRANT = "{\"device_code\":\"dev-334\",\"user_code\":\"CODE-334\",\"verification_uri\":\"http://127.0.0.1:9/device\",\"expires_in\":60,\"interval\":1}";
-const AUTH_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000}]}";
+const AUTH_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"reasoning\":{\"efforts\":[\"low\",\"high\"]}}},{\"id\":\"img-1\",\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":false}}}}]}";
 const AUTH_USERINFO = "{\"name\":\"Ada\"}";
 const AUTH_ACCESS = "at-auth-abi-one";
 const AUTH_NEXT_ACCESS = "at-auth-abi-two";
@@ -17724,6 +17724,10 @@ test "L2 auth: a Metask device-code sign-in lists the models, completes with the
 
     const refused = try fixture.complete(login, "{\"model\":\"glm-5\",\"effort\":\"loudest\"}");
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, refused.code);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, "{\"model\":\"glm-6\"}")).code);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, "{\"model\":\"img-1\"}")).code);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, "{\"model\":\"glm-5\",\"effort\":\"medium\"}")).code);
+    try std.testing.expectEqualStrings("awaiting_completion", (try fixture.object(try fixture.poll(login))).get("state").?.string);
     const done = try fixture.complete(login, "{\"model\":\"glm-5\",\"effort\":\"high\"}");
     try std.testing.expectEqual(wire.STATUS_OK, done.code);
     const result = try fixture.object(done.json);
@@ -17896,4 +17900,29 @@ test "L2 auth: a refused device code fails the sign-in, a token response without
     fixture.api.bufferRelease()(&diagnostic);
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.auth().cancelLogin()(null, &diagnostic));
     fixture.api.auth().releaseLogin()(null);
+}
+
+test "L2 auth: a Metask sign-in cancelled while it waits for the model choice is cancelled and stores nothing" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var replies = [_][]const u8{ AUTH_DEVICE_GRANT, "", AUTH_MODELS, AUTH_USERINFO };
+    var site = try harness.MockServer.startCassette(&replies, 0);
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    replies[1] = try fixture.tokenJson(origin, AUTH_ACCESS);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+
+    const login = try fixture.begin("{\"method\":\"device_code\",\"open_browser\":false}");
+    defer fixture.release(login);
+    try std.testing.expectEqualStrings("awaiting_completion", (try fixture.settle(login)).get("state").?.string);
+    try fixture.cancel(login);
+    try std.testing.expectEqualStrings("cancelled", (try fixture.object(try fixture.poll(login))).get("state").?.string);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, (try fixture.complete(login, "{\"model\":\"glm-5\"}")).code);
+    const metask = try metaskStatus(&fixture);
+    try std.testing.expect(metask.get("session").? == .null);
+    try std.testing.expectEqualStrings("absent", metask.get("auth_file").?.object.get("state").?.string);
+    try std.testing.expectEqual(@as(usize, 4), site.requestCount());
 }
