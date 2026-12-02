@@ -514,14 +514,56 @@ class ServerTest(unittest.TestCase):
         status, _, body = self.get("/api/trial?job=pilot&trial=task__aaa")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["steps"][0]["message"], "hi")
+        status, _, body = self.get("/api/task-traces?task=task")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload["task"], "task")
+        self.assertEqual(payload["tasks"], ["task"])
+        self.assertEqual(len(payload["groups"]), 1)
+        self.assertEqual(payload["groups"][0]["trials"][0]["spans"][0]["kind"], "think")
         status, headers, body = self.get("/api/job.csv?name=pilot")
         self.assertEqual(status, 200)
         self.assertIn("attachment", headers["Content-Disposition"])
 
+    def test_task_traces_groups_cross_harness_and_multi_attempt(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        mc = _job(root, "mc-job", "m1", planned=2)
+        _trial(mc, "fix-git__a1", reward=1.0, steps=[
+            {"step_id": 1, "source": "agent", "message": "check",
+             "tool_calls": [{"tool_call_id": "c1", "function_name": "bash", "arguments": {"cmd": "git reflog"}}],
+             "observation": {"results": [{"source_call_id": "c1", "content": "ok"}]}},
+        ])
+        _trial(mc, "fix-git__a2", reward=0.0, steps=[
+            {"step_id": 1, "source": "agent", "message": "edit",
+             "tool_calls": [{"tool_call_id": "c2", "function_name": "edit", "arguments": {"path": ".git/HEAD"}}],
+             "observation": {"results": [{"source_call_id": "c2", "content": "corrupt", "extra": {"is_error": True}}]}},
+        ])
+        cc = _job(root, "cc-job", "m1", planned=1)
+        _trial(cc, "fix-git__b1", reward=1.0, steps=[
+            {"step_id": 1, "source": "agent", "message": "ok",
+             "tool_calls": [{"tool_call_id": "c3", "function_name": "Bash", "arguments": {"cmd": "git switch -C main"}}],
+             "observation": {"results": [{"source_call_id": "c3", "content": "done"}]}},
+        ])
+        wb = Workbench(data.Library([root]))
+        self.addCleanup(wb.close)
+        result = wb.task_traces("fix-git")
+        self.assertIsNotNone(result)
+        self.assertEqual(len(result["groups"]), 2)
+        by_label = {g["label"]: g for g in result["groups"]}
+        self.assertEqual([t["attempt_number"] for t in by_label["mc-job"]["trials"]], [1, 2])
+        self.assertEqual(by_label["mc-job"]["passed"], 1)
+        self.assertEqual(by_label["mc-job"]["valid"], 2)
+        self.assertEqual(by_label["mc-job"]["trials"][0]["spans"][0]["kind"], "tool")
+        self.assertEqual(by_label["mc-job"]["trials"][1]["spans"][0]["kind"], "error")
+        self.assertEqual(by_label["cc-job"]["trials"][0]["spans"][0]["label"], "Bash")
+        self.assertIsNone(wb.task_traces("missing-task"))
+
     def test_escapes_and_unknown_paths_are_404(self):
         for path in ("/api/job?name=..", "/api/trial?job=pilot&trial=..%2F..%2Fetc",
-                     "/api/trial?job=..&trial=pilot", "/../../etc/passwd", "/api/nothing",
-                     "/server.py"):
+                     "/api/trial?job=..&trial=pilot", "/api/task-traces?task=..",
+                     "/api/task-traces?task=missing", "/api/task-traces",
+                     "/../../etc/passwd", "/api/nothing", "/server.py"):
             with self.subTest(path=path):
                 status, _, body = self.get(path)
                 self.assertEqual(status, 404)
@@ -1234,6 +1276,163 @@ ctx.api = async () => {
         self.assertEqual(result["boardSelectedAfterStrip"], 1)
         self.assertEqual(result["boardAfterTableTables"], 1)
         self.assertEqual(result["boardSelectedAfterTable"], 2)
+
+    def test_trace_compare_supports_cross_harness_and_intra_harness_swimlanes(self):
+        result = self._run_js("""
+(async () => {
+  const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+  ctx.location.hash = '#/trace/task/fix-git?mode=cross';
+  const parsedTask = vm.runInContext('route()', ctx);
+  ctx.location.hash = '#/trace/mc-job/fix-git__a1/cc-job/fix-git__b1';
+  const parsedLegacy = vm.runInContext('route()', ctx);
+  ctx.location.hash = '#/trace/task/fix-git';
+
+  const traceIndex = {
+    task: 'fix-git',
+    tasks: ['fix-git', 'kv-store'],
+    groups: [
+      {
+        id: 'prof-mc::m1', label: 'MetaCodes', version_label: 'v0.14.2', model: 'm1', suite_name: 'TB 2.1',
+        jobs: ['mc-job'], passed: 1, valid: 2, total: 2,
+        trials: [
+          {
+            job: 'mc-job', trial: 'fix-git__a1', attempt_number: 1, first_attempt: true, status: 'pass',
+            turns: 6, tool_calls: 8, total_tokens: 40000, cost_usd: 0.14, elapsed_s: 30,
+            tests: { passed: 2, failed: 0, total: 2 },
+            spans: [
+              { id: 1, source: 'agent', kind: 'tool', label: 'bash', tools: ['bash'], tool_count: 1, errors: 0, elapsed_ms: 120 },
+              { id: 2, source: 'agent', kind: 'tool', label: 'bash', tools: ['bash'], tool_count: 1, errors: 0, elapsed_ms: 240 },
+            ],
+          },
+          {
+            job: 'mc-job', trial: 'fix-git__a2', attempt_number: 2, first_attempt: false, status: 'fail',
+            turns: 11, tool_calls: 15, total_tokens: 82000, cost_usd: 0.28, elapsed_s: 65,
+            tests: { passed: 1, failed: 1, total: 2 },
+            spans: [
+              { id: 1, source: 'agent', kind: 'tool', label: 'bash', tools: ['bash'], tool_count: 1, errors: 0, elapsed_ms: 110 },
+              { id: 2, source: 'agent', kind: 'error', label: 'edit', tools: ['edit'], tool_count: 1, errors: 1, elapsed_ms: 90 },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'prof-cc::m1', label: 'Claude Code', version_label: '1.0.24', model: 'm1', suite_name: 'TB 2.1',
+        jobs: ['cc-job'], passed: 1, valid: 1, total: 1,
+        trials: [
+          {
+            job: 'cc-job', trial: 'fix-git__b1', attempt_number: 1, first_attempt: true, status: 'pass',
+            turns: 5, tool_calls: 7, total_tokens: 35000, cost_usd: 0.12, elapsed_s: 26,
+            tests: { passed: 2, failed: 0, total: 2 },
+            spans: [
+              { id: 1, source: 'agent', kind: 'tool', label: 'Bash', tools: ['Bash'], tool_count: 1, errors: 0, elapsed_ms: 100 },
+              { id: 2, source: 'agent', kind: 'tool', label: 'Bash', tools: ['Bash'], tool_count: 1, errors: 0, elapsed_ms: 180 },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const trialPayloads = {
+    'mc-job/fix-git__a1': {
+      row: { task: 'fix-git', trial: 'fix-git__a1', status: 'pass', turns: 6, tool_calls: 8, total_tokens: 40000, cost_usd: 0.14, elapsed_s: 30, phases: { agent: 25 }, tests: { passed: 2, failed: 0, total: 2 } },
+      steps: [
+        { id: 1, source: 'agent', message: 'check status', tool_calls: [{ id: 'c1', name: 'bash', arguments: 'git status', elapsed_ms: 120 }], observations: [{ call: 'c1', content: 'ok', is_error: false }] },
+        { id: 2, source: 'agent', message: 'restore', tool_calls: [{ id: 'c2', name: 'bash', arguments: 'git checkout -B main', elapsed_ms: 240 }], observations: [{ call: 'c2', content: 'done', is_error: false }] },
+      ],
+      tools: [['bash', 2]],
+      tests: { passed: 2, total: 2, tests: [{ name: 't::test_a', status: 'passed' }, { name: 't::test_b', status: 'passed' }] },
+      requests: [],
+      tool_timing: [{ name: 'bash', calls: 2, errors: 0, total_ms: 360 }],
+      time_split: { agent_s: 25, model_s: 15, tool_s: 8, other_s: 2 },
+    },
+    'mc-job/fix-git__a2': {
+      row: { task: 'fix-git', trial: 'fix-git__a2', status: 'fail', turns: 11, tool_calls: 15, total_tokens: 82000, cost_usd: 0.28, elapsed_s: 65, phases: { agent: 55 }, tests: { passed: 1, failed: 1, total: 2 } },
+      steps: [
+        { id: 1, source: 'agent', message: 'check status', tool_calls: [{ id: 'c1', name: 'bash', arguments: 'git status', elapsed_ms: 110 }], observations: [{ call: 'c1', content: 'ok', is_error: false }] },
+        { id: 2, source: 'agent', message: 'edit HEAD', tool_calls: [{ id: 'c2', name: 'edit', arguments: '.git/HEAD', elapsed_ms: 90 }], observations: [{ call: 'c2', content: 'corrupt', is_error: true }] },
+      ],
+      tools: [['bash', 1], ['edit', 1]],
+      tests: { passed: 1, total: 2, tests: [{ name: 't::test_a', status: 'passed' }, { name: 't::test_b', status: 'failed', message: 'bad index' }] },
+      requests: [],
+      tool_timing: [{ name: 'edit', calls: 1, errors: 1, total_ms: 90 }],
+      time_split: { agent_s: 55, model_s: 35, tool_s: 15, other_s: 5 },
+    },
+    'cc-job/fix-git__b1': {
+      row: { task: 'fix-git', trial: 'fix-git__b1', status: 'pass', turns: 5, tool_calls: 7, total_tokens: 35000, cost_usd: 0.12, elapsed_s: 26, phases: { agent: 22 }, tests: { passed: 2, failed: 0, total: 2 } },
+      steps: [
+        { id: 1, source: 'agent', message: 'status', tool_calls: [{ id: 'c1', name: 'Bash', arguments: 'git status', elapsed_ms: 100 }], observations: [{ call: 'c1', content: 'ok', is_error: false }] },
+        { id: 2, source: 'agent', message: 'switch', tool_calls: [{ id: 'c2', name: 'Bash', arguments: 'git switch -C main', elapsed_ms: 180 }], observations: [{ call: 'c2', content: 'done', is_error: false }] },
+      ],
+      tools: [['Bash', 2]],
+      tests: { passed: 2, total: 2, tests: [{ name: 't::test_a', status: 'passed' }, { name: 't::test_b', status: 'passed' }] },
+      requests: [],
+      tool_timing: [{ name: 'Bash', calls: 2, errors: 0, total_ms: 280 }],
+      time_split: { agent_s: 22, model_s: 14, tool_s: 6, other_s: 2 },
+    },
+  };
+
+  let trialFetches = 0;
+  ctx.api = async (url) => {
+    if (url.startsWith('/api/task-traces')) return traceIndex;
+    if (url.startsWith('/api/trial')) {
+      trialFetches += 1;
+      const job = decodeURIComponent(url.match(/job=([^&]+)/)[1]);
+      const trial = decodeURIComponent(url.match(/trial=([^&]+)/)[1]);
+      return trialPayloads[job + '/' + trial];
+    }
+    throw new Error('unexpected url: ' + url);
+  };
+
+  const root = await vm.runInContext("renderTraceCompare(route())", ctx);
+  await new Promise((r) => setTimeout(r, 10));
+  const countLanes = (node) => walk(node).filter((n) => (n.className || '').split(' ').includes('tc-lane')).length;
+  const initialLanes = countLanes(root);
+  const initialCols = walk(root).filter((n) => n.className === 'tc-col').map((c) => c.textContent);
+
+  const intraBtn = walk(root).find((n) => n.tagName === 'button' && n.textContent.includes('同 Harness 多次尝试'));
+  intraBtn.dispatch('click');
+  await new Promise((r) => setTimeout(r, 10));
+  const intraLanes = countLanes(root);
+  const intraCols = walk(root).filter((n) => n.className === 'tc-col').map((c) => c.textContent);
+  const hasDivergenceTag = walk(root).some((n) => n.className === 'tag warn' && n.textContent === '分叉');
+
+  const testsTab = walk(root).find((n) => n.tagName === 'button' && n.textContent === '单测 & 工具分布');
+  testsTab.dispatch('click');
+  const firstTestRow = walk(root).find((n) => n.tagName === 'tr' && n.className === 'diff')?.textContent || '';
+
+  const fetchesAfterIntra = trialFetches;
+  const crossBtn = walk(root).find((n) => n.tagName === 'button' && n.textContent === '跨 Harness 对比');
+  crossBtn.dispatch('click');
+  await new Promise((r) => setTimeout(r, 10));
+
+  console.log(JSON.stringify({
+    parsedTask: { view: parsedTask.view, task: parsedTask.task, mode: parsedTask.mode },
+    parsedLegacy: { view: parsedLegacy.view, picks: parsedLegacy.picks },
+    initialLanes,
+    initialColCount: initialCols.length,
+    initialHasCC: initialCols.some((t) => t.includes('Claude Code')),
+    intraLanes,
+    intraColCount: intraCols.length,
+    intraHasBothAttempts: intraCols.some((t) => t.includes('#1')) && intraCols.some((t) => t.includes('#2')),
+    hasDivergenceTag,
+    firstTestRow,
+    cachedReused: trialFetches === fetchesAfterIntra,
+  }));
+})();
+""")
+        self.assertEqual(result["parsedTask"], {"view": "trace", "task": "fix-git", "mode": "cross"})
+        self.assertEqual(result["parsedLegacy"]["view"], "trace")
+        self.assertEqual(len(result["parsedLegacy"]["picks"]), 2)
+        self.assertEqual(result["initialLanes"], 3)
+        self.assertEqual(result["initialColCount"], 2)
+        self.assertTrue(result["initialHasCC"])
+        self.assertEqual(result["intraLanes"], 2)
+        self.assertEqual(result["intraColCount"], 2)
+        self.assertTrue(result["intraHasBothAttempts"])
+        self.assertTrue(result["hasDivergenceTag"])
+        self.assertIn("test_b", result["firstTestRow"])
+        self.assertTrue(result["cachedReused"])
 
 
 if __name__ == "__main__":

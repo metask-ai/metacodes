@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from bench.harbor import suites
 from bench.harbor.command import harness_view
@@ -319,6 +319,45 @@ def _attach_profile(entry, by_id, by_job):
     if meta:
         entry.update(meta)
     return entry
+
+
+def _lane_spans(detail: Dict[str, Any]) -> List[Dict[str, Any]]:
+    spans = []
+    for step in detail.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        tool_calls = [c for c in (step.get("tool_calls") or []) if isinstance(c, dict)]
+        observations = [o for o in (step.get("observations") or []) if isinstance(o, dict)]
+        tool_names = [str(c.get("name") or "?") for c in tool_calls]
+        errors = sum(1 for o in observations if o.get("is_error"))
+        timed = [c["elapsed_ms"] for c in tool_calls if isinstance(c.get("elapsed_ms"), (int, float))]
+        elapsed_ms = sum(timed) if timed else None
+        source = step.get("source")
+        if errors:
+            kind = "error"
+        elif tool_names:
+            kind = "tool"
+        elif source == "user":
+            kind = "user"
+        else:
+            kind = "think"
+        if tool_names:
+            label = tool_names[0] if len(tool_names) == 1 else f"{tool_names[0]} ×{len(tool_names)}"
+        elif source == "user":
+            label = "任务"
+        else:
+            label = "思考" if step.get("reasoning") else "回复"
+        spans.append({
+            "id": step.get("id"),
+            "source": source,
+            "kind": kind,
+            "label": label,
+            "tools": tool_names,
+            "tool_count": len(tool_calls),
+            "errors": errors,
+            "elapsed_ms": elapsed_ms,
+        })
+    return spans
 
 
 def _latest_ranked_per_profile(jobs):
@@ -868,6 +907,153 @@ class Workbench:
                 "rate": s_rate,
             }
         return detail
+
+    def task_traces(self, task, *, suite=None, model=None, price=None) -> Optional[Dict[str, Any]]:
+        if not isinstance(task, str) or not 1 <= len(task) <= 255 or "\x00" in task or ".." in task:
+            return None
+        schedule = prices.parse_schedule(price)
+        self.library.maybe_sync()
+        raw = self.library.task_trials(task)
+        if not raw:
+            return None
+        receipts = self.result_records()
+        hidden = self.library.worker_only()
+        by_id, by_job = _profile_lookup(self.profile_records())
+        openrouter_models = self._openrouter_models()
+        buckets: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        suites_seen: Dict[str, str] = {}
+        models_seen = set()
+        seen_visible = False
+        for job_name, (header, items) in raw.items():
+            run = receipts.get(job_name)
+            if not run and job_name in hidden:
+                continue
+            seen_visible = True
+            suite_info = suites.label((run or {}).get("suite")) or suites.label(suites.infer(header.get("dataset")))
+            job_suite = suite_info.get("suite")
+            job_suite_name = suite_info.get("suite_name") or header.get("dataset")
+            job_model = (run or {}).get("model") or header.get("model")
+            if job_suite:
+                suites_seen[job_suite] = job_suite_name or job_suite
+            if job_model:
+                models_seen.add(job_model)
+            if suite and job_suite != suite:
+                continue
+            if model and job_model != model:
+                continue
+            meta = _attach_profile({"name": job_name, "profile": (run or {}).get("profile")}, by_id, by_job)
+            harness = harness_view((run or {}).get("harness"))
+            metacodes = (run or {}).get("metacodes")
+            agent = header.get("agent")
+            profile_id = meta.get("profile")
+            group_key = ("profile", profile_id, job_model or "") if profile_id else ("job", job_name, job_model or "")
+            group_id = (
+                f"{profile_id}::{job_model}" if profile_id and job_model
+                else profile_id if profile_id
+                else f"job::{job_name}"
+            )
+            harness_name = (
+                meta.get("profile_harness")
+                or (harness or {}).get("name")
+                or ("metacodes" if metacodes or agent == "MetacodesAgent" else agent)
+            )
+            version_label = (
+                meta.get("profile_version_label")
+                or (harness or {}).get("label")
+                or (metacodes or {}).get("label")
+                or agent
+            )
+            group = buckets.setdefault(group_key, {
+                "id": group_id,
+                "label": meta.get("profile_name") or job_name,
+                "version_label": version_label,
+                "harness_name": harness_name,
+                "profile": profile_id,
+                "features": list(meta.get("profile_features") or []),
+                "model": job_model,
+                "suite": job_suite,
+                "suite_name": job_suite_name,
+                "started_at": header.get("started_at"),
+                "authoritative": bool(meta.get("authoritative")),
+                "jobs": [],
+                "trials": [],
+            })
+            if header.get("started_at") and (not group["started_at"] or header["started_at"] > group["started_at"]):
+                group["started_at"] = header["started_at"]
+            if meta.get("authoritative"):
+                group["authoritative"] = True
+            if job_name not in group["jobs"]:
+                group["jobs"].append(job_name)
+            recorded_price = (run or {}).get("model_price")
+            rate = prices.rate_for(job_model, schedule, openrouter_models, recorded_price)
+            run_stopped = bool(run and run.get("status") in {"failed", "cancelled", "interrupted"})
+            for _, base_row, detail in items:
+                row = _reprice_row(base_row, rate, schedule)
+                if run_stopped and row["status"] == "running":
+                    row = {**row, "status": "invalid", "cause": "execution: " + run["status"]}
+                group["trials"].append({
+                    "job": job_name,
+                    "trial": row["trial"],
+                    "attempt_number": row.get("attempt_number"),
+                    "first_attempt": row.get("first_attempt"),
+                    "submission_label": meta.get("submission_label"),
+                    "authoritative": bool(meta.get("authoritative")),
+                    "job_started_at": header.get("started_at"),
+                    "status": row["status"],
+                    "cause": row.get("cause"),
+                    "reward": row.get("reward"),
+                    "tests": row.get("tests"),
+                    "stop_reason": row.get("stop_reason"),
+                    "empty_final": row.get("empty_final"),
+                    "turns": row.get("turns"),
+                    "tool_calls": row.get("tool_calls"),
+                    "total_tokens": row.get("total_tokens"),
+                    "initial_input_tokens": row.get("initial_input_tokens"),
+                    "input_tokens": row.get("input_tokens"),
+                    "cache_tokens": row.get("cache_tokens"),
+                    "output_tokens": row.get("output_tokens"),
+                    "cache_ratio": row.get("cache_ratio"),
+                    "cost_usd": row.get("cost_usd"),
+                    "elapsed_s": row.get("elapsed_s"),
+                    "started_at": row.get("started_at"),
+                    "finished_at": row.get("finished_at"),
+                    "phases": row.get("phases"),
+                    "lifecycle": row.get("lifecycle"),
+                    "step_count": len(detail.get("steps") or []),
+                    "spans": _lane_spans(detail),
+                })
+        if not seen_visible:
+            return None
+        groups = []
+        for group in buckets.values():
+            group["trials"].sort(key=lambda t: t.get("attempt_number") or 0)
+            group["trials"].sort(
+                key=lambda t: (1 if t["authoritative"] else 0, t.get("job_started_at") or "", t["job"]),
+                reverse=True,
+            )
+            passed = sum(1 for t in group["trials"] if t["status"] == "pass")
+            valid = sum(1 for t in group["trials"] if t["status"] in data.VALID)
+            group["passed"] = passed
+            group["valid"] = valid
+            group["total"] = len(group["trials"])
+            groups.append(group)
+        groups.sort(key=lambda g: g["label"])
+        groups.sort(
+            key=lambda g: (1 if g["profile"] else 0, 1 if g["authoritative"] else 0, g["started_at"] or ""),
+            reverse=True,
+        )
+        return {
+            "task": task,
+            "pricing": {
+                "schedule": schedule,
+                "label": prices.SCHEDULE_LABELS[schedule],
+                "schedules": list(prices.SCHEDULES),
+            },
+            "suites": [{"id": sid, "name": sname} for sid, sname in sorted(suites_seen.items())],
+            "models": sorted(models_seen),
+            "tasks": self.library.task_names(hidden - set(receipts)),
+            "groups": groups,
+        }
 
     def profile(self, profile, price=None) -> Optional[Dict[str, Any]]:
         """A profile with every task's latest attempts and earlier runs."""
