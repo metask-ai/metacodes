@@ -16,6 +16,9 @@ status, compatibility boundaries, and entry points are defined by
   monitoring share the gateway specification, including forward certificate
   names, allowed destinations and cache capacity. Older gateways without a
   configuration echo now request setup instead of appearing current.
+- **WorkBuddy rejects unregistered harnesses before launch.** Each supported
+  harness has an explicit settings builder; unknown names no longer receive
+  Pi settings. Model protocols follow the shared Bench harness registry.
 
 - **Large subprocess input no longer blocks capture deadlines or output.**
   Hooks and other capture callers feed stdin while collecting stdout and
