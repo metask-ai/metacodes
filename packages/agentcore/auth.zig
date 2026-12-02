@@ -636,18 +636,28 @@ pub fn logout(request_json: []const u8, failure: *Failure) Error![]u8 {
     const request = try parseRequest(ProviderRequest, arena, request_json, failure);
     const host = try createHost(failure, root);
     defer host.destroy();
-    const profile = try findProfile(host, request.provider, failure);
     var out = Writer.init();
     defer out.deinit();
+    const profile = host.registry.find(request.provider) orelse {
+        writeUnknownLogout(&out, request.provider) catch return outOfMemory(failure);
+        return out.finish() catch outOfMemory(failure);
+    };
     if (profile.id.eqlText("metask")) {
-        try logoutMetask(&out, root, host, failure);
+        try logoutMetask(&out, arena, root, host, failure);
     } else {
         try logoutProvider(&out, arena, root, profile, failure);
     }
     return out.finish() catch outOfMemory(failure);
 }
 
-fn logoutMetask(out: *Writer, root: []const u8, host: *provider_host.Host, failure: *Failure) Error!void {
+fn writeUnknownLogout(out: *Writer, name: []const u8) !void {
+    try out.raw("{\"provider\":");
+    try out.string(name);
+    try out.raw(",\"known\":false}");
+}
+
+fn logoutMetask(out: *Writer, arena: std.mem.Allocator, root: []const u8, host: *provider_host.Host, failure: *Failure) Error!void {
+    const paths = metaskPaths(arena, root);
     const revocation = metask_oauth.revokeStoredSession(root, metask_oauth.siteUrl(), REVOKE_WAIT_MS);
     const removed = sign_out.removeMetaskSignIns(allocator, root) catch |err| return switch (err) {
         error.OutOfMemory => outOfMemory(failure),
@@ -662,11 +672,25 @@ fn logoutMetask(out: *Writer, root: []const u8, host: *provider_host.Host, failu
         default_error = @errorName(err);
         break :blk null;
     };
-    writeMetaskLogout(out, removed, key_removed, revocation, cleared != null, default_error) catch return outOfMemory(failure);
+    writeMetaskLogout(out, paths, removed, key_removed, revocation, cleared != null, default_error) catch return outOfMemory(failure);
 }
 
-fn writeMetaskLogout(out: *Writer, removed: sign_out.Removed, key_removed: bool, revocation: metask_oauth.RevokeOutcome, default_cleared: bool, default_error: ?[]const u8) !void {
-    try out.raw("{\"provider\":\"metask\",\"removed\":{\"session\":");
+const MetaskPaths = struct { session: []const u8, auth_file: []const u8 };
+
+fn metaskPaths(arena: std.mem.Allocator, root: []const u8) MetaskPaths {
+    const auth_file = core_auth.authFilePath(arena, root) catch "auth.json";
+    var session = provider_oauth.Session.initHome(arena, root, Slug.lit("metask")) catch
+        return .{ .session = "oauth/metask.json", .auth_file = auth_file };
+    defer session.deinit();
+    return .{ .session = arena.dupe(u8, session.path) catch "oauth/metask.json", .auth_file = auth_file };
+}
+
+fn writeMetaskLogout(out: *Writer, paths: MetaskPaths, removed: sign_out.Removed, key_removed: bool, revocation: metask_oauth.RevokeOutcome, default_cleared: bool, default_error: ?[]const u8) !void {
+    try out.raw("{\"provider\":\"metask\",\"known\":true,\"session_path\":");
+    try out.string(paths.session);
+    try out.raw(",\"auth_file_path\":");
+    try out.string(paths.auth_file);
+    try out.raw(",\"removed\":{\"session\":");
     try out.boolean(removed.device);
     try out.raw(",\"auth_file\":");
     try out.boolean(removed.browser);
@@ -699,10 +723,28 @@ fn logoutProvider(out: *Writer, arena: std.mem.Allocator, root: []const u8, prof
     writeProviderLogout(out, profile, key_removed, sign_in, if (key_removed) manage else null) catch return outOfMemory(failure);
 }
 
+const Accepted = enum { key, sign_in };
+
+fn accepts(profile: *const provider_profile.ProviderProfile, what: Accepted) bool {
+    for (profile.accepted_credential_kinds) |kind| {
+        const sign_in = provider_oauth.servesKind(kind);
+        if (sign_in == (what == .sign_in)) return true;
+    }
+    return false;
+}
+
 fn writeProviderLogout(out: *Writer, profile: *const provider_profile.ProviderProfile, key_removed: bool, sign_in: oauth_revoke.Forgotten, manage: ?[]const u8) !void {
     try out.raw("{\"provider\":");
     try out.string(profile.id.slice());
-    try out.raw(",\"removed\":{\"key\":");
+    try out.raw(",\"known\":true,\"label\":");
+    try out.string(profile.display_name);
+    try out.raw(",\"key_grant\":");
+    try out.boolean(profile.key_grant != null);
+    try out.raw(",\"accepts\":{\"key\":");
+    try out.boolean(accepts(profile, .key));
+    try out.raw(",\"sign_in\":");
+    try out.boolean(accepts(profile, .sign_in));
+    try out.raw("},\"removed\":{\"key\":");
     try out.boolean(key_removed);
     try out.raw(",\"sign_in\":");
     try out.boolean(sign_in.removed);

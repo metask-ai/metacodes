@@ -2686,7 +2686,7 @@ key, a device code or a PKCE verifier.
 | `complete_login(login, request_json, out_result_json, out_error)` | `{"model": "<id>", "effort": "<level>"\|null}` | `{"provider":"metask","replaced","default_forgotten","default_error"}` |
 | `cancel_login(login, out_error)` | none | none |
 | `release_login(login)` | none | none |
-| `logout(runtime, request_json, out_result_json, out_error)` | `{"provider": "metask"}` | Metask: `{"removed": {"session","auth_file","key"}, "revocation", "default_cleared", "default_error", "api_key_env"}`; another provider: `{"removed": {"key","sign_in"}, "revocation", "key_manage_url"}` |
+| `logout(runtime, request_json, out_result_json, out_error)` | `{"provider": "metask"}` | Metask: `{"provider","known": true,"session_path","auth_file_path","removed": {"session","auth_file","key"}, "revocation", "default_cleared", "default_error", "api_key_env"}`; another provider: `{"provider","known": true,"label","key_grant","accepts": {"key","sign_in"},"removed": {"key","sign_in"}, "revocation", "key_manage_url"}`; a provider no profile defines: `{"provider","known": false}`, nothing removed |
 | `import_token_response(runtime, request_json, token_response, out_result_json, out_error)` | `{"provider": "metask", "client_id": null}` plus the token endpoint's answer | `{"provider","replaced"}` |
 
 `begin_login` starts the sign-in on a library thread and returns at once: the

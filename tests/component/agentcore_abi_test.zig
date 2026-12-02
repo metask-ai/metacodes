@@ -17755,6 +17755,8 @@ test "L2 auth: a Metask device-code sign-in lists the models, completes with the
     try std.testing.expectEqualStrings("revoked", out.get("revocation").?.string);
     try std.testing.expect(out.get("removed").?.object.get("session").?.bool);
     try std.testing.expect(out.get("removed").?.object.get("auth_file").?.bool);
+    try std.testing.expect(std.mem.endsWith(u8, out.get("session_path").?.string, "metask.json"));
+    try std.testing.expect(std.mem.endsWith(u8, out.get("auth_file_path").?.string, "auth.json"));
     try std.testing.expect(std.mem.indexOf(u8, site.requestAt(5).?.body(), "mrt-" ++ AUTH_NEXT_ACCESS) != null);
     try std.testing.expect((try metaskStatus(&fixture)).get("session").? == .null);
     try std.testing.expectEqual(@as(usize, 6), site.requestCount());
@@ -17861,6 +17863,10 @@ test "L2 auth: a pasted provider key is checked, stored and listed without its v
 
     const out = try fixture.object(try fixture.logout("{\"provider\":\"deepseek\"}"));
     try std.testing.expect(out.get("removed").?.object.get("key").?.bool);
+    try std.testing.expect(out.get("known").?.bool);
+    try std.testing.expectEqualStrings("DeepSeek", out.get("label").?.string);
+    try std.testing.expect(out.get("accepts").?.object.get("key").?.bool);
+    try std.testing.expect(!(try fixture.object(try fixture.logout("{\"provider\":\"nobody\"}"))).get("known").?.bool);
     try std.testing.expect(!(try fixture.object(try fixture.logout("{\"provider\":\"deepseek\"}"))).get("removed").?.object.get("key").?.bool);
 }
 
