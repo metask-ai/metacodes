@@ -9,8 +9,9 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
-const cadence = cc.delivery_cadence;
+const cadence = core.delivery_cadence;
 
 const END_TURN =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"done\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -49,7 +50,7 @@ const RecordSink = struct {
     first_threshold: u32 = 0,
     second_threshold: u32 = 0,
 
-    fn emit(raw: *anyopaque, event: cc.tools.tool_observation.Event) bool {
+    fn emit(raw: *anyopaque, event: core.tools.tool_observation.Event) bool {
         const self: *@This() = @ptrCast(@alignCast(raw));
         switch (event) {
             .delivery_cadence => |record| {
@@ -68,7 +69,7 @@ const RecordSink = struct {
         return true;
     }
 
-    fn sink(self: *@This()) cc.tools.tool_observation.Sink {
+    fn sink(self: *@This()) core.tools.tool_observation.Sink {
         return .{ .ctx = @ptrCast(self), .emitFn = emit };
     }
 };
@@ -112,19 +113,19 @@ fn runCadence(
     defer allocator.free(url);
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "key", "model", url);
+    var client = core.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "key", "model", url);
     defer client.deinit();
-    var conversation = cc.conversation.Conversation.init(allocator);
+    var conversation = core.conversation.Conversation.init(allocator);
     defer conversation.deinit();
     try conversation.appendText(.user, "investigate the repository");
-    var permission = cc.permission.createContext(.bypass_permissions, allocator);
+    var permission = core.permission.createContext(.bypass_permissions, allocator);
     permission.no_interactive_prompt = true;
-    const defs = try cc.tools.toToolDefinitions(allocator);
+    const defs = try core.tools.toToolDefinitions(allocator);
     defer allocator.free(defs);
-    var writer = cc.writer_backend.WriterBackend.initNull();
+    var writer = core.writer_backend.WriterBackend.initNull();
     const backend = writer.backend();
     var record = RecordSink{};
-    const result = try cc.agent_loop.run(
+    const result = try core.agent_loop.run(
         &conversation,
         client.provider(),
         defs,
@@ -144,7 +145,7 @@ fn runCadence(
         &backend,
         allocator,
     );
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     var out = CadenceRun{ .requests = server.requestCount(), .record = record };
     var index: usize = 0;
     var seen: usize = 0;

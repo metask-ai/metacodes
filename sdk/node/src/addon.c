@@ -440,7 +440,7 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     config.builtin_tool_count = builtin.count;
     config.host_tools = host_tools;
     config.host_tool_count = host_count;
-    config.preview = preview ? 1 : 0;
+    config.preview = preview ? METASK_AGENTCORE_PREVIEW_ALL : 0;
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->runtime->create(&config, NULL, &runtime->handle, &diagnostic);
     free_list(&builtin);
@@ -1051,8 +1051,11 @@ static napi_value load_library(napi_env env, napi_callback_info info) {
         const metask_agentcore_api_v1 *api = (const metask_agentcore_api_v1 *)get_api(METASK_AGENTCORE_ABI_V1);
         if (!metask_agentcore_api_v1_is_compatible(api)) {
             dlclose(library);
-            napi_throw_error(env, "ABI_MISMATCH",
-                             "library does not provide AgentCore ABI v1 revision " "28" " with the expected layout");
+            char message[96];
+            snprintf(message, sizeof message,
+                     "library does not provide AgentCore ABI v1 revision %u with the expected layout",
+                     (unsigned)METASK_AGENTCORE_ABI_REVISION);
+            napi_throw_error(env, "ABI_MISMATCH", message);
             return NULL;
         }
         g_api = api; /* the library stays loaded for the life of the process */

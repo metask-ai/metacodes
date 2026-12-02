@@ -1,5 +1,5 @@
 const std = @import("std");
-const app_mod = @import("../app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const cmd_output = @import("cmd_output.zig");
 const command = @import("metacodes-internal").teamwork.command;
 const interview = @import("metacodes-internal").teamwork.interview;

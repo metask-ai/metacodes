@@ -15,7 +15,7 @@
 const std = @import("std");
 const pfs = @import("metacodes-internal").platform.fs;
 const platform_term = @import("metacodes-internal").platform.terminal;
-const app_mod = @import("../../app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 
 /// REPL 三态:空闲等输入 / 生成中 / 需要用户操作(权限·问题·计划审批)。
 pub const Phase = enum { idle, working, action_required };

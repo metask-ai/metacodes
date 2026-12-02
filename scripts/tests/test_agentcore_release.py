@@ -7,6 +7,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1233,6 +1234,206 @@ class WorkflowTest(unittest.TestCase):
     def test_the_rehearsal_runs_in_ci(self) -> None:
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("agentcore_release.py rehearse", ci)
+
+
+class LockedBundleTest(unittest.TestCase):
+    """A lock entry fetches exactly the bundle it pins, or nothing."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.published = self.tmp / "published"
+        self.archive = self.make_archive()
+
+    def make_archive(self, **fixture) -> Path:
+        where = Path(tempfile.mkdtemp(dir=self.tmp))
+        options = {"overrides": {"lib/libmetask_agentcore.a": "static\n"}}
+        options.update(fixture)
+        bundle = release_archive._sdk_fixture(where, "linux", TARGET, **options)
+        (bundle / "lib" / "libmetask_agentcore.so").chmod(0o755)
+        manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+        manifest["build"] = {"optimize": "ReleaseSafe", "strip": True}
+        (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        archive, _ = release_archive.write_archive(bundle, where / "dist", "agentcore", None)
+        return archive
+
+    def candidates(self, *archives: Path):
+        def found(pin, work):
+            self.assertEqual(pin.commit, release_archive.COMMIT)
+            for archive in archives:
+                copy = Path(tempfile.mkdtemp(dir=work)) / archive.name
+                shutil.copyfile(archive, copy)
+                yield copy
+        return found
+
+    def lock(self, **changes) -> release.Lock:
+        entry = release.lock_of(self.archive, release.REPOSITORY).as_json()
+        entry.update(changes)
+        return release.parse_lock(entry)
+
+    def test_a_development_archive_locks_by_commit_and_fetches_back(self) -> None:
+        entry = release.lock_of(self.archive.parent, release.REPOSITORY).as_json()
+        self.assertEqual(entry, {
+            "schema": release.LOCK_SCHEMA,
+            "repository": "metask-ai/metacodes",
+            "commit": release_archive.COMMIT,
+            "target": TARGET,
+            "abi_revision": 26,
+            "sha256": release_archive.sha256_file(self.archive),
+        })
+        bundle = release.fetch_bundle(release.parse_lock(entry), self.tmp / "out", self.candidates(self.archive))
+        self.assertEqual(bundle, self.tmp / "out" / f"metask-agentcore-0.1.0-dev+0123456789ab-{TARGET}")
+        release_archive.load_bundle(bundle, "agentcore")
+        self.assertTrue(os.access(bundle / "lib" / "libmetask_agentcore.so", os.X_OK))
+        self.assertFalse(os.access(bundle / "README.md", os.X_OK))
+        self.assertEqual(release.fetch_bundle(release.parse_lock(entry), self.tmp / "out", self.candidates(self.archive)), bundle)
+
+    def test_only_the_locked_bytes_are_accepted(self) -> None:
+        rebuilt = self.make_archive(overrides={"lib/libmetask_agentcore.a": "rebuilt\n"})
+        bundle = release.fetch_bundle(self.lock(), self.tmp / "out", self.candidates(rebuilt, self.archive))
+        self.assertEqual((bundle / "lib" / "libmetask_agentcore.a").read_text(encoding="utf-8"), "static\n")
+        with self.assertRaisesRegex(common.CutError, f"has the locked SHA-256 .*{re.escape(rebuilt.name)} has "):
+            release.fetch_bundle(self.lock(), self.tmp / "out", self.candidates(rebuilt))
+        with self.assertRaisesRegex(common.CutError, "nothing was published"):
+            release.fetch_bundle(self.lock(), self.tmp / "out", self.candidates())
+
+    def test_the_lock_pins_target_revision_and_commit(self) -> None:
+        cases = (
+            ({"abi_revision": 27}, "lock pins revision 27"),
+            ({"target": "x86_64-linux-gnu"}, "the lock for x86_64-linux-gnu"),
+            ({"commit": "f" * 40}, "not the development build of f{40}"),
+        )
+        for changes, message in cases:
+            with self.subTest(changes=changes), self.assertRaisesRegex(common.CutError, message):
+                release.unpack_locked(self.archive, self.lock(**changes), self.tmp / "out")
+        self.assertFalse((self.tmp / "out" / f"metask-agentcore-0.1.0-dev+0123456789ab-{TARGET}").exists())
+
+    def test_a_lock_entry_has_one_exact_shape(self) -> None:
+        entry = self.lock().as_json()
+        cases = (
+            (dict(entry, version="0.18.0"), "exactly"),
+            ({k: v for k, v in entry.items() if k != "commit"}, "exactly"),
+            (dict(entry, extra=1), "exactly"),
+            (dict(entry, schema="v0"), "schema"),
+            (dict(entry, commit="0123456789ab"), "full 40-hex"),
+            (dict({k: v for k, v in entry.items() if k != "commit"}, version="0.18.1-dev"), "released X.Y.Z"),
+            (dict(entry, abi_revision=True), "positive integer"),
+            (dict(entry, sha256="A" * 64), "64 lowercase hex"),
+            (dict(entry, repository="metacodes"), "OWNER/NAME"),
+        )
+        for data, message in cases:
+            with self.subTest(data=data), self.assertRaisesRegex(common.CutError, message):
+                release.parse_lock(data)
+
+    def test_the_consumer_links_against_the_fetched_bundle(self) -> None:
+        bundle = release.fetch_bundle(self.lock(), self.tmp / "out", self.candidates(self.archive))
+        argv = release.consumer_link_argv(bundle, "zig", ROOT)
+        self.assertEqual(argv[:5], ["zig", "build", "--build-file", str(ROOT / "tests/agentcore_artifact_consumer/build.zig"), "link"])
+        self.assertIn(f"-Dbundle-root={bundle}", argv)
+        self.assertIn("-Dlibrary-file=libmetask_agentcore.a", argv)
+        self.assertIn("-Dshared-library-file=libmetask_agentcore.so", argv)
+        self.assertIn("-Doptimize=ReleaseSafe", argv)
+        self.assertIn("-Dexpected-strip=true", argv)
+
+
+class MaintenanceLineTest(Tree):
+    """A `release/X.Y` branch from a release tag delivers development bundles."""
+
+    WORKFLOW = "name: AgentCore development bundles\n"
+    MIRROR = common.VERSION_ZIG
+
+    def setUp(self) -> None:
+        super().setUp()
+        if self.MIRROR != common.VERSION_ZIG:
+            (self.root / self.MIRROR).parent.mkdir(parents=True, exist_ok=True)
+            git(self.root, "mv", common.VERSION_ZIG, self.MIRROR)
+        (self.root / rc.CHANGELOG).write_text("# Changelog\n\n## Unreleased\n", encoding="utf-8")
+        self.commit("docs: changelog")
+        release.apply_cut(self.root, "0.13.0", "0.10.0", "2026-11-01")
+        rc.apply_version(self.root, "0.10.0")
+        self.commit("release: 0.10.0")
+        git(self.root, "tag", "0.10.0")
+        rc.apply_version(self.root, "0.11.0-dev")
+        release.apply_reopen(self.root, release.reopen_target(self.root, "minor"))
+        self.commit("chore: reopen 0.11.0-dev")
+
+    def gate(self) -> str:
+        return check_version_state.check(self.root, "release/0.13", {})
+
+    def test_the_branch_starts_at_the_tag_that_built_the_newest_patch(self) -> None:
+        self.assertEqual(rc.maintenance_base(self.root, "0.13"), ("0.10.0", "0.13.0"))
+        for minor, message in (("0.12", "no AgentCore 0.12.Z"), ("0.13.0", "X.Y"), ("v0.13", "X.Y")):
+            with self.subTest(minor=minor), self.assertRaisesRegex(common.CutError, message):
+                rc.maintenance_base(self.root, minor)
+
+    def test_a_fix_on_the_bare_tag_cannot_ship(self) -> None:
+        git(self.root, "switch", "-q", "-c", "release/0.13", "0.10.0")
+        self.commit_fix()
+        self.assertIn("mid-flight", self.gate())
+
+    def test_an_opened_line_takes_fixes_and_builds_their_bundles(self) -> None:
+        git(self.root, "switch", "-q", "-c", "release/0.13", "0.10.0")
+        repinned = []
+        self.assertEqual(rc.open_maintenance(self.root, "0.10.0", "0.13.0", self.WORKFLOW, repinned.append), ("0.10.1-dev", "0.13.1-dev"))
+        self.assertEqual(repinned, [self.root])
+        self.assertEqual(contract.sdk_version(self.root), "0.13.1-dev")
+        self.assertEqual(rc.current_versions(self.root), ("0.10.1-dev", "0.10.1-dev"))
+        self.assertIn('"0.10.1-dev"', (self.root / self.MIRROR).read_text(encoding="utf-8"))
+        self.assertEqual((self.root / rc.DEV_WORKFLOW).read_text(encoding="utf-8"), self.WORKFLOW)
+        self.assertIn("## Unreleased", contract.text_of((self.root / contract.SDK_CHANGELOG).read_bytes()))
+        self.commit("chore: open maintenance line release/0.13")
+        self.commit_fix()
+        self.assertEqual(self.gate(), "")
+        self.assertEqual(release.state_findings(self.root, "0.10.1-dev", "0.10.0"), [])
+
+    def test_a_tag_whose_newest_agentcore_is_another_is_refused(self) -> None:
+        git(self.root, "switch", "-q", "-c", "release/0.12", "0.10.0")
+        with self.assertRaisesRegex(common.CutError, "does not carry AgentCore 0.12.4"):
+            rc.open_maintenance(self.root, "0.10.0", "0.12.4", self.WORKFLOW, lambda root: None)
+
+    def commit_fix(self) -> None:
+        (self.root / "src" / "lib.zig").write_text("pub const x = 3;\n", encoding="utf-8")
+        self.commit("fix: a patch for the maintained line")
+
+
+class PrePackageMaintenanceLineTest(MaintenanceLineTest):
+    """Tags before the package split (0.13.0 and older) keep the version mirror in `src/`."""
+
+    MIRROR = rc.PRE_PACKAGE_VERSION_ZIG
+
+
+class DevelopmentWorkflowTest(unittest.TestCase):
+    def setUp(self) -> None:
+        import yaml
+        self.workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "agentcore-dev.yml").read_text(encoding="utf-8"))
+        self.job = self.workflow["jobs"]["bundle"]
+
+    def test_every_main_and_maintenance_commit_builds_the_pr_platforms(self) -> None:
+        self.assertEqual(self.workflow[True]["push"]["branches"], ["main", "release/*", "!release/*.*.*"])
+        targets = [row["target"] for row in self.job["strategy"]["matrix"]["include"]]
+        self.assertEqual(targets, ["x86_64-linux-gnu", "aarch64-macos", "x86_64-windows-gnu"])
+        release_yml = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("agentcore:archive -Dtarget=x86_64-windows-gnu", release_yml)
+
+    def test_the_published_bundle_is_fetched_back_and_linked(self) -> None:
+        steps = self.job["steps"]
+        upload = next(i for i, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/upload-artifact@"))
+        self.assertEqual(steps[upload]["with"]["name"], "${{ env.ARTIFACT }}")
+        self.assertEqual(self.job["env"]["ARTIFACT"], "metask-agentcore-dev-${{ github.sha }}-${{ matrix.target }}")
+        self.assertEqual(release.dev_artifact_name("${{ github.sha }}", "${{ matrix.target }}"), self.job["env"]["ARTIFACT"])
+        self.assertEqual(steps[upload]["with"]["retention-days"], 90)
+        fetch = steps[upload + 1]["run"]
+        self.assertIn(".agentcore-tools/scripts/agentcore_release.py --repo-root . fetch-bundle", fetch)
+        self.assertIn("--link-consumer", fetch)
+
+    def test_main_tools_are_checked_out_after_the_build(self) -> None:
+        steps = self.job["steps"]
+        names = [step.get("name", step.get("uses", "")) for step in steps]
+        tools = next(i for i, step in enumerate(steps) if step.get("with", {}).get("path") == ".agentcore-tools")
+        self.assertEqual(steps[tools]["with"]["ref"], "${{ github.event.repository.default_branch }}")
+        self.assertLess(names.index("Build the AgentCore archive"), tools)
+        self.assertLess(tools, names.index("Lock entry"))
 
 
 class IntelReleaseWorkflowTest(unittest.TestCase):

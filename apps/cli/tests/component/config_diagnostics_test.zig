@@ -22,6 +22,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const pfs = @import("platform").fs;
 
@@ -108,7 +109,7 @@ const Fixture = struct {
         try std.testing.expect(config.parse_error == null);
 
         // The App snapshots the process cwd as its session root.
-        self.previous_cwd = try cc.util_fs.getCwd(a);
+        self.previous_cwd = try core.util_fs.getCwd(a);
         errdefer a.free(self.previous_cwd);
         try chdirTo(self.repo);
         errdefer chdirTo(self.previous_cwd) catch {};
@@ -168,7 +169,7 @@ fn expectLacks(haystack: []const u8, needle: []const u8) !void {
     }
 }
 
-const hooks_mod = cc.permission_hooks;
+const hooks_mod = core.permission_hooks;
 
 const USER_SETTINGS_WITH_PROBLEMS =
     \\{"hooks":{
@@ -315,14 +316,14 @@ test "skills: a Skill without a description loads as before and is reported" {
     const described = snapshot.findByInvocation("described") orelse return error.MissingSkill;
     const fallback = snapshot.findByInvocation("fallback") orelse return error.MissingSkill;
     const blank = snapshot.findByInvocation("blank") orelse return error.MissingSkill;
-    try std.testing.expectEqual(cc.skills_runtime.definition.DescriptionSource.frontmatter, described.definition.description_source);
-    try std.testing.expectEqual(cc.skills_runtime.definition.DescriptionSource.body_first_line, fallback.definition.description_source);
+    try std.testing.expectEqual(core.skills_runtime.definition.DescriptionSource.frontmatter, described.definition.description_source);
+    try std.testing.expectEqual(core.skills_runtime.definition.DescriptionSource.body_first_line, fallback.definition.description_source);
     try std.testing.expectEqualStrings("Summarize the release notes", fallback.definition.description);
-    try std.testing.expectEqual(cc.skills_runtime.definition.DescriptionSource.missing, blank.definition.description_source);
+    try std.testing.expectEqual(core.skills_runtime.definition.DescriptionSource.missing, blank.definition.description_source);
     try std.testing.expectEqualStrings("", blank.definition.description);
 
     // What the model is shown is what it always was.
-    const listing = try cc.skills_runtime.model_tool.buildDescription(std.testing.allocator, snapshot);
+    const listing = try core.skills_runtime.model_tool.buildDescription(std.testing.allocator, snapshot);
     defer std.testing.allocator.free(listing);
     try expectContains(listing, "- fallback: Summarize the release notes\n");
     try expectContains(listing, "- described: Review the staged diff\n");
@@ -366,7 +367,7 @@ test "skills: a blank name or description reads as absent, falls back, and is re
     });
     defer fx.deinit();
     const snapshot = fx.app.skill_runtime.snapshot orelse return error.NoCatalog;
-    const definition = cc.skills_runtime.definition;
+    const definition = core.skills_runtime.definition;
 
     // All three load; the blank fields get the fallbacks an absent one gets.
     try std.testing.expectEqual(@as(usize, 3), snapshot.skills.len);
@@ -423,7 +424,7 @@ test "agents: a broken file and a missing description are reported; the rest loa
     try std.testing.expect(agents.find("reviewer") != null);
     const silent = agents.find("silent") orelse return error.MissingAgent;
     try std.testing.expect(agents.find("broken") == null);
-    try std.testing.expect(cc.agents_set.AgentSet.missingDescription(silent));
+    try std.testing.expect(core.agents_set.AgentSet.missingDescription(silent));
     try std.testing.expectEqual(@as(usize, 1), agents.missingDescriptionCount());
 
     const broken_path = try fx.path(fx.repo, ".claude/agents/broken.md");

@@ -104,6 +104,27 @@
       ]
     },
     {
+      "id": "runtime_settings_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(RuntimeSettingsV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_runtime_settings_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "`RuntimeSettingsV1` \\((\\d+) bytes\\)"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "`RuntimeSettingsV1` \\((\\d+) bytes\\)"
+        }
+      ]
+    },
+    {
       "id": "cli_version",
       "source": {
         "file": "build.zig.zon",
@@ -233,6 +254,27 @@
         {
           "file": "doc/SKILLS_AND_MCP.md",
           "regex": "`(metask\\.sealed-skill/v\\d+)`"
+        }
+      ]
+    },
+    {
+      "id": "runtime_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(RuntimeApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_runtime_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 24 \\| `runtime` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Runtime table \\((\\d+) bytes"
         }
       ]
     }

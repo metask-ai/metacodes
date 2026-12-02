@@ -17,14 +17,15 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
 
-const tools = cc.tools;
-const ToolContext = cc.tool_context.ToolContext;
-const Service = cc.lsp.service.Service;
-const capability = cc.lsp.capability;
-const symbol_provider = cc.symbol_provider;
+const tools = core.tools;
+const ToolContext = core.tool_context.ToolContext;
+const Service = core.lsp.service.Service;
+const capability = core.lsp.capability;
+const symbol_provider = core.symbol_provider;
 
 fn dispatchOk(ctx: *const ToolContext, name: []const u8, args: []const u8) ![]u8 {
     var outcome = try tools.dispatch(ctx, name, args);
@@ -75,7 +76,7 @@ const Sandbox = struct {
     fn init(a: std.mem.Allocator, tag: []const u8, basename: []const u8, content: []const u8) !Sandbox {
         // 每进程唯一目录,根按平台选(util/fs.zig testing.tmpRoot);路径要嵌进 JSON 参数,已归一正斜杠。
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const dir = try a.dupe(u8, cc.util_fs.testing.perPidDir(&dir_buf, tag));
+        const dir = try a.dupe(u8, core.util_fs.testing.perPidDir(&dir_buf, tag));
         errdefer a.free(dir);
         mkdirAt(dir);
         const file = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, basename });
@@ -230,7 +231,7 @@ test "L2 issue #17: Read(outline) 对无注册 server 的文件类型给确定�
 // ============================================================================
 
 test "L2 issue #17: 决策谓词恒等于安装谓词(注册表不再单独说了算)" {
-    const servers = cc.lsp.servers;
+    const servers = core.lsp.servers;
     const cases = [_][]const u8{ "/p/a.py", "/p/a.ts", "/p/a.go", "/p/a.zig", "/p/a.rs", "/p/a.c" };
     for (cases) |f| {
         const def = servers.findServerForFile(f) orelse return error.MissingRegistryEntry;

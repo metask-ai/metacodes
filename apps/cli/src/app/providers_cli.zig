@@ -40,9 +40,9 @@ const registry_mod = @import("metacodes-internal").provider.registry;
 const Vendor = @import("metacodes-internal").provider.vendor.Vendor;
 const model_probe = @import("metacodes-internal").api.model_probe;
 const dialect_registry = @import("metacodes-internal").api.dialects.registry;
-const state_env = @import("state_env.zig");
+const state_env = @import("metacodes-runner").app.state_env;
 const prompt = @import("terminal_prompt.zig");
-const App = @import("../app.zig").App;
+const App = @import("metacodes-runner").app_root.App;
 const time = @import("metacodes-internal").util.time;
 
 const Slug = ids.Slug;

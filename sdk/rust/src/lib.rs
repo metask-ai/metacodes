@@ -148,6 +148,14 @@ impl RuntimeApi {
     pub fn destroy(self) -> raw::metask_agentcore_runtime_destroy_fn_v1 {
         self.table().destroy
     }
+
+    pub fn lock_process_spawn(self) -> raw::metask_agentcore_lock_process_spawn_fn_v1 {
+        self.table().lock_process_spawn
+    }
+
+    pub fn unlock_process_spawn(self) -> raw::metask_agentcore_unlock_process_spawn_fn_v1 {
+        self.table().unlock_process_spawn
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -364,6 +372,8 @@ unsafe fn validate_runtime_api(ptr: *const raw::metask_agentcore_runtime_api_v1)
         && table.reserved0 == 0
         && table.create.is_some()
         && table.destroy.is_some()
+        && table.lock_process_spawn.is_some()
+        && table.unlock_process_spawn.is_some()
 }
 
 unsafe fn validate_session_api(ptr: *const raw::metask_agentcore_session_api_v1) -> bool {
@@ -712,13 +722,53 @@ impl raw::metask_agentcore_checkpoint_source_v1 {
     }
 }
 
+pub fn permission_mode_code(name: &str) -> Option<u32> {
+    if name.len() > 32 {
+        return None;
+    }
+    let spelled = |candidate: &str| match candidate {
+        "default" | "prompt" => Some(raw::METASK_AGENTCORE_PERMISSION_DEFAULT),
+        "acceptEdits" | "accept_edits" => Some(raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS),
+        "auto" => Some(raw::METASK_AGENTCORE_PERMISSION_AUTO),
+        "dontAsk" | "dont_ask" => Some(raw::METASK_AGENTCORE_PERMISSION_DONT_ASK),
+        "bypassPermissions" | "bypass_permissions" | "bypass" => Some(raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS),
+        _ => None,
+    };
+    spelled(name).or_else(|| spelled(&name.replace('-', "_")))
+}
+
+pub fn permission_mode_name(code: u32) -> Option<&'static str> {
+    match code {
+        raw::METASK_AGENTCORE_PERMISSION_DEFAULT => Some("default"),
+        raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS => Some("acceptEdits"),
+        raw::METASK_AGENTCORE_PERMISSION_AUTO => Some("auto"),
+        raw::METASK_AGENTCORE_PERMISSION_DONT_ASK => Some("dontAsk"),
+        raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS => Some("bypassPermissions"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn permission_mode_names_map_to_their_codes() {
+        assert_eq!(permission_mode_code("accept-edits"), Some(raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS));
+        assert_eq!(permission_mode_code("bypass"), Some(raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS));
+        assert_eq!(permission_mode_code("prompt"), Some(raw::METASK_AGENTCORE_PERMISSION_DEFAULT));
+        assert_eq!(permission_mode_code("plan"), None);
+        for code in 1..=5 {
+            assert_eq!(permission_mode_code(permission_mode_name(code).unwrap()), Some(code));
+        }
+    }
+
+    #[test]
     fn revision_fifteen_layout_codes_and_host_buffer_helpers_are_exact() {
-        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 29);
+        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 30);
+        assert_eq!(raw::METASK_AGENTCORE_PREVIEW_ALL, 31);
+        assert_eq!(std::mem::size_of::<raw::metask_agentcore_runtime_settings_v1>(), 120);
+        assert_eq!(std::mem::size_of::<raw::metask_agentcore_model_price_v1>(), 72);
         assert_eq!(raw::METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1, 16_384);
         assert_eq!(raw::METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1, 64);
         assert_eq!(raw::METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1, 16_777_216);
@@ -780,7 +830,7 @@ mod tests {
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_APPLIED, 1);
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_SUPERSEDED, 2);
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_REJECTED, 3);
-        assert_eq!(size_of::<raw::metask_agentcore_runtime_api_v1>(), 24);
+        assert_eq!(size_of::<raw::metask_agentcore_runtime_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_session_api_v1>(), 56);
         assert_eq!(
             size_of::<raw::metask_agentcore_session_control_api_v1>(),

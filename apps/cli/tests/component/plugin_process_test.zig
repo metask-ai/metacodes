@@ -5,6 +5,7 @@ const std = @import("std");
 const pfs = @import("platform").fs;
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const psync = @import("platform").sync;
 const ppaths = @import("platform").paths;
 
@@ -211,16 +212,16 @@ fn createPackage(root: []const u8, mode: CallMode, call_timeout_ms: u64) ![]u8 {
     return entrypoint;
 }
 
-fn createRuntime(root: []const u8) !*cc.agent_session.AgentRuntime {
-    const packages = [_]cc.agent_session.ProcessPlugin{.{ .root = root, .layer = .session }};
-    return cc.agent_session.AgentRuntime.create(std.testing.allocator, .{
+fn createRuntime(root: []const u8) !*core.agent_session.AgentRuntime {
+    const packages = [_]core.agent_session.ProcessPlugin{.{ .root = root, .layer = .session }};
+    return core.agent_session.AgentRuntime.create(std.testing.allocator, .{
         .builtin_tools = &.{},
         .process_plugins = &packages,
     });
 }
 
 const Sink = struct {
-    fn emit(_: *anyopaque, _: cc.session_id.SessionId, _: u64, _: cc.ui_event.CoreEvent) bool {
+    fn emit(_: *anyopaque, _: core.session_id.SessionId, _: u64, _: core.ui_event.CoreEvent) bool {
         return true;
     }
 };
@@ -291,14 +292,14 @@ test "L2 CLI process package preserves typed artifact through DynRegistry and Ag
     const app = try cc.app_module.App.init(allocator, io_runtime.io(), config, "test-key");
     defer app.deinit();
     const dynamic = app.dyn_registry.find(TOOL_NAME) orelse return error.ProcessToolMissing;
-    try std.testing.expectEqual(cc.permission.ToolCategory.execute, dynamic.category.?);
+    try std.testing.expectEqual(core.permission.ToolCategory.execute, dynamic.category.?);
     try std.testing.expect(dynamic.executor == .result_body);
     try std.testing.expect(dynamic.borrowed_input_schema.?.properties.?.get("text") != null);
     // execute 分类在 default 下落 ask;若被当 read,default 会免询问 allow。
-    var default_permission = cc.permission.createContext(.default, allocator);
+    var default_permission = core.permission.createContext(.default, allocator);
     try std.testing.expectEqual(
-        cc.permission.PermissionResult.ask,
-        cc.permission.checkPermissionClassified(
+        core.permission.PermissionResult.ask,
+        core.permission.checkPermissionClassified(
             &default_permission,
             TOOL_NAME,
             "{\"text\":\"hello\"}",
@@ -307,9 +308,9 @@ test "L2 CLI process package preserves typed artifact through DynRegistry and Ag
     );
 
     try app.conversation.appendText(.user, "call the configured process plugin");
-    var writer = cc.writer_backend.WriterBackend.initNull();
+    var writer = core.writer_backend.WriterBackend.initNull();
     const backend = writer.backend();
-    const result = try cc.agent_loop.run(
+    const result = try core.agent_loop.run(
         &app.conversation,
         app.provider(),
         app.tool_defs,
@@ -324,7 +325,7 @@ test "L2 CLI process package preserves typed artifact through DynRegistry and Ag
         &backend,
         allocator,
     );
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     const body = (server.lastRequest() orelse return error.NoRequestCaptured).body();
     try std.testing.expect(std.mem.indexOf(u8, body, TOOL_NAME) != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "ReadArtifact") != null);
@@ -345,11 +346,11 @@ test "L2 process plugin is namespaced advertised permissioned executed and proje
     const runtime = try createRuntime(root);
     defer runtime.destroy() catch unreachable;
     const record = runtime.plugin_snapshot.find("acme.review") orelse return error.PluginMissing;
-    try std.testing.expectEqual(cc.plugin.contract.Form.out_of_process, record.descriptor.form);
+    try std.testing.expectEqual(core.plugin.contract.Form.out_of_process, record.descriptor.form);
     try std.testing.expectEqual(@as(usize, 1), record.contribution_count);
     const entry = runtime.catalog.find(TOOL_NAME) orelse return error.ProcessToolMissing;
     try std.testing.expect(entry.executor == .isolated);
-    try std.testing.expectEqual(cc.permission.ToolCategory.execute, entry.category);
+    try std.testing.expectEqual(core.permission.ToolCategory.execute, entry.category);
 
     const bodies = [_][]const u8{ TOOL_SSE, FINAL_SSE };
     var server = try harness.MockServer.startCassette(&bodies, 0);
@@ -369,7 +370,7 @@ test "L2 process plugin is namespaced advertised permissioned executed and proje
 
     var sink_state: u8 = 0;
     const result = try session.runText(1, "call the process plugin", 4, .{ .ctx = &sink_state, .emit = Sink.emit });
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     const body = (server.lastRequest() orelse return error.NoRequestCaptured).body();
     try std.testing.expect(std.mem.indexOf(u8, body, TOOL_NAME) != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "process-plugin-ok") != null);
@@ -389,9 +390,9 @@ test "L2 process plugin writes from byte zero into the kernel artifact spool" {
     defer allocator.free(entrypoint);
     const runtime = try createRuntime(root);
     defer runtime.destroy() catch unreachable;
-    var selection = try cc.tool_catalog.Selection.init(allocator, &runtime.catalog, &.{TOOL_NAME});
+    var selection = try core.tool_catalog.Selection.init(allocator, &runtime.catalog, &.{TOOL_NAME});
     defer selection.deinit();
-    var tool_ctx = cc.tool_context.ToolContext.simple(allocator);
+    var tool_ctx = core.tool_context.ToolContext.simple(allocator);
     tool_ctx.tool_dispatcher = selection.dispatcher();
     tool_ctx.artifact_root = root;
     var outcome = try selection.dispatcher().dispatch(&tool_ctx, TOOL_NAME, "{\"text\":\"hello\"}");
@@ -407,7 +408,7 @@ test "L2 process plugin writes from byte zero into the kernel artifact spool" {
     try std.testing.expect(outcome.ok == .sealed);
     const cas_dir = try std.fmt.allocPrint(allocator, "{s}/tool-results/sha256", .{root});
     defer allocator.free(cas_dir);
-    try std.testing.expectEqual(@as(usize, 0), try cc.tool_exec.testCountEntries(allocator, cas_dir));
+    try std.testing.expectEqual(@as(usize, 0), try core.tool_exec.testCountEntries(allocator, cas_dir));
     var rendered = try outcome.ok.render(allocator);
     defer rendered.deinit(allocator);
     try std.testing.expect(std.mem.indexOf(u8, rendered.bytes, "ReadArtifact") != null);
@@ -417,10 +418,10 @@ test "L2 process plugin writes from byte zero into the kernel artifact spool" {
     defer sealed.spool.deinit();
     const completed = try sealed.spool.publish();
     try std.testing.expect(completed.receipt.bytes > 80 * 1024);
-    try std.testing.expectEqual(@as(usize, 1), try cc.tool_exec.testCountEntries(allocator, cas_dir));
+    try std.testing.expectEqual(@as(usize, 1), try core.tool_exec.testCountEntries(allocator, cas_dir));
     // The envelope rendered before publication names the blob that exists after it.
     try std.testing.expect(std.mem.indexOf(u8, rendered.bytes, completed.receipt.id()) != null);
-    var recovered = try cc.tool_result_artifact.readChunk(
+    var recovered = try core.tool_result_artifact.readChunk(
         allocator,
         root,
         completed.receipt.id(),
@@ -467,10 +468,10 @@ test "L2 native dont_ask mode denies process plugin before child execution" {
     try std.testing.expect(std.mem.indexOf(u8, body, "denied by permission rule or permission mode") != null);
 }
 
-fn dispatchOnce(runtime: *cc.agent_session.AgentRuntime, abort: ?*const cc.util_abort.AbortSignal) !cc.tool_context.ToolDispatchOutcome {
-    var selection = try cc.tool_catalog.Selection.init(std.testing.allocator, &runtime.catalog, &.{TOOL_NAME});
+fn dispatchOnce(runtime: *core.agent_session.AgentRuntime, abort: ?*const core.util_abort.AbortSignal) !core.tool_context.ToolDispatchOutcome {
+    var selection = try core.tool_catalog.Selection.init(std.testing.allocator, &runtime.catalog, &.{TOOL_NAME});
     defer selection.deinit();
-    var tool_ctx = cc.tool_context.ToolContext.simple(std.testing.allocator);
+    var tool_ctx = core.tool_context.ToolContext.simple(std.testing.allocator);
     tool_ctx.abort = abort;
     tool_ctx.tool_dispatcher = selection.dispatcher();
     return selection.dispatcher().dispatch(&tool_ctx, TOOL_NAME, "{\"text\":\"hello\"}");
@@ -554,9 +555,9 @@ test "oversized process request fails before child execution" {
     defer allocator.free(entrypoint);
     const runtime = try createRuntime(root);
     defer runtime.destroy() catch unreachable;
-    var selection = try cc.tool_catalog.Selection.init(allocator, &runtime.catalog, &.{TOOL_NAME});
+    var selection = try core.tool_catalog.Selection.init(allocator, &runtime.catalog, &.{TOOL_NAME});
     defer selection.deinit();
-    var tool_ctx = cc.tool_context.ToolContext.simple(allocator);
+    var tool_ctx = core.tool_context.ToolContext.simple(allocator);
     tool_ctx.tool_dispatcher = selection.dispatcher();
     const text = try allocator.alloc(u8, 3000);
     defer allocator.free(text);
@@ -583,9 +584,9 @@ test "handshake input schema required field is enforced before process execution
     defer allocator.free(entrypoint);
     const runtime = try createRuntime(root);
     defer runtime.destroy() catch unreachable;
-    var selection = try cc.tool_catalog.Selection.init(allocator, &runtime.catalog, &.{TOOL_NAME});
+    var selection = try core.tool_catalog.Selection.init(allocator, &runtime.catalog, &.{TOOL_NAME});
     defer selection.deinit();
-    var tool_ctx = cc.tool_context.ToolContext.simple(allocator);
+    var tool_ctx = core.tool_context.ToolContext.simple(allocator);
     tool_ctx.tool_dispatcher = selection.dispatcher();
     try std.testing.expectError(
         error.MissingRequiredField,
@@ -621,10 +622,10 @@ test "handshake identity mismatch prevents snapshot publication" {
     const root = try realRoot(&tmp, &root_buffer);
     const entrypoint = try createPackage(root, .bad_handshake, 30_000);
     defer std.testing.allocator.free(entrypoint);
-    const packages = [_]cc.agent_session.ProcessPlugin{.{ .root = root, .layer = .session }};
+    const packages = [_]core.agent_session.ProcessPlugin{.{ .root = root, .layer = .session }};
     try std.testing.expectError(
         error.InvalidHandshake,
-        cc.agent_session.AgentRuntime.create(std.testing.allocator, .{
+        core.agent_session.AgentRuntime.create(std.testing.allocator, .{
             .builtin_tools = &.{},
             .process_plugins = &packages,
         }),
@@ -641,9 +642,9 @@ test "AbortSignal interrupts a running process plugin" {
     defer std.testing.allocator.free(entrypoint);
     const runtime = try createRuntime(root);
     defer runtime.destroy() catch unreachable;
-    var signal = cc.util_abort.AbortSignal.init();
+    var signal = core.util_abort.AbortSignal.init();
     const Aborter = struct {
-        fn run(target: *cc.util_abort.AbortSignal) void {
+        fn run(target: *core.util_abort.AbortSignal) void {
             psync.sleepMs(50);
             target.abort(.user_interrupt);
         }

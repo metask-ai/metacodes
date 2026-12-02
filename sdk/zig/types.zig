@@ -4,11 +4,11 @@
 /// doc/AGENTCORE_BINARY_ABI.md, Status). No stability promise: layouts and
 /// semantics may change incompatibly between commits. Pin an exact bundle.
 pub const ABI_VERSION_V1: u32 = 1;
-pub const ABI_REVISION: u32 = 29;
+pub const ABI_REVISION: u32 = 30;
 
 comptime {
     if (@sizeOf(usize) != 8)
-        @compileError("AgentCore ABI v1 revision 29 requires a 64-bit pointer ABI");
+        @compileError("AgentCore ABI v1 revision 30 requires a 64-bit pointer ABI");
 }
 
 pub const Status = enum(u32) {
@@ -165,6 +165,74 @@ pub const PERMISSION_AUTO: u32 = 3;
 pub const PERMISSION_DONT_ASK: u32 = 4;
 pub const PERMISSION_FULL_ACCESS: u32 = 5;
 
+pub const PermissionMode = enum(u32) {
+    default = PERMISSION_DEFAULT,
+    accept_edits = PERMISSION_ACCEPT_EDITS,
+    auto = PERMISSION_AUTO,
+    dont_ask = PERMISSION_DONT_ASK,
+    full_access = PERMISSION_FULL_ACCESS,
+
+    const std = @import("std");
+    const Spelling = struct { name: []const u8, mode: PermissionMode };
+    const spellings = [_]Spelling{
+        .{ .name = "default", .mode = .default },
+        .{ .name = "acceptEdits", .mode = .accept_edits },
+        .{ .name = "auto", .mode = .auto },
+        .{ .name = "dontAsk", .mode = .dont_ask },
+        .{ .name = "bypassPermissions", .mode = .full_access },
+        .{ .name = "accept_edits", .mode = .accept_edits },
+        .{ .name = "dont_ask", .mode = .dont_ask },
+        .{ .name = "bypass_permissions", .mode = .full_access },
+        .{ .name = "prompt", .mode = .default },
+        .{ .name = "bypass", .mode = .full_access },
+    };
+
+    pub fn parseName(name: []const u8) ?PermissionMode {
+        var buf: [32]u8 = undefined;
+        if (name.len > buf.len) return null;
+        for (name, 0..) |ch, i| buf[i] = if (ch == '-') '_' else ch;
+        const normalized = buf[0..name.len];
+        for (spellings) |spelling| {
+            if (std.mem.eql(u8, spelling.name, name) or std.mem.eql(u8, spelling.name, normalized)) return spelling.mode;
+        }
+        return null;
+    }
+
+    pub fn canonicalName(mode: PermissionMode) []const u8 {
+        return switch (mode) {
+            .default => "default",
+            .accept_edits => "acceptEdits",
+            .auto => "auto",
+            .dont_ask => "dontAsk",
+            .full_access => "bypassPermissions",
+        };
+    }
+
+    pub fn fromCode(code: u32) ?PermissionMode {
+        return std.enums.fromInt(PermissionMode, code);
+    }
+};
+
+pub const LOG_LEVEL_FROM_ENVIRONMENT: u32 = 0;
+pub const LOG_LEVEL_DEBUG: u32 = 1;
+pub const LOG_LEVEL_INFO: u32 = 2;
+pub const LOG_LEVEL_WARN: u32 = 3;
+pub const LOG_LEVEL_ERROR: u32 = 4;
+pub const LOG_STDERR_ALLOWED: u32 = 0;
+pub const LOG_STDERR_SUPPRESSED: u32 = 1;
+pub const INSTALL_LAYOUT_DEVELOPMENT: u32 = 0;
+pub const INSTALL_LAYOUT_RELEASE: u32 = 1;
+pub const SIGNAL_POLICY_DEFAULT: u32 = 0;
+pub const SIGNAL_POLICY_SIGPIPE_IGNORED: u32 = 1;
+
+pub const PREVIEW_EXECUTE_CODE: u64 = 1 << 0;
+pub const PREVIEW_TEAMWORK: u64 = 1 << 1;
+pub const PREVIEW_COMMENT_GUARD: u64 = 1 << 2;
+pub const PREVIEW_BACKGROUND_WATCHDOG: u64 = 1 << 3;
+pub const PREVIEW_MONITOR_EVENTS: u64 = 1 << 4;
+pub const PREVIEW_ALL: u64 = PREVIEW_EXECUTE_CODE | PREVIEW_TEAMWORK | PREVIEW_COMMENT_GUARD |
+    PREVIEW_BACKGROUND_WATCHDOG | PREVIEW_MONITOR_EVENTS;
+
 pub const SHELL_DISABLED: u32 = 1;
 /// Eager platform probe: macOS Seatbelt / Linux bubblewrap + seccomp.
 /// An unavailable executor refuses Session creation; the ABI layout is unchanged.
@@ -243,6 +311,9 @@ pub const MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1: u64 = 5_000_000;
 /// and the bytes of one declared model name.
 pub const MAX_MODEL_CAPABILITIES_V1: u64 = 256;
 pub const MAX_MODEL_CAPABILITY_MODEL_BYTES_V1: u64 = 256;
+pub const MAX_MODEL_PRICES_V1: u64 = 256;
+pub const MAX_MODEL_PRICE_MODEL_BYTES_V1: u64 = 256;
+pub const MAX_LOG_MODULES_BYTES_V1: u64 = 4096;
 pub const MAX_SKILL_CATALOG_SKILLS_V1: u64 = 1024;
 pub const MAX_SKILL_CATALOG_DESCRIPTOR_BYTES_V1: u64 = 4 * 1024 * 1024;
 pub const MAX_SKILL_FILE_CONTENT_BYTES_V1: u64 = 16 * 1024 * 1024;
@@ -703,9 +774,38 @@ pub const RuntimeConfigV1 = extern struct {
     /// TeamDelete / SendMessage / SpawnTeammate) into the catalog so a team
     /// Session can select them. Teams are opt-in; zero keeps them out.
     enable_teams: u64,
-    /// Revision 29: 0 disables preview features; 1 explicitly opts in.
+    /// Revision 30: a set of PREVIEW_* bits; 0 enables no preview feature.
     preview: u64,
+    /// Revision 30 (#1046): 1 lets a Run whose tool rounds stay silent receive
+    /// the bounded progress-update reminder; 0 (the default) never sends it.
+    progress_updates: u64,
+    settings: ?*const RuntimeSettingsV1,
+};
+
+pub const ModelPriceV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    model: BytesViewV1,
+    input_per_mtok: f64,
+    output_per_mtok: f64,
+    cache_read_per_mtok: f64,
+    cache_write_per_mtok: f64,
     reserved: [2]u64,
+};
+
+pub const RuntimeSettingsV1 = extern struct {
+    struct_size: u32,
+    log_level_code: u32,
+    log_modules: BytesViewV1,
+    log_file: BytesViewV1,
+    state_dir: BytesViewV1,
+    model_prices: ?[*]const ModelPriceV1,
+    model_price_count: u64,
+    log_stderr_code: u32,
+    install_layout_code: u32,
+    signal_policy_code: u32,
+    reserved0: u32,
+    reserved: [4]u64,
 };
 
 /// Explicit executable authority supplied by the embedding Host. `root` is an
@@ -1426,12 +1526,16 @@ pub const TeamPollFnV1 = *const fn (
 /// Releases only library-owned diagnostics, never Host-owned tool or UI
 /// callback buffers.
 pub const BufferReleaseFnV1 = *const fn (?*OwnedBytesV1) callconv(.c) void;
+pub const LockProcessSpawnFnV1 = *const fn () callconv(.c) void;
+pub const UnlockProcessSpawnFnV1 = *const fn () callconv(.c) void;
 
 pub const RuntimeApiV1 = extern struct {
     struct_size: u32,
     reserved0: u32,
     create: ?RuntimeCreateFnV1,
     destroy: ?RuntimeDestroyFnV1,
+    lock_process_spawn: ?LockProcessSpawnFnV1,
+    unlock_process_spawn: ?UnlockProcessSpawnFnV1,
 };
 
 pub const SessionApiV1 = extern struct {
@@ -1555,7 +1659,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(CheckpointExportConfigV1));
     try std.testing.expectEqual(@as(usize, 96), @sizeOf(CheckpointExportResultV1));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(SessionRestoreConfigV1));
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(RuntimeApiV1));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(RuntimeApiV1));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeApiV1, "lock_process_spawn"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(RuntimeApiV1, "unlock_process_spawn"));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(SessionApiV1));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(SessionControlApiV1));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(SkillApiV1));
@@ -1589,7 +1695,26 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 56), @offsetOf(RuntimeConfigV1, "mcp_catalog_limits"));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(RuntimeConfigV1, "enable_teams"));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(RuntimeConfigV1, "preview"));
-    try std.testing.expectEqual(@as(usize, 80), @offsetOf(RuntimeConfigV1, "reserved"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(RuntimeConfigV1, "progress_updates"));
+    try std.testing.expectEqual(@as(usize, 88), @offsetOf(RuntimeConfigV1, "settings"));
+    try std.testing.expectEqual(@as(usize, 120), @sizeOf(RuntimeSettingsV1));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(RuntimeSettingsV1, "log_modules"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeSettingsV1, "log_file"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(RuntimeSettingsV1, "state_dir"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(RuntimeSettingsV1, "model_prices"));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(RuntimeSettingsV1, "model_price_count"));
+    try std.testing.expectEqual(@as(usize, 72), @offsetOf(RuntimeSettingsV1, "log_stderr_code"));
+    try std.testing.expectEqual(@as(usize, 76), @offsetOf(RuntimeSettingsV1, "install_layout_code"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(RuntimeSettingsV1, "signal_policy_code"));
+    try std.testing.expectEqual(@as(usize, 84), @offsetOf(RuntimeSettingsV1, "reserved0"));
+    try std.testing.expectEqual(@as(usize, 88), @offsetOf(RuntimeSettingsV1, "reserved"));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(ModelPriceV1));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(ModelPriceV1, "model"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(ModelPriceV1, "input_per_mtok"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(ModelPriceV1, "output_per_mtok"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(ModelPriceV1, "cache_read_per_mtok"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(ModelPriceV1, "cache_write_per_mtok"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(ModelPriceV1, "reserved"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(ProcessPluginSourceV1, "root"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(RuntimePluginConfigV1, "process_plugins"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimePluginConfigV1, "host_stream_tools"));
@@ -1719,9 +1844,22 @@ test "typed provider kind validates every public code" {
     );
 }
 
-test "Revision 29 keeps MCP wire codes stable" {
+test "permission mode names parse to their codes" {
     const std = @import("std");
-    try std.testing.expectEqual(@as(u32, 29), ABI_REVISION);
+    try std.testing.expectEqual(PermissionMode.default, PermissionMode.parseName("default").?);
+    try std.testing.expectEqual(PermissionMode.accept_edits, PermissionMode.parseName("accept-edits").?);
+    try std.testing.expectEqual(PermissionMode.full_access, PermissionMode.parseName("bypass").?);
+    try std.testing.expectEqual(PermissionMode.default, PermissionMode.parseName("prompt").?);
+    try std.testing.expect(PermissionMode.parseName("plan") == null);
+    try std.testing.expect(PermissionMode.parseName("") == null);
+    try std.testing.expectEqualStrings("bypassPermissions", PermissionMode.full_access.canonicalName());
+    try std.testing.expectEqual(@as(u32, PERMISSION_DONT_ASK), @intFromEnum(PermissionMode.fromCode(4).?));
+    try std.testing.expect(PermissionMode.fromCode(0) == null);
+}
+
+test "Revision 30 keeps MCP wire codes stable" {
+    const std = @import("std");
+    try std.testing.expectEqual(@as(u32, 30), ABI_REVISION);
     try std.testing.expectEqual(@as(u32, 1), MCP_NEGOTIATION_AUTO);
     try std.testing.expectEqual(@as(u32, 2), MCP_NEGOTIATION_MODERN_ONLY);
     try std.testing.expectEqual(@as(u32, 3), MCP_NEGOTIATION_LEGACY_ONLY);

@@ -13,13 +13,14 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
 const ppaths = @import("platform").paths;
 const net = @import("platform").net;
 
-const oauth_login = cc.api_oauth_login;
-const provider_login = cc.api_provider_login;
-const provider_oauth = cc.provider_oauth;
+const oauth_login = core.api_oauth_login;
+const provider_login = core.api_provider_login;
+const provider_oauth = core.provider_oauth;
 
 /// Collects what the flow tells the user. Load-bearing, not decoration: the
 /// bound callback port is only discoverable from the URL the user is asked to
@@ -47,7 +48,7 @@ const Instructions = struct {
         var spins: usize = 0;
         while (spins < 500) : (spins += 1) {
             if (self.ready.load(.acquire)) return true;
-            cc.util_time.sleepMs(10); // portable: POSIX nanosleep / Windows Sleep
+            core.util_time.sleepMs(10); // portable: POSIX nanosleep / Windows Sleep
         }
         return false;
     }
@@ -204,7 +205,7 @@ test "L2 provider login: a loopback PKCE grant becomes a durable per-provider lo
     ppaths.setEnv("METACODES_OAUTH_DIR", oauth_dir.ptr);
     defer ppaths.unsetEnv("METACODES_OAUTH_DIR");
 
-    const provider_id = cc.provider_ids.Slug.lit("openai");
+    const provider_id = core.provider_ids.Slug.lit("openai");
     {
         var session = try provider_oauth.Session.initHome(a, "", provider_id);
         defer session.deinit();
@@ -240,10 +241,10 @@ test "L2 provider login: the address a browser on another computer ended on, pas
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
 
-    var box: cc.core_auth.PasteBox = .{};
+    var box: core.core_auth.PasteBox = .{};
     var source = box.source();
-    source.prompt = cc.core_auth.PASTE_PROMPT;
-    var abort = cc.util_abort.AbortSignal.init();
+    source.prompt = core.core_auth.PASTE_PROMPT;
+    var abort = core.util_abort.AbortSignal.init();
     var run = LoopbackRun{
         .allocator = a,
         .io = io_runtime.io(),
@@ -277,15 +278,15 @@ test "L2 provider login: the address a browser on another computer ended on, pas
     defer a.free(stale);
     box.submit(stale);
     var spins: usize = 0;
-    while (box.refusal() == null and spins < 300) : (spins += 1) cc.util_time.sleepMs(10);
-    try std.testing.expectEqual(@as(?cc.core_auth.PasteRefusal, .other_sign_in), box.refusal());
+    while (box.refusal() == null and spins < 300) : (spins += 1) core.util_time.sleepMs(10);
+    try std.testing.expectEqual(@as(?core.core_auth.PasteRefusal, .other_sign_in), box.refusal());
     try std.testing.expect(token_server.requestCount() == 0);
 
     const address = try std.fmt.allocPrint(a, "http://localhost:{d}/auth/callback?code=pasted-code-7&state={s}", .{ port, state });
     defer a.free(address);
     box.submit(address);
     spins = 0;
-    while (!run.done.load(.acquire) and spins < 500) : (spins += 1) cc.util_time.sleepMs(10);
+    while (!run.done.load(.acquire) and spins < 500) : (spins += 1) core.util_time.sleepMs(10);
     if (!run.done.load(.acquire)) return error.FlowDidNotEnd;
     thread.join();
     joined = true;
@@ -399,7 +400,7 @@ test "L2 provider login: the recorded client is the one the refresh grant presen
     ppaths.setEnv("METACODES_OAUTH_DIR", oauth_dir.ptr);
     defer ppaths.unsetEnv("METACODES_OAUTH_DIR");
 
-    const provider_id = cc.provider_ids.Slug.lit("openai");
+    const provider_id = core.provider_ids.Slug.lit("openai");
     {
         var session = try provider_oauth.Session.initHome(a, "", provider_id);
         defer session.deinit();
@@ -429,7 +430,7 @@ test "L2 provider login: the recorded client is the one the refresh grant presen
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var exchange = cc.api_oauth_exchange.HttpExchange{
+    var exchange = core.api_oauth_exchange.HttpExchange{
         .allocator = a,
         .io = io_runtime.io(),
         .endpoint = .{
@@ -469,7 +470,7 @@ test "L2 provider login: an imported token response records the installation's c
     ppaths.setEnv("METACODES_OAUTH_DIR", oauth_dir.ptr);
     defer ppaths.unsetEnv("METACODES_OAUTH_DIR");
 
-    const openai = &cc.provider_registry.openai.PROFILE;
+    const openai = &core.provider_registry.openai.PROFILE;
     try std.testing.expect(openai.oauth_client_id == null);
     const token_json =
         \\{"access_token":"configured-access","refresh_token":"configured-refresh","token_type":"Bearer","expires_in":3600}
@@ -511,7 +512,7 @@ test "L2 provider login: an imported token response records the explicit client"
     ppaths.setEnv("METACODES_OAUTH_DIR", oauth_dir.ptr);
     defer ppaths.unsetEnv("METACODES_OAUTH_DIR");
 
-    const openai = &cc.provider_registry.openai.PROFILE;
+    const openai = &core.provider_registry.openai.PROFILE;
     try std.testing.expect(openai.oauth_client_id == null);
     const token_json =
         \\{"access_token":"imported-access","refresh_token":"imported-refresh","token_type":"Bearer","expires_in":3600}
@@ -544,8 +545,8 @@ test "L2 provider login: a provider that accepts no OAuth kind is refused before
     ppaths.setEnv("METACODES_OAUTH_DIR", oauth_dir.ptr);
     defer ppaths.unsetEnv("METACODES_OAUTH_DIR");
 
-    const Slug = cc.provider_ids.Slug;
-    const key_only = cc.provider_profile.ProviderProfile{
+    const Slug = core.provider_ids.Slug;
+    const key_only = core.provider_profile.ProviderProfile{
         .id = Slug.lit("keyonly"),
         .implementation_id = Slug.lit("keyonly"),
         .display_name = "Key only",
@@ -571,7 +572,7 @@ test "L2 provider login: a configured provider declares its own OAuth endpoints"
     // interactive flow exists but is unreachable for exactly the providers
     // that need it most.
     const a = std.testing.allocator;
-    var definitions = try cc.provider_custom.parse(a,
+    var definitions = try core.provider_custom.parse(a,
         \\{"custom_providers":{"relay":{
         \\  "models":[{"request_model_id":"m","display_name":"M"}],
         \\  "channels":[{"id":"default","base_url":"https://relay.invalid/v1","protocol":"openai_chat"}],
@@ -592,7 +593,7 @@ test "L2 provider login: a configured provider declares its own OAuth endpoints"
     // An `oauth` block on a provider that accepts no OAuth credential kind
     // describes a login the runtime would never consult; it is rejected where
     // the definition is, not after a successful-looking login.
-    try std.testing.expectError(error.OAuthWithoutOAuthCredentialKind, cc.provider_custom.parse(a,
+    try std.testing.expectError(error.OAuthWithoutOAuthCredentialKind, core.provider_custom.parse(a,
         \\{"custom_providers":{"relay":{
         \\  "models":[{"request_model_id":"m","display_name":"M"}],
         \\  "channels":[{"id":"default","base_url":"https://relay.invalid/v1","protocol":"openai_chat"}],
@@ -602,7 +603,7 @@ test "L2 provider login: a configured provider declares its own OAuth endpoints"
 
     // An authorization endpoint with nowhere to exchange the code is a
     // definition that could only fail at login time.
-    try std.testing.expectError(error.InvalidDocument, cc.provider_custom.parse(a,
+    try std.testing.expectError(error.InvalidDocument, core.provider_custom.parse(a,
         \\{"custom_providers":{"relay":{
         \\  "models":[{"request_model_id":"m","display_name":"M"}],
         \\  "channels":[{"id":"default","base_url":"https://relay.invalid/v1","protocol":"openai_chat"}],
@@ -614,7 +615,7 @@ test "L2 provider login: a configured provider declares its own OAuth endpoints"
 const InteractiveRun = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    host: *cc.provider_host.Host,
+    host: *core.provider_host.Host,
     notify: oauth_login.Notify,
     result: ?(anyerror!provider_login.Outcome) = null,
 
@@ -630,7 +631,7 @@ const InteractiveRun = struct {
 };
 
 fn expectNoLogin(allocator: std.mem.Allocator, comptime id: []const u8) !void {
-    var session = try provider_oauth.Session.initHome(allocator, "", cc.provider_ids.Slug.lit(id));
+    var session = try provider_oauth.Session.initHome(allocator, "", core.provider_ids.Slug.lit(id));
     defer session.deinit();
     try std.testing.expect(!(try session.load()));
 }
@@ -662,7 +663,7 @@ test "loginInteractive persists the login and reports through the notify sink" {
         \\}}}}}}
     , .{token_server.port});
     defer a.free(definition);
-    const host = try cc.provider_host.Host.create(a);
+    const host = try core.provider_host.Host.create(a);
     defer host.destroy();
     try host.adoptCustomProviders(definition);
 
@@ -689,7 +690,7 @@ test "loginInteractive persists the login and reports through the notify sink" {
     const exchanged = token_server.lastRequest() orelse return error.NoTokenRequestCaptured;
     try std.testing.expect(std.mem.indexOf(u8, exchanged.body(), "client_id=explicit-client") != null);
     // The durable import both login paths end in.
-    var reloaded = try provider_oauth.Session.initHome(a, "", cc.provider_ids.Slug.lit("relay"));
+    var reloaded = try provider_oauth.Session.initHome(a, "", core.provider_ids.Slug.lit("relay"));
     defer reloaded.deinit();
     try std.testing.expect(try reloaded.load());
     try std.testing.expectEqualStrings("relay-access", reloaded.tokens.?.access_token);
@@ -709,7 +710,7 @@ test "loginInteractive fails closed with typed errors and persists nothing" {
     ppaths.setEnv("METACODES_OAUTH_DIR", oauth_dir.ptr);
     defer ppaths.unsetEnv("METACODES_OAUTH_DIR");
 
-    const host = try cc.provider_host.Host.create(a);
+    const host = try core.provider_host.Host.create(a);
     defer host.destroy();
     try host.adoptCustomProviders(
         \\{"custom_providers":{"relay":{
@@ -738,8 +739,8 @@ test "loginInteractive fails closed with typed errors and persists nothing" {
     try std.testing.expectError(error.ClientIdMissing, provider_login.loginInteractive(a, io, host, "openai", no_browser, quiet.notify()));
     // A profile with a token endpoint but no OAuth credential kind is refused
     // by the same shared decision the `--oauth-token-json` path uses.
-    const Slug = cc.provider_ids.Slug;
-    const key_only = cc.provider_profile.ProviderProfile{
+    const Slug = core.provider_ids.Slug;
+    const key_only = core.provider_profile.ProviderProfile{
         .id = Slug.lit("keyonly2"),
         .implementation_id = Slug.lit("keyonly2"),
         .display_name = "Key only",
@@ -759,21 +760,21 @@ test "loginInteractive fails closed with typed errors and persists nothing" {
 
 /// `/login` runs the login through `LoginWorker` (#67); spin until the
 /// worker's transcript satisfies `predicate` or the bound runs out.
-fn awaitWorker(worker: *cc.api_login_worker.LoginWorker, comptime predicate: fn (*cc.api_login_worker.LoginWorker) bool) bool {
+fn awaitWorker(worker: *core.api_login_worker.LoginWorker, comptime predicate: fn (*core.api_login_worker.LoginWorker) bool) bool {
     var spins: usize = 0;
     while (spins < 1_000) : (spins += 1) {
         if (predicate(worker)) return true;
-        cc.util_time.sleepMs(10);
+        core.util_time.sleepMs(10);
     }
     return false;
 }
 
-fn workerNamesState(worker: *cc.api_login_worker.LoginWorker) bool {
-    var buffer: [cc.api_login_worker.TRANSCRIPT_CAPACITY]u8 = undefined;
+fn workerNamesState(worker: *core.api_login_worker.LoginWorker) bool {
+    var buffer: [core.api_login_worker.TRANSCRIPT_CAPACITY]u8 = undefined;
     return std.mem.indexOf(u8, worker.copyTranscript(&buffer), "&state=") != null;
 }
 
-fn workerSettled(worker: *cc.api_login_worker.LoginWorker) bool {
+fn workerSettled(worker: *core.api_login_worker.LoginWorker) bool {
     return worker.isSettled();
 }
 
@@ -796,8 +797,8 @@ test "L2 login worker: a loopback grant lands as a durable login, and a cancelle
     ppaths.setEnv("METACODES_OAUTH_DIR", oauth_dir.ptr);
     defer ppaths.unsetEnv("METACODES_OAUTH_DIR");
 
-    const Slug = cc.provider_ids.Slug;
-    const profile = cc.provider_profile.ProviderProfile{
+    const Slug = core.provider_ids.Slug;
+    const profile = core.provider_profile.ProviderProfile{
         .id = Slug.lit("picker-oauth"),
         .implementation_id = Slug.lit("picker-oauth"),
         .display_name = "Picker OAuth",
@@ -812,14 +813,14 @@ test "L2 login worker: a loopback grant lands as a durable login, and a cancelle
     // What `/login <provider>` does: prepare (typed refusals happen here),
     // then run on the worker. No browser; kernel-chosen port.
     const prepared = try provider_login.prepareProfile(&profile, .{ .open_browser = false, .port = 0, .client_id = "picker-client", .state_root = "" });
-    var worker = cc.api_login_worker.LoginWorker.init(a, io_runtime.io(), prepared);
+    var worker = core.api_login_worker.LoginWorker.init(a, io_runtime.io(), prepared);
     try worker.start();
     defer worker.join();
 
     // The transcript `/login` draws is what the user acts on; the test acts
     // as the browser that follows it.
     if (!awaitWorker(&worker, workerNamesState)) return error.WorkerNeverPublishedInstructions;
-    var transcript: [cc.api_login_worker.TRANSCRIPT_CAPACITY]u8 = undefined;
+    var transcript: [core.api_login_worker.TRANSCRIPT_CAPACITY]u8 = undefined;
     const text = worker.copyTranscript(&transcript);
     const port = try callbackPortIn(text);
     const state = try stateValueIn(text);
@@ -828,7 +829,7 @@ test "L2 login worker: a loopback grant lands as a durable login, and a cancelle
     try deliverCallback(port, query);
 
     if (!awaitWorker(&worker, workerSettled)) return error.WorkerNeverSettled;
-    try std.testing.expectEqual(cc.api_login_worker.State.succeeded, worker.currentState());
+    try std.testing.expectEqual(core.api_login_worker.State.succeeded, worker.currentState());
     try std.testing.expect(token_server.requestCount() == 1);
 
     // The whole point: the login is durable and carries the client, so the
@@ -840,7 +841,7 @@ test "L2 login worker: a loopback grant lands as a durable login, and a cancelle
     try std.testing.expectEqualStrings("picker-client", reloaded.client_id.?);
 
     // Esc: the worker is cancelled through the signal and nothing is stored.
-    const cancelled_profile = cc.provider_profile.ProviderProfile{
+    const cancelled_profile = core.provider_profile.ProviderProfile{
         .id = Slug.lit("picker-oauth-esc"),
         .implementation_id = Slug.lit("picker-oauth-esc"),
         .display_name = "Picker OAuth (cancelled)",
@@ -850,13 +851,13 @@ test "L2 login worker: a loopback grant lands as a durable login, and a cancelle
         .oauth_authorize_url = "http://127.0.0.1:1/authorize",
     };
     const cancelled_prepared = try provider_login.prepareProfile(&cancelled_profile, .{ .open_browser = false, .port = 0, .client_id = "picker-client", .state_root = "" });
-    var cancelled = cc.api_login_worker.LoginWorker.init(a, io_runtime.io(), cancelled_prepared);
+    var cancelled = core.api_login_worker.LoginWorker.init(a, io_runtime.io(), cancelled_prepared);
     try cancelled.start();
     defer cancelled.join();
     if (!awaitWorker(&cancelled, workerNamesState)) return error.WorkerNeverPublishedInstructions;
     cancelled.cancel();
     if (!awaitWorker(&cancelled, workerSettled)) return error.WorkerNeverSettled;
-    try std.testing.expectEqual(cc.api_login_worker.State.cancelled, cancelled.currentState());
+    try std.testing.expectEqual(core.api_login_worker.State.cancelled, cancelled.currentState());
     try std.testing.expect(token_server.requestCount() == 1);
     var absent = try provider_oauth.Session.initHome(a, "", cancelled_profile.id);
     defer absent.deinit();
@@ -869,7 +870,7 @@ test "L2 login worker: a loopback grant lands as a durable login, and a cancelle
     defer garbage_server.stop();
     const garbage_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/oauth/token", .{garbage_server.port});
     defer a.free(garbage_url);
-    const failing_profile = cc.provider_profile.ProviderProfile{
+    const failing_profile = core.provider_profile.ProviderProfile{
         .id = Slug.lit("picker-oauth-bad"),
         .implementation_id = Slug.lit("picker-oauth-bad"),
         .display_name = "Picker OAuth (bad token endpoint)",
@@ -879,7 +880,7 @@ test "L2 login worker: a loopback grant lands as a durable login, and a cancelle
         .oauth_authorize_url = "http://127.0.0.1:1/authorize",
     };
     const failing_prepared = try provider_login.prepareProfile(&failing_profile, .{ .open_browser = false, .port = 0, .client_id = "picker-client", .state_root = "" });
-    var failing = cc.api_login_worker.LoginWorker.init(a, io_runtime.io(), failing_prepared);
+    var failing = core.api_login_worker.LoginWorker.init(a, io_runtime.io(), failing_prepared);
     try failing.start();
     defer failing.join();
     if (!awaitWorker(&failing, workerNamesState)) return error.WorkerNeverPublishedInstructions;
@@ -888,7 +889,7 @@ test "L2 login worker: a loopback grant lands as a durable login, and a cancelle
     defer a.free(failing_query);
     try deliverCallback(try callbackPortIn(failing_text), failing_query);
     if (!awaitWorker(&failing, workerSettled)) return error.WorkerNeverSettled;
-    try std.testing.expectEqual(cc.api_login_worker.State.failed, failing.currentState());
+    try std.testing.expectEqual(core.api_login_worker.State.failed, failing.currentState());
     try std.testing.expectEqualStrings("InvalidTokenResponse", failing.failureName());
     var not_stored = try provider_oauth.Session.initHome(a, "", failing_profile.id);
     defer not_stored.deinit();

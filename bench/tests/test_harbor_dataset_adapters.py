@@ -31,7 +31,7 @@ from unittest import mock
 
 from bench.harbor.adapters import _common as c
 from bench.harbor.adapters import alfworld, humaneval, livemath, mbpp, mbpp_sanitized, searchqa
-from scripts.eval.tests.posix_only import POSIX
+from bench.tests.posix_only import POSIX
 
 ROOT = Path(__file__).resolve().parents[2]
 ADAPTER_DIR = ROOT / "bench" / "harbor" / "adapters"

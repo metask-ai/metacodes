@@ -13,7 +13,7 @@
 
 const std = @import("std");
 const pfs = @import("metacodes-internal").platform.fs;
-const app_mod = @import("../app.zig");
+const app_mod = @import("app.zig");
 const agent_loop = @import("metacodes-internal").core.agent_loop;
 const delivery_cadence_mod = @import("metacodes-internal").core.delivery_cadence;
 const check_gate_mod = @import("metacodes-internal").core.check_gate;

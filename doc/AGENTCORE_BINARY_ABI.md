@@ -9,7 +9,7 @@ ABI v1 is an experimental in-process embedding contract for synchronous,
 stateful AgentSession execution. It does not expose or define a host product
 model.
 
-**Status: experimental.** Revision 29 is one exact hard-cut Agent Runtime wire
+**Status: experimental.** Revision 30 is one exact hard-cut Agent Runtime wire
 shape. It keeps the existing checkpoint/restore, durable budget, MCP
 Runtime/Session seams, Workspace Skill source/identity/policy binding,
 hash-pinned process-tool packages, Host/MCP byte-zero Tool Result streaming,
@@ -59,7 +59,11 @@ beyond the one re-issue every request has of its own (#461);
 each such re-issue is announced by the existing `discarded` segment
 disposition, the new `thinking_discarded` observation event and the existing
 `retry_notice`. No table, struct, or descriptor changes size, and the root
-stays 80 bytes. Revision 29 adds the explicit preview opt-in described below. Revision 16 stays
+stays 80 bytes. Revision 29 added the explicit preview opt-in. Revision 30
+adds the progress-update opt-in (#1046), turns the preview opt-in into one bit
+per preview feature and adds the process-wide Runtime settings (see "Runtime
+settings") and the child-process serial lock (see "Child-process serial
+lock"), which grows the Runtime table from 24 to 40 bytes. Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
 stays removed. This is not a general v1 stability promise.
@@ -69,7 +73,7 @@ and treat a different revision as incompatible. Layouts, numeric values,
 function-table order, and semantics may change only through another explicit
 revision cut while v1 remains experimental.
 
-The current experimental bundle is **ABI v1 revision 29**. Revision 29 is a
+The current experimental bundle is **ABI v1 revision 30**. Revision 30 is a
 hard-cut replacement for every earlier revision. The root is no longer a
 capability-tagged flat table. It is an 80-byte exact layout containing the
 stable 16-byte discovery prefix, `buffer_release`, and seven non-null typed
@@ -77,24 +81,41 @@ table pointers. Every table is mandatory at discovery; consumers simply avoid
 calling domains they do not use. There is no `query_interface`, string ID,
 optional-capability negotiation, or compatibility shim:
 
-- `metask_agentcore_api_v1` is 80 bytes and requires `abi_revision == 29`;
+- `metask_agentcore_api_v1` is 80 bytes and requires `abi_revision == 30`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, and Team tables are
-  respectively 24, 56, 88, 32, 40, 40, and 24 bytes;
-- the root plus child tables expose 32 functions: root `buffer_release` and
-  31 domain slots;
+  respectively 40, 56, 88, 32, 40, 40, and 24 bytes;
+- the root plus child tables expose 34 functions: root `buffer_release` and
+  33 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   and `MAX_STREAM_RETRY_BUDGET_V1` (8) one Run's stream retry budget;
 - `RuntimeConfigV1`, `SessionHostConfigV1`, `SessionCreateConfigV1`,
   `SessionRestoreConfigV1`, `RunInputV1`, and `RunResultV1` are respectively
   96, 168, 64, 64, 104, and 72 bytes on the required 64-bit ABI;
   `RuntimeConfigV1` replaces one reserved word with `enable_teams` (offset 64),
-  the flag that admits the team tools. Revision 29 consumes the next reserved
-  word for `preview` (offset 72), leaving two reserved words at offset 80.
-  `preview` accepts only 0 or 1; other values are `INVALID_ARGUMENT`.
-  `preview = 0` excludes preview built-ins; explicit selection is rejected.
-  `preview = 1` admits `ExecuteCode` to the catalog, subject to Session tool
-  selection and ordinary kernel admission. The setting propagates to children.
-  It is runtime configuration, never a model-controlled wire field.
+  the flag that admits the team tools. Revision 29 consumed the next reserved
+  word for `preview` (offset 72). Revision 30 consumes the last two: one for
+  `progress_updates` (offset 80) and one for the nullable `settings` pointer
+  (offset 88), leaving no reserved word.
+  `progress_updates` accepts only 0 or 1; other values are `INVALID_ARGUMENT`.
+  `progress_updates = 1` turns on, for every Session of the Runtime, the
+  progress-update reminder the streaming CLI sends (#114): when a Run's tool
+  rounds stay silent for at least three rounds in a row and ten seconds, the
+  next request carries a user-role `[progress update]` reminder asking the
+  model for a short progress note before it goes on; a Run receives at most
+  two. The note reaches the Host as ordinary `commentary`. `progress_updates =
+  0` (the default) never sends it. Set it only when the Host shows a Run's
+  commentary to a person: the reminder costs tokens and changes the requests.
+  `preview` is a set of `PREVIEW_*` bits, one per preview feature in the
+  order of `PreviewFeature` (`EXECUTE_CODE` 1, `TEAMWORK` 2, `COMMENT_GUARD`
+  4, `BACKGROUND_WATCHDOG` 8, `MONITOR_EVENTS` 16; `PREVIEW_ALL` is 31); a bit
+  outside `PREVIEW_ALL` is `INVALID_ARGUMENT`. Each bit enables its feature
+  alone: without `EXECUTE_CODE`, `ExecuteCode` stays out of the catalog and
+  selecting it explicitly is rejected; with it, `ExecuteCode` is admitted,
+  subject to Session tool selection and ordinary kernel admission. The set
+  propagates to children. It is runtime configuration, never a
+  model-controlled wire field.
+- `RuntimeSettingsV1` and `ModelPriceV1` are respectively 120 and 72 bytes
+  (see "Runtime settings");
   `RunInputPartV1` is 72 bytes, and `RunInputV1` replaces two former reserved
   words with the `parts` pointer (offset 72) and `part_count` (offset 80) of
   the multimodal input kind; `RunResultV1` replaces its first reserved word
@@ -138,11 +159,11 @@ optional-capability negotiation, or compatibility shim:
   nullable `team` pointer (offset 160); `ModelCapabilityV1` is 40 bytes;
 - `GoalSetV1` and `GoalUpdateV1` are respectively 56 and 64 bytes;
 - `TeamConfigV1` is 88 bytes; `TeamApiV1` is 24 bytes;
-- `manifest.json` keeps schema version 1 and records revision 29 and root size
+- `manifest.json` keeps schema version 1 and records revision 30 and root size
   80. Child-table validation belongs to ABI discovery and is not duplicated in
   bundle metadata.
 
-Revision 29 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
+Revision 30 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
 table layout. Consumers update the header, SDK, manifest, and library
 atomically, validate the stable
 `struct_size`/`abi_version` prefix before reading later fields, then validate
@@ -151,16 +172,16 @@ per-Run callback validates and copies any retained `RunContext`
 fields during the callback, and Host registries bind/compare `session_id`
 atomically under their per-Session lock.
 
-Revision 29 deliberately exposes explicit process-package sources, their
+Revision 30 deliberately exposes explicit process-package sources, their
 namespaced `host_tool` contributions, and explicit Host stream-tool
 descriptors. It does not expose the generic
 data/static plugin grouping model or `metacodes.plugin-inventory/v1`; those
 remain available through the source-level Zig Runtime plus CLI/Web JSON Host
 interfaces. Projecting generic inventory into this binary table requires a
-later explicit ABI revision. A revision-29 consumer must not infer plugin
+later explicit ABI revision. A revision-30 consumer must not infer plugin
 identity from tool or Skill names, and every reserved field remains zero.
 
-### Revision 29 table topology
+### Revision 30 table topology
 
 The root layout is exact on the required 64-bit pointer ABI:
 
@@ -168,10 +189,10 @@ The root layout is exact on the required 64-bit pointer ABI:
 |---:|---|---|
 | 0 | `struct_size` | exactly 80 |
 | 4 | `abi_version` | exactly 1 |
-| 8 | `abi_revision` | exactly 29 |
+| 8 | `abi_revision` | exactly 30 |
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
-| 24 | `runtime` | non-null 24-byte table |
+| 24 | `runtime` | non-null 40-byte table |
 | 32 | `session` | non-null 56-byte table |
 | 40 | `session_control` | non-null 88-byte table |
 | 48 | `skill` | non-null 32-byte table |
@@ -184,7 +205,7 @@ these mandatory slots in this order:
 
 | Table | Ordered function slots |
 |---|---|
-| Runtime | `create`, `destroy` |
+| Runtime | `create`, `destroy`, `lock_process_spawn`, `unlock_process_spawn` |
 | Session | `create`, `destroy`, `run_input`, `abort`, `submit_input`, `update_credential` |
 | Session Control | `restore`, `describe`, `set_model`, `update_permission_rules`, `compact`, `abort_compact`, `export_checkpoint`, `set_prompt_profile`, `update_permission_mode`, `rewind_to_user_message` |
 | Skill | `resolve_catalog`, `release_catalog`, `bind_policy` |
@@ -200,17 +221,21 @@ or any null slot reject the entire discovery. The 280-byte Revision 13 root and
 the 64-byte Revision 14 through 22 roots and the 72-byte Revision 23 root
 therefore fail at root size without an out-of-bounds read. The 80-byte
 Revision 24 through 28 roots and a reference layout of the same size fail at
-the revision check, since none carries 29; a Revision 24 Session table is also
-8 bytes short of the 56 of Revisions 25 through 29, as a Revision 19 Session
+the revision check, since none carries 30; a Revision 24 Session table is also
+8 bytes short of the 56 of Revisions 25 through 30, as a Revision 19 Session
 table was of the 48 of Revisions 20 through 24, and a Revision 26 Session
-Control table is 8 bytes short of the 88 of Revisions 27 through 29, which ends
+Control table is 8 bytes short of the 88 of Revisions 27 through 30, which ends
 with the `rewind_to_user_message` slot. A Revision 25 root has Revision 26's
 table and struct sizes and is told apart only by its revision; a Revision 25
 library would reject the Revision 26 source priorities as nonzero reserved
 words. Likewise a Revision 27 root has Revision 28's sizes, and a Revision 27
 library would reject a nonzero `RunOptionsV1.stream_retry_budget` as a
 nonzero reserved word. A Revision 28 library likewise rejects a nonzero
-`RuntimeConfigV1.preview`; equal sizes never waive the exact revision check.
+`RuntimeConfigV1.preview`, and a Revision 29 library a nonzero
+`RuntimeConfigV1.settings` or any `preview` other than 0 or 1; a Revision 29
+Runtime table is 16 bytes short of Revision 30's 40, which ends with
+`lock_process_spawn` and `unlock_process_spawn`. Equal sizes never waive the
+exact revision check.
 
 A future stability freeze first requires closure of the open items tracked in
 `doc/AGENTCORE_V1_EXPERIMENTAL_LEDGER.md` (every group A item closed; every
@@ -383,7 +408,7 @@ Cross-build success is not a support claim. In particular, the empty macOS
 framework list remains provisional until the corresponding native gates pass.
 This validation status is not an ABI restriction.
 
-Revision 29 hard-cuts the current schema-1 manifest contract in place. The
+Revision 30 hard-cuts the current schema-1 manifest contract in place. The
 manifest records the exact ABI version, revision, and root size, while runtime
 discovery validates all seven mandatory child tables. There is no manifest
 migration, dual parser, capability negotiation, or duplicated child-table
@@ -417,7 +442,7 @@ both copies.
 
 `decodeSkillCatalog` returns an owned `ParsedSkillCatalog` for
 `metask.skill-catalog/v1`. Revision 15 hard-cut the current experimental shape
-of that schema, and Revision 29 keeps it: every earlier unreleased experimental
+of that schema, and Revision 30 keeps it: every earlier unreleased experimental
 shape bearing the same token is void, and consumers must interpret the
 descriptor only with the exact bundle they pin. The decoder validates the
 schema, the 1024-Skill limit, identity forms, duplicate concrete `skill_id` or
@@ -505,7 +530,7 @@ ordering and may invoke their callbacks concurrently. The stream has no common
 event sequence number, cursor, replay, or exactly-once contract; only
 `run_state.transition_seq` orders RunState snapshots.
 
-`on_event` is mandatory in Revision 29. `run_state` is emitted for admitted-run
+`on_event` is mandatory in Revision 30. `run_state` is emitted for admitted-run
 start, phase/tool-set/turn/tool-call changes, and terminal closure; it is not a
 mirror of text or usage deltas. Its `transition_seq` starts at 1 for each Run
 and advances only for emitted RunState snapshots. While the observation
@@ -630,9 +655,64 @@ Run state and an optional retained catalog snapshot. Session callback
 descriptors are copied at creation; the Host retains
 their `ctx` and keeps it valid until Session destruction succeeds.
 
+### Runtime settings
+
+Revision 30's `RuntimeConfigV1.settings` hands the library the process
+settings a Host resolves at startup: where the library logs, its state root,
+the model price table, the install layout and the SIGPIPE policy. The library
+keeps these in its own copy of `packages/base` and `context_caps`, which a
+Host that links the library has no other way to reach. Null leaves them as
+the library resolves them from the environment.
+
+They are process-wide, not per Runtime. The first `runtime->create` that
+passes settings validates every field, then applies them before anything else
+in that create, so before the library creates any I/O or writes any log line;
+they stay applied if that create then fails for another reason. A later create
+may pass equal settings, and different ones are `INVALID_ARGUMENT` that change
+nothing. A create that fails on its settings applies none of them.
+
+`RuntimeSettingsV1` (120 bytes):
+
+| Offset | Field | Contract |
+|---:|---|---|
+| 0 | `struct_size` | exactly 120 |
+| 4 | `log_level_code` | `LOG_LEVEL_FROM_ENVIRONMENT` (0) keeps `METACODES_LOG`; `DEBUG` 1, `INFO` 2, `WARN` 3, `ERROR` 4 set the default level |
+| 8 | `log_modules` | empty, or comma-separated `module:level` entries (`debug`, `info`, `warn`, `error`) that override the default level per module; requires a nonzero `log_level_code`; at most `MAX_LOG_MODULES_BYTES_V1` (4096) bytes |
+| 24 | `log_file` | empty keeps `METACODES_LOG_FILE`; otherwise an absolute path opened for appending (created 0644); a file the library cannot open is `INVALID_ARGUMENT` |
+| 40 | `state_dir` | empty resolves the state root from the environment; otherwise the absolute state root, which also holds the learned context caps. A state root the process already resolved differently is `INVALID_ARGUMENT` |
+| 56 | `model_prices` | nullable array of `ModelPriceV1`, borrowed for the call and copied |
+| 64 | `model_price_count` | at most `MAX_MODEL_PRICES_V1` (256); zero installs no configured price |
+| 72 | `log_stderr_code` | `LOG_STDERR_ALLOWED` (0) or `LOG_STDERR_SUPPRESSED` (1), which keeps the library's log off stderr while a Host draws on the terminal |
+| 76 | `install_layout_code` | `INSTALL_LAYOUT_DEVELOPMENT` (0) or `INSTALL_LAYOUT_RELEASE` (1), which looks for bundled executables (ripgrep) beside the executable before `PATH`; a layout the process already resolved differently is `INVALID_ARGUMENT` |
+| 80 | `signal_policy_code` | `SIGNAL_POLICY_DEFAULT` (0) or `SIGNAL_POLICY_SIGPIPE_IGNORED` (1): the Host declares SIGPIPE ignored for the process, and every `std.Io.Threaded` the library creates keeps it ignored instead of installing std's handler, and destroying a Runtime leaves it ignored. It must come with the first create: once the library has created I/O without it, the declaration is `INVALID_ARGUMENT`. It cannot be withdrawn |
+| 84 | `reserved0` | zero |
+| 88 | `reserved[4]` | zero |
+
+`ModelPriceV1` (72 bytes) is `{struct_size, reserved0, model, input_per_mtok,
+output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, reserved[2]}`
+with the prices as IEEE doubles in USD per million tokens at offsets 24, 32,
+40 and 48. `model` is non-empty UTF-8 of at most
+`MAX_MODEL_PRICE_MODEL_BYTES_V1` (256) bytes, matched case-insensitively and
+also against a model named with a leading `provider/` segment, as
+`config.json`'s `model_prices` is. Every price is finite and non-negative.
+
+After applying settings the library writes one `info` line for module
+`agentcore`, `runtime settings applied`, so a Host can see its log
+configuration take effect. The settings carry no telemetry switch: the
+library does not link the telemetry exporter.
+
+`SessionHostConfigV1.permission_mode_code` is the Session's default
+permission mode. The header lists each code's canonical name (`default`,
+`acceptEdits`, `auto`, `dontAsk`, `bypassPermissions`) and the spellings a
+Host accepts from people: snake_case, hyphens for the underscores, and the
+historical `prompt` and `bypass`. The Zig SDK's `PermissionMode.parseName`
+and `canonicalName`, Python's `permission_mode_code`, Node's
+`permissionModeCode` and Rust's `permission_mode_code` implement those rules,
+and an L2 test holds the Zig SDK to the kernel's own parser.
+
 ### Process-plugin Runtime configuration
 
-Revision 29 uses one `runtime->create(runtime_config, plugin_config,
+Revision 30 uses one `runtime->create(runtime_config, plugin_config,
 out_runtime, out_diagnostic)`. The Runtime config is required; the plugin
 config is nullable. Null and an empty, well-formed `RuntimePluginConfigV1`
 create equivalent no-extra-plugin generations. Descriptor arrays and path
@@ -691,7 +771,7 @@ version, pinned executable SHA-256, global tool name and validated reserialized
 input schema.
 The binding—not the display name alone—enters Permission provenance and
 checkpoint authority resolution. Process tools deliberately have no
-`allow_session`/`deny_session` candidate in revision 29, so a Host may answer
+`allow_session`/`deny_session` candidate in revision 30, so a Host may answer
 only the offered one-shot choices unless an independent native rule decides
 first. Changing executable/package/schema authority invalidates a restored
 binding instead of silently reauthorizing the new implementation.
@@ -792,7 +872,7 @@ not define status precedence when multiple other input or admission errors are
 present in the same call.
 
 ABI v1 provides no in-place recovery or mutation of a poisoned Session. The
-Host must destroy that physical handle. Revision 29 checkpoint/restore creates
+Host must destroy that physical handle. Revision 30 checkpoint/restore creates
 a new handle from a previously exported committed checkpoint; it does not
 reconstruct state that was never successfully exported or resume an active
 Run.
@@ -800,7 +880,7 @@ Run.
 When facade poison occurs after Core has returned to an inspectable idle state,
 `session_describe` succeeds and reports lifecycle `poisoned`; it must not report
 `idle`. An active ordinary Session activity makes `session_describe` return
-`METASK_AGENTCORE_STATUS_BUSY`, so a successful Revision 29 description does not
+`METASK_AGENTCORE_STATUS_BUSY`, so a successful Revision 30 description does not
 emit lifecycle `busy`.
 
 A checkpoint is resumable model state, not a raw transcript archive. Before
@@ -1005,7 +1085,7 @@ budget's value.
 ### Manual compact
 
 `session_compact` runs the canonical default compact policy as a best-effort
-Conversation maintenance operation. Revision 29 has no Host-supplied target
+Conversation maintenance operation. Revision 30 has no Host-supplied target
 token budget and does not guarantee that the result fits the context window of
 the current or a future model. `session_set_model` and `session_compact` are
 independent primitives, not a compound model-migration transaction.
@@ -1014,7 +1094,7 @@ On `METASK_AGENTCORE_STATUS_OK`, `CompactResultV1.before_context_tokens` and
 `after_context_tokens` are context-size estimates for UI and policy decisions;
 they are not provider billing values. The four provider usage-delta fields are
 semantically separate. `METASK_AGENTCORE_COMPACT_DEGRADED` exposes no structured
-reason in Revision 29, and a Host must not infer one by parsing diagnostics.
+reason in Revision 30, and a Host must not infer one by parsing diagnostics.
 
 ### Automatic compaction inside a Run
 
@@ -1126,7 +1206,7 @@ fresh-create input or restored checkpoint. `protocol_kind_code` occupies byte
 offset 140 in the unchanged 168-byte Host config and accepts:
 
 - `METASK_AGENTCORE_PROTOCOL_DEFAULT` (`0`): use the selected provider's
-  existing default. In Revision 29 that means Anthropic Messages, OpenAI Chat
+  existing default. In Revision 30 that means Anthropic Messages, OpenAI Chat
   Completions, or Gemini GenerateContent;
 - `METASK_AGENTCORE_OPENAI_PROTOCOL_RESPONSES` (`1`): valid only with
   `METASK_AGENTCORE_PROVIDER_OPENAI`; serialize `POST /v1/responses` request
@@ -1253,7 +1333,7 @@ nothing.
 
 The runtime reaches the other two statuses itself: `budget_limited` when
 usage reaches the budget, and `usage_limited` is reserved for a provider
-usage limit (Revision 29 never sets it). A new budget with room makes a
+usage limit (Revision 30 never sets it). A new budget with room makes a
 `budget_limited` goal active, and an active goal already past a lowered
 budget becomes `budget_limited` at once.
 
@@ -1439,7 +1519,7 @@ reservation into the Session's durable usage; the Run's end releases the
 rest. Input passes no permission, sandbox, cancellation, or budget decision:
 it only adds a user record.
 
-Support is discovered through Revision 29 itself (the slot is mandatory);
+Support is discovered through Revision 30 itself (the slot is mandatory);
 `MAX_SUBMITTED_INPUTS_V1` (64) and `MAX_SUBMITTED_INPUT_BYTES_V1` (16 MiB) are
 published constants; `session_describe` is unchanged.
 
@@ -1519,7 +1599,7 @@ destroy and restore are not needed, also not while a Run is going.
   configuration (`SessionHostConfigV1.api_key`), never one published to the
   Session that exported the checkpoint.
 
-Support is discovered through Revision 29 itself (the slot is mandatory);
+Support is discovered through Revision 30 itself (the slot is mandatory);
 `MAX_CREDENTIAL_BYTES_V1` (16 KiB) is a published constant.
 
 ### Edit and rerun
@@ -1574,7 +1654,7 @@ stood; a Host must not infer which by parsing the diagnostic. A message at the
 compact boundary can be rewound: the summary stays its preceding context, as
 in every request since the compaction.
 
-Support is discovered through Revision 29 itself (the slot is mandatory).
+Support is discovered through Revision 30 itself (the slot is mandatory).
 
 ### Active-Run intent/result journal
 
@@ -1604,7 +1684,7 @@ it therefore does not insert prompt bytes, reorder history, or invalidate a
 warm prompt-cache prefix. An unfinished pair fails closed, and so does a Run
 whose process exited before its terminal record (the next Run reports
 `UnfinishedRun`; a Run still held by a live process reports `JournalBusy`);
-revision 29 does **not** expose in-place active-Run resume, automatic
+revision 30 does **not** expose in-place active-Run resume, automatic
 tool replay, or exactly-once external effects. It provides durable evidence
 and deterministic recovery classification for a later explicit recovery API,
 not authority to guess whether an external side effect occurred.
@@ -1840,14 +1920,14 @@ published once, not that the Host filesystem is transactional.
 AgentCore does not implicitly read `/etc/metacodes/skills`, `.claude/skills`,
 `.codex/skills`, or `.metacodes/skills`. A Host may explicitly register any
 local directory only when its contents already use the canonical Agent Skill
-format. Directory names do not select a parser; Revision 29 has no Claude/Codex
+format. Directory names do not select a parser; Revision 30 has no Claude/Codex
 format adapter or public Provider Registry. The projected provider id is
 `agents.directory`.
 
 Each valid `skills[]` entry exposes separate identities:
 
 - `skill_policy_key`: the logical invocation slot, equal to
-  `invocation_name` in Revision 29;
+  `invocation_name` in Revision 30;
 - `provider_id`, `source_scope`, `source_instance_id`, and `contribution_id`:
   source identity;
 - `content_revision`: body/resources identity;
@@ -2024,7 +2104,7 @@ synchronous within the same Host Run and projects its public text and usage
 through the ordinary event stream. The provider tool name `Skill` is reserved:
 Runtime creation rejects a Host tool with that name.
 
-Fork children cannot suspend for Host UI interaction in Revision 29. Their UI
+Fork children cannot suspend for Host UI interaction in Revision 30. Their UI
 requester is unavailable, so a child question or permission request fails
 closed as an ordinary fork/tool failure attributed to the outer Run. Inline
 execution may use the outer Run's synchronous UI callback.
@@ -2036,7 +2116,7 @@ product decision.
 
 ### MCP Runtime catalog and Session view
 
-Revision 29 supports exact MCP `2026-07-28`, `2025-11-25`, and `2025-06-18`
+Revision 30 supports exact MCP `2026-07-28`, `2025-11-25`, and `2025-06-18`
 connections. Public negotiation codes preserve Revision 6 meanings:
 `auto=1`, `modern_only=2`, and exact `legacy_only=3`; exact
 `legacy_2025_06_only=4` is appended. Runtime owns negotiation,
@@ -2088,7 +2168,7 @@ returns.
 | Reporting every completed HTTP response's final status and body | Host Connector |
 | Binding one connection context to `purpose_code` and `requested_era_code` | Host Connector |
 
-Revision 29 separates MCP control and result traffic in the type system.
+Revision 30 separates MCP control and result traffic in the type system.
 `McpConnectorV1.request` writes a 40-byte `McpResponseV1` only for bounded
 discovery/initialize/catalog control frames. Stdio responses use
 `http_status == 0`; Streamable HTTP completed responses use their final status
@@ -2237,7 +2317,7 @@ materializes a provider
 with the recorded envelope admission is an invariant violation. View
 destruction releases materialized tools before releasing the retained
 Snapshot. MCP Tasks, notification pumping, and automatic request replay remain
-outside Revision 29.
+outside Revision 30.
 
 The value-only MCP checkpoint section has one current `MCPSEL` format and no
 independent revision axis. Its decoder rejects every earlier `R6MCP`/`R7MCP`
@@ -2247,7 +2327,7 @@ Tools to the current catalog's, and the permission section's grants restore
 only where their binding names that connection. MCP grants in checkpoints
 exported before #389 carry the earlier connection-free binding, so restore
 invalidates them.
-The outer AgentCore ABI Revision 29 remains the sole compatibility boundary.
+The outer AgentCore ABI Revision 30 remains the sole compatibility boundary.
 
 ### Model-visible MCP diagnostics
 
@@ -2403,7 +2483,7 @@ needed.
   (`disableBypassPermissionsMode`, `disableAutoMode`) would also return
   `INVALID_ARGUMENT`, diagnostic `PermissionModeDisabled`; a Session's
   settings are the Host-imported rules, which cannot disable a mode, so this
-  does not occur in revision 29. None of these changes anything.
+  does not occur in revision 30. None of these changes anything.
 - **Effective point.** The first permission decision after the call returns
   `OK`, which is the first Tool call of the next Run.
 - **Grants.** A new mode is a new policy. The call starts a new policy
@@ -2513,7 +2593,7 @@ callback outcome.
 
 ### Completion boundary
 
-Revision 29 exposes no Completion handle, DTO, status, or function slot.
+Revision 30 exposes no Completion handle, DTO, status, or function slot.
 Independent title, summary, classification, and other product-level model calls
 belong to the Host or a product plugin. If the Agent itself must invoke such a
 capability, the Host exposes a semantically bounded Tool; a generic Completion
@@ -2550,6 +2630,33 @@ Host tool `execute` receives a borrowed `RunContext` and the provider-produced
 tool arguments JSON. The context, its `session_id` view, and arguments view do
 not remain valid after the callback returns.
 
+### Child-process serial lock
+
+A process that forks while another thread has a pipe open without
+close-on-exec hands that pipe's end to the child; a long-lived child then
+holds a write end its reader waits on, and that reader never sees EOF. The
+library avoids this for its own children by holding one serial lock from
+creating the pipes (or, on Windows, the inheritable handles) a child receives
+until the parent has closed its copies of the child's ends, since macOS has no
+`pipe2` and creating a pipe and marking it close-on-exec are two steps. A Host
+that creates child processes itself, or that carries its own copy of the
+library's `base` package, has a lock of its own the library cannot see.
+
+Revision 30's Runtime table ends with `lock_process_spawn` and
+`unlock_process_spawn`, both `void (*)(void)`. They take and release the
+library's serial lock: process-wide, no Runtime needed, callable from any
+thread, never re-entrant, and never held across a call into the library or
+from inside a library callback. A Host holds it around the same window as the
+library does, from creating a child's pipes or inheritable handles until it
+has closed its copies of the child's ends, and releases it before it waits for
+or talks to the child. A Host built on the Zig `base` package passes them to
+`platform.process.shareSpawnLock`, after which every spawn of that copy takes
+the library's lock instead of its own.
+
+The Windows stdin named pipes the library creates are named after the process,
+the address of the copy's counter and the counter, so two copies of `base` in
+one process never create the same name.
+
 ### Callback and concurrency matrix
 
 | Path | Concurrency/ordering | Failure semantics |
@@ -2566,6 +2673,7 @@ not remain valid after the callback returns.
 | `update_permission_mode` | An idle-Session mutation like `update_permission_rules`; never concurrent with a Run (including from its callbacks), compact, checkpoint, or another mutation | Busy Session returns `STATUS_BUSY`; any refusal leaves mode, policy generation and grants unchanged |
 | `goal->get` | Like `describe`: never concurrent with a Run, compact, checkpoint, or mutation | Busy Session returns `STATUS_BUSY`; a Run reports goal changes as `goal_updated` events instead |
 | `goal->set`, `update`, `clear` | Idle-Session mutations like `set_prompt_profile` | Busy Session returns `STATUS_BUSY`; every refusal leaves the goal unchanged |
+| `lock_process_spawn`, `unlock_process_spawn` | Any thread, any time, independent of Runtimes and Sessions; each lock is paired with one unlock on the same thread | Cannot fail; holding the lock across a library call or from a callback can deadlock the library's own spawns |
 
 User input that arrives while a Run is active goes to that Run through
 `session_submit_input` (see "Active-Run input"); a Host that wants it to start
@@ -2806,7 +2914,7 @@ reliable automatic classification.
 ### ABI evolution
 
 All v1 POD descriptors and the API table require their exact documented
-`struct_size`; every reserved field must be zero. While Revision 29 remains
+`struct_size`; every reserved field must be zero. While Revision 30 remains
 unreleased and experimental, an explicitly approved hard cut may replace its
 wire shape in place only when the library, headers, SDKs, consumers, tests, and
 documentation move atomically; the replaced bundle is void and no compatibility
@@ -2818,11 +2926,29 @@ or control-message extensions require `metask_agentcore_get_api(2)` and v2
 types. Assigning a meaning or non-zero value to a reserved field is always an
 explicit wire-contract decision, never an inferred compatible extension.
 
-Revision 29's published POD offsets and sizes require a 64-bit pointer ABI.
+How revisions map to AgentCore versions and how a consumer pins a bundle
+([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2b, which
+names the script or test enforcing each rule):
+
+- A patch version never changes `abi_revision`: a consumer upgrades within a
+  minor by changing only its lock.
+- A minor version may change it, and then `sdk/CHANGELOG.md` carries a
+  `### Migration` entry for that release.
+- While v1 is experimental a consumer matches exactly. Its lock pins one
+  bundle by SHA-256 and the revision that bundle implements; a development
+  bundle (`X.Y.Z-dev+<commit12>`, published for every `main` commit) may
+  replace an unreleased revision's wire shape in place, so only the digest
+  identifies it. The Zig, Rust, Python and Node bindings refuse a library of
+  another revision; a C or C++ consumer calls
+  `metask_agentcore_api_v1_is_compatible` itself.
+- A consumer's locked minor `X.Y` receives patch fixes on a `release/X.Y`
+  branch (§4 of the release design).
+
+Revision 30's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract
 would need separately specified layouts and consumer gates.
 
-Revision 29 has no root capability mask. The seven typed table pointers and
+Revision 30 has no root capability mask. The seven typed table pointers and
 their exact layouts are the complete ABI surface and are all mandatory.
 Concrete Runtime and Session configuration still determines which tools and
 callbacks are active; that configuration is not ABI capability negotiation.

@@ -11,12 +11,13 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const tinykg_binary = @import("tinykg_binary");
 
-const learning = cc.learning_turn;
-const end_of_run = cc.learning_end_of_run;
-const lesson = cc.kg_lesson;
-const KgClient = cc.kg_client.KgClient;
+const learning = core.learning_turn;
+const end_of_run = core.learning_end_of_run;
+const lesson = core.kg_lesson;
+const KgClient = core.kg_client.KgClient;
 
 const TASK = "etag";
 const RUN = "0123456789abcdef01234567";
@@ -104,7 +105,7 @@ fn serve(
     defer allocator.free(url);
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "key", "model", url);
+    var client = core.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "key", "model", url);
     defer client.deinit();
     client.max_tokens_override = max_tokens;
     const outcome = end_of_run.run(allocator, .{ .kg = kg, .provider = client.provider(), .session = "sess-1" }, input);
@@ -113,7 +114,7 @@ fn serve(
     return served;
 }
 
-fn failedEvidence(allocator: std.mem.Allocator) !cc.host_check.Evidence {
+fn failedEvidence(allocator: std.mem.Allocator) !core.host_check.Evidence {
     return .{
         .grounding = .failed,
         .verdict_text = try allocator.dupe(u8, "The host ran the pinned check `sh run_tests` when you stopped.\nResult: FAILED (exit code 1), 1/2 passed.\nFailing:\n- tests/t.py::test_weak: weak tag compared raw\n"),
@@ -222,7 +223,7 @@ test "L2 end-of-run learning: observe and tainted spend no request; a provider o
         try std.testing.expectEqual(@as(u8, 0), served.outcome.report.passes);
     }
     {
-        var tainted = cc.host_check.Evidence{ .grounding = .tainted };
+        var tainted = core.host_check.Evidence{ .grounding = .tainted };
         var input = base;
         input.mode = .enforce;
         input.evidence = &tainted;
@@ -234,7 +235,7 @@ test "L2 end-of-run learning: observe and tainted spend no request; a provider o
     {
         var input = base;
         input.mode = .enforce;
-        var served = try serve(a, &kg.client, &.{reply}, input, @intCast(cc.self_evolution.AUTHOR_MAX_OUTPUT_TOKENS + 1));
+        var served = try serve(a, &kg.client, &.{reply}, input, @intCast(core.self_evolution.AUTHOR_MAX_OUTPUT_TOKENS + 1));
         defer served.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), served.requests);
         try std.testing.expectEqualStrings("OutputCapNotEnforcedByProvider", served.outcome.degraded.?);
@@ -255,7 +256,7 @@ test "L2 end-of-run learning: usage over the author caps stores nothing" {
     defer kg.close(a);
     const good = try envelope(a, HEADER_FAILED, "x", null);
     defer a.free(good);
-    const reply = try textSse(a, good, cc.self_evolution.AUTHOR_MAX_INPUT_TOKENS + 1);
+    const reply = try textSse(a, good, core.self_evolution.AUTHOR_MAX_INPUT_TOKENS + 1);
     defer a.free(reply);
     var evidence = try failedEvidence(a);
     defer evidence.deinit(a);
@@ -280,13 +281,13 @@ test "L2 end-of-run learning: the pinned host check fills the evidence the turn 
     var kg = (try Kg.open(a, root)) orelse return error.SkipZigTest;
     defer kg.close(a);
     const ppaths = @import("platform").paths;
-    ppaths.setEnv(cc.host_check.CHECK_ENV, "printf 'FAILED tests/hc.py::TestH::test_weak - AssertionError: raw W/ tag\\n'; exit 1");
-    defer ppaths.unsetEnv(cc.host_check.CHECK_ENV);
-    const pin = cc.host_check.Pin.fromEnv() orelse return error.TestExpectedPin;
+    ppaths.setEnv(core.host_check.CHECK_ENV, "printf 'FAILED tests/hc.py::TestH::test_weak - AssertionError: raw W/ tag\\n'; exit 1");
+    defer ppaths.unsetEnv(core.host_check.CHECK_ENV);
+    const pin = core.host_check.Pin.fromEnv() orelse return error.TestExpectedPin;
 
-    var evidence: cc.host_check.Evidence = .{};
+    var evidence: core.host_check.Evidence = .{};
     defer evidence.deinit(a);
-    const summary = cc.host_check.runAndIngestWithEvidence(a, &kg.client, &pin, TASK, "note", 7, &evidence) orelse
+    const summary = core.host_check.runAndIngestWithEvidence(a, &kg.client, &pin, TASK, "note", 7, &evidence) orelse
         return error.TestExpectedSummary;
     try std.testing.expectEqual(@as(usize, 1), summary.ingested);
     try std.testing.expectEqual(learning.Grounding.failed, evidence.grounding);
@@ -305,17 +306,17 @@ test "L2 end-of-run learning: the pinned host check fills the evidence the turn 
     try std.testing.expectEqual(@as(u8, 1), served.outcome.report.lessons_accepted);
 
     // A tampered pin runs nothing: the evidence says unavailable, no lesson follows.
-    ppaths.setEnv(cc.host_check.CHECK_ENV, "echo tampered; exit 0");
-    var refused: cc.host_check.Evidence = .{};
+    ppaths.setEnv(core.host_check.CHECK_ENV, "echo tampered; exit 0");
+    var refused: core.host_check.Evidence = .{};
     defer refused.deinit(a);
-    try std.testing.expect(cc.host_check.runAndIngestWithEvidence(a, &kg.client, &pin, TASK, "", 8, &refused) == null);
+    try std.testing.expect(core.host_check.runAndIngestWithEvidence(a, &kg.client, &pin, TASK, "", 8, &refused) == null);
     try std.testing.expectEqual(learning.Grounding.unavailable, refused.grounding);
     try std.testing.expect(refused.verdict_text == null);
 }
 
 // ── CLI wiring (step 6) ───────────────────────────────────────────────────
 
-fn parse(arena: std.mem.Allocator, argv: []const [*:0]const u8) cc.types_mod.Config {
+fn parse(arena: std.mem.Allocator, argv: []const [*:0]const u8) core.types_mod.Config {
     return cc.parseArgsForTest(argv, arena);
 }
 

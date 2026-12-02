@@ -2191,9 +2191,9 @@ function prepareCase(life) {
 function prepareItems(prepare) {
   if (!prepare || !prepare.items.length) return null;
   return h('div', { class: 'table-scroll' }, h('table', {},
-    h('thead', {}, h('tr', {}, ['准备动作', '镜像', '结果', '用时'].map((x, i) => h('th', { class: i === 3 ? 'num' : null, text: x })))),
+    h('thead', {}, h('tr', {}, ['准备动作', '镜像或 harness', '结果', '用时'].map((x, i) => h('th', { class: i === 3 ? 'num' : null, text: x })))),
     h('tbody', {}, prepare.items.map((x) => h('tr', {},
-      h('td', { text: x.kind === 'build' ? '构建' : '拉取' }),
+      h('td', { text: { build: '构建', harness: '安装 harness' }[x.kind] || '拉取' }),
       h('td', {}, h('span', { class: 'mono', text: x.image }), x.error ? h('span', { class: 'sub flag', text: x.error }) : null),
       h('td', { class: x.status === 'failed' ? 'flag' : null, text: (PREPARE_RESULTS[x.status] || x.status) + (x.shared ? '（与同镜像的题共用）' : '')
         + (x.attempts > 1 ? (x.status === 'failed' ? ` · 试了 ${x.attempts} 次` : ` · 第 ${x.attempts} 次成功`) : '') }),
@@ -4416,7 +4416,7 @@ function dockerPanel(m) {
 }
 function cachesPanel(m) {
   const { apt = {}, download = {}, gateway = {}, images = {} } = m.caches || {};
-  const setup = `运行 metacodes bench setup --executor ${m.executor.name}`;
+  const setup = `运行 metacodes-bench setup --executor ${m.executor.name}`;
   const aptBody = apt.answering ? h('dl', { class: 'kv' },
     h('dt', { text: '命中率' }), h('dd', { text: hitText(apt.hit_rate, apt.hits, apt.requests) + (apt.log_truncated ? '（只统计了日志的最后 64 MiB）' : '') }),
     h('dt', { text: '未命中（回源）' }), h('dd', { text: `${int(apt.misses)} 次 · 错误 ${int(apt.errors)} 次` }),

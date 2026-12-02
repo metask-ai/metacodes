@@ -1,7 +1,17 @@
 #include <metask/agentcore.h>
 
-_Static_assert(METASK_AGENTCORE_ABI_REVISION == 29,
+_Static_assert(METASK_AGENTCORE_ABI_REVISION == 30,
                "AgentCore revision changed");
+_Static_assert(sizeof(metask_agentcore_runtime_config_v1) == 96,
+               "RuntimeConfigV1 layout changed");
+_Static_assert(offsetof(metask_agentcore_runtime_config_v1, settings) == 88,
+               "RuntimeConfigV1 settings moved");
+_Static_assert(sizeof(metask_agentcore_runtime_settings_v1) == 120,
+               "RuntimeSettingsV1 layout changed");
+_Static_assert(sizeof(metask_agentcore_model_price_v1) == 72,
+               "ModelPriceV1 layout changed");
+_Static_assert(METASK_AGENTCORE_PREVIEW_ALL == 0x1fULL,
+               "preview bits changed");
 _Static_assert(sizeof(metask_agentcore_api_v1) == 80,
                "AgentCore root layout changed");
 _Static_assert(sizeof(metask_agentcore_run_options_v1) == 40,
@@ -10,8 +20,12 @@ _Static_assert(offsetof(metask_agentcore_run_options_v1, stream_retry_budget) ==
                "RunOptionsV1 stream retry budget moved");
 _Static_assert(METASK_AGENTCORE_MAX_STREAM_RETRY_BUDGET_V1 == 8u,
                "stream retry budget limit changed");
-_Static_assert(sizeof(metask_agentcore_runtime_api_v1) == 24,
+_Static_assert(sizeof(metask_agentcore_runtime_api_v1) == 40,
                "Runtime table layout changed");
+_Static_assert(offsetof(metask_agentcore_runtime_api_v1, lock_process_spawn) == 24,
+               "Runtime table lock_process_spawn moved");
+_Static_assert(offsetof(metask_agentcore_runtime_api_v1, unlock_process_spawn) == 32,
+               "Runtime table unlock_process_spawn moved");
 _Static_assert(sizeof(metask_agentcore_session_api_v1) == 56,
                "Session table layout changed");
 _Static_assert(METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 == 16384ULL,

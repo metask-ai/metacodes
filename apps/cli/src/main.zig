@@ -8,7 +8,7 @@ const platform_signal = @import("metacodes-internal").platform.signal;
 const platform_net = @import("metacodes-internal").platform.net;
 const types = @import("metacodes-internal").types;
 const client = @import("metacodes-internal").client;
-const app_mod = @import("app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const repl = @import("repl/loop.zig");
 const auth = @import("metacodes-internal").core.auth;
 const api_keys_mod = @import("metacodes-internal").api.api_keys;
@@ -23,23 +23,23 @@ const provider_oauth_mod = @import("metacodes-internal").provider.oauth;
 const provider_ids_mod = @import("metacodes-internal").provider.ids;
 const version_info = @import("metacodes-internal").version_info;
 const invocation = @import("app/invocation.zig");
-const teammate_route_mod = @import("app/teammate_route.zig");
+const teammate_route_mod = @import("metacodes-runner").app.teammate_route;
 pub const doctor = @import("metacodes-internal").core.doctor; // pub: component tests build the report by hand
-pub const app_state_env = @import("app/state_env.zig"); // pub: component tests read the template and the parser
+pub const app_state_env = @import("metacodes-runner").app.state_env; // pub: component tests read the template and the parser
 const state_env_mod = app_state_env;
-pub const app_route_state = @import("app/route_state.zig"); // pub: component tests read the banner and the reminder
+pub const app_route_state = @import("metacodes-runner").app.route_state; // pub: component tests read the banner and the reminder
 const route_state_mod = app_route_state;
-pub const app_sign_out = @import("app/sign_out.zig"); // pub: component tests sign out in process
+pub const app_sign_out = @import("metacodes-runner").app.sign_out; // pub: component tests sign out in process
 const sign_out_mod = app_sign_out;
-const app_startup_order = @import("app/startup_order.zig");
+const app_startup_order = @import("metacodes-runner").app.startup_order;
 const startup_order = app_startup_order;
-pub const app_presets = @import("app/presets.zig");
+pub const app_presets = @import("metacodes-runner").app.presets;
 pub const app_providers_cli = @import("app/providers_cli.zig");
 const presets_mod = app_presets;
 pub const kgd_server = @import("metacodes-internal").kg.kgd.server; // pub: component tests drive a real supervisor
 pub const kgd_install = @import("metacodes-internal").kg.kgd.install;
 pub const kgd_runtime_exports = @import("metacodes-internal").kg.kgd.runtime; // pub: the component test exercises the install-to-service handoff
-pub const kg_autostart = @import("app/kg_autostart.zig"); // pub: the component test drives the host start against a squatted port
+pub const kg_autostart = @import("metacodes-runner").app.kg_autostart; // pub: the component test drives the host start against a squatted port
 const kgd_runtime = @import("metacodes-internal").kg.kgd.runtime;
 const build_options = @import("build_info");
 
@@ -220,11 +220,11 @@ pub const result_projection = @import("metacodes-internal").core.result_projecti
 pub const tool_result_metrics = @import("metacodes-internal").core.tool_result_metrics;
 pub const core_message = @import("metacodes-internal").core.message;
 pub const transcript = @import("metacodes-internal").core.transcript;
-pub const repl_headless = @import("repl/headless.zig");
+pub const repl_headless = @import("metacodes-runner").headless;
 pub const repl_next_step = @import("repl/next_step.zig"); // pub: the component test reads the route a /model pick moved to
-pub const repl_stream_json = @import("repl/stream_json_backend.zig");
+pub const repl_stream_json = @import("metacodes-runner").stream_json_backend;
 pub const repl_loop = @import("repl/loop.zig");
-pub const app_module = @import("app.zig");
+pub const app_module = @import("metacodes-runner").app_root;
 pub const teamwork_command = @import("metacodes-internal").teamwork.command;
 pub const teamwork_config = @import("metacodes-internal").teamwork.config;
 // Integration binds the MCP server here; all preparation and lifecycle
@@ -236,9 +236,9 @@ fn serveTeamworkMcp(gpa: std.mem.Allocator, run: *@import("metacodes-internal").
     var server = teamwork_mcp_server.Server.init(gpa, run);
     try server.serve();
 }
-pub const app_route_strings = @import("app/route_strings.zig");
-pub const app_mcp_startup = @import("app/mcp_startup.zig");
-pub const app_mcp_hotplug = @import("app/mcp_hotplug.zig");
+pub const app_route_strings = @import("metacodes-runner").app.route_strings;
+pub const app_mcp_startup = @import("metacodes-runner").app.mcp_startup;
+pub const app_mcp_hotplug = @import("metacodes-runner").app.mcp_hotplug;
 pub const app_install = @import("app/install.zig");
 pub const app_update = @import("app/update.zig");
 pub const app_release_source = @import("app/release_source.zig");
@@ -326,7 +326,7 @@ pub const tui_test_capture = @import("repl/tui/test_capture.zig");
 pub const repl_input = @import("repl/input.zig");
 pub const tui_copy_select = @import("repl/tui/copy_select.zig");
 pub const repl_complete = @import("repl/complete.zig");
-pub const repl_model_picker = @import("repl/model_picker.zig");
+pub const repl_model_picker = @import("metacodes-runner").model_picker;
 pub const repl_model_picker_view = @import("repl/model_picker_view.zig");
 pub const repl_picker_host = @import("repl/picker_host.zig");
 pub const answer_queue = @import("metacodes-internal").core.answer_queue;
@@ -871,7 +871,7 @@ fn startupFacts(allocator: std.mem.Allocator, config: types.Config, local: *cons
 /// Levels 2, 3 and 6 of the startup order (#489): the preset `--preset` (or
 /// `METACODES_PRESET` in the shell) names, the one the working directory
 /// remembers, and `METACODES_PRESET` in `local`, each judged against
-/// config.json (`apps/cli/src/app/presets.zig`). `with_routes` names each found
+/// config.json (`packages/runner/src/app/presets.zig`). `with_routes` names each found
 /// preset's route (`login status`), which builds the provider runtime once
 /// more. Reads files, sends nothing; everything is in `arena`.
 fn presetFacts(arena: std.mem.Allocator, config: types.Config, local: *const state_env_mod.Loaded, with_routes: bool) presets_mod.Facts {
@@ -1530,7 +1530,7 @@ pub fn main(init: std.process.Init) !void {
 
     // --- <state root>/.env (#486) ---
     // The install's local configuration, read once: a layer below the process
-    // environment for the names it may set (apps/cli/src/app/state_env.zig), never
+    // environment for the names it may set (packages/runner/src/app/state_env.zig), never
     // setenv. It outlives every App built from `config`: they borrow it.
     var local_config = loadLocalConfig(init.gpa, allocator, config.state_root);
     defer local_config.deinit();
@@ -1569,7 +1569,7 @@ pub fn main(init: std.process.Init) !void {
     // declarative route so the legacy napi endpoint cannot win when a new
     // session exists. An explicit METASK_GATEWAY_URL is the documented local
     // development override and is an origin, never a /v1/messages URL.
-    // The levels, decided once from what they read (apps/cli/src/app/startup_order.zig;
+    // The levels, decided once from what they read (packages/runner/src/app/startup_order.zig;
     // `metacodes login status` shows the same decision).
     const preset_facts = presetFacts(allocator, config, &local_config, false);
     // The file's METASK_API_KEY as the historical path reads it: everywhere
@@ -2084,7 +2084,7 @@ pub fn main(init: std.process.Init) !void {
 
     // U8:`--resume-response <json>` → 恢复挂起的 session(read suspend.json→resumeRun),不进 REPL。
     if (config.resume_response) |resp| {
-        const code = @import("repl/headless.zig").resumeSuspended(app, gpa, resp, config.json_output) catch |err| blk: {
+        const code = @import("metacodes-runner").headless.resumeSuspended(app, gpa, resp, config.json_output) catch |err| blk: {
             std.debug.print("error: headless resume setup failed: {s}\n", .{@errorName(err)});
             break :blk 1;
         };
@@ -2095,7 +2095,7 @@ pub fn main(init: std.process.Init) !void {
     // Headless 模式：`-p "..."` / stdin pipe → 跑单次 prompt 后退出，不进 REPL。
     if (config.prompt) |p| {
         var model_failure: ?api_model_error.Detail = null;
-        const code = @import("repl/headless.zig").run(app, gpa, p, config.images, config.json_output, &model_failure) catch |err| blk: {
+        const code = @import("metacodes-runner").headless.run(app, gpa, p, config.images, config.json_output, &model_failure) catch |err| blk: {
             std.debug.print("error: headless setup failed: {s}\n", .{@errorName(err)});
             break :blk 1;
         };
@@ -2354,7 +2354,7 @@ pub fn kgDiagnosis(allocator: std.mem.Allocator, kg: ?*@import("metacodes-intern
     const hint: []const u8 = if (kclient.ready) "-" else kclient.degradedHint();
     var diagnosis = try kgDiagnosisOwned(allocator, state, transport, config, hint);
     if (diagnosis) |*d| d.autostarts = !kclient.ready and !is_cli and
-        @import("app/kg_autostart.zig").wouldStart(kclient.degradedKind() orelse .unconfigured);
+        @import("metacodes-runner").app.kg_autostart.wouldStart(kclient.degradedKind() orelse .unconfigured);
     return diagnosis;
 }
 
@@ -3069,6 +3069,15 @@ fn maybePrepareTeamwork(init: std.process.Init, arena: std.mem.Allocator, leadin
     return prepared;
 }
 
+const bench_moved =
+    \\Bench is now its own program, metacodes-bench, and no longer part of metacodes.
+    \\Install it with
+    \\  python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"
+    \\then run metacodes-bench (same actions and options as metacodes bench had).
+    \\See bench/BENCH_WORKBENCH.md.
+    \\
+;
+
 fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, leading: u8) !?u8 {
     var args = argsIter(init);
     defer args.deinit();
@@ -3086,8 +3095,11 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     if (std.mem.eql(u8, cmd, "install")) return runInstall(&args, allocator, init.io);
     // `update` repairs an install whose state root may be broken, like `doctor`.
     if (std.mem.eql(u8, cmd, "update")) return runUpdate(&args, init, allocator);
+    if (std.mem.eql(u8, cmd, "bench")) {
+        std.debug.print("{s}", .{bench_moved});
+        return 2;
+    }
     const state_dir = hostStateRoot() catch return 2;
-    if (std.mem.eql(u8, cmd, "bench")) return @import("app/bench_cli.zig").run(&args, allocator, init.io, state_dir);
     if (state_dir.len > 0) @import("metacodes-internal").core.context_caps.configureStateRoot(state_dir);
     if (std.mem.eql(u8, cmd, "kgd")) return runKgd(&args, allocator);
     if (std.mem.eql(u8, cmd, "kg")) return runKg(&args, allocator);
@@ -4067,7 +4079,7 @@ fn promptChoice(allocator: std.mem.Allocator, count: usize) !usize {
 }
 
 /// `metacodes login status`: which credential a plain start here uses and
-/// why, the startup order's decision (apps/cli/src/app/startup_order.zig, the one
+/// why, the startup order's decision (packages/runner/src/app/startup_order.zig, the one
 /// `main` applies), then what each of its seven levels holds. Names, paths
 /// and an expiry only: never a key or a token.
 fn printLoginStatus(allocator: std.mem.Allocator, state_dir: []const u8) !void {
@@ -5886,10 +5898,6 @@ fn printHelp() void {
         \\  teamwork status <id> [--json] | teamwork resume <id> --approve
         \\                        Approved SWE loop with required sandbox; teamwork --help for options
         \\  --version             Print version and build identity and exit (--json: one JSON document)
-        \\  bench [open|info|list|run|prepare|setup|db] [--url <workbench>] [--no-open]
-        \\                        Open Bench workbench; pick a benchmark suite, tasks and model, run evaluations.
-        \\                        bench run [--suite <id>] [--executor <name>] --task <name> --wait prints the result link.
-        \\                        bench setup prepares an execution machine; bench db status|import|migrate.
         \\  doctor [--json | --plain] [--strict]
         \\                        Report where ripgrep and TinyKG resolve from and whether they match this build
         \\  terminal-setup [--dry-run | --restore] [--terminal <name>] [--keybindings <file>]
@@ -6182,27 +6190,14 @@ test "the sign-in hints name the command that was run, the default sign-in first
 }
 
 test {
-    _ = &@import("repl/stream_json_backend.zig");
     _ = &@import("repl/teamwork.zig");
-    _ = &@import("app.zig");
-    _ = &@import("app/route_strings.zig");
-    _ = &@import("app/mcp_startup.zig");
-    _ = &@import("app/mcp_hotplug.zig");
     _ = &@import("app/install.zig");
     _ = &@import("app/invocation.zig");
-    _ = &@import("app/state_env.zig");
-    _ = &@import("app/route_state.zig");
-    _ = &@import("app/metask_session_list.zig");
-    _ = &@import("app/sign_out.zig");
-    _ = &@import("app/startup_order.zig");
-    _ = &@import("app/presets.zig");
-    _ = &@import("app/teammate_route.zig");
     _ = &@import("app/release_source.zig");
     _ = &@import("app/unit_archive.zig");
     _ = &@import("app/release_fetch.zig");
     _ = &@import("app/update.zig");
     _ = &@import("app/update_notice.zig");
-    _ = &@import("app/kg_autostart.zig");
     _ = &@import("app/terminal_setup/jsonc.zig");
     _ = &@import("app/terminal_setup/files.zig");
     _ = &@import("app/terminal_setup/vscode.zig");
@@ -6214,7 +6209,6 @@ test {
     _ = &@import("repl/replay.zig");
     _ = &@import("repl/input.zig");
     _ = &@import("repl/model_command.zig");
-    _ = &@import("repl/model_picker.zig");
     _ = &@import("repl/model_picker_view.zig");
     _ = &@import("repl/picker_host.zig");
     _ = &@import("repl/msg_queue.zig");
@@ -6225,7 +6219,6 @@ test {
     _ = &@import("repl/tui/dialog/pane.zig");
     _ = &@import("repl/multiline.zig");
     _ = &@import("repl/render.zig");
-    _ = &@import("repl/headless.zig");
     _ = &@import("repl/next_step.zig");
     _ = &@import("repl/complete.zig");
     _ = &@import("repl/paste.zig");

@@ -193,6 +193,7 @@ pub const tools_dynamic = @import("metacodes-coding").tools.dynamic; // Skill/MC
 
 // ── 权限 ─────────────────────────────────────────────────────────────────
 pub const permission = @import("metacodes-guard").permission_root; // PermissionContext
+pub const permission_mode = @import("metacodes-guard").permission.mode;
 pub const permission_decision = @import("metacodes-guard").permission.decision;
 pub const permission_rule_spec = @import("metacodes-guard").permission.rule_spec;
 pub const permission_settings = @import("metacodes-guard").permission.settings;
@@ -269,6 +270,7 @@ pub const util_abort = @import("metacodes-base").util.abort; // AbortSignal
 pub const util_log = @import("metacodes-base").util.log;
 pub const util_time = @import("metacodes-base").util.time;
 pub const util_json = @import("metacodes-base").util.json;
+pub const util_pricing = @import("metacodes-base").util.pricing;
 pub const util_toolchain = @import("metacodes-base").util.toolchain; // ripgrep 解析/可用性探测(Glob/Grep 依赖)
 pub const util_state_root = @import("metacodes-base").util.state_root; // per-install state root (--state-dir / METACODES_HOME / install.json / ~/.metacodes)
 
