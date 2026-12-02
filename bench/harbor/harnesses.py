@@ -43,7 +43,8 @@ class RelayRouted:
         self._metrics_ca = Path(metrics_ca)
         self._model_price = cmd.model_prices_config("model", model_price)
         kwargs.pop("base_url", None)
-        kwargs["extra_env"] = {**(kwargs.get("extra_env") or {}), "NODE_EXTRA_CA_CERTS": TRUST_BUNDLE}
+        kwargs["extra_env"] = {**(kwargs.get("extra_env") or {}), "NODE_EXTRA_CA_CERTS": TRUST_BUNDLE,
+                               "METHOD": "script"}
         base_url = cmd.relay_base_url(metrics_proxy, Path(logs_dir).parent.name, self.harness)
         effort = cmd.harness_effort(self.harness, reasoning_effort)
         super().__init__(logs_dir, *args, base_url=base_url, reasoning_effort=effort, skip_model_parsing=True, **kwargs)

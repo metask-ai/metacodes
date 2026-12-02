@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import re
 import shutil
 import socket
 import struct
@@ -229,6 +230,18 @@ class GatewayScriptTest(unittest.TestCase):
         self.assertNotIn("cache_peer", conf)
         self.assertNotIn("(?", next(line for line in conf.splitlines() if line.startswith("acl signed ")))
         self.assert_acls_defined_before_use(conf)
+
+    def test_harness_installers_downloads_are_decrypted_and_versioned_releases_kept(self):
+        self.assertIn("nodejs.org", gateway.unique_domains([]))
+        self.assertIn("downloads.claude.ai", gateway.unique_domains([]))
+        rules = [line.split()[-9] for line in gateway.squid_conf(Path("/s"), Path("/c"), 1024, 3128, 3130).splitlines()
+                 if line.startswith("refresh_pattern") and "override-expire" in line]
+        kept = [rule for rule in rules
+                if re.search(rule, "https://downloads.claude.ai/claude-code-releases/2.1.334/linux-x64/claude")]
+        self.assertEqual(1, len(kept))
+        self.assertFalse(any(re.search(rule, "https://downloads.claude.ai/claude-code-releases/latest") for rule in rules))
+        self.assertTrue(any(re.search(rule, "https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-x64.tar.xz", re.I)
+                            for rule in rules))
 
     def assert_acls_defined_before_use(self, conf):
         defined = {"all", "localhost", "manager"}
