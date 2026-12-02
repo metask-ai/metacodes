@@ -3417,7 +3417,7 @@ const TurnDriver = struct {
             var api_messages = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
                 .harnessmm = harnessmm_enabled,
                 .rsi = opts.rsi,
-            });
+            }, if (provider.imageInput(opts.model_override).supported) .native else .omitted);
             defer freeApiMessages(&api_messages, allocator);
             if (opts.request_gate) |gate| {
                 const max_input_tokens = serializedRequestInputTokenReserve(
@@ -5691,10 +5691,14 @@ fn buildApiMessages(
 ) !std.ArrayList(types.ApiMessage) {
     // Estimates conservatively include historical notes. Actual requests use
     // the resolved run selections below, without rewriting durable history.
-    return buildApiMessagesWithFeatures(conversation, allocator, inject_user_context, synthetic_user_input, .{ .harnessmm = true, .rsi = true });
+    return buildApiMessagesWithFeatures(conversation, allocator, inject_user_context, synthetic_user_input, .{ .harnessmm = true, .rsi = true }, .native);
 }
 
 const OptimizationNotes = struct { harnessmm: bool, rsi: bool };
+
+const HistoryImages = enum { native, omitted };
+
+const OMITTED_HISTORY_IMAGE = "[an image from an earlier message was omitted: this model does not support image input]";
 
 fn buildApiMessagesWithFeatures(
     conversation: *const Conversation,
@@ -5702,6 +5706,7 @@ fn buildApiMessagesWithFeatures(
     inject_user_context: ?[]const u8,
     synthetic_user_input: ?[]const u8,
     notes: OptimizationNotes,
+    history_images: HistoryImages,
 ) !std.ArrayList(types.ApiMessage) {
     var out = std.ArrayList(types.ApiMessage).empty;
     errdefer {
@@ -5730,7 +5735,9 @@ fn buildApiMessagesWithFeatures(
         }
     }
 
-    for (conversation.activeMessages()) |m| {
+    const active = conversation.activeMessages();
+    const current_prompt = latestUserPromptIndex(active);
+    for (active, 0..) |m, index| {
         // A restored host instruction cannot reactivate a disabled feature.
         // Keep message positions, native calls/results and transcript bytes;
         // only omit our standalone guidance from this provider projection.
@@ -5739,7 +5746,10 @@ fn buildApiMessagesWithFeatures(
             if ((!notes.harnessmm and std.mem.startsWith(u8, text, harnessmm_mod.AUTHOR_MARKER)) or
                 (!notes.rsi and std.mem.startsWith(u8, text, @import("../skills/rsi.zig").PREFIX))) continue;
         }
+        const appended = out.items.len;
         try kernel.appendHistoryMessage(&out, allocator, m);
+        if (history_images == .omitted and index < current_prompt and out.items.len > appended)
+            try omitImages(allocator, &out.items[appended]);
     }
     if (synthetic_user_input) |synthetic_text| {
         if (synthetic_text.len > 0) {
@@ -5752,6 +5762,27 @@ fn buildApiMessagesWithFeatures(
     // 维持 content 数组 owned / block 借用的内存契约(见 message_repair 顶注)。
     try @import("message_repair.zig").normalizeApiMessages(allocator, &out);
     return out;
+}
+
+fn latestUserPromptIndex(messages: []const msg.Message) usize {
+    var index = messages.len;
+    while (index > 0) {
+        index -= 1;
+        if (conversation_mod.isUserPrompt(messages[index])) return index;
+    }
+    return 0;
+}
+
+fn omitImages(allocator: std.mem.Allocator, message: *types.ApiMessage) !void {
+    for (message.content) |part| {
+        if (part == .image) break;
+    } else return;
+    const content = try allocator.dupe(types.ApiContent, message.content);
+    for (content) |*part| {
+        if (part.* == .image) part.* = .{ .text = OMITTED_HISTORY_IMAGE };
+    }
+    allocator.free(message.content);
+    message.content = content;
 }
 
 fn freeApiMessages(list: *std.ArrayList(types.ApiMessage), allocator: std.mem.Allocator) void {
@@ -7052,6 +7083,26 @@ test "buildApiMessages maps blocks" {
     try std.testing.expect(api.items[0].role == .user);
     try std.testing.expect(api.items[0].content.len == 1);
     try std.testing.expectEqualStrings("hi", api.items[0].content[0].text);
+}
+
+test "buildApiMessages replaces earlier prompt images with a placeholder and keeps the current prompt's images" {
+    const a = std.testing.allocator;
+    var c = Conversation.init(a);
+    defer c.deinit();
+    try c.appendUserParts(&.{ .{ .text = "look" }, .{ .image = .{ .media_type = "image/png", .data = "RUFSTElFUg==" } } });
+    try c.appendText(.assistant, "seen");
+    try c.appendUserParts(&.{ .{ .text = "and this" }, .{ .image = .{ .media_type = "image/png", .data = "Q1VSUkVOVA==" } } });
+
+    var omitted = try buildApiMessagesWithFeatures(&c, a, null, null, .{ .harnessmm = true, .rsi = true }, .omitted);
+    defer freeApiMessages(&omitted, a);
+    try std.testing.expectEqual(@as(usize, 3), omitted.items.len);
+    try std.testing.expectEqualStrings("look", omitted.items[0].content[0].text);
+    try std.testing.expectEqualStrings(OMITTED_HISTORY_IMAGE, omitted.items[0].content[1].text);
+    try std.testing.expectEqualStrings("Q1VSUkVOVA==", omitted.items[2].content[1].image.data);
+
+    var native = try buildApiMessagesWithFeatures(&c, a, null, null, .{ .harnessmm = true, .rsi = true }, .native);
+    defer freeApiMessages(&native, a);
+    try std.testing.expectEqualStrings("RUFSTElFUg==", native.items[0].content[1].image.data);
 }
 
 test "buildApiMessages omits thinking-only assistant before continuation" {

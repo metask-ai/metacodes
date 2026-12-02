@@ -12,6 +12,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **An image from an earlier Run no longer blocks a text-only model.** After
+  `session_control->set_model` switches a Session to a model without image
+  input, the user images already in the Conversation reach it as a short text
+  placeholder, so text Runs keep working. Images in the current prompt are
+  still refused with `STATUS_IMAGE_INPUT_UNSUPPORTED`, and an
+  `ImageInputUnsupported` request failure is now classified as
+  `invalid_request` instead of `unknown` (#988).
 - **Bench detects cache gateway configuration drift consistently.** Setup and
   monitoring share the gateway specification, including forward certificate
   names, allowed destinations and cache capacity. Older gateways without a
