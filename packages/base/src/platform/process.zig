@@ -1164,6 +1164,10 @@ pub fn shareSpawnLock(shared: *const SpawnLock) void {
     }
 }
 
+pub fn sharedSpawnLock() ?*const SpawnLock {
+    return g_shared_spawn_lock.load(.acquire);
+}
+
 pub fn stopSharingSpawnLockForTest() void {
     g_shared_spawn_lock.store(null, .release);
 }

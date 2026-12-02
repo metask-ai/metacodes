@@ -23,7 +23,7 @@ const std = @import("std");
 const host_queue = @import("metacodes-internal").core.host_queue;
 const sync = @import("metacodes-internal").platform.sync;
 const types = @import("metacodes-internal").types;
-const permission_mode = @import("metacodes-internal").permission.mode;
+const permission_names = @import("../permission_names.zig");
 
 /// One queued message. Slices are owned by the queue's allocator once popped.
 pub const Submission = struct {
@@ -54,8 +54,8 @@ pub const ParseError = error{
     EmptyText,
     /// `model` is present but not a non-empty string.
     InvalidModel,
-    /// `permission_mode` is present but not a mode name `permission/mode.zig`
-    /// `parseName` accepts.
+    /// `permission_mode` is present but not a mode name
+    /// `permission_names.parseName` accepts.
     InvalidPermissionMode,
     /// `idempotency_key` is present and not null: this host cannot honor it.
     UnsupportedIdempotencyKey,
@@ -106,7 +106,7 @@ pub fn parseObject(object: std.json.ObjectMap) ParseError!Request {
     };
     if (object.get("permission_mode")) |value| switch (value) {
         .null => {},
-        .string => |name| request.permission_mode = permission_mode.parseName(name) orelse return error.InvalidPermissionMode,
+        .string => |name| request.permission_mode = permission_names.parseName(name) orelse return error.InvalidPermissionMode,
         else => return error.InvalidPermissionMode,
     };
     return request;

@@ -23,6 +23,7 @@ comptime {
     _ = @import("component/plugin_process_test.zig");
     _ = @import("component/agent_session_permission_scope_test.zig");
     _ = @import("component/frontend_capabilities_test.zig");
+    _ = @import("component/kernel_runtime_test.zig");
     _ = @import("component/prompt_tool_coupling_test.zig");
     _ = @import("component/base_url_flag_test.zig");
     _ = @import("component/unknown_flag_test.zig");
