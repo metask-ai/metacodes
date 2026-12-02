@@ -1,5 +1,5 @@
 const std = @import("std");
-const cc = @import("cc");
+const cc = @import("test_core");
 const platform = @import("platform");
 
 const net = platform.net;

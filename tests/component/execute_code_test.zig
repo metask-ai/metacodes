@@ -1,6 +1,6 @@
 //! Actual provider requests -> AgentLoop -> QuickJS -> gated tools -> next request.
 const std = @import("std");
-const cc = @import("cc");
+const cc = @import("test_core");
 const harness = @import("harness");
 
 const FINAL_SSE =

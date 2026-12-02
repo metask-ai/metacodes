@@ -168,7 +168,7 @@ Within a `tests` or `packages` scope the component and integration suites
 change can reach. `scripts/zig_closure.py` follows every test file's
 `@import` and `@embedFile` closure from the candidate tree. A use of a named
 module goes to the file the module root re-exports under that name
-(`@import("cc").agent_loop`), not the whole module. Only a struct that holds
+(`@import("test_core").agent_loop`), not the whole module. Only a struct that holds
 nothing but re-exports is followed this way. A struct with fields or
 functions brings in its whole file. A test file that runs a
 built binary (`METACODES_TEST_CLI_BIN`, `zig-out/bin/<name>`) depends on that
