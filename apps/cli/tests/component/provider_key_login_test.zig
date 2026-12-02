@@ -15,12 +15,13 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
 const App = cc.app_module.App;
-const Slug = cc.provider_ids.Slug;
-const provider_login = cc.api_provider_login;
-const key_store = cc.provider_api_key_store;
+const Slug = core.provider_ids.Slug;
+const provider_login = core.api_provider_login;
+const key_store = core.provider_api_key_store;
 const picker_host = cc.repl_picker_host;
 
 const GOOD_KEY = "plan-key-good";
@@ -119,7 +120,7 @@ const Case = struct {
         self.arena.deinit();
     }
 
-    fn config(self: *Case, argv: []const [*:0]const u8) !cc.types_mod.Config {
+    fn config(self: *Case, argv: []const [*:0]const u8) !core.types_mod.Config {
         var parsed = cc.parseArgsForTest(argv, self.arena.allocator());
         try std.testing.expect(parsed.parse_error == null);
         parsed.state_root = self.root;
@@ -127,7 +128,7 @@ const Case = struct {
     }
 };
 
-fn zaiProfile(registry: *cc.provider_registry.ProviderRegistry) *const cc.provider_profile.ProviderProfile {
+fn zaiProfile(registry: *core.provider_registry.ProviderRegistry) *const core.provider_profile.ProviderProfile {
     return registry.find("zai-coding-plan").?;
 }
 
@@ -148,10 +149,10 @@ fn headerValue(captured: harness.CapturedRequest, name: []const u8) ?[]const u8 
 }
 
 fn runKey(case: *Case, io: std.Io, key: []const u8) !void {
-    var registry = try cc.provider_registry.ProviderRegistry.initWithBuiltins(std.testing.allocator);
+    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(std.testing.allocator);
     defer registry.deinit();
     const prepared = try provider_login.prepareApiKey(zaiProfile(&registry), "cn-personal", null, key, .{ .state_root = case.root });
-    _ = try prepared.run(std.testing.allocator, io, cc.api_oauth_login.stderrNotify(), null);
+    _ = try prepared.run(std.testing.allocator, io, core.api_oauth_login.stderrNotify(), null);
 }
 
 test "L2 key login: a key the check accepts is stored; a refused or unchecked one is not" {
@@ -190,7 +191,7 @@ test "L2 key login: a key the check accepts is stored; a refused or unchecked on
         var stored = (try key_store.load(std.testing.allocator, case.root, zai)).?;
         defer stored.deinit();
         try std.testing.expectEqualStrings(GOOD_KEY, stored.secret);
-        try std.testing.expectEqual(cc.provider_credential.CredentialKind.zai_coding_plan_api_key, stored.kind);
+        try std.testing.expectEqual(core.provider_credential.CredentialKind.zai_coding_plan_api_key, stored.kind);
         try std.testing.expectEqualStrings("cn-personal", stored.page.?);
     }
 }
@@ -242,12 +243,12 @@ test "L2 key login: a key never follows a redirect, from the check or any catalo
     // header to whatever host the redirect names.
     const url = try redirect.urlOwned(allocator);
     const models_url = try std.fmt.allocPrint(allocator, "{s}/api/coding/paas/v4/models", .{url[0 .. url.len - "/v1/messages".len]});
-    try std.testing.expectError(error.HttpError, cc.api_catalog_fetch.fetch(std.testing.allocator, io_runtime.io(), .{ .url = models_url, .bearer = GOOD_KEY }));
+    try std.testing.expectError(error.HttpError, core.api_catalog_fetch.fetch(std.testing.allocator, io_runtime.io(), .{ .url = models_url, .bearer = GOOD_KEY }));
     try std.testing.expectEqualStrings("Bearer " ++ GOOD_KEY, headerValue(redirect.lastRequest().?, "authorization").?);
     try std.testing.expectEqual(@as(usize, 0), target.requestCount());
 
     // A public catalog still follows it.
-    const answer = try cc.api_catalog_fetch.fetch(std.testing.allocator, io_runtime.io(), .{ .url = models_url });
+    const answer = try core.api_catalog_fetch.fetch(std.testing.allocator, io_runtime.io(), .{ .url = models_url });
     defer std.testing.allocator.free(answer.body);
     const followed = target.lastRequest() orelse return error.RedirectNotFollowed;
     try std.testing.expect(headerValue(followed, "authorization") == null);
@@ -283,8 +284,8 @@ test "L2 key login: a stored key starts a Z.AI session and reaches its requests,
     defer io_runtime.deinit();
     const app = try App.init(std.testing.allocator, io_runtime.io(), config, secret);
     defer app.deinit();
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = try app.provider().sendStream(&messages, null, null, null, null, null, "");
     while (try handle.next()) |event| switch (event) {
@@ -432,7 +433,7 @@ test "L2 key login (phase 2): OpenAI, Gemini, Qwen, MiniMax and Kimi check a pas
     const allocator = case.arena.allocator();
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
     defer io_runtime.deinit();
-    var registry = try cc.provider_registry.ProviderRegistry.initWithBuiltins(std.testing.allocator);
+    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(std.testing.allocator);
     defer registry.deinit();
 
     for (GUIDED_VENDORS) |vendor| {
@@ -444,7 +445,7 @@ test "L2 key login (phase 2): OpenAI, Gemini, Qwen, MiniMax and Kimi check a pas
         const key = try std.fmt.allocPrint(allocator, "guided-{s}-key", .{vendor.id});
         const prepared = try provider_login.prepareApiKey(profile, null, profile.default_channel, key, .{ .state_root = case.root });
         try std.testing.expectEqualStrings(vendor.page, prepared.page.id.slice());
-        _ = try prepared.run(std.testing.allocator, io_runtime.io(), cc.api_oauth_login.stderrNotify(), null);
+        _ = try prepared.run(std.testing.allocator, io_runtime.io(), core.api_oauth_login.stderrNotify(), null);
 
         const captured = server.lastRequest() orelse return error.NoRequestCaptured;
         try std.testing.expectEqualStrings("GET /api/coding/paas/v4/models HTTP/1.1", requestLine(captured));
@@ -454,12 +455,12 @@ test "L2 key login (phase 2): OpenAI, Gemini, Qwen, MiniMax and Kimi check a pas
         if (!std.mem.eql(u8, vendor.header, "authorization")) try std.testing.expect(headerValue(captured, "authorization") == null);
         // The check says it is metacodes, as every request does
         // (`http_connection.user_agent`), not std's `zig/<version>`.
-        try std.testing.expectEqualStrings("metacodes/" ++ cc.VERSION, headerValue(captured, "user-agent") orelse "");
+        try std.testing.expectEqualStrings("metacodes/" ++ core.VERSION, headerValue(captured, "user-agent") orelse "");
 
         var stored = (try key_store.load(std.testing.allocator, case.root, try Slug.parse(vendor.id))).?;
         defer stored.deinit();
         try std.testing.expectEqualStrings(key, stored.secret);
-        try std.testing.expectEqual(cc.provider_credential.CredentialKind.api_key, stored.kind);
+        try std.testing.expectEqual(core.provider_credential.CredentialKind.api_key, stored.kind);
         try std.testing.expectEqualStrings(vendor.page, stored.page.?);
     }
 }
@@ -470,12 +471,12 @@ test "L2 key login (phase 2): Gemini's 400 API_KEY_INVALID refuses the key; that
     defer case.deinit();
     var io_runtime = @import("platform").signal.threadedIo(case.arena.allocator(), .{});
     defer io_runtime.deinit();
-    var registry = try cc.provider_registry.ProviderRegistry.initWithBuiltins(std.testing.allocator);
+    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(std.testing.allocator);
     defer registry.deinit();
     const run = struct {
-        fn key(root: []const u8, io: std.Io, profile: *const cc.provider_profile.ProviderProfile) !void {
+        fn key(root: []const u8, io: std.Io, profile: *const core.provider_profile.ProviderProfile) !void {
             const prepared = try provider_login.prepareApiKey(profile, null, profile.default_channel, "guided-wrong-key", .{ .state_root = root });
-            _ = try prepared.run(std.testing.allocator, io, cc.api_oauth_login.stderrNotify(), null);
+            _ = try prepared.run(std.testing.allocator, io, core.api_oauth_login.stderrNotify(), null);
         }
     };
 

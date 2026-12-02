@@ -3,9 +3,9 @@
 //! `--help` argument exits before the in-process test root can inspect it.
 
 const std = @import("std");
-const cc = @import("cc");
+const core = @import("test_core");
 
-fn runCli(a: std.mem.Allocator, args: []const []const u8) !cc.tools_common.SpawnOut {
+fn runCli(a: std.mem.Allocator, args: []const []const u8) !core.tools_common.SpawnOut {
     const raw_path = std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest;
     const path = try a.dupeZ(u8, std.mem.span(raw_path));
 
@@ -18,13 +18,13 @@ fn runCli(a: std.mem.Allocator, args: []const []const u8) !cc.tools_common.Spawn
     for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     try argv.append(a, null);
 
-    return cc.tools_common.spawnCaptureWithStderrTimed(
+    return core.tools_common.spawnCaptureWithStderrTimed(
         argv.items,
         a,
         null,
         10_000,
         null,
-        cc.tools_common.MAX_SPAWN_CAPTURE_BYTES,
+        core.tools_common.MAX_SPAWN_CAPTURE_BYTES,
         null,
     );
 }

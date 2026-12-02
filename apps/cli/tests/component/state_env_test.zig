@@ -39,6 +39,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
 const testing = std.testing;
 
@@ -144,13 +145,13 @@ const Case = struct {
         for ([_][]const u8{ self.cli, "--state-dir", self.state }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         try argv.append(a, null);
-        const out = try cc.tools_common.spawnCaptureWithStderrTimed(
+        const out = try core.tools_common.spawnCaptureWithStderrTimed(
             argv.items,
             a,
             null,
             60_000,
             null,
-            cc.tools_common.MAX_SPAWN_CAPTURE_BYTES,
+            core.tools_common.MAX_SPAWN_CAPTURE_BYTES,
             self.work,
         );
         return .{ .exit_code = out.exit_code, .stdout = out.stdout, .stderr = out.stderr };
@@ -200,7 +201,7 @@ fn expectMetacodesUserAgent(captured: harness.CapturedRequest) !void {
         return error.TestUnexpectedResult;
     };
     var expected_buf: [64]u8 = undefined;
-    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected_buf, "metacodes/{s}", .{cc.VERSION}), value);
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected_buf, "metacodes/{s}", .{core.VERSION}), value);
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
@@ -542,13 +543,13 @@ test "state .env: a Metask sign-in and a stored /model default rank above the pr
     // with the file's key.
     var metask = try harness.MockServer.start(ANTHROPIC_SSE, 0);
     defer metask.stop();
-    var login = cc.core_auth.StoredCredentials{
+    var login = core.core_auth.StoredCredentials{
         .api_key = try testing.allocator.dupe(u8, "sk-metask-stored"),
         .selected_model = try testing.allocator.dupe(u8, "claude-sonnet-4-20250514"),
         .reasoning_effort = .high,
     };
     defer login.deinit(testing.allocator);
-    try cc.core_auth.saveToPath(testing.allocator, try std.fs.path.join(a, &.{ case.state, "auth.json" }), login);
+    try core.core_auth.saveToPath(testing.allocator, try std.fs.path.join(a, &.{ case.state, "auth.json" }), login);
     try case.write("state/.env", "DEEPSEEK_API_KEY=sk-file\nMETACODES_PROVIDER=deepseek\n");
     const signed_in = try case.run(&.{try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}/v1/messages", .{try originOf(a, metask)})}, &.{ "-p", "hi" });
     _ = try expectOneRequest(signed_in, metask, "/v1/messages", "sk-metask-stored");
@@ -602,13 +603,13 @@ test "state .env: the provider it names outranks the METASK_API_KEY beside it; u
     // does not outrank the stored key either.
     var stored_metask = try harness.MockServer.start(ANTHROPIC_SSE, 0);
     defer stored_metask.stop();
-    var login = cc.core_auth.StoredCredentials{
+    var login = core.core_auth.StoredCredentials{
         .api_key = try testing.allocator.dupe(u8, "sk-metask-stored"),
         .selected_model = try testing.allocator.dupe(u8, "claude-sonnet-4-20250514"),
         .reasoning_effort = .high,
     };
     defer login.deinit(testing.allocator);
-    try cc.core_auth.saveToPath(testing.allocator, try std.fs.path.join(a, &.{ case.state, "auth.json" }), login);
+    try core.core_auth.saveToPath(testing.allocator, try std.fs.path.join(a, &.{ case.state, "auth.json" }), login);
     try case.write("state/.env", "METASK_API_KEY=sk-metask-file\nDEEPSEEK_API_KEY=sk-deepseek-file\nMETACODES_PROVIDER=deepseek\n");
     const with_login = try case.run(&.{try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}/v1/messages", .{try originOf(a, stored_metask)})}, &.{ "-p", "hi" });
     _ = try expectOneRequest(with_login, stored_metask, "/v1/messages", "sk-metask-stored");
@@ -718,8 +719,8 @@ const InProcessEnv = struct {
 
 /// Send one turn on whatever route the session is on now.
 fn sendOneTurn(app: *App) !void {
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = try app.provider().sendStream(&messages, null, null, null, null, null, "");
     defer handle.deinit();
@@ -1113,7 +1114,7 @@ test "state .env: on another provider's session, Metask is listed with the sign-
 
     // The key `metacodes login` stored: Metask is a route a pick applies,
     // with that key, and the bill moves to the Metask account.
-    try cc.core_auth.saveToPath(a, try std.fs.path.join(a, &.{ case.state, "auth.json" }), .{
+    try core.core_auth.saveToPath(a, try std.fs.path.join(a, &.{ case.state, "auth.json" }), .{
         .api_key = try a.dupe(u8, "sk-metask-login"),
     });
     const app = try relayApp(&case, io_runtime.io());
@@ -1329,7 +1330,7 @@ test "state .env: a key login says which variable is read before the key it stor
     for ([_]Run{ plain, shell, file }) |run| {
         for ([_][]const u8{ "sk-stored-qwen", "sk-shell-qwen", "sk-file-qwen" }) |value| try expectAbsent(run.stderr, value);
     }
-    var stored = (try cc.provider_api_key_store.load(testing.allocator, case.state, cc.provider_ids.Slug.lit("qwen"))).?;
+    var stored = (try core.provider_api_key_store.load(testing.allocator, case.state, core.provider_ids.Slug.lit("qwen"))).?;
     defer stored.deinit();
     try testing.expectEqualStrings("sk-stored-qwen", stored.secret);
 }

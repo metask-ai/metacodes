@@ -6,6 +6,7 @@ const std = @import("std");
 const pfs = @import("platform").fs;
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
 /// 让 fixture 脚本可执行。
 ///
@@ -116,18 +117,18 @@ fn runScenario(
     defer allocator.free(url);
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "key", "model", url);
+    var client = core.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "key", "model", url);
     defer client.deinit();
-    var conversation = cc.conversation.Conversation.init(allocator);
+    var conversation = core.conversation.Conversation.init(allocator);
     defer conversation.deinit();
     try conversation.appendText(.user, "repair the repository");
-    var permission = cc.permission.createContext(.bypass_permissions, allocator);
+    var permission = core.permission.createContext(.bypass_permissions, allocator);
     permission.no_interactive_prompt = true;
-    const defs = try cc.tools.toToolDefinitions(allocator);
+    const defs = try core.tools.toToolDefinitions(allocator);
     defer allocator.free(defs);
-    var writer = cc.writer_backend.WriterBackend.initNull();
+    var writer = core.writer_backend.WriterBackend.initNull();
     const backend = writer.backend();
-    const result = try cc.agent_loop.run(
+    const result = try core.agent_loop.run(
         &conversation,
         client.provider(),
         defs,
@@ -143,7 +144,7 @@ fn runScenario(
         &backend,
         allocator,
     );
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     const first = try allocator.dupe(u8, server.requestAt(0).?.body());
     errdefer allocator.free(first);
     const after_test = try allocator.dupe(u8, server.requestAt(2).?.body());

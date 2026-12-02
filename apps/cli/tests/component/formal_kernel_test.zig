@@ -3,6 +3,7 @@ const pfs = @import("platform").fs;
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const tinykg_binary = @import("tinykg_binary");
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -32,8 +33,8 @@ test "L2 FormalAuditTask schema is TinyKG-gated and reaches fail-closed runtime"
     var definition_arena = std.heap.ArenaAllocator.init(allocator);
     defer definition_arena.deinit();
     const definition_allocator = definition_arena.allocator();
-    const enabled_ctx = cc.tool_prompt_ctx.PromptContext{ .tinykg_enabled = true };
-    const enabled = try cc.tools.toToolDefinitionsFull(definition_allocator, null, &enabled_ctx);
+    const enabled_ctx = core.tool_prompt_ctx.PromptContext{ .tinykg_enabled = true };
+    const enabled = try core.tools.toToolDefinitionsFull(definition_allocator, null, &enabled_ctx);
     const definition = findDefinition(enabled, "FormalAuditTask") orelse return error.MissingFormalAuditTask;
     try std.testing.expect(!definition.deferred);
     const specs = definition.input_schema.prop_specs orelse return error.MissingFormalAuditSchema;
@@ -42,21 +43,21 @@ test "L2 FormalAuditTask schema is TinyKG-gated and reaches fail-closed runtime"
     try std.testing.expectEqualStrings("integer", specs[0].type);
     try std.testing.expectEqualStrings("root_task_id", definition.input_schema.required.?[0]);
 
-    const disabled_ctx = cc.tool_prompt_ctx.PromptContext{ .tinykg_enabled = false };
-    const disabled = try cc.tools.toToolDefinitionsFull(definition_allocator, null, &disabled_ctx);
+    const disabled_ctx = core.tool_prompt_ctx.PromptContext{ .tinykg_enabled = false };
+    const disabled = try core.tools.toToolDefinitionsFull(definition_allocator, null, &disabled_ctx);
     try std.testing.expect(findDefinition(disabled, "FormalAuditTask") == null);
 
-    const tool = cc.tools.getTool("FormalAuditTask") orelse return error.MissingFormalAuditTask;
+    const tool = core.tools.getTool("FormalAuditTask") orelse return error.MissingFormalAuditTask;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
-    const ctx = cc.tool_context.ToolContext{
+    const ctx = core.tool_context.ToolContext{
         .allocator = allocator,
         .home_dir = root_buffer[0..root_len],
         .state_root = root_buffer[0..root_len],
     };
-    const receipt = try cc.tools.executeTool(tool, &ctx, "{\"root_task_id\":1}");
+    const receipt = try core.tools.executeTool(tool, &ctx, "{\"root_task_id\":1}");
     defer allocator.free(receipt);
     const Probe = struct {
         schema_version: []const u8,
@@ -72,7 +73,7 @@ test "L2 FormalAuditTask schema is TinyKG-gated and reaches fail-closed runtime"
     };
     var parsed = try std.json.parseFromSlice(Probe, allocator, receipt, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    try std.testing.expectEqualStrings(cc.formal_task_audit.RECEIPT_SCHEMA, parsed.value.schema_version);
+    try std.testing.expectEqualStrings(core.formal_task_audit.RECEIPT_SCHEMA, parsed.value.schema_version);
     try std.testing.expect(!parsed.value.pipeline.admitted);
     try std.testing.expect(parsed.value.artifact_bundle.authoritative_raw_evidence);
     try std.testing.expect(parsed.value.artifact_bundle.persisted);
@@ -88,11 +89,11 @@ test "L2 FormalAuditTask schema is TinyKG-gated and reaches fail-closed runtime"
 
     try std.testing.expectError(
         error.InvalidArguments,
-        cc.tools.executeTool(tool, &ctx, "{}"),
+        core.tools.executeTool(tool, &ctx, "{}"),
     );
 }
 
-fn findDefinition(definitions: []const cc.json_mod.ToolDefinition, name: []const u8) ?cc.json_mod.ToolDefinition {
+fn findDefinition(definitions: []const core.json_mod.ToolDefinition, name: []const u8) ?core.json_mod.ToolDefinition {
     for (definitions) |definition| {
         if (std.mem.eql(u8, definition.name, name)) return definition;
     }
@@ -101,7 +102,7 @@ fn findDefinition(definitions: []const cc.json_mod.ToolDefinition, name: []const
 
 test "L2 headless formal tool crosses registry, TinyKG sensor, compiled Lean, and receipt" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const kernel = (try cc.formal_test_kernel.resolve(std.testing.io, .formal)) orelse return error.SkipZigTest;
+    const kernel = (try core.formal_test_kernel.resolve(std.testing.io, .formal)) orelse return error.SkipZigTest;
     // This L2 intentionally exercises the production host-config seam. Avoid
     // clobbering a caller's deployment pin inside the aggregate test process.
     if (std.c.getenv("METACODES_FORMAL_KERNEL_PATH") != null or
@@ -133,7 +134,7 @@ test "L2 headless formal tool crosses registry, TinyKG sensor, compiled Lean, an
     const root = root_buffer[0..root_len];
     const store_path = try std.fmt.allocPrint(allocator, "{s}/formal-headless.kg", .{root});
     defer allocator.free(store_path);
-    var kg = try cc.kg_client.KgClient.init(allocator, .{
+    var kg = try core.kg_client.KgClient.init(allocator, .{
         .state_root = root,
         .domain = "formal-headless-l2",
         .config_bin = tinykg_bin,
@@ -145,7 +146,7 @@ test "L2 headless formal tool crosses registry, TinyKG sensor, compiled Lean, an
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
     const root_task_id = try kg.createTask("headless formal audit root", "task");
-    try std.testing.expectEqual(cc.kg_client.TaskStatus.open, try kg.taskStatus(root_task_id));
+    try std.testing.expectEqual(core.kg_client.TaskStatus.open, try kg.taskStatus(root_task_id));
 
     // The currently deployed TinyKG does not yet expose task-snapshot. Keep
     // that external dependency out of this metacodes mechanism L2 by wrapping
@@ -173,7 +174,7 @@ test "L2 headless formal tool crosses registry, TinyKG sensor, compiled Lean, an
 
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(
+    var client = core.client_mod.Client.initWithBaseUrl(
         allocator,
         io_runtime.io(),
         "test-key",
@@ -184,20 +185,20 @@ test "L2 headless formal tool crosses registry, TinyKG sensor, compiled Lean, an
 
     var definition_arena = std.heap.ArenaAllocator.init(allocator);
     defer definition_arena.deinit();
-    const prompt_ctx = cc.tool_prompt_ctx.PromptContext{ .tinykg_enabled = true };
-    const definitions = try cc.tools.toToolDefinitionsFull(
+    const prompt_ctx = core.tool_prompt_ctx.PromptContext{ .tinykg_enabled = true };
+    const definitions = try core.tools.toToolDefinitionsFull(
         definition_arena.allocator(),
         null,
         &prompt_ctx,
     );
 
-    var conversation = cc.conversation.Conversation.init(allocator);
+    var conversation = core.conversation.Conversation.init(allocator);
     defer conversation.deinit();
     try conversation.appendText(.user, "Audit the bounded task graph and report the formal receipt.");
-    const permission = cc.permission.createContext(.bypass_permissions, allocator);
-    var writer = cc.writer_backend.WriterBackend.initNull();
+    const permission = core.permission.createContext(.bypass_permissions, allocator);
+    var writer = core.writer_backend.WriterBackend.initNull();
     const backend = writer.backend();
-    const result = try cc.agent_loop.run(
+    const result = try core.agent_loop.run(
         &conversation,
         client.provider(),
         definitions,
@@ -212,7 +213,7 @@ test "L2 headless formal tool crosses registry, TinyKG sensor, compiled Lean, an
         &backend,
         allocator,
     );
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
 
     var receipt_bytes: ?[]const u8 = null;
@@ -261,19 +262,19 @@ test "L2 headless formal tool crosses registry, TinyKG sensor, compiled Lean, an
         .{ .ignore_unknown_fields = true },
     );
     defer parsed.deinit();
-    try std.testing.expectEqualStrings(cc.formal_task_audit.RECEIPT_SCHEMA, parsed.value.schema_version);
+    try std.testing.expectEqualStrings(core.formal_task_audit.RECEIPT_SCHEMA, parsed.value.schema_version);
     const identity = parsed.value.identity orelse return error.MissingFormalIdentity;
     const checker = parsed.value.checker orelse return error.MissingFormalChecker;
     const verdict = parsed.value.verdict orelse return error.MissingFormalVerdict;
     try std.testing.expectEqual(root_task_id, identity.root_task_id);
     try std.testing.expectEqual(@as(usize, 64), identity.snapshot_revision.len);
-    try std.testing.expectEqualStrings(cc.formal_runtime.CHECKER_VERSION, checker.expected_version);
+    try std.testing.expectEqualStrings(core.formal_runtime.CHECKER_VERSION, checker.expected_version);
     try std.testing.expectEqualStrings(checker_hash, checker.actual_sha256 orelse return error.MissingFormalCheckerHash);
     try std.testing.expectEqualStrings("none", checker.runtime_failure_kind orelse return error.MissingFormalFailureKind);
     try std.testing.expect(verdict.checker_admitted);
     try std.testing.expectEqual(@as(usize, 0), verdict.reason_codes.len);
     try std.testing.expectEqualStrings(
-        cc.formal_task_audit.WORK_CELL_RECEIPT_SCHEMA,
+        core.formal_task_audit.WORK_CELL_RECEIPT_SCHEMA,
         parsed.value.work_cell.schema_version,
     );
     try std.testing.expectEqualStrings("zig_operation_specific", parsed.value.work_cell.controller);
@@ -303,7 +304,7 @@ test "L2 headless formal tool crosses registry, TinyKG sensor, compiled Lean, an
 
     // The formal tool is a read-only gate: invoking it through the real agent
     // path must not advance the canonical task lifecycle.
-    try std.testing.expectEqual(cc.kg_client.TaskStatus.open, try kg.taskStatus(root_task_id));
+    try std.testing.expectEqual(core.kg_client.TaskStatus.open, try kg.taskStatus(root_task_id));
 
     const final_text = try cc.repl_headless.lastAssistantText(&conversation, allocator);
     defer allocator.free(final_text);
@@ -334,16 +335,16 @@ test "L2 headless formal tool crosses registry, TinyKG sensor, compiled Lean, an
         tampered_hash.ptr,
         1,
     ));
-    const formal_tool = cc.tools.getTool("FormalAuditTask") orelse return error.MissingFormalAuditTask;
+    const formal_tool = core.tools.getTool("FormalAuditTask") orelse return error.MissingFormalAuditTask;
     const args = try std.fmt.allocPrint(allocator, "{{\"root_task_id\":{d}}}", .{root_task_id});
     defer allocator.free(args);
-    const tool_ctx = cc.tool_context.ToolContext{
+    const tool_ctx = core.tool_context.ToolContext{
         .allocator = allocator,
         .home_dir = root,
         .state_root = root,
         .kg = &kg,
     };
-    const blocked_receipt = try cc.tools.executeTool(formal_tool, &tool_ctx, args);
+    const blocked_receipt = try core.tools.executeTool(formal_tool, &tool_ctx, args);
     defer allocator.free(blocked_receipt);
     const BlockedProbe = struct {
         checker: ?struct { runtime_failure_kind: ?[]const u8 },
@@ -391,11 +392,11 @@ test "L2 headless formal tool crosses registry, TinyKG sensor, compiled Lean, an
         blocked.value.work_cell.andon.permitted_recovery[0],
     );
     try std.testing.expect(blocked.value.pipeline.telemetry_persisted);
-    try std.testing.expectEqual(cc.kg_client.TaskStatus.open, try kg.taskStatus(root_task_id));
+    try std.testing.expectEqual(core.kg_client.TaskStatus.open, try kg.taskStatus(root_task_id));
 }
 
 test "L2 native formal audit consumes a real TinyKG task snapshot" {
-    const kernel = (try cc.formal_test_kernel.resolve(std.testing.io, .formal)) orelse return error.SkipZigTest;
+    const kernel = (try core.formal_test_kernel.resolve(std.testing.io, .formal)) orelse return error.SkipZigTest;
     const checker_path = kernel.path;
     const expected_sha256 = kernel.expected_sha256;
 
@@ -409,7 +410,7 @@ test "L2 native formal audit consumes a real TinyKG task snapshot" {
     const root = root_buffer[0..root_len];
     const store_path = try std.fmt.allocPrint(allocator, "{s}/formal-real.kg", .{root});
     defer allocator.free(store_path);
-    var kg = try cc.kg_client.KgClient.init(allocator, .{
+    var kg = try core.kg_client.KgClient.init(allocator, .{
         .state_root = root,
         .domain = "formal-audit-l2",
         .config_bin = tinykg_bin,
@@ -434,13 +435,13 @@ test "L2 native formal audit consumes a real TinyKG task snapshot" {
     defer allocator.free(telemetry_path);
     const args = try std.fmt.allocPrint(allocator, "{{\"root_task_id\":{d}}}", .{root_task_id});
     defer allocator.free(args);
-    const ctx = cc.tool_context.ToolContext{
+    const ctx = core.tool_context.ToolContext{
         .allocator = allocator,
         .home_dir = root,
         .state_root = root,
         .kg = &kg,
     };
-    const receipt = try cc.formal_task_audit.executeWithConfig(
+    const receipt = try core.formal_task_audit.executeWithConfig(
         &ctx,
         args,
         .{ .checker_path = checker_path, .expected_sha256 = expected_sha256 },
@@ -467,14 +468,14 @@ test "L2 native formal audit consumes a real TinyKG task snapshot" {
     const checker_provenance = checker.provenance orelse return error.MissingFormalProvenance;
     try std.testing.expectEqual(root_task_id, identity.root_task_id);
     try std.testing.expect(identity.snapshot_bytes > 0);
-    try std.testing.expectEqualStrings(cc.formal_provenance.MANIFEST_SCHEMA, checker_provenance.schema_version);
+    try std.testing.expectEqualStrings(core.formal_provenance.MANIFEST_SCHEMA, checker_provenance.schema_version);
     try std.testing.expect(parsed.value.pipeline.admitted);
     try std.testing.expect(parsed.value.pipeline.telemetry_persisted);
     try std.testing.expectEqualStrings("not_applicable_read_only", parsed.value.transaction.commit);
 }
 
 test "L2 native Lean derives reversible memory supersession from observed nodes" {
-    const kernel = (try cc.formal_test_kernel.resolve(std.testing.io, .formal)) orelse return error.SkipZigTest;
+    const kernel = (try core.formal_test_kernel.resolve(std.testing.io, .formal)) orelse return error.SkipZigTest;
     const checker_path = kernel.path;
     const expected_sha256 = kernel.expected_sha256;
 
@@ -485,7 +486,7 @@ test "L2 native Lean derives reversible memory supersession from observed nodes"
     const proposal =
         \\{"schema_version":"metacodes-memory-migration-proposal-v1","operation":"memory_supersede_existing","source_id":11,"replacement_id":12,"evidence_id":13,"effect":"add_deprecated_by_and_exclude_source","rollback":"remove_deprecated_by_and_restore_source","snapshot_revision":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
     ;
-    var admitted = try cc.formal_memory_migration.evaluate(
+    var admitted = try core.formal_memory_migration.evaluate(
         std.testing.allocator,
         snapshot,
         proposal,
@@ -497,15 +498,15 @@ test "L2 native Lean derives reversible memory supersession from observed nodes"
     try std.testing.expect(std.mem.indexOf(u8, admitted.request, "preserves_tasks") == null);
     try std.testing.expect(std.mem.indexOf(u8, admitted.request, "preserves_evidence") == null);
     try std.testing.expectEqual(
-        cc.formal_memory_migration.CommitGate.cas_unavailable,
+        core.formal_memory_migration.CommitGate.cas_unavailable,
         admitted.commitGate(revision, false),
     );
     try std.testing.expectEqual(
-        cc.formal_memory_migration.CommitGate.stale_revision,
+        core.formal_memory_migration.CommitGate.stale_revision,
         admitted.commitGate("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", true),
     );
     try std.testing.expectEqual(
-        cc.formal_memory_migration.CommitGate.ready_for_cas,
+        core.formal_memory_migration.CommitGate.ready_for_cas,
         admitted.commitGate(revision, true),
     );
 
@@ -514,7 +515,7 @@ test "L2 native Lean derives reversible memory supersession from observed nodes"
     const schema_drift_snapshot =
         \\{"schema_version":"tinykg-memory-migration-snapshot-v1","revision":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","bounded":true,"truncated":false,"source":{"id":11,"kind":"observation","schema_type":"lesson","current_generation":true,"retrieval_excluded":false,"contradicted":false},"replacement":{"id":12,"kind":"observation","schema_type":"bug","current_generation":true,"retrieval_excluded":false,"contradicted":false},"evidence":{"id":13,"kind":"verification","schema_type":"verification","current_generation":true,"retrieval_excluded":false,"contradicted":false},"deprecated_edge_exists":false}
     ;
-    var blocked = try cc.formal_memory_migration.evaluate(
+    var blocked = try core.formal_memory_migration.evaluate(
         std.testing.allocator,
         schema_drift_snapshot,
         proposal,
@@ -526,7 +527,7 @@ test "L2 native Lean derives reversible memory supersession from observed nodes"
     const verdict = blocked.invocation.verdict orelse return error.MissingMemoryVerdict;
     try std.testing.expect(!verdict.admitted);
     try std.testing.expectEqual(
-        cc.formal_memory_migration.CommitGate.checker_blocked,
+        core.formal_memory_migration.CommitGate.checker_blocked,
         blocked.commitGate(revision, true),
     );
     var found_schema_reason = false;
@@ -540,12 +541,12 @@ test "L2 native Lean derives reversible memory supersession from observed nodes"
     if (std.c.getenv("METACODES_TEST_FORMAL_EVIDENCE_PATH")) |raw_path| {
         const evidence_path = std.mem.span(raw_path);
         if (std.fs.path.isAbsolute(evidence_path)) {
-            var persisted = try cc.formal_memory_migration.persistMechanismEvidence(
+            var persisted = try core.formal_memory_migration.persistMechanismEvidence(
                 std.testing.allocator,
                 evidence_path,
                 &admitted,
-                cc.util_time.nowWallNs(),
-                cc.util_time.nowNs(),
+                core.util_time.nowWallNs(),
+                core.util_time.nowNs(),
             );
             defer persisted.deinit();
             try std.testing.expect(persisted.receipt.len > 0);
@@ -553,10 +554,10 @@ test "L2 native Lean derives reversible memory supersession from observed nodes"
             const bundle_dir = try std.fmt.allocPrint(
                 std.testing.allocator,
                 "{s}/{s}/{s}",
-                .{ parent, cc.formal_artifact_store.ARTIFACT_DIR_NAME, persisted.event_id[0..] },
+                .{ parent, core.formal_artifact_store.ARTIFACT_DIR_NAME, persisted.event_id[0..] },
             );
             defer std.testing.allocator.free(bundle_dir);
-            const verified_bundle = try cc.formal_artifact_store.verifyBundle(
+            const verified_bundle = try core.formal_artifact_store.verifyBundle(
                 std.testing.allocator,
                 bundle_dir,
             );
@@ -564,21 +565,21 @@ test "L2 native Lean derives reversible memory supersession from observed nodes"
                 persisted.manifest_sha256[0..],
                 verified_bundle.manifest_sha256[0..],
             );
-            var blocked_evidence = try cc.formal_memory_migration.persistMechanismEvidence(
+            var blocked_evidence = try core.formal_memory_migration.persistMechanismEvidence(
                 std.testing.allocator,
                 evidence_path,
                 &blocked,
-                cc.util_time.nowWallNs(),
-                cc.util_time.nowNs(),
+                core.util_time.nowWallNs(),
+                core.util_time.nowNs(),
             );
             defer blocked_evidence.deinit();
             const blocked_bundle_dir = try std.fmt.allocPrint(
                 std.testing.allocator,
                 "{s}/{s}/{s}",
-                .{ parent, cc.formal_artifact_store.ARTIFACT_DIR_NAME, blocked_evidence.event_id[0..] },
+                .{ parent, core.formal_artifact_store.ARTIFACT_DIR_NAME, blocked_evidence.event_id[0..] },
             );
             defer std.testing.allocator.free(blocked_bundle_dir);
-            const verified_blocked = try cc.formal_artifact_store.verifyBundle(
+            const verified_blocked = try core.formal_artifact_store.verifyBundle(
                 std.testing.allocator,
                 blocked_bundle_dir,
             );

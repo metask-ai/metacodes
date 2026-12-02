@@ -4,6 +4,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
 
@@ -78,7 +79,7 @@ const ActivationOrderProbe = struct {
         self.count += 1;
     }
 
-    fn activate(raw: *anyopaque, registrar: *cc.plugin.effect_scope.Registrar) cc.plugin.effect_scope.Error!void {
+    fn activate(raw: *anyopaque, registrar: *core.plugin.effect_scope.Registrar) core.plugin.effect_scope.Error!void {
         const context: *Context = @ptrCast(@alignCast(raw));
         context.probe.push(context.activation_event);
         try registrar.add("activation", raw, cleanup);
@@ -90,11 +91,11 @@ const ActivationOrderProbe = struct {
         context.probe.push(context.cleanup_event);
     }
 
-    fn execute(_: *anyopaque, _: cc.agent_session.HostRunIdentity, _: []const u8) error{OutOfMemory}!cc.agent_session.HostToolOutcome {
+    fn execute(_: *anyopaque, _: core.agent_session.HostRunIdentity, _: []const u8) error{OutOfMemory}!core.agent_session.HostToolOutcome {
         return .fatal;
     }
 
-    fn tool(context: *Context) cc.agent_session.HostSyncTool {
+    fn tool(context: *Context) core.agent_session.HostSyncTool {
         return .{
             .definition = .{
                 .name = "Probe",
@@ -120,7 +121,7 @@ const PolicyFilter = struct {
         return allowsTool(raw, name);
     }
 
-    fn policy(self: *const PolicyFilter) cc.agent_session.AdvisoryPolicy {
+    fn policy(self: *const PolicyFilter) core.agent_session.AdvisoryPolicy {
         return .{
             .ctx = self,
             .allowsToolFn = allowsTool,
@@ -135,20 +136,20 @@ const RequiredFirstProbe = struct {
 
     fn dispatch(
         raw: *const anyopaque,
-        tool_ctx: *const cc.tools.ToolContext,
+        tool_ctx: *const core.tools.ToolContext,
         name: []const u8,
         _: []const u8,
-    ) anyerror!cc.tools.ToolDispatchOutcome {
+    ) anyerror!core.tools.ToolDispatchOutcome {
         const self: *RequiredFirstProbe = @ptrCast(@alignCast(@constCast(raw)));
         if (std.mem.eql(u8, name, "Skill")) {
             self.skill_calls += 1;
-            return .{ .ok = cc.tools.ToolResultBody.initInline(try tool_ctx.allocator.dupe(u8, "activated")) };
+            return .{ .ok = core.tools.ToolResultBody.initInline(try tool_ctx.allocator.dupe(u8, "activated")) };
         }
         self.other_calls += 1;
-        return .{ .ok = cc.tools.ToolResultBody.initInline(try tool_ctx.allocator.dupe(u8, "unexpected")) };
+        return .{ .ok = core.tools.ToolResultBody.initInline(try tool_ctx.allocator.dupe(u8, "unexpected")) };
     }
 
-    fn metadata(_: *const anyopaque, _: []const u8) ?cc.tools.ToolMeta {
+    fn metadata(_: *const anyopaque, _: []const u8) ?core.tools.ToolMeta {
         return .{ .kind = .external, .category = .execute, .replay = .never, .prefetch_safe = false };
     }
 
@@ -160,7 +161,7 @@ const RequiredFirstProbe = struct {
         };
     }
 
-    fn dispatcher(self: *RequiredFirstProbe) cc.tools.ToolDispatcher {
+    fn dispatcher(self: *RequiredFirstProbe) core.tools.ToolDispatcher {
         return .{
             .ctx = @ptrCast(self),
             .dispatchFn = dispatch,
@@ -283,14 +284,14 @@ test "L2 CLI plugin package reaches App canonical Skill Agent and provider reque
     );
     try std.testing.expect(app.skill_runtime.findRecord("acme_dreview:review") != null);
     const plugin_agent = app.agents.find("acme_dreview:reviewer") orelse return error.PluginAgentMissing;
-    try std.testing.expectEqual(cc.agents_def.Origin.plugin, plugin_agent.origin);
+    try std.testing.expectEqual(core.agents_def.Origin.plugin, plugin_agent.origin);
     try std.testing.expectEqualStrings("acme_dreview:review", plugin_agent.preload_skills[0]);
     try std.testing.expect(std.mem.indexOf(u8, app.system_prompt orelse "", "APP_PLUGIN_AGENT_DESCRIPTION") != null);
 
     try app.conversation.appendText(.user, "inspect using the configured plugin");
-    var writer = cc.writer_backend.WriterBackend.initNull();
+    var writer = core.writer_backend.WriterBackend.initNull();
     const backend = writer.backend();
-    _ = try cc.agent_loop.run(
+    _ = try core.agent_loop.run(
         &app.conversation,
         app.provider(),
         app.tool_defs,
@@ -325,9 +326,9 @@ test "L2 external plugin manifest changes canonical Skill schema sent to provide
         "---\nname: review\ndescription: PLUGIN_REVIEW_DESCRIPTION\nmodel-activation: required-first\n---\nPLUGIN_REVIEW_BODY\n",
     );
 
-    const snapshot = try cc.plugin.runtime.Snapshot.create(allocator, .{
+    const snapshot = try core.plugin.runtime.Snapshot.create(allocator, .{
         .generation = @enumFromInt(7),
-        .supported_capabilities = cc.plugin.contract.CapabilitySet.from(&.{.skill_bundle}),
+        .supported_capabilities = core.plugin.contract.CapabilitySet.from(&.{.skill_bundle}),
         .packages = &.{.{ .root = root, .layer = .project }},
     });
     defer snapshot.destroy();
@@ -338,34 +339,34 @@ test "L2 external plugin manifest changes canonical Skill schema sent to provide
 
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
     defer io_runtime.deinit();
-    var skill_runtime = cc.skills_cli_adapter.Runtime.init(allocator, io_runtime.io());
+    var skill_runtime = core.skills_cli_adapter.Runtime.init(allocator, io_runtime.io());
     defer skill_runtime.deinit();
-    var projection = cc.skills.SkillSet.init(allocator);
+    var projection = core.skills.SkillSet.init(allocator);
     defer projection.deinit();
     try skill_runtime.loadSources(root, "", "plugin-generation-7", snapshot.skill_sources, &projection);
     try std.testing.expect(skill_runtime.findRecord("acme_dreview:review") != null);
 
-    var registry = cc.tools_dynamic.DynRegistry.init(allocator);
+    var registry = core.tools_dynamic.DynRegistry.init(allocator);
     defer registry.deinit();
-    try cc.skills_tool.registerSkillTool(&registry, &skill_runtime);
+    try core.skills_tool.registerSkillTool(&registry, &skill_runtime);
     var definitions_arena = std.heap.ArenaAllocator.init(allocator);
     defer definitions_arena.deinit();
-    const definitions = try cc.tools.toToolDefinitionsWithDyn(definitions_arena.allocator(), &registry);
+    const definitions = try core.tools.toToolDefinitionsWithDyn(definitions_arena.allocator(), &registry);
     try std.testing.expect(skill_runtime.applyModelToolSchema(definitions));
 
     var server = try harness.MockServer.start(END_TURN_SSE, 0);
     defer server.stop();
     const url = try server.urlOwned(allocator);
     defer allocator.free(url);
-    var client = cc.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "test-key", "glm-5.2", url);
+    var client = core.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "test-key", "glm-5.2", url);
     defer client.deinit();
-    var conversation = cc.conversation.Conversation.init(allocator);
+    var conversation = core.conversation.Conversation.init(allocator);
     defer conversation.deinit();
     try conversation.appendText(.user, "use the plugin if relevant");
-    const permission = cc.permission.createContext(.bypass_permissions, allocator);
-    var writer = cc.writer_backend.WriterBackend.initNull();
+    const permission = core.permission.createContext(.bypass_permissions, allocator);
+    var writer = core.writer_backend.WriterBackend.initNull();
     const backend = writer.backend();
-    _ = try cc.agent_loop.run(&conversation, client.provider(), definitions, &permission, .{
+    _ = try core.agent_loop.run(&conversation, client.provider(), definitions, &permission, .{
         .max_turns = 1,
         .system_prompt = "plugin-l2",
     }, &backend, allocator);
@@ -397,7 +398,7 @@ test "L2 required-first survives an ignoring GLM gateway and blocks earlier tool
 
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(
+    var client = core.client_mod.Client.initWithBaseUrl(
         allocator,
         io_runtime.io(),
         "test-key",
@@ -406,7 +407,7 @@ test "L2 required-first survives an ignoring GLM gateway and blocks earlier tool
     );
     defer client.deinit();
 
-    const definitions = [_]cc.json_mod.ToolDefinition{
+    const definitions = [_]core.json_mod.ToolDefinition{
         .{
             .name = "Skill",
             .description = "activate the exact bound Skill",
@@ -426,13 +427,13 @@ test "L2 required-first survives an ignoring GLM gateway and blocks earlier tool
         },
     };
     var probe = RequiredFirstProbe{};
-    var conversation = cc.conversation.Conversation.init(allocator);
+    var conversation = core.conversation.Conversation.init(allocator);
     defer conversation.deinit();
     try conversation.appendText(.user, "make the requested change");
-    const permission = cc.permission.createContext(.bypass_permissions, allocator);
-    var writer = cc.writer_backend.WriterBackend.initNull();
+    const permission = core.permission.createContext(.bypass_permissions, allocator);
+    var writer = core.writer_backend.WriterBackend.initNull();
     const backend = writer.backend();
-    const result = try cc.agent_loop.run(
+    const result = try core.agent_loop.run(
         &conversation,
         client.provider(),
         &definitions,
@@ -446,7 +447,7 @@ test "L2 required-first survives an ignoring GLM gateway and blocks earlier tool
         allocator,
     );
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     try std.testing.expectEqual(@as(u32, 2), result.tool_calls);
     try std.testing.expectEqual(@as(usize, 1), probe.skill_calls);
     try std.testing.expectEqual(@as(usize, 0), probe.other_calls);
@@ -474,7 +475,7 @@ test "L2 required-first satisfaction survives compact boundary without schema ca
 
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(
+    var client = core.client_mod.Client.initWithBaseUrl(
         allocator,
         io_runtime.io(),
         "test-key",
@@ -483,7 +484,7 @@ test "L2 required-first satisfaction survives compact boundary without schema ca
     );
     defer client.deinit();
 
-    const skill = cc.json_mod.ToolDefinition{
+    const skill = core.json_mod.ToolDefinition{
         .name = "Skill",
         .description = "cache-stable activation tool",
         .input_schema = .{ .type = "object", .prop_specs = &.{
@@ -495,11 +496,11 @@ test "L2 required-first satisfaction survives compact boundary without schema ca
             .argument_value = "verify-change",
         },
     };
-    var conversation = cc.conversation.Conversation.init(allocator);
+    var conversation = core.conversation.Conversation.init(allocator);
     defer conversation.deinit();
     try conversation.appendText(.user, "original request");
 
-    const use_blocks = try allocator.alloc(cc.message.Block, 1);
+    const use_blocks = try allocator.alloc(core.message.Block, 1);
     use_blocks[0] = .{ .tool_use = .{
         .id = try allocator.dupe(u8, "skill_compacted"),
         .name = try allocator.dupe(u8, "Skill"),
@@ -507,7 +508,7 @@ test "L2 required-first satisfaction survives compact boundary without schema ca
     } };
     try conversation.append(.{ .role = .assistant, .blocks = use_blocks });
 
-    const result_blocks = try allocator.alloc(cc.message.Block, 1);
+    const result_blocks = try allocator.alloc(core.message.Block, 1);
     result_blocks[0] = .{ .tool_result = .{
         .tool_use_id = try allocator.dupe(u8, "skill_compacted"),
         .content = try allocator.dupe(u8, "activated"),
@@ -516,10 +517,10 @@ test "L2 required-first satisfaction survives compact boundary without schema ca
     try conversation.appendText(.user, "continue after compact");
     try conversation.restoreCompactState(3, "summary without a trusted activation marker");
 
-    const permission = cc.permission.createContext(.bypass_permissions, allocator);
-    var writer = cc.writer_backend.WriterBackend.initNull();
+    const permission = core.permission.createContext(.bypass_permissions, allocator);
+    var writer = core.writer_backend.WriterBackend.initNull();
     const backend = writer.backend();
-    const run_result = try cc.agent_loop.run(
+    const run_result = try core.agent_loop.run(
         &conversation,
         client.provider(),
         &.{skill},
@@ -528,7 +529,7 @@ test "L2 required-first satisfaction survives compact boundary without schema ca
         &backend,
         allocator,
     );
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, run_result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, run_result.stop_reason);
 
     const body = (server.lastRequest() orelse return error.NoRequestCaptured).body();
     try std.testing.expect(std.mem.indexOf(u8, body, "blocking requirement") != null);
@@ -560,9 +561,9 @@ test "external plugin loader fails closed on symlinked manifest" {
     defer allocator.free(target_z);
     if (std.c.symlink(target_z.ptr, link.ptr) != 0) return error.SkipZigTest;
 
-    try std.testing.expectError(error.PackageManifestUntrusted, cc.plugin.runtime.Snapshot.create(allocator, .{
+    try std.testing.expectError(error.PackageManifestUntrusted, core.plugin.runtime.Snapshot.create(allocator, .{
         .generation = @enumFromInt(1),
-        .supported_capabilities = cc.plugin.contract.CapabilitySet.from(&.{.skill_bundle}),
+        .supported_capabilities = core.plugin.contract.CapabilitySet.from(&.{.skill_bundle}),
         .packages = &.{.{ .root = root, .layer = .project }},
     }));
 }
@@ -578,14 +579,14 @@ test "external plugin dependency and Host capability negotiation fail before pub
         "{\"schema_version\":1,\"id\":\"acme.review\",\"version\":\"1.0.0\",\"capabilities\":[\"skill_bundle\"],\"requires\":[{\"id\":\"acme.base\",\"minimum_version\":\"1.0.0\"}]}",
         "---\nname: review\ndescription: review\n---\nbody\n",
     );
-    try std.testing.expectError(error.UnsupportedHostCapability, cc.plugin.runtime.Snapshot.create(allocator, .{
+    try std.testing.expectError(error.UnsupportedHostCapability, core.plugin.runtime.Snapshot.create(allocator, .{
         .generation = @enumFromInt(1),
-        .supported_capabilities = cc.plugin.contract.CapabilitySet.from(&.{.agent_bundle}),
+        .supported_capabilities = core.plugin.contract.CapabilitySet.from(&.{.agent_bundle}),
         .packages = &.{.{ .root = root, .layer = .project }},
     }));
-    try std.testing.expectError(error.MissingDependency, cc.plugin.runtime.Snapshot.create(allocator, .{
+    try std.testing.expectError(error.MissingDependency, core.plugin.runtime.Snapshot.create(allocator, .{
         .generation = @enumFromInt(1),
-        .supported_capabilities = cc.plugin.contract.CapabilitySet.from(&.{.skill_bundle}),
+        .supported_capabilities = core.plugin.contract.CapabilitySet.from(&.{.skill_bundle}),
         .packages = &.{.{ .root = root, .layer = .project }},
     }));
 }
@@ -601,39 +602,39 @@ test "declared but unwired contribution categories fail before snapshot publicat
         "{\"schema_version\":1,\"id\":\"acme.ontology\",\"version\":\"1.0.0\",\"capabilities\":[\"ontology_evidence\"]}",
         null,
     );
-    try std.testing.expectError(error.UnsupportedContribution, cc.plugin.runtime.Snapshot.create(allocator, .{
+    try std.testing.expectError(error.UnsupportedContribution, core.plugin.runtime.Snapshot.create(allocator, .{
         .generation = @enumFromInt(1),
         // Even a caller accidentally advertising support cannot publish an
         // empty/fake contribution: Runtime requires a concrete projector.
-        .supported_capabilities = cc.plugin.contract.CapabilitySet.from(&.{.ontology_evidence}),
+        .supported_capabilities = core.plugin.contract.CapabilitySet.from(&.{.ontology_evidence}),
         .packages = &.{.{ .root = root, .layer = .project }},
     }));
 
-    const provider_plugin = cc.plugin.runtime.StaticPlugin{
+    const provider_plugin = core.plugin.runtime.StaticPlugin{
         .descriptor = .{
-            .id = try cc.plugin.contract.PluginId.parse("acme.provider"),
+            .id = try core.plugin.contract.PluginId.parse("acme.provider"),
             .version = .{ .major = 1, .minor = 0, .patch = 0 },
             .form = .static_trusted,
-            .capabilities = cc.plugin.contract.CapabilitySet.from(&.{.provider}),
+            .capabilities = core.plugin.contract.CapabilitySet.from(&.{.provider}),
         },
     };
-    try std.testing.expectError(error.UnsupportedContribution, cc.plugin.runtime.Snapshot.create(allocator, .{
+    try std.testing.expectError(error.UnsupportedContribution, core.plugin.runtime.Snapshot.create(allocator, .{
         .generation = @enumFromInt(1),
-        .supported_capabilities = cc.plugin.contract.CapabilitySet.from(&.{.provider}),
+        .supported_capabilities = core.plugin.contract.CapabilitySet.from(&.{.provider}),
         .static_plugins = &.{provider_plugin},
     }));
 
-    const hook_without_projector = cc.plugin.runtime.StaticPlugin{
+    const hook_without_projector = core.plugin.runtime.StaticPlugin{
         .descriptor = .{
-            .id = try cc.plugin.contract.PluginId.parse("acme.hook"),
+            .id = try core.plugin.contract.PluginId.parse("acme.hook"),
             .version = .{ .major = 1, .minor = 0, .patch = 0 },
             .form = .static_trusted,
-            .capabilities = cc.plugin.contract.CapabilitySet.from(&.{.advisory_hook}),
+            .capabilities = core.plugin.contract.CapabilitySet.from(&.{.advisory_hook}),
         },
     };
-    try std.testing.expectError(error.UnsupportedContribution, cc.plugin.runtime.Snapshot.create(allocator, .{
+    try std.testing.expectError(error.UnsupportedContribution, core.plugin.runtime.Snapshot.create(allocator, .{
         .generation = @enumFromInt(1),
-        .supported_capabilities = cc.plugin.contract.CapabilitySet.from(&.{.advisory_hook}),
+        .supported_capabilities = core.plugin.contract.CapabilitySet.from(&.{.advisory_hook}),
         .static_plugins = &.{hook_without_projector},
     }));
 }
@@ -652,19 +653,19 @@ test "L2 plugin effect lifecycle follows dependency order and atomically rolls b
         .cleanup_event = 3,
         .fail = true,
     };
-    const version = try cc.plugin.contract.Version.parse("1.0.0");
-    const provider_id = try cc.plugin.contract.PluginId.parse("acme.provider");
-    const requires_provider = [_]cc.plugin.contract.Dependency{.{
+    const version = try core.plugin.contract.Version.parse("1.0.0");
+    const provider_id = try core.plugin.contract.PluginId.parse("acme.provider");
+    const requires_provider = [_]core.plugin.contract.Dependency{.{
         .id = provider_id,
         .minimum = version,
     }};
-    const plugins = [_]cc.plugin.runtime.StaticPlugin{
+    const plugins = [_]core.plugin.runtime.StaticPlugin{
         .{
             .descriptor = .{
-                .id = try cc.plugin.contract.PluginId.parse("acme.consumer"),
+                .id = try core.plugin.contract.PluginId.parse("acme.consumer"),
                 .version = version,
                 .form = .static_trusted,
-                .capabilities = cc.plugin.contract.CapabilitySet.from(&.{.host_tool}),
+                .capabilities = core.plugin.contract.CapabilitySet.from(&.{.host_tool}),
                 .dependencies = &requires_provider,
             },
             .tools = &.{ActivationOrderProbe.tool(&consumer_context)},
@@ -675,16 +676,16 @@ test "L2 plugin effect lifecycle follows dependency order and atomically rolls b
                 .id = provider_id,
                 .version = version,
                 .form = .static_trusted,
-                .capabilities = cc.plugin.contract.CapabilitySet.from(&.{.host_tool}),
+                .capabilities = core.plugin.contract.CapabilitySet.from(&.{.host_tool}),
             },
             .tools = &.{ActivationOrderProbe.tool(&provider_context)},
             .activation = .{ .ctx = &provider_context, .activate = ActivationOrderProbe.activate },
         },
     };
 
-    try std.testing.expectError(error.PluginActivationFailed, cc.plugin.runtime.Snapshot.create(allocator, .{
+    try std.testing.expectError(error.PluginActivationFailed, core.plugin.runtime.Snapshot.create(allocator, .{
         .generation = @enumFromInt(1),
-        .supported_capabilities = cc.plugin.contract.CapabilitySet.from(&.{.host_tool}),
+        .supported_capabilities = core.plugin.contract.CapabilitySet.from(&.{.host_tool}),
         .static_plugins = &plugins,
     }));
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, &probe.events);
@@ -695,30 +696,30 @@ test "static advisory policies from multiple plugins compose as an intersection"
     const allocator = std.testing.allocator;
     const deny_write = PolicyFilter{ .denied_name = "Write" };
     const deny_bash = PolicyFilter{ .denied_name = "Bash" };
-    const version = try cc.plugin.contract.Version.parse("1.0.0");
-    const plugins = [_]cc.plugin.runtime.StaticPlugin{
+    const version = try core.plugin.contract.Version.parse("1.0.0");
+    const plugins = [_]core.plugin.runtime.StaticPlugin{
         .{
             .descriptor = .{
-                .id = try cc.plugin.contract.PluginId.parse("acme.no-write"),
+                .id = try core.plugin.contract.PluginId.parse("acme.no-write"),
                 .version = version,
                 .form = .static_trusted,
-                .capabilities = cc.plugin.contract.CapabilitySet.from(&.{.advisory_hook}),
+                .capabilities = core.plugin.contract.CapabilitySet.from(&.{.advisory_hook}),
             },
             .advisory_policy = deny_write.policy(),
         },
         .{
             .descriptor = .{
-                .id = try cc.plugin.contract.PluginId.parse("acme.no-bash"),
+                .id = try core.plugin.contract.PluginId.parse("acme.no-bash"),
                 .version = version,
                 .form = .static_trusted,
-                .capabilities = cc.plugin.contract.CapabilitySet.from(&.{.advisory_hook}),
+                .capabilities = core.plugin.contract.CapabilitySet.from(&.{.advisory_hook}),
             },
             .advisory_policy = deny_bash.policy(),
         },
     };
-    const snapshot = try cc.plugin.runtime.Snapshot.create(allocator, .{
+    const snapshot = try core.plugin.runtime.Snapshot.create(allocator, .{
         .generation = @enumFromInt(1),
-        .supported_capabilities = cc.plugin.contract.CapabilitySet.from(&.{.advisory_hook}),
+        .supported_capabilities = core.plugin.contract.CapabilitySet.from(&.{.advisory_hook}),
         .static_plugins = &plugins,
     });
     defer snapshot.destroy();
@@ -745,9 +746,9 @@ test "managed layer deterministically wins before contribution directories are r
     const high_manifest = "{\"schema_version\":1,\"id\":\"acme.review\",\"version\":\"2.0.0\",\"capabilities\":[\"skill_bundle\"]}";
     try createPackage(low, low_manifest, null);
     try createPackage(high, high_manifest, "---\nname: review\ndescription: managed\n---\nmanaged\n");
-    const snapshot = try cc.plugin.runtime.Snapshot.create(allocator, .{
+    const snapshot = try core.plugin.runtime.Snapshot.create(allocator, .{
         .generation = @enumFromInt(2),
-        .supported_capabilities = cc.plugin.contract.CapabilitySet.from(&.{.skill_bundle}),
+        .supported_capabilities = core.plugin.contract.CapabilitySet.from(&.{.skill_bundle}),
         .packages = &.{
             .{ .root = high, .layer = .managed },
             .{ .root = low, .layer = .personal },

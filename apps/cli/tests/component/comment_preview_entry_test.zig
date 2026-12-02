@@ -1,5 +1,6 @@
 const std = @import("std");
 const cc = @import("cc");
+const core = @import("test_core");
 const harness = @import("harness");
 const ppaths = @import("platform").paths;
 const pfs = @import("platform").fs;
@@ -113,7 +114,7 @@ const Fixture = struct {
         const config = cc.parseArgsForTest(&argv, allocator);
         try std.testing.expect(config.parse_error == null);
 
-        self.previous_cwd = try cc.util_fs.getCwd(a);
+        self.previous_cwd = try core.util_fs.getCwd(a);
         errdefer a.free(self.previous_cwd);
         try chdirTo(repo);
         errdefer chdirTo(self.previous_cwd) catch {};
@@ -140,7 +141,7 @@ const Fixture = struct {
     fn expectWriteRefused(self: *Fixture) !void {
         try std.testing.expectEqual(@as(usize, 2), self.server.requestCount());
         const first = (self.server.requestAt(0) orelse return error.NoRequestCaptured).body();
-        try std.testing.expect(std.mem.indexOf(u8, first, cc.system_prompt.COMMENT_GUIDANCE) != null);
+        try std.testing.expect(std.mem.indexOf(u8, first, core.system_prompt.COMMENT_GUIDANCE) != null);
         const followup = (self.server.requestAt(1) orelse return error.NoRequestCaptured).body();
         try std.testing.expect(std.mem.indexOf(u8, followup, "adds a code comment") != null);
         try std.testing.expect(!pfs.exists(self.target.ptr));
@@ -152,8 +153,8 @@ test "L2 comment preview: a /name fork Skill's Write refuses a new comment" {
     try fx.setup();
     defer fx.deinit();
     try std.testing.expectEqual(
-        cc.skills_cli_adapter.SlashDisposition.handled,
-        try cc.skills_cli_adapter.handleSlash(fx.app, std.testing.allocator, "forkwriter"),
+        core.skills_cli_adapter.SlashDisposition.handled,
+        try core.skills_cli_adapter.handleSlash(fx.app, std.testing.allocator, "forkwriter"),
     );
     try fx.expectWriteRefused();
 }
@@ -163,14 +164,14 @@ test "L2 comment preview: a process teammate's Write refuses a new comment" {
     var fx: Fixture = undefined;
     try fx.setup();
     defer fx.deinit();
-    const session = cc.session_id.gen();
-    var sw = cc.swarm_context.SwarmContext{ .allocator = a, .session = session, .state_root = fx.app.stateRoot(), .self_name = "worker", .team_sanitized = try a.dupe(u8, "proj") };
+    const session = core.session_id.gen();
+    var sw = core.swarm_context.SwarmContext{ .allocator = a, .session = session, .state_root = fx.app.stateRoot(), .self_name = "worker", .team_sanitized = try a.dupe(u8, "proj") };
     defer sw.deinit();
     try fx.app.conversation.appendText(.user, "write new.py");
-    var sink = cc.writer_backend.WriterBackend.initNull();
+    var sink = core.writer_backend.WriterBackend.initNull();
     const backend = sink.backend();
-    const options = cc.TeammateHost.loopOptions(fx.app, &sw, session, cc.session_id.gen(), "worker@proj");
-    const result = try cc.agent_loop.run(&fx.app.conversation, fx.app.provider(), fx.app.tool_defs, &fx.app.permission_ctx, options, &backend, fx.app.allocator);
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    const options = cc.TeammateHost.loopOptions(fx.app, &sw, session, core.session_id.gen(), "worker@proj");
+    const result = try core.agent_loop.run(&fx.app.conversation, fx.app.provider(), fx.app.tool_defs, &fx.app.permission_ctx, options, &backend, fx.app.allocator);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     try fx.expectWriteRefused();
 }
