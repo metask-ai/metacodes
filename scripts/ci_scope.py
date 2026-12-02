@@ -1442,7 +1442,10 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
     every changed script suite, which CI runs on a checks-leg step of its own
     when build.zig does not. The rest of the AGENTS.md checklist runs on its
     own."""
-    bench = [[sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"]] if selection.bench_tests else []
+    bench = [
+        [sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract"],
+        [sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"],
+    ] if selection.bench_tests else []
     if selection.bench_smoke and not windows:
         bench.append([sys.executable, "bench/bench_cli_smoke.py"])
     if not selection.suites:

@@ -602,7 +602,7 @@ jobs:
         run: zig build test:product-runtime -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
       - name: Bench unit suites
         if: matrix.product && env.FAST_PATH != 'true' && env.BENCH_TESTS != 'false'
-        run: python3 bench/tests/run.py --jobs 4 -v
+        run: python3 -m unittest scripts.tests.test_bench_feature_contract && python3 bench/tests/run.py --jobs 4 -v
       - name: Bench CLI smoke
         if: matrix.product && env.FAST_PATH != 'true' && env.BENCH_SMOKE != 'false'
         run: python3 bench/bench_cli_smoke.py
@@ -1466,7 +1466,7 @@ jobs:
       - name: Bench unit suites
         if: matrix.product && env.FAST_PATH != 'true' && env.BENCH_TESTS != 'false'
         shell: cmd
-        run: python bench/tests/run.py --jobs 4 -v
+        run: python -m unittest scripts.tests.test_bench_feature_contract && python bench/tests/run.py --jobs 4 -v
       # Evidence for the next line-ending incident: if the suite itself rewrites
       # tracked files with CRLF, this lists them; the step never fails.
       - name: Line endings after the suite

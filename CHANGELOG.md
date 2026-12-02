@@ -12,6 +12,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Bench tests cover the shipped WorkBuddy trace auditor and overlay.**
+  Kernel schema checks cover both auditor copies, and feature-flag alignment
+  runs on the kernel side so bench tests no longer read kernel source files.
+  The repository boundary guard also rejects those path literals in bench.
+
 - **AgentCore ABI revision 30: a Host sets the library's process settings.**
   `RuntimeConfigV1.settings` carries the log level, module filter, log file
   and stderr policy, the state root, model prices, the install layout and the

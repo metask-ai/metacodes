@@ -211,6 +211,7 @@ class ClassifyTest(unittest.TestCase):
         self.assertTrue(chosen.suites and chosen.bench_tests and chosen.bench_smoke)
         self.assertEqual(ci_scope.local_commands("eval", chosen, "zig"), [
             ["zig", "build", "test"],
+            [sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract"],
             [sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"],
             [sys.executable, "bench/bench_cli_smoke.py"],
         ])
@@ -235,7 +236,8 @@ class ClassifyTest(unittest.TestCase):
                 self.assertFalse(chosen.tty or chosen.sdk or chosen.units or chosen.product or chosen.release)
                 self.assertEqual(
                     ci_scope.local_commands("bench", chosen, "zig"),
-                    [[sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"]],
+                    [[sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract"],
+                     [sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"]],
                 )
         for changes in (
             [("M", "bench/harbor/cli.py")],
@@ -254,13 +256,15 @@ class ClassifyTest(unittest.TestCase):
                 self.assertEqual(
                     ci_scope.local_commands("bench", chosen, "zig"),
                     [
+                        [sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract"],
                         [sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"],
                         [sys.executable, "bench/bench_cli_smoke.py"],
                     ],
                 )
                 self.assertEqual(
                     ci_scope.local_commands("bench", chosen, "zig", windows=True),
-                    [[sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"]],
+                    [[sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract"],
+                     [sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"]],
                 )
 
     def test_the_evaluation_harness_is_the_eval_scope(self) -> None:
@@ -1042,6 +1046,7 @@ class LayoutTest(unittest.TestCase):
         self.assertIn(["zig", "build", "dev", "test:harness"], commands)
         self.assertEqual(ci_scope.local_commands("full", ci_scope.select("full"), "zig"), [
             ["zig", "build", "test"],
+            [sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract"],
             [sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"],
             [sys.executable, "bench/bench_cli_smoke.py"],
         ])
@@ -1758,6 +1763,56 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("Offline test suite (product)", fail_open)
         self.assertIn("Bench unit suites", fail_open)
         self.assertIn("Bench CLI smoke", fail_open)
+
+        for job, os_name, _ in GATE_JOBS:
+            with self.subTest(job=job):
+                step = next(s for s in self.jobs[job]["steps"] if step_label(s) == "Bench unit suites")
+                self.assertTrue(selected(step, "true", "false", product=True, os_name=os_name))
+                python = "python" if os_name == "Windows" else "python3"
+                self.assertEqual(step["run"], f"{python} -m unittest scripts.tests.test_bench_feature_contract"
+                                 f" && {python} bench/tests/run.py --jobs 4 -v")
+
+    def test_bench_only_invalid_feature_fails_before_the_bench_runner(self) -> None:
+        chosen = ci_scope.select("bench", [("M", "bench/harbor/command.py")])
+        self.assertFalse(chosen.suites or chosen.units)
+        self.assertTrue(chosen.bench_tests)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for relative in ("scripts/tests/test_bench_feature_contract.py", "bench/harbor/command.py",
+                             "apps/cli/src/main.zig", "packages/ai/src/types.zig"):
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text((ROOT / relative).read_text(encoding="utf-8"), encoding="utf-8")
+            for relative in ("scripts/__init__.py", "scripts/tests/__init__.py"):
+                (root / relative).write_text("", encoding="utf-8")
+            runner = root / "bench/tests/run.py"
+            runner.parent.mkdir()
+            runner.write_text("from pathlib import Path\nPath('bench-ran').touch()\n", encoding="utf-8")
+            (root / "bench/bench_cli_smoke.py").write_text(runner.read_text(encoding="utf-8"), encoding="utf-8")
+            command = root / "bench/harbor/command.py"
+            original = command.read_text(encoding="utf-8")
+            mutated = original.replace("--preview=comment_guard", "--preview=nonexistent_feature")
+            self.assertNotEqual(original, mutated)
+            command.write_text(mutated, encoding="utf-8")
+            job = "windows-gates" if os.name == "nt" else "gates-linux"
+            step = next(s for s in self.jobs[job]["steps"] if step_label(s) == "Bench unit suites")
+            done = subprocess.run(step["run"], cwd=root, shell=True, capture_output=True, text=True)
+            self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("nonexistent_feature", done.stderr)
+            self.assertFalse((root / "bench-ran").exists())
+            results = []
+            real_run = subprocess.run
+
+            def run(*args, **kwargs):
+                result = real_run(*args, **kwargs, capture_output=True, text=True)
+                results.append(result)
+                return result
+
+            with mock.patch.object(ci_scope.subprocess, "run", side_effect=run), redirect_stdout(io.StringIO()):
+                self.assertNotEqual(ci_scope.run_local(root, "bench", chosen, "zig"), 0)
+            self.assertEqual(len(results), 1)
+            self.assertIn("nonexistent_feature", results[0].stderr)
+            self.assertFalse((root / "bench-ran").exists())
 
     def test_document_switches_do_not_enable_product_builds(self) -> None:
         def selected(step, references, release_docs, os_name="Linux", checks=True):
