@@ -37,6 +37,7 @@ pub const model_skill_tool = @import("model_skill_tool.zig");
 pub const child_permission = @import("child_permission.zig");
 const model_binding = @import("model_binding.zig");
 const sandbox_admission = @import("sandbox_admission.zig");
+pub const runtime_settings = @import("runtime_settings.zig");
 
 const allocator = std.heap.c_allocator;
 const test_long_running_command = if (builtin.os.tag == .windows)
@@ -5780,6 +5781,34 @@ fn runtimeCreate(
     return runtimeCreateImpl(config_ptr, plugins_ptr, out_runtime, out_error);
 }
 
+const PreviewFeatures = @import("metacodes-ai").preview.Features;
+const preview_bits = [_]struct { bit: u64, feature: @import("metacodes-ai").preview.Feature }{
+    .{ .bit = wire.PREVIEW_EXECUTE_CODE, .feature = .execute_code },
+    .{ .bit = wire.PREVIEW_TEAMWORK, .feature = .teamwork },
+    .{ .bit = wire.PREVIEW_COMMENT_GUARD, .feature = .comment_guard },
+    .{ .bit = wire.PREVIEW_BACKGROUND_WATCHDOG, .feature = .background_watchdog },
+    .{ .bit = wire.PREVIEW_MONITOR_EVENTS, .feature = .monitor_events },
+};
+
+comptime {
+    const Feature = @import("metacodes-ai").preview.Feature;
+    if (preview_bits.len != std.enums.values(Feature).len) @compileError("every preview feature needs a RuntimeConfigV1.preview bit");
+    var all: u64 = 0;
+    for (preview_bits, 0..) |entry, index| {
+        if (entry.bit != @as(u64, 1) << @intCast(@intFromEnum(entry.feature)) or @intFromEnum(entry.feature) != index)
+            @compileError("RuntimeConfigV1.preview bits follow PreviewFeature order");
+        all |= entry.bit;
+    }
+    if (all != wire.PREVIEW_ALL) @compileError("PREVIEW_ALL names every preview bit");
+}
+
+fn previewFeatures(bits: u64) ?PreviewFeatures {
+    if (bits & ~wire.PREVIEW_ALL != 0) return null;
+    var features: PreviewFeatures = .none;
+    for (preview_bits) |entry| features = features.with(entry.feature, bits & entry.bit != 0);
+    return features;
+}
+
 fn runtimeCreateImpl(
     config_ptr: ?*const wire.RuntimeConfigV1,
     plugins_ptr: ?*const wire.RuntimePluginConfigV1,
@@ -5790,8 +5819,14 @@ fn runtimeCreateImpl(
     emptyError(out_error);
     const config = config_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "runtime config is required", out_error);
     const out = out_runtime orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_runtime is required", out_error);
-    if (config.struct_size != @sizeOf(wire.RuntimeConfigV1) or config.reserved0 != 0 or config.preview > 1 or config.progress_updates > 1 or !allZero(config.reserved))
+    if (config.struct_size != @sizeOf(wire.RuntimeConfigV1) or config.reserved0 != 0 or config.progress_updates > 1)
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid RuntimeConfigV1", out_error);
+    const preview = previewFeatures(config.preview) orelse
+        return fail(wire.STATUS_INVALID_ARGUMENT, "RuntimeConfigV1.preview has a bit no preview feature defines", out_error);
+    if (config.settings) |settings| runtime_settings.apply(settings) catch |err| switch (err) {
+        error.OutOfMemory => return fail(wire.STATUS_OUT_OF_MEMORY, runtime_settings.message(err), out_error),
+        else => return fail(wire.STATUS_INVALID_ARGUMENT, runtime_settings.message(err), out_error),
+    };
 
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
@@ -5950,7 +5985,7 @@ fn runtimeCreateImpl(
         .process_plugins = process_plugins,
         // Issue #277: nonzero admits the team tools into the catalog.
         .enable_teams = config.enable_teams != 0,
-        .preview = if (config.preview == 1) .all else .none,
+        .preview = preview,
         .progress_updates = config.progress_updates == 1,
     }) catch |err| {
         if (err == error.ToolDependencyUnavailable)

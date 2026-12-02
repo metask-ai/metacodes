@@ -203,8 +203,10 @@ all ([doc/API.md](doc/API.md#preview-features)). When you add a preview feature:
   [doc/API.md](doc/API.md#preview-features), the feature list in
   [doc/LOCAL_CONFIG.md](doc/LOCAL_CONFIG.md#preview-features), the `--preview`
   help text in `apps/cli/src/main.zig`, and `CHANGELOG.md`.
-- The AgentCore ABI has no per-feature selection: `RuntimeConfigV1.preview = 1`
-  enables every feature. Adding one there is an ABI revision.
+- The AgentCore ABI selects features one bit each: `RuntimeConfigV1.preview`
+  has a `METASK_AGENTCORE_PREVIEW_<NAME>` bit per `PreviewFeature`, in enum
+  order (`packages/agentcore/abi_v1.zig` fails to compile otherwise). Adding a
+  feature adds its bit to the header and every SDK, which is an ABI revision.
 
 ## Bench workbench
 

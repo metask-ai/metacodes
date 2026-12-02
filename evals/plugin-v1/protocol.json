@@ -230,7 +230,7 @@
     "packages/coding/src/core/host_injection_meter.zig",
     "packages/coding/src/core/progress_updates.zig",
     "packages/coding/src/core/tool_error.zig",
-    "apps/cli/src/repl/headless.zig",
+    "packages/runner/src/headless.zig",
     "packages/coding/src/swarm/context.zig",
     "packages/coding/src/swarm/teammate.zig",
     "packages/coding/src/swarm/tools.zig",

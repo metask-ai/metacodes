@@ -17,6 +17,13 @@ status, compatibility boundaries, and entry points are defined by
   runs on the kernel side so bench tests no longer read kernel source files.
   The repository boundary guard also rejects those path literals in bench.
 
+- **AgentCore ABI revision 30: a Host sets the library's process settings.**
+  `RuntimeConfigV1.settings` carries the log level, module filter, log file
+  and stderr policy, the state root, model prices, the install layout and the
+  SIGPIPE policy into the library's own process state, and
+  `RuntimeConfigV1.preview` becomes one bit per preview feature. Hosts that
+  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **Bench is its own program, `metacodes-bench`.** The workbench no longer
   ships inside the `metacodes` binary: install the `bench/` Python package
   (`python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"`)
