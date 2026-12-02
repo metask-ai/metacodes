@@ -111,17 +111,28 @@ const Check = struct {
 
     fn run(self: *Check) void {
         defer self.destroy();
+        self.record(fetchLatest(self.arena.allocator(), self.base));
+    }
+
+    fn record(self: *Check, fetched: ?[]const u8) void {
         const a = self.arena.allocator();
-        const latest = fetchLatest(a, self.base) orelse
-            if (std.mem.eql(u8, self.cache.base, self.base)) self.cache.latest else "";
+        const current = cacheOnDisk(a, self.state_root) orelse self.cache;
+        const latest = fetched orelse
+            if (std.mem.eql(u8, current.base, self.base)) current.latest else "";
         writeCache(a, self.state_root, .{
             .checked_at = time.nowUnix(),
             .base = self.base,
             .latest = latest,
-            .skipped = self.cache.skipped,
+            .skipped = current.skipped,
         });
     }
 };
+
+fn cacheOnDisk(arena: std.mem.Allocator, state_root: []const u8) ?Cache {
+    const path = std.fs.path.join(arena, &.{ state_root, file_name }) catch return null;
+    const bytes = files.read(arena, path) catch return null;
+    return std.json.parseFromSliceLeaky(Cache, arena, bytes, .{ .ignore_unknown_fields = true }) catch null;
+}
 
 fn fetchLatest(arena: std.mem.Allocator, base: []const u8) ?[]const u8 {
     var fetcher = release_fetch.Fetcher.init(arena, base, update.user_agent, null) catch return null;
@@ -183,4 +194,48 @@ test "readCache and writeCache round-trip; a missing or broken file reads as emp
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "state/" ++ file_name, .data = "not json" });
     try testing.expectEqualStrings("", readCache(arena, testing.io, state).latest);
+}
+
+test "a version skipped in another terminal while this one checks stays skipped" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const base = install_at.base;
+
+    writeCache(arena, root, .{ .checked_at = 1, .base = base, .latest = "0.14.0" });
+    const check = try Check.create(install_at, root, readCache(arena, testing.io, root));
+    defer check.destroy();
+    writeCache(arena, root, .{ .checked_at = 1, .base = base, .latest = "0.14.0", .skipped = "0.14.0" });
+    check.record("0.14.0");
+
+    const after = readCache(arena, testing.io, root);
+    try testing.expectEqualStrings("0.14.0", after.skipped);
+    try testing.expect(offered(install_at, after) == null);
+    try testing.expect(after.checked_at > 1);
+}
+
+test "a check that cannot reach the releases keeps what another terminal found and skipped since" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const base = install_at.base;
+
+    writeCache(arena, root, .{ .checked_at = 1, .base = base, .latest = "0.14.0" });
+    const check = try Check.create(install_at, root, readCache(arena, testing.io, root));
+    defer check.destroy();
+    writeCache(arena, root, .{ .checked_at = 2, .base = base, .latest = "0.15.0", .skipped = "0.15.0" });
+    check.record(null);
+
+    const after = readCache(arena, testing.io, root);
+    try testing.expectEqualStrings("0.15.0", after.latest);
+    try testing.expectEqualStrings("0.15.0", after.skipped);
+    try testing.expect(offered(install_at, after) == null);
 }
