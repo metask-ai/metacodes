@@ -487,13 +487,16 @@ pub const JobRegistry = struct {
 
         // 走可移植 platform/process.spawnToFiles(POSIX fork+dup2 / Windows CreateProcessW NO_WINDOW
         // + _get_osfhandle 把落盘 fd 转 HANDLE)。可移植 shell(复刻 codex):POSIX /bin/sh -c;
-        // Windows Git Bash 优先,否则原生 PowerShell/cmd。wrapCommand:PowerShell 前置 UTF-8 输出编码。
+        // Windows Git Bash 优先,其次附带的 busybox,再次原生 PowerShell/cmd。wrapCommand:PowerShell 前置 UTF-8 输出编码。
         const shell = shell_mod.detectBashTool();
         const cmd_z = try shell_mod.wrapCommand(self.allocator, shell, command);
         defer self.allocator.free(cmd_z);
         var argv: shell_mod.ExecArgs = undefined;
         shell_mod.deriveExecArgs(shell, cmd_z.ptr, &argv);
-        const proc = process.spawnToFilesStopping(argv[0..], out_fd, err_fd, cwd, true, supervision.treeStop()) catch |e| return switch (e) {
+        var env_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer env_arena.deinit();
+        const env = try shell_mod.bashToolEnvironment(env_arena.allocator());
+        const proc = process.spawnToFilesStopping(argv[0..], out_fd, err_fd, cwd, true, env, supervision.treeStop()) catch |e| return switch (e) {
             // 子进程自己交代的失败原样上抛:Bash 据此告诉模型是 cwd 没了还是 shell 起不来,
             // 而不是登记一个 exit 127、双空流的 job 让模型去猜。
             error.ChildChdirFailed, error.ChildExecFailed => e,
@@ -1238,6 +1241,45 @@ test "spawn and reap echo" {
     var buf: [64]u8 = undefined;
     const n = try pfs.readZ(fd, &buf);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "hello") != null);
+}
+
+test "a Bash job finds a command in the bundled tools directory after PATH" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "metacodes-bundled-probe", .data = "#!/bin/sh\necho bundled-probe-ran\n" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    var probe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const probe = try std.fmt.bufPrintZ(&probe_buf, "{s}/metacodes-bundled-probe", .{dir});
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(probe.ptr, 0o755));
+
+    const toolchain = @import("metacodes-base").util.toolchain;
+    toolchain.test_bundled_tools_dir_override = dir;
+    defer toolchain.test_bundled_tools_dir_override = null;
+
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+    const j = try r.spawnBackground("metacodes-bundled-probe; printf '%s' \"$PATH\" | tail -c 1000 >&2", null);
+    var attempts: usize = 0;
+    while (attempts < 500) : (attempts += 1) {
+        util_time.sleepMs(10);
+        r.reapExited();
+        if (r.get(j.idSlice()).?.status != .running) break;
+    }
+    const done = r.get(j.idSlice()).?;
+    try std.testing.expectEqual(@as(?i32, 0), done.exit_code);
+
+    const out_fd = try pfs.openZ(done.stdout_path, .{ .ACCMODE = .RDONLY }, 0);
+    defer _ = pfs.close(out_fd);
+    var out: [128]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, out[0..try pfs.readZ(out_fd, &out)], "bundled-probe-ran") != null);
+
+    const err_fd = try pfs.openZ(done.stderr_path, .{ .ACCMODE = .RDONLY }, 0);
+    defer _ = pfs.close(err_fd);
+    var err: [1024]u8 = undefined;
+    try std.testing.expect(std.mem.endsWith(u8, err[0..try pfs.readZ(err_fd, &err)], dir));
 }
 
 test "kill running job" {
