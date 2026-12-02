@@ -113,9 +113,11 @@ These rules apply to the entire repository.
   new `raise_reason` in a PR that does not itself grow the kernel past the
   base's budget, and the code that needs the room follows. CI checks the PR
   against its base (`zig build layer:check -Dlayer-base=<ref>`) and fails
-  when the baseline or the budget grows or `allowed_dependencies` widen. An
-  exemption in `layer:check`'s base comparison names the categories it applies
-  to (upward, deep, wiring, wide roots) and never excuses a new upward entry.
+  when the baseline or the budget grows or `allowed_dependencies` widen,
+  unless the layering PR of its own carries the `layer-widening` label
+  (`doc/CI_DESIGN.md` §2). An exemption in `layer:check`'s base comparison
+  names the categories it applies to (upward, deep, wiring, wide roots) and
+  never excuses a new upward entry.
   Add it with a failing self-test for each way the same edge can appear (an
   in-place reassignment in `layers.zon`, a file moved by git, a new package);
   these must reach the same verdict. A change to the layering itself goes in
@@ -148,10 +150,14 @@ These rules apply to the entire repository.
   have yet is one more such entry. The lower named modules (`platform`, `hl`,
   `code_runtime`) are wired to the packages that use them and to
   `metacodes-internal`, so `cli` uses `platform` as
-  `@import("metacodes-internal").platform`. `subsystem:boundary` reads each
-  use of an entry module, `metacodes-internal` or a package's, as an import
-  of the file or module it names, and counts a use that names no file (an
-  alias) as a violation. A package's tests run in the test binary rooted at
+  `@import("metacodes-internal").platform`. The AgentCore ABI is the
+  exception the repository split moves `cli` onto: `cli` modules import the
+  Zig SDK as `agentcore-sdk` and, until the TUI links a kernel release bundle,
+  the ABI itself as `agentcore-abi` over the same package modules
+  ([doc/REPO_SPLIT_DESIGN.md](doc/REPO_SPLIT_DESIGN.md) §8.2).
+  `subsystem:boundary` reads each use of an entry module, `metacodes-internal`
+  or a package's, as an import of the file or module it names, and counts a
+  use that names no file (an alias) as a violation. A package's tests run in the test binary rooted at
   its own module: `zig build test:<package>` (part of `test:units`) and, for
   the core suite, `zig build test:lib`, which is one sharded binary per
   package and one for `src/lib.zig`.

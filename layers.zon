@@ -73,7 +73,7 @@
         .{
             .name = "cli",
             .paths = .{"apps/cli/"},
-            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade" },
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore" },
         },
         .{
             .name = "testing",
