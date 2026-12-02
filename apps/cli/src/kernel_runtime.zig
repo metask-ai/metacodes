@@ -19,6 +19,9 @@ pub const StartError = error{ UnsupportedAbi, RuntimeRefused };
 var g_api: ?sdk.Api = null;
 var g_runtime: ?*sdk.types.RuntimeHandle = null;
 var g_spawn_lock: process.SpawnLock = undefined;
+var g_stop_at_exit = false;
+
+extern "c" fn atexit(callback: *const fn () callconv(.c) void) c_int;
 
 pub fn start(input: Input) StartError!void {
     std.debug.assert(g_runtime == null);
@@ -68,9 +71,14 @@ pub fn start(input: Input) StartError!void {
     }
     g_api = api;
     g_runtime = runtime;
+    if (!g_stop_at_exit) g_stop_at_exit = atexit(stopAtExit) == 0;
 }
 
-pub fn stopForTest() void {
+fn stopAtExit() callconv(.c) void {
+    stop();
+}
+
+pub fn stop() void {
     const api = g_api orelse return;
     var diagnostic: sdk.types.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
     _ = api.runtime().destroy()(g_runtime, &diagnostic);

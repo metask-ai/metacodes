@@ -27,7 +27,7 @@ test "L2 the CLI's kernel Runtime carries --state-dir, the install layout, stder
     defer internal.core.context_caps.configureStateRoot("");
     defer abi.runtime_settings.resetForTest();
     defer process.stopSharingSpawnLockForTest();
-    defer cc.kernel_runtime.stopForTest();
+    defer cc.kernel_runtime.stop();
     try std.testing.expect(process.sharedSpawnLock() == null);
 
     try cc.kernel_runtime.start(.{ .state_dir = state_dir, .release_layout = true, .quiet_stderr = true });
@@ -77,11 +77,50 @@ test "L2 a state root the CLI already resolved from METACODES_HOME reaches the k
     defer internal.core.context_caps.configureStateRoot("");
     defer abi.runtime_settings.resetForTest();
     defer process.stopSharingSpawnLockForTest();
-    defer cc.kernel_runtime.stopForTest();
+    defer cc.kernel_runtime.stop();
 
     const resolved = try internal.util.state_root.resolve();
     try std.testing.expectEqual(internal.util.state_root.Source.env, resolved.source);
     try cc.kernel_runtime.start(.{ .state_dir = resolved.path, .release_layout = false });
     var caps_buf: [std.fs.max_path_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(state_dir, internal.core.context_caps.configuredStateRoot(&caps_buf));
+}
+
+test "L2 the CLI destroys its kernel Runtime on exit, leaving no private root in TMPDIR" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const raw_cli = std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    for ([_][]const u8{ "state", "tmp" }) |dir| try tmp.dir.createDirPath(std.testing.io, dir);
+    const cli = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, std.mem.span(raw_cli), a);
+    const argv = [_]?[*:0]const u8{
+        "/usr/bin/env",
+        "-i",
+        (try std.fmt.allocPrintSentinel(a, "HOME={s}", .{root}, 0)).ptr,
+        (try std.fmt.allocPrintSentinel(a, "TMPDIR={s}/tmp", .{root}, 0)).ptr,
+        "PATH=/usr/bin:/bin",
+        "METACODES_KG_AUTOSTART=0",
+        "METACODES_JEV_URL=off",
+        "METACODES_NO_PROBE=1",
+        (try a.dupeZ(u8, cli)).ptr,
+        "--state-dir",
+        (try std.fmt.allocPrintSentinel(a, "{s}/state", .{root}, 0)).ptr,
+        "providers",
+        "list",
+        null,
+    };
+    const out = try internal.tools.common.spawnCaptureWithStderrTimed(&argv, a, null, 60_000, null, internal.tools.common.MAX_SPAWN_CAPTURE_BYTES, root);
+    try std.testing.expectEqual(@as(u8, 0), out.exit_code);
+    var tmp_dir = try tmp.dir.openDir(std.testing.io, "tmp", .{ .iterate = true });
+    defer tmp_dir.close(std.testing.io);
+    var it = tmp_dir.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        std.debug.print("left behind in TMPDIR: {s}\n", .{entry.name});
+        return error.PrivateRootLeftBehind;
+    }
 }
