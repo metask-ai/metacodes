@@ -104,6 +104,11 @@ Run `zig build gate:pr` to execute the single AGENTS.md pre-submit checklist.
 - [CI design](CI_DESIGN.md) — required checks, the change scope that skips
   suites a change cannot affect, and the merge queue that tests a batch of
   PRs once.
+- [Repository split design](REPO_SPLIT_DESIGN.md) — splitting into kernel,
+  presentation (TUI and web) and bench repositories: the confirmed decisions
+  and steps, where each of the TUI's 488 `metacodes-internal` entries goes,
+  the C ABI gaps, the TUI vs Session run-path difference, and the step 2/3
+  task breakdown.
 - [Package split proposal](PACKAGE_SPLIT_DESIGN.md) — the cuts the import
   graph allows in `coding/core` and `cli/repl`, and what a replay of the
   last 100 merges says they would save in test selection.
