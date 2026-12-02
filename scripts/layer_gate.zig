@@ -602,7 +602,114 @@ const Base = struct {
         }
         return null;
     }
+
+    fn cliSources(base: Base, arena: std.mem.Allocator, io: std.Io) ![]const [2][]const u8 {
+        var sources: std.ArrayList([2][]const u8) = .empty;
+        if (base.ref) |ref| {
+            const listing = try git(arena, io, &.{ "git", "ls-tree", "-r", "--name-only", ref, "--", cli_source_root }) orelse return error.InvalidBase;
+            var paths = std.mem.tokenizeScalar(u8, listing, '\n');
+            while (paths.next()) |path| {
+                if (!isCliSource(path)) continue;
+                try sources.append(arena, .{ path, try base.source(arena, io, path) orelse return error.InvalidBase });
+            }
+        } else {
+            for (base.files) |file| {
+                if (isCliSource(file[0])) try sources.append(arena, file);
+            }
+        }
+        return sources.items;
+    }
 };
+
+const cli_source_root = "apps/cli/src";
+const cli_internal_module = "metacodes-internal";
+const cli_internal_growth_label = "cli-internal-growth";
+
+const CliInternalGrowth = enum { refused, allowed };
+
+const CliInternalComparison = struct {
+    base_uses: usize,
+    problems: usize,
+};
+
+fn isCliSource(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, cli_source_root ++ "/") and std.mem.endsWith(u8, path, ".zig");
+}
+
+fn internalUses(source: []const u8) usize {
+    return std.mem.count(u8, source, cli_internal_module);
+}
+
+fn cliInternalUses(files: []const SourceFile) usize {
+    var uses: usize = 0;
+    for (files) |file| {
+        if (isCliSource(file.path)) uses += internalUses(file.source);
+    }
+    return uses;
+}
+
+fn compareCliInternal(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    base: Base,
+    files: []const SourceFile,
+    allowance: CliInternalGrowth,
+) !CliInternalComparison {
+    const base_sources = try base.cliSources(arena, io);
+    var base_by_path: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var base_uses: usize = 0;
+    for (base_sources) |file| {
+        try base_by_path.put(arena, file[0], file[1]);
+        base_uses += internalUses(file[1]);
+    }
+    const uses = cliInternalUses(files);
+    if (uses <= base_uses) return .{ .base_uses = base_uses, .problems = 0 };
+    std.debug.print("{s}: uses of {s} grow from {d} to {d}; the added uses:\n", .{ cli_source_root, cli_internal_module, base_uses, uses });
+    for (files) |file| {
+        if (!isCliSource(file.path) or internalUses(file.source) == 0) continue;
+        try printAddedUses(arena, file.path, file.source, base_by_path.get(file.path) orelse "");
+    }
+    switch (allowance) {
+        .allowed => {
+            std.debug.print("{s}: allowed by the PR's `{s}` label\n", .{ cli_source_root, cli_internal_growth_label });
+            return .{ .base_uses = base_uses, .problems = 0 };
+        },
+        .refused => {
+            std.debug.print("{s}: uses of {s} only go down; an urgent fix that needs one more carries the `{s}` label (doc/CI_DESIGN.md)\n", .{ cli_source_root, cli_internal_module, cli_internal_growth_label });
+            return .{ .base_uses = base_uses, .problems = 1 };
+        },
+    }
+}
+
+fn printAddedUses(arena: std.mem.Allocator, path: []const u8, source: []const u8, base_source: []const u8) !void {
+    var base_lines: std.StringHashMapUnmanaged(usize) = .empty;
+    var before = std.mem.splitScalar(u8, base_source, '\n');
+    while (before.next()) |line| {
+        if (internalUses(line) == 0) continue;
+        const entry = try base_lines.getOrPutValue(arena, std.mem.trim(u8, line, " \t\r"), 0);
+        entry.value_ptr.* += 1;
+    }
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    var number: usize = 0;
+    while (lines.next()) |line| {
+        number += 1;
+        if (internalUses(line) == 0) continue;
+        const text = std.mem.trim(u8, line, " \t\r");
+        if (base_lines.getPtr(text)) |left| {
+            if (left.* > 0) {
+                left.* -= 1;
+                continue;
+            }
+        }
+        std.debug.print("  {s}:{d}: {s}\n", .{ path, number, text });
+    }
+}
+
+fn appendSummary(io: std.Io, path: []const u8, text: []const u8) !void {
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
+    defer file.close(io);
+    try file.writePositionalAll(io, text, try file.length(io));
+}
 
 fn growth(
     arena: std.mem.Allocator,
@@ -832,6 +939,7 @@ fn movesSince(arena: std.mem.Allocator, io: std.Io, ref: []const u8) ![]const [2
 
 const Outcome = struct {
     layers: Layers,
+    files: []const SourceFile,
     findings: Findings,
     problems: usize,
 };
@@ -844,7 +952,7 @@ fn run(arena: std.mem.Allocator, io: std.Io, root: std.Io.Dir, wiring_text: []co
     const findings = try analyze(arena, layers, files, try parseWiring(arena, wiring_text));
     var problems = try check(arena, layers, findings, baseline) + checkRoots(layers, files);
     if (base) |before| problems += try growth(arena, io, before, layers, files, findings, baseline);
-    return .{ .layers = layers, .findings = findings, .problems = problems };
+    return .{ .layers = layers, .files = files, .findings = findings, .problems = problems };
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -857,11 +965,17 @@ pub fn main(init: std.process.Init) !void {
     const wiring_path = args.next() orelse return error.InvalidArguments;
     var print_baseline = false;
     var base_ref: ?[]const u8 = null;
+    var summary_path: ?[]const u8 = null;
+    var allowance: CliInternalGrowth = .refused;
     while (args.next()) |flag| {
         if (std.mem.eql(u8, flag, "--print-baseline")) {
             print_baseline = true;
         } else if (std.mem.eql(u8, flag, "--base")) {
             base_ref = args.next() orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, flag, "--summary")) {
+            summary_path = args.next() orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, flag, "--allow-cli-internal-growth")) {
+            allowance = .allowed;
         } else return error.InvalidArguments;
     }
 
@@ -870,6 +984,14 @@ pub fn main(init: std.process.Init) !void {
     const wiring_text = try std.Io.Dir.cwd().readFileAlloc(init.io, wiring_path, arena, .limited(16 * 1024 * 1024));
     const base = if (base_ref) |ref| try readBase(arena, init.io, ref) else null;
     const outcome = try run(arena, init.io, root, wiring_text, base);
+    const cli_uses = cliInternalUses(outcome.files);
+    const cli_comparison: ?CliInternalComparison = if (base) |before| try compareCliInternal(arena, init.io, before, outcome.files, allowance) else null;
+    const cli_problems = if (cli_comparison) |comparison| comparison.problems else 0;
+    const cli_line = if (cli_comparison) |comparison|
+        try std.fmt.allocPrint(arena, "{s} uses {s} {d} times, {d} at base `{s}`", .{ cli_source_root, cli_internal_module, cli_uses, comparison.base_uses, base_ref.? })
+    else
+        try std.fmt.allocPrint(arena, "{s} uses {s} {d} times", .{ cli_source_root, cli_internal_module, cli_uses });
+    if (summary_path) |path| try appendSummary(init.io, path, try std.fmt.allocPrint(arena, "### layer:check\n\n{s}\n\n", .{cli_line}));
 
     var buffer: [4096]u8 = undefined;
     var stdout_writer: std.Io.File.Writer = .init(.stdout(), init.io, &buffer);
@@ -878,9 +1000,10 @@ pub fn main(init: std.process.Init) !void {
         try writeBaseline(stdout, outcome.findings);
     } else {
         try report(stdout, outcome.layers, outcome.findings);
+        try stdout.print("  {s}\n", .{cli_line});
     }
     try stdout.flush();
-    if (!print_baseline and outcome.problems != 0) return error.LayerViolation;
+    if (!print_baseline and outcome.problems + cli_problems != 0) return error.LayerViolation;
 }
 
 const test_layers =
@@ -1645,4 +1768,46 @@ test "a package split may move files from a reachable base package and add a pur
         .moves = &.{.{ "src/repl/view.zig", "packages/leaf/compact.zig" }},
     };
     try std.testing.expect(try checkTreeAgainst(&leaf_moved_tree, moved_split_layers, no_compact_baseline, test_wiring, moved_from_cli) > 0);
+}
+
+fn compareCliTrees(head: []const [2][]const u8, base_files: []const [2][]const u8, allowance: CliInternalGrowth) !CliInternalComparison {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var base = try parseBase(arena.allocator(), test_layers, test_baseline);
+    base.files = base_files;
+    var files: std.ArrayList(SourceFile) = .empty;
+    for (head) |file| try files.append(arena.allocator(), .{ .path = file[0], .source = try arena.allocator().dupeZ(u8, file[1]) });
+    return compareCliInternal(arena.allocator(), std.testing.io, base, files.items, allowance);
+}
+
+const cli_base_tree = [_][2][]const u8{
+    .{ "apps/cli/src/main.zig", "const loop = @import(\"metacodes-internal\").core.agent_loop;\nconst bash = @import(\"metacodes-internal\").tools.bash;\n" },
+    .{ "apps/cli/src/repl/view.zig", "const log = @import(\"metacodes-internal\").util.log;\n" },
+    .{ "apps/cli/src/app/README.md", "metacodes-internal\n" },
+    .{ "packages/coding/src/root.zig", "const internal = \"metacodes-internal\";\n" },
+};
+
+test "apps/cli uses of metacodes-internal may stay or shrink against the base" {
+    const same = try compareCliTrees(&cli_base_tree, &cli_base_tree, .refused);
+    try std.testing.expectEqual(CliInternalComparison{ .base_uses = 3, .problems = 0 }, same);
+    const shrunk = [_][2][]const u8{ cli_base_tree[0], .{ "apps/cli/src/repl/view.zig", "const log = @import(\"metacodes-base\").util.log;\n" } };
+    try std.testing.expectEqual(@as(usize, 0), (try compareCliTrees(&shrunk, &cli_base_tree, .refused)).problems);
+    const moved = [_][2][]const u8{ cli_base_tree[0], .{ "apps/cli/src/repl/render.zig", cli_base_tree[1][1] } };
+    try std.testing.expectEqual(@as(usize, 0), (try compareCliTrees(&moved, &cli_base_tree, .refused)).problems);
+}
+
+test "apps/cli uses of metacodes-internal grow only with the label" {
+    const grown = [_][2][]const u8{
+        cli_base_tree[0],
+        .{ "apps/cli/src/repl/view.zig", "const log = @import(\"metacodes-internal\").util.log;\nconst fs = @import(\"metacodes-internal\").util.fs;\n" },
+    };
+    try std.testing.expectEqual(CliInternalComparison{ .base_uses = 3, .problems = 1 }, try compareCliTrees(&grown, &cli_base_tree, .refused));
+    try std.testing.expectEqual(CliInternalComparison{ .base_uses = 3, .problems = 0 }, try compareCliTrees(&grown, &cli_base_tree, .allowed));
+    const outside_cli = cli_base_tree ++ [_][2][]const u8{.{ "packages/coding/src/extra.zig", "const internal = \"metacodes-internal\";\n" }};
+    try std.testing.expectEqual(@as(usize, 0), (try compareCliTrees(&outside_cli, &cli_base_tree, .refused)).problems);
+}
+
+test "a new apps/cli file that uses metacodes-internal counts as growth" {
+    const added = cli_base_tree ++ [_][2][]const u8{.{ "apps/cli/src/repl/new.zig", "const fs = @import(\"metacodes-internal\").util.fs;\n" }};
+    try std.testing.expectEqual(@as(usize, 1), (try compareCliTrees(&added, &cli_base_tree, .refused)).problems);
 }
