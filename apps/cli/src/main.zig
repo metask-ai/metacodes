@@ -261,6 +261,7 @@ pub const teamwork_command = @import("metacodes-internal").teamwork.command;
 pub const teamwork_runtime = @import("metacodes-internal").teamwork.runtime;
 pub const teamwork_config = @import("metacodes-internal").teamwork.config;
 pub const teamwork_types = @import("metacodes-internal").teamwork.types;
+pub const teamwork_progress = @import("metacodes-internal").teamwork.progress;
 // Integration binds the MCP server here; all preparation and lifecycle
 // ownership remain in teamwork_command (stdin/stdout belong to the callback).
 pub const teamwork_mcp_server = @import("metacodes-internal").teamwork.mcp_server;
