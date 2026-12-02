@@ -121,7 +121,12 @@ These rules apply to the entire repository.
   these must reach the same verdict. A change to the layering itself goes in
   its own PR. `src/` holds only the `facade` package, between `teamwork` and
   `agentcore`: `src/lib.zig`, the `metacodes-core` module that re-exports the
-  lower packages, and `src/internal.zig`.
+  lower packages, and `src/internal.zig`. `runner`, between `agentcore` and
+  `cli`, holds the startup and headless run code that `cli` and the headless
+  runner share. It is the directory `packages/runner/` and the named module
+  `metacodes-runner`, rooted at `packages/runner/src/root.zig`; like `cli`, it
+  reaches the lower packages only through `metacodes-internal`, and `cli`
+  reaches it only through `metacodes-runner`, naming the file it uses.
 - `kernel` is the counterpart of pi's `pi-agent-core`: `packages/kernel/src/`
   holds only `conversation`, `message`, `session_id`, `result_budget` and the
   minimal loop (`loop`, `types`, `executor`), and its root is how other

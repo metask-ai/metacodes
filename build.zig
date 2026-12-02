@@ -197,6 +197,18 @@ fn addAppInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool
     addHlWithProjectHarnessActuation(b, internal, evaluation_shadow);
     mod.addImport("bench_assets", internal.import_table.get("bench_assets").?);
     mod.addImport("workbuddy_assets", internal.import_table.get("workbuddy_assets").?);
+    mod.addImport("metacodes-runner", runnerModule(b, mod, internal));
+}
+
+fn runnerModule(b: *std.Build, mod: *std.Build.Module, internal: *std.Build.Module) *std.Build.Module {
+    const runner = b.createModule(.{
+        .root_source_file = b.path("packages/runner/src/root.zig"),
+        .target = mod.resolved_target,
+        .optimize = mod.optimize,
+        .link_libc = mod.link_libc,
+    });
+    runner.addImport("metacodes-internal", internal);
+    return runner;
 }
 
 pub fn addTestRunArtifact(
@@ -2180,6 +2192,8 @@ pub fn build(b: *std.Build) void {
     // confines to the cli package.
     const facade_test_step = b.step("test:facade", "Run the facade package's tests: src/lib.zig and src/internal.zig (part of `test:units`)");
     units_test_step.dependOn(facade_test_step);
+    const runner_test_step = b.step("test:runner", "Run the runner package's inline tests (part of `test:units`)");
+    units_test_step.dependOn(runner_test_step);
     const cli_test_step = b.step("test:cli", "Run the cli package's tests: apps/cli/src inline tests, the picker root and apps/cli/tests (part of `test:units`)");
     units_test_step.dependOn(cli_test_step);
     const package_test_steps = [lower_packages.len]*std.Build.Step{
@@ -2477,6 +2491,17 @@ pub fn build(b: *std.Build) void {
     wireTinyKgdTestInput(test_run, staged_tinykgd);
     wireLeanKernelTestInputs(test_run, staged_lean_kernels);
     cli_test_step.dependOn(&test_run.step);
+    const runner_test = addRecordedTest(b, .{
+        .name = "runner-test",
+        .root_module = test_cc_mod.import_table.get("metacodes-runner").?,
+        .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
+    });
+    const runner_test_run = addTestRunArtifact(b, runner_test);
+    selectInlineTests(b, runner_test_run, "runner");
+    wireTinyKgTestInput(runner_test_run, staged_tinykg);
+    wireTinyKgdTestInput(runner_test_run, staged_tinykgd);
+    wireLeanKernelTestInputs(runner_test_run, staged_lean_kernels);
+    runner_test_step.dependOn(&runner_test_run.step);
     const internal_test = addRecordedTest(b, .{
         .name = "internal-test",
         .root_module = test_cc_mod.import_table.get("metacodes-internal").?,

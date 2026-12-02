@@ -109,7 +109,7 @@ package (`apps/cli/tests/` is listed there, so they may use the harness),
 but a test inside a product package's directory counts as a change to that
 package. With `layer_baseline.zon` empty and `test:base`, `test:ai`,
 `test:kernel`, `test:guard`, `test:coding`, `test:session`, `test:teamwork`,
-`test:facade`, `test:agentcore` and `test:cli` declared in `build.zig`, every
+`test:facade`, `test:agentcore`, `test:runner` and `test:cli` declared in `build.zig`, every
 product package above `base` narrows to its affected closure under the
 `packages` scope; a change touching `base` affects every product package and
 stays in `full` scope so the native platform spawn suite (`METACODES_PROC_TEST`)

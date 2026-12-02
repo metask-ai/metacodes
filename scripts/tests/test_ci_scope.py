@@ -865,15 +865,15 @@ class LayoutTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(ci_scope.classify([path], layout=layout)[0], "full")
         for path, expected, expect_sdk in (
-            ("src/lib.zig", ("facade", "cli"), False),
-            ("packages/teamwork/src/root.zig", ("teamwork", "facade", "cli"), False),
-            ("packages/session/src/root.zig", ("session", "facade", "agentcore", "cli"), True),
-            ("packages/coding/src/core/agent_loop.zig", ("coding", "session", "teamwork", "facade", "agentcore", "cli"), True),
-            ("packages/lsp/src/client.zig", ("lsp", "coding", "session", "teamwork", "facade", "agentcore", "cli"), True),
-            ("packages/jev/src/advisor.zig", ("jev", "coding", "session", "teamwork", "facade", "agentcore", "cli"), True),
-            ("packages/telemetry/src/span.zig", ("telemetry", "coding", "session", "teamwork", "facade", "agentcore", "cli"), True),
-            ("packages/guard/src/root.zig", ("guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "cli"), True),
-            ("packages/ai/src/root.zig", ("ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "cli"), True),
+            ("src/lib.zig", ("facade", "runner", "cli"), False),
+            ("packages/teamwork/src/root.zig", ("teamwork", "facade", "runner", "cli"), False),
+            ("packages/session/src/root.zig", ("session", "facade", "agentcore", "runner", "cli"), True),
+            ("packages/coding/src/core/agent_loop.zig", ("coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
+            ("packages/lsp/src/client.zig", ("lsp", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
+            ("packages/jev/src/advisor.zig", ("jev", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
+            ("packages/telemetry/src/span.zig", ("telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
+            ("packages/guard/src/root.zig", ("guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
+            ("packages/ai/src/root.zig", ("ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
         ):
             with self.subTest(path=path):
                 scope, reason = ci_scope.classify([path], layout=layout)
