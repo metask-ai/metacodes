@@ -1,0 +1,90 @@
+name: AgentCore development bundles
+
+on:
+  push:
+    branches:
+      - main
+      - "release/*"
+      - "!release/*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  bundle:
+    name: AgentCore development bundle (${{ matrix.target }})
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-linux-gnu
+            cache: sdk
+            python: python3
+          - runner: macos-latest
+            target: aarch64-macos
+            cache: sdk
+            python: python3
+          - runner: windows-latest
+            target: x86_64-windows-gnu
+            cache: agentcore-gate
+            python: python
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARTIFACT: metask-agentcore-dev-${{ github.sha }}-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Development version
+        id: version
+        run: |
+          version=$(tr -d '\r\n' < sdk/VERSION)
+          if [[ "$version" == *-dev ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "sdk/VERSION is $version: a release commit, locked by its version, not by commit"
+          fi
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: steps.version.outputs.build == 'true'
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Restore the Zig cache main saved
+        if: steps.version.outputs.build == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-${{ matrix.cache }}-run-
+          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-${{ matrix.cache }}-run-
+      - name: Build the AgentCore archive
+        if: steps.version.outputs.build == 'true'
+        run: zig build agentcore:archive -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist"
+      - name: Lock entry
+        if: steps.version.outputs.build == 'true'
+        run: |
+          ${{ matrix.python }} scripts/agentcore_release.py lock --archive "$RUNNER_TEMP/dist" > "$RUNNER_TEMP/agentcore.lock.json"
+          cat "$RUNNER_TEMP/agentcore.lock.json"
+          {
+            echo '```json'
+            cat "$RUNNER_TEMP/agentcore.lock.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.version.outputs.build == 'true'
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 0
+      - name: Fetch the published bundle by its lock and link the consumer
+        if: steps.version.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ${{ matrix.python }} scripts/agentcore_release.py fetch-bundle --lock "$RUNNER_TEMP/agentcore.lock.json" --out "$RUNNER_TEMP/fetched" --link-consumer

@@ -14,6 +14,9 @@ bytes from the base. `release.yml` drives the subcommands:
   fetch-published-sums    every published release's SHA256SUMS
   verify-dist             the door: nothing is drafted unless this passes
 
+`agentcore-dev.yml` and AgentCore's consumers use the locked-bundle commands
+(§2b): `lock` prints the lock entry of an archive or a published bundle, and
+`fetch-bundle` downloads the bundle a lock entry pins, verifies it and unpacks it.
 `check_version_state.py` calls `state_findings` on every PR; `rehearse` builds and
 checks a formal release of the current tree in a scratch worktree, tagged locally
 and never pushed. Python 3.9, stdlib only; every external command is an argv list.
@@ -535,6 +538,248 @@ def fetch_published_sums(out: Path, skip: str, query: Callable[[Sequence[str]], 
     return fetched
 
 
+# ---------------------------------------------------------------- locked bundles
+
+
+LOCK_SCHEMA = "metacodes.agentcore-lock/v1"
+LOCK_KEYS = {"schema", "repository", "target", "abi_revision", "sha256"}
+REPOSITORY = "metask-ai/metacodes"
+REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+DEV_WORKFLOW = "agentcore-dev.yml"
+CONSUMER_BUILD = "tests/agentcore_artifact_consumer/build.zig"
+
+
+@dataclass(frozen=True)
+class Pin:
+    repository: str
+    target: str
+    commit: Optional[str] = None
+    version: Optional[str] = None
+
+    @property
+    def label(self) -> str:
+        return f"AgentCore {self.commit or self.version} for {self.target} from {self.repository}"
+
+
+@dataclass(frozen=True)
+class Lock:
+    pin: Pin
+    abi_revision: int
+    sha256: str
+
+    def as_json(self) -> dict:
+        source = {"commit": self.pin.commit} if self.pin.commit else {"version": self.pin.version}
+        return {
+            "schema": LOCK_SCHEMA,
+            "repository": self.pin.repository,
+            **source,
+            "target": self.pin.target,
+            "abi_revision": self.abi_revision,
+            "sha256": self.sha256,
+        }
+
+
+def make_pin(repository: str, target: str, commit: Optional[str], version: Optional[str]) -> Pin:
+    if not isinstance(repository, str) or not REPOSITORY_RE.match(repository):
+        raise CutError(f"lock repository {repository!r} is not OWNER/NAME")
+    if not isinstance(target, str) or not release_archive.SAFE_COORDINATE.fullmatch(target):
+        raise CutError(f"lock target {target!r} is not a target id")
+    if (commit is None) == (version is None):
+        raise CutError("a lock names exactly one of commit or version")
+    if commit is not None and not (isinstance(commit, str) and COMMIT_RE.match(commit)):
+        raise CutError(f"lock commit {commit!r} is not a full 40-hex commit")
+    if version is not None and not (isinstance(version, str) and contract.BARE_RE.match(version)):
+        raise CutError(f"lock version {version!r} is not a released X.Y.Z")
+    return Pin(repository, target, commit, version)
+
+
+def parse_lock(data: object) -> Lock:
+    if not isinstance(data, dict) or data.get("schema") != LOCK_SCHEMA:
+        raise CutError(f"a lock entry is a JSON object with schema {LOCK_SCHEMA}")
+    if set(data) not in (LOCK_KEYS | {"commit"}, LOCK_KEYS | {"version"}):
+        raise CutError(f"a lock entry has exactly {', '.join(sorted(LOCK_KEYS))} and one of commit or version")
+    pin = make_pin(data["repository"], data["target"], data.get("commit"), data.get("version"))
+    revision = data["abi_revision"]
+    if type(revision) is not int or revision < 1:
+        raise CutError(f"lock abi_revision {revision!r} is not a positive integer")
+    if not isinstance(data["sha256"], str) or not contract.DIGEST_RE.match(data["sha256"]):
+        raise CutError("lock sha256 is not 64 lowercase hex digits")
+    return Lock(pin, revision, data["sha256"])
+
+
+def archive_suffix(target: str) -> str:
+    return ".zip" if "-windows-" in target else ".tar.gz"
+
+
+def dev_artifact_name(commit: str, target: str) -> str:
+    return f"metask-agentcore-dev-{commit}-{target}"
+
+
+Candidates = Callable[[Pin, Path], Iterable[Path]]
+
+
+def gh_candidates(pin: Pin, work: Path, root: Path = ROOT) -> Iterable[Path]:
+    if pin.version is not None:
+        entry = contract.load_ledger(root).by_version(pin.version)
+        if entry is None:
+            raise CutError(f"{contract.LEDGER} has no AgentCore {pin.version}")
+        name = f"metask-agentcore-{pin.version}-{pin.target}{archive_suffix(pin.target)}"
+        subprocess.run(["gh", "release", "download", entry.built_by, "-R", pin.repository, "--pattern", name, "--dir", str(work), "--clobber"], check=True)
+        yield work / name
+        return
+    query = f"repos/{pin.repository}/actions/workflows/{DEV_WORKFLOW}/runs?head_sha={pin.commit}&per_page=100"
+    for run in gh_json(["api", query])["workflow_runs"]:
+        directory = work / str(run["id"])
+        name = dev_artifact_name(pin.commit, pin.target)
+        downloaded = subprocess.run(["gh", "run", "download", str(run["id"]), "-R", pin.repository, "--name", name, "--dir", str(directory)], capture_output=True)
+        if downloaded.returncode != 0:
+            continue
+        yield from sorted(p for p in directory.iterdir() if p.name.endswith((".zip", ".tar.gz")))
+
+
+def archive_manifest(archive: Path) -> Tuple[str, dict, Dict[str, bytes]]:
+    suffix = ".zip" if archive.name.endswith(".zip") else ".tar.gz"
+    coordinate = archive.name[: -len(suffix)]
+    members = read_archive(archive)
+    manifest_bytes = members.get(f"{coordinate}/manifest.json")
+    if manifest_bytes is None:
+        raise CutError(f"{archive.name} has no manifest.json at its root")
+    return coordinate, json.loads(manifest_bytes.decode("utf-8")), members
+
+
+def single_archive(path: Path) -> Path:
+    if not path.is_dir():
+        return path
+    archives = sorted(p for p in path.glob("metask-agentcore-*") if p.name.endswith((".zip", ".tar.gz")))
+    if len(archives) != 1:
+        raise CutError(f"{path} holds {len(archives)} AgentCore archives, not one")
+    return archives[0]
+
+
+def lock_of(archive: Path, repository: str) -> Lock:
+    archive = single_archive(archive)
+    _, manifest, _ = archive_manifest(archive)
+    version = manifest["version"]
+    commit = manifest["source"]["commit"] if contract.base_of_built(version)[1] else None
+    pin = make_pin(repository, manifest["target"]["id"], commit, None if commit else version)
+    return Lock(pin, manifest["contract"]["binary_abi_revision"], release_archive.sha256_file(archive))
+
+
+def lock_findings(manifest: dict, coordinate: str, lock: Lock) -> List[str]:
+    findings = []
+    version = manifest["version"]
+    if manifest["target"]["id"] != lock.pin.target:
+        findings.append(f"the bundle is for {manifest['target']['id']}, the lock for {lock.pin.target}")
+    if coordinate != f"metask-agentcore-{version}-{manifest['target']['id']}":
+        findings.append(f"{coordinate} does not match its manifest ({version}, {manifest['target']['id']})")
+    if manifest["contract"]["binary_abi_revision"] != lock.abi_revision:
+        findings.append(f"the bundle implements ABI revision {manifest['contract']['binary_abi_revision']}, the lock pins revision {lock.abi_revision}")
+    if manifest["source"]["dirty"] is not False:
+        findings.append("the bundle was built from a dirty tree")
+    if lock.pin.commit is not None and (not contract.base_of_built(version)[1] or manifest["source"]["commit"] != lock.pin.commit):
+        findings.append(f"the bundle is {version} from {manifest['source']['commit']}, not the development build of {lock.pin.commit}")
+    if lock.pin.version is not None and version != lock.pin.version:
+        findings.append(f"the bundle is {version}, the lock pins {lock.pin.version}")
+    return findings
+
+
+def executable_members(archive: Path) -> Set[str]:
+    if archive.name.endswith(".zip"):
+        with zipfile.ZipFile(archive) as opened:
+            return {info.filename for info in opened.infolist() if (info.external_attr >> 16) & 0o111}
+    with tarfile.open(archive, "r:gz") as opened:
+        return {member.name for member in opened.getmembers() if member.isfile() and member.mode & 0o111}
+
+
+def safe_member_path(rel: str) -> PurePosixPath:
+    path = PurePosixPath(rel)
+    if path.is_absolute() or ".." in path.parts or "\\" in rel or ":" in rel or rel != path.as_posix():
+        raise CutError(f"unsafe bundle path {rel!r}")
+    return path
+
+
+def unpack_locked(archive: Path, lock: Lock, out: Path) -> Path:
+    coordinate, manifest, members = archive_manifest(archive)
+    findings = lock_findings(manifest, coordinate, lock)
+    try:
+        contract.check_bundle_contents(manifest, lambda rel: members[f"{coordinate}/{rel}"])
+    except KeyError as exc:
+        findings.append(f"the bundle lacks {exc}")
+    except CutError as exc:
+        findings.append(str(exc))
+    listed = {"manifest.json"} | {item["path"] for item in manifest["files"]}
+    findings.extend(f"{name} is not listed in the manifest" for name in sorted(set(members) - {f"{coordinate}/{rel}" for rel in listed}))
+    if findings:
+        raise CutError(f"{archive.name}: " + "; ".join(findings))
+    out.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{coordinate}.", dir=out))
+    try:
+        staging.chmod(0o755)
+        executable = executable_members(archive)
+        for rel in sorted(listed):
+            data = members.get(f"{coordinate}/{rel}")
+            if data is None:
+                continue
+            path = staging.joinpath(*safe_member_path(rel).parts)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            path.chmod(0o755 if f"{coordinate}/{rel}" in executable else 0o644)
+        release_archive.load_bundle(staging, "agentcore")
+        destination = out / coordinate
+        if destination.exists():
+            shutil.rmtree(destination)
+        staging.rename(destination)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+    return destination
+
+
+def fetch_bundle(lock: Lock, out: Path, candidates: Candidates = gh_candidates) -> Path:
+    seen = []
+    with tempfile.TemporaryDirectory() as scratch:
+        for archive in candidates(lock.pin, Path(scratch)):
+            digest = release_archive.sha256_file(archive)
+            if digest == lock.sha256:
+                return unpack_locked(archive, lock, out)
+            seen.append(f"{archive.name} has {digest}")
+    found = "; ".join(seen) if seen else "nothing was published"
+    raise CutError(f"no {lock.pin.label} has the locked SHA-256 {lock.sha256}: {found}")
+
+
+def lock_remote(pin: Pin, candidates: Candidates = gh_candidates) -> Lock:
+    with tempfile.TemporaryDirectory() as scratch:
+        for archive in candidates(pin, Path(scratch)):
+            lock = lock_of(archive, pin.repository)
+            if lock.pin != pin:
+                raise CutError(f"{archive.name} is {lock.pin.label}, not {pin.label}")
+            unpack_locked(archive, lock, Path(scratch) / "check")
+            return lock
+    raise CutError(f"no {pin.label} is published")
+
+
+def consumer_link_argv(bundle: Path, zig: str = "zig", root: Path = ROOT) -> List[str]:
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    shared = manifest["shared_library"]["path"]
+    static = [item["path"] for item in manifest["files"] if item["path"].startswith("lib/") and item["path"] != shared]
+    if len(static) != 1:
+        raise CutError(f"{bundle.name} pins {len(static)} static libraries beside {shared}, not one")
+    return [
+        zig,
+        "build",
+        "--build-file",
+        str(root / CONSUMER_BUILD),
+        "link",
+        f"-Dtarget={manifest['target']['zig_target']}",
+        f"-Doptimize={manifest['build']['optimize']}",
+        f"-Dbundle-root={bundle}",
+        f"-Dlibrary-file={PurePosixPath(static[0]).name}",
+        f"-Dshared-library-file={PurePosixPath(shared).name}",
+        f"-Dexpected-strip={'true' if manifest['build']['strip'] is True else 'false'}",
+    ]
+
+
 # ---------------------------------------------------------------- the door
 
 
@@ -881,6 +1126,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_it.add_argument("--target", required=True)
     run_it.add_argument("--work", type=Path, required=True)
     commands.add_parser("digest", help="print the AgentCore input digest of this tree")
+    locked = commands.add_parser("fetch-bundle", help="download the bundle a lock entry pins, verify it and unpack it")
+    locked.add_argument("--lock", type=Path, required=True)
+    locked.add_argument("--out", type=Path, required=True)
+    locked.add_argument("--link-consumer", action="store_true", help=f"then link {CONSUMER_BUILD} against it")
+    locked.add_argument("--zig", default="zig")
+    pin = commands.add_parser("lock", help="print the lock entry of a local archive or of a published bundle")
+    source = pin.add_mutually_exclusive_group(required=True)
+    source.add_argument("--archive", type=Path)
+    source.add_argument("--commit")
+    source.add_argument("--version")
+    pin.add_argument("--target")
+    pin.add_argument("--repository", default=REPOSITORY)
     args = parser.parse_args(argv)
     root = args.repo_root
     try:
@@ -920,6 +1177,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.command == "rehearse":
             args.work.mkdir(parents=True, exist_ok=True)
             print(rehearse(root, args.target, args.work))
+        elif args.command == "fetch-bundle":
+            lock = parse_lock(json.loads(args.lock.read_text(encoding="utf-8")))
+            bundle = fetch_bundle(lock, args.out.resolve(), lambda pin, work: gh_candidates(pin, work, root))
+            print(bundle)
+            if args.link_consumer:
+                subprocess.run(consumer_link_argv(bundle, args.zig, root), cwd=str(root), check=True)
+        elif args.command == "lock":
+            if args.archive is not None:
+                lock = lock_of(args.archive, args.repository)
+            elif args.target is None:
+                parser.error("lock --commit or --version needs --target")
+            else:
+                lock = lock_remote(make_pin(args.repository, args.target, args.commit, args.version), lambda pin, work: gh_candidates(pin, work, root))
+            print(json.dumps(lock.as_json(), indent=2))
     except (CutError, OSError, subprocess.CalledProcessError, ValueError) as exc:
         print(f"agentcore_release: {exc}", file=sys.stderr)
         return 1
