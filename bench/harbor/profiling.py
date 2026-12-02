@@ -419,6 +419,18 @@ class TimingRelay:
             def do_POST(self):
                 self.forward(True)
 
+            def refuse(self, code):
+                # Read the request body before answering: closing a socket
+                # with unread data makes Windows reset the connection, and the
+                # client then sees WinError 10053 instead of this status.
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    length = 0
+                if 0 < length <= 32 * 1024 * 1024:
+                    self.rfile.read(length)
+                self.send_error(code)
+
             def forward(self, measured):
                 path = urlsplit(self.path)
                 trial = None
@@ -426,28 +438,28 @@ class TimingRelay:
                 if not model_gateway:
                     parts = path.path.split("/", 2)
                     if len(parts) != 3 or not NAME.fullmatch(parts[1]):
-                        self.send_error(404)
+                        self.refuse(404)
                         return
                     trial, suffix = parts[1], "/" + parts[2]
                 if suffix not in ("/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/models"):
-                    self.send_error(404)
+                    self.refuse(404)
                     return
                 if model_gateway and (path.scheme or path.netloc or (self.command == "GET") != (suffix == "/v1/models")):
-                    self.send_error(405)
+                    self.refuse(405)
                     return
                 presented = self.headers.get(auth_header, "")
                 credential = owner.credential
                 if owner.judge_token and same_secret(presented, auth_prefix + owner.judge_token):
                     # The verifier's judge: one route, one endpoint, no metrics.
                     if trial != JUDGE_ROUTE or suffix != "/v1/chat/completions" or not measured:
-                        self.send_error(403)
+                        self.refuse(403)
                         return
                     credential, measured = owner.judge_credential, False
                 elif not same_secret(presented, auth_prefix + owner.token):
-                    self.send_error(401)
+                    self.refuse(401)
                     return
                 elif trial == JUDGE_ROUTE:
-                    self.send_error(403)  # the agent's token never reaches the judge route
+                    self.refuse(403)  # the agent's token never reaches the judge route
                     return
                 try:
                     length = int(self.headers.get("Content-Length", "0"))

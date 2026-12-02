@@ -602,8 +602,15 @@ class ProfileTest(unittest.TestCase):
                                                                        features=['execute_code']))
         self.client.request('api/profile/auto-rerun', {'id': second['id'], 'enabled': True})
         self.assertNotEqual(first['id'], second['id'])
-        with patch.object(self.manager.profiles, 'invalid_tasks',
-                          side_effect=[PermissionError('denied'), AttributeError('malformed result')]):
+        errors = {first['id']: PermissionError('denied'), second['id']: AttributeError('malformed result')}
+
+        def unreadable(run):
+            # Both profiles run at once and either may finish first: pick the
+            # error by the profile that owns the run, not by call order.
+            owner = next(p for p in errors if self.manager.profiles.get(p)['items'][0]['run'] == run)
+            raise errors[owner]
+
+        with patch.object(self.manager.profiles, 'invalid_tasks', side_effect=unreadable):
             for created, reason in ((first, 'denied'), (second, 'malformed result')):
                 record = self.wait_profile(created['id'])
                 self.assertEqual([i['status'] for i in record['items']], ['finished'])
