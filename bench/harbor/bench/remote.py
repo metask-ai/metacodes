@@ -1,11 +1,11 @@
 """Remote side of an SSH Bench executor. Runs on the Linux execution host,
 inside that host's own `metacodes` (node.py):
 
-    metacodes bench node run <spec.json>
-    metacodes bench node attach <spec.json>
-    metacodes bench node upgrade <spec.json | runs-dir>
-    metacodes bench node manifest <job-dir>
-    metacodes bench node pack <job-dir>   # JSON items on stdin
+    metacodes-bench node run <spec.json>
+    metacodes-bench node attach <spec.json>
+    metacodes-bench node upgrade <spec.json | runs-dir>
+    metacodes-bench node manifest <job-dir>
+    metacodes-bench node pack <job-dir>   # JSON items on stdin
 
 `run` reads one JSON line from stdin first,
 `{"env": {NAME: value}, "credential": "<real token>"}`, carried by the SSH

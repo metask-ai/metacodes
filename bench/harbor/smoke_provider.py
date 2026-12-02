@@ -8,7 +8,6 @@ Two requests, then the run is over:
 
 Anything else is a 409, so a drifted adapter fails the smoke instead of being
 graded.  Every accepted request is appended to a log the smoke driver checks.
-The SSE encoding is the WorkBuddy mock's (`scripts/eval/workbuddy/mock_provider`).
 """
 
 from __future__ import annotations
@@ -19,7 +18,33 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, List, Mapping, Optional
 
-from scripts.eval.workbuddy.mock_provider import _final_sse, _tool_sse
+
+
+def _sse(number: int, block: Mapping[str, Any], delta: Mapping[str, Any], stop_reason: str) -> bytes:
+    events = [
+        {"type": "message_start", "message": {
+            "id": f"msg_harbor_smoke_{number}", "role": "assistant", "model": SMOKE_MODEL,
+            "usage": {"input_tokens": 100, "output_tokens": 0, "cache_read_input_tokens": 64,
+                      "cache_creation_input_tokens": 8}}},
+        {"type": "content_block_start", "index": 0, "content_block": dict(block)},
+        {"type": "content_block_delta", "index": 0, "delta": dict(delta)},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+         "usage": {"output_tokens": 8}},
+        {"type": "message_stop"},
+    ]
+    return b"".join(b"data: " + json.dumps(event, separators=(",", ":")).encode("utf-8") + b"\n\n"
+                    for event in events)
+
+
+def _final_sse(number: int, text: str) -> bytes:
+    return _sse(number, {"type": "text", "text": ""}, {"type": "text_delta", "text": text}, "end_turn")
+
+
+def _tool_sse(number: int, call_id: str, name: str, value: Mapping[str, Any]) -> bytes:
+    arguments = json.dumps(dict(value), separators=(",", ":"), ensure_ascii=False)
+    return _sse(number, {"type": "tool_use", "id": call_id, "name": name, "input": {}},
+                {"type": "input_json_delta", "partial_json": arguments}, "tool_use")
 
 SMOKE_CREDENTIAL = "metacodes-harbor-smoke-only"
 SMOKE_KEY_ENV = "METACODES_HARBOR_SMOKE_KEY"

@@ -14,6 +14,7 @@ import io
 import http.client
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -31,13 +32,13 @@ from unittest.mock import Mock, patch
 from bench.harbor import cli
 from bench.harbor.adapters import gaia2_cli
 from bench.harbor.command import BUNDLE_EXECUTABLES
-from bench.harbor.bench import data
+from bench.harbor.bench import data, executors
 from bench.harbor.bench.workbench import Workbench
 from bench.harbor.viewer import server
 from bench.harbor.bench.account import Account, refresh_lock
 from bench.harbor.bench.runner import ACTIVE, RunManager, atomic_json
-from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
-from scripts.eval.tests.posix_only import POSIX
+from bench.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
+from bench.tests.posix_only import POSIX
 
 FAKE_HARBOR = '''#!{python}
 import json, os, pathlib, sys, time
@@ -158,13 +159,16 @@ t = root / 'fix-git__fake'; t.mkdir()
 REPO = Path(__file__).resolve().parents[2]
 
 
+BOOTSTRAP = 'import sys; sys.path.insert(0, sys.argv.pop(1)); from bench.harbor.cli import entry; sys.exit(entry())'
+
+
 def node_script() -> bytes:
-    """A bundle's `metacodes` as an SSH node runs it: `bench` from this checkout
-    (what bench_cli.zig does with the binary's embedded copy)."""
-    bootstrap = 'import sys; sys.path.insert(0, sys.argv.pop(1)); from bench.harbor.cli import main; sys.exit(main())'
-    # Like bench_cli.zig: METACODES_BENCH_PYTHON, else python3 on PATH.
-    return (f'#!/bin/sh\n[ "$1" = bench ] || exit 2\nshift\nexec "${{METACODES_BENCH_PYTHON:-python3}}" -c "{bootstrap}" '
-            f'{REPO} --state-root "$HOME/.metacodes" --metacodes-version 9.9.9 "$@"\n').encode()
+    return f'#!/bin/sh\nexec "${{METACODES_BENCH_PYTHON:-python3}}" -c "{BOOTSTRAP}" {REPO} "$@"\n'.encode()
+
+
+def legacy_node_script() -> bytes:
+    return (f'#!/bin/sh\n[ "$1" = bench ] || exit 2\nshift\n'
+            f'exec "${{METACODES_BENCH_PYTHON:-python3}}" -c "{BOOTSTRAP}" {REPO} "$@"\n').encode()
 
 
 def offline_hugging_face(case):
@@ -178,7 +182,7 @@ def fixture(root):
     for file in BUNDLE_EXECUTABLES:
         path = bundle / file
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(node_script() if file == 'bin/metacodes' else b'fake')
+        path.write_bytes(b'fake')
         path.chmod(0o755)
     atomic_json(bundle / 'manifest.json', {'target': {'os': 'linux'}})
     native = root / 'provider.json'
@@ -783,7 +787,7 @@ class WorkbenchTest(unittest.TestCase):
         with patch.object(cli.Client, 'request', side_effect=ValueError('internal error')):
             with self.assertRaisesRegex(ValueError, '无法确认'):
                 cli.receipt_client(receipt, self.manager.config_path)
-            self.assertEqual(cli.main(['stop', '--state-root', str(root.parent)]), 1)
+            self.assertEqual(cli.main(['stop', '--state-dir', str(root.parent)]), 1)
         self.assertEqual(json.loads((root / 'service.json').read_text()), receipt)
         closed = socket.socket()
         closed.bind(('127.0.0.1', 0))
@@ -1815,8 +1819,12 @@ class ServiceReuseTest(unittest.TestCase):
             stop.assert_called_once()
             self.assertEqual(popen.call_args.kwargs['env']['TMPDIR'], str(root / 'tmp'))
             self.assertTrue((root / 'tmp').is_dir())
+            runtime = executors.local_runtime(root / 'runtime')
+            self.assertTrue((runtime / 'bench/harbor/viewer/server.py').is_file())
+            self.assertEqual((popen.call_args.kwargs['env']['PYTHONPATH'], popen.call_args.kwargs['cwd']),
+                             (str(runtime), str(runtime)))
             receipt = json.loads((root / 'service.json').read_text())
-            self.assertEqual(receipt, {**started, 'tmpdir': str(root / 'tmp'), 'runtime': str(cli.RUNTIME_ROOT)})
+            self.assertEqual(receipt, {**started, 'tmpdir': str(root / 'tmp'), 'runtime': str(runtime)})
 
     def test_opening_with_another_build_replaces_the_service_and_other_commands_reuse_it(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1825,7 +1833,8 @@ class ServiceReuseTest(unittest.TestCase):
             catalog = {'service': 'metacodes-bench', 'config_path': str(self.CONFIG.resolve())}
             receipt = {'url': 'http://127.0.0.1:1/', 'listen_url': 'http://127.0.0.1:1/', 'bind': '127.0.0.1',
                        'jobs_dir': jobs, 'store': self.STORE, 'tmpdir': str(root / 'tmp')}
-            cases = (('open', str(cli.RUNTIME_ROOT), False), ('open', '/state/bench/runtime/older', True),
+            current = str(executors.local_runtime(root / 'runtime'))
+            cases = (('open', current, False), ('open', '/state/bench/runtime/older', True),
                      ('open', None, True), ('run', '/state/bench/runtime/older', False))
             for action, runtime, replaced in cases:
                 saved = {**receipt, 'runtime': runtime} if runtime else receipt
@@ -1937,84 +1946,40 @@ class LayeringTest(unittest.TestCase):
         self.assertFalse(any(n.startswith('bench.harbor.cli') for n in self.imports(self.HARBOR / 'viewer/server.py')))
         self.assertFalse(any(n.startswith('bench.harbor.viewer') for n in self.imports(self.HARBOR / 'cli.py')))
 
-    ASSETS = (HARBOR.parent / 'assets.zig', HARBOR.parents[1] / 'scripts' / 'workbuddy_assets.zig')
+    def test_the_package_definition_lists_every_python_package(self):
+        package = self.HARBOR.parent
+        listed = re.search(r'^packages = \[(.*?)\]', (package / 'pyproject.toml').read_text(encoding='utf-8'),
+                           re.S | re.M).group(1)
+        on_disk = {'.'.join(('bench',) + init.parent.relative_to(package).parts)
+                   for init in package.rglob('__init__.py')
+                   if init.relative_to(package).parts[0] not in executors.RUNTIME_EXCLUDED}
+        self.assertEqual(set(re.findall(r'"([^"]+)"', listed)), on_disk)
 
-    def embedded(self):
-        files = {}
-        for assets in self.ASSETS:
-            text = assets.read_text(encoding='utf-8')
-            for path, source in re.findall(r'\.path = "([^"]+)", \.bytes = @embedFile\("([^"]+)"\)', text):
-                files[path] = assets.parent / source
-        return files
-
-    def test_binary_carries_every_harbor_agent_a_run_can_name(self):
+    def test_a_copy_of_the_runtime_runs_without_the_repository(self):
         from bench.harbor.command import HARNESSES
-        embedded = self.embedded()
-        modules = ['bench.harbor.metacodes_agent'] + [entry['agent'].split(':')[0] for entry in HARNESSES.values()]
-        for module in modules:
-            with self.subTest(module=module):
-                self.assertIn(module.replace('.', '/') + '.py', embedded)
-
-    SOURCE_ONLY_FILES = {
-        'README.md': 'Contributor documentation',
-        'adapters/README.md': 'Adapter authoring documentation',
-        'viewer/README.md': 'Viewer development documentation',
-        'examples/tokenjoy-coding.json': 'Example provider configuration for source users',
-        'fixtures/smoke-task/environment/Dockerfile': 'Source smoke-test container fixture',
-        'fixtures/smoke-task/environment/docker-compose.yaml': 'Source smoke-test compose fixture',
-        'fixtures/smoke-task/instruction.md': 'Source smoke-test task instructions',
-        'fixtures/smoke-task/task.toml': 'Source smoke-test task metadata',
-        'fixtures/smoke-task/tests/test.sh': 'Source smoke-test verifier',
-        'smoke.py': 'Source-only Docker smoke-test driver',
-        'smoke_provider.py': 'Source-only provider smoke-test driver',
-    }
-
-    def test_binary_carries_every_harbor_runtime_file(self):
-        discovered = {
-            path.relative_to(self.HARBOR).as_posix()
-            for path in self.HARBOR.rglob('*')
-            if path.is_file() and '__pycache__' not in path.relative_to(self.HARBOR).parts
-        }
-        self.assertTrue(all(self.SOURCE_ONLY_FILES.values()))
-        self.assertEqual(set(self.SOURCE_ONLY_FILES) - discovered, set(), 'Stale source-only exclusions')
-        expected = {f'bench/harbor/{path}' for path in discovered - self.SOURCE_ONLY_FILES.keys()}
-        embedded = {path for path in self.embedded() if path.startswith('bench/harbor/')}
-        self.assertEqual(expected, embedded)
-
-    def test_binary_carries_every_module_its_modules_import(self):
-        root = self.HARBOR.parents[1]
-        embedded = self.embedded()
-        for path, source in sorted(embedded.items()):
-            with self.subTest(path=path):
-                self.assertEqual(source.resolve(), (root / path).resolve())
-            if not path.endswith('.py') or path.startswith('scripts/eval/workbuddy/overlay/'):
-                continue
-            for name in self.imports(source):
-                if not name.startswith(('scripts.', 'bench.')):
-                    continue
-                stem = name.replace('.', '/')
-                for candidate in (stem + '.py', stem + '/__init__.py'):
-                    if (root / candidate).is_file():
-                        with self.subTest(module=path, imports=name):
-                            self.assertIn(candidate, embedded)
-
-    def test_binary_runtime_can_reinstall_the_workbuddy_overlay(self):
-        checkout = self.HARBOR.parents[1]
+        root, names = executors.runtime_files()
+        self.assertIn('bench/harbor/cli.py', names)
+        self.assertFalse([name for name in names if name.startswith('bench/tests/')])
+        agents = {'bench.harbor.metacodes_agent'} | {entry['agent'].split(':')[0] for entry in HARNESSES.values()}
+        self.assertLessEqual({agent.replace('.', '/') + '.py' for agent in agents}, set(names))
+        probe = ('import json, sys\n'
+                 'import bench.harbor.cli, bench.harbor.viewer.server, bench.harbor.bench.worker\n'
+                 'import bench.harbor.suites.workbuddy, bench.harbor.adapters.gaia2_cli, bench.workbuddy.stage_artifacts\n'
+                 'from bench.workbuddy.install_overlay import _overlay_sources\n'
+                 'outside = [m.__file__ for m in list(sys.modules.values())\n'
+                 '           if getattr(m, "__file__", None) and not m.__file__.startswith(sys.argv[1])\n'
+                 '           and m.__file__.startswith(sys.argv[2])]\n'
+                 'print(json.dumps({"overlay": sorted(p.as_posix() for p, _ in _overlay_sources()), "outside": outside}))')
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            (root / 'scripts').mkdir()
-            (root / 'scripts/__init__.py').write_text('', encoding='utf-8')
-            for path, source in self.embedded().items():
-                (root / path).parent.mkdir(parents=True, exist_ok=True)
-                (root / path).write_bytes(source.read_bytes())
-            probe = ('from scripts.eval.workbuddy.install_overlay import _overlay_sources; '
-                     'print("\\n".join(sorted(p.as_posix() for p, _ in _overlay_sources())))')
-            runtime = subprocess.run([sys.executable, '-I', '-c', f'import sys; sys.path.insert(0, {temp!r}); {probe}'],
-                                     capture_output=True, text=True, cwd=temp)
-            checkout = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, cwd=checkout)
-        self.assertEqual(runtime.returncode, 0, runtime.stderr)
-        self.assertEqual(runtime.stdout, checkout.stdout)
-        self.assertIn('src/workbuddy_bench/agents/metacodes_agent.py', runtime.stdout)
+            for name in names:
+                (Path(temp) / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(root / name, Path(temp) / name)
+            done = subprocess.run([sys.executable, '-I', '-c', f'import sys; sys.path.insert(0, {temp!r}); {probe}',
+                                   str(Path(temp).resolve()), str(REPO)], capture_output=True, text=True, cwd=temp)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        value = json.loads(done.stdout)
+        self.assertEqual(value['outside'], [])
+        self.assertIn('src/workbuddy_bench/agents/metacodes_agent.py', value['overlay'])
 
 
 class StopServiceConnectionTest(unittest.TestCase):

@@ -10,6 +10,18 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Changed
+
+- **Bench is its own program, `metacodes-bench`.** The workbench no longer
+  ships inside the `metacodes` binary: install the `bench/` Python package
+  (`python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"`)
+  and run `metacodes-bench` with the same actions and options as before, plus
+  `--state-dir` and `--metacodes <path>`. It keeps using `<state root>/bench`,
+  so existing jobs and settings carry over. `metacodes bench` now prints these
+  instructions and exits with status 2. `metacodes-bench setup --executor`
+  ships the bench package to SSH nodes; a node set up earlier keeps working
+  until setup replaces it. Bench depends on metacodes only through a release
+  bundle, published or built from a git revision of `source_repo`.
 ### Added
 
 - **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
@@ -29,6 +41,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **A Host that cancels a permission request no longer poisons the AgentCore
+  Session (#1024).** `UI_CANCELLED` on a permission request now denies only
+  that tool call: the model receives the recoverable "did not run, cancelled
+  before anyone answered" tool error, `permission_provenance` reports
+  `user_cancelled`, the Run ends normally and the Session takes its next Run.
+  Before, the Run failed with `CALLBACK_FAILED` and the Session refused every
+  later Run.
 - **The Bash tool can run the bundled ripgrep.** When `rg` resolves beside the
   executable or library (the release layout, AgentCore bundle or SDK package),
   its directory is appended to `PATH` for Bash tool commands, so `rg` works in

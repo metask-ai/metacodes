@@ -21,8 +21,8 @@ from pathlib import Path
 
 from bench.harbor import command as cmd
 from bench.harbor import smoke_provider as sp
-from scripts.eval.tests.posix_only import POSIX
-from scripts.eval.workbuddy.trace import TraceError
+from bench.tests.posix_only import POSIX
+from bench.workbuddy.trace import TraceError
 
 BASH = shutil.which("bash")
 

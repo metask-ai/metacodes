@@ -1,4 +1,4 @@
-"""`metacodes bench pull`: pull or build a suite's task images on an executor before a run."""
+"""`metacodes-bench pull`: pull or build a suite's task images on an executor before a run."""
 from __future__ import annotations
 
 import re

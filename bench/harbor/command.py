@@ -15,7 +15,7 @@ import shlex
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from scripts.eval.workbuddy.trace import TraceError, load_trace_ir
+from bench.workbuddy.trace import TraceError, load_trace_ir
 
 # Where the bundle lands in the task container.  Outside the task's own tree
 # (`/app`, `/workspace`, ...) so a verifier diff never sees it.

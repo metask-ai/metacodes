@@ -20,12 +20,10 @@ from scripts.eval.tests.run_shard import (
     module_name,
     parse_shard,
     select_shard,
-    work_units,
 )
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-BENCH_TESTS = ROOT / "bench" / "tests"
 # The modules that share the live checkout's plugin-v1 pinned inputs.
 PLUGIN_V1 = {"scripts.eval.tests." + name for name in (
     "test_plugin_frozen_run", "test_plugin_pair_analysis", "test_plugin_pair_runner", "test_plugin_release_gate")}
@@ -40,14 +38,6 @@ def _module_name(suite) -> str:
         else:
             return type(item).__module__
     return ""
-
-
-def _tests(suite):
-    for item in suite:
-        if isinstance(item, unittest.TestSuite):
-            yield from _tests(item)
-        else:
-            yield item
 
 
 class RunShardTest(unittest.TestCase):
@@ -72,7 +62,6 @@ class RunShardTest(unittest.TestCase):
         modules = discover()
         names = [_module_name(module) for module in modules]
         self.assertIn("scripts.eval.tests.test_run_shard", names)
-        self.assertIn("bench.tests.test_bench_workbench", names)
         groups = group_modules(modules, module_group)
         for count in (2, 3):
             with self.subTest(count=count):
@@ -85,26 +74,6 @@ class RunShardTest(unittest.TestCase):
                 self.assertEqual(len(holding), 1, shards)
                 self.assertLessEqual(PLUGIN_V1, set(holding[0]))
 
-    def test_the_parallel_units_run_every_test_once(self) -> None:
-        modules = discover()
-        units = work_units(group_modules(modules, module_group))
-        names = [name for unit_names, _ in units for name in unit_names]
-        self.assertEqual(len(names), len(set(names)))
-        self.assertIn("bench.tests.test_bench_setup.SshRunTest", names)
-        self.assertNotIn("bench.tests.test_bench_setup", names)
-        self.assertEqual(sum(count for _, count in units), sum(module.countTestCases() for module in modules))
-        for module in modules:
-            name = module_name(module)
-            classes = [unit for unit in names if unit.startswith(name + ".")]
-            if name in names:
-                self.assertEqual(classes, [], name)
-                continue
-            loaded = unittest.defaultTestLoader.loadTestsFromNames(classes)
-            self.assertEqual(sorted(test.id() for test in _tests(loaded)), sorted(test.id() for test in _tests(module)))
-        holding = [unit_names for unit_names, _ in units if PLUGIN_V1 & set(unit_names)]
-        self.assertEqual(len(holding), 1, holding)
-        self.assertLessEqual(PLUGIN_V1, set(holding[0]))
-
     def test_the_shard_spec_is_validated(self) -> None:
         self.assertEqual(parse_shard("1/1"), (1, 1))
         self.assertEqual(parse_shard("2/3"), (2, 3))
@@ -112,16 +81,9 @@ class RunShardTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertIsNone(parse_shard(bad))
 
-    def test_bench_only_runs_exactly_the_bench_suite(self) -> None:
-        names = [module_name(module) for module in discover(bench_only=True)]
-        on_disk = sorted("bench.tests." + p.stem for p in BENCH_TESTS.glob("test_*.py"))
-        self.assertTrue(on_disk)
-        self.assertEqual(sorted(names), on_disk)
-
-    def test_the_full_suite_runs_the_eval_and_bench_modules(self) -> None:
+    def test_the_suite_runs_every_eval_module(self) -> None:
         names = sorted(module_name(module) for module in discover())
-        on_disk = sorted(["scripts.eval.tests." + p.stem for p in HERE.glob("test_*.py")]
-                         + ["bench.tests." + p.stem for p in BENCH_TESTS.glob("test_*.py")])
+        on_disk = sorted("scripts.eval.tests." + p.stem for p in HERE.glob("test_*.py"))
         self.assertEqual(names, on_disk)
 
     def test_the_watchdog_ends_a_hung_shard_and_names_where_it_hung(self) -> None:

@@ -1,4 +1,4 @@
-"""`metacodes bench db status | import | migrate`."""
+"""`metacodes-bench db status | import | migrate`."""
 from __future__ import annotations
 
 import json
@@ -76,7 +76,7 @@ def migrate(active: store_config.StoreConfig, target: store_config.StoreConfig, 
     for name, table in report.tables.items():
         lines.append(f"  {name}: 源 {table.source}，已校验 {table.verified}，目标共 {table.target_total}")
     if switch:
-        lines.append("已切换工作台数据库；重启服务后生效：metacodes bench stop && metacodes bench")
+        lines.append("已切换工作台数据库；重启服务后生效：metacodes-bench stop && metacodes-bench")
     _print(value, as_json, lines)
     return 0
 
