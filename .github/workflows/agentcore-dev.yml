@@ -6,7 +6,6 @@ on:
       - main
       - "release/*"
       - "!release/*.*.*"
-      - "agent/developer-claude/b381712b289e"
   workflow_dispatch:
 
 permissions:
@@ -69,7 +68,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: steps.version.outputs.build == 'true'
         with:
-          ref: agent/developer-claude/b381712b289e
+          ref: ${{ github.event.repository.default_branch }}
           path: .agentcore-tools
           sparse-checkout: scripts
       - name: Lock entry
