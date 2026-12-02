@@ -1051,8 +1051,11 @@ static napi_value load_library(napi_env env, napi_callback_info info) {
         const metask_agentcore_api_v1 *api = (const metask_agentcore_api_v1 *)get_api(METASK_AGENTCORE_ABI_V1);
         if (!metask_agentcore_api_v1_is_compatible(api)) {
             dlclose(library);
-            napi_throw_error(env, "ABI_MISMATCH",
-                             "library does not provide AgentCore ABI v1 revision " "28" " with the expected layout");
+            char message[96];
+            snprintf(message, sizeof message,
+                     "library does not provide AgentCore ABI v1 revision %u with the expected layout",
+                     (unsigned)METASK_AGENTCORE_ABI_REVISION);
+            napi_throw_error(env, "ABI_MISMATCH", message);
             return NULL;
         }
         g_api = api; /* the library stays loaded for the life of the process */

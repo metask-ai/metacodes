@@ -651,10 +651,11 @@ Host that links the library has no other way to reach. Null leaves them as
 the library resolves them from the environment.
 
 They are process-wide, not per Runtime. The first `runtime->create` that
-passes settings validates every field, then applies them before it builds the
-Runtime; a later create may pass equal settings, and different ones are
-`INVALID_ARGUMENT` that change nothing. A create that fails on its settings
-applies none of them.
+passes settings validates every field, then applies them before anything else
+in that create, so before the library creates any I/O or writes any log line;
+they stay applied if that create then fails for another reason. A later create
+may pass equal settings, and different ones are `INVALID_ARGUMENT` that change
+nothing. A create that fails on its settings applies none of them.
 
 `RuntimeSettingsV1` (120 bytes):
 
@@ -669,7 +670,7 @@ applies none of them.
 | 64 | `model_price_count` | at most `MAX_MODEL_PRICES_V1` (256); zero installs no configured price |
 | 72 | `log_stderr_code` | `LOG_STDERR_ALLOWED` (0) or `LOG_STDERR_SUPPRESSED` (1), which keeps the library's log off stderr while a Host draws on the terminal |
 | 76 | `install_layout_code` | `INSTALL_LAYOUT_DEVELOPMENT` (0) or `INSTALL_LAYOUT_RELEASE` (1), which looks for bundled executables (ripgrep) beside the executable before `PATH`; a layout the process already resolved differently is `INVALID_ARGUMENT` |
-| 80 | `signal_policy_code` | `SIGNAL_POLICY_DEFAULT` (0) or `SIGNAL_POLICY_SIGPIPE_IGNORED` (1): the Host declares SIGPIPE ignored for the process, and every `std.Io.Threaded` the library creates keeps it ignored instead of installing std's handler. It cannot be withdrawn |
+| 80 | `signal_policy_code` | `SIGNAL_POLICY_DEFAULT` (0) or `SIGNAL_POLICY_SIGPIPE_IGNORED` (1): the Host declares SIGPIPE ignored for the process, and every `std.Io.Threaded` the library creates keeps it ignored instead of installing std's handler, and destroying a Runtime leaves it ignored. It must come with the first create: once the library has created I/O without it, the declaration is `INVALID_ARGUMENT`. It cannot be withdrawn |
 | 84 | `reserved0` | zero |
 | 88 | `reserved[4]` | zero |
 

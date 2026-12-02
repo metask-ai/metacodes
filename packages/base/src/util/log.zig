@@ -80,6 +80,14 @@ pub fn initFromEnv() void {
         unlock();
         return;
     }
+    initFromEnvLocked();
+    unlock();
+
+    // 初始化后写一条 banner——也方便确认 logger 本身工作
+    info("log", "logger initialized; default_level={s}", .{g_default_level.name()});
+}
+
+fn initFromEnvLocked() void {
     g_initialized = true;
 
     if (std.c.getenv("METACODES_LOG")) |env_c| {
@@ -98,10 +106,6 @@ pub fn initFromEnv() void {
     // 不追求密码学强度，只是让不同进程启动的日志 id 前缀不同，便于 grep。
     const seed_ns = time.nowNs();
     g_reqid_seed = if (seed_ns == 0) 0xDEADBEEF else @truncate(@as(u128, @bitCast(seed_ns)));
-    unlock();
-
-    // 初始化后写一条 banner——也方便确认 logger 本身工作
-    info("log", "logger initialized; default_level={s}", .{g_default_level.name()});
 }
 
 /// 把全局默认 level 提到 .info（CLI 的 --verbose 调用）。
@@ -251,9 +255,9 @@ pub const Configuration = struct {
 };
 
 pub fn configure(configuration: Configuration) void {
-    initFromEnv();
     lock();
     defer unlock();
+    if (!g_initialized) initFromEnvLocked();
     if (configuration.levels) |levels| {
         g_default_level = levels.default;
         g_module_filters = levels.modules;

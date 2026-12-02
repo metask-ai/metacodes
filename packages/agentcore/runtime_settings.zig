@@ -17,6 +17,7 @@ pub const Error = error{
     InvalidModelPrice,
     LogFileUnavailable,
     StateRootAlreadyResolved,
+    SignalPolicyTooLate,
     InstallLayoutAlreadyResolved,
     SettingsAlreadyApplied,
     OutOfMemory,
@@ -29,6 +30,7 @@ pub fn message(err: Error) []const u8 {
         error.InvalidModelPrice => "invalid ModelPriceV1: model must be non-empty UTF-8 within the limit and prices finite and non-negative",
         error.LogFileUnavailable => "RuntimeSettingsV1.log_file cannot be opened for appending",
         error.StateRootAlreadyResolved => "RuntimeSettingsV1.state_dir differs from the state root this process already resolved",
+        error.SignalPolicyTooLate => "RuntimeSettingsV1.signal_policy_code SIGPIPE_IGNORED must reach the library before it creates any I/O; pass it on the first runtime->create",
         error.InstallLayoutAlreadyResolved => "RuntimeSettingsV1.install_layout_code differs from the layout this process already resolved",
         error.SettingsAlreadyApplied => "runtime settings are process-wide and were already applied with different values",
         error.OutOfMemory => "out of memory",
@@ -74,6 +76,8 @@ pub fn apply(raw: *const wire.RuntimeSettingsV1) Error!void {
         if (applied.eql(candidate)) return;
         return error.SettingsAlreadyApplied;
     }
+    if (candidate.sigpipe_ignored and !platform.signal.keepsBrokenPipeIgnored() and platform.signal.ioRestoresBrokenPipe())
+        return error.SignalPolicyTooLate;
     const settings = try persist(g_arena_state.allocator(), candidate);
     const log_fd: ?pfs.Fd = if (settings.log_file.len == 0) null else try openLogFile(settings.log_file);
     errdefer if (log_fd) |fd| pfs.close(fd);
@@ -82,14 +86,14 @@ pub fn apply(raw: *const wire.RuntimeSettingsV1) Error!void {
     errdefer toolchain.adoptLayout(previous_layout) catch {};
     if (settings.state_dir.len != 0)
         state_root.adoptFlagOverride(settings.state_dir) catch return error.StateRootAlreadyResolved;
-    if (settings.state_dir.len != 0) context_caps.configureStateRoot(settings.state_dir);
-    pricing.installConfigured(settings.prices);
-    if (settings.sigpipe_ignored) platform.signal.ignoreBrokenPipe();
     log.configure(.{
         .levels = if (settings.level) |level| .{ .default = level, .modules = settings.modules } else null,
         .file_fd = log_fd,
         .stderr_enabled = settings.stderr_enabled,
     });
+    if (settings.sigpipe_ignored) platform.signal.ignoreBrokenPipe();
+    if (settings.state_dir.len != 0) context_caps.configureStateRoot(settings.state_dir);
+    pricing.installConfigured(settings.prices);
     g_applied = settings;
     log.info("agentcore", "runtime settings applied", .{});
 }
