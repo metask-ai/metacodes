@@ -1210,6 +1210,21 @@ class IncrementalTest(StoreCase):
                          {name: str((self.root / name).resolve()) for name in names})
         self.assertEqual(library.stored_views([]), {})
 
+    def test_aggregate_views_match_per_job_views_in_two_transactions(self):
+        frozen_time(self)
+        build_fixture(self.root)
+        store = self.sqlite()
+        library = StoreLibrary(store, [self.root])
+        library.sync()
+        workbench = Workbench(library)
+        names = library.job_names()
+        expected = [view for view in (workbench.job_view(name, True, {}, aggregate=True) for name in names) if view]
+        opened, counting = self.counted_transactions(store)
+        with counting:
+            views = workbench.aggregate_views(names, {})
+        self.assertEqual(len(opened), 2)
+        self.assertEqual(normal(views), normal(expected))
+
 
 class MigrationDuringRunTest(StoreCase):
     def test_source_changing_during_migration_verifies_and_resumes(self):
