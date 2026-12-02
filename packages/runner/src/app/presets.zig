@@ -202,7 +202,7 @@ fn judge(
 /// worktree root when `cwd` is inside one, else `cwd` without trailing
 /// separators. In `arena`.
 pub fn directoryKey(arena: std.mem.Allocator, cwd: []const u8) error{OutOfMemory}![]const u8 {
-    const root = @import("metacodes-internal").skills.skill.findRepoRoot(arena, cwd) catch |err| switch (err) {
+    const root = @import("metacodes-internal").util.path.findRepoRoot(arena, cwd) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return arena.dupe(u8, trimSeparators(cwd)),
     };

@@ -128,11 +128,6 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     defer a.free(out_json);
     try writeFile(ctx, path, out_json);
 
-    // 旁路缓存 cell 新旧 source(供工具卡 hl-zig 高亮;不进对话历史)。
-    if (ctx.edit_hl_cache) |cache| {
-        cache.put(ctx.progress_tool_id, old_src, new_src);
-    }
-
     // 产 gitDiff(供工具卡 diff 渲染)。失败则退回简单摘要(不阻断)。
     const patch_mod = @import("../core/patch.zig");
     const git_diff: ?[]u8 = blk: {
