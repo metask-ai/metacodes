@@ -6,7 +6,6 @@ on:
       - main
       - "release/*"
       - "!release/*.*.*"
-      - "agent/developer-claude/b381712b289e"
   workflow_dispatch:
 
 permissions:

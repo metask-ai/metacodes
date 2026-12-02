@@ -236,13 +236,21 @@ and linked. Tests: `LockedBundleTest` and `DevelopmentWorkflowTest` in
 **CI usage.** Three jobs per push, no PR CI job added. Each restores the Zig
 cache main's nightly run saved for the job that already builds this bundle
 (`sdk-run` on Linux and macOS from `SDK bindings`, `agentcore-gate-run` on
-Windows from `AgentCore Windows`), saves none, and runs no test suite. With a
-warm cache the `agentcore:archive` build takes about the time the
-`Build the AgentCore bundle` step of `SDK bindings` takes (2–3.5 minutes on
-Linux and macOS in December 2026); measured job times are in the PR that added
-the workflow (#1015). At about 27 merges a day that is 81 jobs a day, three at
-a time per merge against the organization's 60 concurrent jobs, and one macOS
-job per merge against the five hosted macOS jobs an organization runs at once.
+Windows from `AgentCore Windows`), saves none, and runs no test suite. Measured
+on run 46824072519 (2026-12-02, commit `18a54a77`):
+
+| Job | Job time | `agentcore:archive` | Fetch back and link |
+|---|---|---|---|
+| Linux x86_64 | 2 min 38 s | 2 min 13 s | 7 s |
+| macOS ARM64 | 3 min 43 s | 2 min 58 s | 4 s |
+| Windows x86_64 | 9 min 53 s | 9 min 3 s | 8 s |
+
+About 16 runner minutes per push. At about 27 merges a day that is 81 jobs and
+about 7 runner hours a day on GitHub-hosted runners, which are free for a public
+repository. A merge holds at most three of the organization's 60 concurrent
+jobs, for under ten minutes, and one of the five hosted macOS jobs an
+organization runs at once. The artifacts add about 32 MB per push (12 MB Linux,
+9.5 MB macOS, 10.4 MB Windows), about 77 GB held at any time over 90 days.
 
 **Why the PR's own build is not reused.** A bundle records its source commit in
 its version and manifest, and the squash commit a PR becomes does not exist
