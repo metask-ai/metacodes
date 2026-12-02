@@ -10,16 +10,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-### Changed
-
-- **The kernel no longer keeps display state for the TUI.** The edit card
-  highlights the new side of each hunk in the `gitDiff` it is given, so
-  `agent_loop.Options.edit_hl_cache`, `ToolContext.edit_hl_cache` and the
-  `edit_hl_cache` module are gone. `teamwork_progress.Board` moved into the
-  CLI; `teamwork.command.startInteractive` takes a `teamwork_progress.Display`
-  instead. `writeAtomicPrivate`, `findRepoRoot` and the stdout capture behind
-  `spawnCaptureStdoutAbortableTimed` now live in `base` (`util.fs`,
-  `util.path`, `util.spawn`); the old names still point there.
 ### Added
 
 - **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
@@ -30,6 +20,16 @@ status, compatibility boundaries, and entry points are defined by
   downloads, verifies and unpacks the bundle it pins. The compatibility and
   maintenance rules are in `doc/RELEASE_AUTOMATION_DESIGN.md` §2b and §4.
 
+### Changed
+
+- **The kernel no longer keeps display state for the TUI.** The edit card
+  highlights the new side of each hunk in the `gitDiff` it is given, so
+  `agent_loop.Options.edit_hl_cache`, `ToolContext.edit_hl_cache` and the
+  `edit_hl_cache` module are gone. `teamwork_progress.Board` moved into the
+  CLI; `teamwork.command.startInteractive` takes a `teamwork_progress.Display`
+  instead. `writeAtomicPrivate`, `findRepoRoot` and the stdout capture behind
+  `spawnCaptureStdoutAbortableTimed` now live in `base` (`util.fs`,
+  `util.path`, `util.spawn`); the old names still point there.
 ### Fixed
 
 - **The Bash tool can run the bundled ripgrep.** When `rg` resolves beside the
