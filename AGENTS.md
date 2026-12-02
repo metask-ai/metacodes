@@ -86,7 +86,7 @@ These rules apply to the entire repository.
 - Preserve the kernel boundaries: plugins cannot replace the AgentLoop or bypass
   permission, sandbox, budget, formal verdicts, TinyKG admission, or artifact CAS.
 - Packages depend downward only. `layers.zon` declares the packages from the
-  lowest (`base`) to the highest (`cli`, then `testing` and `tests`) and
+  lowest (`base`) to the highest (`cli`, then `testing`, `tests` and `cli_tests`) and
   assigns every `.zig` file under `packages/`, `src/`, `apps/` and `tests/` to
   one of them by path. Each lower package (`base`, `ai`, `kernel`, `guard`,
   `coding`, `session`, `teamwork`) is the directory `packages/<package>/` and

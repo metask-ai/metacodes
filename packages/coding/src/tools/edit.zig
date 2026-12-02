@@ -357,11 +357,6 @@ fn finalizeCommittedWrite(
         if (st) |s| rs.recordHashed(file_path, s.mtime_ns, s.size, std.hash.Wyhash.hash(0, content)) catch {};
     }
 
-    // 旁路缓存新旧全文(供 diff 工具卡 hl-zig 高亮;不进对话历史)。key=本次 tool_use id。
-    if (ctx.edit_hl_cache) |cache| {
-        cache.put(ctx.progress_tool_id, old_content, content);
-    }
-
     // M2:LSP baseline snapshot 移到**盘写之后**——LSP 用 in-memory old_content 分析(不读盘),故语义
     // 不变,但盘写不再被 LSP initialize(最长 12s)阻塞。写已完成,只有工具**结果**等诊断。
     if (!filesystem.enabled(ctx)) @import("lsp_diag.zig").snapshotBaseline(ctx, file_path, old_content);

@@ -81,6 +81,7 @@ comptime {
     _ = @import("component/ui_backend_test.zig");
     _ = @import("component/openai_responses_test.zig");
     _ = @import("component/diff_highlight_test.zig");
+    _ = @import("component/tool_card_registry_test.zig");
     _ = @import("component/web_ui_test.zig");
     _ = @import("component/web_message_config_test.zig");
     _ = @import("component/web_auth_test.zig");

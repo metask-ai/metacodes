@@ -87,12 +87,17 @@
                 "tests/_harness/",
                 "tests/helpers/",
             },
-            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli" },
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner" },
         },
         .{
             .name = "tests",
-            .paths = .{ "tests/", "apps/cli/tests/" },
-            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli", "testing" },
+            .paths = .{"tests/"},
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner", "testing" },
+        },
+        .{
+            .name = "cli_tests",
+            .paths = .{"apps/cli/tests/"},
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli", "testing", "tests" },
         },
     },
     .kernel_budget = .{

@@ -49,7 +49,6 @@ from scripts.eval.workbuddy.key_fd import (
 from scripts.eval.workbuddy.trace import (
     CONTROL_METRICS_SCHEMA,
     CURRENT_FORMAL_BATCH_SCHEMA,
-    FILTER_BINDING_BATCH_SCHEMAS,
     RULE_FILTER_PROOFS,
     OBSERVATION_JOURNAL_SCHEMA,
     CURRENT_OBSERVATION_JOURNAL_SCHEMA,
@@ -861,8 +860,22 @@ class WorkBuddyTraceTest(unittest.TestCase):
         for line in zig.splitlines():
             if line.startswith("pub const FORMAL_BATCH_SCHEMA_VERSION ="):
                 emitted = line.split('"')[1]
-        self.assertEqual(CURRENT_FORMAL_BATCH_SCHEMA, emitted)
-        self.assertIn(CURRENT_FORMAL_BATCH_SCHEMA, FILTER_BINDING_BATCH_SCHEMAS)
+        root = Path(__file__).resolve().parents[3]
+        for relative in ("scripts/eval/workbuddy/trace.py", "bench/workbuddy/trace.py"):
+            with self.subTest(trace=relative):
+                tree = ast.parse((root / relative).read_text(encoding="utf-8"))
+                assignments = {
+                    target.id: node.value
+                    for node in tree.body if isinstance(node, ast.Assign)
+                    for target in node.targets if isinstance(target, ast.Name)
+                }
+                current = ast.literal_eval(assignments["CURRENT_FORMAL_BATCH_SCHEMA"])
+                self.assertEqual(current, emitted)
+                roster = assignments["FILTER_BINDING_BATCH_SCHEMAS"]
+                self.assertIsInstance(roster, ast.Set)
+                self.assertIn(current, [current if isinstance(value, ast.Name)
+                                       and value.id == "CURRENT_FORMAL_BATCH_SCHEMA"
+                                       else ast.literal_eval(value) for value in roster.elts])
 
     def test_every_current_zig_schema_constant_is_known_to_the_auditor(self):
         # Table-driven generalization of the pin above (harness review
@@ -893,15 +906,13 @@ class WorkBuddyTraceTest(unittest.TestCase):
             ("tool_observation_journal.zig", "SCHEMA_VERSION"), constants
         )
         self.assertIn(("observation.zig", "SCHEMA_VERSION"), constants)
-        trace_source = (
-            root / "scripts" / "eval" / "workbuddy" / "trace.py"
-        ).read_text(encoding="utf-8")
-        missing = {
-            key: value
-            for key, value in constants.items()
-            if value not in trace_source
-        }
-        self.assertEqual(missing, {})
+        for relative in ("scripts/eval/workbuddy/trace.py", "bench/workbuddy/trace.py"):
+            with self.subTest(trace=relative):
+                tree = ast.parse((root / relative).read_text(encoding="utf-8"))
+                literals = {node.value for node in ast.walk(tree)
+                            if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+                missing = {key: value for key, value in constants.items() if value not in literals}
+                self.assertEqual(missing, {})
 
     def test_current_journal_validates_provider_attempt_pairs(self):
         attempt_id = _provider_attempt_id("1" * 24, "b" * 64, 1, 0, 1)

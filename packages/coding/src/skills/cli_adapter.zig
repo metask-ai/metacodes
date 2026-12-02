@@ -187,7 +187,7 @@ pub const Runtime = struct {
         projection: *skill_projection.SkillSet,
         load: Load,
     ) !void {
-        const workspace_root = skill_projection.findRepoRoot(self.allocator, cwd) catch
+        const workspace_root = @import("metacodes-base").util.path.findRepoRoot(self.allocator, cwd) catch
             try self.allocator.dupe(u8, cwd);
         defer self.allocator.free(workspace_root);
 

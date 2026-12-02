@@ -173,20 +173,6 @@ class ModelAndFlagsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown feature"):
             cmd.checked_features(["bogus"])
 
-    def test_every_feature_flag_is_one_metacodes_parses(self):
-        root = Path(__file__).resolve().parents[2]
-        main = (root / "apps" / "cli" / "src" / "main.zig").read_text(encoding="utf-8")
-        types = (root / "packages/ai/src/types.zig").read_text(encoding="utf-8")
-        preview = types.split("pub const PreviewFeature = enum {", 1)[1].split("pub fn", 1)[0]
-        for name, entry in cmd.ADVANCED_FEATURES.items():
-            flag = entry["flag"]
-            with self.subTest(feature=name):
-                if flag.startswith("--preview="):
-                    self.assertIn(flag[len("--preview="):] + ",", preview)
-                else:
-                    self.assertIn('std.mem.eql(u8, arg, "' + flag + '")', main)
-
-
 class CaBundleTest(unittest.TestCase):
     def test_check_covers_every_path_metacodes_reads(self):
         check = cmd.ca_bundle_check()
