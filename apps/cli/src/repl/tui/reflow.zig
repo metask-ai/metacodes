@@ -131,6 +131,9 @@ pub const Advance = struct {
                     rows +|= 1;
                     col = 0;
                 },
+                0x0b, 0x0c => rows +|= 1,
+                0x08 => col -|= 1,
+                '\t' => col = @max(col, @min((col / 8 + 1) * 8, width - 1)),
                 else => |b| if (b >= 0x20) {
                     const len = @min(std.unicode.utf8ByteSequenceLength(b) catch 1, bytes.len - i);
                     const glyph = term.displayWidth(bytes[i .. i + len]);
@@ -194,8 +197,9 @@ fn clampWidth(width: usize) u16 {
     return @intCast(@min(width, std.math.maxInt(u16)));
 }
 
-/// Bytes of the escape sequence at `s[0] == ESC`: CSI up to its final byte,
-/// OSC up to BEL or ST, anything else two bytes.
+/// Bytes of the escape sequence at `s[0] == ESC`: CSI up to its final byte;
+/// OSC, DCS, SOS, PM and APC up to BEL or ST; an escape with intermediate
+/// bytes (`ESC ( B`) up to its final byte; anything else two bytes.
 fn escapeLen(s: []const u8) usize {
     if (s.len < 2) return s.len;
     switch (s[1]) {
@@ -206,13 +210,18 @@ fn escapeLen(s: []const u8) usize {
             }
             return s.len;
         },
-        ']' => {
+        ']', 'P', 'X', '^', '_' => {
             var j: usize = 2;
             while (j < s.len) : (j += 1) {
                 if (s[j] == 0x07) return j + 1;
                 if (s[j] == 0x1b and j + 1 < s.len and s[j + 1] == '\\') return j + 2;
             }
             return s.len;
+        },
+        0x20...0x2f => {
+            var j: usize = 2;
+            while (j < s.len and s[j] >= 0x20 and s[j] <= 0x2f) : (j += 1) {}
+            return @min(j + 1, s.len);
         },
         else => return 2,
     }
@@ -393,4 +402,26 @@ test "advance continues a half line from its column" {
     const moved = (Advance{ .col = 78 }).through("abcd\n", 80);
     try testing.expectEqual(@as(u32, 2), moved.rows);
     try testing.expectEqual(@as(u16, 0), moved.col);
+}
+
+test "advance moves a tab to the next stop and stops it at the last column without wrapping" {
+    try testing.expectEqual(@as(u16, 8), (Advance{}).through("ab\t", 80).col);
+    const edge = (Advance{ .col = 77 }).through("\t", 80);
+    try testing.expectEqual(@as(u32, 0), edge.rows);
+    try testing.expectEqual(@as(u16, 79), edge.col);
+}
+
+test "advance counts VT and FF as a line down and a backspace as a column back" {
+    const down = (Advance{ .col = 5 }).through("\x0b\x0c", 80);
+    try testing.expectEqual(@as(u32, 2), down.rows);
+    try testing.expectEqual(@as(u16, 5), down.col);
+    const back = (Advance{}).through("x" ** 80 ++ "\x08y", 80);
+    try testing.expectEqual(@as(u32, 0), back.rows);
+    try testing.expectEqual(@as(u16, 80), back.col);
+}
+
+test "advance skips charset designations and DCS, SOS, PM and APC strings" {
+    const moved = (Advance{}).through("\x1b(Bab\x1bPq#0;2\x1b\\cd\x1b_hidden\x07e", 80);
+    try testing.expectEqual(@as(u32, 0), moved.rows);
+    try testing.expectEqual(@as(u16, 5), moved.col);
 }

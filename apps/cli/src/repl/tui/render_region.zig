@@ -80,6 +80,7 @@ pub const RenderRegion = struct {
     pub const resize_settle_ms: i64 = 300;
     pub const cursor_report_wait_ms: i64 = 200;
     pub const cursor_report_lost_ms: i64 = 2000;
+    pub const box_floor_headroom: u16 = 3;
 
     const CursorQuestions = struct {
         owed: u8 = 0,
@@ -312,6 +313,7 @@ pub const RenderRegion = struct {
         self.region_drawn = false;
         self.prev_rows = 0;
         self.anchor = .{};
+        self.above_box_floor = 0;
     }
 
     /// **DEAD since 2026-06-13 alt-screen 切换**:旧 inline 模式的区顶 anchor 兜底(DSR 不可用时用)。
@@ -923,6 +925,12 @@ pub const RenderRegion = struct {
         try w.writeAll("\r");
     }
 
+    pub fn noteOutsideText(self: *RenderRegion, bytes: []const u8) void {
+        self.lock();
+        defer self.unlock();
+        self.noteTextBelowTop(bytes);
+    }
+
     fn noteTextBelowTop(self: *RenderRegion, bytes: []const u8) void {
         if (self.visible or self.region_drawn) return;
         self.text_since_top = self.text_since_top.through(bytes, self.cols);
@@ -937,7 +945,7 @@ pub const RenderRegion = struct {
     }
 
     fn padAboveBox(self: *RenderRegion, rows_start: usize, drop: u16, above_box: u16, rows: u16) u16 {
-        const wanted = @min((self.above_box_floor -| drop) -| above_box, self.rows -| rows);
+        const wanted = @min((self.above_box_floor -| drop) -| above_box, (self.rows -| box_floor_headroom) -| rows);
         const added = self.insertBlankRows(rows_start, wanted);
         self.above_box_floor = above_box +| added;
         return added;
@@ -1228,7 +1236,6 @@ pub const RenderRegion = struct {
             new_rows += 1;
         }
 
-        const above_box = new_rows;
         // -- 上边框 --
         w.writeAll(ansi.clear.line) catch {};
         self.drawBorderLine(w, border_color, true, inner_w);
@@ -1317,11 +1324,11 @@ pub const RenderRegion = struct {
 
         // Agent switcher(区域2):footer 下方,占额外行。
         new_rows += self.drawAgentSwitcher(w, app);
-        const padded = self.padAboveBox(rows_start, drop, above_box, new_rows);
+        const padded = self.padAboveBox(rows_start, drop, 0, new_rows);
         // 此刻光标在 footer 行末 = 区内最后一行(行号 new_rows+padded-1)。比上一帧矮时下方的旧行
         // 已由开头的 ED 0 清掉。
 
-        // 3. 光标移到内容行(区内行号:TaskTab(0/1) + paste提示(0/1) + 上边框(1) + loc.vline)。
+        // 3. 光标移到内容行(区内行号:补白(padded) + TaskTab(0/1) + paste提示(0/1) + 上边框(1) + loc.vline)。
         // shell 模式:cursor 是相对完整 content(含 `!`)的;body 去掉了 `!` → body_cursor = cursor-1。
         const body_cursor: usize = if (shell and cursor > 0) cursor - 1 else cursor;
         const loc = RenderRegion.locateCursor(body, body_cursor, &vlines);
@@ -2696,7 +2703,7 @@ pub const RenderRegion = struct {
         self.writeErase(&self.scratch.writer) catch {};
         if (!self.frame_active) self.flushScratch(); // 帧内:由外层 frame 统一 flush(原子帧)
         self.region_drawn = false;
-        self.text_since_top = .{ .col = if (self.region_drawn_pending_nl) self.region_drawn_pending_col else 0 };
+        self.text_since_top = .{ .col = if (self.region_drawn_pending_nl) @min(self.region_drawn_pending_col, self.cols -| 1) else 0 };
         self.text_from_half_line = self.region_drawn_pending_nl;
     }
 
@@ -2780,6 +2787,7 @@ pub const RenderRegion = struct {
             }
         }
         const gap_at = self.scratch.writer.end;
+        const live_rows = R;
 
         // -- 待发送队列预览(每条 dim 灰,最多 3 条 + "+N more")--
         R += self.drawQueuePreview(w);
@@ -2842,13 +2850,13 @@ pub const RenderRegion = struct {
 
         // Agent switcher(区域2):footer 下方,占额外行(生成期 `↓ to manage` 进入)。
         R += self.drawAgentSwitcher(w, app);
-        const padded = self.padAboveBox(gap_at, drop, top_border_rownum, R);
+        const padded = self.padAboveBox(gap_at, drop, live_rows, R);
 
         // 光标在 footer 行末 = 区最后一行(第 R+padded-1 行)。区下方的陈旧尾行已由开头的 ESC[0J 清净
         // (单一机制),不再需要旧的 per-shrink 尾行擦除。
 
         // -- 光标落在 editor 编辑点,model picker 开着时落在它的过滤框(供 IME 候选窗对齐)--
-        // 编辑点区内行号 = 上边框行号 + 1(❯ 行)+ loc.vline;列 = 2(prefix)+ loc.vcol。
+        // 编辑点区内行号 = 上边框行号 + 1(❯ 行)+ loc.vline(插入补白后再加 padded);列 = 2(prefix)+ loc.vcol。
         const loc = RenderRegion.locateCursor(content, g.interaction.editor.cursor, &vlines);
         const caret = if (picker_rows > 0) model_picker_view.filterCaret(&app.model_picker, self.cols) else null;
         const edit_row: u16 = if (caret) |c| picker_top + c.row else top_border_rownum + 1 + @as(u16, @intCast(loc.vline));
