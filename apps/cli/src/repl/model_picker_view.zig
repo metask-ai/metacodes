@@ -12,7 +12,7 @@ const std = @import("std");
 const ansi = @import("tui/ansi.zig");
 const theme_mod = @import("tui/theme.zig");
 const term = @import("tui/term.zig");
-const picker_mod = @import("model_picker.zig");
+const picker_mod = @import("metacodes-runner").model_picker;
 const offer_mod = @import("metacodes-internal").provider.offer;
 const selection_mod = @import("metacodes-internal").provider.selection;
 

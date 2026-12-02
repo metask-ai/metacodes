@@ -24,7 +24,7 @@ const ansi = @import("../ansi.zig");
 const term = @import("../term.zig");
 const reflow = @import("../reflow.zig");
 const input = @import("../../input.zig");
-const app_mod = @import("../../../app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const Theme = @import("../theme.zig").Theme;
 
 pub const INDENT = "  ";

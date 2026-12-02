@@ -150,5 +150,5 @@ pub const Effect = struct {
     /// How `.models_nav` moves the `/models` selection (arrows, pages, ends).
     menu_step: @import("../complete.zig").MenuStep = .next,
     /// 仅 action==.picker_key 时有意义:要喂给 picker 状态机的键。
-    picker_key: @import("../model_picker.zig").Key = .escape,
+    picker_key: @import("metacodes-runner").model_picker.Key = .escape,
 };

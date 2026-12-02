@@ -168,8 +168,8 @@ TTY_UNRELATED_TESTS = ("tests/component/", "tests/contract/", "tests/integration
 TESTS_PACKAGE = "tests"
 TEST_PACKAGES = ("testing", TESTS_PACKAGE)
 CLI_NO_TTY_PREFIXES = ("apps/cli/src/web/", "apps/cli/src/daemon/", "apps/cli/src/app/bench_cli.zig")
-CLI_PROVIDER_TTY_FILES = (
-    "apps/cli/src/repl/model_picker.zig",
+PROVIDER_TTY_FILES = (
+    "packages/runner/src/model_picker.zig",
     "apps/cli/src/repl/model_picker_view.zig",
     "apps/cli/src/repl/next_step.zig",
 )
@@ -1089,7 +1089,7 @@ def path_tty_domains(
             return ("mcp", "smoke")
         if package == "coding" and path.startswith("packages/coding/src/kg/"):
             return ("kg", "smoke")
-        if package == "cli" and path in CLI_PROVIDER_TTY_FILES:
+        if path in PROVIDER_TTY_FILES:
             return ("provider", "smoke")
         return None
     return None
