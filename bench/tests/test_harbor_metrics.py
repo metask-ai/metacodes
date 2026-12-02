@@ -109,7 +109,7 @@ class RelayTest(unittest.TestCase):
                         context.wrap_socket(raw, server_hostname='127.0.0.1') as tls:
                     served = Path(temp) / 'served.pem'
                     served.write_text(ssl.DER_cert_to_PEM_cert(tls.getpeercert(binary_form=True)))
-                constraints = subprocess.run(['openssl', 'x509', '-in', str(served), '-noout', '-ext', 'basicConstraints'],
+                constraints = subprocess.run(['openssl', 'x509', '-in', str(served), '-noout', '-text'],
                                              capture_output=True, text=True, check=True).stdout
                 self.assertIn('CA:FALSE', constraints)
                 verified = subprocess.run(['openssl', 'verify', '-x509_strict', '-purpose', 'sslserver',
