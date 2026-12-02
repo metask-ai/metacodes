@@ -5,6 +5,7 @@ import http.client
 import json
 import socket
 import ssl
+import subprocess
 import tempfile
 import threading
 import time
@@ -98,6 +99,23 @@ class RelayTest(unittest.TestCase):
                     # Leave the idle peer connected while shutting down.
                     relay.server.shutdown()
                     idle.shutdown(socket.SHUT_RDWR)
+
+    def test_the_relay_serves_a_leaf_certificate_its_ca_signed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            relay = TimingRelay('http://127.0.0.1:1', 'test-key', temp, bind='127.0.0.1', tls=True)
+            with relay:
+                context = ssl.create_default_context(cafile=str(relay.ca_path))
+                with socket.create_connection(relay.server.server_address, timeout=3) as raw, \
+                        context.wrap_socket(raw, server_hostname='127.0.0.1') as tls:
+                    served = Path(temp) / 'served.pem'
+                    served.write_text(ssl.DER_cert_to_PEM_cert(tls.getpeercert(binary_form=True)))
+                constraints = subprocess.run(['openssl', 'x509', '-in', str(served), '-noout', '-ext', 'basicConstraints'],
+                                             capture_output=True, text=True, check=True).stdout
+                self.assertIn('CA:FALSE', constraints)
+                verified = subprocess.run(['openssl', 'verify', '-x509_strict', '-purpose', 'sslserver',
+                                           '-CAfile', str(relay.ca_path), str(served)], capture_output=True, text=True)
+                self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+                relay.server.shutdown()
 
     def test_upstream_connections_go_through_the_connect_hook_and_keep_the_host_name(self):
         from bench.harbor.bench import egress
