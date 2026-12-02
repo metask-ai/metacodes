@@ -10,6 +10,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Added
+
+- **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
+  or to a `release/X.Y` maintenance branch publishes that commit's AgentCore
+  development bundle for Linux x86_64, macOS ARM64 and Windows x86_64 as a
+  90-day workflow artifact. `scripts/agentcore_release.py lock` prints a lock
+  entry (commit or version, target, ABI revision, SHA-256) and `fetch-bundle`
+  downloads, verifies and unpacks the bundle it pins. The compatibility and
+  maintenance rules are in `doc/RELEASE_AUTOMATION_DESIGN.md` §2b and §4.
+
 ### Fixed
 
 - **The Bash tool can run the bundled ripgrep.** When `rg` resolves beside the
