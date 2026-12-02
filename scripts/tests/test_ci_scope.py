@@ -544,7 +544,13 @@ class CiChangeTest(unittest.TestCase):
                 ("Native platform modules", current, current.replace(
                     "--test-runner scripts/recording_test_runner.zig", "--test-runner scripts/recording_test_runner.zig ", 1)),
                 ("Record the executed test IDs", current, current.replace(
-                    "(matrix.units || matrix.product || matrix.checks)", "(matrix.units || matrix.checks)", 1))):
+                    "(matrix.units || matrix.product || matrix.checks)", "(matrix.units || matrix.checks)", 1)),
+                *((f"Python floor on {spelling}", current, current.replace(
+                    "      - name: Bench unit suites\n",
+                    f"      - name: Python floor on {spelling}\n"
+                    f"        if: matrix.product && runner.os == '{spelling}' && env.FAST_PATH != 'true' && env.SUITES != 'false'\n"
+                    "        run: python3 -m unittest scripts.tests.test_python_floor\n"
+                    "      - name: Bench unit suites\n", 1)) for spelling in ("Linux", "linux", "LINUX"))):
             with self.subTest(step=name):
                 self.assertNotEqual(before, after)
                 changes = [("M", ci_scope.CI_WORKFLOW_PATH)]
@@ -581,6 +587,8 @@ class CiChangeTest(unittest.TestCase):
         self.assertTrue(ci_scope.records_test_ids(step("matrix.checks && runner.os == 'Linux'"), rows))
         self.assertTrue(ci_scope.records_test_ids(step("matrix.product && (env.X == 'a'"), rows))
         self.assertFalse(ci_scope.records_test_ids(step("matrix.units && runner.os == 'macOS'"), rows))
+        self.assertTrue(ci_scope.records_test_ids(step("matrix.units && runner.os == 'linux'"), rows))
+        self.assertFalse(ci_scope.records_test_ids(step("matrix.units && runner.os != 'LINUX'"), rows))
         self.assertFalse(ci_scope.records_test_ids(step("matrix.release"), rows))
         self.assertFalse(ci_scope.records_test_ids(step("matrix.units", "python3 scripts/lint.py"), rows))
         self.assertTrue(ci_scope.records_test_ids(("      - name: Step", "        run: python3 -m unittest x"), rows))

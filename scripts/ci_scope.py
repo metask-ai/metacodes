@@ -372,6 +372,8 @@ def condition_value(tokens: Sequence[str], matrix: Callable[[str], Value], env: 
             relation, right = take(), operand(take())
             if relation not in ("==", "!=") or left is None or right is None or type(left) is not type(right):
                 return None
+            if isinstance(left, str):
+                left, right = left.casefold(), right.casefold()
             return (left == right) == (relation == "==")
         return truth(left)
 
