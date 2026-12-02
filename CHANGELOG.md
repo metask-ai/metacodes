@@ -22,9 +22,23 @@ status, compatibility boundaries, and entry points are defined by
   ships the bench package to SSH nodes; a node set up earlier keeps working
   until setup replaces it. Bench depends on metacodes only through a release
   bundle, published or built from a git revision of `source_repo`.
+### Added
+
+- **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
+  or to a `release/X.Y` maintenance branch publishes that commit's AgentCore
+  development bundle for Linux x86_64, macOS ARM64 and Windows x86_64 as a
+  90-day workflow artifact. `scripts/agentcore_release.py lock` prints a lock
+  entry (commit or version, target, ABI revision, SHA-256) and `fetch-bundle`
+  downloads, verifies and unpacks the bundle it pins. The compatibility and
+  maintenance rules are in `doc/RELEASE_AUTOMATION_DESIGN.md` §2b and §4.
 
 ### Fixed
 
+- **The Bash tool can run the bundled ripgrep.** When `rg` resolves beside the
+  executable or library (the release layout, AgentCore bundle or SDK package),
+  its directory is appended to `PATH` for Bash tool commands, so `rg` works in
+  the shell without a separate install. A tool already on the user's `PATH`
+  still wins.
 - **An image from an earlier Run no longer blocks a text-only model.** After
   `session_control->set_model` switches a Session to a model without image
   input, the user images already in the Conversation reach it as a short text

@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 const pfs = @import("platform").fs;
 
 const MINIMAL_END_TURN_SSE =

@@ -8,7 +8,7 @@ const platform_signal = @import("metacodes-internal").platform.signal;
 const platform_net = @import("metacodes-internal").platform.net;
 const types = @import("metacodes-internal").types;
 const client = @import("metacodes-internal").client;
-const app_mod = @import("app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const repl = @import("repl/loop.zig");
 const auth = @import("metacodes-internal").core.auth;
 const api_keys_mod = @import("metacodes-internal").api.api_keys;
@@ -23,23 +23,23 @@ const provider_oauth_mod = @import("metacodes-internal").provider.oauth;
 const provider_ids_mod = @import("metacodes-internal").provider.ids;
 const version_info = @import("metacodes-internal").version_info;
 const invocation = @import("app/invocation.zig");
-const teammate_route_mod = @import("app/teammate_route.zig");
+const teammate_route_mod = @import("metacodes-runner").app.teammate_route;
 pub const doctor = @import("metacodes-internal").core.doctor; // pub: component tests build the report by hand
-pub const app_state_env = @import("app/state_env.zig"); // pub: component tests read the template and the parser
+pub const app_state_env = @import("metacodes-runner").app.state_env; // pub: component tests read the template and the parser
 const state_env_mod = app_state_env;
-pub const app_route_state = @import("app/route_state.zig"); // pub: component tests read the banner and the reminder
+pub const app_route_state = @import("metacodes-runner").app.route_state; // pub: component tests read the banner and the reminder
 const route_state_mod = app_route_state;
-pub const app_sign_out = @import("app/sign_out.zig"); // pub: component tests sign out in process
+pub const app_sign_out = @import("metacodes-runner").app.sign_out; // pub: component tests sign out in process
 const sign_out_mod = app_sign_out;
-const app_startup_order = @import("app/startup_order.zig");
+const app_startup_order = @import("metacodes-runner").app.startup_order;
 const startup_order = app_startup_order;
-pub const app_presets = @import("app/presets.zig");
+pub const app_presets = @import("metacodes-runner").app.presets;
 pub const app_providers_cli = @import("app/providers_cli.zig");
 const presets_mod = app_presets;
 pub const kgd_server = @import("metacodes-internal").kg.kgd.server; // pub: component tests drive a real supervisor
 pub const kgd_install = @import("metacodes-internal").kg.kgd.install;
 pub const kgd_runtime_exports = @import("metacodes-internal").kg.kgd.runtime; // pub: the component test exercises the install-to-service handoff
-pub const kg_autostart = @import("app/kg_autostart.zig"); // pub: the component test drives the host start against a squatted port
+pub const kg_autostart = @import("metacodes-runner").app.kg_autostart; // pub: the component test drives the host start against a squatted port
 const kgd_runtime = @import("metacodes-internal").kg.kgd.runtime;
 const build_options = @import("build_info");
 
@@ -92,7 +92,6 @@ pub const api_provider = @import("metacodes-internal").api.provider;
 pub const api_provider_factory = @import("metacodes-internal").api.provider_factory;
 pub const api_auth_header = @import("metacodes-internal").api.auth_header;
 pub const api_credential_cell = @import("metacodes-internal").api.credential_cell;
-pub const api_connection_gate = @import("metacodes-internal").api.connection_gate;
 pub const fs_util = @import("metacodes-internal").util.fs;
 // issue #16 provider offer kernel — re-exported for L2 component tests and for
 // embedders that drive model selection through the control plane.
@@ -129,20 +128,13 @@ pub const api_catalog_fetch = @import("metacodes-internal").api.catalog_fetch;
 pub const api_capability = @import("metacodes-internal").api.capability;
 pub const api_capability_activation = @import("metacodes-internal").api.capability_activation;
 pub const api_cache = @import("metacodes-internal").api.cache;
-pub const api_http_status = @import("metacodes-internal").api.http_status;
 pub const api_http_connection = @import("metacodes-internal").api.http_connection; // L2 send-failure tests drive it on a raw std client
 pub const api_openai = @import("metacodes-internal").api.openai_client;
 pub const api_gemini = @import("metacodes-internal").api.gemini_client;
-pub const api_bedrock = @import("metacodes-internal").api.bedrock_client; // Bedrock Converse + AWS event stream
 pub const api_aws_event_stream = @import("metacodes-internal").api.aws_event_stream;
 pub const api_dialect = @import("metacodes-internal").api.dialect;
-pub const api_request = @import("metacodes-internal").api.request;
-pub const api_request_overrides = @import("metacodes-internal").api.request_overrides;
-pub const model_adapter = @import("metacodes-internal").api.model_adapter;
-pub const time_context = @import("metacodes-internal").core.time_context; // date + time zone for the model (#276)
 pub const tool_changes = @import("metacodes-internal").core.tool_changes;
 pub const skill_changes = @import("metacodes-internal").core.skill_changes;
-pub const image_capability = @import("metacodes-internal").api.image_capability;
 pub const model_tiers = @import("metacodes-internal").api.model_tiers;
 pub const model_availability = @import("metacodes-internal").api.model_availability; // tier names + provider guard, shared by /model, web/daemon messages and SessionHost (#445)
 pub const client_mod = client; // alias for L2 component tests
@@ -171,27 +163,21 @@ pub const message = @import("metacodes-internal").core.message;
 pub const compact_summary = @import("metacodes-internal").core.compact_summary;
 pub const agent_loop = @import("metacodes-internal").core.agent_loop;
 pub const harnessmm = @import("metacodes-internal").core.harnessmm;
-pub const skill_rsi = @import("metacodes-internal").skills.rsi;
 pub const agent_session = @import("metacodes-internal").core.agent_session;
-pub const execution_effect = @import("metacodes-internal").core.execution_effect;
 pub const response_candidate = @import("metacodes-internal").core.response_candidate;
 pub const compaction_control = @import("metacodes-internal").core.compaction_control;
 pub const run_recovery = @import("metacodes-internal").core.run_recovery;
 pub const run_input = @import("metacodes-internal").core.run_input;
 pub const plugin = @import("metacodes-internal").plugin.root;
 pub const tool_catalog = @import("metacodes-internal").core.tool_catalog;
-pub const workspace_policy = @import("metacodes-internal").core.workspace_policy;
 pub const core_subagent = @import("metacodes-internal").core.subagent;
 pub const agent_job_registry = @import("metacodes-internal").core.agent_job_registry;
 pub const job_registry = @import("metacodes-internal").core.job_registry;
 pub const util_time = @import("metacodes-internal").util.time;
 pub const models_cache = @import("metacodes-internal").api.models_cache;
-pub const util_json = @import("metacodes-internal").util.json;
-pub const util_toolchain = @import("metacodes-internal").util.toolchain;
 pub const tools = @import("metacodes-internal").tools_root;
 pub const tool_prompt_ctx = @import("metacodes-internal").tools.prompt_context;
 pub const task_tools = @import("metacodes-internal").tools.task_tools;
-pub const task_output_tool = @import("metacodes-internal").tools.task_output;
 pub const agent_tool = @import("metacodes-internal").tools.agent;
 pub const core_task_store = @import("metacodes-internal").core.task_store;
 pub const kg_client = @import("metacodes-internal").kg.client;
@@ -205,63 +191,42 @@ pub const swarm_tools = @import("metacodes-internal").swarm.tools;
 pub const swarm_teammate_process = @import("metacodes-internal").swarm.teammate_process;
 pub const tools_common = @import("metacodes-internal").tools.common;
 pub const platform_fs = @import("metacodes-internal").platform.fs;
-pub const platform_test_support = @import("metacodes-internal").platform.test_support; // 组件测试的链接/枚举夹具
 pub const kg_inject = @import("metacodes-internal").kg.inject;
 pub const kg_scoped_recall = @import("metacodes-internal").kg.scoped_recall;
 pub const abort = @import("metacodes-internal").util.abort;
 pub const kg_plan_commit = @import("metacodes-internal").kg.plan_commit;
 pub const kg_plan_view = @import("metacodes-internal").kg.plan_view;
-pub const kg_task_projection = @import("metacodes-internal").kg.task_projection;
 pub const formal_runtime = @import("metacodes-internal").formal.runtime;
 pub const formal_test_kernel = @import("metacodes-internal").formal.test_kernel; // test-only: staged Lean kernel resolution
-pub const util_state_root = @import("metacodes-internal").util.state_root;
 pub const formal_artifact_store = @import("metacodes-internal").formal.artifact_store;
 pub const formal_provenance = @import("metacodes-internal").formal.provenance;
 pub const formal_task_audit = @import("metacodes-internal").formal.task_audit;
 pub const formal_memory_migration = @import("metacodes-internal").formal.memory_migration;
-pub const kg_memory_migration_adapter = @import("metacodes-internal").kg.memory_migration_adapter;
-pub const kg_ontology_rule_snapshot_adapter = @import("metacodes-internal").kg.ontology_rule_snapshot_adapter;
 pub const formal_artifact_verification = @import("metacodes-internal").formal.artifact_verification;
 pub const kg_tools = @import("metacodes-internal").tools.kg_tools;
 pub const kg_lexical_query_plan = @import("metacodes-internal").kg.lexical_query_plan;
-pub const jev_question = @import("metacodes-internal").jev.question;
-pub const jev_client = @import("metacodes-internal").jev.client;
 pub const jev_advisor = @import("metacodes-internal").jev.advisor;
 pub const jev_runtime = @import("metacodes-internal").jev.runtime;
-pub const jev_excerpt = @import("metacodes-internal").jev.excerpt;
 pub const telemetry = @import("metacodes-internal").telemetry.telemetry;
 pub const core_goal = @import("metacodes-internal").core.goal;
 pub const core_auth = auth;
 pub const core_read_state = @import("metacodes-internal").core.read_state;
-pub const core_context_caps = @import("metacodes-internal").core.context_caps;
-pub const core_context_pressure = @import("metacodes-internal").core.context_pressure;
 pub const core_edit_hl_cache = @import("metacodes-internal").core.edit_hl_cache;
 pub const tool_exec = @import("metacodes-internal").core.tool_exec;
-pub const file_change = @import("metacodes-internal").core.file_change;
-pub const file_reference = @import("metacodes-internal").core.file_reference;
 pub const output_semantics = @import("metacodes-internal").core.output_semantics;
 pub const message_repair = @import("metacodes-internal").core.message_repair;
 pub const tool_result_artifact = @import("metacodes-internal").core.tool_result_artifact;
-pub const tool_result = @import("metacodes-internal").core.tool_result;
 pub const result_projection = @import("metacodes-internal").core.result_projection;
-pub const result_budget = @import("metacodes-internal").core.result_budget;
 pub const tool_result_metrics = @import("metacodes-internal").core.tool_result_metrics;
-pub const read_artifact = @import("metacodes-internal").tools.read_artifact;
-pub const tools_bash_output = @import("metacodes-internal").tools.bash_output; // 预算常量供 schema 防分叉守卫绑定
-pub const result_spool = @import("metacodes-internal").tools.result_spool; // 内联阈值缝合点,供 L2 行为测试直接驱动
-pub const cache_break = @import("metacodes-internal").core.cache_break;
 pub const core_message = @import("metacodes-internal").core.message;
 pub const transcript = @import("metacodes-internal").core.transcript;
 pub const repl_headless = @import("repl/headless.zig");
 pub const repl_next_step = @import("repl/next_step.zig"); // pub: the component test reads the route a /model pick moved to
 pub const repl_stream_json = @import("repl/stream_json_backend.zig");
 pub const repl_loop = @import("repl/loop.zig");
-pub const app_module = @import("app.zig");
+pub const app_module = @import("metacodes-runner").app_root;
 pub const teamwork_command = @import("metacodes-internal").teamwork.command;
-pub const teamwork_runtime = @import("metacodes-internal").teamwork.runtime;
 pub const teamwork_config = @import("metacodes-internal").teamwork.config;
-pub const teamwork_types = @import("metacodes-internal").teamwork.types;
-pub const teamwork_progress = @import("metacodes-internal").teamwork.progress;
 // Integration binds the MCP server here; all preparation and lifecycle
 // ownership remain in teamwork_command (stdin/stdout belong to the callback).
 pub const teamwork_mcp_server = @import("metacodes-internal").teamwork.mcp_server;
@@ -271,20 +236,16 @@ fn serveTeamworkMcp(gpa: std.mem.Allocator, run: *@import("metacodes-internal").
     var server = teamwork_mcp_server.Server.init(gpa, run);
     try server.serve();
 }
-pub const app_route_strings = @import("app/route_strings.zig");
-pub const app_mcp_startup = @import("app/mcp_startup.zig");
-pub const app_mcp_hotplug = @import("app/mcp_hotplug.zig");
+pub const app_route_strings = @import("metacodes-runner").app.route_strings;
+pub const app_mcp_startup = @import("metacodes-runner").app.mcp_startup;
+pub const app_mcp_hotplug = @import("metacodes-runner").app.mcp_hotplug;
 pub const app_install = @import("app/install.zig");
 pub const app_update = @import("app/update.zig");
 pub const app_release_source = @import("app/release_source.zig");
 pub const app_archive_fixture = @import("app/archive_fixture.zig");
 pub const tool_context = @import("metacodes-internal").tools.context;
-pub const project_rule_gate_protocol = @import("metacodes-internal").tools.project_rule_gate;
-pub const tool_error = @import("metacodes-internal").core.tool_error;
-pub const bash = @import("metacodes-internal").tools.bash;
 pub const read_tool = @import("metacodes-internal").tools.read;
 pub const code_map_tool = @import("metacodes-internal").tools.code_map;
-pub const grep = @import("metacodes-internal").tools.grep;
 pub const shell = @import("metacodes-internal").core.shell;
 pub const glob = @import("metacodes-internal").tools.glob;
 pub const find_symbol_tool = @import("metacodes-internal").tools.find_symbol;
@@ -292,51 +253,31 @@ pub const symbol_provider = @import("metacodes-internal").tools.symbol_provider;
 pub const lsp = @import("metacodes-internal").lsp.lsp;
 pub const write_tool = @import("metacodes-internal").tools.write;
 pub const edit_tool = @import("metacodes-internal").tools.edit;
-pub const mcp_client = @import("metacodes-internal").mcp.client;
-pub const mcp_transport_http = @import("metacodes-internal").mcp.transport_http;
-pub const mcp_transport_sse = @import("metacodes-internal").mcp.transport_sse;
 pub const mcp_transport = @import("metacodes-internal").mcp.transport;
 pub const mcp_oauth = @import("metacodes-internal").mcp.oauth;
 pub const mcp_url = @import("metacodes-internal").mcp.url;
 pub const mcp_protocol = @import("metacodes-internal").mcp.protocol;
 pub const mcp_config = @import("metacodes-internal").mcp.config;
-pub const mcp_launch = @import("metacodes-internal").mcp.launch;
 pub const mcp_naming = @import("metacodes-internal").mcp.naming;
-pub const mcp_registry_bridge = @import("metacodes-internal").mcp.registry_bridge;
-pub const mcp_session = @import("metacodes-internal").core.mcp_session;
 pub const skills = @import("metacodes-internal").skills.skill;
 pub const skill_overrides = @import("metacodes-internal").skills.overrides;
 pub const skills_runtime = @import("metacodes-internal").skills.runtime.root;
 pub const skills_cli_adapter = @import("metacodes-internal").skills.cli_adapter;
-pub const skills_sealed_protocol = @import("metacodes-internal").skills.sealed.protocol;
-pub const skills_sealed_transport = @import("metacodes-internal").skills.sealed.transport;
-pub const skills_sealed_pin = @import("metacodes-internal").skills.sealed.pin;
 pub const skills_sealed_ledger = @import("metacodes-internal").skills.sealed.ledger;
 pub const skills_sealed_provider = @import("metacodes-internal").skills.sealed.provider;
-pub const skills_sealed_gateway = @import("metacodes-internal").skills.sealed.gateway;
 pub const skills_sealed_provider_pool = @import("metacodes-internal").skills.sealed.provider_pool;
-pub const skills_sealed_credentials = @import("metacodes-internal").skills.sealed.credentials;
 pub const skills_sealed_disclosure = @import("metacodes-internal").skills.sealed.disclosure;
 pub const skills_tool = @import("metacodes-internal").skills.tool;
-pub const skills_render = @import("metacodes-internal").skills.render;
 pub const skills_discovery = @import("metacodes-internal").skills.discovery;
 pub const active_skill = @import("metacodes-internal").skills.active;
 pub const permission = @import("metacodes-internal").permission_root;
-pub const permission_session_rules = @import("metacodes-internal").permission.session_rules;
-pub const permission_rule_spec = @import("metacodes-internal").permission.rule_spec;
-pub const permission_settings = @import("metacodes-internal").permission.settings;
-pub const permission_decision = @import("metacodes-internal").permission.decision;
-pub const permission_bash_readonly = @import("metacodes-internal").permission.bash_readonly; // L2:Bash 免询问/并发只读判定
 pub const permission_hooks = @import("metacodes-internal").permission.hooks;
-pub const sandbox_profile = @import("metacodes-internal").sandbox.profile;
-pub const sandbox_config = @import("metacodes-internal").sandbox.config; // L2 测试构造 SandboxSettings
 pub const sandbox_exec = @import("metacodes-internal").sandbox.exec; // L2:本机是否真有沙箱(autoAllowBashIfSandboxed 期望值)
 pub const agents_def = @import("metacodes-internal").agents.def;
 pub const agents_set = @import("metacodes-internal").agents.set;
 pub const agents_filter = @import("metacodes-internal").agents.filter;
 pub const agents_preload = @import("metacodes-internal").agents.preload;
 pub const tools_dynamic = @import("metacodes-internal").tools.dynamic;
-pub const tools_task_batch = @import("metacodes-internal").tools.task_batch;
 pub const system_prompt = @import("metacodes-internal").core.system_prompt;
 pub const prompt_sections = @import("metacodes-internal").core.prompt_sections;
 pub const user_context = @import("metacodes-internal").core.memory.user_context;
@@ -347,39 +288,13 @@ pub const ui_event = @import("metacodes-internal").core.protocol.ui_event;
 pub const ui_backend = @import("metacodes-internal").core.protocol.ui_backend;
 pub const ui_request = @import("metacodes-internal").core.protocol.ui_request;
 pub const wire = @import("metacodes-internal").core.protocol.wire;
-pub const frontend_capabilities = @import("metacodes-internal").core.protocol.frontend_capabilities;
 pub const session_id = @import("metacodes-internal").core.session_id;
 pub const tui_backend = @import("repl/tui/tui_backend.zig");
 pub const writer_backend = @import("metacodes-internal").core.writer_backend;
-pub const headless_backend = @import("metacodes-internal").core.headless_backend;
-pub const suspend_state = @import("metacodes-internal").core.suspend_state;
-pub const ui_request_store = @import("metacodes-internal").core.ui_request_store;
-pub const tee_backend = @import("metacodes-internal").core.tee_backend;
-pub const diagnostics_backend = @import("metacodes-internal").core.diagnostics_backend;
-pub const evaluation_backend = @import("metacodes-internal").core.evaluation_backend;
-pub const tool_observation_journal = @import("metacodes-internal").core.tool_observation_journal;
-pub const rule_impact_stats = @import("metacodes-internal").core.rule_impact_stats;
-pub const rule_impact_operational_observation = @import("metacodes-internal").core.rule_impact_operational_observation;
-pub const rule_impact_evidence = @import("metacodes-internal").core.rule_impact_evidence;
-pub const rule_impact_receipt = @import("metacodes-internal").core.rule_impact_receipt;
-pub const rule_impact_aggregate_receipt = @import("metacodes-internal").core.rule_impact_aggregate_receipt;
-pub const ontology_rule_projection = @import("metacodes-internal").core.ontology_rule_projection;
-pub const rule_author = @import("metacodes-internal").core.rule_author;
-pub const project_rule_evolution = @import("metacodes-internal").core.project_rule_evolution;
 pub const self_evolution = @import("metacodes-internal").core.self_evolution;
 pub const verdict = @import("metacodes-internal").core.verdict;
 pub const host_check = @import("metacodes-internal").core.host_check;
-pub const obligation_gate = @import("metacodes-internal").core.obligation_gate;
-pub const rule_source_receipt = @import("metacodes-internal").core.rule_source_receipt;
-pub const project_rule_spec = @import("metacodes-internal").core.project_rule_spec;
-pub const rule_candidate = @import("metacodes-internal").core.rule_candidate;
-pub const rule_lifecycle = @import("metacodes-internal").core.rule_lifecycle;
-pub const rule_build_bundle = @import("metacodes-internal").core.rule_build_bundle;
-pub const rule_evaluation = @import("metacodes-internal").core.rule_evaluation;
-pub const project_harness_runtime = @import("metacodes-internal").formal.project_harness_runtime;
-pub const project_rule_bundle = @import("metacodes-internal").core.project_rule_bundle;
 pub const project_rule_gate = @import("metacodes-internal").core.project_rule_gate;
-pub const project_rule_activation = @import("metacodes-internal").core.project_rule_activation;
 pub const repl_msg_queue = @import("repl/msg_queue.zig");
 pub const repl_history = @import("repl/history.zig");
 pub const repl_user_echo = @import("repl/user_echo.zig");
@@ -411,7 +326,7 @@ pub const tui_test_capture = @import("repl/tui/test_capture.zig");
 pub const repl_input = @import("repl/input.zig");
 pub const tui_copy_select = @import("repl/tui/copy_select.zig");
 pub const repl_complete = @import("repl/complete.zig");
-pub const repl_model_picker = @import("repl/model_picker.zig");
+pub const repl_model_picker = @import("metacodes-runner").model_picker;
 pub const repl_model_picker_view = @import("repl/model_picker_view.zig");
 pub const repl_picker_host = @import("repl/picker_host.zig");
 pub const answer_queue = @import("metacodes-internal").core.answer_queue;
@@ -956,7 +871,7 @@ fn startupFacts(allocator: std.mem.Allocator, config: types.Config, local: *cons
 /// Levels 2, 3 and 6 of the startup order (#489): the preset `--preset` (or
 /// `METACODES_PRESET` in the shell) names, the one the working directory
 /// remembers, and `METACODES_PRESET` in `local`, each judged against
-/// config.json (`apps/cli/src/app/presets.zig`). `with_routes` names each found
+/// config.json (`packages/runner/src/app/presets.zig`). `with_routes` names each found
 /// preset's route (`login status`), which builds the provider runtime once
 /// more. Reads files, sends nothing; everything is in `arena`.
 fn presetFacts(arena: std.mem.Allocator, config: types.Config, local: *const state_env_mod.Loaded, with_routes: bool) presets_mod.Facts {
@@ -1615,7 +1530,7 @@ pub fn main(init: std.process.Init) !void {
 
     // --- <state root>/.env (#486) ---
     // The install's local configuration, read once: a layer below the process
-    // environment for the names it may set (apps/cli/src/app/state_env.zig), never
+    // environment for the names it may set (packages/runner/src/app/state_env.zig), never
     // setenv. It outlives every App built from `config`: they borrow it.
     var local_config = loadLocalConfig(init.gpa, allocator, config.state_root);
     defer local_config.deinit();
@@ -1654,7 +1569,7 @@ pub fn main(init: std.process.Init) !void {
     // declarative route so the legacy napi endpoint cannot win when a new
     // session exists. An explicit METASK_GATEWAY_URL is the documented local
     // development override and is an origin, never a /v1/messages URL.
-    // The levels, decided once from what they read (apps/cli/src/app/startup_order.zig;
+    // The levels, decided once from what they read (packages/runner/src/app/startup_order.zig;
     // `metacodes login status` shows the same decision).
     const preset_facts = presetFacts(allocator, config, &local_config, false);
     // The file's METASK_API_KEY as the historical path reads it: everywhere
@@ -2439,7 +2354,7 @@ pub fn kgDiagnosis(allocator: std.mem.Allocator, kg: ?*@import("metacodes-intern
     const hint: []const u8 = if (kclient.ready) "-" else kclient.degradedHint();
     var diagnosis = try kgDiagnosisOwned(allocator, state, transport, config, hint);
     if (diagnosis) |*d| d.autostarts = !kclient.ready and !is_cli and
-        @import("app/kg_autostart.zig").wouldStart(kclient.degradedKind() orelse .unconfigured);
+        @import("metacodes-runner").app.kg_autostart.wouldStart(kclient.degradedKind() orelse .unconfigured);
     return diagnosis;
 }
 
@@ -4164,7 +4079,7 @@ fn promptChoice(allocator: std.mem.Allocator, count: usize) !usize {
 }
 
 /// `metacodes login status`: which credential a plain start here uses and
-/// why, the startup order's decision (apps/cli/src/app/startup_order.zig, the one
+/// why, the startup order's decision (packages/runner/src/app/startup_order.zig, the one
 /// `main` applies), then what each of its seven levels holds. Names, paths
 /// and an expiry only: never a key or a token.
 fn printLoginStatus(allocator: std.mem.Allocator, state_dir: []const u8) !void {
@@ -6277,25 +6192,13 @@ test "the sign-in hints name the command that was run, the default sign-in first
 test {
     _ = &@import("repl/stream_json_backend.zig");
     _ = &@import("repl/teamwork.zig");
-    _ = &@import("app.zig");
-    _ = &@import("app/route_strings.zig");
-    _ = &@import("app/mcp_startup.zig");
-    _ = &@import("app/mcp_hotplug.zig");
     _ = &@import("app/install.zig");
     _ = &@import("app/invocation.zig");
-    _ = &@import("app/state_env.zig");
-    _ = &@import("app/route_state.zig");
-    _ = &@import("app/metask_session_list.zig");
-    _ = &@import("app/sign_out.zig");
-    _ = &@import("app/startup_order.zig");
-    _ = &@import("app/presets.zig");
-    _ = &@import("app/teammate_route.zig");
     _ = &@import("app/release_source.zig");
     _ = &@import("app/unit_archive.zig");
     _ = &@import("app/release_fetch.zig");
     _ = &@import("app/update.zig");
     _ = &@import("app/update_notice.zig");
-    _ = &@import("app/kg_autostart.zig");
     _ = &@import("app/terminal_setup/jsonc.zig");
     _ = &@import("app/terminal_setup/files.zig");
     _ = &@import("app/terminal_setup/vscode.zig");
@@ -6307,7 +6210,6 @@ test {
     _ = &@import("repl/replay.zig");
     _ = &@import("repl/input.zig");
     _ = &@import("repl/model_command.zig");
-    _ = &@import("repl/model_picker.zig");
     _ = &@import("repl/model_picker_view.zig");
     _ = &@import("repl/picker_host.zig");
     _ = &@import("repl/msg_queue.zig");

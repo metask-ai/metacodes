@@ -42,6 +42,7 @@ comptime {
     _ = @import("component/message_origin_test.zig");
     _ = @import("component/startup_catalogs_test.zig");
     _ = @import("component/mcp_background_startup_test.zig");
+    _ = @import("component/mcp_startup_oauth_test.zig");
     _ = @import("component/bounded_exit_test.zig");
     _ = @import("component/mcp_permission_test.zig");
     _ = @import("component/builtin_tool_permission_test.zig");

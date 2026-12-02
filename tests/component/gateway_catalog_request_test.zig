@@ -1,5 +1,5 @@
 const std = @import("std");
-const cc = @import("cc");
+const cc = @import("test_core");
 const harness = @import("harness");
 
 const Conversation = cc.conversation.Conversation;

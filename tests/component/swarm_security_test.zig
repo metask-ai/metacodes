@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const swctx = cc.swarm_context;
 const swtools = cc.swarm_tools;

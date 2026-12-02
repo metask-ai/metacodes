@@ -1102,7 +1102,7 @@ class LayoutTest(unittest.TestCase):
             ([("M", "apps/cli/src/repl/teamwork.zig")], "packages", True, ("smoke", "teamwork")),
             ([("M", "packages/coding/src/mcp/client.zig")], "packages", True, ("mcp", "smoke")),
             ([("M", "packages/coding/src/kg/client.zig")], "packages", True, ("kg", "smoke")),
-            ([("M", "apps/cli/src/repl/model_picker.zig")], "packages", True, ("provider", "smoke")),
+            ([("M", "packages/runner/src/model_picker.zig")], "packages", True, ("provider", "smoke")),
             ([("M", "apps/cli/src/web/server.zig")], "packages", False, ()),
             ([("M", "apps/cli/src/daemon/serve.zig")], "packages", False, ()),
             ([("M", "apps/cli/src/web/server.zig"), ("M", "bench/harbor/cli.py")], "packages", False, ()),

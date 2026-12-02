@@ -12,7 +12,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const progress = cc.progress_updates;
 const Disposition = cc.output_semantics.Disposition;
