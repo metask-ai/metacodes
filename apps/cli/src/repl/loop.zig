@@ -48,6 +48,8 @@ const agent_job_registry_mod = @import("metacodes-internal").core.agent_job_regi
 const msg_queue_mod = @import("msg_queue.zig");
 const tui_term_root = @import("tui/term.zig");
 const tui_theme = @import("tui/theme.zig");
+const session_theme = @import("tui/session_theme.zig");
+const providers_cli = @import("../app/providers_cli.zig");
 const splash_player = @import("tui/splash_player.zig");
 const util_fs = @import("metacodes-internal").util.fs;
 const ui_backend_mod = @import("metacodes-internal").core.protocol.ui_backend;
@@ -181,7 +183,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     printStartupBanner(app, allocator, splash);
     splash = .off; // ended (and freed) by the banner
     // A stored default passed over for want of a credential (#485): once.
-    if (app.startup_notice) |notice| cmd_output.print("{s}{s}{s}\n\n", .{ app.theme.warn, notice, app.theme.reset });
+    if (app.startup_notice) |notice| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.warn, notice, session_theme.theme.reset });
     if (app.startsUnconfigured()) printFirstStartNotice(app);
 
     printStartupSuggestion(&suggestion_git);
@@ -205,7 +207,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // TTY 会话只拥有一个 Renderer。输入期、生成期和队列续发共享同一份固定区状态
     // (区高、光标所在区内行、UiState),各期之间不再新建 region。
     var tui_region: ?render_region_mod.RenderRegion = if (tty)
-        render_region_mod.RenderRegion.init(allocator, 2, app.theme, tui_term_root.detectFromEnv(1))
+        render_region_mod.RenderRegion.init(allocator, 2, session_theme.theme, tui_term_root.detectFromEnv(1))
     else
         null;
     defer if (tui_region) |*r| r.deinit();
@@ -303,7 +305,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         const line = if (msg_queue.popAllJoined("\n\n")) |q| blk: {
             // 待发送队列消费:上一轮生成期入队的(可能多条)消息一次性合并 → 本轮 input,
             // 回显 ❯ <内容> 到 scrollback。多条用空行分隔合成一次提交(对齐 cc 同模式批量)。
-            echoUserSubmission(app, q, if (tui_region) |*r| r else null);
+            echoUserSubmission(q, if (tui_region) |*r| r else null);
             if (lead_reports.items.len == 0) break :blk q; // q owned,与 readLine 返回所有权一致
             const joined = std.mem.concat(allocator, u8, &.{ q, "\n\n", lead_reports.items }) catch break :blk q;
             allocator.free(q);
@@ -340,7 +342,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // echo; anything that hands the turn to the model flushes and closes
         // the block first (`runTurn`).
         const shaped = tty and isSlashCommandLine(trimmed);
-        if (shaped) beginCommandBlock(app, trimmed);
+        if (shaped) beginCommandBlock(trimmed);
         defer if (shaped) cmd_output.end();
 
         // 命令派发（不走多行累加）
@@ -355,7 +357,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 const catalog = slashCatalog(arena.allocator(), app);
                 var help: dialogs.HelpDialog = .{ .catalog = catalog, .term_rows = terminalRows() };
                 runDialog(dialogs.HelpDialog, &help, app);
-                printDismissed(app, "Help dialog dismissed");
+                printDismissed("Help dialog dismissed");
             } else {
                 printReport(app, writeHelpReport);
             }
@@ -379,7 +381,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 cmd_output.end();
                 turn_host.region.?.resetScreen();
                 printBanner(app);
-                if (renderEcho(app, trimmed)) |echo| {
+                if (renderEcho(trimmed)) |echo| {
                     defer std.heap.c_allocator.free(echo);
                     turn_host.region.?.emitScrollback(echo);
                 }
@@ -391,7 +393,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         if (std.mem.eql(u8, trimmed, "/tools")) {
             // Servers that have all reported are registered first, so their tools are listed.
             if (app.startupSettled()) app.publishMcpServers() catch |err| {
-                cmd_output.print("{s}MCP tools could not be registered: {s}{s}\n", .{ app.theme.danger, @errorName(err), app.theme.reset });
+                cmd_output.print("{s}MCP tools could not be registered: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
             };
             var builtin_tools = app.builtinTools();
             while (builtin_tools.next()) |t| {
@@ -468,7 +470,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // spinner 行会漏擦遗留进 scrollback(tty 测试数最终屏 spinner 行数 >1 = bug)。
         if (std.mem.eql(u8, trimmed, "/agent-churn-test") and tty) {
             if (app.agent_jobs) |*aj| {
-                var creg = render_region_mod.RenderRegion.init(allocator, 2, app.theme, tui_term_root.detectFromEnv(1));
+                var creg = render_region_mod.RenderRegion.init(allocator, 2, session_theme.theme, tui_term_root.detectFromEnv(1));
                 defer creg.deinit();
                 creg.enterGenerating(app, &msg_queue);
                 var i: usize = 0;
@@ -505,7 +507,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         if (std.mem.eql(u8, trimmed, "/skills")) {
             if (shaped) {
                 var dialog = dialogs.SkillsDialog.init(app.allocator, app.skill_runtime.currentSnapshot(), &app.skill_overrides, terminalRows()) catch |err| {
-                    cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ app.theme.danger, @errorName(err), app.theme.reset });
+                    cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
                     continue;
                 };
                 defer dialog.deinit();
@@ -682,7 +684,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     turn_host.region.?.resetScreen();
                     printBanner(app);
                     replayConversation(app, allocator, turn_host.region.?);
-                    beginCommandBlock(app, trimmed);
+                    beginCommandBlock(trimmed);
                 }
                 printResumed(app, resumed);
             }
@@ -764,7 +766,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 if (o.ok) {
                     cmd_output.print("Added working directory {s}\n", .{rest});
                 } else {
-                    cmd_output.print("{s}Could not add {s}: {s}{s}\n", .{ app.theme.danger, rest, o.data.err_name, app.theme.reset });
+                    cmd_output.print("{s}Could not add {s}: {s}{s}\n", .{ session_theme.theme.danger, rest, o.data.err_name, session_theme.theme.reset });
                 }
             }
             continue;
@@ -779,7 +781,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         if (trimmed.len > 1 and trimmed[0] == '!') {
             // The command's output hangs off `⎿` under its echo, as Claude
             // Code shows bash mode.
-            if (tty) beginCommandBlock(app, "");
+            if (tty) beginCommandBlock("");
             defer if (tty) cmd_output.end();
             try handleShellMode(app, allocator, std.mem.trim(u8, trimmed[1..], " \t"));
             continue;
@@ -824,7 +826,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 }
                 if (!app.skill_runtime.overrideState(head).userInvocable()) {
-                    reportSkillDisabled(app, trimmed, tty);
+                    reportSkillDisabled(trimmed, tty);
                     continue;
                 }
                 cmd_output.end();
@@ -845,7 +847,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             switch (try skill_cli_adapter.handleSlash(app, allocator, trimmed[1..])) {
                 .handled => continue,
                 .disabled => {
-                    reportSkillDisabled(app, trimmed, tty);
+                    reportSkillDisabled(trimmed, tty);
                     continue;
                 },
                 .run => {
@@ -890,7 +892,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // once one is set up) and goes nowhere else: no conversation entry,
         // no request, no session record. The reminder hangs off its echo.
         if (app.unbound() != null) {
-            if (tty) beginCommandBlock(app, "");
+            if (tty) beginCommandBlock("");
             printUnboundReminder(app);
             if (tty) cmd_output.end();
             continue;
@@ -943,7 +945,7 @@ const TurnKind = enum { prompt, skill, macro };
 /// the caller's stack at a fixed address while its watcher runs.
 fn turnBackend(host: *const TurnHost, region: *render_region_mod.RenderRegion) tui_backend_mod.TuiBackend {
     const app = host.app;
-    return .{ .region = region, .theme = &app.theme, .alloc = host.allocator, .edit_hl_cache = &app.edit_hl_cache, .colorize = true, .verbose = app.config.verbose, .show_retry = true, .usage_acc = &app.usage, .queue = host.msg_queue, .history = host.history, .abort_signal = &app.abort, .state_root = app.stateRoot(), .unsent_draft = host.unsent_draft, .input_abort = &app.abort };
+    return .{ .region = region, .theme = &session_theme.theme, .alloc = host.allocator, .edit_hl_cache = &app.edit_hl_cache, .colorize = true, .verbose = app.config.verbose, .show_retry = true, .usage_acc = &app.usage, .queue = host.msg_queue, .history = host.history, .abort_signal = &app.abort, .state_root = app.stateRoot(), .unsent_draft = host.unsent_draft, .input_abort = &app.abort };
 }
 
 /// What the spinner says while a request waits on MCP servers.
@@ -1095,7 +1097,7 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
             if (host.tty) terminal_title.setFromApp(app, .idle);
             if (err == error.Interrupted) {
                 app.abort.reset();
-                printInterrupted(app);
+                printInterrupted();
             } else {
                 cmd_output.print("\x1b[31mError: {s}\x1b[0m\n", .{@errorName(err)});
             }
@@ -1146,7 +1148,7 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
                 std.fmt.bufPrint(&text_buf, "This turn could not start: the session's run journal failed to open ({s}).", .{@errorName(err)}) catch @errorName(err);
             if (gen_region) |r| leaveGenerationRegion(app, r);
             if (host.tty) terminal_title.setFromApp(app, .idle);
-            printNotice(app, app.theme.danger, text);
+            printNotice(session_theme.theme.danger, text);
             return;
         }
     else
@@ -1154,7 +1156,7 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     defer if (run_control) |control| control.deinit();
     if (run_control != null) if (lease_report.unfinished) |abandoned| {
         var text_buf: [512]u8 = undefined;
-        printNotice(app, app.theme.warn, run_journal.describeAbandoned(&text_buf, &abandoned));
+        printNotice(session_theme.theme.warn, run_journal.describeAbandoned(&text_buf, &abandoned));
     };
     if (run_control) |control| control.requireDetachedIdle(
         (if (app.jobs) |*jobs| jobs.runningCountForOwner(app.session_id) else 0) +|
@@ -1371,7 +1373,7 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     if (app.abort.reason() == .evaluation_budget)
         return error.EvaluationBudgetExhausted;
 
-    if (result.stop_reason == .aborted) printInterrupted(app);
+    if (result.stop_reason == .aborted) printInterrupted();
     // 无条件复位,不看 stop_reason:标志由 SIGINT/Esc 在生成期置位,run 一结束就该清。
     // 只在 .aborted 时复位的旧逻辑在"^C 被归为 api_error"时留下残留标志,下一次 run
     // (排队消息)开跑即被吞掉。evaluation_budget 在上面已经 return,不会走到这里。
@@ -1711,17 +1713,17 @@ fn appendLeadReport(allocator: std.mem.Allocator, reports: *std.ArrayList(u8), r
 /// 多行内容续行对齐 2 空格;空输入只打一个换行。commit 路径 + carryover 自动提交共用。
 /// A `/command` line is not echoed here: the command's result block holds the
 /// echo back (`beginCommandBlock`) so an unknown command can replace it.
-fn echoUserSubmission(app: *app_mod.App, submitted: []const u8, region: ?*render_region_mod.RenderRegion) void {
+fn echoUserSubmission(submitted: []const u8, region: ?*render_region_mod.RenderRegion) void {
     if (isSlashCommandLine(submitted)) return;
-    const echo = renderEcho(app, submitted) orelse return;
+    const echo = renderEcho(submitted) orelse return;
     defer std.heap.c_allocator.free(echo);
     if (region) |r| r.emitScrollback(echo) else cmd_output.print("{s}", .{echo});
 }
 
 /// The `❯ <text>` scrollback line for a submission (owned by c_allocator).
-fn renderEcho(app: *const app_mod.App, submitted: []const u8) ?[]u8 {
+fn renderEcho(submitted: []const u8) ?[]u8 {
     // 排版(软折 + 2 列悬挂缩进)在 user_echo.zig,与 TuiBackend 在 turn 边界消费队列时的回显同源。
-    const th = app.theme;
+    const th = session_theme.theme;
     const cols: usize = if (tui_term_root.getSize(1)) |s| s.cols else 80;
     var out = std.ArrayList(u8).empty;
     user_echo.render(&out, std.heap.c_allocator, th.accent, th.reset, cols, submitted) catch {
@@ -1811,12 +1813,12 @@ fn loginRowText(arena: std.mem.Allocator, host: *const @import("metacodes-intern
 /// once (a command that waits on the model or a subprocess must not leave the
 /// screen blank); any other name's echo is held until it proves to be a Skill,
 /// since an unknown command is reported in its place.
-fn beginCommandBlock(app: *const app_mod.App, line: []const u8) void {
+fn beginCommandBlock(line: []const u8) void {
     const cols: usize = if (tui_term_root.getSize(1)) |s| s.cols else 80;
     // An empty line: the echo is already on screen (bash mode).
-    const echo = if (line.len == 0) null else renderEcho(app, line);
+    const echo = if (line.len == 0) null else renderEcho(line);
     defer if (echo) |bytes| std.heap.c_allocator.free(bytes);
-    cmd_output.begin(cols, app.theme.dim, app.theme.reset, app.theme.gutter, echo orelse "");
+    cmd_output.begin(cols, session_theme.theme.dim, session_theme.theme.reset, session_theme.theme.gutter, echo orelse "");
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
     const head_end = std.mem.indexOfAny(u8, trimmed, " \t") orelse trimmed.len;
     if (complete.isBuiltinCommand(trimmed[0..head_end])) cmd_output.flushEcho();
@@ -1835,7 +1837,7 @@ fn printStatus(app: *app_mod.App) void {
     var out: std.Io.Writer.Allocating = .init(app.allocator);
     defer out.deinit();
     app.writeStatus(&out.writer) catch {
-        cmd_output.print("{s}(out of memory rendering the status){s}\n", .{ app.theme.danger, app.theme.reset });
+        cmd_output.print("{s}(out of memory rendering the status){s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
         return;
     };
     cmd_output.print("{s}", .{out.written()});
@@ -1846,7 +1848,7 @@ fn printFirstStartNotice(app: *app_mod.App) void {
     defer text.deinit();
     app.writeFirstStartNotice(&text.writer) catch return;
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text.written(), "\n"), '\n');
-    while (lines.next()) |line| cmd_output.print("{s}{s}{s}\n", .{ app.theme.dim, line, app.theme.reset });
+    while (lines.next()) |line| cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.dim, line, session_theme.theme.reset });
     cmd_output.print("\n", .{});
 }
 
@@ -1856,17 +1858,17 @@ fn printUnboundReminder(app: *app_mod.App) void {
     var text: std.Io.Writer.Allocating = .init(app.allocator);
     defer text.deinit();
     app.writeUnboundReminder(&text.writer) catch {
-        cmd_output.print("{s}No model is set up: /login, or configure .env{s}\n", .{ app.theme.danger, app.theme.reset });
+        cmd_output.print("{s}No model is set up: /login, or configure .env{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
         return;
     };
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text.written(), "\n"), '\n');
-    while (lines.next()) |line| cmd_output.print("{s}{s}{s}\n", .{ app.theme.danger, line, app.theme.reset });
+    while (lines.next()) |line| cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.danger, line, session_theme.theme.reset });
 }
 
 /// `⏺ Unknown command: /foo. Did you mean /loop?` in place of the command's
 /// echo (Claude Code).
 fn reportUnknownCommand(app: *const app_mod.App, line: []const u8) void {
-    const th = app.theme;
+    const th = session_theme.theme;
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
     const head_end = std.mem.indexOfAny(u8, trimmed, " \t") orelse trimmed.len;
     const head = trimmed[0..head_end];
@@ -1879,12 +1881,12 @@ fn reportUnknownCommand(app: *const app_mod.App, line: []const u8) void {
         std.fmt.allocPrint(arena.allocator(), "Unknown command: {s}. Did you mean {s}?", .{ head, suggestion })
     else
         std.fmt.allocPrint(arena.allocator(), "Unknown command: {s}", .{head});
-    printNotice(app, th.warn, text catch head);
+    printNotice(th.warn, text catch head);
 }
 
 /// `/name` of a Skill `skillOverrides` turns off, in place of the echo, in
 /// Claude Code's words (interactive and non-interactive).
-fn reportSkillDisabled(app: *const app_mod.App, line: []const u8, interactive: bool) void {
+fn reportSkillDisabled(line: []const u8, interactive: bool) void {
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
     const head_end = std.mem.indexOfAny(u8, trimmed, " \t") orelse trimmed.len;
     const name = std.mem.trimStart(u8, trimmed[0..head_end], "/");
@@ -1898,11 +1900,11 @@ fn reportSkillDisabled(app: *const app_mod.App, line: []const u8, interactive: b
         else
             "Remove the override from your settings to run it.",
     }) catch "Skill is disabled via skillOverrides.";
-    printNotice(app, app.theme.warn, text);
+    printNotice(session_theme.theme.warn, text);
 }
 
-fn printNotice(app: *const app_mod.App, color: []const u8, text: []const u8) void {
-    const th = app.theme;
+fn printNotice(color: []const u8, text: []const u8) void {
+    const th = session_theme.theme;
     var marker_buf: [96]u8 = undefined;
     const marker = std.fmt.bufPrint(&marker_buf, "{s}{s}{s}", .{ color, th.icon_act, th.reset }) catch th.icon_act;
     const cols: usize = if (tui_term_root.getSize(1)) |size| size.cols else 80;
@@ -1956,9 +1958,9 @@ fn readLineRaw(
     var vim_state = vim.VimState.init(allocator);
     defer vim_state.deinit();
 
-    // 共享 region 跨整个会话:`/theme` 换的是 app.theme,每次读取开始时同步进来,
+    // 共享 region 跨整个会话:`/theme` 换的是 session_theme.theme,每次读取开始时同步进来,
     // 否则输入框/footer 仍画旧主题。
-    region.syncTheme(app.theme);
+    region.syncTheme(session_theme.theme);
 
     // `/` 菜单命令源:内建命令 + 本 session 可由用户调用的 skill(对齐 cc:输入 `/` 即联想
     // 出命令与 skill)。每次读取重建:skill catalog 可能已重载,构建成本只是几十个借用切片。
@@ -2009,7 +2011,7 @@ fn readLineRaw(
     if (input.takeStartupText()) |taken| {
         var startup = taken;
         defer startup.deinit();
-        if (insertStartupText(&editor, allocator, app.stateRoot(), &startup)) |notice| printNotice(app, app.theme.warn, notice);
+        if (insertStartupText(&editor, allocator, app.stateRoot(), &startup)) |notice| printNotice(session_theme.theme.warn, notice);
     }
     // 初始画一个空输入框。
     region.setInput(editor.view(), editor.cursor);
@@ -2254,7 +2256,7 @@ fn readLineRaw(
                     region.ui.phase.input.slash_sel = 0;
                     region.setInput("", 0);
                     region.clear();
-                    echoUserSubmission(app, editor.view(), region);
+                    echoUserSubmission(editor.view(), region);
                     return try allocator.dupe(u8, editor.view());
                 },
                 .model_nav => {
@@ -2290,7 +2292,7 @@ fn readLineRaw(
                     }
                     region.setInput("", 0);
                     region.clear();
-                    echoUserSubmission(app, editor.view(), region);
+                    echoUserSubmission(editor.view(), region);
                     return try allocator.dupe(u8, editor.view());
                 },
                 .models_nav => {
@@ -2356,7 +2358,7 @@ fn readLineRaw(
                     app.models_picker_model_index = null;
                     region.setInput("", 0);
                     region.clear();
-                    echoUserSubmission(app, editor.view(), region);
+                    echoUserSubmission(editor.view(), region);
                     return try allocator.dupe(u8, editor.view());
                 },
                 .at_nav => {
@@ -2512,7 +2514,7 @@ fn readLineRaw(
                 region.setInput("", 0);
                 region.clear();
                 // 提交回显 ❯ <内容> 到 scrollback(否则提交后输入凭空消失)。
-                echoUserSubmission(app, editor.view(), region);
+                echoUserSubmission(editor.view(), region);
                 return try allocator.dupe(u8, editor.view());
             },
             .eof => return error.Eof,
@@ -3344,26 +3346,26 @@ fn terminalRows() usize {
 
 /// Run a command dialog (`dialogs.zig`) on the terminal until it closes.
 fn runDialog(comptime D: type, dialog: *D, app: *const app_mod.App) void {
-    @import("tui/dialog/pane.zig").run(D, dialog, app.allocator, app.theme, 0, 2) catch |err| {
-        cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ app.theme.danger, @errorName(err), app.theme.reset });
+    @import("tui/dialog/pane.zig").run(D, dialog, app.allocator, session_theme.theme, 0, 2) catch |err| {
+        cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
     };
 }
 
 /// The line a dismissed dialog leaves under its command (Claude Code).
-fn printDismissed(app: *const app_mod.App, text: []const u8) void {
-    cmd_output.print("{s}{s}{s}\n", .{ app.theme.dim, text, app.theme.reset });
+fn printDismissed(text: []const u8) void {
+    cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.dim, text, session_theme.theme.reset });
 }
 
 /// Save what `/skills` changed, then say so as Claude Code does:
 /// `Updated 2 skill overrides`, or `No changes`.
 fn saveSkillOverrides(app: *app_mod.App, dialog: *const dialogs.SkillsDialog) void {
-    const th = app.theme;
+    const th = session_theme.theme;
     const changes = dialog.changes(app.allocator) catch {
         cmd_output.print("{s}Skill overrides not saved: out of memory{s}\n", .{ th.danger, th.reset });
         return;
     };
     defer app.allocator.free(changes);
-    if (changes.len == 0) return printDismissed(app, "No changes");
+    if (changes.len == 0) return printDismissed("No changes");
     app.applySkillOverrides(changes) catch |err| {
         const why: []const u8 = switch (err) {
             error.NoProjectRoot => "no project directory for .claude/settings.local.json",
@@ -3377,7 +3379,7 @@ fn saveSkillOverrides(app: *app_mod.App, dialog: *const dialogs.SkillsDialog) vo
         return;
     };
     var buf: [64]u8 = undefined;
-    printDismissed(app, std.fmt.bufPrint(&buf, "Updated {d} skill override{s}", .{
+    printDismissed(std.fmt.bufPrint(&buf, "Updated {d} skill override{s}", .{
         changes.len,
         if (changes.len == 1) "" else "s",
     }) catch "Updated skill overrides");
@@ -3387,7 +3389,7 @@ fn saveSkillOverrides(app: *app_mod.App, dialog: *const dialogs.SkillsDialog) vo
 /// Esc can end it (Claude Code's Login dialog). `/login <provider>` starts
 /// that provider's sign-in directly. Flags as in the CLI.
 fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
-    const th = app.theme;
+    const th = session_theme.theme;
     var named: ?[]const u8 = null;
     const options: provider_login.Options = switch (parseLoginArgs(rest, app.stateRoot())) {
         .usage => return printLoginUsage(),
@@ -3532,7 +3534,7 @@ const ListingFetch = enum { background, now };
 /// it, an account without credits, the key a previous sign-in left behind,
 /// and a variable that is read before the stored key.
 fn printKeyGrantSignedIn(app: *app_mod.App, profile: *const @import("metacodes-internal").provider.profile.ProviderProfile, previous: ?[]const u8, fetch: ListingFetch) void {
-    const th = app.theme;
+    const th = session_theme.theme;
     const grant = profile.key_grant orelse return;
     const grant_origin = openrouter_login.origin(grant);
     var stored = api_key_store.load(app.allocator, app.stateRoot(), profile.id) catch null;
@@ -3571,7 +3573,7 @@ fn printKeyGrantSignedIn(app: *app_mod.App, profile: *const @import("metacodes-i
 }
 
 fn fetchListingNow(app: *app_mod.App, profile: *const @import("metacodes-internal").provider.profile.ProviderProfile) void {
-    const th = app.theme;
+    const th = session_theme.theme;
     cmd_output.print("{s}Downloading the models your {s} account can use…{s}\n", .{ th.dim, profile.display_name, th.reset });
     _ = app.refreshOpenRouterListing() catch |err| {
         cmd_output.print("{s}{s}'s model list did not refresh ({s}); /providers refresh retries{s}\n", .{ th.warn, profile.display_name, @errorName(err), th.reset });
@@ -3599,7 +3601,7 @@ fn offerLogin(dialog: *dialogs.LoginDialog, start_at: *?usize, named: ?[]const u
 /// the sign-in at the next start) is forgotten. Esc at any step stores and
 /// changes nothing.
 fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, over_ssh: bool) !void {
-    const th = app.theme;
+    const th = session_theme.theme;
     var dialog = dialogs.MetaskSignInDialog.init(app.allocator);
     defer dialog.deinit();
     dialog.term_rows = terminalRows();
@@ -3690,7 +3692,7 @@ fn recordSignInChoice(
 /// session onto the provider `.env` configures, or none. `/logout
 /// <provider>` forgets the key `/login <provider>` stored for it.
 fn handleLogout(app: *app_mod.App, rest: []const u8) void {
-    const th = app.theme;
+    const th = session_theme.theme;
     if (rest.len > 0) {
         if (std.mem.indexOfAny(u8, rest, " \t") != null or rest[0] == '-') {
             cmd_output.print("Usage: /logout [<provider>]\n", .{});
@@ -3750,7 +3752,7 @@ fn handleLogout(app: *app_mod.App, rest: []const u8) void {
 }
 
 fn printMissingKey(app: *app_mod.App, missing: app_mod.App.SignOut.MissingKey) void {
-    const th = app.theme;
+    const th = session_theme.theme;
     if (missing.preset) |preset|
         cmd_output.print("{s}No model is set up now: the preset {s} needs a key for {s}.{s}\n", .{ th.warn, preset, missing.name, th.reset })
     else
@@ -3770,7 +3772,7 @@ fn printMissingKey(app: *app_mod.App, missing: app_mod.App.SignOut.MissingKey) v
 /// was using it holds no credential afterwards. A key in `.env` or the shell
 /// is not removed here; the line says where it is.
 fn logoutProvider(app: *app_mod.App, profile: *const @import("metacodes-internal").provider.profile.ProviderProfile) void {
-    const th = app.theme;
+    const th = session_theme.theme;
     const result = app.forgetProviderKey(profile.id) catch |err| {
         cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
         return;
@@ -3873,13 +3875,13 @@ fn handleLogin(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
     // A session on this provider sends what was just stored (#566).
     _ = app.adoptProviderLogin(outcome.provider_id);
     if (outcome.provider_id.eqlText("metask") and app.adoptMetaskLogin() == .other_gateway) {
-        cmd_output.print("{s}This session runs on another Metask gateway than the new sign-in: /model moves it onto the new one, or restart metacodes.{s}\n", .{ app.theme.warn, app.theme.reset });
+        cmd_output.print("{s}This session runs on another Metask gateway than the new sign-in: /model moves it onto the new one, or restart metacodes.{s}\n", .{ session_theme.theme.warn, session_theme.theme.reset });
     }
 }
 
 fn handleProviders(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
     if (std.mem.eql(u8, rest, "refresh")) {
-        if (app.hasOpenRouterKey()) cmd_output.print("{s}Downloading OpenRouter's model list…{s}\n", .{ app.theme.dim, app.theme.reset });
+        if (app.hasOpenRouterKey()) cmd_output.print("{s}Downloading OpenRouter's model list…{s}\n", .{ session_theme.theme.dim, session_theme.theme.reset });
         const refreshed = app.refreshProviderCatalogs() catch |err| {
             cmd_output.print("\x1b[31mcatalog refresh failed: {s}\x1b[0m\n", .{@errorName(err)});
             return;
@@ -3939,7 +3941,7 @@ fn handleProviders(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
         }
         if (std.mem.eql(u8, verb, "remove")) {
             const in_use = app.isRoutedThrough(id);
-            const removed = app.removeProviderConfiguration(id) catch |err| {
+            const removed = providers_cli.removeFromSession(app, id) catch |err| {
                 cmd_output.print("\x1b[31mcould not remove '{s}': {s}\x1b[0m\n", .{ target, @errorName(err) });
                 return;
             };
@@ -4124,7 +4126,7 @@ fn switchModel(
 }
 
 fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
-    const th = app.theme;
+    const th = session_theme.theme;
     var problems_buf: [160]u8 = undefined;
     const problems = formatConfigProblems(&problems_buf, app.configProblems());
     cmd_output.print("Model:            {s}\n", .{app.displayModel()});
@@ -4178,7 +4180,7 @@ fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
         const theme_mod = @import("tui/theme.zig");
         cmd_output.print("Model:            {s}\n", .{app.displayModel()});
         cmd_output.print("Permission mode:  {s}\n", .{modeName(app.permMode())});
-        cmd_output.print("Theme:            {s}\n", .{theme_mod.variantName(app.theme_variant)});
+        cmd_output.print("Theme:            {s}\n", .{theme_mod.variantName(session_theme.variant)});
         cmd_output.print("Verbose output:   {}\n", .{app.config.verbose});
         cmd_output.print("Skills:           {d}\n", .{app.currentSkills().len()});
         cmd_output.print("Subagents:        {d}\n", .{app.agents.len()});
@@ -5306,7 +5308,7 @@ fn handleMcp(app: *app_mod.App) !void {
     // Every server has reported: register them now (this thread, no Run in
     // flight), so the report below has their tool counts.
     if (app.startupSettled()) app.publishMcpServers() catch |err| {
-        cmd_output.print("{s}MCP tools could not be registered: {s}{s}\n", .{ app.theme.danger, @errorName(err), app.theme.reset });
+        cmd_output.print("{s}MCP tools could not be registered: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
     };
     if (app.mcpStartupInFlight()) |startup| return printMcpConnecting(app, startup);
     const report = app.mcp_report;
@@ -5596,7 +5598,7 @@ fn handlePermissions(app: *app_mod.App) void {
 fn handleTheme(app: *app_mod.App, rest: []const u8) void {
     const theme_mod = @import("tui/theme.zig");
     if (rest.len == 0) {
-        cmd_output.print("Theme: {s}\n", .{theme_mod.variantName(app.theme_variant)});
+        cmd_output.print("Theme: {s}\n", .{theme_mod.variantName(session_theme.variant)});
         cmd_output.print("Available: auto, dark, light, mono · /theme <name> to switch\n", .{});
         return;
     }
@@ -5607,9 +5609,9 @@ fn handleTheme(app: *app_mod.App, rest: []const u8) void {
         cmd_output.print("Unknown theme '{s}'. Available: auto, dark, light, mono\n", .{rest});
         return;
     }
-    cmd_output.print("Theme set to {s}\n", .{theme_mod.variantName(app.theme_variant)});
+    cmd_output.print("Theme set to {s}\n", .{theme_mod.variantName(session_theme.variant)});
     switch (o.data) {
-        .err_name => |e| cmd_output.print("{s}Not saved: {s}{s}\n", .{ app.theme.warn, e, app.theme.reset }),
+        .err_name => |e| cmd_output.print("{s}Not saved: {s}{s}\n", .{ session_theme.theme.warn, e, session_theme.theme.reset }),
         else => {},
     }
 }
@@ -5633,7 +5635,7 @@ fn handleTerminalSetup(app: *app_mod.App, allocator: std.mem.Allocator, rest: []
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const env = terminal_setup.Env.fromProcess(arena_state.allocator()) catch {
-        cmd_output.print("{s}Terminal setup: out of memory{s}\n", .{ app.theme.danger, app.theme.reset });
+        cmd_output.print("{s}Terminal setup: out of memory{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
         return;
     };
     var out: std.Io.Writer.Allocating = .init(allocator);
@@ -5804,7 +5806,7 @@ fn printStartupBanner(app: *const app_mod.App, allocator: std.mem.Allocator, spl
 /// The welcome box alone (no animation): startup draws it after the splash,
 /// `/clear` draws it again on a cleared screen.
 fn printBanner(app: *const app_mod.App) void {
-    const th = app.theme;
+    const th = session_theme.theme;
     var problems_buf: [160]u8 = undefined;
     const problems = formatConfigProblems(&problems_buf, app.configProblems());
     const cols: usize = blk: {
@@ -5849,7 +5851,7 @@ fn printBanner(app: *const app_mod.App) void {
 /// TERM=dumb/终端太小)由 splash_player.decide 判定;任意键跳到定格帧。结果只进 debug 日志。
 fn playStartupSplash(app: *const app_mod.App, allocator: std.mem.Allocator) void {
     const plan = splashPlan(allocator, app.stateRoot()) orelse return;
-    const style = splashStyle(app.theme_variant);
+    const style = splashStyle(session_theme.variant);
     logSplash(splash_player.play(allocator, plan, style, splashSeed()), plan, style.mode);
 }
 
@@ -6091,7 +6093,7 @@ fn handleShellMode(app: *app_mod.App, allocator: std.mem.Allocator, command: []c
     defer allocator.free(result);
 
     // 显示 stdout/stderr(与回放的会话同一份排版,见 cmd_output.shellOutputText)。
-    const text = try cmd_output.shellOutputText(allocator, app.theme.dim, app.theme.reset, result);
+    const text = try cmd_output.shellOutputText(allocator, session_theme.theme.dim, session_theme.theme.reset, result);
     defer allocator.free(text);
     cmd_output.print("{s}", .{text});
 }
@@ -6116,8 +6118,8 @@ fn fireDueCrons(host: *const TurnHost) !void {
 
 /// An interrupted turn, as Claude Code marks it: `⎿  Interrupted · What
 /// should metacodes do instead?`, dim.
-fn printInterrupted(app: *const app_mod.App) void {
-    const th = app.theme;
+fn printInterrupted() void {
+    const th = session_theme.theme;
     cmd_output.print("  {s}{s}  Interrupted · What should metacodes do instead?{s}\n", .{ th.dim, th.gutter, th.reset });
 }
 
@@ -6265,8 +6267,8 @@ fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
 /// The resumed conversation in the scrollback (`replay.zig`); a failure to
 /// lay it out leaves a dim line instead, the session itself is loaded.
 fn replayConversation(app: *app_mod.App, allocator: std.mem.Allocator, region: *render_region_mod.RenderRegion) void {
-    replay.replay(allocator, .{ .region = region, .theme = &app.theme, .verbose = app.config.verbose }, &app.conversation) catch |err| {
-        cmd_output.print("{s}(conversation not shown: {s}){s}\n", .{ app.theme.dim, @errorName(err), app.theme.reset });
+    replay.replay(allocator, .{ .region = region, .theme = &session_theme.theme, .verbose = app.config.verbose }, &app.conversation) catch |err| {
+        cmd_output.print("{s}(conversation not shown: {s}){s}\n", .{ session_theme.theme.dim, @errorName(err), session_theme.theme.reset });
     };
 }
 
@@ -6304,7 +6306,7 @@ fn printResumeHint(app: *app_mod.App) void {
     const state_dir: ?[]const u8 = if (app.config.state_dir != null) app.stateRoot() else null;
     var buffer: [std.fs.max_path_bytes * 2 + 256]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    writeResumeHint(&writer, app.theme, app.session_id.asSlice(), state_dir) catch return;
+    writeResumeHint(&writer, session_theme.theme, app.session_id.asSlice(), state_dir) catch return;
     std.debug.print("{s}", .{writer.buffered()});
 }
 

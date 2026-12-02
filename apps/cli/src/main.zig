@@ -34,6 +34,7 @@ const sign_out_mod = app_sign_out;
 const app_startup_order = @import("app/startup_order.zig");
 const startup_order = app_startup_order;
 pub const app_presets = @import("app/presets.zig");
+pub const app_providers_cli = @import("app/providers_cli.zig");
 const presets_mod = app_presets;
 pub const kgd_server = @import("metacodes-internal").kg.kgd.server; // pub: component tests drive a real supervisor
 pub const kgd_install = @import("metacodes-internal").kg.kgd.install;
@@ -403,6 +404,7 @@ pub const tui_ui_state = @import("repl/tui/ui_state.zig");
 pub const tui_ui = @import("repl/tui/ui.zig");
 pub const tui_event = @import("repl/tui/event.zig");
 pub const tui_theme = @import("repl/tui/theme.zig");
+pub const session_theme = @import("repl/tui/session_theme.zig");
 pub const tui_term = @import("repl/tui/term.zig");
 pub const tool_card = @import("repl/tui/widget/tool_card.zig");
 pub const tui_test_capture = @import("repl/tui/test_capture.zig");
@@ -2046,7 +2048,7 @@ pub fn main(init: std.process.Init) !void {
     // reads stdin, which is the splash's until it ends, and the protocol must
     // be known before the REPL first enters raw mode.
     var splash: repl.Splash = .not_started;
-    var init_options: app_mod.App.InitOptions = .{
+    const init_options: app_mod.App.InitOptions = .{
         .metask_session = &startup_metask,
         .models_cache = interactive_tui,
         .route_state = if (unbound) |why| .{ .unbound = why } else .{ .bound = credential_origin },
@@ -2063,9 +2065,8 @@ pub fn main(init: std.process.Init) !void {
         .command_line_base_url = if (baseUrlFollowsFlag(config.base_url, command_line_base_url)) command_line_base_url else null,
         .handed_key = if (start_key_from_flag and unbound == null) api_key else null,
     };
-    if (interactive_tui) {
-        const variant = app_mod.resolveInteractiveTerminal(allocator, config.no_theme, config.state_root);
-        init_options.theme_variant = variant;
+    const theme_variant: ?tui_theme.Variant = if (interactive_tui) session_theme.resolveInteractiveTerminal(allocator, config.no_theme, config.state_root) else null;
+    if (theme_variant) |variant| {
         if (quiet_stderr or !platform_term.isatty(2)) splash = repl.startSplash(gpa, variant, config.state_root);
     }
     // A Shift+Enter binding `/terminal-setup` put into the terminal (or one
@@ -2076,6 +2077,7 @@ pub fn main(init: std.process.Init) !void {
         break :app try app_mod.App.initWithOptions(gpa, init.io, config, api_key, init_options);
     };
     defer app.deinit();
+    if (theme_variant) |variant| session_theme.use(variant);
     if (interactive_tui) @import("repl/tui/copy_select.zig").enable(gpa, app.stateRoot(), 2);
 
     app.installSigintHandler() catch |err| {

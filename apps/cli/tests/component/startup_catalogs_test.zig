@@ -625,16 +625,3 @@ test "L2 startup: a Metask sign-in list fetch that fails at the start takes the 
     defer a.free(kept);
     try std.testing.expectEqualStrings(GATEWAY_LIST_GREW_AGAIN, kept);
 }
-
-test "L2 startup: a theme the host resolved is the App's theme" {
-    var fx: Fixture = undefined;
-    try fx.setup();
-    defer fx.deinit();
-    var srv = try harness.MockServer.startCassette(&.{MODELS_A}, 0);
-    defer srv.stop();
-    const url = try srv.urlOwned(std.testing.allocator);
-    defer std.testing.allocator.free(url);
-    const app = try fx.start(url, .{ .theme_variant = .light });
-    defer app.deinit();
-    try std.testing.expectEqual(@as(@TypeOf(app.theme_variant), .light), app.theme_variant);
-}

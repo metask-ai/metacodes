@@ -818,13 +818,13 @@ test "the TUI's /providers remove takes a defined provider whole, and a built-in
     defer app.deinit();
     try app.setProviderEnabled(Slug.lit("deepseek"), false);
 
-    const removed = try app.removeProviderConfiguration(Slug.lit("relay"));
+    const removed = try cc.app_providers_cli.removeFromSession(app, Slug.lit("relay"));
     try testing.expect(removed.definition);
     try testing.expect(removed.key);
     try testing.expect((try case.definition("relay")) == null);
     try testing.expect(!case.exists("state/keys/relay.json"));
 
-    const shipped = try app.removeProviderConfiguration(Slug.lit("deepseek"));
+    const shipped = try cc.app_providers_cli.removeFromSession(app, Slug.lit("deepseek"));
     try testing.expect(!shipped.definition);
     try expectAbsent(try case.read("state/config.json"), "\"deepseek\"");
 }
