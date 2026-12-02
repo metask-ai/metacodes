@@ -1281,18 +1281,25 @@ task container (main) --HTTP(S)_PROXY--> metacodes-gateway:3128 (squid)
   `dl.google.com`, `repo.anaconda.com`, `conda.anaconda.org`,
   `static.rust-lang.org`, `index.crates.io`, `static.crates.io`,
   `astral.sh` with its subdomains (`releases.astral.sh` serves uv) and
-  CRAN's `cloud.r-project.org`. Every other HTTPS host is spliced: the client talks TLS with
+  CRAN's `cloud.r-project.org`, and the hosts harness installers download
+  from, `nodejs.org` (nvm's Node builds) and `downloads.claude.ai` (Claude
+  Code releases). Every other HTTPS host is spliced: the client talks TLS with
   the real server through the gateway. Plain HTTP (apt's Debian and Ubuntu
   sources) is cached as it passes.
 - **What stays.** Package files (`.whl`, `.tar.gz`, `.tgz`, `.deb`,
-  `.conda`, `.crate`, `.zip`, …), Go module versions and apt `by-hash`
-  files are kept for good whatever their headers say; apt index files are
+  `.conda`, `.crate`, `.zip`, …), Go module versions, apt `by-hash`
+  files and the files of a numbered Claude Code release
+  (`downloads.claude.ai/claude-code-releases/<x.y.z>/…`, not `latest`) are
+  kept for good whatever their headers say; apt index files are
   revalidated each time; everything else follows its HTTP caching headers.
   GitHub release assets and Hugging Face LFS/Xet files arrive from a CDN
   under a URL signed per request: the gateway's store-id helper drops the
   signature, so the next signed URL for the same file is a hit. Requests
   that are not cacheable (git's `POST git-upload-pack`, API calls) still go
-  through the gateway and are counted, but never hit.
+  through the gateway and are counted, but never hit. A harness that Harbor
+  installs with nvm gets `METHOD=script` (`bench/harbor/harnesses.py`), so
+  nvm fetches its scripts from `raw.githubusercontent.com` instead of
+  `git clone`, and those are cached too.
 - **Trust.** The gateway's CA (`metacodes-bench-gateway`, created once and
   kept in the gateway's volume) reaches each container from its start
   through the compose overlay's `configs`: as
