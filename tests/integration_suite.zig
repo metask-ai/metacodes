@@ -169,5 +169,4 @@ test {
     _ = @import("component/ui_backend_test.zig");
     _ = @import("component/vendor_dialect_test.zig");
     _ = @import("component/verification_checkpoint_test.zig");
-    _ = @import("component/web_message_config_test.zig");
 }

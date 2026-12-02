@@ -1240,6 +1240,22 @@ fn runIdOf(value: std.json.Value) !u64 {
     return @intCast(value.integer);
 }
 
+test "#444 the journal check refuses an unversioned line, an unknown type and a Run line without its run_id" {
+    const a = std.testing.allocator;
+    var bad: usize = 0;
+    const user1 = "{\"v\":1,\"type\":\"user_message\",\"data\":{\"run_id\":1,\"trace_id\":null,\"text\":\"hi\",\"replaces\":null}}";
+    const done1 = "{\"v\":1,\"type\":\"run_done\",\"data\":{\"run_id\":1,\"trace_id\":null,\"stop_reason\":\"end_turn\",\"error_name\":null,\"model_error\":null}}";
+    // What the web/serve host wrote before #444.
+    try std.testing.expectError(error.TestUnversionedLine, checkWireJournal(a, &.{"{\"user_message\":\"hi\"}"}, &bad));
+    try std.testing.expectError(error.TestUnversionedLine, checkWireJournal(a, &.{"{\"session_lifecycle\":{\"created\":\"x\"}}"}, &bad));
+    try std.testing.expectError(error.TestUnknownLineType, checkWireJournal(a, &.{"{\"v\":1,\"type\":\"keepalive\"}"}, &bad));
+    try std.testing.expectError(error.TestRunEventWithoutRunId, checkWireJournal(a, &.{ user1, "{\"v\":1,\"type\":\"text_chunk\",\"data\":\"x\"}", done1 }, &bad));
+    try std.testing.expectError(error.TestHostLineInsideRun, checkWireJournal(a, &.{ user1, "{\"v\":1,\"type\":\"command_result\",\"data\":{\"command\":\"mode\",\"ok\":true,\"error_name\":null,\"message\":null}}", done1 }, &bad));
+    try std.testing.expectError(error.TestRunNeverEnded, checkWireJournal(a, &.{user1}, &bad));
+    try std.testing.expectError(error.TestRunIdOutOfOrder, checkWireJournal(a, &.{"{\"v\":1,\"type\":\"text_chunk\",\"run_id\":2,\"data\":\"x\"}"}, &bad));
+    try std.testing.expectEqual(@as(u64, 1), try checkWireJournal(a, &.{ "{\"v\":1,\"type\":\"stream_done\",\"data\":null}", user1, "{\"v\":1,\"type\":\"text_chunk\",\"run_id\":1,\"data\":\"x\"}", done1 }, &bad));
+}
+
 /// A provider turn that calls Write on `path`; in `default` mode its
 /// permission prompt goes to the frontend (caller frees).
 fn writeToolSse(a: std.mem.Allocator, path: []const u8) ![]u8 {
