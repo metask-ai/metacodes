@@ -3949,9 +3949,25 @@ fn logoutThroughKernel(allocator: std.mem.Allocator, state_dir: []const u8, prov
         std.debug.print("Logout failed: {s}\n", .{answer.diagnostic});
         return 1;
     }
+    printHostNotices(&answer);
     if (!answer.flag(&.{"known"})) return @import("app/providers_cli.zig").logoutLeftover(allocator, state_dir, provider);
     if (std.mem.eql(u8, answer.string(&.{"provider"}) orelse "", "metask")) return printMetaskLogout(allocator, state_dir, &answer);
     return printProviderLogout(&answer);
+}
+
+fn printHostNotices(answer: *const kernel_auth.Answer) void {
+    if (answer.string(&.{"config_warning"})) |why| if (!startup_warning_reported) {
+        startup_warning_reported = true;
+        std.debug.print(
+            "warning: part of <state root>/config.json did not apply ({s}); " ++
+                "run `metacodes --check-providers` for details\n",
+            .{why},
+        );
+    };
+    if (answer.string(&.{"shadowed_notice"})) |notice| if (!shadowed_notice_reported) {
+        shadowed_notice_reported = true;
+        std.debug.print("warning: {s}\n", .{notice});
+    };
 }
 
 fn printMetaskLogout(allocator: std.mem.Allocator, state_dir: []const u8, answer: *const kernel_auth.Answer) u8 {

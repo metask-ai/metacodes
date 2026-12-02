@@ -638,6 +638,7 @@ pub fn logout(request_json: []const u8, failure: *Failure) Error![]u8 {
     defer host.destroy();
     var out = Writer.init();
     defer out.deinit();
+    writeHostNotices(&out, host) catch return outOfMemory(failure);
     const profile = host.registry.find(request.provider) orelse {
         writeUnknownLogout(&out, request.provider) catch return outOfMemory(failure);
         return out.finish() catch outOfMemory(failure);
@@ -650,8 +651,17 @@ pub fn logout(request_json: []const u8, failure: *Failure) Error![]u8 {
     return out.finish() catch outOfMemory(failure);
 }
 
+fn writeHostNotices(out: *Writer, host: *provider_host.Host) !void {
+    var notice_buf: [256]u8 = undefined;
+    try out.raw("{\"config_warning\":");
+    try out.optionalString(host.startup_warning);
+    try out.raw(",\"shadowed_notice\":");
+    try out.optionalString(host.shadowedNotice(&notice_buf));
+    try out.raw(",");
+}
+
 fn writeUnknownLogout(out: *Writer, name: []const u8) !void {
-    try out.raw("{\"provider\":");
+    try out.raw("\"provider\":");
     try out.string(name);
     try out.raw(",\"known\":false}");
 }
@@ -686,7 +696,7 @@ fn metaskPaths(arena: std.mem.Allocator, root: []const u8) MetaskPaths {
 }
 
 fn writeMetaskLogout(out: *Writer, paths: MetaskPaths, removed: sign_out.Removed, key_removed: bool, revocation: metask_oauth.RevokeOutcome, default_cleared: bool, default_error: ?[]const u8) !void {
-    try out.raw("{\"provider\":\"metask\",\"known\":true,\"session_path\":");
+    try out.raw("\"provider\":\"metask\",\"known\":true,\"session_path\":");
     try out.string(paths.session);
     try out.raw(",\"auth_file_path\":");
     try out.string(paths.auth_file);
@@ -734,7 +744,7 @@ fn accepts(profile: *const provider_profile.ProviderProfile, what: Accepted) boo
 }
 
 fn writeProviderLogout(out: *Writer, profile: *const provider_profile.ProviderProfile, key_removed: bool, sign_in: oauth_revoke.Forgotten, manage: ?[]const u8) !void {
-    try out.raw("{\"provider\":");
+    try out.raw("\"provider\":");
     try out.string(profile.id.slice());
     try out.raw(",\"known\":true,\"label\":");
     try out.string(profile.display_name);

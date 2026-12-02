@@ -17866,7 +17866,14 @@ test "L2 auth: a pasted provider key is checked, stored and listed without its v
     try std.testing.expect(out.get("known").?.bool);
     try std.testing.expectEqualStrings("DeepSeek", out.get("label").?.string);
     try std.testing.expect(out.get("accepts").?.object.get("key").?.bool);
-    try std.testing.expect(!(try fixture.object(try fixture.logout("{\"provider\":\"nobody\"}"))).get("known").?.bool);
+    const quiet = try fixture.object(try fixture.logout("{\"provider\":\"nobody\"}"));
+    try std.testing.expect(!quiet.get("known").?.bool);
+    try std.testing.expect(quiet.get("config_warning").? == .null);
+    const config_path = try std.fs.path.join(a, &.{ fixture.settings.root, "config.json" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = config_path, .data = "{\"custom_providers\":{\"my-relay\":5}}" });
+    const broken = try fixture.object(try fixture.logout("{\"provider\":\"my-relay\"}"));
+    try std.testing.expect(!broken.get("known").?.bool);
+    try std.testing.expect(broken.get("config_warning").? == .string);
     try std.testing.expect(!(try fixture.object(try fixture.logout("{\"provider\":\"deepseek\"}"))).get("removed").?.object.get("key").?.bool);
 }
 
