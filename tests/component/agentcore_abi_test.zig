@@ -17186,6 +17186,7 @@ test "L2 RuntimeSettingsV1.install_layout_code sets the library's install layout
 }
 
 test "L2 RuntimeSettingsV1.signal_policy_code keeps SIGPIPE ignored across the library's own I/O" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: SettingsFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
