@@ -29,6 +29,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **A Host that cancels a permission request no longer poisons the AgentCore
+  Session (#1024).** `UI_CANCELLED` on a permission request now denies only
+  that tool call: the model receives the recoverable "did not run, cancelled
+  before anyone answered" tool error, `permission_provenance` reports
+  `user_cancelled`, the Run ends normally and the Session takes its next Run.
+  Before, the Run failed with `CALLBACK_FAILED` and the Session refused every
+  later Run.
 - **The Bash tool can run the bundled ripgrep.** When `rg` resolves beside the
   executable or library (the release layout, AgentCore bundle or SDK package),
   its directory is appended to `PATH` for Bash tool commands, so `rg` works in
