@@ -644,7 +644,7 @@ def gh_candidates(pin: Pin, work: Path, root: Path = ROOT) -> Iterable[Path]:
     if refusals:
         raise CutError(
             f"{name} is published but could not be downloaded ({'; '.join(refusals)}); "
-            f"GH_TOKEN needs Actions read access to {pin.repository}"
+            "downloading an artifact needs an authenticated gh (GH_TOKEN or gh auth login)"
         )
 
 

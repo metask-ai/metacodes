@@ -183,25 +183,22 @@ produced other bytes is never taken for the locked one. Artifacts are kept 90
 days (`retention-days: 90`, the repository's maximum). A consumer that needs
 the same AgentCore for longer moves its lock to a formal version.
 
-**Credentials.** Anyone can list a public repository's artifacts, but
-downloading one needs a token with Actions read access to
-`metask-ai/metacodes`. A developer's `gh auth login` has it. Another
-repository's `GITHUB_TOKEN` does not: it is scoped to the repository whose
-workflow runs, and `fetch-bundle` then stops with "could not be downloaded …
-GH_TOKEN needs Actions read access". A consumer's CI keeps such a token as a
-secret and passes it as `GH_TOKEN`:
+**Credentials.** Anyone can list a public repository's artifacts, but GitHub
+serves an artifact's archive only to an authenticated request; any GitHub token
+is enough, and no extra permission on `metask-ai/metacodes` is needed. A
+developer's `gh auth login` works, and so does the default `GITHUB_TOKEN` of
+another repository's workflow, passed as `GH_TOKEN`, with no secret to create.
+Verified from `metask-ai/metawork` on 2026-12-02: its `GITHUB_TOKEN` received
+the archive (HTTP 302 to the file), and `lock --commit` and `fetch-bundle` for
+`x86_64-linux-gnu` passed there; an unauthenticated request gets HTTP 401.
 
 ```yaml
 - env:
-    GH_TOKEN: ${{ secrets.METACODES_ACTIONS_READ_TOKEN }}
+    GH_TOKEN: ${{ github.token }}
   run: python3 metacodes/scripts/agentcore_release.py --repo-root metacodes fetch-bundle --lock agentcore.lock.json --out "$RUNNER_TEMP/agentcore"
 ```
 
-`METACODES_ACTIONS_READ_TOKEN` is a fine-grained personal access token with
-resource owner `metask-ai`, repository `metacodes` and the single permission
-Actions: read-only, or an installation token of a GitHub App with that
-permission (`actions/create-github-app-token`). A formal version is a release
-asset and downloads with any token.
+A formal version is a release asset and downloads the same way.
 
 **The lock entry.** One JSON object per platform, the shape `parse_lock` in
 `scripts/agentcore_release.py` accepts and nothing else:
