@@ -610,10 +610,12 @@ typedef struct {
     /* Revision 30: a set of METASK_AGENTCORE_PREVIEW_* bits; 0 enables no
      * preview feature and an unknown bit is INVALID_ARGUMENT. */
     uint64_t preview;
+    /* Revision 30 (#1046): 1 lets a Run whose tool rounds stay silent receive
+     * the bounded progress-update reminder; 0 (the default) never sends it. */
+    uint64_t progress_updates;
     /* Revision 30: nullable, borrowed for the call. Process-wide: see
      * metask_agentcore_runtime_settings_v1. */
     const metask_agentcore_runtime_settings_v1 *settings;
-    uint64_t reserved[1];
 } metask_agentcore_runtime_config_v1;
 
 /* Explicit executable authority. root is an absolute package directory with
@@ -1530,8 +1532,8 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_config_v1, mcp_servers, 
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_config_v1, mcp_catalog_limits, 56);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_config_v1, enable_teams, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_config_v1, preview, 72);
-METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_config_v1, settings, 80);
-METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_config_v1, reserved, 88);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_config_v1, progress_updates, 80);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_config_v1, settings, 88);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, log_modules, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, log_file, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, state_dir, 40);

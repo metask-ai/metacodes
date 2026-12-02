@@ -238,8 +238,8 @@ class RuntimeConfig(ctypes.Structure):
         ("mcp_catalog_limits", ctypes.c_void_p),
         ("enable_teams", ctypes.c_uint64),
         ("preview", ctypes.c_uint64),
+        ("progress_updates", ctypes.c_uint64),
         ("settings", ctypes.POINTER(RuntimeSettings)),
-        ("reserved", ctypes.c_uint64 * 1),
     ]
 
 

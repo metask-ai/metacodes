@@ -24,6 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
 const testing = std.testing;
 
@@ -101,13 +102,13 @@ const Case = struct {
         for (env) |assignment| try argv.append(a, (try a.dupeZ(u8, assignment)).ptr);
         for ([_][]const u8{ self.command, "--state-dir", self.state, "-p", "hi" }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         try argv.append(a, null);
-        const out = try cc.tools_common.spawnCaptureWithStderrTimed(
+        const out = try core.tools_common.spawnCaptureWithStderrTimed(
             argv.items,
             a,
             null,
             60_000,
             null,
-            cc.tools_common.MAX_SPAWN_CAPTURE_BYTES,
+            core.tools_common.MAX_SPAWN_CAPTURE_BYTES,
             self.work,
         );
         return .{ .exit_code = out.exit_code, .stderr = out.stderr };
@@ -294,7 +295,7 @@ test "the line names the provider a /model pick moved the session to" {
     const app = try cc.app_module.App.init(testing.allocator, io_runtime.io(), config, metask_key);
     defer app.deinit();
 
-    const rejected: cc.api_model_error.Detail = .{ .category = .authentication, .http_status = 401 };
+    const rejected: core.api_model_error.Detail = .{ .category = .authentication, .http_status = 401 };
     const on_metask = (try cc.repl_next_step.forFailure(a, app, &rejected, .interactive)) orelse return error.NoNextStep;
     try testing.expectEqualStrings("Your Metask sign-in is no longer valid. Sign in again: /login", on_metask);
 
@@ -305,7 +306,7 @@ test "the line names the provider a /model pick moved the session to" {
         "House relay rejected the API key. Check HOUSE_RELAY_TOKEN in {s} or your shell, then restart.",
         .{try std.fs.path.join(a, &.{ state, ".env" })},
     ), on_relay);
-    const broke: cc.api_model_error.Detail = .{ .category = .payment_required, .http_status = 402 };
+    const broke: core.api_model_error.Detail = .{ .category = .payment_required, .http_status = 402 };
     const out_of_balance = (try cc.repl_next_step.forFailure(a, app, &broke, .{ .print = "metacodes-dev" })) orelse return error.NoNextStep;
     try testing.expectEqualStrings("House relay reports no balance or quota left. Top up with House relay, or switch provider: --provider", out_of_balance);
 }

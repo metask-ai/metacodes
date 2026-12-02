@@ -31,7 +31,7 @@ from bench.harbor.bench.runner import ACTIVE, ExecutorUnreachable, RunManager, a
 from bench.harbor.bench.setup import LoginManager
 from bench.harbor.bench import workbench as workbench_module
 from bench.harbor.bench.workbench import Workbench
-from scripts.eval.tests.posix_only import POSIX
+from bench.tests.posix_only import POSIX
 from bench.tests.test_bench_setup import release_fixture
 from bench.tests.test_bench_workbench import fixture, offline_hugging_face, stop_profiles_and_workers, wait_run
 
@@ -1444,14 +1444,14 @@ class ProfileTest(unittest.TestCase):
         atomic_json(state / 'bench' / 'workbench.json',
                     {'bundle_source': {'kind': 'checkout-overlay', 'commit': '0' * 12}})
         with patch('sys.stdout', io.StringIO()):
-            cli.main(['info', '--state-root', str(state), '--bundle', str(self.root / 'bundle'), '--json'])
+            cli.main(['info', '--state-dir', str(state), '--bundle', str(self.root / 'bundle'), '--json'])
         saved = json.loads((state / 'bench' / 'workbench.json').read_text())
         self.assertEqual(saved['bundle'], str((self.root / 'bundle').resolve()))
         self.assertNotIn('bundle_source', saved)
         source = {'kind': 'checkout-overlay', 'commit': 'worktree', 'base_release': '0.12.0'}
         atomic_json(state / 'bench' / 'workbench.json', {**saved, 'bundle_source': source})
         with patch('sys.stdout', io.StringIO()):
-            cli.main(['info', '--state-root', str(state), '--bundle', str(self.root / 'bundle'), '--json'])
+            cli.main(['info', '--state-dir', str(state), '--bundle', str(self.root / 'bundle'), '--json'])
         self.assertEqual(json.loads((state / 'bench' / 'workbench.json').read_text())['bundle_source'], source)
 
     def test_one_queue_runs_every_dataset_with_each_model(self):

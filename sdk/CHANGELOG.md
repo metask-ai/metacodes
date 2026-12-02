@@ -16,7 +16,10 @@ empty `### Migration`.
 
 ### Added
 
-- `RuntimeConfigV1.settings` (offset 80, Revision 30) points at a nullable
+- `RuntimeConfigV1.progress_updates` (offset 80, Revision 30, #1046): 1 sends
+  a Run whose tool rounds stay silent the bounded progress-update reminder;
+  0, the default, never does. Other values are `INVALID_ARGUMENT`.
+- `RuntimeConfigV1.settings` (offset 88, Revision 30) points at a nullable
   `RuntimeSettingsV1` (120 bytes): log level, module filter, log file and
   stderr policy, state root, model prices (`ModelPriceV1`, 72 bytes), install
   layout and SIGPIPE policy. The library applies them to its own process state
@@ -41,8 +44,9 @@ empty `### Migration`.
 
 - Pin the revision-30 library, manifest, header and SDK together; a
   revision-29 consumer is refused at discovery.
-- Initialize `RuntimeConfigV1.settings` to null (or zero the struct) unless
-  you pass settings; `reserved` is now one word at offset 88.
+- Initialize `RuntimeConfigV1.progress_updates` to 0 and `settings` to null
+  (or zero the struct) unless you use them; `RuntimeConfigV1` keeps its 96
+  bytes and has no reserved word left.
 - A Host that set `preview = 1` to enable every preview feature sets
   `METASK_AGENTCORE_PREVIEW_ALL`; `1` now enables only `ExecuteCode`.
 - A Host that set the library's state root, log or prices through the

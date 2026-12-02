@@ -19,7 +19,7 @@ from bench.harbor import command, gateway
 from bench.harbor.bench import executors, monitor, monitor_probe, setup, task_files
 from bench.harbor.bench.executors import SshExecutor
 from bench.harbor.profiling import GATEWAY_CA, TRUST_BUNDLE
-from scripts.eval.tests.posix_only import requires_posix_exec, requires_posix_mode_bits
+from bench.tests.posix_only import requires_posix_exec, requires_posix_mode_bits
 
 CA = "-----BEGIN CERTIFICATE-----\nZ2F0ZXdheQ==\n-----END CERTIFICATE-----\n"
 ROUTE = {"ca": CA, "bundle": "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n" + CA,
@@ -1033,12 +1033,10 @@ class GatewayMonitorTest(unittest.TestCase):
         self.assertEqual(monitor.probe_options(relay, Path("/s"), Path("/j"), {})["gateway_port"], 3144)
         self.assertIsNone(monitor.probe_options(SshExecutor("relay", "10.0.0.1"), Path("/s"), Path("/j"), {})["gateway_port"])
 
-    def test_the_binary_carries_the_scripts_setup_builds_its_caches_from(self):
-        assets = Path(setup.__file__).resolve().parents[2] / "assets.zig"
-        root = assets.parent.parent
+    def test_a_node_runtime_carries_the_scripts_setup_builds_its_caches_from(self):
+        root, names = executors.runtime_files()
         for script in (setup.GATEWAY_SCRIPT, setup.DOWNLOAD_CACHE_SCRIPT):
-            embed = f'.path = "{script.relative_to(root).as_posix()}"'
-            self.assertIn(embed, assets.read_text(encoding="utf-8"))
+            self.assertIn(script.relative_to(root).as_posix(), names)
 
     def test_the_gateway_network_avoids_host_routes_and_existing_docker_networks(self):
         self.assertEqual(setup.gateway_subnet("default via 1.1.1.1 dev eth0\n10.231.4.0/24 dev eth1\n", "172.17.0.0/16"),

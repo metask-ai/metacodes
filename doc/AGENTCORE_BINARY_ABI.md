@@ -59,9 +59,10 @@ beyond the one re-issue every request has of its own (#461);
 each such re-issue is announced by the existing `discarded` segment
 disposition, the new `thinking_discarded` observation event and the existing
 `retry_notice`. No table, struct, or descriptor changes size, and the root
-stays 80 bytes. Revision 29 added the explicit preview opt-in, and Revision 30
-turns it into one bit per preview feature and adds the process-wide Runtime
-settings (see "Runtime settings"). Revision 16 stays
+stays 80 bytes. Revision 29 added the explicit preview opt-in. Revision 30
+adds the progress-update opt-in (#1046), turns the preview opt-in into one bit
+per preview feature and adds the process-wide Runtime settings (see "Runtime
+settings"). Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
 stays removed. This is not a general v1 stability promise.
@@ -91,8 +92,18 @@ optional-capability negotiation, or compatibility shim:
   96, 168, 64, 64, 104, and 72 bytes on the required 64-bit ABI;
   `RuntimeConfigV1` replaces one reserved word with `enable_teams` (offset 64),
   the flag that admits the team tools. Revision 29 consumed the next reserved
-  word for `preview` (offset 72), and Revision 30 the next for the nullable
-  `settings` pointer (offset 80), leaving one reserved word at offset 88.
+  word for `preview` (offset 72). Revision 30 consumes the last two: one for
+  `progress_updates` (offset 80) and one for the nullable `settings` pointer
+  (offset 88), leaving no reserved word.
+  `progress_updates` accepts only 0 or 1; other values are `INVALID_ARGUMENT`.
+  `progress_updates = 1` turns on, for every Session of the Runtime, the
+  progress-update reminder the streaming CLI sends (#114): when a Run's tool
+  rounds stay silent for at least three rounds in a row and ten seconds, the
+  next request carries a user-role `[progress update]` reminder asking the
+  model for a short progress note before it goes on; a Run receives at most
+  two. The note reaches the Host as ordinary `commentary`. `progress_updates =
+  0` (the default) never sends it. Set it only when the Host shows a Run's
+  commentary to a person: the reminder costs tokens and changes the requests.
   `preview` is a set of `PREVIEW_*` bits, one per preview feature in the
   order of `PreviewFeature` (`EXECUTE_CODE` 1, `TEAMWORK` 2, `COMMENT_GUARD`
   4, `BACKGROUND_WATCHDOG` 8, `MONITOR_EVENTS` 16; `PREVIEW_ALL` is 31); a bit

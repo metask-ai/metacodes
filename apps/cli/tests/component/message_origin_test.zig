@@ -9,8 +9,9 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
-const Origin = cc.message.Message.Origin;
+const Origin = core.message.Message.Origin;
 const CONTINUATION_PREFIX = "Your previous response was cut off by the token limit.";
 
 fn textSseAlloc(allocator: std.mem.Allocator, id: []const u8, text: []const u8, stop_reason: []const u8) ![]u8 {
@@ -27,11 +28,11 @@ fn textSseAlloc(allocator: std.mem.Allocator, id: []const u8, text: []const u8, 
 }
 
 const Silent = struct {
-    fn backend(self: *Silent) cc.ui_backend.UiBackend {
+    fn backend(self: *Silent) core.ui_backend.UiBackend {
         return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
     }
-    fn emit(_: *anyopaque, _: cc.session_id.SessionId, _: cc.ui_event.CoreEvent) void {}
-    fn poll(_: *anyopaque, _: cc.session_id.SessionId) ?cc.ui_event.UiEvent {
+    fn emit(_: *anyopaque, _: core.session_id.SessionId, _: core.ui_event.CoreEvent) void {}
+    fn poll(_: *anyopaque, _: core.session_id.SessionId) ?core.ui_event.UiEvent {
         return null;
     }
 };
@@ -54,30 +55,30 @@ test "L2 message origin: a max-token continuation request is the host's, reaches
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "key", "model", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "key", "model", url);
     defer client.deinit();
 
-    var conversation = cc.conversation.Conversation.init(a);
+    var conversation = core.conversation.Conversation.init(a);
     defer conversation.deinit();
     try conversation.appendText(.user, "do the work");
-    var permission = cc.permission.createContext(.bypass_permissions, a);
+    var permission = core.permission.createContext(.bypass_permissions, a);
     permission.no_interactive_prompt = true;
     var silent = Silent{};
     const backend = silent.backend();
-    const result = try cc.agent_loop.run(&conversation, client.provider(), &.{}, &permission, .{
+    const result = try core.agent_loop.run(&conversation, client.provider(), &.{}, &permission, .{
         .max_turns = 4,
         .cwd_abs = root,
         .home_dir = root,
         .auto_compact_threshold = std.math.maxInt(usize),
     }, &backend, a);
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
 
     // The loop wrote the continuation request as the host's own turn.
     const live = conversation.messages.items;
     try std.testing.expectEqual(@as(usize, 4), live.len);
     try std.testing.expectEqual(Origin.participant, live[0].origin);
     try std.testing.expectEqual(Origin.participant, live[1].origin);
-    try std.testing.expectEqual(cc.message.Role.user, live[2].role);
+    try std.testing.expectEqual(core.message.Role.user, live[2].role);
     try std.testing.expectEqual(Origin.host, live[2].origin);
     try std.testing.expect(std.mem.startsWith(u8, live[2].blocks[0].text, CONTINUATION_PREFIX));
     try std.testing.expectEqual(Origin.participant, live[3].origin);
@@ -89,12 +90,12 @@ test "L2 message origin: a max-token continuation request is the host's, reaches
     try std.testing.expect(std.mem.indexOf(u8, second.body(), "origin") == null);
 
     // It survives the transcript...
-    var writer = try cc.transcript.Writer.init(a, root, .{ .path = root }, "model", cc.session_id.gen());
+    var writer = try core.transcript.Writer.init(a, root, .{ .path = root }, "model", core.session_id.gen());
     defer writer.deinit();
     writer.flush(&conversation);
-    var resumed = cc.conversation.Conversation.init(a);
+    var resumed = core.conversation.Conversation.init(a);
     defer resumed.deinit();
-    try cc.transcript.loadTranscript(&resumed, writer.dir, a);
+    try core.transcript.loadTranscript(&resumed, writer.dir, a);
     try std.testing.expectEqual(@as(usize, 4), resumed.len());
     try std.testing.expectEqual(Origin.host, resumed.messages.items[2].origin);
 

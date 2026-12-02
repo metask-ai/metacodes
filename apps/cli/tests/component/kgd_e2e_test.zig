@@ -12,12 +12,13 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const core = @import("test_core");
 const platform = @import("platform");
 const pfs = platform.fs;
 const tinykg_binary = @import("tinykg_binary");
 
-const Supervisor = cc.kgd_server.Supervisor;
-const WebTransport = cc.kg_transport.WebTransport;
+const Supervisor = core.kgd_server.Supervisor;
+const WebTransport = core.kg_transport.WebTransport;
 
 const Harness = struct {
     tmp: std.testing.TmpDir,
@@ -139,7 +140,7 @@ fn initStore(allocator: std.mem.Allocator, cli: []const u8, store: []const u8) !
     const store_z = try allocator.dupeZ(u8, store);
     defer allocator.free(store_z);
     const argv = [_]?[*:0]const u8{ cli_z.ptr, "init", store_z.ptr, null };
-    const stdout = try cc.tools_common.spawnCaptureStdoutAbortableTimed(&argv, allocator, null, 60_000);
+    const stdout = try core.tools_common.spawnCaptureStdoutAbortableTimed(&argv, allocator, null, 60_000);
     allocator.free(stdout);
 }
 
@@ -182,7 +183,7 @@ test "Kgd: a write commits and the generation advances" {
     try std.testing.expect(std.mem.indexOf(u8, created.stdout, "node ") != null);
     // A durable mutation must be reported as committed, and the client rejects
     // a committed write that did not advance the daemon's generation.
-    try std.testing.expectEqual(cc.kg_transport.Result.CommitState.committed, created.commit_state);
+    try std.testing.expectEqual(core.kg_transport.Result.CommitState.committed, created.commit_state);
     try std.testing.expect(created.generation > before.generation);
 
     // The node is visible to a subsequent read through the same service.
@@ -208,11 +209,11 @@ test "Kgd: an agent retrieval after a write is served from a rebuilt index" {
     // itself. Twice, so a write after a rebuild is covered as well.
     const tokenless = try transport.run("ensure-node", &.{ "observation", "---" }, true);
     defer tokenless.deinit(a);
-    try std.testing.expectEqual(cc.kg_transport.Result.CommitState.committed, tokenless.commit_state);
+    try std.testing.expectEqual(core.kg_transport.Result.CommitState.committed, tokenless.commit_state);
     for ([_][]const u8{ "kilo retrieval probe", "lima retrieval probe" }, [_][]const u8{ "kilo", "lima" }) |text, term| {
         const created = try transport.run("ensure-node", &.{ "observation", text }, true);
         defer created.deinit(a);
-        try std.testing.expectEqual(cc.kg_transport.Result.CommitState.committed, created.commit_state);
+        try std.testing.expectEqual(core.kg_transport.Result.CommitState.committed, created.commit_state);
 
         const found = try transport.run("search", &.{ term, "--profile", "agent-memory", "--format", "json", "--include-text", "--limit", "3" }, false);
         defer found.deinit(a);
@@ -231,7 +232,7 @@ test "Kgd: declaring a custom type's scope does not fence the session's later wr
 
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try harness.tmp.dir.realPath(std.testing.io, &root_buffer)];
-    var kg = try cc.kg_client.KgClient.init(a, .{
+    var kg = try core.kg_client.KgClient.init(a, .{
         .state_root = root,
         .domain = "scope-probe-project",
         .io = harness.io_runtime.io(),
@@ -263,15 +264,15 @@ const Restarter = struct {
     /// `util_time.nowMs()` when the client first asked.
     first_call_ms: i64 = 0,
 
-    fn hook(self: *Restarter) cc.kg_client.KgClient.Autostart {
+    fn hook(self: *Restarter) core.kg_client.KgClient.Autostart {
         return .{ .ctx = self, .start = start };
     }
 
-    fn start(ctx: *anyopaque, reason: cc.kg_client.KgClient.StartReason) bool {
+    fn start(ctx: *anyopaque, reason: core.kg_client.KgClient.StartReason) bool {
         _ = reason;
         const self: *Restarter = @ptrCast(@alignCast(ctx));
         self.calls += 1;
-        if (self.first_call_ms == 0) self.first_call_ms = cc.util_time.nowMs();
+        if (self.first_call_ms == 0) self.first_call_ms = core.util_time.nowMs();
         const h = self.harness;
         const supervisor = Supervisor.start(h.allocator, .{
             .store_path = h.store,
@@ -307,7 +308,7 @@ test "Kgd: a session that finds its service down has the host start it, then wor
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try harness.tmp.dir.realPath(std.testing.io, &root_buffer)];
     var restarter = Restarter{ .harness = &harness, .port = port };
-    var kg = try cc.kg_client.KgClient.init(a, .{
+    var kg = try core.kg_client.KgClient.init(a, .{
         .state_root = root,
         .domain = "autostart-probe-project",
         .io = harness.io_runtime.io(),
@@ -317,7 +318,7 @@ test "Kgd: a session that finds its service down has the host start it, then wor
         .autostart = restarter.hook(),
     });
     defer kg.deinit();
-    const began_ms = cc.util_time.nowMs();
+    const began_ms = core.util_time.nowMs();
     kg.ensureReady();
     try std.testing.expectEqual(@as(u32, 1), restarter.calls);
     // The host is asked before the client spends anything on a service that
@@ -330,7 +331,7 @@ test "Kgd: a session that finds its service down has the host start it, then wor
     try std.testing.expectEqual(@as(u32, 1), restarter.calls); // up: no second start
 
     // Without a host hook the same situation degrades, as before.
-    var bare = try cc.kg_client.KgClient.init(a, .{
+    var bare = try core.kg_client.KgClient.init(a, .{
         .state_root = root,
         .domain = "autostart-probe-project",
         .io = harness.io_runtime.io(),
@@ -341,14 +342,14 @@ test "Kgd: a session that finds its service down has the host start it, then wor
     defer bare.deinit();
     bare.ensureReady();
     try std.testing.expect(!bare.ready);
-    try std.testing.expectEqual(cc.kg_client.DegradedKind.daemon_unreachable, bare.degradedKind().?);
+    try std.testing.expectEqual(core.kg_client.DegradedKind.daemon_unreachable, bare.degradedKind().?);
 }
 
 /// `metacodes kgd` run in-process: the same configuration load and supervisor
 /// the CLI uses, stopped by the test so that no service outlives it.
 const InProcessService = struct {
     allocator: std.mem.Allocator,
-    config: ?cc.kgd_runtime_exports.Config = null,
+    config: ?core.kgd_runtime_exports.Config = null,
     staging: ?[]u8 = null,
     supervisor: ?*Supervisor = null,
     thread: ?std.Thread = null,
@@ -370,9 +371,9 @@ const InProcessService = struct {
     }
 
     fn start(self: *InProcessService, state_root: []const u8, config_path: ?[]const u8) anyerror!void {
-        var config = try cc.kgd_runtime_exports.loadConfig(self.allocator, state_root, .{ .config_path = config_path });
+        var config = try core.kgd_runtime_exports.loadConfig(self.allocator, state_root, .{ .config_path = config_path });
         errdefer config.deinit(self.allocator);
-        const staging = try cc.kgd_runtime_exports.stagingDir(self.allocator, state_root);
+        const staging = try core.kgd_runtime_exports.stagingDir(self.allocator, state_root);
         errdefer self.allocator.free(staging);
         const supervisor = try Supervisor.start(self.allocator, .{
             .store_path = config.store_path,
@@ -446,18 +447,18 @@ test "Kgd: a service of another state root on this install's port is never taken
     defer tmp.cleanup();
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    var installed = try cc.kgd_install.run(a, root, .{ .port = squatted });
+    var installed = try core.kgd_install.run(a, root, .{ .port = squatted });
     defer installed.deinit(a);
-    var before = try cc.kg_client.KgClient.loadDaemonConfig(a, installed.config_path);
+    var before = try core.kg_client.KgClient.loadDaemonConfig(a, installed.config_path);
     defer before.deinit();
 
     // Without a host, the session meets the other service and stops at its key.
     {
-        var bare = try cc.kg_client.KgClient.init(a, .{ .state_root = root, .domain = "squat-probe", .io = other.io_runtime.io() });
+        var bare = try core.kg_client.KgClient.init(a, .{ .state_root = root, .domain = "squat-probe", .io = other.io_runtime.io() });
         defer bare.deinit();
         bare.ensureReady();
         try std.testing.expect(!bare.ready);
-        try std.testing.expectEqual(cc.kg_client.DegradedKind.auth_failed, bare.degradedKind().?);
+        try std.testing.expectEqual(core.kg_client.DegradedKind.auth_failed, bare.degradedKind().?);
     }
 
     // With it, this install moves to a free port with a new key (the old one
@@ -468,7 +469,7 @@ test "Kgd: a service of another state root on this install's port is never taken
     const autostart = cc.kg_autostart.Autostart.create(a, root) orelse return error.SkipZigTest;
     defer autostart.destroy();
     autostart.launcher = service.launcher();
-    var kg = try cc.kg_client.KgClient.init(a, .{
+    var kg = try core.kg_client.KgClient.init(a, .{
         .state_root = root,
         .domain = "squat-probe",
         .io = other.io_runtime.io(),
@@ -485,9 +486,9 @@ test "Kgd: a service of another state root on this install's port is never taken
     }
     try std.testing.expectEqual(@as(u32, 1), service.launches);
 
-    var after = try cc.kg_client.KgClient.loadDaemonConfig(a, installed.config_path);
+    var after = try core.kg_client.KgClient.loadDaemonConfig(a, installed.config_path);
     defer after.deinit();
-    const moved = cc.kgd_install.portOfUrl(after.value.url) orelse return error.TestExpectedPort;
+    const moved = core.kgd_install.portOfUrl(after.value.url) orelse return error.TestExpectedPort;
     try std.testing.expect(moved != squatted);
     try std.testing.expectEqual(moved, service.supervisor.?.port());
     try std.testing.expect(!std.mem.eql(u8, before.value.api_key, after.value.api_key));
@@ -596,7 +597,7 @@ test "Kgd: a planted symlink cannot capture a markdown import" {
     // store can live in a shared directory. Someone leaves a link there first.
     const staging_dir = try a.dupe(u8, harness.staging);
     defer a.free(staging_dir);
-    try cc.util_fs.mkdirParents(staging_dir);
+    try core.util_fs.mkdirParents(staging_dir);
     const victim = try std.fmt.allocPrintSentinel(a, "{s}/victim", .{staging_dir}, 0);
     defer a.free(victim);
     const planted = try std.fmt.allocPrintSentinel(a, "{s}/0123456789abcdef.md", .{staging_dir}, 0);
@@ -619,7 +620,7 @@ test "Kgd: a planted symlink cannot capture a markdown import" {
         owned.deinit(a);
     } else |_| {}
 
-    const after = @import("cc").swarm_team.readFileAlloc(a, std.mem.span(victim.ptr)).?;
+    const after = @import("test_core").swarm_team.readFileAlloc(a, std.mem.span(victim.ptr)).?;
     defer a.free(after);
     try std.testing.expectEqualStrings("untouched", after);
 }
@@ -649,16 +650,16 @@ test "Kgd: install writes a configuration this service can be started from" {
 
     // No --port: the configuration's own preferred port when it is free, not
     // one fixed default every state root on the machine would reach for.
-    const config_path = try cc.kg_client.KgClient.resolveDaemonConfigPath(a, home);
+    const config_path = try core.kg_client.KgClient.resolveDaemonConfigPath(a, home);
     defer a.free(config_path);
-    const preferred = cc.kgd_install.preferredPort(config_path);
+    const preferred = core.kgd_install.preferredPort(config_path);
     const preferred_free = if (platform.net.listenLoopback(preferred, 1)) |probe| blk: {
         platform.net.closeSocket(probe.sock);
         break :blk true;
     } else |_| false;
-    var outcome = try cc.kgd_install.run(a, home, .{});
+    var outcome = try core.kgd_install.run(a, home, .{});
     defer outcome.deinit(a);
-    if (preferred_free) try std.testing.expectEqual(preferred, cc.kgd_install.portOfUrl(outcome.url).?);
+    if (preferred_free) try std.testing.expectEqual(preferred, core.kgd_install.portOfUrl(outcome.url).?);
     try std.testing.expect(outcome.created_store);
     try std.testing.expect(!outcome.reused_api_key);
     try std.testing.expect(std.mem.startsWith(u8, &outcome.build_id, "sha256:"));
@@ -670,7 +671,7 @@ test "Kgd: install writes a configuration this service can be started from" {
     try std.testing.expect(pfs.exists(store_z.ptr));
 
     // A second install keeps the key so sessions holding it keep working.
-    var again = try cc.kgd_install.run(a, home, .{});
+    var again = try core.kgd_install.run(a, home, .{});
     defer again.deinit(a);
     try std.testing.expect(again.reused_api_key);
     try std.testing.expect(!again.created_store);
@@ -706,7 +707,7 @@ test "Kgd: what install wrote is what the service starts from" {
     defer a.free(config_path);
     const store_path = try std.fmt.allocPrint(a, "{s}/isolated.kg.v2", .{home});
     defer a.free(store_path);
-    var outcome = try cc.kgd_install.run(a, home, .{
+    var outcome = try core.kgd_install.run(a, home, .{
         .config_path = config_path,
         .store_path = store_path,
         .port = 8912,
@@ -715,7 +716,7 @@ test "Kgd: what install wrote is what the service starts from" {
 
     // The handoff: `metacodes kgd` must resolve exactly what install wrote,
     // including the store, which no other file records.
-    var config = try cc.kgd_runtime_exports.loadConfig(a, home, .{ .config_path = config_path });
+    var config = try core.kgd_runtime_exports.loadConfig(a, home, .{ .config_path = config_path });
     defer config.deinit(a);
     try std.testing.expectEqualStrings(store_path, config.store_path);
     try std.testing.expectEqualStrings(config_path, config.config_path);
@@ -727,13 +728,13 @@ test "Kgd: what install wrote is what the service starts from" {
     defer a.free(config_z);
     platform.paths.setEnv("METACODES_KG_CONFIG", config_z.ptr);
     defer platform.paths.unsetEnv("METACODES_KG_CONFIG");
-    var from_env = try cc.kgd_runtime_exports.loadConfig(a, home, .{});
+    var from_env = try core.kgd_runtime_exports.loadConfig(a, home, .{});
     defer from_env.deinit(a);
     try std.testing.expectEqualStrings(store_path, from_env.store_path);
     try std.testing.expectEqual(@as(u16, 8912), from_env.port);
 
     // A --store flag still wins for one run.
-    var overridden = try cc.kgd_runtime_exports.loadConfig(a, home, .{ .store_override = "/tmp/other-store" });
+    var overridden = try core.kgd_runtime_exports.loadConfig(a, home, .{ .store_override = "/tmp/other-store" });
     defer overridden.deinit(a);
     try std.testing.expectEqualStrings("/tmp/other-store", overridden.store_path);
 
@@ -785,7 +786,7 @@ test "Kgd: what install wrote is what the service starts from" {
     const config_c = try a.dupeZ(u8, config_path);
     defer a.free(config_c);
     try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(config_c.ptr, 0o644));
-    try std.testing.expectError(error.ConfigUnsafe, cc.kgd_runtime_exports.loadConfig(a, home, .{ .config_path = config_path }));
+    try std.testing.expectError(error.ConfigUnsafe, core.kgd_runtime_exports.loadConfig(a, home, .{ .config_path = config_path }));
 }
 
 // ── a stale pin (doc/TINYKG_INTEGRATION.md "A stale pin") ─────────────────────
@@ -837,10 +838,10 @@ test "Kgd: a session holding a stale pin has the host repin this install's servi
     defer tmp.cleanup();
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    var installed = try cc.kgd_install.run(a, root, .{});
+    var installed = try core.kgd_install.run(a, root, .{});
     defer installed.deinit(a);
     try writeStalePin(a, installed.config_path, &installed.build_id);
-    var before = try cc.kg_client.KgClient.loadDaemonConfig(a, installed.config_path);
+    var before = try core.kg_client.KgClient.loadDaemonConfig(a, installed.config_path);
     defer before.deinit();
 
     // This install's service, started from the installed binaries.
@@ -857,11 +858,11 @@ test "Kgd: a session holding a stale pin has the host repin this install's servi
         try std.testing.expectError(error.BuildMismatch, stale.run("store-info", &.{}, false));
     }
     // ...and without a host nothing recovers it.
-    var bare = try cc.kg_client.KgClient.init(a, .{ .state_root = root, .domain = "stale-pin-probe", .io = io_runtime.io() });
+    var bare = try core.kg_client.KgClient.init(a, .{ .state_root = root, .domain = "stale-pin-probe", .io = io_runtime.io() });
     defer bare.deinit();
     bare.ensureReady();
     try std.testing.expect(!bare.ready);
-    try std.testing.expectEqual(cc.kg_client.DegradedKind.pin_mismatch, bare.degradedKind().?);
+    try std.testing.expectEqual(core.kg_client.DegradedKind.pin_mismatch, bare.degradedKind().?);
 
     // With the host, the session gets the service repinned to the installed
     // binaries, and nothing else changes: no second service, same key, port
@@ -871,7 +872,7 @@ test "Kgd: a session holding a stale pin has the host repin this install's servi
     const autostart = cc.kg_autostart.Autostart.create(a, root) orelse return error.SkipZigTest;
     defer autostart.destroy();
     autostart.launcher = unused.launcher();
-    var kg = try cc.kg_client.KgClient.init(a, .{ .state_root = root, .domain = "stale-pin-probe", .io = io_runtime.io(), .autostart = autostart.hook() });
+    var kg = try core.kg_client.KgClient.init(a, .{ .state_root = root, .domain = "stale-pin-probe", .io = io_runtime.io(), .autostart = autostart.hook() });
     defer kg.deinit();
     kg.ensureReady();
     if (!kg.ready) {
@@ -879,7 +880,7 @@ test "Kgd: a session holding a stale pin has the host repin this install's servi
         return error.TestExpectedReady;
     }
     try std.testing.expectEqual(@as(u32, 0), unused.launches);
-    var after = try cc.kg_client.KgClient.loadDaemonConfig(a, installed.config_path);
+    var after = try core.kg_client.KgClient.loadDaemonConfig(a, installed.config_path);
     defer after.deinit();
     try std.testing.expectEqualStrings(service.supervisor.?.identity.buildId(), after.value.expected_build_id.?);
     try std.testing.expectEqualStrings(before.value.api_key, after.value.api_key);
@@ -911,12 +912,12 @@ test "Kgd: the host pins the installed binaries before it starts the service, so
     defer tmp.cleanup();
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    var installed = try cc.kgd_install.run(a, root, .{});
+    var installed = try core.kgd_install.run(a, root, .{});
     defer installed.deinit(a);
     // An update changed the binaries, then the machine restarted: a stale
     // pin, and nothing listening.
     try writeStalePin(a, installed.config_path, &installed.build_id);
-    var before = try cc.kg_client.KgClient.loadDaemonConfig(a, installed.config_path);
+    var before = try core.kg_client.KgClient.loadDaemonConfig(a, installed.config_path);
     defer before.deinit();
 
     var service = InProcessService{ .allocator = a };
@@ -926,7 +927,7 @@ test "Kgd: the host pins the installed binaries before it starts the service, so
     autostart.launcher = service.launcher();
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var kg = try cc.kg_client.KgClient.init(a, .{ .state_root = root, .domain = "stale-pin-start", .io = io_runtime.io(), .autostart = autostart.hook() });
+    var kg = try core.kg_client.KgClient.init(a, .{ .state_root = root, .domain = "stale-pin-start", .io = io_runtime.io(), .autostart = autostart.hook() });
     defer kg.deinit();
     kg.ensureReady();
     if (!kg.ready) {
@@ -934,7 +935,7 @@ test "Kgd: the host pins the installed binaries before it starts the service, so
         return error.TestExpectedReady;
     }
     try std.testing.expectEqual(@as(u32, 1), service.launches);
-    var after = try cc.kg_client.KgClient.loadDaemonConfig(a, installed.config_path);
+    var after = try core.kg_client.KgClient.loadDaemonConfig(a, installed.config_path);
     defer after.deinit();
     try std.testing.expectEqualStrings(service.supervisor.?.identity.buildId(), after.value.expected_build_id.?);
     try std.testing.expectEqualStrings(before.value.api_key, after.value.api_key);
@@ -960,7 +961,7 @@ test "Kgd: a stale pin in a METACODES_KG_CONFIG file is reported, never rewritte
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     const config_path = try std.fmt.allocPrint(a, "{s}/operator.json", .{root});
     defer a.free(config_path);
-    var installed = try cc.kgd_install.run(a, root, .{ .config_path = config_path });
+    var installed = try core.kgd_install.run(a, root, .{ .config_path = config_path });
     defer installed.deinit(a);
     try writeStalePin(a, config_path, &installed.build_id);
     const config_z = try a.dupeZ(u8, config_path);
@@ -980,11 +981,11 @@ test "Kgd: a stale pin in a METACODES_KG_CONFIG file is reported, never rewritte
     autostart.launcher = unused.launcher();
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var kg = try cc.kg_client.KgClient.init(a, .{ .state_root = root, .domain = "stale-pin-named", .io = io_runtime.io(), .autostart = autostart.hook() });
+    var kg = try core.kg_client.KgClient.init(a, .{ .state_root = root, .domain = "stale-pin-named", .io = io_runtime.io(), .autostart = autostart.hook() });
     defer kg.deinit();
     kg.ensureReady();
     try std.testing.expect(!kg.ready);
-    try std.testing.expectEqual(cc.kg_client.DegradedKind.pin_mismatch, kg.degradedKind().?);
+    try std.testing.expectEqual(core.kg_client.DegradedKind.pin_mismatch, kg.degradedKind().?);
     try std.testing.expectEqual(@as(u32, 0), unused.launches);
     const now = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, config_path, a, .limited(64 << 10));
     defer a.free(now);
@@ -1008,7 +1009,7 @@ test "Kgd: a client given its service explicitly keeps it when the pin is stale"
     defer for (&env) |*entry| entry.restore(a);
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try harness.tmp.dir.realPath(std.testing.io, &root_buffer)];
-    var kg = try cc.kg_client.KgClient.init(a, .{
+    var kg = try core.kg_client.KgClient.init(a, .{
         .state_root = root,
         .domain = "explicit-stale-pin",
         .io = harness.io_runtime.io(),
@@ -1019,7 +1020,7 @@ test "Kgd: a client given its service explicitly keeps it when the pin is stale"
     defer kg.deinit();
     kg.ensureReady();
     try std.testing.expect(!kg.ready);
-    try std.testing.expectEqual(cc.kg_client.DegradedKind.pin_mismatch, kg.degradedKind().?);
+    try std.testing.expectEqual(core.kg_client.DegradedKind.pin_mismatch, kg.degradedKind().?);
     try std.testing.expect(kg.retryReadyNow() == false);
-    try std.testing.expectEqual(cc.kg_client.DegradedKind.pin_mismatch, kg.degradedKind().?);
+    try std.testing.expectEqual(core.kg_client.DegradedKind.pin_mismatch, kg.degradedKind().?);
 }

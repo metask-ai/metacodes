@@ -4,7 +4,7 @@ _Static_assert(METASK_AGENTCORE_ABI_REVISION == 30,
                "AgentCore revision changed");
 _Static_assert(sizeof(metask_agentcore_runtime_config_v1) == 96,
                "RuntimeConfigV1 layout changed");
-_Static_assert(offsetof(metask_agentcore_runtime_config_v1, settings) == 80,
+_Static_assert(offsetof(metask_agentcore_runtime_config_v1, settings) == 88,
                "RuntimeConfigV1 settings moved");
 _Static_assert(sizeof(metask_agentcore_runtime_settings_v1) == 120,
                "RuntimeSettingsV1 layout changed");

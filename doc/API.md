@@ -147,14 +147,15 @@ rules are in [PROGRAMMATIC_TOOL_CALLING.md](PROGRAMMATIC_TOOL_CALLING.md).
 
 ## Provider selection surface
 
-The `metacodes bench` CLI starts/opens a Bench workbench, inspects jobs and
-launches Harbor trials. Its command, JSON output, HTTP launch contract
+The `metacodes-bench` command (installed with the `bench/` Python package;
+`metacodes bench` now only prints how to install it) starts/opens a Bench
+workbench, inspects jobs and launches Harbor trials. Its command, JSON output, HTTP launch contract
 (`suite` and `executor` in `POST /api/runs`, `GET /api/suite`,
 `/api/setup`, `/api/login` and `/api/providers`), `bench setup`, `bench provider`,
 `bench prepare`, `bench pull`, `bench monitor` (and `GET /api/monitor`,
 `POST /api/monitor/mirrors`) and
 the `bench db` evaluation-database commands are documented in
-[Bench workbench](../bench/BENCH_WORKBENCH.md). This adds a CLI surface;
+[Bench workbench](../bench/BENCH_WORKBENCH.md). Bench is a separate program;
 AgentCore ABI and SDK layouts are unchanged.
 
 ### Metask device OAuth and gateway
@@ -2062,7 +2063,8 @@ edit-and-rerun (`session_control->rewind_to_user_message` and its three refusal 
 config, and the `team` table's `describe` and `poll`), the Workspace Skill
 catalog and its source priorities (`SkillSourceV1.priority` and the query's
 `default_user_source_priority` / `default_workspace_source_priority`, which
-pick one winner among same-scope sources defining one Skill name), process plugins, Host streaming tools, journal profiles,
+pick one winner among same-scope sources defining one Skill name), the
+progress-update reminder for silent tool rounds (`RuntimeConfigV1.progress_updates`, #1046), process plugins, Host streaming tools, journal profiles,
 and the Completion boundary are specified once in
 [AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) and not repeated here.
 

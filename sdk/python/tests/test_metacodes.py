@@ -69,7 +69,8 @@ class PythonSdkTest(unittest.TestCase):
 
     def test_revision_30_layouts_and_permission_mode_names(self) -> None:
         self.assertEqual(ctypes.sizeof(_native.RuntimeConfig), 96)
-        self.assertEqual(_native.RuntimeConfig.settings.offset, 80)
+        self.assertEqual(_native.RuntimeConfig.progress_updates.offset, 80)
+        self.assertEqual(_native.RuntimeConfig.settings.offset, 88)
         self.assertEqual(ctypes.sizeof(_native.RuntimeSettings), 120)
         self.assertEqual(_native.RuntimeSettings.signal_policy_code.offset, 80)
         self.assertEqual(ctypes.sizeof(_native.ModelPrice), 72)

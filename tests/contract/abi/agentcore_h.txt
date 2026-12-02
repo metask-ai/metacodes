@@ -1,4 +1,4 @@
-agentcore.h sha256 7269aaa1752297fe8c2cb024672e07ac6f362bb9cb1553e7c260ce1e838c7a1c
+agentcore.h sha256 257b0acf8fe27611c9060327a8432ef1cdfcf247f0cd990aca8961afca3795ce
 
 opaque metask_agentcore_runtime
 
@@ -194,8 +194,8 @@ struct metask_agentcore_runtime_config_v1 size 96 align 8
     56   8 mcp_catalog_limits: [*c]const metask_agentcore_mcp_catalog_limits_v1
     64   8 enable_teams: u64
     72   8 preview: u64
-    80   8 settings: [*c]const metask_agentcore_runtime_settings_v1
-    88   8 reserved: [1]u64
+    80   8 progress_updates: u64
+    88   8 settings: [*c]const metask_agentcore_runtime_settings_v1
 
 struct metask_agentcore_process_plugin_source_v1 size 48 align 8
      0   4 struct_size: u32

@@ -776,8 +776,10 @@ pub const RuntimeConfigV1 = extern struct {
     enable_teams: u64,
     /// Revision 30: a set of PREVIEW_* bits; 0 enables no preview feature.
     preview: u64,
+    /// Revision 30 (#1046): 1 lets a Run whose tool rounds stay silent receive
+    /// the bounded progress-update reminder; 0 (the default) never sends it.
+    progress_updates: u64,
     settings: ?*const RuntimeSettingsV1,
-    reserved: [1]u64,
 };
 
 pub const ModelPriceV1 = extern struct {
@@ -1687,8 +1689,8 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 56), @offsetOf(RuntimeConfigV1, "mcp_catalog_limits"));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(RuntimeConfigV1, "enable_teams"));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(RuntimeConfigV1, "preview"));
-    try std.testing.expectEqual(@as(usize, 80), @offsetOf(RuntimeConfigV1, "settings"));
-    try std.testing.expectEqual(@as(usize, 88), @offsetOf(RuntimeConfigV1, "reserved"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(RuntimeConfigV1, "progress_updates"));
+    try std.testing.expectEqual(@as(usize, 88), @offsetOf(RuntimeConfigV1, "settings"));
     try std.testing.expectEqual(@as(usize, 120), @sizeOf(RuntimeSettingsV1));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(RuntimeSettingsV1, "log_modules"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeSettingsV1, "log_file"));

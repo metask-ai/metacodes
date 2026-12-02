@@ -529,6 +529,7 @@ metacodes-core.agent_session.RuntimeConfig.static_plugins: []const plugin_runtim
 metacodes-core.agent_session.RuntimeConfig.process_plugins: []const plugin_runtime.PackageSource = &.{}
 metacodes-core.agent_session.RuntimeConfig.enable_teams: bool = false
 metacodes-core.agent_session.RuntimeConfig.enable_cron: bool = false
+metacodes-core.agent_session.RuntimeConfig.progress_updates: bool = false
 metacodes-core.agent_session.HostSyncTool: struct
 metacodes-core.agent_session.HostSyncTool.definition: json.ToolDefinition
 metacodes-core.agent_session.HostSyncTool.ctx: *anyopaque
@@ -593,6 +594,7 @@ metacodes-core.agent_session.RuntimeError: const = error{ RuntimeBusy, RuntimeUn
 metacodes-core.agent_session.AgentRuntime: struct
 metacodes-core.agent_session.AgentRuntime.allocator: std.mem.Allocator
 metacodes-core.agent_session.AgentRuntime.preview: @import("preview.zig").Features
+metacodes-core.agent_session.AgentRuntime.progress_updates: bool
 metacodes-core.agent_session.AgentRuntime.plugin_snapshot: *plugin_runtime.Snapshot
 metacodes-core.agent_session.AgentRuntime.catalog: tool_catalog.Catalog
 metacodes-core.agent_session.AgentRuntime.mutex: sync.Mutex = .{}

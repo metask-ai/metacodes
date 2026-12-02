@@ -37,10 +37,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
 const testing = std.testing;
-const Slug = cc.provider_ids.Slug;
+const Slug = core.provider_ids.Slug;
 
 const RELAY_KEY = "sk-relay-paste-42";
 const MODELS =
@@ -136,7 +137,7 @@ const Case = struct {
         for ([_][]const u8{ self.cli, "--state-dir", self.state }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         try argv.append(a, null);
-        const out = try cc.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, cc.tools_common.MAX_SPAWN_CAPTURE_BYTES, self.work);
+        const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, self.work);
         return .{ .exit_code = out.exit_code, .stdout = out.stdout, .stderr = out.stderr };
     }
 
@@ -163,7 +164,7 @@ const Case = struct {
         for ([_][]const u8{ self.cli, "--state-dir", self.state }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         try argv.append(a, null);
-        const out = try cc.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, cc.tools_common.MAX_SPAWN_CAPTURE_BYTES, self.work);
+        const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, self.work);
         return .{ .exit_code = out.exit_code, .stdout = out.stdout, .stderr = out.stderr };
     }
 };
@@ -561,16 +562,16 @@ test "remove takes the definition, its settings, its stored key and a default on
     // them (`/providers disable`, `/model` with Tab).
     {
         // The host frees what the store reads: one allocator for both.
-        var store = try cc.provider_config_store.Store.initHome(testing.allocator, case.state);
+        var store = try core.provider_config_store.Store.initHome(testing.allocator, case.state);
         defer store.deinit();
-        _ = try cc.provider_config_store.setProviderEnabled(&store, Slug.lit("relay"), true, null);
-        const host = try cc.provider_host.Host.create(testing.allocator);
+        _ = try core.provider_config_store.setProviderEnabled(&store, Slug.lit("relay"), true, null);
+        const host = try core.provider_host.Host.create(testing.allocator);
         defer host.destroy();
         host.adoptDurableState(&store);
         const offer = for (host.kernel.catalogSnapshot().items()) |*candidate| {
             if (candidate.provider_id.eqlText("relay")) break candidate;
         } else return error.OfferMissing;
-        _ = try cc.provider_config_store.setGlobalSelection(&store, cc.provider_selection.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .global), null, null);
+        _ = try core.provider_config_store.setGlobalSelection(&store, core.provider_selection.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .global), null, null);
     }
     const text_before = try case.read("state/config.json");
     try expectContains(text_before, "global_selection");

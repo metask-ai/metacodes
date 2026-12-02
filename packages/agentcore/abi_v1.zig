@@ -1830,7 +1830,7 @@ const AbiSession = struct {
                     .user_cancelled,
                     null,
                 );
-                return error.UiCancelled;
+                return error.UiRequestCancelled;
             },
             wire.UI_ANSWERED => blk: {
                 if (response.len > wire.MAX_UI_RESPONSE_BYTES_V1) {
@@ -5819,7 +5819,7 @@ fn runtimeCreateImpl(
     emptyError(out_error);
     const config = config_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "runtime config is required", out_error);
     const out = out_runtime orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_runtime is required", out_error);
-    if (config.struct_size != @sizeOf(wire.RuntimeConfigV1) or config.reserved0 != 0 or !allZero(config.reserved))
+    if (config.struct_size != @sizeOf(wire.RuntimeConfigV1) or config.reserved0 != 0 or config.progress_updates > 1)
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid RuntimeConfigV1", out_error);
     const preview = previewFeatures(config.preview) orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "RuntimeConfigV1.preview has a bit no preview feature defines", out_error);
@@ -5986,6 +5986,7 @@ fn runtimeCreateImpl(
         // Issue #277: nonzero admits the team tools into the catalog.
         .enable_teams = config.enable_teams != 0,
         .preview = preview,
+        .progress_updates = config.progress_updates == 1,
     }) catch |err| {
         if (err == error.ToolDependencyUnavailable)
             return fail(
@@ -10198,7 +10199,7 @@ test "Revision 6 AgentCore Permission callback binds grants and preserves typed 
         ) == null,
     );
     try std.testing.expectError(
-        error.UiCancelled,
+        error.UiRequestCancelled,
         AbiSession.requestUi(&fake, .{
             .session_id = native_session.session_id,
             .run_id = 6,

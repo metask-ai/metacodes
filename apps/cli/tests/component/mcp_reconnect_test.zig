@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
 const psync = @import("platform").sync;
@@ -520,7 +521,7 @@ const Browser = struct {
         self.* = .{};
     }
 
-    fn opener(self: *Browser) cc.mcp_oauth.OpenUrl {
+    fn opener(self: *Browser) core.mcp_oauth.OpenUrl {
         return .{ .ctx = self, .open = open };
     }
 };
@@ -555,7 +556,7 @@ test "L2 a server that needed a login connects on /mcp reconnect once `mcp login
 
     {
         var browser: Browser = .{};
-        var result = cc.mcp_oauth.login(a, std.testing.io, app.stateRoot(), .{
+        var result = core.mcp_oauth.login(a, std.testing.io, app.stateRoot(), .{
             .name = "authd",
             .target = .{ .url = server_url, .wire = .streamable },
         }, .{ .open_browser = false, .open_url = browser.opener() }) catch |err| {
@@ -602,7 +603,7 @@ test "L2 a server that needed a login connects before the next request once `mcp
 
     {
         var browser: Browser = .{};
-        var result = cc.mcp_oauth.login(a, std.testing.io, app.stateRoot(), .{
+        var result = core.mcp_oauth.login(a, std.testing.io, app.stateRoot(), .{
             .name = "authd",
             .target = .{ .url = server_url, .wire = .streamable },
         }, .{ .open_browser = false, .open_url = browser.opener() }) catch |err| {

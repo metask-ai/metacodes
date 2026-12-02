@@ -8,9 +8,10 @@ const std = @import("std");
 const pfs = @import("platform").fs;
 const builtin = @import("builtin");
 const cc = @import("cc");
+const core = @import("test_core");
 const tinykg_binary = @import("tinykg_binary");
 
-const KgClient = cc.kg_client.KgClient;
+const KgClient = core.kg_client.KgClient;
 
 fn findBin(allocator: std.mem.Allocator) ?[]u8 {
     return tinykg_binary.find(allocator);
@@ -173,14 +174,14 @@ test "L2 KG governance: scoped recall exposes stable node ids and candidate-only
 
     const memory_id = try kg.remember(.observation, "src/kg/client.zig 用子进程驱动 tinykg 集成,进程隔离崩溃", "module", false);
 
-    var ab = cc.abort.AbortSignal.init();
+    var ab = core.abort.AbortSignal.init();
 
     // 正向:相关请求 → 注入且含记忆关键词。
     {
-        var conv = cc.conversation.Conversation.init(a);
+        var conv = core.conversation.Conversation.init(a);
         defer conv.deinit();
         try conv.appendText(.user, "client.zig 是怎么和 tinykg 集成的?子进程还是嵌入库集成方式?");
-        const inj = try cc.kg_scoped_recall.build(a, &kg, &conv, &ab, .{});
+        const inj = try core.kg_scoped_recall.build(a, &kg, &conv, &ab, .{});
         defer if (inj) |s| a.free(s);
         try std.testing.expect(inj != null);
         const expected_id = try std.fmt.allocPrint(a, "node_id={d}", .{memory_id});
@@ -200,10 +201,10 @@ test "L2 KG governance: scoped recall exposes stable node ids and candidate-only
     }
     // 负向:零重合无关请求 → 不注入(相关性门挡答案缺席噪声;PM P0 逼可证伪的两侧测试)。
     {
-        var conv = cc.conversation.Conversation.init(a);
+        var conv = core.conversation.Conversation.init(a);
         defer conv.deinit();
         try conv.appendText(.user, "今天天气怎么样适合出去散步吗周末有什么安排");
-        const inj = try cc.kg_scoped_recall.build(a, &kg, &conv, &ab, .{});
+        const inj = try core.kg_scoped_recall.build(a, &kg, &conv, &ab, .{});
         defer if (inj) |s| a.free(s);
         try std.testing.expect(inj == null);
     }
@@ -330,7 +331,7 @@ test "L2 KG: 项目级 schema 隔离 — 自定义类型跨项目用被 block + 
         defer kg_a.deinit();
         kg_a.ensureReady();
         if (!kg_a.ready) return error.SkipZigTest;
-        const resolved = cc.kg_client.resolveMemoryType("migration") orelse return error.SkipZigTest;
+        const resolved = core.kg_client.resolveMemoryType("migration") orelse return error.SkipZigTest;
         const id_a = try kg_a.remember(resolved.node_kind, "alpha 做了一次 schema migration", resolved.schema_type, false);
         try std.testing.expect(id_a > 0); // 首次引入成功(演化本体:类型能长出来)
     }
@@ -341,10 +342,10 @@ test "L2 KG: 项目级 schema 隔离 — 自定义类型跨项目用被 block + 
         defer kg_b.deinit();
         kg_b.ensureReady();
         if (!kg_b.ready) return error.SkipZigTest;
-        const resolved = cc.kg_client.resolveMemoryType("migration") orelse return error.SkipZigTest;
+        const resolved = core.kg_client.resolveMemoryType("migration") orelse return error.SkipZigTest;
         const res = kg_b.remember(resolved.node_kind, "beta 也想用 migration 类型", resolved.schema_type, false);
         // 关键断言:归 Data(分类修好了),不是 Transient(修前的 bug——agent 收到空的 "(Transient: )")。
-        try std.testing.expectError(cc.kg_client.KgError.Data, res);
+        try std.testing.expectError(core.kg_client.KgError.Data, res);
         // detail 点名了类型 "migration"(清晰错误,不是裸 SchemaProjectScopeViolation 或空串)。
         const d = kg_b.detail();
         try std.testing.expect(std.mem.indexOf(u8, d, "migration") != null);
@@ -454,7 +455,7 @@ test "L2 KG: 注入段经 inject_user_context 进请求体(字节断言,DoD)" {
     const a = std.testing.allocator;
 
     // 先造 user_context(含 kg_summary),证明 KG 段进入首条 user message。
-    const uc = (try cc.user_context.build(a, .{
+    const uc = (try core.user_context.build(a, .{
         .cwd = "",
         .home = "",
         .kg_summary = "# Knowledge Graph\n本项目/全局共 7 条持久记忆——处理涉及既往决策/约定的任务前,先 KgRecall。\n",
@@ -470,24 +471,24 @@ test "L2 KG: 注入段经 inject_user_context 进请求体(字节断言,DoD)" {
     defer io_runtime.deinit();
     const io = io_runtime.io();
 
-    var client = cc.client_mod.Client.initWithBaseUrl(a, io, "test-key", "claude-sonnet-4-20250514", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io, "test-key", "claude-sonnet-4-20250514", url);
     defer client.deinit();
 
-    var conv = cc.conversation.Conversation.init(a);
+    var conv = core.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "hi");
 
-    const perm = cc.permission.createContext(.bypass_permissions, a);
-    var wb = cc.writer_backend.WriterBackend.initNull();
+    const perm = core.permission.createContext(.bypass_permissions, a);
+    var wb = core.writer_backend.WriterBackend.initNull();
     const be = wb.backend();
-    const result = cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, .{
+    const result = core.agent_loop.run(&conv, client.provider(), &.{}, &perm, .{
         .max_turns = 1,
         .inject_user_context = uc, // ← KG 注入通道
     }, &be, a) catch |e| {
         std.debug.print("agent_loop.run failed: {s}\n", .{@errorName(e)});
         return error.SkipZigTest;
     };
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
 
     const cap = srv.lastRequest() orelse return error.NoRequestCaptured;
     // KG 记忆锚必须出现在实际发出的请求 body 里。
@@ -507,27 +508,27 @@ test "L2 KG governance: freshness and contradiction contract enters the actual A
     defer io_runtime.deinit();
     const io = io_runtime.io();
 
-    var client = cc.client_mod.Client.initWithBaseUrl(a, io, "test-key", "claude-sonnet-4-20250514", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io, "test-key", "claude-sonnet-4-20250514", url);
     defer client.deinit();
 
     const names = [_][]const u8{ "KgRemember", "KgRecall", "KgContext", "TaskCreate", "TaskList", "TaskGet", "TaskUpdate" };
-    const system_prompt = try cc.system_prompt.buildFull(a, "claude-sonnet-4-20250514", null, null, &names, "", true, "/tmp");
+    const system_prompt = try core.system_prompt.buildFull(a, "claude-sonnet-4-20250514", null, null, &names, "", true, "/tmp");
     defer a.free(system_prompt);
     // 生产 App 用 session arena 承载 defs + describe_fn 动态描述；测试保持同一生命周期，
     // 避免只 free defs slice 却漏掉各工具 owned description。
     var defs_arena = std.heap.ArenaAllocator.init(a);
     defer defs_arena.deinit();
-    var pc = cc.tools.PromptContext{ .enabled_tool_names = &names };
-    const defs = try cc.tools.toToolDefinitionsFull(defs_arena.allocator(), null, &pc);
+    var pc = core.tools.PromptContext{ .enabled_tool_names = &names };
+    const defs = try core.tools.toToolDefinitionsFull(defs_arena.allocator(), null, &pc);
 
-    var conv = cc.conversation.Conversation.init(a);
+    var conv = core.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "continue the earlier recovery work");
 
-    const perm = cc.permission.createContext(.bypass_permissions, a);
-    var wb = cc.writer_backend.WriterBackend.initNull();
+    const perm = core.permission.createContext(.bypass_permissions, a);
+    var wb = core.writer_backend.WriterBackend.initNull();
     const be = wb.backend();
-    const result = cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+    const result = core.agent_loop.run(&conv, client.provider(), defs, &perm, .{
         .max_turns = 1,
         .system_prompt = system_prompt,
         .hide_deferred_tools = true,
@@ -535,7 +536,7 @@ test "L2 KG governance: freshness and contradiction contract enters the actual A
         std.debug.print("agent_loop.run failed: {s}\n", .{@errorName(e)});
         return error.SkipZigTest;
     };
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
 
     const cap = srv.lastRequest() orelse return error.NoRequestCaptured;
     try std.testing.expect(std.mem.indexOf(u8, cap.body(), "computes no embeddings or vector distance") != null);
@@ -617,12 +618,12 @@ test "L2 KG governance: lexical query plan binds variants and measures informati
     if (!kg.ready) return error.SkipZigTest;
     const memory_id = try kg.remember(.decision, "panic 时通过 checkpoint 恢复任务", "decision", false);
 
-    var ledger = @import("cc").kg_lexical_query_plan.Ledger{};
-    const ctx = @import("cc").tool_context.ToolContext{ .allocator = a, .kg = &kg, .kg_lexical_ledger = &ledger };
+    var ledger = @import("test_core").kg_lexical_query_plan.Ledger{};
+    const ctx = @import("test_core").tool_context.ToolContext{ .allocator = a, .kg = &kg, .kg_lexical_ledger = &ledger };
     const first_args =
         \\{"query":"panic crash checkpoint","lexical_plan":{"schema_version":"lexical-query-plan-v2","intent":"task_recovery","stage":"semantic_expansion","variants":[{"kind":"synonym","text":"panic crash checkpoint"},{"kind":"mechanism","text":"checkpoint recovery"}],"variant_index":0}}
     ;
-    const first_out = try @import("cc").kg_tools.executeRecall(&ctx, first_args);
+    const first_out = try @import("test_core").kg_tools.executeRecall(&ctx, first_args);
     defer a.free(first_out);
     var first_parsed = try std.json.parseFromSlice(std.json.Value, a, first_out, .{});
     defer first_parsed.deinit();
@@ -649,7 +650,7 @@ test "L2 KG governance: lexical query plan binds variants and measures informati
     const second_args =
         \\{"query":"checkpoint recovery","lexical_plan":{"schema_version":"lexical-query-plan-v2","intent":"task_recovery","stage":"semantic_expansion","variants":[{"kind":"synonym","text":"panic crash checkpoint"},{"kind":"mechanism","text":"checkpoint recovery"}],"variant_index":1}}
     ;
-    const second_out = try @import("cc").kg_tools.executeRecall(&ctx, second_args);
+    const second_out = try @import("test_core").kg_tools.executeRecall(&ctx, second_args);
     defer a.free(second_out);
     var second_parsed = try std.json.parseFromSlice(std.json.Value, a, second_out, .{});
     defer second_parsed.deinit();
@@ -679,8 +680,8 @@ test "L2 KG governance: lexical query plan binds variants and measures informati
 
     var detail: ?[]const u8 = null;
     defer if (detail) |value| a.free(value);
-    const bad_ctx = @import("cc").tool_context.ToolContext{ .allocator = a, .kg = &kg, .error_detail = &detail };
-    try std.testing.expectError(error.InvalidLexicalPlan, @import("cc").kg_tools.executeRecall(
+    const bad_ctx = @import("test_core").tool_context.ToolContext{ .allocator = a, .kg = &kg, .error_detail = &detail };
+    try std.testing.expectError(error.InvalidLexicalPlan, @import("test_core").kg_tools.executeRecall(
         &bad_ctx,
         "{\"query\":\"mismatch\",\"lexical_plan\":{\"schema_version\":\"lexical-query-plan-v2\",\"intent\":\"fact_lookup\",\"stage\":\"seed\",\"variants\":[{\"kind\":\"exact\",\"text\":\"needle\"}],\"variant_index\":0}}",
     ));
@@ -691,7 +692,7 @@ test "L2 KG governance: lexical query plan binds variants and measures informati
     // any TinyKG subprocess can run, rather than merely unit-testing parse().
     var caller_seen_detail: ?[]const u8 = null;
     defer if (caller_seen_detail) |value| a.free(value);
-    const caller_seen_ctx = @import("cc").tool_context.ToolContext{
+    const caller_seen_ctx = @import("test_core").tool_context.ToolContext{
         .allocator = a,
         .kg = &kg,
         .kg_lexical_ledger = &ledger,
@@ -705,7 +706,7 @@ test "L2 KG governance: lexical query plan binds variants and measures informati
             kg.bin_path = saved_bin;
             a.free(poisoned_bin);
         }
-        try std.testing.expectError(error.InvalidLexicalPlan, @import("cc").kg_tools.executeRecall(
+        try std.testing.expectError(error.InvalidLexicalPlan, @import("test_core").kg_tools.executeRecall(
             &caller_seen_ctx,
             "{\"query\":\"needle\",\"lexical_plan\":{\"schema_version\":\"lexical-query-plan-v2\",\"intent\":\"fact_lookup\",\"stage\":\"seed\",\"variants\":[{\"kind\":\"exact\",\"text\":\"needle\"}],\"variant_index\":0,\"seen_node_ids\":[41]}}",
         ));
@@ -715,16 +716,16 @@ test "L2 KG governance: lexical query plan binds variants and measures informati
 
     var no_ledger_detail: ?[]const u8 = null;
     defer if (no_ledger_detail) |value| a.free(value);
-    const no_ledger_ctx = @import("cc").tool_context.ToolContext{ .allocator = a, .kg = &kg, .error_detail = &no_ledger_detail };
-    try std.testing.expectError(error.LexicalPlanLedgerUnavailable, @import("cc").kg_tools.executeRecall(&no_ledger_ctx, first_args));
+    const no_ledger_ctx = @import("test_core").tool_context.ToolContext{ .allocator = a, .kg = &kg, .error_detail = &no_ledger_detail };
+    try std.testing.expectError(error.LexicalPlanLedgerUnavailable, @import("test_core").kg_tools.executeRecall(&no_ledger_ctx, first_args));
     try std.testing.expect(std.mem.indexOf(u8, no_ledger_detail.?, "fail closed") != null);
 
-    try std.testing.expectError(error.InvalidQuery, @import("cc").kg_tools.executeRecall(&ctx, "{\"query\":\"\"}"));
-    try std.testing.expectError(error.InvalidQuery, @import("cc").kg_tools.executeRecall(&ctx, "{\"query\":7}"));
+    try std.testing.expectError(error.InvalidQuery, @import("test_core").kg_tools.executeRecall(&ctx, "{\"query\":\"\"}"));
+    try std.testing.expectError(error.InvalidQuery, @import("test_core").kg_tools.executeRecall(&ctx, "{\"query\":7}"));
     const long_query = [_]u8{'x'} ** 401;
     const long_args = try std.fmt.allocPrint(a, "{{\"query\":\"{s}\"}}", .{&long_query});
     defer a.free(long_args);
-    try std.testing.expectError(error.InvalidQuery, @import("cc").kg_tools.executeRecall(&ctx, long_args));
+    try std.testing.expectError(error.InvalidQuery, @import("test_core").kg_tools.executeRecall(&ctx, long_args));
 }
 
 test "L2 KG governance: v3 batch executes every variant and exposes each node body once" {
@@ -746,12 +747,12 @@ test "L2 KG governance: v3 batch executes every variant and exposes each node bo
     if (!kg.ready) return error.SkipZigTest;
     const memory_id = try kg.remember(.decision, "panic crash checkpoint recovery procedure", "decision", false);
 
-    var ledger = @import("cc").kg_lexical_query_plan.Ledger{};
-    const ctx = @import("cc").tool_context.ToolContext{ .allocator = a, .kg = &kg, .kg_lexical_ledger = &ledger };
+    var ledger = @import("test_core").kg_lexical_query_plan.Ledger{};
+    const ctx = @import("test_core").tool_context.ToolContext{ .allocator = a, .kg = &kg, .kg_lexical_ledger = &ledger };
     const args =
         \\{"query":"panic crash checkpoint","type":"decision","lexical_plan":{"schema_version":"lexical-query-plan-v3","intent":"enumeration","stage":"semantic_expansion","variants":[{"kind":"synonym","text":"panic crash checkpoint"},{"kind":"mechanism","text":"checkpoint recovery procedure"}]}}
     ;
-    const output = try @import("cc").kg_tools.executeRecall(&ctx, args);
+    const output = try @import("test_core").kg_tools.executeRecall(&ctx, args);
     defer a.free(output);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, output, .{});
     defer parsed.deinit();
@@ -801,12 +802,12 @@ test "L2 KG governance: v3 exact-prefixed expansion is audited as seed recovery"
     if (!kg.ready) return error.SkipZigTest;
     const memory_id = try kg.remember(.observation, "kitchenpreferencesexacttoken favorite cuisine cooking evidence", "evidence", false);
 
-    var ledger = cc.kg_lexical_query_plan.Ledger{};
-    const ctx = cc.tool_context.ToolContext{ .allocator = a, .kg = &kg, .kg_lexical_ledger = &ledger };
+    var ledger = core.kg_lexical_query_plan.Ledger{};
+    const ctx = core.tool_context.ToolContext{ .allocator = a, .kg = &kg, .kg_lexical_ledger = &ledger };
     const malformed_batch =
         \\{"query":"stale kitchen query","lexical_plan":{"schema_version":"lexical-query-plan-v3","intent":"enumeration","stage":"semantic_expansion","variants":[{"kind":"exact","text":"kitchenpreferencesexacttoken"},{"kind":"paraphrase","text":"foods enjoyed while cooking"},{"kind":"relation","text":"favorite cuisine preferences"}]}}
     ;
-    const recovered_output = try cc.kg_tools.executeRecall(&ctx, malformed_batch);
+    const recovered_output = try core.kg_tools.executeRecall(&ctx, malformed_batch);
     defer a.free(recovered_output);
     var recovered = try std.json.parseFromSlice(std.json.Value, a, recovered_output, .{});
     defer recovered.deinit();
@@ -833,7 +834,7 @@ test "L2 KG governance: v3 exact-prefixed expansion is audited as seed recovery"
     const corrected_batch =
         \\{"query":"kitchen cooking preferences","lexical_plan":{"schema_version":"lexical-query-plan-v3","intent":"enumeration","stage":"semantic_expansion","variants":[{"kind":"paraphrase","text":"kitchen cooking preferences"},{"kind":"relation","text":"favorite cuisine cooking"}]}}
     ;
-    const batch_output = try cc.kg_tools.executeRecall(&ctx, corrected_batch);
+    const batch_output = try core.kg_tools.executeRecall(&ctx, corrected_batch);
     defer a.free(batch_output);
     var batch = try std.json.parseFromSlice(std.json.Value, a, batch_output, .{});
     defer batch.deinit();
@@ -879,14 +880,14 @@ test "L2 KG governance: large v3 recall stays complete JSON below projection cap
         }
     }
 
-    var ledger = cc.kg_lexical_query_plan.Ledger{};
-    const ctx = cc.tool_context.ToolContext{ .allocator = a, .kg = &kg, .kg_lexical_ledger = &ledger };
+    var ledger = core.kg_lexical_query_plan.Ledger{};
+    const ctx = core.tool_context.ToolContext{ .allocator = a, .kg = &kg, .kg_lexical_ledger = &ledger };
     const args =
         \\{"query":"alpharecalltoken","lexical_plan":{"schema_version":"lexical-query-plan-v3","intent":"enumeration","stage":"semantic_expansion","variants":[{"kind":"synonym","text":"alpharecalltoken"},{"kind":"paraphrase","text":"betarecalltoken"},{"kind":"mechanism","text":"gammarecalltoken"},{"kind":"relation","text":"deltarecalltoken"}]}}
     ;
-    const output = try cc.kg_tools.executeRecall(&ctx, args);
+    const output = try core.kg_tools.executeRecall(&ctx, args);
     defer a.free(output);
-    try std.testing.expect(output.len <= cc.kg_tools.MAX_RECALL_RESULT_BYTES);
+    try std.testing.expect(output.len <= core.kg_tools.MAX_RECALL_RESULT_BYTES);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, a, output, .{});
     defer parsed.deinit();
@@ -895,7 +896,7 @@ test "L2 KG governance: large v3 recall stays complete JSON below projection cap
     const envelope = root.get("recall_envelope").?.object;
     try std.testing.expectEqualStrings("metacodes-bounded-recall-v1", envelope.get("schema_version").?.string);
     try std.testing.expect(envelope.get("complete_json").?.bool);
-    try std.testing.expectEqual(@as(i64, @intCast(cc.kg_tools.MAX_RECALL_RESULT_BYTES)), envelope.get("max_result_bytes").?.integer);
+    try std.testing.expectEqual(@as(i64, @intCast(core.kg_tools.MAX_RECALL_RESULT_BYTES)), envelope.get("max_result_bytes").?.integer);
     const first_hit = root.get("hits").?.array.items[0].object;
     try std.testing.expect(first_hit.get("text_truncated").?.bool);
     try std.testing.expectEqualStrings("utf8_head_tail_v1", first_hit.get("text_excerpt_policy").?.string);
@@ -910,16 +911,16 @@ test "L2 KG governance: large v3 recall stays complete JSON below projection cap
     // Exercise the real generic preflight projection boundary. A self-bounded
     // KgRecall result must remain byte-identical JSON, not become a commitment
     // head/tail wrapper that the query-plan replay cannot parse.
-    var conv = cc.conversation.Conversation.init(a);
+    var conv = core.conversation.Conversation.init(a);
     defer conv.deinit();
-    const blocks = try a.alloc(cc.core_message.Block, 1);
+    const blocks = try a.alloc(core.core_message.Block, 1);
     blocks[0] = .{ .tool_result = .{
         .tool_use_id = try a.dupe(u8, "bounded-recall"),
         .content = try a.dupe(u8, output),
         .is_error = false,
     } };
     try conv.append(.{ .role = .user, .blocks = blocks });
-    const reduced = cc.result_projection.truncateLargeToolResults(&conv, cc.conversation.toolResultContextBytes(200_000));
+    const reduced = core.result_projection.truncateLargeToolResults(&conv, core.conversation.toolResultContextBytes(200_000));
     try std.testing.expectEqual(@as(usize, 0), reduced.truncated);
     const provider_visible = conv.messages.items[0].blocks[0].tool_result.content;
     try std.testing.expectEqualStrings(output, provider_visible);
@@ -969,24 +970,24 @@ test "L2 KG governance: real agent loop batches enumeration recall and host cont
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var api_client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
+    var api_client = core.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
     defer api_client.deinit();
 
     const enabled = [_][]const u8{ "KgRecall", "KgContext" };
     var defs_arena = std.heap.ArenaAllocator.init(a);
     defer defs_arena.deinit();
-    var prompt_context = cc.tools.PromptContext{ .enabled_tool_names = &enabled };
-    const defs = try cc.tools.toToolDefinitionsFull(defs_arena.allocator(), null, &prompt_context);
-    const system_prompt = try cc.system_prompt.buildFull(a, "claude-sonnet-4-20250514", null, null, &enabled, "", true, project_dir);
+    var prompt_context = core.tools.PromptContext{ .enabled_tool_names = &enabled };
+    const defs = try core.tools.toToolDefinitionsFull(defs_arena.allocator(), null, &prompt_context);
+    const system_prompt = try core.system_prompt.buildFull(a, "claude-sonnet-4-20250514", null, null, &enabled, "", true, project_dir);
     defer a.free(system_prompt);
 
-    var conv = cc.conversation.Conversation.init(a);
+    var conv = core.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "How many graduation ceremonies did I attend?");
-    const permission = cc.permission.createContext(.bypass_permissions, a);
-    var writer = cc.writer_backend.WriterBackend.initNull();
+    const permission = core.permission.createContext(.bypass_permissions, a);
+    var writer = core.writer_backend.WriterBackend.initNull();
     const backend = writer.backend();
-    const run_result = try cc.agent_loop.run(&conv, api_client.provider(), defs, &permission, .{
+    const run_result = try core.agent_loop.run(&conv, api_client.provider(), defs, &permission, .{
         .max_turns = 2,
         .system_prompt = system_prompt,
         .kg = &kg,
@@ -994,7 +995,7 @@ test "L2 KG governance: real agent loop batches enumeration recall and host cont
         .cwd_abs = project_dir,
     }, &backend, a);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, run_result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, run_result.stop_reason);
     try std.testing.expectEqual(@as(u32, 4), run_result.turns);
     try std.testing.expectEqual(@as(u32, 2), run_result.tool_calls);
     try std.testing.expectEqual(@as(usize, 4), srv.requestCount());
@@ -1033,7 +1034,7 @@ test "L2 KG governance: real agent loop batches enumeration recall and host cont
     try std.testing.expectEqual(@as(usize, 0), explicit_context_calls);
 
     const final_message = conv.messages.items[conv.messages.items.len - 1];
-    try std.testing.expectEqual(cc.message.Role.assistant, final_message.role);
+    try std.testing.expectEqual(core.message.Role.assistant, final_message.role);
     try std.testing.expectEqualStrings("3", final_message.blocks[0].text);
 }
 
@@ -1065,24 +1066,24 @@ test "L2 KG governance: malformed GLM seed batch becomes audited exact-only exec
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var api_client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "glm-5.2", url);
+    var api_client = core.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "glm-5.2", url);
     defer api_client.deinit();
 
     const enabled = [_][]const u8{"KgRecall"};
     var defs_arena = std.heap.ArenaAllocator.init(a);
     defer defs_arena.deinit();
-    var prompt_context = cc.tools.PromptContext{ .enabled_tool_names = &enabled };
-    const defs = try cc.tools.toToolDefinitionsFull(defs_arena.allocator(), null, &prompt_context);
-    const system_prompt = try cc.system_prompt.buildFull(a, "glm-5.2", null, null, &enabled, "", true, project_dir);
+    var prompt_context = core.tools.PromptContext{ .enabled_tool_names = &enabled };
+    const defs = try core.tools.toToolDefinitionsFull(defs_arena.allocator(), null, &prompt_context);
+    const system_prompt = try core.system_prompt.buildFull(a, "glm-5.2", null, null, &enabled, "", true, project_dir);
     defer a.free(system_prompt);
 
-    var conv = cc.conversation.Conversation.init(a);
+    var conv = core.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "My kitchen is a mess. Recall the relevant tips.");
-    const permission = cc.permission.createContext(.bypass_permissions, a);
-    var writer = cc.writer_backend.WriterBackend.initNull();
+    const permission = core.permission.createContext(.bypass_permissions, a);
+    var writer = core.writer_backend.WriterBackend.initNull();
     const backend = writer.backend();
-    const run_result = try cc.agent_loop.run(&conv, api_client.provider(), defs, &permission, .{
+    const run_result = try core.agent_loop.run(&conv, api_client.provider(), defs, &permission, .{
         .max_turns = 3,
         .system_prompt = system_prompt,
         .kg = &kg,
@@ -1090,7 +1091,7 @@ test "L2 KG governance: malformed GLM seed batch becomes audited exact-only exec
         .cwd_abs = project_dir,
     }, &backend, a);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, run_result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, run_result.stop_reason);
     try std.testing.expectEqual(@as(u32, 1), run_result.tool_calls);
     try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
 
@@ -1099,7 +1100,7 @@ test "L2 KG governance: malformed GLM seed batch becomes audited exact-only exec
     for (conv.messages.items) |message| for (message.blocks) |block| switch (block) {
         .tool_use => |tool_use| if (std.mem.eql(u8, tool_use.id, "malformed-seed-1")) {
             saw_use = true;
-            try std.testing.expect(cc.message_repair.isValidJson(tool_use.input));
+            try std.testing.expect(core.message_repair.isValidJson(tool_use.input));
             try std.testing.expect(std.mem.indexOf(u8, tool_use.input, "keeping kitchen clean") != null);
             try std.testing.expect(std.mem.indexOf(u8, tool_use.input, "kitchen mess organization") != null);
         },
@@ -1152,10 +1153,10 @@ test "L2 KG governance: KgContext emits evidence, freshness, and supersession si
     try kg.addEdge(root_id, "verified_by", evidence_id);
     try kg.addEdge(old_id, "deprecated_by", root_id);
 
-    const ctx = @import("cc").tool_context.ToolContext{ .allocator = a, .kg = &kg };
+    const ctx = @import("test_core").tool_context.ToolContext{ .allocator = a, .kg = &kg };
     const args = try std.fmt.allocPrint(a, "{{\"node_id\":{d},\"limit\":5,\"text_offset\":0,\"text_limit\":16}}", .{root_id});
     defer a.free(args);
-    const out = try @import("cc").kg_tools.executeContext(&ctx, args);
+    const out = try @import("test_core").kg_tools.executeContext(&ctx, args);
     defer a.free(out);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, a, out, .{});
@@ -1182,7 +1183,7 @@ test "L2 KG governance: KgContext emits evidence, freshness, and supersession si
 
     const old_args = try std.fmt.allocPrint(a, "{{\"node_id\":{d},\"limit\":20}}", .{old_id});
     defer a.free(old_args);
-    const old_out = try @import("cc").kg_tools.executeContext(&ctx, old_args);
+    const old_out = try @import("test_core").kg_tools.executeContext(&ctx, old_args);
     defer a.free(old_out);
     var old_parsed = try std.json.parseFromSlice(std.json.Value, a, old_out, .{});
     defer old_parsed.deinit();
@@ -1194,18 +1195,18 @@ test "L2 KG governance: KgContext emits evidence, freshness, and supersession si
 
     var detail: ?[]const u8 = null;
     defer if (detail) |d| a.free(d);
-    const bad_ctx = @import("cc").tool_context.ToolContext{ .allocator = a, .kg = &kg, .error_detail = &detail };
-    try std.testing.expectError(error.InvalidLimit, @import("cc").kg_tools.executeContext(&bad_ctx, "{\"node_id\":1,\"limit\":21}"));
+    const bad_ctx = @import("test_core").tool_context.ToolContext{ .allocator = a, .kg = &kg, .error_detail = &detail };
+    try std.testing.expectError(error.InvalidLimit, @import("test_core").kg_tools.executeContext(&bad_ctx, "{\"node_id\":1,\"limit\":21}"));
     try std.testing.expect(detail != null);
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "1..20") != null);
     a.free(detail.?);
     detail = null;
-    try std.testing.expectError(error.InvalidLimit, @import("cc").kg_tools.executeContext(&bad_ctx, "{\"node_id\":1,\"limit\":0}"));
+    try std.testing.expectError(error.InvalidLimit, @import("test_core").kg_tools.executeContext(&bad_ctx, "{\"node_id\":1,\"limit\":0}"));
     try std.testing.expect(detail != null);
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "1..20") != null);
     a.free(detail.?);
     detail = null;
-    try std.testing.expectError(error.InvalidLimit, @import("cc").kg_tools.executeContext(&bad_ctx, "{\"node_id\":1,\"text_limit\":1}"));
+    try std.testing.expectError(error.InvalidLimit, @import("test_core").kg_tools.executeContext(&bad_ctx, "{\"node_id\":1,\"text_limit\":1}"));
     try std.testing.expect(detail != null);
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "4..12000") != null);
 }
@@ -1226,7 +1227,7 @@ test "L2 KG: 版本门 — degraded 明示且不 spawn" {
     try std.testing.expect(!kg.ready);
     try std.testing.expect(kg.degradedMessage().len > 0);
     // degraded 后调用直接返回 Degraded(不 spawn)。
-    try std.testing.expectError(cc.kg_client.KgError.Degraded, kg.recall("x", 5, false));
+    try std.testing.expectError(core.kg_client.KgError.Degraded, kg.recall("x", 5, false));
 }
 
 test "L2 KG: schema v2 明确 degraded 并给 copy-on-write task-status-v1 迁移指令" {
@@ -1396,7 +1397,7 @@ test "L2 KG: plan 落图 → frontier → 闭合解锁(DAG 驱动全链)" {
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const plan_commit = @import("cc").kg_plan_commit;
+    const plan_commit = @import("test_core").kg_plan_commit;
     const plan =
         \\重构解析器
         \\1. 读现有代码
@@ -1431,7 +1432,7 @@ test "L2 KG: plan 落图 → frontier → 闭合解锁(DAG 驱动全链)" {
     // 长程控制面不允许闭合证据覆盖任务身份:原步骤文本仍在同一 id，证据通过
     // verified_by 独立挂接；task-packet/get/neighbors 因此能同时恢复“做什么”、
     // “完成状态”和“凭什么完成”。
-    try std.testing.expectEqual(cc.kg_client.TaskStatus.completed, try kg.taskStatus(step1_id));
+    try std.testing.expectEqual(core.kg_client.TaskStatus.completed, try kg.taskStatus(step1_id));
     const packet = try kg.taskPacket(step1_id, 20);
     defer kg.allocator.free(packet);
     try std.testing.expect(std.mem.startsWith(u8, packet, "task_packet\t"));
@@ -1479,7 +1480,7 @@ test "L2 KG: plan 落图 → frontier → 闭合解锁(DAG 驱动全链)" {
         defer fresh.deinit();
         fresh.ensureReady();
         try std.testing.expect(fresh.ready);
-        try std.testing.expectEqual(cc.kg_client.TaskStatus.completed, try fresh.taskStatus(step1_id));
+        try std.testing.expectEqual(core.kg_client.TaskStatus.completed, try fresh.taskStatus(step1_id));
         const fresh_packet = try fresh.taskPacket(step1_id, 20);
         defer fresh.allocator.free(fresh_packet);
         try std.testing.expect(std.mem.indexOf(u8, fresh_packet, "读现有代码") != null);
@@ -1520,7 +1521,7 @@ test "L2 KG: 无结构计划 → 全文单 root task(不阻塞,设计降级)" {
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const plan_commit = @import("cc").kg_plan_commit;
+    const plan_commit = @import("test_core").kg_plan_commit;
     const r = try plan_commit.commit(a, &kg, "就改个 typo,没有步骤结构");
     try std.testing.expect(!r.structured); // 无结构
     try std.testing.expect(r.root_id > 0); // 但仍落图(全文单 root task)
@@ -1545,17 +1546,17 @@ test "L2 KG: DAG 驱动闭环经工具 — TaskList 呈现 frontier + TaskUpdate
     if (!kg.ready) return error.SkipZigTest;
 
     // 落图 3 步线性计划 + 写 kg_root 指针。
-    const plan_commit = @import("cc").kg_plan_commit;
-    const inject = @import("cc").kg_inject;
+    const plan_commit = @import("test_core").kg_plan_commit;
+    const inject = @import("test_core").kg_inject;
     const r = try plan_commit.commit(a, &kg, "计划\n1. A\n2. B\n3. C");
     try inject.writeIdPointer(a, proj_dir, "kg_root", r.root_id);
 
     // 构造 ToolContext(kg + kg_projects_dir + tasks)。
-    const task_tools = @import("cc").task_tools;
-    const TaskStore = @import("cc").core_task_store.TaskStore;
+    const task_tools = @import("test_core").task_tools;
+    const TaskStore = @import("test_core").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    const ctx = @import("cc").tool_context.ToolContext{
+    const ctx = @import("test_core").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -1624,12 +1625,12 @@ test "L2 KG: failed 是显式终态 — frontier/TaskList 保留失败上下文�
     const root = try kg.createTask("失败传播计划", "plan_root");
     const child = try kg.createChildTask(root, "不可恢复的步骤", "plan_step");
     const cancelled = try kg.createChildTask(root, "主动取消的步骤", "plan_step");
-    try cc.kg_inject.writeIdPointer(a, proj_dir, "kg_root", root);
+    try core.kg_inject.writeIdPointer(a, proj_dir, "kg_root", root);
 
-    const TaskStore = cc.core_task_store.TaskStore;
+    const TaskStore = core.core_task_store.TaskStore;
     var tasks = TaskStore.init(a);
     defer tasks.deinit();
-    const ctx = cc.tool_context.ToolContext{
+    const ctx = core.tool_context.ToolContext{
         .allocator = a,
         .tasks = &tasks,
         .kg = &kg,
@@ -1637,7 +1638,7 @@ test "L2 KG: failed 是显式终态 — frontier/TaskList 保留失败上下文�
     };
     const fail_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"status\":\"failed\",\"conclusion\":\"验证发现产物不可用\"}}", .{child});
     defer a.free(fail_args);
-    const fail_response = try cc.task_tools.executeUpdate(&ctx, fail_args);
+    const fail_response = try core.task_tools.executeUpdate(&ctx, fail_args);
     defer a.free(fail_response);
     try std.testing.expect(std.mem.indexOf(u8, fail_response, "\"kg_status\":\"failed\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, fail_response, "\"preserved\":true") != null);
@@ -1645,15 +1646,15 @@ test "L2 KG: failed 是显式终态 — frontier/TaskList 保留失败上下文�
     // 旧 deleted 调用在 KG 路由上只作 failed 兼容别名，不能物理删除稳定 id。
     const deleted_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"status\":\"deleted\",\"conclusion\":\"用户取消\"}}", .{cancelled});
     defer a.free(deleted_args);
-    const deleted_response = try cc.task_tools.executeUpdate(&ctx, deleted_args);
+    const deleted_response = try core.task_tools.executeUpdate(&ctx, deleted_args);
     defer a.free(deleted_response);
     try std.testing.expect(std.mem.indexOf(u8, deleted_response, "\"kg_status\":\"failed\"") != null);
-    try std.testing.expectEqual(cc.kg_client.TaskStatus.failed, try kg.taskStatus(cancelled));
+    try std.testing.expectEqual(core.kg_client.TaskStatus.failed, try kg.taskStatus(cancelled));
     const cancelled_packet = try kg.taskPacket(cancelled, 20);
     defer kg.allocator.free(cancelled_packet);
     try std.testing.expect(std.mem.indexOf(u8, cancelled_packet, "主动取消的步骤") != null);
 
-    try std.testing.expectEqual(cc.kg_client.TaskStatus.failed, try kg.taskStatus(child));
+    try std.testing.expectEqual(core.kg_client.TaskStatus.failed, try kg.taskStatus(child));
     const packet = try kg.taskPacket(child, 20);
     defer kg.allocator.free(packet);
     try std.testing.expect(std.mem.indexOf(u8, packet, "status=failed") != null);
@@ -1674,10 +1675,10 @@ test "L2 KG: failed 是显式终态 — frontier/TaskList 保留失败上下文�
     try std.testing.expect(found_failed);
 
     // failed child 不算 completed：父 branch 仍不可 claim，且错误必须归 data 而非瞬时重试。
-    try std.testing.expectError(cc.kg_client.KgError.Data, kg.claimTask(root, "agent-failed-test"));
+    try std.testing.expectError(core.kg_client.KgError.Data, kg.claimTask(root, "agent-failed-test"));
     try std.testing.expect(std.mem.indexOf(u8, kg.detail(), "TaskHasOpenChildren") != null);
 
-    const list = try cc.task_tools.executeList(&ctx, "{}");
+    const list = try core.task_tools.executeList(&ctx, "{}");
     defer a.free(list);
     try std.testing.expect(std.mem.indexOf(u8, list, "\"subject\":\"不可恢复的步骤\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, list, "\"status\":\"blocked\"") != null);
@@ -1706,12 +1707,12 @@ test "L2 KG: claim returns bounded packet and fresh process resumes with one lea
 
     const root = try first.createTask("跨进程目标", "plan_root");
     const child = try first.createChildTask(root, "实现 packet 恢复\n必须读取父目标、依赖和证据", "plan_step");
-    try cc.kg_inject.writeIdPointer(a, proj_dir, "kg_root", root);
+    try core.kg_inject.writeIdPointer(a, proj_dir, "kg_root", root);
 
-    var first_tasks = cc.core_task_store.TaskStore.init(a);
+    var first_tasks = core.core_task_store.TaskStore.init(a);
     defer first_tasks.deinit();
     const holder = "worker@packet-team";
-    const first_ctx = cc.tool_context.ToolContext{
+    const first_ctx = core.tool_context.ToolContext{
         .allocator = a,
         .tasks = &first_tasks,
         .kg = &first,
@@ -1720,7 +1721,7 @@ test "L2 KG: claim returns bounded packet and fresh process resumes with one lea
     };
     const claim_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"status\":\"in_progress\"}}", .{child});
     defer a.free(claim_args);
-    const claimed = try cc.task_tools.executeUpdate(&first_ctx, claim_args);
+    const claimed = try core.task_tools.executeUpdate(&first_ctx, claim_args);
     defer a.free(claimed);
     var claimed_json = try std.json.parseFromSlice(std.json.Value, a, claimed, .{});
     defer claimed_json.deinit();
@@ -1735,10 +1736,10 @@ test "L2 KG: claim returns bounded packet and fresh process resumes with one lea
     // claim 已把 kg-* 任务镜像进本地 TaskStore；TaskGet 仍必须回图真源，不能被镜像旁路。
     const same_get_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\"}}", .{child});
     defer a.free(same_get_args);
-    const same_fetched = try cc.task_tools.executeGet(&first_ctx, same_get_args);
+    const same_fetched = try core.task_tools.executeGet(&first_ctx, same_get_args);
     defer a.free(same_fetched);
     try std.testing.expect(std.mem.indexOf(u8, same_fetched, "\"task_packet\":{") != null);
-    const live_list = try cc.task_tools.executeList(&first_ctx, "{}");
+    const live_list = try core.task_tools.executeList(&first_ctx, "{}");
     defer a.free(live_list);
     try std.testing.expect(std.mem.indexOf(u8, live_list, "\"kg_status\":\"claimed\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, live_list, holder) != null);
@@ -1750,9 +1751,9 @@ test "L2 KG: claim returns bounded packet and fresh process resumes with one lea
     defer fresh.deinit();
     fresh.ensureReady();
     try std.testing.expect(fresh.ready);
-    var fresh_tasks = cc.core_task_store.TaskStore.init(a);
+    var fresh_tasks = core.core_task_store.TaskStore.init(a);
     defer fresh_tasks.deinit();
-    const fresh_ctx = cc.tool_context.ToolContext{
+    const fresh_ctx = core.tool_context.ToolContext{
         .allocator = a,
         .tasks = &fresh_tasks,
         .kg = &fresh,
@@ -1761,7 +1762,7 @@ test "L2 KG: claim returns bounded packet and fresh process resumes with one lea
     };
     const get_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\"}}", .{child});
     defer a.free(get_args);
-    const fetched = try cc.task_tools.executeGet(&fresh_ctx, get_args);
+    const fetched = try core.task_tools.executeGet(&fresh_ctx, get_args);
     defer a.free(fetched);
     var fetched_json = try std.json.parseFromSlice(std.json.Value, a, fetched, .{});
     defer fetched_json.deinit();
@@ -1773,15 +1774,15 @@ test "L2 KG: claim returns bounded packet and fresh process resumes with one lea
     }
     try std.testing.expect(saw_parent);
 
-    const resumed_summary = cc.kg_inject.buildSummaryForAgent(a, &fresh, proj_dir, holder) orelse return error.TestUnexpectedResult;
+    const resumed_summary = core.kg_inject.buildSummaryForAgent(a, &fresh, proj_dir, holder) orelse return error.TestUnexpectedResult;
     defer a.free(resumed_summary);
     try std.testing.expect(std.mem.indexOf(u8, resumed_summary, "Active task recovery packet") != null);
     try std.testing.expect(std.mem.indexOf(u8, resumed_summary, "\"task_id\":") != null);
-    const other_summary = cc.kg_inject.buildSummaryForAgent(a, &fresh, proj_dir, "other-session") orelse return error.TestUnexpectedResult;
+    const other_summary = core.kg_inject.buildSummaryForAgent(a, &fresh, proj_dir, "other-session") orelse return error.TestUnexpectedResult;
     defer a.free(other_summary);
     try std.testing.expect(std.mem.indexOf(u8, other_summary, "Active task recovery packet") == null);
 
-    const wrong_ctx = cc.tool_context.ToolContext{
+    const wrong_ctx = core.tool_context.ToolContext{
         .allocator = a,
         .tasks = &fresh_tasks,
         .kg = &fresh,
@@ -1790,23 +1791,23 @@ test "L2 KG: claim returns bounded packet and fresh process resumes with one lea
     };
     const release_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"status\":\"pending\"}}", .{child});
     defer a.free(release_args);
-    try std.testing.expectError(error.KgReleaseFailed, cc.task_tools.executeUpdate(&wrong_ctx, release_args));
-    try std.testing.expectEqual(cc.kg_client.TaskStatus.claimed, try fresh.taskStatus(child));
+    try std.testing.expectError(error.KgReleaseFailed, core.task_tools.executeUpdate(&wrong_ctx, release_args));
+    try std.testing.expectEqual(core.kg_client.TaskStatus.claimed, try fresh.taskStatus(child));
 
     const wrong_close_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"status\":\"completed\",\"conclusion\":\"wrong holder evidence must not commit\",\"acts_on\":[\"UNAUTHORIZED_PROJECTION_SENTINEL\"]}}", .{child});
     defer a.free(wrong_close_args);
-    try std.testing.expectError(error.KgCloseFailed, cc.task_tools.executeUpdate(&wrong_ctx, wrong_close_args));
-    try std.testing.expectEqual(cc.kg_client.TaskStatus.claimed, try fresh.taskStatus(child));
+    try std.testing.expectError(error.KgCloseFailed, core.task_tools.executeUpdate(&wrong_ctx, wrong_close_args));
+    try std.testing.expectEqual(core.kg_client.TaskStatus.claimed, try fresh.taskStatus(child));
     const wrong_neighbors = try fresh.neighborsText(child, 20);
     defer fresh.allocator.free(wrong_neighbors);
     try std.testing.expect(std.mem.indexOf(u8, wrong_neighbors, "UNAUTHORIZED_PROJECTION_SENTINEL") == null);
 
     const close_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"status\":\"completed\",\"conclusion\":\"fresh process verified packet recovery\"}}", .{child});
     defer a.free(close_args);
-    const closed = try cc.task_tools.executeUpdate(&fresh_ctx, close_args);
+    const closed = try core.task_tools.executeUpdate(&fresh_ctx, close_args);
     defer a.free(closed);
     try std.testing.expect(std.mem.indexOf(u8, closed, "\"closed\":true") != null);
-    try std.testing.expectEqual(cc.kg_client.TaskStatus.completed, try fresh.taskStatus(child));
+    try std.testing.expectEqual(core.kg_client.TaskStatus.completed, try fresh.taskStatus(child));
     const terminal_packet = try fresh.taskPacket(child, 20);
     defer fresh.allocator.free(terminal_packet);
     try std.testing.expect(std.mem.indexOf(u8, terminal_packet, "fresh process verified packet recovery") != null);
@@ -1849,12 +1850,12 @@ test "L2 KG: claim packet 失败会释放刚取得的租约" {
     a.free(kg.bin_path.?);
     kg.bin_path = try a.dupe(u8, wrapper);
 
-    var tasks = cc.core_task_store.TaskStore.init(a);
+    var tasks = core.core_task_store.TaskStore.init(a);
     defer tasks.deinit();
     var detail: ?[]const u8 = null;
     defer if (detail) |d| a.free(d);
     const holder = "packet-fail-worker";
-    const ctx = cc.tool_context.ToolContext{
+    const ctx = core.tool_context.ToolContext{
         .allocator = a,
         .tasks = &tasks,
         .kg = &kg,
@@ -1864,10 +1865,10 @@ test "L2 KG: claim packet 失败会释放刚取得的租约" {
     };
     const claim_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"status\":\"in_progress\"}}", .{child});
     defer a.free(claim_args);
-    try std.testing.expectError(error.KgTaskPacketUnavailable, cc.task_tools.executeUpdate(&ctx, claim_args));
+    try std.testing.expectError(error.KgTaskPacketUnavailable, core.task_tools.executeUpdate(&ctx, claim_args));
     a.free(kg.bin_path.?);
     kg.bin_path = try a.dupe(u8, bin);
-    try std.testing.expectEqual(cc.kg_client.TaskStatus.open, try kg.taskStatus(child));
+    try std.testing.expectEqual(core.kg_client.TaskStatus.open, try kg.taskStatus(child));
     try std.testing.expect(detail != null and std.mem.indexOf(u8, detail.?, "已自动释放") != null);
 }
 
@@ -1892,18 +1893,18 @@ test "L2 KG: legacy kg_inbox lease survives fresh-process startup recovery" {
 
     const inbox = try first.createTask("legacy inbox", "todo_root");
     const child = try first.createChildTask(inbox, "恢复旧待办租约", "todo");
-    try cc.kg_inject.writeIdPointer(a, proj_dir, "kg_inbox", inbox);
+    try core.kg_inject.writeIdPointer(a, proj_dir, "kg_inbox", inbox);
     const holder = "legacy-worker@resume";
     try first.claimTask(child, holder);
 
     // 新 client 模拟重启；无 kg_task_anchor，仍须从 legacy inbox 找回租约
     // packet。同时模拟历史上 kg_root/kg_inbox 重叠的店，输出必须按稳定 task id 去重。
-    try cc.kg_inject.writeIdPointer(a, proj_dir, "kg_root", inbox);
+    try core.kg_inject.writeIdPointer(a, proj_dir, "kg_root", inbox);
     var fresh = try makeClient(a, bin, store, "proj-legacy-inbox-resume");
     defer fresh.deinit();
     fresh.ensureReady();
     try std.testing.expect(fresh.ready);
-    const summary = cc.kg_inject.buildSummaryForAgent(a, &fresh, proj_dir, holder) orelse return error.TestUnexpectedResult;
+    const summary = core.kg_inject.buildSummaryForAgent(a, &fresh, proj_dir, holder) orelse return error.TestUnexpectedResult;
     defer a.free(summary);
     try std.testing.expect(std.mem.indexOf(u8, summary, "Active task recovery packet") != null);
     var task_id_buf: [48]u8 = undefined;
@@ -1914,16 +1915,16 @@ test "L2 KG: legacy kg_inbox lease survives fresh-process startup recovery" {
     const claimed_pos = std.mem.indexOf(u8, summary, claimed_needle) orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOfPos(u8, summary, claimed_pos + claimed_needle.len, claimed_needle) == null);
 
-    var tasks = cc.core_task_store.TaskStore.init(a);
+    var tasks = core.core_task_store.TaskStore.init(a);
     defer tasks.deinit();
-    const ctx = cc.tool_context.ToolContext{
+    const ctx = core.tool_context.ToolContext{
         .allocator = a,
         .tasks = &tasks,
         .kg = &fresh,
         .kg_projects_dir = proj_dir,
         .kg_agent_ident = holder,
     };
-    const list = try cc.task_tools.executeList(&ctx, "{}");
+    const list = try core.task_tools.executeList(&ctx, "{}");
     defer a.free(list);
     var id_buf: [64]u8 = undefined;
     const id_needle = try std.fmt.bufPrint(&id_buf, "\"id\":\"kg-{d}\"", .{child});
@@ -1950,14 +1951,14 @@ test "L2 KG: 启动重建镜像记下真实租约持有者,别人的认领不算
     if (!kg.ready) return error.SkipZigTest;
 
     const inbox = try kg.createTask("inbox", "todo_root");
-    try cc.kg_inject.writeIdPointer(a, proj_dir, "kg_inbox", inbox);
+    try core.kg_inject.writeIdPointer(a, proj_dir, "kg_inbox", inbox);
     const mine = try kg.createChildTask(inbox, "本 agent 的任务", "todo");
     const theirs = try kg.createChildTask(inbox, "队友的任务", "todo");
     const open = try kg.createChildTask(inbox, "没人认领", "todo");
     try kg.claimTask(mine, "worker@team");
     try kg.claimTask(theirs, "lead-session");
 
-    var tasks = cc.core_task_store.TaskStore.init(a);
+    var tasks = core.core_task_store.TaskStore.init(a);
     defer tasks.deinit();
     cc.app_module.App.mirrorInboxFrontier(a, &kg, proj_dir, &tasks);
 
@@ -1974,7 +1975,7 @@ test "L2 KG: 启动重建镜像记下真实租约持有者,别人的认领不算
     // 以 teammate 身份运行:只有自己的租约算进行中任务(锚/关闭提示/溯源)。
     try tasks.setClaimer("worker@team");
     const own = try tasks.snapshotOwnInProgress(a);
-    defer cc.core_task_store.TaskStore.freeTaskViews(a, own);
+    defer core.core_task_store.TaskStore.freeTaskViews(a, own);
     try std.testing.expectEqual(@as(usize, 1), own.len);
     try std.testing.expectEqualStrings(mine_id, own[0].id);
     try std.testing.expectEqual(@as(?u64, mine), tasks.latestInProgressKgTaskId());
@@ -2002,25 +2003,25 @@ test "L2 KG: stale task anchor falls back to legacy root in the same startup" {
     const legacy_root = try kg.createTask("legacy root", "plan_root");
     const child = try kg.createChildTask(legacy_root, "same-startup fallback child", "plan_step");
     _ = child;
-    try cc.kg_inject.writeIdPointer(a, proj_dir, "kg_root", legacy_root);
-    try cc.kg_inject.writeIdPointer(a, proj_dir, "kg_task_anchor", 999_999_999);
+    try core.kg_inject.writeIdPointer(a, proj_dir, "kg_root", legacy_root);
+    try core.kg_inject.writeIdPointer(a, proj_dir, "kg_task_anchor", 999_999_999);
 
-    const summary = cc.kg_inject.buildSummaryForAgent(a, &kg, proj_dir, "worker") orelse return error.TestUnexpectedResult;
+    const summary = core.kg_inject.buildSummaryForAgent(a, &kg, proj_dir, "worker") orelse return error.TestUnexpectedResult;
     defer a.free(summary);
     try std.testing.expect(std.mem.indexOf(u8, summary, "same-startup fallback child") != null);
-    try std.testing.expect(cc.kg_inject.readIdPointer(a, proj_dir, "kg_task_anchor") == null);
+    try std.testing.expect(core.kg_inject.readIdPointer(a, proj_dir, "kg_task_anchor") == null);
 
     // Recreate the stale pointer to exercise TaskList's independent live path.
-    try cc.kg_inject.writeIdPointer(a, proj_dir, "kg_task_anchor", 999_999_999);
-    var tasks = cc.core_task_store.TaskStore.init(a);
+    try core.kg_inject.writeIdPointer(a, proj_dir, "kg_task_anchor", 999_999_999);
+    var tasks = core.core_task_store.TaskStore.init(a);
     defer tasks.deinit();
-    const ctx = cc.tool_context.ToolContext{
+    const ctx = core.tool_context.ToolContext{
         .allocator = a,
         .tasks = &tasks,
         .kg = &kg,
         .kg_projects_dir = proj_dir,
     };
-    const list = try cc.task_tools.executeList(&ctx, "{}");
+    const list = try core.task_tools.executeList(&ctx, "{}");
     defer a.free(list);
     try std.testing.expect(std.mem.indexOf(u8, list, "same-startup fallback child") != null);
 }
@@ -2044,8 +2045,8 @@ test "L2 KG: 深树全链 — 嵌套子任务/branch 聚合/path/claim 租约/�
     if (!kg.ready) return error.SkipZigTest;
 
     // 计划:步骤一/步骤二串行;运行中给步骤一拆两个**并行**子任务(挂步骤一下,不拍平)。
-    const plan_commit = @import("cc").kg_plan_commit;
-    const inject = @import("cc").kg_inject;
+    const plan_commit = @import("test_core").kg_plan_commit;
+    const inject = @import("test_core").kg_inject;
     const r = try plan_commit.commit(a, &kg, "深树计划\n1. 步骤一\n2. 步骤二");
     try inject.writeIdPointer(a, proj_dir, "kg_root", r.root_id);
 
@@ -2085,11 +2086,11 @@ test "L2 KG: 深树全链 — 嵌套子任务/branch 聚合/path/claim 租约/�
     }
 
     // TaskList:两个 ready 无主叶子 → 并行 fan-out 提示;branch 不上看板;path 字段在。
-    const task_tools = @import("cc").task_tools;
-    const TaskStore = @import("cc").core_task_store.TaskStore;
+    const task_tools = @import("test_core").task_tools;
+    const TaskStore = @import("test_core").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    const ctx = @import("cc").tool_context.ToolContext{
+    const ctx = @import("test_core").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -2110,7 +2111,7 @@ test "L2 KG: 深树全链 — 嵌套子任务/branch 聚合/path/claim 租约/�
         const resp = try task_tools.executeUpdate(&ctx, claim_args);
         defer a.free(resp);
         try std.testing.expect(std.mem.indexOf(u8, resp, "\"claimed\":true") != null);
-        try std.testing.expectEqual(cc.kg_client.TaskStatus.claimed, try kg.taskStatus(sub_a));
+        try std.testing.expectEqual(core.kg_client.TaskStatus.claimed, try kg.taskStatus(sub_a));
 
         try std.testing.expectError(error.Data, kg.claimTask(sub_a, "other-session"));
 
@@ -2171,8 +2172,8 @@ test "L2 KG: 12b 锚单入口 — TaskList 经 task 锚看全多计划,镜像 to
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const plan_commit = @import("cc").kg_plan_commit;
-    const inject = @import("cc").kg_inject;
+    const plan_commit = @import("test_core").kg_plan_commit;
+    const inject = @import("test_core").kg_inject;
     // 两个计划树(锚下多计划一次看全——旧 kg_root 单指针做不到)。
     const r1 = try plan_commit.commit(a, &kg, "计划甲\n1. 甲一\n2. 甲二");
     const r2 = try plan_commit.commit(a, &kg, "计划乙\n1. 乙一\n2. 乙二");
@@ -2181,11 +2182,11 @@ test "L2 KG: 12b 锚单入口 — TaskList 经 task 锚看全多计划,镜像 to
     const aid = try kg.ensureTaskAnchorId();
     try inject.writeIdPointer(a, proj_dir, "kg_task_anchor", aid);
 
-    const task_tools = @import("cc").task_tools;
-    const TaskStore = @import("cc").core_task_store.TaskStore;
+    const task_tools = @import("test_core").task_tools;
+    const TaskStore = @import("test_core").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    var ctx = @import("cc").tool_context.ToolContext{
+    var ctx = @import("test_core").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -2226,11 +2227,11 @@ test "L2 KG: TaskList live frontier 瞬时失败时回退本地 kg 镜像" {
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const task_tools = @import("cc").task_tools;
-    const TaskStore = @import("cc").core_task_store.TaskStore;
+    const task_tools = @import("test_core").task_tools;
+    const TaskStore = @import("test_core").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    const ctx = @import("cc").tool_context.ToolContext{
+    const ctx = @import("test_core").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -2270,7 +2271,7 @@ test "L2 KG: derived_from 溯源 — 认领计划步骤后 KgRemember 的记忆�
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const plan_commit = @import("cc").kg_plan_commit;
+    const plan_commit = @import("test_core").kg_plan_commit;
     const r = try plan_commit.commit(a, &kg, "溯源计划\n1. 调查根因\n2. 写修复");
     const rows = try kg.frontier(r.root_id, 10);
     var step_id: u64 = 0;
@@ -2281,12 +2282,12 @@ test "L2 KG: derived_from 溯源 — 认领计划步骤后 KgRemember 的记忆�
     a.free(rows);
     try std.testing.expect(step_id != 0);
 
-    const task_tools = @import("cc").task_tools;
-    const kg_tools_mod = @import("cc").kg_tools;
-    const TaskStore = @import("cc").core_task_store.TaskStore;
+    const task_tools = @import("test_core").task_tools;
+    const kg_tools_mod = @import("test_core").kg_tools;
+    const TaskStore = @import("test_core").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    var ctx = @import("cc").tool_context.ToolContext{
+    var ctx = @import("test_core").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -2342,12 +2343,12 @@ test "L2 KG: 多个进行中任务 — derived_from 挂最近认领的,各关闭
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const task_tools = @import("cc").task_tools;
-    const kg_tools_mod = @import("cc").kg_tools;
-    const TaskStore = @import("cc").core_task_store.TaskStore;
+    const task_tools = @import("test_core").task_tools;
+    const kg_tools_mod = @import("test_core").kg_tools;
+    const TaskStore = @import("test_core").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    const ctx = @import("cc").tool_context.ToolContext{
+    const ctx = @import("test_core").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -2463,11 +2464,11 @@ test "L2 KG: TaskCreate write-through — ad-hoc todo 落图 inbox,TaskList 呈�
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const task_tools = @import("cc").task_tools;
-    const TaskStore = @import("cc").core_task_store.TaskStore;
+    const task_tools = @import("test_core").task_tools;
+    const TaskStore = @import("test_core").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    const ctx = @import("cc").tool_context.ToolContext{
+    const ctx = @import("test_core").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -2532,7 +2533,7 @@ test "L2 KG: plan 落图同时建 markdown 文档,render 回人类可读(P3 D3)"
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const plan_commit = @import("cc").kg_plan_commit;
+    const plan_commit = @import("test_core").kg_plan_commit;
     const plan =
         \\重构解析器
         \\1. 步骤一:读代码
@@ -2602,10 +2603,10 @@ test "L2 KG: B/C 合并 — Write memdir markdown 自动入图,召回命中 sect
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const write_tool = @import("cc").write_tool;
-    var rs = @import("cc").core_read_state.ReadState.init(a);
+    const write_tool = @import("test_core").write_tool;
+    var rs = @import("test_core").core_read_state.ReadState.init(a);
     defer rs.deinit();
-    const ctx = @import("cc").tool_context.ToolContext{
+    const ctx = @import("test_core").tool_context.ToolContext{
         .allocator = a,
         .kg = &kg,
         .kg_projects_dir = proj_dir,
@@ -2787,16 +2788,16 @@ test "L2 KG: 目标导向投影 — 任务闭合经工具写 acts_on/uses/produc
     kg.ensureReady();
     if (!kg.ready) return error.SkipZigTest;
 
-    const plan_commit = @import("cc").kg_plan_commit;
-    const inject = @import("cc").kg_inject;
+    const plan_commit = @import("test_core").kg_plan_commit;
+    const inject = @import("test_core").kg_inject;
     const r = try plan_commit.commit(a, &kg, "计划\n1. A\n2. B");
     try inject.writeIdPointer(a, proj_dir, "kg_root", r.root_id);
 
-    const task_tools = @import("cc").task_tools;
-    const TaskStore = @import("cc").core_task_store.TaskStore;
+    const task_tools = @import("test_core").task_tools;
+    const TaskStore = @import("test_core").core_task_store.TaskStore;
     var tstore = TaskStore.init(a);
     defer tstore.deinit();
-    const ctx = @import("cc").tool_context.ToolContext{
+    const ctx = @import("test_core").tool_context.ToolContext{
         .allocator = a,
         .tasks = &tstore,
         .kg = &kg,
@@ -2903,22 +2904,22 @@ test "L2 KG ontology feedback: successful host execution projects without model 
     try overwriteFile(a, first_path, "const value = 1;\n");
     try overwriteFile(a, second_path, "const sibling = 2;\n");
 
-    var tasks = cc.core_task_store.TaskStore.init(a);
+    var tasks = core.core_task_store.TaskStore.init(a);
     defer tasks.deinit();
-    const ctx = cc.tool_context.ToolContext{
+    const ctx = core.tool_context.ToolContext{
         .allocator = a,
         .tasks = &tasks,
         .kg = &kg,
         .project_dir = project_dir,
         .cwd_abs = project_dir,
     };
-    const rid = cc.util_log.RequestId{ .bytes = [_]u8{'k'} ** 12 };
+    const rid = core.util_log.RequestId{ .bytes = [_]u8{'k'} ** 12 };
 
     // Claim is the provenance anchor. The host sensor refuses to guess if the
     // TaskStore has zero or multiple in-progress kg-* mirrors.
     const first_claim_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"status\":\"in_progress\"}}", .{first});
     defer a.free(first_claim_args);
-    const first_claim = try cc.task_tools.executeUpdate(&ctx, first_claim_args);
+    const first_claim = try core.task_tools.executeUpdate(&ctx, first_claim_args);
     defer a.free(first_claim);
 
     const read_first = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}\"}}", .{first_path});
@@ -2929,12 +2930,12 @@ test "L2 KG ontology feedback: successful host execution projects without model 
         .{first_path},
     );
     defer a.free(edit_first);
-    var first_slots = [_]cc.tool_exec.Slot{
+    var first_slots = [_]core.tool_exec.Slot{
         .{ .decision = .run, .name = "Read", .id = "read-first", .input = read_first },
         .{ .decision = .run, .name = "Edit", .id = "edit-first", .input = edit_first },
     };
     defer for (&first_slots) |*slot| slot.deinit(a);
-    try cc.tool_exec.executeSlots(&first_slots, &ctx, a, rid);
+    try core.tool_exec.executeSlots(&first_slots, &ctx, a, rid);
     try std.testing.expect(!first_slots[0].is_error);
     try std.testing.expect(!first_slots[1].is_error);
 
@@ -2942,7 +2943,7 @@ test "L2 KG ontology feedback: successful host execution projects without model 
     // the execution ledger, while raw Edit body never enters the graph.
     const first_close_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"status\":\"completed\",\"conclusion\":\"host execution verified\"}}", .{first});
     defer a.free(first_close_args);
-    const first_close = try cc.task_tools.executeUpdate(&ctx, first_close_args);
+    const first_close = try core.task_tools.executeUpdate(&ctx, first_close_args);
     defer a.free(first_close);
     try std.testing.expect(std.mem.indexOf(u8, first_close, "\"explicit\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, first_close, "\"observed\":2") != null);
@@ -2956,7 +2957,7 @@ test "L2 KG ontology feedback: successful host execution projects without model 
 
     const second_claim_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"status\":\"in_progress\"}}", .{second});
     defer a.free(second_claim_args);
-    const second_claim = try cc.task_tools.executeUpdate(&ctx, second_claim_args);
+    const second_claim = try core.task_tools.executeUpdate(&ctx, second_claim_args);
     defer a.free(second_claim);
 
     const denied_input = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/DENIED_SENTINEL.zig\",\"content\":\"must not execute\"}}", .{project_dir});
@@ -2965,13 +2966,13 @@ test "L2 KG ontology feedback: successful host execution projects without model 
     defer a.free(missing_input);
     const read_second = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}\"}}", .{second_path});
     defer a.free(read_second);
-    var second_slots = [_]cc.tool_exec.Slot{
+    var second_slots = [_]core.tool_exec.Slot{
         .{ .decision = .denied, .name = "Write", .id = "denied-write", .input = denied_input },
         .{ .decision = .run, .name = "Read", .id = "failed-read", .input = missing_input },
         .{ .decision = .run, .name = "Read", .id = "read-second", .input = read_second },
     };
     defer for (&second_slots) |*slot| slot.deinit(a);
-    try cc.tool_exec.executeSlots(&second_slots, &ctx, a, rid);
+    try core.tool_exec.executeSlots(&second_slots, &ctx, a, rid);
     try std.testing.expect(second_slots[1].is_error);
     try std.testing.expect(!second_slots[2].is_error);
 
@@ -2979,7 +2980,7 @@ test "L2 KG ontology feedback: successful host execution projects without model 
     // task one above still proves the zero-self-report path independently.
     const second_close_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"status\":\"completed\",\"conclusion\":\"isolation verified\",\"acts_on\":[\"second.zig\"]}}", .{second});
     defer a.free(second_close_args);
-    const second_close = try cc.task_tools.executeUpdate(&ctx, second_close_args);
+    const second_close = try core.task_tools.executeUpdate(&ctx, second_close_args);
     defer a.free(second_close);
     try std.testing.expect(std.mem.indexOf(u8, second_close, "\"observed\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, second_close, "\"explicit\":1") != null);
@@ -3017,9 +3018,9 @@ test "L2 KG experience feedback: claim exposes verified prior execution before w
     const unfinished = try kg.createChildTask(root, "parser checkpoint recovery unfinished decoy", "plan_step");
     const current = try kg.createChildTask(root, "diagnose parser checkpoint recovery regression", "plan_step");
 
-    var tasks = cc.core_task_store.TaskStore.init(a);
+    var tasks = core.core_task_store.TaskStore.init(a);
     defer tasks.deinit();
-    const ctx = cc.tool_context.ToolContext{
+    const ctx = core.tool_context.ToolContext{
         .allocator = a,
         .tasks = &tasks,
         .kg = &kg,
@@ -3031,7 +3032,7 @@ test "L2 KG experience feedback: claim exposes verified prior execution before w
     // claim -> completed + verified_by -> tentative execution association.
     const prior_claim_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"status\":\"in_progress\"}}", .{prior});
     defer a.free(prior_claim_args);
-    const prior_claim = try cc.task_tools.executeUpdate(&ctx, prior_claim_args);
+    const prior_claim = try core.task_tools.executeUpdate(&ctx, prior_claim_args);
     defer a.free(prior_claim);
     const prior_close_args = try std.fmt.allocPrint(
         a,
@@ -3039,7 +3040,7 @@ test "L2 KG experience feedback: claim exposes verified prior execution before w
         .{prior},
     );
     defer a.free(prior_close_args);
-    const prior_close = try cc.task_tools.executeUpdate(&ctx, prior_close_args);
+    const prior_close = try core.task_tools.executeUpdate(&ctx, prior_close_args);
     defer a.free(prior_close);
     const confirmed_playbook = try kg.ensureConcept("verified-parser-recovery-playbook");
     try kg.addRefEdge(prior, "produces", confirmed_playbook, true);
@@ -3067,8 +3068,8 @@ test "L2 KG experience feedback: claim exposes verified prior execution before w
 
     const current_claim_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"status\":\"in_progress\"}}", .{current});
     defer a.free(current_claim_args);
-    const rid = cc.util_log.RequestId{ .bytes = [_]u8{'x'} ** 12 };
-    const claim_result = try cc.tool_exec.executeOne(&ctx, "TaskUpdate", current_claim_args, "claim-current", a, rid);
+    const rid = core.util_log.RequestId{ .bytes = [_]u8{'x'} ** 12 };
+    const claim_result = try core.tool_exec.executeOne(&ctx, "TaskUpdate", current_claim_args, "claim-current", a, rid);
     switch (claim_result) {
         .done => |done| {
             defer if (done.content) |content| a.free(content);
@@ -3153,7 +3154,7 @@ test "L2 KG experience feedback: claim exposes verified prior execution before w
     // the unified result boundary on that recovery path too.
     const current_get_args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\"}}", .{current});
     defer a.free(current_get_args);
-    const get_result = try cc.tool_exec.executeOne(&ctx, "TaskGet", current_get_args, "recover-current", a, rid);
+    const get_result = try core.tool_exec.executeOne(&ctx, "TaskGet", current_get_args, "recover-current", a, rid);
     switch (get_result) {
         .done => |done| {
             defer if (done.content) |content| a.free(content);
@@ -3192,24 +3193,24 @@ test "L2 KG experience feedback: claim exposes verified prior execution before w
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var api_client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
+    var api_client = core.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
     defer api_client.deinit();
-    var conv = cc.conversation.Conversation.init(a);
+    var conv = core.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "Claim the persistent task, inspect prior evidence, then continue.");
-    var api_tasks = cc.core_task_store.TaskStore.init(a);
+    var api_tasks = core.core_task_store.TaskStore.init(a);
     defer api_tasks.deinit();
     const enabled = [_][]const u8{ "TaskUpdate", "KgRecall", "KgContext" };
     var defs_arena = std.heap.ArenaAllocator.init(a);
     defer defs_arena.deinit();
-    var prompt_context = cc.tools.PromptContext{ .enabled_tool_names = &enabled };
-    const defs = try cc.tools.toToolDefinitionsFull(defs_arena.allocator(), null, &prompt_context);
-    const system_prompt = try cc.system_prompt.buildFull(a, "claude-sonnet-4-20250514", null, null, &enabled, "", true, "/tmp");
+    var prompt_context = core.tools.PromptContext{ .enabled_tool_names = &enabled };
+    const defs = try core.tools.toToolDefinitionsFull(defs_arena.allocator(), null, &prompt_context);
+    const system_prompt = try core.system_prompt.buildFull(a, "claude-sonnet-4-20250514", null, null, &enabled, "", true, "/tmp");
     defer a.free(system_prompt);
-    const permission = cc.permission.createContext(.bypass_permissions, a);
-    var writer = cc.writer_backend.WriterBackend.initNull();
+    const permission = core.permission.createContext(.bypass_permissions, a);
+    var writer = core.writer_backend.WriterBackend.initNull();
     const backend = writer.backend();
-    const run_result = try cc.agent_loop.run(&conv, api_client.provider(), defs, &permission, .{
+    const run_result = try core.agent_loop.run(&conv, api_client.provider(), defs, &permission, .{
         .max_turns = 2,
         .system_prompt = system_prompt,
         .tasks = &api_tasks,
@@ -3217,7 +3218,7 @@ test "L2 KG experience feedback: claim exposes verified prior execution before w
         .project_dir = project_dir,
         .cwd_abs = project_dir,
     }, &backend, a);
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, run_result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, run_result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
     const first_request = srv.requestAt(0) orelse return error.NoRequestCaptured;
     const second_request = srv.requestAt(1) orelse return error.NoRequestCaptured;
@@ -3377,10 +3378,10 @@ test "L2 KG: general-purpose child gets read tools and an isolated KgClient" {
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
     defer client.deinit();
 
-    var agents = cc.agents_set.AgentSet.init(a);
+    var agents = core.agents_set.AgentSet.init(a);
     defer agents.deinit();
     try agents.loadFromStandardPaths("");
     const general = agents.find("general-purpose").?;
@@ -3388,15 +3389,15 @@ test "L2 KG: general-purpose child gets read tools and an isolated KgClient" {
     const enabled = [_][]const u8{ "KgRemember", "KgRecall", "KgContext" };
     var defs_arena = std.heap.ArenaAllocator.init(a);
     defer defs_arena.deinit();
-    var prompt_ctx = cc.tools.PromptContext{ .enabled_tool_names = &enabled };
-    const parent_defs = try cc.tools.toToolDefinitionsFull(defs_arena.allocator(), null, &prompt_ctx);
-    const filtered = try cc.agents_filter.filterToolDefs(a, parent_defs, general);
+    var prompt_ctx = core.tools.PromptContext{ .enabled_tool_names = &enabled };
+    const parent_defs = try core.tools.toToolDefinitionsFull(defs_arena.allocator(), null, &prompt_ctx);
+    const filtered = try core.agents_filter.filterToolDefs(a, parent_defs, general);
     defer a.free(filtered);
-    var child_policy = cc.tool_context.ToolSetExecutionPolicy{ .definitions = filtered };
+    var child_policy = core.tool_context.ToolSetExecutionPolicy{ .definitions = filtered };
 
-    const perm = cc.permission.createContext(.bypass_permissions, a);
-    var child_abort = cc.util_abort.AbortSignal.init();
-    var result = try cc.core_subagent.spawnAgent(
+    const perm = core.permission.createContext(.bypass_permissions, a);
+    var child_abort = core.util_abort.AbortSignal.init();
+    var result = try core.core_subagent.spawnAgent(
         a,
         client.provider(),
         &client,
@@ -3457,7 +3458,7 @@ test "L2 /kg plan fresh-process byte stability: writer process A then root-id-on
         _ = try writer_kg.createChildTask(root_id, "未开始的第三步", "plan_step");
         try writer_kg.closeTask(done_step, "第一步完成证据");
         try writer_kg.claimTask(claimed_step, "byte-stability-agent");
-        first = try cc.kg_plan_view.render(a, &writer_kg, root_id);
+        first = try core.kg_plan_view.render(a, &writer_kg, root_id);
     }
     defer a.free(first);
     try std.testing.expect(std.mem.indexOf(u8, first, "已完成的第一步") != null);
@@ -3471,10 +3472,10 @@ test "L2 /kg plan fresh-process byte stability: writer process A then root-id-on
         defer reader_kg.deinit();
         reader_kg.ensureReady();
         try std.testing.expect(reader_kg.ready);
-        const second = try cc.kg_plan_view.render(a, &reader_kg, root_id);
+        const second = try core.kg_plan_view.render(a, &reader_kg, root_id);
         defer a.free(second);
         try std.testing.expectEqualStrings(first, second);
-        const third = try cc.kg_plan_view.render(a, &reader_kg, root_id);
+        const third = try core.kg_plan_view.render(a, &reader_kg, root_id);
         defer a.free(third);
         try std.testing.expectEqualStrings(first, third);
     }

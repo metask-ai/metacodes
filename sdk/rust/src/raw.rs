@@ -897,8 +897,8 @@ pub struct metask_agentcore_runtime_config_v1 {
     pub mcp_catalog_limits: *const metask_agentcore_mcp_catalog_limits_v1,
     pub enable_teams: u64,
     pub preview: u64,
+    pub progress_updates: u64,
     pub settings: *const metask_agentcore_runtime_settings_v1,
-    pub reserved: [u64; 1usize],
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -928,10 +928,10 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_runtime_config_v1, enable_teams) - 64usize];
     ["Offset of field: metask_agentcore_runtime_config_v1::preview"]
         [::std::mem::offset_of!(metask_agentcore_runtime_config_v1, preview) - 72usize];
+    ["Offset of field: metask_agentcore_runtime_config_v1::progress_updates"]
+        [::std::mem::offset_of!(metask_agentcore_runtime_config_v1, progress_updates) - 80usize];
     ["Offset of field: metask_agentcore_runtime_config_v1::settings"]
-        [::std::mem::offset_of!(metask_agentcore_runtime_config_v1, settings) - 80usize];
-    ["Offset of field: metask_agentcore_runtime_config_v1::reserved"]
-        [::std::mem::offset_of!(metask_agentcore_runtime_config_v1, reserved) - 88usize];
+        [::std::mem::offset_of!(metask_agentcore_runtime_config_v1, settings) - 88usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

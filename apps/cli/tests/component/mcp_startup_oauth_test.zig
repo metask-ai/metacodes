@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const core = @import("test_core");
 const process = @import("platform").process;
 
 const MOCK = "tests/_harness/mock_mcp_auth_server.py";
@@ -117,7 +118,7 @@ const Browser = struct {
         self.* = .{};
     }
 
-    fn opener(self: *Browser) cc.mcp_oauth.OpenUrl {
+    fn opener(self: *Browser) core.mcp_oauth.OpenUrl {
         return .{ .ctx = self, .open = open };
     }
 };
@@ -159,12 +160,12 @@ test "MCP OAuth: configuration reaches the wire — startup connects an sse serv
 
     // Log in to both: the SSE server discovers through a GET probe of its
     // stream.
-    for ([_]struct { name: []const u8, url: []const u8, wire: cc.mcp_config.HttpWire }{
+    for ([_]struct { name: []const u8, url: []const u8, wire: core.mcp_config.HttpWire }{
         .{ .name = "linear", .url = sse_url, .wire = .legacy_sse },
         .{ .name = "authd", .url = http_url, .wire = .streamable },
     }) |server| {
         var browser: Browser = .{};
-        var result = cc.mcp_oauth.login(a, std.testing.io, state_root, .{
+        var result = core.mcp_oauth.login(a, std.testing.io, state_root, .{
             .name = server.name,
             .target = .{ .url = server.url, .wire = server.wire },
         }, .{ .open_browser = false, .open_url = browser.opener() }) catch |err| {
@@ -206,7 +207,7 @@ test "MCP OAuth: configuration reaches the wire — startup connects an sse serv
         }
     }
     for (startup.jobs) |*job| {
-        const wire: std.meta.Tag(cc.mcp_transport.Transport) = if (std.mem.eql(u8, job.server.name, "linear")) .sse else .http;
+        const wire: std.meta.Tag(core.mcp_transport.Transport) = if (std.mem.eql(u8, job.server.name, "linear")) .sse else .http;
         try std.testing.expectEqual(wire, std.meta.activeTag(job.result.connected.client.transport));
     }
     // The stream GET carried the stored token.
