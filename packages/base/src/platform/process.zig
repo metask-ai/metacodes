@@ -491,9 +491,7 @@ pub const PipeChild = struct {
             win.CloseHandle(self.proc);
         } else {
             _ = std.c.kill(-self.proc, std.c.SIG.TERM);
-            const req = std.c.timespec{ .sec = 0, .nsec = 200 * std.time.ns_per_ms };
-            var rem: std.c.timespec = undefined;
-            _ = std.c.nanosleep(&req, &rem);
+            psync.sleepMs(200);
             _ = std.c.kill(-self.proc, std.c.SIG.KILL);
             _ = waitpidRetry(self.proc);
         }
@@ -1020,11 +1018,7 @@ pub const KILL_GRACE_MS: u64 = 200;
 /// 打开的文件不会撞上共享冲突。之后须 reapBlocking 收尸。
 pub fn killJob(h: ProcHandle) void {
     terminate(h);
-    if (!is_windows) {
-        const req = std.c.timespec{ .sec = 0, .nsec = @intCast(KILL_GRACE_MS * std.time.ns_per_ms) };
-        var rem: std.c.timespec = undefined;
-        _ = std.c.nanosleep(&req, &rem);
-    }
+    if (!is_windows) psync.sleepMs(KILL_GRACE_MS);
     forceKill(h);
 }
 
@@ -1105,9 +1099,7 @@ fn posixExitCode(status: c_int) i32 {
 
 fn killGroupPosix(pgid: std.c.pid_t) void {
     _ = std.c.kill(-pgid, std.c.SIG.TERM);
-    const req = std.c.timespec{ .sec = 0, .nsec = 50_000_000 };
-    var rem: std.c.timespec = undefined;
-    _ = std.c.nanosleep(&req, &rem);
+    psync.sleepMs(50);
     _ = std.c.kill(-pgid, std.c.SIG.KILL);
 }
 
@@ -2844,6 +2836,7 @@ fn ignoreInterruptSignal(_: std.posix.SIG) callconv(.c) void {}
 
 const SignalStorm = struct {
     target: std.c.pthread_t,
+    interval_ms: i64 = 20,
     stop: std.atomic.Value(bool) = .init(false),
     sent: usize = 0,
     previous: std.posix.Sigaction = undefined,
@@ -2870,7 +2863,7 @@ const SignalStorm = struct {
 
     fn run(self: *SignalStorm) void {
         while (!self.stop.load(.acquire)) {
-            const due = nowMs() + 20;
+            const due = nowMs() + self.interval_ms;
             while (nowMs() < due and !self.stop.load(.acquire)) std.Thread.yield() catch {};
             _ = std.c.pthread_kill(self.target, std.posix.SIG.USR1);
             self.sent += 1;
@@ -2923,6 +2916,148 @@ test "capture: signals without SA_RESTART do not extend the timeout" {
     try std.testing.expectError(error.Timeout, result);
     try std.testing.expect(storm.sent >= 5);
     try std.testing.expect(elapsed < 3000);
+}
+
+const term_cleanup_script = "trap 'sleep 0.02; echo clean > \"$1\"; exit 0' TERM; printf ready; sleep 10 & wait";
+const term_ignoring_script = "trap '' TERM; printf ready; sleep 10 & wait";
+const grace_storm_interval_ms = 1;
+const grace_capture_timeout_ms = 300;
+const grace_capture_kill_ms = 50;
+const grace_pipe_child_kill_ms = 200;
+const grace_slack_ms = 1000;
+
+const GraceStop = enum { capture_timeout, pipe_child_terminate, kill_job };
+
+const GraceRun = struct {
+    elapsed_ms: i64,
+    signals: usize,
+    exit_code: ?i32 = null,
+};
+
+fn awaitReady(fd: std.c.fd_t) !void {
+    var ready: [5]u8 = undefined;
+    var total: usize = 0;
+    while (total < ready.len) {
+        var pfds = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+        try std.testing.expect(std.c.poll(&pfds, 1, 5000) > 0);
+        const n = std.c.read(fd, ready[total..].ptr, ready.len - total);
+        try std.testing.expect(n > 0);
+        total += @intCast(n);
+    }
+    try std.testing.expectEqualStrings("ready", &ready);
+}
+
+fn readMarker(path: [*:0]const u8, buf: []u8) []const u8 {
+    const fd = pfs.open(path, .{ .ACCMODE = .RDONLY }, 0);
+    if (fd < 0) return "";
+    defer _ = std.c.close(fd);
+    const n = std.c.read(fd, buf.ptr, buf.len);
+    return if (n > 0) buf[0..@intCast(n)] else "";
+}
+
+fn stopUnderSignalStorm(stop: GraceStop, script: [*:0]const u8, marker: [*:0]const u8) !GraceRun {
+    const argv = [_]?[*:0]const u8{ "/bin/sh", "-c", script, "sh", marker, null };
+    var storm = SignalStorm{ .target = std.c.pthread_self(), .interval_ms = grace_storm_interval_ms };
+    switch (stop) {
+        .capture_timeout => {
+            try storm.start();
+            const began = nowMs();
+            const result = capture(&argv, std.testing.allocator, .{ .timeout_ms = grace_capture_timeout_ms });
+            const elapsed = nowMs() - began;
+            storm.finish();
+            try std.testing.expectError(error.Timeout, result);
+            return .{ .elapsed_ms = elapsed, .signals = storm.sent };
+        },
+        .pipe_child_terminate => {
+            const child = try spawnPipes(&argv, true, null);
+            defer child.closeStdout();
+            var stopped = false;
+            defer if (!stopped) child.terminate();
+            defer child.closeStdin();
+            try awaitReady(child.stdout_h);
+            try storm.start();
+            const began = nowMs();
+            child.terminate();
+            const elapsed = nowMs() - began;
+            stopped = true;
+            storm.finish();
+            return .{ .elapsed_ms = elapsed, .signals = storm.sent };
+        },
+        .kill_job => {
+            var out: [2]std.c.fd_t = undefined;
+            try std.testing.expect(openPipeCloexec(&out));
+            defer _ = std.c.close(out[0]);
+            const job = spawnToFiles(&argv, out[1], out[1], null) catch |e| {
+                _ = std.c.close(out[1]);
+                return e;
+            };
+            _ = std.c.close(out[1]);
+            var stopped = false;
+            defer if (!stopped) {
+                killJob(job);
+                reapBlocking(job);
+            };
+            try awaitReady(out[0]);
+            try storm.start();
+            const began = nowMs();
+            killJob(job);
+            const status = waitpidRetry(job);
+            const elapsed = nowMs() - began;
+            stopped = true;
+            storm.finish();
+            return .{ .elapsed_ms = elapsed, .signals = storm.sent, .exit_code = posixExitCode(status) };
+        },
+    }
+}
+
+fn expectTermCleanupFinishes(stop: GraceStop, name: []const u8) !void {
+    var path_buf: [256]u8 = undefined;
+    const marker = try testScratchPath(std.testing.allocator, &path_buf, name);
+    pfs.unlinkPath(marker.ptr) catch {};
+    defer pfs.unlinkPath(marker.ptr) catch {};
+    const run = try stopUnderSignalStorm(stop, term_cleanup_script, marker.ptr);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("clean\n", readMarker(marker.ptr, &buf));
+    try std.testing.expect(run.signals >= 10);
+}
+
+test "capture timeout under signals without SA_RESTART: a child that traps TERM finishes its cleanup" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    try expectTermCleanupFinishes(.capture_timeout, "grace-capture");
+}
+
+test "capture timeout under signals without SA_RESTART: a child that ignores TERM is killed after the grace" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const run = try stopUnderSignalStorm(.capture_timeout, term_ignoring_script, "/dev/null");
+    try std.testing.expect(run.signals >= 10);
+    try std.testing.expect(run.elapsed_ms < grace_capture_timeout_ms + grace_capture_kill_ms + grace_slack_ms);
+}
+
+test "PipeChild.terminate under signals without SA_RESTART: a child that traps TERM finishes its cleanup" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    try expectTermCleanupFinishes(.pipe_child_terminate, "grace-pipe-child");
+}
+
+test "PipeChild.terminate under signals without SA_RESTART: a child that ignores TERM is killed after the grace" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const run = try stopUnderSignalStorm(.pipe_child_terminate, term_ignoring_script, "/dev/null");
+    try std.testing.expect(run.elapsed_ms >= grace_pipe_child_kill_ms);
+    try std.testing.expect(run.elapsed_ms < grace_pipe_child_kill_ms + grace_slack_ms);
+    try std.testing.expect(run.signals >= 10);
+}
+
+test "killJob under signals without SA_RESTART: a child that traps TERM finishes its cleanup" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    try expectTermCleanupFinishes(.kill_job, "grace-kill-job");
+}
+
+test "killJob under signals without SA_RESTART: a child that ignores TERM is killed after the grace" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const run = try stopUnderSignalStorm(.kill_job, term_ignoring_script, "/dev/null");
+    try std.testing.expectEqual(@as(?i32, -9), run.exit_code);
+    try std.testing.expect(run.elapsed_ms >= KILL_GRACE_MS);
+    try std.testing.expect(run.elapsed_ms < KILL_GRACE_MS + grace_slack_ms);
+    try std.testing.expect(run.signals >= 10);
 }
 
 test "Windows capture refuses to run the command when job assignment fails" {
