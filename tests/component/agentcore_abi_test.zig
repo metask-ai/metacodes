@@ -17130,6 +17130,24 @@ test "L2 RuntimeSettingsV1.state_dir is the state root the library resolves and 
     try std.testing.expectEqualStrings(fixture.root, (try core.util_state_root.resolve()).path);
 }
 
+test "L2 RuntimeSettingsV1.state_dir accepts the state root the process already resolved from METACODES_HOME" {
+    var fixture: SettingsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    const root_z = try std.testing.allocator.dupeZ(u8, fixture.root);
+    defer std.testing.allocator.free(root_z);
+    ppaths.setEnv(core.util_state_root.env_variable, root_z);
+    defer ppaths.unsetEnv(core.util_state_root.env_variable);
+    try std.testing.expectEqual(core.util_state_root.Source.env, (try core.util_state_root.resolve()).source);
+
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.root);
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expectEqualStrings(fixture.root, (try core.util_state_root.resolve()).path);
+}
+
 test "L2 RuntimeSettingsV1.model_prices are the rates the library charges" {
     var fixture: SettingsFixture = undefined;
     try fixture.init();
@@ -17168,7 +17186,6 @@ test "L2 RuntimeSettingsV1.install_layout_code sets the library's install layout
 }
 
 test "L2 RuntimeSettingsV1.signal_policy_code keeps SIGPIPE ignored across the library's own I/O" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: SettingsFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
