@@ -220,9 +220,9 @@ pub const result_projection = @import("metacodes-internal").core.result_projecti
 pub const tool_result_metrics = @import("metacodes-internal").core.tool_result_metrics;
 pub const core_message = @import("metacodes-internal").core.message;
 pub const transcript = @import("metacodes-internal").core.transcript;
-pub const repl_headless = @import("repl/headless.zig");
+pub const repl_headless = @import("metacodes-runner").headless;
 pub const repl_next_step = @import("repl/next_step.zig"); // pub: the component test reads the route a /model pick moved to
-pub const repl_stream_json = @import("repl/stream_json_backend.zig");
+pub const repl_stream_json = @import("metacodes-runner").stream_json_backend;
 pub const repl_loop = @import("repl/loop.zig");
 pub const app_module = @import("metacodes-runner").app_root;
 pub const teamwork_command = @import("metacodes-internal").teamwork.command;
@@ -2084,7 +2084,7 @@ pub fn main(init: std.process.Init) !void {
 
     // U8:`--resume-response <json>` → 恢复挂起的 session(read suspend.json→resumeRun),不进 REPL。
     if (config.resume_response) |resp| {
-        const code = @import("repl/headless.zig").resumeSuspended(app, gpa, resp, config.json_output) catch |err| blk: {
+        const code = @import("metacodes-runner").headless.resumeSuspended(app, gpa, resp, config.json_output) catch |err| blk: {
             std.debug.print("error: headless resume setup failed: {s}\n", .{@errorName(err)});
             break :blk 1;
         };
@@ -2095,7 +2095,7 @@ pub fn main(init: std.process.Init) !void {
     // Headless 模式：`-p "..."` / stdin pipe → 跑单次 prompt 后退出，不进 REPL。
     if (config.prompt) |p| {
         var model_failure: ?api_model_error.Detail = null;
-        const code = @import("repl/headless.zig").run(app, gpa, p, config.images, config.json_output, &model_failure) catch |err| blk: {
+        const code = @import("metacodes-runner").headless.run(app, gpa, p, config.images, config.json_output, &model_failure) catch |err| blk: {
             std.debug.print("error: headless setup failed: {s}\n", .{@errorName(err)});
             break :blk 1;
         };
@@ -6182,7 +6182,6 @@ test "the sign-in hints name the command that was run, the default sign-in first
 }
 
 test {
-    _ = &@import("repl/stream_json_backend.zig");
     _ = &@import("repl/teamwork.zig");
     _ = &@import("app/install.zig");
     _ = &@import("app/invocation.zig");
@@ -6212,7 +6211,6 @@ test {
     _ = &@import("repl/tui/dialog/pane.zig");
     _ = &@import("repl/multiline.zig");
     _ = &@import("repl/render.zig");
-    _ = &@import("repl/headless.zig");
     _ = &@import("repl/next_step.zig");
     _ = &@import("repl/complete.zig");
     _ = &@import("repl/paste.zig");

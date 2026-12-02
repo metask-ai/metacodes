@@ -82,12 +82,9 @@ ALLOWED_SINKS = {
     (Path("apps/cli/src/repl/paste.zig"), "store"): "pasted-text file",
     (Path("apps/cli/src/repl/tui/config.zig"), "writeFile"): "TUI config file",
     (Path("apps/cli/src/repl/input.zig"), "externalEdit"): "the editor's temporary file",
-    # No region at all.
-    (Path("apps/cli/src/repl/headless.zig"), "*"): "-p/--print, never a RenderRegion",
     # Failure output of assertion helpers only tests call.
     (Path("apps/cli/src/repl/tui/test_capture.zig"), "expectContains"): "test assertion diagnostics",
     (Path("apps/cli/src/repl/tui/test_capture.zig"), "expectNoAnsi"): "test assertion diagnostics",
-    (Path("apps/cli/src/repl/stream_json_backend.zig"), "expectStrictNdjson"): "test assertion diagnostics",
 }
 
 # Erase in display (CSI J) beyond ED 0, or with a parameter only known at run
@@ -490,7 +487,6 @@ class ScannerTest(unittest.TestCase):
                     '    std.debug.print("debug {d}\\n", .{1});\n'
                     "}\n"
                 ),
-                "apps/cli/src/repl/headless.zig": 'pub fn run() void {\n    std.debug.print("error\\n", .{});\n}\n',
                 "apps/cli/src/repl/tui/overlay.zig": (
                     "fn writeAll(fd: c_int, bytes: []const u8) void {\n"
                     "    _ = pfs.writeAll(fd, bytes);\n"
@@ -536,7 +532,6 @@ class ScannerTest(unittest.TestCase):
             stale = stale_allowances(root)
             self.assertIn("apps/cli/src/repl/tui/render_region.zig:flush", stale)
             self.assertIn("apps/cli/src/repl/tui/render_region.zig:resetScreenInFrame", stale)
-            self.assertIn("apps/cli/src/repl/headless.zig:*", stale)
 
     def test_missing_scope_is_an_error_not_an_empty_scan(self):
         with tempfile.TemporaryDirectory() as directory:
