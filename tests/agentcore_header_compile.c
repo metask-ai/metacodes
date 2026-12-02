@@ -12,8 +12,16 @@ _Static_assert(sizeof(metask_agentcore_model_price_v1) == 72,
                "ModelPriceV1 layout changed");
 _Static_assert(METASK_AGENTCORE_PREVIEW_ALL == 0x1fULL,
                "preview bits changed");
-_Static_assert(sizeof(metask_agentcore_api_v1) == 80,
+_Static_assert(sizeof(metask_agentcore_api_v1) == 88,
                "AgentCore root layout changed");
+_Static_assert(offsetof(metask_agentcore_api_v1, auth) == 80,
+               "AgentCore root auth table moved");
+_Static_assert(sizeof(metask_agentcore_auth_api_v1) == 80,
+               "Auth table layout changed");
+_Static_assert(offsetof(metask_agentcore_auth_api_v1, import_token_response) == 72,
+               "Auth table import_token_response moved");
+_Static_assert(METASK_AGENTCORE_MAX_AUTH_REQUEST_BYTES_V1 == 4096ULL,
+               "auth request byte limit changed");
 _Static_assert(sizeof(metask_agentcore_run_options_v1) == 40,
                "RunOptionsV1 layout changed");
 _Static_assert(offsetof(metask_agentcore_run_options_v1, stream_retry_budget) == 32,

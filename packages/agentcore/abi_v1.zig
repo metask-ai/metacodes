@@ -38,6 +38,7 @@ pub const child_permission = @import("child_permission.zig");
 const model_binding = @import("model_binding.zig");
 const sandbox_admission = @import("sandbox_admission.zig");
 pub const runtime_settings = @import("runtime_settings.zig");
+pub const auth_login = @import("auth.zig");
 
 const allocator = std.heap.c_allocator;
 const test_long_running_command = if (builtin.os.tag == .windows)
@@ -8850,6 +8851,163 @@ const team_api_v1 = wire.TeamApiV1{
     .poll = teamPoll,
 };
 
+fn loginFrom(handle: *wire.LoginHandle) *auth_login.Login {
+    return @ptrCast(@alignCast(handle));
+}
+
+fn authBytes(v: wire.BytesViewV1, limit: u64, name: []const u8, out_error: ?*wire.OwnedBytesV1) ?[]const u8 {
+    if (v.len > limit) {
+        _ = fail(wire.STATUS_INVALID_ARGUMENT, name, out_error);
+        return null;
+    }
+    return text(v) catch {
+        _ = fail(wire.STATUS_INVALID_ARGUMENT, name, out_error);
+        return null;
+    };
+}
+
+fn authFailed(failure: auth_login.Failure, out_error: ?*wire.OwnedBytesV1) u32 {
+    return fail(failure.status, failure.message, out_error);
+}
+
+fn ownedJson(out: *wire.OwnedBytesV1, encoded: []u8) u32 {
+    out.* = .{ .ptr = encoded.ptr, .len = encoded.len };
+    return wire.STATUS_OK;
+}
+
+fn authStatus(
+    runtime: ?*wire.RuntimeHandle,
+    out_status_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_status_json) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    if (runtime == null) return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error);
+    const out = out_status_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_status_json is required", out_error);
+    var failure: auth_login.Failure = undefined;
+    const encoded = auth_login.status(&failure) catch return authFailed(failure, out_error);
+    return ownedJson(out, encoded);
+}
+
+fn authBeginLogin(
+    runtime: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_login: ?*?*wire.LoginHandle,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_login) |out| out.* = null;
+    emptyError(out_error);
+    if (runtime == null) return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error);
+    const out = out_login orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_login is required", out_error);
+    const request = authBytes(request_json, wire.MAX_AUTH_REQUEST_BYTES_V1, "request_json must be UTF-8 JSON within MAX_AUTH_REQUEST_BYTES_V1", out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    var failure: auth_login.Failure = undefined;
+    const login = auth_login.beginLogin(request, &failure) catch return authFailed(failure, out_error);
+    out.* = @ptrCast(login);
+    return wire.STATUS_OK;
+}
+
+fn authPollLogin(
+    login: ?*wire.LoginHandle,
+    out_state_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_state_json) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    const self = loginFrom(login orelse return fail(wire.STATUS_INVALID_ARGUMENT, "login is required", out_error));
+    const out = out_state_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_state_json is required", out_error);
+    var failure: auth_login.Failure = undefined;
+    const encoded = auth_login.pollLogin(self, &failure) catch return authFailed(failure, out_error);
+    return ownedJson(out, encoded);
+}
+
+fn authSubmitLoginInput(
+    login: ?*wire.LoginHandle,
+    input: wire.BytesViewV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    emptyError(out_error);
+    const self = loginFrom(login orelse return fail(wire.STATUS_INVALID_ARGUMENT, "login is required", out_error));
+    const bytes = authBytes(input, wire.MAX_CREDENTIAL_BYTES_V1, "input must be UTF-8 within MAX_CREDENTIAL_BYTES_V1", out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    var failure: auth_login.Failure = undefined;
+    auth_login.submitLoginInput(self, bytes, &failure) catch return authFailed(failure, out_error);
+    return wire.STATUS_OK;
+}
+
+fn authCompleteLogin(
+    login: ?*wire.LoginHandle,
+    request_json: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    const self = loginFrom(login orelse return fail(wire.STATUS_INVALID_ARGUMENT, "login is required", out_error));
+    const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+    const request = authBytes(request_json, wire.MAX_AUTH_REQUEST_BYTES_V1, "request_json must be UTF-8 JSON within MAX_AUTH_REQUEST_BYTES_V1", out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    var failure: auth_login.Failure = undefined;
+    const encoded = auth_login.completeLogin(self, request, &failure) catch return authFailed(failure, out_error);
+    return ownedJson(out, encoded);
+}
+
+fn authCancelLogin(login: ?*wire.LoginHandle, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    emptyError(out_error);
+    const self = loginFrom(login orelse return fail(wire.STATUS_INVALID_ARGUMENT, "login is required", out_error));
+    auth_login.cancelLogin(self);
+    return wire.STATUS_OK;
+}
+
+fn authReleaseLogin(login: ?*wire.LoginHandle) callconv(.c) void {
+    auth_login.releaseLogin(loginFrom(login orelse return));
+}
+
+fn authLogout(
+    runtime: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    if (runtime == null) return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error);
+    const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+    const request = authBytes(request_json, wire.MAX_AUTH_REQUEST_BYTES_V1, "request_json must be UTF-8 JSON within MAX_AUTH_REQUEST_BYTES_V1", out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    var failure: auth_login.Failure = undefined;
+    const encoded = auth_login.logout(request, &failure) catch return authFailed(failure, out_error);
+    return ownedJson(out, encoded);
+}
+
+fn authImportTokenResponse(
+    runtime: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    token_response: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    if (runtime == null) return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error);
+    const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+    const request = authBytes(request_json, wire.MAX_AUTH_REQUEST_BYTES_V1, "request_json must be UTF-8 JSON within MAX_AUTH_REQUEST_BYTES_V1", out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    const body = authBytes(token_response, wire.MAX_CREDENTIAL_BYTES_V1, "token_response must be UTF-8 within MAX_CREDENTIAL_BYTES_V1", out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    var failure: auth_login.Failure = undefined;
+    const encoded = auth_login.importTokenResponse(request, body, &failure) catch return authFailed(failure, out_error);
+    return ownedJson(out, encoded);
+}
+
+const auth_api_v1 = wire.AuthApiV1{
+    .struct_size = @sizeOf(wire.AuthApiV1),
+    .reserved0 = 0,
+    .status = authStatus,
+    .begin_login = authBeginLogin,
+    .poll_login = authPollLogin,
+    .submit_login_input = authSubmitLoginInput,
+    .complete_login = authCompleteLogin,
+    .cancel_login = authCancelLogin,
+    .release_login = authReleaseLogin,
+    .logout = authLogout,
+    .import_token_response = authImportTokenResponse,
+};
+
 const api_v1 = wire.ApiV1{
     .struct_size = @sizeOf(wire.ApiV1),
     .abi_version = wire.ABI_VERSION_V1,
@@ -8863,6 +9021,7 @@ const api_v1 = wire.ApiV1{
     .mcp = &mcp_api_v1,
     .goal = &goal_api_v1,
     .team = &team_api_v1,
+    .auth = &auth_api_v1,
 };
 
 pub export fn metask_agentcore_get_api(requested_abi: u32) callconv(.c) ?*const anyopaque {
@@ -9064,7 +9223,7 @@ test "ABI discovery is versioned" {
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
     try std.testing.expectEqual(@as(u32, 30), api.abi_revision);
-    try std.testing.expectEqual(@as(usize, 80), api.struct_size);
+    try std.testing.expectEqual(@as(usize, 88), api.struct_size);
     try std.testing.expectEqual(@as(u32, 56), api.session.?.struct_size);
     try std.testing.expect(api.session.?.update_credential != null);
     try std.testing.expect(api.runtime != null);
@@ -9075,6 +9234,8 @@ test "ABI discovery is versioned" {
     try std.testing.expect(api.skill != null);
     try std.testing.expect(api.mcp != null);
     try std.testing.expect(api.goal != null);
+    try std.testing.expectEqual(@as(u32, 80), api.auth.?.struct_size);
+    try std.testing.expect(api.auth.?.import_token_response != null);
 }
 
 test "UI response parser owns AskUserQuestion answers" {

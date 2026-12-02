@@ -34,6 +34,15 @@ empty `### Migration`.
   Rust as `RuntimeApi::lock_process_spawn`/`unlock_process_spawn`. The
   library's Windows stdin pipe names now include the address of their
   counter, so two copies of `base` in one process never collide.
+- The Auth table (80 bytes, Revision 30), the root's eighth: `status`,
+  `begin_login`, `poll_login`, `submit_login_input`, `complete_login`,
+  `cancel_login`, `release_login`, `logout` and `import_token_response` sign
+  the user in to Metask or another provider (browser with PKCE, device code,
+  or a pasted key), report what the state root stores and sign out, with JSON
+  requests and results that never carry a secret. A sign-in runs on a library
+  thread behind a `metask_agentcore_login` handle the Host polls.
+  `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) bounds a request. The Zig SDK exposes it
+  as `Api.auth()`, Rust as `Api::auth()`.
 - The header names each permission mode's spellings; the Zig SDK's
   `PermissionMode` (`parseName`, `canonicalName`, `fromCode`), Python's
   `permission_mode_code`, Node's `permissionModeCode` and Rust's
@@ -55,6 +64,13 @@ empty `### Migration`.
 - Initialize `RuntimeConfigV1.progress_updates` to 0 and `settings` to null
   (or zero the struct) unless you use them; `RuntimeConfigV1` keeps its 96
   bytes and has no reserved word left.
+- A Windows consumer of the static library links `ws2_32` too: the sign-in's
+  loopback callback server uses Winsock. The manifest's
+  `link.system_libraries` lists it, so a build that reads them (the Zig SDK's
+  `build.zig`, the Rust crate) needs no change.
+- A hand-written root validator expects 88 bytes and a non-null 80-byte
+  `auth` table at offset 80 with all nine slots; the header's
+  `metask_agentcore_api_v1_is_compatible` and every SDK do so already.
 - A hand-written Runtime table or validator expects 40 bytes and the two
   lock slots; the header's `metask_agentcore_api_v1_is_compatible` and every
   SDK do so already.

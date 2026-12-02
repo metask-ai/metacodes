@@ -482,6 +482,7 @@ SkillApi = _slot_table("SkillApi", 3)
 McpApi = _slot_table("McpApi", 4)
 GoalApi = _slot_table("GoalApi", 4)
 TeamApi = _slot_table("TeamApi", 2)
+AuthApi = _slot_table("AuthApi", 9)
 
 
 class ApiV1(ctypes.Structure):
@@ -498,10 +499,11 @@ class ApiV1(ctypes.Structure):
         ("mcp", ctypes.POINTER(McpApi)),
         ("goal", ctypes.POINTER(GoalApi)),
         ("team", ctypes.POINTER(TeamApi)),
+        ("auth", ctypes.POINTER(AuthApi)),
     ]
 
 
-assert ctypes.sizeof(ApiV1) == 80, "AgentCore Revision 28 root is 80 bytes"
+assert ctypes.sizeof(ApiV1) == 88, "AgentCore Revision 30 root is 88 bytes"
 assert ctypes.sizeof(SessionApi) == 56, "AgentCore Revision 28 Session table is 56 bytes"
 assert ctypes.sizeof(SessionControlApi) == 88, "AgentCore Revision 28 Session Control table is 88 bytes"
 assert ctypes.sizeof(RunOptions) == 40, "AgentCore Revision 28 RunOptionsV1 is 40 bytes"
@@ -583,6 +585,7 @@ class Library:
             ("mcp", McpApi),
             ("goal", GoalApi),
             ("team", TeamApi),
+            ("auth", AuthApi),
         )
         for name, layout in tables:
             pointer = getattr(api, name)

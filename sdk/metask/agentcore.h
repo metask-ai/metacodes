@@ -149,6 +149,7 @@ extern "C" {
 #define METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1 16777216ULL
 /* Revision 25: the longest credential session->update_credential accepts. */
 #define METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 16384ULL
+#define METASK_AGENTCORE_MAX_AUTH_REQUEST_BYTES_V1 4096ULL
 /* Base64 payload cap for one image part: exactly the standard base64 encoding
  * of the built-in Read tool's 3.75 MB raw-image limit. */
 #define METASK_AGENTCORE_MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1 5000000ULL
@@ -325,6 +326,7 @@ extern "C" {
 typedef struct metask_agentcore_runtime metask_agentcore_runtime;
 typedef struct metask_agentcore_session metask_agentcore_session;
 typedef struct metask_agentcore_skill_catalog metask_agentcore_skill_catalog;
+typedef struct metask_agentcore_login metask_agentcore_login;
 
 typedef struct {
     const uint8_t *ptr;
@@ -1211,6 +1213,31 @@ typedef uint32_t (*metask_agentcore_team_describe_fn_v1)(
 typedef uint32_t (*metask_agentcore_team_poll_fn_v1)(
     metask_agentcore_session *, metask_agentcore_owned_bytes_v1 *,
     metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_auth_status_fn_v1)(
+    metask_agentcore_runtime *, metask_agentcore_owned_bytes_v1 *,
+    metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_auth_begin_login_fn_v1)(
+    metask_agentcore_runtime *, metask_agentcore_bytes_view_v1,
+    metask_agentcore_login **, metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_auth_poll_login_fn_v1)(
+    metask_agentcore_login *, metask_agentcore_owned_bytes_v1 *,
+    metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_auth_submit_login_input_fn_v1)(
+    metask_agentcore_login *, metask_agentcore_bytes_view_v1,
+    metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_auth_complete_login_fn_v1)(
+    metask_agentcore_login *, metask_agentcore_bytes_view_v1,
+    metask_agentcore_owned_bytes_v1 *, metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_auth_cancel_login_fn_v1)(
+    metask_agentcore_login *, metask_agentcore_owned_bytes_v1 *);
+typedef void (*metask_agentcore_auth_release_login_fn_v1)(metask_agentcore_login *);
+typedef uint32_t (*metask_agentcore_auth_logout_fn_v1)(
+    metask_agentcore_runtime *, metask_agentcore_bytes_view_v1,
+    metask_agentcore_owned_bytes_v1 *, metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_auth_import_token_response_fn_v1)(
+    metask_agentcore_runtime *, metask_agentcore_bytes_view_v1,
+    metask_agentcore_bytes_view_v1, metask_agentcore_owned_bytes_v1 *,
+    metask_agentcore_owned_bytes_v1 *);
 typedef void (*metask_agentcore_buffer_release_fn_v1)(
     metask_agentcore_owned_bytes_v1 *);
 
@@ -1286,6 +1313,20 @@ typedef struct metask_agentcore_team_api_v1 {
     metask_agentcore_team_poll_fn_v1 poll;
 } metask_agentcore_team_api_v1;
 
+typedef struct metask_agentcore_auth_api_v1 {
+    uint32_t struct_size;
+    uint32_t reserved0;
+    metask_agentcore_auth_status_fn_v1 status;
+    metask_agentcore_auth_begin_login_fn_v1 begin_login;
+    metask_agentcore_auth_poll_login_fn_v1 poll_login;
+    metask_agentcore_auth_submit_login_input_fn_v1 submit_login_input;
+    metask_agentcore_auth_complete_login_fn_v1 complete_login;
+    metask_agentcore_auth_cancel_login_fn_v1 cancel_login;
+    metask_agentcore_auth_release_login_fn_v1 release_login;
+    metask_agentcore_auth_logout_fn_v1 logout;
+    metask_agentcore_auth_import_token_response_fn_v1 import_token_response;
+} metask_agentcore_auth_api_v1;
+
 typedef struct metask_agentcore_api_v1 {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -1299,6 +1340,7 @@ typedef struct metask_agentcore_api_v1 {
     const metask_agentcore_mcp_api_v1 *mcp;
     const metask_agentcore_goal_api_v1 *goal;
     const metask_agentcore_team_api_v1 *team;
+    const metask_agentcore_auth_api_v1 *auth;
 } metask_agentcore_api_v1;
 
 /* The final owned-bytes output of AgentCore calls is optional and write-only.
@@ -1409,7 +1451,22 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->team->struct_size == sizeof(*api->team) &&
            api->team->reserved0 == 0 &&
            api->team->describe != (metask_agentcore_team_describe_fn_v1)0 &&
-           api->team->poll != (metask_agentcore_team_poll_fn_v1)0;
+           api->team->poll != (metask_agentcore_team_poll_fn_v1)0 &&
+           api->auth != (const metask_agentcore_auth_api_v1 *)0 &&
+           ((uintptr_t)api->auth % sizeof(void *)) == 0 &&
+           api->auth->struct_size == sizeof(*api->auth) &&
+           api->auth->reserved0 == 0 &&
+           api->auth->status != (metask_agentcore_auth_status_fn_v1)0 &&
+           api->auth->begin_login != (metask_agentcore_auth_begin_login_fn_v1)0 &&
+           api->auth->poll_login != (metask_agentcore_auth_poll_login_fn_v1)0 &&
+           api->auth->submit_login_input !=
+               (metask_agentcore_auth_submit_login_input_fn_v1)0 &&
+           api->auth->complete_login != (metask_agentcore_auth_complete_login_fn_v1)0 &&
+           api->auth->cancel_login != (metask_agentcore_auth_cancel_login_fn_v1)0 &&
+           api->auth->release_login != (metask_agentcore_auth_release_login_fn_v1)0 &&
+           api->auth->logout != (metask_agentcore_auth_logout_fn_v1)0 &&
+           api->auth->import_token_response !=
+               (metask_agentcore_auth_import_token_response_fn_v1)0;
 }
 
 static inline const metask_agentcore_api_v1 *
@@ -1525,7 +1582,8 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_team_api_v1, 24);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_team_config_v1, 88);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_set_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_update_v1, 64);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_api_v1, 80);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_auth_api_v1, 80);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_api_v1, 88);
 
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_context_v1, session, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_context_v1, run_id, 16);
@@ -1618,6 +1676,8 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_goal_update_v1, token_budget, 24
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_goal_update_v1, action_code, 32);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, goal, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, team, 72);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, auth, 80);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_auth_api_v1, import_token_response, 72);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, set_prompt_profile, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, update_permission_mode, 72);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, rewind_to_user_message, 80);

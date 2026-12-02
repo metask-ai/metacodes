@@ -24,6 +24,12 @@ status, compatibility boundaries, and entry points are defined by
   `RuntimeConfigV1.preview` becomes one bit per preview feature. Hosts that
   passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host signs the user in through the library.**
+  The new `auth` table reports what the state root stores, runs the Metask and
+  provider sign-ins (browser with PKCE, device code, pasted key) behind a
+  handle the Host polls, signs out and imports a token response, with the same
+  code and files as `metacodes login` and `metacodes logout`; the ABI root
+  grows to 88 bytes ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **Bench is its own program, `metacodes-bench`.** The workbench no longer
   ships inside the `metacodes` binary: install the `bench/` Python package
   (`python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"`)

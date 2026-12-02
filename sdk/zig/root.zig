@@ -166,7 +166,8 @@ pub const Api = struct {
             !validateSessionApi(raw.session) or
             !validateSessionControlApi(raw.session_control) or
             !validateSkillApi(raw.skill) or !validateMcpApi(raw.mcp) or
-            !validateGoalApi(raw.goal) or !validateTeamApi(raw.team))
+            !validateGoalApi(raw.goal) or !validateTeamApi(raw.team) or
+            !validateAuthApi(raw.auth))
             return error.UnsupportedAbi;
         return .{ .raw = raw };
     }
@@ -191,6 +192,9 @@ pub const Api = struct {
     }
     pub fn team(self: Api) TeamApi {
         return .{ .raw = self.raw.team.? };
+    }
+    pub fn auth(self: Api) AuthApi {
+        return .{ .raw = self.raw.auth.? };
     }
     pub fn bufferRelease(self: Api) types.BufferReleaseFnV1 {
         return self.raw.buffer_release.?;
@@ -474,6 +478,48 @@ fn validateTeamApi(raw: ?*const types.TeamApiV1) bool {
     if (@intFromPtr(api) % @alignOf(types.TeamApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.TeamApiV1) and api.reserved0 == 0 and
         api.describe != null and api.poll != null;
+}
+
+pub const AuthApi = struct {
+    raw: *const types.AuthApiV1,
+
+    pub fn status(self: AuthApi) types.AuthStatusFnV1 {
+        return self.raw.status.?;
+    }
+    pub fn beginLogin(self: AuthApi) types.AuthBeginLoginFnV1 {
+        return self.raw.begin_login.?;
+    }
+    pub fn pollLogin(self: AuthApi) types.AuthPollLoginFnV1 {
+        return self.raw.poll_login.?;
+    }
+    pub fn submitLoginInput(self: AuthApi) types.AuthSubmitLoginInputFnV1 {
+        return self.raw.submit_login_input.?;
+    }
+    pub fn completeLogin(self: AuthApi) types.AuthCompleteLoginFnV1 {
+        return self.raw.complete_login.?;
+    }
+    pub fn cancelLogin(self: AuthApi) types.AuthCancelLoginFnV1 {
+        return self.raw.cancel_login.?;
+    }
+    pub fn releaseLogin(self: AuthApi) types.AuthReleaseLoginFnV1 {
+        return self.raw.release_login.?;
+    }
+    pub fn logout(self: AuthApi) types.AuthLogoutFnV1 {
+        return self.raw.logout.?;
+    }
+    pub fn importTokenResponse(self: AuthApi) types.AuthImportTokenResponseFnV1 {
+        return self.raw.import_token_response.?;
+    }
+};
+
+fn validateAuthApi(raw: ?*const types.AuthApiV1) bool {
+    const api = raw orelse return false;
+    if (@intFromPtr(api) % @alignOf(types.AuthApiV1) != 0) return false;
+    return api.struct_size == @sizeOf(types.AuthApiV1) and api.reserved0 == 0 and
+        api.status != null and api.begin_login != null and api.poll_login != null and
+        api.submit_login_input != null and api.complete_login != null and
+        api.cancel_login != null and api.release_login != null and api.logout != null and
+        api.import_token_response != null;
 }
 
 fn validateRuntimeApi(raw: ?*const types.RuntimeApiV1) bool {

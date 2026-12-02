@@ -5383,6 +5383,12 @@ const EnvOverride = struct {
         return .{ .name = name, .previous = previous };
     }
 
+    fn clear(name: [*:0]const u8) !EnvOverride {
+        const previous = if (std.c.getenv(name)) |raw| try std.testing.allocator.dupeZ(u8, std.mem.span(raw)) else null;
+        ppaths.unsetEnv(name);
+        return .{ .name = name, .previous = previous };
+    }
+
     fn restore(self: *EnvOverride) void {
         if (self.previous) |previous| {
             ppaths.setEnv(self.name, previous.ptr);
@@ -17484,4 +17490,439 @@ test "L2 Host and kernel create child processes at the same time without leaking
     }
     try std.testing.expect(spawned > 0);
     try std.testing.expectEqual(@as(usize, 0), leaked);
+}
+
+const AUTH_DEVICE_GRANT = "{\"device_code\":\"dev-334\",\"user_code\":\"CODE-334\",\"verification_uri\":\"http://127.0.0.1:9/device\",\"expires_in\":60,\"interval\":1}";
+const AUTH_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"reasoning\":{\"efforts\":[\"low\",\"high\"]}}},{\"id\":\"img-1\",\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":false}}}}]}";
+const AUTH_USERINFO = "{\"name\":\"Ada\"}";
+const AUTH_ACCESS = "at-auth-abi-one";
+const AUTH_NEXT_ACCESS = "at-auth-abi-two";
+const AUTH_KEY = "sk-auth-abi-pasted-key";
+
+const AuthFixture = struct {
+    settings: SettingsFixture,
+    api: sdk.Api,
+    runtime: *wire.RuntimeHandle,
+    env: [10]EnvOverride,
+    arena_state: std.heap.ArenaAllocator,
+
+    fn init(self: *AuthFixture) !void {
+        try self.settings.init();
+        core.util_state_root.resetForTest();
+        self.arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        const names = [_][*:0]const u8{
+            "METACODES_AUTH_FILE",          "METACODES_OAUTH_DIR",     "METASK_API_KEY",
+            "METASK_GATEWAY_URL",           "METACODES_KEY_CHECK_URL", "METACODE_OAUTH_TOKEN_URL",
+            "METACODE_OAUTH_AUTHORIZE_URL", "SSH_CONNECTION",          "SSH_TTY",
+        };
+        for (names, 0..) |name, index| self.env[index] = try EnvOverride.clear(name);
+        self.env[9] = try EnvOverride.set("METASK_SITE_URL", "http://127.0.0.1:9");
+        const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+        self.api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+        var settings = runtimeSettings();
+        settings.state_dir = sdk.bytesView(self.settings.root);
+        var config = std.mem.zeroes(wire.RuntimeConfigV1);
+        config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        config.settings = &settings;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        var runtime: ?*wire.RuntimeHandle = null;
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.runtime().create()(&config, null, &runtime, &diagnostic));
+        self.runtime = runtime.?;
+    }
+
+    fn deinit(self: *AuthFixture) void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        _ = self.api.runtime().destroy()(self.runtime, &diagnostic);
+        self.api.bufferRelease()(&diagnostic);
+        var index = self.env.len;
+        while (index > 0) {
+            index -= 1;
+            self.env[index].restore();
+        }
+        self.arena_state.deinit();
+        self.settings.deinit();
+    }
+
+    fn arena(self: *AuthFixture) std.mem.Allocator {
+        return self.arena_state.allocator();
+    }
+
+    fn guard(self: *AuthFixture, name: [*:0]const u8, value: []const u8) !EnvOverride {
+        return EnvOverride.set(name, (try self.arena().dupeZ(u8, value)).ptr);
+    }
+
+    fn take(self: *AuthFixture, owned: *wire.OwnedBytesV1) ![]const u8 {
+        defer self.api.bufferRelease()(owned);
+        const bytes = if (owned.ptr) |ptr| ptr[0..@intCast(owned.len)] else "";
+        return self.arena().dupe(u8, bytes);
+    }
+
+    fn object(self: *AuthFixture, text: []const u8) !std.json.ObjectMap {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, self.arena(), text, .{});
+        if (value != .object) return error.NotAnObject;
+        return value.object;
+    }
+
+    fn status(self: *AuthFixture) ![]const u8 {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.auth().status()(self.runtime, &out, &diagnostic));
+        return self.take(&out);
+    }
+
+    fn begin(self: *AuthFixture, request: []const u8) !*wire.LoginHandle {
+        var login: ?*wire.LoginHandle = null;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const code = self.api.auth().beginLogin()(self.runtime, sdk.bytesView(request), &login, &diagnostic);
+        const message = try self.take(&diagnostic);
+        if (code != wire.STATUS_OK) {
+            std.debug.print("begin_login refused ({d}): {s}\n", .{ code, message });
+            return error.BeginRefused;
+        }
+        return login.?;
+    }
+
+    fn refusedBegin(self: *AuthFixture, request: []const u8) !u32 {
+        var login: ?*wire.LoginHandle = null;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        const code = self.api.auth().beginLogin()(self.runtime, sdk.bytesView(request), &login, &diagnostic);
+        try std.testing.expect(login == null);
+        try std.testing.expect(diagnostic.ptr != null);
+        return code;
+    }
+
+    fn poll(self: *AuthFixture, login: *wire.LoginHandle) ![]const u8 {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.auth().pollLogin()(login, &out, &diagnostic));
+        return self.take(&out);
+    }
+
+    fn settle(self: *AuthFixture, login: *wire.LoginHandle) !std.json.ObjectMap {
+        var spins: usize = 0;
+        while (spins < 3_000) : (spins += 1) {
+            const state = try self.object(try self.poll(login));
+            if (!std.mem.eql(u8, state.get("state").?.string, "running")) return state;
+            core.util_time.sleepMs(10);
+        }
+        return error.LoginNeverSettled;
+    }
+
+    fn waitTranscript(self: *AuthFixture, login: *wire.LoginHandle, needle: []const u8) ![]const u8 {
+        var spins: usize = 0;
+        while (spins < 1_000) : (spins += 1) {
+            const state = try self.object(try self.poll(login));
+            const transcript = state.get("transcript").?.string;
+            if (std.mem.indexOf(u8, transcript, needle) != null) return transcript;
+            core.util_time.sleepMs(10);
+        }
+        return error.TranscriptNeverShowed;
+    }
+
+    fn submit(self: *AuthFixture, login: *wire.LoginHandle, input: []const u8) !u32 {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        return self.api.auth().submitLoginInput()(login, sdk.bytesView(input), &diagnostic);
+    }
+
+    fn complete(self: *AuthFixture, login: *wire.LoginHandle, request: []const u8) !struct { code: u32, json: []const u8 } {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        const code = self.api.auth().completeLogin()(login, sdk.bytesView(request), &out, &diagnostic);
+        return .{ .code = code, .json = try self.take(&out) };
+    }
+
+    fn cancel(self: *AuthFixture, login: *wire.LoginHandle) !void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.auth().cancelLogin()(login, &diagnostic));
+    }
+
+    fn release(self: *AuthFixture, login: *wire.LoginHandle) void {
+        self.api.auth().releaseLogin()(login);
+    }
+
+    fn logout(self: *AuthFixture, request: []const u8) ![]const u8 {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.auth().logout()(self.runtime, sdk.bytesView(request), &out, &diagnostic));
+        return self.take(&out);
+    }
+
+    fn importToken(self: *AuthFixture, request: []const u8, token: []const u8) !struct { code: u32, json: []const u8, diagnostic: []const u8 } {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const code = self.api.auth().importTokenResponse()(self.runtime, sdk.bytesView(request), sdk.bytesView(token), &out, &diagnostic);
+        return .{ .code = code, .json = try self.take(&out), .diagnostic = try self.take(&diagnostic) };
+    }
+
+    fn tokenJson(self: *AuthFixture, origin: []const u8, access: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.arena(),
+            \\{{"access_token":"{s}","refresh_token":"mrt-{s}","token_type":"bearer","expires_in":3600,"gateway_url":"{s}","models_url":"{s}/v1/models","scope":"read model:invoke"}}
+        , .{ access, access, origin, origin });
+    }
+};
+
+fn authOrigin(a: std.mem.Allocator, server: *harness.MockServer) ![]const u8 {
+    const url = try server.urlOwned(a);
+    return url[0 .. url.len - "/v1/messages".len];
+}
+
+fn authRequestLine(server: *harness.MockServer, index: usize) []const u8 {
+    const captured = server.requestAt(index) orelse return "";
+    return captured.raw[0 .. std.mem.indexOf(u8, captured.raw, "\r\n") orelse captured.raw.len];
+}
+
+fn expectNoSecret(text: []const u8, secrets: []const []const u8) !void {
+    for (secrets) |secret| {
+        if (std.mem.indexOf(u8, text, secret) != null) {
+            std.debug.print("secret {s} leaked into: {s}\n", .{ secret, text });
+            return error.SecretLeaked;
+        }
+    }
+}
+
+fn metaskStatus(fixture: *AuthFixture) !std.json.ObjectMap {
+    const all = try fixture.object(try fixture.status());
+    return all.get("metask").?.object;
+}
+
+test "L2 auth: a Metask device-code sign-in lists the models, completes with the chosen model, and status, logout and every output keep the tokens out" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var replies = [_][]const u8{ AUTH_DEVICE_GRANT, "", AUTH_MODELS, AUTH_USERINFO, "", "" };
+    var site = try harness.MockServer.startCassette(&replies, 0);
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    replies[1] = try fixture.tokenJson(origin, AUTH_ACCESS);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+    const secrets = [_][]const u8{ AUTH_ACCESS, "mrt-" ++ AUTH_ACCESS, AUTH_NEXT_ACCESS, "dev-334" };
+
+    const before = try metaskStatus(&fixture);
+    try std.testing.expect(before.get("session").? == .null);
+    try std.testing.expectEqualStrings("absent", before.get("auth_file").?.object.get("state").?.string);
+
+    const login = try fixture.begin("{\"provider\":\"metask\",\"method\":\"device_code\",\"open_browser\":false}");
+    defer fixture.release(login);
+    const state = try fixture.settle(login);
+    try std.testing.expectEqualStrings("awaiting_completion", state.get("state").?.string);
+    try std.testing.expectEqualStrings("Ada", state.get("account").?.string);
+    try std.testing.expectEqualStrings(origin, state.get("gateway").?.string);
+    try std.testing.expectEqualStrings(AUTH_MODELS, state.get("models_json").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, state.get("transcript").?.string, "CODE-334") != null);
+    try expectNoSecret(try fixture.poll(login), &secrets);
+    try std.testing.expectEqual(@as(u32, wire.STATUS_INVALID_STATE), try fixture.submit(login, "http://localhost/x?code=c&state=s"));
+
+    const refused = try fixture.complete(login, "{\"model\":\"glm-5\",\"effort\":\"loudest\"}");
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, refused.code);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, "{\"model\":\"glm-6\"}")).code);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, "{\"model\":\"img-1\"}")).code);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, "{\"model\":\"glm-5\",\"effort\":\"medium\"}")).code);
+    try std.testing.expectEqualStrings("awaiting_completion", (try fixture.object(try fixture.poll(login))).get("state").?.string);
+    const done = try fixture.complete(login, "{\"model\":\"glm-5\",\"effort\":\"high\"}");
+    try std.testing.expectEqual(wire.STATUS_OK, done.code);
+    const result = try fixture.object(done.json);
+    try std.testing.expectEqualStrings("nothing_replaced", result.get("replaced").?.string);
+    try std.testing.expectEqualStrings("succeeded", (try fixture.object(try fixture.poll(login))).get("state").?.string);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, (try fixture.complete(login, "{\"model\":\"glm-5\"}")).code);
+
+    const status_text = try fixture.status();
+    try expectNoSecret(status_text, &secrets);
+    const after = (try fixture.object(status_text)).get("metask").?.object;
+    try std.testing.expectEqualStrings(origin, after.get("session").?.object.get("gateway").?.string);
+    const auth_file = after.get("auth_file").?.object;
+    try std.testing.expectEqualStrings("glm-5", auth_file.get("model").?.string);
+    try std.testing.expectEqualStrings("high", auth_file.get("effort").?.string);
+
+    const imported = try fixture.importToken("{\"provider\":\"metask\"}", try fixture.tokenJson(origin, AUTH_NEXT_ACCESS));
+    try std.testing.expectEqual(wire.STATUS_OK, imported.code);
+    try std.testing.expectEqualStrings("revoked", (try fixture.object(imported.json)).get("replaced").?.string);
+    try std.testing.expect(std.mem.startsWith(u8, authRequestLine(site, 4), "POST /api/oauth/revoke "));
+    try std.testing.expect(std.mem.indexOf(u8, site.requestAt(4).?.body(), "mrt-" ++ AUTH_ACCESS) != null);
+
+    const out_text = try fixture.logout("{\"provider\":\"metask\"}");
+    try expectNoSecret(out_text, &secrets);
+    const out = try fixture.object(out_text);
+    try std.testing.expectEqualStrings("revoked", out.get("revocation").?.string);
+    try std.testing.expect(out.get("removed").?.object.get("session").?.bool);
+    try std.testing.expect(out.get("removed").?.object.get("auth_file").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, site.requestAt(5).?.body(), "mrt-" ++ AUTH_NEXT_ACCESS) != null);
+    try std.testing.expect((try metaskStatus(&fixture)).get("session").? == .null);
+    try std.testing.expectEqual(@as(usize, 6), site.requestCount());
+}
+
+test "L2 auth: a Metask browser sign-in takes the pasted callback address, exchanges the code with PKCE, and a cancelled one stores nothing" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var replies = [_][]const u8{ "", AUTH_MODELS, AUTH_USERINFO };
+    var site = try harness.MockServer.startCassette(&replies, 0);
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    replies[0] = try fixture.tokenJson(origin, AUTH_ACCESS);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+    var token_env = try fixture.guard("METACODE_OAUTH_TOKEN_URL", try std.fmt.allocPrint(a, "{s}/api/oauth/token", .{origin}));
+    defer token_env.restore();
+
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try fixture.refusedBegin("{\"provider\":\"metask\",\"method\":\"device_code\",\"port\":0}"));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try fixture.refusedBegin("{\"provider\":\"nobody\"}"));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try fixture.refusedBegin("{\"provider\":\"metask\",\"unknown\":1}"));
+
+    const cancelled = try fixture.begin("{\"provider\":\"metask\",\"method\":\"browser\",\"open_browser\":false,\"port\":0}");
+    _ = try fixture.waitTranscript(cancelled, "redirect_uri=");
+    const waiting = try fixture.object(try fixture.poll(cancelled));
+    try std.testing.expectEqualStrings("running", waiting.get("state").?.string);
+    try std.testing.expect(waiting.get("accepts_pasted_address").?.bool);
+    try fixture.cancel(cancelled);
+    try std.testing.expectEqualStrings("cancelled", (try fixture.settle(cancelled)).get("state").?.string);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, (try fixture.complete(cancelled, "{\"model\":\"glm-5\"}")).code);
+    fixture.release(cancelled);
+    try std.testing.expectEqual(@as(usize, 0), site.requestCount());
+
+    const login = try fixture.begin("{\"method\":\"browser\",\"open_browser\":false,\"port\":0}");
+    defer fixture.release(login);
+    const transcript = try fixture.waitTranscript(login, "redirect_uri=");
+    const port_at = (std.mem.indexOf(u8, transcript, "http://localhost:") orelse return error.NoPort) + "http://localhost:".len;
+    const port_end = std.mem.indexOfScalarPos(u8, transcript, port_at, '.') orelse return error.NoPort;
+    const state_at = (std.mem.indexOf(u8, transcript, "state=") orelse return error.NoState) + "state=".len;
+    const state_end = std.mem.indexOfAnyPos(u8, transcript, state_at, "&\n ") orelse transcript.len;
+    try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(login, "not an address"));
+    var spins: usize = 0;
+    while (spins < 1_000) : (spins += 1) {
+        if ((try fixture.object(try fixture.poll(login))).get("paste_refusal").? != .null) break;
+        core.util_time.sleepMs(10);
+    }
+    try std.testing.expectEqualStrings("not_an_address", (try fixture.object(try fixture.poll(login))).get("paste_refusal").?.string);
+    const pasted = try std.fmt.allocPrint(a, "http://localhost:{s}/auth/metask/callback?code=code-334&state={s}", .{ transcript[port_at..port_end], transcript[state_at..state_end] });
+    try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(login, pasted));
+    const state = try fixture.settle(login);
+    try std.testing.expectEqualStrings("awaiting_completion", state.get("state").?.string);
+    const exchange = site.requestAt(0).?;
+    try std.testing.expect(std.mem.startsWith(u8, authRequestLine(site, 0), "POST /api/oauth/token "));
+    try std.testing.expect(std.mem.indexOf(u8, exchange.body(), "code=code-334") != null);
+    try std.testing.expect(std.mem.indexOf(u8, exchange.body(), "code_verifier=") != null);
+    try std.testing.expectEqual(wire.STATUS_OK, (try fixture.complete(login, "{\"model\":\"glm-5\"}")).code);
+    try std.testing.expectEqualStrings(origin, (try metaskStatus(&fixture)).get("session").?.object.get("gateway").?.string);
+}
+
+test "L2 auth: a pasted provider key is checked, stored and listed without its value, a refused one fails, and logout removes it" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var check = try harness.MockServer.startHttpCassette(
+        &.{ "{\"data\":[]}", "{\"error\":{\"message\":\"invalid key\"}}" },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized" },
+    );
+    defer check.stop();
+    var check_env = try fixture.guard("METACODES_KEY_CHECK_URL", try std.fmt.allocPrint(a, "{s}/models", .{try authOrigin(a, check)}));
+    defer check_env.restore();
+
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try fixture.refusedBegin("{\"provider\":\"deepseek\",\"method\":\"api_key\",\"key_page\":\"nowhere\"}"));
+    const login = try fixture.begin("{\"provider\":\"deepseek\",\"method\":\"api_key\"}");
+    const waiting = try fixture.object(try fixture.poll(login));
+    try std.testing.expectEqualStrings("awaiting_input", waiting.get("state").?.string);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try fixture.submit(login, "  "));
+    try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(login, AUTH_KEY));
+    try std.testing.expectEqualStrings("succeeded", (try fixture.settle(login)).get("state").?.string);
+    try std.testing.expectEqualStrings("Bearer " ++ AUTH_KEY, blk: {
+        const raw = check.requestAt(0).?.raw;
+        const at = std.mem.indexOf(u8, raw, "Bearer ").?;
+        break :blk raw[at .. at + "Bearer ".len + AUTH_KEY.len];
+    });
+    try expectNoSecret(try fixture.poll(login), &.{AUTH_KEY});
+    fixture.release(login);
+
+    const status_text = try fixture.status();
+    try expectNoSecret(status_text, &.{AUTH_KEY});
+    const providers = (try fixture.object(status_text)).get("providers").?.array;
+    const deepseek = for (providers.items) |item| {
+        if (std.mem.eql(u8, item.object.get("id").?.string, "deepseek")) break item.object;
+    } else return error.ProviderMissing;
+    try std.testing.expectEqualStrings("stored", deepseek.get("key").?.object.get("state").?.string);
+
+    const refused = try fixture.begin("{\"provider\":\"deepseek\",\"method\":\"api_key\"}");
+    defer fixture.release(refused);
+    try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(refused, "sk-auth-abi-wrong"));
+    const failed = try fixture.settle(refused);
+    try std.testing.expectEqualStrings("failed", failed.get("state").?.string);
+    try std.testing.expect(failed.get("failure").? == .string);
+
+    const out = try fixture.object(try fixture.logout("{\"provider\":\"deepseek\"}"));
+    try std.testing.expect(out.get("removed").?.object.get("key").?.bool);
+    try std.testing.expect(!(try fixture.object(try fixture.logout("{\"provider\":\"deepseek\"}"))).get("removed").?.object.get("key").?.bool);
+}
+
+test "L2 auth: a refused device code fails the sign-in, a token response without a refresh token is not stored, and calls without their handles are refused" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.startHttpCassette(
+        &.{ AUTH_DEVICE_GRANT, "{\"error\":\"access_denied\"}" },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 400 Bad Request" },
+    );
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+
+    const login = try fixture.begin("{\"method\":\"device_code\",\"open_browser\":false}");
+    defer fixture.release(login);
+    const failed = try fixture.settle(login);
+    try std.testing.expectEqualStrings("failed", failed.get("state").?.string);
+    try std.testing.expect(failed.get("failure").? == .string);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, (try fixture.complete(login, "{\"model\":\"glm-5\"}")).code);
+
+    const no_refresh = "{\"access_token\":\"" ++ AUTH_ACCESS ++ "\",\"token_type\":\"bearer\",\"expires_in\":3600}";
+    const imported = try fixture.importToken("{\"provider\":\"metask\"}", no_refresh);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, imported.code);
+    try expectNoSecret(imported.diagnostic, &.{AUTH_ACCESS});
+    try std.testing.expect((try metaskStatus(&fixture)).get("session").? == .null);
+
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.auth().status()(null, &out, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.auth().pollLogin()(null, &out, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.auth().cancelLogin()(null, &diagnostic));
+    fixture.api.auth().releaseLogin()(null);
+}
+
+test "L2 auth: a Metask sign-in cancelled while it waits for the model choice is cancelled and stores nothing" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var replies = [_][]const u8{ AUTH_DEVICE_GRANT, "", AUTH_MODELS, AUTH_USERINFO };
+    var site = try harness.MockServer.startCassette(&replies, 0);
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    replies[1] = try fixture.tokenJson(origin, AUTH_ACCESS);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+
+    const login = try fixture.begin("{\"method\":\"device_code\",\"open_browser\":false}");
+    defer fixture.release(login);
+    try std.testing.expectEqualStrings("awaiting_completion", (try fixture.settle(login)).get("state").?.string);
+    try fixture.cancel(login);
+    try std.testing.expectEqualStrings("cancelled", (try fixture.object(try fixture.poll(login))).get("state").?.string);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, (try fixture.complete(login, "{\"model\":\"glm-5\"}")).code);
+    const metask = try metaskStatus(&fixture);
+    try std.testing.expect(metask.get("session").? == .null);
+    try std.testing.expectEqualStrings("absent", metask.get("auth_file").?.object.get("state").?.string);
+    try std.testing.expectEqual(@as(usize, 4), site.requestCount());
 }
