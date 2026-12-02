@@ -58,8 +58,6 @@ empty `### Migration`.
 - A hand-written Runtime table or validator expects 40 bytes and the two
   lock slots; the header's `metask_agentcore_api_v1_is_compatible` and every
   SDK do so already.
-- Initialize `RuntimeConfigV1.settings` to null (or zero the struct) unless
-  you pass settings; `reserved` is now one word at offset 88.
 - A Host that set `preview = 1` to enable every preview feature sets
   `METASK_AGENTCORE_PREVIEW_ALL`; `1` now enables only `ExecuteCode`.
 - A Host that set the library's state root, log or prices through the
