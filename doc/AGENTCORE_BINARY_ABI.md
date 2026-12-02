@@ -2884,6 +2884,24 @@ or control-message extensions require `metask_agentcore_get_api(2)` and v2
 types. Assigning a meaning or non-zero value to a reserved field is always an
 explicit wire-contract decision, never an inferred compatible extension.
 
+How revisions map to AgentCore versions and how a consumer pins a bundle
+([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2b, which
+names the script or test enforcing each rule):
+
+- A patch version never changes `abi_revision`: a consumer upgrades within a
+  minor by changing only its lock.
+- A minor version may change it, and then `sdk/CHANGELOG.md` carries a
+  `### Migration` entry for that release.
+- While v1 is experimental a consumer matches exactly. Its lock pins one
+  bundle by SHA-256 and the revision that bundle implements; a development
+  bundle (`X.Y.Z-dev+<commit12>`, published for every `main` commit) may
+  replace an unreleased revision's wire shape in place, so only the digest
+  identifies it. The Zig, Rust, Python and Node bindings refuse a library of
+  another revision; a C or C++ consumer calls
+  `metask_agentcore_api_v1_is_compatible` itself.
+- A consumer's locked minor `X.Y` receives patch fixes on a `release/X.Y`
+  branch (§4 of the release design).
+
 Revision 30's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract
 would need separately specified layouts and consumer gates.

@@ -181,7 +181,7 @@ Within a `tests` or `packages` scope the component and integration suites
 change can reach. `scripts/zig_closure.py` follows every test file's
 `@import` and `@embedFile` closure from the candidate tree. A use of a named
 module goes to the file the module root re-exports under that name
-(`@import("cc").agent_loop`), not the whole module. Only a struct that holds
+(`@import("test_core").agent_loop`), not the whole module. Only a struct that holds
 nothing but re-exports is followed this way. A struct with fields or
 functions brings in its whole file. A test file that runs a
 built binary (`METACODES_TEST_CLI_BIN`, `zig-out/bin/<name>`) depends on that
@@ -370,7 +370,11 @@ Run full primary-platform CI on `pull_request`, then merge the exact reviewed
 head. A label change runs it again (the `labeled` and `unlabeled` events),
 because the test ID comparison and the version state gate judge the
 labels the PR has when they run. Ordinary pushes to `main` do not repeat that run. The four required
-check names and their GitHub Actions source stay unchanged.
+check names and their GitHub Actions source stay unchanged. The one workflow a
+push to `main` (or to a `release/X.Y` maintenance branch) starts is
+`agentcore-dev.yml`: it runs no suite, only builds, publishes and links that
+commit's AgentCore development bundle on the three PR platforms
+([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2b).
 
 Confirm the required checks and independent review cover the same commit.
 Set `REVIEWED_SHA` to the full commit ID recorded in the review and merge:

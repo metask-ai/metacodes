@@ -1,6 +1,6 @@
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 const platform = @import("platform");
 
 const http_connection = cc.api_http_connection;

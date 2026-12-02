@@ -1,5 +1,5 @@
 const std = @import("std");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const RUNS = 10;
 const OLD_POLL_FLOOR_MS: i64 = 100;

@@ -10,7 +10,7 @@
 //! 顺序错则 UAF:wb.deinit 早于 driver join → driver 用已释放 wb。
 
 const std = @import("std");
-const app_mod = @import("../app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const time = @import("metacodes-internal").util.time;
 const log = @import("metacodes-internal").util.log;
 const registry = @import("registry.zig");
