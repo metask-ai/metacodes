@@ -15,7 +15,7 @@
 //!   写进 **caller 提供的 per-call buf**（非 SessionService 共享），各 UI 自渲染。
 
 const std = @import("std");
-const app_mod = @import("app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const types = @import("metacodes-internal").types;
 const model_command = @import("repl/model_command.zig");
 const model_availability = @import("metacodes-internal").api.model_availability;

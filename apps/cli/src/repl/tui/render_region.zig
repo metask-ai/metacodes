@@ -15,7 +15,7 @@
 const std = @import("std");
 const sync = @import("metacodes-internal").platform.sync;
 const screen_mirror = @import("screen_mirror.zig");
-const app_mod = @import("../../app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const types = @import("metacodes-internal").types;
 const ansi = @import("ansi.zig");
 const term = @import("term.zig");
@@ -1680,7 +1680,7 @@ pub const RenderRegion = struct {
         // key hint, so a draft keeps it; it is dropped when it does not fit
         // on the line, which must never wrap.
         var notice_buf: [96]u8 = undefined;
-        const mcp_startup = @import("../../app/mcp_startup.zig");
+        const mcp_startup = @import("metacodes-runner").app.mcp_startup;
         if (mcp_startup.notice(app.mcp_status.snapshot(), &notice_buf)) |n| {
             const lead: []const u8 = if (mode_plain.len == 0 and hint.len == 0) " " else " · ";
             const used = term.displayWidth(mode_plain) + term.displayWidth(hint);

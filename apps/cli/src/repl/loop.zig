@@ -12,7 +12,7 @@ const pfs = @import("metacodes-internal").platform.fs;
 const platform_sync = @import("metacodes-internal").platform.sync;
 const platform_term = @import("metacodes-internal").platform.terminal;
 const posix = std.posix;
-const app_mod = @import("../app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const provider_login = @import("metacodes-internal").api.provider_login;
 const oauth_login_mod = @import("metacodes-internal").api.oauth_login;
 const openrouter_login = @import("metacodes-internal").api.openrouter_login;
@@ -5428,8 +5428,8 @@ fn handleMcpReconnect(host: *const TurnHost, target: app_mod.McpReconnectTarget)
 /// `/mcp` while the servers are still connecting: each one's state so far.
 /// A connected server's tools are registered when the first message is
 /// sent (or `/mcp` runs again after every server has reported).
-fn printMcpConnecting(app: *const app_mod.App, startup: *const @import("../app/mcp_startup.zig").Startup) void {
-    const failure_detail = @import("../app/mcp_startup.zig").failureDetail;
+fn printMcpConnecting(app: *const app_mod.App, startup: *const @import("metacodes-runner").app.mcp_startup.Startup) void {
+    const failure_detail = @import("metacodes-runner").app.mcp_startup.failureDetail;
     const now = util_time.nowMs();
     cmd_output.print("MCP servers ({d}), connecting:\n", .{startup.jobs.len});
     for (startup.jobs) |*job| {
