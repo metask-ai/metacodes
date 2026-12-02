@@ -626,6 +626,7 @@ const cli_internal_module = "metacodes-internal";
 const cli_internal_growth_label = "cli-internal-growth";
 
 const CliInternalGrowth = enum { refused, allowed };
+const Widening = enum { refused, allowed };
 
 const CliInternalComparison = struct {
     base_uses: usize,
@@ -719,6 +720,7 @@ fn growth(
     files: []const SourceFile,
     findings: Findings,
     baseline: Baseline,
+    widening: Widening,
 ) !usize {
     var problems: usize = 0;
     const manifest = layers.manifest;
@@ -758,8 +760,13 @@ fn growth(
             const allowed_before = base.manifest.packages[before].allowed_dependencies;
             if (indexOfPath(allowed_before, dependency) < allowed_before.len) continue;
             if (base_layers.index(dependency) == null and try reachesNoFurther(arena, io, base, layers, base_layers, files, dependency, before)) continue;
-            problems += 1;
-            std.debug.print("layers.zon: `{s}` newly allows `{s}`; allowed_dependencies do not widen\n", .{ package.name, dependency });
+            switch (widening) {
+                .allowed => std.debug.print("layers.zon: `{s}` newly allows `{s}`, allowed by the PR's `layer-widening` label\n", .{ package.name, dependency }),
+                .refused => {
+                    problems += 1;
+                    std.debug.print("layers.zon: `{s}` newly allows `{s}`; allowed_dependencies do not widen, except in a layering PR of its own labelled `layer-widening` (doc/CI_DESIGN.md)\n", .{ package.name, dependency });
+                },
+            }
         }
     }
     return problems;
@@ -944,14 +951,14 @@ const Outcome = struct {
     problems: usize,
 };
 
-fn run(arena: std.mem.Allocator, io: std.Io, root: std.Io.Dir, wiring_text: []const u8, base: ?Base) !Outcome {
+fn run(arena: std.mem.Allocator, io: std.Io, root: std.Io.Dir, wiring_text: []const u8, base: ?Base, widening: Widening) !Outcome {
     const manifest = try parseZon(Manifest, arena, "layers.zon", try readZ(arena, io, root, "layers.zon"));
     const baseline = try parseZon(Baseline, arena, "layer_baseline.zon", try readZ(arena, io, root, "layer_baseline.zon"));
     const layers = try resolveLayers(arena, manifest);
     const files = try readTree(arena, io, root);
     const findings = try analyze(arena, layers, files, try parseWiring(arena, wiring_text));
     var problems = try check(arena, layers, findings, baseline) + checkRoots(layers, files);
-    if (base) |before| problems += try growth(arena, io, before, layers, files, findings, baseline);
+    if (base) |before| problems += try growth(arena, io, before, layers, files, findings, baseline, widening);
     return .{ .layers = layers, .files = files, .findings = findings, .problems = problems };
 }
 
@@ -967,6 +974,7 @@ pub fn main(init: std.process.Init) !void {
     var base_ref: ?[]const u8 = null;
     var summary_path: ?[]const u8 = null;
     var allowance: CliInternalGrowth = .refused;
+    var widening: Widening = .refused;
     while (args.next()) |flag| {
         if (std.mem.eql(u8, flag, "--print-baseline")) {
             print_baseline = true;
@@ -976,6 +984,8 @@ pub fn main(init: std.process.Init) !void {
             summary_path = args.next() orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, flag, "--allow-cli-internal-growth")) {
             allowance = .allowed;
+        } else if (std.mem.eql(u8, flag, "--allow-widening")) {
+            widening = .allowed;
         } else return error.InvalidArguments;
     }
 
@@ -983,7 +993,7 @@ pub fn main(init: std.process.Init) !void {
     defer root.close(init.io);
     const wiring_text = try std.Io.Dir.cwd().readFileAlloc(init.io, wiring_path, arena, .limited(16 * 1024 * 1024));
     const base = if (base_ref) |ref| try readBase(arena, init.io, ref) else null;
-    const outcome = try run(arena, init.io, root, wiring_text, base);
+    const outcome = try run(arena, init.io, root, wiring_text, base, widening);
     const cli_uses = cliInternalUses(outcome.files);
     const cli_comparison: ?CliInternalComparison = if (base) |before| try compareCliInternal(arena, init.io, before, outcome.files, allowance) else null;
     const cli_problems = if (cli_comparison) |comparison| comparison.problems else 0;
@@ -1066,6 +1076,17 @@ fn checkTreeAgainst(
     wiring: []const u8,
     test_base: ?TestBase,
 ) !usize {
+    return checkTreeWidening(files, layers_text, baseline_text, wiring, test_base, .refused);
+}
+
+fn checkTreeWidening(
+    files: []const [2][]const u8,
+    layers_text: []const u8,
+    baseline_text: []const u8,
+    wiring: []const u8,
+    test_base: ?TestBase,
+    widening: Widening,
+) !usize {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "layers.zon", .data = layers_text });
@@ -1082,7 +1103,7 @@ fn checkTreeAgainst(
         base.?.files = given.files;
         base.?.moves = given.moves;
     }
-    const outcome = try run(arena.allocator(), std.testing.io, tmp.dir, wiring, base);
+    const outcome = try run(arena.allocator(), std.testing.io, tmp.dir, wiring, base, widening);
     return outcome.problems;
 }
 
@@ -1264,6 +1285,15 @@ test "the kernel budget and allowed_dependencies may not widen against the base"
     };
     const narrower_base = TestBase{ .layers = narrower, .baseline = test_baseline };
     try std.testing.expectEqual(@as(usize, 1), try checkTreeAgainst(&clean_tree, test_layers, test_baseline, test_wiring, narrower_base));
+}
+
+test "the layer-widening label lets allowed_dependencies widen and nothing else" {
+    const narrower = comptime replaced(test_layers, "\"src/tools/\" }, .allowed_dependencies = .{ \"base\", \"kernel\" } },", "\"src/tools/\" }, .allowed_dependencies = .{\"base\"} },");
+    const narrower_base = TestBase{ .layers = narrower, .baseline = test_baseline };
+    try std.testing.expectEqual(@as(usize, 0), try checkTreeWidening(&clean_tree, test_layers, test_baseline, test_wiring, narrower_base, .allowed));
+    const raised = comptime replaced(test_layers, ".max_lines = 3", ".max_lines = 9");
+    try std.testing.expectEqual(@as(usize, 1), try checkTreeWidening(&clean_tree, raised, test_baseline, test_wiring, narrower_base, .allowed));
+    try std.testing.expectEqual(@as(usize, 2), try checkTreeWidening(&clean_tree, raised, test_baseline, test_wiring, narrower_base, .refused));
 }
 
 test "a shrinking baseline and budget pass against the base" {
