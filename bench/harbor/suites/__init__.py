@@ -14,7 +14,7 @@ runner kind:
   machine by an adapter's ``prepare()`` (``harbor run -p DIR``). Its task ids
   are the task directory names found there, read at runtime.
 - ``workbuddy``: the pinned WorkBuddy-Bench integration
-  (scripts/eval/workbuddy, launched by ``suites.workbuddy``).
+  (bench/workbuddy, launched by ``suites.workbuddy``).
 
 The launch API accepts a suite id plus explicit task ids. Every id must belong
 to that suite, so nothing a browser sends can widen what Harbor runs.
@@ -55,9 +55,9 @@ carries it. The module exposes::
     }                              # routed through the run's relay (judge())
 
 Task ids must match ``TASK`` (no glob characters: Harbor's ``-i`` is an
-fnmatch pattern). ``metacodes bench prepare --suite <id>`` runs ``prepare``
+fnmatch pattern). ``metacodes-bench prepare --suite <id>`` runs ``prepare``
 on the execution machine with ``dest = <state root>/bench/datasets/<suite id>``;
-``metacodes bench --dataset <suite id>=<dir>`` registers an existing
+``metacodes-bench --dataset <suite id>=<dir>`` registers an existing
 directory instead. Until the module exists the suite is listed as not yet
 available, with that reason.
 """
@@ -422,7 +422,7 @@ def task_ids(suite: Suite, ctx: Context) -> List[str]:
         lister: Callable = getattr(module, "tasks", local_tasks)
         found = [t for t in lister(dataset) if isinstance(t, str) and TASK.fullmatch(t)]
         if not found:
-            raise Unavailable(f"{suite.name} 数据集尚未准备：运行 metacodes bench prepare --suite {suite.id}"
+            raise Unavailable(f"{suite.name} 数据集尚未准备：运行 metacodes-bench prepare --suite {suite.id}"
                               f"，或用 --dataset {suite.id}=<目录> 指定已生成的数据集")
         return found
     from bench.harbor.suites import workbuddy

@@ -80,7 +80,7 @@ The node's SSH server must permit reverse forwarding to loopback
 (`GatewayPorts no` or `clientspecified`).
 
 ```sh
-metacodes bench share --executor node-b --peer-env node-b.env
+metacodes-bench share --executor node-b --peer-env node-b.env
 ```
 
 In a second terminal, copy just the pairing file to B once with
@@ -103,7 +103,7 @@ metacodes providers add manager --display-name "Metask manager" \
   --auth bearer --key-env MODEL_MANAGER_KEY --model "$model"
 metacodes login status
 metacodes
-metacodes bench --auth provider --model "manager/$model"
+metacodes-bench --auth provider --model "manager/$model"
 ```
 
 The node can list models and make inference requests while the manager

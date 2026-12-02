@@ -3,9 +3,12 @@
 `workbench.json` may list `executors`; without one the workbench runs on this
 host as before. An `ssh` executor runs the Harbor command on the remote host:
 
-- the executor is a Bench node: its own `metacodes` (installed by setup at
-  `<state_dir>/bin/metacodes`) answers `metacodes bench node ...` over SSH
-  (node.py), describes itself (`info`) and runs the trials;
+- the executor is a Bench node: a copy of this bench package (shipped by
+  setup into `<state_dir>/runtime/<digest>`, entered through
+  `<state_dir>/bin/metacodes-bench`) answers `metacodes-bench node ...` over
+  SSH (node.py), describes itself (`info`) and runs the trials. A node set up
+  before bench left the metacodes binary is that binary,
+  `<state_dir>/bin/metacodes`, and answers `metacodes bench node ...`;
 - the Linux release bundle the run evaluates is shipped over the SSH channel
   as a tar stream into a content-addressed directory under the executor's
   `state_dir`, once per digest;
@@ -27,6 +30,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -61,6 +65,17 @@ REMOTE_PATH = re.compile(r"^[A-Za-z0-9._/+-]{1,512}$")
 # strict; it is also interpolated into remote shell scripts.
 REMOTE_EXECUTABLE = re.compile(r"^[A-Za-z0-9._/+@ -]{1,512}$")
 DEFAULT_STATE_DIR = ".metacodes-bench"
+NODE_COMMAND = "metacodes-bench"
+RUNTIME_EXCLUDED = ("tests", "build")
+NODE_LAUNCHER = b"""#!/bin/sh
+self=$0
+while [ -L "$self" ]; do
+  target=$(readlink "$self")
+  case $target in /*) self=$target;; *) self=$(dirname "$self")/$target;; esac
+done
+root=$(cd "$(dirname "$self")" && pwd)
+exec "${METACODES_BENCH_PYTHON:-python3}" -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from bench.harbor.cli import entry; sys.exit(entry())' "$root" "$@"
+"""
 DEFAULT_LOCAL = "local"
 # Where `bench setup` installs tools (uv's ~/.local/bin, Homebrew). They are
 # appended to PATH, so an existing PATH entry always wins.
@@ -427,7 +442,10 @@ class SshExecutor:
 
     @property
     def node(self) -> str:
-        """The executor's own `metacodes`, relative to its home directory."""
+        return self.remote("bin", NODE_COMMAND)
+
+    @property
+    def legacy_node(self) -> str:
         return self.remote("bin", "metacodes")
 
 
@@ -798,23 +816,27 @@ def tunnel_unbound(executor: SshExecutor, ports: Sequence[int]) -> str:
 
 
 def node_prelude(executor: SshExecutor, binary: Optional[str] = None) -> str:
-    """Shell that sets $n to the executor's node and hands it the configured
-    Python. The node is `binary`, else setup's entry, else a `metacodes`
-    already on the executor's PATH; the probe and every node command share
-    this, so whatever the probe found is what runs."""
+    """Shell that sets $n to the executor's node, $node to the words that
+    start its node command, and hands it the configured Python. The node is
+    `binary`, else setup's entry, else the entry of a node set up before
+    bench left the metacodes binary, else a `metacodes-bench` already on the
+    executor's PATH; the probe and every node command share this, so
+    whatever the probe found is what runs."""
     q = shlex.quote
     find = (f"n={q(binary)}" if binary else
-            f'n={q(executor.node)}; [ -x "$n" ] || n=$(command -v metacodes 2>/dev/null)')
-    return (find + f"; py=$(command -v {q(executor.python)} 2>/dev/null); "
+            f'n={q(executor.node)}; [ -x "$n" ] || n={q(executor.legacy_node)}; '
+            f'[ -x "$n" ] || n=$(command -v {NODE_COMMAND} 2>/dev/null)')
+    return (find + '; case "${n##*/}" in metacodes) node="bench node";; *) node=node;; esac'
+            + f"; py=$(command -v {q(executor.python)} 2>/dev/null); "
             'if [ -n "$py" ]; then METACODES_BENCH_PYTHON=$py; export METACODES_BENCH_PYTHON; fi; ')
 
 
 def node_argv(executor: SshExecutor, *args: str, reverse: Optional[Tuple[int, int]] = None,
               binary: Optional[str] = None) -> List[str]:
-    """`ssh` argv running `metacodes bench node <args>` on the executor."""
+    """`ssh` argv running `metacodes-bench node <args>` on the executor."""
     script = (path_prefix() + node_prelude(executor, binary) +
-              '[ -n "$n" ] || { echo "metacodes node not found" >&2; exit 127; }; '
-              'exec "$n" bench node ' + shlex.join(args))
+              '[ -n "$n" ] || { echo "metacodes-bench node not found" >&2; exit 127; }; '
+              'exec "$n" $node ' + shlex.join(args))
     return ssh_argv(executor, ["sh", "-c", script], reverse=reverse)
 
 
@@ -825,13 +847,13 @@ def resolve_node(executor: SshExecutor, runner=subprocess.run) -> str:
         done = runner(shell_argv(executor, script), stdin=subprocess.DEVNULL, capture_output=True, text=True,
                       timeout=60)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ValueError(f"连接执行机器 {executor.name} 查找 metacodes 节点失败：{exc}") from None
+        raise ValueError(f"连接执行机器 {executor.name} 查找 Bench 节点失败：{exc}") from None
     if done.returncode == 127:
-        raise ValueError(f"执行机器 {executor.name} 上找不到 metacodes 节点；"
-                         f"运行 metacodes bench setup --executor {executor.name}")
+        raise ValueError(f"执行机器 {executor.name} 上找不到 Bench 节点；"
+                         f"运行 metacodes-bench setup --executor {executor.name}")
     lines = (done.stdout or "").strip().splitlines()
     if done.returncode != 0 or not lines:
-        raise ValueError(f"连接执行机器 {executor.name} 查找 metacodes 节点失败（退出码 {done.returncode}）："
+        raise ValueError(f"连接执行机器 {executor.name} 查找 Bench 节点失败（退出码 {done.returncode}）："
                          f"{(done.stderr or '').strip()[-300:]}")
     return lines[-1]
 
@@ -875,7 +897,7 @@ echo "brew=$(command -v brew 2>/dev/null)"
 echo "colima=$(command -v colima 2>/dev/null)"
 if sudo -n true 2>/dev/null; then echo "sudo=1"; else echo "sudo=0"; fi
 NODE_PRELUDE
-if [ -n "$n" ] && [ -x "$n" ]; then echo "node=$("$n" bench node info --json --peer PEER 2>/dev/null)"; fi
+if [ -n "$n" ] && [ -x "$n" ]; then echo "node=$("$n" $node info --json --peer PEER 2>/dev/null)"; fi
 if command -v ip >/dev/null 2>&1; then
   echo "docker0=$(ip -4 -o addr show docker0 2>/dev/null | sed -n 's/.* inet \([0-9.]*\).*/\1/p' | head -n 1)"
 fi
@@ -984,16 +1006,16 @@ def node_problem(executor: SshExecutor, facts: Dict) -> Optional[str]:
     where = f"{executor.name}（{executor.destination}:{executor.port}）"
     node = facts.get("node")
     if node is None:
-        return f"{where} 上还没有 metacodes 节点；运行 metacodes bench setup --executor {executor.name} 或点“一键配置”安装"
+        return f"{where} 上还没有 Bench 节点；运行 metacodes-bench setup --executor {executor.name} 或点“一键配置”安装"
     if node.get("protocol") != PROTOCOL:
-        return (f"{where} 上的 metacodes 节点（{node.get('version') or '版本未知'}，协议 {node.get('protocol')}）"
-                f"与工作台（协议 {PROTOCOL}）不兼容；运行 metacodes bench setup --executor {executor.name} 更新")
+        return (f"{where} 上的 Bench 节点（{node.get('version') or '版本未知'}，协议 {node.get('protocol')}）"
+                f"与工作台（协议 {PROTOCOL}）不兼容；运行 metacodes-bench setup --executor {executor.name} 更新")
     return None
 
 
 def reasons(executor: Executor, facts: Dict) -> List[str]:
     """Readiness reasons (Chinese, user-facing) for one executor."""
-    setup = "；可运行 metacodes bench setup" + (" --executor " + executor.name if isinstance(executor, SshExecutor) else "") + " 或点“一键配置”"
+    setup = "；可运行 metacodes-bench setup" + (" --executor " + executor.name if isinstance(executor, SshExecutor) else "") + " 或点“一键配置”"
     if isinstance(executor, SshExecutor):
         where = f"{executor.name}（{executor.destination}:{executor.port}）"
         error = facts.get("error")
@@ -1072,8 +1094,10 @@ def tree_files(root: Path, names=None) -> List[str]:
     return found
 
 
-def tree_digest(root: Path, names: List[str]) -> str:
+def tree_digest(root: Path, names: List[str], generated: Sequence[Tuple[str, bytes]] = ()) -> str:
     digest = hashlib.sha256()
+    for name, content in generated:
+        digest.update(name.encode() + b"\0" + content + b"\0")
     for name in names:
         path = Path(root) / name
         digest.update(name.encode() + b"\0")
@@ -1086,7 +1110,8 @@ def tree_digest(root: Path, names: List[str]) -> str:
 
 
 def ship(executor: SshExecutor, root: Path, names: List[str], destination: str, log=print,
-         runner=subprocess.run, popen=subprocess.Popen, force=False) -> bool:
+         runner=subprocess.run, popen=subprocess.Popen, force=False,
+         generated: Sequence[Tuple[str, bytes]] = ()) -> bool:
     """Copy `names` under `root` into `destination` on the executor, once.
 
     The directory appears atomically (extracted beside it, then renamed) and
@@ -1103,7 +1128,7 @@ def ship(executor: SshExecutor, root: Path, names: List[str], destination: str, 
     script = (f"set -e; mkdir -p {q(temporary)}; tar -xf - -C {q(temporary)}; touch {q(temporary)}/.complete; "
               f"rm -rf {q(destination)}; mv {q(temporary)} {q(destination)}")
     argv = ssh_argv(executor, ["sh", "-c", script])
-    log(f"$ {display(argv)}  < tar({len(names)} 个文件)")
+    log(f"$ {display(argv)}  < tar({len(names) + len(generated)} 个文件)")
     process = popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         with tarfile.open(fileobj=process.stdin, mode="w|", format=tarfile.PAX_FORMAT) as archive:
@@ -1114,6 +1139,10 @@ def ship(executor: SshExecutor, root: Path, names: List[str], destination: str, 
                 info.uname = info.gname = ""
                 with path.open("rb") as source:
                     archive.addfile(info, source)
+            for name, content in generated:
+                info = tarfile.TarInfo(name)
+                info.size, info.mode = len(content), 0o755
+                archive.addfile(info, io.BytesIO(content))
         process.stdin.close()
     except BrokenPipeError:
         pass
@@ -1121,6 +1150,43 @@ def ship(executor: SshExecutor, root: Path, names: List[str], destination: str, 
     if process.wait() != 0:
         raise ValueError(f"复制到 {executor.name}:{destination} 失败：{stderr.strip()[-300:]}")
     return True
+
+
+def runtime_files() -> Tuple[Path, List[str]]:
+    import bench
+    package = Path(bench.__file__).resolve().parent
+    names = [path.relative_to(package.parent).as_posix() for path in sorted(package.rglob("*"))
+             if path.is_file() and not path.is_symlink() and path.suffix not in (".pyc", ".pyo")
+             and "__pycache__" not in path.parts and path.relative_to(package).parts[0] not in RUNTIME_EXCLUDED
+             and not path.relative_to(package).parts[0].endswith(".egg-info")]
+    return package.parent, names
+
+
+def local_runtime(directory: Path) -> Path:
+    root, names = runtime_files()
+    target = Path(directory) / tree_digest(root, names)
+    if (target / ".complete").is_file():
+        return target
+    staging = target.with_name(f"{target.name}.tmp-{uuid.uuid4().hex[:8]}")
+    for name in names:
+        (staging / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / name, staging / name)
+    (staging / ".complete").touch()
+    try:
+        staging.rename(target)
+    except OSError:
+        shutil.rmtree(staging, ignore_errors=True)
+        if not (target / ".complete").is_file():
+            raise
+    return target
+
+
+def ship_runtime(executor: SshExecutor, log=print, **kwargs) -> str:
+    root, names = runtime_files()
+    generated = [(NODE_COMMAND, NODE_LAUNCHER)]
+    destination = executor.remote("runtime", tree_digest(root, names, generated))
+    ship(executor, root, names, destination, log=log, generated=generated, **kwargs)
+    return destination + "/" + NODE_COMMAND
 
 
 def ship_bundle(executor: SshExecutor, bundle: Path, log=print, **kwargs) -> str:
@@ -1212,7 +1278,7 @@ def registry_dataset(ref: str, cache_root: Path, harbor: Optional[str], expected
         return cached
     if not harbor:
         raise ValueError("工作台本机缺少 Harbor，无法下载注册表评测集 " + ref +
-                         "；请运行 metacodes bench setup，或 uv tool install harbor==0.26.0")
+                         "；请运行 metacodes-bench setup，或 uv tool install harbor==0.26.0")
     cache_root.mkdir(parents=True, exist_ok=True)
     work = cache_root / (final.name + ".tmp-" + uuid.uuid4().hex[:8])
     argv = [harbor, "download", ref, "-o", str(work)]
@@ -1574,14 +1640,14 @@ class RemoteRun:
                 answered = False
             if not answered:
                 self.log(f"apt 缓存 {self.executor.apt_cache_url} 没有响应：本次运行的任务容器直接使用自己的 apt 源；"
-                         f"运行 metacodes bench setup --executor {self.executor.name} 重新启动缓存")
+                         f"运行 metacodes-bench setup --executor {self.executor.name} 重新启动缓存")
                 left_out.append(APT_PROXY_SETTING)
         return self.executor.compose_overlay(left_out, cached=self.download_cache_kinds())
 
     def gateway_route(self, local: Optional[Path]) -> Optional[Dict[str, str]]:
         if not self.executor.gateway:
             return None
-        setup = f"运行 metacodes bench setup --executor {self.executor.name} "
+        setup = f"运行 metacodes-bench setup --executor {self.executor.name} "
         if local is None:
             self.log("缓存网关：本次运行的数据集不在工作台，无法确认任务的网络设置；任务容器直接出网")
             return None
@@ -1625,7 +1691,7 @@ class RemoteRun:
         if not routes:
             return []
         url = self.executor.download_cache_url
-        setup = f"运行 metacodes bench setup --executor {self.executor.name} "
+        setup = f"运行 metacodes-bench setup --executor {self.executor.name} "
         try:
             done = self.runner(shell_argv(self.executor, download_cache_probe(self.executor, 3)),
                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
@@ -2005,7 +2071,7 @@ class RemoteRun:
     def results_note(self) -> Dict:
         """Where the results still are, and how to copy them."""
         return {"executor": self.executor.name, "path": self.remote_job_dir,
-                "retry": "metacodes bench sync --run " + self.spec["name"]}
+                "retry": "metacodes-bench sync --run " + self.spec["name"]}
 
 
 def cancel_remote_run(executor: SshExecutor, name: str, remote_spec_path: Optional[str] = None, *,

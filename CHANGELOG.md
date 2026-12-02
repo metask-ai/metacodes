@@ -10,6 +10,18 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Changed
+
+- **Bench is its own program, `metacodes-bench`.** The workbench no longer
+  ships inside the `metacodes` binary: install the `bench/` Python package
+  (`python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"`)
+  and run `metacodes-bench` with the same actions and options as before, plus
+  `--state-dir` and `--metacodes <path>`. It keeps using `<state root>/bench`,
+  so existing jobs and settings carry over. `metacodes bench` now prints these
+  instructions and exits with status 2. `metacodes-bench setup --executor`
+  ships the bench package to SSH nodes; a node set up earlier keeps working
+  until setup replaces it. Bench depends on metacodes only through a release
+  bundle, published or built from a git revision of `source_repo`.
 ### Added
 
 - **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
