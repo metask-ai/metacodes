@@ -968,6 +968,49 @@ pub const LoginDialog = struct {
         };
     }
 
+    const Columns = struct { number: usize, id: usize, name: usize };
+
+    fn columnWidths(self: *const LoginDialog) Columns {
+        var widths: Columns = .{ .number = std.fmt.count("{d}", .{self.choices_len}), .id = 0, .name = 0 };
+        for (self.choices[0..self.choices_len]) |*choice| {
+            widths.id = @max(widths.id, term.displayWidth(choice.profile.id.slice()));
+            widths.name = @max(widths.name, term.displayWidth(label(choice)));
+        }
+        return widths;
+    }
+
+    fn drawChoice(p: *Pane, choice: *const Choice, number: usize, selected: bool, widths: Columns) !void {
+        const th = p.th;
+        const ascii = std.mem.eql(u8, th.box_h, "-");
+        const pointer: []const u8 = if (!selected) "  " else if (ascii) "> " else "❯ ";
+        var row_buf: [256]u8 = undefined;
+        var row: std.Io.Writer = .fixed(&row_buf);
+        writePadding(&row, widths.number -| std.fmt.count("{d}", .{number}));
+        row.print("{d}. ", .{number}) catch {};
+        writeColumn(&row, choice.profile.id.slice(), widths.id + 2);
+        writeColumn(&row, label(choice), widths.name + 2);
+        var how_buf: [64]u8 = undefined;
+        const how = if (choice.profile.oauth_support == .unofficial)
+            std.fmt.bufPrint(&how_buf, "{s} · unofficial", .{method(choice)}) catch method(choice)
+        else
+            method(choice);
+        const style = if (selected) th.accent else "";
+        try p.spans(&.{
+            .{ .style = style, .text = pointer },
+            .{ .style = style, .text = row.buffered() },
+            .{ .style = th.dim, .text = how },
+        });
+    }
+
+    fn writeColumn(w: *std.Io.Writer, text: []const u8, width: usize) void {
+        w.writeAll(text) catch {};
+        writePadding(w, width -| term.displayWidth(text));
+    }
+
+    fn writePadding(w: *std.Io.Writer, count: usize) void {
+        for (0..count) |_| w.writeByte(' ') catch {};
+    }
+
     pub fn draw(self: *LoginDialog, p: *Pane) !void {
         try p.rule();
         try p.title("Login");
@@ -990,13 +1033,9 @@ pub const LoginDialog = struct {
                     var above_buf: [32]u8 = undefined;
                     try p.dim(std.fmt.bufPrint(&above_buf, "  ↑ {d} more", .{self.top}) catch "  ↑ more");
                 }
+                const widths = self.columnWidths();
                 for (self.choices[self.top .. self.top + window], self.top..) |*choice, i| {
-                    var how_buf: [64]u8 = undefined;
-                    const how = if (choice.profile.oauth_support == .unofficial)
-                        std.fmt.bufPrint(&how_buf, "{s} · unofficial", .{method(choice)}) catch method(choice)
-                    else
-                        method(choice);
-                    try p.option(i + 1, i == self.sel, label(choice), how);
+                    try drawChoice(p, choice, i + 1, i == self.sel, widths);
                 }
                 if (self.top + window < self.choices_len) {
                     var below_buf: [32]u8 = undefined;
@@ -2200,8 +2239,8 @@ test "login: the list wraps, numbers are shown, Esc interrupts" {
     dialog.add(.{ .profile = &profile, .method = .{ .flow = flow } });
     const plain = try renderPlain(&dialog, 80);
     defer testing.allocator.free(plain);
-    try testing.expect(std.mem.indexOf(u8, plain, "> 1. Dialog Test · browser sign-in") != null);
-    try testing.expect(std.mem.indexOf(u8, plain, "    2. Dialog Test") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "> 1. dialog-test  Dialog Test  browser sign-in") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "    2. dialog-test  Dialog Test") != null);
     try testing.expectEqual(Step.redraw, dialog.key(.up));
     try testing.expectEqual(@as(usize, 1), dialog.sel);
     try testing.expectEqual(Step.redraw, dialog.key(.down));
@@ -2229,7 +2268,27 @@ test "login: an unofficial sign-in says so in the list" {
     dialog.add(.{ .profile = &profile, .method = .{ .flow = flow } });
     const plain = try renderPlain(&dialog, 80);
     defer testing.allocator.free(plain);
-    try testing.expect(std.mem.indexOf(u8, plain, "> 1. Dialog Test · browser sign-in · unofficial") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "> 1. dialog-test  Dialog Test  browser sign-in · unofficial") != null);
+}
+
+test "login: the list lines up each provider's /login id, name and way of signing in in columns (#1027)" {
+    const ids = @import("metacodes-internal").provider.ids;
+    var kimi = @import("metacodes-internal").provider.profiles.zai_coding_plan.PROFILE;
+    kimi.id = ids.Slug.lit("kimi");
+    kimi.display_name = "Moonshot Kimi";
+    var kimi_code = kimi;
+    kimi_code.id = ids.Slug.lit("kimi-code");
+    kimi_code.display_name = "Kimi Code";
+    var dialog = LoginDialog{ .allocator = testing.allocator, .io = undefined, .key_options = .{ .state_root = "", .open_browser = false } };
+    defer dialog.deinit();
+    dialog.add(.{ .profile = &kimi, .method = .api_key });
+    dialog.add(.{ .profile = &kimi_code, .method = .api_key });
+    dialog.add(openrouterChoice(.{ .state_root = "", .open_browser = false }));
+    const listed = try renderPlain(&dialog, 80);
+    defer testing.allocator.free(listed);
+    try testing.expect(std.mem.indexOf(u8, listed, "  > 1. kimi        Moonshot Kimi  API key\n") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "    2. kimi-code   Kimi Code      API key\n") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "    3. openrouter  OpenRouter     browser sign-in\n") != null);
 }
 
 /// `count` key providers `p1`…`p<count>` (the GLM Coding Plan's setup).
@@ -2257,7 +2316,8 @@ test "login: past the rows it shows, the list scrolls, and /login <id> still sta
 
     const top = try renderPlain(&dialog, 160);
     defer testing.allocator.free(top);
-    try testing.expect(std.mem.indexOf(u8, top, "12. Z.AI GLM Coding Plan") != null);
+    try testing.expect(std.mem.indexOf(u8, top, "  >  1. p1   Z.AI GLM Coding Plan  API key\n") != null);
+    try testing.expect(std.mem.indexOf(u8, top, "    12. p12  Z.AI GLM Coding Plan  API key\n") != null);
     try testing.expect(std.mem.indexOf(u8, top, "13. ") == null);
     try testing.expect(std.mem.indexOf(u8, top, "↓ 2 more") != null);
     try testing.expect(std.mem.indexOf(u8, top, "not shown") == null);
@@ -2267,7 +2327,7 @@ test "login: past the rows it shows, the list scrolls, and /login <id> still sta
     const bottom = try renderPlain(&dialog, 160);
     defer testing.allocator.free(bottom);
     try testing.expect(std.mem.indexOf(u8, bottom, "↑ 2 more") != null);
-    try testing.expect(std.mem.indexOf(u8, bottom, "> 14. Z.AI GLM Coding Plan") != null);
+    try testing.expect(std.mem.indexOf(u8, bottom, "> 14. p14  Z.AI GLM Coding Plan") != null);
     try testing.expect(std.mem.indexOf(u8, bottom, " 2. ") == null);
     try testing.expectEqual(Step.redraw, dialog.key(.down));
     try testing.expectEqual(@as(usize, 0), dialog.sel);
@@ -2302,7 +2362,7 @@ test "login: a key provider goes plan page → paste, and the key is never drawn
     dialog.add(.{ .profile = zai, .method = .api_key });
     const listed = try renderPlain(&dialog, 200);
     defer testing.allocator.free(listed);
-    try testing.expect(std.mem.indexOf(u8, listed, "Z.AI GLM Coding Plan · API key") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "zai-coding-plan  Z.AI GLM Coding Plan  API key") != null);
 
     try testing.expectEqual(Step.redraw, dialog.key(.enter));
     try testing.expectEqual(LoginDialog.Stage.key_page, dialog.stage);
@@ -2395,7 +2455,7 @@ test "login: a key grant asks which way; the other device shows its page and tak
     dialog.add(openrouterChoice(.{ .state_root = "", .open_browser = false }));
     const listed = try renderPlain(&dialog, 200);
     defer testing.allocator.free(listed);
-    try testing.expect(std.mem.indexOf(u8, listed, "OpenRouter · browser sign-in") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "openrouter  OpenRouter  browser sign-in") != null);
 
     // Enter asks which way, the browser here first; nothing runs yet.
     try testing.expectEqual(Step.redraw, dialog.key(.enter));
