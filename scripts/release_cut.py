@@ -236,19 +236,30 @@ def repin_fingerprint(root: Path) -> None:
     run([sys.executable, "scripts/eval/plugin_release_gate.py", "--refresh-implementation-fingerprint"], root)
 
 
+PRE_PACKAGE_VERSION_ZIG = "src/version.zig"
+
+
+def version_mirror(root: Path) -> str:
+    if (root / VERSION_ZIG).is_file() or not (root / PRE_PACKAGE_VERSION_ZIG).is_file():
+        return VERSION_ZIG
+    return PRE_PACKAGE_VERSION_ZIG
+
+
 def current_versions(root: Path) -> Tuple[str, str]:
+    mirror = version_mirror(root)
     zon = ZON_VERSION_RE.search(read(root, ZON))
-    zig = ZIG_VERSION_RE.search(read(root, VERSION_ZIG))
+    zig = ZIG_VERSION_RE.search(read(root, mirror))
     if zon is None or zig is None:
-        raise CutError("could not find the version declarations in build.zig.zon / packages/base/src/version.zig")
+        raise CutError(f"could not find the version declarations in {ZON} / {mirror}")
     if zon.group(2) != zig.group(2):
-        raise CutError(f"version mirror disagrees: {ZON}={zon.group(2)} {VERSION_ZIG}={zig.group(2)}")
+        raise CutError(f"version mirror disagrees: {ZON}={zon.group(2)} {mirror}={zig.group(2)}")
     return zon.group(2), zig.group(2)
 
 
 def apply_version(root: Path, version: str) -> None:
+    mirror = version_mirror(root)
     write(root, ZON, set_version_text(read(root, ZON), ZON_VERSION_RE, version, ZON))
-    write(root, VERSION_ZIG, set_version_text(read(root, VERSION_ZIG), ZIG_VERSION_RE, version, VERSION_ZIG))
+    write(root, mirror, set_version_text(read(root, mirror), ZIG_VERSION_RE, version, mirror))
 
 
 def open_release_prs(root: Path) -> List[Tuple[int, str]]:

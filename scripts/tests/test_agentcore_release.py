@@ -1341,9 +1341,13 @@ class MaintenanceLineTest(Tree):
     """A `release/X.Y` branch from a release tag delivers development bundles."""
 
     WORKFLOW = "name: AgentCore development bundles\n"
+    MIRROR = common.VERSION_ZIG
 
     def setUp(self) -> None:
         super().setUp()
+        if self.MIRROR != common.VERSION_ZIG:
+            (self.root / self.MIRROR).parent.mkdir(parents=True, exist_ok=True)
+            git(self.root, "mv", common.VERSION_ZIG, self.MIRROR)
         (self.root / rc.CHANGELOG).write_text("# Changelog\n\n## Unreleased\n", encoding="utf-8")
         self.commit("docs: changelog")
         release.apply_cut(self.root, "0.13.0", "0.10.0", "2026-11-01")
@@ -1374,6 +1378,8 @@ class MaintenanceLineTest(Tree):
         self.assertEqual(rc.open_maintenance(self.root, "0.10.0", "0.13.0", self.WORKFLOW, repinned.append), ("0.10.1-dev", "0.13.1-dev"))
         self.assertEqual(repinned, [self.root])
         self.assertEqual(contract.sdk_version(self.root), "0.13.1-dev")
+        self.assertEqual(rc.current_versions(self.root), ("0.10.1-dev", "0.10.1-dev"))
+        self.assertIn('"0.10.1-dev"', (self.root / self.MIRROR).read_text(encoding="utf-8"))
         self.assertEqual((self.root / rc.DEV_WORKFLOW).read_text(encoding="utf-8"), self.WORKFLOW)
         self.assertIn("## Unreleased", contract.text_of((self.root / contract.SDK_CHANGELOG).read_bytes()))
         self.commit("chore: open maintenance line release/0.13")
@@ -1389,6 +1395,12 @@ class MaintenanceLineTest(Tree):
     def commit_fix(self) -> None:
         (self.root / "src" / "lib.zig").write_text("pub const x = 3;\n", encoding="utf-8")
         self.commit("fix: a patch for the maintained line")
+
+
+class PrePackageMaintenanceLineTest(MaintenanceLineTest):
+    """Tags before the package split (0.13.0 and older) keep the version mirror in `src/`."""
+
+    MIRROR = rc.PRE_PACKAGE_VERSION_ZIG
 
 
 class DevelopmentWorkflowTest(unittest.TestCase):
