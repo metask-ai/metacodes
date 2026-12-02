@@ -21,17 +21,6 @@
 //!   same route, and leaves any other session where it is;
 //! - `applyMetaskSession` (`/login`) revokes the session it replaced, once
 //!   the new one is stored and bound, and never when it fails (#560).
-//!
-//! Through the real CLI (`METACODES_TEST_CLI_BIN`):
-//! - `metacodes logout` removes both sign-ins and a Metask default, says
-//!   which, and the next start falls back to `.env` instead of failing;
-//! - `metacodes login --provider metask` revokes the session it replaced
-//!   (#560);
-//! - a plain start with only the Metask session signs in with it, at the
-//!   gateway it names (#499, #527);
-//! - a stored default whose provider has no key is passed over with one
-//!   warning (level 2), and is used when it has one;
-//! - `--provider` naming a provider without a key stops `-p` with its help.
 
 const std = @import("std");
 const harness = @import("harness");

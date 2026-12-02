@@ -26,16 +26,6 @@
 //!
 //! - a `/model` pick binds the stored sign-in with the Codex request profile,
 //!   and the next start resolves the stored default and its sign-in.
-//!
-//! Through the real CLI (`METACODES_TEST_CLI_BIN`), with `METACODES_BASE_URL`
-//! on the mock backend:
-//! - `-p` on `--provider chatgpt-codex` signs in with the stored sign-in and
-//!   sends the Codex request profile's headers and body;
-//! - a used-up plan is not retried and says when it resets; a plan without
-//!   Codex is not retried and says so;
-//! - without a sign-in, `-p` says how to sign in and offers no key;
-//! - with no state root and no key, `-p` gives the provider's credential
-//!   help, not a sign-in failure.
 
 const std = @import("std");
 const harness = @import("harness");
