@@ -34,9 +34,9 @@ def iso(when: float) -> str:
 
 
 def job(status: str, created: float = NOW - 30, labels=(LABEL,), name: str = MACOS.pool_job,
-        conclusion: str = "") -> dict:
+        conclusion: str = "", started: float = NOW - 20) -> dict:
     return {"name": name, "status": status, "labels": list(labels), "created_at": iso(created),
-            "conclusion": conclusion or None}
+            "started_at": iso(started), "conclusion": conclusion or None}
 
 
 def decide(pool=plan.Occupancy(0, 0, 0.0), switch=ON, **kwargs):
@@ -84,8 +84,8 @@ class OccupancyTest(unittest.TestCase):
         jobs = [job("in_progress"), job("queued", created=NOW - 400), job("queued", created=NOW - 100),
                 job("completed"), job("in_progress", labels=("macos-latest",)), job("waiting"),
                 job("in_progress", labels=("metacodes-windows-vm",))]
-        self.assertEqual(plan.occupancy(jobs, LABEL, NOW), plan.Occupancy(1, 2, 400.0))
-        self.assertEqual(plan.occupancy(jobs, "metacodes-windows-vm", NOW), plan.Occupancy(1, 0, 0.0))
+        self.assertEqual(plan.occupancy(jobs, LABEL, NOW), plan.Occupancy(1, 2, 400.0, 20.0))
+        self.assertEqual(plan.occupancy(jobs, "metacodes-windows-vm", NOW), plan.Occupancy(1, 0, 0.0, 20.0))
         self.assertEqual(plan.occupancy([], LABEL, NOW), plan.Occupancy(0, 0, 0.0))
 
 
@@ -116,6 +116,35 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(mode, "hosted")
         self.assertIn("may be down", reason)
         self.assertEqual(decide(plan.Occupancy(0, 1, 60.0))[0], "self-hosted")
+
+    def test_a_full_pool_takes_the_gates_when_a_round_of_hosted_jobs_already_waits(self) -> None:
+        full = plan.Occupancy(2, 0, 0.0, 20 * 60.0)
+        backlog = plan.Occupancy(MACOS.hosted_slots, MACOS.hosted_slots, 600.0)
+        mode, reason = decide(full, hosted=backlog, hosted_slots=MACOS.hosted_slots)
+        self.assertEqual(mode, "self-hosted")
+        self.assertIn("queued behind the pool", reason)
+        cases = {
+            "hosted runners still have room": decide(full, hosted=plan.Occupancy(5, 4, 60.0),
+                                                     hosted_slots=MACOS.hosted_slots),
+            "hosted runners that never queue": decide(full, hosted=backlog, hosted_slots=WINDOWS.hosted_slots),
+            "someone already queued for the pool": decide(plan.Occupancy(2, 1, 60.0), hosted=backlog,
+                                                          hosted_slots=MACOS.hosted_slots),
+            "no pool job running": decide(plan.Occupancy(0, 2, 60.0), hosted=backlog,
+                                          hosted_slots=MACOS.hosted_slots),
+            "unknown hosted occupancy": decide(full, hosted=None, hosted_slots=MACOS.hosted_slots),
+        }
+        for case, (mode, reason) in cases.items():
+            with self.subTest(case=case):
+                self.assertEqual(mode, "hosted", reason)
+        self.assertEqual(decide(full, hosted=backlog, hosted_slots=MACOS.hosted_slots, member_pr=False)[0],
+                         "hosted")
+
+    def test_behind_a_full_pool_the_pickup_timeout_covers_the_running_jobs_time_limit(self) -> None:
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(1, 0, 0.0, 50 * 60.0)), 5)
+        self.assertEqual(plan.pickup_minutes(ON, None), 5)
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 0, 0.0, 20 * 60.0 + 1)), 5 + 40)
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 0, 0.0, 0.0)), 5 + 60)
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 0, 0.0, 90 * 60.0)), 5)
 
     def test_mains_warm_run_fills_both_cache_lines(self) -> None:
         self.assertEqual(decide(warm_cache="true", pool=None)[0], "both")
@@ -324,6 +353,20 @@ class CommandTest(unittest.TestCase):
         self.assertEqual((got["macos_mode"], got["windows_mode"]), ("hosted", "hosted"))
         self.assertEqual(got["windows_label"], plan.FALLBACK_LIMITS["windows"].label)  # every output stays defined
 
+    def test_plan_queues_behind_a_full_pool_while_hosted_runners_are_backed_up(self) -> None:
+        hosted = [job("queued", labels=("macos-latest",), name="Gates (macOS) / product")
+                  for _ in range(MACOS.hosted_slots)]
+        busy = [job("in_progress", started=NOW - 25 * 60), job("in_progress", started=NOW - 10 * 60)]
+        self.plan(FakeAPI(self.plan_routes(busy + hosted)))
+        got = self.outputs()
+        self.assertEqual(got["macos_mode"], "self-hosted")
+        self.assertIn("queued behind the pool", got["macos_reason"])
+        self.assertEqual(got["macos_pickup_timeout_minutes"], str(5 + 35))
+        self.output.unlink()
+        self.plan(FakeAPI(self.plan_routes(busy + hosted[1:])))
+        got = self.outputs()
+        self.assertEqual((got["macos_mode"], got["macos_pickup_timeout_minutes"]), ("hosted", "5"))
+
     def test_watch_follows_a_taken_job_to_its_end(self) -> None:
         api = FakeAPI({ATTEMPT_JOBS: [{"jobs": [job("queued", name=WINDOWS.pool_job)]},
                                       {"jobs": [job("in_progress", name=WINDOWS.pool_job)]},
@@ -493,9 +536,11 @@ class WorkflowTest(unittest.TestCase):
                 self.assertIn(f"watch --platform {name} ", step["run"])
                 self.assertEqual(spec["outputs"], {"fallback": "${{ steps.watch.outputs.fallback }}",
                                                    "vm_result": "${{ steps.watch.outputs.vm_result }}"})
-                # The watch outlives the pool job's own limit.
+                # The watch outlives the pool job's own limit, behind a running pool job too.
                 limit = plan.load_switches(ROOT / plan.SWITCH)[name]
-                self.assertGreater(spec["timeout-minutes"], limit.timeout_minutes + limit.pickup_timeout_minutes)
+                queued = limit.timeout_minutes if plan.PLATFORMS[name].hosted_slots else 0
+                self.assertGreater(spec["timeout-minutes"],
+                                   queued + limit.timeout_minutes + limit.pickup_timeout_minutes)
 
     def test_the_hosted_legs_run_unless_a_vm_took_the_gates(self) -> None:
         for name, (hosted_id, _, watch_id, _, _) in JOBS.items():

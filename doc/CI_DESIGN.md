@@ -771,7 +771,8 @@ already obeys it.
 
 **Where a run goes** (`runner-plan`, `scripts/ci_pool_plan.py plan`). With the
 run's read-only token it lists this repository's other CI jobs once, counts
-per platform those that hold or wait for one of its pool's VMs, and decides
+per platform those that hold or wait for one of its pool's VMs and those that
+hold or wait for a hosted runner of its kind (`macos-latest`), and decides
 each platform, first match wins:
 
 | Situation | Mode |
@@ -780,10 +781,28 @@ each platform, first match wins:
 | Release fast path, or a documentation-only change | `hosted` (the gates only check out) |
 | `main`'s warm run (§5) | `both`, so both cache lines stay warm |
 | Not a pull request, or its author is not an organization `MEMBER`, `OWNER` or `COLLABORATOR` | `hosted` |
+| Running pool jobs fill the slots, none waits for the pool, and at least as many hosted jobs wait as the organization runs at once (macOS: 5) | `self-hosted`, queued behind the running job |
 | Running plus waiting pool jobs fill the slots | `hosted` |
 | A pool job has waited longer than the pickup timeout | `hosted`: the pool may be down |
 | Otherwise | `self-hosted` |
 | Any error reading GitHub | `hosted` |
+
+**Queuing behind a busy pool.** A plan that finds the pool full would send
+the gates to the hosted legs, and that choice is final: GitHub cannot move a
+queued job to another runner or cancel one job of a run, and the required
+check waits for every hosted leg. On 2026-12-02 a batch of pull requests
+filled the organization's five hosted macOS runners: each pull request's
+three legs waited 26 to 120 minutes for a runner, while the pool, which runs
+the gates in about 27 minutes, sat idle between its jobs. So when a whole round of
+hosted macOS jobs already waits (as many as the organization runs at once)
+and nobody waits for the pool yet, the plan queues the gates behind the
+pool's running job instead, and sets the pickup timeout to the usual one plus
+what is left of that job's `timeout_minutes`: the running job ends by then
+whatever happens, so a pool that keeps working takes the gates before the
+watch gives up, and a pool that died mid-job costs at most that time before
+the hosted legs take over. At most one run queues behind the pool: the next
+plan sees it waiting and goes `hosted`. Windows' hosted runners do not queue,
+so its gates never queue behind its pool.
 
 **Falling back after dispatch.** Two runs can see the same free slot, and a
 pool can fail after a run chose it. `gates-macos-watch` and
@@ -810,7 +829,8 @@ reruns the pool job, the watch and the jobs that need it, and the gate decides
 on the new pool job instead of the old `vm_result`; a watch that falls back
 succeeds. Costs: the plan adds a few seconds before
 the macOS and Windows gates; a run on a pool keeps an ubuntu watch job beside
-it; a fallback after dispatch costs the pickup timeout; on the nightly `both`
+it; a fallback after dispatch costs the pickup timeout, behind a busy pool up
+to what is left of its running job's time limit as well; on the nightly `both`
 run the hosted legs start after the pool job ends, since they wait for the
 watch; a pool job no VM ever takes stays queued in its run until a VM takes
 it (and stands down) or GitHub's 24 hours pass, without affecting the
