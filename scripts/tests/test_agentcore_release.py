@@ -1233,7 +1233,9 @@ class WorkflowTest(unittest.TestCase):
 
     def test_the_rehearsal_runs_in_ci(self) -> None:
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn("agentcore_release.py rehearse", ci)
+        self.assertIn("scripts/ci_sdk_bindings.sh", ci)
+        sdk = (ROOT / "scripts" / "ci_sdk_bindings.sh").read_text(encoding="utf-8")
+        self.assertIn("agentcore_release.py rehearse", sdk)
 
 
 class LockedBundleTest(unittest.TestCase):
