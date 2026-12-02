@@ -960,8 +960,9 @@ test "the expected file list is sorted and target-specific" {
     var windows_storage: PathStorage = undefined;
     const windows = expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, &windows_buffer, &windows_storage);
     try testing.expectEqualStrings("bin/metacodes-fs-helper.exe", windows[0]);
-    try testing.expectEqualStrings("bin/metacodes.exe", windows[1]);
-    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe", windows[3]);
-    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe.build-receipt.json", windows[4]);
+    try testing.expectEqualStrings("bin/metacodes-runner.exe", windows[1]);
+    try testing.expectEqualStrings("bin/metacodes.exe", windows[2]);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe", windows[4]);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe.build-receipt.json", windows[5]);
     try testing.expectEqualStrings("vendor/tinykg/tinykgd.exe", windows[windows.len - 2]);
 }
