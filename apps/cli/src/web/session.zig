@@ -22,7 +22,7 @@
 
 const std = @import("std");
 const time = @import("metacodes-internal").util.time;
-const app_mod = @import("../app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const agent_loop = @import("metacodes-internal").core.agent_loop;
 const project_activation = @import("metacodes-internal").core.project_rule_activation;
 const run_journal = @import("metacodes-internal").core.tool_observation_journal;

@@ -2099,7 +2099,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    addPlatform(b, addInternal(b, picker_test_mod, false));
+    const picker_internal = addInternal(b, picker_test_mod, false);
+    addPlatform(b, picker_internal);
+    picker_test_mod.addImport("metacodes-runner", runnerModule(b, picker_test_mod, picker_internal));
     const picker_test = addRecordedTest(b, .{ .name = "picker-test", .root_module = picker_test_mod });
     const picker_test_step = b.step("test:picker", "Test the cross-UI model picker in isolation (issue #16)");
     picker_test_step.dependOn(&addTestRunArtifact(b, picker_test).step);
