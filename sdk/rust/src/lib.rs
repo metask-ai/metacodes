@@ -712,13 +712,53 @@ impl raw::metask_agentcore_checkpoint_source_v1 {
     }
 }
 
+pub fn permission_mode_code(name: &str) -> Option<u32> {
+    if name.len() > 32 {
+        return None;
+    }
+    let spelled = |candidate: &str| match candidate {
+        "default" | "prompt" => Some(raw::METASK_AGENTCORE_PERMISSION_DEFAULT),
+        "acceptEdits" | "accept_edits" => Some(raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS),
+        "auto" => Some(raw::METASK_AGENTCORE_PERMISSION_AUTO),
+        "dontAsk" | "dont_ask" => Some(raw::METASK_AGENTCORE_PERMISSION_DONT_ASK),
+        "bypassPermissions" | "bypass_permissions" | "bypass" => Some(raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS),
+        _ => None,
+    };
+    spelled(name).or_else(|| spelled(&name.replace('-', "_")))
+}
+
+pub fn permission_mode_name(code: u32) -> Option<&'static str> {
+    match code {
+        raw::METASK_AGENTCORE_PERMISSION_DEFAULT => Some("default"),
+        raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS => Some("acceptEdits"),
+        raw::METASK_AGENTCORE_PERMISSION_AUTO => Some("auto"),
+        raw::METASK_AGENTCORE_PERMISSION_DONT_ASK => Some("dontAsk"),
+        raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS => Some("bypassPermissions"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn permission_mode_names_map_to_their_codes() {
+        assert_eq!(permission_mode_code("accept-edits"), Some(raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS));
+        assert_eq!(permission_mode_code("bypass"), Some(raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS));
+        assert_eq!(permission_mode_code("prompt"), Some(raw::METASK_AGENTCORE_PERMISSION_DEFAULT));
+        assert_eq!(permission_mode_code("plan"), None);
+        for code in 1..=5 {
+            assert_eq!(permission_mode_code(permission_mode_name(code).unwrap()), Some(code));
+        }
+    }
+
+    #[test]
     fn revision_fifteen_layout_codes_and_host_buffer_helpers_are_exact() {
         assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 30);
+        assert_eq!(raw::METASK_AGENTCORE_PREVIEW_ALL, 31);
+        assert_eq!(std::mem::size_of::<raw::metask_agentcore_runtime_settings_v1>(), 120);
+        assert_eq!(std::mem::size_of::<raw::metask_agentcore_model_price_v1>(), 72);
         assert_eq!(raw::METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1, 16_384);
         assert_eq!(raw::METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1, 64);
         assert_eq!(raw::METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1, 16_777_216);

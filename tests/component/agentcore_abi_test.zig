@@ -4608,7 +4608,7 @@ test "L2 invalid Session configuration publishes no handle and diagnostics never
     api.bufferRelease()(&diagnostic);
 
     var invalid_preview = runtime_config;
-    invalid_preview.preview = 2;
+    invalid_preview.preview = wire.PREVIEW_ALL + 1;
     try std.testing.expectEqual(
         wire.STATUS_INVALID_ARGUMENT,
         api.runtime().create()(&invalid_preview, null, &runtime, &diagnostic),
@@ -8245,7 +8245,7 @@ test "L2 opaque ABI routes Host callbacks and enforces Run admission identifiers
         .enable_teams = 0,
         .preview = 0,
         .progress_updates = 0,
-        .reserved = [_]u64{0} ** 1,
+        .settings = null,
     };
     var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
     defer api.bufferRelease()(&diagnostic);
@@ -17118,4 +17118,306 @@ test "L2 a Host receives a shell command's file writes on the public file_change
     try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
     try std.testing.expectEqual(@as(u32, 1), probe.events);
     try std.testing.expectEqual(@as(u32, 1), probe.matched);
+}
+
+const SettingsFixture = struct {
+    tmp: std.testing.TmpDir,
+    root_buf: [std.fs.max_path_bytes]u8 = undefined,
+    root: []const u8 = "",
+    log_state: core.util_log.TestState,
+
+    fn init(self: *SettingsFixture) !void {
+        self.* = .{ .tmp = std.testing.tmpDir(.{}), .log_state = core.util_log.snapshotForTest() };
+        self.root = try rootPath(&self.tmp, &self.root_buf);
+        abi.runtime_settings.resetForTest();
+    }
+
+    fn deinit(self: *SettingsFixture) void {
+        abi.runtime_settings.resetForTest();
+        core.util_log.restoreForTest(self.log_state);
+        core.util_state_root.resetForTest();
+        core.util_toolchain.resetLayoutForTest();
+        core.util_pricing.installConfigured(&.{});
+        core.context_caps.configureStateRoot("");
+        core.context_caps.resetForTest();
+        self.tmp.cleanup();
+    }
+
+    fn path(self: *SettingsFixture, name: []const u8) ![]const u8 {
+        return std.fs.path.join(std.testing.allocator, &.{ self.root, name });
+    }
+};
+
+fn runtimeSettings() wire.RuntimeSettingsV1 {
+    var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+    settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+    return settings;
+}
+
+fn createWithSettings(settings: ?*const wire.RuntimeSettingsV1, preview: u64, builtins: []const wire.BytesViewV1) !u32 {
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var config = std.mem.zeroes(wire.RuntimeConfigV1);
+    config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    config.builtin_tools = if (builtins.len == 0) null else builtins.ptr;
+    config.builtin_tool_count = builtins.len;
+    config.preview = preview;
+    config.settings = settings;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var runtime: ?*wire.RuntimeHandle = null;
+    const status = api.runtime().create()(&config, null, &runtime, &diagnostic);
+    if (status == wire.STATUS_OK) {
+        try std.testing.expect(runtime != null);
+        api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, api.runtime().destroy()(runtime.?, &diagnostic));
+    } else {
+        try std.testing.expect(runtime == null);
+    }
+    return status;
+}
+
+fn fileContains(path: []const u8, needle: []const u8) !bool {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer std.testing.allocator.free(bytes);
+    return std.mem.indexOf(u8, bytes, needle) != null;
+}
+
+const settings_log_line = "runtime settings applied";
+
+test "L2 RuntimeSettingsV1 routes the library log to the Host's file, level, module filter and stderr policy" {
+    var fixture: SettingsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const info_log = try fixture.path("info.log");
+    defer std.testing.allocator.free(info_log);
+    var settings = runtimeSettings();
+    settings.log_level_code = wire.LOG_LEVEL_INFO;
+    settings.log_file = sdk.bytesView(info_log);
+    settings.log_stderr_code = wire.LOG_STDERR_SUPPRESSED;
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expect(try fileContains(info_log, settings_log_line));
+    try std.testing.expect(!core.util_log.stderrEnabled());
+
+    abi.runtime_settings.resetForTest();
+    const warn_log = try fixture.path("warn.log");
+    defer std.testing.allocator.free(warn_log);
+    settings = runtimeSettings();
+    settings.log_level_code = wire.LOG_LEVEL_WARN;
+    settings.log_file = sdk.bytesView(warn_log);
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expect(!try fileContains(warn_log, settings_log_line));
+    try std.testing.expect(core.util_log.stderrEnabled());
+
+    abi.runtime_settings.resetForTest();
+    const module_log = try fixture.path("module.log");
+    defer std.testing.allocator.free(module_log);
+    settings = runtimeSettings();
+    settings.log_level_code = wire.LOG_LEVEL_ERROR;
+    settings.log_modules = sdk.bytesView("agentcore:info");
+    settings.log_file = sdk.bytesView(module_log);
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expect(try fileContains(module_log, settings_log_line));
+}
+
+test "L2 RuntimeSettingsV1.state_dir is the state root the library resolves and persists context caps under" {
+    var fixture: SettingsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    core.util_state_root.resetForTest();
+
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.root);
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    const resolved = try core.util_state_root.resolve();
+    try std.testing.expectEqualStrings(fixture.root, resolved.path);
+    try std.testing.expectEqual(core.util_state_root.Source.flag, resolved.source);
+    var caps_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(fixture.root, core.context_caps.configuredStateRoot(&caps_buf));
+
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    const other = try fixture.path("other");
+    defer std.testing.allocator.free(other);
+    var different = runtimeSettings();
+    different.state_dir = sdk.bytesView(other);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(&different, 0, &.{}));
+    try std.testing.expectEqualStrings(fixture.root, (try core.util_state_root.resolve()).path);
+}
+
+test "L2 RuntimeSettingsV1.state_dir accepts the state root the process already resolved from METACODES_HOME" {
+    var fixture: SettingsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    const root_z = try std.testing.allocator.dupeZ(u8, fixture.root);
+    defer std.testing.allocator.free(root_z);
+    ppaths.setEnv(core.util_state_root.env_variable, root_z);
+    defer ppaths.unsetEnv(core.util_state_root.env_variable);
+    try std.testing.expectEqual(core.util_state_root.Source.env, (try core.util_state_root.resolve()).source);
+
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.root);
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expectEqualStrings(fixture.root, (try core.util_state_root.resolve()).path);
+}
+
+test "L2 RuntimeSettingsV1.model_prices are the rates the library charges" {
+    var fixture: SettingsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var price = std.mem.zeroes(wire.ModelPriceV1);
+    price.struct_size = @sizeOf(wire.ModelPriceV1);
+    price.model = sdk.bytesView("acme-large");
+    price.input_per_mtok = 2.5;
+    price.output_per_mtok = 10;
+    price.cache_read_per_mtok = 0.25;
+    price.cache_write_per_mtok = 3;
+    var settings = runtimeSettings();
+    settings.model_prices = @ptrCast(&price);
+    settings.model_price_count = 1;
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    price.input_per_mtok = 99;
+    const rates = core.util_pricing.effectiveRates("vendor/acme-large");
+    try std.testing.expectEqual(@as(f64, 2.5), rates.input_per_mtok);
+    try std.testing.expectEqual(@as(f64, 10), rates.output_per_mtok);
+    try std.testing.expectEqual(@as(f64, 0.25), rates.cache_read_per_mtok);
+    try std.testing.expectEqual(@as(f64, 3), rates.cache_write_per_mtok);
+    try std.testing.expectEqualStrings(core.util_pricing.CONFIGURED_PROVENANCE, core.util_pricing.effectiveProvenance("acme-large"));
+}
+
+test "L2 RuntimeSettingsV1.install_layout_code sets the library's install layout" {
+    var fixture: SettingsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    core.util_toolchain.resetLayoutForTest();
+
+    var settings = runtimeSettings();
+    settings.install_layout_code = wire.INSTALL_LAYOUT_RELEASE;
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expectEqual(core.util_toolchain.Layout.release, core.util_toolchain.currentLayout());
+}
+
+test "L2 RuntimeSettingsV1.signal_policy_code keeps SIGPIPE ignored across the library's own I/O" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: SettingsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const signal = @import("platform").signal;
+    signal.forgetBrokenPipeForTest();
+    defer signal.forgetBrokenPipeForTest();
+    const default_action: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var saved: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.PIPE, &default_action, &saved);
+    defer std.posix.sigaction(std.posix.SIG.PIPE, &saved, null);
+
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&runtimeSettings(), 0, &.{}));
+    try std.testing.expect(!signal.keepsBrokenPipeIgnored());
+
+    abi.runtime_settings.resetForTest();
+    var settings = runtimeSettings();
+    settings.signal_policy_code = wire.SIGNAL_POLICY_SIGPIPE_IGNORED;
+    signal.markIoRestoresBrokenPipeForTest();
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expect(!signal.keepsBrokenPipeIgnored());
+    signal.forgetBrokenPipeForTest();
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expect(signal.keepsBrokenPipeIgnored());
+    var io = signal.threadedIo(std.testing.allocator, .{});
+    io.deinit();
+    var current: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.PIPE, null, &current);
+    try std.testing.expect(current.handler.handler == std.posix.SIG.IGN);
+}
+
+test "L2 invalid RuntimeSettingsV1 fails create and applies nothing" {
+    var fixture: SettingsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    core.util_toolchain.resetLayoutForTest();
+    core.util_state_root.resetForTest();
+
+    const missing_dir_log = try fixture.path("missing/dir/x.log");
+    defer std.testing.allocator.free(missing_dir_log);
+    var negative = std.mem.zeroes(wire.ModelPriceV1);
+    negative.struct_size = @sizeOf(wire.ModelPriceV1);
+    negative.model = sdk.bytesView("acme");
+    negative.input_per_mtok = -1;
+    var nan = negative;
+    nan.input_per_mtok = std.math.nan(f64);
+    var unnamed = negative;
+    unnamed.input_per_mtok = 1;
+    unnamed.model = sdk.bytesView("");
+
+    const Case = struct { settings: wire.RuntimeSettingsV1 };
+    var cases: [12]Case = undefined;
+    for (&cases) |*case| {
+        case.settings = runtimeSettings();
+        case.settings.install_layout_code = wire.INSTALL_LAYOUT_RELEASE;
+        case.settings.state_dir = sdk.bytesView(fixture.root);
+    }
+    cases[0].settings.struct_size -= 8;
+    cases[1].settings.log_level_code = 5;
+    cases[2].settings.log_modules = sdk.bytesView("agentcore:info");
+    cases[3].settings.log_level_code = wire.LOG_LEVEL_INFO;
+    cases[3].settings.log_modules = sdk.bytesView("agentcore=info");
+    cases[4].settings.log_file = sdk.bytesView("relative.log");
+    cases[5].settings.state_dir = sdk.bytesView("relative/state");
+    cases[6].settings.log_file = sdk.bytesView(missing_dir_log);
+    cases[7].settings.model_prices = @ptrCast(&negative);
+    cases[7].settings.model_price_count = 1;
+    cases[8].settings.model_prices = @ptrCast(&nan);
+    cases[8].settings.model_price_count = 1;
+    cases[9].settings.model_prices = @ptrCast(&unnamed);
+    cases[9].settings.model_price_count = 1;
+    cases[10].settings.log_stderr_code = 2;
+    cases[11].settings.reserved[0] = 1;
+    for (&cases) |*case| {
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(&case.settings, 0, &.{}));
+        try std.testing.expectEqual(core.util_toolchain.Layout.development, core.util_toolchain.currentLayout());
+    }
+    var accepted = runtimeSettings();
+    accepted.state_dir = sdk.bytesView(fixture.root);
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&accepted, 0, &.{}));
+    try std.testing.expectEqualStrings(fixture.root, (try core.util_state_root.resolve()).path);
+}
+
+test "L2 RuntimeConfigV1.preview selects preview features one bit at a time" {
+    const execute_code = [_]wire.BytesViewV1{sdk.bytesView("ExecuteCode")};
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(null, wire.PREVIEW_EXECUTE_CODE, &execute_code));
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(null, wire.PREVIEW_ALL, &execute_code));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, wire.PREVIEW_TEAMWORK, &execute_code));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, 0, &execute_code));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, wire.PREVIEW_MONITOR_EVENTS << 1, &.{}));
+}
+
+test "Zig SDK permission mode names agree with the kernel's parser" {
+    const mode = core.permission_mode;
+    const names = [_][]const u8{
+        "default",            "acceptEdits", "auto",               "dontAsk",      "bypassPermissions",
+        "accept_edits",       "dont_ask",    "bypass_permissions", "accept-edits", "dont-ask",
+        "bypass-permissions", "prompt",      "bypass",             "plan",         "",
+        "Default",
+    };
+    for (names) |name| {
+        const kernel = mode.parseName(name);
+        const sdk_mode = wire.PermissionMode.parseName(name);
+        try std.testing.expectEqual(kernel == null, sdk_mode == null);
+        const parsed = kernel orelse continue;
+        const expected: wire.PermissionMode = switch (mode.canonical(parsed)) {
+            .default => .default,
+            .accept_edits => .accept_edits,
+            .auto => .auto,
+            .dont_ask => .dont_ask,
+            .bypass_permissions => .full_access,
+            else => return error.UnexpectedMode,
+        };
+        try std.testing.expectEqual(expected, sdk_mode.?);
+        try std.testing.expectEqual(expected, wire.PermissionMode.parseName(expected.canonicalName()).?);
+    }
 }

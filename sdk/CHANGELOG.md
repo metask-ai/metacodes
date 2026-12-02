@@ -14,6 +14,45 @@ empty `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- `RuntimeConfigV1.progress_updates` (offset 80, Revision 30, #1046): 1 sends
+  a Run whose tool rounds stay silent the bounded progress-update reminder;
+  0, the default, never does. Other values are `INVALID_ARGUMENT`.
+- `RuntimeConfigV1.settings` (offset 88, Revision 30) points at a nullable
+  `RuntimeSettingsV1` (120 bytes): log level, module filter, log file and
+  stderr policy, state root, model prices (`ModelPriceV1`, 72 bytes), install
+  layout and SIGPIPE policy. The library applies them to its own process state
+  on the first `runtime->create` that passes them and writes one
+  `runtime settings applied` info line; a later create may pass equal settings,
+  different ones are `INVALID_ARGUMENT`.
+- The header names each permission mode's spellings; the Zig SDK's
+  `PermissionMode` (`parseName`, `canonicalName`, `fromCode`), Python's
+  `permission_mode_code`, Node's `permissionModeCode` and Rust's
+  `permission_mode_code` parse them.
+
+### Changed
+
+- ABI revision 30. `RuntimeConfigV1.preview` is a set of `PREVIEW_*` bits,
+  one per preview feature (`EXECUTE_CODE` 1, `TEAMWORK` 2, `COMMENT_GUARD` 4,
+  `BACKGROUND_WATCHDOG` 8, `MONITOR_EVENTS` 16, `PREVIEW_ALL` 31), instead of
+  0 or 1 for every feature. A bit outside `PREVIEW_ALL` is
+  `INVALID_ARGUMENT`. Python `Runtime(preview=True)` and Node.js
+  `new Runtime({preview: true})` still enable every feature.
+
+### Migration
+
+- Pin the revision-30 library, manifest, header and SDK together; a
+  revision-29 consumer is refused at discovery.
+- Initialize `RuntimeConfigV1.progress_updates` to 0 and `settings` to null
+  (or zero the struct) unless you use them; `RuntimeConfigV1` keeps its 96
+  bytes and has no reserved word left.
+- A Host that set `preview = 1` to enable every preview feature sets
+  `METASK_AGENTCORE_PREVIEW_ALL`; `1` now enables only `ExecuteCode`.
+- A Host that set the library's state root, log or prices through the
+  environment keeps working; one that links the library beside its own copy
+  of `packages/base` passes them in `RuntimeSettingsV1` instead.
+
 ## 0.18.0 — 2026-12-01
 
 ### Fixed

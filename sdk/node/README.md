@@ -30,7 +30,7 @@ provider's official one.
 Preview features default to disabled. `new metacodes.Runtime({ preview: true })`
 opts in and includes the `ExecuteCode` JavaScript orchestration tool; Session
 tool selection and ordinary permission checks still apply. Selecting
-`ExecuteCode` with preview disabled is rejected. This requires AgentCore ABI revision 30.
+`ExecuteCode` with preview disabled is rejected. `preview: true` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 30.
 
 ## Tools written in JavaScript
 
