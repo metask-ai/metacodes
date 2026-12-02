@@ -45,7 +45,7 @@ Scopes, narrowest first:
   then is the declared dependency graph the real one, so the unit step runs
   `package_tests` (those steps) instead of `test:units`; integration,
   product, TTY and the contract snapshots still run. A test kept inside a
-  product package's directory (`apps/cli/tests/`, in the `tests` package of
+  product package's directory (`apps/cli/tests/`, in the `cli_tests` package of
   layers.zon) is that package's change: its `test:<package>` runs it.
   Within those steps each package's inline test binary runs only the tests
   of the files whose import closure (scripts/zig_closure.py) reaches a
