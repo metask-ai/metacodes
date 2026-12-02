@@ -397,9 +397,10 @@ pub const RenderRegion = struct {
         self.lock();
         defer self.unlock();
         if (self.frame_active or self.hold_paint or self.paintPending() or self.pending_scroll.items.len > 0) return;
-        var buf: [48]u8 = undefined;
+        if (self.resize_settles_at != null or self.anchor.awaiting != null) return;
+        var buf: [64]u8 = undefined;
         const taken = @import("metacodes-internal").platform.terminal.inputBytesTaken();
-        self.flush(std.fmt.bufPrint(&buf, "\x1b]7717;input-taken;{d}\x07", .{taken}) catch return);
+        self.flush(std.fmt.bufPrint(&buf, "\x1b]7717;input-taken;{d};{d};{d}\x07", .{ taken, self.rows, self.cols }) catch return);
     }
 
     /// Color capability and glyph capability are independent. Windows ConPTY

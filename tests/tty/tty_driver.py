@@ -175,7 +175,7 @@ class _KeepaliveFilter:
 
 
 class _InputMarks:
-    PATTERN = re.compile(rb"\x1b\]7717;input-taken;(\d+)\x07")
+    PATTERN = re.compile(rb"\x1b\]7717;input-taken;(\d+);(\d+);(\d+)\x07")
     HEAD = b"\x1b]7717;input-taken;"
 
     def __init__(self):
@@ -189,7 +189,7 @@ class _InputMarks:
         start = 0
         for m in self.PATTERN.finditer(buf):
             kept += buf[start:m.start()]
-            self.seen.append((offset + len(kept), int(m.group(1))))
+            self.seen.append((offset + len(kept), int(m.group(1)), (int(m.group(2)), int(m.group(3)))))
             start = m.end()
         rest = buf[start:]
         cut = self._partial_tail(rest)
@@ -202,7 +202,7 @@ class _InputMarks:
         if at < 0:
             return len(buf)
         tail = buf[at:]
-        if self.HEAD.startswith(tail) or (tail.startswith(self.HEAD) and tail[len(self.HEAD):].isdigit()):
+        if self.HEAD.startswith(tail) or (tail.startswith(self.HEAD) and tail[len(self.HEAD):].replace(b";", b"").isdigit()):
             return at
         return len(buf)
 
@@ -210,11 +210,11 @@ class _InputMarks:
         c, self._carry = self._carry, b""
         return c
 
-    def caught_up(self, written, at_or_after=0):
+    def caught_up(self, written, size, at_or_after=0):
         if not self.seen:
             return False
-        pos, taken = self.seen[-1]
-        return pos >= at_or_after and taken >= written
+        pos, taken, drawn_for = self.seen[-1]
+        return pos >= at_or_after and taken >= written and drawn_for == size
 
 
 class _Capture:
@@ -242,6 +242,7 @@ class _Capture:
         self._screen = None
         self._fed = 0
         self.marks = _InputMarks()
+        self.size = (rows, cols)
         self.written = 0
         self.last_write = 0.0
 
@@ -250,7 +251,7 @@ class _Capture:
         self.last_write = time.monotonic()
 
     def input_taken(self, at_or_after=0):
-        return INPUT_MARKS and self.marks.caught_up(self.written, at_or_after)
+        return INPUT_MARKS and self.marks.caught_up(self.written, self.size, at_or_after)
 
     def key_settled(self):
         return self.input_taken() and time.monotonic() - self.last_write >= KEY_GAP
@@ -470,6 +471,7 @@ def _drive(key_events, write, cap, set_size, per_key_drain, signal_child=None, s
         elif ev.startswith("resize-now:"):
             r2, c2 = ev[11:].split("x")
             set_size(int(r2), int(c2))
+            cap.size = (int(r2), int(c2))
             if cap.resizes is not None:
                 cap.resizes.append((len(cap.out), int(r2), int(c2)))
             cap.drain(0.02)
@@ -495,6 +497,7 @@ def _drive(key_events, write, cap, set_size, per_key_drain, signal_child=None, s
             spec = ev[7:]
             r2, c2 = spec.split("x")
             set_size(int(r2), int(c2))
+            cap.size = (int(r2), int(c2))
             if cap.resizes is not None:
                 cap.resizes.append((len(cap.out), int(r2), int(c2)))
             cap.drain(0.2)

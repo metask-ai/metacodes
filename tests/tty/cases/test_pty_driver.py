@@ -162,12 +162,14 @@ def test_a_case_interrupted_while_the_program_is_given_time_to_exit_leaves_nothi
 
 def test_input_marks_leave_the_output_and_are_found_when_split_across_reads(bin_path):
     from tty_driver import _InputMarks
-    stream = b"ab\x1b]7717;input-taken;12\x07cd\x1b]0;title\x07\x1b]7717;input-taken;345\x07"
+    stream = b"ab\x1b]7717;input-taken;12;24;80\x07cd\x1b]0;title\x07\x1b]7717;input-taken;345;24;60\x07"
     for cut in range(len(stream) + 1):
         marks = _InputMarks()
         out = marks.feed(stream[:cut], 0)
         out += marks.feed(stream[cut:], len(out))
         out += marks.flush()
         assert out == b"abcd\x1b]0;title\x07", (cut, out)
-        assert marks.seen == [(2, 12), (14, 345)], (cut, marks.seen)
-        assert marks.caught_up(345, 14) and not marks.caught_up(346) and not marks.caught_up(0, 15), cut
+        assert marks.seen == [(2, 12, (24, 80)), (14, 345, (24, 60))], (cut, marks.seen)
+        assert marks.caught_up(345, (24, 60), 14), cut
+        assert not marks.caught_up(346, (24, 60)) and not marks.caught_up(0, (24, 60), 15), cut
+        assert not marks.caught_up(0, (24, 80)), cut
