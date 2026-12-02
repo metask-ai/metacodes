@@ -6,6 +6,7 @@ const interview = @import("metacodes-internal").teamwork.interview;
 const types = @import("metacodes-internal").teamwork.types;
 const progress = @import("metacodes-internal").teamwork.progress;
 const agent_tree = @import("tui/widget/agent_tree.zig");
+const session_theme = @import("tui/session_theme.zig");
 
 pub const LineReader = struct {
     ctx: *anyopaque,
@@ -87,7 +88,7 @@ pub const usage =
 ;
 
 pub fn handle(app: *app_mod.App, allocator: std.mem.Allocator, session: *Session, args: []const u8, reader: LineReader) void {
-    const theme = app.theme;
+    const theme = session_theme.theme;
     if (std.mem.eql(u8, args, "status") or std.mem.startsWith(u8, args, "status ")) {
         showStatus(app, allocator, session, std.mem.trim(u8, args["status".len..], " \t"));
         return;
@@ -142,14 +143,14 @@ fn ended(app: *app_mod.App, what: []const u8, id: types.RunId) void {
 
 fn showStatus(app: *app_mod.App, allocator: std.mem.Allocator, session: *Session, explicit: []const u8) void {
     if (explicit.len == 0 and session.job != null) {
-        if (showProgress(app, allocator, &session.board)) {
+        if (showProgress(allocator, &session.board)) {
             showResumeHint(session.job.?);
             return;
         }
     }
     const id = if (explicit.len != 0)
         types.RunId.parse(explicit) catch {
-            cmd_output.print("{s}Invalid run id: {s}{s}\n", .{ app.theme.danger, explicit, app.theme.reset });
+            cmd_output.print("{s}Invalid run id: {s}{s}\n", .{ session_theme.theme.danger, explicit, session_theme.theme.reset });
             return;
         }
     else if (session.job) |job| job.id else {
@@ -160,7 +161,7 @@ fn showStatus(app: *app_mod.App, allocator: std.mem.Allocator, session: *Session
     defer arena_state.deinit();
     cmd_output.end();
     command.status(arena_state.allocator(), app.stateRoot(), id) catch |err| {
-        cmd_output.print("{s}/teamwork status {s}: {s}{s}\n", .{ app.theme.danger, id.slice(), @errorName(err), app.theme.reset });
+        cmd_output.print("{s}/teamwork status {s}: {s}{s}\n", .{ session_theme.theme.danger, id.slice(), @errorName(err), session_theme.theme.reset });
     };
 }
 
@@ -174,10 +175,10 @@ fn showResumeHint(job: *command.Background) void {
     }
 }
 
-fn showProgress(app: *app_mod.App, allocator: std.mem.Allocator, board: *progress.Board) bool {
+fn showProgress(allocator: std.mem.Allocator, board: *progress.Board) bool {
     var copy = (board.read(allocator) catch return false) orelse return false;
     defer copy.deinit();
-    const text = agent_tree.renderTeamwork(allocator, app.theme, copy.snapshot(), null) catch return false;
+    const text = agent_tree.renderTeamwork(allocator, session_theme.theme, copy.snapshot(), null) catch return false;
     defer allocator.free(text);
     cmd_output.print("{s}", .{text});
     return true;
@@ -200,7 +201,7 @@ const Prompter = struct {
 
     fn decide(ctx: *anyopaque, terms: []const u8, proposal: []const u8) anyerror!interview.Decision {
         const self: *Prompter = @ptrCast(@alignCast(ctx));
-        const theme = self.app.theme;
+        const theme = session_theme.theme;
         cmd_output.print("\n{s}Proposed task{s}\n\n{s}\n\n{s}\n", .{ theme.dim, theme.reset, proposal, terms });
         while (true) {
             cmd_output.print("Approve and start? [y]es / [e]dit / [n]o: ", .{});

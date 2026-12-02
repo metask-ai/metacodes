@@ -20,6 +20,7 @@ const types = @import("metacodes-internal").types;
 const model_command = @import("repl/model_command.zig");
 const model_availability = @import("metacodes-internal").api.model_availability;
 const theme_mod = @import("repl/tui/theme.zig");
+const session_theme = @import("repl/tui/session_theme.zig");
 const session_intent = @import("session_intent.zig");
 const agent_loop = @import("metacodes-internal").core.agent_loop;
 const conversation_mod = @import("metacodes-internal").core.conversation;
@@ -272,7 +273,7 @@ pub const SessionService = struct {
         const variant = theme_mod.parseVariant(variant_name) orelse {
             return .{ .kind = .err, .ok = false, .data = .{ .text = "unknown theme (try: auto, dark, light, mono)" } };
         };
-        const persisted = self.app.setTheme(variant) catch |e| {
+        const persisted = session_theme.set(variant, self.app.stateRoot()) catch |e| {
             // theme 已切，仅持久化失败 → 仍算 changed，但 ok=false 带错误
             return .{ .kind = .theme_changed, .ok = false, .data = .{ .err_name = @errorName(e) } };
         };

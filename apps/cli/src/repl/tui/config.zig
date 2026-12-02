@@ -1,7 +1,7 @@
 //! <state_root>/config.json 的 TUI 相关读写。
 //!
 //! 现在管 3 个字段:
-//! - `theme`("auto"/"dark"/"light"/"mono"):启动时 App 调 loadTheme(state_root),返回 ?Variant,
+//! - `theme`("auto"/"dark"/"light"/"mono"):启动时 session_theme 调 loadTheme(state_root),返回 ?Variant,
 //!   null = 文件不存在/无 theme 字段;/theme 命令调 saveTheme(state_root, variant),原子读改写
 //!   (保留其他字段)。
 //! - `startupAnimation`(bool,缺省开):REPL 启动 banner 前读 loadStartupAnimation,只读不写。

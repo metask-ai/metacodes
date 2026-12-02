@@ -120,7 +120,6 @@ pub const metask_session_list_mod = @import("app/metask_session_list.zig");
 const sign_out_mod = @import("app/sign_out.zig");
 const presets_mod = @import("app/presets.zig");
 const teammate_route = @import("app/teammate_route.zig");
-const providers_cli_mod = @import("app/providers_cli.zig");
 const provider_startup_mod = @import("metacodes-internal").provider.startup;
 const kg_provider_audit = @import("metacodes-internal").kg.provider_audit;
 const provider_alias_mod = @import("metacodes-internal").provider.alias;
@@ -286,6 +285,9 @@ fn installCliProcessError(
 /// session 内的 binding 指针指向同一个 client；client 必须比 session 活得久。
 pub const McpSessionEntry = @import("metacodes-internal").core.mcp_session.McpSessionEntry;
 
+/// The name a message uses when nothing better is known.
+pub const default_command = "metacodes";
+
 pub const PendingOverlay = enum {
     none,
     /// `/model` asked for the picker: open it fresh.
@@ -318,55 +320,6 @@ pub const PickerPreset = struct {
         return self.filter_buffer[0..self.filter_len];
     }
 };
-
-/// The TUI theme for this terminal: monochrome under `--no-theme`; otherwise
-/// the `theme` persisted in `<state root>/config.json`, else auto. Auto on a
-/// colour terminal asks the terminal for its background (OSC 11, a short
-/// raw-mode read of stdin) and settles on dark or light (as mecode does). A
-/// persisted variant wins over the probe; `METACODES_NO_PROBE` and a terminal
-/// without colour skip it.
-pub fn resolveThemeVariant(allocator: std.mem.Allocator, no_theme: bool, state_root: []const u8) @import("repl/tui/theme.zig").Variant {
-    return settleTerminal(allocator, no_theme, state_root, .theme);
-}
-
-/// resolveThemeVariant for the interactive REPL, which must also know before
-/// it first takes the terminal whether to turn on the Kitty keyboard protocol
-/// (Shift+Enter as a newline). A terminal `input.keyboardPolicy` cannot place
-/// from its environment is asked in the same round trip as its background
-/// (#327), and one whose environment does not tell whether it re-wraps on a
-/// resize is asked its name (XTVERSION, DA2: `term.reflowFromEnv`);
-/// `METACODES_NO_PROBE` skips every question, leaving the protocol off.
-pub fn resolveInteractiveTerminal(allocator: std.mem.Allocator, no_theme: bool, state_root: []const u8) @import("repl/tui/theme.zig").Variant {
-    return settleTerminal(allocator, no_theme, state_root, .theme_and_keyboard);
-}
-
-fn settleTerminal(
-    allocator: std.mem.Allocator,
-    no_theme: bool,
-    state_root: []const u8,
-    questions: enum { theme, theme_and_keyboard },
-) @import("repl/tui/theme.zig").Variant {
-    const bg_probe = @import("repl/tui/bg_probe.zig");
-    const input = @import("repl/input.zig");
-    const persisted = if (no_theme or state_root.len == 0) null else @import("repl/tui/config.zig").loadTheme(allocator, state_root);
-    const variant: @import("repl/tui/theme.zig").Variant = if (no_theme) .monochrome else persisted orelse .auto;
-    if (std.c.getenv("METACODES_NO_PROBE") != null) return variant;
-    const term = @import("repl/tui/term.zig");
-    const want: bg_probe.Want = .{
-        .background = variant == .auto and term.detectFromEnv(1) != .none,
-        .keyboard = questions == .theme_and_keyboard and input.keyboardPolicy() == .probe,
-        .identity = questions == .theme_and_keyboard and term.reflowNeedsProbe(),
-    };
-    if (!want.any()) return variant;
-    // The interactive REPL takes the terminal next: a round its deadline cut
-    // short keeps reading its answers until then (`bg_probe.handOver`).
-    const answer = bg_probe.probe(want, questions == .theme_and_keyboard);
-    if (want.keyboard) input.recordKeyboardProbe(answer.keyboard == .supported);
-    if (want.identity) term.recordProbeAnswers(answer.xtversion.text(), answer.da2.text());
-    if (variant != .auto) return variant;
-    const bg = answer.background orelse return variant;
-    return if (bg_probe.isLight(bg)) .light else .dark;
-}
 
 /// `App.api_key_catalog_load`.
 pub const ApiKeyCatalogLoad = union(enum) {
@@ -634,7 +587,7 @@ pub const App = struct {
 
     // ── ProcessContainer 区(进程级,逻辑上只读)──────────────────────────────
     // config / api_key / api_client / tool_defs / enabled_tool_names / skills / agents /
-    // dyn_registry / settings / sandbox_settings / hooks / rule_set / theme*。
+    // dyn_registry / settings / sandbox_settings / hooks / rule_set。
     // 逻辑上只读配置/能力。**当前每 App 各持一份**(各自 Client/SkillSet…)。真多 session 时,
     // tool_defs/skills/agents 可提取到共享 ProcessContainer(只读,省内存);**api_client 建议保持
     // per-session**(避免共享 http 连接的线程竞争,同 agent_job_registry 每 job 一个 Client)。
@@ -765,10 +718,6 @@ pub const App = struct {
     /// refresh 骑 emitConfig；/state(HTTP 线程)经 snapshotSlices 安全读。setConfigEventSink 装配时
     /// seed + 每 emit refresh。null 化在 deinit。见 SnapshotCache。
     snapshot_cache: ?SnapshotCache = null,
-    /// 当前 TUI 主题(启动时根据 --no-theme + ColorCapability 选;/theme 可改)。
-    theme: @import("repl/tui/theme.zig").Theme = @import("repl/tui/theme.zig").dark,
-    /// 当前主题 variant(/theme 命令读它显示当前)。
-    theme_variant: @import("repl/tui/theme.zig").Variant = .auto,
     /// 后台 Bash 作业注册表（失败初始化则 null）
     jobs: ?JobRegistry = null,
     /// 后台 subagent 作业注册表（Task run_in_background）。失败初始化则 null。
@@ -867,11 +816,6 @@ pub const App = struct {
     /// What a host settles before `App.init` instead of leaving it to init.
     pub const InitOptions = struct {
         metask_session: ?*?provider_oauth_mod.Session = null,
-        /// The TUI theme, already resolved (`resolveThemeVariant`). The CLI
-        /// resolves it first so the startup splash can play while init runs;
-        /// init must not query the terminal (OSC 11) while the splash owns it.
-        /// Null resolves it here.
-        theme_variant: ?@import("repl/tui/theme.zig").Variant = null,
         /// Answer `/v1/models` from the state root's copy of an earlier
         /// start's answer when it is fresh, refreshing it in the background
         /// (`api/models_cache.zig`). Only the REPL sets it: it is the host
@@ -1114,11 +1058,6 @@ pub const App = struct {
             app.project_dir = @import("metacodes-internal").skills.skill.findRepoRoot(allocator, cwd) catch null;
             app.cwd_abs = allocator.dupe(u8, cwd) catch null;
         }
-
-        // 选 TUI 主题(见 resolveThemeVariant);宿主已解析过就沿用,不再探终端。
-        const theme_mod = @import("repl/tui/theme.zig");
-        app.theme_variant = options.theme_variant orelse resolveThemeVariant(allocator, config.no_theme, app.stateRoot());
-        app.theme = theme_mod.select(app.theme_variant, @import("repl/tui/term.zig").detectFromEnv(1));
 
         // 模型档位表(model_tiers):同一份 <state root>/config.json。解析失败降级为
         // 未配置(档位名全 inherit)并告警——配置拼写错误不该炸启动,但绝不静默。
@@ -5155,28 +5094,7 @@ pub const App = struct {
         return false;
     }
 
-    /// `/providers remove <id>`. A built-in provider loses its settings
-    /// (`providers.<id>`). One the user defined goes the way `metacodes
-    /// providers remove` takes it (`providers_cli.removeProvider`): its
-    /// definition, settings, stored key and login, and a default on one of
-    /// its models — so it does not come back at the next start. Its routes
-    /// stay in this session's catalog until then: the host reads definitions
-    /// once, when it starts.
-    pub fn removeProviderConfiguration(app: *App, id: provider_ids_mod.Slug) !providers_cli_mod.Removal {
-        var store = try provider_config_store.Store.initHome(app.allocator, app.stateRoot());
-        defer store.deinit();
-        if (providers_cli_mod.isDefined(app.allocator, app.stateRoot(), id)) {
-            const removed = try providers_cli_mod.removeProvider(app.allocator, app.stateRoot(), id);
-            if (removed.revision) |revision| try app.reapplyProviderConfiguration(&store, revision);
-            if (removed.default_forgotten) (try app.providerHost()).kernel.forgetGlobalSelection();
-            return removed;
-        }
-        const result = try provider_config_store.removeProvider(&store, id, null);
-        try app.reapplyProviderConfiguration(&store, result.config_revision);
-        return .{ .settings = true, .revision = result.config_revision };
-    }
-
-    fn reapplyProviderConfiguration(
+    pub fn reapplyProviderConfiguration(
         app: *App,
         store: *const provider_config_store.Store,
         revision: provider_ids_mod.ConfigRevision,
@@ -5595,25 +5513,6 @@ pub const App = struct {
     /// Shift+Tab:循环权限模式 default → acceptEdits → default。
     pub fn cyclePermMode(app: *App) void {
         app.setPermMode(nextPermMode(app.permMode()));
-    }
-
-    /// 设置 TUI 主题(变体 → 派生 theme → 持久化 <state root>/config.json)。U2 S1:抽出
-    /// 原 loop.zig handleTheme 的**状态操作**(变体/theme/持久化),渲染留调用方。
-    /// 返回 true=已持久化，false=无 HOME 跳过持久化(theme 仍已切);持久化 IO 失败返 error。
-    /// cap 探测走 term(UI 环境)——init 也这么做。
-    pub fn setTheme(app: *App, variant: @import("repl/tui/theme.zig").Variant) !bool {
-        const theme_mod = @import("repl/tui/theme.zig");
-        const tui_term = @import("repl/tui/term.zig");
-        app.theme_variant = variant;
-        const cap = tui_term.detectFromEnv(1);
-        app.theme = theme_mod.select(variant, cap);
-        const tui_config = @import("repl/tui/config.zig");
-        const state_dir = app.stateRoot();
-        if (state_dir.len == 0) return false;
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-        try tui_config.saveTheme(arena.allocator(), state_dir, variant);
-        return true;
     }
 
     /// 翻转 editor vim 模式,返回新值。U2 S1:抽出原 loop.zig /vim 内联翻转。
@@ -7177,7 +7076,7 @@ pub const App = struct {
     }
 
     pub fn commandName(app: *const App) []const u8 {
-        return if (app.command_name.len != 0) app.command_name else @import("app/invocation.zig").default_command;
+        return if (app.command_name.len != 0) app.command_name else default_command;
     }
 
     pub fn cliPromptInput(app: *const App, cwd: []const u8) system_prompt_mod.CliPromptInput {
