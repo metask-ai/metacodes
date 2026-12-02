@@ -760,7 +760,7 @@ fn spawnPipesWindows(argv: []const ?[*:0]const u8, options: PipeSpawnOptions) Ca
     const inherit_handles = handle_storage[0..if (stderr_handle != null) 3 else 2];
     const process_result = createProcessWithHandleListEnv(
         cmdline.ptr,
-        .{ .create_unicode_environment = env_block != null },
+        .{ .create_no_window = true, .create_unicode_environment = env_block != null },
         cwd_ptr,
         if (env_block) |block| @ptrCast(block.ptr) else null,
         &si,
@@ -2018,7 +2018,7 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
 
     var pi = std.mem.zeroes(win.PROCESS.INFORMATION);
     const cwd_ptr: ?win.LPCWSTR = if (cwd_w) |w| w.ptr else null;
-    const process_result = createProcessWithHandleList(cmdline.ptr, .{ .create_suspended = true }, cwd_ptr, &si, &pi, inherit_handles[0..inherit_count]) catch {
+    const process_result = createProcessWithHandleList(cmdline.ptr, .{ .create_no_window = true, .create_suspended = true }, cwd_ptr, &si, &pi, inherit_handles[0..inherit_count]) catch {
         win.CloseHandle(out_rd);
         win.CloseHandle(out_wr);
         if (err_rd) |h| win.CloseHandle(h);
@@ -2273,6 +2273,31 @@ test "spawned children get the default SIGPIPE back while the parent ignores it"
     defer a.free(r.stderr);
     try std.testing.expect(std.mem.indexOf(u8, r.stdout, "survived") == null);
 }
+
+test "capture and spawnPipes children on Windows do not share the parent's console" {
+    if (!is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const before = ConsoleCodePage.GetConsoleOutputCP();
+    if (before == 0) return error.SkipZigTest;
+    defer _ = ConsoleCodePage.SetConsoleOutputCP(before);
+    const other: [*:0]const u8 = if (before == 437) "chcp 850" else "chcp 437";
+    const a = std.testing.allocator;
+    const r = try capture(&.{ "cmd.exe", "/c", other, null }, a, .{ .timeout_ms = 10_000 });
+    a.free(r.stdout);
+    a.free(r.stderr);
+    try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+    try std.testing.expectEqual(before, ConsoleCodePage.GetConsoleOutputCP());
+
+    const child = try spawnPipes(&.{ "cmd.exe", "/c", other, null }, true, null);
+    defer child.closeStdout();
+    defer child.closeStdin();
+    while (child.tryWait() == .running) Sleep(10);
+    try std.testing.expectEqual(before, ConsoleCodePage.GetConsoleOutputCP());
+}
+
+const ConsoleCodePage = struct {
+    extern "kernel32" fn GetConsoleOutputCP() callconv(.winapi) win.UINT;
+    extern "kernel32" fn SetConsoleOutputCP(code_page: win.UINT) callconv(.winapi) win.BOOL;
+};
 
 test "captureStdout 便捷+非零 exit" {
     if (!procSpawnTestsEnabled()) return error.SkipZigTest;
