@@ -1621,7 +1621,8 @@ class WorkflowTest(unittest.TestCase):
         job = self.jobs["full-pr-evidence"]
         # macOS and Windows through their result jobs: a pool job or the hosted legs.
         self.assertEqual(set(job["needs"]), {"release-fast-path", "scope", "gates-linux-result", "gates-macos-result",
-                                            "gates-windows-result", "tty-linux", "tty-windows", "sdk-bindings"})
+                                            "gates-windows-result", "tty-linux", "tty-windows", "sdk-bindings",
+                                            "sdk-bindings-macos-result"})
         self.assertIn("needs.scope.outputs.scope == 'full'", job["if"])
         self.assertIn("needs.release-fast-path.outputs.fast == 'false'", job["if"])
         self.assertIn("github.event_name == 'pull_request'", job["if"])

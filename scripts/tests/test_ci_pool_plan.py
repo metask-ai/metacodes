@@ -24,6 +24,7 @@ ON = plan.Switch(self_hosted=True, label="metacodes-macos-vm", slots=2, pickup_t
                  zig_build_jobs=8, timeout_minutes=60)
 LABEL = ON.label
 # ci.yml's job ids per platform.
+SDK_HOSTED = "sdk-bindings-macos"
 JOBS = {"macos": ("gates-macos", "gates-macos-vm", "gates-macos-watch", "gates-macos-result", "Gates (macOS)"),
         "windows": ("windows-gates", "windows-gates-vm", "windows-gates-watch", "gates-windows-result",
                     "Gates (Windows)")}
@@ -244,6 +245,25 @@ class VerdictTest(unittest.TestCase):
         self.assertFalse(plan.verdict(needs(MACOS, "self-hosted", hosted="skipped", watch="success",
                                             fallback="false", vm="success"), WINDOWS)[0])
 
+    def test_the_sdk_bindings_pass_where_they_ran(self) -> None:
+        def n(mode, sdk, gates="skipped", **watch):
+            value = needs(MACOS, mode, hosted=gates, **watch)
+            value[SDK_HOSTED] = {"result": sdk, "outputs": {}}
+            return value
+
+        cases = [
+            (n("hosted", "success", gates="failure", watch="skipped"), True),
+            (n("hosted", "failure", gates="success", watch="skipped"), False),
+            (n("self-hosted", "skipped", watch="success", fallback="false", vm="success"), True),
+            (n("self-hosted", "skipped", watch="success", fallback="false", vm="failure"), False),
+            (n("self-hosted", "success", gates="failure", watch="success", fallback="true"), True),
+            (n("self-hosted", "failure", gates="success", watch="success", fallback="true"), False),
+            (n("self-hosted", "skipped", gates="success", watch="success", fallback="true"), False),
+        ]
+        for value, passes in cases:
+            with self.subTest(needs=value):
+                self.assertEqual(plan.verdict(value, MACOS, hosted_id=SDK_HOSTED)[0], passes)
+
 
 class FakeAPI:
     """urllib.request.urlopen over a dict of path -> JSON (or an exception)."""
@@ -420,6 +440,10 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(self.run_main(["verdict", "--platform", "windows"], env={"NEEDS": json.dumps(passing)}), 0)
         self.assertEqual(self.run_main(["verdict", "--platform", "macos"], env={"NEEDS": json.dumps(passing)}), 1)
         self.assertEqual(self.run_main(["verdict", "--platform", "windows"], env={"NEEDS": "{}"}), 1)
+        sdk = {**needs(MACOS, "hosted", hosted="failure", watch="skipped"), SDK_HOSTED: {"result": "success"}}
+        self.assertEqual(self.run_main(["verdict", "--platform", "macos", "--hosted-job", SDK_HOSTED],
+                                       env={"NEEDS": json.dumps(sdk)}), 0)
+        self.assertEqual(self.run_main(["verdict", "--platform", "macos"], env={"NEEDS": json.dumps(sdk)}), 1)
 
     def test_verdict_recovers_pool_conclusion_when_watch_crashes_without_outputs(self) -> None:
         watch_lost = needs(MACOS, "self-hosted", hosted="skipped", watch="failure")
@@ -563,6 +587,31 @@ class WorkflowTest(unittest.TestCase):
                 evidence = self.jobs["full-pr-evidence"]["needs"]
                 self.assertIn(result_id, evidence)
                 self.assertNotIn(hosted_id, evidence)
+
+    def test_the_macos_sdk_bindings_run_in_the_pool_job_when_it_took_the_gates(self) -> None:
+        pool = self.jobs["gates-macos-vm"]
+        self.assertEqual(pool["env"]["SDK_ON_POOL"], "${{ needs.runner-plan.outputs.macos_mode == 'self-hosted' "
+                                                     "&& needs.scope.outputs.sdk != 'false' }}")
+        step = next(s for s in pool["steps"] if s.get("name") == "SDK bindings on the pool host")
+        self.assertEqual(step["if"], "matrix.release && env.SDK_ON_POOL == 'true' && env.FAST_PATH != 'true'")
+        self.assertEqual(step["run"], "scripts/ci_sdk_bindings.sh aarch64-macos")
+        for job_id in ("gates-linux", "gates-macos", "windows-gates", "windows-gates-vm"):
+            self.assertNotIn("SDK_ON_POOL", self.jobs[job_id].get("env", {}))
+        hosted = self.jobs[SDK_HOSTED]
+        self.assertEqual(sorted(hosted["needs"]), ["gates-macos-watch", "runner-plan", "scope"])
+        self.assertEqual(hosted["if"], "${{ !cancelled() && (needs.runner-plan.outputs.macos_mode != 'self-hosted' "
+                                       "|| needs.gates-macos-watch.outputs.fallback == 'true') }}")
+        self.assertEqual(hosted["steps"], self.jobs["sdk-bindings"]["steps"])
+        self.assertNotIn("macOS", {row["os"] for row in self.jobs["sdk-bindings"]["strategy"]["matrix"]["include"]})
+        result = self.jobs["sdk-bindings-macos-result"]
+        self.assertEqual(result["name"], "SDK bindings (macOS)")
+        self.assertEqual(result["needs"], ["runner-plan", "gates-macos-watch", SDK_HOSTED])
+        self.assertEqual(result["if"], "${{ always() }}")
+        self.assertEqual(result["steps"][-1]["run"],
+                         f"python3 scripts/ci_pool_plan.py verdict --platform macos --hosted-job {SDK_HOSTED}")
+        evidence = self.jobs["full-pr-evidence"]["needs"]
+        self.assertIn("sdk-bindings-macos-result", evidence)
+        self.assertNotIn(SDK_HOSTED, evidence)
 
     def test_only_the_pool_jobs_run_on_a_self_hosted_runner(self) -> None:
         labels = {switch.label for switch in plan.load_switches(ROOT / plan.SWITCH).values()}
