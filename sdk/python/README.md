@@ -33,7 +33,7 @@ provider's official one. An OpenAI-compatible server is addressed with
 Preview features default to disabled. `metacodes.Runtime(preview=True)` opts
 in and includes the `ExecuteCode` JavaScript orchestration tool; Session tool
 selection and ordinary permission checks still apply. Selecting `ExecuteCode`
-with preview disabled is rejected. This requires AgentCore ABI revision 29.
+with preview disabled is rejected. This requires AgentCore ABI revision 30.
 
 ## Tools written in Python
 

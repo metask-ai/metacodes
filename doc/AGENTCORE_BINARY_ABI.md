@@ -59,7 +59,8 @@ beyond the one re-issue every request has of its own (#461);
 each such re-issue is announced by the existing `discarded` segment
 disposition, the new `thinking_discarded` observation event and the existing
 `retry_notice`. No table, struct, or descriptor changes size, and the root
-stays 80 bytes. Revision 29 adds the explicit preview opt-in described below. Revision 16 stays
+stays 80 bytes. Revision 29 adds the explicit preview opt-in described below.
+Revision 30 adds the progress-update opt-in described below (#1046). Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
 stays removed. This is not a general v1 stability promise.
@@ -69,7 +70,7 @@ and treat a different revision as incompatible. Layouts, numeric values,
 function-table order, and semantics may change only through another explicit
 revision cut while v1 remains experimental.
 
-The current experimental bundle is **ABI v1 revision 29**. Revision 29 is a
+The current experimental bundle is **ABI v1 revision 30**. Revision 30 is a
 hard-cut replacement for every earlier revision. The root is no longer a
 capability-tagged flat table. It is an 80-byte exact layout containing the
 stable 16-byte discovery prefix, `buffer_release`, and seven non-null typed
@@ -77,7 +78,7 @@ table pointers. Every table is mandatory at discovery; consumers simply avoid
 calling domains they do not use. There is no `query_interface`, string ID,
 optional-capability negotiation, or compatibility shim:
 
-- `metask_agentcore_api_v1` is 80 bytes and requires `abi_revision == 29`;
+- `metask_agentcore_api_v1` is 80 bytes and requires `abi_revision == 30`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, and Team tables are
   respectively 24, 56, 88, 32, 40, 40, and 24 bytes;
 - the root plus child tables expose 32 functions: root `buffer_release` and
@@ -89,7 +90,17 @@ optional-capability negotiation, or compatibility shim:
   96, 168, 64, 64, 104, and 72 bytes on the required 64-bit ABI;
   `RuntimeConfigV1` replaces one reserved word with `enable_teams` (offset 64),
   the flag that admits the team tools. Revision 29 consumes the next reserved
-  word for `preview` (offset 72), leaving two reserved words at offset 80.
+  word for `preview` (offset 72). Revision 30 consumes the next one for
+  `progress_updates` (offset 80), leaving one reserved word at offset 88.
+  `progress_updates` accepts only 0 or 1; other values are `INVALID_ARGUMENT`.
+  `progress_updates = 1` turns on, for every Session of the Runtime, the
+  progress-update reminder the streaming CLI sends (#114): when a Run's tool
+  rounds stay silent for at least three rounds in a row and ten seconds, the
+  next request carries a user-role `[progress update]` reminder asking the
+  model for a short progress note before it goes on; a Run receives at most
+  two. The note reaches the Host as ordinary `commentary`. `progress_updates =
+  0` (the default) never sends it. Set it only when the Host shows a Run's
+  commentary to a person: the reminder costs tokens and changes the requests.
   `preview` accepts only 0 or 1; other values are `INVALID_ARGUMENT`.
   `preview = 0` excludes preview built-ins; explicit selection is rejected.
   `preview = 1` admits `ExecuteCode` to the catalog, subject to Session tool
@@ -168,7 +179,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 |---:|---|---|
 | 0 | `struct_size` | exactly 80 |
 | 4 | `abi_version` | exactly 1 |
-| 8 | `abi_revision` | exactly 29 |
+| 8 | `abi_revision` | exactly 30 |
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 24-byte table |
