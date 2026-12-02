@@ -55,6 +55,7 @@ units	zig-platform-test-Debug	packages/base/src/platform	1
 units	zig-provider-test-Debug	packages/ai/src	1
 units	zig-release-manifest-contract-ReleaseSafe	release	1
 units	zig-release-manifest-unit-ReleaseSafe	scripts	1
+units	zig-runner-test-Debug	packages/runner/src	1
 units	zig-session-test-Debug	packages/session/src	1
 units	zig-spike-Debug	apps/cli/tests/unit	1
 units	zig-spike-Debug	tests/_harness	1
