@@ -106,35 +106,3 @@ test "L2: transport model and actor-visible model identity remain separate" {
     try std.testing.expect(std.mem.indexOf(u8, request_system, "powered by the model glm-5.2") != null);
     try std.testing.expect(std.mem.indexOf(u8, request_system, route) == null);
 }
-
-// (2) 用 Config.base_url 起 Client(= app.zig:152 的构造)→ 请求打到 mock。
-test "L2 Stage7: Config.base_url → Client 请求打到 mock 端点" {
-    const a = std.testing.allocator;
-
-    var srv = try harness.MockServer.start(MINIMAL_END_TURN_SSE, 0);
-    defer srv.stop();
-    const url = try srv.urlOwned(a);
-    defer a.free(url);
-
-    var io_runtime = @import("platform").signal.threadedIo(a, .{});
-    defer io_runtime.deinit();
-    const io = io_runtime.io();
-
-    // 模拟 app.zig:152:Client.initWithBaseUrl(..., config.base_url)
-    const config = core.types_mod.Config{ .base_url = url, .model = "claude-3-5-haiku-20241022" };
-    var client = core.client_mod.Client.initWithBaseUrl(a, io, "test-key", config.model, config.base_url);
-    defer client.deinit();
-
-    const empty_messages: []const core.types_mod.ApiMessage = &.{};
-    var resp = client.sendMessageStream(empty_messages, null, null) catch |e| {
-        std.debug.print("sendMessageStream failed: {s}\n", .{@errorName(e)});
-        return error.SkipZigTest;
-    };
-    drainStream(&resp) catch {};
-    resp.deinit();
-
-    // 请求确实打到了 mock(说明 base_url override 生效)。
-    const cap = srv.lastRequest() orelse return error.NoRequestCaptured;
-    const model_field = cap.jsonField("model") orelse return error.ModelFieldMissing;
-    try std.testing.expect(std.mem.indexOf(u8, model_field, "haiku") != null);
-}

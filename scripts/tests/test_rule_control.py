@@ -217,11 +217,11 @@ class MemoryGovernanceSensorTests(unittest.TestCase):
             '  try std.testing.expect(resultHas("verification_edge_count"));\n'
             '}\n'
         )
-        (root / "apps/cli/tests/component/kg_integration_test.zig").write_text(kg_test, encoding="utf-8")
+        (root / "tests/component/kg_integration_test.zig").write_text(kg_test, encoding="utf-8")
         (root / "build.zig").write_text(
             'const kg_governance_step = b.step("test:kg-governance", "fixture");\n'
             'const files = [_][]const u8{\n'
-            '  "apps/cli/tests/component/kg_integration_test.zig",\n'
+            '  "tests/component/kg_integration_test.zig",\n'
             '};\n'
             'kg_governance_step.dependOn(&run.step);\n'
             'const later_step = b.step("test:later", "boundary");\n',
@@ -280,7 +280,7 @@ class MemoryGovernanceSensorTests(unittest.TestCase):
         build = root / "build.zig"
         build.write_text(
             'const kg_governance_step = b.step("test:kg-governance", "fixture");\n'
-            '// apps/cli/tests/component/kg_integration_test.zig is only an inert comment\n'
+            '// tests/component/kg_integration_test.zig is only an inert comment\n'
             'const later_step = b.step("test:later", "boundary");\n',
             encoding="utf-8",
         )
@@ -365,7 +365,7 @@ class ExecutionOntologySensorTests(unittest.TestCase):
             "}\n",
             encoding="utf-8",
         )
-        (root / "apps/cli/tests/component/kg_integration_test.zig").write_text(
+        (root / "tests/component/kg_integration_test.zig").write_text(
             'test "L2 KG ontology feedback: successful host execution projects without model self-report" {\n'
             '  try cc.tool_exec.executeSlots();\n'
             '  try cc.task_tools.executeUpdate();\n'
@@ -381,7 +381,7 @@ class ExecutionOntologySensorTests(unittest.TestCase):
         )
         (root / "build.zig").write_text(
             'const kg_ontology_feedback_step = b.step("test:kg-ontology-feedback", "fixture");\n'
-            'const test_file = "apps/cli/tests/component/kg_integration_test.zig";\n'
+            'const test_file = "tests/component/kg_integration_test.zig";\n'
             'kg_ontology_feedback_step.dependOn(&run_t.step);\n'
             'const later_step = b.step("test:later", "boundary");\n',
             encoding="utf-8",
@@ -462,7 +462,7 @@ class ExecutionOntologySensorTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         (root / "build.zig").write_text(
             'const kg_ontology_feedback_step = b.step("test:kg-ontology-feedback", "fixture");\n'
-            '// apps/cli/tests/component/kg_integration_test.zig and dependOn are inert comments\n'
+            '// tests/component/kg_integration_test.zig and dependOn are inert comments\n'
             'const later_step = b.step("test:later", "boundary");\n',
             encoding="utf-8",
         )
@@ -541,7 +541,7 @@ class ExperienceFeedbackSensorTests(unittest.TestCase):
             'const RULE = "experience_packet before any work; bounded exact lexical probe; tentative/confirmed state; LEXICAL EXPANSION: TinyKG has no vectors; before work actively infer 2-4 separate compact semantic variants; declare them once in lexical-query-plan-v3; host executes the fixed batch; Never combine the whole neighborhood into one keyword bag";\n',
             encoding="utf-8",
         )
-        (root / "apps/cli/tests/component/kg_integration_test.zig").write_text(
+        (root / "tests/component/kg_integration_test.zig").write_text(
             'test "L2 KG experience feedback: claim exposes verified prior execution before work" {\n'
             '  const result = try tool_exec.executeOne(ctx, "TaskUpdate", args);\n'
             '  const recovered = try tool_exec.executeOne(ctx, "TaskGet", get_args);\n'
@@ -579,7 +579,7 @@ class ExperienceFeedbackSensorTests(unittest.TestCase):
         )
         (root / "build.zig").write_text(
             'const kg_experience_feedback_step = b.step("test:kg-experience-feedback", "fixture");\n'
-            'const test_file = "apps/cli/tests/component/kg_integration_test.zig";\n'
+            'const test_file = "tests/component/kg_integration_test.zig";\n'
             'kg_experience_feedback_step.dependOn(&run_t.step);\n'
             'const later_step = b.step("test:later", "boundary");\n',
             encoding="utf-8",
@@ -668,7 +668,7 @@ class ExperienceFeedbackSensorTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         (root / "build.zig").write_text(
             'const kg_experience_feedback_step = b.step("test:kg-experience-feedback", "fixture");\n'
-            '// apps/cli/tests/component/kg_integration_test.zig and dependOn are inert comments\n'
+            '// tests/component/kg_integration_test.zig and dependOn are inert comments\n'
             'const later_step = b.step("test:later", "boundary");\n',
             encoding="utf-8",
         )
@@ -1269,7 +1269,7 @@ class EvalBudgetCheckpointSensorTests(unittest.TestCase):
 class TreatmentActivationSensorTests(unittest.TestCase):
     RELATIVE_SOURCES = (
         "packages/coding/src/kg/task_protocol.zig",
-        "apps/cli/tests/component/prompt_tool_coupling_test.zig",
+        "tests/component/prompt_tool_coupling_test.zig",
         "packages/kernel/src/conversation.zig",
         "tests/component/microcompact_test.zig",
         "scripts/eval/treatment_activation.py",
