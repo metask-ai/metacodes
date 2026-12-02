@@ -535,7 +535,7 @@ fn classifyError(err: anyerror) ErrorClass {
         error.ServiceUnavailable => .{ .category = .overloaded, .retry = .retryable },
         error.ServerError, error.BadGateway => .{ .category = .server_error, .retry = .retryable },
         error.ContextWindowExceeded => .{ .category = .context_window, .retry = .not_retryable },
-        error.InvalidUrl => .{ .category = .invalid_request, .retry = .not_retryable },
+        error.InvalidUrl, error.ImageInputUnsupported => .{ .category = .invalid_request, .retry = .not_retryable },
         error.TransientNetwork,
         error.ConnectionRefused,
         error.ConnectionResetByPeer,
@@ -1170,6 +1170,15 @@ test "the nets under the clients never overwrite a described failure" {
     noteStreamReadError(error.InvalidJson);
     try testing.expectEqual(Category.unknown, capture.failure.category);
     try testing.expect(std.mem.indexOf(u8, capture.failure.message.slice(), "InvalidJson") != null);
+}
+
+test "an image the model cannot take is an invalid request, not an unknown failure" {
+    var capture = Capture{};
+    const scope = Scope.enter(&capture);
+    defer scope.exit();
+    noteRequestError(error.ImageInputUnsupported);
+    try testing.expectEqual(Category.invalid_request, capture.failure.category);
+    try testing.expectEqual(Retry.not_retryable, capture.failure.retry);
 }
 
 test "attempts count the current request only" {

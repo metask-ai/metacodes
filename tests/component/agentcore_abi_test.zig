@@ -10288,6 +10288,51 @@ test "L2 Revision 21 set_model keeps the Host's declarations, and an OpenAI rout
     try std.testing.expect(std.mem.indexOf(u8, body, "data:image/png;base64," ++ ISSUE_273_IMAGE) != null);
 }
 
+test "L2 a user image from an earlier Run does not block text Runs after set_model to a text-only model (issue #988)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buffer);
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const capabilities = [_]wire.ModelCapabilityV1{
+        modelCapability("vendor-vision-1", wire.CAPABILITY_SUPPORTED),
+        modelCapability("vendor-text-1", wire.CAPABILITY_UNSUPPORTED),
+    };
+    var fixture = try PublicSessionFixture.initCapabilities(root, url, "vendor-vision-1", wire.PROVIDER_ANTHROPIC, wire.PROTOCOL_DEFAULT, &capabilities);
+    defer fixture.deinit();
+    const with_image = [_]wire.RunInputPartV1{
+        sdk.textPart("describe this"),
+        sdk.imagePart("image/png", ISSUE_273_IMAGE),
+    };
+    const text_only = [_]wire.RunInputPartV1{sdk.textPart("and now in words")};
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, submitMultimodal(&fixture, 1, &with_image, &result));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        fixture.api.sessionControl().setModel()(fixture.session, sdk.bytesView("vendor-text-1"), &fixture.diagnostic),
+    );
+    for ([_]u64{ 2, 3 }) |run_id| {
+        try std.testing.expectEqual(wire.STATUS_OK, submitMultimodal(&fixture, run_id, &text_only, &result));
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        const body = (server.lastRequest() orelse return error.MissingRequest).body();
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"model\":\"vendor-text-1\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, ISSUE_273_IMAGE) == null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "image from an earlier message was omitted") != null);
+    }
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+
+    try std.testing.expectEqual(wire.STATUS_IMAGE_INPUT_UNSUPPORTED, submitMultimodal(&fixture, 4, &with_image, &result));
+    fixture.releaseDiagnostic();
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+}
+
 test "Revision 21 Host capability declarations are validated before a Session exists" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
