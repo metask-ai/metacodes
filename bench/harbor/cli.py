@@ -1,11 +1,11 @@
-"""Implementation of `metacodes bench`; extracted with the binary's assets.
+"""`metacodes-bench`, the command installed with the bench package.
 
 The terminal presentation of the Bench runtime: it parses arguments, asks a
 local `Workbench` or a running service (`Client`) and prints the answer.
 Running trials belongs to `bench.harbor.bench`, the page to `viewer`.
 
 Python 3.9+ suffices to open/read the workbench. Harbor and Docker are needed
-only on the machine executing trials. No repository checkout is required.
+only on the machine executing trials. No metacodes checkout is required.
 """
 from __future__ import annotations
 
@@ -28,7 +28,8 @@ from pathlib import Path
 from bench.harbor import suites
 from bench.harbor.bench.client import Client
 from bench.harbor.bench.runner import ACTIVE, RunManager, atomic_json, configured_provider_ids, runtime_env, settings
-from bench.harbor.bench.workbench import RUNTIME_ROOT, open_local
+from bench.harbor.bench import executors
+from bench.harbor.bench.workbench import open_local
 from bench.harbor.store import config as store_config
 
 
@@ -130,7 +131,7 @@ def service_entry(args, saved):
     bind = args.bind or bind
     if bind is None:
         raise ValueError("正在运行的工作台 " + saved["url"] + " 由旧版启动，无法确定它监听 127.0.0.1 还是 0.0.0.0，"
-                         "因此没有替换它。请按原来的启动参数重新运行，例如 metacodes bench --bind 0.0.0.0")
+                         "因此没有替换它。请按原来的启动参数重新运行，例如 metacodes-bench --bind 0.0.0.0")
     return (bind, port if args.port is None else args.port,
             public_url if args.public_url is None else args.public_url)
 
@@ -153,11 +154,12 @@ def ensure_service(args, root, config, jobs_dir, store):
     temporary = root / "tmp"
     client = receipt_client(saved, config) if saved.get("jobs_dir") == str(jobs_dir) else None
     reusable = same_service(saved, jobs_dir, store) and saved.get("tmpdir") == str(temporary)
-    same_build = args.action != "open" or saved.get("runtime") == str(RUNTIME_ROOT)
+    runtime = executors.local_runtime(root / "runtime")
+    same_build = args.action != "open" or saved.get("runtime") == str(runtime)
     if client and reusable and same_build and not client.legacy_token:
         return client
     # A running service whose store changed (or that predates it), that
-    # still requires its login link, or that `metacodes bench` of another
+    # still requires its login link, or that `metacodes-bench` of another
     # build finds, is replaced on the same entry. Its workers keep running;
     # the new service picks them up.
     bind, port, public_url = service_entry(args, saved if client else {})
@@ -174,9 +176,9 @@ def ensure_service(args, root, config, jobs_dir, store):
     if public_url:
         command += ["--public-url", public_url]
     temporary.mkdir(mode=0o700, exist_ok=True)
-    env = {**runtime_env(), "TMPDIR": str(temporary)}
+    env = {**runtime_env(), "TMPDIR": str(temporary), "PYTHONPATH": str(runtime)}
     with (root / "service.log").open("ab") as log:
-        process = subprocess.Popen(command, env=env, cwd=str(Path(__file__).resolve().parents[2]),
+        process = subprocess.Popen(command, env=env, cwd=str(runtime),
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
@@ -186,7 +188,7 @@ def ensure_service(args, root, config, jobs_dir, store):
             client = Client(value["url"], value.get("listen_url"))
             try:
                 client.request("api/workbench")
-                atomic_json(ready, {**value, "tmpdir": str(temporary), "runtime": str(RUNTIME_ROOT)})
+                atomic_json(ready, {**value, "tmpdir": str(temporary), "runtime": str(runtime)})
                 ready.chmod(0o600)
                 handshake.unlink(missing_ok=True)
                 threading.Thread(target=process.wait, daemon=True).start()
@@ -319,7 +321,7 @@ def provider_command(args, root):
                     state = "未探测" if not probe else ("探测通过" if probe["ok"] else "探测失败") + " " + probe["at"]
                     print(f"  {model['id']}  {state}")
             if not value["providers"]:
-                print("还没有导入 Provider：metacodes bench provider add --id <标识> --base-url <地址> --key-env <变量名>")
+                print("还没有导入 Provider：metacodes-bench provider add --id <标识> --base-url <地址> --key-env <变量名>")
     elif not args.id:
         raise ValueError("bench provider " + args.db_command + " 需要 --id")
     elif args.db_command == "remove":
@@ -363,7 +365,7 @@ def render_stop(_value):
 
 
 def render_info(value, url):
-    print("Bench 工作台：" + (url or "运行 metacodes bench 启动"))
+    print("Bench 工作台：" + (url or "运行 metacodes-bench 启动"))
     print("执行环境：" + ("已就绪" if value.get("ready") else "待配置"))
     for reason in value.get("global_reasons", value.get("reasons", [])) + value.get("harbor_reasons", []):
         print("  " + reason)
@@ -382,7 +384,7 @@ def render_list(value):
         summary = job["summary"]
         print(f"{job['name']}  {job.get('model') or ''}  通过 {summary['counts']['pass']}/{summary['valid']}  无效 {summary['counts']['invalid']}")
     if not value["jobs"]:
-        print("暂无评测，运行 metacodes bench 打开工作台。")
+        print("暂无评测，运行 metacodes-bench 打开工作台。")
 
 
 def render_run(record):
@@ -417,29 +419,48 @@ def build_command(args, root, cfg):
     return 0
 
 
+def default_state_dir():
+    configured = os.environ.get("METACODES_HOME")
+    return Path(configured) if configured else Path.home() / ".metacodes"
+
+
+def metacodes_identity(binary):
+    try:
+        done = subprocess.run([binary, "--version", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=30)
+        version = json.loads(done.stdout).get("version") if done.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        version = None
+    return {"binary": str(Path(binary).resolve()), "version": version if isinstance(version, str) else ""}
+
+
 def node_command(argv):
-    """`metacodes bench node ...` (node.py), or None for any other action."""
     common = argparse.ArgumentParser(add_help=False)
-    for option in ("--state-root", "--metacodes-version", "--metacodes-binary"):
-        common.add_argument(option)
+    common.add_argument("--state-dir", type=Path, default=None)
     known, rest = common.parse_known_args(argv)
-    if rest[:1] != ["node"] or not known.state_root:
+    if rest[:1] != ["node"]:
         return None
+    from bench import VERSION
     from bench.harbor.bench import node
-    return node.main(rest[1:], Path(known.state_root).expanduser().resolve(), known.metacodes_version)
+    return node.main(rest[1:], (known.state_dir or default_state_dir()).expanduser().resolve(), VERSION)
+
+
+def entry():
+    return main()
 
 
 def main(argv=None):
     code = node_command(sys.argv[1:] if argv is None else argv)
     if code is not None:
         return code
-    parser = argparse.ArgumentParser(prog="metacodes bench", description="查看评测、打开工作台，在页面选择任务和模型运行 Bench。")
+    parser = argparse.ArgumentParser(prog="metacodes-bench", description="查看评测、打开工作台，在页面选择任务和模型运行 Bench。")
     parser.add_argument("action", nargs="?", default="open",
                         choices=["open", "info", "list", "run", "stop", "prepare", "pull", "setup", "db", "sync", "provider",
                                  "build", "monitor", "share"])
     parser.add_argument("db_command", nargs="?", choices=["status", "import", "migrate"] + PROVIDER_COMMANDS,
                         help="bench db 的子命令（status、import、migrate）或 bench provider 的子命令（add、list、remove、probe）")
-    parser.add_argument("--state-root", type=Path, required=True, help=argparse.SUPPRESS)
+    parser.add_argument("--state-dir", type=Path, help="metacodes 状态目录（默认 $METACODES_HOME，否则 ~/.metacodes）；工作台数据在其下的 bench/")
+    parser.add_argument("--metacodes", help="本机的 metacodes 可执行文件，用于页面登录和选择对应版本的 Linux 发行包；记入 workbench.json，之后不必再传")
     parser.add_argument("--url", default=os.environ.get("METACODES_BENCH_URL"), help="连接已有工作台（例如 devbox）")
     parser.add_argument("--jobs-dir", type=Path)
     parser.add_argument("--bundle", type=Path, help="用于评测的 Linux 发行包目录")
@@ -489,8 +510,6 @@ def main(argv=None):
                         help="provider add：模型名，可重复；省略时读取该地址的 /models")
     parser.add_argument("--replace", action="store_true", help="provider add：覆盖同名 Provider（不填 Key 时沿用已保存的）")
     parser.add_argument("--probe", action="store_true", help="provider add：导入后立即探测第一个模型")
-    parser.add_argument("--metacodes-binary", help=argparse.SUPPRESS)
-    parser.add_argument("--metacodes-version", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.action == "db" and args.db_command not in ("status", "import", "migrate"):
         parser.error("bench db 需要子命令 status、import 或 migrate")
@@ -503,7 +522,7 @@ def main(argv=None):
     if args.store_password_env and not args.store_postgres:
         parser.error("--store-password-env 需要 --store-postgres")
     try:
-        state = args.state_root.expanduser().resolve()
+        state = (args.state_dir or default_state_dir()).expanduser().resolve()
         read_env(state / ".env")
         root = state / "bench"
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -551,10 +570,8 @@ def main(argv=None):
             if not sep or not directory or suites.get(suite_id).runner != suites.HARBOR_LOCAL:
                 parser.error("--dataset 需要 SUITE=DIR，SUITE 为 harbor-local 评测集")
             cfg.setdefault("datasets", {})[suite_id] = str(Path(directory).expanduser().resolve())
-        if args.metacodes_binary or args.metacodes_version:
-            # Non-secret: lets setup pick the matching Linux release and the
-            # page start `metacodes login` for this install.
-            cfg["metacodes"] = {"binary": args.metacodes_binary or "", "version": args.metacodes_version or ""}
+        if args.metacodes:
+            cfg["metacodes"] = metacodes_identity(args.metacodes)
         if args.auth:
             cfg["auth_mode"] = args.auth
         elif args.provider_config:

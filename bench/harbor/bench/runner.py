@@ -403,7 +403,7 @@ class RunManager:
             node = facts.get("node") if isinstance(facts.get("node"), dict) else None
             public = executor.public()
             if node:
-                public["label"] += f" · metacodes {node.get('version')}"
+                public["label"] += f" · Bench {node.get('version')}"
             states.append({**public, "ready": not problems, "reasons": problems,
                            "unreachable": executors.unreachable(facts),
                            "default": executor.name == default, "harbor": facts.get("harbor") or None,
@@ -489,7 +489,7 @@ class RunManager:
                 if suite.runner == suites.HARBOR_REGISTRY and state["kind"] == "ssh" and not workbench_harbor:
                     combo = combo + [f"工作台本机缺少 Harbor：SSH 执行机器的注册表评测集（{suite.dataset}）"
                                      "先在工作台用 harbor download 下载再发送到执行机器；请在工作台运行 "
-                                     "metacodes bench setup，或 uv tool install harbor==0.26.0"]
+                                     "metacodes-bench setup，或 uv tool install harbor==0.26.0"]
             problems = global_reasons + combo + here
             by_executor[state["name"]] = {"ready": not problems, "reasons": problems}
         default = by_executor.get(default_executor) or {"reasons": global_reasons + own}
@@ -741,10 +741,10 @@ class RunManager:
         try:
             check_bundle(Path(path or "/nonexistent-metacodes-bundle"))
         except ValueError:
-            return "请用 metacodes bench --bundle <Linux发行包目录> 配置评测版本"
+            return "请用 metacodes-bench --bundle <Linux发行包目录> 配置评测版本"
         if not builds.selectable(path, cfg.get("source_repo")):
             return (f"metacodes 包 {Path(path).name} 由 Git 构建，当前 source_repo 没有验证它；"
-                    "请用 metacodes bench build --ref 重新验证，或换一个版本")
+                    "请用 metacodes-bench build --ref 重新验证，或换一个版本")
         return None
 
     def run_bundle(self, cfg, frozen, bundle):

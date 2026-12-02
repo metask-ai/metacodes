@@ -1,34 +1,49 @@
 # Bench workbench
 
-`metacodes bench` starts a background web service, opens it in the browser,
-and prints its URL. The executable carries the Python and frontend files, so
-it works outside a checkout. Python 3.9+ must be on PATH; set
-`METACODES_BENCH_PYTHON` to choose an interpreter. Harbor 0.26 and Docker are
-needed on the machine that executes trials. OpenSSL is also needed there for
-the job-local timing relay's ephemeral TLS certificate. Another machine
-with `metacodes` installed can run the trials as a Bench node driven over
-SSH (see [Bench nodes](#bench-nodes)).
+`metacodes-bench` starts a background web service, opens it in the browser,
+and prints its URL. It is a Python package of its own (`bench/`, Python 3.9+,
+standard library only) and needs no metacodes checkout and no metacodes
+binary of a particular build: what it evaluates is a metacodes Linux release
+bundle, published or built from a git revision of `source_repo`. Harbor 0.26
+and Docker are needed on the machine that executes trials. OpenSSL is also
+needed there for the job-local timing relay's ephemeral TLS certificate.
+Another machine can run the trials as a Bench node driven over SSH (see
+[Bench nodes](#bench-nodes)).
 
 ```sh
-metacodes bench                         # start/reuse service and open browser
-metacodes bench --no-open               # print the workbench link
-metacodes bench info                    # dependencies, models, suites and readiness
-metacodes bench list --json             # previous jobs and results
-metacodes bench stop                    # stop HTTP service; workers continue
-metacodes bench setup [--executor NAME] [--dry-run] [--json]   # install what is missing
-metacodes bench db status               # evaluation database: SQLite or PostgreSQL
-metacodes bench run --task fix-git --task cancel-async-tasks --wait
-metacodes bench run --suite aime-2025 --wait          # the suite's default sample
-metacodes bench run --suite terminal-bench-2.0 --task fix-git
-metacodes bench run --suite aime --executor relay-4090 --wait   # on an SSH executor
-metacodes bench run --task fix-git --features ""      # without the default run gates
-metacodes bench prepare --suite gaia2-cli             # generate a harbor-local dataset
-metacodes bench pull --suite terminal-bench-2.1 --executor relay-4090   # pre-pull/pre-build task images
-metacodes bench sync --run NAME         # retry an SSH run's final summary
-metacodes bench monitor [--executor NAME] [--json]   # load, network, mirrors, Docker and caches of an execution machine
-metacodes bench node info [--json]      # this machine as a Bench node (see Bench nodes)
-metacodes bench node peers [--json]     # nodes it drives and workbenches that drove it
-metacodes bench node build              # build one git revision here ({"ref", "repo"} on stdin)
+python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"
+python3 -m pip install ./bench           # from a checkout (pip 21.3 or newer)
+python3 -m bench                         # the same command without installing
+```
+
+The workbench keeps its state in `<state root>/bench`. The state root is
+`--state-dir`, else `$METACODES_HOME`, else `~/.metacodes`: the directory an
+earlier `metacodes bench` used for the same install, so jobs, profiles and
+settings carry over. `--metacodes <path>` names the local `metacodes`
+executable once (it is saved in `workbench.json`): setup picks the Linux
+release of the same version and the page's 登录 button runs its `login`.
+`metacodes bench` itself now only prints these instructions.
+
+```sh
+metacodes-bench                         # start/reuse service and open browser
+metacodes-bench --no-open               # print the workbench link
+metacodes-bench info                    # dependencies, models, suites and readiness
+metacodes-bench list --json             # previous jobs and results
+metacodes-bench stop                    # stop HTTP service; workers continue
+metacodes-bench setup [--executor NAME] [--dry-run] [--json]   # install what is missing
+metacodes-bench db status               # evaluation database: SQLite or PostgreSQL
+metacodes-bench run --task fix-git --task cancel-async-tasks --wait
+metacodes-bench run --suite aime-2025 --wait          # the suite's default sample
+metacodes-bench run --suite terminal-bench-2.0 --task fix-git
+metacodes-bench run --suite aime --executor relay-4090 --wait   # on an SSH executor
+metacodes-bench run --task fix-git --features ""      # without the default run gates
+metacodes-bench prepare --suite gaia2-cli             # generate a harbor-local dataset
+metacodes-bench pull --suite terminal-bench-2.1 --executor relay-4090   # pre-pull/pre-build task images
+metacodes-bench sync --run NAME         # retry an SSH run's final summary
+metacodes-bench monitor [--executor NAME] [--json]   # load, network, mirrors, Docker and caches of an execution machine
+metacodes-bench node info [--json]      # this machine as a Bench node (see Bench nodes)
+metacodes-bench node peers [--json]     # nodes it drives and workbenches that drove it
+metacodes-bench node build              # build one git revision here ({"ref", "repo"} on stdin)
 ```
 
 Without `--suite`, `run` uses Terminal-Bench 2.1 as before. Without `--task`,
@@ -46,7 +61,7 @@ do not start a service or call a model.
 The 新建评测 page groups the suites by category; each suite card and each
 selected suite's box show the suite's one-line description (what it tests,
 how it is scored, how many tasks), and so does the 榜单 page for the chosen
-suite. `metacodes bench info` and
+suite. `metacodes-bench info` and
 `GET /api/workbench` (`suites`, `categories`) list each suite with its task
 count and readiness; `GET /api/suite?id=<suite>` returns its task ids and
 default sample. The catalog is `bench/harbor/suites/__init__.py`.
@@ -130,7 +145,7 @@ readiness names whichever is missing. A top-level `pypi_index` in
 `workbench.json` makes uv resolve from that mirror (`UV_DEFAULT_INDEX`,
 without `--frozen`, since the lock names pypi.org files).
 `METACODES_BENCH_HARBOR_SOURCE` still selects an existing Harbor checkout,
-and `metacodes bench --dataset gaia2-cli=<dir>` registers a directory
+and `metacodes-bench --dataset gaia2-cli=<dir>` registers a directory
 generated elsewhere. The full set is 800 tasks (160 per config:
 `execution`, `search`, `adaptability`, `time`, `ambiguity`), named
 `gaia2-<config>-<row>-<scenario id>`, about 2.1 GB (2.5–2.7 MB per task,
@@ -187,12 +202,12 @@ which pulls its base image and runs its `apt-get`/`pip install` steps
 unless Docker's build cache already holds them. A registry or package index
 that is slow or unreachable during a run then fails trials as
 `EnvironmentStartTimeoutError` or a `docker compose` error.
-`metacodes bench pull` does both ahead of the run:
+`metacodes-bench pull` does both ahead of the run:
 
 ```sh
-metacodes bench pull --suite terminal-bench-2.1 --executor relay-4090 --dry-run   # what is not ready
-metacodes bench pull --suite alfworld --executor relay-4090                       # pull and build
-metacodes bench pull --suite terminal-bench-2.1 --task fix-git --task regex-log --json
+metacodes-bench pull --suite terminal-bench-2.1 --executor relay-4090 --dry-run   # what is not ready
+metacodes-bench pull --suite alfworld --executor relay-4090                       # pull and build
+metacodes-bench pull --suite terminal-bench-2.1 --task fix-git --task regex-log --json
 ```
 
 It runs on the workbench machine. Registry suites are read from the same
@@ -296,7 +311,7 @@ def tasks(dataset: Path) -> list[str]: # optional; default: dirs with task.toml
 ```
 
 Task ids must match `[A-Za-z0-9][A-Za-z0-9._-]*` (no glob characters).
-`metacodes bench prepare --suite <id>` calls `prepare` on the execution
+`metacodes-bench prepare --suite <id>` calls `prepare` on the execution
 machine with `dest = <state root>/bench/datasets/<suite id>`; a returned
 directory elsewhere is recorded in `workbench.json` `datasets`. The suite id
 may differ from the module name (`mbpp-sanitized` is `mbpp_sanitized.py`);
@@ -306,10 +321,11 @@ shipped (dot entries such as `.cache/` stay on the workbench machine).
 
 ### WorkBuddy
 
-The `workbuddy` runner drives the pinned integration in
-[scripts/eval/workbuddy](../scripts/eval/workbuddy/README.md) under the same
-durable worker. Readiness requires a checkout from `provision_checkout.sh`
-(`metacodes bench --workbuddy-checkout <dir>` or
+The `workbuddy` runner drives the pinned integration in `bench/workbuddy/`
+(the overlay, its installer and the artifact stager, a copy of the evaluation
+harness's that installs byte-identical files) under the same durable worker.
+Readiness requires a checkout from `bench/workbuddy/provision_checkout.sh`
+(`metacodes-bench --workbuddy-checkout <dir>` or
 `METACODES_WORKBUDDY_CHECKOUT`) at the pinned commit with the overlay and
 `.venv`, the workbench's Linux bundle (the same one Harbor suites run), the
 subset fetched by WorkBuddy's `scripts/dataset/fetch-dataset.sh`, Docker,
@@ -331,14 +347,14 @@ agent's `/v1/messages`) and set the job's `llm_judge_override` to
 
 ## Configure execution
 
-`metacodes bench setup` prepares an execution machine in one go; the page's
+`metacodes-bench setup` prepares an execution machine in one go; the page's
 新建评测 callout has the same 一键配置 button (and 预演, a dry run) whenever
 something is missing:
 
 ```sh
-metacodes bench setup --dry-run         # checks only; lists every command it would run
-metacodes bench setup                   # this machine
-metacodes bench setup --executor relay-4090 --json
+metacodes-bench setup --dry-run         # checks only; lists every command it would run
+metacodes-bench setup                   # this machine
+metacodes-bench setup --executor relay-4090 --json
 ```
 
 Each step checks first, installs only what is missing and verifies the
@@ -354,7 +370,7 @@ that is not a dry run is in progress; the service checks both under one lock.
 | Step | What it does |
 |---|---|
 | SSH access (`ssh` executors) | Runs a probe over `ssh -o BatchMode=yes`; if the key cannot run commands, it stops here and says so |
-| Python 3.9+ (`ssh` executors) | Needed by the executor's `metacodes bench` |
+| Python 3.9+ (`ssh` executors) | Needed by the executor's `metacodes-bench` |
 | 网络与镜像 (`ssh` executors) | Probes `pypi.org`, `registry-1.docker.io`, `ghcr.io` and `github.com` from the executor (8 s timeout; over 5 s counts as slow) and fills in what is missing from the entry: `pypi_index`, `docker_mirrors`, `ghcr_mirror` and `"egress": "workbench"` (see [Network-restricted executors](#network-restricted-executors)). A value already in the entry is never replaced; a dry run lists the proposed changes |
 | uv | macOS: `brew install uv` when Homebrew exists; otherwise (and on Linux) the official installer pinned to uv 0.13.9 into `~/.local/bin` |
 | Harbor | `uv tool install --force --python 3.12 harbor==0.26.0` (Harbor 0.26 needs Python 3.12; with an executor's `pypi_index`, prefixed by `env UV_DEFAULT_INDEX=<index>`); the resulting path is saved |
@@ -368,8 +384,8 @@ that is not a dry run is in progress; the service checks both under one lock.
 | Docker 拉镜像经缓存网关 (`ssh` executors) | With `gateway.docker`: adds the gateway CA to the host's trust store, sets the daemon's `proxies` to the gateway and restarts Docker; root through `sudo -n`, otherwise the command is printed; refused while trial containers run (see [Image pulls through the gateway](#image-pulls-through-the-gateway)) |
 | OpenSSL | Generates a throwaway certificate exactly as the timing relay does |
 | Linux bundle | See [the release bundle](#the-linux-release-bundle) |
-| metacodes 节点 (`ssh` executors) | Ships the bundle (below) and runs its `metacodes bench node info` by the bundle's own path; only when that node speaks the workbench's protocol is `<state_dir>/bin/metacodes` switched to it (atomically), and `~/.local/bin/metacodes` linked to that entry when the name is free. A failed check leaves the installed node in place (see [Bench nodes](#bench-nodes)) |
-| 正在运行的评测（换用新驱动） (`ssh` executors) | Runs `metacodes bench node upgrade <state_dir>/runs` with the node just installed: every run going on there is handed to a driver of that version without stopping it (see [Updating a node under running runs](#updating-a-node-under-running-runs)). A run whose driver predates this, or one the handoff fails for, goes on with its own driver, and the step says so |
+| Bench 节点 (`ssh` executors) | Ships this bench package with its launcher into `<state_dir>/runtime/<digest>` and runs its `node info` by that launcher's own path; only when that node speaks the workbench's protocol is `<state_dir>/bin/metacodes-bench` switched to it (atomically), and `~/.local/bin/metacodes-bench` linked to that entry when the name is free. A failed check leaves the installed node in place (see [Bench nodes](#bench-nodes)) |
+| 正在运行的评测（换用新驱动） (`ssh` executors) | Runs `metacodes-bench node upgrade <state_dir>/runs` with the node just installed: every run going on there is handed to a driver of that version without stopping it (see [Updating a node under running runs](#updating-a-node-under-running-runs)). A run whose driver predates this, or one the handoff fails for, goes on with its own driver, and the step says so |
 | 容器出网（经工作台） (`ssh` executors) | With `egress` other than `direct`: a container on a fresh user-defined Docker network fetches the workbench proxy's probe page through the forwarder and `ssh -R` (workbench mode), or connects to the site proxy. A tunnel port the executor cannot listen on is retried on another one, up to 5 ports, and then the step says the tunnel port could not be bound; any other failure names the gateway and the firewall to check |
 | 工作台 Harbor (`ssh` executors) | Harbor on the workbench machine itself, which downloads registry suites for SSH executors; installed with the local `uv` when missing, otherwise the command is reported |
 | psycopg | Only when `workbench.json` has `"store": {"backend": "postgres"}`: `pip install --user psycopg[binary]` pinned for the workbench's Python |
@@ -383,11 +399,11 @@ Results the readiness checks read are written to
 
 The release workflow publishes `metacodes-<version>-x86_64-linux-gnu.tar.gz`
 and `metacodes-<version>-SHA256SUMS` on the GitHub release
-(`release/LAYOUT.md`). When the running executable is a release (`X.Y.Z`),
-setup downloads that version's Linux x86_64 unit, checks its SHA-256 against
+(`release/LAYOUT.md`). When the `metacodes` given with `--metacodes` is a
+release (`X.Y.Z`), setup downloads that version's Linux x86_64 unit, checks its SHA-256 against
 the release's `SHA256SUMS`, extracts only regular files and directories into
 `<state root>/bench/bundles/` and validates the release layout. A development
-build (`X.Y.Z-dev`) has no published unit: when the executable lives in a
+build (`X.Y.Z-dev`) has no published unit: when that executable lives in a
 checkout (or `--source <checkout>` names one), setup downloads the newest
 release the same way and cross-compiles this checkout's executable over it:
 
@@ -401,7 +417,7 @@ zig build install -Drelease-layout=true -Doptimize=ReleaseSafe \
 The Lean kernels are only built natively in CI, so the overlay keeps the
 release's kernels and pins their digests; its `manifest.json` is the base
 release's. `--bundle-version X.Y.Z` picks a published unit instead, and
-`metacodes bench --bundle <dir>` still sets one by hand. `METACODES_RELEASE_BASE`
+`metacodes-bench --bundle <dir>` still sets one by hand. `METACODES_RELEASE_BASE`
 points the download at a mirror of the releases page.
 
 ### Building any git revision
@@ -410,15 +426,15 @@ The overlay above keeps a release's Lean kernels. To evaluate an exact
 revision with its own kernels, build its full release unit:
 
 ```sh
-metacodes bench build --ref main          # a branch, tag or commit
-metacodes bench build --ref 54a7a632 --json
-metacodes bench build --ref main --executor relay-4090
+metacodes-bench build --ref main          # a branch, tag or commit
+metacodes-bench build --ref 54a7a632 --json
+metacodes-bench build --ref main --executor relay-4090
 ```
 
 The build runs on the node of the executor (`--executor`, default the
 default executor), the machine whose Docker also runs the evaluations;
 every node builds the same way. For an `ssh` executor the workbench runs
-`metacodes bench node build` there over SSH (the request on stdin, the build
+`metacodes-bench node build` there over SSH (the request on stdin, the build
 log on stderr, the result as the last stdout line; closing stdin cancels
 it), then copies the unit and its build record into its own
 `<state root>/bench/bundles/`, accepting only regular files and directories
@@ -491,7 +507,7 @@ The equivalent manual steps on an execution machine are:
 ```sh
 uv tool install harbor==0.26.0
 metacodes login                       # sign in and select a model
-metacodes bench --bundle /path/to/linux-release
+metacodes-bench --bundle /path/to/linux-release
 ```
 
 The workbench reads the current CLI session from `oauth/metask.json` and the
@@ -583,7 +599,7 @@ Two deployments keep the refresh token on a single machine:
 
 - **Option A — run the workbench on the Docker host.** Install `metacodes`
   on the Linux machine that runs the trials, run `metacodes login` there and
-  start `metacodes bench` there (see [Devbox and remote access](#devbox-and-remote-access)
+  start `metacodes-bench` there (see [Devbox and remote access](#devbox-and-remote-access)
   to reach its page). The local executor's relay refreshes from that
   machine's own login.
 - **Option B — an SSH executor.** The workbench machine keeps the login and
@@ -595,7 +611,7 @@ For a workbench whose files live under a separate state directory, select
 the install that is already logged in explicitly:
 
 ```sh
-metacodes bench --auth metask --account-state-dir /path/to/logged-in/state
+metacodes-bench --auth metask --account-state-dir /path/to/logged-in/state
 ```
 
 An existing third-party setup remains explicit and independent. Switch it
@@ -604,7 +620,7 @@ for account runs. To use a gateway instead:
 
 ```sh
 export GW_API_KEY=...                   # or this install's state-root/.env
-metacodes bench --bundle /path/to/linux-release --auth provider
+metacodes-bench --bundle /path/to/linux-release --auth provider
 ```
 
 Without `--provider-config` the workbench reuses MetaCodes' own
@@ -631,13 +647,13 @@ on the page's 模型 tab or from the CLI on the workbench machine:
 
 ```sh
 export GW_KEY=...                        # or omit --key-env and type it
-metacodes bench provider add --id gw --base-url https://api.example.com/v1 \
+metacodes-bench provider add --id gw --base-url https://api.example.com/v1 \
   --protocol openai_chat --key-env GW_KEY --probe   # models from /models
-metacodes bench provider add --id claude --base-url https://api.example.com \
+metacodes-bench provider add --id claude --base-url https://api.example.com \
   --protocol anthropic_messages --provider-model claude-opus-5-5 --key-env GW_KEY
-metacodes bench provider list
-metacodes bench provider probe --id gw --model gw/glm-5.3   # exit 1 on failure
-metacodes bench provider remove --id gw
+metacodes-bench provider list
+metacodes-bench provider probe --id gw --model gw/glm-5.3   # exit 1 on failure
+metacodes-bench provider remove --id gw
 ```
 
 - **Base URL**: `http(s)://host` or `http(s)://host/v1` (a pasted
@@ -709,7 +725,7 @@ SDK/AgentCore ABI changes are required.
 
 Without an `executors` list, trials run on the workbench's own machine. A
 list in `workbench.json` names several machines; the page shows readiness
-per machine and lets each run pick one (`metacodes bench run --executor NAME`
+per machine and lets each run pick one (`metacodes-bench run --executor NAME`
 does the same):
 
 ```json
@@ -745,7 +761,7 @@ usable. Readiness probes are cached for 15 seconds.
   connections use `BatchMode=yes`, so a passphrase prompt fails instead of
   hanging. Load the key into an agent or use one without a passphrase.
 - Linux with `sh`, `tar` and Python 3.9+; Harbor, Docker and OpenSSL can be
-  installed by `metacodes bench setup --executor <name>`. Docker installation
+  installed by `metacodes-bench setup --executor <name>`. Docker installation
   and group changes need passwordless sudo, or the user runs the reported
   command.
 
@@ -753,26 +769,30 @@ usable. Readiness probes are cached for 15 seconds.
 
 For ordinary conversations and Bench runs started independently on a node,
 the manager can keep a certificate-verified HTTPS model connection open between runs with
-`metacodes bench share --executor NAME --peer-env FILE`.
+`metacodes-bench share --executor NAME --peer-env FILE`.
 [Pairing a node](../doc/PROVIDERS.md#using-a-managers-login-on-an-ssh-node)
 also covers the node's provider setup and stopping the share.
 
-Every machine with `metacodes` installed is a Bench node. A workbench drives
-an SSH executor the way an editor drives a remote host: it runs that host's
-own `metacodes bench node …` over SSH and talks to it on the channel's stdin
-and stdout. Nothing else runs on the executor; the bench runtime is the one
-its `metacodes` carries. The node is `<state_dir>/bin/metacodes` (setup's
-entry), else a `metacodes` on the executor's PATH; it starts `bench` with the
-entry's `python` (as `METACODES_BENCH_PYTHON`). The readiness probe and every
-node command resolve it the same way.
+A workbench drives an SSH executor the way an editor drives a remote host: it
+runs that host's own `metacodes-bench node …` over SSH and talks to it on the
+channel's stdin and stdout. Setup ships the workbench's own bench package to
+the executor, once per content digest, into `<state_dir>/runtime/<digest>`
+with a `metacodes-bench` launcher beside it; the executor needs only Python
+3.9+. The node is `<state_dir>/bin/metacodes-bench` (setup's entry), else a
+node set up before bench left the metacodes binary
+(`<state_dir>/bin/metacodes`, which answers `metacodes bench node …` and
+speaks the same protocol until setup replaces it), else a `metacodes-bench`
+on the executor's PATH. It runs with the entry's `python` (as
+`METACODES_BENCH_PYTHON`). The readiness probe and every node command
+resolve it the same way.
 
 - `node info --json` is the node describing itself: its version, the node
   protocol, host name, OS and architecture, and the WorkBuddy suites
   prepared on it (each suite's readiness there and its task ids). The
   readiness probe asks for it on every check (cached 15 seconds), so the page
   labels the executor with the node's version (`relay-4090（SSH …） ·
-  metacodes 0.12.1`). A node that is missing, or speaks another protocol, makes
-  the executor not ready, naming `metacodes bench setup --executor NAME`.
+  Bench 0.1.0`). A node that is missing, or speaks another protocol, makes
+  the executor not ready, naming `metacodes-bench setup --executor NAME`.
 - `--peer NAME` on `info` names the workbench asking; the node remembers it
   in `<its state root>/bench/peers.json`. `node peers` lists both
   directions: the SSH executors this node's own `workbench.json` drives and
@@ -784,7 +804,7 @@ node command resolve it the same way.
 
 A node keeps its own state root (`~/.metacodes` by default) and
 `workbench.json`. What is prepared on the node itself is read from there:
-a WorkBuddy checkout set with `metacodes bench --workbuddy-checkout <dir>`
+a WorkBuddy checkout set with `metacodes-bench --workbuddy-checkout <dir>`
 on the node (or `METACODES_WORKBUDDY_CHECKOUT`) makes the WorkBuddy Code
 and Security suites ready on that executor, with the node's own task list.
 The credential always comes from the workbench driving the run.
@@ -795,17 +815,17 @@ The local worker stays the durable owner of the run: it resolves the
 account (or provider) credential exactly as for a local run, and keeps
 refreshing a session login, then
 
-1. resolves the node `<state_dir>/bin/metacodes` points at (the physical
-   path inside `<state_dir>/bundles/<digest>`) and runs every node command
-   of the run (`run`, `results`) with that binary, so a
-   `metacodes bench setup --executor` that switches the node mid-run does
+1. resolves the node `<state_dir>/bin/metacodes-bench` points at (the
+   physical launcher inside `<state_dir>/runtime/<digest>`) and runs every
+   node command of the run (`run`, `results`) with it, so a
+   `metacodes-bench setup --executor` that switches the node mid-run does
    not change the driver under a running job; a run without a node stops
    here. It then ships the Linux bundle the run evaluates as a tar stream
    over SSH into `<state_dir>/bundles/<digest>`, once per content digest
    (complete directories are marked and reused);
 2. uploads the run's secret-free spec (and provider configuration, if any) to
    `<state_dir>/runs/<name>/`;
-3. starts `<state_dir>/bin/metacodes bench node run …` over SSH and
+3. starts `<state_dir>/bin/metacodes-bench node run …` over SSH and
    writes the secrets as the first line on the SSH channel's stdin:
    `{"env": {"METASK_API_KEY": "<placeholder>", …}, "credential": "<access token or key>"}`.
    `env` goes to Harbor's environment (`--ae NAME=${NAME}` as locally), so
@@ -829,7 +849,7 @@ refreshing a session login, then
    and leaderboard can show the last received aggregates while the worker is offline;
 6. after Harbor exits the manager requests a final verified summary.
    If delivery fails, the receipt identifies the executor and job directory.
-   `metacodes bench sync --run NAME` retries delivery. An older SSH run with
+   `metacodes-bench sync --run NAME` retries delivery. An older SSH run with
    an existing manager-side mirror verifies and repairs its files in place.
    If the manager has already archived the completed mirror in its active
    database and cleared the directory, sync keeps the archive readable offline.
@@ -893,7 +913,7 @@ cancels the same way and fails the run with the reason above.
 
 A lost connection does not end the run. When the channel closes, or no
 heartbeat arrives for 90 seconds, the worker ends that session and starts
-`metacodes bench node attach <run spec>` over SSH every 10 seconds. The
+`metacodes-bench node attach <run spec>` over SSH every 10 seconds. The
 driver keeps Harbor and the relay running and accepts the new session on a
 Unix socket in `/tmp/metacodes-bench-<uid>/` (a directory only that user can
 enter; the socket is named after a hash of the run directory). A session
@@ -916,8 +936,8 @@ the executor.
 
 ### Updating a node under running runs
 
-`metacodes bench setup --executor NAME` (its 正在运行的评测 step), or
-`metacodes bench node upgrade <state_dir>/runs/<name>/spec.json` run on the
+`metacodes-bench setup --executor NAME` (its 正在运行的评测 step), or
+`metacodes-bench node upgrade <state_dir>/runs/<name>/spec.json` run on the
 executor by the newer node, replaces the driver of a running Harbor run
 without interrupting it:
 
@@ -950,7 +970,7 @@ without interrupting it:
 ### Network-restricted executors
 
 An executor that cannot reach PyPI, Docker Hub, ghcr.io or GitHub (or only
-slowly) is configured per entry; `metacodes bench setup --executor NAME`
+slowly) is configured per entry; `metacodes-bench setup --executor NAME`
 proposes these when its network probe finds those hosts slow or blocked:
 
 ```json
@@ -1541,12 +1561,12 @@ unreachable after a reboot, readiness says so and 一键配置 starts it again.
 
 ```sh
 # On devbox, with the provider environment set:
-metacodes bench --jobs-dir /path/to/harbor-runs --bind 0.0.0.0 \
+metacodes-bench --jobs-dir /path/to/harbor-runs --bind 0.0.0.0 \
   --port 18766 --public-url http://devbox:18766/ --no-open
 
 # On Mac, connect to that existing service:
-metacodes bench --url http://devbox:18766/
-metacodes bench info --url http://devbox:18766/
+metacodes-bench --url http://devbox:18766/
+metacodes-bench info --url http://devbox:18766/
 ```
 
 The workbench is meant for a trusted internal network and has no login:
@@ -1564,23 +1584,25 @@ viewer) is read-only. The service receipt is
 
 The workbench updates while benchmarks run. The version a run evaluates is
 its frozen bundle, and each run's worker is a process of its own that runs
-the workbench files it started with (extracted per content digest under
-`<state root>/bench/runtime/`, never removed), so neither depends on the
-service. After upgrading the binary, `metacodes bench` (with the same jobs
-directory and state directory) finds the service of the previous build,
+the workbench files it started with: the service and its workers run from a
+copy of the package taken per content digest under
+`<state root>/bench/runtime/` (never removed), so upgrading the installed
+package in place does not change the files of a running worker, and neither
+depends on the service. After upgrading the package, `metacodes-bench` (with
+the same jobs directory and state directory) finds the service of the previous build,
 stops it and starts this build's on the same bind, port and public URL; the
 receipt records the build as `runtime`. Other commands (`run`, `info`, …)
 keep using the running service. Active workers continue through the restart,
 the new service shows their progress and advances profile queues from where
 they stood, and later queue items launch with the new workbench code on the
-same frozen bundle. On an SSH executor, `metacodes bench setup --executor`
+same frozen bundle. On an SSH executor, `metacodes-bench setup --executor`
 may install the new node while runs are active: each run keeps the node it
 started with (see [How an SSH run works](#how-an-ssh-run-works)). A service from before the login was dropped still requires its
-link: `metacodes bench stop` and `metacodes bench` stop it with the
+link: `metacodes-bench stop` and `metacodes-bench` stop it with the
 capability from this machine's receipt (the only use of it left), and
-`metacodes bench` then starts the login-free service.
+`metacodes-bench` then starts the login-free service.
 
-When `metacodes bench` replaces a running service (another build, a store
+When `metacodes-bench` replaces a running service (another build, a store
 change or the login-free upgrade), the new service keeps the old bind, port and public
 URL unless the command gives them. A receipt from before this release does
 not record the bind, so when the old service listens on 127.0.0.1 (or
@@ -1603,7 +1625,7 @@ A profile (评测配置) is what an evaluation tests: one frozen metacodes versi
 with a fixed set of advanced features. Every run belongs to a profile, and a
 profile is run on as often as wanted. The 创建作业 form picks the executor and version (the
 configured Linux bundle by default, or any valid bundle under
-`<state root>/bench/bundles/`, including those `metacodes bench build --ref`
+`<state root>/bench/bundles/`, including those `metacodes-bench build --ref`
 builds), the advanced features, several suites with their tasks, the model
 and attempts. Concurrency is not on that page: it belongs to the profile
 (10 when the profile is created) and every dataset queued on it runs at it.
@@ -1640,14 +1662,14 @@ queued dataset and its run record list only the gates, and the profile page
 names the features left out; a direct launch that asks for a preview feature
 on a WorkBuddy suite is refused. Every WorkBuddy launch first reinstalls the
 overlay with `install_overlay` when the checkout's copy differs from this
-checkout's; a reinstall that fails (an unpinned checkout or unrelated dirty
-files) refuses the run with the installer's reason. The paid launch gate (`scripts/eval/workbuddy/launch_gate.py`)
+package's; a reinstall that fails (an unpinned checkout or unrelated dirty
+files) refuses the run with the installer's reason. The evaluation harness's paid launch gate
 refuses a job carrying `METACODES_TEST_INTEGRITY`, `METACODES_DELIVERY_CADENCE`
 or `METACODES_STALL_GATE`, which its receipt's `evaluation_treatment` does not record. The frozen bundle has to know the flags: a release older
 than a feature fails its trials with a usage error. An SSH executor's node
 loads the adapter from its own checkout, so the node protocol is 2 since
 features (4 since teamwork, 7 since model prices, 9 since WorkBuddy gates, 10 since worker-owned results, 11 since other harnesses): an older node is refused until
-`metacodes bench setup --executor <name>` updates it, instead of running the
+`metacodes-bench setup --executor <name>` updates it, instead of running the
 trials without the chosen flags.
 
 #### Other harnesses
@@ -1906,7 +1928,7 @@ the workbench's concurrency has room (below). The durable state is
 `<jobs-dir>/.bench-profiles/<id>.json`; the service's scheduler only advances
 what that file says, so a restarted service resumes a queue where it stopped.
 Every queued profile runs at once. A single launch (`POST /api/runs`,
-`metacodes bench run`) runs at once on the profile of the configured bundle
+`metacodes-bench run`) runs at once on the profile of the configured bundle
 and its `features` (`bench run --features a,b`; the run gates when none are
 given, `--features ""` for none), and is refused while
 any profile's queue or another run is active. Stopping a profile cancels its running datasets and skips the rest
@@ -2059,7 +2081,7 @@ detail:
 The 数据库 page shows the active store and its contents. It tests a SQLite path or a PostgreSQL DSN (no password in the
 DSN; `password_env` names the variable), and switches the service to it,
 optionally migrating and verifying the current data first (the same copy as
-`metacodes bench db migrate`). The new `store` is written to `workbench.json`
+`metacodes-bench db migrate`). The new `store` is written to `workbench.json`
 and takes effect immediately; switching is refused while a run or a profile's queue
 is active.
 
@@ -2089,7 +2111,7 @@ entries and `retrieved` date.
 ### Monitoring an execution machine
 
 The 监控 page (`#/monitor[/<executor>]`, `GET /api/monitor?executor=NAME`,
-`metacodes bench monitor [--executor NAME] [--json]`) shows one execution
+`metacodes-bench monitor [--executor NAME] [--json]`) shows one execution
 machine: the default executor unless another is chosen. It reads, except for
 the 镜像源 block, which edits the executor's mirror settings (below). Each
 request runs one stdlib Python script on the machine (`bench/monitor_probe.py`,
@@ -2332,11 +2354,11 @@ and tail (stderr and verifier output tails, the partial-token mark), so they
 match the live files.
 
 ```sh
-metacodes bench db status                       # backend, schema, row counts
-metacodes bench db import --jobs-dir ~/harbor-runs   # add historical jobs
-metacodes bench db migrate --to postgresql://bench@db:5432/bench \
+metacodes-bench db status                       # backend, schema, row counts
+metacodes-bench db import --jobs-dir ~/harbor-runs   # add historical jobs
+metacodes-bench db migrate --to postgresql://bench@db:5432/bench \
   --password-env BENCH_PG_PASSWORD --switch
-metacodes bench db migrate --to ~/bench-copy.sqlite3   # PostgreSQL -> SQLite
+metacodes-bench db migrate --to ~/bench-copy.sqlite3   # PostgreSQL -> SQLite
 ```
 
 `db import` does not change the workbench's configured jobs directory. A
@@ -2360,11 +2382,11 @@ the snapshot, and what is ingested later reaches it when the service syncs
 after `--switch` (it re-reads the jobs directories) or when `db migrate` is
 run again. `--switch` then
 writes the target into `workbench.json`; restart the service with
-`metacodes bench stop && metacodes bench`. A new `metacodes bench` replaces
+`metacodes-bench stop && metacodes-bench`. A new `metacodes-bench` replaces
 a running service that uses a different database.
 
 Choose the database directly with `--store-sqlite PATH` or
-`--store-postgres DSN [--store-password-env NAME]`, on any `metacodes bench`
+`--store-postgres DSN [--store-password-env NAME]`, on any `metacodes-bench`
 command. Each is saved in `workbench.json` as follows:
 
 ```json
@@ -2421,8 +2443,16 @@ exit status, and supports cancellation without making paid requests.
 
 ## Code layout
 
-The runtime and its two presentations are separate packages under
-`bench/harbor/`:
+`bench/` is the installable package (`bench/pyproject.toml`, command
+`metacodes-bench`). It imports nothing from the rest of the repository, and
+nothing outside it imports or embeds its files
+(`scripts/tests/test_bench_boundary_discipline.py`, part of `gate:static`).
+`bench/workbuddy/` is the WorkBuddy integration, `bench/tests/run.py` runs the
+unit suites in parallel processes, and `bench/bench_cli_smoke.py` installs the
+package with pip into a temporary directory and drives it against the
+metacodes release pinned in `bench/tests/fixtures/metacodes-release.json`
+(`--bundle <dir>` for another one). The runtime and its two presentations are
+separate packages under `bench/harbor/`:
 
 | Layer | Files | Owns |
 |---|---|---|
@@ -2434,4 +2464,4 @@ The runtime and its two presentations are separate packages under
 The runtime imports neither presentation, and the two presentations do not
 import each other (`LayeringTest` in `bench/tests/test_bench_workbench.py`).
 A change to how runs execute or how results are classified goes in `bench/`;
-both the page and `metacodes bench list`/`info` pick it up.
+both the page and `metacodes-bench list`/`info` pick it up.

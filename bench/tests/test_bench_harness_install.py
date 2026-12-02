@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from bench.harbor import harness_install, trial_lifecycle
-from scripts.eval.tests.posix_only import POSIX
+from bench.tests.posix_only import POSIX
 
 
 def trial(agent_path, version, overlays=()):
