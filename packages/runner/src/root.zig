@@ -15,7 +15,9 @@ pub const app = struct {
     pub const state_env = @import("app/state_env.zig");
     pub const teammate_route = @import("app/teammate_route.zig");
 };
+pub const headless = @import("headless.zig");
 pub const model_picker = @import("model_picker.zig");
+pub const stream_json_backend = @import("stream_json_backend.zig");
 
 test {
     std.testing.refAllDecls(@This());
