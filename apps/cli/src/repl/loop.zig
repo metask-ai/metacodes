@@ -3564,7 +3564,7 @@ const PreviousKeys = struct {
     entries: [4]Entry = undefined,
     len: usize = 0,
 
-    const Entry = struct { provider_id: @import("metacodes-internal").provider.ids.Slug, manage_url: []u8 };
+    const Entry = struct { provider_id: picker_mod.Slug, manage_url: []u8 };
 
     fn note(self: *PreviousKeys, allocator: std.mem.Allocator, state_root: []const u8, prepared: provider_login.KeyGrantPrepared) void {
         if (self.len == self.entries.len) return;
@@ -3573,7 +3573,7 @@ const PreviousKeys = struct {
         self.len += 1;
     }
 
-    fn forProvider(self: *const PreviousKeys, id: @import("metacodes-internal").provider.ids.Slug) ?[]const u8 {
+    fn forProvider(self: *const PreviousKeys, id: picker_mod.Slug) ?[]const u8 {
         for (self.entries[0..self.len]) |entry| if (entry.provider_id.eql(id)) return entry.manage_url;
         return null;
     }
