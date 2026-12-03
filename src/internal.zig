@@ -6,6 +6,7 @@ pub const permission_root = @import("metacodes-guard").permission_root;
 pub const platform = @import("platform");
 pub const tools_root = @import("metacodes-coding").tools_root;
 pub const types = @import("metacodes-ai").types;
+pub const kernel_command = @import("metacodes-base").kernel_command;
 pub const version = @import("metacodes-base").version;
 pub const version_info = @import("metacodes-base").version_info;
 pub const agents = struct {

@@ -3,17 +3,15 @@ const paths = @import("platform").paths;
 const process = @import("platform").process;
 const pfs = @import("platform").fs;
 
-pub const commands = [_][]const u8{ "doctor", "import", "kg", "kgd", "ledger", "sealed" };
+const KernelCommand = @import("metacodes-base").kernel_command.KernelCommand;
 
 pub const runner_file = @import("build_info").runner_executable;
 
 pub fn forwardedCommand(argv: []const [:0]const u8, leading: u8) ?[]const u8 {
     const index = 1 + @as(usize, leading);
     if (index >= argv.len) return null;
-    for (commands) |command| {
-        if (std.mem.eql(u8, argv[index], command)) return command;
-    }
-    return null;
+    const command = std.meta.stringToEnum(KernelCommand, argv[index]) orelse return null;
+    return @tagName(command);
 }
 
 pub fn run(arena: std.mem.Allocator, argv: []const [:0]const u8, subcommand: []const u8, command_name: []const u8) noreturn {

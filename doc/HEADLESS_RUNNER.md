@@ -49,6 +49,7 @@ metacodes-runner [--state-dir <dir>] [options] --resume-response <json>
 metacodes-runner [--state-dir <dir>] --preview=teamwork teamwork run --request-file <file> --approve [...]
 metacodes-runner [--state-dir <dir>] teamwork status <id> [--json] | teamwork resume <id> --approve
 metacodes-runner [--state-dir <dir>] doctor [--json | --plain] [--strict]
+metacodes-runner [--state-dir <dir>] import <claude-code|codex|workbuddy|dsh> <session-file>
 metacodes-runner [--state-dir <dir>] kg install [--config <path>] [--store <path>] [--port <port>]
 metacodes-runner [--state-dir <dir>] kgd [--config <path>] [--store <path>]
 metacodes-runner [--state-dir <dir>] ledger metask
