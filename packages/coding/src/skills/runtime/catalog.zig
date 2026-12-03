@@ -1477,6 +1477,10 @@ fn writeDescriptor(writer: *std.Io.Writer, snapshot: *const Snapshot) !void {
         try util_json.writeJsonString(writer, record.definition.name);
         try writer.writeAll(",\"description\":");
         try util_json.writeJsonString(writer, record.definition.description);
+        try writer.writeAll(",\"argument_hint\":");
+        try util_json.writeJsonString(writer, record.definition.argument_hint);
+        try writer.writeAll(",\"user_invocable\":");
+        try writer.writeAll(if (record.definition.user_invocable) "true" else "false");
         try writer.writeAll(
             ",\"argument_schema\":{\"schema\":\"metask.skill-arguments/v1\",\"max_values\":64,\"names\":[",
         );

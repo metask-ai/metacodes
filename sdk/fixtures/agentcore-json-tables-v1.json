@@ -1,0 +1,572 @@
+{
+  "schema": "metacodes-agentcore-json-tables-v1",
+  "list": {
+    "config_warning": null,
+    "shadowed_notice": null,
+    "state_root": "/home/ada/.metacodes",
+    "config_path": "/home/ada/.metacodes/config.json",
+    "config_revision": 3,
+    "custom_providers_error": null,
+    "default": {
+      "provider": "my-relay",
+      "model": "relay-mini",
+      "effort": null,
+      "resolved": true
+    },
+    "providers": [
+      {
+        "id": "my-relay",
+        "display_name": "House Relay",
+        "custom": true,
+        "enabled": true,
+        "subscription_plan": false,
+        "aliases": [],
+        "auth": {
+          "scheme": "bearer",
+          "header": null,
+          "prefix": null,
+          "adapter": null
+        },
+        "credential_kinds": [
+          "api_key"
+        ],
+        "channels": [
+          {
+            "id": "openai",
+            "display_name": "openai",
+            "base_url": "https://relay.example.com/v1",
+            "routes": [
+              {
+                "protocol": "openai_chat",
+                "wire": "openai_chat",
+                "dialect": null
+              }
+            ]
+          }
+        ],
+        "models": [
+          {
+            "id": "relay-mini",
+            "display_name": "relay-mini",
+            "dialect": null
+          }
+        ],
+        "key": {
+          "env": [
+            {
+              "name": "MY_RELAY_API_KEY",
+              "kind": "api_key",
+              "set": false
+            }
+          ],
+          "stored_path": "/home/ada/.metacodes/keys/my-relay.json"
+        },
+        "login_path": null
+      }
+    ],
+    "leftovers": [
+      {
+        "id": "old-relay",
+        "key_path": "/home/ada/.metacodes/keys/old-relay.json",
+        "login_path": null
+      }
+    ]
+  },
+  "describe": {
+    "config_warning": null,
+    "shadowed_notice": null,
+    "state_root": "/home/ada/.metacodes",
+    "config_path": "/home/ada/.metacodes/config.json",
+    "config_revision": 3,
+    "custom_providers_error": null,
+    "provider": "<one entry of list.providers>"
+  },
+  "add_custom_dry_run": {
+    "dry_run": true,
+    "id": "my-relay",
+    "config_path": "/home/ada/.metacodes/config.json",
+    "existing": false,
+    "stored_key": false,
+    "auth": {
+      "scheme": "bearer",
+      "header": null,
+      "prefix": null,
+      "adapter": null
+    },
+    "probe_target": {
+      "channel": "openai",
+      "protocol": "openai_chat",
+      "base_url": "https://relay.example.com/v1"
+    },
+    "channels": [
+      {
+        "id": "openai",
+        "protocol": "openai_chat",
+        "base_url": "https://relay.example.com/v1"
+      }
+    ],
+    "models": 0
+  },
+  "add_custom": {
+    "dry_run": false,
+    "id": "my-relay",
+    "replaced": false,
+    "config_path": "/home/ada/.metacodes/config.json",
+    "config_revision": 4,
+    "channels": [
+      {
+        "id": "openai",
+        "protocol": "openai_chat",
+        "base_url": "https://relay.example.com/v1"
+      }
+    ],
+    "models": 2,
+    "key_stored": true,
+    "key_error": null,
+    "key_path": "/home/ada/.metacodes/keys/my-relay.json",
+    "had_stored_key": false
+  },
+  "remove_custom": {
+    "provider": "my-relay",
+    "config_path": "/home/ada/.metacodes/config.json",
+    "config_revision": 5,
+    "definition": true,
+    "settings": false,
+    "default_forgotten": true,
+    "key": {
+      "path": "/home/ada/.metacodes/keys/my-relay.json",
+      "removed": true,
+      "left": false
+    },
+    "login": {
+      "path": "/home/ada/.metacodes/oauth/my-relay.json",
+      "removed": false,
+      "left": false
+    }
+  },
+  "set_default": {
+    "config_path": "/home/ada/.metacodes/config.json",
+    "config_revision": 6,
+    "cleared": false,
+    "default": {
+      "provider": "my-relay",
+      "model": "relay-mini",
+      "effort": null,
+      "resolved": true
+    }
+  },
+  "probe": {
+    "auth": {
+      "scheme": "bearer",
+      "header": null,
+      "prefix": null,
+      "adapter": null
+    },
+    "key_from": "stored",
+    "results": [
+      {
+        "label": "my-relay/openai",
+        "protocol": "openai_chat",
+        "base_url": "https://relay.example.com/v1",
+        "url": "https://relay.example.com/v1/models",
+        "outcome": "listed",
+        "status": null,
+        "cause": null,
+        "models": [
+          {
+            "id": "relay-mini",
+            "name": null,
+            "context_window": 32000,
+            "max_output_tokens": null
+          }
+        ],
+        "dropped": 0
+      }
+    ]
+  },
+  "list_offers": {
+    "config_warning": null,
+    "shadowed_notice": null,
+    "catalog_revision": 3,
+    "refresh": {
+      "provider": "metask",
+      "outcome": "listed",
+      "reason": null
+    },
+    "total": 4,
+    "truncated": false,
+    "offers": [
+      {
+        "offer_id": "offer-0c85aaffb274f127801b60d2f066c453",
+        "offer_revision": 1,
+        "provider": "deepseek",
+        "channel": "default",
+        "model": "deepseek-v4-pro",
+        "display_name": "DeepSeek V4 Pro",
+        "canonical_model": "deepseek/deepseek-v4-pro",
+        "upstream_model": null,
+        "protocol": "openai_chat",
+        "endpoint": "https://api.deepseek.com/chat/completions",
+        "region": null,
+        "plan": null,
+        "availability": "available",
+        "health": "unknown",
+        "default": false,
+        "limits": {
+          "context_window": 1048576,
+          "max_input_tokens": null,
+          "max_output_tokens": 393216
+        },
+        "capabilities": {
+          "tools": "supported",
+          "vision": "unsupported",
+          "reasoning": "supported",
+          "reasoning_content": "supported",
+          "caching": "unknown",
+          "streaming": "supported",
+          "structured_output": "unknown",
+          "web_search": "unknown",
+          "server_tool": "unknown"
+        },
+        "price": {
+          "currency": "USD",
+          "unit": "per_million_tokens",
+          "input_micros": 550000,
+          "output_micros": 2190000,
+          "cached_input_micros": null,
+          "cache_write_micros": null,
+          "estimated": false
+        },
+        "controls": [
+          {
+            "id": "reasoning_effort",
+            "label": "Reasoning effort",
+            "kind": "enumeration",
+            "values": [
+              "none",
+              "low",
+              "high",
+              "max"
+            ],
+            "min": null,
+            "max": null,
+            "default": "high",
+            "confirmation_required": false,
+            "warning": null
+          }
+        ]
+      }
+    ]
+  },
+  "validate_selection": {
+    "valid": true,
+    "reason": null,
+    "control": null,
+    "offer": "<one entry of list_offers.offers>",
+    "effective_controls": "<object: control id to its value>",
+    "cleared": [
+      "reasoning_effort"
+    ],
+    "warnings": [
+      "higher latency"
+    ],
+    "requires_confirmation": false
+  },
+  "resolve_selection": {
+    "input": "my-relay/relay-model",
+    "tier": null,
+    "model": "my-relay/relay-model",
+    "effort": null,
+    "resolved": "<one entry of list_offers.offers>",
+    "ambiguous": false,
+    "matches": [
+      "<one entry of list_offers.offers>"
+    ]
+  },
+  "usage_quota": {
+    "refusal": "limit_reached",
+    "resets_at": 1796270000,
+    "wait_ms": 7200000,
+    "kind": "ChatGPT usage limit",
+    "detail": "the plan's Codex quota is used up; it resets at 2026-12-03 04:00 (+00:00), in about 2 h"
+  },
+  "mcp_list": {
+    "config_path": "/home/ada/.metacodes/config.json",
+    "servers": [
+      {
+        "name": "docs",
+        "origin": "metacodes",
+        "origin_label": "metacodes",
+        "origin_path": "/home/ada/.metacodes/config.json",
+        "startup_timeout_ms": 30000,
+        "tool_timeout_ms": null,
+        "enabled_tools": null,
+        "disabled_tools": [],
+        "transport": "http",
+        "url": "https://mcp.example.com/mcp",
+        "command": null,
+        "args": [],
+        "auth": "oauth",
+        "login_path": "/home/ada/.metacodes/mcp-oauth/docs.json"
+      }
+    ],
+    "disabled": [
+      "old-server"
+    ],
+    "pending": [
+      {
+        "name": "shared",
+        "origin_path": "/work/repo/.mcp.json",
+        "reason": "needs_approval"
+      }
+    ],
+    "problems": [
+      {
+        "origin": "claude_user",
+        "origin_path": "/home/ada/.claude.json",
+        "server": "broken",
+        "message": "no command or url"
+      }
+    ]
+  },
+  "mcp_add": {
+    "action": "add",
+    "name": "docs",
+    "config_path": "/home/ada/.metacodes/config.json",
+    "replaced": false,
+    "disabled": false,
+    "transport": "http",
+    "shadows_legacy": false,
+    "shadows": {
+      "path": "/home/ada/.claude.json",
+      "label": "Claude Code user"
+    },
+    "problems": []
+  },
+  "mcp_remove": {
+    "action": "remove",
+    "name": "docs",
+    "config_path": "/home/ada/.metacodes/config.json",
+    "still_configured": {
+      "path": "/home/ada/.claude.json",
+      "label": "Claude Code user"
+    },
+    "login_removed": false
+  },
+  "mcp_logout": {
+    "name": "docs",
+    "login_path": "/home/ada/.metacodes/mcp-oauth/docs.json",
+    "removed": true
+  },
+  "mcp_login_poll": {
+    "name": "docs",
+    "state": "succeeded",
+    "transcript": "Open this address to log in: https://auth.example.com/authorize?…\n",
+    "accepts_pasted_address": false,
+    "paste_refusal": null,
+    "failure": null,
+    "failure_text": null,
+    "result": {
+      "login_path": "/home/ada/.metacodes/mcp-oauth/docs.json",
+      "issuer": "https://auth.example.com",
+      "scope": "read",
+      "expires_at": 1796270000,
+      "verification": "accepted",
+      "status": null
+    }
+  },
+  "skill_set_overrides": {
+    "settings_path": "/work/repo/.claude/settings.local.json",
+    "states": [
+      {
+        "name": "deploy",
+        "state": "off",
+        "model_invocable": false,
+        "user_invocable": false
+      }
+    ]
+  },
+  "agents_list": {
+    "agents": [
+      {
+        "name": "reviewer",
+        "description": "Reviews a diff",
+        "origin": "project",
+        "source_path": "/work/repo/.claude/agents/reviewer.md",
+        "model": "opus",
+        "effort": null,
+        "permission_mode": null,
+        "tools": [
+          "Read",
+          "Grep"
+        ],
+        "disallowed_tools": [],
+        "background": false,
+        "color": "default",
+        "missing_description": false
+      }
+    ],
+    "load_failures": [
+      {
+        "path": "/work/repo/.claude/agents/broken.md",
+        "reason": "no name"
+      }
+    ]
+  },
+  "refusals": {
+    "invalid_id": [
+      "id"
+    ],
+    "builtin_id": [
+      "id",
+      "builtin"
+    ],
+    "config_unreadable": [
+      "path",
+      "cause"
+    ],
+    "config_invalid": [
+      "path"
+    ],
+    "config_unavailable": [
+      "path"
+    ],
+    "definition_unreadable": [
+      "path"
+    ],
+    "exists": [
+      "id",
+      "path"
+    ],
+    "not_found": [
+      "id",
+      "path"
+    ],
+    "not_configured": [
+      "id"
+    ],
+    "nothing_to_replace": [],
+    "invalid_display_name": [],
+    "unknown_dialect": [
+      "dialect"
+    ],
+    "invalid_auth": [
+      "auth"
+    ],
+    "key_env": [
+      "name",
+      "problem",
+      "provider",
+      "suggestion"
+    ],
+    "unknown_protocol": [
+      "protocol"
+    ],
+    "duplicate_protocol": [
+      "protocol"
+    ],
+    "missing_address": [
+      "protocol"
+    ],
+    "missing_protocol": [],
+    "invalid_base_url": [
+      "base_url",
+      "problem"
+    ],
+    "no_channels": [],
+    "too_many_channels": [],
+    "no_models": [],
+    "too_many_models": [],
+    "key_would_move": [
+      "origin",
+      "key_path"
+    ],
+    "rejected": [
+      "path",
+      "stage",
+      "cause"
+    ],
+    "revision_conflict": [
+      "path"
+    ],
+    "lock_busy": [
+      "path"
+    ],
+    "write_failed": [
+      "path",
+      "cause"
+    ],
+    "unknown_provider": [
+      "provider"
+    ],
+    "missing_model": [],
+    "unknown_model": [
+      "provider",
+      "model"
+    ],
+    "invalid_effort": [
+      "effort"
+    ],
+    "selection_rejected": [
+      "provider",
+      "model",
+      "reason"
+    ],
+    "unknown_capability": [
+      "capability"
+    ],
+    "empty_input": [],
+    "invalid_name": [
+      "name"
+    ],
+    "missing_entry": [],
+    "invalid_entry": [
+      "name",
+      "problem"
+    ],
+    "configured_elsewhere": [
+      "name",
+      "path",
+      "label"
+    ],
+    "server_exists": [
+      "name",
+      "path",
+      "legacy"
+    ],
+    "server_not_found": [
+      "name",
+      "path"
+    ],
+    "legacy_entry": [
+      "name",
+      "path"
+    ],
+    "unknown_server": [
+      "name"
+    ],
+    "stdio_server": [
+      "name"
+    ],
+    "sends_authorization": [
+      "name"
+    ],
+    "remove_failed": [
+      "path",
+      "cause"
+    ],
+    "invalid_workspace_root": [
+      "workspace_root"
+    ],
+    "invalid_state": [
+      "name",
+      "state"
+    ],
+    "settings_invalid": [
+      "path"
+    ],
+    "agents_unreadable": [
+      "cause"
+    ]
+  }
+}

@@ -53,6 +53,7 @@ STATUS_NAMES = {
     31: "MESSAGE_POSITION_OUT_OF_RANGE",
     32: "NOT_USER_MESSAGE",
     33: "MESSAGE_POSITION_COMPACTED",
+    34: "CONFIG_CONFLICT",
 }
 STATUS_OK = 0
 
@@ -478,11 +479,14 @@ def _slot_table(name: str, slots: int) -> type:
 
 # Tables this module does not call; they are validated for size and non-null
 # slots exactly like the header's metask_agentcore_api_v1_is_compatible.
-SkillApi = _slot_table("SkillApi", 3)
-McpApi = _slot_table("McpApi", 4)
+SkillApi = _slot_table("SkillApi", 4)
+McpApi = _slot_table("McpApi", 12)
 GoalApi = _slot_table("GoalApi", 4)
 TeamApi = _slot_table("TeamApi", 2)
 AuthApi = _slot_table("AuthApi", 9)
+ProviderApi = _slot_table("ProviderApi", 6)
+ModelsApi = _slot_table("ModelsApi", 4)
+AgentsApi = _slot_table("AgentsApi", 1)
 
 
 class ApiV1(ctypes.Structure):
@@ -500,10 +504,13 @@ class ApiV1(ctypes.Structure):
         ("goal", ctypes.POINTER(GoalApi)),
         ("team", ctypes.POINTER(TeamApi)),
         ("auth", ctypes.POINTER(AuthApi)),
+        ("provider", ctypes.POINTER(ProviderApi)),
+        ("models", ctypes.POINTER(ModelsApi)),
+        ("agents", ctypes.POINTER(AgentsApi)),
     ]
 
 
-assert ctypes.sizeof(ApiV1) == 88, "AgentCore Revision 30 root is 88 bytes"
+assert ctypes.sizeof(ApiV1) == 112, "AgentCore Revision 30 root is 112 bytes"
 assert ctypes.sizeof(SessionApi) == 56, "AgentCore Revision 28 Session table is 56 bytes"
 assert ctypes.sizeof(SessionControlApi) == 88, "AgentCore Revision 28 Session Control table is 88 bytes"
 assert ctypes.sizeof(RunOptions) == 40, "AgentCore Revision 28 RunOptionsV1 is 40 bytes"
@@ -586,6 +593,9 @@ class Library:
             ("goal", GoalApi),
             ("team", TeamApi),
             ("auth", AuthApi),
+            ("provider", ProviderApi),
+            ("models", ModelsApi),
+            ("agents", AgentsApi),
         )
         for name, layout in tables:
             pointer = getattr(api, name)

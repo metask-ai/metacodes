@@ -20,6 +20,8 @@ const config_store = @import("metacodes-ai").provider.config_store;
 const types = @import("metacodes-ai").types;
 const catalog_mod = @import("metacodes-ai").api.catalog;
 
+const offer_catalog = @import("catalog.zig");
+
 const allocator = std.heap.c_allocator;
 const Slug = provider_ids.Slug;
 const REVOKE_WAIT_MS: u64 = 5_000;
@@ -60,14 +62,14 @@ const ImportRequest = struct {
 var io_mutex: platform.sync.Mutex = .{};
 var io_state: ?std.Io.Threaded = null;
 
-fn processIo() std.Io {
+pub fn processIo() std.Io {
     _ = io_mutex.lock();
     defer _ = io_mutex.unlock();
     if (io_state == null) io_state = platform.signal.threadedIo(allocator, .{});
     return io_state.?.io();
 }
 
-fn refuse(failure: *Failure, code: u32, message: []const u8) Error {
+pub fn refuse(failure: *Failure, code: u32, message: []const u8) Error {
     failure.* = .{ .status = code, .message = message };
     return error.Refused;
 }
@@ -92,17 +94,17 @@ fn writeRefusal(out: *Writer, host: *provider_host.Host, provider: []const u8, k
     try out.raw("}");
 }
 
-fn outOfMemory(failure: *Failure) Error {
+pub fn outOfMemory(failure: *Failure) Error {
     return refuse(failure, wire.STATUS_OUT_OF_MEMORY, "out of memory");
 }
 
-fn resolvedRoot(failure: *Failure) Error![]const u8 {
+pub fn resolvedRoot(failure: *Failure) Error![]const u8 {
     const resolved = state_root.resolve() catch
         return refuse(failure, wire.STATUS_INVALID_STATE, "no state root: pass RuntimeSettingsV1.state_dir or set METACODES_HOME");
     return resolved.path;
 }
 
-fn parseRequest(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, failure: *Failure) Error!T {
+pub fn parseRequest(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, failure: *Failure) Error!T {
     if (bytes.len == 0) return .{};
     return std.json.parseFromSliceLeaky(T, arena, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => outOfMemory(failure),
@@ -110,7 +112,7 @@ fn parseRequest(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, f
     };
 }
 
-fn createHost(failure: *Failure, root: []const u8) Error!*provider_host.Host {
+pub fn createHost(failure: *Failure, root: []const u8) Error!*provider_host.Host {
     const host = provider_host.Host.create(allocator) catch
         return refuse(failure, wire.STATUS_CORE_ERROR, "the provider registry is unavailable");
     openrouter_login.applyOriginOverride(host);
@@ -124,34 +126,42 @@ fn findProfile(host: *provider_host.Host, name: []const u8, failure: *Failure) E
     return host.registry.find(name) orelse refuse(failure, wire.STATUS_INVALID_ARGUMENT, "unknown provider");
 }
 
-const Writer = struct {
+pub const Writer = struct {
     buf: std.Io.Writer.Allocating,
 
-    fn init() Writer {
+    pub fn init() Writer {
         return .{ .buf = .init(allocator) };
     }
 
-    fn deinit(self: *Writer) void {
+    pub fn deinit(self: *Writer) void {
         self.buf.deinit();
     }
 
-    fn raw(self: *Writer, bytes: []const u8) !void {
+    pub fn raw(self: *Writer, bytes: []const u8) !void {
         try self.buf.writer.writeAll(bytes);
     }
 
-    fn string(self: *Writer, value: []const u8) !void {
+    pub fn string(self: *Writer, value: []const u8) !void {
         try json_text.writeJsonString(&self.buf.writer, value);
     }
 
-    fn optionalString(self: *Writer, value: ?[]const u8) !void {
+    pub fn optionalString(self: *Writer, value: ?[]const u8) !void {
         if (value) |text| try self.string(text) else try self.raw("null");
     }
 
-    fn boolean(self: *Writer, value: bool) !void {
+    pub fn boolean(self: *Writer, value: bool) !void {
         try self.raw(if (value) "true" else "false");
     }
 
-    fn finish(self: *Writer) ![]u8 {
+    pub fn number(self: *Writer, value: anytype) !void {
+        try self.buf.writer.print("{d}", .{value});
+    }
+
+    pub fn optionalNumber(self: *Writer, value: anytype) !void {
+        if (value) |n| try self.number(n) else try self.raw("null");
+    }
+
+    pub fn finish(self: *Writer) ![]u8 {
         return self.buf.toOwnedSlice();
     }
 };
@@ -543,6 +553,7 @@ pub fn completeLogin(login: *Login, request_json: []const u8, failure: *Failure)
         });
     const outcome = replaced.revoke(token_json, metask_oauth.siteUrl(), REVOKE_WAIT_MS);
     const forgotten = forgetDefault(login.root);
+    if (worker.gateway) |gateway| offer_catalog.rememberMetask(login.root, gateway, worker.models_json orelse "");
     login.completed = true;
 
     var out = Writer.init();
@@ -655,7 +666,7 @@ pub fn logout(request_json: []const u8, failure: *Failure) Error![]u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try parseRequest(ProviderRequest, arena, request_json, failure);
-    const host = try createHost(failure, root);
+    const host = (try offer_catalog.build(failure, root, false)).host;
     defer host.destroy();
     var out = Writer.init();
     defer out.deinit();
@@ -672,7 +683,7 @@ pub fn logout(request_json: []const u8, failure: *Failure) Error![]u8 {
     return out.finish() catch outOfMemory(failure);
 }
 
-fn writeHostNotices(out: *Writer, host: *provider_host.Host) !void {
+pub fn writeHostNotices(out: *Writer, host: *provider_host.Host) !void {
     var notice_buf: [256]u8 = undefined;
     try out.raw("{\"config_warning\":");
     try out.optionalString(host.startup_warning);
@@ -690,6 +701,7 @@ fn writeUnknownLogout(out: *Writer, name: []const u8) !void {
 fn logoutMetask(out: *Writer, arena: std.mem.Allocator, root: []const u8, host: *provider_host.Host, failure: *Failure) Error!void {
     const paths = metaskPaths(arena, root);
     const revocation = metask_oauth.revokeStoredSession(root, metask_oauth.siteUrl(), REVOKE_WAIT_MS);
+    offer_catalog.forgetMetask();
     const removed = sign_out.removeMetaskSignIns(allocator, root) catch |err| return switch (err) {
         error.OutOfMemory => outOfMemory(failure),
         error.RemoveFailed => refuse(failure, wire.STATUS_CORE_ERROR, "the Metask sign-in could not be removed"),
