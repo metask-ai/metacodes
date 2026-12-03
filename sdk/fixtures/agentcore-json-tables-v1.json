@@ -445,6 +445,13 @@
     "last_modified_ns": 1767225600000000000,
     "message_count": 4
   },
+  "transcript_import_session": {
+    "session_id": "0196b2c0a1f2000000000002",
+    "title": "rename the flag",
+    "model": "imported:codex",
+    "last_modified_ns": 1767225600000000000,
+    "message_count": 4
+  },
   "transcript_read_messages": {
     "session_id": "0196b2c0a1f2000000000001",
     "total": 4,
@@ -850,6 +857,35 @@
     ],
     "transcript_unreadable": [
       "session_id",
+      "cause"
+    ],
+    "file_not_readable": [
+      "source",
+      "path"
+    ],
+    "file_too_large": [
+      "source",
+      "path"
+    ],
+    "not_a_session": [
+      "source",
+      "path"
+    ],
+    "empty_session": [
+      "source",
+      "path"
+    ],
+    "session_too_large": [
+      "source",
+      "path"
+    ],
+    "invalid_source": [
+      "source"
+    ],
+    "invalid_path": [
+      "path"
+    ],
+    "transcript_unwritable": [
       "cause"
     ],
     "job_not_found": [
