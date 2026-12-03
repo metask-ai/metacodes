@@ -507,13 +507,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         }
         if (std.mem.eql(u8, trimmed, "/skills")) {
             if (shaped) {
-                var dialog = dialogs.SkillsDialog.init(app.allocator, app.skill_runtime.currentSnapshot(), &app.skill_overrides, terminalRows()) catch |err| {
-                    cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
-                    continue;
-                };
-                defer dialog.deinit();
-                runDialog(dialogs.SkillsDialog, &dialog, app);
-                saveSkillOverrides(app, &dialog);
+                runSkillsDialog(app);
             } else {
                 printReport(app, writeSkillsReport);
             }
@@ -2735,25 +2729,6 @@ const codepointDisplayWidth = tui_term_root.codepointDisplayWidth;
 
 const testing = std.testing;
 
-test "/login: the model choice replaces an older key in auth.json, and a copy that runs out of memory leaves it whole (#485, #527)" {
-    const Run = struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            var stored: @import("metacodes-internal").core.auth.StoredCredentials = .{};
-            defer stored.deinit(allocator);
-            stored.api_key = try allocator.dupe(u8, "sk-previous-key");
-            stored.selected_model = try allocator.dupe(u8, "previous-model");
-            try recordSignInChoice(allocator, &stored, "glm-5", .low);
-            try std.testing.expect(stored.api_key == null);
-            try std.testing.expect(stored.oauth == null);
-            try std.testing.expectEqualStrings("glm-5", stored.selected_model.?);
-            try std.testing.expectEqual(@as(?types_mod.ReasoningEffort, .low), stored.reasoning_effort);
-        }
-    };
-    // Every allocation fails in turn; the testing allocator reports a double
-    // free or a leak in any of them.
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Run.run, .{});
-}
-
 test "a paste at the prompt goes to an open /model picker, and to the draft once it closes (#650)" {
     const a = std.testing.allocator;
     var region = render_region_mod.RenderRegion.init(a, 2, tui_theme.monochrome, .none);
@@ -3372,15 +3347,58 @@ fn printDismissed(text: []const u8) void {
     cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.dim, text, session_theme.theme.reset });
 }
 
+fn runSkillsDialog(app: *app_mod.App) void {
+    var arena_state = std.heap.ArenaAllocator.init(app.allocator);
+    defer arena_state.deinit();
+    const th = session_theme.theme;
+    const catalog = skillsDialogCatalog(arena_state.allocator(), app) catch |err| {
+        cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
+        return;
+    };
+    var dialog = dialogs.SkillsDialog.init(app.allocator, catalog, terminalRows()) catch |err| {
+        cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
+        return;
+    };
+    defer dialog.deinit();
+    runDialog(dialogs.SkillsDialog, &dialog, app);
+    saveSkillOverrides(app, arena_state.allocator(), &dialog);
+}
+
+fn skillsDialogCatalog(arena: std.mem.Allocator, app: *app_mod.App) error{OutOfMemory}!?dialogs.SkillsDialog.Catalog {
+    const snapshot = app.skill_runtime.currentSnapshot() orelse return null;
+    const skills = try arena.alloc(dialogs.SkillsDialog.Skill, snapshot.skills.len);
+    const states = try arena.alloc(dialogs.SkillsDialog.State, snapshot.skills.len);
+    for (snapshot.skills, skills, states) |record, *skill, *state| {
+        skill.* = .{
+            .name = record.invocation_name,
+            .description = record.definition.description,
+            .when_to_use = record.definition.when_to_use,
+            .scope = dialogs.scopeName(record.source_scope),
+            .author_locked = record.definition.disable_model_invocation,
+        };
+        state.* = std.meta.stringToEnum(dialogs.SkillsDialog.State, @tagName(app.skill_overrides.stateOf(record.invocation_name))).?;
+    }
+    return .{ .skills = skills, .states = states, .issue_count = snapshot.issues.len };
+}
+
+const SkillOverrideChange = std.meta.Child(@typeInfo(@TypeOf(app_mod.App.applySkillOverrides)).@"fn".params[1].type.?);
+
 /// Save what `/skills` changed, then say so as Claude Code does:
 /// `Updated 2 skill overrides`, or `No changes`.
-fn saveSkillOverrides(app: *app_mod.App, dialog: *const dialogs.SkillsDialog) void {
+fn saveSkillOverrides(app: *app_mod.App, arena: std.mem.Allocator, dialog: *const dialogs.SkillsDialog) void {
     const th = session_theme.theme;
-    const changes = dialog.changes(app.allocator) catch {
+    const chosen = dialog.changes(arena) catch {
         cmd_output.print("{s}Skill overrides not saved: out of memory{s}\n", .{ th.danger, th.reset });
         return;
     };
-    defer app.allocator.free(changes);
+    const changes = arena.alloc(SkillOverrideChange, chosen.len) catch {
+        cmd_output.print("{s}Skill overrides not saved: out of memory{s}\n", .{ th.danger, th.reset });
+        return;
+    };
+    for (chosen, changes) |change, *kernel_change| kernel_change.* = .{
+        .name = change.name,
+        .state = std.meta.stringToEnum(@FieldType(SkillOverrideChange, "state"), @tagName(change.state)).?,
+    };
     if (changes.len == 0) return printDismissed("No changes");
     app.applySkillOverrides(changes) catch |err| {
         const why: []const u8 = switch (err) {
@@ -3678,7 +3696,7 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
     if (dialog.effort) |effort| cmd_output.print(" · reasoning {s}", .{dialog.models.effortLabelFor(model, effort)});
     cmd_output.print("\n", .{});
     // The session this sign-in replaced, revoked at Metask (#560).
-    if (@import("metacodes-internal").api.metask_oauth.replacedNote(applied.replaced)) |note| {
+    if (replacedNote(@tagName(applied.replaced))) |note| {
         cmd_output.print("{s}{s}{s}\n", .{ if (note.warn) th.warn else th.dim, note.text, th.reset });
     }
     if (applied.default_error) |err| {
@@ -3693,15 +3711,17 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
     }
 }
 
-/// `auth.json`'s part of a `/login` (#485, #527): the chosen model and
-/// reasoning level (`StoredCredentials.recordSessionChoice`).
-fn recordSignInChoice(
-    allocator: std.mem.Allocator,
-    stored: *@import("metacodes-internal").core.auth.StoredCredentials,
-    model: []const u8,
-    effort: ?types_mod.ReasoningEffort,
-) error{OutOfMemory}!void {
-    try stored.recordSessionChoice(allocator, model, effort);
+const ReplacedNote = struct { text: []const u8, warn: bool };
+
+fn replacedNote(replaced: []const u8) ?ReplacedNote {
+    const notes = [_]struct { replaced: []const u8, note: ReplacedNote }{
+        .{ .replaced = "revoked", .note = .{ .text = "Metask revoked the previous sign-in.", .warn = false } },
+        .{ .replaced = "failed", .note = .{ .text = "Metask could not revoke the previous sign-in; it stays valid there until it expires.", .warn = true } },
+        .{ .replaced = "timed_out", .note = .{ .text = "Metask did not answer the revocation of the previous sign-in in time; it may stay valid there until it expires.", .warn = true } },
+        .{ .replaced = "other_site", .note = .{ .text = "The previous sign-in is from another Metask site, so it was not revoked; it stays valid there until it expires.", .warn = true } },
+    };
+    for (notes) |entry| if (std.mem.eql(u8, entry.replaced, replaced)) return entry.note;
+    return null;
 }
 
 /// `/logout` (#485, #499 part 2): out of Metask, both sign-ins, and the

@@ -15,8 +15,6 @@ const ui = @import("tui/ui.zig");
 const term = @import("tui/term.zig");
 const ansi = @import("tui/ansi.zig");
 const Theme = @import("tui/theme.zig").Theme;
-const catalog_mod = @import("metacodes-internal").skills.runtime.catalog;
-const overrides_mod = @import("metacodes-internal").skills.overrides;
 const provider_login = @import("metacodes-internal").api.provider_login;
 const login_worker_mod = @import("metacodes-internal").api.login_worker;
 const openrouter_login = @import("metacodes-internal").api.openrouter_login;
@@ -221,7 +219,37 @@ const CrlfSink = struct {
 /// user-invocable-only → off; typing (or `/`) searches. Closing reports the
 /// Skills whose state changed (`changes`), which the command saves.
 pub const SkillsDialog = struct {
-    pub const State = overrides_mod.State;
+    pub const State = enum {
+        on,
+        name_only,
+        user_invocable_only,
+        off,
+
+        fn next(self: State) State {
+            return switch (self) {
+                .on => .name_only,
+                .name_only => .user_invocable_only,
+                .user_invocable_only => .off,
+                .off => .on,
+            };
+        }
+    };
+
+    pub const Skill = struct {
+        name: []const u8,
+        description: []const u8,
+        when_to_use: []const u8 = "",
+        scope: []const u8,
+        author_locked: bool = false,
+    };
+
+    pub const Change = struct { name: []const u8, state: State };
+
+    pub const Catalog = struct {
+        skills: []const Skill,
+        states: []const State,
+        issue_count: usize = 0,
+    };
 
     /// A Skill whose state the dialog cannot change.
     pub const Lock = enum {
@@ -233,7 +261,7 @@ pub const SkillsDialog = struct {
     pub const Mode = enum { list, search };
 
     allocator: std.mem.Allocator,
-    snapshot: ?*const catalog_mod.Snapshot,
+    catalog: ?Catalog,
     term_rows: usize,
     /// State per snapshot record when the dialog opened, and now.
     initial: []State = &.{},
@@ -244,26 +272,13 @@ pub const SkillsDialog = struct {
     sel: usize = 0,
     top: usize = 0,
 
-    pub fn init(
-        allocator: std.mem.Allocator,
-        snapshot: ?*const catalog_mod.Snapshot,
-        overrides: ?*overrides_mod.Overrides,
-        term_rows: usize,
-    ) !SkillsDialog {
-        var self = SkillsDialog{ .allocator = allocator, .snapshot = snapshot, .term_rows = term_rows };
-        const listed = self.records();
-        self.initial = try allocator.alloc(State, listed.len);
+    pub fn init(allocator: std.mem.Allocator, catalog: ?Catalog, term_rows: usize) !SkillsDialog {
+        const states: []const State = if (catalog) |listed| listed.states else &.{};
+        std.debug.assert(states.len == (if (catalog) |listed| listed.skills.len else 0));
+        var self = SkillsDialog{ .allocator = allocator, .catalog = catalog, .term_rows = term_rows };
+        self.initial = try allocator.dupe(State, states);
         errdefer allocator.free(self.initial);
-        self.current = try allocator.alloc(State, listed.len);
-        errdefer allocator.free(self.current);
-        @memset(self.initial, .on);
-        if (overrides) |o| {
-            const names = try allocator.alloc([]const u8, listed.len);
-            defer allocator.free(names);
-            for (listed, names) |record, *name| name.* = record.invocation_name;
-            o.statesOf(names, self.initial);
-        }
-        @memcpy(self.current, self.initial);
+        self.current = try allocator.dupe(State, states);
         return self;
     }
 
@@ -275,31 +290,31 @@ pub const SkillsDialog = struct {
 
     /// The Skills whose state the user changed (names borrowed from the
     /// snapshot), in catalog order.
-    pub fn changes(self: *const SkillsDialog, allocator: std.mem.Allocator) ![]overrides_mod.Change {
-        var out: std.ArrayList(overrides_mod.Change) = .empty;
+    pub fn changes(self: *const SkillsDialog, allocator: std.mem.Allocator) ![]Change {
+        var out: std.ArrayList(Change) = .empty;
         errdefer out.deinit(allocator);
         for (self.records(), self.initial, self.current) |record, before, after| {
-            if (before != after) try out.append(allocator, .{ .name = record.invocation_name, .state = after });
+            if (before != after) try out.append(allocator, .{ .name = record.name, .state = after });
         }
         return out.toOwnedSlice(allocator);
     }
 
-    pub fn lockOf(record: *const catalog_mod.SkillRecord) Lock {
-        return if (record.definition.disable_model_invocation) .author else .none;
+    pub fn lockOf(record: *const Skill) Lock {
+        return if (record.author_locked) .author else .none;
     }
 
     fn queryText(self: *const SkillsDialog) []const u8 {
         return self.query[0..self.query_len];
     }
 
-    fn records(self: *const SkillsDialog) []const catalog_mod.SkillRecord {
-        return if (self.snapshot) |snap| snap.skills else &.{};
+    fn records(self: *const SkillsDialog) []const Skill {
+        return if (self.catalog) |listed| listed.skills else &.{};
     }
 
-    fn matches(self: *const SkillsDialog, record: *const catalog_mod.SkillRecord) bool {
+    fn matches(self: *const SkillsDialog, record: *const Skill) bool {
         const q = self.queryText();
         if (q.len == 0) return true;
-        return containsFold(record.invocation_name, q) or containsFold(record.definition.description, q);
+        return containsFold(record.name, q) or containsFold(record.description, q);
     }
 
     fn matchCount(self: *const SkillsDialog) usize {
@@ -344,7 +359,7 @@ pub const SkillsDialog = struct {
         // The cursor rests in the box only while it has the focus.
         if (self.mode == .list) p.cursor = null;
 
-        if (self.snapshot == null) {
+        if (self.catalog == null) {
             try p.text("The skill catalog did not load; run with METACODES_LOG=warn to see why.");
             return;
         }
@@ -369,8 +384,8 @@ pub const SkillsDialog = struct {
                 try p.dim(std.fmt.bufPrint(&more_buf, "  ↓ {d} more", .{matches_n - self.top - visible}) catch "  ↓ more");
             }
         }
-        if (self.snapshot.?.issues.len != 0) {
-            const issues = self.snapshot.?.issues.len;
+        if (self.catalog.?.issue_count != 0) {
+            const issues = self.catalog.?.issue_count;
             try p.blank();
             var issue_buf: [96]u8 = undefined;
             try p.line(th.warn, std.fmt.bufPrint(&issue_buf, "{d} skill{s} did not load · /doctor", .{
@@ -409,7 +424,7 @@ pub const SkillsDialog = struct {
         var tokens_buf: [24]u8 = undefined;
         var detail_buf: [96]u8 = undefined;
         const detail = std.fmt.bufPrint(&detail_buf, " · {s} · {s}{s}", .{
-            scopeName(record.source_scope),
+            record.scope,
             tokenEstimate(record, &tokens_buf),
             if (lock == .author) " · locked by author" else "",
         }) catch "";
@@ -419,7 +434,7 @@ pub const SkillsDialog = struct {
             .{ .style = color, .text = glyph },
             .{ .text = " " },
             .{ .style = if (selected) emphasis(th) else "", .text = label },
-            .{ .style = if (selected) emphasis(th) else "", .text = record.invocation_name },
+            .{ .style = if (selected) emphasis(th) else "", .text = record.name },
             .{ .style = th.dim, .text = detail },
         });
     }
@@ -527,14 +542,14 @@ fn stateLabel(state: SkillsDialog.State) []const u8 {
 
 /// What the Skill's listing line costs the model, roughly (4 bytes a token):
 /// `< 20 tok` or `~N tok`.
-fn tokenEstimate(record: *const catalog_mod.SkillRecord, buf: []u8) []const u8 {
-    const bytes = record.invocation_name.len + 4 + record.definition.description.len + record.definition.when_to_use.len;
+fn tokenEstimate(record: *const SkillsDialog.Skill, buf: []u8) []const u8 {
+    const bytes = record.name.len + 4 + record.description.len + record.when_to_use.len;
     const tokens = (bytes + 3) / 4;
     if (tokens < 20) return "< 20 tok";
     return std.fmt.bufPrint(buf, "~{d} tok", .{tokens}) catch "";
 }
 
-pub fn scopeName(scope: catalog_mod.SourceScope) []const u8 {
+pub fn scopeName(scope: anytype) []const u8 {
     return switch (scope) {
         .enterprise => "enterprise",
         .personal => "user",
@@ -1928,7 +1943,7 @@ test "help: the command list scrolls inside its window" {
 }
 
 test "skills: an unloaded catalog says so and Esc closes" {
-    var dialog = try SkillsDialog.init(testing.allocator, null, null, 30);
+    var dialog = try SkillsDialog.init(testing.allocator, null, 30);
     defer dialog.deinit();
     const plain = try renderPlain(&dialog, 80);
     defer testing.allocator.free(plain);
@@ -1940,7 +1955,7 @@ test "skills: an unloaded catalog says so and Esc closes" {
 }
 
 test "skills: typing searches, backspace removes whole codepoints" {
-    var dialog = try SkillsDialog.init(testing.allocator, null, null, 30);
+    var dialog = try SkillsDialog.init(testing.allocator, null, 30);
     defer dialog.deinit();
     for ("ré") |c| _ = dialog.key(.{ .char = c });
     try testing.expectEqual(SkillsDialog.Mode.search, dialog.mode);
@@ -1951,76 +1966,18 @@ test "skills: typing searches, backspace removes whole codepoints" {
     try testing.expectEqual(Step.none, dialog.key(.backspace));
 }
 
-fn testSkill(comptime id: u8, name: []const u8, scope: catalog_mod.SourceScope, author_locked: bool) catalog_mod.SkillRecord {
-    return .{
-        .skill_id = [_]u8{id} ** 64,
-        .invocation_name = name,
-        .source_scope = scope,
-        .definition = .{
-            .name = name,
-            .description = "does a thing",
-            .body = "body",
-            .allowed_tools = &.{},
-            .disallowed_tools = &.{},
-            .arguments = &.{},
-            .disable_model_invocation = author_locked,
-            .when_to_use = "",
-            .description_source = .frontmatter,
-            .warnings = .{},
-            .argument_hint = "",
-            .user_invocable = true,
-            .model_activation = .advisory,
-            .context = .inline_ctx,
-            .agent = "",
-            .model = "",
-            .shell = "bash",
-            .source_path = "",
-        },
-        .directories = &.{},
-        .files = &.{},
-    };
-}
-
 const SkillsFixture = struct {
-    records: [3]catalog_mod.SkillRecord,
-    snapshot: catalog_mod.Snapshot,
-    overrides: overrides_mod.Overrides,
-
-    /// `alpha` (on), `beta` (name-only from the project layer), `locked`
-    /// (`disable-model-invocation`). Must be initialized in place.
-    fn init(self: *SkillsFixture) !void {
-        self.records = .{
-            testSkill('1', "alpha", .project, false),
-            testSkill('2', "beta", .personal, false),
-            testSkill('3', "locked", .project, true),
-        };
-        self.snapshot = .{
-            .owner_allocator = testing.allocator,
-            .arena = std.heap.ArenaAllocator.init(testing.allocator),
-            .scope_id = [_]u8{'a'} ** 64,
-            .revision = [_]u8{'b'} ** 64,
-            .health = .healthy,
-            .skills = &self.records,
-            .issues = &.{},
-            .descriptor_json = "",
-            .content_bytes = 0,
-            .resident_bytes = 0,
-        };
-        self.overrides = overrides_mod.Overrides.init(testing.allocator);
-        try self.overrides.layers[@intFromEnum(overrides_mod.Layer.project)].put(testing.allocator, try testing.allocator.dupe(u8, "beta"), .name_only);
-    }
-
-    fn deinit(self: *SkillsFixture) void {
-        self.overrides.deinit();
-        self.snapshot.arena.deinit();
-    }
+    skills: [3]SkillsDialog.Skill = .{
+        .{ .name = "alpha", .description = "does a thing", .scope = "project" },
+        .{ .name = "beta", .description = "does a thing", .scope = "user" },
+        .{ .name = "locked", .description = "does a thing", .scope = "project", .author_locked = true },
+    },
+    states: [3]SkillsDialog.State = .{ .on, .name_only, .on },
 };
 
 test "skills: rows show each state, the author lock, the scope and the cost" {
-    var fx: SkillsFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-    var dialog = try SkillsDialog.init(testing.allocator, &fx.snapshot, &fx.overrides, 30);
+    const fx: SkillsFixture = .{};
+    var dialog = try SkillsDialog.init(testing.allocator, .{ .skills = &fx.skills, .states = &fx.states }, 30);
     defer dialog.deinit();
     var p = Pane.init(testing.allocator, theme_mod.no_color, 100);
     defer p.deinit();
@@ -2035,10 +1992,8 @@ test "skills: rows show each state, the author lock, the scope and the cost" {
 }
 
 test "skills: Enter and Space cycle on, name-only, user-only, off; a lock does not move" {
-    var fx: SkillsFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-    var dialog = try SkillsDialog.init(testing.allocator, &fx.snapshot, &fx.overrides, 30);
+    const fx: SkillsFixture = .{};
+    var dialog = try SkillsDialog.init(testing.allocator, .{ .skills = &fx.skills, .states = &fx.states }, 30);
     defer dialog.deinit();
 
     try testing.expectEqual(Step.redraw, dialog.key(.enter));
@@ -2077,10 +2032,8 @@ test "skills: Enter and Space cycle on, name-only, user-only, off; a lock does n
 }
 
 test "skills: search takes Space as text; Esc clears, then leaves, then closes" {
-    var fx: SkillsFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-    var dialog = try SkillsDialog.init(testing.allocator, &fx.snapshot, &fx.overrides, 30);
+    const fx: SkillsFixture = .{};
+    var dialog = try SkillsDialog.init(testing.allocator, .{ .skills = &fx.skills, .states = &fx.states }, 30);
     defer dialog.deinit();
 
     try testing.expectEqual(Step.redraw, dialog.key(.{ .char = '/' }));

@@ -1448,6 +1448,25 @@ test "import OAuth token response requires refresh token and positive expiry" {
     , 100));
 }
 
+test "recordSessionChoice: the model choice replaces an older key in auth.json, and a copy that runs out of memory leaves it whole (#485, #527)" {
+    const Run = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var stored: StoredCredentials = .{};
+            defer stored.deinit(allocator);
+            stored.api_key = try allocator.dupe(u8, "sk-previous-key");
+            stored.selected_model = try allocator.dupe(u8, "previous-model");
+            try stored.recordSessionChoice(allocator, "glm-5", .low);
+            try std.testing.expect(stored.api_key == null);
+            try std.testing.expect(stored.oauth == null);
+            try std.testing.expectEqualStrings("glm-5", stored.selected_model.?);
+            try std.testing.expectEqual(@as(?types.ReasoningEffort, .low), stored.reasoning_effort);
+        }
+    };
+    // Every allocation fails in turn; the testing allocator reports a double
+    // free or a leak in any of them.
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Run.run, .{});
+}
+
 test "stored credentials roundtrip keeps file private" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
