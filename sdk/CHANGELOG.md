@@ -40,7 +40,17 @@ empty `### Migration`.
   the user in to Metask or another provider (browser with PKCE, device code,
   or a pasted key), report what the state root stores and sign out, with JSON
   requests and results that never carry a secret. A sign-in runs on a library
-  thread behind a `metask_agentcore_login` handle the Host polls.
+  thread behind a `metask_agentcore_login` handle the Host polls. `status`
+  says how each provider signs in (`oauth`, `key_grant`, `key_setup` with its
+  key pages) and what the provider said about a stored key; a sign-in the
+  provider's declaration cannot start is `failed` at once with the reason in
+  `failure`; `check` false stores a pasted key unchecked, `paste_prompt` adds
+  the paste prompt to the transcript, and a key-grant provider's
+  `device_code` waits for the code shown at `verification_uri`. A Metask
+  sign-in lists its models in `models`, names a failure's `failure_step`,
+  takes `timeout_ms`, `progress`, a token response (`token_response`) or a
+  key (`api_key`), and `complete_login` without a model stores the session
+  alone; its refusals name the `error` and `step`.
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) bounds a request. The Zig SDK exposes it
   as `Api.auth()`, Rust as `Api::auth()`.
 - The Provider table (56 bytes, Revision 30), the root's ninth: `list`,
@@ -100,6 +110,13 @@ empty `### Migration`.
   table and the new Team slots: a JSON request on a Session handle.
 - `sdk/fixtures/agentcore-json-tables-v1.json` holds one result of every slot
   of these tables and the fields of every refusal.
+- The Provider table's `add_custom` dry run reports `max_models` and the
+  dialect each requested model's name implies (`inferred_dialects`); the MCP
+  table's requests take a `cwd` beside `workspace_root`, `list_configuration`
+  reports each server's `credentials` and stored `login`, an MCP login's
+  `transcript` carries the paste prompt and a refused paste's reason, and
+  `config_invalid` names its `cause`. `metacodes providers` and `metacodes
+  mcp` go through these tables.
 - The header names each permission mode's spellings; the Zig SDK's
   `PermissionMode` (`parseName`, `canonicalName`, `fromCode`), Python's
   `permission_mode_code`, Node's `permissionModeCode` and Rust's

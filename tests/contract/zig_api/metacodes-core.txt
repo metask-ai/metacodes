@@ -8310,6 +8310,7 @@ metacodes-core.api_cache.parseAnthropicCacheUsage: fn parseAnthropicCacheUsage(u
 metacodes-core.api_cache.parseOpenAICacheUsage: fn parseOpenAICacheUsage(usage_obj: []const u8) CacheUsage
 metacodes-core.api_cache.parseGeminiCacheUsage: fn parseGeminiCacheUsage(usage_obj: []const u8) CacheUsage
 metacodes-core.auth: file
+metacodes-core.auth.openBrowser: const = @import("platform").browser.open
 metacodes-core.auth.METASK_API_KEY_ENV: const = "METASK_API_KEY"
 metacodes-core.auth.RUNTIME_API_KEY_FD_ENV: const = "METACODES_API_KEY_FD"
 metacodes-core.auth.AUTH_FILE_ENV: const = "METACODES_AUTH_FILE"
@@ -8349,6 +8350,7 @@ metacodes-core.auth.PasteBox.text: [4096]u8 = undefined
 metacodes-core.auth.PasteBox.len: usize = 0
 metacodes-core.auth.PasteBox.pending: bool = false
 metacodes-core.auth.PasteBox.last_refusal: std.atomic.Value(u8) = std.atomic.Value(u8).init(0)
+metacodes-core.auth.PasteBox.prompt: ?[]const u8 = null
 metacodes-core.auth.PasteBox.submit: fn submit(self: *PasteBox, text: []const u8) void
 metacodes-core.auth.PasteBox.refusal: fn refusal(self: *const PasteBox) ?PasteRefusal
 metacodes-core.auth.PasteBox.source: fn source(self: *PasteBox) PasteSource
@@ -8442,7 +8444,6 @@ metacodes-core.auth.CallbackServer.bindFirstFree: fn bindFirstFree(ports: []cons
 metacodes-core.auth.CallbackServer.close: fn close(self: *CallbackServer) void
 metacodes-core.auth.CallbackServer.waitForAuthorizationCode: fn waitForAuthorizationCode(self: *CallbackServer, allocator: std.mem.Allocator, expected_state: []const u8, abort_signal: ?*const AbortSignal) ![]u8
 metacodes-core.auth.parseCallbackRequestForTest: fn parseCallbackRequestForTest(allocator: std.mem.Allocator, req: []const u8, expected_state: []const u8) ![]u8
-metacodes-core.auth.openBrowser: fn openBrowser(allocator: std.mem.Allocator, url: []const u8) !void
 metacodes-core.auth.appendFormField: fn appendFormField(writer: *std.Io.Writer, name: []const u8, value: []const u8, first: bool) !void
 metacodes-core.auth.classifyOAuthEndpointError: fn classifyOAuthEndpointError(status_code: u16, body: []const u8) anyerror
 metacodes-core.auth.secureFree: fn secureFree(allocator: std.mem.Allocator, bytes: []u8) void
@@ -11654,7 +11655,7 @@ metacodes-core.mcp_protocol.wire.classifyFrame: fn classifyFrame(arena: std.mem.
 metacodes-core.mcp_protocol.wire.validateCompleteResult: fn validateCompleteResult( result: std.json.Value, era: canonical.Era, phase: canonical.Phase, limits: canonical.Limits, ) ?canonical.Diagnostic
 metacodes-core.mcp_protocol.wire.validateInputRequired: fn validateInputRequired(result: std.json.Value, limits: canonical.Limits) canonical.Error!void
 metacodes-core.mcp_protocol.wire.parseArguments: fn parseArguments( allocator: std.mem.Allocator, encoded: []const u8, limits: canonical.Limits, ) canonical.Error!std.json.Value
-metacodes-core.mcp_protocol.wire.numberAsNonNegativeFloat: fn numberAsNonNegativeFloat(value: std.json.Value) ?f64
+metacodes-core.mcp_protocol.wire.numberAsFiniteFloat: fn numberAsFiniteFloat(value: std.json.Value) ?f64
 metacodes-core.mcp_protocol.modern: file
 metacodes-core.mcp_protocol.modern.encodeDiscoverRequest: fn encodeDiscoverRequest( allocator: std.mem.Allocator, id: u64, client: wire.ClientInfo, capabilities: wire.ClientCapabilities, limits: canonical.Limits, ) canonical.Error![]u8
 metacodes-core.mcp_protocol.modern.parseDiscoverResponse: fn parseDiscoverResponse( backing: std.mem.Allocator, encoded: []const u8, expected_id: u64, limits: canonical.Limits, ) error{OutOfMemory}!canonical.Outcome(canonical.OwnedHandshake)

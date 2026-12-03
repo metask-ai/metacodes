@@ -19,8 +19,8 @@ pub const Selector = struct {
 };
 
 pub const BuildMode = enum {
-    /// Explicit Host selection update: every selector must resolve and be
-    /// fresh, otherwise the update is rejected atomically.
+    /// Explicit Host selection update: every selector must resolve, otherwise
+    /// the update is rejected atomically.
     fresh,
     /// Checkpoint restore: unavailable historical authority is invalidated.
     restore_degraded,
@@ -32,7 +32,6 @@ pub const BuildMode = enum {
 pub const Error = error{
     OutOfMemory,
     InvalidSelection,
-    NotRefreshed,
     ResourceLimit,
     AdmissionInvariantViolation,
 };
@@ -235,11 +234,6 @@ pub const View = struct {
                 invalidated += 1;
                 continue;
             };
-            if (!resolved.server.isFreshAt(retained.now())) {
-                if (mode == .fresh) return error.NotRefreshed;
-                invalidated += 1;
-                continue;
-            }
             if (selector.expected_schema_fingerprint) |expected| {
                 if (!std.mem.eql(u8, &expected, &resolved.admitted.canonical.identity.schema_fingerprint)) {
                     if (mode == .fresh) return error.InvalidSelection;
@@ -399,14 +393,9 @@ pub const Environment = struct {
         base_policy: ?core.tools.ToolExecutionPolicy,
         skill_restrictions: []const SkillRestriction,
     ) Error!Environment {
-        const admitted_at_ns = view.snapshot.now();
-        var admitted: std.ArrayList(*const Entry) = .empty;
-        defer admitted.deinit(allocator);
-        for (view.entries) |*entry| {
-            if (!entry.server.isFreshAt(admitted_at_ns)) continue;
-            admitted.append(allocator, entry) catch return error.OutOfMemory;
-        }
-        const entries = admitted.toOwnedSlice(allocator) catch return error.OutOfMemory;
+        const entries = allocator.alloc(*const Entry, view.entries.len) catch
+            return error.OutOfMemory;
+        for (view.entries, entries) |*entry, *slot| slot.* = entry;
         errdefer allocator.free(entries);
         const definitions = allocator.alloc(
             core.json.ToolDefinition,
@@ -1086,7 +1075,7 @@ test "Session MCP budget drives the streaming projector threshold" {
     try std.testing.expectEqual(@as(u32, 2), server.calls);
 }
 
-test "MCP expiry excludes new Runs without mutating an admitted Run environment" {
+test "an expired MCP TTL only marks the catalog stale; its tools stay selectable and admitted" {
     const fixture = core.mcp_test_support;
     const FakeClock = struct {
         now_ns: core.util_time.Nanos,
@@ -1167,6 +1156,7 @@ test "MCP expiry excludes new Runs without mutating an admitted Run environment"
 
     clock.now_ns += 1001 * std.time.ns_per_ms;
     try std.testing.expect(admitted.findModelTool(model_name) != null);
+    try std.testing.expect(!snapshot.servers[0].isFreshAt(snapshot.now()));
     var after_expiry = try Environment.init(
         std.testing.allocator,
         &view,
@@ -1175,27 +1165,26 @@ test "MCP expiry excludes new Runs without mutating an admitted Run environment"
         null,
     );
     defer after_expiry.deinit();
-    try std.testing.expect(after_expiry.findModelTool(model_name) == null);
-    try std.testing.expectError(
-        error.NotRefreshed,
-        View.init(std.testing.allocator, snapshot, &selectors, .fresh),
-    );
-    var degraded = try View.init(
+    try std.testing.expect(after_expiry.findModelTool(model_name) != null);
+    var reselected = try View.init(std.testing.allocator, snapshot, &selectors, .fresh);
+    defer reselected.deinit();
+    try std.testing.expectEqual(@as(usize, 1), reselected.entries.len);
+    var restored = try View.init(
         std.testing.allocator,
         snapshot,
         &selectors,
         .restore_degraded,
     );
-    defer degraded.deinit();
-    try std.testing.expectEqual(@as(usize, 0), degraded.entries.len);
-    try std.testing.expectEqual(@as(u32, 1), degraded.invalidated);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(usize, 1), restored.entries.len);
+    try std.testing.expectEqual(@as(u32, 0), restored.invalidated);
     var admitted_after_expiry = try selection.materialize(
         std.testing.allocator,
         snapshot,
     );
     defer admitted_after_expiry.deinit();
-    try std.testing.expectEqual(@as(usize, 0), admitted_after_expiry.entries.len);
-    try std.testing.expectEqual(@as(u32, 1), admitted_after_expiry.invalidated);
+    try std.testing.expectEqual(@as(usize, 1), admitted_after_expiry.entries.len);
+    try std.testing.expectEqual(@as(u32, 0), admitted_after_expiry.invalidated);
 }
 
 test "Run materialization tolerates a selected server removed by Apply" {
