@@ -68,7 +68,7 @@ provenance sidecar 各按自己的 artifact schema 校验（formal v4 manifest +
 | `jev` | `packages/jev/src/` · `metacodes-jev` | Jev System-One 记忆面顾问:`advisor` · `client` · `excerpt` · `question` · `runtime` | base、ai、guard |
 | `telemetry` | `packages/telemetry/src/` · `metacodes-telemetry` | OpenTelemetry 追踪:`telemetry` · `span` · `recorder` · `exporter` · `otlp` · `store` · `config` | base、ai、kernel、guard |
 | `coding` | `packages/coding/src/` · `metacodes-coding` | `core/` 其余文件(含 `agent_loop` · `tool_exec` · `protocol/` 其余文件) · `tools*` · `skills/` · `agents/` · `mcp/` · `kg/` · `swarm/` · `plugin/` · `sandbox/filesystem` · `formal/task_audit` | base、lsp、ai、kernel、guard、jev、telemetry |
-| `session` | `packages/session/src/` · `metacodes-session` | `core/agent_session` · `core/session_host` · `core/host_queue` | base、ai、kernel、guard、coding |
+| `session` | `packages/session/src/` · `metacodes-session` | `core/agent_session` · `core/session_host` · `core/host_queue` · `core/hosted_session` | base、ai、kernel、guard、coding |
 | `teamwork` | `packages/teamwork/src/` · `metacodes-teamwork` | 团队角色、seat、manager、judge、SWE loop、teamwork MCP server | base、ai、kernel、guard、coding |
 | `facade` | `src/` | `lib.zig`(`metacodes-core` 的对外门面,汇总导出除 lsp 外的以上各包) · `internal.zig`(cli 和 runner 访问下层的唯一入口,不对外) | 以上各包 |
 | `agentcore` | `packages/agentcore/` | C ABI v1 | base、ai、kernel、guard、coding、session |
@@ -87,7 +87,7 @@ named module 按写下它的源文件算)和 `build.zig` 里每个 module 的 im
 包之间无环;不深层 import 别的包的文件;module 根目录不覆盖它不能依赖的包。向上依赖和包间环必须为零,出现即失败,不进入基线。
 深层 import、module 接线和根目录过宽的现状记在
 `layer_baseline.zon`,**只减不增**:新违规会失败,已经消失的条目也必须删掉;CI 还会和 PR 的合并基线比较
-(`-Dlayer-base=<ref>`),白名单变多、kernel 预算放宽或 `allowed_dependencies` 变宽都会失败。
+(`-Dlayer-base=<ref>`),白名单变多、kernel 预算放宽或 `allowed_dependencies` 变宽都会失败。`allowed_dependencies` 变宽的例外:单独提的分层 PR 带上 `layer-widening` 标签时,门禁只列出新放开的依赖、不判失败(见 [CI 设计](CI_DESIGN.md) §2)。
 调整分层(拆包、改归属)的 PR 单独提。拆包后暴露出来的 deep 边,只有基线代码里本来就有、而且按基线清单两端在同一个包里,才不算新增。
 一个包可以新依赖基线里没有的包,
 前提是新包依赖的包它原来都能访问,新包的每个文件在基线代码里都已存在于同一路径、在基线清单里有归属,而且它原来就能访问那个包。
