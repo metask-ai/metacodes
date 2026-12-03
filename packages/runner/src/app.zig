@@ -6036,12 +6036,22 @@ pub const App = struct {
     }
 
     /// 运行时追加一个 additionalDirectory(/add-dir 命令),重建 settings 使其立即生效。
-    /// dir 按工作目录解析成绝对路径,须是已存在的目录,再复制进 config.add_dirs(\x00 分隔累加),旧 settings deinit 后重 load。
+    /// dir 开头的 ~ 按 HOME 展开,其余按工作目录解析成绝对路径,须是已存在的目录,再复制进 config.add_dirs(\x00 分隔累加),旧 settings deinit 后重 load。
     pub fn addDirectory(app: *App, dir: []const u8) !void {
+        const home = app.homeDir();
         const cwd = app.cwdAbs();
+        const home_tail: ?[]const u8 = if (home.len > 0 and (std.mem.eql(u8, dir, "~") or std.mem.startsWith(u8, dir, "~/")))
+            std.mem.trimStart(u8, dir[1..], "/")
+        else
+            null;
         const absolute = std.fs.path.isAbsolute(dir);
-        if (!absolute and cwd.len == 0) return error.NoWorkingDirectory;
-        const resolved = try std.fs.path.resolve(app.allocator, if (absolute) &.{dir} else &.{ cwd, dir });
+        if (home_tail == null and !absolute and cwd.len == 0) return error.NoWorkingDirectory;
+        const resolved = try std.fs.path.resolve(app.allocator, if (home_tail) |tail|
+            (if (tail.len == 0) &.{home} else &.{ home, tail })
+        else if (absolute)
+            &.{dir}
+        else
+            &.{ cwd, dir });
         defer app.allocator.free(resolved);
         const resolved_z = try app.allocator.dupeZ(u8, resolved);
         defer app.allocator.free(resolved_z);

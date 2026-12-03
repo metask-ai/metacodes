@@ -178,6 +178,30 @@ test "parity: /add-dir refuses a missing path and a file and keeps the settings;
     try std.testing.expectEqual(dirs_before + 1, app.additionalDirs().len);
 }
 
+test "parity: /add-dir reads a leading ~ as the home directory (#1073)" {
+    var fx: AppFixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    const app = fx.app;
+    var svc = session_service.SessionService.init(app);
+    const alloc = fx.arena.allocator();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try fx.tmp.dir.realPath(std.testing.io, &root_buffer)];
+    try fx.tmp.dir.createDirPath(std.testing.io, "proj");
+    const proj = try std.fs.path.join(alloc, &.{ root, "proj" });
+
+    const d_proj = session_service.execLine(&svc, alloc, "/add-dir ~/proj");
+    try std.testing.expectEqual(session_service.CommandOutcome.Kind.dirs_changed, d_proj.outcome.kind);
+    try std.testing.expectEqualStrings(proj, app.config.add_dirs.?);
+
+    const d_home = session_service.execLine(&svc, alloc, "/add-dir ~");
+    try std.testing.expectEqual(session_service.CommandOutcome.Kind.dirs_changed, d_home.outcome.kind);
+    var entries = std.mem.splitScalar(u8, app.config.add_dirs.?, 0);
+    try std.testing.expectEqualStrings(proj, entries.next().?);
+    try std.testing.expectEqualStrings(root, entries.next().?);
+    try std.testing.expect(entries.next() == null);
+}
+
 test "parity: a bare /mode reports the mode in force, changes nothing and is worded apart from a change (#1073)" {
     var fx: AppFixture = undefined;
     try fx.setup();

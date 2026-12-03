@@ -213,8 +213,9 @@ status, compatibility boundaries, and entry points are defined by
   now match their name alone or followed by a space, like the other
   commands.
 - **`/add-dir` adds only an existing directory (#1073).** A relative path is
-  read from the session's working directory and the directory is recorded
-  by its absolute path, which is also what `config_changed` reports. A
+  read from the session's working directory, `~` and `~/…` from the home
+  directory, and the directory is recorded by its absolute path, which is
+  also what `config_changed` reports. A
   missing path or a file is refused (`FileNotFound`, `NotDir`) and the
   settings stay as they were. This holds in the TUI and in web and daemon,
   where such an `/add-dir` used to succeed and now answers an error.
