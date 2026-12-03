@@ -18,6 +18,7 @@ pub const TRANSCRIPT_CAPACITY: usize = 2048;
 
 const WorkspaceRequest = struct {
     workspace_root: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
 };
 
 const Action = enum { add, remove };
@@ -28,33 +29,36 @@ const EditRequest = struct {
     entry: ?std.json.Value = null,
     replace: bool = false,
     workspace_root: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
 };
 
 const ServerRequest = struct {
     name: []const u8,
     workspace_root: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
 };
 
 const LoginRequest = struct {
     name: []const u8,
     workspace_root: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
     open_browser: bool = true,
 };
 
-fn resolveServers(arena: std.mem.Allocator, root: []const u8, workspace_root: ?[]const u8) !mcp_config.Resolved {
+fn resolveServers(arena: std.mem.Allocator, root: []const u8, workspace_root: ?[]const u8, cwd: ?[]const u8) !mcp_config.Resolved {
     const workspace = workspace_root orelse "";
     return mcp_config.load(arena, .{
         .state_root = root,
         .home = platform.paths.homeDir() orelse "",
-        .cwd = workspace,
+        .cwd = cwd orelse workspace,
         .workspace_root = workspace,
         .codex_home = platform.paths.codexHomeEnv() orelse "",
         .env = try mcp_config.Environment.fromProcess(arena),
     });
 }
 
-fn resolved(arena: std.mem.Allocator, root: []const u8, workspace_root: ?[]const u8, failure: *Failure) Error!mcp_config.Resolved {
-    return resolveServers(arena, root, workspace_root) catch auth.outOfMemory(failure);
+fn resolved(arena: std.mem.Allocator, root: []const u8, workspace_root: ?[]const u8, cwd: ?[]const u8, failure: *Failure) Error!mcp_config.Resolved {
+    return resolveServers(arena, root, workspace_root, cwd) catch auth.outOfMemory(failure);
 }
 
 fn configPath(arena: std.mem.Allocator, root: []const u8, failure: *Failure) Error![]const u8 {
@@ -92,7 +96,7 @@ pub fn listConfiguration(request_json: []const u8, failure: *Failure) Error![]u8
     const arena = arena_state.allocator();
     const request = try provider.parse(WorkspaceRequest, arena, request_json, failure);
     const root = try auth.resolvedRoot(failure);
-    const servers = try resolved(arena, root, request.workspace_root, failure);
+    const servers = try resolved(arena, root, request.workspace_root, request.cwd, failure);
     var out = Writer.init();
     defer out.deinit();
     writeConfiguration(&out, arena, root, try configPath(arena, root, failure), servers) catch return auth.outOfMemory(failure);
@@ -100,12 +104,13 @@ pub fn listConfiguration(request_json: []const u8, failure: *Failure) Error![]u8
 }
 
 fn writeConfiguration(out: *Writer, arena: std.mem.Allocator, root: []const u8, path: []const u8, servers: mcp_config.Resolved) !void {
+    const environment = try mcp_config.Environment.fromProcess(arena);
     try out.raw("{\"config_path\":");
     try out.string(path);
     try out.raw(",\"servers\":[");
     for (servers.servers, 0..) |server, index| {
         if (index > 0) try out.raw(",");
-        try writeServer(out, arena, root, server);
+        try writeServer(out, arena, root, server, environment);
     }
     try out.raw("],\"disabled\":[");
     for (servers.disabled, 0..) |name, index| {
@@ -152,7 +157,7 @@ fn writeStrings(out: *Writer, values: []const []const u8) !void {
     try out.raw("]");
 }
 
-fn writeServer(out: *Writer, arena: std.mem.Allocator, root: []const u8, server: mcp_config.Server) !void {
+fn writeServer(out: *Writer, arena: std.mem.Allocator, root: []const u8, server: mcp_config.Server, environment: mcp_config.Environment) !void {
     try out.raw("{\"name\":");
     try out.string(server.name);
     try out.raw(",\"origin\":");
@@ -175,7 +180,7 @@ fn writeServer(out: *Writer, arena: std.mem.Allocator, root: []const u8, server:
             try out.string(stdio.command);
             try out.raw(",\"args\":");
             try writeStrings(out, stdio.args);
-            try out.raw(",\"auth\":\"none\",\"login_path\":null");
+            try out.raw(",\"auth\":\"none\",\"login_path\":null,\"credentials\":\"none\",\"login\":null");
         },
         .http => |http| {
             try out.raw(",\"transport\":");
@@ -198,8 +203,39 @@ fn writeServer(out: *Writer, arena: std.mem.Allocator, root: []const u8, server:
             try out.string(kind);
             try out.raw(",\"login_path\":");
             try out.optionalString(if (exists(arena, login_at)) login_at else null);
+            try out.raw(",\"credentials\":");
+            try out.string(credentialsOf(http, environment));
+            try out.raw(",\"login\":");
+            try writeStoredLogin(out, login_at, http.url);
         },
     }
+    try out.raw("}");
+}
+
+fn credentialsOf(http: mcp_config.Http, environment: mcp_config.Environment) []const u8 {
+    if (http.bearer_token_env_var) |variable| {
+        const token = environment.get(variable) orelse return "unusable";
+        return if (token.len == 0) "unusable" else "configured";
+    }
+    if (sendsAuthorization(http.headers)) return "configured";
+    for (http.env_headers) |header| {
+        if (!std.ascii.eqlIgnoreCase(header.name, "authorization")) continue;
+        const value = environment.get(header.value) orelse continue;
+        if (value.len > 0) return "configured";
+    }
+    return "none";
+}
+
+fn writeStoredLogin(out: *Writer, path: ?[]const u8, url: []const u8) !void {
+    const at = path orelse return out.raw("null");
+    var record = (mcp_oauth.loadRecord(allocator, at, url) catch null) orelse return out.raw("null");
+    defer record.deinit(allocator);
+    try out.raw("{\"issuer\":");
+    try out.string(record.issuer);
+    try out.raw(",\"expires_at\":");
+    try out.optionalNumber(record.expires_at);
+    try out.raw(",\"refreshable\":");
+    try out.boolean(record.refresh_token != null);
     try out.raw("}");
 }
 
@@ -257,7 +293,7 @@ fn editFailure(failure: *Failure, err: config_edit.EditError, path: []const u8) 
     return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         error.LockBusy => provider.reject(failure, wire.STATUS_BUSY, "another writer holds config.json", "lock_busy", &.{.{ .key = "path", .value = path }}),
-        error.InvalidJson, error.NotAnObject => provider.reject(failure, wire.STATUS_INVALID_STATE, "config.json or its mcpServers is not a JSON object", "config_invalid", &.{.{ .key = "path", .value = path }}),
+        error.InvalidJson, error.NotAnObject => provider.reject(failure, wire.STATUS_INVALID_STATE, "config.json or its mcpServers is not a JSON object", "config_invalid", &.{ .{ .key = "path", .value = path }, .{ .key = "cause", .value = @errorName(err) } }),
         else => provider.reject(failure, wire.STATUS_CORE_ERROR, "config.json was not written", "write_failed", &.{ .{ .key = "path", .value = path }, .{ .key = "cause", .value = @errorName(err) } }),
     };
 }
@@ -270,7 +306,7 @@ pub fn editConfiguration(request_json: []const u8, failure: *Failure) Error![]u8
     if (!mcp_config.validServerName(request.name)) return provider.invalid(failure, "invalid_name", &.{.{ .key = "name", .value = request.name }});
     const root = try auth.resolvedRoot(failure);
     const path = try configPath(arena, root, failure);
-    const before = try resolved(arena, root, request.workspace_root, failure);
+    const before = try resolved(arena, root, request.workspace_root, request.cwd, failure);
     var out = Writer.init();
     defer out.deinit();
     switch (request.action) {
@@ -280,7 +316,7 @@ pub fn editConfiguration(request_json: []const u8, failure: *Failure) Error![]u8
             const entry_json = std.json.Stringify.valueAlloc(arena, entry, .{}) catch return auth.outOfMemory(failure);
             const reading = readEntry(arena, path, request.name, entry_json) catch return auth.outOfMemory(failure);
             if (reading.server == null and !reading.disabled) {
-                const problem: ?[]const u8 = if (reading.problems.len > 0) reading.problems[0] else null;
+                const problem: ?[]const u8 = if (reading.problems.len > 0) (std.mem.join(arena, "; ", reading.problems) catch return auth.outOfMemory(failure)) else null;
                 return provider.invalid(failure, "invalid_entry", &.{ .{ .key = "name", .value = request.name }, .{ .key = "problem", .value = problem } });
             }
             const elsewhere = configuredElsewhere(before, request.name);
@@ -306,7 +342,7 @@ pub fn editConfiguration(request_json: []const u8, failure: *Failure) Error![]u8
                     return provider.invalid(failure, "configured_elsewhere", &.{ .{ .key = "name", .value = request.name }, .{ .key = "path", .value = other.path }, .{ .key = "label", .value = other.label } });
                 return provider.invalid(failure, "server_not_found", &.{ .{ .key = "name", .value = request.name }, .{ .key = "path", .value = path } });
             }
-            const after = try resolved(arena, root, request.workspace_root, failure);
+            const after = try resolved(arena, root, request.workspace_root, request.cwd, failure);
             const still = findServer(after, request.name);
             var login_removed = false;
             if (removed_url) |url| {
@@ -382,7 +418,7 @@ pub fn logout(request_json: []const u8, failure: *Failure) Error![]u8 {
     const arena = arena_state.allocator();
     const request = try provider.parse(ServerRequest, arena, request_json, failure);
     const root = try auth.resolvedRoot(failure);
-    const servers = try resolved(arena, root, request.workspace_root, failure);
+    const servers = try resolved(arena, root, request.workspace_root, request.cwd, failure);
     const server = findServer(servers, request.name) orelse
         return provider.invalid(failure, "unknown_server", &.{.{ .key = "name", .value = request.name }});
     const path = loginPath(arena, root, server) orelse
@@ -441,13 +477,37 @@ pub const McpLogin = struct {
         self.transcript_len += len;
     }
 
+    fn pasteSource(self: *McpLogin) core_auth.PasteSource {
+        return .{ .ctx = self, .take = takePaste, .refused = refusedPaste, .prompt = core_auth.PASTE_PROMPT };
+    }
+
+    fn takePaste(ctx: *anyopaque, out: []u8) ?[]const u8 {
+        const self: *McpLogin = @ptrCast(@alignCast(ctx));
+        const box = self.paste_box.source();
+        return box.take(box.ctx, out);
+    }
+
+    fn refusedPaste(ctx: *anyopaque, why: core_auth.PasteRefusal) void {
+        const self: *McpLogin = @ptrCast(@alignCast(ctx));
+        const box = self.paste_box.source();
+        box.refused(box.ctx, why);
+        self.notify().say(core_auth.pasteRefusalText(why));
+        self.notify().say("\n");
+    }
+
+    fn timedOutText(self: *McpLogin) []const u8 {
+        const ms = self.timeout_ms orelse return mcp_oauth.describe(error.CallbackTimedOut);
+        var buffer: [48]u8 = undefined;
+        return std.fmt.allocPrint(self.owned.allocator(), "no answer from the browser in {s}; nothing was stored", .{waitText(&buffer, ms)}) catch mcp_oauth.describe(error.CallbackTimedOut);
+    }
+
     fn run(self: *McpLogin) void {
         const outcome = mcp_oauth.login(allocator, auth.processIo(), self.root, self.server, .{
             .open_browser = self.open_browser,
             .notify = self.notify(),
             .abort = &self.abort_signal,
             .timeout_ms = self.timeout_ms,
-            .paste = self.paste_box.source(),
+            .paste = self.pasteSource(),
         });
         if (outcome) |result| {
             self.result = result;
@@ -458,11 +518,24 @@ pub const McpLogin = struct {
                 return;
             }
             self.failure_name = @errorName(err);
-            self.failure_text = mcp_oauth.describe(err);
+            self.failure_text = if (err == error.CallbackTimedOut) self.timedOutText() else mcp_oauth.describe(err);
             self.state.store(@intFromEnum(State.failed), .release);
         }
     }
 };
+
+fn waitText(buffer: []u8, ms: u64) []const u8 {
+    const minute = std.time.ms_per_min;
+    if (ms >= minute and ms % minute == 0) {
+        const minutes = ms / minute;
+        return std.fmt.bufPrint(buffer, "{d} minute{s}", .{ minutes, if (minutes == 1) "" else "s" }) catch "time";
+    }
+    if (ms % std.time.ms_per_s == 0) {
+        const seconds = ms / std.time.ms_per_s;
+        return std.fmt.bufPrint(buffer, "{d} second{s}", .{ seconds, if (seconds == 1) "" else "s" }) catch "time";
+    }
+    return std.fmt.bufPrint(buffer, "{d} ms", .{ms}) catch "time";
+}
 
 fn owned(login: *McpLogin, text: []const u8, failure: *Failure) Error![]const u8 {
     return login.owned.allocator().dupe(u8, text) catch auth.outOfMemory(failure);
@@ -474,16 +547,16 @@ pub fn beginLogin(request_json: []const u8, failure: *Failure) Error!*McpLogin {
     const arena = arena_state.allocator();
     const request = try provider.parse(LoginRequest, arena, request_json, failure);
     const root = try auth.resolvedRoot(failure);
-    const servers = try resolved(arena, root, request.workspace_root, failure);
+    const servers = try resolved(arena, root, request.workspace_root, request.cwd, failure);
     const server = findServer(servers, request.name) orelse
         return provider.invalid(failure, "unknown_server", &.{.{ .key = "name", .value = request.name }});
     const http = switch (server.transport) {
         .http => |http| http,
         .stdio => return provider.invalid(failure, "stdio_server", &.{.{ .key = "name", .value = request.name }}),
     };
-    if (http.bearer_token_env_var != null or sendsAuthorization(http.headers) or sendsAuthorization(http.env_headers))
-        return provider.invalid(failure, "sends_authorization", &.{.{ .key = "name", .value = request.name }});
     const environment = mcp_config.Environment.fromProcess(arena) catch return auth.outOfMemory(failure);
+    if (!std.mem.eql(u8, credentialsOf(http, environment), "none"))
+        return provider.invalid(failure, "sends_authorization", &.{.{ .key = "name", .value = request.name }});
 
     const login = allocator.create(McpLogin) catch return auth.outOfMemory(failure);
     login.* = .{

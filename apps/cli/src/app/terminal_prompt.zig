@@ -6,7 +6,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const pfs = @import("metacodes-internal").platform.fs;
 const platform_term = @import("metacodes-internal").platform.terminal;
-const auth = @import("metacodes-internal").core.auth;
 
 /// Both ends a prompt needs are terminals: stdin to answer on, stderr to ask
 /// on. Without them a command takes its answers as arguments instead.
@@ -82,12 +81,7 @@ pub const StdinPaste = struct {
     line: [4096]u8 = undefined,
     line_len: usize = 0,
 
-    pub fn source(self: *StdinPaste) auth.PasteSource {
-        return .{ .ctx = self, .take = take, .refused = refused, .prompt = auth.PASTE_PROMPT };
-    }
-
-    fn take(ctx: *anyopaque, out: []u8) ?[]const u8 {
-        const self: *StdinPaste = @ptrCast(@alignCast(ctx));
+    pub fn next(self: *StdinPaste, out: []u8) ?[]const u8 {
         if (out.len == 0) return null;
         const room = @min(self.line.len, out.len);
         while (!self.closed and platform_term.waitReadable(self.fd, 0) > 0) {
@@ -118,12 +112,35 @@ pub const StdinPaste = struct {
         self.line_len = 0;
         return out[0..n];
     }
-
-    fn refused(ctx: *anyopaque, why: auth.PasteRefusal) void {
-        _ = ctx;
-        std.debug.print("{s}\n", .{auth.pasteRefusalText(why)});
-    }
 };
+
+const PasteRefusal = enum { not_an_address, other_page, other_sign_in, no_code, refused };
+
+pub fn pasteRefusalText(why: []const u8) []const u8 {
+    const refusal = std.meta.stringToEnum(PasteRefusal, why) orelse return why;
+    return switch (refusal) {
+        .not_an_address => "That is not an address. Paste the whole address the browser ended on (it starts with http://localhost).",
+        .other_page => "That is not this sign-in's page. Paste the address the browser ended on after you signed in.",
+        .other_sign_in => "That address is from another sign-in. Paste the address from this sign-in's page.",
+        .no_code => "That address carries no code. Paste the address the browser ended on after you signed in.",
+        .refused => "The sign-in was refused on that page. Sign in again in the browser, then paste the new address.",
+    };
+}
+
+pub fn loginWaitMs() ?u64 {
+    const default_ms = 10 * std.time.ms_per_min;
+    const raw = std.c.getenv("METACODES_LOGIN_CALLBACK_TIMEOUT_MS") orelse return default_ms;
+    const value = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch return default_ms;
+    return if (value == 0) null else value;
+}
+
+pub fn sshSession() bool {
+    for ([_][*:0]const u8{ "SSH_CONNECTION", "SSH_TTY" }) |name| {
+        const value = std.c.getenv(name) orelse continue;
+        if (std.mem.span(value).len > 0) return true;
+    }
+    return false;
+}
 
 pub fn waitText(buffer: []u8, ms: u64) []const u8 {
     const minute = std.time.ms_per_min;
@@ -155,27 +172,26 @@ test "a line pasted through a pipe is handed over once it is whole, and half a l
     var writer_open = true;
     defer if (writer_open) pfs.close(fds[1]);
     var paste: StdinPaste = .{ .fd = fds[0] };
-    const source = paste.source();
     var out: [64]u8 = undefined;
 
-    try std.testing.expect(source.take(source.ctx, &out) == null);
+    try std.testing.expect(paste.next(&out) == null);
     try std.testing.expect(pfs.writeAll(fds[1], "http://localhost:1455/cb?code=c"));
-    try std.testing.expect(source.take(source.ctx, &out) == null);
+    try std.testing.expect(paste.next(&out) == null);
     try std.testing.expect(pfs.writeAll(fds[1], "1&state=s\r\n\nnext"));
-    try std.testing.expectEqualStrings("http://localhost:1455/cb?code=c1&state=s", source.take(source.ctx, &out).?);
-    try std.testing.expect(source.take(source.ctx, &out) == null);
+    try std.testing.expectEqualStrings("http://localhost:1455/cb?code=c1&state=s", paste.next(&out).?);
+    try std.testing.expect(paste.next(&out) == null);
     try std.testing.expect(pfs.writeAll(fds[1], "\n"));
-    try std.testing.expectEqualStrings("next", source.take(source.ctx, &out).?);
+    try std.testing.expectEqualStrings("next", paste.next(&out).?);
 
     try std.testing.expect(pfs.writeAll(fds[1], "y" ** 70 ++ "\n"));
-    try std.testing.expectEqualStrings("y" ** 64, source.take(source.ctx, &out).?);
-    try std.testing.expectEqualStrings("y" ** 6, source.take(source.ctx, &out).?);
+    try std.testing.expectEqualStrings("y" ** 64, paste.next(&out).?);
+    try std.testing.expectEqualStrings("y" ** 6, paste.next(&out).?);
     try std.testing.expect(!paste.closed);
 
     try std.testing.expect(pfs.writeAll(fds[1], "tail"));
     pfs.close(fds[1]);
     writer_open = false;
-    try std.testing.expectEqualStrings("tail", source.take(source.ctx, &out).?);
+    try std.testing.expectEqualStrings("tail", paste.next(&out).?);
     try std.testing.expect(paste.closed);
-    try std.testing.expect(source.take(source.ctx, &out) == null);
+    try std.testing.expect(paste.next(&out) == null);
 }
