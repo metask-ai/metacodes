@@ -399,7 +399,8 @@ share one input pipeline (`apps/cli/src/session_intent.zig` + `apps/cli/src/sess
 - **Service verbs** (equivalent across hosts): `/model use <id>`, `/mode
   [name]`, `/effort <level>`, `/compact`, `/add-dir <path>`, `/theme <v>`,
   `/vim`, `/retry`, `/edit <n> <text>`, `/commit`, `/review`, `/init`, plus
-  prompt and `!cmd` submission. Web/daemon reach them via `POST /command`
+  prompt and `!cmd` submission; `/mode` alone reports the mode in force and
+  changes nothing. Web/daemon reach them via `POST /command`
   (queued to the driver thread; result arrives as a `command_result` journal
   event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`,
   `/tools`, …) are terminal-rendered; web/daemon report them as unsupported.

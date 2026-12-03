@@ -12,6 +12,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **A bare `/mode` reports the permission mode instead of changing it
+  (#1073).** In the TUI and through `POST /command` on `--web` and `serve`,
+  `/mode` alone answers `permission mode: <mode>` and changes nothing;
+  `/mode <name>` still sets the mode, and Shift+Tab still cycles it in the
+  TUI. Before, each bare `/mode` switched between `default` and
+  `acceptEdits`, and from any other mode dropped to `default`. The TUI's
+  answers and its unknown-mode hint spell modes as `/status` and
+  `/permissions` do (`acceptEdits`, `dontAsk`, `bypassPermissions`); the
+  `command_result` of `--web` and `serve` keeps `accept_edits`. The web UI's
+  mode chip still cycles, by sending the next mode by name.
 - **Bench tests cover the shipped WorkBuddy trace auditor and overlay.**
   Kernel schema checks cover both auditor copies, and feature-flag alignment
   runs on the kernel side so bench tests no longer read kernel source files.

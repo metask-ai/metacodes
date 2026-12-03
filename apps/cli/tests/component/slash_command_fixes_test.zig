@@ -399,3 +399,42 @@ test "L2 /memory edit without $VISUAL or $EDITOR creates no file; with an editor
         try testing.expect(pfs.exists((try fx.path("repo/CLAUDE.md")).ptr));
     }
 }
+
+test "L2 a bare /mode in the TUI leaves the permission mode as it is (#1073)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Case = struct { permission: [:0]const u8, mode: core.types_mod.PermissionMode };
+    for ([_]Case{
+        .{ .permission = "bypassPermissions", .mode = .bypass_permissions },
+        .{ .permission = "default", .mode = .default },
+        .{ .permission = "acceptEdits", .mode = .accept_edits },
+    }) |case| {
+        var fx: Repl = undefined;
+        try fx.init(.{ .permission = case.permission }, &.{REPLY_SSE});
+        defer fx.deinit();
+        try fx.feed("/mode\n/mode\n/mode\n");
+
+        try testing.expectEqual(case.mode, fx.app.permMode());
+        try testing.expectEqual(@as(usize, 0), fx.server.requestCount());
+    }
+}
+
+test "L2 /mode in the TUI answers with the official mode names, worded apart for a query and a change (#1073)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var piped: Piped = undefined;
+    try piped.init();
+    defer piped.deinit();
+    const stderr = try piped.run("/mode\n/mode accept-edits\n/mode\n/mode dont_ask\n/mode bypass\n/mode plan\n/mode\n");
+    errdefer std.debug.print("stderr:\n{s}\n", .{stderr});
+
+    try expectContains(stderr, "permission mode: default\n");
+    try expectContains(stderr, "permission mode → acceptEdits\n");
+    try expectContains(stderr, "permission mode: acceptEdits\n");
+    try expectContains(stderr, "permission mode → dontAsk\n");
+    try expectContains(stderr, "permission mode → bypassPermissions\n");
+    try expectContains(stderr, "unknown mode (try: default, acceptEdits, auto, dontAsk, bypassPermissions)\n");
+    try expectContains(stderr, "permission mode: bypassPermissions\n");
+    for ([_][]const u8{ "accept_edits", "dont_ask", "bypass_permissions", "try: default, accept-edits" }) |old_spelling| {
+        try expectAbsent(stderr, old_spelling);
+    }
+    try testing.expectEqual(@as(usize, 0), piped.server.requestCount());
+}

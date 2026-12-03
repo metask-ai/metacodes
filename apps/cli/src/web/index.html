@@ -587,7 +587,7 @@ const COMMANDS = [
   { name: "/help", desc: "Show commands", kind: "client" },
   { name: "/clear", desc: "Clear the screen", kind: "client" },
   { name: "/cost", desc: "Show token usage & cost", kind: "client" },
-  { name: "/mode", desc: "Cycle or set permission mode (/mode [name])", kind: "backend" },
+  { name: "/mode", desc: "Show or set permission mode (/mode [name])", kind: "backend" },
   { name: "/compact", desc: "Compact old conversation history", kind: "backend" },
   { name: "/model", desc: "Switch the active model (/model use <name>)", kind: "backend" },
   { name: "/effort", desc: "Set reasoning effort (/effort <level>)", kind: "backend" },
@@ -654,9 +654,11 @@ function unqueue(text) {
   const i = queued.findIndex(e => e.text === text); if (i < 0) return;
   queued[i].node.remove(); queued.splice(i, 1);
 }
+let permMode = "";
+function nextPermMode(mode) { return mode === "default" || mode === "prompt" ? "accept_edits" : "default"; }
 function configChanged(p) {
   if (p.model != null) document.getElementById("st-model").textContent = "model: " + p.model;
-  if (p.mode != null) document.getElementById("st-mode").textContent = "mode: " + p.mode;
+  if (p.mode != null) { permMode = p.mode; document.getElementById("st-mode").textContent = "mode: " + p.mode; }
   if (p.route != null) refreshStateSoon();
 }
 
@@ -675,7 +677,7 @@ function autoResize() { input.style.height = "auto"; input.style.height = Math.m
 
 document.getElementById("send").onclick = send;
 document.getElementById("stop").onclick = () => api("/interrupt", { method: "POST" });
-document.getElementById("st-mode").onclick = () => api("/command", { method: "POST", body: JSON.stringify({ cmd: "/mode" }) }); // 结果经 journal command_result 回
+document.getElementById("st-mode").onclick = () => api("/command", { method: "POST", body: JSON.stringify({ cmd: "/mode " + nextPermMode(permMode) }) }); // 结果经 journal command_result 回
 
 input.addEventListener("input", () => { autoResize(); updatePalette(); });
 input.addEventListener("keydown", (e) => {
@@ -704,6 +706,7 @@ function refreshStateSoon() { clearTimeout(stateTimer); stateTimer = setTimeout(
 function refreshState() {
   api("/state").then(r => r.json()).then(s => {
     document.getElementById("st-model").textContent = "model: " + (s.model || "—");
+    permMode = s.permission_mode || "";
     document.getElementById("st-mode").textContent = "mode: " + (s.permission_mode || "—");
     document.getElementById("st-tokens").textContent = "tokens: " + (s.input_tokens || 0) + " in / " + (s.output_tokens || 0) + " out" + (s.cost_usd != null ? " · $" + Number(s.cost_usd).toFixed(4) : "");
     setGenerating(!!s.generating);

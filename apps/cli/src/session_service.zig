@@ -102,7 +102,10 @@ pub const CommandOutcome = struct {
                 else => "",
             },
             .model => |m| std.fmt.bufPrint(buf, "model → {s}", .{m}) catch "model changed",
-            .mode => |m| std.fmt.bufPrint(buf, "permission mode → {s}", .{@tagName(m)}) catch "mode changed",
+            .mode => |m| if (self.kind == .noop)
+                std.fmt.bufPrint(buf, "permission mode: {s}", .{@tagName(m)}) catch "permission mode"
+            else
+                std.fmt.bufPrint(buf, "permission mode → {s}", .{@tagName(m)}) catch "mode changed",
             .compact => |c| std.fmt.bufPrint(buf, "compacted {d} messages ({d} → {d} active)", .{ c.dropped, c.before, c.after }) catch "compacted",
             .dir => |d| std.fmt.bufPrint(buf, "added directory: {s}", .{d}) catch "directory added",
             .theme => |t| std.fmt.bufPrint(buf, "theme → {s}", .{theme_mod.variantName(t.variant)}) catch "theme changed",
@@ -122,7 +125,8 @@ pub const SessionService = struct {
 
     /// 分派一条命令。verb=已去 `/` 的动词，args=其余（已 trim）。alloc 供需要临时分配的命令
     /// （setModel 收集候选做 provider 守卫）;driver 线程的临时分配器。
-    /// 只处理 **config 轴 mutation**；纯展示命令 / 未知动词 / 缺参的展示子形式 → .unhandled，
+    /// 只处理 **config 轴 mutation**，以及无参 `/mode`（报告当前模式、不改，.noop）；
+    /// 纯展示命令 / 未知动词 / 其余缺参的展示子形式 → .unhandled，
     /// caller 自渲染（如 /model 无参列候选、/theme 无参列变体）。
     pub fn exec(self: *SessionService, alloc: std.mem.Allocator, verb: []const u8, args: []const u8) CommandOutcome {
         const eql = std.mem.eql;
@@ -131,7 +135,7 @@ pub const SessionService = struct {
             return self.setModel(alloc, args);
         }
         if (eql(u8, verb, "mode")) {
-            if (args.len == 0) return self.cyclePermMode();
+            if (args.len == 0) return self.showPermMode();
             return self.setPermModeNamed(args);
         }
         if (eql(u8, verb, "effort")) {
@@ -227,9 +231,8 @@ pub const SessionService = struct {
         return self.setPermMode(mode);
     }
 
-    pub fn cyclePermMode(self: *SessionService) CommandOutcome {
-        self.app.cyclePermMode();
-        return .{ .kind = .mode_changed, .ok = true, .data = .{ .mode = self.app.permMode() } };
+    pub fn showPermMode(self: *SessionService) CommandOutcome {
+        return .{ .kind = .noop, .ok = true, .data = .{ .mode = self.app.permMode() } };
     }
 
     /// The refusal for a mode the settings disable (`disableBypassPermissionsMode`,
@@ -768,6 +771,14 @@ test "U11: /mode 命名设置(含连字符归一)与非法名" {
     try testing.expect(!o3.ok);
     // 失败不改状态:仍是 accept_edits。
     try testing.expectEqual(types.PermissionMode.accept_edits, app.permission_ctx.modeValue());
+}
+
+test "CommandOutcome: a reported mode is worded apart from a changed one (#1073)" {
+    var buf: [64]u8 = undefined;
+    const shown = CommandOutcome{ .kind = .noop, .ok = true, .data = .{ .mode = .accept_edits } };
+    const changed = CommandOutcome{ .kind = .mode_changed, .ok = true, .data = .{ .mode = .accept_edits } };
+    try testing.expectEqualStrings("permission mode: accept_edits", shown.render(&buf));
+    try testing.expectEqualStrings("permission mode → accept_edits", changed.render(&buf));
 }
 
 test "U11: execLine 管线 —— prompt/宏 append + RunPlan;失败前零 mutation" {

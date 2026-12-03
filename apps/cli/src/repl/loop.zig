@@ -563,13 +563,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             try handleEffort(app, allocator, rest);
             continue;
         }
-        // /mode [name] —— 无参轮换权限模式(同 Shift+Tab);有参命名设置
-        // (default|accept-edits|auto|dont-ask|bypass)。U11 新增:与 web/daemon 同一命令面。
         if (std.mem.eql(u8, trimmed, "/mode") or std.mem.startsWith(u8, trimmed, "/mode ")) {
-            const rest = std.mem.trim(u8, trimmed[5..], " \t");
-            const o = if (rest.len == 0) svc.cyclePermMode() else svc.setPermModeNamed(rest);
-            var obuf: [128]u8 = undefined;
-            cmd_output.print("{s}\n", .{o.render(&obuf)});
+            handleModeCmd(&svc, std.mem.trim(u8, trimmed["/mode".len..], " \t"));
             continue;
         }
         // /overrides [field value | clear] —— 查看/清/单字段设方言覆盖
@@ -4960,6 +4955,27 @@ fn printReport(app: *const app_mod.App, comptime write: fn (*std.Io.Writer, *con
 /// historic aliases folded in.
 fn modeName(m: types_mod.PermissionMode) []const u8 {
     return @import("../permission_names.zig").canonicalName(m);
+}
+
+fn handleModeCmd(svc: *session_service.SessionService, name: []const u8) void {
+    const outcome = if (name.len == 0)
+        svc.showPermMode()
+    else if (@import("../permission_names.zig").parseName(name)) |mode|
+        svc.setPermMode(mode)
+    else {
+        cmd_output.print("unknown mode (try: default, acceptEdits, auto, dontAsk, bypassPermissions)\n", .{});
+        return;
+    };
+    switch (outcome.data) {
+        .mode => |mode| if (outcome.kind == .noop)
+            cmd_output.print("permission mode: {s}\n", .{modeName(mode)})
+        else
+            cmd_output.print("permission mode → {s}\n", .{modeName(mode)}),
+        else => {
+            var buf: [128]u8 = undefined;
+            cmd_output.print("{s}\n", .{outcome.render(&buf)});
+        },
+    }
 }
 
 /// `/help` as text (non-interactive sessions, and the source the dialog's

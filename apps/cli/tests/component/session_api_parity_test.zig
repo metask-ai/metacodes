@@ -177,6 +177,40 @@ test "parity: /add-dir refuses a missing path and a file and keeps the settings;
     try std.testing.expectEqual(dirs_before + 1, app.additionalDirs().len);
 }
 
+test "parity: a bare /mode reports the mode in force, changes nothing and is worded apart from a change (#1073)" {
+    var fx: AppFixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    const app = fx.app;
+    var svc = session_service.SessionService.init(app);
+    const alloc = fx.arena.allocator();
+    var buf: [128]u8 = undefined;
+    const Mode = core.types_mod.PermissionMode;
+
+    const starts = [_]struct { set: ?[]const u8, mode: Mode, shown: []const u8 }{
+        .{ .set = null, .mode = .bypass_permissions, .shown = "permission mode: bypass_permissions" },
+        .{ .set = "/mode default", .mode = .default, .shown = "permission mode: default" },
+        .{ .set = "/mode accept-edits", .mode = .accept_edits, .shown = "permission mode: accept_edits" },
+        .{ .set = "/mode dontAsk", .mode = .dont_ask, .shown = "permission mode: dont_ask" },
+    };
+    for (starts) |start| {
+        if (start.set) |line| {
+            const set = session_service.execLine(&svc, alloc, line);
+            try std.testing.expectEqual(session_service.CommandOutcome.Kind.mode_changed, set.outcome.kind);
+            try std.testing.expect(!std.mem.eql(u8, start.shown, set.outcome.render(&buf)));
+        }
+        for (0..2) |_| {
+            const shown = session_service.execLine(&svc, alloc, "/mode");
+            try std.testing.expect(shown.run == null);
+            try std.testing.expectEqual(session_service.CommandOutcome.Kind.noop, shown.outcome.kind);
+            try std.testing.expect(shown.outcome.ok);
+            try std.testing.expectEqual(start.mode, shown.outcome.data.mode);
+            try std.testing.expectEqualStrings(start.shown, shown.outcome.render(&buf));
+            try std.testing.expectEqual(start.mode, app.permMode());
+        }
+    }
+}
+
 test "U11 parity: prompt/宏/retry/shell 的对话 mutation 全在 service 层" {
     var fx: AppFixture = undefined;
     try fx.setup();

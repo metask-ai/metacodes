@@ -130,3 +130,19 @@ def test_memory_edit_without_an_editor_creates_no_file(bin_path):
     if os.path.exists(os.path.join(cwd, "CLAUDE.md")):
         a._fail("/memory edit without an editor must not create CLAUDE.md")
     a.assert_box_present()
+
+
+def test_a_bare_mode_reports_the_mode_and_changes_nothing(bin_path):
+    keys = (submit("/mode", "permission mode: default")
+            + submit("/mode", "permission mode: default")
+            + submit("/mode accept-edits", "permission mode → acceptEdits")
+            + submit("/mode", "permission mode: acceptEdits")
+            + ["strictsleep:0.5"])
+    raw = run(bin_path, keys, term_size=(40, 100), permission="default")
+    a = TTYAssert(raw)
+    lines = a.final.lines()
+    if sum("permission mode: default" in line for line in lines) != 2:
+        a._fail("each bare /mode should report default and leave it in force")
+    if any("accept_edits" in line for line in lines):
+        a._fail("the TUI should spell the mode acceptEdits, as /status does")
+    a.assert_box_present()
