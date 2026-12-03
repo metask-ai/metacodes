@@ -744,6 +744,12 @@ The flag surface is fail-closed: an unknown flag or positional argument exits wi
 harnesses pass treatment configuration through this surface. Headless
 automation uses `-p/--print` (or `-` for stdin) with `--json`/`--stream-json`
 NDJSON output; introspection uses `--dump-prompt` and `--dump-plugins`.
+`metacodes-runner` takes the same print-mode options and prints the same
+output without the terminal UI; see [HEADLESS_RUNNER.md](HEADLESS_RUNNER.md).
+It also has the kernel's own subcommands, `doctor`, `kg`, `kgd`, `ledger`,
+`sealed` and `teamwork`, with the same arguments, output and exit codes as
+`metacodes <subcommand>`, which runs the same code
+([HEADLESS_RUNNER.md](HEADLESS_RUNNER.md#kernel-subcommands)).
 Two independent preview features default to off and are selected only by
 their own switches; the shared preview setting neither selects nor blocks them.
 `--harnessmm` / `--no-harnessmm`
@@ -2044,10 +2050,10 @@ The source-free bundle is one coordinate root: `sdk/metask/agentcore.h`
 library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
 `metask_agentcore_get_api(METASK_AGENTCORE_ABI_V1)` and must validate ABI revision 30,
-the exact 88-byte root, all eight mandatory typed tables, reserved zeros, function
+the exact 136-byte root, all fourteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
-What the eight tables cover, signing in and out through the `auth` table, provider protocol selection, the `on_event`
+What the fourteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, saved sessions through the `transcript` table, background jobs through the `jobs` table, team mail, the knowledge graph through the `kg` table, provider protocol selection, the `on_event`
 observation stream and its visible-output tags, input submitted to an active
 Run (`session->submit_input`, the `input_adopted` event and the `RunResultV1`
 input counts), automatic compaction inside a Run (the model window, a

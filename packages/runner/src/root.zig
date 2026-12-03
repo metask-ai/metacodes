@@ -2,6 +2,7 @@ const std = @import("std");
 
 pub const app_root = @import("app.zig");
 pub const app = struct {
+    pub const aliases = @import("app/aliases.zig");
     pub const invocation = @import("app/invocation.zig");
     pub const kg_autostart = @import("app/kg_autostart.zig");
     pub const kg_startup = @import("app/kg_startup.zig");
@@ -18,8 +19,12 @@ pub const app = struct {
     pub const teammate_route = @import("app/teammate_route.zig");
 };
 pub const headless = @import("headless.zig");
+pub const kernel_commands = @import("kernel_commands.zig");
+pub const key_sign_in = @import("key_sign_in.zig");
+pub const login_status = @import("login_status.zig");
 pub const model_picker = @import("model_picker.zig");
 pub const next_step = @import("next_step.zig");
+pub const sealed_cli = @import("sealed_cli.zig");
 pub const startup = @import("startup.zig");
 pub const stream_json_backend = @import("stream_json_backend.zig");
 pub const teamwork_host = @import("teamwork_host.zig");

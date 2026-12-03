@@ -504,7 +504,7 @@ pub const TuiBackend = struct {
 
     // ── 生成期输入子系统 ────────────────────────────────────────────────────
 
-    /// 启动生成期键盘监听线程(loop.zig 在 agent_loop.run 前调)。
+    /// 启动生成期键盘监听线程(loop.zig 在 HostedSession 运行前调)。
     /// fd=stdin;app 供 spinner 重画;queue/input_abort 须已在 backend 上设好。
     /// 非 tty / 无 region 时不应调用(loop.zig 已门控)。
     pub fn startInput(self: *TuiBackend, fd: c_int, app: *app_mod.App, allocator: std.mem.Allocator) !void {
@@ -528,7 +528,7 @@ pub const TuiBackend = struct {
         self.cancel_sent = true;
     }
 
-    /// 停止并 join 输入线程(loop.zig 在 agent_loop.run 返回后调,成功/错误路径都要)。
+    /// 停止并 join 输入线程(loop.zig 在 HostedSession 运行返回后调,成功/错误路径都要)。
     pub fn stopInput(self: *TuiBackend) void {
         if (self.input_thread) |t| {
             self.input_stop.store(true, .release);
@@ -587,7 +587,7 @@ pub const TuiBackend = struct {
         const a = snap.alloc orelse return null;
 
         self.stopInput();
-        self.region.enterExclusiveOverlay();
+        self.region.enterExclusiveOverlay(.main);
         defer {
             self.region.exitExclusiveOverlay(app);
             self.startInput(fd, app, a) catch {};
@@ -620,7 +620,7 @@ pub const TuiBackend = struct {
                 const app = snap.app orelse return error.NotATty;
                 const th = if (self.theme) |t| t.* else theme_mod.dark;
                 self.stopInput();
-                self.region.enterExclusiveOverlay();
+                self.region.enterExclusiveOverlay(.main);
                 defer {
                     self.region.exitExclusiveOverlay(app);
                     if (snap.alloc) |a| self.startInput(fd, app, a) catch {};
@@ -851,7 +851,7 @@ pub const TuiBackend = struct {
             },
             .suspend_process => {
                 if (@import("builtin").os.tag == .windows) return;
-                self.region.enterExclusiveOverlay();
+                self.region.enterExclusiveOverlay(.main);
                 input.stopSelf();
                 _ = input.reconcileAfterResume(snap.fd);
                 self.region.exitExclusiveOverlay(app);
@@ -909,7 +909,7 @@ pub const TuiBackend = struct {
                 const sz = term.getSize(snap.fd);
                 const rows: usize = if (sz) |s| s.rows else 24;
                 const th = if (self.theme) |t| t.* else theme_mod.dark;
-                self.region.enterExclusiveOverlay();
+                self.region.enterExclusiveOverlay(.alternate);
                 // anchor_hint:DEAD since 2026-06-13 alt-screen 切换 —— viewer 已 `_ = anchor_hint;` 丢弃
                 // (独立缓冲全屏绝对定位,不需区顶 anchor)。此调用 + overlayAnchorHint/overlay_region_height
                 // 整条链路现为死代码,保留仅为遵守"其他保持不变"scope;后续清理时一并删。

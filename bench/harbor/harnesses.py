@@ -69,8 +69,25 @@ class RelayRouted:
         context.cost_usd = compute_cost(rate, context.n_input_tokens, context.n_output_tokens, context.n_cache_tokens)
 
 
+COMPACTION_ENV = {"auto_compact_window": "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+                  "auto_compact_pct": "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"}
+
+
 class ClaudeCodeHarness(RelayRouted, ClaudeCode):
     harness = "claude-code"
+
+    @classmethod
+    def parse_options(cls, kwargs: Optional[Mapping[str, Any]] = None, env: Optional[Mapping[str, str]] = None) -> Any:
+        options = {k: v for k, v in (kwargs or {}).items() if k not in COMPACTION_ENV}
+        return super().parse_options(options, env)
+
+    def __init__(self, logs_dir: Path, *args: Any, auto_compact_window: Optional[int] = None,
+                 auto_compact_pct: Optional[int] = None, **kwargs: Any):
+        compaction = {COMPACTION_ENV[name]: str(value) for name, value in
+                      (("auto_compact_window", auto_compact_window), ("auto_compact_pct", auto_compact_pct))
+                      if value is not None}
+        kwargs["extra_env"] = {**(kwargs.get("extra_env") or {}), **compaction}
+        super().__init__(logs_dir, *args, **kwargs)
 
     def _resolve_auth_env(self) -> dict[str, str]:
         env = super()._resolve_auth_env()

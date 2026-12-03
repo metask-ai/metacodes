@@ -14,7 +14,8 @@ With `--native` the executables are run as well, always from a temporary
 working directory outside the prefix (check 5: nothing may depend on a
 repository-relative path) and with `RG_BIN` / `METACODES_KG_BIN` removed:
 
-  2. `bin/metacodes --version --json` agrees with the manifest field by field;
+  2. `bin/metacodes --version --json` agrees with the manifest field by field,
+     and `bin/metacodes-runner --version --json` prints the same bytes;
   3. `vendor/tinykg/tinykg version` names the declared version and a fresh store
      reports the declared storage format and store schema;
   4. `bin/metacodes doctor --json --strict` exits 0 and resolves every runtime
@@ -258,6 +259,10 @@ def check_version_identity(prefix: Path, manifest: dict, cwd: Path) -> None:
             raise BundleError(f"--version --json expects {name} {assets.get(name, {}).get('sha256')!r}, manifest ships {component['sha256']}")
         if assets.get(name, {}).get("version") != component["version"]:
             raise BundleError(f"--version --json expects {name} {assets.get(name, {}).get('version')!r}, manifest ships {component['version']}")
+    runner = executable.with_name("metacodes-runner" + executable.suffix)
+    ran = _run([str(runner), "--version", "--json"], cwd)
+    if ran.returncode != 0 or ran.stdout != completed.stdout:
+        raise BundleError(f"{runner.name} --version --json exited {ran.returncode} and differs from {executable.name}'s: {ran.stdout[:200]!r}")
 
 
 def check_tinykg(prefix: Path, manifest: dict, cwd: Path) -> None:
@@ -388,6 +393,7 @@ def _fixture(root: Path) -> dict:
     contents = {
         "bin/metacodes": b"metacodes",
         "bin/metacodes-fs-helper": b"sandbox-helper",
+        "bin/metacodes-runner": b"metacodes-runner",
         "bin/rg": b"rg",
         "libexec/metacodes/metacodes-formal-kernel": b"formal",
         "libexec/metacodes/metacodes-formal-kernel.provenance.json": b"{}",

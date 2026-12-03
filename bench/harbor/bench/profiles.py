@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from bench.harbor import live_concurrency, suites
-from bench.harbor.command import ADVANCED_FEATURES, check_bundle, checked_harness, harness_view
+from bench.harbor.command import ADVANCED_FEATURES, check_bundle, checked_harness, default_settings, harness_view
 from bench.harbor.store.ingest import PROFILES_DIR
 from bench.harbor.bench import builds, data, executors, setup
 from bench.harbor.bench.runner import (ACTIVE, DEFAULT_CONCURRENCY, DEFAULT_FEATURES, ExecutorUnreachable, atomic_json,
@@ -270,8 +270,11 @@ def profile_id(digest: str, features: List[str]) -> str:
     return "profile-" + hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
-def harness_profile_id(harness: Dict[str, str]) -> str:
-    return profile_id("harness:" + harness["name"] + "@" + harness["version"], [])
+def harness_profile_id(harness: Dict[str, Any]) -> str:
+    key = "harness:" + harness["name"] + "@" + harness["version"]
+    if "settings" in harness:
+        key += "|" + json.dumps(harness["settings"], sort_keys=True, separators=(",", ":"))
+    return profile_id(key, [])
 
 
 def default_name(record: Dict[str, Any]) -> str:
@@ -279,7 +282,11 @@ def default_name(record: Dict[str, Any]) -> str:
     one bit per advanced feature in the order the page lists them."""
     harness = record.get("harness")
     if harness:
-        return f"profile-{harness['name']}-{harness['version']}"
+        name = f"profile-{harness['name']}-{harness['version']}"
+        settings = harness.get("settings")
+        if settings is not None and settings != default_settings(harness["name"]):
+            name += "-" + hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:6]
+        return name
     metacodes = record.get("metacodes") or {}
     release, label = str(metacodes.get("release") or ""), str(metacodes.get("label") or "")
     commit = metacodes.get("commit") or (release.split("+", 1)[1] if "+" in release else None)
@@ -447,7 +454,7 @@ class ProfileManager:
             if record.get("harness"):
                 return {"id": record["id"], "harness": record["harness"], "features": []}
             return {"id": record["id"], "metacodes": record["metacodes"], "features": record.get("features") or []}
-        harness = checked_harness(request.get("harness"))
+        harness = checked_harness(request.get("harness"), with_defaults=True)
         if harness:
             if "bundle" in request or request.get("features"):
                 raise ValueError("其他 harness 的评测配置不选 metacodes 版本和高级功能")

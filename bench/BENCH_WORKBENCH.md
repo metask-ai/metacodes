@@ -1694,10 +1694,31 @@ harness's newest 30 releases from the npm registry (`GET
 /api/harness-versions`, the packages Harbor installs, `npm_packages` in
 `HARNESSES`; read by the workbench host and kept for an hour) and selects
 the latest; 其他版本… takes any version typed in, as does the form when the
-registry cannot be reached. The profile's id is derived
-from the name and version, so the same version is always the same profile;
-it has no bundle, frozen copy or advanced features, and a request that names
-a bundle, features or `max_tokens` with it is refused.
+registry cannot be reached.
+
+A harness profile also freezes the harness's agent settings
+(`HARNESS_SETTINGS` in `command.py`; the form shows them under each
+harness as Agent 设置, and the request carries them as
+`"harness": {..., "settings": {...}}`). A setting left out takes its
+default. Claude Code's defaults are the launch configuration WorkBuddy-Bench
+runs Claude Code with: `max_turns` 256, `reasoning_effort` `max`,
+`disallowed_tools` `WebSearch,AskUserQuestion`, `auto_compact_window`
+200000 and `auto_compact_pct` 92, plus the fixed settings file
+`CLAUDE_CODE_SETTINGS` (bypassPermissions, the allowed tools, the
+`ExitPlanMode` hook and the telemetry and update switches), which the
+disallowed tools complete as its `permissions.deny`. Codex CLI
+(`reasoning_effort`, `reasoning_summary`, `web_search`) and Pi
+(`reasoning_effort`, `max_turns`) have no defaults: a setting left empty is
+the harness's own, except the reasoning effort, which falls back to the
+account's on both paths. A profile's own reasoning effort replaces the account's. The
+profile's id is derived from the name, version and settings, so the same
+version with the same settings is always the same profile, and one request
+can compare one version under several settings. A profile created before
+agent settings has none recorded: its runs keep the behaviour it was
+created with (Harbor's defaults, and WorkBuddy's Claude Code configuration
+on the WorkBuddy suites). A harness profile has no bundle, frozen copy or
+advanced features, and a request that names a bundle, features or
+`max_tokens` with it is refused.
 
 Every harness also runs the WorkBuddy suites, through WorkBuddy's runner
 rather than Harbor's agent. Claude Code uses WorkBuddy-Bench's own agent
@@ -1705,12 +1726,18 @@ rather than Harbor's agent. Claude Code uses WorkBuddy-Bench's own agent
 agents the overlay adds (`codex_agent.py` and `pi_agent.py`, thin
 subclasses of the pinned Harbor's own, with `configs/harnesses/codex` and
 `configs/harnesses/pi`). The launch writes a transient harness version file
-`configs/harnesses/<harness>/versions/metacodes-<run>.yaml`:
-`CLAUDE_CODE_VERSION`, WorkBuddy's settings preset and environment and
-`CLAUDE_CODE_EFFORT_LEVEL` for Claude Code; `CODEX_VERSION` and
-`reasoning_effort` for Codex; `PI_VERSION` and `PI_THINKING` for Pi,
-with the run's reasoning effort mapped as above (Claude Code takes `max`
-without one). `run.sh` builds the mount image
+`configs/harnesses/<harness>/versions/metacodes-<run>.yaml` from the
+profile's agent settings: `CLAUDE_CODE_VERSION`, `CLAUDE_CODE_MAX_TURNS`,
+`CLAUDE_CODE_EFFORT_LEVEL` and the settings file for Claude Code, written
+beside it as `configs/harnesses/claude-code/presets/settings/metacodes-<run>.json`
+(the Bench's `CLAUDE_CODE_SETTINGS` with the disallowed tools, not
+WorkBuddy's own preset), and the job's `context_window` and
+`context_compact_pct` from its compaction settings; `CODEX_VERSION` and the
+Codex settings for Codex; `PI_VERSION` and `PI_THINKING` for Pi. Pi's
+`max_turns` needs Harbor 0.26, so a WorkBuddy run of a Pi profile that sets
+it is refused (WorkBuddy pins Harbor 0.18). A profile without recorded
+settings runs with the defaults and the run's reasoning effort mapped as
+above (Claude Code takes `max` without one). `run.sh` builds the mount image
 `workbuddy-bench/harness/<harness>:<version>` when it is missing and keeps
 it for later runs of that version, so a task container, which may run under
 an egress allowlist, installs nothing. The Codex image holds the release's
@@ -1738,7 +1765,10 @@ Harbor does not parse the rest (`metask/glm-5` runs as `glm-5`,
 trial's own prefix, and the key is the run's placeholder (`--ak
 model_api_key_name=<key_env>`), sent as a Bearer token. The run's reasoning
 effort is passed on, mapped to the nearest value the harness takes
-(`none` is `low` for Claude Code and `off` for Pi); the relay holds the
+(`none` is `low` for Claude Code and `off` for Pi), unless the profile sets
+its own; the profile's agent settings go as `--ak` options (Claude Code's
+compaction settings as `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and
+`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, its settings file as `config`); the relay holds the
 real key as it does for metacodes. The adapter reads no variable of the
 execution host, and Harbor runs without the host's agent credentials: the
 worker, and an SSH node's driver, drop every variable starting with
@@ -1754,7 +1784,7 @@ The cost is recomputed from the trial's tokens at the run's OpenRouter price
 (none without one), not the harness's own estimate. Harbor writes the
 trajectory to `agent/trajectory.json` (ATIF), which the trial page reads as
 it does metacodes'; turns and tool calls come from it. On an SSH executor no
-bundle is shipped, and the node needs protocol 14 (12 before any harness ran WorkBuddy suites, 13 when only Claude Code did).
+bundle is shipped, and the node needs protocol 15 (12 before any harness ran WorkBuddy suites, 13 when only Claude Code did, 14 before agent settings).
 
 The harness is installed once per executor and version, not in every task
 container (`bench/harbor/harness_install.py`). The trial's preparation step,
@@ -2131,7 +2161,7 @@ reachability probes for 60 seconds and Docker's disk usage for 10 minutes
 hammers the mirrors, nor loads the machine it watches. The script reads CPU
 and network before it starts anything else, so those readings do not include
 its own work. The page refreshes every 10
-seconds and keeps the last 120 samples in the browser for the sparklines
+seconds while its tab is visible and keeps the last 120 samples in the browser for the sparklines
 (drawn from zero; CPU and memory against 100%, load against the CPU count);
 closing the page drops them. A machine that cannot be reached, or whose
 script returns nothing within 30 seconds, is shown with that reason; a
@@ -2324,6 +2354,21 @@ own files or request metrics change: Harbor rewriting the job's
 `result.json` after each trial updates the job header, not every trial. A
 trial that cannot be derived is logged and retried on the next pass without
 keeping the job's other trials out.
+
+The page does not poll the database. Since schema v6, PostgreSQL triggers on
+`jobs`, `trials`, `worker_jobs`, `runs` and `profiles` announce every
+committed change on the `bench_changes` channel as `<table>:<key>`, whichever
+node or process wrote it; the service listens and keeps the jobs, launch
+receipts and profiles it last read, so a page or a sync reads again only the
+jobs, receipts and profiles a change names. A SQLite store tells only that
+something changed (`PRAGMA data_version`), so the service reads it again
+whole. While the connection that listens is down, every read goes to the
+database as before, and the cache starts again when it reconnects. The
+service streams changes to the page over `GET /api/changes` (server-sent
+events); a page whose tab is hidden closes the stream and refreshes once
+when it is shown again. Only pages whose data is not in the database (the
+monitor, a Metask login in progress) still refresh on a timer, and only while
+visible.
 
 Text that a database cannot hold is stored the same way in SQLite and
 PostgreSQL: in the normalized text columns (file paths, verifier messages,

@@ -184,14 +184,17 @@ BUILD_SCRIPT_SUITE = re.compile(r'"(scripts\.tests\.test_\w+)"')
 MIGRATION_LABEL = "migration"
 SUITE_ROOTS = ("tests/integration_suite.zig", "apps/cli/tests/suite.zig")
 TTY_BINARY = "apps/cli/src/main.zig"
+RUNNER_BINARY = "packages/runner/src/runner_main.zig"
 TEST_SOURCES = ("tests/", "apps/cli/tests/")
 TEST_MODULES: Dict[str, Optional[str]] = {
     "cc": TTY_BINARY,
     "test_core": "tests/helpers/test_core.zig",
+    "test_runner": "tests/helpers/test_runner.zig",
     "harness": "tests/_harness/mock_sse_server.zig",
     "platform": "packages/base/src/platform/platform.zig",
     "tinykg_binary": "tests/component/tinykg_binary.zig",
     "metacodes-internal": "src/internal.zig",
+    "metacodes-runner": "packages/runner/src/root.zig",
     "metacodes-core": "src/lib.zig",
     "agentcore-sdk": "sdk/zig/root.zig",
     "agentcore-abi": "packages/agentcore/abi_v1.zig",
@@ -208,11 +211,12 @@ TEST_MODULES: Dict[str, Optional[str]] = {
 TEST_BINARIES = {
     "metacodes": TTY_BINARY,
     "metacodes-debug": TTY_BINARY,
+    "metacodes-runner": RUNNER_BINARY,
     "mock_mcp_server": "tests/_harness/mock_mcp_server.zig",
     "selfexe_probe": "tests/_harness/selfexe_probe.zig",
     "update_unit_probe": "apps/cli/tests/_harness/update_unit_probe.zig",
 }
-TEST_ENVIRONMENT = {"METACODES_TEST_CLI_BIN": TTY_BINARY}
+TEST_ENVIRONMENT = {"METACODES_TEST_CLI_BIN": TTY_BINARY, "METACODES_TEST_RUNNER_BIN": RUNNER_BINARY}
 SKIP_FILES_ENV = "METACODES_TEST_SKIP_FILES"
 TEST_SELECTION_ENV = "METACODES_TEST_SELECTION"
 UNRELATED_TO_SUITES = ("docs", "script-test", "tty-test")

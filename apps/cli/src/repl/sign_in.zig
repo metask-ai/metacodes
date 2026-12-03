@@ -1,0 +1,236 @@
+const std = @import("std");
+const kernel_auth = @import("../kernel_auth.zig");
+const sdk = @import("agentcore-sdk");
+
+pub const Status = struct {
+    providers: []const Provider = &.{},
+
+    pub fn find(self: Status, name: []const u8) ?Provider {
+        for (self.providers) |provider| if (provider.named(name)) return provider;
+        return null;
+    }
+};
+
+pub const Provider = struct {
+    id: []const u8,
+    label: []const u8,
+    aliases: []const []const u8 = &.{},
+    key: ?StoredKey = null,
+    oauth: bool = false,
+    oauth_support: []const u8 = "documented",
+    key_grant: ?KeyGrant = null,
+    key_setup: ?KeySetup = null,
+    methods: []const []const u8 = &.{},
+
+    pub fn named(self: Provider, name: []const u8) bool {
+        if (std.mem.eql(u8, self.id, name)) return true;
+        for (self.aliases) |alias| if (std.mem.eql(u8, alias, name)) return true;
+        return false;
+    }
+
+    pub fn offers(self: Provider, method: []const u8) bool {
+        for (self.methods) |offered| if (std.mem.eql(u8, offered, method)) return true;
+        return false;
+    }
+
+    pub fn isMetask(self: Provider) bool {
+        return std.mem.eql(u8, self.id, "metask");
+    }
+
+    pub fn unofficial(self: Provider) bool {
+        return std.mem.eql(u8, self.oauth_support, "unofficial");
+    }
+
+    pub fn keyPages(self: Provider) []const KeyPage {
+        const setup = self.key_setup orelse return &.{};
+        return setup.pages;
+    }
+};
+
+pub const KeyGrant = struct { origin: []const u8 };
+
+pub const KeySetup = struct {
+    note: ?[]const u8 = null,
+    default_page: ?[]const u8 = null,
+    pages: []const KeyPage = &.{},
+};
+
+pub const KeyPage = struct { id: []const u8, label: []const u8, url: ?[]const u8 = null };
+
+pub const StoredKey = struct {
+    path: []const u8 = "",
+    obtained: ?[]const u8 = null,
+    label: ?[]const u8 = null,
+    expires_at: ?[]const u8 = null,
+    described: bool = false,
+    limit_usd: ?f64 = null,
+    free_tier: ?bool = null,
+    manage_url: ?[]const u8 = null,
+
+    pub fn pasted(self: StoredKey) bool {
+        const obtained = self.obtained orelse return false;
+        return std.mem.eql(u8, obtained, "pasted");
+    }
+};
+
+pub const Read = struct {
+    answer: kernel_auth.Answer,
+    status: Status,
+
+    pub fn deinit(self: *Read) void {
+        self.answer.deinit();
+    }
+};
+
+pub fn read(gpa: std.mem.Allocator) ?Read {
+    var answer = kernel_auth.status(gpa) catch return null;
+    if (!answer.ok()) {
+        answer.deinit();
+        return null;
+    }
+    const status = answer.decode(Status) catch {
+        answer.deinit();
+        return null;
+    };
+    return .{ .answer = answer, .status = status };
+}
+
+pub const Model = struct {
+    id: []const u8,
+    max_input_tokens: ?u64 = null,
+    max_output_tokens: ?u64 = null,
+    efforts: []const []const u8 = &.{},
+    effort_vocabulary: []const u8 = "neutral",
+};
+
+pub const Poll = struct {
+    state: []const u8,
+    transcript: []const u8 = "",
+    accepts_pasted_address: bool = false,
+    paste_refusal: ?[]const u8 = null,
+    failure: ?[]const u8 = null,
+    failure_cause: ?[]const u8 = null,
+    failure_step: ?[]const u8 = null,
+    account: ?[]const u8 = null,
+    gateway: ?[]const u8 = null,
+    models_json: ?[]const u8 = null,
+    verification_uri: ?[]const u8 = null,
+    user_code: ?[]const u8 = null,
+    models: ?[]const Model = null,
+
+    pub fn is(self: Poll, state: []const u8) bool {
+        return std.mem.eql(u8, self.state, state);
+    }
+};
+
+pub const Polled = struct {
+    answer: kernel_auth.Answer,
+    poll: Poll,
+
+    pub fn deinit(self: *Polled) void {
+        self.answer.deinit();
+    }
+};
+
+pub fn poll(gpa: std.mem.Allocator, login: kernel_auth.Login) !Polled {
+    var answer = try login.poll(gpa);
+    errdefer answer.deinit();
+    if (!answer.ok()) return error.PollRefused;
+    return .{ .answer = answer, .poll = try answer.decode(Poll) };
+}
+
+pub fn settled(login: kernel_auth.Login) bool {
+    var polled = poll(std.heap.c_allocator, login) catch return true;
+    defer polled.deinit();
+    return !polled.poll.is("running");
+}
+
+pub fn effortLabel(vocabulary: []const u8, effort: []const u8) []const u8 {
+    if (std.mem.eql(u8, vocabulary, "on_off")) return if (std.mem.eql(u8, effort, "none") or std.mem.eql(u8, effort, "minimal")) "off" else "on";
+    if (std.mem.eql(u8, vocabulary, "max") and std.mem.eql(u8, effort, "xhigh")) return "max";
+    return effort;
+}
+
+pub fn middleLevel(efforts: []const []const u8) ?usize {
+    var active: [8]usize = undefined;
+    var count: usize = 0;
+    for (efforts, 0..) |effort, index| {
+        if (std.mem.eql(u8, effort, "none") or std.mem.eql(u8, effort, "minimal")) continue;
+        if (count == active.len) break;
+        active[count] = index;
+        count += 1;
+    }
+    if (count == 0) return null;
+    return active[(count - 1) / 2];
+}
+
+pub fn keyGrantFailureLine(buffer: []u8, failure: []const u8, provider_label: []const u8, retry: []const u8) []const u8 {
+    const line = if (std.mem.startsWith(u8, failure, "KeyGrantDeclined"))
+        std.fmt.bufPrint(buffer, "{s} did not create a key: the request was declined. Nothing was stored.", .{provider_label})
+    else if (std.mem.startsWith(u8, failure, "KeyGrantCodeExpired"))
+        std.fmt.bufPrint(buffer, "That code expired (codes last 10 minutes). Run {s} again.", .{retry})
+    else if (std.mem.startsWith(u8, failure, "KeyGrantCodeRefused"))
+        std.fmt.bufPrint(buffer, "{s} refused the code. Copy it whole from the page that showed it, or start over with {s}.", .{ provider_label, retry })
+    else if (std.mem.startsWith(u8, failure, "KeyGrantExchangeFailed"))
+        std.fmt.bufPrint(buffer, "{s} answered without a key. Nothing was stored; run {s} again.", .{ provider_label, retry })
+    else
+        std.fmt.bufPrint(buffer, "Could not reach {s} ({s}). Nothing was stored.", .{ provider_label, failure });
+    return line catch "The sign-in failed. Nothing was stored.";
+}
+
+pub fn writeKeyDescription(w: *std.Io.Writer, meta: StoredKey) std.Io.Writer.Error!void {
+    if (!meta.described) return;
+    if (meta.label) |label| {
+        try w.print(" · key {s} on your account", .{label});
+    } else {
+        try w.writeAll(" · a new key on your account");
+    }
+    if (meta.limit_usd) |limit| {
+        try w.print(" · spending limit ${d:.2}", .{limit});
+    } else {
+        try w.writeAll(" · no spending limit");
+    }
+    if (meta.expires_at) |when| {
+        try w.print(" · expires {s}", .{when[0..@min(when.len, 10)]});
+    } else {
+        try w.writeAll(" · never expires");
+    }
+}
+
+pub fn writeAfterSignIn(w: *std.Io.Writer, provider_label: []const u8, origin: []const u8, meta: StoredKey, previous: ?[]const u8, current: ?[]const u8) std.Io.Writer.Error!void {
+    if (meta.free_tier orelse false) {
+        try w.print("Your {s} account has no credits yet: only free models (:free) answer until you add some at {s}/credits\n", .{ provider_label, origin });
+    }
+    const old = previous orelse return;
+    if (current) |now| if (std.mem.eql(u8, old, now)) return;
+    try w.print("The key from your previous sign-in may still work on {s}; delete it there if you no longer need it: {s}\n", .{ provider_label, old });
+}
+
+pub fn refusalText(failure: []const u8, device_code: bool) ?[]const u8 {
+    if (std.meta.stringToEnum(sdk.AuthImportErrorKind, failure)) |kind| switch (kind) {
+        .ProviderHasNoTokenEndpoint => return "that provider declares no OAuth token endpoint",
+        .ProviderAcceptsNoOAuthKind => return "that provider accepts no OAuth credential kind; a stored login would never be consulted",
+        else => {},
+    };
+    if (std.mem.eql(u8, failure, "FlowUnavailable")) return if (device_code)
+        "that provider declares no device authorization endpoint"
+    else
+        "that provider declares no OAuth authorization endpoint";
+    if (std.mem.eql(u8, failure, "ClientIdMissing")) return "that provider declares no OAuth client id; pass --client-id or set providers.<id>.oauth_client_id in <state root>/config.json";
+    if (std.mem.eql(u8, failure, "ClientIdFixed")) return "that provider signs in with its own client; drop --client-id";
+    return null;
+}
+
+pub fn nothingStoredText(key: bool, sign_in: bool) []const u8 {
+    if (sign_in and !key) return "No sign-in";
+    if (sign_in and key) return "No key or sign-in";
+    return "No key";
+}
+
+test "a model's middle level is the one the menu starts on" {
+    try std.testing.expectEqual(@as(?usize, 1), middleLevel(&.{ "none", "high" }));
+    try std.testing.expectEqual(@as(?usize, 2), middleLevel(&.{ "none", "low", "medium", "high" }));
+    try std.testing.expectEqual(@as(?usize, null), middleLevel(&.{"none"}));
+    try std.testing.expectEqualStrings("on", effortLabel("on_off", "high"));
+    try std.testing.expectEqualStrings("max", effortLabel("max", "xhigh"));
+}

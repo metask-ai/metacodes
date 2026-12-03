@@ -23,15 +23,16 @@ metacodes-core 是一个**无 UI、无 CLI** 的 LLM 编码-agent 引擎。它�
 
 ### 1.1 四条 load-bearing 设计不变式(前端开发者必须知道)
 
-1. **core↔UI 隔离**。`src/lib.zig` 的 import 闭包不得进入应用侧(`repl/`、`web/`、
-   `daemon/`、`app/`、`main.zig`、`app.zig`、`session_service.zig`、`session_intent.zig`)。
+1. **core↔UI 隔离**。`src/lib.zig` 的 import 闭包不得进入应用侧(`apps/cli/src/` 下的 `repl/`、`web/`、
+   `daemon/`、`app/`、`main.zig`、`session_service.zig`、`session_intent.zig`,以及 `packages/runner/`)。
    `zig build test:lib` 只证明库能单独编译:惰性分析不编译没人调用的 import,证明不了隔离。
    `zig build subsystem:boundary`(`scripts/subsystem_boundary_gate.zig`)在源码层沿每条
-   `@import`(含函数体与 test 块)检查这条规则;现存的几条边记在只减不增的 baseline 里,
-   `packages/coding/src/core/` 没有 baseline。前端再多,core 不被污染,core 不依赖任何前端。
+   `@import`(含函数体与 test 块)检查这条规则;#799 去掉下层包对 CLI 层的 import 以后,这条的
+   baseline 已经清空,`packages/kernel/src/` 和各包的 `src/core/` 连 baseline 都不许有。
+   前端再多,core 不被污染,core 不依赖任何前端。
    同一个 gate 也管反方向的一条(#445):`apps/cli/src/daemon/`、`apps/cli/src/web/` 下的文件不得直接
-   import `packages/coding/src/core/agent_loop.zig`(宿主经 `core/session_host.zig` 驱动内核),现存的两条
-   (`daemon/app_driver.zig`、`web/session.zig`)记在只减不增的 baseline 里。
+   import `packages/coding/src/core/agent_loop.zig`(宿主经 `core/session_host.zig` 驱动内核),#1080 起
+   两者都经 `HostedSession` 运行,这条的 baseline 已经清空。
 
 2. **窄腰协议(narrow waist)**。core↔UI 全部走 `UiBackend` 的 **emit/poll 两个函数指针** +
    一个**全可序列化**的 `CoreEvent`/`UiEvent` union。无指针、无闭包穿过协议 → 同一协议可进程内
@@ -61,16 +62,21 @@ provenance sidecar 各按自己的 artifact schema 校验（formal v4 manifest +
 | 包 | 目录和 named module | 里面是什么 | 可以 import 的包 |
 |----|---------------------|------------|------------------|
 | `base` | `packages/base/src/` · `metacodes-base` | `util/` · `platform/`(另是 named module `platform`) · `symbols/` · `highlight/` · `code/`(named module `code_runtime`) · `version*` · `release_contract` · `api/model_name` · `tools/test_tmp` | 无 |
+| `lsp` | `packages/lsp/src/` · `metacodes-lsp` | LSP 客户端:`lsp` · `client` · `transport` · `protocol` · `service` · `servers` · `workspace` · `symbols` · `capability` · `reporter` | base |
 | `ai` | `packages/ai/src/` · `metacodes-ai` | `api/` · `provider/` · `client` · `types` · `json` · `preview` · `core/` 里的 `auth` · `recorder` · `context_pressure` | base |
 | `kernel` | `packages/kernel/src/` · `metacodes-kernel` | `conversation` · `message` · `session_id` · `result_budget`,以及最小内核 `loop` · `types` · `executor`(循环与回合驱动、流式消息草稿、历史投影、钩子、工具接口、顺序/并行分批执行器;生产 `agent_loop` 与 `tool_exec` 共用) | base、ai |
-| `guard` | `packages/guard/src/` · `metacodes-guard` | `permission*` · `sandbox/` · `formal/` · `core/` 里的 `workspace_policy` · `tool_result_artifact` · `answer_queue` · `shell` · `shutdown` · `memory/memdir` · 工具观测与规则影响证据 · `protocol/` 里 `PermissionContext` 用到的三个文件 · `tools/common` · `tools/observation` | base、ai、kernel |
-| `coding` | `packages/coding/src/` · `metacodes-coding` | `core/` 其余文件(含 `agent_loop` · `tool_exec` · `protocol/` 其余文件) · `tools*` · `skills/` · `agents/` · `mcp/` · `kg/` · `lsp/` · `jev/` · `swarm/` · `telemetry/` · `plugin/` · `sandbox/filesystem` · `formal/task_audit` | base、ai、kernel、guard |
-| `session` | `packages/session/src/` · `metacodes-session` | `core/agent_session` · `core/session_host` | 以上各包 |
-| `teamwork` | `packages/teamwork/src/` · `metacodes-teamwork` | 团队角色、seat、manager、judge、SWE loop、teamwork MCP server | 以上各包 |
-| `facade` | `src/` | `lib.zig`(`metacodes-core` 的对外门面,汇总导出以上各包) · `internal.zig`(cli 访问下层的唯一入口,不对外) | 以上各包 |
-| `agentcore` | `packages/agentcore/` | C ABI v1 | 以上各包 |
-| `cli`(前端,不在 core 里) | `apps/cli/` | `repl/` · `web/` · `daemon/` · `app/` · `main` · `app` · `session_service` · `session_intent` | 以上各包 |
-| `testing` / `tests` | `tests/_harness/`、`tests/helpers/` / 其余 `tests/`、`apps/cli/tests/` | 测试工具 / 测试 | 产品包;`tests` 还可以用 `testing` |
+| `guard` | `packages/guard/src/` · `metacodes-guard` | `permission*` · `sandbox/` · `formal/` · `core/` 里的 `workspace_policy` · `tool_result_artifact` · `answer_queue` · `shell` · `shutdown` · `goal` · `run_recovery` · `prompt_sections` · `output_semantics` · `execution_effect` · `file_change` · `project_rule_spec` · `memory/memdir` · 工具观测与规则影响证据 · `core/protocol/` 里的 `ui_backend` 和 `PermissionContext` 用到的三个文件(`ui_event` · `ui_request` · `permission_choice`) · `skills/active` · `skills/runtime/policy_frame` · `mcp/naming` · `tools/common` · `tools/observation` | base、ai、kernel |
+| `jev` | `packages/jev/src/` · `metacodes-jev` | Jev System-One 记忆面顾问:`advisor` · `client` · `excerpt` · `question` · `runtime` | base、ai、guard |
+| `telemetry` | `packages/telemetry/src/` · `metacodes-telemetry` | OpenTelemetry 追踪:`telemetry` · `span` · `recorder` · `exporter` · `otlp` · `store` · `config` | base、ai、kernel、guard |
+| `coding` | `packages/coding/src/` · `metacodes-coding` | `core/` 其余文件(含 `agent_loop` · `tool_exec` · `protocol/` 其余文件) · `tools*` · `skills/` · `agents/` · `mcp/` · `kg/` · `swarm/` · `plugin/` · `sandbox/filesystem` · `formal/task_audit` | base、lsp、ai、kernel、guard、jev、telemetry |
+| `session` | `packages/session/src/` · `metacodes-session` | `core/agent_session` · `core/session_host` · `core/host_queue` · `core/hosted_session` | base、ai、kernel、guard、coding |
+| `teamwork` | `packages/teamwork/src/` · `metacodes-teamwork` | 团队角色、seat、manager、judge、SWE loop、teamwork MCP server | base、ai、kernel、guard、coding |
+| `facade` | `src/` | `lib.zig`(`metacodes-core` 的对外门面,汇总导出除 lsp 外的以上各包) · `internal.zig`(cli 和 runner 访问下层的唯一入口,不对外) | 以上各包 |
+| `agentcore` | `packages/agentcore/` | C ABI v1 | base、ai、kernel、guard、coding、session |
+| `runner` | `packages/runner/src/` · `metacodes-runner` | cli 和 headless 运行器共用的启动、headless 运行与内核自有子命令,主要是 `startup` · `app` · `app/` · `headless` · `stream_json_backend` · `kernel_commands`,入口 `runner_main`(可执行文件 `metacodes-runner`);哪些命令已从 cli 迁入、主要文件各做什么,见[运行器文档](HEADLESS_RUNNER.md#where-it-lives);和 cli 一样只经 `metacodes-internal` 访问下层 | 除 `agentcore` 外的以上各包 |
+| `cli`(前端,不在 core 里) | `apps/cli/` | `repl/` · `web/` · `daemon/` · `app/` · `main` · `session_service` · `session_intent`;经 `agentcore-sdk`、`agentcore-abi` 用 AgentCore 的 C ABI(见[拆仓库方案](REPO_SPLIT_DESIGN.md) §8.2) | 以上各包 |
+| `testing` / `tests` | `tests/_harness/`、`tests/helpers/` / 其余 `tests/` | 测试工具 / 测试 | 除 `cli` 外的产品包;`tests` 还可以用 `testing` |
+| `cli_tests` | `apps/cli/tests/` | 用到 cli 的测试和只给 CLI 用的 harness | 以上各包 |
 
 每个下层包是一个 named module,根文件是 `packages/<包>/src/root.zig`。跨包只能写 `@import("metacodes-<包>")`,并点名用到的文件
 (`@import("metacodes-base").util.log`):根文件按路径重新导出本包的文件(和目录同名的文件叫 `<名字>_root`),新文件在加入时同步
@@ -82,7 +88,7 @@ named module 按写下它的源文件算)和 `build.zig` 里每个 module 的 im
 包之间无环;不深层 import 别的包的文件;module 根目录不覆盖它不能依赖的包。向上依赖和包间环必须为零,出现即失败,不进入基线。
 深层 import、module 接线和根目录过宽的现状记在
 `layer_baseline.zon`,**只减不增**:新违规会失败,已经消失的条目也必须删掉;CI 还会和 PR 的合并基线比较
-(`-Dlayer-base=<ref>`),白名单变多、kernel 预算放宽或 `allowed_dependencies` 变宽都会失败。
+(`-Dlayer-base=<ref>`),白名单变多、kernel 预算放宽或 `allowed_dependencies` 变宽都会失败。`allowed_dependencies` 变宽的例外:单独提的分层 PR 带上 `layer-widening` 标签时,门禁只列出新放开的依赖、不判失败(见 [CI 设计](CI_DESIGN.md) §2)。
 调整分层(拆包、改归属)的 PR 单独提。拆包后暴露出来的 deep 边,只有基线代码里本来就有、而且按基线清单两端在同一个包里,才不算新增。
 一个包可以新依赖基线里没有的包,
 前提是新包依赖的包它原来都能访问,新包的每个文件在基线代码里都已存在于同一路径、在基线清单里有归属,而且它原来就能访问那个包。

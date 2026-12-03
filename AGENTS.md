@@ -88,9 +88,10 @@ These rules apply to the entire repository.
 - Packages depend downward only. `layers.zon` declares the packages from the
   lowest (`base`) to the highest (`cli`, then `testing`, `tests` and `cli_tests`) and
   assigns every `.zig` file under `packages/`, `src/`, `apps/` and `tests/` to
-  one of them by path. Each lower package (`base`, `ai`, `kernel`, `guard`,
-  `coding`, `session`, `teamwork`) is the directory `packages/<package>/` and
-  the named module `metacodes-<package>`, rooted at
+  one of them by path. Each lower package (`base`, `lsp`, `ai`, `kernel`,
+  `guard`, `jev`, `telemetry`, `coding`, `session`, `teamwork`) is the
+  directory `packages/<package>/` and the named module
+  `metacodes-<package>`, rooted at
   `packages/<package>/src/root.zig`. A file reaches another package only
   through that module and names the file it uses,
   `@import("metacodes-base").util.log`: the root re-exports its package's
@@ -137,9 +138,10 @@ These rules apply to the entire repository.
   them), the tool interface and the sequential and parallel executor, tested
   only with a fake provider and fake tools. `core/agent_loop`,
   `core/tool_exec` and `core/protocol/` are the loop with every peripheral
-  attached, pi's `AgentSession`, and belong to `coding`, except the three
-  protocol files `PermissionContext` is typed with (`ui_event`, `ui_request`,
-  `permission_choice`), which belong to `guard`. `agent_loop` and `tool_exec`
+  attached, pi's `AgentSession`, and belong to `coding`, except `ui_backend`
+  and the three protocol files `PermissionContext` is typed with (`ui_event`,
+  `ui_request`, `permission_choice`), which belong to `guard`. `agent_loop`
+  and `tool_exec`
   run on `kernel` for provider history projection (`appendHistoryMessage`),
   turn driving (`drive`), assistant message draft assembly (`AssistantDraft`),
   and tool batch dispatch/worker execution (`executor.dispatchBatches`,

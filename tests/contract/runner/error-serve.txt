@@ -1,0 +1,5 @@
+$ metacodes-runner --state-dir <ROOT>/state serve 0
+exit: 2
+--- stdout
+--- stderr
+error: serve belongs to `metacodes`; metacodes-runner runs one prompt

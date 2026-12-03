@@ -52,6 +52,7 @@ def harbor_command(
     metrics_proxy: Optional[str] = None,
     metrics_ca: Optional[str] = None,
     metask_route: bool = False,
+    executable: str = "metacodes",
 ) -> List[str]:
     argv = [
         harbor,
@@ -60,6 +61,7 @@ def harbor_command(
         "--agent", AGENT_IMPORT_PATH,
         "--model", f"{'metask' if metask_route else sp.SMOKE_PROVIDER}/{sp.SMOKE_MODEL}",
         "--ak", f"bundle={bundle}",
+        "--ak", f"executable={executable}",
         "--ak", f"config={config}",
         "--ae", f"{'METASK_API_KEY' if metask_route else sp.SMOKE_KEY_ENV}={sp.SMOKE_CREDENTIAL}",
         "--jobs-dir", str(jobs_dir),
@@ -131,6 +133,8 @@ def check_trial(trial_dir: Path) -> List[str]:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--bundle", type=Path, required=True, help="Linux release-layout prefix")
+    parser.add_argument("--executable", default="metacodes", choices=("metacodes", "metacodes-runner"),
+                        help="the bundle executable the trial runs")
     parser.add_argument("--harbor", default=shutil.which("harbor") or "harbor")
     parser.add_argument("--bind", default=DEFAULT_BIND, help="address the scripted endpoint listens on")
     parser.add_argument("--jobs-dir", type=Path, help="keep the job here (default: a temp dir)")
@@ -175,6 +179,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             metrics_proxy=relay.url if relay else None,
             metrics_ca=str(relay.ca_path) if relay else None,
             metask_route=args.metask_route,
+            executable=args.executable,
         )
         completed = subprocess.run(argv_run, cwd=REPO, env=env)
         problems = []

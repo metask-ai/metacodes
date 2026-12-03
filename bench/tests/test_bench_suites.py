@@ -54,10 +54,12 @@ judge_path = cwd / 'configs/models' / (slug + '-judge.yaml')
 judge = json.loads(judge_path.read_text()) if judge_path.exists() else None
 family, version = job['harness'].split('/')
 version_path = cwd / 'configs/harnesses' / family / 'versions' / (version + '.yaml')
+settings_file = json.loads(version_path.read_text())['harness'].get('settings_file') if version_path.is_file() and family != 'metacodes' else None
 spec = model['model']
 (jobs_dir.parent / 'observed.json').write_text(json.dumps({{
     'argv': args, 'cwd': str(cwd), 'job': job, 'model': model, 'judge': judge,
     'harness_version': version_path.read_text() if version_path.is_file() else None,
+    'claude_settings': json.loads((cwd / settings_file).read_text()) if settings_file else None,
     'host_credentials': sorted(name for name in ('CODEX_AUTH_JSON_PATH', 'ANTHROPIC_API_KEY') if name in os.environ),
     'base_url': os.environ.get(spec['backend_url_env']),
     'judge_base_url': os.environ.get(judge['model']['backend_url_env']) if judge else None,
@@ -521,7 +523,7 @@ class McpForwardingTest(unittest.TestCase):
             agent.__dict__.update(
                 logs_dir=Path("/tmp/trial-x/agent"), mcp_servers=[types.SimpleNamespace(
                     name="are", transport="streamable-http", url="http://are-sidecar:8000/mcp", headers={})],
-                config_source=None, _flags=["--model", "m"], _provider=None, _metrics_proxy=None, _teamwork=False,
+                config_source=None, _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes", _provider=None, _metrics_proxy=None, _teamwork=False,
                 _model_prices=None,
                 _account_gateway=None)
             environment = CapturingEnvironment()
@@ -535,7 +537,7 @@ class McpForwardingTest(unittest.TestCase):
         with stubbed_harbor() as agent_module:
             agent = agent_module.MetacodesAgent.__new__(agent_module.MetacodesAgent)
             agent.__dict__.update(
-                logs_dir=Path("/tmp/trial-x/agent"), mcp_servers=[], config_source=None, _flags=["--model", "m"],
+                logs_dir=Path("/tmp/trial-x/agent"), mcp_servers=[], config_source=None, _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes",
                 _provider=None, _metrics_proxy=None, _teamwork=False, _account_gateway=None,
                 _model_prices={"m": {"input": 0.15, "output": 0.6}})
             environment = CapturingEnvironment()
@@ -548,7 +550,7 @@ class McpForwardingTest(unittest.TestCase):
             agent = agent_module.MetacodesAgent.__new__(agent_module.MetacodesAgent)
             agent.__dict__.update(
                 logs_dir=Path(tmp) / "trial-x" / "agent", mcp_servers=[], config_source=None,
-                _flags=["--model", "m"], _provider=None, _metrics_proxy=None, _teamwork=True, _account_gateway=None,
+                _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes", _provider=None, _metrics_proxy=None, _teamwork=True, _account_gateway=None,
                 _model_prices=None)
 
             async def killed(environment, command):
@@ -856,8 +858,9 @@ class SuiteLaunchTest(unittest.TestCase):
                    "attempts": 1, "concurrency": 1}
         gateway = f"http://127.0.0.1:{upstream.server_port}"
         expected = {
-            "claude-code": ({"params": {"CLAUDE_CODE_VERSION": "2.1.333"}, "settings_file": wb.CLAUDE_CODE_SETTINGS,
-                             "env": {**wb.CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": "max"}},
+            "claude-code": ({"params": {"CLAUDE_CODE_VERSION": "2.1.333", "CLAUDE_CODE_MAX_TURNS": 256},
+                             "settings_file": "configs/harnesses/claude-code/presets/settings/{slug}.json",
+                             "env": {**cmd.CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": "max"}},
                             ["anthropic"], gateway + "/v1/messages"),
             "codex": ({"params": {"CODEX_VERSION": "2.1.333", "reasoning_effort": "max"}},
                       ["openai"], gateway + "/v1"),
@@ -881,8 +884,13 @@ class SuiteLaunchTest(unittest.TestCase):
                 job = observed["job"]
                 self.assertEqual((job["harness"], job["model"]), (name + "/" + slug, slug))
                 self.assertNotIn("harness_params_override", job)
+                version_file = json.loads(json.dumps(version_file).replace("{slug}", slug))
                 self.assertEqual(json.loads(observed["harness_version"]),
                                  {"harness": {**version_file, "mount": {"image_prefix": "wbh/"}}})
+                if name == "claude-code":
+                    self.assertEqual(observed["claude_settings"]["permissions"]["deny"], ["WebSearch", "AskUserQuestion"])
+                    self.assertEqual((job["context_window"], job["context_compact_pct"]), (200000, 92))
+                    self.assertFalse((repo / version_file["settings_file"]).exists())
                 self.assertEqual((observed["model"]["model"]["protocols"], observed["base_url"]), (protocols, base_url))
                 self.assertTrue(observed["key_matches"])
                 self.assertEqual(observed["host_credentials"], [])
@@ -922,14 +930,57 @@ class SuiteLaunchTest(unittest.TestCase):
                                            ("pi", "none", "PI_THINKING", "off"),
                                            ("codex", "low", "reasoning_effort", "low")):
             with self.subTest(harness=name, effort=effort):
-                document = wb.harness_version_file({"harness": {"name": name, "version": "1.0.0"},
+                document = wb.harness_version_file({"harness": {"name": name, "version": "1.0.0"}, "name": "run",
                                                     "model": "metask/m", "reasoning_effort": effort})
                 section = document["harness"]["env" if name == "claude-code" else "params"]
                 self.assertEqual(section[field], value)
         for name in ("codex", "pi"):
-            document = wb.harness_version_file({"harness": {"name": name, "version": "1.0.0"}, "model": "metask/m"})
+            document = wb.harness_version_file({"harness": {"name": name, "version": "1.0.0"}, "name": "run",
+                                                "model": "metask/m"})
             self.assertNotIn("reasoning_effort", document["harness"]["params"])
             self.assertNotIn("PI_THINKING", document["harness"]["params"])
+
+    def test_a_profiles_agent_settings_replace_the_account_effort_in_workbuddys_configs(self):
+        claude = cmd.checked_harness({"name": "claude-code", "version": "2.1.333", "settings": {
+            "max_turns": 64, "reasoning_effort": "high", "disallowed_tools": "WebSearch",
+            "auto_compact_window": 150000, "auto_compact_pct": 80}}, with_defaults=True)
+        spec = {"harness": claude, "name": "run", "model": "metask/m", "reasoning_effort": "low", "concurrency": 1,
+                "attempts": 1, "jobs_dir": "/jobs", "tasks": ["t"], "workbuddy": {"subset": "code"}}
+        document = wb.harness_version_file(spec)["harness"]
+        self.assertEqual(document["params"]["CLAUDE_CODE_MAX_TURNS"], 64)
+        self.assertEqual(document["env"]["CLAUDE_CODE_EFFORT_LEVEL"], "high")
+        self.assertEqual(cmd.claude_code_settings_document(claude["settings"])["permissions"]["deny"], ["WebSearch"])
+        model, job = wb.job_documents(spec)
+        self.assertEqual((job["context_window"], job["context_compact_pct"], model["model"]["context_window"]),
+                         (150000, 80, 150000))
+        codex = cmd.checked_harness({"name": "codex", "version": "1.0.0", "settings": {
+            "reasoning_summary": "concise", "web_search": "disabled"}}, with_defaults=True)
+        params = wb.harness_version_file({**spec, "harness": codex})["harness"]["params"]
+        self.assertEqual(params, {"CODEX_VERSION": "1.0.0", "reasoning_effort": "low", "reasoning_summary": "concise",
+                                  "web_search": "disabled"})
+        pi = cmd.checked_harness({"name": "pi", "version": "1.0.0", "settings": {"max_turns": 10}})
+        self.assertEqual(wb.unsupported_settings(pi), ["max_turns"])
+
+    def test_a_profile_without_its_own_effort_takes_the_accounts_on_both_paths(self):
+        from bench.harbor.bench.worker import command
+        for name, account, field, value in (("codex", "max", "reasoning_effort", "max"),
+                                            ("pi", "none", "PI_THINKING", "off"),
+                                            ("pi", "high", "PI_THINKING", "high")):
+            harness = cmd.checked_harness({"name": name, "version": "1.0.0"}, with_defaults=True)
+            self.assertEqual(harness["settings"], {})
+            spec = {"harness": harness, "name": "run", "model": "metask/m", "reasoning_effort": account}
+            with self.subTest(harness=name, account=account):
+                params = wb.harness_version_file(spec)["harness"]["params"]
+                self.assertEqual(params[field], value)
+                argv = command({**spec, "harbor": "harbor", "dataset": "d", "key_env": "K", "attempts": 1,
+                                "concurrency": 1, "jobs_dir": "/j", "tasks": ["t"]})
+                self.assertEqual([a for a in argv if a.startswith("reasoning_effort=")], ["reasoning_effort=" + account])
+            own = {**spec, "harness": {**harness, "settings": {"reasoning_effort": "low"}}}
+            with self.subTest(harness=name, own="low"):
+                self.assertEqual(wb.harness_version_file(own)["harness"]["params"][field], "low")
+                argv = command({**own, "harbor": "harbor", "dataset": "d", "key_env": "K", "attempts": 1,
+                                "concurrency": 1, "jobs_dir": "/j", "tasks": ["t"]})
+                self.assertEqual([a for a in argv if a.startswith("reasoning_effort=")], ["reasoning_effort=low"])
 
     def test_a_judged_workbuddy_subset_runs_its_judge_on_the_account_route(self):
         state, upstream, _ = session_fixture(self.root)

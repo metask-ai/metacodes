@@ -644,6 +644,7 @@ pub const App = struct {
     /// Ctrl+B 转后台请求信号(地址稳定:watcher 线程 store、agent_loop turn 边界 load)。
     /// 与 abort 分开:abort=用户中断(对话留前台),background=主对话转后台续跑。
     background_request: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    hosted: @import("metacodes-internal").core.hosted_session.HostedSession = .{},
     skills: SkillSet,
     /// Canonical Skill Runtime; `skills` above is only its legacy-shaped
     /// presentation/preload projection.
@@ -1794,8 +1795,10 @@ pub const App = struct {
     /// for that provider which is read before the stored key (the shell's,
     /// else this install's `.env`), written into `buffer`; null when none is
     /// set. Names only, never a value.
-    pub fn storedKeyShadowNotice(app: *const App, profile: *const @import("metacodes-internal").provider.profile.ProviderProfile, buffer: []u8) ?[]const u8 {
+    pub fn storedKeyShadowNotice(app: *const App, provider_id: []const u8, buffer: []u8) ?[]const u8 {
         const provider_login = @import("metacodes-internal").api.provider_login;
+        const host = app.provider_host orelse return null;
+        const profile = host.registry.find(provider_id) orelse return null;
         const shadow = provider_login.keyShadowedBy(profile, provider_credential_mod.EnvLookup.process(), app.config.credential_env_fallback) orelse return null;
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const root = app.stateRoot();
@@ -2160,6 +2163,11 @@ pub const App = struct {
         };
     }
 
+    pub fn adoptMetaskSignIn(app: *App, sign_in: MetaskSession, default_forgotten: bool) !void {
+        try app.bindMetaskSession(sign_in);
+        if (default_forgotten) app.adoptForgottenDefault();
+    }
+
     fn keepMetaskSessionList(app: *App, gateway: []const u8, models_json: []const u8) void {
         app.metask_session_list.begin(app.allocator, gateway) catch |err| {
             @import("metacodes-internal").util.log.warn("catalog", "Metask model list refresh not set up: {s}", .{@errorName(err)});
@@ -2370,6 +2378,27 @@ pub const App = struct {
             host.kernel.adoptConfigRevision(revision);
             host.kernel.forgetGlobalSelection();
         }
+        const after = try app.adoptMetaskSignOut(false);
+        return .{
+            .removed = removed,
+            .revoke = revoke,
+            .key_removed = key_removed,
+            .default_cleared = cleared_revision != null,
+            .session = after.session,
+            .key_in_shell = after.key_in_shell,
+            .key_in_local_config = after.key_in_local_config,
+        };
+    }
+
+    pub const MetaskSignedOut = struct {
+        session: SignOut.SessionAfter,
+        key_in_shell: bool,
+        key_in_local_config: bool,
+    };
+
+    pub fn adoptMetaskSignOut(app: *App, default_cleared: bool) !MetaskSignedOut {
+        const host = try app.providerHost();
+        if (default_cleared) app.adoptForgottenDefault();
         const on_metask = switch (app.route_state) {
             .bound => |origin| origin == .metask,
             .unbound => false,
@@ -2400,14 +2429,20 @@ pub const App = struct {
             if (session == .unbound or session == .missing_key) app.unbindRoute(.signed_out);
         }
         return .{
-            .removed = removed,
-            .revoke = revoke,
-            .key_removed = key_removed,
-            .default_cleared = cleared_revision != null,
             .session = session,
             .key_in_shell = provider_credential_mod.EnvLookup.process().get("METASK_API_KEY") != null,
             .key_in_local_config = app.localConfigHasMetaskKey(),
         };
+    }
+
+    fn adoptForgottenDefault(app: *App) void {
+        const host = app.provider_host orelse return;
+        var store = provider_config_store.Store.initHome(app.allocator, app.stateRoot()) catch return;
+        defer store.deinit();
+        var document = store.load() catch return;
+        defer document.deinit();
+        host.kernel.adoptConfigRevision(document.config_revision);
+        host.kernel.forgetGlobalSelection();
     }
 
     /// Whether `<state root>/.env` sets `METASK_API_KEY` now (read again:
@@ -2488,13 +2523,29 @@ pub const App = struct {
         // profile says (#499's provider half). The process-scoped session
         // holding it is dropped: a turn boundary must not refresh it back.
         result.sign_in = try oauth_revoke_mod.forgetStoredLogin(app.allocator, app.stateRoot(), profile, oauth_revoke_mod.DEFAULT_WAIT_MS);
+        const after = try app.adoptProviderSignOut(provider_id, removed, result.sign_in.removed);
+        result.unbound = after.unbound;
+        result.local_variable = after.local_variable;
+        result.shell_variable = after.shell_variable;
+        return result;
+    }
+
+    pub const ProviderSignedOut = struct {
+        unbound: bool = false,
+        local_variable: ?[]const u8 = null,
+        shell_variable: ?[]const u8 = null,
+    };
+
+    pub fn adoptProviderSignOut(app: *App, provider_id: provider_ids_mod.Slug, key_removed: bool, sign_in_removed: bool) !ProviderSignedOut {
+        const host = try app.providerHost();
+        var result: ProviderSignedOut = .{};
         if (app.oauth_session_provider) |id| if (id.eql(provider_id) and !provider_id.eqlText("metask")) {
             app.dropOAuthSession();
         };
         // The session ran on what was just removed: the saved key, or the
         // sign-in.
         const ran_on_removed = switch (app.route_state) {
-            .bound => |origin| (origin == .saved_key and removed) or (origin == .sign_in and result.sign_in.removed),
+            .bound => |origin| (origin == .saved_key and key_removed) or (origin == .sign_in and sign_in_removed),
             .unbound => false,
         };
         if (ran_on_removed) {
@@ -2504,6 +2555,7 @@ pub const App = struct {
                 result.unbound = true;
             };
         }
+        const profile = host.registry.findById(provider_id) orelse return result;
         const env = provider_credential_mod.EnvLookup.process();
         for (profile.env_aliases) |alias| {
             if (env.get(alias.name) != null) {
@@ -5068,6 +5120,19 @@ pub const App = struct {
         try app.reapplyProviderConfiguration(&store, result.config_revision);
     }
 
+    pub fn removeProviderSettings(app: *App, id: provider_ids_mod.Slug) !void {
+        var store = try provider_config_store.Store.initHome(app.allocator, app.stateRoot());
+        defer store.deinit();
+        const result = try provider_config_store.removeProvider(&store, id, null);
+        try app.reapplyProviderConfiguration(&store, result.config_revision);
+    }
+
+    pub fn reapplyProviderConfigurationAt(app: *App, revision: u64) !void {
+        var store = try provider_config_store.Store.initHome(app.allocator, app.stateRoot());
+        defer store.deinit();
+        try app.reapplyProviderConfiguration(&store, @enumFromInt(revision));
+    }
+
     /// True when the session's committed route belongs to `id`.
     ///
     /// Disabling or removing a provider does not tear a session off the route
@@ -5319,7 +5384,7 @@ pub const App = struct {
             std.mem.span(value)
         else
             null;
-        const domain = app.computeKgDomain(anchor, anchor_hash, domain_override) catch |err| {
+        const domain = @import("metacodes-internal").kg.project.domain(app.allocator, anchor, domain_override) catch |err| {
             @import("metacodes-internal").util.log.warn("kg", "project domain override rejected: {s}", .{@errorName(err)});
             return;
         };
@@ -5459,24 +5524,6 @@ pub const App = struct {
         const fz = allocator.dupeZ(u8, full) catch return;
         defer allocator.free(fz);
         _ = pfs.mkdir(fz, 0o700);
-    }
-
-    /// domain id:默认由锚点(git 根/cwd)basename + hash 前 8 生成。隔离 worktree
-    /// 可由可信 host 显式绑定同一 logical project；值只允许短 ASCII identifier，
-    /// 防止换行/路径等外部输入进入 TinyKG project name。
-    fn computeKgDomain(app: *App, anchor: []const u8, anchor_hash: [16]u8, override: ?[]const u8) ![]u8 {
-        if (override) |value| {
-            if (value.len == 0 or value.len > 128) return error.InvalidKgDomainOverride;
-            for (value) |character| {
-                if (!(std.ascii.isAlphanumeric(character) or character == '-' or character == '_' or character == '.')) {
-                    return error.InvalidKgDomainOverride;
-                }
-            }
-            return app.allocator.dupe(u8, value);
-        }
-        const base = std.fs.path.basename(anchor);
-        const safe_base = if (base.len == 0) "root" else base;
-        return std.fmt.allocPrint(app.allocator, "{s}-{s}", .{ safe_base, anchor_hash[0..8] });
     }
 
     /// Shift+Tab 的纯状态机:当前 mode → 下一个 mode。
@@ -7713,29 +7760,6 @@ test "U2 S1: toggleVim 翻转 config.vim_mode 返回新值" {
     try std.testing.expect(app.config.vim_mode);
     try std.testing.expect(!app.toggleVim()); // → false
     try std.testing.expect(!app.config.vim_mode);
-}
-
-test "KG domain override binds isolated worktrees and rejects unsafe identifiers" {
-    var app: App = undefined;
-    app.allocator = std.testing.allocator;
-    const anchor_hash: [16]u8 = "0123456789abcdef".*;
-
-    const fallback = try app.computeKgDomain("/tmp/repo", anchor_hash, null);
-    defer app.allocator.free(fallback);
-    try std.testing.expectEqualStrings("repo-01234567", fallback);
-
-    const shared = try app.computeKgDomain("/tmp/worktree-a", anchor_hash, "project-deadbeef");
-    defer app.allocator.free(shared);
-    try std.testing.expectEqualStrings("project-deadbeef", shared);
-
-    try std.testing.expectError(
-        error.InvalidKgDomainOverride,
-        app.computeKgDomain("/tmp/worktree-b", anchor_hash, "project\nother"),
-    );
-    try std.testing.expectError(
-        error.InvalidKgDomainOverride,
-        app.computeKgDomain("/tmp/worktree-b", anchor_hash, ""),
-    );
 }
 
 test "U2 S1: compactWindow 结构化返回 {dropped,before,after}(loop/web 共用)" {

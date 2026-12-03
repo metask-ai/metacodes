@@ -34,7 +34,7 @@ meaning its decision job failed, runs the step.
 | `BENCH_TESTS` | `Change scope` job | `true` for any change to `bench/**`, in any scope, and for full runs: runs the 16 Bench/Harbor Python unit suites (`bench/tests/run.py`) in parallel on all three platforms' `product` legs (and, for a Bench-only change, `scripts/lint.py` on Linux `checks`), without Zig or Lean. Like the other flags, an empty value runs the step. |
 | `BENCH_SMOKE` | `Change scope` job | `true` for changes that touch the Bench Python runtime, the package definition, manifests, `bench/bench_cli_smoke.py`, or delete Bench files, in any scope, and for full runs: the POSIX `product` legs run `python3 bench/bench_cli_smoke.py`, which pip-installs the package into a temporary directory and drives it against the metacodes release bundle pinned in `bench/tests/fixtures/metacodes-release.json`, without Zig. Pure Bench viewer static/test/doc edits leave it `false`. |
 | `TTY` | `Change scope` job | `false` for documentation, Bench-only, evaluation-harness, non-TTY script-test, or `packages` changes whose affected set excludes `cli` or touches only non-TUI CLI entrypoints (`apps/cli/src/web/`, `apps/cli/src/daemon/`): the TTY shards run nothing and end their names with `(skipped: <scope> scope)`, or `(skipped: release fast path)` on the fast path, so the PR's check list shows that they skipped. |
-| `SDK` | `Change scope` job | `false` when the change cannot affect `agentcore` (documentation, Bench-only, evaluation harness, CLI-only or teamwork-only changes, or TTY-only test changes): the `SDK bindings` jobs report success without running. They are not required, but they report under their own names so they can become required without holding unrelated PRs. Those jobs also rehearse a formal AgentCore release on the real build ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2a). |
+| `SDK` | `Change scope` job | `false` when the change cannot affect `agentcore` (documentation, Bench-only, evaluation harness, CLI-only changes, or TTY-only test changes): the `SDK bindings` jobs report success without running. They are not required, but they report under their own names so they can become required without holding unrelated PRs. Those jobs also rehearse a formal AgentCore release on the real build ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2a). |
 | `INTEGRATION` / `RELEASE` | `Change scope` job | `false` when a `packages` change does not affect `cli`: the CLI integration suite and CLI release-layout/archive steps skip while `test:agentcore`, `test:contract` and `SDK bindings` run. |
 | `DOC_REFERENCES` | `Change scope` job | Runs protocol path/pin validation on the Linux checks leg when a protocol-listed path changes, or the protocol's documentation path list changes. |
 | `RELEASE_DOCS` | `Change scope` job | Runs documents-only release staging, byte/inventory verification and notices checks on the Linux checks leg when a source in `release/documents.json` changes. Only this leg installs Zig for a narrow release-document change; it builds no application or Lean kernel. |
@@ -123,12 +123,13 @@ Since migration step 1.3c `cli` was the first package narrowed: it has no
 entries, nothing depends on it, and `test:cli` runs its tests (the inline
 tests of `apps/cli/src`, the picker root, the component suite in
 `apps/cli/tests/` and the termios spike). A change confined to `apps/cli/`
-runs `test:cli` in place of `test:units`. Its tests live in the `tests`
+runs `test:cli` in place of `test:units`. Its tests live in the `cli_tests`
 package (`apps/cli/tests/` is listed there, so they may use the harness),
 but a test inside a product package's directory counts as a change to that
-package. With `layer_baseline.zon` empty and `test:base`, `test:ai`,
-`test:kernel`, `test:guard`, `test:coding`, `test:session`, `test:teamwork`,
-`test:facade`, `test:agentcore`, `test:runner` and `test:cli` declared in `build.zig`, every
+package. With `layer_baseline.zon` empty and `test:base`, `test:lsp`,
+`test:ai`, `test:kernel`, `test:guard`, `test:jev`, `test:telemetry`,
+`test:coding`, `test:session`, `test:teamwork`, `test:facade`,
+`test:agentcore`, `test:runner` and `test:cli` declared in `build.zig`, every
 product package above `base` narrows to its affected closure under the
 `packages` scope; a change touching `base` affects every product package and
 stays in `full` scope so the native platform spawn suite (`METACODES_PROC_TEST`)
