@@ -4948,21 +4948,58 @@ fn flattenConversation(app: *app_mod.App, allocator: std.mem.Allocator) ![]u8 {
     return try out.toOwnedSlice(allocator);
 }
 
-/// 用临时 subagent 跑一个不进主历史的查询(/btw /recap 共用)。
+const EPHEMERAL_SYSTEM = "You answer one request about a conversation that the user quotes. " ++
+    "No tools are available in this request: answer from the quoted conversation alone, in plain text.";
+
 fn runEphemeral(app: *app_mod.App, allocator: std.mem.Allocator, prompt: []const u8) ![]u8 {
-    const subagent = @import("metacodes-internal").core.subagent;
-    const result = try subagent.spawnAgent(
-        allocator,
-        app.provider(),
-        app.anthropicClientOrNull(),
-        app.tool_defs,
-        &app.permission_ctx,
-        &app.abort,
-        prompt,
-        .{ .max_turns = 1, .agent_depth = 1, .session = app.session_id, .preview = app.config.preview.features() }, // 单轮,无工具(纯回答)
-    );
-    defer result.deinit();
-    return try allocator.dupe(u8, result.final_text);
+    if (app.abort.isAborted()) return error.Aborted;
+    const messages = [_]types_mod.ApiMessage{.{
+        .role = .user,
+        .content = &[_]types_mod.ApiContent{.{ .text = prompt }},
+    }};
+    const stream = app.provider().sendStream(&messages, EPHEMERAL_SYSTEM, null, &app.abort, null, null, "") catch |err| {
+        if (app.abort.isAborted()) return error.Aborted;
+        return err;
+    };
+    defer stream.deinit();
+    const stream_owner = app.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(allocator);
+    while (true) {
+        if (app.abort.isAborted()) return error.Aborted;
+        const event = stream.next() catch |err| {
+            if (app.abort.isAborted()) return error.Aborted;
+            return err;
+        } orelse break;
+        switch (event) {
+            .text => |bytes| {
+                defer stream_owner.free(bytes);
+                try text.appendSlice(allocator, bytes);
+            },
+            .thinking, .reasoning_item, .web_search_query => |bytes| stream_owner.free(bytes),
+            .tool_use_start => |tool| {
+                stream_owner.free(tool.id);
+                stream_owner.free(tool.name);
+                stream_owner.free(tool.input_json);
+            },
+            .web_search_result => |result| {
+                stream_owner.free(result.ui_text);
+                stream_owner.free(result.content_json);
+            },
+            .usage, .done => {},
+        }
+    }
+    if (app.abort.isAborted()) return error.Aborted;
+    return try text.toOwnedSlice(allocator);
+}
+
+fn reportEphemeralFailure(app: *app_mod.App, command: []const u8, err: anyerror) void {
+    if (err == error.Aborted) {
+        app.abort.reset();
+        printInterrupted();
+        return;
+    }
+    cmd_output.print("\x1b[31m{s} failed: {s}\x1b[0m\n", .{ command, @errorName(err) });
 }
 
 /// /btw <question>:侧问。看当前对话上下文,但不进主历史。
@@ -4977,7 +5014,7 @@ fn handleBtw(app: *app_mod.App, allocator: std.mem.Allocator, question: []const 
     defer allocator.free(prompt);
 
     const answer = runEphemeral(app, allocator, prompt) catch |err| {
-        cmd_output.print("\x1b[31m/btw failed: {s}\x1b[0m\n", .{@errorName(err)});
+        reportEphemeralFailure(app, "/btw", err);
         return;
     };
     defer allocator.free(answer);
@@ -4996,7 +5033,7 @@ fn handleRecap(app: *app_mod.App, allocator: std.mem.Allocator) !void {
     defer allocator.free(prompt);
 
     const recap = runEphemeral(app, allocator, prompt) catch |err| {
-        cmd_output.print("\x1b[31m/recap failed: {s}\x1b[0m\n", .{@errorName(err)});
+        reportEphemeralFailure(app, "/recap", err);
         return;
     };
     defer allocator.free(recap);

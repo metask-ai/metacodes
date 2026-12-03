@@ -89,6 +89,12 @@ status, compatibility boundaries, and entry points are defined by
   `util.path`, `util.spawn`); the old names still point there.
 ### Fixed
 
+- **`/btw` and `/recap` no longer offer the model any tool (#1073).** Each
+  sends one request without tools, whose system prompt says none are
+  available, instead of starting a one-turn agent with the session's tools and
+  permissions. Before, a side question could run `Bash`: silently under
+  bypassPermissions, behind a plain-text `Allow? [y/N]` prompt otherwise, and
+  the answer then stayed empty.
 - **A Host that cancels a permission request no longer poisons the AgentCore
   Session (#1024).** `UI_CANCELLED` on a permission request now denies only
   that tool call: the model receives the recoverable "did not run, cancelled

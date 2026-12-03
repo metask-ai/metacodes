@@ -1,0 +1,207 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const harness = @import("harness");
+const cc = @import("cc");
+const core = @import("test_core");
+const pfs = @import("platform").fs;
+const ppaths = @import("platform").paths;
+
+const testing = std.testing;
+
+const REPLY_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const EnvGuard = struct {
+    name: [*:0]const u8,
+    previous: ?[:0]u8,
+
+    fn set(name: [*:0]const u8, value: ?[*:0]const u8) !EnvGuard {
+        const previous = if (std.c.getenv(name)) |raw| try testing.allocator.dupeZ(u8, std.mem.span(raw)) else null;
+        if (value) |v| ppaths.setEnv(name, v) else ppaths.unsetEnv(name);
+        return .{ .name = name, .previous = previous };
+    }
+
+    fn restore(self: *EnvGuard) void {
+        if (self.previous) |previous| {
+            ppaths.setEnv(self.name, previous.ptr);
+            testing.allocator.free(previous);
+        } else ppaths.unsetEnv(self.name);
+    }
+};
+
+fn toolCall(a: std.mem.Allocator, name: []const u8, input: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tool\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n");
+    try w.print("data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"{s}\",\"input\":{{}}}}}}\n\n", .{name});
+    try w.print("data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{f}}}}}\n\n", .{std.json.fmt(input, .{})});
+    try w.writeAll("data: {\"type\":\"content_block_stop\",\"index\":0}\n\n");
+    try w.writeAll("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n");
+    try w.writeAll("data: {\"type\":\"message_stop\"}\n\n");
+    return out.toOwnedSlice();
+}
+
+fn chdirTo(path: []const u8) !void {
+    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const z = try std.fmt.bufPrintZ(&buf, "{s}", .{path});
+    if (pfs.chdir(z.ptr) != 0) return error.ChdirFailed;
+}
+
+const File = struct { path: []const u8, data: []const u8 };
+
+const Options = struct {
+    permission: [:0]const u8 = "bypassPermissions",
+    test_hooks: bool = false,
+    files: []const File = &.{},
+};
+
+const Repl = struct {
+    tmp: testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    root: []const u8,
+    repo: []const u8,
+    guards: [7]EnvGuard,
+    previous_cwd: []u8,
+    server: *harness.MockServer,
+    io_rt: std.Io.Threaded,
+    app: *cc.app_module.App,
+
+    fn init(self: *Repl, options: Options, responses: []const []const u8) !void {
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.arena = std.heap.ArenaAllocator.init(testing.allocator);
+        errdefer self.arena.deinit();
+        const a = self.arena.allocator();
+        var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        self.root = try a.dupe(u8, root_buffer[0..try self.tmp.dir.realPath(testing.io, &root_buffer)]);
+        const home = try std.fs.path.joinZ(a, &.{ self.root, "home" });
+        self.repo = try std.fs.path.join(a, &.{ self.root, "repo" });
+        try self.tmp.dir.createDirPath(testing.io, "home");
+        try self.tmp.dir.createDirPath(testing.io, "repo/.git");
+        for (options.files) |file| {
+            if (std.fs.path.dirname(file.path)) |dir| try self.tmp.dir.createDirPath(testing.io, dir);
+            try self.tmp.dir.writeFile(testing.io, .{ .sub_path = file.path, .data = file.data });
+        }
+
+        self.guards = .{
+            try EnvGuard.set("HOME", home.ptr),
+            try EnvGuard.set("CODEX_HOME", (try std.fs.path.joinZ(a, &.{ home, ".codex" })).ptr),
+            try EnvGuard.set("METACODES_NO_PROBE", "1"),
+            try EnvGuard.set("METACODES_KG_AUTOSTART", "0"),
+            try EnvGuard.set("METACODES_TEST_HOOKS", if (options.test_hooks) "1" else null),
+            try EnvGuard.set("VISUAL", null),
+            try EnvGuard.set("EDITOR", null),
+        };
+        errdefer self.restoreEnv();
+
+        self.server = try harness.MockServer.startCassette(responses, 0);
+        errdefer self.server.stop();
+        const url = try a.dupeZ(u8, try self.server.urlOwned(a));
+        const argv = [_][*:0]const u8{ "metacodes", "--base-url", url.ptr, "--model", "test-model", "--permission", options.permission.ptr };
+        const config = cc.parseArgsForTest(&argv, a);
+        try testing.expect(config.parse_error == null);
+
+        self.previous_cwd = try core.util_fs.getCwd(a);
+        try chdirTo(self.repo);
+        errdefer chdirTo(self.previous_cwd) catch {};
+
+        self.io_rt = @import("platform").signal.threadedIo(a, .{});
+        errdefer self.io_rt.deinit();
+        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+    }
+
+    fn restoreEnv(self: *Repl) void {
+        var i = self.guards.len;
+        while (i > 0) {
+            i -= 1;
+            self.guards[i].restore();
+        }
+    }
+
+    fn deinit(self: *Repl) void {
+        self.app.deinit();
+        self.io_rt.deinit();
+        chdirTo(self.previous_cwd) catch {};
+        self.server.stop();
+        self.restoreEnv();
+        self.arena.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn path(self: *Repl, sub_path: []const u8) ![:0]u8 {
+        return std.fs.path.joinZ(self.arena.allocator(), &.{ self.root, sub_path });
+    }
+
+    fn feed(self: *Repl, text: []const u8) !void {
+        const a = self.arena.allocator();
+        const input_path = try self.path("repl-input");
+        {
+            const fd = pfs.open(input_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+            if (fd < 0) return error.InputFile;
+            defer _ = pfs.close(fd);
+            if (pfs.write(fd, text) != @as(isize, @intCast(text.len))) return error.InputFile;
+        }
+        const fd = pfs.open(input_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+        if (fd < 0) return error.InputFile;
+        defer _ = pfs.close(fd);
+        try cc.repl_loop.run(self.app, a, .{ .input_fd = fd });
+    }
+
+    fn request(self: *Repl, index: usize) ![]const u8 {
+        const captured = self.server.requestAt(index) orelse return error.NoRequestCaptured;
+        return captured.body();
+    }
+};
+
+fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, haystack, needle) == null) {
+        std.debug.print("expected to find\n  {s}\nin\n  {s}\n", .{ needle, haystack });
+        return error.TestExpectedSubstring;
+    }
+}
+
+fn expectAbsent(haystack: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, haystack, needle) != null) {
+        std.debug.print("expected NOT to find\n  {s}\nin\n  {s}\n", .{ needle, haystack });
+        return error.TestUnexpectedSubstring;
+    }
+}
+
+test "L2 /btw and /recap send one request without tools: a Bash call in the answer runs nothing and the conversation keeps its two messages (#1073)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var scratch = testing.tmpDir(.{});
+    defer scratch.cleanup();
+    var scratch_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const scratch_root = scratch_buffer[0..try scratch.dir.realPath(testing.io, &scratch_buffer)];
+    const marker = try std.fs.path.joinZ(a, &.{ scratch_root, "BTW_MARKER" });
+    defer a.free(marker);
+    const command = try std.fmt.allocPrint(a, "touch '{s}'", .{marker});
+    defer a.free(command);
+    const input = try std.fmt.allocPrint(a, "{{\"command\":{f},\"description\":\"side effect\"}}", .{std.json.fmt(command, .{})});
+    defer a.free(input);
+    const bash = try toolCall(a, "Bash", input);
+    defer a.free(bash);
+
+    var fx: Repl = undefined;
+    try fx.init(.{}, &.{ REPLY_SSE, bash, bash });
+    defer fx.deinit();
+    try fx.feed("hello\n/btw please run a command\n/recap\n");
+
+    try testing.expectEqual(@as(usize, 3), fx.server.requestCount());
+    try expectContains(try fx.request(0), "\"tools\":[");
+    for ([_]usize{ 1, 2 }) |index| {
+        const body = try fx.request(index);
+        try expectAbsent(body, "\"tools\":");
+        try expectAbsent(body, "\"tool_choice\":");
+        try expectContains(body, "No tools are available in this request");
+    }
+    try testing.expect(!pfs.exists(marker.ptr));
+    try testing.expectEqual(@as(usize, 2), fx.app.conversation.len());
+}
