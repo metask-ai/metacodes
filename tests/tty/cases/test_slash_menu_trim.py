@@ -1,5 +1,6 @@
-from tty_driver import run, submit
+from tty_driver import IDLE, run, submit
 from asserts import TTYAssert
+from slow_mock_server import SlowMockServer, text_turn
 
 
 def _menu(raw):
@@ -13,7 +14,8 @@ def _menu(raw):
 
 
 def test_hidden_commands_are_listed_only_once_typed_in_full(bin_path):
-    for partial, full in (("/too", "/tools"), ("/provi", "/providers"), ("/alia", "/alias"), ("/conf", "/config")):
+    pairs = (("/too", "/tools"), ("/provi", "/providers"), ("/alia", "/alias"), ("/conf", "/config"), ("/loo", "/loop"))
+    for partial, full in pairs:
         a, menu = _menu(run(bin_path, ["sleep:0.8", f"type:{partial}"], per_key_drain=0.05))
         if full in menu:
             a._fail(f"`{partial}` lists the hidden {full}:\n{menu}")
@@ -78,3 +80,19 @@ def test_doctor_no_longer_repeats_the_status(bin_path):
     for line in ("Permission mode:", "Credential:", "Skills:"):
         if line in screen:
             a._fail(f"/doctor still repeats /status ({line!r}):\n{screen}")
+
+
+def test_goal_run_continues_toward_the_goal_and_goal_stop_ends_it(bin_path):
+    with SlowMockServer([text_turn("done")]) as srv:
+        raw = run(bin_path, submit("/goal run 2", "Set a goal first")
+                  + submit("/goal set continue tty work", "Goal set.")
+                  + submit("/goal run 2", "limit reached", 30) + [IDLE]
+                  + submit("/goal stop", "Loop continuation stopped."), base_url=srv.url)
+        sent = len(srv.requests)
+    a = TTYAssert(raw)
+    a.assert_prose_contains("Set a goal first")
+    a.assert_prose_contains("Loop continuation: on (2 remaining)")
+    a.assert_prose_contains("[loop continuation stopped: limit reached]")
+    a.assert_prose_contains("Loop continuation stopped.")
+    if sent == 0:
+        a._fail("/goal run sent no continuation turn")

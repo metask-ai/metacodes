@@ -102,7 +102,7 @@ pub const SLASH_COMMAND_TABLE = [_]SlashCmd{
     .{ .name = "/kg", .desc = "Knowledge graph: status, memory, plan, cleanup" },
     .{ .name = "/login", .desc = "Sign in to Metask, or to a provider: /login <provider>" },
     .{ .name = "/logout", .desc = "Sign out of Metask, or forget a provider's key" },
-    .{ .name = "/loop", .desc = "Control automatic continuation" },
+    .{ .name = "/loop", .desc = "Same as /goal run and /goal stop: on [n], off, status", .hidden = true },
     .{ .name = "/mcp", .desc = "List MCP servers, or connect new and failed ones: /mcp reconnect [server]" },
     .{ .name = "/memory", .desc = "List or edit memory files" },
     .{ .name = "/mode", .desc = "Cycle or set the permission mode" },
@@ -635,7 +635,7 @@ test "the built-in table hides the developer commands, which still run by name" 
     for (SLASH_COMMAND_TABLE) |cmd| {
         if (cmd.hidden) try hidden.append(testing.allocator, cmd.name);
     }
-    const expected = [_][]const u8{ "/alias", "/config", "/providers", "/tools" };
+    const expected = [_][]const u8{ "/alias", "/config", "/loop", "/providers", "/tools" };
     try testing.expectEqual(expected.len, hidden.items.len);
     for (expected, hidden.items) |want, got| try testing.expectEqualStrings(want, got);
 
@@ -651,7 +651,7 @@ test "the built-in table hides the developer commands, which still run by name" 
 
 test "closestCommand: suggests the nearest command within two edits" {
     const catalog = SlashCatalog.builtin;
-    try std.testing.expectEqualStrings("/loop", closestCommand(catalog, "/foo").?);
+    try std.testing.expect(closestCommand(catalog, "/foo") == null);
     try std.testing.expectEqualStrings("/help", closestCommand(catalog, "/hlep").?);
     try std.testing.expectEqualStrings("/compact", closestCommand(catalog, "/COMAPCT").?);
     try std.testing.expectEqualStrings("/login", closestCommand(catalog, "/logni").?);

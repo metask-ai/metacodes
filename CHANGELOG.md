@@ -56,6 +56,9 @@ status, compatibility boundaries, and entry points are defined by
 - **`/doctor` no longer repeats `/status` (#1075).** Its model, permission
   mode, credential and Skill lines are gone; `/status` shows them. It still
   ends by pointing to `metacodes doctor` for the full installation check.
+- **`/goal run [n]` and `/goal stop` continue toward the goal and stop
+  (#1075).** They do what `/loop on [n]` and `/loop off` did, 10 turns by
+  default. `/loop` leaves the `/` menu but still works, `status` included.
 
 ### Added
 

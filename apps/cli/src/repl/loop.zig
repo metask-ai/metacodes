@@ -1882,7 +1882,7 @@ fn printUnboundReminder(app: *app_mod.App) void {
     while (lines.next()) |line| cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.danger, line, session_theme.theme.reset });
 }
 
-/// `⏺ Unknown command: /foo. Did you mean /loop?` in place of the command's
+/// `⏺ Unknown command: /hlep. Did you mean /help?` in place of the command's
 /// echo (Claude Code).
 fn reportUnknownCommand(app: *const app_mod.App, line: []const u8) void {
     const th = session_theme.theme;
@@ -4205,6 +4205,8 @@ pub const GoalCommand = union(enum) {
     resume_goal: void,
     complete: void,
     blocked: void,
+    run: u32,
+    stop: void,
     invalid: void,
 };
 
@@ -4225,7 +4227,19 @@ pub fn parseGoalCommand(rest_raw: []const u8) GoalCommand {
     if (std.mem.eql(u8, rest, "resume")) return .{ .resume_goal = {} };
     if (std.mem.eql(u8, rest, "complete")) return .{ .complete = {} };
     if (std.mem.eql(u8, rest, "blocked") or std.mem.eql(u8, rest, "block")) return .{ .blocked = {} };
+    if (std.mem.eql(u8, rest, "run") or std.mem.startsWith(u8, rest, "run ")) {
+        const n = parseContinuations(rest["run".len..]) orelse return .{ .invalid = {} };
+        return .{ .run = n };
+    }
+    if (std.mem.eql(u8, rest, "stop")) return .{ .stop = {} };
     return .{ .invalid = {} };
+}
+
+fn parseContinuations(raw: []const u8) ?u32 {
+    const text = std.mem.trim(u8, raw, " \t");
+    if (text.len == 0) return 10;
+    const n = std.fmt.parseInt(u32, text, 10) catch return null;
+    return if (n == 0) null else n;
 }
 
 /// /kg —— KG 用户面(设计 v3-final §7:状态/记忆列表/删除/导出)。
@@ -4738,9 +4752,17 @@ fn handleGoal(app: *app_mod.App, rest: []const u8) !void {
             applyGoalAction(app, .block);
             return;
         },
+        .run => |n| {
+            startContinuation(app, n);
+            return;
+        },
+        .stop => {
+            stopContinuation(app);
+            return;
+        },
         .invalid => {},
     }
-    cmd_output.print("usage: /goal [view|set <objective>|edit <objective>|budget <tokens|none>|pause|resume|complete|blocked|clear]\n", .{});
+    cmd_output.print("usage: /goal [view|set <objective>|edit <objective>|budget <tokens|none>|pause|resume|run [n]|stop|complete|blocked|clear]\n", .{});
 }
 
 fn applyGoalAction(app: *app_mod.App, action: goal_mod.Action) void {
@@ -4776,6 +4798,8 @@ fn printGoalHelp() void {
         \\  /goal edit <objective>        Edit the current objective
         \\  /goal budget <tokens|none>    Set or clear token budget
         \\  /goal pause|resume            Pause the goal, or make it active again
+        \\  /goal run [n]                 Keep working toward the goal for up to n turns (10 by default)
+        \\  /goal stop                    Stop working toward the goal
         \\  /goal complete|blocked        Mark final status
         \\  /goal clear                   Remove the goal
         \\
@@ -4809,9 +4833,7 @@ pub fn parseLoopCommand(rest_raw: []const u8) LoopCommand {
     if (rest.len == 0 or std.mem.eql(u8, rest, "status")) return .{ .status = {} };
     if (std.mem.eql(u8, rest, "off") or std.mem.eql(u8, rest, "stop")) return .{ .off = {} };
     if (std.mem.eql(u8, rest, "on") or std.mem.startsWith(u8, rest, "on ")) {
-        const n_raw = if (rest.len > 2) std.mem.trim(u8, rest[2..], " \t") else "";
-        const n = if (n_raw.len == 0) @as(u32, 10) else std.fmt.parseInt(u32, n_raw, 10) catch return .{ .invalid = {} };
-        if (n == 0) return .{ .invalid = {} };
+        const n = parseContinuations(rest["on".len..]) orelse return .{ .invalid = {} };
         return .{ .on = n };
     }
     return .{ .invalid = {} };
@@ -4824,29 +4846,37 @@ fn handleLoop(app: *app_mod.App, rest: []const u8) void {
             return;
         },
         .off => {
-            app.loop_enabled = false;
-            app.loop_remaining = 0;
-            _ = app.cron_registry.stopWakeup();
-            cmd_output.print("Loop continuation stopped.\n", .{});
+            stopContinuation(app);
             return;
         },
         .on => |n| {
-            if (app.goal_state.current == null) {
-                cmd_output.print("Set a goal first: /goal set <objective>\n", .{});
-                return;
-            }
-            if (app.goal_state.current.?.status != .active) {
-                cmd_output.print("Goal must be active before loop continuation can start.\n", .{});
-                return;
-            }
-            app.loop_enabled = true;
-            app.loop_remaining = n;
-            printLoopStatus(app);
+            startContinuation(app, n);
             return;
         },
         .invalid => {},
     }
     cmd_output.print("usage: /loop [status|on [max-continuations]|off]\n", .{});
+}
+
+fn startContinuation(app: *app_mod.App, n: u32) void {
+    if (app.goal_state.current == null) {
+        cmd_output.print("Set a goal first: /goal set <objective>\n", .{});
+        return;
+    }
+    if (app.goal_state.current.?.status != .active) {
+        cmd_output.print("Goal must be active before loop continuation can start.\n", .{});
+        return;
+    }
+    app.loop_enabled = true;
+    app.loop_remaining = n;
+    printLoopStatus(app);
+}
+
+fn stopContinuation(app: *app_mod.App) void {
+    app.loop_enabled = false;
+    app.loop_remaining = 0;
+    _ = app.cron_registry.stopWakeup();
+    cmd_output.print("Loop continuation stopped.\n", .{});
 }
 
 fn printLoopStatus(app: *const app_mod.App) void {
@@ -6443,6 +6473,25 @@ test "/goal command parser covers user input command surface" {
     try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .complete), std.meta.activeTag(parseGoalCommand("complete")));
     try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .blocked), std.meta.activeTag(parseGoalCommand("block")));
     try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .invalid), std.meta.activeTag(parseGoalCommand("budget nope")));
+}
+
+test "/goal run and /goal stop parse as /loop on and /loop off do" {
+    try std.testing.expectEqual(@as(u32, 10), parseGoalCommand("run").run);
+    try std.testing.expectEqual(@as(u32, 3), parseGoalCommand(" run  3 ").run);
+    try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .stop), std.meta.activeTag(parseGoalCommand("stop")));
+    for ([_][]const u8{ "run 0", "run nope", "run -1", "running", "stop now" }) |rest| {
+        try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .invalid), std.meta.activeTag(parseGoalCommand(rest)));
+    }
+    for ([_][]const u8{ "", "3", "0", "x", " 12 " }) |count| {
+        var goal_buf: [16]u8 = undefined;
+        var loop_buf: [16]u8 = undefined;
+        const goal = parseGoalCommand(try std.fmt.bufPrint(&goal_buf, "run {s}", .{count}));
+        const loop = parseLoopCommand(try std.fmt.bufPrint(&loop_buf, "on {s}", .{count}));
+        switch (loop) {
+            .on => |n| try std.testing.expectEqual(n, goal.run),
+            else => try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .invalid), std.meta.activeTag(goal)),
+        }
+    }
 }
 
 test "/loop command parser covers user input command surface" {
