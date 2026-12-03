@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import List, Optional
 
 WORKBUDDY_REPOSITORY = "https://github.com/metask-ai/workbuddy-bench.git"
-WORKBUDDY_PINNED_COMMIT = "a531b81344d1210c5c054bf7ffd689821c21521e"
+WORKBUDDY_PINNED_COMMIT = "7060fc5d74c9ffae400cac2c010361f6c48ec7b5"
 WORKBUDDY_VERIFIER = "workbuddy_bench.judge:CompositeVerifier"
 SOURCE_PREFIX = "workbuddy-bench-"
 PACKAGE_ROOTS = ("pyproject.toml", "LICENSE", "src")

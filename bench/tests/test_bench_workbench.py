@@ -92,10 +92,9 @@ if os.environ.get('FAKE_JUDGE_REQUEST'):
  # Harbor's verifier: `--ve` values (templates resolved from Harbor's own
  # environment, as harbor.utils.env.resolve_env_vars does) become the test
  # script's environment; the judge then calls Chat Completions like the
- # openai SDK (base_url + /chat/completions). The CA is the host's copy of
- # the bundle the container reads from SSL_CERT_FILE.
+ # openai SDK (base_url + /chat/completions), trusting the bundle Harbor's
+ # own environment names in SSL_CERT_FILE, as httpx in a host-side judge does.
  import ssl, urllib.error, urllib.request
- ca = next(args[i + 1].removeprefix('metrics_ca=') for i, a in enumerate(args) if a == '--ak' and args[i + 1].startswith('metrics_ca='))
  ve = {{}}
  for i, a in enumerate(args):
   if a == '--ve':
@@ -107,7 +106,7 @@ if os.environ.get('FAKE_JUDGE_REQUEST'):
  for label, token in (('judge', ve['OPENAI_API_KEY']), ('agent-token', os.environ[key_env])):
   req = urllib.request.Request(ve['OPENAI_BASE_URL'] + '/chat/completions', data=body, headers={{'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}})
   try:
-   with urllib.request.urlopen(req, timeout=10, context=ssl.create_default_context(cafile=ca)) as response:
+   with urllib.request.urlopen(req, timeout=10, context=ssl.create_default_context(cafile=os.environ['SSL_CERT_FILE'])) as response:
     statuses[label] = [response.status, json.loads(response.read())['choices'][0]['message']['content']]
   except urllib.error.HTTPError as exc:
    statuses[label] = [exc.code, None]; exc.close()

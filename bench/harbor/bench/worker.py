@@ -14,7 +14,7 @@ from pathlib import Path
 from bench.harbor import live_concurrency
 from bench.harbor.command import HARNESSES, harness_agent_kwargs, split_model, without_host_credentials
 from bench.harbor.bench.runner import acquire_worker_lock, atomic_json, now, release_worker_lock, runtime_env
-from bench.harbor.profiling import (JUDGE_TOKEN_ENV, TimingRelay, auth_for, judge_argv, placeholder,
+from bench.harbor.profiling import (JUDGE_TOKEN_ENV, TimingRelay, auth_for, host_trust_bundle, judge_argv, placeholder,
                                            route_problem, upstream_for)
 from bench.harbor.bench import credentials
 from bench.harbor.store.ingest import WorkerSync
@@ -84,6 +84,8 @@ def child_process(spec, env):
     """(argv, cwd, env) of the evaluation child for this spec's runner."""
     if spec.get("harness"):
         env = without_host_credentials(env, [spec["key_env"], JUDGE_TOKEN_ENV, *(spec.get("forward_env") or ())])
+    if spec.get("judge") and spec.get("metrics_ca"):
+        env = {**env, "SSL_CERT_FILE": str(host_trust_bundle(Path(spec["metrics_ca"])))}
     return command(spec), None, {**env, "TZ": "UTC"}
 
 

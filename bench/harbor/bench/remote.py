@@ -665,7 +665,7 @@ def run(spec_path):
     if "/" in argv[0]:
         argv[0] = absolute(argv[0])
     for index, value in enumerate(argv):
-        if index and argv[index - 1] == "--ak" and value.split("=", 1)[0] in ("bundle", "config"):
+        if index and argv[index - 1] == "--ak" and not spec.get("harness") and value.split("=", 1)[0] in ("bundle", "config"):
             key, path = value.split("=", 1)
             argv[index] = key + "=" + absolute(path)
         elif index and argv[index - 1] in ("-o", "-p", "--extra-docker-compose"):
@@ -689,7 +689,7 @@ def run(spec_path):
     hung_up = threading.Event()
     try:
         if spec.get("relay"):
-            from bench.harbor.profiling import JUDGE_TOKEN_ENV, judge_argv
+            from bench.harbor.profiling import JUDGE_TOKEN_ENV, host_trust_bundle, judge_argv
             options = spec["relay"]
             if options.get("refuse_local_upstream"):
                 from bench.harbor.bench.egress import names_this_machine
@@ -714,6 +714,7 @@ def run(spec_path):
                 argv += judge_argv(judge, relay.url)
                 for role in ("api_key", "base_url", "model"):
                     env.pop(judge["env"][role], None)  # the executor's own judge settings
+                env["SSL_CERT_FILE"] = str(host_trust_bundle(relay.ca_path))
         if spec.get("egress") or spec.get("ghcr_mirror"):
             from bench.harbor.bench import egress
         if spec.get("egress"):
