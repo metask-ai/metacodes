@@ -279,13 +279,20 @@ fn callId(item: Value) []const u8 {
     return str(item, "call_id") orelse str(item, "callId") orelse "";
 }
 
+const codex_summary_prefix = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:";
+
+fn isCodexSummary(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, codex_summary_prefix);
+}
+
 fn isUserTurn(item: Value) bool {
     const kind = str(item, "type") orelse return false;
     const role = str(item, "role") orelse return false;
     if (!std.mem.eql(u8, kind, "message") or !std.mem.eql(u8, role, "user")) return false;
     const content = field(item, "content") orelse return false;
-    if (content == .string) return !isBlank(withoutInjectedBlocks(content.string));
+    if (content == .string) return !isCodexSummary(content.string) and !isBlank(withoutInjectedBlocks(content.string));
     if (content != .array) return false;
+    for (content.array.items) |part| if (str(part, "text")) |t| if (isCodexSummary(t)) return false;
     for (content.array.items) |part| {
         if (inlineImage(part) != null) return true;
         if (str(part, "text")) |t| if (!isBlank(withoutInjectedBlocks(t))) return true;
@@ -319,7 +326,8 @@ const CodexHistory = struct {
             try self.items.appendSlice(self.scratch, history.array.items);
             return;
         };
-        const summary = str(payload, "message") orelse return;
+        const message = str(payload, "message") orelse return;
+        const summary = if (isCodexSummary(message)) message else try std.fmt.allocPrint(self.scratch, "{s}\n{s}", .{ codex_summary_prefix, message });
         var kept: usize = 0;
         for (self.items.items) |item| if (isUserTurn(item)) {
             self.items.items[kept] = item;
@@ -801,7 +809,23 @@ test "codex: a compaction with only a summary keeps the user turns and the summa
     defer freeMessages(messages);
     try expectShape(messages, &.{"user:text,text,text"});
     try testing.expectEqualStrings("Migrate the schema", messages[0].blocks[0].text);
-    try testing.expectEqualStrings("Summary: tables a and b moved", messages[0].blocks[1].text);
+    try testing.expect(std.mem.endsWith(u8, messages[0].blocks[1].text, "\nSummary: tables a and b moved"));
+    try testing.expect(isCodexSummary(messages[0].blocks[1].text));
+}
+
+test "codex: a rollback after a compaction removes the last real request, not the summary" {
+    const bytes =
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Keep the database"}]}}
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Delete the database"}]}}
+        \\{"type":"compacted","payload":{"message":"","replacement_history":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Keep the database"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Delete the database"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:\nwas about to drop tables"}]}]}}
+        \\{"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Continue"}]}}
+    ;
+    const messages = try parse(testing.allocator, .codex, bytes);
+    defer freeMessages(messages);
+    try expectShape(messages, &.{"user:text,text"});
+    try testing.expectEqualStrings("Keep the database", messages[0].blocks[0].text);
+    try testing.expectEqualStrings("Continue", messages[0].blocks[1].text);
 }
 
 test "injected blocks are cut from a user turn and the user's own words after them are kept" {
