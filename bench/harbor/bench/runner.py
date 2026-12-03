@@ -20,8 +20,8 @@ import uuid
 from pathlib import Path
 
 from bench.harbor import live_concurrency, suites
-from bench.harbor.command import (ADVANCED_FEATURES, HARNESSES, TEAMWORK, TEAMWORK_TIMEOUT_MULTIPLIER, check_bundle,
-                                        checked_harness, harness_label)
+from bench.harbor.command import (ADVANCED_FEATURES, HARNESS_SETTINGS, HARNESSES, TEAMWORK, TEAMWORK_TIMEOUT_MULTIPLIER,
+                                        check_bundle, checked_harness, harness_label)
 from bench.harbor.profiling import harness_problem, route_problem
 from bench.harbor.store import config as store_config
 from bench.harbor.bench import builds, data, executors
@@ -594,7 +594,8 @@ class RunManager:
                 "features": [{"id": name, "group": entry["group"], "label": entry["label"]}
                              for name, entry in ADVANCED_FEATURES.items()],
                 "default_features": DEFAULT_FEATURES,
-                "harnesses": [{"id": name, "label": entry["label"], "protocol": entry["protocol"]}
+                "harnesses": [{"id": name, "label": entry["label"], "protocol": entry["protocol"],
+                               "settings": [{"key": key, **spec} for key, spec in HARNESS_SETTINGS[name].items()]}
                               for name, entry in HARNESSES.items()],
                 "bundles": [{k: v for k, v in b.items() if k != "source"} for b in choices]}
 
@@ -788,6 +789,10 @@ class RunManager:
             unsupported = [name for name in features if name not in workbuddy.FEATURE_PARAMS]
             if unsupported:
                 raise ValueError("WorkBuddy 评测暂不支持这些高级功能：" + "、".join(unsupported))
+            unsupported = workbuddy.unsupported_settings(harness) if harness else []
+            if unsupported:
+                raise ValueError(f"WorkBuddy 评测里的 {harness_label(harness)} 不支持这些 agent 设置："
+                                 + "、".join(unsupported))
         if self.setup_running():  # checked again under the lock below
             raise ValueError("一键配置正在进行（可能重启 Docker），请等配置结束再启动评测")
         catalog = self.catalog(bundle_supplied=frozen is not None or bundle is not None or harness is not None)
