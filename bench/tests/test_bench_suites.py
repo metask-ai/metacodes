@@ -521,7 +521,7 @@ class McpForwardingTest(unittest.TestCase):
             agent.__dict__.update(
                 logs_dir=Path("/tmp/trial-x/agent"), mcp_servers=[types.SimpleNamespace(
                     name="are", transport="streamable-http", url="http://are-sidecar:8000/mcp", headers={})],
-                config_source=None, _flags=["--model", "m"], _provider=None, _metrics_proxy=None, _teamwork=False,
+                config_source=None, _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes", _provider=None, _metrics_proxy=None, _teamwork=False,
                 _model_prices=None,
                 _account_gateway=None)
             environment = CapturingEnvironment()
@@ -535,7 +535,7 @@ class McpForwardingTest(unittest.TestCase):
         with stubbed_harbor() as agent_module:
             agent = agent_module.MetacodesAgent.__new__(agent_module.MetacodesAgent)
             agent.__dict__.update(
-                logs_dir=Path("/tmp/trial-x/agent"), mcp_servers=[], config_source=None, _flags=["--model", "m"],
+                logs_dir=Path("/tmp/trial-x/agent"), mcp_servers=[], config_source=None, _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes",
                 _provider=None, _metrics_proxy=None, _teamwork=False, _account_gateway=None,
                 _model_prices={"m": {"input": 0.15, "output": 0.6}})
             environment = CapturingEnvironment()
@@ -548,7 +548,7 @@ class McpForwardingTest(unittest.TestCase):
             agent = agent_module.MetacodesAgent.__new__(agent_module.MetacodesAgent)
             agent.__dict__.update(
                 logs_dir=Path(tmp) / "trial-x" / "agent", mcp_servers=[], config_source=None,
-                _flags=["--model", "m"], _provider=None, _metrics_proxy=None, _teamwork=True, _account_gateway=None,
+                _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes", _provider=None, _metrics_proxy=None, _teamwork=True, _account_gateway=None,
                 _model_prices=None)
 
             async def killed(environment, command):
