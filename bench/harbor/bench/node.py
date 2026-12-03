@@ -16,14 +16,12 @@ own `metacodes` over SSH and talks to it on the channel's stdin/stdout.
     metacodes-bench node egress-probe <json>
 
 `info` describes this node from its own point of view: version, protocol,
-machine, Docker and Harbor, and the WorkBuddy suites prepared here (their
-readiness and task ids). `--peer` names the workbench asking, which this
-node remembers, so either side can list the other (`peers`).
+machine, and the WorkBuddy-Bench commit installed in its Harbor environment.
+`--peer` names the workbench asking, which this node remembers, so either
+side can list the other (`peers`).
 
-`run` executes one run on this node. A Harbor run is the argv the workbench
-built (remote.py); a WorkBuddy run uses this node's own WorkBuddy checkout,
-so it runs here exactly as it would on the workbench's own machine. The
-channel protocol is remote.py's: the first stdin line carries the secrets,
+`run` executes one run on this node: the Harbor argv the workbench built
+(remote.py). The channel protocol is remote.py's: the first stdin line carries the secrets,
 later lines a refreshed token or `cancel`; stdout carries JSON events.
 `attach` reconnects a new session to a run whose session was lost.
 `upgrade` hands each running run (one spec, or every run in a runs
@@ -43,21 +41,18 @@ import json
 import os
 import platform
 import socket
-import subprocess
 import sys
 import threading
 from pathlib import Path
 
-from bench.harbor import suites
 from bench.harbor.bench import builds, executors, remote
 from bench.harbor.bench.runner import atomic_json, now, settings
+from bench.workbuddy import harbor_receipt, installed_commit
 
 # Raised whenever the workbench and a node stop understanding each other's
 # `info` or `run`; the workbench refuses a node with another protocol.
-PROTOCOL = 15
+PROTOCOL = 16
 PEERS = "peers.json"
-# How long removing a run's image tag may take before the run ends anyway.
-CLEANUP_TIMEOUT = 60
 
 
 class Node:
@@ -66,41 +61,11 @@ class Node:
         self.version = version or "unknown"
         self.cfg = settings(self.root / "workbench.json")
 
-    def context(self) -> suites.Context:
-        # The credential comes from the workbench driving this node, so this
-        # node's own authentication setting never blocks a run here.
-        return suites.Context({**self.cfg, "auth_mode": "metask"}, self.root)
-
-    def docker_reasons(self):
-        facts = executors.local_facts(executors.LocalExecutor(executors.DEFAULT_LOCAL, self.cfg.get("harbor")))
-        return executors.docker_reasons(facts, "；在这台机器上运行 metacodes-bench setup")
-
-    def buildx_reasons(self):
-        # WorkBuddy runs here build their mount image with `docker buildx`.
-        try:
-            done = subprocess.run(["docker", "buildx", "version"], stdin=subprocess.DEVNULL, capture_output=True,
-                                  timeout=10)
-            if done.returncode == 0:
-                return []
-        except (OSError, subprocess.SubprocessError):
-            pass
-        return ["缺少 docker buildx 插件（WorkBuddy 构建挂载镜像需要）；在这台机器上运行 metacodes-bench setup，"
-                "或由工作台对它运行 metacodes-bench setup --executor <名称>"]
-
-    def workbuddy(self):
-        ctx, docker = self.context(), self.docker_reasons() + self.buildx_reasons()
-        result = {}
-        for suite in suites.WORKBUDDY_SUITES:
-            try:
-                tasks = suites.task_ids(suite, ctx)
-            except suites.Unavailable:
-                tasks = []
-            result[suite.id] = {"reasons": docker + suites.readiness(suite, ctx), "tasks": tasks}
-        return result
-
     def info(self):
+        harbor = executors.local_facts(executors.LocalExecutor(executors.DEFAULT_LOCAL, self.cfg.get("harbor")))
         return {"protocol": PROTOCOL, "version": self.version, "host": socket.gethostname(),
-                "os": platform.system(), "arch": platform.machine(), "workbuddy": self.workbuddy()}
+                "os": platform.system(), "arch": platform.machine(),
+                "workbuddy": installed_commit(harbor_receipt(harbor.get("harbor")))}
 
     def remember(self, peer: str):
         if not executors.HOST.fullmatch(peer or ""):
@@ -127,8 +92,6 @@ class Node:
             path = Path(spec_path).resolve().parent / "result-store.json"
             if not path.exists():
                 atomic_json(path, for_workbench(self.cfg, self.root / "workbench.json").to_json())
-        if spec.get("runner") == suites.WORKBUDDY:
-            return self.run_workbuddy(spec, Path(spec_path).resolve().parent)
         return remote.run(spec_path)
 
     def build(self) -> int:
@@ -153,71 +116,6 @@ class Node:
             return 1
         print(json.dumps({"bundle": unit.name, "path": str(unit), **info}, ensure_ascii=False), flush=True)
         return 0
-
-    def run_workbuddy(self, spec, run_dir: Path) -> int:
-        """WorkBuddy on this node's checkout. Its host proxy talks to a
-        loopback relay holding only a placeholder; the relay forwards with the
-        access token from the stdin line and swaps in each refreshed one."""
-        from bench.harbor.profiling import PushedCredential, TimingRelay, placeholder
-        from bench.harbor.suites import workbuddy
-        os.chdir(os.path.expanduser("~"))
-        remote.claim(run_dir)
-        try:
-            message = json.loads(sys.stdin.buffer.readline())
-            credential = PushedCredential(message["credential"])
-        except (ValueError, KeyError, TypeError):
-            remote.emit("error", message="missing credential line")
-            return 2
-        suite = suites.get(spec.get("suite"))
-        problems = self.workbuddy().get(suite.id, {}).get("reasons") or []
-        if not spec.get("harness") and not spec.get("bundle"):
-            problems.append("本次运行没有 metacodes 包；请把工作台和执行节点更新到同一版本")
-        if problems:
-            remote.emit("error", message=f"{socket.gethostname()}：" + "；".join(problems))
-            return 2
-        jobs_dir = remote.absolute(spec["jobs_dir"])
-        token = placeholder(spec["name"])
-        # The trials mount an image of this run's own tag, staged from the
-        # run's bundle: run.sh reuses whatever an existing tag holds, and
-        # another workbench on this Docker daemon may move the shared one.
-        tag = None if spec.get("harness") else workbuddy.run_image_tag(spec["name"])
-        repo = workbuddy.checkout(self.context())
-        spec = {**spec, "jobs_dir": jobs_dir,
-                "workbuddy": {**workbuddy.spec_fields(suite, self.context()), "harness_image": tag}}
-        env = dict(os.environ)
-        env["METASK_API_KEY"] = token
-        relay = None
-
-        def prepare(stop):
-            nonlocal relay
-            try:
-                if tag and not workbuddy.build_harness_image(repo, remote.absolute(spec["bundle"]), tag, stop):
-                    return None
-                relay = TimingRelay(spec["account_gateway"], credential,
-                                    Path(jobs_dir) / spec["name"] / ".bench-metrics",
-                                    bind="127.0.0.1", token=token, record=False).__enter__()
-                argv, cwd, child_env = workbuddy.launch({**spec, "account_gateway": relay.url + "/workbuddy"}, env)
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise ValueError(f"WorkBuddy 启动失败：{exc}") from None
-            return argv, child_env, cwd
-
-        def finish():
-            # Before the terminal event, still under heartbeats, and bounded.
-            workbuddy.finish(spec)
-            if not tag:
-                return
-            try:
-                subprocess.run(["docker", "image", "rm", tag], stdin=subprocess.DEVNULL, capture_output=True,
-                               timeout=CLEANUP_TIMEOUT)
-            except (OSError, subprocess.SubprocessError):
-                print(f"未能删除本次运行的镜像标签 {tag}", file=sys.stderr, flush=True)
-
-        try:
-            return remote.supervise(spec, None, None, credential, threading.Event(), threading.Event(),
-                                    prepare=prepare, finish=finish, run_dir=run_dir)
-        finally:
-            if relay is not None:
-                relay.__exit__(None, None, None)
 
 
 def main(argv, state_root, version) -> int:
@@ -268,9 +166,7 @@ def main(argv, state_root, version) -> int:
 
 def render_info(value) -> str:
     lines = [f"Bench {value['version']} 节点 {value['host']}（{value['os']} {value['arch']}，协议 {value['protocol']}）"]
-    for suite_id, entry in value["workbuddy"].items():
-        state = "可运行" if not entry["reasons"] else "；".join(entry["reasons"])
-        lines.append(f"  {suite_id}：{state}")
+    lines.append("  Harbor 中的 WorkBuddy-Bench：" + (value["workbuddy"] or "未安装"))
     return "\n".join(lines)
 
 

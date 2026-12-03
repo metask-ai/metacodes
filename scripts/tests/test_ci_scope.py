@@ -180,7 +180,7 @@ class ClassifyTest(unittest.TestCase):
             ["bench/harbor/viewer/static/viewer.css", "bench/tests/test_harbor_viewer.py"],
             ["bench/harbor/bench/profiles.py", "bench/tests/test_bench_profiles.py"],
             ["bench/pyproject.toml", "bench/harbor/cli.py", "bench/BENCH_WORKBENCH.md"],
-            ["bench/workbuddy/overlay/src/workbuddy_bench/agents/codex_agent.py"],
+            ["bench/workbuddy/trace.py"],
             ["bench/tests/fixtures/harbor_adapters/humaneval.jsonl"],
             ["bench/bench_cli_smoke.py"],
             ["bench/bench_ui_smoke.py"],
@@ -245,7 +245,7 @@ class ClassifyTest(unittest.TestCase):
             [("M", "bench/harbor/bench/profiles.py"), ("M", "bench/tests/test_bench_profiles.py")],
             [("M", "bench/harbor/suites/leaderboards.json")],
             [("M", "bench/pyproject.toml")],
-            [("M", "bench/workbuddy/install_overlay.py")],
+            [("M", "bench/workbuddy/__init__.py")],
             [("M", "bench/bench_cli_smoke.py")],
             [("D", "bench/harbor/viewer/static/viewer.js")],
         ):
