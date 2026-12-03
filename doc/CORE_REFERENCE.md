@@ -71,10 +71,10 @@ provenance sidecar 各按自己的 artifact schema 校验（formal v4 manifest +
 | `coding` | `packages/coding/src/` · `metacodes-coding` | `core/` 其余文件(含 `agent_loop` · `tool_exec` · `protocol/` 其余文件) · `tools*` · `skills/` · `agents/` · `mcp/` · `kg/` · `swarm/` · `plugin/` · `sandbox/filesystem` · `formal/task_audit` | base、lsp、ai、kernel、guard、jev、telemetry |
 | `session` | `packages/session/src/` · `metacodes-session` | `core/agent_session` · `core/session_host` · `core/host_queue` · `core/hosted_session` | base、ai、kernel、guard、coding |
 | `teamwork` | `packages/teamwork/src/` · `metacodes-teamwork` | 团队角色、seat、manager、judge、SWE loop、teamwork MCP server | base、ai、kernel、guard、coding |
-| `facade` | `src/` | `lib.zig`(`metacodes-core` 的对外门面,汇总导出除 lsp 外的以上各包) · `internal.zig`(cli 和 runner 访问下层的唯一入口,不对外) | 以上各包 |
+| `facade` | `src/` | `lib.zig`(`metacodes-core` 的对外门面,汇总导出除 lsp 外的以上各包) · `internal.zig`(runner 访问下层、cli 访问 `base` 以外各包的唯一入口,不对外) | 以上各包 |
 | `agentcore` | `packages/agentcore/` | C ABI v1 | base、ai、kernel、guard、coding、session |
-| `runner` | `packages/runner/src/` · `metacodes-runner` | cli 和 headless 运行器共用的启动、headless 运行与内核自有子命令,主要是 `startup` · `app` · `app/` · `headless` · `stream_json_backend` · `kernel_commands`,入口 `runner_main`(可执行文件 `metacodes-runner`);哪些命令已从 cli 迁入、主要文件各做什么,见[运行器文档](HEADLESS_RUNNER.md#where-it-lives);和 cli 一样只经 `metacodes-internal` 访问下层 | 除 `agentcore` 外的以上各包 |
-| `cli`(前端,不在 core 里) | `apps/cli/` | `repl/` · `web/` · `daemon/` · `app/` · `main` · `session_service` · `session_intent`;经 `agentcore-sdk`、`agentcore-abi` 用 AgentCore 的 C ABI(见[拆仓库方案](REPO_SPLIT_DESIGN.md) §8.2) | 以上各包 |
+| `runner` | `packages/runner/src/` · `metacodes-runner` | cli 和 headless 运行器共用的启动、headless 运行与内核自有子命令,主要是 `startup` · `app` · `app/` · `headless` · `stream_json_backend` · `kernel_commands`,入口 `runner_main`(可执行文件 `metacodes-runner`);哪些命令已从 cli 迁入、主要文件各做什么,见[运行器文档](HEADLESS_RUNNER.md#where-it-lives);只经 `metacodes-internal` 访问下层 | 除 `agentcore` 外的以上各包 |
+| `cli`(前端,不在 core 里) | `apps/cli/` | `repl/` · `web/` · `daemon/` · `app/` · `main` · `session_service` · `session_intent`;直接用 `metacodes-base` 和 `platform`,其余下层只经 `metacodes-internal`;经 `agentcore-sdk`、`agentcore-abi` 用 AgentCore 的 C ABI(见[拆仓库方案](REPO_SPLIT_DESIGN.md) §8.2) | `base`、`facade`、`agentcore`、`runner` |
 | `testing` / `tests` | `tests/_harness/`、`tests/helpers/` / 其余 `tests/` | 测试工具 / 测试 | 除 `cli` 外的产品包;`tests` 还可以用 `testing` |
 | `cli_tests` | `apps/cli/tests/` | 用到 cli 的测试和只给 CLI 用的 harness | 以上各包 |
 
