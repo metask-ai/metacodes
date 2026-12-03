@@ -17865,6 +17865,7 @@ test "L2 auth: a pasted provider key is checked, stored and listed without its v
         if (std.mem.eql(u8, item.object.get("id").?.string, "deepseek")) break item.object;
     } else return error.ProviderMissing;
     try std.testing.expectEqualStrings("stored", deepseek.get("key").?.object.get("state").?.string);
+    try std.testing.expectEqualStrings("documented", deepseek.get("oauth_support").?.string);
     try std.testing.expect(deepseek.get("key_grant").? == .null);
     const openrouter = for (providers.items) |item| {
         if (std.mem.eql(u8, item.object.get("id").?.string, "openrouter")) break item.object;
