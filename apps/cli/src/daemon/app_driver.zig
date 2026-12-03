@@ -26,9 +26,9 @@ const web_session = @import("../web/session.zig");
 const WebBackend = @import("../web/backend.zig").WebBackend;
 const registry = @import("registry.zig");
 const SessionHost = registry.SessionHost;
-const abort = @import("metacodes-internal").util.abort;
-const time = @import("metacodes-internal").util.time;
-const log = @import("metacodes-internal").util.log;
+const abort = @import("metacodes-base").util.abort;
+const time = @import("metacodes-base").util.time;
+const log = @import("metacodes-base").util.log;
 
 /// driver 注入上下文:该 session 的 App + 共享 wb(serve 建)。
 pub const DriverCtx = struct {

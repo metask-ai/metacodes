@@ -23,7 +23,7 @@
 
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
-const pfs = @import("metacodes-internal").platform.fs;
+const pfs = @import("platform").fs;
 const state_env = @import("metacodes-runner").app.state_env;
 const prompt = @import("terminal_prompt.zig");
 const App = @import("metacodes-runner").app_root.App;

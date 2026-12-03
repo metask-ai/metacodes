@@ -4,7 +4,7 @@
 //! REPL layer is responsible for rendering and mutating App state.
 
 const std = @import("std");
-const model_name = @import("metacodes-internal").api.model_name;
+const model_name = @import("metacodes-base").api.model_name;
 const types = @import("metacodes-internal").types;
 
 pub const Capability = enum { web_search, server_tool, extended_thinking, prompt_cache, structured_output };

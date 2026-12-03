@@ -29,9 +29,9 @@
 //! 卡渲染用 alloc(堆),渲染完即 free,TuiBackend 不持有跨调用。
 
 const std = @import("std");
-const pfs = @import("metacodes-internal").platform.fs;
-const sync = @import("metacodes-internal").platform.sync;
-const platform_term = @import("metacodes-internal").platform.terminal;
+const pfs = @import("platform").fs;
+const sync = @import("platform").sync;
+const platform_term = @import("platform").terminal;
 const render_region = @import("render_region.zig");
 const resize_wake = @import("resize_wake.zig");
 const ui_backend = @import("metacodes-internal").core.protocol.ui_backend;
@@ -40,8 +40,8 @@ const msg_queue = @import("../msg_queue.zig");
 const history_mod = @import("../history.zig");
 const user_echo = @import("../user_echo.zig");
 const session_intent = @import("../../session_intent.zig");
-const abort = @import("metacodes-internal").util.abort;
-const util_time = @import("metacodes-internal").util.time;
+const abort = @import("metacodes-base").util.abort;
+const util_time = @import("metacodes-base").util.time;
 const api_stream = @import("metacodes-internal").api.stream;
 const tool_card = @import("widget/tool_card.zig");
 const theme_mod = @import("theme.zig");
@@ -516,7 +516,7 @@ pub const TuiBackend = struct {
         self.input_ctx.set(fd, app, allocator); // 持 I 锁写;spawn 的 release 另给初值可见性
         self.input_stop.store(false, .release);
         self.cancel_sent = false;
-        self.input_thread = try @import("metacodes-internal").platform.thread.spawn(.full, watcherMain, .{self});
+        self.input_thread = try @import("platform").thread.spawn(.full, watcherMain, .{self});
     }
 
     /// SIGINT 桥:abort 标志已置但连接还没被 shutdown → 代 handler 调 provider.cancel(一次)。
@@ -1056,7 +1056,7 @@ test "a paste during a reply with no picker open goes into the draft whole, its 
 
 test "a long paste during a reply is held as a placeholder, and the queued message reaches the model whole (#755)" {
     const a = std.testing.allocator;
-    const test_fs = @import("metacodes-internal").util.fs.testing;
+    const test_fs = @import("metacodes-base").util.fs.testing;
     var root_buf: [512]u8 = undefined;
     const state_root = test_fs.perPidDir(&root_buf, "cc-zig-reply-paste-root");
     _ = pfs.mkdir(state_root.ptr, 0o700);

@@ -490,6 +490,19 @@ fn writeDurableFile(path: []const u8, bytes: []const u8) !void {
     close_needed = false;
 }
 
+pub fn ensureLoadable(gpa: std.mem.Allocator, messages: []const msg_mod.Message) error{ SessionTooLarge, OutOfMemory }!void {
+    var total: usize = 0;
+    for (messages) |*m| {
+        var record: std.Io.Writer.Allocating = .init(gpa);
+        defer record.deinit();
+        Writer.renderMessageJson(&record.writer, m) catch return error.OutOfMemory;
+        const line_len = record.written().len;
+        if (line_len > MAX_TRANSCRIPT_LINE_BYTES) return error.SessionTooLarge;
+        total += line_len + 1;
+        if (total > MAX_TRANSCRIPT_BYTES) return error.SessionTooLarge;
+    }
+}
+
 // ============================================================================
 // 加载器：从 transcript.jsonl 重建 Conversation
 // ============================================================================

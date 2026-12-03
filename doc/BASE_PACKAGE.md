@@ -142,5 +142,5 @@ analysis, with the state outside `base` that travels the same way
 - Nothing checks the version bump yet (§3). A check that compares the public
   declarations of the two roots against the base ref would make the rule
   enforceable.
-- The CLI still imports base through `metacodes-internal`; it moves to the
-  package when the TUI is migrated.
+- The CLI imports base directly, as `metacodes-base` and `platform`; the
+  headless runner still imports it through `metacodes-internal`.

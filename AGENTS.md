@@ -127,8 +127,8 @@ These rules apply to the entire repository.
   lower packages, and `src/internal.zig`. `runner`, between `agentcore` and
   `cli`, holds the startup and headless run code that `cli` and the headless
   runner share. It is the directory `packages/runner/` and the named module
-  `metacodes-runner`, rooted at `packages/runner/src/root.zig`; like `cli`, it
-  reaches the lower packages only through `metacodes-internal`, and `cli`
+  `metacodes-runner`, rooted at `packages/runner/src/root.zig`; it reaches
+  the lower packages only through `metacodes-internal`, and `cli`
   reaches it only through `metacodes-runner`, naming the file it uses.
 - `kernel` is the counterpart of pi's `pi-agent-core`: `packages/kernel/src/`
   holds only `conversation`, `message`, `session_id`, `result_budget` and the
@@ -146,18 +146,22 @@ These rules apply to the entire repository.
   turn driving (`drive`), assistant message draft assembly (`AssistantDraft`),
   and tool batch dispatch/worker execution (`executor.dispatchBatches`,
   `executor.runWindow`), while `agent_loop.Options` keeps its public shape.
-- `cli` reaches the lower packages only through the `metacodes-internal`
-  module, rooted at `src/internal.zig` (in `facade`, and not part of
-  `metacodes-core`). Every module rooted at a `cli` file imports it, and `cli`
-  files name the file they use, `@import("metacodes-internal").core.agent_loop`.
+- `cli` uses `base` directly and reaches every other lower package only
+  through the `metacodes-internal` module, rooted at `src/internal.zig` (in
+  `facade`, and not part of `metacodes-core`). Every module rooted at a `cli`
+  file imports `metacodes-base`, `platform` and `metacodes-internal`, and
+  `cli` files name the file they use, `@import("metacodes-base").util.log`,
+  `@import("platform").fs`, `@import("metacodes-internal").core.agent_loop`.
+  `layers.zon` lists `base`, `facade`, `agentcore` and `runner` as `cli`'s
+  dependencies, so `layer:check` fails a `cli` file or module wiring that
+  names another lower package directly.
   `src/internal.zig` keeps one namespace over the lower packages, laid out as
   the tree was before they were split (`core`, `tools`, `api`, ...), and each
   of its entries names the package file it stands for,
   `@import("metacodes-coding").core.agent_loop`; exporting a file it does not
-  have yet is one more such entry. The lower named modules (`platform`, `hl`,
-  `code_runtime`) are wired to the packages that use them and to
-  `metacodes-internal`, so `cli` uses `platform` as
-  `@import("metacodes-internal").platform`. The AgentCore ABI is the
+  have yet is one more such entry. The lower named modules `hl` and
+  `code_runtime` are wired to the packages that use them and to
+  `metacodes-internal`. The AgentCore ABI is the
   exception the repository split moves `cli` onto: `cli` modules import the
   Zig SDK as `agentcore-sdk` and, until the TUI links a kernel release bundle,
   the ABI itself as `agentcore-abi` over the same package modules

@@ -25,9 +25,9 @@ const agent_loop = @import("metacodes-internal").core.agent_loop;
 const hosted_session = @import("metacodes-internal").core.hosted_session;
 const conversation_mod = @import("metacodes-internal").core.conversation;
 const permission_mode = @import("metacodes-internal").permission.mode;
-const util_json = @import("metacodes-internal").util.json;
-const util_time = @import("metacodes-internal").util.time;
-const log = @import("metacodes-internal").util.log;
+const util_json = @import("metacodes-base").util.json;
+const util_time = @import("metacodes-base").util.time;
+const log = @import("metacodes-base").util.log;
 const swarm_tools = @import("metacodes-internal").swarm.tools;
 
 /// Teammates' replies and notices waiting in the swarm lead's inbox, for a
@@ -429,7 +429,7 @@ pub fn writeEditableMessages(w: *std.Io.Writer, conversation: *const conversatio
         };
         const body = std.mem.trim(u8, text, " \t\r\n");
         const first_line = std.mem.trimEnd(u8, body[0 .. std.mem.indexOfScalar(u8, body, '\n') orelse body.len], " \t\r");
-        const end = @import("metacodes-internal").util.utf8.prefixEnd(first_line, PREVIEW_BYTES);
+        const end = @import("metacodes-base").util.utf8.prefixEnd(first_line, PREVIEW_BYTES);
         const more = end < first_line.len or first_line.len < body.len;
         try w.print("  {d: >4}  {s}{s}", .{ i + 1, first_line[0..end], if (more) " …" else "" });
         if (images > 0) try w.print(" [{d} image{s}]", .{ images, if (images == 1) "" else "s" });
@@ -625,9 +625,9 @@ pub fn buildHostedOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) 
     // The REPL joins at its own join points (interruptibly); a path that got
     // here without one still sends the complete tool list, it only blocks.
     if (!app.toolSurfaceReady()) {
-        @import("metacodes-internal").util.log.warn("mcp", "a run was assembled before the MCP join; joining now", .{});
+        @import("metacodes-base").util.log.warn("mcp", "a run was assembled before the MCP join; joining now", .{});
         app.publishMcpServers() catch |err| {
-            @import("metacodes-internal").util.log.err("mcp", "tool surface unavailable: {s}", .{@errorName(err)});
+            @import("metacodes-base").util.log.err("mcp", "tool surface unavailable: {s}", .{@errorName(err)});
         };
     }
     // 会话根目录的唯一校验点:改名了就先跟过去,再装配(cwd_abs / project_dir / system_prompt
@@ -800,7 +800,7 @@ test "U11: execLine 管线 —— prompt/宏 append + RunPlan;失败前零 mutat
     app.active_skill = null;
     app.permission_ctx = @import("metacodes-internal").permission_root.createContext(.default, a);
     app.session_id = @import("metacodes-internal").core.session_id.SessionId.single;
-    var io_rt = @import("metacodes-internal").platform.signal.threadedIo(a, .{});
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
     app.skill_runtime = @import("metacodes-internal").skills.cli_adapter.Runtime.init(a, io_rt.io());
     defer app.skill_runtime.deinit();

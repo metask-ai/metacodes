@@ -639,6 +639,9 @@ impl TranscriptApi {
     pub fn resolve_session_id(self) -> raw::metask_agentcore_json_request_fn_v1 {
         self.table().resolve_session_id
     }
+    pub fn import_session(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().import_session
+    }
 }
 
 unsafe fn validate_transcript_api(ptr: *const raw::metask_agentcore_transcript_api_v1) -> bool {
@@ -653,6 +656,7 @@ unsafe fn validate_transcript_api(ptr: *const raw::metask_agentcore_transcript_a
         && table.list_sessions.is_some()
         && table.read_messages.is_some()
         && table.resolve_session_id.is_some()
+        && table.import_session.is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -1287,7 +1291,7 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_provider_api_v1>(), 56);
         assert_eq!(size_of::<raw::metask_agentcore_models_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_agents_api_v1>(), 16);
-        assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 32);
+        assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 32);
         assert_eq!(size_of::<raw::metask_agentcore_kg_api_v1>(), 32);
         assert_eq!(size_of::<raw::metask_agentcore_teamwork_api_v1>(), 16);

@@ -84,6 +84,7 @@ pub const core = struct {
     pub const stream_prefetch = @import("core/stream_prefetch.zig");
     pub const subagent = @import("core/subagent.zig");
     pub const suspend_state = @import("core/suspend_state.zig");
+    pub const session_import = @import("core/session_import.zig");
     pub const system_prompt = @import("core/system_prompt.zig");
     pub const task_store = @import("core/task_store.zig");
     pub const tee_backend = @import("core/tee_backend.zig");

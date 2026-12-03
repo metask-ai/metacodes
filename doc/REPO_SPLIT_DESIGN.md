@@ -184,6 +184,8 @@ EOF
 
 第 3 类的引用数大，是因为日志、时间、文件系统这些基础工具到处在用；它们不需要改调用点，只需要换依赖。真正的工作量在第 2 类和第 1 类背后的代码移动。
 
+第 3 类已经换完：`cli` 的模块直接接 `metacodes-base` 和 `platform`，`apps/cli/src` 里经 `metacodes-internal` 引用 `base` 条目的地方为 0（规则见 [AGENTS.md](../AGENTS.md)）。
+
 ### 5.4 第 4 类：呈现逻辑
 
 | 条目 | 引用数 | TUI 调用点 | 处理 |

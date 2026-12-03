@@ -87,7 +87,8 @@ imports to it, except for what `layer_baseline.zon` still lists. A change to
 a product package affects that package and every package that depends on it,
 directly or not. The scope job writes that set as `packages=`.
 
-`apps/cli/src` reaches the lower packages through `metacodes-internal`, and
+`apps/cli/src` uses `base` directly and reaches the other lower packages
+through `metacodes-internal`, and
 the repository split counts those uses as its progress
 ([REPO_SPLIT_DESIGN.md](REPO_SPLIT_DESIGN.md) §5.1). `layer:check` counts the
 occurrences of `metacodes-internal` in the `.zig` files under
@@ -845,8 +846,11 @@ gates after a median of 5.5 minutes; 19 runs that found one run already
 queued went hosted and started after a median of 57 minutes (72 at most),
 while a pool job ran the gates in about 21. A run second in line starts after
 at most two pool jobs; a third would start no sooner than on the hosted
-runners, hence the cap. Each run queued ahead adds its whole
-`timeout_minutes` to the pickup timeout (macOS at most 5 + 60 + 60 minutes),
+runners, hence the cap. Each round of runs queued ahead (one run per slot)
+adds its whole `timeout_minutes` to the pickup timeout, and a partial round
+counts as a whole one: with two slots, jobs 20 and 10 minutes in and one run
+queued, the queued run takes the slot freed at minute 40 and the other frees
+at minute 50, past 5 + 40. macOS waits at most 5 + 60 + 60 minutes either way,
 and the watch's own `timeout-minutes` covers that plus the pool job's limit.
 A run that has waited longer than a running job's limit plus the pickup
 timeout means the pool stopped taking jobs, and the next plan goes `hosted`.

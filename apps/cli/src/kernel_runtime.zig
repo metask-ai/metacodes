@@ -1,6 +1,6 @@
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
-const process = @import("metacodes-internal").platform.process;
+const process = @import("platform").process;
 
 comptime {
     _ = @import("agentcore-abi");

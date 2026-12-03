@@ -21,7 +21,7 @@
 //! repl/loop.zig 里与 TTY 耦合,是"会话编排层未分离"的存量债,不在本次 scope。
 
 const std = @import("std");
-const time = @import("metacodes-internal").util.time;
+const time = @import("metacodes-base").util.time;
 const app_mod = @import("metacodes-runner").app_root;
 const project_activation = @import("metacodes-internal").core.project_rule_activation;
 const run_journal = @import("metacodes-internal").core.tool_observation_journal;
@@ -29,8 +29,8 @@ const journal_mod = @import("metacodes-internal").core.event_journal;
 const backend_mod = @import("backend.zig");
 const server_mod = @import("server.zig");
 const submission_mod = @import("submission.zig");
-const log = @import("metacodes-internal").util.log;
-const util_json = @import("metacodes-internal").util.json;
+const log = @import("metacodes-base").util.log;
+const util_json = @import("metacodes-base").util.json;
 const wire = @import("metacodes-internal").core.protocol.wire;
 const model_error = @import("metacodes-internal").api.model_error;
 
@@ -97,7 +97,7 @@ pub const StateSource = struct {
         const store = @import("metacodes-internal").telemetry.store;
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         const dir = self.app.session_dir_cell.copy(&dir_buf) orelse "";
-        return store.readAsRequest(allocator, dir, @import("metacodes-internal").version.semver);
+        return store.readAsRequest(allocator, dir, @import("metacodes-base").version.semver);
     }
 
     pub fn snapshot(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
@@ -422,7 +422,7 @@ fn shellCommandResult(svc: *session_service_mod.SessionService, wb: *WebBackend,
     };
     defer web_alloc.free(result);
 
-    const json_util = @import("metacodes-internal").util.json;
+    const json_util = @import("metacodes-base").util.json;
     var msg_buf: std.ArrayList(u8) = .empty;
     defer msg_buf.deinit(web_alloc);
     msg_buf.appendSlice(web_alloc, "$ ") catch return;
@@ -781,7 +781,7 @@ test "U6 A4: /state 快照含 agent roster(attach 见已 spawn 的 agent)" {
     app.usage = .{};
     app.session_id = session_id.SessionId.single;
     app.permission_ctx = @import("metacodes-internal").permission_root.createContext(.default, a);
-    var io_rt = @import("metacodes-internal").platform.signal.threadedIo(a, .{});
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
     app.api_client = @import("metacodes-internal").client.Client.initWithBaseUrl(a, io_rt.io(), "k", "m", null);
     defer app.api_client.deinit();

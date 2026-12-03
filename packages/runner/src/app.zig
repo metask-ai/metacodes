@@ -1287,14 +1287,16 @@ pub const App = struct {
             .max_tokens_override = config.max_tokens,
         };
         app.agent_jobs = @import("metacodes-internal").core.agent_job_registry.AgentJobRegistry.initForRoute(.{
-            .credential = .{ .fixed = app.api_key },
-            .base_url = config.base_url,
-            .model = app.config.model,
-            .provider_kind = app.config.provider_kind,
-            .openai_protocol = app.config.openai_protocol,
+            .endpoint = .{
+                .credential = .{ .fixed = app.api_key },
+                .base_url = config.base_url,
+                .model = app.config.model,
+                .provider_kind = app.config.provider_kind,
+                .openai_protocol = app.config.openai_protocol,
+                .auth_scheme = config.auth_scheme,
+                .dialect = config.dialect,
+            },
             .dialect_resolver = app_dialect_resolver,
-            .auth_scheme = config.auth_scheme,
-            .dialect = config.dialect,
             .limits = model_limits,
             .token_renewal = app.childTokenRenewal(),
         }) catch |err| blk: {
@@ -1691,8 +1693,7 @@ pub const App = struct {
         const host: ?*provider_host_mod.Host = app.providerHost() catch null;
         const offer = if (host) |found| if (found.kernel.currentOfferId()) |id| found.kernel.catalogSnapshot().find(id) else null else null;
         if (offer) |current| {
-            const profile = host.?.registry.findById(current.provider_id);
-            try w.print("  Provider:    {s}\n", .{if (profile) |built| built.display_name else current.provider_id.slice()});
+            try w.print("  Provider:    {s}\n", .{app.providerLabel().?});
             try w.print("  Route:       {s} · {s}\n", .{ current.channel_id.slice(), current.protocol });
             try w.print("  Endpoint:    {s}\n", .{current.endpoint_ref});
         }
@@ -1711,6 +1712,15 @@ pub const App = struct {
             shortTokens(&window_buf, window),
             if (window == 0) 0 else @min(100, used * 100 / window),
         });
+    }
+
+    pub fn providerLabel(app: *App) ?[]const u8 {
+        if (app.unbound() != null) return null;
+        const host = app.providerHost() catch return null;
+        const id = host.kernel.currentOfferId() orelse return null;
+        const current = host.kernel.catalogSnapshot().find(id) orelse return null;
+        const profile = host.registry.findById(current.provider_id);
+        return if (profile) |built| built.display_name else current.provider_id.slice();
     }
 
     pub fn contextTokens(app: *const App) usize {
@@ -2169,7 +2179,7 @@ pub const App = struct {
 
     pub fn adoptMetaskSignIn(app: *App, sign_in: MetaskSession, default_forgotten: bool) !void {
         try app.bindMetaskSession(sign_in);
-        if (default_forgotten) app.adoptForgottenDefault();
+        if (default_forgotten) app.adoptMetaskDefault();
     }
 
     fn keepMetaskSessionList(app: *App, gateway: []const u8, models_json: []const u8) void {
@@ -2196,96 +2206,37 @@ pub const App = struct {
         diagnostic: ?*@import("metacodes-internal").api.provider_login.ImportDiagnostic,
     ) SignInApplied {
         var applied: SignInApplied = .{};
-        const auth = @import("metacodes-internal").core.auth;
-        var had_auth = true;
-        var previous = auth.loadDefault(app.allocator, app.stateRoot()) catch |err| switch (err) {
-            error.NotFound, error.NoHome => blk: {
-                had_auth = false;
-                break :blk auth.StoredCredentials{};
-            },
-            else => {
-                applied.storage_error = err;
-                return applied;
-            },
-        };
-        defer previous.deinit(app.allocator);
-        var candidate = previous.clone(app.allocator) catch |err| {
+        const storage = @import("metacodes-internal").api.stored_sign_in;
+        var failure: storage.Failure = .{};
+        var transaction = storage.StoredSignIn.prepare(app.allocator, app.stateRoot(), sign_in.model, sign_in.effort, &failure) catch |err| {
             applied.storage_error = err;
             return applied;
         };
-        defer candidate.deinit(app.allocator);
-        candidate.recordSessionChoice(app.allocator, sign_in.model, sign_in.effort) catch |err| {
-            applied.storage_error = err;
-            return applied;
-        };
-        var snapshot = provider_oauth_mod.StoredSnapshot.capture(
-            app.allocator,
-            app.stateRoot(),
-            provider_ids_mod.Slug.lit("metask"),
-        ) catch |err| {
-            applied.storage_error = err;
-            return applied;
-        };
-        defer snapshot.deinit();
-
-        @import("metacodes-internal").api.provider_login.importTokenResponse(
-            app.allocator,
-            app.stateRoot(),
-            provider_ids_mod.Slug.lit("metask"),
-            token_json,
-            null,
-            diagnostic,
-        ) catch |err| {
+        defer transaction.deinit();
+        transaction.commit(token_json, diagnostic, &failure) catch |err| {
             applied.storage_error = if (diagnostic) |out| out.cause orelse err else err;
+            applied.rollback_error = failure.rollback_error;
             return applied;
         };
-        auth.saveDefault(app.allocator, app.stateRoot(), candidate) catch |err| {
-            applied.storage_error = err;
-            applied.rollback_error = app.rollbackMetaskSession(&snapshot, &previous, had_auth);
-            return applied;
-        };
-
         app.bindMetaskSession(sign_in) catch |err| {
             applied.switch_error = err;
-            applied.rollback_error = app.rollbackMetaskSession(&snapshot, &previous, had_auth);
+            applied.rollback_error = transaction.rollback();
             return applied;
         };
-        if (app.forgetStoredDefault()) |forgotten| {
-            applied.default_forgotten = forgotten;
-        } else |err| {
-            applied.default_error = err;
-        }
-        // Stored and bound: the session the snapshot holds, which a rollback
-        // would have put back, is revoked at Metask now (#560), bounded as
-        // `/logout`. Left alone it would stay valid there, with nothing
-        // here that could end it.
-        applied.replaced = metask_oauth_mod.revokeReplaced(app.allocator, snapshot.contents, token_json, metask_oauth_mod.siteUrl(), 3000);
-        return applied;
-    }
-
-    /// Restore both durable halves, attempting the auth file even if the
-    /// session restore failed. The live OAuth object was never retired.
-    fn rollbackMetaskSession(
-        app: *App,
-        snapshot: *const provider_oauth_mod.StoredSnapshot,
-        previous: *const @import("metacodes-internal").core.auth.StoredCredentials,
-        had_auth: bool,
-    ) ?anyerror {
-        var first_error: ?anyerror = null;
-        snapshot.restore() catch |err| {
-            first_error = err;
+        const completion = transaction.finish(token_json) catch |err| {
+            applied.storage_error = err;
+            return applied;
         };
-        const auth = @import("metacodes-internal").core.auth;
-        if (had_auth) {
-            auth.saveDefault(app.allocator, app.stateRoot(), previous.*) catch |err| {
-                if (first_error == null) first_error = err;
-            };
-        } else {
-            auth.clearDefault(app.allocator, app.stateRoot()) catch |err| {
-                if (first_error == null) first_error = err;
-            };
+        applied.replaced = completion.replaced;
+        switch (completion.default) {
+            .none => app.adoptMetaskDefault(),
+            .forgotten => {
+                applied.default_forgotten = true;
+                app.adoptMetaskDefault();
+            },
+            .failed, .unreadable => |err| applied.default_error = err,
         }
-        return first_error;
+        return applied;
     }
 
     /// Undo the Metask inventory a failed `/login` ingested (#485): the
@@ -2402,7 +2353,7 @@ pub const App = struct {
 
     pub fn adoptMetaskSignOut(app: *App, default_cleared: bool) !MetaskSignedOut {
         const host = try app.providerHost();
-        if (default_cleared) app.adoptForgottenDefault();
+        if (default_cleared) app.adoptMetaskDefault();
         const on_metask = switch (app.route_state) {
             .bound => |origin| origin == .metask,
             .unbound => false,
@@ -2439,7 +2390,7 @@ pub const App = struct {
         };
     }
 
-    fn adoptForgottenDefault(app: *App) void {
+    pub fn adoptMetaskDefault(app: *App) void {
         const host = app.provider_host orelse return;
         var store = provider_config_store.Store.initHome(app.allocator, app.stateRoot()) catch return;
         defer store.deinit();
@@ -2464,17 +2415,12 @@ pub const App = struct {
     /// #485: the most recent explicit choice is the sign-in). True when one
     /// was stored.
     pub fn forgetStoredDefault(app: *App) !bool {
-        var store = provider_config_store.Store.initHome(app.allocator, app.stateRoot()) catch |err| switch (err) {
-            error.NoHome => return false,
-            else => return err,
-        };
-        defer store.deinit();
-        const outcome = try provider_config_store.clearGlobalSelection(&store, null);
-        if (app.provider_host) |host| {
-            host.kernel.adoptConfigRevision(outcome.result.config_revision);
-            host.kernel.forgetGlobalSelection();
+        const outcome = @import("metacodes-internal").api.stored_sign_in.forgetDefault(app.allocator, app.stateRoot());
+        switch (outcome) {
+            .none, .forgotten => app.adoptMetaskDefault(),
+            .failed, .unreadable => |err| return err,
         }
-        return outcome.cleared;
+        return outcome == .forgotten;
     }
 
     /// What `/logout <provider>` did (#485).
@@ -4247,17 +4193,26 @@ pub const App = struct {
         // a block-scoped errdefer would have already gone out of scope by then,
         // leaving the registry on the new route while the session is on the old.
         errdefer if (jobs_rerouted) {
-            if (app.agent_jobs) |*jobs| jobs.setRoute(
-                previous_key,
-                previous_url,
-                previous_kind,
-                previous_protocol,
-                previous_scheme,
-                previous_dialect,
-            ) catch {};
+            if (app.agent_jobs) |*jobs| jobs.setRoute(.{
+                .credential = .{ .fixed = previous_key },
+                .base_url = previous_url,
+                .model = app.activeModel(),
+                .provider_kind = previous_kind,
+                .openai_protocol = previous_protocol,
+                .auth_scheme = previous_scheme,
+                .dialect = previous_dialect,
+            }) catch {};
         };
         if (app.agent_jobs) |*jobs| {
-            try jobs.setRoute(secret, endpoint, binding.transport, binding.openai_protocol, binding.auth_scheme, binding.dialect);
+            try jobs.setRoute(.{
+                .credential = .{ .fixed = secret },
+                .base_url = endpoint,
+                .model = binding.request_model_id,
+                .provider_kind = binding.transport,
+                .openai_protocol = binding.openai_protocol,
+                .auth_scheme = binding.auth_scheme,
+                .dialect = binding.dialect,
+            });
             jobs_rerouted = true;
         }
 
@@ -5081,14 +5036,15 @@ pub const App = struct {
         // call the route switch uses; a failure here leaves everything on the
         // previous token rather than splitting the session across two.
         if (app.agent_jobs) |*jobs| {
-            try jobs.setRoute(
-                token,
-                app.config.base_url,
-                app.config.provider_kind,
-                app.config.openai_protocol,
-                app.config.auth_scheme,
-                app.config.dialect,
-            );
+            try jobs.setRoute(.{
+                .credential = .{ .fixed = token },
+                .base_url = app.config.base_url,
+                .model = app.activeModel(),
+                .provider_kind = app.config.provider_kind,
+                .openai_protocol = app.config.openai_protocol,
+                .auth_scheme = app.config.auth_scheme,
+                .dialect = app.config.dialect,
+            });
         }
 
         if (app.swarm.teammates) |*teammates| _ = teammates.replaceKeyIfHeld(app.swarm.api_key, token) catch |err| blk: {

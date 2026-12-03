@@ -1,11 +1,11 @@
 const std = @import("std");
-const model_name = @import("metacodes-internal").api.model_name;
+const model_name = @import("metacodes-base").api.model_name;
 const builtin = @import("builtin");
-const platform_term = @import("metacodes-internal").platform.terminal;
+const platform_term = @import("platform").terminal;
 const terminal_prompt = @import("app/terminal_prompt.zig");
-const pfs = @import("metacodes-internal").platform.fs;
-const platform_signal = @import("metacodes-internal").platform.signal;
-const platform_net = @import("metacodes-internal").platform.net;
+const pfs = @import("platform").fs;
+const platform_signal = @import("platform").signal;
+const platform_net = @import("platform").net;
 const types = @import("metacodes-internal").types;
 const app_mod = @import("metacodes-runner").app_root;
 const startup = @import("metacodes-runner").startup;
@@ -49,7 +49,7 @@ const StoredKey = sign_in.StoredKey;
 const MetaskModel = sign_in.Model;
 const LoginPoll = sign_in.Poll;
 const Polled = sign_in.Polled;
-const version_info = @import("metacodes-internal").version_info;
+const version_info = @import("metacodes-base").version_info;
 const invocation = @import("metacodes-runner").app.invocation;
 const teammate_route_mod = @import("metacodes-runner").app.teammate_route;
 const kernel_commands = @import("metacodes-runner").kernel_commands;
@@ -70,7 +70,7 @@ pub const permission_names = @import("permission_names.zig");
 const kernel_auth = @import("kernel_auth.zig");
 const key_sign_in = @import("metacodes-runner").key_sign_in;
 
-const VERSION = @import("metacodes-internal").version.semver;
+const VERSION = @import("metacodes-base").version.semver;
 
 pub const std_options = startup.std_options;
 
@@ -87,8 +87,8 @@ fn panicAfterPendingOutput(msg: []const u8, first_trace_addr: ?usize) noreturn {
 }
 
 const compact_summary = @import("metacodes-internal").core.compact_summary;
-const util_time = @import("metacodes-internal").util.time;
-const platform_fs = @import("metacodes-internal").platform.fs;
+const util_time = @import("metacodes-base").util.time;
+const platform_fs = @import("platform").fs;
 pub const repl_headless = @import("metacodes-runner").headless;
 pub const repl_next_step = @import("metacodes-runner").next_step; // pub: the component test reads the route a /model pick moved to
 pub const repl_loop = @import("repl/loop.zig");
@@ -182,6 +182,7 @@ pub fn main(init: std.process.Init) !void {
         printHelp();
         std.process.exit(0);
     }
+    @import("metacodes-runner").feedback.build = .{ .commit = build_options.commit, .dirty = build_options.dirty };
     startup.recordInvocation(init, allocator);
     const leading_state_dir = startup.begin(init, allocator);
 
@@ -268,7 +269,7 @@ const Terminal = struct {
     }
 
     fn host(_: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const types.Config, api_key: []const u8, running_version: []const u8) void {
-        const log = @import("metacodes-internal").util.log;
+        const log = @import("metacodes-base").util.log;
         // U10-D:`serve [port]` daemon 模式 → 经 registry/host/app_driver 跑 session,SIGINT 优雅关停。
         // --sessions N(N ≥ 0)或 --uds → serveMulti(sessions under /s/<id>/*, created and
         // destroyed over HTTP, U10-C/#254)。
@@ -410,11 +411,11 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
         return 2;
     }
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const exe = @import("metacodes-internal").platform.paths.selfExeRealPath(&exe_buf) orelse {
+    const exe = @import("platform").paths.selfExeRealPath(&exe_buf) orelse {
         std.debug.print("error: cannot locate this executable\n", .{});
         return 1;
     };
-    const source_root = @import("metacodes-internal").util.state_root.prefixOf(exe) orelse {
+    const source_root = @import("metacodes-base").util.state_root.prefixOf(exe) orelse {
         std.debug.print("error: this executable is not inside a release unit (<root>/bin/metacodes)\n", .{});
         return 1;
     };
@@ -522,11 +523,11 @@ fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator
     }
     if (leadingStateDir(init, allocator).value) |dir| options.state_dir = absolutePath(allocator, dir) orelse return 2;
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const exe = @import("metacodes-internal").platform.paths.selfExeRealPath(&exe_buf) orelse {
+    const exe = @import("platform").paths.selfExeRealPath(&exe_buf) orelse {
         std.debug.print("error: cannot locate this executable\n", .{});
         return 1;
     };
-    options.prefix = @import("metacodes-internal").util.state_root.prefixOf(exe) orelse {
+    options.prefix = @import("metacodes-base").util.state_root.prefixOf(exe) orelse {
         std.debug.print("error: this executable is not inside an install (<prefix>/bin/metacodes)\n", .{});
         return 1;
     };
@@ -659,7 +660,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     _ = args.next(); // 跳过 argv[0](程序名)
     for (0..leading) |_| _ = args.next(); // a leading --state-dir, already applied
     const cmd = args.next() orelse return null;
-    const subcommands = [_][]const u8{ "bench", "install", "logout", "login", "mcp", "providers", "terminal-setup", "update" };
+    const subcommands = [_][]const u8{ "bench", "feedback", "install", "logout", "login", "mcp", "providers", "terminal-setup", "update" };
     for (subcommands) |name| {
         if (std.mem.eql(u8, cmd, name)) break;
     } else return null;
@@ -676,6 +677,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     }
     const state_dir = hostStateRoot() catch return 2;
     kernel_runtime.start(.{ .state_dir = state_dir, .release_layout = build_options.release_layout }) catch return 2;
+    if (std.mem.eql(u8, cmd, "feedback")) return @import("metacodes-runner").feedback_reproduce.run(&args, allocator, init.io, state_dir);
     if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
     if (std.mem.eql(u8, cmd, "providers")) return @import("app/providers_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
     if (std.mem.eql(u8, cmd, "terminal-setup")) return @import("app/terminal_setup/cli.zig").run(&args, allocator, init.io, state_dir);
@@ -2032,6 +2034,9 @@ fn printHelp() void {
         \\  terminal-setup [--dry-run | --restore] [--terminal <name>] [--keybindings <file>]
         \\                        Bind Shift+Enter to a newline in Apple Terminal or VS Code (and forks),
         \\                        after a backup; --restore undoes it (terminal-setup --help for more)
+        \\  import <claude-code|codex|workbuddy|dsh> <session-file>
+        \\                        Copy another agent's saved session into this directory's sessions, to
+        \\                        continue with --resume; import --help for where each agent keeps them
         \\  mcp add <name> --url <url> | mcp add <name> -- <command> [<arg>...] | mcp remove <name>
         \\  | mcp list | mcp login <server> [--no-browser] | mcp logout <server>
         \\                        Install an MCP server in config.json (checked on the spot), list each
@@ -2245,6 +2250,7 @@ test {
     _ = &@import("app/release_fetch.zig");
     _ = &@import("app/update.zig");
     _ = &@import("app/update_notice.zig");
+    _ = &@import("repl/feedback_flow.zig");
     _ = &@import("app/terminal_setup/jsonc.zig");
     _ = &@import("app/terminal_setup/files.zig");
     _ = &@import("app/terminal_setup/vscode.zig");

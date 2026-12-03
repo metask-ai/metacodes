@@ -8,9 +8,9 @@
 //! 调用方（loop.zig）负责：唯一候选直接补全；多候选打印列表 + 补到公共前缀。
 
 const std = @import("std");
-const tt = @import("metacodes-internal").tools.test_tmp; // 测试 fixture 唯一路径(并发隔离)
-const pfs = @import("metacodes-internal").platform.fs;
-const pdir = @import("metacodes-internal").platform.dir;
+const tt = @import("metacodes-base").tools.test_tmp; // 测试 fixture 唯一路径(并发隔离)
+const pfs = @import("platform").fs;
+const pdir = @import("platform").dir;
 
 pub const SlashKind = enum { builtin, skill };
 
@@ -84,6 +84,7 @@ pub const SLASH_COMMAND_TABLE = [_]SlashCmd{
     .{ .name = "/agents", .desc = "List available subagents" },
     .{ .name = "/alias", .desc = "Name a route: pin, float, use, or remove" },
     .{ .name = "/btw", .desc = "Ask a side question without adding it to the conversation", .hint = "<question>", .takes_args = true },
+    .{ .name = "/bug", .desc = "Report a bug, optionally with this session attached" },
     .{ .name = "/clear", .desc = "Start a new session with empty context" },
     .{ .name = "/commit", .desc = "Create a git commit" },
     .{ .name = "/compact", .desc = "Free up context by dropping the oldest messages" },
@@ -93,6 +94,7 @@ pub const SLASH_COMMAND_TABLE = [_]SlashCmd{
     .{ .name = "/edit", .desc = "Edit one of your messages and rerun from it", .hint = "<n> <text>", .takes_args = true },
     .{ .name = "/effort", .desc = "Show or set reasoning effort" },
     .{ .name = "/exit", .desc = "Exit metacodes" },
+    .{ .name = "/feedback", .desc = "Send us a suggestion" },
     .{ .name = "/goal", .desc = "View or manage the session goal" },
     .{ .name = "/help", .desc = "Show help and available commands" },
     .{ .name = "/history", .desc = "Show input history" },
