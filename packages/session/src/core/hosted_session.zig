@@ -132,6 +132,29 @@ pub const HostedRun = struct {
     options: RunOptions,
 };
 
+pub const BackendBridge = struct {
+    backend: *const ui_backend.UiBackend,
+
+    pub fn sink(self: *BackendBridge) EventSink {
+        return .{ .ctx = @ptrCast(self), .emit = emitThunk };
+    }
+
+    pub fn input(self: *BackendBridge) HostInput {
+        return .{ .ctx = @ptrCast(self), .poll = pollThunk };
+    }
+
+    fn emitThunk(ctx: *anyopaque, session: SessionId, _: u64, event: CoreEvent) bool {
+        const self: *BackendBridge = @ptrCast(@alignCast(ctx));
+        self.backend.emitEvent(session, event);
+        return true;
+    }
+
+    fn pollThunk(ctx: *anyopaque, session: SessionId) ?UiEvent {
+        const self: *BackendBridge = @ptrCast(@alignCast(ctx));
+        return self.backend.poll(self.backend.ctx, session);
+    }
+};
+
 pub const RunError = error{SessionBusy};
 
 pub const HostedSession = struct {

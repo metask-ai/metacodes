@@ -24,11 +24,6 @@ const session_theme = @import("repl/tui/session_theme.zig");
 const session_intent = @import("session_intent.zig");
 const agent_loop = @import("metacodes-internal").core.agent_loop;
 const hosted_session = @import("metacodes-internal").core.hosted_session;
-const ui_backend = @import("metacodes-internal").core.protocol.ui_backend;
-const UiBackend = ui_backend.UiBackend;
-const CoreEvent = ui_backend.CoreEvent;
-const UiEvent = ui_backend.UiEvent;
-const SessionId = ui_backend.SessionId;
 const conversation_mod = @import("metacodes-internal").core.conversation;
 const permission_mode = @import("metacodes-internal").permission.mode;
 const util_json = @import("metacodes-internal").util.json;
@@ -622,6 +617,10 @@ fn shellDispatchImpl(self: *SessionService, alloc: std.mem.Allocator, command: [
 /// 等 7 字段;web 缺 lsp/swarm/background_request)——漂移在此收敛。
 /// 宿主专属字段(ui_requester、run_control 三件套、eval gate/policy、max_turns、
 /// spawn_tick_fn)由宿主在返回值上补;emit_tool_cards 默认开,WriterBackend 宿主可关。
+pub const RunOptions = hosted_session.RunOptions;
+pub const EventSink = hosted_session.EventSink;
+pub const BackendBridge = hosted_session.BackendBridge;
+
 pub fn buildHostedOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) hosted_session.RunOptions {
     // Nothing provider-visible exists before every MCP server has reported.
     // The REPL joins at its own join points (interruptibly); a path that got
@@ -700,29 +699,6 @@ pub fn buildHostedOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) 
 pub fn buildRunOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) agent_loop.Options {
     return hosted_session.loopOptions(app.session_id, &app.abort, buildHostedOptions(app, synthetic_user_input));
 }
-
-pub const BackendBridge = struct {
-    backend: *const UiBackend,
-
-    pub fn sink(self: *BackendBridge) hosted_session.EventSink {
-        return .{ .ctx = @ptrCast(self), .emit = emitThunk };
-    }
-
-    pub fn input(self: *BackendBridge) hosted_session.HostInput {
-        return .{ .ctx = @ptrCast(self), .poll = pollThunk };
-    }
-
-    fn emitThunk(ctx: *anyopaque, session: SessionId, _: u64, event: CoreEvent) bool {
-        const self: *BackendBridge = @ptrCast(@alignCast(ctx));
-        self.backend.emitEvent(session, event);
-        return true;
-    }
-
-    fn pollThunk(ctx: *anyopaque, session: SessionId) ?UiEvent {
-        const self: *BackendBridge = @ptrCast(@alignCast(ctx));
-        return self.backend.poll(self.backend.ctx, session);
-    }
-};
 
 pub fn runHosted(
     app: *app_mod.App,

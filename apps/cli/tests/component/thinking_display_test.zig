@@ -389,7 +389,11 @@ test "a resumed reply whose thinking follows a text block without a newline repl
 fn requestBodyWithoutRoot(fx: *Fixture, index: usize) ![]u8 {
     const request = fx.server.requestAt(index) orelse return error.TestExpectedEqual;
     const root = fx.root_buffer[0..fx.root_len];
-    return std.mem.replaceOwned(u8, gpa, request.body(), root, "<root>");
+    const json_root = try std.mem.replaceOwned(u8, gpa, root, "\\", "\\\\");
+    defer gpa.free(json_root);
+    const without_json_root = try std.mem.replaceOwned(u8, gpa, request.body(), json_root, "<root>");
+    defer gpa.free(without_json_root);
+    return std.mem.replaceOwned(u8, gpa, without_json_root, root, "<root>");
 }
 
 test "L2 a turn run through the App's HostedSession draws the same screen and sends the same request bytes as the direct loop" {

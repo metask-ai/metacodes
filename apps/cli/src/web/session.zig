@@ -23,7 +23,6 @@
 const std = @import("std");
 const time = @import("metacodes-internal").util.time;
 const app_mod = @import("metacodes-runner").app_root;
-const hosted_session = @import("metacodes-internal").core.hosted_session;
 const project_activation = @import("metacodes-internal").core.project_rule_activation;
 const run_journal = @import("metacodes-internal").core.tool_observation_journal;
 const journal_mod = @import("metacodes-internal").core.event_journal;
@@ -451,7 +450,7 @@ fn shellCommandResult(svc: *session_service_mod.SessionService, wb: *WebBackend,
 /// **U10-D → U11**:构造 web/daemon session 的运行参数(web run() 与 daemon
 /// app_driver 共用)。字段装配走 canonical session_service.buildHostedOptions,只补 web
 /// 宿主专属的 ui_requester(WebBackend 对话框)和有人在看时才接的过程门。
-pub fn webHostedOptions(app: *app_mod.App, wb: *WebBackend, scoped_recall: ?[]const u8) hosted_session.RunOptions {
+pub fn webHostedOptions(app: *app_mod.App, wb: *WebBackend, scoped_recall: ?[]const u8) session_service_mod.RunOptions {
     var options = session_service_mod.buildHostedOptions(app, scoped_recall);
     options.ui_requester = wb.requester();
     // 进度更新义务(#114):web 会话有人在看,与 REPL 主 run 同样接上(宿主契约字段,canonical 不带)。
