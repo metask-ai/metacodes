@@ -940,7 +940,7 @@ class LayoutTest(unittest.TestCase):
                 self.assertEqual(ci_scope.classify([path], layout=layout)[0], "full")
         for path, expected, expect_sdk in (
             ("src/lib.zig", ("facade", "runner", "cli"), False),
-            ("packages/teamwork/src/root.zig", ("teamwork", "facade", "runner", "cli"), False),
+            ("packages/teamwork/src/root.zig", ("teamwork", "facade", "agentcore", "runner", "cli"), True),
             ("packages/session/src/root.zig", ("session", "facade", "agentcore", "runner", "cli"), True),
             ("packages/coding/src/core/agent_loop.zig", ("coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
             ("packages/lsp/src/client.zig", ("lsp", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
