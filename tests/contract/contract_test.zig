@@ -362,6 +362,9 @@ const kernel_command_cases = [_]CliCase{
     .{ .name = "doctor-unknown-flag", .args = &.{ "doctor", "--bogus" } },
     .{ .name = "doctor-plain", .args = &.{ "doctor", "--plain" } },
     .{ .name = "doctor-json-strict", .args = &.{ "doctor", "--json", "--strict" } },
+    .{ .name = "import-no-source", .args = &.{"import"} },
+    .{ .name = "import-help", .args = &.{ "import", "--help" } },
+    .{ .name = "import-unknown-source", .args = &.{ "import", "cursor", "/nonexistent" } },
     .{ .name = "kg-no-subcommand", .args = &.{"kg"} },
     .{ .name = "kg-unknown-subcommand", .args = &.{ "kg", "bogus" } },
     .{ .name = "kg-install-bad-port", .args = &.{ "kg", "install", "--port", "0" } },
@@ -379,7 +382,7 @@ const kernel_command_cases = [_]CliCase{
     .{ .name = "teamwork-run-no-request", .args = &.{ "teamwork", "run" } },
 };
 
-test "runner: doctor, kg, kgd, ledger, sealed and teamwork print what the metacodes subcommands of the same name print, with the same exit code" {
+test "runner: doctor, import, kg, kgd, ledger, sealed and teamwork print what the metacodes subcommands of the same name print, with the same exit code" {
     const env = try Env.load();
     var outer = std.heap.ArenaAllocator.init(testing.allocator);
     defer outer.deinit();

@@ -35,6 +35,7 @@ var temp_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var state_home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var codex_home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var launcher_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
+var invoked_command_utf8: if (is_windows) [256]u8 else void = undefined;
 var git_bash_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 
 fn envNonEmptyW(name: [*:0]const u16, out: []u8) ?[]const u8 {
@@ -89,6 +90,13 @@ pub const launcher_env_name = "METACODES_LAUNCHER";
 pub fn launcherEnv() ?[]const u8 {
     if (is_windows) return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral(launcher_env_name), &launcher_utf8);
     return envNonEmpty(launcher_env_name);
+}
+
+pub const invoked_command_env_name = "METACODES_INVOKED_COMMAND";
+
+pub fn invokedCommandEnv() ?[]const u8 {
+    if (is_windows) return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral(invoked_command_env_name), &invoked_command_utf8);
+    return envNonEmpty(invoked_command_env_name);
 }
 
 pub const git_bash_env_name = "METACODES_GIT_BASH_PATH";

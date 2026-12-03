@@ -202,9 +202,10 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         "-m",
         "unittest",
         "scripts.tests.test_ci_evidence",
+        "scripts.tests.test_premerge_check",
         "-v",
     });
-    const ci_evidence_test_step = b.step("test:ci-evidence", "Test CI evidence");
+    const ci_evidence_test_step = b.step("test:ci-evidence", "Test CI evidence and the pre-merge check");
     ci_evidence_test_step.dependOn(&ci_evidence_test_cmd.step);
     units_test_step.dependOn(&ci_evidence_test_cmd.step);
     const release_cut_test_cmd = b.addSystemCommand(&.{

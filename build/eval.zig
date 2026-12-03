@@ -88,7 +88,8 @@ pub fn add(b: *std.Build, inputs: Inputs) void {
                 "scripts/eval/runtime_arm_smoke.py",
                 "--binary",
             });
-            arm_smoke.addArtifactArg(exe);
+            arm_smoke.step.dependOn(b.getInstallStep());
+            arm_smoke.addArg(b.getInstallPath(.bin, exe.out_filename));
             arm_smoke.addArg("--tinykg-binary");
             arm_smoke.addFileArg(tinykg.artifact);
             arm_smoke.addArgs(&.{ "--expected-version", manifest.version });
@@ -164,7 +165,8 @@ pub fn add(b: *std.Build, inputs: Inputs) void {
                         "scripts/eval/chained_memory_smoke.py",
                         "--binary",
                     });
-                    chained_memory_smoke.addArtifactArg(exe);
+                    chained_memory_smoke.step.dependOn(b.getInstallStep());
+                    chained_memory_smoke.addArg(b.getInstallPath(.bin, exe.out_filename));
                     chained_memory_smoke.addArg("--tinykg-binary");
                     chained_memory_smoke.addFileArg(tinykg.artifact);
                     chained_memory_smoke.addArg("--tinykgd-binary");
