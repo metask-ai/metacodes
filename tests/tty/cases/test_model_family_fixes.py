@@ -1,9 +1,10 @@
 import http.server
 import json
+import re
 import threading
 
 from tty_driver import READY, run, submit, wait_for
-from asserts import TTYAssert
+from asserts import TTYAssert, split_frames
 
 
 ROWS, COLS = 30, 110
@@ -18,6 +19,11 @@ LEVELLED_MODELS = [
                       "thinking": {"types": {"enabled": {"supported": True}, "adaptive": {"supported": False}},
                                    "supported": True}}},
     {"id": "kimi-k3", "display_name": "Kimi K3", "max_input_tokens": 262144, "max_tokens": 32768},
+]
+
+SELECTOR_MODELS = [
+    {"id": "claude-gateway-sonnet-20260702", "max_tokens": 8192, "max_input_tokens": 200000},
+    {"id": "claude-gateway-haiku-20260702", "max_tokens": 8192, "max_input_tokens": 200000},
 ]
 
 
@@ -145,8 +151,8 @@ def test_models_on_a_route_with_an_account_key_list_opens_the_key_menu(bin_path)
         raise AssertionError(f"the key list should be asked once: {keys_listed!r}")
 
 
-def _on_levelled_gateway(bin_path, events, model):
-    server = _serve_gateway([], LEVELLED_MODELS)
+def _on_gateway(bin_path, events, models, extra_args=()):
+    server = _serve_gateway([], models)
     try:
         raw = run(
             bin_path,
@@ -154,13 +160,17 @@ def _on_levelled_gateway(bin_path, events, model):
             term_size=(ROWS, COLS),
             base_url=f"http://127.0.0.1:{server.server_port}/v1/messages",
             env={"METACODES_NO_PROBE": None},
-            extra_args=["--model", model],
+            extra_args=list(extra_args),
             startup_drain=1.2,
             per_key_drain=0.08,
         )
     finally:
         server.shutdown()
     return TTYAssert(raw, rows=ROWS, cols=COLS)
+
+
+def _on_levelled_gateway(bin_path, events, model):
+    return _on_gateway(bin_path, events, LEVELLED_MODELS, ["--model", model])
 
 
 def test_effort_lists_and_takes_only_the_levels_the_route_declares(bin_path):
@@ -200,3 +210,30 @@ def test_effort_without_a_catalog_entry_lists_every_level_and_takes_max(bin_path
         a._fail("an unset level should read as the route's default")
     if "Usage: /effort <none|minimal|low|medium|high|xhigh|max>" not in text:
         a._fail("without a catalog entry the usage should list every level, max included")
+
+
+def _prose_text(a):
+    prose = b"".join(chunk for kind, chunk in split_frames(a.raw) if kind == "prose")
+    return re.sub(rb"\x1b\[[0-9;?>]*[A-Za-z]", b"", prose).decode("utf-8", "replace")
+
+
+def test_model_list_group_and_capability_are_gone_and_a_model_id_still_switches(bin_path):
+    a = _on_gateway(
+        bin_path,
+        submit("/model list", "unknown /model selector: list")
+        + submit("/model group anthropic", "unknown /model selector: group anthropic")
+        + submit("/model capability thinking", "unknown /model selector: capability thinking")
+        + submit("/model use claude-gateway-haiku-20260702", "switched to claude-gateway-haiku-20260702")
+        + submit("/model claude-gateway-sonnet-20260702", "switched to claude-gateway-sonnet-20260702"),
+        SELECTOR_MODELS,
+    )
+    prose = _prose_text(a)
+    for answer in ("unknown /model selector: list", "unknown /model selector: group anthropic",
+                   "unknown /model selector: capability thinking", "/model use <model-id|offer-id>",
+                   "switched to claude-gateway-haiku-20260702", "switched to claude-gateway-sonnet-20260702"):
+        if answer not in prose:
+            a._fail(f"expected {answer!r} in the command output")
+    for gone in ("/model group <", "/model capability <", "filter group:", "filter capability:",
+                 "claude-opus-4-1-20250805", "claude-3-5-haiku-20241022"):
+        if gone in prose:
+            a._fail(f"a removed selector still answers: {gone!r} was printed")

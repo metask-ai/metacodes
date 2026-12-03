@@ -192,13 +192,6 @@ pub fn slashMenuOpen(catalog: SlashCatalog, line: []const u8) bool {
     return slashFilterCount(catalog, line) > 0;
 }
 
-/// `/model` 的服务端 catalog 菜单。它和普通 slash 菜单同占下边框与 footer 之间的区域,
-/// 但导航/Enter 语义是选择模型,不是选择 slash command。
-pub fn modelMenuOpen(line: []const u8) bool {
-    _ = line;
-    return false;
-}
-
 /// `/models` 的账号 API key 菜单(**凭证**选择,不是路由选择)。
 ///
 /// issue #16 起 `/model` 不再进这个菜单:路由选择归跨 UI model picker

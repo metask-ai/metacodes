@@ -2266,42 +2266,6 @@ fn readLineRaw(
                     echoUserSubmission(editor.view(), region);
                     return try allocator.dupe(u8, editor.view());
                 },
-                .model_nav => {
-                    // /model 服务端 catalog 菜单 ↑↓:只在已 probe 到服务端模型时移动选择。
-                    const n = @min(app.api_client.catalog.entries.items.len, complete.MODEL_MENU_MAX_ROWS);
-                    if (n > 0) {
-                        if (region.ui.phase.input.slash_sel >= n) region.ui.phase.input.slash_sel = n - 1;
-                        if (eff.at_nav_dir) {
-                            region.ui.phase.input.slash_sel = (region.ui.phase.input.slash_sel + 1) % n;
-                        } else {
-                            region.ui.phase.input.slash_sel = if (region.ui.phase.input.slash_sel == 0) n - 1 else region.ui.phase.input.slash_sel - 1;
-                        }
-                    }
-                    redraw(region, &editor, app);
-                    continue;
-                },
-                .model_complete, .model_select => {
-                    // Tab 填入 `/model use <id>` 继续编辑;Enter 直接提交同一条命令。
-                    const entries = app.api_client.catalog.entries.items;
-                    if (entries.len == 0) {
-                        redraw(region, &editor, app);
-                        continue;
-                    }
-                    const visible_n = @min(entries.len, complete.MODEL_MENU_MAX_ROWS);
-                    const idx = @min(region.ui.phase.input.slash_sel, visible_n - 1);
-                    const line = try std.fmt.allocPrint(allocator, "/model use {s}", .{entries[idx].model_id});
-                    defer allocator.free(line);
-                    try editor.setLine(line);
-                    region.ui.phase.input.slash_sel = 0;
-                    if (eff.action == .model_complete) {
-                        redraw(region, &editor, app);
-                        continue;
-                    }
-                    region.setInput("", 0);
-                    region.clear();
-                    echoUserSubmission(editor.view(), region);
-                    return try allocator.dupe(u8, editor.view());
-                },
                 .models_nav => {
                     // Every entry is selectable: the menu draws a window around
                     // the selection (`complete.menuWindow`), so the selection
@@ -2904,7 +2868,6 @@ fn historyPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
 
 // COMMIT/REVIEW/INIT 宏 prompt 常量已归 session_service(U11:web/daemon 同源注入)。
 
-/// /model：按分组/能力浏览模型，或切换当前 provider 内的模型。
 fn handleEffort(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
     _ = allocator;
     const levels = app.routeReasoningLevels();
@@ -3044,24 +3007,8 @@ fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
     defer allocator.free(candidates);
 
     switch (model_command.parseQuery(rest)) {
-        .list => {
-            printModelList(app, candidates, null, null);
-            return;
-        },
         .help => {
             printModelHelp();
-            return;
-        },
-        .group => |group| {
-            if (group.len == 0) {
-                cmd_output.print("usage: /model group <anthropic|opus|sonnet|haiku|openai|gemini>\n", .{});
-                return;
-            }
-            printModelList(app, candidates, group, null);
-            return;
-        },
-        .capability => |cap| {
-            printModelList(app, candidates, null, cap);
             return;
         },
         .unknown => |value| {
@@ -4041,8 +3988,6 @@ fn printModelHelp() void {
     cmd_output.print(
         \\usage:
         \\  /model                      open the picker (same as Ctrl+O)
-        \\  /model group <anthropic|opus|sonnet|haiku|openai|gemini>
-        \\  /model capability <web_search|thinking|prompt_cache|structured_output|server_tool>
         \\  /model use <model-id|offer-id>
         \\  /model <model-id>
         \\
@@ -4055,66 +4000,11 @@ fn printModelHelp() void {
     , .{});
 }
 
-fn printModelList(
-    app: *app_mod.App,
-    candidates: []const model_command.Candidate,
-    group_filter: ?[]const u8,
-    cap_filter: ?model_command.Capability,
-) void {
-    cmd_output.print("current model: \x1b[36m{s}\x1b[0m  provider={s}\n", .{ app.displayModel(), @tagName(app.config.provider_kind) });
-    if (group_filter) |g| cmd_output.print("filter group: {s}\n", .{g});
-    if (cap_filter) |cap| cmd_output.print("filter capability: {s}\n", .{model_command.capabilityLabel(cap)});
-
-    var listed: usize = 0;
-    var last_group: []const u8 = "";
-    for (candidates) |c| {
-        if (group_filter) |g| if (!model_command.matchesGroup(c, g)) continue;
-        if (cap_filter) |cap| if (!model_command.supports(c.provider, c.id, cap)) continue;
-        if (!std.mem.eql(u8, last_group, c.group)) {
-            last_group = c.group;
-            cmd_output.print("\n{s}:\n", .{c.group});
-        }
-        printModelCandidate(c, std.mem.eql(u8, c.id, app.activeModel()));
-        listed += 1;
-    }
-
-    if (listed == 0) {
-        cmd_output.print("  no models match this selector for provider {s}\n", .{@tagName(app.config.provider_kind)});
-    }
-    cmd_output.print("\nusage: /model use <model-id>  |  /model group <name>  |  /model capability <name>\n", .{});
-}
-
-fn printModelCandidate(c: model_command.Candidate, current: bool) void {
-    if (current) {
-        cmd_output.print("  \x1b[36m*{s}\x1b[0m", .{c.id});
-    } else {
-        cmd_output.print("   {s}", .{c.id});
-    }
-    cmd_output.print("  [{s}/{s} {s}]", .{ @tagName(c.provider), c.group, @tagName(c.source) });
-    if (c.max_input_tokens) |v| cmd_output.print(" context={d}", .{v});
-    if (c.max_tokens) |v| cmd_output.print(" max_output={d}", .{v});
-    cmd_output.print(" capabilities=", .{});
-    printCapabilities(c.provider, c.id);
-    cmd_output.print("\n", .{});
-}
-
 fn reasoningOptionCount(app: *const app_mod.App) usize {
     const idx = app.models_picker_model_index orelse return 0;
     if (idx >= app.api_client.catalog.entries.items.len) return 0;
     var buf: @import("metacodes-internal").api.catalog.ReasoningOptions = undefined;
     return @import("metacodes-internal").api.catalog.reasoningOptions(app.api_client.catalog.entries.items[idx].reasoning_mask, &buf).len;
-}
-
-fn printCapabilities(provider: types_mod.ProviderKind, model: []const u8) void {
-    const caps = [_]model_command.Capability{ .web_search, .server_tool, .extended_thinking, .prompt_cache, .structured_output };
-    var first = true;
-    for (caps) |cap| {
-        if (!model_command.supports(provider, model, cap)) continue;
-        if (!first) cmd_output.print(",", .{});
-        cmd_output.print("{s}", .{model_command.capabilityLabel(cap)});
-        first = false;
-    }
-    if (first) cmd_output.print("none", .{});
 }
 
 fn switchModel(

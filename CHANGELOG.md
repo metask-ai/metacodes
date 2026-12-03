@@ -79,6 +79,15 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **`/model list`, `/model group` and `/model capability` are gone (#1074).**
+  The group and capability selectors listed a built-in table of 13 old model
+  ids that the picker does not offer, and `/model list` already answered
+  "unknown /model selector"; a bare group or capability name such as
+  `/model sonnet` no longer lists models either. Choose a model in the picker
+  (`/model` or Ctrl+O), or switch by name with `/model <id>` or
+  `/model use <id|offer-id>` as before. When the server's model list is
+  unavailable, the model level of `/models` no longer suggests local model
+  groups.
 - **The kernel no longer keeps display state for the TUI.** The edit card
   highlights the new side of each hunk in the `gitDiff` it is given, so
   `agent_loop.Options.edit_hl_cache`, `ToolContext.edit_hl_cache` and the

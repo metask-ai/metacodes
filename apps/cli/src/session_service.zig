@@ -207,7 +207,7 @@ pub const SessionService = struct {
         // 按字面交给 provider 守卫拒绝(明确报错,不静默映射硬编码 ID,不无声 no-op)。
         const resolved = model_availability.resolveTierName(self.app.activeModelTiers(), model_id);
         // provider 守卫(对齐 loop.zig 旧 /model；顺带修 web /model 之前漏守卫)：收集当前
-        // provider 的候选，拒绝跨 provider 的 model。候选 slice owned,元素借 catalog/BUILTINS。
+        // provider 的候选，拒绝跨 provider 的 model。候选 slice owned,元素借 catalog。
         const candidates = model_command.collectCandidates(alloc, self.app.config.provider_kind, self.app.api_client.catalog.entries.items) catch {
             return .{ .refused = .{ .kind = .err, .ok = false, .data = .{ .text = "model catalog unavailable" } } };
         };
