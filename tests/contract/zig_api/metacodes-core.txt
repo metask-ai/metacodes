@@ -516,6 +516,8 @@ metacodes-core.agent_session.DEFAULT_BUILTIN_TOOLS: const = first_party_plugins.
 metacodes-core.agent_session.SESSION_BUILTIN_TOOLS: const = DEFAULT_BUILTIN_TOOLS ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{"AskUserQuestion"} ++ search_tools
 metacodes-core.agent_session.TEAM_BUILTIN_TOOLS: const = [_][]const u8{ "TeamCreate", "TeamDelete", "SendMessage", "SpawnTeammate" }
 metacodes-core.agent_session.CRON_BUILTIN_TOOLS: const = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" }
+metacodes-core.agent_session.WORKSPACE_BUILTIN_TOOLS: const = [_][]const u8{ "ApplyPatch", "NotebookEdit", "Monitor" }
+metacodes-core.agent_session.LSP_BUILTIN_TOOLS: const = [_][]const u8{ "CodeMap", "FindSymbol" }
 metacodes-core.agent_session.KG_BUILTIN_TOOLS: const = [_][]const u8{ "KgRemember", "KgRecall", "KgContext", "FormalAuditTask" }
 metacodes-core.agent_session.TASK_BUILTIN_TOOLS: const = [_][]const u8{ "Task", "Agent", "TaskBatch", "TaskOutput", "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate" }
 metacodes-core.agent_session.isCronBuiltin: fn isCronBuiltin(name: []const u8) bool
@@ -787,6 +789,7 @@ metacodes-core.agent_session.AgentSession.jobs: ?JobRegistry
 metacodes-core.agent_session.AgentSession.agent_jobs: ?AgentJobRegistry = null
 metacodes-core.agent_session.AgentSession.tasks: TaskStore
 metacodes-core.agent_session.AgentSession.kg: ?*kg_attachment.Attachment = null
+metacodes-core.agent_session.AgentSession.lsp: ?*@import("service.zig").Service = null
 metacodes-core.agent_session.AgentSession.run_policy: run_policy_mod.Owned
 metacodes-core.agent_session.AgentSession.background_request: std.atomic.Value(bool) = .init(false)
 metacodes-core.agent_session.AgentSession.hooks: ?hook_files.Loaded = null
