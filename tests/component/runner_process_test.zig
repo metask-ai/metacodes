@@ -7,6 +7,7 @@ const io = std.testing.io;
 const JOURNAL = "tool-observations.jsonl";
 const LEASE = "tool-observations.lock";
 const EXIT_BOUND_MS = 15_000;
+const HANGUP: std.posix.SIG = if (builtin.os.tag == .windows) undefined else .HUP;
 
 const QUICK_REPLY =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -207,7 +208,7 @@ test "L2 runner: SIGTERM during a Run stops it, closes its journal with run_fini
 }
 
 test "L2 runner: SIGHUP during a Run stops it, closes its journal with run_finished and gives the lease up" {
-    try stopMidRun(.HUP);
+    try stopMidRun(HANGUP);
 }
 
 test "L2 runner: a hangup inherited as ignored stays ignored and the Run finishes" {
@@ -222,7 +223,7 @@ test "L2 runner: a hangup inherited as ignored stays ignored and the Run finishe
     const pid = child.id.?;
     try waitForRequest(server);
     core.util_time.sleepMs(500);
-    try std.posix.kill(pid, .HUP);
+    try std.posix.kill(pid, HANGUP);
     try std.testing.expectEqual(@as(i32, 0), try waitExit(pid));
 
     const journal = try scratch.lastRunFinished(try scratch.sessionDir());
