@@ -21146,6 +21146,36 @@ test "L2 symbol tools: CodeMap and FindSymbol reach the Session's language-serve
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "no language server is registered for this file type") != null);
 }
 
+test "L2 run policy: project_instructions puts the workspace's CLAUDE.md chain in the first message; off, the request carries none" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var claude_mds = try EnvOverride.clear("CLAUDE_CODE_DISABLE_CLAUDE_MDS");
+    defer claude_mds.restore();
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "CLAUDE.md" }), .data = "PROJECT_RULE_MARKER: run the parser tests before committing.\n" });
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    _ = try host.run("what are the rules?");
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 0), "PROJECT_RULE_MARKER") == null);
+    const policy = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"project_instructions\":true}"));
+    try std.testing.expect(policy.get("project_instructions").?.bool);
+    _ = try host.run("what are the rules now?");
+    const body = try requestBody(server, 1);
+    try std.testing.expect(std.mem.indexOf(u8, body, "PROJECT_RULE_MARKER") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try firstReminder(body), "PROJECT_RULE_MARKER") != null);
+}
+
 test "L2 task tools: a process-only tool such as PushNotification is still refused" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));

@@ -26,6 +26,7 @@ pub const RunPolicy = struct {
     delivery_cadence: ?Cadence = null,
     progress_updates_observe: bool = false,
     background_job_notifications: bool = false,
+    project_instructions: bool = false,
 };
 
 pub const Error = error{ OutOfMemory, InvalidRunPolicy };

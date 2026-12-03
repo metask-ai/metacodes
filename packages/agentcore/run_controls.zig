@@ -60,6 +60,7 @@ const PolicyRequest = struct {
     delivery_cadence: ?CadenceRequest = null,
     progress_updates_observe: bool = false,
     background_job_notifications: bool = false,
+    project_instructions: bool = false,
 };
 
 pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: *Failure) Error!run_policy.RunPolicy {
@@ -86,6 +87,7 @@ pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: 
         } } else null,
         .progress_updates_observe = request.progress_updates_observe,
         .background_job_notifications = request.background_job_notifications,
+        .project_instructions = request.project_instructions,
     };
     if (run_policy.firstProblem(policy)) |problem|
         return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the run policy is not valid", "invalid_run_policy", &.{.{ .key = "problem", .value = problem.field() }});
@@ -171,6 +173,8 @@ pub fn writePolicy(out: *Writer, policy: run_policy.RunPolicy) !void {
     try out.boolean(policy.progress_updates_observe);
     try out.raw(",\"background_job_notifications\":");
     try out.boolean(policy.background_job_notifications);
+    try out.raw(",\"project_instructions\":");
+    try out.boolean(policy.project_instructions);
     try out.raw("}");
 }
 

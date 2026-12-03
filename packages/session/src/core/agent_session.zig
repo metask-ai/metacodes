@@ -249,7 +249,7 @@ test "default AgentRuntime preserves the coding tool surface through first-party
     try std.testing.expect(std.mem.indexOf(u8, inventory, "\"contribution_count\":8") != null);
 }
 
-test "standalone navigation tools and search tools are outside the default embedded catalog with a POSIX Bash tool" {
+test "standalone navigation tools and search tools are outside the default embedded catalog with a POSIX Bash tool, and a Runtime that names the navigation tools admits them" {
     const shell = @import("metacodes-guard").core.shell;
     shell.test_bash_tool_override = .{ .kind = .bash, .path = "bash" };
     defer shell.test_bash_tool_override = null;
@@ -257,7 +257,9 @@ test "standalone navigation tools and search tools are outside the default embed
     defer runtime.destroy() catch unreachable;
     for ([_][]const u8{ "Glob", "Grep", "CodeMap", "FindSymbol" }) |name| try std.testing.expect(runtime.catalog.find(name) == null);
     for ([_][]const u8{ "CodeMap", "FindSymbol" }) |name| {
-        try std.testing.expectError(error.UnsupportedBuiltinTool, AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{name} }));
+        const named = try AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{name} });
+        defer named.destroy() catch unreachable;
+        try std.testing.expect(named.catalog.find(name) != null);
     }
 }
 
@@ -1778,6 +1780,8 @@ pub const AgentSession = struct {
     agent_jobs: ?AgentJobRegistry = null,
     tasks: TaskStore,
     kg: ?*kg_attachment.Attachment = null,
+    first_context: ?[]u8 = null,
+    first_context_built: bool = false,
     lsp: ?*@import("metacodes-lsp").service.Service = null,
     run_policy: run_policy_mod.Owned,
     background_request: std.atomic.Value(bool) = .init(false),
@@ -2217,7 +2221,7 @@ pub const AgentSession = struct {
     };
 
     pub fn kgFirstRequest(self: *AgentSession, prompt: []const u8) KgFirstRequest {
-        var result: KgFirstRequest = .{ .allocator = self.allocator, .user_context = self.kgUserContext() };
+        var result: KgFirstRequest = .{ .allocator = self.allocator, .user_context = self.firstUserContext() };
         var conversation = Conversation.init(self.allocator);
         defer conversation.deinit();
         conversation.appendText(.user, prompt) catch return result;
@@ -2238,10 +2242,37 @@ pub const AgentSession = struct {
         };
     }
 
-    fn kgUserContext(self: *AgentSession) ?[]const u8 {
-        const kg = self.kg orelse return null;
-        kg.settle();
-        return kg.firstUserContext(self.workspace.root);
+    fn firstUserContext(self: *AgentSession) ?[]const u8 {
+        if (self.first_context_built) return self.first_context;
+        self.first_context_built = true;
+        const project = self.run_policy.policy.project_instructions;
+        if (self.kg) |kg| kg.settle();
+        if (!project and self.kg == null) return null;
+        const memory_index: []u8 = if (self.kg) |kg| kg.memoryIndex(self.workspace.root) else &.{};
+        defer if (memory_index.len > 0) self.allocator.free(memory_index);
+        const built = @import("metacodes-coding").core.memory.user_context.build(self.allocator, .{
+            .cwd = if (project) self.workspace.root else "",
+            .home = if (project) self.workspace.home else "",
+            .state_root = if (project) self.workspace.state_root else "",
+            .auto_mem = memory_index,
+            .kg_summary = if (self.kg) |kg| kg.summary else "",
+            .date = false,
+        }) catch |err| {
+            log.warn("session", "first message context skipped: {s}", .{@errorName(err)});
+            return null;
+        };
+        if (built.len == 0) {
+            self.allocator.free(built);
+            return null;
+        }
+        self.first_context = built;
+        return built;
+    }
+
+    fn resetFirstUserContext(self: *AgentSession) void {
+        if (self.first_context) |text| self.allocator.free(text);
+        self.first_context = null;
+        self.first_context_built = false;
     }
 
     fn agentJobRoute(self: *const AgentSession) AgentJobRegistry.Route {
@@ -2319,6 +2350,7 @@ pub const AgentSession = struct {
         const lender = self.permission_lender;
         if (self.agent_jobs) |*registry| registry.deinit();
         if (self.kg) |kg| kg.destroy();
+        if (self.first_context) |text| self.allocator.free(text);
         if (self.lsp) |service| service.shutdown();
         self.tasks.deinit();
         self.provider.deinit();
@@ -2871,8 +2903,10 @@ pub const AgentSession = struct {
             .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => return error.SessionBusy,
             .poisoned, .destroying => return error.InvalidSessionState,
         }
+        const instructions_changed = self.run_policy.policy.project_instructions != policy.project_instructions;
         self.run_policy.deinit();
         self.run_policy = next;
+        if (instructions_changed) self.resetFirstUserContext();
     }
 
     pub const HookSummary = struct {
@@ -3782,7 +3816,7 @@ pub const AgentSession = struct {
             .resumption => null,
         };
         defer if (kg_recall) |text| self.allocator.free(text);
-        const kg_context = self.kgUserContext();
+        const kg_context = self.firstUserContext();
         const run_options: agent_loop.Options = .{
             .background_request = &self.background_request,
             .pending_input = .{ .ctx = @ptrCast(&self.run_inputs), .hasPendingFn = runInputPending },

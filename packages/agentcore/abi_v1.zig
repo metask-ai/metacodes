@@ -14084,7 +14084,7 @@ test "ABI Runtime rejects process-only built-ins as invalid input" {
 }
 
 test "ABI Runtime rejects unsupported workspace tools before publishing a handle" {
-    for ([_][]const u8{ "CodeMap", "FindSymbol" }) |name| {
+    for ([_][]const u8{ "EnterWorktree", "ExitWorktree" }) |name| {
         const names = [_]wire.BytesViewV1{view(name)};
         var config = std.mem.zeroes(wire.RuntimeConfigV1);
         config.struct_size = @sizeOf(wire.RuntimeConfigV1);
