@@ -2272,12 +2272,12 @@ test "login: an unofficial sign-in says so in the list" {
 }
 
 test "login: the list lines up each provider's /login id, name and way of signing in in columns (#1027)" {
-    const ids = @import("metacodes-internal").provider.ids;
-    var kimi = @import("metacodes-internal").provider.profiles.zai_coding_plan.PROFILE;
-    kimi.id = ids.Slug.lit("kimi");
+    const pair = comptime manyKeyProviders(2);
+    var kimi = pair[0];
+    kimi.id = provider_profile.Slug.lit("kimi");
     kimi.display_name = "Moonshot Kimi";
-    var kimi_code = kimi;
-    kimi_code.id = ids.Slug.lit("kimi-code");
+    var kimi_code = pair[1];
+    kimi_code.id = provider_profile.Slug.lit("kimi-code");
     kimi_code.display_name = "Kimi Code";
     var dialog = LoginDialog{ .allocator = testing.allocator, .io = undefined, .key_options = .{ .state_root = "", .open_browser = false } };
     defer dialog.deinit();
