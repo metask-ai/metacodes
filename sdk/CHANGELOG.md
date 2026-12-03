@@ -16,6 +16,9 @@ empty `### Migration`.
 
 ### Added
 
+- Zig SDK provider and MCP refusal decoders expose typed reason enums and
+  diagnostic fields. Unknown reasons fail decoding; wire JSON and ABI revision
+  are unchanged.
 - Metask completion now shares transactional storage and byte-preserving rollback
   with the runner. The optional `complete_login` JSON `action` (`store`, `finish`,
   `rollback`) lets a host bind its session before revoking the previous one;

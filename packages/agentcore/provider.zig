@@ -19,6 +19,56 @@ const model_probe = ai.api.model_probe;
 const dialect_registry = ai.api.dialects.registry;
 const ProviderKind = ai.api.model_adapter.ProviderKind;
 
+pub const RefusalKind = enum {
+    revision_conflict,
+    lock_busy,
+    write_failed,
+    config_unreadable,
+    unknown_provider,
+    invalid_id,
+    builtin_id,
+    no_models,
+    definition_unreadable,
+    rejected,
+    config_invalid,
+    exists,
+    not_found,
+    nothing_to_replace,
+    invalid_display_name,
+    unknown_dialect,
+    invalid_auth,
+    key_env,
+    unknown_protocol,
+    duplicate_protocol,
+    missing_address,
+    invalid_base_url,
+    missing_protocol,
+    no_channels,
+    too_many_channels,
+    key_would_move,
+    too_many_models,
+    not_defined,
+    not_configured,
+    config_unavailable,
+    missing_model,
+    unknown_model,
+    invalid_effort,
+    selection_rejected,
+};
+
+comptime {
+    const protocol = @import("metask_agentcore_protocol");
+    const Kind = protocol.ProviderRefusalKind;
+    if (protocol.MAX_PROVIDER_CHANNELS != custom_provider.MAX_CHANNELS or protocol.MAX_PROVIDER_MODELS != custom_provider.MAX_MODELS)
+        @compileError("provider limits must match the SDK");
+    for (std.meta.fields(RefusalKind)) |field| {
+        if (!@hasField(Kind, field.name)) @compileError("kernel refusal missing from SDK: " ++ field.name);
+    }
+    for (std.meta.fields(Kind)) |field| {
+        if (!@hasField(RefusalKind, field.name)) @compileError("SDK refusal missing from kernel: " ++ field.name);
+    }
+}
+
 const allocator = std.heap.c_allocator;
 const Failure = auth.Failure;
 const Error = auth.Error;
@@ -110,6 +160,14 @@ pub fn invalid(failure: *Failure, kind: []const u8, fields: []const Field) Error
     return reject(failure, wire.STATUS_INVALID_ARGUMENT, kind, kind, fields);
 }
 
+fn rejectProvider(failure: *Failure, code: u32, message: []const u8, kind: RefusalKind, fields: []const Field) Error {
+    return reject(failure, code, message, @tagName(kind), fields);
+}
+
+fn invalidProvider(failure: *Failure, kind: RefusalKind, fields: []const Field) Error {
+    return rejectProvider(failure, wire.STATUS_INVALID_ARGUMENT, @tagName(kind), kind, fields);
+}
+
 pub fn parse(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, failure: *Failure) Error!T {
     return std.json.parseFromSliceLeaky(T, arena, if (bytes.len == 0) "{}" else bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
@@ -128,10 +186,10 @@ fn openStore(failure: *Failure, root: []const u8) Error!config_store.Store {
 
 pub fn storeFailure(failure: *Failure, err: anyerror, path: []const u8) Error {
     return switch (err) {
-        error.RevisionConflict => reject(failure, wire.STATUS_CONFIG_CONFLICT, "config.json changed since expected_revision", "revision_conflict", &.{.{ .key = "path", .value = path }}),
-        error.LockBusy => reject(failure, wire.STATUS_BUSY, "another writer holds config.json", "lock_busy", &.{.{ .key = "path", .value = path }}),
+        error.RevisionConflict => rejectProvider(failure, wire.STATUS_CONFIG_CONFLICT, "config.json changed since expected_revision", .revision_conflict, &.{.{ .key = "path", .value = path }}),
+        error.LockBusy => rejectProvider(failure, wire.STATUS_BUSY, "another writer holds config.json", .lock_busy, &.{.{ .key = "path", .value = path }}),
         error.OutOfMemory => auth.outOfMemory(failure),
-        else => reject(failure, wire.STATUS_CORE_ERROR, "config.json was not written", "write_failed", &.{ .{ .key = "path", .value = path }, .{ .key = "cause", .value = @errorName(err) } }),
+        else => rejectProvider(failure, wire.STATUS_CORE_ERROR, "config.json was not written", .write_failed, &.{ .{ .key = "path", .value = path }, .{ .key = "cause", .value = @errorName(err) } }),
     };
 }
 
@@ -162,7 +220,7 @@ const Loaded = struct {
         var store = try openStore(failure, root);
         errdefer store.deinit();
         const text = store.readText() catch |err|
-            return reject(failure, wire.STATUS_CORE_ERROR, "config.json cannot be read", "config_unreadable", &.{ .{ .key = "path", .value = store.path }, .{ .key = "cause", .value = @errorName(err) } });
+            return rejectProvider(failure, wire.STATUS_CORE_ERROR, "config.json cannot be read", .config_unreadable, &.{ .{ .key = "path", .value = store.path }, .{ .key = "cause", .value = @errorName(err) } });
         errdefer allocator.free(text);
         const host = (try catalog_mod.build(failure, root, false)).host;
         var definitions_error: ?anyerror = null;
@@ -387,7 +445,7 @@ pub fn describe(request_json: []const u8, failure: *Failure) Error![]u8 {
     var loaded = try Loaded.init(failure);
     defer loaded.deinit();
     const profile = loaded.host.registry.find(request.provider) orelse
-        return invalid(failure, "unknown_provider", &.{.{ .key = "provider", .value = request.provider }});
+        return invalidProvider(failure, .unknown_provider, &.{.{ .key = "provider", .value = request.provider }});
     var out = Writer.init();
     defer out.deinit();
     writeDescription(&out, arena, &loaded, profile) catch return auth.outOfMemory(failure);
@@ -419,14 +477,14 @@ pub fn addCustom(request_json: []const u8, api_key: []const u8, failure: *Failur
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try parse(AddRequest, arena, request_json, failure);
-    const id = Slug.parse(request.id) catch return invalid(failure, "invalid_id", &.{.{ .key = "id", .value = request.id }});
+    const id = Slug.parse(request.id) catch return invalidProvider(failure, .invalid_id, &.{.{ .key = "id", .value = request.id }});
     if (admin.builtinNamed(request.id)) |builtin|
-        return invalid(failure, "builtin_id", &.{ .{ .key = "id", .value = request.id }, .{ .key = "builtin", .value = builtin } });
+        return invalidProvider(failure, .builtin_id, &.{ .{ .key = "id", .value = request.id }, .{ .key = "builtin", .value = builtin } });
     const root = try auth.resolvedRoot(failure);
     var file = try openStore(failure, root);
     defer file.deinit();
     const text = file.readText() catch |err|
-        return reject(failure, wire.STATUS_CORE_ERROR, "config.json cannot be read", "config_unreadable", &.{ .{ .key = "path", .value = file.path }, .{ .key = "cause", .value = @errorName(err) } });
+        return rejectProvider(failure, wire.STATUS_CORE_ERROR, "config.json cannot be read", .config_unreadable, &.{ .{ .key = "path", .value = file.path }, .{ .key = "cause", .value = @errorName(err) } });
     defer allocator.free(text);
     const prepared = try prepare(arena, root, &file, text, id, request, failure);
 
@@ -437,7 +495,7 @@ pub fn addCustom(request_json: []const u8, api_key: []const u8, failure: *Failur
         return out.finish() catch auth.outOfMemory(failure);
     }
     if (prepared.existing == null and prepared.models.len == 0)
-        return invalid(failure, "no_models", &.{});
+        return invalidProvider(failure, .no_models, &.{});
 
     const entry_json = if (prepared.existing) |current|
         custom_provider.patchEntry(allocator, current, .{
@@ -450,7 +508,7 @@ pub fn addCustom(request_json: []const u8, api_key: []const u8, failure: *Failur
             .models = if (prepared.models.len > 0) prepared.models else null,
         }) catch |err| return switch (err) {
             error.OutOfMemory => auth.outOfMemory(failure),
-            error.InvalidDocument => reject(failure, wire.STATUS_CORE_ERROR, "the definition in config.json cannot be read", "definition_unreadable", &.{.{ .key = "path", .value = file.path }}),
+            error.InvalidDocument => rejectProvider(failure, wire.STATUS_CORE_ERROR, "the definition in config.json cannot be read", .definition_unreadable, &.{.{ .key = "path", .value = file.path }}),
         }
     else
         custom_provider.renderDraft(allocator, .{
@@ -483,8 +541,8 @@ pub fn addCustom(request_json: []const u8, api_key: []const u8, failure: *Failur
 }
 
 fn rejectedWrite(failure: *Failure, path: []const u8, check: admin.Check) Error {
-    const found = check.failed orelse return reject(failure, wire.STATUS_INVALID_ARGUMENT, "the result did not check out", "rejected", &.{ .{ .key = "path", .value = path }, .{ .key = "stage", .value = null }, .{ .key = "cause", .value = null } });
-    return reject(failure, wire.STATUS_INVALID_ARGUMENT, "with this change part of config.json would not load", "rejected", &.{
+    const found = check.failed orelse return rejectProvider(failure, wire.STATUS_INVALID_ARGUMENT, "the result did not check out", .rejected, &.{ .{ .key = "path", .value = path }, .{ .key = "stage", .value = null }, .{ .key = "cause", .value = null } });
+    return rejectProvider(failure, wire.STATUS_INVALID_ARGUMENT, "with this change part of config.json would not load", .rejected, &.{
         .{ .key = "path", .value = path },
         .{ .key = "stage", .value = found.stage },
         .{ .key = "cause", .value = @errorName(found.err) },
@@ -493,23 +551,23 @@ fn rejectedWrite(failure: *Failure, path: []const u8, check: admin.Check) Error 
 
 fn prepare(arena: std.mem.Allocator, root: []const u8, file: *const config_store.Store, text: []const u8, id: Slug, request: AddRequest, failure: *Failure) Error!Prepared {
     const section = admin.customSection(arena, text) catch
-        return reject(failure, wire.STATUS_INVALID_STATE, "config.json is not a JSON object with a custom_providers object", "config_invalid", &.{ .{ .key = "path", .value = file.path }, .{ .key = "cause", .value = "InvalidDocument" } });
+        return rejectProvider(failure, wire.STATUS_INVALID_STATE, "config.json is not a JSON object with a custom_providers object", .config_invalid, &.{ .{ .key = "path", .value = file.path }, .{ .key = "cause", .value = "InvalidDocument" } });
     const existing: ?[]const u8 = if (section) |object| admin.entryText(arena, object, request.id) else null;
-    if (existing != null and !request.replace) return invalid(failure, "exists", &.{ .{ .key = "id", .value = request.id }, .{ .key = "path", .value = file.path } });
-    if (existing == null and request.replace) return invalid(failure, "not_found", &.{ .{ .key = "id", .value = request.id }, .{ .key = "path", .value = file.path } });
+    if (existing != null and !request.replace) return invalidProvider(failure, .exists, &.{ .{ .key = "id", .value = request.id }, .{ .key = "path", .value = file.path } });
+    if (existing == null and request.replace) return invalidProvider(failure, .not_found, &.{ .{ .key = "id", .value = request.id }, .{ .key = "path", .value = file.path } });
     if (request.replace and !request.dry_run and request.display_name == null and request.auth == null and request.key_env == null and
         request.channels.len == 0 and request.dialect == null and request.models.len == 0 and !request.subscription_plan)
-        return invalid(failure, "nothing_to_replace", &.{});
+        return invalidProvider(failure, .nothing_to_replace, &.{});
     if (request.display_name) |name| {
         const trimmed = std.mem.trim(u8, name, " \t");
-        if (trimmed.len == 0 or trimmed.len > admin.MAX_DISPLAY_NAME_LEN) return invalid(failure, "invalid_display_name", &.{});
+        if (trimmed.len == 0 or trimmed.len > admin.MAX_DISPLAY_NAME_LEN) return invalidProvider(failure, .invalid_display_name, &.{});
     }
     const dialect: ?Vendor = if (request.dialect) |name|
-        Vendor.parse(name) orelse return invalid(failure, "unknown_dialect", &.{.{ .key = "dialect", .value = name }})
+        Vendor.parse(name) orelse return invalidProvider(failure, .unknown_dialect, &.{.{ .key = "dialect", .value = name }})
     else
         null;
     const requested_auth: ?admin.AuthScheme = if (request.auth) |text_auth|
-        admin.parseAuth(text_auth) orelse return invalid(failure, "invalid_auth", &.{.{ .key = "auth", .value = text_auth }})
+        admin.parseAuth(text_auth) orelse return invalidProvider(failure, .invalid_auth, &.{.{ .key = "auth", .value = text_auth }})
     else
         null;
 
@@ -518,8 +576,8 @@ fn prepare(arena: std.mem.Allocator, root: []const u8, file: *const config_store
     defer host.destroy();
     if (request.key_env) |name| if (admin.keyEnvProblem(arena, host, name, request.id)) |problem| {
         return switch (problem) {
-            .shared => |shared| invalid(failure, "key_env", &.{ .{ .key = "name", .value = name }, .{ .key = "problem", .value = "shared" }, .{ .key = "provider", .value = shared.provider }, .{ .key = "suggestion", .value = shared.suggestion } }),
-            else => invalid(failure, "key_env", &.{ .{ .key = "name", .value = name }, .{ .key = "problem", .value = @tagName(problem) }, .{ .key = "provider", .value = null }, .{ .key = "suggestion", .value = null } }),
+            .shared => |shared| invalidProvider(failure, .key_env, &.{ .{ .key = "name", .value = name }, .{ .key = "problem", .value = "shared" }, .{ .key = "provider", .value = shared.provider }, .{ .key = "suggestion", .value = shared.suggestion } }),
+            else => invalidProvider(failure, .key_env, &.{ .{ .key = "name", .value = name }, .{ .key = "problem", .value = @tagName(problem) }, .{ .key = "provider", .value = null }, .{ .key = "suggestion", .value = null } }),
         };
     };
 
@@ -527,18 +585,18 @@ fn prepare(arena: std.mem.Allocator, root: []const u8, file: *const config_store
     var wires: std.ArrayList(Wire) = .empty;
     var urls: std.ArrayList([]const u8) = .empty;
     for (request.channels) |channel| {
-        const channel_wire = Wire.parse(channel.protocol) orelse return invalid(failure, "unknown_protocol", &.{.{ .key = "protocol", .value = channel.protocol }});
-        for (wires.items) |earlier| if (earlier == channel_wire) return invalid(failure, "duplicate_protocol", &.{.{ .key = "protocol", .value = channel.protocol }});
-        const typed = channel.base_url orelse request.base_url orelse return invalid(failure, "missing_address", &.{.{ .key = "protocol", .value = channel.protocol }});
-        if (admin.baseUrlProblem(typed)) |problem| return invalid(failure, "invalid_base_url", &.{ .{ .key = "base_url", .value = typed }, .{ .key = "problem", .value = @tagName(problem) } });
+        const channel_wire = Wire.parse(channel.protocol) orelse return invalidProvider(failure, .unknown_protocol, &.{.{ .key = "protocol", .value = channel.protocol }});
+        for (wires.items) |earlier| if (earlier == channel_wire) return invalidProvider(failure, .duplicate_protocol, &.{.{ .key = "protocol", .value = channel.protocol }});
+        const typed = channel.base_url orelse request.base_url orelse return invalidProvider(failure, .missing_address, &.{.{ .key = "protocol", .value = channel.protocol }});
+        if (admin.baseUrlProblem(typed)) |problem| return invalidProvider(failure, .invalid_base_url, &.{ .{ .key = "base_url", .value = typed }, .{ .key = "problem", .value = @tagName(problem) } });
         const base = try dupe(arena, model_listing.channelBase(typed, channel_wire), failure);
         try append(custom_provider.DraftChannel, arena, &channels, .{ .id = admin.channelIdFor(channel_wire), .base_url = base, .wire = channel_wire, .dialect = dialect }, failure);
         try append(Wire, arena, &wires, channel_wire, failure);
         try append([]const u8, arena, &urls, base, failure);
     }
-    if (request.base_url != null and request.channels.len == 0) return invalid(failure, "missing_protocol", &.{});
-    if (existing == null and channels.items.len == 0) return invalid(failure, "no_channels", &.{});
-    if (channels.items.len > custom_provider.MAX_CHANNELS) return invalid(failure, "too_many_channels", &.{});
+    if (request.base_url != null and request.channels.len == 0) return invalidProvider(failure, .missing_protocol, &.{});
+    if (existing == null and channels.items.len == 0) return invalidProvider(failure, .no_channels, &.{});
+    if (channels.items.len > custom_provider.MAX_CHANNELS) return invalidProvider(failure, .too_many_channels, &.{});
 
     const existing_profile = if (existing != null) host.registry.find(request.id) else null;
     const chosen_auth: ?admin.AuthScheme = requested_auth orelse if (existing == null) admin.defaultAuthFor(wires.items) else null;
@@ -548,7 +606,7 @@ fn prepare(arena: std.mem.Allocator, root: []const u8, file: *const config_store
     if (existing) |current| if (channels.items.len > 0 and stored_key) {
         if (admin.newOrigin(admin.storedOrigins(arena, current), urls.items)) |origin| {
             const key_at = admin.keyPath(arena, root, id) catch return auth.outOfMemory(failure);
-            return invalid(failure, "key_would_move", &.{ .{ .key = "origin", .value = origin }, .{ .key = "key_path", .value = key_at } });
+            return invalidProvider(failure, .key_would_move, &.{ .{ .key = "origin", .value = origin }, .{ .key = "key_path", .value = key_at } });
         }
     };
 
@@ -567,7 +625,7 @@ fn prepare(arena: std.mem.Allocator, root: []const u8, file: *const config_store
             .max_output_tokens = model.max_output_tokens,
         }, failure);
     }
-    if (models.items.len > custom_provider.MAX_MODELS) return invalid(failure, "too_many_models", &.{});
+    if (models.items.len > custom_provider.MAX_MODELS) return invalidProvider(failure, .too_many_models, &.{});
 
     return .{
         .existing = existing,
@@ -709,21 +767,21 @@ pub fn removeCustom(request_json: []const u8, failure: *Failure) Error![]u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try parse(RemoveRequest, arena, request_json, failure);
-    const id = Slug.parse(request.provider) catch return invalid(failure, "invalid_id", &.{.{ .key = "id", .value = request.provider }});
+    const id = Slug.parse(request.provider) catch return invalidProvider(failure, .invalid_id, &.{.{ .key = "id", .value = request.provider }});
     if (admin.builtinNamed(request.provider)) |builtin|
-        return invalid(failure, "builtin_id", &.{ .{ .key = "id", .value = request.provider }, .{ .key = "builtin", .value = builtin } });
+        return invalidProvider(failure, .builtin_id, &.{ .{ .key = "id", .value = request.provider }, .{ .key = "builtin", .value = builtin } });
     const root = try auth.resolvedRoot(failure);
     var file = try openStore(failure, root);
     defer file.deinit();
     if (request.require_definition and !definedInFile(arena, &file, request.provider))
-        return invalid(failure, "not_defined", &.{.{ .key = "id", .value = request.provider }});
+        return invalidProvider(failure, .not_defined, &.{.{ .key = "id", .value = request.provider }});
     const removed = if (request.credentials_only)
         try forgetCredentialsOnly(arena, root, id, request.provider, failure)
     else
         admin.removeProvider(allocator, root, id, revisionOf(request.expected_revision)) catch |err| return switch (err) {
-            error.NotConfigured => invalid(failure, "not_configured", &.{.{ .key = "id", .value = request.provider }}),
-            error.Rejected => reject(failure, wire.STATUS_INVALID_ARGUMENT, "without it part of config.json would not load", "rejected", &.{ .{ .key = "path", .value = file.path }, .{ .key = "stage", .value = null }, .{ .key = "cause", .value = null } }),
-            error.ConfigUnavailable => reject(failure, wire.STATUS_CORE_ERROR, "config.json cannot be read or written", "config_unavailable", &.{.{ .key = "path", .value = file.path }}),
+            error.NotConfigured => invalidProvider(failure, .not_configured, &.{.{ .key = "id", .value = request.provider }}),
+            error.Rejected => rejectProvider(failure, wire.STATUS_INVALID_ARGUMENT, "without it part of config.json would not load", .rejected, &.{ .{ .key = "path", .value = file.path }, .{ .key = "stage", .value = null }, .{ .key = "cause", .value = null } }),
+            error.ConfigUnavailable => rejectProvider(failure, wire.STATUS_CORE_ERROR, "config.json cannot be read or written", .config_unavailable, &.{.{ .key = "path", .value = file.path }}),
             else => storeFailure(failure, err, file.path),
         };
     var out = Writer.init();
@@ -742,7 +800,7 @@ fn definedInFile(arena: std.mem.Allocator, file: *const config_store.Store, id: 
 fn forgetCredentialsOnly(arena: std.mem.Allocator, root: []const u8, id: Slug, name: []const u8, failure: *Failure) Error!admin.Removal {
     const stored_key = admin.fileExists(arena, admin.keyPath(arena, root, id) catch return auth.outOfMemory(failure)) catch return auth.outOfMemory(failure);
     const stored_login = admin.fileExists(arena, admin.loginPath(arena, root, id) catch return auth.outOfMemory(failure)) catch return auth.outOfMemory(failure);
-    if (!stored_key and !stored_login) return invalid(failure, "not_configured", &.{.{ .key = "id", .value = name }});
+    if (!stored_key and !stored_login) return invalidProvider(failure, .not_configured, &.{.{ .key = "id", .value = name }});
     const forgotten = admin.forgetCredentials(allocator, root, id, stored_key);
     return .{ .key = forgotten.key, .key_left = forgotten.key_left, .login = forgotten.login, .login_left = forgotten.login_left };
 }
@@ -791,22 +849,22 @@ pub fn setDefault(request_json: []const u8, failure: *Failure) Error![]u8 {
         writeCleared(&out, file.path, outcome) catch return auth.outOfMemory(failure);
         return out.finish() catch auth.outOfMemory(failure);
     };
-    const model = request.model orelse return invalid(failure, "missing_model", &.{});
+    const model = request.model orelse return invalidProvider(failure, .missing_model, &.{});
     const host = (try catalog_mod.build(failure, root, false)).host;
     defer host.destroy();
     const profile = host.registry.find(provider_name) orelse
-        return invalid(failure, "unknown_provider", &.{.{ .key = "provider", .value = provider_name }});
+        return invalidProvider(failure, .unknown_provider, &.{.{ .key = "provider", .value = provider_name }});
     const offer = findOffer(host, profile.id, model) orelse
-        return invalid(failure, "unknown_model", &.{ .{ .key = "provider", .value = profile.id.slice() }, .{ .key = "model", .value = model } });
+        return invalidProvider(failure, .unknown_model, &.{ .{ .key = "provider", .value = profile.id.slice() }, .{ .key = "model", .value = model } });
     var candidate = selection_mod.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .global);
     if (request.effort) |effort| {
-        const value = controls_mod.Value.fromText(effort) catch return invalid(failure, "invalid_effort", &.{.{ .key = "effort", .value = effort }});
-        candidate.controls.set(EFFORT_CONTROL, value) catch return invalid(failure, "invalid_effort", &.{.{ .key = "effort", .value = effort }});
+        const value = controls_mod.Value.fromText(effort) catch return invalidProvider(failure, .invalid_effort, &.{.{ .key = "effort", .value = effort }});
+        candidate.controls.set(EFFORT_CONTROL, value) catch return invalidProvider(failure, .invalid_effort, &.{.{ .key = "effort", .value = effort }});
     }
     const accepted = switch (host.kernel.selectionCommit(.{}, candidate, .global)) {
         .committed => |committed| committed.selection,
-        .rejected => |outcome| return invalid(failure, "selection_rejected", &.{ .{ .key = "provider", .value = profile.id.slice() }, .{ .key = "model", .value = model }, .{ .key = "reason", .value = @tagName(outcome) } }),
-        .conflict => return reject(failure, wire.STATUS_CONFIG_CONFLICT, "the provider catalog changed", "revision_conflict", &.{.{ .key = "path", .value = file.path }}),
+        .rejected => |outcome| return invalidProvider(failure, .selection_rejected, &.{ .{ .key = "provider", .value = profile.id.slice() }, .{ .key = "model", .value = model }, .{ .key = "reason", .value = @tagName(outcome) } }),
+        .conflict => return rejectProvider(failure, wire.STATUS_CONFIG_CONFLICT, "the provider catalog changed", .revision_conflict, &.{.{ .key = "path", .value = file.path }}),
     };
     const written = config_store.setGlobalSelection(&file, accepted, expected, null) catch |err| return storeFailure(failure, err, file.path);
     var out = Writer.init();
@@ -854,7 +912,7 @@ pub fn probe(request_json: []const u8, api_key: []const u8, failure: *Failure) E
     const request = try parse(ProbeRequest, arena, request_json, failure);
     const root = try auth.resolvedRoot(failure);
     const requested_auth: ?admin.AuthScheme = if (request.auth) |text_auth|
-        admin.parseAuth(text_auth) orelse return invalid(failure, "invalid_auth", &.{.{ .key = "auth", .value = text_auth }})
+        admin.parseAuth(text_auth) orelse return invalidProvider(failure, .invalid_auth, &.{.{ .key = "auth", .value = text_auth }})
     else
         null;
 
@@ -862,24 +920,24 @@ pub fn probe(request_json: []const u8, api_key: []const u8, failure: *Failure) E
     var wires: std.ArrayList(Wire) = .empty;
     var urls: std.ArrayList([]const u8) = .empty;
     for (request.channels) |channel| {
-        const channel_wire = Wire.parse(channel.protocol) orelse return invalid(failure, "unknown_protocol", &.{.{ .key = "protocol", .value = channel.protocol }});
-        const typed = channel.base_url orelse request.base_url orelse return invalid(failure, "missing_address", &.{.{ .key = "protocol", .value = channel.protocol }});
-        if (admin.baseUrlProblem(typed)) |problem| return invalid(failure, "invalid_base_url", &.{ .{ .key = "base_url", .value = typed }, .{ .key = "problem", .value = @tagName(problem) } });
+        const channel_wire = Wire.parse(channel.protocol) orelse return invalidProvider(failure, .unknown_protocol, &.{.{ .key = "protocol", .value = channel.protocol }});
+        const typed = channel.base_url orelse request.base_url orelse return invalidProvider(failure, .missing_address, &.{.{ .key = "protocol", .value = channel.protocol }});
+        if (admin.baseUrlProblem(typed)) |problem| return invalidProvider(failure, .invalid_base_url, &.{ .{ .key = "base_url", .value = typed }, .{ .key = "problem", .value = @tagName(problem) } });
         try append(Target, arena, &targets, .{ .label = @tagName(channel_wire), .base_url = typed, .wire = channel_wire }, failure);
         try append(Wire, arena, &wires, channel_wire, failure);
         try append([]const u8, arena, &urls, try dupe(arena, model_listing.channelBase(typed, channel_wire), failure), failure);
     }
-    if (request.base_url != null and request.channels.len == 0) return invalid(failure, "missing_protocol", &.{});
+    if (request.base_url != null and request.channels.len == 0) return invalidProvider(failure, .missing_protocol, &.{});
 
     var key: ?Key = if (api_key.len > 0) .{ .secret = api_key, .from = "given" } else null;
     var sent_with: admin.AuthScheme = requested_auth orelse admin.defaultAuthFor(wires.items) orelse .bearer;
     if (request.provider) |name| {
         if (admin.builtinNamed(name)) |builtin|
-            return invalid(failure, "builtin_id", &.{ .{ .key = "id", .value = name }, .{ .key = "builtin", .value = builtin } });
+            return invalidProvider(failure, .builtin_id, &.{ .{ .key = "id", .value = name }, .{ .key = "builtin", .value = builtin } });
         const host = try auth.createHost(failure, root);
         defer host.destroy();
         const profile = host.registry.find(name) orelse
-            return invalid(failure, "unknown_provider", &.{.{ .key = "provider", .value = name }});
+            return invalidProvider(failure, .unknown_provider, &.{.{ .key = "provider", .value = name }});
         if (requested_auth == null) sent_with = admin.copyAuth(arena, profile.auth) catch return auth.outOfMemory(failure);
         if (key == null) key = try resolveKey(arena, root, profile, failure);
         if (targets.items.len == 0) {
@@ -895,9 +953,9 @@ pub fn probe(request_json: []const u8, api_key: []const u8, failure: *Failure) E
             var known: std.ArrayList([]const u8) = .empty;
             for (profile.channels) |channel| try append([]const u8, arena, &known, admin.originOf(channel.base_url), failure);
             if (admin.newOrigin(known.items, urls.items)) |origin|
-                return invalid(failure, "key_would_move", &.{ .{ .key = "origin", .value = origin }, .{ .key = "key_path", .value = null } });
+                return invalidProvider(failure, .key_would_move, &.{ .{ .key = "origin", .value = origin }, .{ .key = "key_path", .value = null } });
         }
-    } else if (targets.items.len == 0) return invalid(failure, "no_channels", &.{});
+    } else if (targets.items.len == 0) return invalidProvider(failure, .no_channels, &.{});
 
     var out = Writer.init();
     defer out.deinit();
