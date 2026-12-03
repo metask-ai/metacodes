@@ -99,9 +99,12 @@ empty `### Migration`.
   it. `saved_session_id` (offset 48) opens a saved session, the CLI's, a
   Host's or an imported one, and continues it. Both take the last three
   reserved words; a Host that zeroes the config keeps today's behavior.
-- The Jobs table (32 bytes, Revision 30), the root's thirteenth: `list`,
+- The Jobs table (40 bytes, Revision 30), the root's thirteenth: `list`,
   `describe` and `cancel` take the Session handle and list, read the output
-  of and stop its background shell commands and cron jobs; `list` returns a
+  of and stop its background shell commands and cron jobs; `take_due` hands
+  the Host the cron prompts due now, to run as Runs. Naming a cron tool in
+  `builtin_tools` admits `CronCreate`, `CronDelete`, `CronList` and
+  `ScheduleWakeup`; `list` returns a
   `revision` and, given the last one in `if_changed_from`, says whether
   anything changed. The Zig SDK exposes it as `Api.jobs()`, Rust as
   `Api::jobs()`.

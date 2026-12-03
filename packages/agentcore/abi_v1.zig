@@ -5946,6 +5946,16 @@ fn runtimeCreateImpl(
     for (builtin_names) |name| {
         if (!validToolName(name)) return fail(wire.STATUS_INVALID_ARGUMENT, "invalid builtin tool name", out_error);
     }
+    const named_cron = for (builtin_names) |name| {
+        if (core.agent_session.isCronBuiltin(name)) break true;
+    } else false;
+    const explicit_builtins = if (named_cron) blk: {
+        var kept: std.ArrayList([]const u8) = .empty;
+        for (builtin_names) |name| {
+            if (!core.agent_session.isCronBuiltin(name)) kept.append(a, name) catch return failError(wire.STATUS_OUT_OF_MEMORY, error.OutOfMemory, out_error);
+        }
+        break :blk kept.items;
+    } else builtin_names;
     if (config.host_tool_count > wire.MAX_TOOL_COUNT_V1 or
         host_stream_count_u64 > wire.MAX_TOOL_COUNT_V1 - config.host_tool_count or
         config.builtin_tool_count > wire.MAX_TOOL_COUNT_V1 - config.host_tool_count - host_stream_count_u64)
@@ -6064,12 +6074,13 @@ fn runtimeCreateImpl(
         self.mcp_manager = null;
     };
     self.core_runtime = core.agent_session.AgentRuntime.create(allocator, .{
-        .builtin_tools = builtin_names,
+        .builtin_tools = explicit_builtins,
         .host_sync_tools = native_tools,
         .host_stream_tools = native_stream_tools,
         .process_plugins = process_plugins,
         // Issue #277: nonzero admits the team tools into the catalog.
         .enable_teams = config.enable_teams != 0,
+        .enable_cron = named_cron,
         .preview = preview,
         .progress_updates = config.progress_updates == 1,
     }) catch |err| {
@@ -9134,6 +9145,11 @@ fn jobsCancel(self: *AbiSession, request: []const u8, failure: *auth_login.Failu
     return jobs_admin.cancel(self.core_session, request, failure);
 }
 
+fn jobsTakeDue(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return jobs_admin.takeDue(self.core_session, request, failure);
+}
+
 fn SessionJsonCall(comptime call: fn (*AbiSession, []const u8, *auth_login.Failure) auth_login.Error![]u8) type {
     return struct {
         fn run(
@@ -9169,6 +9185,7 @@ const jobs_api_v1 = wire.JobsApiV1{
     .list = SessionJsonCall(jobsList).run,
     .describe = SessionJsonCall(jobsDescribe).run,
     .cancel = SessionJsonCall(jobsCancel).run,
+    .take_due = SessionJsonCall(jobsTakeDue).run,
 };
 
 const teamwork_api_v1 = wire.TeamworkApiV1{
@@ -9735,7 +9752,7 @@ test "ABI discovery is versioned" {
     try std.testing.expectEqual(@as(u32, 40), api.team.?.struct_size);
     try std.testing.expect(api.team.?.read_inbox != null);
     try std.testing.expectEqual(@as(u32, 40), api.transcript.?.struct_size);
-    try std.testing.expectEqual(@as(u32, 32), api.jobs.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 40), api.jobs.?.struct_size);
     try std.testing.expectEqual(@as(u32, 32), api.kg.?.struct_size);
     try std.testing.expectEqual(@as(u32, 72), api.session.?.struct_size);
     try std.testing.expect(api.session.?.update_credential != null);

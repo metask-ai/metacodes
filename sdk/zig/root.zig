@@ -757,13 +757,16 @@ pub const JobsApi = struct {
     pub fn cancel(self: JobsApi) types.SessionJsonRequestFnV1 {
         return self.raw.cancel.?;
     }
+    pub fn takeDue(self: JobsApi) types.SessionJsonRequestFnV1 {
+        return self.raw.take_due.?;
+    }
 };
 
 fn validateJobsApi(raw: ?*const types.JobsApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.JobsApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.JobsApiV1) and api.reserved0 == 0 and
-        api.list != null and api.describe != null and api.cancel != null;
+        api.list != null and api.describe != null and api.cancel != null and api.take_due != null;
 }
 
 pub const KgApi = struct {

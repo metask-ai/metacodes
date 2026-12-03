@@ -701,6 +701,11 @@
     "run_id": "01jf0000000000000000000000",
     "outcome": "started"
   },
+  "jobs_take_due": {
+    "prompts": [
+      "check the nightly build"
+    ]
+  },
   "refusals": {
     "invalid_id": [
       "id"

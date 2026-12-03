@@ -20322,6 +20322,43 @@ test "L2 task tools: a TaskBatch child's tool call that needs approval is denied
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, written, .{}));
 }
 
+test "L2 jobs.take_due: a Runtime that names CronCreate admits the cron tools, and the Host takes a due prompt once to run it" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("c1", "CronCreate", "{\\\"prompt\\\":\\\"CRON_PROMPT\\\",\\\"delaySeconds\\\":0,\\\"recurring\\\":false}"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("CronCreate")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    const jobs = fixture.api.jobs();
+
+    const result = try host.run("remind me");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 0), "\"CronCreate\"") != null);
+    const listed = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), host.session, "{}"));
+    try std.testing.expectEqual(@as(usize, 1), listed.get("scheduled").?.array.items.len);
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, jobs.takeDue(), host.session, "{\"limit\":0}"), wire.STATUS_INVALID_ARGUMENT, "invalid_limit");
+    const due = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.takeDue(), host.session, "{}"));
+    try expectFixtureShape(&fixture, due, "jobs_take_due");
+    const prompts = due.get("prompts").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), prompts.len);
+    try std.testing.expectEqualStrings("CRON_PROMPT", prompts[0].string);
+    const again = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.takeDue(), host.session, "{\"limit\":4}"));
+    try std.testing.expectEqual(@as(usize, 0), again.get("prompts").?.array.items.len);
+    const after = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), host.session, "{}"));
+    try std.testing.expectEqual(@as(usize, 0), after.get("scheduled").?.array.items.len);
+}
+
 test "L2 task tools: a process-only tool such as Monitor is still refused" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));

@@ -123,6 +123,36 @@ pub fn cancel(session: *AgentSession, request_json: []const u8, failure: *Failur
     return out.finish() catch auth.outOfMemory(failure);
 }
 
+const DEFAULT_DUE_PROMPTS: usize = 16;
+const MAX_DUE_PROMPTS: usize = 256;
+
+const TakeDueRequest = struct {
+    limit: ?usize = null,
+};
+
+pub fn takeDue(session: *AgentSession, request_json: []const u8, failure: *Failure) Error![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const request = try provider.parse(TakeDueRequest, arena, request_json, failure);
+    const limit = request.limit orelse DEFAULT_DUE_PROMPTS;
+    if (limit == 0 or limit > MAX_DUE_PROMPTS) return provider.invalid(failure, "invalid_limit", &.{});
+    const prompts = session.takeDueCronPrompts(arena, limit) catch |err| return cronFailed(failure, err);
+    var out = Writer.init();
+    defer out.deinit();
+    writeDue(&out, prompts) catch return auth.outOfMemory(failure);
+    return out.finish() catch auth.outOfMemory(failure);
+}
+
+fn writeDue(out: *Writer, prompts: []const []const u8) !void {
+    try out.raw("{\"prompts\":[");
+    for (prompts, 0..) |prompt, index| {
+        if (index > 0) try out.raw(",");
+        try out.string(prompt);
+    }
+    try out.raw("]}");
+}
+
 fn findScheduled(session: *AgentSession, arena: std.mem.Allocator, request: JobRequest, failure: *Failure) Error!cron_registry.JobView {
     const id = cron_registry.JobId.parse(request.id) catch return notFound(failure, request);
     const views = session.cronJobs(arena) catch |err| return cronFailed(failure, err);

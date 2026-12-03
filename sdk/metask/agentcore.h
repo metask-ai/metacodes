@@ -1434,6 +1434,7 @@ typedef struct metask_agentcore_jobs_api_v1 {
     metask_agentcore_session_json_request_fn_v1 list;
     metask_agentcore_session_json_request_fn_v1 describe;
     metask_agentcore_session_json_request_fn_v1 cancel;
+    metask_agentcore_session_json_request_fn_v1 take_due;
 } metask_agentcore_jobs_api_v1;
 
 typedef struct metask_agentcore_kg_api_v1 {
@@ -1657,6 +1658,7 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->jobs->list != (metask_agentcore_session_json_request_fn_v1)0 &&
            api->jobs->describe != (metask_agentcore_session_json_request_fn_v1)0 &&
            api->jobs->cancel != (metask_agentcore_session_json_request_fn_v1)0 &&
+           api->jobs->take_due != (metask_agentcore_session_json_request_fn_v1)0 &&
            api->kg != (const metask_agentcore_kg_api_v1 *)0 &&
            ((uintptr_t)api->kg % sizeof(void *)) == 0 &&
            api->kg->struct_size == sizeof(*api->kg) &&
@@ -1792,7 +1794,7 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_provider_api_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_models_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_agents_api_v1, 16);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_transcript_api_v1, 40);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_jobs_api_v1, 32);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_jobs_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_kg_api_v1, 32);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_teamwork_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_api_v1, 144);

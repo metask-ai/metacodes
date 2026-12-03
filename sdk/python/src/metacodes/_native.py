@@ -490,7 +490,7 @@ ProviderApi = _slot_table("ProviderApi", 6)
 ModelsApi = _slot_table("ModelsApi", 4)
 AgentsApi = _slot_table("AgentsApi", 1)
 TranscriptApi = _slot_table("TranscriptApi", 4)
-JobsApi = _slot_table("JobsApi", 3)
+JobsApi = _slot_table("JobsApi", 4)
 KgApi = _slot_table("KgApi", 3)
 TeamworkApi = _slot_table("TeamworkApi", 4)
 

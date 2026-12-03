@@ -232,7 +232,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 96 | `models` | non-null 40-byte table |
 | 104 | `agents` | non-null 16-byte table |
 | 112 | `transcript` | non-null 40-byte table |
-| 120 | `jobs` | non-null 32-byte table |
+| 120 | `jobs` | non-null 40-byte table |
 | 128 | `kg` | non-null 32-byte table |
 | 136 | `teamwork` | non-null 40-byte table |
 
@@ -253,7 +253,7 @@ these mandatory slots in this order:
 | Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota` |
 | Agents | `list` |
 | Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session` |
-| Jobs | `list`, `describe`, `cancel` |
+| Jobs | `list`, `describe`, `cancel`, `take_due` |
 | Kg | `status`, `plan_view`, `sync` |
 | Teamwork | `snapshot`, `prepare`, `interview`, `start` |
 
@@ -3113,6 +3113,7 @@ tasks"). A Session sees only its own jobs.
 | `jobs->list(session, request_json, out_result_json, out_error)` | `{"if_changed_from"}` (optional) | `{"revision","changed":true,"shell":[…],"scheduled":[…],"agent":[…]}`, or `{"revision","changed":false}` when `revision` equals `if_changed_from` |
 | `jobs->describe(session, request_json, out_result_json, out_error)` | `{"kind","id","max_output_bytes":16384}` | `{"job":{…},"stdout":{"total_bytes","tail"},"stderr":{…}}` for `shell`, `{"job":{…}}` for `scheduled`, `{"job":{…},"output":{"total_bytes","tail"}}` for `agent` |
 | `jobs->cancel(session, request_json, out_result_json, out_error)` | `{"kind","id"}` | `{"job":{…}}` after it stopped |
+| `jobs->take_due(session, request_json, out_result_json, out_error)` | `{"limit":16}` | `{"prompts":[…]}` |
 
 A `shell` job is `{"kind":"shell","id","monitor","status","exit_code","started_ms","ended_ms","command"}`
 with `status` `running`, `exited`, `killed` or `failed`; a `scheduled` job is
@@ -3129,6 +3130,16 @@ in progress; cron jobs belong to the Session's Run, so while one runs
 stream, null once its spool is gone. Stopping a shell job uses the same
 process-group stop as `KillShell`; a job that already ended is `job_finished`
 and an unknown one `job_not_found`.
+
+A Runtime that names any of the cron tools `CronCreate`, `CronDelete`,
+`CronList` and `ScheduleWakeup` in `builtin_tools` admits all four; a
+Session that selects one keeps its cron jobs as long as it lives, outside its
+checkpoint. The library never fires a prompt on its own:
+the Host calls `take_due` while the Session is idle (BUSY otherwise), which
+returns the prompts due now, oldest job first, at most `limit` (1 to 256), and
+reschedules a recurring job or removes a one-shot one; the Host then runs each
+prompt as a Run, as `metacodes` does between turns. A prompt beyond `limit`
+stays due for the next call.
 
 ### Sub-agents and tasks
 

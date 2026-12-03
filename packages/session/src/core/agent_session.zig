@@ -92,7 +92,7 @@ pub const TEAM_BUILTIN_TOOLS = [_][]const u8{ "TeamCreate", "TeamDelete", "SendM
 /// `CronRegistry`, which lives as long as the Session and is never persisted
 /// (as the CLI's `App` keeps it). The tools only schedule: a prompt fires when
 /// the Session's Host takes it with `takeDueCronPrompts` while the Session is
-/// idle, as `SessionHost` does, so the C ABI does not offer them.
+/// idle, as `SessionHost` and the C ABI's `jobs->take_due` do.
 pub const CRON_BUILTIN_TOOLS = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" };
 
 pub const TASK_BUILTIN_TOOLS = [_][]const u8{ "Task", "Agent", "TaskBatch", "TaskOutput", "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate" };
