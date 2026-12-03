@@ -393,11 +393,29 @@ commit's AgentCore development bundle on the three PR platforms
 ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2b).
 
 Confirm the required checks and independent review cover the same commit.
-Set `REVIEWED_SHA` to the full commit ID recorded in the review and merge:
+Set `REVIEWED_SHA` to the full commit ID recorded in the review, check the
+head against the current main, and merge:
 
 ```sh
+python3 scripts/premerge_check.py --pr "${PR_NUMBER:?}" --head "${REVIEWED_SHA:?}" &&
 gh pr merge "${PR_NUMBER:?}" --repo metask-ai/metacodes --squash --match-head-commit "${REVIEWED_SHA:?}"
 ```
+
+PR CI tests the head merged onto main as it was when the run started, and
+the ruleset does not require the branch to be up to date, so the merge can
+land on a main CI never combined with the head. Two PRs that each passed
+can then turn main red together: #1110 added a guard that every TTY case is
+registered, #1116 had added an unregistered case after #1110's last run,
+and from #1110's merge every PR failed `gate:static` until #1124 fixed main
+an hour later. `scripts/premerge_check.py` finds the head's latest
+`pull_request` run of `ci.yml`; when main has first-parent commits from two
+minutes before that run was created onward (or there is no run), it merges
+the head into the current main in a temporary worktree and runs
+`zig build gate:static` there. It exits 1 when the head is no longer the
+reviewed one, the merge conflicts or a guard fails: merge main into the
+branch and let CI run again. It checks only the source-level guards, a few
+minutes, not the full suites; requiring up-to-date branches would rerun
+every open PR's full CI each time main moves.
 
 If the head advances, review and validate the new commit before merging.
 The workflows also support GitHub's `merge_group` event.
