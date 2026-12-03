@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_runner");
 const core = @import("test_core");
 
 const output_semantics = core.output_semantics;

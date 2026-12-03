@@ -5,9 +5,9 @@
 //! 找不到二进制(CI 无 tinykg)→ SkipZigTest(不是失败:KG 是增强非依赖)。
 
 const std = @import("std");
-const cc = @import("cc");
+const cc = @import("test_runner");
 const core = @import("test_core");
-const tinykg_binary = @import("tinykg_binary");
+const tinykg_binary = @import("tinykg_binary.zig");
 
 const KgClient = core.kg_client.KgClient;
 
