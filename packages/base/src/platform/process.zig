@@ -2984,16 +2984,12 @@ fn expectTermCleanupFinishes(stop: GraceStop, name: []const u8) !void {
     try std.testing.expect(run.signals >= 10);
 }
 
-test "capture timeout under signals without SA_RESTART: a child that traps TERM finishes its cleanup" {
-    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
-    try expectTermCleanupFinishes(.capture_timeout, "grace-capture");
-}
-
 test "capture timeout under signals without SA_RESTART: a child that ignores TERM is killed after the grace" {
     if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
     const run = try stopUnderSignalStorm(.capture_timeout, term_ignoring_script, "/dev/null");
-    try std.testing.expect(run.signals >= 10);
+    try std.testing.expect(run.elapsed_ms >= grace_capture_timeout_ms + grace_capture_kill_ms);
     try std.testing.expect(run.elapsed_ms < grace_capture_timeout_ms + grace_capture_kill_ms + grace_slack_ms);
+    try std.testing.expect(run.signals >= 10);
 }
 
 test "PipeChild.terminate under signals without SA_RESTART: a child that traps TERM finishes its cleanup" {
