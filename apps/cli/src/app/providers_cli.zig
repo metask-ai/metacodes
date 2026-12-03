@@ -178,11 +178,7 @@ const AddArgs = struct {
     key_answered: bool = false,
 };
 
-/// What a provider whose server needs no key (Ollama, vLLM started without
-/// `--api-key`) stores as its key. A request is bound only with a credential,
-/// so a provider without one does not start and `/model` does not list it;
-/// such a server ignores the `Authorization` header this is sent in.
-pub const no_key_placeholder = "none";
+pub const no_key_placeholder = @import("metacodes-runner").startup.no_key_placeholder;
 
 /// The channel id of the channel speaking `wire`. One per wire, named by it,
 /// so adding a second protocol later never renames the first channel (offer
