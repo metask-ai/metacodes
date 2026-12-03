@@ -930,7 +930,7 @@ class RemotePathArgumentsTest(unittest.TestCase):
         atomic_json(spec_path, shipped)
         previous = Path.cwd()
         try:
-            with patch.dict(os.environ, {"HOME": str(home)}), \
+            with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}), \
                     patch.object(remote.sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(b'{"env":{}}\n'))), \
                     patch.object(remote, "claim"), patch.object(remote, "Handoff"), \
                     patch.object(remote, "supervise", return_value=0) as supervise:
