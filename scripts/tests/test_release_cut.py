@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -564,6 +565,91 @@ class ReleaseTagStepTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("refusing", proc.stderr)
         self.assertEqual(writes, [])
+
+
+class ReleaseTagTriggerTest(unittest.TestCase):
+    """GitHub blocks pull_request_target on public repositories by default
+    since 2026-12-02, and every release-tag.yml run became startup_failure.
+    The tag job runs on push to main and finds the PR through the API."""
+
+    def test_the_tag_job_runs_on_push_to_main_with_only_the_tokens_it_needs(self):
+        try:
+            import yaml
+        except ImportError:  # requirements-dev.txt
+            self.skipTest("PyYAML is not installed")
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release-tag.yml").read_text(encoding="utf-8"))
+        self.assertEqual(workflow[True], {"push": {"branches": ["main"]}})  # PyYAML reads `on:` as True
+        job = workflow["jobs"]["tag"]
+        self.assertEqual(job["permissions"], {"contents": "write", "actions": "write", "pull-requests": "read"})
+        self.assertNotIn("actions/checkout", json.dumps(job))
+        self.assertNotIn("head_commit", json.dumps(job["steps"]))  # the message only prefilters the job
+
+
+@unittest.skipIf(os.name == "nt", "POSIX executable fixture")
+class ReleaseTagLookupStepTest(unittest.TestCase):
+    """release-tag.yml's PR lookup, run by bash with `gh api --jq` answered by
+    jq over a fixture list of the PRs associated with the pushed commit."""
+
+    MERGE = "a" * 40
+    STEP = "Find the release PR merged as this commit"
+    GH = ('#!/bin/sh\necho "$*" >> "$FAKE_GH_LOG"\n'
+          '[ "$1" = api ] && [ "$2" = "repos/o/r/commits/$MERGE_SHA/pulls" ] && [ "$3" = --jq ] || exit 2\n'
+          'exec jq -r "$4" "$FAKE_GH_PULLS"\n')
+
+    def pr(self, **changes):
+        pr = {"title": "release: 0.16.0", "merged_at": "2026-12-03T00:00:00Z", "merge_commit_sha": self.MERGE,
+              "base": {"ref": "main"}, "head": {"repo": {"full_name": "o/r"}}, "labels": [{"name": "release"}]}
+        pr.update(changes)
+        return pr
+
+    def run_step(self, pulls):
+        try:
+            import yaml
+        except ImportError:  # requirements-dev.txt
+            self.skipTest("PyYAML is not installed")
+        if not shutil.which("jq"):
+            self.skipTest("jq is not installed")
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release-tag.yml").read_text(encoding="utf-8"))
+        script = next(s["run"] for s in workflow["jobs"]["tag"]["steps"] if s.get("name") == self.STEP)
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp) / "bin"
+            bindir.mkdir()
+            sleep = '#!/bin/sh\necho "sleep $*" >> "$FAKE_GH_LOG"\n'  # the retry waits, logged, not slept
+            for name, text in (("gh", self.GH), ("sleep", sleep)):
+                (bindir / name).write_text(text, encoding="utf-8")
+                (bindir / name).chmod(0o755)
+            (Path(tmp) / "pulls.json").write_text(json.dumps(pulls), encoding="utf-8")
+            output = Path(tmp) / "output"
+            output.touch()
+            env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", FAKE_GH_PULLS=str(Path(tmp) / "pulls.json"),
+                       FAKE_GH_LOG=str(Path(tmp) / "calls.log"), GITHUB_REPOSITORY="o/r", MERGE_SHA=self.MERGE,
+                       GITHUB_OUTPUT=str(output))
+            proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+            calls = (Path(tmp) / "calls.log").read_text(encoding="utf-8").splitlines()
+            return proc, output.read_text(encoding="utf-8"), calls
+
+    def test_the_labelled_release_pr_merged_as_this_commit_is_found(self):
+        proc, output, calls = self.run_step([self.pr(title="docs: unrelated", merge_commit_sha="b" * 40), self.pr()])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(output, "title=release: 0.16.0\n")
+        self.assertEqual(len([c for c in calls if c.startswith("api ")]), 1)  # found first time, no retry
+
+    def test_other_prs_tag_nothing_after_three_lookups(self):
+        for name, pr in (("unmerged", self.pr(merged_at=None)),
+                         ("merged as another commit", self.pr(merge_commit_sha="b" * 40)),
+                         ("other base", self.pr(base={"ref": "release-0.15"})),
+                         ("fork", self.pr(head={"repo": {"full_name": "fork/r"}})),
+                         ("fork deleted", self.pr(head={"repo": None})),
+                         ("no release label", self.pr(labels=[{"name": "bug"}])),
+                         ("other title", self.pr(title="chore: release: 0.16.0"))):
+            with self.subTest(name):
+                proc, output, calls = self.run_step([pr])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(output, "")
+                self.assertIn("nothing to tag", proc.stdout)
+                self.assertEqual([c for c in calls if c.startswith("sleep")], ["sleep 10", "sleep 10"])
+        proc, output, _ = self.run_step([])  # a direct push: no PR at all
+        self.assertEqual((proc.returncode, output), (0, ""))
 
 
 @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
