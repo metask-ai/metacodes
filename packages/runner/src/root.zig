@@ -2,6 +2,7 @@ const std = @import("std");
 
 pub const app_root = @import("app.zig");
 pub const app = struct {
+    pub const aliases = @import("app/aliases.zig");
     pub const invocation = @import("app/invocation.zig");
     pub const kg_autostart = @import("app/kg_autostart.zig");
     pub const kg_startup = @import("app/kg_startup.zig");

@@ -15,14 +15,10 @@ const ui = @import("tui/ui.zig");
 const term = @import("tui/term.zig");
 const ansi = @import("tui/ansi.zig");
 const Theme = @import("tui/theme.zig").Theme;
-const provider_login = @import("metacodes-internal").api.provider_login;
-const login_worker_mod = @import("metacodes-internal").api.login_worker;
-const openrouter_login = @import("metacodes-internal").api.openrouter_login;
-const metask_sign_in = @import("metacodes-internal").api.metask_sign_in;
-const auth = @import("metacodes-internal").core.auth;
-const model_catalog = @import("metacodes-internal").api.catalog;
-const types = @import("metacodes-internal").types;
-const provider_profile = @import("metacodes-internal").provider.profile;
+const browser = @import("metacodes-internal").platform.browser;
+const kernel_auth = @import("../kernel_auth.zig");
+const sign_in = @import("sign_in.zig");
+const terminal_prompt = @import("../app/terminal_prompt.zig");
 
 const Pane = pane_mod.Pane;
 const Step = pane_mod.Step;
@@ -583,16 +579,6 @@ fn failureAdvice(buffer: []u8, name: []const u8, provider_id: []const u8) []cons
     return "Nothing was stored.";
 }
 
-/// What a key grant's failure means, by the flow's error name (the worker
-/// keeps names, and a cause in parentheses after one).
-fn keyGrantFailure(buffer: []u8, name: []const u8, provider_label: []const u8, retry: []const u8) []const u8 {
-    const own = [_]anyerror{ error.KeyGrantDeclined, error.KeyGrantCodeExpired, error.KeyGrantCodeRefused, error.KeyGrantExchangeFailed };
-    for (own) |err| {
-        if (std.mem.startsWith(u8, name, @errorName(err))) return openrouter_login.failureLine(buffer, err, provider_label, retry);
-    }
-    return std.fmt.bufPrint(buffer, "Could not reach {s} ({s}). Nothing was stored.", .{ provider_label, name }) catch "The sign-in failed. Nothing was stored.";
-}
-
 /// `count` bullets for a secret being typed, at most as many as fit `buffer`
 /// (each is three bytes).
 fn maskFor(buffer: []u8, count: usize) []const u8 {
@@ -605,6 +591,39 @@ fn maskFor(buffer: []u8, count: usize) []const u8 {
     return buffer[0..len];
 }
 
+const TRANSCRIPT_CAPACITY = 4096;
+
+const LoginText = struct {
+    buffer: [TRANSCRIPT_CAPACITY]u8 = undefined,
+    len: usize = 0,
+
+    fn slice(self: *const LoginText) []const u8 {
+        return self.buffer[0..self.len];
+    }
+
+    fn set(self: *LoginText, text: []const u8) bool {
+        const n = @min(text.len, self.buffer.len);
+        if (std.mem.eql(u8, text[0..n], self.slice())) return false;
+        @memcpy(self.buffer[0..n], text[0..n]);
+        self.len = n;
+        return true;
+    }
+
+    fn clear(self: *LoginText) void {
+        self.len = 0;
+    }
+};
+
+const LoginPaste = struct {
+    allocator: std.mem.Allocator,
+    login: kernel_auth.Login,
+
+    fn pasteAddress(self: LoginPaste, address: []const u8) void {
+        var answer = self.login.submit(self.allocator, address) catch return;
+        answer.deinit();
+    }
+};
+
 pub const LoginDialog = struct {
     /// Providers the list shows at once; ↑/↓ scroll the rest into view, and
     /// `/login <id>` starts any of them.
@@ -614,17 +633,14 @@ pub const LoginDialog = struct {
     pub const CAPACITY = 64;
 
     pub const Choice = struct {
-        profile: *const provider_profile.ProviderProfile,
+        provider: sign_in.Provider,
         method: Method,
     };
 
-    /// How a provider is signed in to: a grant ready to run, or a key the user
-    /// creates on the provider's key page and pastes here
-    /// (`ProviderProfile.api_key_setup`).
-    pub const Method = union(enum) {
-        flow: provider_login.Flow,
-        api_key,
-    };
+    /// How a provider is signed in to: its OAuth sign-in in the browser or
+    /// with a device code, a key its site creates, or a key the user creates
+    /// on the provider's key page and pastes here.
+    pub const Method = enum { browser, device_code, key_grant, api_key };
 
     /// `how` and `code_entry` are a key grant's (OpenRouter): which way to
     /// sign in, and the code pasted back from another device.
@@ -644,10 +660,9 @@ pub const LoginDialog = struct {
     };
 
     /// Longest key accepted from a paste.
-    pub const MAX_KEY_LEN = provider_login.MAX_KEY_LEN;
+    pub const MAX_KEY_LEN = 512;
 
     allocator: std.mem.Allocator,
-    io: std.Io,
     choices: [CAPACITY]Choice = undefined,
     choices_len: usize = 0,
     /// Providers offered past `CAPACITY`: not held, only counted, so the list
@@ -656,19 +671,21 @@ pub const LoginDialog = struct {
     sel: usize = 0,
     top: usize = 0,
     stage: Stage = .choose,
-    worker: ?*login_worker_mod.LoginWorker = null,
+    login: ?kernel_auth.Login = null,
     pasted: PastedAddress = .{},
+    accepts_paste: bool = false,
     /// A cancelled sign-in whose thread is still in a request; the host
     /// takes it (`takeDetached`) so closing the dialog never waits on it.
-    detached: ?*login_worker_mod.LoginWorker = null,
+    detached: ?kernel_auth.Login = null,
     failure: [96]u8 = undefined,
     failure_len: usize = 0,
-    transcript: [login_worker_mod.TRANSCRIPT_CAPACITY]u8 = undefined,
-    transcript_len: usize = 0,
+    transcript: LoginText = .{},
+    verification_uri: LoginText = .{},
     outcome: Outcome = .interrupted,
-    /// What a key flow is started with: where it is stored, whether a key
-    /// page may be opened in the browser.
-    key_options: provider_login.Options = .{ .state_root = "" },
+    /// Whether a key page or a sign-in may be opened in the browser, and the
+    /// OAuth client `--client-id` named.
+    open_browser: bool = true,
+    client_id: ?[]const u8 = null,
     key_page: usize = 0,
     key_buffer: [MAX_KEY_LEN]u8 = undefined,
     key_len: usize = 0,
@@ -680,9 +697,6 @@ pub const LoginDialog = struct {
     /// The key grant's third way was taken: a key the user already has is
     /// pasted, as for a provider without a sign-in (`key_page`, `key_entry`).
     pasting: bool = false,
-    /// The other-device way between showing its page and the pasted code:
-    /// the verifier stays here (zeroed on release), the page goes to the user.
-    pending: ?openrouter_login.Pending = null,
 
     /// Offer `choice`; past `CAPACITY` it is only counted (`dropped`).
     pub fn add(self: *LoginDialog, choice: Choice) void {
@@ -724,8 +738,8 @@ pub const LoginDialog = struct {
     }
 
     /// The provider the dialog last signed in to or stored a key for.
-    pub fn chosenProfile(self: *const LoginDialog) *const provider_profile.ProviderProfile {
-        return self.current().profile;
+    pub fn chosenProvider(self: *const LoginDialog) sign_in.Provider {
+        return self.current().provider;
     }
 
     /// Jump straight to signing in (`/login <provider>`), listed or not.
@@ -751,36 +765,29 @@ pub const LoginDialog = struct {
     /// Ends any sign-in still owned here, waiting for its thread.
     pub fn deinit(self: *LoginDialog) void {
         self.clearKey();
-        self.releasePending();
-        if (self.detached) |worker| join(self.allocator, worker);
+        if (self.detached) |login| login.release();
         self.detached = null;
-        if (self.worker) |worker| {
-            worker.cancel();
-            join(self.allocator, worker);
-        }
-        self.worker = null;
+        if (self.login) |login| login.release();
+        self.login = null;
     }
 
     /// The cancelled sign-in left running, for the host to reap.
-    pub fn takeDetached(self: *LoginDialog) ?*login_worker_mod.LoginWorker {
+    pub fn takeDetached(self: *LoginDialog) ?kernel_auth.Login {
         defer self.detached = null;
         return self.detached;
     }
 
-    fn join(allocator: std.mem.Allocator, worker: *login_worker_mod.LoginWorker) void {
-        worker.join();
-        allocator.destroy(worker);
-    }
-
-    /// Cancel the sign-in. A settled thread is joined now; one still inside
+    /// Cancel the sign-in. A settled one is released now; one still inside
     /// a request is handed off (`detached`) instead of blocking the dialog.
-    fn stopWorker(self: *LoginDialog) void {
-        const worker = self.worker orelse return;
-        self.worker = null;
-        if (worker.isSettled()) return join(self.allocator, worker);
-        worker.cancel();
-        if (self.detached) |older| join(self.allocator, older);
-        self.detached = worker;
+    fn stopLogin(self: *LoginDialog) void {
+        const login = self.login orelse return;
+        self.login = null;
+        self.accepts_paste = false;
+        self.verification_uri.clear();
+        login.cancel();
+        if (sign_in.settled(login)) return login.release();
+        if (self.detached) |older| older.release();
+        self.detached = login;
     }
 
     fn current(self: *const LoginDialog) *const Choice {
@@ -789,20 +796,17 @@ pub const LoginDialog = struct {
 
     fn begin(self: *LoginDialog) void {
         switch (self.current().method) {
-            .flow => |flow| switch (flow) {
-                .key_grant => self.enterHow(),
-                else => self.startFlow(flow),
-            },
+            .browser, .device_code => self.startLogin(@tagName(self.current().method), null),
+            .key_grant => self.enterHow(),
             .api_key => {
                 // The key page for the region the user is most likely on.
-                const profile = self.current().profile;
-                const default = profile.defaultKeyPage(profile.default_channel);
+                const provider = self.current().provider;
                 self.key_page = 0;
-                if (profile.api_key_setup) |setup| {
+                if (provider.key_setup) |setup| if (setup.default_page) |default| {
                     for (setup.pages, 0..) |page, i| {
-                        if (default != null and page.id.eql(default.?.id)) self.key_page = i;
+                        if (std.mem.eql(u8, page.id, default)) self.key_page = i;
                     }
-                }
+                };
                 self.clearKey();
                 self.failure_len = 0;
                 // A provider the user configured has no page to choose or
@@ -812,9 +816,8 @@ pub const LoginDialog = struct {
         }
     }
 
-    fn keyPages(self: *const LoginDialog) []const provider_profile.KeyPage {
-        const setup = self.current().profile.api_key_setup orelse return &.{};
-        return setup.pages;
+    fn keyPages(self: *const LoginDialog) []const sign_in.KeyPage {
+        return self.current().provider.keyPages();
     }
 
     /// The key is only pasted: one page, and nowhere to create the key on
@@ -829,20 +832,12 @@ pub const LoginDialog = struct {
         self.key_len = 0;
     }
 
-    /// The key grant the current choice runs, if it is one.
-    fn keyGrant(self: *const LoginDialog) ?provider_login.KeyGrantPrepared {
-        return switch (self.current().method) {
-            .flow => |flow| switch (flow) {
-                .key_grant => |prepared| prepared,
-                else => null,
-            },
-            .api_key => null,
-        };
+    fn isKeyGrant(self: *const LoginDialog) bool {
+        return self.current().method == .key_grant;
     }
 
     /// The ways a key grant offers, in the order `how` lists them. A key
-    /// grant always has a key setup (`validateProfile`), so pasting a key is
-    /// always the last.
+    /// grant always has a key setup, so pasting a key is always the last.
     const HowWay = enum { browser, other_device, paste_key };
     const HOW_WAYS = [_]HowWay{ .browser, .other_device, .paste_key };
 
@@ -856,7 +851,7 @@ pub const LoginDialog = struct {
 
     /// A key grant's first step: which way, or the other device at once.
     fn enterHow(self: *LoginDialog) void {
-        self.releasePending();
+        self.stopLogin();
         self.clearKey();
         self.failure_len = 0;
         self.pasting = false;
@@ -872,16 +867,24 @@ pub const LoginDialog = struct {
     }
 
     fn chooseHow(self: *LoginDialog, way: HowWay) void {
-        const prepared = self.keyGrant() orelse return;
         switch (way) {
-            .browser => self.startFlow(.{ .key_grant = prepared }),
+            .browser => self.startLogin("browser", null),
             .other_device => {
-                self.releasePending();
-                self.pending = openrouter_login.Pending.begin(self.allocator, prepared.origin, prepared.grant) catch |err| {
+                self.clearKey();
+                if (!self.beginLogin("device_code", null)) return;
+                var polled = sign_in.poll(self.allocator, self.login.?) catch |err| {
+                    self.stopLogin();
                     self.setFailure(@errorName(err));
                     return;
                 };
-                self.clearKey();
+                defer polled.deinit();
+                if (polled.poll.is("failed")) {
+                    const why = polled.poll.failure orelse "the sign-in failed";
+                    self.stopLogin();
+                    self.setFailure(why);
+                    return;
+                }
+                _ = self.verification_uri.set(polled.poll.verification_uri orelse "");
                 self.stage = .code_entry;
             },
             .paste_key => {
@@ -895,66 +898,78 @@ pub const LoginDialog = struct {
         }
     }
 
-    /// Trade the pasted code on the worker. The worker copies the code and the
-    /// verifier when it starts, so both are wiped here right after.
+    /// Hand the pasted code to the sign-in, which trades it on its thread;
+    /// the field is wiped right after.
     fn submitCode(self: *LoginDialog) void {
-        var prepared = self.keyGrant() orelse return;
-        const pending = &(self.pending orelse return);
-        prepared.pasted = .{
-            .code = std.mem.trim(u8, self.key_buffer[0..self.key_len], " \t"),
-            .verifier = pending.verifier(),
-        };
-        self.startFlow(.{ .key_grant = prepared });
+        const login = self.login orelse return;
+        self.submitInput(login, std.mem.trim(u8, self.key_buffer[0..self.key_len], " \t"));
         self.clearKey();
-        self.releasePending();
+        self.verification_uri.clear();
     }
 
-    fn releasePending(self: *LoginDialog) void {
-        if (self.pending) |*pending| pending.deinit();
-        self.pending = null;
-    }
-
-    /// Check and store the pasted key on the worker thread. The worker copies
-    /// it, so the field is wiped as soon as the flow is handed over.
+    /// Check and store the pasted key on the sign-in's thread. The field is
+    /// wiped as soon as it is handed over.
     fn submitKey(self: *LoginDialog) void {
         const pages = self.keyPages();
         if (pages.len == 0) return;
-        const prepared = provider_login.prepareApiKey(
-            self.current().profile,
-            pages[self.key_page].id.slice(),
-            null,
-            self.key_buffer[0..self.key_len],
-            self.key_options,
-        ) catch |err| {
-            self.setFailure(@errorName(err));
-            return;
-        };
-        self.startFlow(.{ .api_key = prepared });
+        if (!self.beginLogin("api_key", pages[self.key_page].id)) return;
+        self.submitInput(self.login.?, self.key_buffer[0..self.key_len]);
         self.clearKey();
     }
 
-    fn takesPaste(self: *const LoginDialog) bool {
-        const worker = self.worker orelse return false;
-        return worker.takesPastedAddress();
-    }
-
-    fn startFlow(self: *LoginDialog, flow: provider_login.Flow) void {
-        self.stopWorker();
-        self.transcript_len = 0;
-        self.failure_len = 0;
-        self.pasted = .{};
-        const worker = self.allocator.create(login_worker_mod.LoginWorker) catch {
-            self.setFailure("out of memory");
-            return;
-        };
-        worker.* = login_worker_mod.LoginWorker.initFlow(self.allocator, self.io, flow);
-        worker.start() catch |err| {
-            self.allocator.destroy(worker);
+    fn submitInput(self: *LoginDialog, login: kernel_auth.Login, text: []const u8) void {
+        var answer = login.submit(self.allocator, text) catch |err| {
+            self.stopLogin();
             self.setFailure(@errorName(err));
             return;
         };
-        self.worker = worker;
+        defer answer.deinit();
+        if (!answer.ok()) {
+            self.stopLogin();
+            self.setFailure(answer.diagnostic);
+            return;
+        }
+        self.transcript.clear();
         self.stage = .signing_in;
+    }
+
+    fn beginLogin(self: *LoginDialog, method_name: []const u8, key_page: ?[]const u8) bool {
+        self.stopLogin();
+        self.transcript.clear();
+        self.failure_len = 0;
+        self.pasted = .{};
+        const choice = self.current();
+        const begun = kernel_auth.Login.begin(self.allocator, .{
+            .provider = choice.provider.id,
+            .method = method_name,
+            .open_browser = self.open_browser,
+            .client_id = if (choice.method == .browser or choice.method == .device_code) self.client_id else null,
+            .key_page = key_page,
+        }) catch |err| {
+            self.setFailure(@errorName(err));
+            return false;
+        };
+        switch (begun) {
+            .started => |login| {
+                self.login = login;
+                return true;
+            },
+            .refused => |refusal| {
+                var answer = refusal;
+                defer answer.deinit();
+                self.setFailure(answer.diagnostic);
+                return false;
+            },
+        }
+    }
+
+    fn startLogin(self: *LoginDialog, method_name: []const u8, key_page: ?[]const u8) void {
+        if (!self.beginLogin(method_name, key_page)) return;
+        self.stage = .signing_in;
+    }
+
+    fn takesPaste(self: *const LoginDialog) bool {
+        return self.login != null and self.accepts_paste;
     }
 
     fn setFailure(self: *LoginDialog, why: []const u8) void {
@@ -965,21 +980,14 @@ pub const LoginDialog = struct {
     }
 
     fn label(choice: *const Choice) []const u8 {
-        return choice.profile.display_name;
+        return choice.provider.label;
     }
 
     fn method(choice: *const Choice) []const u8 {
         return switch (choice.method) {
             .api_key => "API key",
-            .flow => |flow| switch (flow) {
-                .metask => "device code",
-                .api_key => "API key",
-                .key_grant => "browser sign-in",
-                .oauth => |prepared| switch (prepared.options.method) {
-                    .loopback => "browser sign-in",
-                    .device_code => "device code",
-                },
-            },
+            .key_grant, .browser => "browser sign-in",
+            .device_code => "device code",
         };
     }
 
@@ -1007,7 +1015,7 @@ pub const LoginDialog = struct {
                 }
                 for (self.choices[self.top .. self.top + window], self.top..) |*choice, i| {
                     var how_buf: [64]u8 = undefined;
-                    const how = if (choice.profile.oauth_support == .unofficial)
+                    const how = if (choice.provider.unofficial())
                         std.fmt.bufPrint(&how_buf, "{s} · unofficial", .{method(choice)}) catch method(choice)
                     else
                         method(choice);
@@ -1027,12 +1035,12 @@ pub const LoginDialog = struct {
                 try p.footer("↑/↓ to select · Enter to sign in · Esc to cancel");
             },
             .how => {
-                const profile = self.current().profile;
+                const provider = self.current().provider;
                 var head_buf: [160]u8 = undefined;
-                try p.text(std.fmt.bufPrint(&head_buf, "Sign in to {s}", .{profile.display_name}) catch "Sign in");
+                try p.text(std.fmt.bufPrint(&head_buf, "Sign in to {s}", .{provider.label}) catch "Sign in");
                 try p.blank();
                 var about_buf: [256]u8 = undefined;
-                try p.paragraph("", std.fmt.bufPrint(&about_buf, "{s} creates an API key on your account; what you use is billed to your {s} credits.", .{ profile.display_name, profile.display_name }) catch "");
+                try p.paragraph("", std.fmt.bufPrint(&about_buf, "{s} creates an API key on your account; what you use is billed to your {s} credits.", .{ provider.label, provider.label }) catch "");
                 try p.blank();
                 for (HOW_WAYS, 0..) |way, i| {
                     try p.option(i + 1, i == self.how_sel, howLabel(way), "");
@@ -1045,14 +1053,14 @@ pub const LoginDialog = struct {
                 try p.footer("↑/↓ to select · Enter to continue · Esc to go back");
             },
             .code_entry => {
-                const profile = self.current().profile;
+                const provider = self.current().provider;
                 var head_buf: [160]u8 = undefined;
-                try p.text(std.fmt.bufPrint(&head_buf, "Sign in to {s} on another device", .{profile.display_name}) catch "Sign in on another device");
+                try p.text(std.fmt.bufPrint(&head_buf, "Sign in to {s} on another device", .{provider.label}) catch "Sign in on another device");
                 try p.blank();
                 try p.text("1. Open this URL on any device:");
-                if (self.pending) |*pending| try p.raw(pending.url);
+                try p.raw(self.verification_uri.slice());
                 var approve_buf: [160]u8 = undefined;
-                try p.text(std.fmt.bufPrint(&approve_buf, "2. Approve the new API key. {s} then shows a code.", .{profile.display_name}) catch "2. Approve the new API key.");
+                try p.text(std.fmt.bufPrint(&approve_buf, "2. Approve the new API key. {s} then shows a code.", .{provider.label}) catch "2. Approve the new API key.");
                 try p.text("3. Paste the code here (it works once, for 10 minutes):");
                 try p.blank();
                 var mask_buf: [64]u8 = undefined;
@@ -1065,11 +1073,11 @@ pub const LoginDialog = struct {
                 try p.footer("Enter to finish · Esc to go back");
             },
             .key_page => {
-                const profile = self.current().profile;
+                const provider = self.current().provider;
                 var head_buf: [160]u8 = undefined;
-                try p.text(std.fmt.bufPrint(&head_buf, "Create an API key for {s}", .{profile.display_name}) catch "Create an API key");
+                try p.text(std.fmt.bufPrint(&head_buf, "Create an API key for {s}", .{provider.label}) catch "Create an API key");
                 try p.blank();
-                if (profile.api_key_setup) |setup| if (setup.note) |note| {
+                if (provider.key_setup) |setup| if (setup.note) |note| {
                     try p.paragraph(p.th.warn, note);
                     try p.blank();
                 };
@@ -1079,7 +1087,7 @@ pub const LoginDialog = struct {
                     try p.option(i + 1, i == self.key_page, page.label, "");
                 }
                 try p.blank();
-                try p.footer(if (self.key_options.open_browser)
+                try p.footer(if (self.open_browser)
                     "↑/↓ to select · Enter opens the page · Esc to go back"
                 else
                     "↑/↓ to select · Enter to continue · Esc to go back");
@@ -1092,23 +1100,15 @@ pub const LoginDialog = struct {
                     try p.raw(url);
                 } else {
                     var head_buf: [160]u8 = undefined;
-                    try p.text(std.fmt.bufPrint(&head_buf, "Paste the API key for {s}:", .{self.current().profile.display_name}) catch "Paste the API key:");
+                    try p.text(std.fmt.bufPrint(&head_buf, "Paste the API key for {s}:", .{self.current().provider.label}) catch "Paste the API key:");
                 }
                 try p.blank();
                 var mask_buf: [64]u8 = undefined;
-                const shown = @min(self.key_len, 24);
-                var mask_len: usize = 0;
-                for (0..shown) |_| {
-                    // "•" is three bytes; the buffer holds 21 of them.
-                    if (mask_len + 3 > mask_buf.len) break;
-                    @memcpy(mask_buf[mask_len..][0..3], "\u{2022}");
-                    mask_len += 3;
-                }
                 var key_line: [160]u8 = undefined;
                 try p.text(if (self.key_len == 0)
                     "Key: (paste it; it is not shown)"
                 else
-                    std.fmt.bufPrint(&key_line, "Key: {s}  ({d} characters)", .{ mask_buf[0..mask_len], self.key_len }) catch "Key: (entered)");
+                    std.fmt.bufPrint(&key_line, "Key: {s}  ({d} characters)", .{ maskFor(&mask_buf, self.key_len), self.key_len }) catch "Key: (entered)");
                 try p.blank();
                 try p.footer("Enter to check and store · Esc to go back");
             },
@@ -1123,15 +1123,16 @@ pub const LoginDialog = struct {
             },
             .failed => {
                 const th = p.th;
-                if (!self.pasting) if (self.keyGrant()) |prepared| {
+                if (!self.pasting and self.isKeyGrant()) {
+                    const provider = self.current().provider;
                     var line_buf: [256]u8 = undefined;
                     var retry_buf: [96]u8 = undefined;
-                    const retry = std.fmt.bufPrint(&retry_buf, "/login {s}", .{prepared.provider_id.slice()}) catch "/login";
-                    try p.line(th.danger, keyGrantFailure(&line_buf, self.failure[0..self.failure_len], prepared.provider_label, retry));
+                    const retry = std.fmt.bufPrint(&retry_buf, "/login {s}", .{provider.id}) catch "/login";
+                    try p.line(th.danger, sign_in.keyGrantFailureLine(&line_buf, self.failure[0..self.failure_len], provider.label, retry));
                     try p.blank();
                     try p.footer("Enter to retry · Esc to cancel");
                     return;
-                };
+                }
                 var head_buf: [192]u8 = undefined;
                 const keyed = self.current().method == .api_key or self.pasting;
                 const head_args = .{ label(self.current()), self.failure[0..self.failure_len] };
@@ -1142,7 +1143,7 @@ pub const LoginDialog = struct {
                 if (keyed) {
                     var advice_buf: [256]u8 = undefined;
                     try p.blank();
-                    try p.paragraph("", failureAdvice(&advice_buf, self.failure[0..self.failure_len], self.current().profile.id.slice()));
+                    try p.paragraph("", failureAdvice(&advice_buf, self.failure[0..self.failure_len], self.current().provider.id));
                 }
                 try p.blank();
                 try p.footer("Enter to retry · Esc to cancel");
@@ -1153,7 +1154,7 @@ pub const LoginDialog = struct {
     /// What the flow asked the user to do. URLs are written whole at column
     /// 0 so they can be copied; the rest is indented prose.
     fn drawTranscript(self: *LoginDialog, p: *Pane) !void {
-        const text = self.transcript[0..self.transcript_len];
+        const text = self.transcript.slice();
         if (std.mem.trim(u8, text, " \r\n").len == 0) {
             try p.dim("Waiting for the provider…");
             return;
@@ -1174,6 +1175,21 @@ pub const LoginDialog = struct {
                 try p.paragraph("", line);
             }
         }
+    }
+
+    fn typeSecret(self: *LoginDialog, c: u8) Step {
+        if (c <= ' ' or c == 0x7f) return .none;
+        if (self.key_len == self.key_buffer.len) return .none;
+        self.key_buffer[self.key_len] = c;
+        self.key_len += 1;
+        return .redraw;
+    }
+
+    fn eraseSecret(self: *LoginDialog) Step {
+        if (self.key_len == 0) return .none;
+        self.key_len -= 1;
+        self.key_buffer[self.key_len] = 0;
+        return .redraw;
     }
 
     pub fn key(self: *LoginDialog, k: input.Key) Step {
@@ -1244,22 +1260,17 @@ pub const LoginDialog = struct {
             .code_entry => switch (k) {
                 .esc => {
                     self.clearKey();
-                    self.releasePending();
+                    self.stopLogin();
                     self.stage = .how;
                     return .redraw;
                 },
                 .ctrl_c => {
                     self.clearKey();
-                    self.releasePending();
+                    self.stopLogin();
                     self.outcome = .interrupted;
                     return .done;
                 },
-                .backspace => {
-                    if (self.key_len == 0) return .none;
-                    self.key_len -= 1;
-                    self.key_buffer[self.key_len] = 0;
-                    return .redraw;
-                },
+                .backspace => return self.eraseSecret(),
                 .ctrl_u => {
                     self.clearKey();
                     return .redraw;
@@ -1269,13 +1280,7 @@ pub const LoginDialog = struct {
                     self.submitCode();
                     return .redraw;
                 },
-                .char => |c| {
-                    if (c <= ' ' or c == 0x7f) return .none;
-                    if (self.key_len == self.key_buffer.len) return .none;
-                    self.key_buffer[self.key_len] = c;
-                    self.key_len += 1;
-                    return .redraw;
-                },
+                .char => |c| return self.typeSecret(c),
                 else => return .none,
             },
             .key_page => switch (k) {
@@ -1306,9 +1311,9 @@ pub const LoginDialog = struct {
                 },
                 .enter => {
                     if (self.keyPages().len == 0) return .none;
-                    if (self.key_options.open_browser) if (self.keyPages()[self.key_page].url) |url| {
+                    if (self.open_browser) if (self.keyPages()[self.key_page].url) |url| {
                         // Best effort: the page is also printed whole to copy.
-                        @import("metacodes-internal").core.auth.openBrowser(self.allocator, url) catch {};
+                        browser.open(self.allocator, url) catch {};
                     };
                     self.stage = .key_entry;
                     return .redraw;
@@ -1343,12 +1348,7 @@ pub const LoginDialog = struct {
                     self.outcome = .interrupted;
                     return .done;
                 },
-                .backspace => {
-                    if (self.key_len == 0) return .none;
-                    self.key_len -= 1;
-                    self.key_buffer[self.key_len] = 0;
-                    return .redraw;
-                },
+                .backspace => return self.eraseSecret(),
                 .ctrl_u => {
                     self.clearKey();
                     return .redraw;
@@ -1358,26 +1358,20 @@ pub const LoginDialog = struct {
                     self.submitKey();
                     return .redraw;
                 },
-                .char => |c| {
-                    // A paste arrives as characters; whitespace and controls a
-                    // terminal adds around it are not part of a key.
-                    if (c <= ' ' or c == 0x7f) return .none;
-                    if (self.key_len == self.key_buffer.len) return .none;
-                    self.key_buffer[self.key_len] = c;
-                    self.key_len += 1;
-                    return .redraw;
-                },
+                // A paste arrives as characters; whitespace and controls a
+                // terminal adds around it are not part of a key.
+                .char => |c| return self.typeSecret(c),
                 else => return .none,
             },
             .signing_in => switch (k) {
                 .esc, .ctrl_c => {
-                    self.stopWorker();
+                    self.stopLogin();
                     self.outcome = .interrupted;
                     return .done;
                 },
                 else => {
                     if (!self.takesPaste()) return .none;
-                    return self.pasted.key(k, self.worker.?);
+                    return self.pasted.key(k, LoginPaste{ .allocator = self.allocator, .login = self.login.? });
                 },
             },
             .failed => switch (k) {
@@ -1391,7 +1385,7 @@ pub const LoginDialog = struct {
                     if (self.pasting) {
                         self.clearKey();
                         self.stage = .key_entry;
-                    } else if (self.keyGrant() != null) {
+                    } else if (self.isKeyGrant()) {
                         self.enterHow();
                     } else if (self.current().method == .api_key) {
                         self.clearKey();
@@ -1406,47 +1400,42 @@ pub const LoginDialog = struct {
         }
     }
 
-    /// Follow the worker: new instructions redraw; a settled flow finishes
+    /// Follow the sign-in: new instructions redraw; a settled one finishes
     /// (success) or shows its failure with a retry.
     pub fn tick(self: *LoginDialog) Step {
         if (self.stage != .signing_in) return .none;
-        const worker = self.worker orelse return .none;
-        var buf: [login_worker_mod.TRANSCRIPT_CAPACITY]u8 = undefined;
-        const text = worker.copyTranscript(&buf);
-        const changed = !std.mem.eql(u8, text, self.transcript[0..self.transcript_len]);
-        if (changed) {
-            @memcpy(self.transcript[0..text.len], text);
-            self.transcript_len = text.len;
+        const login = self.login orelse return .none;
+        var polled = sign_in.poll(self.allocator, login) catch return .none;
+        defer polled.deinit();
+        const state = polled.poll;
+        const changed = self.transcript.set(state.transcript);
+        self.accepts_paste = state.accepts_pasted_address;
+        if (state.is("succeeded")) {
+            self.stopLogin();
+            self.outcome = if (self.current().method == .api_key or self.pasting)
+                .{ .key_stored = label(self.current()) }
+            else
+                .{ .signed_in = label(self.current()) };
+            return .done;
         }
-        switch (worker.currentState()) {
-            .idle, .running => {
-                const refused = self.takesPaste() and self.pasted.follow(worker.pasteRefusal());
-                return if (changed or refused) .redraw else .none;
-            },
-            .succeeded => {
-                self.stopWorker();
-                self.outcome = if (self.current().method == .api_key or self.pasting)
-                    .{ .key_stored = label(self.current()) }
-                else
-                    .{ .signed_in = label(self.current()) };
-                return .done;
-            },
-            .cancelled => {
-                self.stopWorker();
-                self.outcome = .interrupted;
-                return .done;
-            },
-            .failed => {
-                var why_buf: [96]u8 = undefined;
-                const why = if (worker.failureCause()) |cause|
-                    std.fmt.bufPrint(&why_buf, "{s} ({s})", .{ worker.failureName(), cause }) catch worker.failureName()
-                else
-                    worker.failureName();
-                self.setFailure(why);
-                self.stopWorker();
-                return .redraw;
-            },
+        if (state.is("cancelled")) {
+            self.stopLogin();
+            self.outcome = .interrupted;
+            return .done;
         }
+        if (state.is("failed")) {
+            var why_buf: [96]u8 = undefined;
+            const name = state.failure orelse "failed";
+            const why = if (state.failure_cause) |cause|
+                std.fmt.bufPrint(&why_buf, "{s} ({s})", .{ name, cause }) catch name
+            else
+                name;
+            self.setFailure(why);
+            self.stopLogin();
+            return .redraw;
+        }
+        const refused = self.takesPaste() and self.pasted.follow(state.paste_refusal);
+        return if (changed or refused) .redraw else .none;
     }
 };
 
@@ -1455,13 +1444,14 @@ pub const LoginDialog = struct {
 const PastedAddress = struct {
     buffer: [4096]u8 = undefined,
     len: usize = 0,
-    refusal: ?auth.PasteRefusal = null,
+    refusal: [32]u8 = undefined,
+    refusal_len: usize = 0,
 
     fn draw(self: *const PastedAddress, p: *Pane) !void {
         try p.paragraph("", "Browser on another computer? Once you sign in there, it ends on a page that does not load: paste that page's address here and press Enter.");
         var line_buf: [192]u8 = undefined;
         try p.text(if (self.len == 0) "Address: (paste it here)" else self.summary(&line_buf));
-        if (self.refusal) |why| try p.paragraph(p.th.warn, auth.pasteRefusalText(why));
+        if (self.refusal_len > 0) try p.paragraph(p.th.warn, terminal_prompt.pasteRefusalText(self.refusal[0..self.refusal_len]));
         try p.blank();
     }
 
@@ -1486,7 +1476,7 @@ const PastedAddress = struct {
                 if (std.mem.trim(u8, self.buffer[0..self.len], " \t").len == 0) return .none;
                 target.pasteAddress(self.buffer[0..self.len]);
                 self.len = 0;
-                self.refusal = null;
+                self.refusal_len = 0;
                 return .redraw;
             },
             .char => |c| {
@@ -1499,9 +1489,12 @@ const PastedAddress = struct {
         }
     }
 
-    fn follow(self: *PastedAddress, refusal: ?auth.PasteRefusal) bool {
-        if (std.meta.eql(refusal, self.refusal)) return false;
-        self.refusal = refusal;
+    fn follow(self: *PastedAddress, refusal: ?[]const u8) bool {
+        const text = refusal orelse "";
+        const n = @min(text.len, self.refusal.len);
+        if (std.mem.eql(u8, text[0..n], self.refusal[0..self.refusal_len])) return false;
+        @memcpy(self.refusal[0..n], text[0..n]);
+        self.refusal_len = n;
         return true;
     }
 };
@@ -1510,10 +1503,10 @@ const PastedAddress = struct {
 /// reasoning level `metacodes login` asks for line by line, as choices in the
 /// pane. `/login metask` is the same with the device code (`device_code`).
 /// The sign-in is used with its own token at the gateway it names, so there
-/// is no API key to choose (#527). The network work runs on a worker
-/// (`api/metask_sign_in.zig`); this only draws and moves between stages. Esc
-/// at any stage closes it with nothing stored: the caller stores the sign-in
-/// only after `outcome` is `chosen`.
+/// is no API key to choose (#527). The sign-in runs in the kernel (the auth
+/// table); this only draws and moves between stages. Esc at any stage closes
+/// it with nothing stored: the caller stores the sign-in only after
+/// `outcome` is `chosen`.
 pub const MetaskSignInDialog = struct {
     pub const Stage = enum {
         choose_way,
@@ -1527,90 +1520,96 @@ pub const MetaskSignInDialog = struct {
 
     pub const Outcome = enum { cancelled, chosen };
 
+    pub const Ways = struct { open_browser: bool = true, device_code: bool = false };
+
     allocator: std.mem.Allocator,
-    worker: ?*metask_sign_in.Worker = null,
+    login: ?kernel_auth.Login = null,
     stage: Stage = .signing_in,
     sel: usize = 0,
     term_rows: usize = 24,
     /// `/login metask`: a code confirmed on any device, not the browser
-    /// coming back here (`metask_sign_in.Options.device_code`).
+    /// coming back here.
     device_code: bool = false,
+    ways: Ways = .{},
     way_sel: usize = 1,
-    pending: ?Pending = null,
     pasted: PastedAddress = .{},
+    accepts_paste: bool = false,
     /// The providers `/login <provider>` signs in to, comma-separated, for
     /// the line that says so (borrowed); empty leaves it out.
     others: []const u8 = "",
-    transcript: [metask_sign_in.TRANSCRIPT_CAPACITY]u8 = undefined,
-    transcript_len: usize = 0,
+    transcript: LoginText = .{},
     failure: [96]u8 = undefined,
     failure_len: usize = 0,
-    /// The models the sign-in can use on `/v1/messages`, parsed from the
-    /// worker's answer.
-    models: model_catalog.Catalog,
+    /// What the sign-in listed once it had its token: the models it can use
+    /// on `/v1/messages`, the gateway, its answer and the account, owned.
+    listed: std.heap.ArenaAllocator,
+    models: []const sign_in.Model = &.{},
+    gateway: []const u8 = "",
+    models_json: []const u8 = "",
+    account: ?[]const u8 = null,
     model_index: usize = 0,
-    efforts: model_catalog.ReasoningOptions = undefined,
-    efforts_len: usize = 0,
-    effort: ?types.ReasoningEffort = null,
+    effort: ?[]const u8 = null,
     outcome: Outcome = .cancelled,
 
-    const Pending = struct { io: std.Io, options: metask_sign_in.Options };
-
     pub fn init(allocator: std.mem.Allocator) MetaskSignInDialog {
-        return .{ .allocator = allocator, .models = model_catalog.Catalog.init(allocator) };
+        return .{ .allocator = allocator, .listed = std.heap.ArenaAllocator.init(allocator) };
     }
 
-    pub fn offerWays(self: *MetaskSignInDialog, io: std.Io, options: metask_sign_in.Options) void {
-        self.pending = .{ .io = io, .options = options };
+    pub fn offerWays(self: *MetaskSignInDialog, ways: Ways) void {
+        self.ways = ways;
         self.way_sel = 1;
         self.stage = .choose_way;
     }
 
     fn chooseWay(self: *MetaskSignInDialog, index: usize) Step {
-        const pending = self.pending orelse return .none;
-        self.pending = null;
-        var options = pending.options;
-        options.device_code = index == 1;
-        options.open_browser = options.open_browser and !options.device_code;
-        self.start(pending.io, options);
+        var ways = self.ways;
+        ways.device_code = index == 1;
+        ways.open_browser = ways.open_browser and !ways.device_code;
+        self.start(ways);
         return .redraw;
     }
 
-    /// Start the sign-in. A worker that cannot start is the dialog's failure.
-    pub fn start(self: *MetaskSignInDialog, io: std.Io, options: metask_sign_in.Options) void {
-        self.device_code = options.device_code;
+    /// Start the sign-in. One that cannot start is the dialog's failure.
+    pub fn start(self: *MetaskSignInDialog, ways: Ways) void {
+        self.ways = ways;
+        self.device_code = ways.device_code;
         self.pasted = .{};
-        const worker = metask_sign_in.Worker.create(self.allocator, io, options) catch {
-            self.setFailure("out of memory");
-            return;
-        };
-        worker.startSignIn() catch |err| {
-            worker.release();
+        self.transcript.clear();
+        const begun = kernel_auth.Login.begin(self.allocator, .{
+            .provider = "metask",
+            .method = if (ways.device_code) "device_code" else "browser",
+            .open_browser = ways.open_browser,
+        }) catch |err| {
             self.setFailure(@errorName(err));
             return;
         };
-        self.worker = worker;
+        switch (begun) {
+            .started => |login| self.login = login,
+            .refused => |refusal| {
+                var answer = refusal;
+                defer answer.deinit();
+                self.setFailure(answer.diagnostic);
+                return;
+            },
+        }
         self.stage = .signing_in;
     }
 
-    /// Lets go of the worker (a step still running frees it when it ends).
+    /// Lets go of the sign-in.
     pub fn deinit(self: *MetaskSignInDialog) void {
-        if (self.worker) |worker| worker.cancelAndRelease();
-        self.worker = null;
-        self.models.deinit();
-    }
-
-    /// After `chosen`: the worker, holding the token response
-    /// (`takeTokenJson`), the gateway it names and that gateway's
-    /// `/v1/models` answer. The caller releases it.
-    pub fn takeWorker(self: *MetaskSignInDialog) ?*metask_sign_in.Worker {
-        defer self.worker = null;
-        return self.worker;
+        if (self.login) |login| login.release();
+        self.login = null;
+        self.listed.deinit();
     }
 
     pub fn chosenModel(self: *const MetaskSignInDialog) ?[]const u8 {
-        if (self.model_index >= self.models.entries.items.len) return null;
-        return self.models.entries.items[self.model_index].model_id;
+        if (self.model_index >= self.models.len) return null;
+        return self.models[self.model_index].id;
+    }
+
+    pub fn chosenVocabulary(self: *const MetaskSignInDialog) []const u8 {
+        if (self.model_index >= self.models.len) return "neutral";
+        return self.models[self.model_index].effort_vocabulary;
     }
 
     fn setFailure(self: *MetaskSignInDialog, why: []const u8) void {
@@ -1620,32 +1619,33 @@ pub const MetaskSignInDialog = struct {
         self.stage = .failed;
     }
 
+    fn efforts(self: *const MetaskSignInDialog) []const []const u8 {
+        if (self.model_index >= self.models.len) return &.{};
+        return self.models[self.model_index].efforts;
+    }
+
     /// How many choices the current stage lists.
     fn choiceCount(self: *const MetaskSignInDialog) usize {
         return switch (self.stage) {
-            .choose_model => self.models.entries.items.len,
-            .choose_effort => self.efforts_len,
+            .choose_model => self.models.len,
+            .choose_effort => self.efforts().len,
             else => 0,
         };
     }
 
     fn chooseModel(self: *MetaskSignInDialog, index: usize) Step {
         self.model_index = index;
-        const entry = self.models.entries.items[index];
-        self.efforts_len = model_catalog.reasoningOptions(entry.reasoning_mask, &self.efforts).len;
-        if (self.efforts_len == 1) return self.chooseEffort(0);
+        const levels = self.efforts();
+        if (levels.len == 1) return self.chooseEffort(0);
         self.stage = .choose_effort;
         // The level a model declares in the middle, as `/models` starts on.
-        const preferred = model_catalog.defaultReasoningForMask(entry.reasoning_mask);
-        self.sel = 0;
-        if (preferred) |level| for (self.efforts[0..self.efforts_len], 0..) |candidate, i| {
-            if (candidate == level) self.sel = i;
-        };
+        self.sel = sign_in.middleLevel(levels) orelse 0;
         return .redraw;
     }
 
     fn chooseEffort(self: *MetaskSignInDialog, index: usize) Step {
-        self.effort = self.efforts[index];
+        const levels = self.efforts();
+        self.effort = if (index < levels.len) levels[index] else null;
         self.outcome = .chosen;
         return .done;
     }
@@ -1722,17 +1722,14 @@ pub const MetaskSignInDialog = struct {
         for (first..last) |i| {
             switch (self.stage) {
                 .choose_model => {
-                    const entry = self.models.entries.items[i];
+                    const entry = self.models[i];
                     const detail = if (entry.max_input_tokens) |window|
                         std.fmt.bufPrint(&detail_buf, "context {d}", .{window}) catch ""
                     else
                         "";
-                    try p.option(i + 1, i == self.sel, entry.model_id, detail);
+                    try p.option(i + 1, i == self.sel, entry.id, detail);
                 },
-                else => {
-                    const entry = self.models.entries.items[self.model_index];
-                    try p.option(i + 1, i == self.sel, model_catalog.effortLabel(entry.effort_vocabulary, self.efforts[i]), "");
-                },
+                else => try p.option(i + 1, i == self.sel, sign_in.effortLabel(self.chosenVocabulary(), self.efforts()[i]), ""),
             }
         }
         if (last < count) try p.dim("  ↓ more");
@@ -1743,7 +1740,7 @@ pub const MetaskSignInDialog = struct {
     /// What the sign-in asked the user to do (the URL to open), whole lines,
     /// URLs at column 0 so they can be copied.
     fn drawTranscript(self: *MetaskSignInDialog, p: *Pane) !void {
-        const text = self.transcript[0..self.transcript_len];
+        const text = self.transcript.slice();
         if (std.mem.trim(u8, text, " \r\n").len == 0) {
             try p.dim("Starting the sign-in…");
             return;
@@ -1791,14 +1788,10 @@ pub const MetaskSignInDialog = struct {
             },
             .failed => {
                 if (k != .enter) return .none;
-                // Retry from the browser.
-                const worker = self.worker orelse return .none;
-                const options: metask_sign_in.Options = .{ .open_browser = worker.open_browser, .port = worker.port, .device_code = worker.device_code };
-                const io = worker.io;
-                worker.release();
-                self.worker = null;
-                self.transcript_len = 0;
-                self.start(io, options);
+                // Retry the same way.
+                if (self.login) |login| login.release();
+                self.login = null;
+                self.start(self.ways);
                 return .redraw;
             },
             .choose_way => switch (k) {
@@ -1814,58 +1807,66 @@ pub const MetaskSignInDialog = struct {
                 else => return .none,
             },
             .signing_in => {
-                if (self.device_code) return .none;
-                const worker = self.worker orelse return .none;
-                return self.pasted.key(k, worker);
+                if (self.device_code or !self.accepts_paste) return .none;
+                const login = self.login orelse return .none;
+                return self.pasted.key(k, LoginPaste{ .allocator = self.allocator, .login = login });
             },
         }
     }
 
-    /// Follow the worker: a new instruction redraws; a finished step moves on.
+    fn keepListing(self: *MetaskSignInDialog, state: sign_in.Poll) !void {
+        const arena = self.listed.allocator();
+        const listed = state.models orelse &.{};
+        const models = try arena.alloc(sign_in.Model, listed.len);
+        for (listed, models) |entry, *model| {
+            const levels = try arena.alloc([]const u8, entry.efforts.len);
+            for (entry.efforts, levels) |effort, *level| level.* = try arena.dupe(u8, effort);
+            model.* = .{
+                .id = try arena.dupe(u8, entry.id),
+                .max_input_tokens = entry.max_input_tokens,
+                .max_output_tokens = entry.max_output_tokens,
+                .efforts = levels,
+                .effort_vocabulary = try arena.dupe(u8, entry.effort_vocabulary),
+            };
+        }
+        self.models = models;
+        self.gateway = try arena.dupe(u8, state.gateway orelse "");
+        self.models_json = try arena.dupe(u8, state.models_json orelse "");
+        self.account = if (state.account) |name| try arena.dupe(u8, name) else null;
+    }
+
+    /// Follow the sign-in: a new instruction redraws; a finished step moves on.
     pub fn tick(self: *MetaskSignInDialog) Step {
-        const worker = self.worker orelse return .none;
-        var buf: [metask_sign_in.TRANSCRIPT_CAPACITY]u8 = undefined;
-        const text = worker.copyTranscript(&buf);
-        const changed = !std.mem.eql(u8, text, self.transcript[0..self.transcript_len]);
-        if (changed) {
-            @memcpy(self.transcript[0..text.len], text);
-            self.transcript_len = text.len;
+        if (self.stage != .signing_in) return .none;
+        const login = self.login orelse return .none;
+        var polled = sign_in.poll(self.allocator, login) catch return .none;
+        defer polled.deinit();
+        const state = polled.poll;
+        const changed = self.transcript.set(state.transcript);
+        self.accepts_paste = state.accepts_pasted_address;
+        if (state.is("awaiting_completion")) {
+            self.keepListing(state) catch |err| {
+                self.setFailure(@errorName(err));
+                return .redraw;
+            };
+            if (self.models.len == 0) {
+                self.setFailure("no model this account can chat with");
+                return .redraw;
+            }
+            self.sel = 0;
+            self.stage = .choose_model;
+            return .redraw;
         }
-        switch (self.stage) {
-            .signing_in => switch (worker.currentState()) {
-                .models_ready => {
-                    self.models.deinit();
-                    self.models = model_catalog.Catalog.init(self.allocator);
-                    self.models.loadFromModelsListJson(worker.models_json orelse "") catch |err| {
-                        self.setFailure(@errorName(err));
-                        return .redraw;
-                    };
-                    // The gateway also lists image and video models: only
-                    // the ones it serves on `/v1/messages` can run a session.
-                    self.models.dropMessagesUnsupported();
-                    if (self.models.entries.items.len == 0) {
-                        self.setFailure("no model this account can chat with");
-                        return .redraw;
-                    }
-                    self.sel = 0;
-                    self.stage = .choose_model;
-                    return .redraw;
-                },
-                .failed => {
-                    self.setFailure(worker.failureName());
-                    return .redraw;
-                },
-                .cancelled => {
-                    self.outcome = .cancelled;
-                    return .done;
-                },
-                else => {
-                    const refused = !self.device_code and self.pasted.follow(worker.pasteRefusal());
-                    return if (changed or refused) .redraw else .none;
-                },
-            },
-            else => return .none,
+        if (state.is("failed")) {
+            self.setFailure(state.failure orelse "failed");
+            return .redraw;
         }
+        if (state.is("cancelled")) {
+            self.outcome = .cancelled;
+            return .done;
+        }
+        const refused = !self.device_code and self.pasted.follow(state.paste_refusal);
+        return if (changed or refused) .redraw else .none;
     }
 };
 
@@ -2079,7 +2080,7 @@ test "metask sign-in: the browser wait names the short-code sign-in for a machin
 test "metask sign-in: over SSH it asks which way, the code first, as OpenRouter's pane does (#722)" {
     var dialog = MetaskSignInDialog.init(testing.allocator);
     defer dialog.deinit();
-    dialog.offerWays(undefined, .{ .open_browser = false });
+    dialog.offerWays(.{ .open_browser = false });
     try testing.expectEqual(MetaskSignInDialog.Stage.choose_way, dialog.stage);
     try testing.expectEqual(@as(usize, 1), dialog.way_sel);
     const first = try renderPlain(&dialog, 120);
@@ -2116,8 +2117,8 @@ test "a pasted address is typed into the pane, summed up without its code, and h
     try testing.expectEqual(Step.redraw, pasted.key(.enter, &target));
     try testing.expectEqualStrings(address, target.got[0..target.len]);
     try testing.expectEqual(@as(usize, 0), pasted.len);
-    try testing.expect(pasted.follow(.other_sign_in));
-    try testing.expect(!pasted.follow(.other_sign_in));
+    try testing.expect(pasted.follow("other_sign_in"));
+    try testing.expect(!pasted.follow("other_sign_in"));
     var q = Pane.init(testing.allocator, theme_mod.monochrome, 200);
     defer q.deinit();
     try pasted.draw(&q);
@@ -2125,7 +2126,7 @@ test "a pasted address is typed into the pane, summed up without its code, and h
 }
 
 test "login: no provider to sign in to says how keys are configured" {
-    var dialog = LoginDialog{ .allocator = testing.allocator, .io = undefined };
+    var dialog = LoginDialog{ .allocator = testing.allocator };
     defer dialog.deinit();
     const plain = try renderPlain(&dialog, 80);
     defer testing.allocator.free(plain);
@@ -2134,23 +2135,13 @@ test "login: no provider to sign in to says how keys are configured" {
     try testing.expect(dialog.outcome == .interrupted);
 }
 
+const dialog_test_provider = sign_in.Provider{ .id = "dialog-test", .label = "Dialog Test", .oauth = true, .methods = &.{"browser"} };
+
 test "login: the list wraps, numbers are shown, Esc interrupts" {
-    const kinds = [_]provider_profile.CredentialKind{.openai_oauth};
-    const profile = provider_profile.ProviderProfile{
-        .id = @import("metacodes-internal").provider.ids.Slug.lit("dialog-test"),
-        .implementation_id = @import("metacodes-internal").provider.ids.Slug.lit("dialog-test"),
-        .display_name = "Dialog Test",
-        .channels = &.{},
-        .accepted_credential_kinds = &kinds,
-        .oauth_token_url = "http://127.0.0.1:1/token",
-        .oauth_authorize_url = "http://127.0.0.1:1/authorize",
-        .oauth_client_id = "dialog-client",
-    };
-    var dialog = LoginDialog{ .allocator = testing.allocator, .io = undefined };
+    var dialog = LoginDialog{ .allocator = testing.allocator, .open_browser = false };
     defer dialog.deinit();
-    const flow = try provider_login.prepareFlow(&profile, .{ .state_root = "", .open_browser = false, .port = 0 }, null);
-    dialog.add(.{ .profile = &profile, .method = .{ .flow = flow } });
-    dialog.add(.{ .profile = &profile, .method = .{ .flow = flow } });
+    dialog.add(.{ .provider = dialog_test_provider, .method = .browser });
+    dialog.add(.{ .provider = dialog_test_provider, .method = .browser });
     const plain = try renderPlain(&dialog, 80);
     defer testing.allocator.free(plain);
     try testing.expect(std.mem.indexOf(u8, plain, "> 1. Dialog Test · browser sign-in") != null);
@@ -2164,46 +2155,67 @@ test "login: the list wraps, numbers are shown, Esc interrupts" {
 }
 
 test "login: an unofficial sign-in says so in the list" {
-    const kinds = [_]provider_profile.CredentialKind{.openai_oauth};
-    const profile = provider_profile.ProviderProfile{
-        .id = @import("metacodes-internal").provider.ids.Slug.lit("dialog-test"),
-        .implementation_id = @import("metacodes-internal").provider.ids.Slug.lit("dialog-test"),
-        .display_name = "Dialog Test",
-        .channels = &.{},
-        .accepted_credential_kinds = &kinds,
-        .oauth_token_url = "http://127.0.0.1:1/token",
-        .oauth_authorize_url = "http://127.0.0.1:1/authorize",
-        .oauth_client_id = "dialog-client",
-        .oauth_support = .unofficial,
-    };
-    var dialog = LoginDialog{ .allocator = testing.allocator, .io = undefined };
+    var unofficial = dialog_test_provider;
+    unofficial.oauth_support = "unofficial";
+    var dialog = LoginDialog{ .allocator = testing.allocator, .open_browser = false };
     defer dialog.deinit();
-    const flow = try provider_login.prepareFlow(&profile, .{ .state_root = "", .open_browser = false, .port = 0 }, null);
-    dialog.add(.{ .profile = &profile, .method = .{ .flow = flow } });
+    dialog.add(.{ .provider = unofficial, .method = .browser });
     const plain = try renderPlain(&dialog, 80);
     defer testing.allocator.free(plain);
     try testing.expect(std.mem.indexOf(u8, plain, "> 1. Dialog Test · browser sign-in · unofficial") != null);
 }
 
+const zai_pages = [_]sign_in.KeyPage{
+    .{ .id = "cn-personal", .label = "China · Personal Coding Plan", .url = "https://bigmodel.cn/coding-plan/personal/overview" },
+    .{ .id = "cn-team", .label = "China · Team Coding Plan", .url = "https://bigmodel.cn/coding-plan?z_plan=team" },
+    .{ .id = "global-personal", .label = "Global · Personal Coding Plan", .url = "https://z.ai/manage-apikey/apikey-list" },
+    .{ .id = "global-team", .label = "Global · Team Coding Plan", .url = "https://z.ai/manage-apikey/coding-plan/team/my-plan" },
+};
+
+const zai_provider = sign_in.Provider{
+    .id = "zai-coding-plan",
+    .label = "Z.AI GLM Coding Plan",
+    .key_setup = .{
+        .note = "Create the key on your Coding Plan page. A key from the standard API Key page is billed to your balance, not your plan.",
+        .default_page = "cn-personal",
+        .pages = &zai_pages,
+    },
+    .methods = &.{"api_key"},
+};
+
+const openrouter_pages = [_]sign_in.KeyPage{.{ .id = "keys", .label = "OpenRouter API keys", .url = "https://openrouter.ai/keys" }};
+
+const openrouter_provider = sign_in.Provider{
+    .id = "openrouter",
+    .label = "OpenRouter",
+    .key_grant = .{ .origin = "https://openrouter.ai" },
+    .key_setup = .{ .default_page = "keys", .pages = &openrouter_pages },
+    .methods = &.{ "browser", "device_code", "api_key" },
+};
+
+const many_ids = blk: {
+    @setEvalBranchQuota(100_000);
+    var ids: [LoginDialog.CAPACITY + 3][]const u8 = undefined;
+    for (&ids, 0..) |*id, i| id.* = std.fmt.comptimePrint("p{d}", .{i + 1});
+    break :blk ids;
+};
+
 /// `count` key providers `p1`…`p<count>` (the GLM Coding Plan's setup).
-fn manyKeyProviders(comptime count: usize) [count]provider_profile.ProviderProfile {
-    comptime {
-        @setEvalBranchQuota(20_000 * count);
-        var list: [count]provider_profile.ProviderProfile = undefined;
-        for (&list, 0..) |*entry, i| {
-            entry.* = @import("metacodes-internal").provider.profiles.zai_coding_plan.PROFILE;
-            entry.id = @import("metacodes-internal").provider.ids.Slug.lit(std.fmt.comptimePrint("p{d}", .{i + 1}));
-        }
-        return list;
+fn manyKeyProviders(comptime count: usize) [count]sign_in.Provider {
+    var list: [count]sign_in.Provider = undefined;
+    for (&list, 0..) |*entry, i| {
+        entry.* = zai_provider;
+        entry.id = many_ids[i];
     }
+    return list;
 }
 
 test "login: past the rows it shows, the list scrolls, and /login <id> still starts one" {
-    const many = comptime manyKeyProviders(14);
-    var dialog = LoginDialog{ .allocator = testing.allocator, .io = undefined, .key_options = .{ .state_root = "", .open_browser = false } };
+    const many = manyKeyProviders(14);
+    var dialog = LoginDialog{ .allocator = testing.allocator, .open_browser = false };
     defer dialog.deinit();
-    for (many[0..13]) |*profile| dialog.add(.{ .profile = profile, .method = .api_key });
-    const named = dialog.addNamed(.{ .profile = &many[13], .method = .api_key });
+    for (many[0..13]) |provider| dialog.add(.{ .provider = provider, .method = .api_key });
+    const named = dialog.addNamed(.{ .provider = many[13], .method = .api_key });
     try testing.expectEqual(@as(usize, 13), named);
     try testing.expectEqual(@as(usize, LoginDialog.MAX_PROVIDERS), dialog.listedLen());
     try testing.expectEqual(@as(usize, 0), dialog.unlistedCount());
@@ -2227,32 +2239,31 @@ test "login: past the rows it shows, the list scrolls, and /login <id> still sta
 
     dialog.startAt(named);
     try testing.expectEqual(LoginDialog.Stage.key_page, dialog.stage);
-    try testing.expectEqualStrings("p14", dialog.current().profile.id.slice());
+    try testing.expectEqualStrings("p14", dialog.current().provider.id);
     try testing.expectEqual(Step.redraw, dialog.key(.esc));
     try testing.expectEqual(LoginDialog.Stage.choose, dialog.stage);
     try testing.expectEqual(@as(usize, 13), dialog.sel);
 }
 
 test "login: past what a dialog holds, the providers are counted and the named one still gets in" {
-    const many = comptime manyKeyProviders(LoginDialog.CAPACITY + 3);
-    var dialog = LoginDialog{ .allocator = testing.allocator, .io = undefined, .key_options = .{ .state_root = "", .open_browser = false } };
+    const many = manyKeyProviders(LoginDialog.CAPACITY + 3);
+    var dialog = LoginDialog{ .allocator = testing.allocator, .open_browser = false };
     defer dialog.deinit();
-    for (many[0 .. LoginDialog.CAPACITY + 2]) |*profile| dialog.add(.{ .profile = profile, .method = .api_key });
-    const named = dialog.addNamed(.{ .profile = &many[LoginDialog.CAPACITY + 2], .method = .api_key });
+    for (many[0 .. LoginDialog.CAPACITY + 2]) |provider| dialog.add(.{ .provider = provider, .method = .api_key });
+    const named = dialog.addNamed(.{ .provider = many[LoginDialog.CAPACITY + 2], .method = .api_key });
     try testing.expectEqual(@as(usize, LoginDialog.CAPACITY - 1), named);
     try testing.expectEqual(@as(usize, 3), dialog.unlistedCount());
     const listed = try renderPlain(&dialog, 400);
     defer testing.allocator.free(listed);
     try testing.expect(std.mem.indexOf(u8, listed, "3 more not shown: /login <provider>") != null);
     dialog.startAt(named);
-    try testing.expectEqualStrings("p67", dialog.current().profile.id.slice());
+    try testing.expectEqualStrings("p67", dialog.current().provider.id);
 }
 
 test "login: a key provider goes plan page → paste, and the key is never drawn" {
-    const zai = &@import("metacodes-internal").provider.profiles.zai_coding_plan.PROFILE;
-    var dialog = LoginDialog{ .allocator = testing.allocator, .io = undefined, .key_options = .{ .state_root = "", .open_browser = false } };
+    var dialog = LoginDialog{ .allocator = testing.allocator, .open_browser = false };
     defer dialog.deinit();
-    dialog.add(.{ .profile = zai, .method = .api_key });
+    dialog.add(.{ .provider = zai_provider, .method = .api_key });
     const listed = try renderPlain(&dialog, 200);
     defer testing.allocator.free(listed);
     try testing.expect(std.mem.indexOf(u8, listed, "Z.AI GLM Coding Plan · API key") != null);
@@ -2260,13 +2271,13 @@ test "login: a key provider goes plan page → paste, and the key is never drawn
     try testing.expectEqual(Step.redraw, dialog.key(.enter));
     try testing.expectEqual(LoginDialog.Stage.key_page, dialog.stage);
     // The default channel is in China, so its personal plan page leads.
-    try testing.expectEqualStrings("cn-personal", dialog.keyPages()[dialog.key_page].id.slice());
+    try testing.expectEqualStrings("cn-personal", dialog.keyPages()[dialog.key_page].id);
     const pages = try renderPlain(&dialog, 200);
     defer testing.allocator.free(pages);
     try testing.expect(std.mem.indexOf(u8, pages, "standard API Key page is billed to your balance") != null);
     try testing.expect(std.mem.indexOf(u8, pages, "Global · Team Coding Plan") != null);
     try testing.expectEqual(Step.redraw, dialog.key(.{ .char = '3' }));
-    try testing.expectEqualStrings("global-personal", dialog.keyPages()[dialog.key_page].id.slice());
+    try testing.expectEqualStrings("global-personal", dialog.keyPages()[dialog.key_page].id);
     try testing.expectEqual(Step.redraw, dialog.key(.up));
     try testing.expectEqual(Step.redraw, dialog.key(.down));
     try testing.expectEqual(Step.redraw, dialog.key(.enter));
@@ -2301,25 +2312,16 @@ test "login: a key provider goes plan page → paste, and the key is never drawn
 }
 
 test "login: a provider the user configured goes straight to the paste, with no page to open" {
-    const kinds = [_]provider_profile.CredentialKind{.api_key};
-    const pages = [_]provider_profile.KeyPage{.{
-        .id = @import("metacodes-internal").provider.ids.Slug.lit("key"),
+    const pages = [_]sign_in.KeyPage{.{ .id = "key", .label = "House relay" }};
+    const provider = sign_in.Provider{
+        .id = "house-relay",
         .label = "House relay",
-        .url = null,
-        .check_url = "https://relay.example.com/v1/models",
-        .check_wire = .openai_chat,
-    }};
-    const profile = provider_profile.ProviderProfile{
-        .id = @import("metacodes-internal").provider.ids.Slug.lit("house-relay"),
-        .implementation_id = @import("metacodes-internal").provider.ids.Slug.lit("house-relay"),
-        .display_name = "House relay",
-        .channels = &.{},
-        .accepted_credential_kinds = &kinds,
-        .api_key_setup = .{ .kind = .api_key, .pages = &pages },
+        .key_setup = .{ .default_page = "key", .pages = &pages },
+        .methods = &.{"api_key"},
     };
-    var dialog = LoginDialog{ .allocator = testing.allocator, .io = undefined, .key_options = .{ .state_root = "", .open_browser = false } };
+    var dialog = LoginDialog{ .allocator = testing.allocator, .open_browser = false };
     defer dialog.deinit();
-    dialog.add(.{ .profile = &profile, .method = .api_key });
+    dialog.add(.{ .provider = provider, .method = .api_key });
     try testing.expectEqual(Step.redraw, dialog.key(.enter));
     try testing.expectEqual(LoginDialog.Stage.key_entry, dialog.stage);
     for ("sk-relay-1") |c| _ = dialog.key(.{ .char = c });
@@ -2335,17 +2337,10 @@ test "login: a provider the user configured goes straight to the paste, with no 
     try testing.expectEqual(@as(usize, 0), dialog.key_len);
 }
 
-/// OpenRouter's sign-in, prepared the way `/login` prepares it.
-fn openrouterChoice(options: provider_login.Options) LoginDialog.Choice {
-    const openrouter = &@import("metacodes-internal").provider.profiles.openrouter.PROFILE;
-    const flow = provider_login.prepareFlow(openrouter, options, null) catch unreachable;
-    return .{ .profile = openrouter, .method = .{ .flow = flow } };
-}
-
 test "login: a key grant asks which way; the other device shows its page and takes a pasted code it never draws" {
-    var dialog = LoginDialog{ .allocator = testing.allocator, .io = undefined, .key_options = .{ .state_root = "", .open_browser = false } };
+    var dialog = LoginDialog{ .allocator = testing.allocator, .open_browser = false };
     defer dialog.deinit();
-    dialog.add(openrouterChoice(.{ .state_root = "", .open_browser = false }));
+    dialog.add(.{ .provider = openrouter_provider, .method = .key_grant });
     const listed = try renderPlain(&dialog, 200);
     defer testing.allocator.free(listed);
     try testing.expect(std.mem.indexOf(u8, listed, "OpenRouter · browser sign-in") != null);
@@ -2354,7 +2349,7 @@ test "login: a key grant asks which way; the other device shows its page and tak
     try testing.expectEqual(Step.redraw, dialog.key(.enter));
     try testing.expectEqual(LoginDialog.Stage.how, dialog.stage);
     try testing.expectEqual(@as(usize, 0), dialog.how_sel);
-    try testing.expect(dialog.worker == null);
+    try testing.expect(dialog.login == null);
     const how = try renderPlain(&dialog, 200);
     defer testing.allocator.free(how);
     try testing.expect(std.mem.indexOf(u8, how, "OpenRouter creates an API key on your account; what you use is billed to your OpenRouter credits.") != null);
@@ -2362,31 +2357,26 @@ test "login: a key grant asks which way; the other device shows its page and tak
     try testing.expect(std.mem.indexOf(u8, how, "2. Sign in on another device (SSH, no browser here)") != null);
     try testing.expect(std.mem.indexOf(u8, how, "SSH session") == null);
 
-    // The other device: its page carries no callback and no state, and the
-    // verifier stays in the dialog.
-    try testing.expectEqual(Step.redraw, dialog.key(.{ .char = '2' }));
-    try testing.expectEqual(LoginDialog.Stage.code_entry, dialog.stage);
-    const pending = dialog.pending orelse return error.NoPendingSignIn;
-    try testing.expect(std.mem.startsWith(u8, pending.url, "https://openrouter.ai/auth?code_challenge="));
-    try testing.expect(std.mem.indexOf(u8, pending.url, "callback_url") == null);
-    try testing.expect(std.mem.indexOf(u8, pending.url, "state=") == null);
-    try testing.expect(std.mem.indexOf(u8, pending.url, pending.verifier()) == null);
+    // The other device: the page the sign-in names, and the code typed here.
+    const page = "https://openrouter.ai/auth?code_challenge=abc&code_challenge_method=S256";
+    _ = dialog.verification_uri.set(page);
+    dialog.stage = .code_entry;
     try testing.expectEqual(Step.none, dialog.key(.enter));
     for (" code-123 ") |c| _ = dialog.key(.{ .char = c });
     try testing.expectEqualStrings("code-123", dialog.key_buffer[0..dialog.key_len]);
     const entry = try renderPlain(&dialog, 200);
     defer testing.allocator.free(entry);
-    try testing.expect(std.mem.indexOf(u8, entry, pending.url) != null);
+    try testing.expect(std.mem.indexOf(u8, entry, page) != null);
     try testing.expect(std.mem.indexOf(u8, entry, "2. Approve the new API key. OpenRouter then shows a code.") != null);
     try testing.expect(std.mem.indexOf(u8, entry, "3. Paste the code here (it works once, for 10 minutes):") != null);
     try testing.expect(std.mem.indexOf(u8, entry, "(8 characters)") != null);
     try testing.expect(std.mem.indexOf(u8, entry, "code-123") == null);
 
-    // Esc goes back to the ways, wiping the code and the verifier; Esc again
-    // goes back to the list.
+    // Esc goes back to the ways, wiping the code; Esc again goes back to the
+    // list.
     try testing.expectEqual(Step.redraw, dialog.key(.esc));
     try testing.expectEqual(LoginDialog.Stage.how, dialog.stage);
-    try testing.expect(dialog.pending == null);
+    try testing.expect(dialog.login == null);
     try testing.expectEqual(@as(usize, 0), dialog.key_len);
     for (dialog.key_buffer[0..8]) |byte| try testing.expectEqual(@as(u8, 0), byte);
     try testing.expectEqual(Step.redraw, dialog.key(.esc));
@@ -2394,9 +2384,9 @@ test "login: a key grant asks which way; the other device shows its page and tak
 }
 
 test "login: a key grant's third way pastes a key the user already has, on OpenRouter's keys page" {
-    var dialog = LoginDialog{ .allocator = testing.allocator, .io = undefined, .key_options = .{ .state_root = "", .open_browser = false } };
+    var dialog = LoginDialog{ .allocator = testing.allocator, .open_browser = false };
     defer dialog.deinit();
-    dialog.add(openrouterChoice(.{ .state_root = "", .open_browser = false }));
+    dialog.add(.{ .provider = openrouter_provider, .method = .key_grant });
     _ = dialog.key(.enter);
     const how = try renderPlain(&dialog, 200);
     defer testing.allocator.free(how);
@@ -2430,11 +2420,11 @@ test "login: a key grant's third way pastes a key the user already has, on OpenR
     try testing.expect(!dialog.pasting);
 }
 
-test "login: over SSH a key grant offers the other device first, and --device-code starts there" {
+test "login: over SSH a key grant offers the other device first, and a failed code says how to retry" {
     {
-        var dialog = LoginDialog{ .allocator = testing.allocator, .io = undefined, .key_options = .{ .state_root = "", .open_browser = false }, .how_ssh = true };
+        var dialog = LoginDialog{ .allocator = testing.allocator, .open_browser = false, .how_ssh = true };
         defer dialog.deinit();
-        dialog.add(openrouterChoice(.{ .state_root = "", .open_browser = false }));
+        dialog.add(.{ .provider = openrouter_provider, .method = .key_grant });
         _ = dialog.key(.enter);
         try testing.expectEqual(LoginDialog.Stage.how, dialog.stage);
         try testing.expectEqual(@as(usize, 1), dialog.how_sel);
@@ -2443,12 +2433,9 @@ test "login: over SSH a key grant offers the other device first, and --device-co
         try testing.expect(std.mem.indexOf(u8, how, "This looks like an SSH session: sign in on another device instead.") != null);
     }
     {
-        var dialog = LoginDialog{ .allocator = testing.allocator, .io = undefined, .key_options = .{ .state_root = "", .open_browser = false }, .how_start = .other_device };
+        var dialog = LoginDialog{ .allocator = testing.allocator, .open_browser = false };
         defer dialog.deinit();
-        dialog.startAt(dialog.addNamed(openrouterChoice(.{ .state_root = "", .open_browser = false })));
-        try testing.expectEqual(LoginDialog.Stage.code_entry, dialog.stage);
-        try testing.expect(dialog.pending != null);
-        // A retry asks which way.
+        _ = dialog.addNamed(.{ .provider = openrouter_provider, .method = .key_grant });
         dialog.setFailure("KeyGrantCodeExpired");
         const failed = try renderPlain(&dialog, 200);
         defer testing.allocator.free(failed);
@@ -2459,10 +2446,9 @@ test "login: over SSH a key grant offers the other device first, and --device-co
 }
 
 test "login: a key that was not stored says why and what to do, by provider" {
-    const zai = &@import("metacodes-internal").provider.profiles.zai_coding_plan.PROFILE;
-    var dialog = LoginDialog{ .allocator = testing.allocator, .io = undefined, .key_options = .{ .state_root = "", .open_browser = false } };
+    var dialog = LoginDialog{ .allocator = testing.allocator, .open_browser = false };
     defer dialog.deinit();
-    dialog.add(.{ .profile = zai, .method = .api_key });
+    dialog.add(.{ .provider = zai_provider, .method = .api_key });
     _ = dialog.key(.enter);
     _ = dialog.key(.enter);
     dialog.setFailure("KeyCheckFailed (HttpError)");
@@ -2483,12 +2469,11 @@ test "login: a key that was not stored says why and what to do, by provider" {
 test "metask sign-in: a model the gateway only switches on and off offers off and on, and a model with one choice is not asked" {
     var dialog = MetaskSignInDialog.init(testing.allocator);
     defer dialog.deinit();
-    try dialog.models.loadFromModelsListJson(
-        \\{"object":"list","data":[
-        \\{"id":"hy4","capabilities":{"reasoning":{"disable":{"supported":true},"supported":true,"translated":true},"thinking":{"types":{"enabled":{"supported":true},"adaptive":{"supported":false}},"supported":true}}},
-        \\{"id":"glm-5-air","capabilities":{"endpoints":{"messages":{"supported":true}}}}
-        \\]}
-    );
+    const models = [_]sign_in.Model{
+        .{ .id = "hy4", .efforts = &.{ "none", "high" }, .effort_vocabulary = "on_off" },
+        .{ .id = "glm-5-air", .efforts = &.{"none"} },
+    };
+    dialog.models = &models;
     dialog.stage = .choose_model;
     try testing.expectEqual(Step.redraw, dialog.key(.{ .char = '1' }));
     try testing.expectEqual(MetaskSignInDialog.Stage.choose_effort, dialog.stage);
@@ -2500,7 +2485,7 @@ test "metask sign-in: a model the gateway only switches on and off offers off an
     try testing.expectEqual(@as(usize, 1), dialog.sel);
     try testing.expectEqual(Step.done, dialog.key(.enter));
     try testing.expectEqual(MetaskSignInDialog.Outcome.chosen, dialog.outcome);
-    try testing.expectEqual(@as(?types.ReasoningEffort, model_catalog.switched_on_level), dialog.effort);
+    try testing.expectEqualStrings("high", dialog.effort.?);
 
     dialog.stage = .choose_model;
     dialog.outcome = .cancelled;
@@ -2508,5 +2493,5 @@ test "metask sign-in: a model the gateway only switches on and off offers off an
     try testing.expectEqual(Step.done, dialog.key(.{ .char = '2' }));
     try testing.expectEqual(MetaskSignInDialog.Outcome.chosen, dialog.outcome);
     try testing.expectEqualStrings("glm-5-air", dialog.chosenModel().?);
-    try testing.expectEqual(@as(?types.ReasoningEffort, .none), dialog.effort);
+    try testing.expectEqualStrings("none", dialog.effort.?);
 }

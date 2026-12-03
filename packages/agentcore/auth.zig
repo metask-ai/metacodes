@@ -261,6 +261,8 @@ fn writeProvider(out: *Writer, arena: std.mem.Allocator, root: []const u8, host:
     try writeStoredKey(out, arena, root, profile);
     try out.raw(",\"oauth\":");
     try out.boolean(if (provider_login.requireOAuthCapable(profile)) |_| true else |_| false);
+    try out.raw(",\"oauth_support\":");
+    try out.string(@tagName(profile.oauth_support));
     try out.raw(",\"key_grant\":");
     if (profile.key_grant) |grant| {
         try out.raw("{\"origin\":");
