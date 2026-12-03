@@ -17742,14 +17742,22 @@ const AuthFixture = struct {
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.api.bufferRelease()(&diagnostic);
         try std.testing.expectEqual(wire.STATUS_OK, self.api.auth().logout()(self.runtime, sdk.bytesView(request), &out, &diagnostic));
-        return self.take(&out);
+        const json = try self.take(&out);
+        var parsed = try sdk.decodeAuthLogoutResult(std.testing.allocator, json);
+        defer parsed.deinit();
+        return json;
     }
 
     fn importToken(self: *AuthFixture, request: []const u8, token: []const u8) !struct { code: u32, json: []const u8, diagnostic: []const u8 } {
         var out = std.mem.zeroes(wire.OwnedBytesV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         const code = self.api.auth().importTokenResponse()(self.runtime, sdk.bytesView(request), sdk.bytesView(token), &out, &diagnostic);
-        return .{ .code = code, .json = try self.take(&out), .diagnostic = try self.take(&diagnostic) };
+        const json = try self.take(&out);
+        const diagnostic_text = try self.take(&diagnostic);
+        var parsed = try sdk.decodeAuthImportResult(std.testing.allocator, json);
+        defer parsed.deinit();
+        try std.testing.expectEqual(code == wire.STATUS_OK, parsed.value.outcome == .stored);
+        return .{ .code = code, .json = json, .diagnostic = diagnostic_text };
     }
 
     fn tokenJson(self: *AuthFixture, origin: []const u8, access: []const u8) ![]const u8 {
@@ -17847,18 +17855,22 @@ test "L2 auth: a Metask device-code sign-in lists the models, completes with the
 
     const imported = try fixture.importToken("{\"provider\":\"metask\"}", try fixture.tokenJson(origin, AUTH_NEXT_ACCESS));
     try std.testing.expectEqual(wire.STATUS_OK, imported.code);
-    try std.testing.expectEqualStrings("revoked", (try fixture.object(imported.json)).get("replaced").?.string);
+    var imported_result = try sdk.decodeAuthImportResult(a, imported.json);
+    defer imported_result.deinit();
+    try std.testing.expectEqual(sdk.AuthReplaced.revoked, imported_result.value.outcome.stored);
     try std.testing.expect(std.mem.startsWith(u8, authRequestLine(site, 4), "POST /api/oauth/revoke "));
     try std.testing.expect(std.mem.indexOf(u8, site.requestAt(4).?.body(), "mrt-" ++ AUTH_ACCESS) != null);
 
     const out_text = try fixture.logout("{\"provider\":\"metask\"}");
     try expectNoSecret(out_text, &secrets);
-    const out = try fixture.object(out_text);
-    try std.testing.expectEqualStrings("revoked", out.get("revocation").?.string);
-    try std.testing.expect(out.get("removed").?.object.get("session").?.bool);
-    try std.testing.expect(out.get("removed").?.object.get("auth_file").?.bool);
-    try std.testing.expect(std.mem.endsWith(u8, out.get("session_path").?.string, "metask.json"));
-    try std.testing.expect(std.mem.endsWith(u8, out.get("auth_file_path").?.string, "auth.json"));
+    var logout_result = try sdk.decodeAuthLogoutResult(a, out_text);
+    defer logout_result.deinit();
+    const out = logout_result.value.outcome.metask;
+    try std.testing.expectEqual(sdk.AuthRevocation.revoked, out.revocation);
+    try std.testing.expect(out.removed.session);
+    try std.testing.expect(out.removed.auth_file);
+    try std.testing.expect(std.mem.endsWith(u8, out.session_path, "metask.json"));
+    try std.testing.expect(std.mem.endsWith(u8, out.auth_file_path, "auth.json"));
     try std.testing.expect(std.mem.indexOf(u8, site.requestAt(5).?.body(), "mrt-" ++ AUTH_NEXT_ACCESS) != null);
     try std.testing.expect((try metaskStatus(&fixture)).get("session").? == .null);
     try std.testing.expectEqual(@as(usize, 6), site.requestCount());
@@ -17969,20 +17981,25 @@ test "L2 auth: a pasted provider key is checked, stored and listed without its v
     try std.testing.expectEqualStrings("failed", failed.get("state").?.string);
     try std.testing.expect(failed.get("failure").? == .string);
 
-    const out = try fixture.object(try fixture.logout("{\"provider\":\"deepseek\"}"));
-    try std.testing.expect(out.get("removed").?.object.get("key").?.bool);
-    try std.testing.expect(out.get("known").?.bool);
-    try std.testing.expectEqualStrings("DeepSeek", out.get("label").?.string);
-    try std.testing.expect(out.get("accepts").?.object.get("key").?.bool);
-    const quiet = try fixture.object(try fixture.logout("{\"provider\":\"nobody\"}"));
-    try std.testing.expect(!quiet.get("known").?.bool);
-    try std.testing.expect(quiet.get("config_warning").? == .null);
+    var logout_result = try sdk.decodeAuthLogoutResult(a, try fixture.logout("{\"provider\":\"deepseek\"}"));
+    defer logout_result.deinit();
+    const out = logout_result.value.outcome.provider;
+    try std.testing.expect(out.removed.key);
+    try std.testing.expectEqualStrings("DeepSeek", out.label);
+    try std.testing.expect(out.accepts.key);
+    var quiet = try sdk.decodeAuthLogoutResult(a, try fixture.logout("{\"provider\":\"nobody\"}"));
+    defer quiet.deinit();
+    try std.testing.expect(quiet.value.outcome == .unknown);
+    try std.testing.expect(quiet.value.notices.config_warning == null);
     const config_path = try std.fs.path.join(a, &.{ fixture.settings.root, "config.json" });
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = config_path, .data = "{\"custom_providers\":{\"my-relay\":5}}" });
-    const broken = try fixture.object(try fixture.logout("{\"provider\":\"my-relay\"}"));
-    try std.testing.expect(!broken.get("known").?.bool);
-    try std.testing.expect(broken.get("config_warning").? == .string);
-    try std.testing.expect(!(try fixture.object(try fixture.logout("{\"provider\":\"deepseek\"}"))).get("removed").?.object.get("key").?.bool);
+    var broken = try sdk.decodeAuthLogoutResult(a, try fixture.logout("{\"provider\":\"my-relay\"}"));
+    defer broken.deinit();
+    try std.testing.expect(broken.value.outcome == .unknown);
+    try std.testing.expect(broken.value.notices.config_warning != null);
+    var absent = try sdk.decodeAuthLogoutResult(a, try fixture.logout("{\"provider\":\"deepseek\"}"));
+    defer absent.deinit();
+    try std.testing.expect(!absent.value.outcome.provider.removed.key);
 }
 
 test "L2 auth: a refused device code fails the sign-in, a token response without a refresh token is not stored, and calls without their handles are refused" {
@@ -18012,10 +18029,14 @@ test "L2 auth: a refused device code fails the sign-in, a token response without
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, imported.code);
     try expectNoSecret(imported.diagnostic, &.{AUTH_ACCESS});
     try expectNoSecret(imported.json, &.{AUTH_ACCESS});
-    try std.testing.expectEqualStrings("MissingRefreshToken", (try fixture.object(imported.json)).get("error").?.string);
+    var imported_result = try sdk.decodeAuthImportResult(a, imported.json);
+    defer imported_result.deinit();
+    try std.testing.expectEqual(sdk.AuthImportErrorKind.MissingRefreshToken, imported_result.value.outcome.refused.@"error");
     const unknown = try fixture.importToken("{\"provider\":\"nobody\"}", no_refresh);
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, unknown.code);
-    try std.testing.expectEqualStrings("UnknownProvider", (try fixture.object(unknown.json)).get("error").?.string);
+    var unknown_result = try sdk.decodeAuthImportResult(a, unknown.json);
+    defer unknown_result.deinit();
+    try std.testing.expectEqual(sdk.AuthImportErrorKind.UnknownProvider, unknown_result.value.outcome.refused.@"error");
     const codex_token = "{\"access_token\":\"" ++ AUTH_ACCESS ++ "\",\"refresh_token\":\"mrt-codex\",\"token_type\":\"bearer\",\"expires_in\":3600}";
     const codex_path = try std.fs.path.join(a, &.{ fixture.settings.root, "oauth", "chatgpt-codex.json" });
     try std.testing.expectEqual(wire.STATUS_OK, (try fixture.importToken("{\"provider\":\"chatgpt-codex\",\"client_id\":\"explicit-client\"}", codex_token)).code);
@@ -18023,8 +18044,10 @@ test "L2 auth: a refused device code fails the sign-in, a token response without
     try std.testing.expectEqual(wire.STATUS_OK, (try fixture.importToken("{\"provider\":\"chatgpt-codex\"}", codex_token)).code);
     try std.testing.expect(std.mem.startsWith(u8, try storedClientId(&fixture, codex_path), "app_"));
     const unusable = try fixture.importToken("{\"provider\":\"metask\"}", "not json");
-    try std.testing.expectEqualStrings("InvalidTokenResponse", (try fixture.object(unusable.json)).get("error").?.string);
-    try std.testing.expect((try fixture.object(unusable.json)).get("cause").? == .string);
+    var unusable_result = try sdk.decodeAuthImportResult(a, unusable.json);
+    defer unusable_result.deinit();
+    try std.testing.expectEqual(sdk.AuthImportErrorKind.InvalidTokenResponse, unusable_result.value.outcome.refused.@"error");
+    try std.testing.expect(unusable_result.value.outcome.refused.cause != null);
     try std.testing.expect((try metaskStatus(&fixture)).get("session").? == .null);
 
     var out = std.mem.zeroes(wire.OwnedBytesV1);
