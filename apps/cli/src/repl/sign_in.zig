@@ -1,6 +1,11 @@
 const std = @import("std");
 const kernel_auth = @import("../kernel_auth.zig");
 const sdk = @import("agentcore-sdk");
+const effort_label = @import("effort_label.zig");
+pub const Effort = effort_label.Effort;
+pub const Vocabulary = effort_label.Vocabulary;
+pub const effortLabel = effort_label.label;
+pub const openKeyPage = @import("metacodes-internal").platform.browser.open;
 
 pub const Status = struct {
     providers: []const Provider = &.{},
@@ -53,6 +58,11 @@ pub const KeySetup = struct {
     note: ?[]const u8 = null,
     default_page: ?[]const u8 = null,
     pages: []const KeyPage = &.{},
+
+    pub fn page(self: KeySetup, id: []const u8) ?KeyPage {
+        for (self.pages) |candidate| if (std.mem.eql(u8, candidate.id, id)) return candidate;
+        return null;
+    }
 };
 
 pub const KeyPage = struct { id: []const u8, label: []const u8, url: ?[]const u8 = null };
@@ -76,6 +86,11 @@ pub const StoredKey = struct {
 pub const Read = struct {
     answer: kernel_auth.Answer,
     status: Status,
+    notices: sdk.AuthHostNotices,
+
+    pub fn find(self: *const Read, name: []const u8) ?Provider {
+        return self.status.find(name);
+    }
 
     pub fn deinit(self: *Read) void {
         self.answer.deinit();
@@ -92,15 +107,19 @@ pub fn read(gpa: std.mem.Allocator) ?Read {
         answer.deinit();
         return null;
     };
-    return .{ .answer = answer, .status = status };
+    const notices = answer.decode(sdk.AuthHostNotices) catch {
+        answer.deinit();
+        return null;
+    };
+    return .{ .answer = answer, .status = status, .notices = notices };
 }
 
 pub const Model = struct {
     id: []const u8,
     max_input_tokens: ?u64 = null,
     max_output_tokens: ?u64 = null,
-    efforts: []const []const u8 = &.{},
-    effort_vocabulary: []const u8 = "neutral",
+    efforts: []const Effort = &.{},
+    effort_vocabulary: Vocabulary = .neutral,
 };
 
 pub const Poll = struct {
@@ -145,17 +164,11 @@ pub fn settled(login: kernel_auth.Login) bool {
     return !polled.poll.is("running");
 }
 
-pub fn effortLabel(vocabulary: []const u8, effort: []const u8) []const u8 {
-    if (std.mem.eql(u8, vocabulary, "on_off")) return if (std.mem.eql(u8, effort, "none") or std.mem.eql(u8, effort, "minimal")) "off" else "on";
-    if (std.mem.eql(u8, vocabulary, "max") and std.mem.eql(u8, effort, "xhigh")) return "max";
-    return effort;
-}
-
-pub fn middleLevel(efforts: []const []const u8) ?usize {
+pub fn middleLevel(efforts: []const Effort) ?usize {
     var active: [8]usize = undefined;
     var count: usize = 0;
     for (efforts, 0..) |effort, index| {
-        if (std.mem.eql(u8, effort, "none") or std.mem.eql(u8, effort, "minimal")) continue;
+        if (!effort.active()) continue;
         if (count == active.len) break;
         active[count] = index;
         count += 1;
@@ -228,9 +241,46 @@ pub fn nothingStoredText(key: bool, sign_in: bool) []const u8 {
 }
 
 test "a model's middle level is the one the menu starts on" {
-    try std.testing.expectEqual(@as(?usize, 1), middleLevel(&.{ "none", "high" }));
-    try std.testing.expectEqual(@as(?usize, 2), middleLevel(&.{ "none", "low", "medium", "high" }));
-    try std.testing.expectEqual(@as(?usize, null), middleLevel(&.{"none"}));
-    try std.testing.expectEqualStrings("on", effortLabel("on_off", "high"));
-    try std.testing.expectEqualStrings("max", effortLabel("max", "xhigh"));
+    try std.testing.expectEqual(@as(?usize, 1), middleLevel(&.{ .none, .high }));
+    try std.testing.expectEqual(@as(?usize, 2), middleLevel(&.{ .none, .low, .medium, .high }));
+    try std.testing.expectEqual(@as(?usize, null), middleLevel(&.{.none}));
+    try std.testing.expectEqualStrings("on", effortLabel(.on_off, .high));
+    try std.testing.expectEqualStrings("max", effortLabel(.max, .xhigh));
+}
+
+test "key grant failure details keep the same explanation in both login entry points" {
+    var buffer: [512]u8 = undefined;
+    for ([_][]const u8{ "metacodes login --provider openrouter", "/login openrouter" }) |retry| {
+        try std.testing.expectEqualStrings(
+            "OpenRouter did not create a key: the request was declined. Nothing was stored.",
+            keyGrantFailureLine(&buffer, "KeyGrantDeclined:detail", "OpenRouter", retry),
+        );
+    }
+}
+
+test "key grant failures explain expiry refusal and unreachable providers" {
+    var buffer: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "That code expired (codes last 10 minutes). Run /login openrouter again.",
+        keyGrantFailureLine(&buffer, "KeyGrantCodeExpired", "OpenRouter", "/login openrouter"),
+    );
+    try std.testing.expectEqualStrings(
+        "OpenRouter refused the code. Copy it whole from the page that showed it, or start over with metacodes login --provider openrouter.",
+        keyGrantFailureLine(&buffer, "KeyGrantCodeRefused", "OpenRouter", "metacodes login --provider openrouter"),
+    );
+    try std.testing.expectEqualStrings(
+        "Could not reach OpenRouter (ConnectionRefused). Nothing was stored.",
+        keyGrantFailureLine(&buffer, "ConnectionRefused", "OpenRouter", "/login openrouter"),
+    );
+}
+
+test "login progress decodes reasoning levels into the shared label types" {
+    const parsed = try std.json.parseFromSlice(Poll, std.testing.allocator,
+        \\{"state":"succeeded","models":[{"id":"model","efforts":["none","minimal","xhigh"],"effort_vocabulary":"max"}]}
+    , .{});
+    defer parsed.deinit();
+    const model = parsed.value.models.?[0];
+    try std.testing.expectEqualStrings("max", effortLabel(model.effort_vocabulary, model.efforts[2]));
+    try std.testing.expectEqualStrings("off", effortLabel(.on_off, model.efforts[0]));
+    try std.testing.expectEqualStrings("off", effortLabel(.on_off, model.efforts[1]));
 }

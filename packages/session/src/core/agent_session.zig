@@ -35,6 +35,8 @@ const first_party_plugins = @import("metacodes-coding").plugin.first_party;
 const workspace_mod = @import("metacodes-guard").core.workspace_policy;
 const ReadState = @import("metacodes-coding").core.read_state.ReadState;
 const JobRegistry = @import("metacodes-coding").core.job_registry.JobRegistry;
+const AgentJobRegistry = @import("metacodes-coding").core.agent_job_registry.AgentJobRegistry;
+const TaskStore = @import("metacodes-coding").core.task_store.TaskStore;
 const SessionRules = @import("metacodes-guard").permission.session_rules.SessionRules;
 const ToolExecutionPolicy = @import("metacodes-coding").tools_root.ToolExecutionPolicy;
 const ToolDispatcher = @import("metacodes-coding").tools_root.ToolDispatcher;
@@ -64,7 +66,7 @@ const search_tools = tools_root.SEARCH_TOOLS;
 
 pub const DEFAULT_BUILTIN_TOOLS = first_party_plugins.CODING_TOOLS ++ first_party_plugins.ARTIFACT_TOOLS;
 /// Built-ins whose complete execution dependencies are owned by AgentSession.
-/// Process-level tools (Task, Cron, KG, MCP, worktree, notifications, etc.) are
+/// Process-level tools (Cron, KG, MCP, worktree, notifications, etc.) are
 /// deliberately rejected at Runtime creation instead of being advertised with
 /// null Host state. Membership here is a name-level claim only: built-ins that
 /// declare an external executable dependency are verified
@@ -91,6 +93,10 @@ pub const TEAM_BUILTIN_TOOLS = [_][]const u8{ "TeamCreate", "TeamDelete", "SendM
 /// idle, as `SessionHost` does, so the C ABI does not offer them.
 pub const CRON_BUILTIN_TOOLS = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" };
 
+pub const TASK_BUILTIN_TOOLS = [_][]const u8{ "Task", "TaskOutput", "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate" };
+
+const AGENT_JOB_TOOLS = [_][]const u8{ "Task", "TaskOutput", "TaskStop" };
+
 pub fn isCronBuiltin(name: []const u8) bool {
     return containsToolName(&CRON_BUILTIN_TOOLS, name);
 }
@@ -104,6 +110,7 @@ pub fn isTeamBuiltin(name: []const u8) bool {
 
 pub fn isSessionBuiltin(name: []const u8) bool {
     if (isTeamBuiltin(name)) return true;
+    if (containsToolName(&TASK_BUILTIN_TOOLS, name)) return true;
     for (SESSION_BUILTIN_TOOLS) |supported| {
         if (std.mem.eql(u8, supported, name)) return true;
     }
@@ -1744,6 +1751,8 @@ pub const AgentSession = struct {
     tools: tool_catalog.Selection,
     read_state: ReadState,
     jobs: ?JobRegistry,
+    agent_jobs: ?AgentJobRegistry = null,
+    tasks: TaskStore,
     run_policy: run_policy_mod.Owned,
     background_request: std.atomic.Value(bool) = .init(false),
     hooks: ?hook_files.Loaded = null,
@@ -2046,6 +2055,7 @@ pub const AgentSession = struct {
             .tools = selected_tools,
             .read_state = ReadState.init(allocator),
             .jobs = jobs,
+            .tasks = TaskStore.init(allocator),
             .run_policy = run_policy_mod.Owned.initEmpty(allocator),
             .cron = cron,
             .session_rules = .{},
@@ -2098,7 +2108,33 @@ pub const AgentSession = struct {
         // confine, and a sandboxed shell ignores `dangerouslyDisableSandbox`.
         self.permission_ctx.sandbox = self.workspace.sandbox();
         self.lent_permissions.publish(self.permission_ctx.settings, self.workspace.additional_dirs);
+        for (AGENT_JOB_TOOLS) |name| {
+            if (selected_tools.contains(name)) {
+                self.agent_jobs = try AgentJobRegistry.initForRoute(self.agentJobRoute());
+                break;
+            }
+        }
         return self;
+    }
+
+    fn agentJobRoute(self: *const AgentSession) AgentJobRegistry.Route {
+        return .{
+            .credential = .{ .replaceable = self.credential },
+            .base_url = self.base_url,
+            .model = self.model,
+            .provider_kind = self.provider.kind(),
+            .openai_protocol = self.openai_protocol,
+            .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
+            .auth_scheme = self.auth_scheme,
+            .dialect = self.dialect,
+            .capability_declarations = self.model_capabilities,
+            .background_jobs_ask_host = false,
+        };
+    }
+
+    fn agentJobsRunning(self: *AgentSession) bool {
+        const registry = if (self.agent_jobs) |*registry| registry else return false;
+        return registry.runningCount() != 0;
     }
 
     /// Destroy requires unique ownership of `self` and is valid only after the
@@ -2132,6 +2168,8 @@ pub const AgentSession = struct {
         const runtime = self.runtime;
         const sid = self.session_id;
         const lender = self.permission_lender;
+        if (self.agent_jobs) |*registry| registry.deinit();
+        self.tasks.deinit();
         self.provider.deinit();
         self.conversation.deinit();
         self.run_inputs.deinit();
@@ -2266,6 +2304,10 @@ pub const AgentSession = struct {
             self.mutex.unlock();
             return;
         }
+        if (self.agentJobsRunning()) {
+            self.mutex.unlock();
+            return error.SessionBusy;
+        }
         self.state = .mutating;
         const provider_kind = self.provider.kind();
         self.mutex.unlock();
@@ -2300,6 +2342,10 @@ pub const AgentSession = struct {
         // client accepted this effort when it was set, so it has the setter.
         if (self.reasoning_effort) |effort|
             replacement_provider.provider().setReasoningEffort(effort) catch unreachable;
+        if (self.agent_jobs) |*registry| registry.setModel(replacement_model) catch {
+            self.cancelMutation();
+            return error.OutOfMemory;
+        };
 
         self.mutex.lock();
         std.debug.assert(self.state == .mutating);
@@ -2308,6 +2354,7 @@ pub const AgentSession = struct {
         self.model = replacement_model;
         self.dialect = replacement_dialect;
         self.provider = replacement_provider;
+        if (self.agent_jobs) |*registry| registry.dialect = replacement_dialect;
         self.mutex.unlock();
 
         // Concrete clients borrow their model bytes, so destroy the previous
@@ -2334,7 +2381,7 @@ pub const AgentSession = struct {
             self.mutex.unlock();
             return error.PermissionsInherited;
         }
-        if (self.in_flight_provider_cancels != 0) {
+        if (self.in_flight_provider_cancels != 0 or self.agentJobsRunning()) {
             self.mutex.unlock();
             return error.SessionBusy;
         }
@@ -2620,6 +2667,21 @@ pub const AgentSession = struct {
         return registry.clear();
     }
 
+    pub fn agentJobs(self: *AgentSession, allocator: std.mem.Allocator) ![]AgentJobRegistry.JobSnapshot {
+        const registry = if (self.agent_jobs) |*registry| registry else return allocator.alloc(AgentJobRegistry.JobSnapshot, 0);
+        return registry.snapshotJobsForSession(allocator, self.session_id);
+    }
+
+    pub fn agentJobOutput(self: *AgentSession, allocator: std.mem.Allocator, id: []const u8) !?[]u8 {
+        const registry = if (self.agent_jobs) |*registry| registry else return null;
+        return registry.copyOutputBufForSession(id, allocator, self.session_id);
+    }
+
+    pub fn stopAgentJob(self: *AgentSession, id: []const u8) error{JobNotFound}!void {
+        const registry = if (self.agent_jobs) |*registry| registry else return error.JobNotFound;
+        return registry.killForSession(id, self.session_id);
+    }
+
     pub fn backgroundJobs(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}![]JobRegistry.BackgroundView {
         const registry = if (self.jobs) |*registry| registry else return allocator.alloc(JobRegistry.BackgroundView, 0);
         return registry.backgroundJobsForOwner(allocator, self.session_id);
@@ -2674,6 +2736,7 @@ pub const AgentSession = struct {
     pub fn reloadHooks(self: *AgentSession) (error{ OutOfMemory, SessionBusy, InvalidSessionState })!HookSummary {
         try self.beginGoalMutation();
         defer self.endGoalMutation();
+        if (self.agentJobsRunning()) return error.SessionBusy;
         var next = try hook_files.load(self.allocator, self.workspace.root, self.workspace.home);
         return self.installHooks(&next);
     }
@@ -3203,6 +3266,11 @@ pub const AgentSession = struct {
             },
         }
         const effort = self.reasoning_effort;
+        if (self.agentJobsRunning()) {
+            self.state = .idle;
+            self.mutex.unlock();
+            return error.SessionBusy;
+        }
         self.mutex.unlock();
         errdefer self.cancelMutation();
 
@@ -3230,9 +3298,25 @@ pub const AgentSession = struct {
         limitSingleAddressWorkers(&provider, base_url);
         if (effort) |value| provider.provider().setReasoningEffort(value) catch
             return error.AgentEffortUnsupportedProvider;
+        var agent_jobs: ?AgentJobRegistry = if (self.agent_jobs != null) try AgentJobRegistry.initForRoute(.{
+            .credential = .{ .replaceable = self.credential },
+            .base_url = base_url,
+            .model = model,
+            .provider_kind = route.provider_kind,
+            .openai_protocol = route.openai_protocol,
+            .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
+            .auth_scheme = auth_scheme,
+            .dialect = route.dialect,
+            .capability_declarations = self.model_capabilities,
+            .background_jobs_ask_host = false,
+        }) else null;
+        errdefer if (agent_jobs) |*registry| registry.deinit();
 
         self.mutex.lock();
         std.debug.assert(self.state == .mutating);
+        const previous_agent_jobs = self.agent_jobs;
+        self.agent_jobs = agent_jobs;
+        agent_jobs = null;
         const previous_provider = self.provider;
         const previous_model = self.model;
         const previous_base_url = self.base_url;
@@ -3250,6 +3334,10 @@ pub const AgentSession = struct {
         // Concrete clients borrow their model, endpoint and scheme bytes: the
         // previous provider goes first. The mutation gate stays held until
         // cleanup finishes, as in `setModel`.
+        if (previous_agent_jobs) |registry| {
+            var retired = registry;
+            retired.deinit();
+        }
         previous_provider.deinit();
         self.allocator.free(previous_model);
         if (previous_base_url) |url| self.allocator.free(url);
@@ -3555,6 +3643,7 @@ pub const AgentSession = struct {
         };
 
         const policy = self.run_policy.policy;
+        var run_label_buf: [24]u8 = undefined;
         const run_options: agent_loop.Options = .{
             .background_request = &self.background_request,
             .pending_input = .{ .ctx = @ptrCast(&self.run_inputs), .hasPendingFn = runInputPending },
@@ -3564,7 +3653,11 @@ pub const AgentSession = struct {
             .cost_budget_usd = policy.cost_budget_usd,
             .check_gate = policy.check_gate,
             .isolated_verifier = policy.isolated_verifier,
-            .learning_turn = policy.learning_turn,
+            .learning_turn = if (policy.learning_turn) |turn| learning: {
+                var labelled = turn;
+                labelled.run_label = std.fmt.bufPrint(&run_label_buf, "run-{d}", .{identity.run_id}) catch unreachable;
+                break :learning labelled;
+            } else null,
             .test_integrity = if (policy.test_integrity) |mode| .{ .mode = mode } else null,
             .stall_gate = if (policy.stall_gate) |stall| stall.mode else null,
             .stall_gate_thresholds = if (policy.stall_gate) |stall| stall.thresholds else .{},
@@ -3579,6 +3672,9 @@ pub const AgentSession = struct {
             .abort = &self.abort_signal,
             .read_state = &self.read_state,
             .jobs = if (self.jobs) |*registry| registry else null,
+            .job_notifications = if (policy.background_job_notifications) (if (self.jobs) |*registry| registry else null) else null,
+            .agent_jobs = if (self.agent_jobs) |*registry| registry else null,
+            .tasks = &self.tasks,
             .cron_registry = if (self.cron) |*registry| registry else null,
             .provider_factory = self.toolProviderFactory(),
             .tool_defs = tool_definitions,
@@ -6060,7 +6156,7 @@ test "restored AgentSession preserves logical identity and operation continuity"
 
 test "AgentRuntime rejects process-only built-ins that AgentSession cannot wire" {
     try std.testing.expectError(error.UnsupportedBuiltinTool, AgentRuntime.create(std.testing.allocator, .{
-        .builtin_tools = &.{"TaskCreate"},
+        .builtin_tools = &.{"TaskBatch"},
     }));
 }
 

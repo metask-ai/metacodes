@@ -23,6 +23,8 @@ const rng = @import("platform").rng;
 const sync = @import("platform").sync;
 const client_mod = @import("metacodes-ai").client;
 const pf = @import("metacodes-ai").api.provider_factory;
+const credential_mod = @import("metacodes-ai").api.credential_cell;
+const image_capability = @import("metacodes-ai").api.image_capability;
 const dialect_mod = @import("metacodes-ai").api.dialect;
 const types_mod = @import("metacodes-ai").types;
 const json_mod = @import("metacodes-ai").json;
@@ -513,7 +515,49 @@ pub const AgentJobRegistry = struct {
     /// per-job provider 的正文阶段流空闲上限平覆盖;null = env/按 max_tokens 自动。测试注入小值。
     stream_body_idle_timeout_ms: ?u64 = null,
     token_renewal: client_mod.TokenRenewal = .{},
+    credential_cell: ?*credential_mod.Cell = null,
+    capability_declarations: image_capability.Declarations = .{},
+    background_jobs_ask_host: bool = true,
     seq: u32 = 0,
+
+    pub const Route = struct {
+        credential: credential_mod.Credential,
+        base_url: ?[]const u8,
+        model: []const u8,
+        provider_kind: types_mod.ProviderKind,
+        openai_protocol: types_mod.OpenAIProtocol = .chat_completions,
+        dialect_resolver: dialect_mod.Resolver = .builtin(),
+        auth_scheme: ?@import("metacodes-ai").provider.credential.AuthScheme = null,
+        dialect: dialect_mod.DialectDeclaration = .{},
+        limits: ?@import("metacodes-ai").api.model_limits.ModelLimitsSource = null,
+        token_renewal: client_mod.TokenRenewal = .{},
+        capability_declarations: image_capability.Declarations = .{},
+        background_jobs_ask_host: bool = true,
+    };
+
+    pub fn initForRoute(route: Route) error{OutOfMemory}!AgentJobRegistry {
+        const key: []const u8 = switch (route.credential) {
+            .fixed => |bytes| bytes,
+            .replaceable => "",
+        };
+        var registry = try initWithDialectResolver(std.heap.c_allocator, key, route.base_url, route.model, route.provider_kind, route.openai_protocol, route.dialect_resolver);
+        errdefer registry.deinit();
+        if (route.limits) |limits| try registry.installLimits(limits);
+        registry.auth_scheme = route.auth_scheme;
+        registry.dialect = route.dialect;
+        registry.token_renewal = route.token_renewal;
+        registry.capability_declarations = route.capability_declarations;
+        registry.background_jobs_ask_host = route.background_jobs_ask_host;
+        registry.credential_cell = switch (route.credential) {
+            .fixed => null,
+            .replaceable => |cell| cell,
+        };
+        return registry;
+    }
+
+    fn routeCredential(self: *const AgentJobRegistry) credential_mod.Credential {
+        return if (self.credential_cell) |cell| .{ .replaceable = cell } else .{ .fixed = self.api_key };
+    }
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -583,16 +627,13 @@ pub const AgentJobRegistry = struct {
         // that catalog; keeping the lock across the clone prevents a caller
         // racing close from reading the borrowed catalog after teardown starts.
         self.listLock();
-        if (self.closing) {
-            self.listUnlock();
-            return error.RegistryClosed;
-        }
-        var snapshot: ?@import("metacodes-ai").api.catalog.Catalog = null;
-        if (source.catalog) |catalog| snapshot = catalog.clone(self.allocator) catch |err| {
-            self.listUnlock();
-            return err;
-        };
         defer self.listUnlock();
+        if (self.closing) return error.RegistryClosed;
+        try self.installLimits(source);
+    }
+
+    fn installLimits(self: *AgentJobRegistry, source: @import("metacodes-ai").api.model_limits.ModelLimitsSource) error{OutOfMemory}!void {
+        const snapshot: ?@import("metacodes-ai").api.catalog.Catalog = if (source.catalog) |catalog| try catalog.clone(self.allocator) else null;
         if (self.catalog_snapshot) |*old| old.deinit();
         self.catalog_snapshot = snapshot;
         self.limits = source;
@@ -829,15 +870,15 @@ pub const AgentJobRegistry = struct {
         // construction so setRoute/setApiKey/setModel cannot free or replace
         // these slices mid-call.
         self.listLock();
-        var owned = pf.makeProviderOwningRoute(
+        var owned = pf.makeProviderOwningRouteFor(
             self.allocator,
             self.provider_kind,
-            self.api_key,
+            self.routeCredential(),
             self.model,
             self.base_url,
             self.openai_protocol,
             self.dialect_resolver,
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal },
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations },
         ) catch |err| {
             self.listUnlock();
             return err;
@@ -903,6 +944,7 @@ pub const AgentJobRegistry = struct {
         permission_owned.match_ctx.home = home_owned;
         permission_owned.match_ctx.additional_dirs = adirs_owned;
         permission_owned.match_ctx.alloc = a;
+        if (!self.background_jobs_ask_host) permission_owned.ui_requester = null;
 
         var active_skill_owned: ?ActiveSkillState = if (p.permission_ctx.active_skill) |skill|
             try ActiveSkillState.initFromPolicyFrame(a, skill.skill_name, skill.policy_frame)
@@ -1412,15 +1454,15 @@ pub const AgentJobRegistry = struct {
         if (self.closing) return error.RegistryClosed;
         var limits = self.limits;
         if (limits) |*value| value.catalog = if (self.catalog_snapshot) |*catalog| catalog else null;
-        return pf.makeProviderOwningRoute(
+        return pf.makeProviderOwningRouteFor(
             std.heap.c_allocator,
             self.provider_kind,
-            self.api_key,
+            self.routeCredential(),
             self.model,
             self.base_url,
             self.openai_protocol,
             self.dialect_resolver,
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal },
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations },
         );
     }
 

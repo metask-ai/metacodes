@@ -516,6 +516,7 @@ metacodes-core.agent_session.DEFAULT_BUILTIN_TOOLS: const = first_party_plugins.
 metacodes-core.agent_session.SESSION_BUILTIN_TOOLS: const = DEFAULT_BUILTIN_TOOLS ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{"AskUserQuestion"} ++ search_tools
 metacodes-core.agent_session.TEAM_BUILTIN_TOOLS: const = [_][]const u8{ "TeamCreate", "TeamDelete", "SendMessage", "SpawnTeammate" }
 metacodes-core.agent_session.CRON_BUILTIN_TOOLS: const = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" }
+metacodes-core.agent_session.TASK_BUILTIN_TOOLS: const = [_][]const u8{ "Task", "TaskOutput", "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate" }
 metacodes-core.agent_session.isCronBuiltin: fn isCronBuiltin(name: []const u8) bool
 metacodes-core.agent_session.isTeamBuiltin: fn isTeamBuiltin(name: []const u8) bool
 metacodes-core.agent_session.isSessionBuiltin: fn isSessionBuiltin(name: []const u8) bool
@@ -781,6 +782,8 @@ metacodes-core.agent_session.AgentSession.tool_result_metrics: @import("tool_res
 metacodes-core.agent_session.AgentSession.tools: tool_catalog.Selection
 metacodes-core.agent_session.AgentSession.read_state: ReadState
 metacodes-core.agent_session.AgentSession.jobs: ?JobRegistry
+metacodes-core.agent_session.AgentSession.agent_jobs: ?AgentJobRegistry = null
+metacodes-core.agent_session.AgentSession.tasks: TaskStore
 metacodes-core.agent_session.AgentSession.run_policy: run_policy_mod.Owned
 metacodes-core.agent_session.AgentSession.background_request: std.atomic.Value(bool) = .init(false)
 metacodes-core.agent_session.AgentSession.hooks: ?hook_files.Loaded = null
@@ -840,6 +843,9 @@ metacodes-core.agent_session.AgentSession.cronDueCount: fn cronDueCount(self: *c
 metacodes-core.agent_session.AgentSession.cronJobs: fn cronJobs(self: *AgentSession, allocator: std.mem.Allocator) CronAccessError![]cron_registry.JobView
 metacodes-core.agent_session.AgentSession.cancelCronJob: fn cancelCronJob(self: *AgentSession, id: cron_registry.JobId) CronAccessError!bool
 metacodes-core.agent_session.AgentSession.cancelAllCronJobs: fn cancelAllCronJobs(self: *AgentSession) CronAccessError!usize
+metacodes-core.agent_session.AgentSession.agentJobs: fn agentJobs(self: *AgentSession, allocator: std.mem.Allocator) ![]AgentJobRegistry.JobSnapshot
+metacodes-core.agent_session.AgentSession.agentJobOutput: fn agentJobOutput(self: *AgentSession, allocator: std.mem.Allocator, id: []const u8) !?[]u8
+metacodes-core.agent_session.AgentSession.stopAgentJob: fn stopAgentJob(self: *AgentSession, id: []const u8) error{JobNotFound}!void
 metacodes-core.agent_session.AgentSession.backgroundJobs: fn backgroundJobs(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}![]JobRegistry.BackgroundView
 metacodes-core.agent_session.AgentSession.backgroundJob: fn backgroundJob(self: *AgentSession, id: []const u8) ?JobRegistry.BackgroundView
 metacodes-core.agent_session.AgentSession.stopBackgroundJob: fn stopBackgroundJob(self: *AgentSession, id: []const u8) error{JobNotFound}!JobRegistry.BackgroundView
@@ -4113,7 +4119,24 @@ metacodes-core.agent_job_registry.AgentJobRegistry.catalog_snapshot: ?@import("c
 metacodes-core.agent_job_registry.AgentJobRegistry.stream_idle_timeout_ms: ?u64 = null
 metacodes-core.agent_job_registry.AgentJobRegistry.stream_body_idle_timeout_ms: ?u64 = null
 metacodes-core.agent_job_registry.AgentJobRegistry.token_renewal: client_mod.TokenRenewal = .{}
+metacodes-core.agent_job_registry.AgentJobRegistry.credential_cell: ?*credential_mod.Cell = null
+metacodes-core.agent_job_registry.AgentJobRegistry.capability_declarations: image_capability.Declarations = .{}
+metacodes-core.agent_job_registry.AgentJobRegistry.background_jobs_ask_host: bool = true
 metacodes-core.agent_job_registry.AgentJobRegistry.seq: u32 = 0
+metacodes-core.agent_job_registry.AgentJobRegistry.Route: struct
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.credential: credential_mod.Credential
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.base_url: ?[]const u8
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.model: []const u8
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.provider_kind: types_mod.ProviderKind
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.openai_protocol: types_mod.OpenAIProtocol = .chat_completions
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.dialect_resolver: dialect_mod.Resolver = .builtin()
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.auth_scheme: ?@import("credential.zig").AuthScheme = null
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.dialect: dialect_mod.DialectDeclaration = .{}
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.limits: ?@import("model_limits.zig").ModelLimitsSource = null
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.token_renewal: client_mod.TokenRenewal = .{}
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.capability_declarations: image_capability.Declarations = .{}
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.background_jobs_ask_host: bool = true
+metacodes-core.agent_job_registry.AgentJobRegistry.initForRoute: fn initForRoute(route: Route) error{OutOfMemory}!AgentJobRegistry
 metacodes-core.agent_job_registry.AgentJobRegistry.init: fn init( allocator: std.mem.Allocator, api_key: []const u8, base_url: ?[]const u8, model: []const u8, provider_kind: types_mod.ProviderKind, ) !AgentJobRegistry
 metacodes-core.agent_job_registry.AgentJobRegistry.initWithDialectResolver: fn initWithDialectResolver( allocator: std.mem.Allocator, api_key: []const u8, base_url: ?[]const u8, model: []const u8, provider_kind: types_mod.ProviderKind, openai_protocol: types_mod.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, ) !AgentJobRegistry
 metacodes-core.agent_job_registry.AgentJobRegistry.setModel: fn setModel(self: *AgentJobRegistry, model: []const u8) !void
@@ -8170,6 +8193,7 @@ metacodes-core.api_provider_factory.Options.capability_declarations: image_capab
 metacodes-core.api_provider_factory.Options.token_renewal: client_mod.TokenRenewal = .{}
 metacodes-core.api_provider_factory.makeProviderWithDialectResolver: fn makeProviderWithDialectResolver( a: std.mem.Allocator, kind: types.ProviderKind, api_key: []const u8, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, ) !OwnedProvider
 metacodes-core.api_provider_factory.makeProviderOwningRoute: fn makeProviderOwningRoute( a: std.mem.Allocator, kind: types.ProviderKind, secret: []const u8, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
+metacodes-core.api_provider_factory.makeProviderOwningRouteFor: fn makeProviderOwningRouteFor( a: std.mem.Allocator, kind: types.ProviderKind, credential: credential_mod.Credential, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
 metacodes-core.api_provider_factory.makeProviderWithOptions: fn makeProviderWithOptions( a: std.mem.Allocator, kind: types.ProviderKind, credential: credential_mod.Credential, model: []const u8, base_url: ?[]const u8, openai_protocol: types.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, options: Options, ) !OwnedProvider
 metacodes-core.api_credential_cell: file
 metacodes-core.api_credential_cell.MAX_CREDENTIAL_BYTES: const usize = 16 * 1024

@@ -1286,17 +1286,21 @@ pub const App = struct {
             .model_context = &app.model_context,
             .max_tokens_override = config.max_tokens,
         };
-        app.agent_jobs = @import("metacodes-internal").core.agent_job_registry.AgentJobRegistry.initWithDialectResolver(std.heap.c_allocator, app.api_key, config.base_url, app.config.model, app.config.provider_kind, app.config.openai_protocol, app_dialect_resolver) catch |err| blk: {
+        app.agent_jobs = @import("metacodes-internal").core.agent_job_registry.AgentJobRegistry.initForRoute(.{
+            .credential = .{ .fixed = app.api_key },
+            .base_url = config.base_url,
+            .model = app.config.model,
+            .provider_kind = app.config.provider_kind,
+            .openai_protocol = app.config.openai_protocol,
+            .dialect_resolver = app_dialect_resolver,
+            .auth_scheme = config.auth_scheme,
+            .dialect = config.dialect,
+            .limits = model_limits,
+            .token_renewal = app.childTokenRenewal(),
+        }) catch |err| blk: {
             @import("metacodes-internal").util.log.warn("agent", "agent_jobs registry init failed: {s}", .{@errorName(err)});
             break :blk null;
         };
-        if (app.agent_jobs) |*jobs| try jobs.setLimits(model_limits);
-        // Child agents authenticate the way the parent's resolved route does.
-        if (app.agent_jobs) |*jobs| {
-            jobs.auth_scheme = config.auth_scheme;
-            jobs.dialect = config.dialect;
-            jobs.token_renewal = app.childTokenRenewal();
-        }
 
         // Swarm 会话状态(lead 视角)。teammates registry 惰性(TeamCreate 才建);此处只装
         // 构造参数 + home。api_key/base_url/model 借 App 生命周期稳定内存(App 存活期不变)。
