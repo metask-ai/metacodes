@@ -408,10 +408,12 @@ test "runner: the teamwork run bench starts records the same seat and phase chan
     const env = try Env.load();
     var outer = std.heap.ArenaAllocator.init(testing.allocator);
     defer outer.deinit();
-    const cli = try teamworkRun(outer.allocator(), env) orelse return error.SkipZigTest;
-    const runner = try teamworkRun(outer.allocator(), env.asRunner()) orelse return error.SkipZigTest;
-    try testing.expectEqualStrings(cli, runner);
-    try testing.expect(std.mem.indexOf(u8, runner, "teamwork.event phase approved>implementing") != null);
+    const cli = try teamworkRun(outer.allocator(), env);
+    const runner = try teamworkRun(outer.allocator(), env.asRunner());
+    if (cli == null and runner == null) return error.SkipZigTest;
+    try testing.expectEqual(cli == null, runner == null);
+    try testing.expectEqualStrings(cli.?, runner.?);
+    try testing.expect(std.mem.indexOf(u8, runner.?, "teamwork.event phase approved>implementing") != null);
 }
 
 fn teamworkRun(out: std.mem.Allocator, env: Env) !?[]const u8 {

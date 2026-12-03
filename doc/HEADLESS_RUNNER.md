@@ -87,9 +87,9 @@ the other messages do.
 
 Once the TUI is built against a kernel release bundle instead of this
 package, it cannot call `kernel_commands.run`. `metacodes <subcommand>` then
-starts the `bin/metacodes-runner` that ships beside it, passes argv after the
-leading `--state-dir` unchanged, inherits stdin, stdout and stderr, and exits
-with the runner's exit code. The contract test below already holds both
+starts the `bin/metacodes-runner` that ships beside it with its whole argv
+unchanged, a leading `--state-dir <dir>` included, inherits stdin, stdout and
+stderr, and exits with the runner's exit code. The contract test below already holds both
 executables to the same output, so that switch changes nothing users see.
 
 Exit codes are those of `metacodes -p`: 0 when the run ended its turn (or hit
