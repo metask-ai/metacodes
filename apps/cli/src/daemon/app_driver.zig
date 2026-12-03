@@ -1,5 +1,5 @@
 //! **daemon 真 App driver(U10-D)** —— SessionHost 的 driver_fn:跑真 agent_loop,消费 host.inbox
-//! → host.journal。**复用 web/session.zig 的 buildWebOptions**(与 web run() 同一份 Options,不漂移)。
+//! → host.journal。**复用 web/session.zig 的 webHostedOptions**(与 web run() 同一份运行参数,经 App 的 HostedSession 运行)。
 //!
 //! **职责边界(与 serve 分工)**:driver **只跑循环**(消息→run→journal)。per-session 资源
 //! (wb/config_sink/ui_requester/lifecycle)由 **serve 建**——因为 wb 是 driver↔transport **共享**
@@ -8,7 +8,7 @@
 //! 集中在 serve(见 serve.zig)。
 //!
 //! **allocator 分裂(与 web run() 一致,'allocator 一致铁律')**:
-//! - **app.allocator**(App arena,与 app.conversation 同源)→ agent_loop.run + scoped_recall。
+//! - **app.allocator**(App arena,与 app.conversation 同源)→ HostedSession 运行 + scoped_recall。
 //! - **host.allocator**(serve 建 host 时的 web_alloc/c_allocator,线程安全)→ msg free / 命令批的回显。
 //!
 //! **journal**:与 web run() 同一套 wire v1 行(#444)——Run 由 startSubmission / beginPlannedRun
@@ -20,7 +20,6 @@
 
 const std = @import("std");
 const app_mod = @import("metacodes-runner").app_root;
-const agent_loop = @import("metacodes-internal").core.agent_loop;
 const project_activation = @import("metacodes-internal").core.project_rule_activation;
 const run_journal = @import("metacodes-internal").core.tool_observation_journal;
 const web_session = @import("../web/session.zig");
@@ -164,21 +163,13 @@ pub fn driverFn(host: *SessionHost, ctx: *anyopaque) void {
         host.generating.store(true, .seq_cst);
         defer host.generating.store(false, .seq_cst);
 
-        var options = web_session.buildWebOptions(app, dctx.wb, scoped_recall);
-        options.tool_observer = if (run_control) |control| control.observer() else null;
-        options.execution_boundary = if (run_control) |control| control.executionBoundary() else null;
-        options.project_rule_gate = if (run_control) |control| control.formalGate() else null;
+        var options = web_session.webHostedOptions(app, dctx.wb, scoped_recall);
+        options.control.tool_observer = if (run_control) |control| control.observer() else null;
+        options.control.execution_boundary = if (run_control) |control| control.executionBoundary() else null;
+        options.control.project_rule_gate = if (run_control) |control| control.formalGate() else null;
         var model_failure: ?@import("metacodes-internal").api.model_error.Detail = null;
         options.model_error_out = &model_failure;
-        const result = agent_loop.run(
-            &app.conversation,
-            app.provider(),
-            app.tool_defs,
-            &app.permission_ctx,
-            options,
-            &be,
-            app_alloc, // 与 conversation 同源
-        ) catch |err| {
+        const result = @import("../session_service.zig").runHosted(app, options, wb.sink(), null, app_alloc) catch |err| {
             if (run_control) |control| control.finishRun(@errorName(err)) catch |finish_err| {
                 log.err("daemon", "run control finish failed: {s}", .{@errorName(finish_err)});
             };

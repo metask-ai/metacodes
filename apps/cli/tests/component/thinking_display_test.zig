@@ -63,6 +63,7 @@ const EnvGuard = struct {
 const Fixture = struct {
     tmp: std.testing.TmpDir,
     root_buffer: [std.fs.max_path_bytes]u8,
+    root_len: usize,
     guards: [4]EnvGuard,
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
@@ -73,6 +74,7 @@ const Fixture = struct {
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
         const len = try self.tmp.dir.realPath(std.testing.io, &self.root_buffer);
+        self.root_len = len;
         const home_z = try gpa.dupeZ(u8, self.root_buffer[0..len]);
         defer gpa.free(home_z);
         self.guards = .{
@@ -118,6 +120,12 @@ const Fixture = struct {
     }
 
     fn drawnTurn(self: *Fixture, requests: usize) ![]u8 {
+        return self.drawnTurnVia(.direct, requests);
+    }
+
+    const Path = enum { direct, hosted };
+
+    fn drawnTurnVia(self: *Fixture, path: Path, requests: usize) ![]u8 {
         const app = self.app;
         const t = try region_harness.Term.create(gpa, .{ .rows = 40, .cols = 100 });
         defer t.destroy();
@@ -129,9 +137,19 @@ const Fixture = struct {
         tui.show_retry = true;
         const backend = tui.backend();
         try app.conversation.appendText(.user, "go");
-        var options = cc.session_service.buildRunOptions(app, null);
-        options.max_turns = 3;
-        const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
+        const result = switch (path) {
+            .direct => direct: {
+                var options = cc.session_service.buildRunOptions(app, null);
+                options.max_turns = 3;
+                break :direct try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
+            },
+            .hosted => hosted: {
+                var options = cc.session_service.buildHostedOptions(app, null);
+                options.control.max_turns = 3;
+                var bridge = cc.session_service.BackendBridge{ .backend = &backend };
+                break :hosted try cc.session_service.runHosted(app, options, bridge.sink(), bridge.input(), app.allocator);
+            },
+        };
         t.region.leaveGenerating(app);
         try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
         try std.testing.expectEqual(requests, self.server.requestCount());
@@ -366,4 +384,40 @@ test "a resumed reply whose thinking follows a text block without a newline repl
     const done = try expectLine(screen, "  Done.");
     try std.testing.expect(reading < summary and summary < done);
     try expectAbsent(screen, "the private reasoning");
+}
+
+fn requestBodyWithoutRoot(fx: *Fixture, index: usize) ![]u8 {
+    const request = fx.server.requestAt(index) orelse return error.TestExpectedEqual;
+    const root = fx.root_buffer[0..fx.root_len];
+    const json_root = try std.mem.replaceOwned(u8, gpa, root, "\\", "\\\\");
+    defer gpa.free(json_root);
+    const without_json_root = try std.mem.replaceOwned(u8, gpa, request.body(), json_root, "<root>");
+    defer gpa.free(without_json_root);
+    return std.mem.replaceOwned(u8, gpa, without_json_root, root, "<root>");
+}
+
+test "L2 a turn run through the App's HostedSession draws the same screen and sends the same request bytes as the direct loop" {
+    const first = comptime message_start ++ thinking("0", "look before touching") ++ readCall("1") ++ finish("tool_use");
+    const second = comptime message_start ++ thinking("0", "now the second look") ++ answerText("1", "All done.") ++ finish("end_turn");
+    var direct: Fixture = undefined;
+    try direct.init(&.{ first, second });
+    defer direct.deinit();
+    const direct_screen = try direct.drawnTurnVia(.direct, 2);
+    defer gpa.free(direct_screen);
+
+    var hosted: Fixture = undefined;
+    try hosted.init(&.{ first, second });
+    defer hosted.deinit();
+    const hosted_screen = try hosted.drawnTurnVia(.hosted, 2);
+    defer gpa.free(hosted_screen);
+
+    try std.testing.expectEqualStrings(direct_screen, hosted_screen);
+    for (0..2) |index| {
+        const direct_body = try requestBodyWithoutRoot(&direct, index);
+        defer gpa.free(direct_body);
+        const hosted_body = try requestBodyWithoutRoot(&hosted, index);
+        defer gpa.free(hosted_body);
+        try std.testing.expectEqualStrings(direct_body, hosted_body);
+    }
+    try std.testing.expectEqual(@as(?u64, null), hosted.app.hosted.activeRunId());
 }

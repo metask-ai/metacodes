@@ -54,6 +54,7 @@ const frontend_capabilities = @import("metacodes-internal").core.protocol.fronte
 const CoreEvent = ui_event.CoreEvent;
 const UiEvent = ui_event.UiEvent;
 const UiBackend = ui_backend.UiBackend;
+const EventSink = @import("../session_service.zig").EventSink;
 const SessionId = ui_backend.SessionId;
 const UiRequest = ui_request.UiRequest;
 const UiResponse = ui_request.UiResponse;
@@ -135,6 +136,10 @@ pub const WebBackend = struct {
 
     pub fn backend(self: *WebBackend) UiBackend {
         return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk };
+    }
+
+    pub fn sink(self: *WebBackend) EventSink {
+        return .{ .ctx = @ptrCast(self), .emit = sinkThunk };
     }
 
     pub fn requester(self: *WebBackend) UiRequester {
@@ -247,6 +252,11 @@ pub const WebBackend = struct {
             if (self.usage_totals) |u| u.apply(ev.usage);
         }
         self.journalEvent(ev);
+    }
+
+    fn sinkThunk(ctx: *anyopaque, session: SessionId, _: u64, ev: CoreEvent) bool {
+        emitThunk(ctx, session, ev);
+        return true;
     }
 
     fn pollThunk(_: *anyopaque, _: SessionId) ?UiEvent {

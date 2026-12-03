@@ -644,6 +644,7 @@ pub const App = struct {
     /// Ctrl+B 转后台请求信号(地址稳定:watcher 线程 store、agent_loop turn 边界 load)。
     /// 与 abort 分开:abort=用户中断(对话留前台),background=主对话转后台续跑。
     background_request: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    hosted: @import("metacodes-internal").core.hosted_session.HostedSession = .{},
     skills: SkillSet,
     /// Canonical Skill Runtime; `skills` above is only its legacy-shaped
     /// presentation/preload projection.

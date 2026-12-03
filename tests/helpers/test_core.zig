@@ -42,6 +42,7 @@ pub const agent_loop = @import("metacodes-internal").core.agent_loop;
 pub const harnessmm = @import("metacodes-internal").core.harnessmm;
 pub const skill_rsi = @import("metacodes-internal").skills.rsi;
 pub const agent_session = @import("metacodes-internal").core.agent_session;
+pub const hosted_session = @import("metacodes-internal").core.hosted_session;
 pub const execution_effect = @import("metacodes-internal").core.execution_effect;
 pub const plugin = @import("metacodes-internal").plugin.root;
 pub const tool_catalog = @import("metacodes-internal").core.tool_catalog;
