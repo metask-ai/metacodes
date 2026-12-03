@@ -177,7 +177,7 @@ pub fn change(gpa: std.mem.Allocator, path: []const u8, name: []const u8, reques
     };
     const updated = try apply(scratch, original, name, entry_json);
     const document = try std.mem.concat(scratch, u8, &.{ updated, "\n" });
-    @import("metacodes-internal").provider.oauth.writeAtomicPrivate(gpa, path, document) catch return error.WriteFailed;
+    @import("metacodes-internal").util.fs.writeAtomicPrivate(gpa, path, document) catch return error.WriteFailed;
     return .{ .before = before, .written = true };
 }
 

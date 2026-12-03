@@ -3,21 +3,13 @@
 from __future__ import annotations
 
 import socket
-import tempfile
 import threading
 import time
 import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler
-from pathlib import Path
 
-from bench.harbor import download_cache
-from bench.harbor.bench import data
-from bench.harbor.bench.runner import RunManager
-from bench.harbor.bench.workbench import Workbench
-from bench.harbor.viewer import server as viewer_server
 from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer, DEFAULT_ACCEPT_TIMEOUT
-from bench.tests.test_bench_setup import release_fixture
 
 
 class _OkHandler(BaseHTTPRequestHandler):
@@ -84,58 +76,6 @@ class BoundedHttpFixtureTest(unittest.TestCase):
         thread.join(timeout=2.0)
         self.assertFalse(thread.is_alive())
         self.assertLess(time.monotonic() - shutdown_start, 2.0)
-
-    def test_release_viewer_and_download_cache_servers_bound_accept_timeout(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-
-        rel, _ = release_fixture(root / "release")
-        self.addCleanup(rel.server_close)
-        self.addCleanup(rel.shutdown)
-        self.assertIsNotNone(rel.socket.gettimeout())
-        self.assertGreater(rel.socket.gettimeout(), 0)
-
-        cfg = root / "workbench.json"
-        cfg.write_text("{}", encoding="utf-8")
-        manager = RunManager(root / "jobs", cfg)
-        viewer = viewer_server.make_server(Workbench(data.Library([manager.jobs_dir]), manager), "127.0.0.1", 0)
-        self.addCleanup(viewer.server_close)
-        self.assertIsNotNone(viewer.socket.gettimeout())
-        self.assertGreater(viewer.socket.gettimeout(), 0)
-
-        cache = download_cache.DownloadCache(root / "cache", {})
-        self.addCleanup(cache.server.server_close)
-        self.assertIsNotNone(cache.server.socket.gettimeout())
-        self.assertGreater(cache.server.socket.gettimeout(), 0)
-
-    def test_stop_listening_joins_accept_thread_before_closing_fd(self):
-        from bench.harbor.bench.egress import stop_listening
-
-        listener = socket.socket()
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(4)
-        listener.settimeout(0.05)
-        stop = threading.Event()
-        exited_while_fd_open: list[bool] = []
-
-        def serve():
-            while not stop.is_set():
-                try:
-                    conn, _ = listener.accept()
-                except socket.timeout:
-                    continue
-                except OSError:
-                    break
-                conn.close()
-            exited_while_fd_open.append(listener.fileno() != -1)
-
-        thread = threading.Thread(target=serve, daemon=True)
-        thread.start()
-        stop_listening(listener, stop, thread)
-        self.assertFalse(thread.is_alive())
-        self.assertEqual(listener.fileno(), -1)
-        self.assertEqual(exited_while_fd_open, [True])
 
 
 if __name__ == "__main__":

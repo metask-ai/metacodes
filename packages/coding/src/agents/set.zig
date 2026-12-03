@@ -103,7 +103,7 @@ pub const AgentSet = struct {
 
         // 2. project chain — 沿 cwd 向上找 .git
         if (cwd.len > 0) {
-            const root = @import("../skills/skill.zig").findRepoRoot(self.allocator, cwd) catch null;
+            const root = @import("metacodes-base").util.path.findRepoRoot(self.allocator, cwd) catch null;
             if (root) |r| {
                 defer self.allocator.free(r);
                 try self.loadProjectChain(r, cwd);

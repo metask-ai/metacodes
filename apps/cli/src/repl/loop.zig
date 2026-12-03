@@ -947,7 +947,7 @@ const TurnKind = enum { prompt, skill, macro };
 /// the caller's stack at a fixed address while its watcher runs.
 fn turnBackend(host: *const TurnHost, region: *render_region_mod.RenderRegion) tui_backend_mod.TuiBackend {
     const app = host.app;
-    return .{ .region = region, .theme = &session_theme.theme, .alloc = host.allocator, .edit_hl_cache = &app.edit_hl_cache, .colorize = true, .verbose = app.config.verbose, .show_retry = true, .usage_acc = &app.usage, .queue = host.msg_queue, .history = host.history, .abort_signal = &app.abort, .state_root = app.stateRoot(), .unsent_draft = host.unsent_draft, .input_abort = &app.abort };
+    return .{ .region = region, .theme = &session_theme.theme, .alloc = host.allocator, .colorize = true, .verbose = app.config.verbose, .show_retry = true, .usage_acc = &app.usage, .queue = host.msg_queue, .history = host.history, .abort_signal = &app.abort, .state_root = app.stateRoot(), .unsent_draft = host.unsent_draft, .input_abort = &app.abort };
 }
 
 /// What the spinner says while a request waits on MCP servers.
@@ -5030,13 +5030,7 @@ fn printReport(app: *const app_mod.App, comptime write: fn (*std.Io.Writer, *con
 /// The official name of a permission mode (`acceptEdits`, …), with the
 /// historic aliases folded in.
 fn modeName(m: types_mod.PermissionMode) []const u8 {
-    return switch (@import("metacodes-internal").permission.mode.canonical(m)) {
-        .default, .prompt => "default",
-        .accept_edits => "acceptEdits",
-        .auto => "auto",
-        .dont_ask => "dontAsk",
-        .bypass_permissions, .bypass => "bypassPermissions",
-    };
+    return @import("../permission_names.zig").canonicalName(m);
 }
 
 /// `/help` as text (non-interactive sessions, and the source the dialog's
@@ -5978,7 +5972,7 @@ const StartupSuggestionGit = struct {
 
     fn fetch(self: *StartupSuggestionGit) void {
         const argv = [_]?[*:0]const u8{ "/usr/bin/env", "git", "log", "-1", "--name-only", "--pretty=format:", null };
-        const out = @import("metacodes-internal").tools.common.spawnCaptureStdoutAbortableTimed(argv[0..], std.heap.c_allocator, &self.stop, STARTUP_SUGGESTION_GIT_LIMIT_MS) catch null;
+        const out = @import("metacodes-internal").util.spawn.captureStdout(argv[0..], std.heap.c_allocator, &self.stop, STARTUP_SUGGESTION_GIT_LIMIT_MS, 0) catch null;
         self.mutex.lock();
         defer self.mutex.unlock();
         self.out = out;

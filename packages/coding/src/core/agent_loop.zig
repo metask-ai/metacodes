@@ -466,8 +466,6 @@ pub const Options = struct {
     background_request: ?*const std.atomic.Value(bool) = null,
     /// 传给 Write/Edit 做 must-read-first 校验。null → 单测/headless 简化路径（不校验）
     read_state: ?*ReadState = null,
-    /// Edit/Write 旁路高亮缓存(diff 工具卡 tree-sitter 着色用)。null → 不缓存。
-    edit_hl_cache: ?*@import("edit_hl_cache.zig").EditHlCache = null,
     /// LSP 服务(CLI 默认开,`--no-lsp` 关)。透传进 ToolContext 供 Edit/Write finalizeWrite +
     /// CodeMap/FindSymbol/Read-outline 用。
     ///
@@ -3318,7 +3316,6 @@ const TurnDriver = struct {
             .allocator = allocator,
             .abort = opts.abort,
             .read_state = opts.read_state,
-            .edit_hl_cache = opts.edit_hl_cache,
             .lsp = opts.lsp,
             .jobs = opts.jobs,
             .agent_jobs = opts.agent_jobs,
@@ -4851,7 +4848,6 @@ const TurnDriver = struct {
             .allocator = allocator,
             .abort = opts.abort,
             .read_state = opts.read_state,
-            .edit_hl_cache = opts.edit_hl_cache,
             .lsp = opts.lsp,
             .jobs = opts.jobs,
             .agent_jobs = opts.agent_jobs,

@@ -4072,7 +4072,7 @@ test "L2 public MCP checkpoint restore facade preserves Conversation under narro
 
     var abi_revision_bytes: [4]u8 = undefined;
     @memcpy(&abi_revision_bytes, checkpoint.bytes.items[20..24]);
-    try std.testing.expectEqual(@as(u32, 29), wire.ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 30), wire.ABI_REVISION);
     // A Session without a prompt profile keeps the marker-8 envelope across
     // ABI revisions; the marker is independent of the table revision.
     try std.testing.expectEqual(
@@ -4608,10 +4608,19 @@ test "L2 invalid Session configuration publishes no handle and diagnostics never
     api.bufferRelease()(&diagnostic);
 
     var invalid_preview = runtime_config;
-    invalid_preview.preview = 2;
+    invalid_preview.preview = wire.PREVIEW_ALL + 1;
     try std.testing.expectEqual(
         wire.STATUS_INVALID_ARGUMENT,
         api.runtime().create()(&invalid_preview, null, &runtime, &diagnostic),
+    );
+    try std.testing.expect(runtime == null);
+    api.bufferRelease()(&diagnostic);
+
+    var invalid_progress_updates = runtime_config;
+    invalid_progress_updates.progress_updates = 2;
+    try std.testing.expectEqual(
+        wire.STATUS_INVALID_ARGUMENT,
+        api.runtime().create()(&invalid_progress_updates, null, &runtime, &diagnostic),
     );
     try std.testing.expect(runtime == null);
     api.bufferRelease()(&diagnostic);
@@ -5371,6 +5380,12 @@ const EnvOverride = struct {
     fn set(name: [*:0]const u8, value: [*:0]const u8) !EnvOverride {
         const previous = if (std.c.getenv(name)) |raw| try std.testing.allocator.dupeZ(u8, std.mem.span(raw)) else null;
         ppaths.setEnv(name, value);
+        return .{ .name = name, .previous = previous };
+    }
+
+    fn clear(name: [*:0]const u8) !EnvOverride {
+        const previous = if (std.c.getenv(name)) |raw| try std.testing.allocator.dupeZ(u8, std.mem.span(raw)) else null;
+        ppaths.unsetEnv(name);
         return .{ .name = name, .previous = previous };
     }
 
@@ -8235,7 +8250,8 @@ test "L2 opaque ABI routes Host callbacks and enforces Run admission identifiers
         .mcp_catalog_limits = null,
         .enable_teams = 0,
         .preview = 0,
-        .reserved = [_]u64{0} ** 2,
+        .progress_updates = 0,
+        .settings = null,
     };
     var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
     defer api.bufferRelease()(&diagnostic);
@@ -12490,6 +12506,9 @@ const RunInputProbe = struct {
     adopted_len: usize = 0,
     ui_calls: u32 = 0,
     host_calls: u32 = 0,
+    progress_updates: u64 = 0,
+    host_delay_ms: u32 = 0,
+    cancel_permission: bool = false,
 
     fn mismatch(self: *RunInputProbe, comptime fmt: []const u8, args: anytype) void {
         std.debug.print("run input probe: " ++ fmt ++ "\n", args);
@@ -12556,6 +12575,10 @@ const RunInputProbe = struct {
             .permission => |value| value,
             else => return wire.UI_FATAL,
         };
+        if (self.cancel_permission) {
+            self.ui_calls += 1;
+            return wire.UI_CANCELLED;
+        }
         // Input submitted while the approval waits is queued; it never stands
         // in for the answer, which this callback still gives.
         if (!self.ui_submitted) {
@@ -12589,6 +12612,7 @@ const RunInputProbe = struct {
         const self: *RunInputProbe = @ptrCast(@alignCast(raw orelse return wire.HOST_FATAL));
         const result = "host-ok";
         (out_result orelse return wire.HOST_FATAL).* = .{ .ptr = @constCast(result.ptr), .len = result.len };
+        if (self.host_delay_ms != 0) sync.sleepMs(self.host_delay_ms);
         self.host_calls += 1;
         return wire.HOST_OK;
     }
@@ -12631,6 +12655,7 @@ const RunInputFixture = struct {
         runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
         runtime_config.host_tools = &self.host_tools;
         runtime_config.host_tool_count = self.host_tools.len;
+        runtime_config.progress_updates = probe.progress_updates;
         try std.testing.expectEqual(wire.STATUS_OK, self.api.runtime().create()(&runtime_config, null, &self.runtime, &self.diagnostic));
 
         self.allowed = .{sdk.bytesView("HostEcho")};
@@ -12693,6 +12718,106 @@ fn runInputApi() !sdk.Api {
 fn requestBody(server: *harness.MockServer, index: usize) ![]const u8 {
     const captured = server.requestAt(index) orelse return error.MissingProviderRequest;
     return captured.body();
+}
+
+fn silentHostSse(comptime id: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_" ++ id ++ "\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_" ++ id ++ "\",\"name\":\"HostEcho\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"text\\\":\\\"hello\\\"}\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+}
+
+fn fourthRequestAfterSilentRounds(progress_updates: u64) !bool {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startCassette(&.{ silentHostSse("silent_1"), silentHostSse("silent_2"), silentHostSse("silent_3"), FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var probe = RunInputProbe{
+        .api = try runInputApi(),
+        .progress_updates = progress_updates,
+        .host_delay_ms = 3_500,
+    };
+    var fixture: RunInputFixture = undefined;
+    try fixture.init(root, url, &probe, null);
+    defer fixture.deinit();
+
+    var result: wire.RunResultV1 = undefined;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.run(1, "Echo hello through the Host three times", &result));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 3), probe.host_calls);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    for (0..3) |index| {
+        try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, index), "[progress update]") == null);
+    }
+    return std.mem.indexOf(u8, try requestBody(server, 3), "[progress update]") != null;
+}
+
+test "L2 issue #1046: RuntimeConfigV1.progress_updates sends the progress reminder after silent tool rounds" {
+    try std.testing.expect(try fourthRequestAfterSilentRounds(1));
+    try std.testing.expect(!try fourthRequestAfterSilentRounds(0));
+}
+
+const CancelledPermissionObserver = struct {
+    var denied: bool = false;
+    var user_cancelled: bool = false;
+    var provenance_count: u32 = 0;
+
+    fn observe(_: *RunInputProbe, _: u64, event: sdk.CoreEvent) void {
+        switch (event) {
+            .permission_provenance => |value| {
+                denied = value.decision == .deny;
+                user_cancelled = value.callback_outcome == .user_cancelled;
+                provenance_count += 1;
+            },
+            else => {},
+        }
+    }
+};
+
+test "L2 issue #1024: a permission request the Host cancels denies the call and leaves the Session usable" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startCassette(&.{ HOST_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    CancelledPermissionObserver.provenance_count = 0;
+    var probe = RunInputProbe{
+        .api = try runInputApi(),
+        .cancel_permission = true,
+        .event_hook = CancelledPermissionObserver.observe,
+    };
+    var fixture: RunInputFixture = undefined;
+    try fixture.init(root, url, &probe, null);
+    defer fixture.deinit();
+
+    var result: wire.RunResultV1 = undefined;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.run(1, "Call HostEcho with hello", &result));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 1), probe.ui_calls);
+    try std.testing.expectEqual(@as(u32, 0), probe.host_calls);
+    try std.testing.expectEqual(@as(u32, 1), CancelledPermissionObserver.provenance_count);
+    try std.testing.expect(CancelledPermissionObserver.denied);
+    try std.testing.expect(CancelledPermissionObserver.user_cancelled);
+
+    const second = try requestBody(server, 1);
+    try std.testing.expect(std.mem.indexOf(u8, second, "'HostEcho' did not run: an interrupt or a close cancelled its permission request") != null);
+
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.run(2, "Continue", &result));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
 }
 
 test "L2 Revision 20 input submitted during the stream and during a Permission wait joins the next request in order (#270)" {
@@ -16999,4 +17124,818 @@ test "L2 a Host receives a shell command's file writes on the public file_change
     try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
     try std.testing.expectEqual(@as(u32, 1), probe.events);
     try std.testing.expectEqual(@as(u32, 1), probe.matched);
+}
+
+const SettingsFixture = struct {
+    tmp: std.testing.TmpDir,
+    root_buf: [std.fs.max_path_bytes]u8 = undefined,
+    root: []const u8 = "",
+    log_state: core.util_log.TestState,
+
+    fn init(self: *SettingsFixture) !void {
+        self.* = .{ .tmp = std.testing.tmpDir(.{}), .log_state = core.util_log.snapshotForTest() };
+        self.root = try rootPath(&self.tmp, &self.root_buf);
+        abi.runtime_settings.resetForTest();
+    }
+
+    fn deinit(self: *SettingsFixture) void {
+        abi.runtime_settings.resetForTest();
+        core.util_log.restoreForTest(self.log_state);
+        core.util_state_root.resetForTest();
+        core.util_toolchain.resetLayoutForTest();
+        core.util_pricing.installConfigured(&.{});
+        core.context_caps.configureStateRoot("");
+        core.context_caps.resetForTest();
+        self.tmp.cleanup();
+    }
+
+    fn path(self: *SettingsFixture, name: []const u8) ![]const u8 {
+        return std.fs.path.join(std.testing.allocator, &.{ self.root, name });
+    }
+};
+
+fn runtimeSettings() wire.RuntimeSettingsV1 {
+    var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+    settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+    return settings;
+}
+
+fn createWithSettings(settings: ?*const wire.RuntimeSettingsV1, preview: u64, builtins: []const wire.BytesViewV1) !u32 {
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var config = std.mem.zeroes(wire.RuntimeConfigV1);
+    config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    config.builtin_tools = if (builtins.len == 0) null else builtins.ptr;
+    config.builtin_tool_count = builtins.len;
+    config.preview = preview;
+    config.settings = settings;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var runtime: ?*wire.RuntimeHandle = null;
+    const status = api.runtime().create()(&config, null, &runtime, &diagnostic);
+    if (status == wire.STATUS_OK) {
+        try std.testing.expect(runtime != null);
+        api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, api.runtime().destroy()(runtime.?, &diagnostic));
+    } else {
+        try std.testing.expect(runtime == null);
+    }
+    return status;
+}
+
+fn fileContains(path: []const u8, needle: []const u8) !bool {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer std.testing.allocator.free(bytes);
+    return std.mem.indexOf(u8, bytes, needle) != null;
+}
+
+const settings_log_line = "runtime settings applied";
+
+test "L2 RuntimeSettingsV1 routes the library log to the Host's file, level, module filter and stderr policy" {
+    var fixture: SettingsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const info_log = try fixture.path("info.log");
+    defer std.testing.allocator.free(info_log);
+    var settings = runtimeSettings();
+    settings.log_level_code = wire.LOG_LEVEL_INFO;
+    settings.log_file = sdk.bytesView(info_log);
+    settings.log_stderr_code = wire.LOG_STDERR_SUPPRESSED;
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expect(try fileContains(info_log, settings_log_line));
+    try std.testing.expect(!core.util_log.stderrEnabled());
+
+    abi.runtime_settings.resetForTest();
+    const warn_log = try fixture.path("warn.log");
+    defer std.testing.allocator.free(warn_log);
+    settings = runtimeSettings();
+    settings.log_level_code = wire.LOG_LEVEL_WARN;
+    settings.log_file = sdk.bytesView(warn_log);
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expect(!try fileContains(warn_log, settings_log_line));
+    try std.testing.expect(core.util_log.stderrEnabled());
+
+    abi.runtime_settings.resetForTest();
+    const module_log = try fixture.path("module.log");
+    defer std.testing.allocator.free(module_log);
+    settings = runtimeSettings();
+    settings.log_level_code = wire.LOG_LEVEL_ERROR;
+    settings.log_modules = sdk.bytesView("agentcore:info");
+    settings.log_file = sdk.bytesView(module_log);
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expect(try fileContains(module_log, settings_log_line));
+}
+
+test "L2 RuntimeSettingsV1.state_dir is the state root the library resolves and persists context caps under" {
+    var fixture: SettingsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    core.util_state_root.resetForTest();
+
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.root);
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    const resolved = try core.util_state_root.resolve();
+    try std.testing.expectEqualStrings(fixture.root, resolved.path);
+    try std.testing.expectEqual(core.util_state_root.Source.flag, resolved.source);
+    var caps_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(fixture.root, core.context_caps.configuredStateRoot(&caps_buf));
+
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    const other = try fixture.path("other");
+    defer std.testing.allocator.free(other);
+    var different = runtimeSettings();
+    different.state_dir = sdk.bytesView(other);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(&different, 0, &.{}));
+    try std.testing.expectEqualStrings(fixture.root, (try core.util_state_root.resolve()).path);
+}
+
+test "L2 RuntimeSettingsV1.state_dir accepts the state root the process already resolved from METACODES_HOME" {
+    var fixture: SettingsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    const root_z = try std.testing.allocator.dupeZ(u8, fixture.root);
+    defer std.testing.allocator.free(root_z);
+    ppaths.setEnv(core.util_state_root.env_variable, root_z);
+    defer ppaths.unsetEnv(core.util_state_root.env_variable);
+    try std.testing.expectEqual(core.util_state_root.Source.env, (try core.util_state_root.resolve()).source);
+
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.root);
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expectEqualStrings(fixture.root, (try core.util_state_root.resolve()).path);
+}
+
+test "L2 RuntimeSettingsV1.model_prices are the rates the library charges" {
+    var fixture: SettingsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var price = std.mem.zeroes(wire.ModelPriceV1);
+    price.struct_size = @sizeOf(wire.ModelPriceV1);
+    price.model = sdk.bytesView("acme-large");
+    price.input_per_mtok = 2.5;
+    price.output_per_mtok = 10;
+    price.cache_read_per_mtok = 0.25;
+    price.cache_write_per_mtok = 3;
+    var settings = runtimeSettings();
+    settings.model_prices = @ptrCast(&price);
+    settings.model_price_count = 1;
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    price.input_per_mtok = 99;
+    const rates = core.util_pricing.effectiveRates("vendor/acme-large");
+    try std.testing.expectEqual(@as(f64, 2.5), rates.input_per_mtok);
+    try std.testing.expectEqual(@as(f64, 10), rates.output_per_mtok);
+    try std.testing.expectEqual(@as(f64, 0.25), rates.cache_read_per_mtok);
+    try std.testing.expectEqual(@as(f64, 3), rates.cache_write_per_mtok);
+    try std.testing.expectEqualStrings(core.util_pricing.CONFIGURED_PROVENANCE, core.util_pricing.effectiveProvenance("acme-large"));
+}
+
+test "L2 RuntimeSettingsV1.install_layout_code sets the library's install layout" {
+    var fixture: SettingsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    core.util_toolchain.resetLayoutForTest();
+
+    var settings = runtimeSettings();
+    settings.install_layout_code = wire.INSTALL_LAYOUT_RELEASE;
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expectEqual(core.util_toolchain.Layout.release, core.util_toolchain.currentLayout());
+}
+
+test "L2 RuntimeSettingsV1.signal_policy_code keeps SIGPIPE ignored across the library's own I/O" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: SettingsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const signal = @import("platform").signal;
+    signal.forgetBrokenPipeForTest();
+    defer signal.forgetBrokenPipeForTest();
+    const default_action: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var saved: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.PIPE, &default_action, &saved);
+    defer std.posix.sigaction(std.posix.SIG.PIPE, &saved, null);
+
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&runtimeSettings(), 0, &.{}));
+    try std.testing.expect(!signal.keepsBrokenPipeIgnored());
+
+    abi.runtime_settings.resetForTest();
+    var settings = runtimeSettings();
+    settings.signal_policy_code = wire.SIGNAL_POLICY_SIGPIPE_IGNORED;
+    signal.markIoRestoresBrokenPipeForTest();
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expect(!signal.keepsBrokenPipeIgnored());
+    signal.forgetBrokenPipeForTest();
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&settings, 0, &.{}));
+    try std.testing.expect(signal.keepsBrokenPipeIgnored());
+    var io = signal.threadedIo(std.testing.allocator, .{});
+    io.deinit();
+    var current: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.PIPE, null, &current);
+    try std.testing.expect(current.handler.handler == std.posix.SIG.IGN);
+}
+
+test "L2 invalid RuntimeSettingsV1 fails create and applies nothing" {
+    var fixture: SettingsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    core.util_toolchain.resetLayoutForTest();
+    core.util_state_root.resetForTest();
+
+    const missing_dir_log = try fixture.path("missing/dir/x.log");
+    defer std.testing.allocator.free(missing_dir_log);
+    var negative = std.mem.zeroes(wire.ModelPriceV1);
+    negative.struct_size = @sizeOf(wire.ModelPriceV1);
+    negative.model = sdk.bytesView("acme");
+    negative.input_per_mtok = -1;
+    var nan = negative;
+    nan.input_per_mtok = std.math.nan(f64);
+    var unnamed = negative;
+    unnamed.input_per_mtok = 1;
+    unnamed.model = sdk.bytesView("");
+
+    const Case = struct { settings: wire.RuntimeSettingsV1 };
+    var cases: [12]Case = undefined;
+    for (&cases) |*case| {
+        case.settings = runtimeSettings();
+        case.settings.install_layout_code = wire.INSTALL_LAYOUT_RELEASE;
+        case.settings.state_dir = sdk.bytesView(fixture.root);
+    }
+    cases[0].settings.struct_size -= 8;
+    cases[1].settings.log_level_code = 5;
+    cases[2].settings.log_modules = sdk.bytesView("agentcore:info");
+    cases[3].settings.log_level_code = wire.LOG_LEVEL_INFO;
+    cases[3].settings.log_modules = sdk.bytesView("agentcore=info");
+    cases[4].settings.log_file = sdk.bytesView("relative.log");
+    cases[5].settings.state_dir = sdk.bytesView("relative/state");
+    cases[6].settings.log_file = sdk.bytesView(missing_dir_log);
+    cases[7].settings.model_prices = @ptrCast(&negative);
+    cases[7].settings.model_price_count = 1;
+    cases[8].settings.model_prices = @ptrCast(&nan);
+    cases[8].settings.model_price_count = 1;
+    cases[9].settings.model_prices = @ptrCast(&unnamed);
+    cases[9].settings.model_price_count = 1;
+    cases[10].settings.log_stderr_code = 2;
+    cases[11].settings.reserved[0] = 1;
+    for (&cases) |*case| {
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(&case.settings, 0, &.{}));
+        try std.testing.expectEqual(core.util_toolchain.Layout.development, core.util_toolchain.currentLayout());
+    }
+    var accepted = runtimeSettings();
+    accepted.state_dir = sdk.bytesView(fixture.root);
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(&accepted, 0, &.{}));
+    try std.testing.expectEqualStrings(fixture.root, (try core.util_state_root.resolve()).path);
+}
+
+test "L2 RuntimeConfigV1.preview selects preview features one bit at a time" {
+    const execute_code = [_]wire.BytesViewV1{sdk.bytesView("ExecuteCode")};
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(null, wire.PREVIEW_EXECUTE_CODE, &execute_code));
+    try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(null, wire.PREVIEW_ALL, &execute_code));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, wire.PREVIEW_TEAMWORK, &execute_code));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, 0, &execute_code));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, wire.PREVIEW_MONITOR_EVENTS << 1, &.{}));
+}
+
+test "Zig SDK permission mode names agree with the kernel's parser" {
+    const mode = core.permission_mode;
+    const names = [_][]const u8{
+        "default",            "acceptEdits", "auto",               "dontAsk",      "bypassPermissions",
+        "accept_edits",       "dont_ask",    "bypass_permissions", "accept-edits", "dont-ask",
+        "bypass-permissions", "prompt",      "bypass",             "plan",         "",
+        "Default",
+    };
+    for (names) |name| {
+        const kernel = mode.parseName(name);
+        const sdk_mode = wire.PermissionMode.parseName(name);
+        try std.testing.expectEqual(kernel == null, sdk_mode == null);
+        const parsed = kernel orelse continue;
+        const expected: wire.PermissionMode = switch (mode.canonical(parsed)) {
+            .default => .default,
+            .accept_edits => .accept_edits,
+            .auto => .auto,
+            .dont_ask => .dont_ask,
+            .bypass_permissions => .full_access,
+            else => return error.UnexpectedMode,
+        };
+        try std.testing.expectEqual(expected, sdk_mode.?);
+        try std.testing.expectEqual(expected, wire.PermissionMode.parseName(expected.canonicalName()).?);
+    }
+}
+
+const KernelSpawner = struct {
+    stop: *std.atomic.Value(bool),
+    spawned: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    failure: ?anyerror = null,
+
+    fn run(self: *KernelSpawner) void {
+        const argv: []const ?[*:0]const u8 = &.{ "/bin/sh", "-c", "sleep 0.3", null };
+        while (!self.stop.load(.acquire)) {
+            const captured = @import("platform").process.capture(argv, std.heap.page_allocator, .{ .timeout_ms = 10_000 }) catch |err| {
+                self.failure = err;
+                return;
+            };
+            std.heap.page_allocator.free(captured.stdout);
+            std.heap.page_allocator.free(captured.stderr);
+            _ = self.spawned.fetchAdd(1, .monotonic);
+        }
+    }
+};
+
+fn hostPipeReachesEof(api: sdk.Api) !bool {
+    api.runtime().lockProcessSpawn()();
+    var fds: [2]std.c.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) {
+        api.runtime().unlockProcessSpawn()();
+        return error.PipeFailed;
+    }
+    sync.sleepMs(2);
+    for (fds) |fd| _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    api.runtime().unlockProcessSpawn()();
+    defer _ = std.c.close(fds[0]);
+    _ = std.c.close(fds[1]);
+    var pfd = [_]std.c.pollfd{.{ .fd = fds[0], .events = std.c.POLL.IN, .revents = 0 }};
+    if (std.c.poll(&pfd, 1, 100) != 1) return false;
+    var byte: [1]u8 = undefined;
+    return std.c.read(fds[0], &byte, 1) == 0;
+}
+
+test "L2 Host and kernel create child processes at the same time without leaking pipes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var stop = std.atomic.Value(bool).init(false);
+    var spawners: [4]KernelSpawner = undefined;
+    var threads: [4]std.Thread = undefined;
+    for (&spawners, &threads) |*spawner, *thread| {
+        spawner.* = .{ .stop = &stop };
+        thread.* = try std.Thread.spawn(.{}, KernelSpawner.run, .{spawner});
+    }
+    var leaked: usize = 0;
+    var windows: usize = 0;
+    while (windows < 200) : (windows += 1) {
+        if (!try hostPipeReachesEof(api)) leaked += 1;
+    }
+    stop.store(true, .release);
+    var spawned: u32 = 0;
+    for (&spawners, &threads) |*spawner, thread| {
+        thread.join();
+        if (spawner.failure) |err| return err;
+        spawned += spawner.spawned.load(.monotonic);
+    }
+    try std.testing.expect(spawned > 0);
+    try std.testing.expectEqual(@as(usize, 0), leaked);
+}
+
+const AUTH_DEVICE_GRANT = "{\"device_code\":\"dev-334\",\"user_code\":\"CODE-334\",\"verification_uri\":\"http://127.0.0.1:9/device\",\"expires_in\":60,\"interval\":1}";
+const AUTH_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"reasoning\":{\"efforts\":[\"low\",\"high\"]}}},{\"id\":\"img-1\",\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":false}}}}]}";
+const AUTH_USERINFO = "{\"name\":\"Ada\"}";
+const AUTH_ACCESS = "at-auth-abi-one";
+const AUTH_NEXT_ACCESS = "at-auth-abi-two";
+const AUTH_KEY = "sk-auth-abi-pasted-key";
+
+const AuthFixture = struct {
+    settings: SettingsFixture,
+    api: sdk.Api,
+    runtime: *wire.RuntimeHandle,
+    env: [10]EnvOverride,
+    arena_state: std.heap.ArenaAllocator,
+
+    fn init(self: *AuthFixture) !void {
+        try self.settings.init();
+        core.util_state_root.resetForTest();
+        self.arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        const names = [_][*:0]const u8{
+            "METACODES_AUTH_FILE",          "METACODES_OAUTH_DIR",     "METASK_API_KEY",
+            "METASK_GATEWAY_URL",           "METACODES_KEY_CHECK_URL", "METACODE_OAUTH_TOKEN_URL",
+            "METACODE_OAUTH_AUTHORIZE_URL", "SSH_CONNECTION",          "SSH_TTY",
+        };
+        for (names, 0..) |name, index| self.env[index] = try EnvOverride.clear(name);
+        self.env[9] = try EnvOverride.set("METASK_SITE_URL", "http://127.0.0.1:9");
+        const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+        self.api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+        var settings = runtimeSettings();
+        settings.state_dir = sdk.bytesView(self.settings.root);
+        var config = std.mem.zeroes(wire.RuntimeConfigV1);
+        config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        config.settings = &settings;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        var runtime: ?*wire.RuntimeHandle = null;
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.runtime().create()(&config, null, &runtime, &diagnostic));
+        self.runtime = runtime.?;
+    }
+
+    fn deinit(self: *AuthFixture) void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        _ = self.api.runtime().destroy()(self.runtime, &diagnostic);
+        self.api.bufferRelease()(&diagnostic);
+        var index = self.env.len;
+        while (index > 0) {
+            index -= 1;
+            self.env[index].restore();
+        }
+        self.arena_state.deinit();
+        self.settings.deinit();
+    }
+
+    fn arena(self: *AuthFixture) std.mem.Allocator {
+        return self.arena_state.allocator();
+    }
+
+    fn guard(self: *AuthFixture, name: [*:0]const u8, value: []const u8) !EnvOverride {
+        return EnvOverride.set(name, (try self.arena().dupeZ(u8, value)).ptr);
+    }
+
+    fn take(self: *AuthFixture, owned: *wire.OwnedBytesV1) ![]const u8 {
+        defer self.api.bufferRelease()(owned);
+        const bytes = if (owned.ptr) |ptr| ptr[0..@intCast(owned.len)] else "";
+        return self.arena().dupe(u8, bytes);
+    }
+
+    fn object(self: *AuthFixture, text: []const u8) !std.json.ObjectMap {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, self.arena(), text, .{});
+        if (value != .object) return error.NotAnObject;
+        return value.object;
+    }
+
+    fn status(self: *AuthFixture) ![]const u8 {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.auth().status()(self.runtime, &out, &diagnostic));
+        return self.take(&out);
+    }
+
+    fn begin(self: *AuthFixture, request: []const u8) !*wire.LoginHandle {
+        var login: ?*wire.LoginHandle = null;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const code = self.api.auth().beginLogin()(self.runtime, sdk.bytesView(request), &login, &diagnostic);
+        const message = try self.take(&diagnostic);
+        if (code != wire.STATUS_OK) {
+            std.debug.print("begin_login refused ({d}): {s}\n", .{ code, message });
+            return error.BeginRefused;
+        }
+        return login.?;
+    }
+
+    fn refusedBegin(self: *AuthFixture, request: []const u8) !u32 {
+        var login: ?*wire.LoginHandle = null;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        const code = self.api.auth().beginLogin()(self.runtime, sdk.bytesView(request), &login, &diagnostic);
+        try std.testing.expect(login == null);
+        try std.testing.expect(diagnostic.ptr != null);
+        return code;
+    }
+
+    fn poll(self: *AuthFixture, login: *wire.LoginHandle) ![]const u8 {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.auth().pollLogin()(login, &out, &diagnostic));
+        return self.take(&out);
+    }
+
+    fn settle(self: *AuthFixture, login: *wire.LoginHandle) !std.json.ObjectMap {
+        var spins: usize = 0;
+        while (spins < 3_000) : (spins += 1) {
+            const state = try self.object(try self.poll(login));
+            if (!std.mem.eql(u8, state.get("state").?.string, "running")) return state;
+            core.util_time.sleepMs(10);
+        }
+        return error.LoginNeverSettled;
+    }
+
+    fn waitTranscript(self: *AuthFixture, login: *wire.LoginHandle, needle: []const u8) ![]const u8 {
+        var spins: usize = 0;
+        while (spins < 1_000) : (spins += 1) {
+            const state = try self.object(try self.poll(login));
+            const transcript = state.get("transcript").?.string;
+            if (std.mem.indexOf(u8, transcript, needle) != null) return transcript;
+            core.util_time.sleepMs(10);
+        }
+        return error.TranscriptNeverShowed;
+    }
+
+    fn submit(self: *AuthFixture, login: *wire.LoginHandle, input: []const u8) !u32 {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        return self.api.auth().submitLoginInput()(login, sdk.bytesView(input), &diagnostic);
+    }
+
+    fn complete(self: *AuthFixture, login: *wire.LoginHandle, request: []const u8) !struct { code: u32, json: []const u8 } {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        const code = self.api.auth().completeLogin()(login, sdk.bytesView(request), &out, &diagnostic);
+        return .{ .code = code, .json = try self.take(&out) };
+    }
+
+    fn cancel(self: *AuthFixture, login: *wire.LoginHandle) !void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.auth().cancelLogin()(login, &diagnostic));
+    }
+
+    fn release(self: *AuthFixture, login: *wire.LoginHandle) void {
+        self.api.auth().releaseLogin()(login);
+    }
+
+    fn logout(self: *AuthFixture, request: []const u8) ![]const u8 {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.auth().logout()(self.runtime, sdk.bytesView(request), &out, &diagnostic));
+        return self.take(&out);
+    }
+
+    fn importToken(self: *AuthFixture, request: []const u8, token: []const u8) !struct { code: u32, json: []const u8, diagnostic: []const u8 } {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const code = self.api.auth().importTokenResponse()(self.runtime, sdk.bytesView(request), sdk.bytesView(token), &out, &diagnostic);
+        return .{ .code = code, .json = try self.take(&out), .diagnostic = try self.take(&diagnostic) };
+    }
+
+    fn tokenJson(self: *AuthFixture, origin: []const u8, access: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(self.arena(),
+            \\{{"access_token":"{s}","refresh_token":"mrt-{s}","token_type":"bearer","expires_in":3600,"gateway_url":"{s}","models_url":"{s}/v1/models","scope":"read model:invoke"}}
+        , .{ access, access, origin, origin });
+    }
+};
+
+fn authOrigin(a: std.mem.Allocator, server: *harness.MockServer) ![]const u8 {
+    const url = try server.urlOwned(a);
+    return url[0 .. url.len - "/v1/messages".len];
+}
+
+fn authRequestLine(server: *harness.MockServer, index: usize) []const u8 {
+    const captured = server.requestAt(index) orelse return "";
+    return captured.raw[0 .. std.mem.indexOf(u8, captured.raw, "\r\n") orelse captured.raw.len];
+}
+
+fn expectNoSecret(text: []const u8, secrets: []const []const u8) !void {
+    for (secrets) |secret| {
+        if (std.mem.indexOf(u8, text, secret) != null) {
+            std.debug.print("secret {s} leaked into: {s}\n", .{ secret, text });
+            return error.SecretLeaked;
+        }
+    }
+}
+
+fn metaskStatus(fixture: *AuthFixture) !std.json.ObjectMap {
+    const all = try fixture.object(try fixture.status());
+    return all.get("metask").?.object;
+}
+
+test "L2 auth: a Metask device-code sign-in lists the models, completes with the chosen model, and status, logout and every output keep the tokens out" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var replies = [_][]const u8{ AUTH_DEVICE_GRANT, "", AUTH_MODELS, AUTH_USERINFO, "", "" };
+    var site = try harness.MockServer.startCassette(&replies, 0);
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    replies[1] = try fixture.tokenJson(origin, AUTH_ACCESS);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+    const secrets = [_][]const u8{ AUTH_ACCESS, "mrt-" ++ AUTH_ACCESS, AUTH_NEXT_ACCESS, "dev-334" };
+
+    const before = try metaskStatus(&fixture);
+    try std.testing.expect(before.get("session").? == .null);
+    try std.testing.expectEqualStrings("absent", before.get("auth_file").?.object.get("state").?.string);
+
+    const login = try fixture.begin("{\"provider\":\"metask\",\"method\":\"device_code\",\"open_browser\":false}");
+    defer fixture.release(login);
+    const state = try fixture.settle(login);
+    try std.testing.expectEqualStrings("awaiting_completion", state.get("state").?.string);
+    try std.testing.expectEqualStrings("Ada", state.get("account").?.string);
+    try std.testing.expectEqualStrings(origin, state.get("gateway").?.string);
+    try std.testing.expectEqualStrings(AUTH_MODELS, state.get("models_json").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, state.get("transcript").?.string, "CODE-334") != null);
+    try expectNoSecret(try fixture.poll(login), &secrets);
+    try std.testing.expectEqual(@as(u32, wire.STATUS_INVALID_STATE), try fixture.submit(login, "http://localhost/x?code=c&state=s"));
+
+    const refused = try fixture.complete(login, "{\"model\":\"glm-5\",\"effort\":\"loudest\"}");
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, refused.code);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, "{\"model\":\"glm-6\"}")).code);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, "{\"model\":\"img-1\"}")).code);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, "{\"model\":\"glm-5\",\"effort\":\"medium\"}")).code);
+    try std.testing.expectEqualStrings("awaiting_completion", (try fixture.object(try fixture.poll(login))).get("state").?.string);
+    const done = try fixture.complete(login, "{\"model\":\"glm-5\",\"effort\":\"high\"}");
+    try std.testing.expectEqual(wire.STATUS_OK, done.code);
+    const result = try fixture.object(done.json);
+    try std.testing.expectEqualStrings("nothing_replaced", result.get("replaced").?.string);
+    try std.testing.expectEqualStrings("succeeded", (try fixture.object(try fixture.poll(login))).get("state").?.string);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, (try fixture.complete(login, "{\"model\":\"glm-5\"}")).code);
+
+    const status_text = try fixture.status();
+    try expectNoSecret(status_text, &secrets);
+    const after = (try fixture.object(status_text)).get("metask").?.object;
+    try std.testing.expectEqualStrings(origin, after.get("session").?.object.get("gateway").?.string);
+    const auth_file = after.get("auth_file").?.object;
+    try std.testing.expectEqualStrings("glm-5", auth_file.get("model").?.string);
+    try std.testing.expectEqualStrings("high", auth_file.get("effort").?.string);
+
+    const imported = try fixture.importToken("{\"provider\":\"metask\"}", try fixture.tokenJson(origin, AUTH_NEXT_ACCESS));
+    try std.testing.expectEqual(wire.STATUS_OK, imported.code);
+    try std.testing.expectEqualStrings("revoked", (try fixture.object(imported.json)).get("replaced").?.string);
+    try std.testing.expect(std.mem.startsWith(u8, authRequestLine(site, 4), "POST /api/oauth/revoke "));
+    try std.testing.expect(std.mem.indexOf(u8, site.requestAt(4).?.body(), "mrt-" ++ AUTH_ACCESS) != null);
+
+    const out_text = try fixture.logout("{\"provider\":\"metask\"}");
+    try expectNoSecret(out_text, &secrets);
+    const out = try fixture.object(out_text);
+    try std.testing.expectEqualStrings("revoked", out.get("revocation").?.string);
+    try std.testing.expect(out.get("removed").?.object.get("session").?.bool);
+    try std.testing.expect(out.get("removed").?.object.get("auth_file").?.bool);
+    try std.testing.expect(std.mem.endsWith(u8, out.get("session_path").?.string, "metask.json"));
+    try std.testing.expect(std.mem.endsWith(u8, out.get("auth_file_path").?.string, "auth.json"));
+    try std.testing.expect(std.mem.indexOf(u8, site.requestAt(5).?.body(), "mrt-" ++ AUTH_NEXT_ACCESS) != null);
+    try std.testing.expect((try metaskStatus(&fixture)).get("session").? == .null);
+    try std.testing.expectEqual(@as(usize, 6), site.requestCount());
+}
+
+test "L2 auth: a Metask browser sign-in takes the pasted callback address, exchanges the code with PKCE, and a cancelled one stores nothing" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var replies = [_][]const u8{ "", AUTH_MODELS, AUTH_USERINFO };
+    var site = try harness.MockServer.startCassette(&replies, 0);
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    replies[0] = try fixture.tokenJson(origin, AUTH_ACCESS);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+    var token_env = try fixture.guard("METACODE_OAUTH_TOKEN_URL", try std.fmt.allocPrint(a, "{s}/api/oauth/token", .{origin}));
+    defer token_env.restore();
+
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try fixture.refusedBegin("{\"provider\":\"metask\",\"method\":\"device_code\",\"port\":0}"));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try fixture.refusedBegin("{\"provider\":\"nobody\"}"));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try fixture.refusedBegin("{\"provider\":\"metask\",\"unknown\":1}"));
+
+    const cancelled = try fixture.begin("{\"provider\":\"metask\",\"method\":\"browser\",\"open_browser\":false,\"port\":0}");
+    _ = try fixture.waitTranscript(cancelled, "redirect_uri=");
+    const waiting = try fixture.object(try fixture.poll(cancelled));
+    try std.testing.expectEqualStrings("running", waiting.get("state").?.string);
+    try std.testing.expect(waiting.get("accepts_pasted_address").?.bool);
+    try fixture.cancel(cancelled);
+    try std.testing.expectEqualStrings("cancelled", (try fixture.settle(cancelled)).get("state").?.string);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, (try fixture.complete(cancelled, "{\"model\":\"glm-5\"}")).code);
+    fixture.release(cancelled);
+    try std.testing.expectEqual(@as(usize, 0), site.requestCount());
+
+    const login = try fixture.begin("{\"method\":\"browser\",\"open_browser\":false,\"port\":0}");
+    defer fixture.release(login);
+    const transcript = try fixture.waitTranscript(login, "redirect_uri=");
+    const port_at = (std.mem.indexOf(u8, transcript, "http://localhost:") orelse return error.NoPort) + "http://localhost:".len;
+    const port_end = std.mem.indexOfScalarPos(u8, transcript, port_at, '.') orelse return error.NoPort;
+    const state_at = (std.mem.indexOf(u8, transcript, "state=") orelse return error.NoState) + "state=".len;
+    const state_end = std.mem.indexOfAnyPos(u8, transcript, state_at, "&\n ") orelse transcript.len;
+    try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(login, "not an address"));
+    var spins: usize = 0;
+    while (spins < 1_000) : (spins += 1) {
+        if ((try fixture.object(try fixture.poll(login))).get("paste_refusal").? != .null) break;
+        core.util_time.sleepMs(10);
+    }
+    try std.testing.expectEqualStrings("not_an_address", (try fixture.object(try fixture.poll(login))).get("paste_refusal").?.string);
+    const pasted = try std.fmt.allocPrint(a, "http://localhost:{s}/auth/metask/callback?code=code-334&state={s}", .{ transcript[port_at..port_end], transcript[state_at..state_end] });
+    try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(login, pasted));
+    const state = try fixture.settle(login);
+    try std.testing.expectEqualStrings("awaiting_completion", state.get("state").?.string);
+    const exchange = site.requestAt(0).?;
+    try std.testing.expect(std.mem.startsWith(u8, authRequestLine(site, 0), "POST /api/oauth/token "));
+    try std.testing.expect(std.mem.indexOf(u8, exchange.body(), "code=code-334") != null);
+    try std.testing.expect(std.mem.indexOf(u8, exchange.body(), "code_verifier=") != null);
+    try std.testing.expectEqual(wire.STATUS_OK, (try fixture.complete(login, "{\"model\":\"glm-5\"}")).code);
+    try std.testing.expectEqualStrings(origin, (try metaskStatus(&fixture)).get("session").?.object.get("gateway").?.string);
+}
+
+test "L2 auth: a pasted provider key is checked, stored and listed without its value, a refused one fails, and logout removes it" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var check = try harness.MockServer.startHttpCassette(
+        &.{ "{\"data\":[]}", "{\"error\":{\"message\":\"invalid key\"}}" },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 401 Unauthorized" },
+    );
+    defer check.stop();
+    var check_env = try fixture.guard("METACODES_KEY_CHECK_URL", try std.fmt.allocPrint(a, "{s}/models", .{try authOrigin(a, check)}));
+    defer check_env.restore();
+
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try fixture.refusedBegin("{\"provider\":\"deepseek\",\"method\":\"api_key\",\"key_page\":\"nowhere\"}"));
+    const login = try fixture.begin("{\"provider\":\"deepseek\",\"method\":\"api_key\"}");
+    const waiting = try fixture.object(try fixture.poll(login));
+    try std.testing.expectEqualStrings("awaiting_input", waiting.get("state").?.string);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try fixture.submit(login, "  "));
+    try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(login, AUTH_KEY));
+    try std.testing.expectEqualStrings("succeeded", (try fixture.settle(login)).get("state").?.string);
+    try std.testing.expectEqualStrings("Bearer " ++ AUTH_KEY, blk: {
+        const raw = check.requestAt(0).?.raw;
+        const at = std.mem.indexOf(u8, raw, "Bearer ").?;
+        break :blk raw[at .. at + "Bearer ".len + AUTH_KEY.len];
+    });
+    try expectNoSecret(try fixture.poll(login), &.{AUTH_KEY});
+    fixture.release(login);
+
+    const status_text = try fixture.status();
+    try expectNoSecret(status_text, &.{AUTH_KEY});
+    const providers = (try fixture.object(status_text)).get("providers").?.array;
+    const deepseek = for (providers.items) |item| {
+        if (std.mem.eql(u8, item.object.get("id").?.string, "deepseek")) break item.object;
+    } else return error.ProviderMissing;
+    try std.testing.expectEqualStrings("stored", deepseek.get("key").?.object.get("state").?.string);
+
+    const refused = try fixture.begin("{\"provider\":\"deepseek\",\"method\":\"api_key\"}");
+    defer fixture.release(refused);
+    try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(refused, "sk-auth-abi-wrong"));
+    const failed = try fixture.settle(refused);
+    try std.testing.expectEqualStrings("failed", failed.get("state").?.string);
+    try std.testing.expect(failed.get("failure").? == .string);
+
+    const out = try fixture.object(try fixture.logout("{\"provider\":\"deepseek\"}"));
+    try std.testing.expect(out.get("removed").?.object.get("key").?.bool);
+    try std.testing.expect(out.get("known").?.bool);
+    try std.testing.expectEqualStrings("DeepSeek", out.get("label").?.string);
+    try std.testing.expect(out.get("accepts").?.object.get("key").?.bool);
+    const quiet = try fixture.object(try fixture.logout("{\"provider\":\"nobody\"}"));
+    try std.testing.expect(!quiet.get("known").?.bool);
+    try std.testing.expect(quiet.get("config_warning").? == .null);
+    const config_path = try std.fs.path.join(a, &.{ fixture.settings.root, "config.json" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = config_path, .data = "{\"custom_providers\":{\"my-relay\":5}}" });
+    const broken = try fixture.object(try fixture.logout("{\"provider\":\"my-relay\"}"));
+    try std.testing.expect(!broken.get("known").?.bool);
+    try std.testing.expect(broken.get("config_warning").? == .string);
+    try std.testing.expect(!(try fixture.object(try fixture.logout("{\"provider\":\"deepseek\"}"))).get("removed").?.object.get("key").?.bool);
+}
+
+test "L2 auth: a refused device code fails the sign-in, a token response without a refresh token is not stored, and calls without their handles are refused" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.startHttpCassette(
+        &.{ AUTH_DEVICE_GRANT, "{\"error\":\"access_denied\"}" },
+        &.{ "HTTP/1.1 200 OK", "HTTP/1.1 400 Bad Request" },
+    );
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+
+    const login = try fixture.begin("{\"method\":\"device_code\",\"open_browser\":false}");
+    defer fixture.release(login);
+    const failed = try fixture.settle(login);
+    try std.testing.expectEqualStrings("failed", failed.get("state").?.string);
+    try std.testing.expect(failed.get("failure").? == .string);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, (try fixture.complete(login, "{\"model\":\"glm-5\"}")).code);
+
+    const no_refresh = "{\"access_token\":\"" ++ AUTH_ACCESS ++ "\",\"token_type\":\"bearer\",\"expires_in\":3600}";
+    const imported = try fixture.importToken("{\"provider\":\"metask\"}", no_refresh);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, imported.code);
+    try expectNoSecret(imported.diagnostic, &.{AUTH_ACCESS});
+    try std.testing.expect((try metaskStatus(&fixture)).get("session").? == .null);
+
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.auth().status()(null, &out, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.auth().pollLogin()(null, &out, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.auth().cancelLogin()(null, &diagnostic));
+    fixture.api.auth().releaseLogin()(null);
+}
+
+test "L2 auth: a Metask sign-in cancelled while it waits for the model choice is cancelled and stores nothing" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var replies = [_][]const u8{ AUTH_DEVICE_GRANT, "", AUTH_MODELS, AUTH_USERINFO };
+    var site = try harness.MockServer.startCassette(&replies, 0);
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    replies[1] = try fixture.tokenJson(origin, AUTH_ACCESS);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+
+    const login = try fixture.begin("{\"method\":\"device_code\",\"open_browser\":false}");
+    defer fixture.release(login);
+    try std.testing.expectEqualStrings("awaiting_completion", (try fixture.settle(login)).get("state").?.string);
+    try fixture.cancel(login);
+    try std.testing.expectEqualStrings("cancelled", (try fixture.object(try fixture.poll(login))).get("state").?.string);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, (try fixture.complete(login, "{\"model\":\"glm-5\"}")).code);
+    const metask = try metaskStatus(&fixture);
+    try std.testing.expect(metask.get("session").? == .null);
+    try std.testing.expectEqualStrings("absent", metask.get("auth_file").?.object.get("state").?.string);
+    try std.testing.expectEqual(@as(usize, 4), site.requestCount());
 }

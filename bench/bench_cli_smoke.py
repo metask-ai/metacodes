@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Exercise the shipped Bench command from outside a repository checkout."""
+"""Exercise the installed metacodes-bench command against a metacodes release
+bundle, outside any metacodes checkout."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import platform
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -16,6 +20,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 REPO = Path(__file__).resolve().parents[1]
+RELEASE_PIN = REPO / 'bench/tests/fixtures/metacodes-release.json'
 sys.path.insert(0, str(REPO))
 from bench.harbor.bench.runner import RunManager, atomic_json  # noqa: E402
 from bench.harbor.bench.share import manager_identity, peer_key  # noqa: E402
@@ -68,7 +73,47 @@ sys.exit(server.main())
 """
 
 
-def check_shared_models(binary, root, config, binary_dir):
+def host_target():
+    arch = {'arm64': 'aarch64', 'amd64': 'x86_64'}.get(platform.machine().lower(), platform.machine().lower())
+    return f"{arch}-{'macos' if sys.platform == 'darwin' else 'linux-gnu'}"
+
+
+def pinned_bundle(cache):
+    pin = json.loads(RELEASE_PIN.read_text())
+    target = host_target()
+    digest = pin['sha256'][target]
+    bundle = cache / digest
+    if (bundle / 'bin/metacodes').is_file():
+        return bundle
+    url = pin['url'].format(version=pin['version'], target=target)
+    archive = cache / (digest + '.tar.gz')
+    cache.mkdir(parents=True, exist_ok=True)
+    with urlopen(url, timeout=300) as response, archive.open('wb') as out:
+        shutil.copyfileobj(response, out)
+    actual = hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert actual == digest, f'{url}: SHA-256 {actual}, pinned {digest}'
+    staging = Path(tempfile.mkdtemp(dir=cache))
+    with tarfile.open(archive) as tar:
+        tar.extractall(staging)
+    top, = staging.iterdir()
+    top.rename(bundle)
+    shutil.rmtree(staging)
+    archive.unlink()
+    return bundle
+
+
+def install_package(root):
+    source = root / 'source'
+    shutil.copytree(REPO / 'bench', source, ignore=shutil.ignore_patterns('__pycache__', 'build', '*.egg-info'))
+    target = root / 'site'
+    subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', '--no-deps', '--target', str(target),
+                    str(source)], check=True, timeout=600)
+    command = target / 'bin/metacodes-bench'
+    assert command.is_file() and (target / 'bench/harbor/cli.py').is_file(), 'pip >= 21.3 is required'
+    return target, command
+
+
+def check_shared_models(bench, binary, root, config, binary_dir, site):
     peer = root / 'peer'
     peer.mkdir()
     mapping = root / 'ssh-forward'
@@ -79,17 +124,28 @@ def check_shared_models(binary, root, config, binary_dir):
     ssh.chmod(0o755)
     gateway = RotatingGateway(root, lifetime=3600)
     env = {'PATH': str(binary_dir) + os.pathsep + os.environ['PATH'], 'HOME': str(root),
-           'PYTHONPATH': str(REPO), 'FAKE_RELAY_REQUESTS': '1', 'FAKE_RELAY_INTERVAL': '0'}
+           'PYTHONPATH': str(site), 'FAKE_RELAY_REQUESTS': '1', 'FAKE_RELAY_INTERVAL': '0'}
     pairing = root / 'node-b.env'
     atomic_json(gateway.state / 'bench/workbench.json', {
         'executors': [{'name': 'B', 'kind': 'ssh', 'host': 'node-b'}]})
-    command = [str(binary), '--state-dir', str(gateway.state), 'bench', 'share',
+    command = [str(bench), '--state-dir', str(gateway.state), '--metacodes', str(binary), 'share',
                '--executor', 'B', '--peer-env', str(pairing)]
-    def on_peer(*args, success=True):
-        p = subprocess.run([str(binary), '--state-dir', str(peer), *args], cwd=root, env=env,
+    def on_peer(*args, success=True, program=binary):
+        p = subprocess.run([str(program), '--state-dir', str(peer), *args], cwd=root, env=env,
                            capture_output=True, text=True, timeout=40)
         assert (p.returncode == 0) == success, (args, p.returncode)
         return p.stdout + p.stderr
+
+    def bench_on_peer(*args):
+        return on_peer('--metacodes', str(binary), *args, program=bench)
+
+    session_env = {**env, 'METASK_SITE_URL': gateway.url, 'METASK_GATEWAY_URL': gateway.url,
+                   'METACODES_OAUTH_DIR': str(gateway.state / 'oauth')}
+
+    def on_manager(prompt):
+        args = [str(binary), '--state-dir', str(gateway.state), '--provider', 'metask', '--model', 'session-model',
+                '-p', prompt]
+        return subprocess.run(args, cwd=root, env=session_env, capture_output=True, text=True, timeout=40)
 
     try:
         with subprocess.Popen(command, cwd=root, env={**env, 'METASK_SITE_URL': gateway.url},
@@ -118,33 +174,25 @@ def check_shared_models(binary, root, config, binary_dir):
                 cfg = {k: v for k, v in config.items() if k not in ('key_env', 'provider_config')}
                 atomic_json(peer / 'bench/workbench.json', {**cfg, 'metrics_enabled': True})
                 try:
-                    on_peer('bench', '--no-open', '--auth', 'provider', '--model', 'manager/session-model')
-                    sys.path.insert(0, str(REPO / 'tests/tty'))
-                    from tty_driver import IDLE, READY, run
-
-                    def turns():
-                        yield from [READY, 'type:first', 'key:enter', 'sleep:5', IDLE]
-                        assert len(gateway.requests) > before and gateway.requests[-1][1], 'first manager turn'
-                        old = gateway.current_access
-                        gateway.revoke(old)
-                        on_peer('bench', 'run', '--task', 'fix-git', '--wait')
-                        assert gateway.current_access != old, 'node must rotate the manager session'
-                        before_second = len(gateway.requests)
-                        yield from ['type:second', 'key:enter', 'sleep:5', IDLE]
-                        assert any(token == gateway.current_access and ok for token, ok, _ in
-                                   gateway.requests[before_second:]), 'open manager conversation must recover'
-                        yield from ['type:/exit', 'key:enter']
-
-                    run(str(binary), turns(), cwd=str(root), base_url=None, per_key_drain=.04,
-                        extra_args=['--state-dir', str(gateway.state), '--provider', 'metask', '--model', 'session-model'],
-                        env={**env, 'TERM': 'xterm-256color', 'METASK_SITE_URL': gateway.url, 'METASK_GATEWAY_URL': gateway.url,
-                             'METACODES_OAUTH_DIR': str(gateway.state / 'oauth'), 'METASK_API_KEY': None})
+                    bench_on_peer('--no-open', '--auth', 'provider', '--model', 'manager/session-model')
+                    first = on_manager('first')
+                    assert first.returncode == 0, first.stderr
+                    assert len(gateway.requests) > before and gateway.requests[-1][1], 'first manager turn'
+                    old = gateway.current_access
+                    gateway.revoke(old)
+                    bench_on_peer('run', '--task', 'fix-git', '--wait')
+                    assert gateway.current_access != old, 'node must rotate the manager session'
+                    before_second = len(gateway.requests)
+                    second = on_manager('second')
+                    assert second.returncode == 0, second.stderr
+                    assert any(token == gateway.current_access and ok for token, ok, _ in
+                               gateway.requests[before_second:]), 'the manager must use the rotated session'
                     status, = (peer / 'bench/jobs').glob('*/relay-statuses.json')
                     assert json.loads(status.read_bytes()) == [200] and len(gateway.refreshes) == 1
                     assert not gateway.rejected
                     assert not (peer / 'oauth/metask.json').exists()
                 finally:
-                    on_peer('bench', 'stop')
+                    bench_on_peer('stop')
                 target = RotatingGateway(gateway.state, lifetime=3600)
                 try:
                     gateway.next_gateway = target
@@ -173,22 +221,24 @@ def check_shared_models(binary, root, config, binary_dir):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--binary', type=Path, required=True)
+    parser.add_argument('--bundle', type=Path,
+                        help='metacodes release bundle for this host (default: the pinned release, downloaded)')
     args = parser.parse_args()
     if os.name == 'nt':
         print('bench CLI worker smoke: POSIX executable fixture only')
         return 0
+    bundle = (args.bundle or pinned_bundle(Path.home() / '.cache/metacodes-bench/bundles')).resolve()
+    native = bundle / 'bin/metacodes'
     with tempfile.TemporaryDirectory(prefix='bench-cli-') as temp:
         root = Path(temp).resolve()
-        native = root / 'metacodes'
-        shutil.copy2(args.binary.resolve(), native)
+        site, bench = install_package(root)
         cfg, binary_dir = fixture(root)
         config = json.loads(cfg.read_text())
         state = root / 'state'
         env = {**os.environ, 'PATH': str(binary_dir) + os.pathsep + os.environ.get('PATH', ''),
                'TOKENJOY_API_KEY': 'private-cli-fixture', 'HOME': str(root),
-               'METACODES_BENCH_URL': ''}
-        command = [str(native), '--state-dir', str(state), 'bench']
+               'METACODES_BENCH_URL': '', 'PYTHONPATH': str(site)}
+        command = [str(bench), '--state-dir', str(state), '--metacodes', str(native)]
         def invoke(extra, expected=0):
             p = subprocess.run(command + extra, env=env, cwd=root, capture_output=True, text=True, timeout=40)
             assert p.returncode == expected, (p.returncode, p.stdout, p.stderr)
@@ -277,7 +327,7 @@ def main():
             assert aime['status'] == 'finished' and aime['suite'] == 'aime-2025', aime
             argv = json.loads((state / 'bench/jobs' / aime['name'] / 'argv.json').read_text())
             assert argv[argv.index('-d') + 1] == 'aime@1.0' and argv[argv.index('-i') + 1] == 'aime_ii-3', argv
-            with_config = [str(native), '--state-dir', str(root / 'remote'), 'bench', 'info', '--json', '--url', started['url']]
+            with_config = [str(bench), '--state-dir', str(root / 'remote'), 'info', '--json', '--url', started['url']]
             remote = subprocess.run(with_config, env=env, cwd=root, capture_output=True, text=True, timeout=15)
             assert remote.returncode == 0, remote.stderr
             assert json.loads(remote.stdout)['can_run']
@@ -290,7 +340,7 @@ def main():
             assert moved['switched'] and moved['tables']['trials']['verified'] == 3, moved
             assert json.loads(invoke(['db', 'status', '--json']))['location'] == str(copy.resolve())
             invoke(['db', 'status', '--store-postgres', 'postgresql://u:secret@db/bench'], expected=1)
-            print('bench CLI smoke: extraction, info/list, suites, executors, service reuse, upgrade with active worker, remote client, run/wait, result link '
+            print('bench CLI smoke: installed package, info/list, suites, executors, service reuse, upgrade with active worker, remote client, run/wait, result link '
                   'and evaluation database status/migrate passed (paid=0)')
         finally:
             release.touch()
@@ -304,7 +354,7 @@ def main():
                         os.kill(record['pid'], signal.SIGTERM)
                     except ProcessLookupError:
                         pass
-        check_shared_models(native, root, config, binary_dir)
+        check_shared_models(bench, native, root, config, binary_dir, site)
     return 0
 
 

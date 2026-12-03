@@ -29,8 +29,6 @@ pub const app_state_env = @import("metacodes-runner").app.state_env; // pub: com
 const state_env_mod = app_state_env;
 pub const app_route_state = @import("metacodes-runner").app.route_state; // pub: component tests read the banner and the reminder
 const route_state_mod = app_route_state;
-pub const app_sign_out = @import("metacodes-runner").app.sign_out; // pub: component tests sign out in process
-const sign_out_mod = app_sign_out;
 const app_startup_order = @import("metacodes-runner").app.startup_order;
 const startup_order = app_startup_order;
 pub const app_presets = @import("metacodes-runner").app.presets;
@@ -42,6 +40,8 @@ pub const kgd_runtime_exports = @import("metacodes-internal").kg.kgd.runtime; //
 pub const kg_autostart = @import("metacodes-runner").app.kg_autostart; // pub: the component test drives the host start against a squatted port
 const kgd_runtime = @import("metacodes-internal").kg.kgd.runtime;
 const build_options = @import("build_info");
+pub const kernel_runtime = @import("kernel_runtime.zig");
+const kernel_auth = @import("kernel_auth.zig");
 
 pub const VERSION = @import("metacodes-internal").version.semver;
 
@@ -211,7 +211,6 @@ pub const telemetry = @import("metacodes-internal").telemetry.telemetry;
 pub const core_goal = @import("metacodes-internal").core.goal;
 pub const core_auth = auth;
 pub const core_read_state = @import("metacodes-internal").core.read_state;
-pub const core_edit_hl_cache = @import("metacodes-internal").core.edit_hl_cache;
 pub const tool_exec = @import("metacodes-internal").core.tool_exec;
 pub const output_semantics = @import("metacodes-internal").core.output_semantics;
 pub const message_repair = @import("metacodes-internal").core.message_repair;
@@ -220,9 +219,9 @@ pub const result_projection = @import("metacodes-internal").core.result_projecti
 pub const tool_result_metrics = @import("metacodes-internal").core.tool_result_metrics;
 pub const core_message = @import("metacodes-internal").core.message;
 pub const transcript = @import("metacodes-internal").core.transcript;
-pub const repl_headless = @import("repl/headless.zig");
+pub const repl_headless = @import("metacodes-runner").headless;
 pub const repl_next_step = @import("repl/next_step.zig"); // pub: the component test reads the route a /model pick moved to
-pub const repl_stream_json = @import("repl/stream_json_backend.zig");
+pub const repl_stream_json = @import("metacodes-runner").stream_json_backend;
 pub const repl_loop = @import("repl/loop.zig");
 pub const repl_cmd_output = @import("repl/cmd_output.zig");
 pub const app_module = @import("metacodes-runner").app_root;
@@ -1339,11 +1338,6 @@ pub fn main(init: std.process.Init) !void {
     platform_term.initConsoleUtf8();
     defer platform_term.restoreConsoleCp();
 
-    // The release layout resolves rg beside the executable before PATH (#79);
-    // the library learns the layout here, before anything — `doctor`
-    // included — can resolve it.
-    @import("metacodes-internal").util.toolchain.setLayout(if (build_options.release_layout) .release else .development);
-
     // `metacodes --help` (or `-h`) answers before the rest of startup. The
     // state-dir option, subcommand dispatch and the full Config change nothing
     // about that answer but map code and data the help never uses, and the
@@ -1486,7 +1480,6 @@ pub fn main(init: std.process.Init) !void {
         @import("metacodes-internal").util.fs.mkdirParents(config.state_root) catch |err| {
             std.debug.print("warning: cannot create the state root {s} ({s}); sessions, credentials and memory will not persist\n", .{ config.state_root, @errorName(err) });
         };
-        @import("metacodes-internal").core.context_caps.configureStateRoot(config.state_root);
     }
 
     // `--resume <id>` binds the App to the stored session before it is built,
@@ -1724,6 +1717,14 @@ pub fn main(init: std.process.Init) !void {
     const interactive_tui = interactiveRepl(config);
     const quiet_stderr = interactive_tui and !config.verbose and platform_term.isatty(2);
     if (quiet_stderr) log.setStderrEnabled(false);
+    const preview_setting = @import("metacodes-internal").core.file_config.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
+    kernel_runtime.start(.{
+        .state_dir = config.state_root,
+        .release_layout = build_options.release_layout,
+        .verbose = config.verbose,
+        .quiet_stderr = quiet_stderr,
+        .preview_bits = kernel_runtime.previewBits(preview_setting.features()),
+    }) catch std.process.exit(2);
     if (quiet_stderr) warnLocalConfig(allocator, &local_config, .log);
     // The REPL shows its prompt while MCP servers connect and TinyKG comes
     // up, and joins both before its first request; every other frontend
@@ -2085,7 +2086,7 @@ pub fn main(init: std.process.Init) !void {
 
     // U8:`--resume-response <json>` → 恢复挂起的 session(read suspend.json→resumeRun),不进 REPL。
     if (config.resume_response) |resp| {
-        const code = @import("repl/headless.zig").resumeSuspended(app, gpa, resp, config.json_output) catch |err| blk: {
+        const code = @import("metacodes-runner").headless.resumeSuspended(app, gpa, resp, config.json_output) catch |err| blk: {
             std.debug.print("error: headless resume setup failed: {s}\n", .{@errorName(err)});
             break :blk 1;
         };
@@ -2096,7 +2097,7 @@ pub fn main(init: std.process.Init) !void {
     // Headless 模式：`-p "..."` / stdin pipe → 跑单次 prompt 后退出，不进 REPL。
     if (config.prompt) |p| {
         var model_failure: ?api_model_error.Detail = null;
-        const code = @import("repl/headless.zig").run(app, gpa, p, config.images, config.json_output, &model_failure) catch |err| blk: {
+        const code = @import("metacodes-runner").headless.run(app, gpa, p, config.images, config.json_output, &model_failure) catch |err| blk: {
             std.debug.print("error: headless setup failed: {s}\n", .{@errorName(err)});
             break :blk 1;
         };
@@ -3070,6 +3071,15 @@ fn maybePrepareTeamwork(init: std.process.Init, arena: std.mem.Allocator, leadin
     return prepared;
 }
 
+const bench_moved =
+    \\Bench is now its own program, metacodes-bench, and no longer part of metacodes.
+    \\Install it with
+    \\  python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"
+    \\then run metacodes-bench (same actions and options as metacodes bench had).
+    \\See bench/BENCH_WORKBENCH.md.
+    \\
+;
+
 fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, leading: u8) !?u8 {
     var args = argsIter(init);
     defer args.deinit();
@@ -3083,13 +3093,18 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     // `doctor` diagnoses a broken state root instead of refusing to start,
     // `install` creates one, and `update` must be able to repair either:
     // none of them needs this process's own.
+    const repairs_state_root = std.mem.eql(u8, cmd, "doctor") or std.mem.eql(u8, cmd, "install") or std.mem.eql(u8, cmd, "update");
+    if (repairs_state_root) kernel_runtime.start(.{ .release_layout = build_options.release_layout }) catch return 2;
     if (std.mem.eql(u8, cmd, "doctor")) return runDoctor(&args, allocator, init.io);
     if (std.mem.eql(u8, cmd, "install")) return runInstall(&args, allocator, init.io);
     // `update` repairs an install whose state root may be broken, like `doctor`.
     if (std.mem.eql(u8, cmd, "update")) return runUpdate(&args, init, allocator);
+    if (std.mem.eql(u8, cmd, "bench")) {
+        std.debug.print("{s}", .{bench_moved});
+        return 2;
+    }
     const state_dir = hostStateRoot() catch return 2;
-    if (std.mem.eql(u8, cmd, "bench")) return @import("app/bench_cli.zig").run(&args, allocator, init.io, state_dir);
-    if (state_dir.len > 0) @import("metacodes-internal").core.context_caps.configureStateRoot(state_dir);
+    kernel_runtime.start(.{ .state_dir = state_dir, .release_layout = build_options.release_layout }) catch return 2;
     if (std.mem.eql(u8, cmd, "kgd")) return runKgd(&args, allocator);
     if (std.mem.eql(u8, cmd, "kg")) return runKg(&args, allocator);
     if (std.mem.eql(u8, cmd, "sealed")) return @import("app/sealed_cli.zig").run(&args, allocator, init.io, state_dir);
@@ -3125,14 +3140,12 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
                     std.debug.print("error: unknown logout argument '{s}'\n", .{more});
                     return 2;
                 }
-                // Metask's sign-ins are what a plain `logout` removes.
-                if (providerIsMetask(allocator, name)) return logoutMetask(allocator, state_dir);
-                return logoutProviderKey(allocator, state_dir, name);
+                return logoutThroughKernel(allocator, state_dir, name);
             }
             std.debug.print("error: unknown logout argument '{s}'\n", .{extra});
             return 2;
         }
-        return logoutMetask(allocator, state_dir);
+        return logoutThroughKernel(allocator, state_dir, "metask");
     }
     if (!std.mem.eql(u8, cmd, "login")) return null;
 
@@ -3919,52 +3932,98 @@ const readLine = terminal_prompt.readLine;
 /// refresh token and all — and a stored default that is Metask's, and say
 /// which were there. A key in `.env` or the shell is not a sign-in: it is
 /// named, never removed.
-fn logoutMetask(allocator: std.mem.Allocator, state_dir: []const u8) u8 {
-    if (state_dir.len == 0 and std.c.getenv(auth.AUTH_FILE_ENV) == null and std.c.getenv("METACODES_OAUTH_DIR") == null) {
+fn logoutThroughKernel(allocator: std.mem.Allocator, state_dir: []const u8, provider: []const u8) u8 {
+    if (std.ascii.eqlIgnoreCase(provider, "metask") and state_dir.len == 0 and std.c.getenv(auth.AUTH_FILE_ENV) == null and std.c.getenv("METACODES_OAUTH_DIR") == null) {
         std.debug.print("No state root (set HOME or --state-dir); no credentials cleared.\n", .{});
         return 1;
     }
-    // At the server first (#527): the refresh token is read from the file
-    // removed below.
-    const revoke = metask_oauth_mod.revokeStoredSession(state_dir, metask_oauth_mod.siteUrl(), 5000);
-    const removed = sign_out_mod.removeMetaskSignIns(allocator, state_dir) catch |err| {
+    var answer = kernel_auth.logout(allocator, provider) catch |err| {
         std.debug.print("Logout failed: {s}\n", .{@errorName(err)});
         return 1;
     };
-    // A Metask key stored with `login --provider metask --api-key` is a
-    // Metask credential too.
-    const key_removed = provider_api_key_store.remove(allocator, state_dir, provider_ids_mod.Slug.lit("metask")) catch |err| {
-        std.debug.print("Logout failed: {s}\n", .{@errorName(err)});
+    defer answer.deinit();
+    if (answer.lacksStateRoot()) {
+        std.debug.print("No state root (set HOME or --state-dir); no credentials cleared.\n", .{});
         return 1;
+    }
+    if (!answer.ok()) {
+        std.debug.print("Logout failed: {s}\n", .{answer.diagnostic});
+        return 1;
+    }
+    printHostNotices(&answer);
+    if (!answer.flag(&.{"known"})) return @import("app/providers_cli.zig").logoutLeftover(allocator, state_dir, provider);
+    if (std.mem.eql(u8, answer.string(&.{"provider"}) orelse "", "metask")) return printMetaskLogout(allocator, state_dir, &answer);
+    return printProviderLogout(&answer);
+}
+
+fn printHostNotices(answer: *const kernel_auth.Answer) void {
+    if (answer.string(&.{"config_warning"})) |why| if (!startup_warning_reported) {
+        startup_warning_reported = true;
+        std.debug.print(
+            "warning: part of <state root>/config.json did not apply ({s}); " ++
+                "run `metacodes --check-providers` for details\n",
+            .{why},
+        );
     };
-    var default_cleared = false;
-    if (buildProviderHost(allocator)) |host| {
-        defer host.destroy();
-        default_cleared = (sign_out_mod.clearMetaskDefault(allocator, state_dir, host.kernel.catalogSnapshot()) catch |err| blk: {
-            std.debug.print("warning: the stored default could not be checked ({s})\n", .{@errorName(err)});
-            break :blk null;
-        }) != null;
+    if (answer.string(&.{"shadowed_notice"})) |notice| if (!shadowed_notice_reported) {
+        shadowed_notice_reported = true;
+        std.debug.print("warning: {s}\n", .{notice});
+    };
+}
+
+fn printMetaskLogout(allocator: std.mem.Allocator, state_dir: []const u8, answer: *const kernel_auth.Answer) u8 {
+    if (answer.string(&.{"default_error"})) |why| std.debug.print("warning: the stored default could not be checked ({s})\n", .{why});
+    const key_removed = answer.flag(&.{ "removed", "key" });
+    const session_removed = answer.flag(&.{ "removed", "session" });
+    const auth_file_removed = answer.flag(&.{ "removed", "auth_file" });
+    if (session_removed) std.debug.print("Removed the Metask sign-in and its refresh token ({s}).\n", .{answer.string(&.{"session_path"}) orelse "oauth/metask.json"});
+    const revocation = answer.string(&.{"revocation"}) orelse "";
+    if (std.mem.eql(u8, revocation, "revoked")) {
+        std.debug.print("Metask revoked it too.\n", .{});
+    } else if (std.mem.eql(u8, revocation, "failed")) {
+        std.debug.print("warning: Metask could not revoke it; it stays valid there until it expires.\n", .{});
+    } else if (std.mem.eql(u8, revocation, "timed_out")) {
+        std.debug.print("warning: Metask did not answer the revocation in time; it may stay valid there until it expires.\n", .{});
     }
-    if (removed.device) std.debug.print("Removed the Metask sign-in and its refresh token ({s}).\n", .{metaskSessionPathForDisplay(allocator, state_dir)});
-    switch (revoke) {
-        .revoked => std.debug.print("Metask revoked it too.\n", .{}),
-        .nothing_stored => {},
-        .failed => std.debug.print("warning: Metask could not revoke it; it stays valid there until it expires.\n", .{}),
-        .timed_out => std.debug.print("warning: Metask did not answer the revocation in time; it may stay valid there until it expires.\n", .{}),
-    }
-    if (removed.browser) std.debug.print("Removed {s} (an older browser sign-in, a key, or the model choice).\n", .{authPathForDisplay(allocator, state_dir)});
+    if (auth_file_removed) std.debug.print("Removed {s} (an older browser sign-in, a key, or the model choice).\n", .{answer.string(&.{"auth_file_path"}) orelse "auth.json"});
     if (key_removed) std.debug.print("Removed the stored key for Metask.\n", .{});
-    if (!removed.any() and !key_removed) std.debug.print("No Metask sign-in was stored.\n", .{});
-    if (default_cleared) std.debug.print("Forgot the default model, which was a Metask one.\n", .{});
+    if (!session_removed and !auth_file_removed and !key_removed) std.debug.print("No Metask sign-in was stored.\n", .{});
+    if (answer.flag(&.{"default_cleared"})) std.debug.print("Forgot the default model, which was a Metask one.\n", .{});
     printRemainingMetaskKeys(allocator, state_dir);
     std.debug.print("Logged out. No secret was printed.\n", .{});
     return 0;
 }
 
-/// `<state root>/auth.json` as the removal names it ("auth.json" when it
-/// cannot be built).
-fn authPathForDisplay(allocator: std.mem.Allocator, state_dir: []const u8) []const u8 {
-    return auth.authFilePath(allocator, state_dir) catch "auth.json";
+fn printProviderLogout(answer: *const kernel_auth.Answer) u8 {
+    const label = answer.string(&.{"label"}) orelse answer.string(&.{"provider"}) orelse "";
+    const key_removed = answer.flag(&.{ "removed", "key" });
+    const sign_in_removed = answer.flag(&.{ "removed", "sign_in" });
+    if (sign_in_removed) {
+        std.debug.print("Signed out of {s}: removed the sign-in and its refresh token.\n", .{label});
+        const revocation = answer.string(&.{"revocation"}) orelse "";
+        if (std.mem.eql(u8, revocation, "revoked")) {
+            std.debug.print("{s} revoked it too.\n", .{label});
+        } else if (std.mem.eql(u8, revocation, "failed")) {
+            std.debug.print("{s} could not revoke it; it stays valid there until it expires.\n", .{label});
+        } else if (std.mem.eql(u8, revocation, "timed_out")) {
+            std.debug.print("{s} did not answer the revocation in time; it may stay valid there until it expires.\n", .{label});
+        }
+    }
+    if (key_removed and answer.flag(&.{"key_grant"})) {
+        std.debug.print("Removed the {s} key stored on this machine.\n", .{label});
+        if (answer.string(&.{"key_manage_url"})) |url| std.debug.print("It still works on {s} until you delete it there: {s}\n", .{ label, url });
+    } else if (key_removed) {
+        std.debug.print("Removed the stored key for {s}.\n", .{label});
+    } else if (!sign_in_removed) {
+        std.debug.print("{s} is stored for {s}.\n", .{ nothingStoredText(answer.flag(&.{ "accepts", "key" }), answer.flag(&.{ "accepts", "sign_in" })), label });
+    }
+    return 0;
+}
+
+fn nothingStoredText(key: bool, sign_in: bool) []const u8 {
+    if (sign_in and !key) return "No sign-in";
+    if (sign_in and key) return "No key or sign-in";
+    return "No key";
 }
 
 fn metaskSessionPathForDisplay(allocator: std.mem.Allocator, state_dir: []const u8) []const u8 {
@@ -3986,19 +4045,6 @@ fn printRemainingMetaskKeys(allocator: std.mem.Allocator, state_dir: []const u8)
     if (local.get(auth.METASK_API_KEY_ENV) != null) {
         std.debug.print("METASK_API_KEY is still set in {s}; remove it there to stay signed out.\n", .{local.path});
     }
-}
-
-/// `metacodes logout --provider <id>`: forget the API key stored for it, and
-/// its own OAuth sign-in, revoked at the provider first where the profile
-/// says (`api/oauth_revoke.zig`).
-fn logoutProviderKey(allocator: std.mem.Allocator, state_dir: []const u8, name: []const u8) u8 {
-    const host = buildProviderHost(allocator) orelse {
-        std.debug.print("error: the provider registry is unavailable\n", .{});
-        return 1;
-    };
-    defer host.destroy();
-    const profile = host.registry.find(name) orelse return @import("app/providers_cli.zig").logoutLeftover(allocator, state_dir, name);
-    return logoutProviderProfile(allocator, state_dir, profile, @import("metacodes-internal").api.oauth_revoke.DEFAULT_WAIT_MS);
 }
 
 /// `logoutProviderKey` for a resolved profile; `revoke_wait_ms` bounds the
@@ -5221,7 +5267,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 setParseError(config, allocator, "missing value for {s}", .{arg});
                 return;
             };
-            config.permission_mode = @import("metacodes-internal").permission.mode.parseStrict(m) orelse {
+            config.permission_mode = @import("permission_names.zig").parseStrict(m) orelse {
                 setParseError(config, allocator, "invalid permission mode '{s}'", .{m});
                 return;
             };
@@ -5867,7 +5913,7 @@ fn readFileAll(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
 }
 
 fn parsePermMode(s: []const u8) types.PermissionMode {
-    return @import("metacodes-internal").permission.mode.parse(s);
+    return @import("permission_names.zig").parse(s);
 }
 
 /// 累加一个 \x00 分隔的列表(--add-dir / --plugin-dir 可重复)。返回新分配的串,
@@ -5887,10 +5933,6 @@ fn printHelp() void {
         \\  teamwork status <id> [--json] | teamwork resume <id> --approve
         \\                        Approved SWE loop with required sandbox; teamwork --help for options
         \\  --version             Print version and build identity and exit (--json: one JSON document)
-        \\  bench [open|info|list|run|prepare|setup|db] [--url <workbench>] [--no-open]
-        \\                        Open Bench workbench; pick a benchmark suite, tasks and model, run evaluations.
-        \\                        bench run [--suite <id>] [--executor <name>] --task <name> --wait prints the result link.
-        \\                        bench setup prepares an execution machine; bench db status|import|migrate.
         \\  doctor [--json | --plain] [--strict]
         \\                        Report where ripgrep and TinyKG resolve from and whether they match this build
         \\  terminal-setup [--dry-run | --restore] [--terminal <name>] [--keybindings <file>]
@@ -6183,8 +6225,8 @@ test "the sign-in hints name the command that was run, the default sign-in first
 }
 
 test {
-    _ = &@import("repl/stream_json_backend.zig");
     _ = &@import("repl/teamwork.zig");
+    _ = &@import("repl/teamwork_board.zig");
     _ = &@import("app/install.zig");
     _ = &@import("app/invocation.zig");
     _ = &@import("app/release_source.zig");
@@ -6199,6 +6241,8 @@ test {
     _ = &@import("app/terminal_setup/setup.zig");
     _ = &@import("app/terminal_setup/cli.zig");
     _ = &@import("session_service.zig");
+    _ = &@import("kernel_runtime.zig");
+    _ = &@import("permission_names.zig");
     _ = &@import("repl/loop.zig");
     _ = &@import("repl/replay.zig");
     _ = &@import("repl/input.zig");
@@ -6213,7 +6257,6 @@ test {
     _ = &@import("repl/tui/dialog/pane.zig");
     _ = &@import("repl/multiline.zig");
     _ = &@import("repl/render.zig");
-    _ = &@import("repl/headless.zig");
     _ = &@import("repl/next_step.zig");
     _ = &@import("repl/complete.zig");
     _ = &@import("repl/paste.zig");

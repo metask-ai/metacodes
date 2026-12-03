@@ -41,13 +41,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const net = @import("platform").net;
 
 const testing = std.testing;
-const codex = cc.provider_registry.chatgpt_codex;
-const oauth_login = cc.api_oauth_login;
-const provider_login = cc.api_provider_login;
+const codex = core.provider_registry.chatgpt_codex;
+const oauth_login = core.api_oauth_login;
+const provider_login = core.api_provider_login;
 
 const ACCOUNT = "acc-workspace-1";
 const CLIENT = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -101,7 +102,7 @@ const Instructions = struct {
         var spins: usize = 0;
         while (spins < 500) : (spins += 1) {
             if (self.url_seen.load(.acquire)) return;
-            cc.util_time.sleepMs(10);
+            core.util_time.sleepMs(10);
         }
         return error.FlowNeverPublishedInstructions;
     }
@@ -120,14 +121,14 @@ const Instructions = struct {
 
 /// Aborts after ten seconds unless told it is done first.
 const Watchdog = struct {
-    signal: cc.util_abort.AbortSignal = cc.util_abort.AbortSignal.init(),
+    signal: core.util_abort.AbortSignal = core.util_abort.AbortSignal.init(),
     done: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *Watchdog) void {
         var waited_ms: u32 = 0;
         while (waited_ms < 10_000) : (waited_ms += 10) {
             if (self.done.load(.acquire)) return;
-            cc.util_time.sleepMs(10);
+            core.util_time.sleepMs(10);
         }
         self.signal.abort(.user_interrupt);
     }
@@ -514,7 +515,7 @@ test "L2 chatgpt-codex: a stored default counts its sign-in by being stored, nea
     defer token_server.stop();
     var profile = codex.PROFILE;
     profile.oauth_token_url = try std.fmt.allocPrint(fmtArena(), "http://127.0.0.1:{d}/oauth/token", .{token_server.port});
-    var registry = cc.provider_registry.ProviderRegistry.init(a);
+    var registry = core.provider_registry.ProviderRegistry.init(a);
     defer registry.deinit();
     try registry.register(profile);
 
@@ -524,13 +525,13 @@ test "L2 chatgpt-codex: a stored default counts its sign-in by being stored, nea
     const offer = for (catalog.items()) |*candidate| {
         if (std.mem.eql(u8, candidate.request_model_id, "gpt-6-luna")) break candidate;
     } else return error.OfferMissing;
-    const selection = cc.provider_selection.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .global);
+    const selection = core.provider_selection.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .global);
     var config = cc.parseArgsForTest(&.{"metacodes"}, arena);
     config.state_root = root.path;
 
     const access = try accessToken(a, ACCOUNT);
     defer a.free(access);
-    const now = cc.util_time.nowUnix();
+    const now = core.util_time.nowUnix();
     // Inside the two-minute refresh margin, then long past expiry: a start
     // refreshes either before it uses it; judging the default refreshes
     // neither, and counts both.
@@ -573,7 +574,7 @@ test "L2 chatgpt-codex: signing out revokes the refresh token at the profile's e
     defer root.deinit();
     const access = try accessToken(a, ACCOUNT);
     defer a.free(access);
-    try writeStoredSignIn(&root, a, access, cc.util_time.nowUnix() + 86_400);
+    try writeStoredSignIn(&root, a, access, core.util_time.nowUnix() + 86_400);
 
     var revoke_server = try harness.MockServer.startCassette(&.{""}, 0);
     defer revoke_server.stop();
@@ -600,11 +601,11 @@ test "L2 chatgpt-codex: signing out revokes the refresh token at the profile's e
 
 test "L2 chatgpt-codex: only this route's requests carry the Codex body fields" {
     const a = testing.allocator;
-    const messages = [_]cc.types_mod.ApiMessage{.{ .role = .user, .content = &.{.{ .text = "hi" }} }};
-    const dialect = cc.api_dialect.dialectFor(.openai, "gpt-6.1-sol");
-    var report = cc.json_mod.SerializationReport{};
+    const messages = [_]core.types_mod.ApiMessage{.{ .role = .user, .content = &.{.{ .text = "hi" }} }};
+    const dialect = core.api_dialect.dialectFor(.openai, "gpt-6.1-sol");
+    var report = core.json_mod.SerializationReport{};
     defer report.deinit(a);
-    const codex_body = try cc.api_openai.serializeOpenAIResponsesRequestProfiled(a, "gpt-6.1-sol", &messages, null, null, .{}, dialect, .chatgpt_codex, &report);
+    const codex_body = try core.api_openai.serializeOpenAIResponsesRequestProfiled(a, "gpt-6.1-sol", &messages, null, null, .{}, dialect, .chatgpt_codex, &report);
     defer a.free(codex_body);
     try expectContains(codex_body, "\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"]");
     // No system prompt, yet `instructions` is there.
@@ -612,12 +613,12 @@ test "L2 chatgpt-codex: only this route's requests carry the Codex body fields" 
     try expectAbsent(codex_body, "max_output_tokens");
 
     // The same model on an ordinary Responses route gets none of it.
-    const plain_body = try cc.api_openai.serializeOpenAIResponsesRequestProfiled(a, "gpt-6.1-sol", &messages, null, null, .{}, dialect, null, &report);
+    const plain_body = try core.api_openai.serializeOpenAIResponsesRequestProfiled(a, "gpt-6.1-sol", &messages, null, null, .{}, dialect, null, &report);
     defer a.free(plain_body);
     try expectAbsent(plain_body, "\"include\"");
     try expectAbsent(plain_body, "\"instructions\"");
     // And the built-in OpenAI profile's routes name no request profile.
-    for (cc.provider_registry.openai.PROFILE.channels) |channel| {
+    for (core.provider_registry.openai.PROFILE.channels) |channel| {
         for (channel.routes) |route| try testing.expect(route.request_profile == null);
     }
 }
@@ -702,7 +703,7 @@ const Case = struct {
     }
 
     fn storeSignIn(self: *Case, access: []const u8) !void {
-        const stored = try std.fmt.allocPrint(self.arena(), "{{\"schema_version\":1,\"access_token\":\"{s}\",\"refresh_token\":\"rt-cli\",\"token_type\":\"Bearer\",\"expires_at\":{d},\"account_id\":\"" ++ ACCOUNT ++ "\",\"client_id\":\"" ++ CLIENT ++ "\"}}", .{ access, cc.util_time.nowUnix() + 86_400 });
+        const stored = try std.fmt.allocPrint(self.arena(), "{{\"schema_version\":1,\"access_token\":\"{s}\",\"refresh_token\":\"rt-cli\",\"token_type\":\"Bearer\",\"expires_at\":{d},\"account_id\":\"" ++ ACCOUNT ++ "\",\"client_id\":\"" ++ CLIENT ++ "\"}}", .{ access, core.util_time.nowUnix() + 86_400 });
         try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/oauth/chatgpt-codex.json", .data = stored });
     }
 
@@ -719,9 +720,9 @@ const Case = struct {
         const offer = for (host.kernel.catalogSnapshot().items()) |*candidate| {
             if (candidate.provider_id.eqlText("chatgpt-codex") and std.mem.eql(u8, candidate.request_model_id, model)) break candidate;
         } else return error.OfferMissing;
-        var store = try cc.provider_config_store.Store.initHome(self.arena(), self.state);
+        var store = try core.provider_config_store.Store.initHome(self.arena(), self.state);
         defer store.deinit();
-        _ = try cc.provider_config_store.setGlobalSelection(&store, cc.provider_selection.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .global), null, null);
+        _ = try core.provider_config_store.setGlobalSelection(&store, core.provider_selection.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .global), null, null);
     }
 };
 
@@ -752,7 +753,7 @@ fn runCli(case: *Case, cli: []const u8, env: []const []const u8, args: []const [
     for ([_][]const u8{ cli, "--state-dir", case.state }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     try argv.append(a, null);
-    const out = try cc.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, cc.tools_common.MAX_SPAWN_CAPTURE_BYTES, case.work);
+    const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, case.work);
     return .{ .exit_code = out.exit_code, .stderr = out.stderr };
 }
 
@@ -774,7 +775,7 @@ fn runCliNoStateRoot(case: *Case, cli: []const u8, args: []const []const u8) !Ru
     for (base) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     try argv.append(a, null);
-    const out = try cc.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, cc.tools_common.MAX_SPAWN_CAPTURE_BYTES, case.work);
+    const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, case.work);
     return .{ .exit_code = out.exit_code, .stderr = out.stderr };
 }
 
@@ -808,7 +809,7 @@ fn expectCodexRequest(captured: harness.CapturedRequest, access: []const u8) !vo
     try expectHeader(captured, "originator", "metacodes");
     try expectHeader(captured, "accept", "text/event-stream");
     // The client names itself, as every request does (stage 1).
-    try expectHeader(captured, "user-agent", cc.api_http_connection.user_agent);
+    try expectHeader(captured, "user-agent", core.api_http_connection.user_agent);
     try expectField(captured, "store", "false");
     try expectField(captured, "stream", "true");
     try expectField(captured, "include", "[\"reasoning.encrypted_content\"]");
@@ -863,7 +864,7 @@ test "L2 chatgpt-codex: a /model pick binds the sign-in with the Codex request p
     const offer = for (host.kernel.catalogSnapshot().items()) |*candidate| {
         if (candidate.provider_id.eqlText("chatgpt-codex") and std.mem.eql(u8, candidate.request_model_id, "gpt-6-luna")) break candidate;
     } else return error.OfferMissing;
-    try testing.expectEqual(cc.provider_profile.RequestProfile.chatgpt_codex, offer.dialect.request_profile.?);
+    try testing.expectEqual(core.provider_profile.RequestProfile.chatgpt_codex, offer.dialect.request_profile.?);
     const outcome = try app.commitModelSelection(.{
         .offer_id = offer.offer_id,
         .offer_revision = offer.offer_revision,
@@ -877,16 +878,16 @@ test "L2 chatgpt-codex: a /model pick binds the sign-in with the Codex request p
     try testing.expectEqualStrings(access, app.api_key);
     try testing.expectEqualStrings("https://chatgpt.com/backend-api/codex/responses", app.config.base_url.?);
     // The client that sends the turn carries the route's request profile.
-    try testing.expectEqual(cc.provider_profile.RequestProfile.chatgpt_codex, app.openai_client.?.declared_dialect.request_profile.?);
+    try testing.expectEqual(core.provider_profile.RequestProfile.chatgpt_codex, app.openai_client.?.declared_dialect.request_profile.?);
 
     // The next plain start: the default stored in this state root resolves
     // to it, and its credential is the sign-in.
-    var store = try cc.provider_config_store.Store.initHome(a, case.state);
+    var store = try core.provider_config_store.Store.initHome(a, case.state);
     defer store.deinit();
     var document = try store.load();
     defer document.deinit();
     const stored = document.global_selection orelse return error.NoDefaultStored;
-    const outcome_next = try cc.provider_startup.resolveSelection(a, &host.registry, stored);
+    const outcome_next = try core.provider_startup.resolveSelection(a, &host.registry, stored);
     var route = switch (outcome_next) {
         .route => |value| value,
         .failure => return error.StoredDefaultDoesNotResolve,
@@ -894,7 +895,7 @@ test "L2 chatgpt-codex: a /model pick binds the sign-in with the Codex request p
     defer route.deinit();
     try testing.expectEqualStrings("chatgpt-codex", route.provider_id.slice());
     try testing.expectEqualStrings("gpt-6-luna", route.request_model_id);
-    try testing.expectEqual(cc.provider_profile.RequestProfile.chatgpt_codex, route.dialect.request_profile.?);
+    try testing.expectEqual(core.provider_profile.RequestProfile.chatgpt_codex, route.dialect.request_profile.?);
     var next = cc.parseArgsForTest(&.{"metacodes"}, a);
     next.state_root = case.state;
     const scoped = try cc.resolveProviderScopedCredential(a, next, "chatgpt-codex");
@@ -914,10 +915,10 @@ test "L2 chatgpt-codex: a /model pick binds the sign-in with the Codex request p
             .body = .json,
         };
     }
-    const forgotten = try app.forgetProviderKey(cc.provider_ids.Slug.lit("chatgpt-codex"));
+    const forgotten = try app.forgetProviderKey(core.provider_ids.Slug.lit("chatgpt-codex"));
     try testing.expect(!forgotten.removed);
     try testing.expect(forgotten.sign_in.removed);
-    try testing.expectEqual(cc.api_oauth_revoke.RevokeOutcome.revoked, forgotten.sign_in.revoke);
+    try testing.expectEqual(core.api_oauth_revoke.RevokeOutcome.revoked, forgotten.sign_in.revoke);
     try testing.expect(forgotten.unbound);
     try testing.expect(app.unbound() != null);
     try testing.expectEqual(@as(usize, 1), revoke_server.requestCount());
@@ -934,7 +935,7 @@ test "L2 chatgpt-codex: a used-up plan is asked once and says when it resets" {
     const a = case.arena();
     try case.storeSignIn(try accessToken(a, ACCOUNT));
     // Two and a half hours from now.
-    const body = try std.fmt.allocPrint(a, "{{\"error\":{{\"type\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\",\"plan_type\":\"plus\",\"resets_at\":{d}}}}}", .{cc.util_time.nowUnix() + 9_000});
+    const body = try std.fmt.allocPrint(a, "{{\"error\":{{\"type\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\",\"plan_type\":\"plus\",\"resets_at\":{d}}}}}", .{core.util_time.nowUnix() + 9_000});
     var backend = try harness.MockServer.startRepeatingStatus(body, "HTTP/1.1 429 Too Many Requests", "");
     defer backend.stop();
 

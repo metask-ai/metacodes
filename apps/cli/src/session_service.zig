@@ -221,7 +221,7 @@ pub const SessionService = struct {
     /// `/mode <name>`:按名设权限模式(U11 新增;TUI 此前只有 Shift+Tab 轮换,web 只有
     /// cycle——两侧都补齐命名设置)。接受官方驼峰/下划线/历史名及连字符形式(parseName)。
     pub fn setPermModeNamed(self: *SessionService, name: []const u8) CommandOutcome {
-        const mode = permission_mode.parseName(name) orelse {
+        const mode = @import("permission_names.zig").parseName(name) orelse {
             return .{ .kind = .err, .ok = false, .data = .{ .text = "unknown mode (try: default, accept-edits, auto, dont-ask, bypass)" } };
         };
         return self.setPermMode(mode);
@@ -648,7 +648,6 @@ pub fn buildRunOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) age
         // 出评估 trace 的宿主自补:headless 全部接;主 REPL run 只接 delivery_cadence
         // (脚本化 e2e 走 REPL)。session_api_parity_test 钉住此排除。
         .read_state = &app.read_state,
-        .edit_hl_cache = &app.edit_hl_cache,
         .lsp = app.lsp_service,
         .jobs = if (app.jobs) |*j| j else null,
         .job_notifications = if (app.jobs) |*j| j else null,

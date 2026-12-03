@@ -310,6 +310,7 @@ pub const RuntimeConfig = struct {
     /// cron prompts fire only through a Host that takes them
     /// (`AgentSession.takeDueCronPrompts`), which `SessionHost` does.
     enable_cron: bool = false,
+    progress_updates: bool = false,
 };
 
 pub const HostSyncTool = tool_catalog.HostSyncTool;
@@ -380,6 +381,7 @@ const SessionCreateHooks = struct {
 pub const AgentRuntime = struct {
     allocator: std.mem.Allocator,
     preview: @import("metacodes-ai").preview.Features,
+    progress_updates: bool,
     plugin_snapshot: *plugin_runtime.Snapshot,
     catalog: tool_catalog.Catalog,
     mutex: sync.Mutex = .{},
@@ -467,7 +469,7 @@ pub const AgentRuntime = struct {
             plugin_snapshot.host_stream_tools,
             plugin_snapshot.process_tools,
         );
-        self.* = .{ .allocator = allocator, .preview = config.preview, .plugin_snapshot = plugin_snapshot, .catalog = catalog };
+        self.* = .{ .allocator = allocator, .preview = config.preview, .progress_updates = config.progress_updates, .plugin_snapshot = plugin_snapshot, .catalog = catalog };
         return self;
     }
 
@@ -3400,6 +3402,7 @@ pub const AgentSession = struct {
 
         const run_options: agent_loop.Options = .{
             .preview = self.runtime.preview,
+            .progress_updates = self.runtime.progress_updates,
             .max_turns = max_turns,
             .retractable_stream_retries = stream_retry_budget,
             .model_error_out = &self.last_model_error,

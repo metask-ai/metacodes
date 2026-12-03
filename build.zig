@@ -84,8 +84,6 @@ fn addHlWithProjectHarnessActuation(
 ) void {
     mod.addImport("hl", hlModule(b));
     mod.addImport("code_runtime", codeModule(b));
-    mod.addImport("bench_assets", b.createModule(.{ .root_source_file = b.path("bench/assets.zig") }));
-    mod.addImport("workbuddy_assets", b.createModule(.{ .root_source_file = b.path("scripts/workbuddy_assets.zig") }));
     addPlatform(b, mod); // platform 底座与 hl 同套模块（凡编译 app 代码者都需要）
     addProjectHarnessOptions(b, mod, evaluation_shadow);
 }
@@ -172,8 +170,8 @@ fn addPackages(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) v
     }
 }
 
-fn addAgentCorePackages(b: *std.Build, mod: *std.Build.Module) void {
-    const modules = packageModules(b, false);
+fn addAgentCorePackages(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) void {
+    const modules = packageModules(b, evaluation_shadow);
     for (modules, lower_packages) |dependency, name| {
         if (std.mem.eql(u8, name, "teamwork") or
             std.mem.eql(u8, name, "lsp") or
@@ -201,9 +199,29 @@ fn addInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) *
 fn addAppInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) void {
     const internal = addInternal(b, mod, evaluation_shadow);
     addHlWithProjectHarnessActuation(b, internal, evaluation_shadow);
-    mod.addImport("bench_assets", internal.import_table.get("bench_assets").?);
-    mod.addImport("workbuddy_assets", internal.import_table.get("workbuddy_assets").?);
     mod.addImport("metacodes-runner", runnerModule(b, mod, internal));
+    const cli_agentcore = cliAgentCore(b, mod.resolved_target.?, evaluation_shadow);
+    mod.addImport("agentcore-sdk", cli_agentcore.sdk);
+    mod.addImport("agentcore-abi", cli_agentcore.abi);
+}
+
+const CliAgentCore = struct { sdk: *std.Build.Module, abi: *std.Build.Module };
+var g_cli_agentcore: [2]?CliAgentCore = .{ null, null };
+
+/// The ABI SDK and, until the CLI links a kernel release bundle, the ABI
+/// module over the same package modules as `metacodes-internal`.
+fn cliAgentCore(b: *std.Build, target: std.Build.ResolvedTarget, evaluation_shadow: bool) CliAgentCore {
+    const slot = &g_cli_agentcore[@intFromBool(evaluation_shadow)];
+    if (slot.*) |modules| return modules;
+    const types_mod = b.createModule(.{ .root_source_file = b.path("sdk/zig/types.zig") });
+    const protocol_mod = b.createModule(.{ .root_source_file = b.path("sdk/zig/protocol.zig") });
+    const sdk = b.createModule(.{ .root_source_file = b.path("sdk/zig/root.zig") });
+    sdk.addImport("metask_agentcore_types", types_mod);
+    sdk.addImport("metask_agentcore_protocol", protocol_mod);
+    const abi = b.createModule(.{ .root_source_file = b.path("packages/agentcore/abi_v1.zig"), .target = target, .link_libc = true });
+    wireAgentCoreAbiModule(b, abi, target, types_mod, protocol_mod, evaluation_shadow);
+    slot.* = .{ .sdk = sdk, .abi = abi };
+    return slot.*.?;
 }
 
 fn runnerModule(b: *std.Build, mod: *std.Build.Module, internal: *std.Build.Module) *std.Build.Module {
@@ -950,17 +968,28 @@ pub fn createAgentCoreAbiModule(b: *std.Build, options: AgentCoreAbiModuleOption
         .strip = options.strip,
         .link_libc = true,
     });
-    addHl(b, mod);
-    addAgentCorePackages(b, mod);
-    mod.addImport("metask_agentcore_types", options.types_mod);
-    mod.addImport("metask_agentcore_protocol", options.protocol_mod);
-    if (options.target.result.os.tag == .windows)
-        mod.linkSystemLibrary("advapi32", .{ .use_pkg_config = .no });
-    if (options.target.result.os.tag == .windows and options.target.result.abi == .msvc)
-        mod.addCSourceFile(.{ .file = b.path("packages/agentcore/windows_msvc_crt_shims.c"), .flags = &.{"-std=c11"} });
-    if (options.target.result.os.tag == .windows and options.target.result.abi == .gnu)
-        mod.addCSourceFile(.{ .file = b.path("packages/agentcore/windows_gnu_crt_shims.c"), .flags = &.{"-std=c11"} });
+    wireAgentCoreAbiModule(b, mod, options.target, options.types_mod, options.protocol_mod, false);
     return mod;
+}
+
+fn wireAgentCoreAbiModule(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    types_mod: *std.Build.Module,
+    protocol_mod: *std.Build.Module,
+    evaluation_shadow: bool,
+) void {
+    addHlWithProjectHarnessActuation(b, mod, evaluation_shadow);
+    addAgentCorePackages(b, mod, evaluation_shadow);
+    mod.addImport("metask_agentcore_types", types_mod);
+    mod.addImport("metask_agentcore_protocol", protocol_mod);
+    if (target.result.os.tag == .windows)
+        mod.linkSystemLibrary("advapi32", .{ .use_pkg_config = .no });
+    if (target.result.os.tag == .windows and target.result.abi == .msvc)
+        mod.addCSourceFile(.{ .file = b.path("packages/agentcore/windows_msvc_crt_shims.c"), .flags = &.{"-std=c11"} });
+    if (target.result.os.tag == .windows and target.result.abi == .gnu)
+        mod.addCSourceFile(.{ .file = b.path("packages/agentcore/windows_gnu_crt_shims.c"), .flags = &.{"-std=c11"} });
 }
 
 /// src/lib.zig, the whole metacodes-core graph. Its suite compiles every
@@ -1590,6 +1619,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     addPlatform(b, addInternal(b, test_core_mod, false));
+    const cli_test_core_mod = b.createModule(.{
+        .root_source_file = b.path("tests/helpers/test_core.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    cli_test_core_mod.addImport("metacodes-internal", test_cc_mod.import_table.get("metacodes-internal").?);
     const test_harness_mod = b.createModule(.{
         .root_source_file = b.path("tests/_harness/mock_sse_server.zig"),
         .target = target,
@@ -1796,7 +1832,6 @@ pub fn build(b: *std.Build) void {
     });
     const agentcore_manifest_types_mod = agentcore_outputs.agentcore_manifest_types_mod;
     const agentcore_abi_test_mod = agentcore_outputs.agentcore_abi_test_mod;
-    const agentcore_sdk_mod = agentcore_outputs.agentcore_sdk_mod;
     const agentcore_package_test_step = agentcore_outputs.agentcore_package_test_step;
     const agentcore_shared_lib = agentcore_outputs.agentcore_shared_lib;
     const install_agentcore_header = agentcore_outputs.install_agentcore_header;
@@ -2207,7 +2242,7 @@ pub fn build(b: *std.Build) void {
     const product_runtime_step = b.step("test:product-runtime", "Run product runtime smokes for a change outside the evaluation harness");
     const eval_test_step = b.step("test:eval", "Test the harness evaluation framework");
     const bench_test_step = b.step("test:bench", "Run the Bench/Harbor Python unit suites");
-    const bench_smoke_step = b.step("test:bench-smoke", "Run the Bench CLI smoke against the built binary");
+    const bench_smoke_step = b.step("test:bench-smoke", "Run the Bench CLI smoke: the installed bench package against the pinned metacodes release bundle");
     product_test_step.dependOn(product_runtime_step);
     product_test_step.dependOn(eval_test_step);
     test_step.dependOn(units_test_step);
@@ -2330,6 +2365,7 @@ pub fn build(b: *std.Build) void {
     const builtin_egress_test_cmd = checks_outputs.builtin_egress_test_cmd;
     const http_answer_test_cmd = checks_outputs.http_answer_test_cmd;
     const keep_server_open_test_cmd = checks_outputs.keep_server_open_test_cmd;
+    const bench_boundary_test_cmd = checks_outputs.bench_boundary_test_cmd;
     const model_name_test_cmd = checks_outputs.model_name_test_cmd;
     const test_ids_check_cmd = checks_outputs.test_ids_check_cmd;
     const gate_fmt = b.addFmt(.{ .paths = &.{ "build.zig", "build", "src", "apps", "packages", "tests" }, .check = true });
@@ -2372,6 +2408,7 @@ pub fn build(b: *std.Build) void {
     gate_static_step.dependOn(&builtin_egress_test_cmd.step);
     gate_static_step.dependOn(&http_answer_test_cmd.step);
     gate_static_step.dependOn(&keep_server_open_test_cmd.step);
+    gate_static_step.dependOn(&bench_boundary_test_cmd.step);
     gate_static_step.dependOn(&model_name_test_cmd.step);
     gate_static_step.dependOn(&test_ids_check_cmd.step);
     gate_static_step.dependOn(&gate_diff_check.step);
@@ -2448,7 +2485,7 @@ pub fn build(b: *std.Build) void {
     contract_mod.addImport("test_core", test_core_mod);
     contract_mod.addImport("agentcore_h", agentcore_h.createModule());
     contract_mod.addImport("agentcore_binary", b.createModule(.{ .root_source_file = b.path("scripts/agentcore_binary.zig") }));
-    contract_mod.addImport("agentcore-sdk", agentcore_sdk_mod);
+    contract_mod.addImport("agentcore-sdk", test_cc_mod.import_table.get("agentcore-sdk").?);
     addPlatform(b, contract_mod);
     const contract_test = addRecordedTest(b, .{
         .name = "contract",
@@ -2673,6 +2710,9 @@ pub fn build(b: *std.Build) void {
     });
     cli_suite_mod.addImport("harness", test_harness_mod);
     cli_suite_mod.addImport("cc", test_cc_mod);
+    cli_suite_mod.addImport("test_core", cli_test_core_mod);
+    cli_suite_mod.addImport("metacodes-internal", test_cc_mod.import_table.get("metacodes-internal").?);
+    cli_suite_mod.addImport("agentcore-abi", test_cc_mod.import_table.get("agentcore-abi").?);
     cli_suite_mod.addImport("tinykg_binary", test_tinykg_binary_mod);
     cli_suite_mod.addAnonymousImport("vterm_screen_parity", .{ .root_source_file = b.path("tests/fixtures/vterm/screen_parity.jsonl") });
     addPlatform(b, cli_suite_mod);
@@ -2846,7 +2886,10 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         m.addImport("harness", test_harness_mod); // 共享模块(见 integ 循环前注释:perf)
-        if (std.mem.startsWith(u8, f, "apps/cli/")) m.addImport("cc", test_cc_mod) else m.addImport("test_core", test_core_mod);
+        if (std.mem.startsWith(u8, f, "apps/cli/")) {
+            m.addImport("cc", test_cc_mod);
+            m.addImport("test_core", cli_test_core_mod);
+        } else m.addImport("test_core", test_core_mod);
         addPlatform(b, m); // 测试文件用 platform 的可移植 env/net 封装(setEnv、clientRoundtrip)
         const t = addRecordedTest(b, .{
             .name = "new-l2",
@@ -2915,6 +2958,7 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod);
         m.addImport("cc", test_cc_mod);
+        m.addImport("test_core", cli_test_core_mod);
         m.addImport("tinykg_binary", test_tinykg_binary_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
@@ -2941,6 +2985,7 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod);
         m.addImport("cc", test_cc_mod);
+        m.addImport("test_core", cli_test_core_mod);
         m.addImport("tinykg_binary", test_tinykg_binary_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
@@ -2967,6 +3012,7 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod);
         m.addImport("cc", test_cc_mod);
+        m.addImport("test_core", cli_test_core_mod);
         m.addImport("tinykg_binary", test_tinykg_binary_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
@@ -3092,6 +3138,9 @@ fn addLayerCheck(b: *std.Build, gate_static_step: *std.Build.Step, units_test_st
     }
     if (b.option(bool, "layer-allow-cli-internal-growth", "layer:check: let apps/cli/src use metacodes-internal more often than the base (the PR's cli-internal-growth label)") orelse false) {
         layer_run.addArg("--allow-cli-internal-growth");
+    }
+    if (b.option(bool, "layer-allow-widening", "layer:check: let allowed_dependencies widen against the base (the PR's layer-widening label)") orelse false) {
+        layer_run.addArg("--allow-widening");
     }
     if (b.option([]const u8, "layer-summary", "layer:check: Markdown file to append the apps/cli/src count of metacodes-internal uses to")) |summary| {
         layer_run.addArgs(&.{ "--summary", summary });

@@ -33,7 +33,7 @@ const SLASH_MENU_MAX_ROWS: usize = 10;
 const model_command = @import("../model_command.zig");
 const msg_queue = @import("../msg_queue.zig");
 const agent_tree = @import("widget/agent_tree.zig");
-const teamwork_progress = @import("metacodes-internal").teamwork.progress;
+const teamwork_board = @import("../teamwork_board.zig");
 const agent_job_registry = @import("metacodes-internal").core.agent_job_registry;
 const task_store = @import("metacodes-internal").core.task_store;
 const ui_mod = @import("ui.zig");
@@ -207,7 +207,7 @@ pub const RenderRegion = struct {
     size_override: ?term.TermSize = null,
     resize_settles_at: ?i64 = null,
     clock_ms: *const fn () i64 = util_time.nowMs,
-    teamwork_board: ?*teamwork_progress.Board = null,
+    teamwork_board: ?*teamwork_board.Board = null,
     teamwork_revision: u64 = 0,
     input_marks: bool = false,
 

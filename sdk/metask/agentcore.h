@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #if !defined(UINTPTR_MAX) || !defined(UINT64_MAX) || UINTPTR_MAX != UINT64_MAX
-#error "AgentCore ABI v1 revision 29 requires a 64-bit pointer ABI"
+#error "AgentCore ABI v1 revision 30 requires a 64-bit pointer ABI"
 #endif
 
 #ifdef __cplusplus
@@ -13,11 +13,11 @@ extern "C" {
 #endif
 
 /* sdk/zig/types.zig is the normative fixed-layout schema. This header is its
- * Revision 29 C projection; sdk/rust/src/raw.rs is generated from this file.
+ * Revision 30 C projection; sdk/rust/src/raw.rs is generated from this file.
  * AgentCore ABI v1 remains experimental. Consumers pin an exact bundle and
  * must validate the exact root and mandatory child-table layouts together. */
 #define METASK_AGENTCORE_ABI_V1 1u
-#define METASK_AGENTCORE_ABI_REVISION 29u
+#define METASK_AGENTCORE_ABI_REVISION 30u
 
 #define METASK_AGENTCORE_STATUS_OK 0u
 #define METASK_AGENTCORE_STATUS_INVALID_ARGUMENT 1u
@@ -79,6 +79,35 @@ extern "C" {
 #define METASK_AGENTCORE_PERMISSION_AUTO 3u
 #define METASK_AGENTCORE_PERMISSION_DONT_ASK 4u
 #define METASK_AGENTCORE_PERMISSION_FULL_ACCESS 5u
+/* Permission mode names, as a person or client types them. Each code has one
+ * canonical name: DEFAULT "default", ACCEPT_EDITS "acceptEdits", AUTO "auto",
+ * DONT_ASK "dontAsk", FULL_ACCESS "bypassPermissions". A name is accepted in
+ * its canonical spelling, as snake_case ("accept_edits", "dont_ask",
+ * "bypass_permissions") and with hyphens for the underscores
+ * ("accept-edits", "dont-ask", "bypass-permissions"); the historical names
+ * "prompt" and "bypass" mean DEFAULT and FULL_ACCESS. Matching is exact and
+ * case-sensitive; any other name, "plan" included, is not a mode. */
+
+/* Revision 30: RuntimeSettingsV1 codes. */
+#define METASK_AGENTCORE_LOG_LEVEL_FROM_ENVIRONMENT 0u
+#define METASK_AGENTCORE_LOG_LEVEL_DEBUG 1u
+#define METASK_AGENTCORE_LOG_LEVEL_INFO 2u
+#define METASK_AGENTCORE_LOG_LEVEL_WARN 3u
+#define METASK_AGENTCORE_LOG_LEVEL_ERROR 4u
+#define METASK_AGENTCORE_LOG_STDERR_ALLOWED 0u
+#define METASK_AGENTCORE_LOG_STDERR_SUPPRESSED 1u
+#define METASK_AGENTCORE_INSTALL_LAYOUT_DEVELOPMENT 0u
+#define METASK_AGENTCORE_INSTALL_LAYOUT_RELEASE 1u
+#define METASK_AGENTCORE_SIGNAL_POLICY_DEFAULT 0u
+#define METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED 1u
+
+/* Revision 30: RuntimeConfigV1.preview bits, one per preview feature. */
+#define METASK_AGENTCORE_PREVIEW_EXECUTE_CODE 0x1ULL
+#define METASK_AGENTCORE_PREVIEW_TEAMWORK 0x2ULL
+#define METASK_AGENTCORE_PREVIEW_COMMENT_GUARD 0x4ULL
+#define METASK_AGENTCORE_PREVIEW_BACKGROUND_WATCHDOG 0x8ULL
+#define METASK_AGENTCORE_PREVIEW_MONITOR_EVENTS 0x10ULL
+#define METASK_AGENTCORE_PREVIEW_ALL 0x1FULL
 #define METASK_AGENTCORE_SHELL_DISABLED 1u
 /* Eagerly require macOS Seatbelt or Linux bubblewrap + seccomp at Session create. */
 #define METASK_AGENTCORE_SHELL_SANDBOXED 2u
@@ -120,6 +149,7 @@ extern "C" {
 #define METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1 16777216ULL
 /* Revision 25: the longest credential session->update_credential accepts. */
 #define METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 16384ULL
+#define METASK_AGENTCORE_MAX_AUTH_REQUEST_BYTES_V1 4096ULL
 /* Base64 payload cap for one image part: exactly the standard base64 encoding
  * of the built-in Read tool's 3.75 MB raw-image limit. */
 #define METASK_AGENTCORE_MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1 5000000ULL
@@ -127,6 +157,9 @@ extern "C" {
  * bytes of one declared model name. */
 #define METASK_AGENTCORE_MAX_MODEL_CAPABILITIES_V1 256ULL
 #define METASK_AGENTCORE_MAX_MODEL_CAPABILITY_MODEL_BYTES_V1 256ULL
+#define METASK_AGENTCORE_MAX_MODEL_PRICES_V1 256ULL
+#define METASK_AGENTCORE_MAX_MODEL_PRICE_MODEL_BYTES_V1 256ULL
+#define METASK_AGENTCORE_MAX_LOG_MODULES_BYTES_V1 4096ULL
 #define METASK_AGENTCORE_MAX_SKILL_CATALOG_SKILLS_V1 1024ULL
 #define METASK_AGENTCORE_MAX_SKILL_CATALOG_DESCRIPTOR_BYTES_V1 4194304ULL
 #define METASK_AGENTCORE_MAX_SKILL_FILE_CONTENT_BYTES_V1 16777216ULL
@@ -293,6 +326,7 @@ extern "C" {
 typedef struct metask_agentcore_runtime metask_agentcore_runtime;
 typedef struct metask_agentcore_session metask_agentcore_session;
 typedef struct metask_agentcore_skill_catalog metask_agentcore_skill_catalog;
+typedef struct metask_agentcore_login metask_agentcore_login;
 
 typedef struct {
     const uint8_t *ptr;
@@ -504,6 +538,63 @@ typedef struct {
     uint64_t reserved[4];
 } metask_agentcore_mcp_catalog_limits_v1;
 
+/* Revision 30: a model price in USD per million tokens. model is non-empty
+ * UTF-8 of at most METASK_AGENTCORE_MAX_MODEL_PRICE_MODEL_BYTES_V1 bytes and
+ * also matches a model named with a leading "provider/" segment; prices are
+ * finite and non-negative. */
+typedef struct {
+    uint32_t struct_size;
+    uint32_t reserved0;
+    metask_agentcore_bytes_view_v1 model;
+    double input_per_mtok;
+    double output_per_mtok;
+    double cache_read_per_mtok;
+    double cache_write_per_mtok;
+    uint64_t reserved[2];
+} metask_agentcore_model_price_v1;
+
+/* Revision 30: settings of the library's process state, borrowed for the
+ * runtime->create call. They are process-wide, not per Runtime. The first
+ * create that passes settings validates all of them and applies them before
+ * anything else in that create, so before the library creates any I/O; they
+ * stay applied if the create then fails for another reason. A later create may
+ * pass equal settings; different ones are INVALID_ARGUMENT and change nothing.
+ * Null settings change nothing. Nothing is applied when create fails on them.
+ * - log_level_code: LOG_LEVEL_FROM_ENVIRONMENT keeps METACODES_LOG; another
+ *   code sets the default level before the library writes any log line.
+ *   log_modules is then a comma-separated list of module:level entries
+ *   (debug, info, warn, error), and must be empty with
+ *   LOG_LEVEL_FROM_ENVIRONMENT.
+ * - log_file: empty keeps METACODES_LOG_FILE; otherwise an absolute path the
+ *   library appends its log to (created 0644). A file the library cannot open
+ *   fails create with INVALID_ARGUMENT.
+ * - log_stderr_code: LOG_STDERR_SUPPRESSED stops the library writing its log
+ *   to stderr, as a Host that draws on the terminal needs.
+ * - state_dir: empty resolves the state root from the environment; otherwise
+ *   the absolute state root the library reads and writes.
+ * - model_prices: the configured price table; zero entries install none.
+ * - install_layout_code: INSTALL_LAYOUT_RELEASE resolves bundled executables
+ *   (ripgrep) beside the executable before PATH.
+ * - signal_policy_code: SIGNAL_POLICY_SIGPIPE_IGNORED declares SIGPIPE
+ *   ignored for the process; every I/O the library creates keeps it ignored,
+ *   and destroying it leaves SIGPIPE ignored. It must come with the first
+ *   create: once the library has created I/O without it, the declaration is
+ *   INVALID_ARGUMENT. It cannot be withdrawn. */
+typedef struct {
+    uint32_t struct_size;
+    uint32_t log_level_code;
+    metask_agentcore_bytes_view_v1 log_modules;
+    metask_agentcore_bytes_view_v1 log_file;
+    metask_agentcore_bytes_view_v1 state_dir;
+    const metask_agentcore_model_price_v1 *model_prices;
+    uint64_t model_price_count;
+    uint32_t log_stderr_code;
+    uint32_t install_layout_code;
+    uint32_t signal_policy_code;
+    uint32_t reserved0;
+    uint64_t reserved[4];
+} metask_agentcore_runtime_settings_v1;
+
 typedef struct {
     uint32_t struct_size;
     uint32_t reserved0;
@@ -518,9 +609,15 @@ typedef struct {
      * TeamDelete / SendMessage / SpawnTeammate) into the catalog so a team
      * Session can select them. Teams are opt-in; zero keeps them out. */
     uint64_t enable_teams;
-    /* Revision 29: 0 disables preview features; 1 explicitly opts in. */
+    /* Revision 30: a set of METASK_AGENTCORE_PREVIEW_* bits; 0 enables no
+     * preview feature and an unknown bit is INVALID_ARGUMENT. */
     uint64_t preview;
-    uint64_t reserved[2];
+    /* Revision 30 (#1046): 1 lets a Run whose tool rounds stay silent receive
+     * the bounded progress-update reminder; 0 (the default) never sends it. */
+    uint64_t progress_updates;
+    /* Revision 30: nullable, borrowed for the call. Process-wide: see
+     * metask_agentcore_runtime_settings_v1. */
+    const metask_agentcore_runtime_settings_v1 *settings;
 } metask_agentcore_runtime_config_v1;
 
 /* Explicit executable authority. root is an absolute package directory with
@@ -982,6 +1079,13 @@ typedef uint32_t (*metask_agentcore_runtime_create_fn_v1)(
     metask_agentcore_runtime **, metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_runtime_destroy_fn_v1)(
     metask_agentcore_runtime *, metask_agentcore_owned_bytes_v1 *);
+/* Revision 30: the library's process-wide child-process serial lock. A Host
+ * that creates child processes itself holds it from creating the pipes or
+ * inheritable handles a child receives until it has closed its copies of the
+ * child's ends, so neither side forks while the other's ends can leak. Any
+ * thread; never held across a call into the library. */
+typedef void (*metask_agentcore_lock_process_spawn_fn_v1)(void);
+typedef void (*metask_agentcore_unlock_process_spawn_fn_v1)(void);
 typedef uint32_t (*metask_agentcore_runtime_query_skill_catalog_fn_v1)(
     metask_agentcore_runtime *, const metask_agentcore_skill_catalog_query_v1 *,
     metask_agentcore_skill_catalog **, metask_agentcore_owned_bytes_v1 *,
@@ -1109,16 +1213,43 @@ typedef uint32_t (*metask_agentcore_team_describe_fn_v1)(
 typedef uint32_t (*metask_agentcore_team_poll_fn_v1)(
     metask_agentcore_session *, metask_agentcore_owned_bytes_v1 *,
     metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_auth_status_fn_v1)(
+    metask_agentcore_runtime *, metask_agentcore_owned_bytes_v1 *,
+    metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_auth_begin_login_fn_v1)(
+    metask_agentcore_runtime *, metask_agentcore_bytes_view_v1,
+    metask_agentcore_login **, metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_auth_poll_login_fn_v1)(
+    metask_agentcore_login *, metask_agentcore_owned_bytes_v1 *,
+    metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_auth_submit_login_input_fn_v1)(
+    metask_agentcore_login *, metask_agentcore_bytes_view_v1,
+    metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_auth_complete_login_fn_v1)(
+    metask_agentcore_login *, metask_agentcore_bytes_view_v1,
+    metask_agentcore_owned_bytes_v1 *, metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_auth_cancel_login_fn_v1)(
+    metask_agentcore_login *, metask_agentcore_owned_bytes_v1 *);
+typedef void (*metask_agentcore_auth_release_login_fn_v1)(metask_agentcore_login *);
+typedef uint32_t (*metask_agentcore_auth_logout_fn_v1)(
+    metask_agentcore_runtime *, metask_agentcore_bytes_view_v1,
+    metask_agentcore_owned_bytes_v1 *, metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_auth_import_token_response_fn_v1)(
+    metask_agentcore_runtime *, metask_agentcore_bytes_view_v1,
+    metask_agentcore_bytes_view_v1, metask_agentcore_owned_bytes_v1 *,
+    metask_agentcore_owned_bytes_v1 *);
 typedef void (*metask_agentcore_buffer_release_fn_v1)(
     metask_agentcore_owned_bytes_v1 *);
 
-/* Function-table order is fixed within Revision 29. No earlier revision layout
+/* Function-table order is fixed within Revision 30. No earlier revision layout
  * is accepted, probed, aliased, or dispatched. */
 typedef struct metask_agentcore_runtime_api_v1 {
     uint32_t struct_size;
     uint32_t reserved0;
     metask_agentcore_runtime_create_fn_v1 create;
     metask_agentcore_runtime_destroy_fn_v1 destroy;
+    metask_agentcore_lock_process_spawn_fn_v1 lock_process_spawn;
+    metask_agentcore_unlock_process_spawn_fn_v1 unlock_process_spawn;
 } metask_agentcore_runtime_api_v1;
 
 typedef struct metask_agentcore_session_api_v1 {
@@ -1182,6 +1313,20 @@ typedef struct metask_agentcore_team_api_v1 {
     metask_agentcore_team_poll_fn_v1 poll;
 } metask_agentcore_team_api_v1;
 
+typedef struct metask_agentcore_auth_api_v1 {
+    uint32_t struct_size;
+    uint32_t reserved0;
+    metask_agentcore_auth_status_fn_v1 status;
+    metask_agentcore_auth_begin_login_fn_v1 begin_login;
+    metask_agentcore_auth_poll_login_fn_v1 poll_login;
+    metask_agentcore_auth_submit_login_input_fn_v1 submit_login_input;
+    metask_agentcore_auth_complete_login_fn_v1 complete_login;
+    metask_agentcore_auth_cancel_login_fn_v1 cancel_login;
+    metask_agentcore_auth_release_login_fn_v1 release_login;
+    metask_agentcore_auth_logout_fn_v1 logout;
+    metask_agentcore_auth_import_token_response_fn_v1 import_token_response;
+} metask_agentcore_auth_api_v1;
+
 typedef struct metask_agentcore_api_v1 {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -1195,6 +1340,7 @@ typedef struct metask_agentcore_api_v1 {
     const metask_agentcore_mcp_api_v1 *mcp;
     const metask_agentcore_goal_api_v1 *goal;
     const metask_agentcore_team_api_v1 *team;
+    const metask_agentcore_auth_api_v1 *auth;
 } metask_agentcore_api_v1;
 
 /* The final owned-bytes output of AgentCore calls is optional and write-only.
@@ -1233,6 +1379,8 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->runtime->reserved0 == 0 &&
            api->runtime->create != (metask_agentcore_runtime_create_fn_v1)0 &&
            api->runtime->destroy != (metask_agentcore_runtime_destroy_fn_v1)0 &&
+           api->runtime->lock_process_spawn != (metask_agentcore_lock_process_spawn_fn_v1)0 &&
+           api->runtime->unlock_process_spawn != (metask_agentcore_unlock_process_spawn_fn_v1)0 &&
            api->session != (const metask_agentcore_session_api_v1 *)0 &&
            ((uintptr_t)api->session % sizeof(void *)) == 0 &&
            api->session->struct_size == sizeof(*api->session) &&
@@ -1303,7 +1451,22 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->team->struct_size == sizeof(*api->team) &&
            api->team->reserved0 == 0 &&
            api->team->describe != (metask_agentcore_team_describe_fn_v1)0 &&
-           api->team->poll != (metask_agentcore_team_poll_fn_v1)0;
+           api->team->poll != (metask_agentcore_team_poll_fn_v1)0 &&
+           api->auth != (const metask_agentcore_auth_api_v1 *)0 &&
+           ((uintptr_t)api->auth % sizeof(void *)) == 0 &&
+           api->auth->struct_size == sizeof(*api->auth) &&
+           api->auth->reserved0 == 0 &&
+           api->auth->status != (metask_agentcore_auth_status_fn_v1)0 &&
+           api->auth->begin_login != (metask_agentcore_auth_begin_login_fn_v1)0 &&
+           api->auth->poll_login != (metask_agentcore_auth_poll_login_fn_v1)0 &&
+           api->auth->submit_login_input !=
+               (metask_agentcore_auth_submit_login_input_fn_v1)0 &&
+           api->auth->complete_login != (metask_agentcore_auth_complete_login_fn_v1)0 &&
+           api->auth->cancel_login != (metask_agentcore_auth_cancel_login_fn_v1)0 &&
+           api->auth->release_login != (metask_agentcore_auth_release_login_fn_v1)0 &&
+           api->auth->logout != (metask_agentcore_auth_logout_fn_v1)0 &&
+           api->auth->import_token_response !=
+               (metask_agentcore_auth_import_token_response_fn_v1)0;
 }
 
 static inline const metask_agentcore_api_v1 *
@@ -1338,8 +1501,8 @@ metask_agentcore_owned_bytes_v1_release(
 #define METASK_AGENTCORE_ASSERT_OFFSET(type, field, offset) \
     METASK_AGENTCORE_STATIC_ASSERT(offsetof(type, field) == (offset), #type "." #field " offset")
 
-METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 29u,
-                               "AgentCore revision 29");
+METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 30u,
+                               "AgentCore revision 30");
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_MCP_NEGOTIATION_AUTO == 1u,
                                "MCP auto code");
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_MCP_NEGOTIATION_MODERN_ONLY == 2u,
@@ -1372,6 +1535,14 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_configuration_v1, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_apply_report_v1, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_catalog_limits_v1, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_config_v1, 96);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_settings_v1, 120);
+METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_PREVIEW_ALL ==
+                                   (METASK_AGENTCORE_PREVIEW_EXECUTE_CODE | METASK_AGENTCORE_PREVIEW_TEAMWORK |
+                                    METASK_AGENTCORE_PREVIEW_COMMENT_GUARD |
+                                    METASK_AGENTCORE_PREVIEW_BACKGROUND_WATCHDOG |
+                                    METASK_AGENTCORE_PREVIEW_MONITOR_EVENTS),
+                               "preview bits");
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_model_price_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_process_plugin_source_v1, 48);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_plugin_config_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_callbacks_v1, 72);
@@ -1401,7 +1572,7 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_source_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_export_config_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_export_result_v1, 96);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_restore_config_v1, 64);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_api_v1, 24);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_api_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 88);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_api_v1, 32);
@@ -1411,7 +1582,8 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_team_api_v1, 24);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_team_config_v1, 88);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_set_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_update_v1, 64);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_api_v1, 80);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_auth_api_v1, 80);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_api_v1, 88);
 
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_context_v1, session, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_context_v1, run_id, 16);
@@ -1429,7 +1601,21 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_config_v1, mcp_servers, 
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_config_v1, mcp_catalog_limits, 56);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_config_v1, enable_teams, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_config_v1, preview, 72);
-METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_config_v1, reserved, 80);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_config_v1, progress_updates, 80);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_config_v1, settings, 88);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, log_modules, 8);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, log_file, 24);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, state_dir, 40);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, model_prices, 56);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, model_price_count, 64);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, log_stderr_code, 72);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, install_layout_code, 76);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, signal_policy_code, 80);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, reserved, 88);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_price_v1, model, 8);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_price_v1, input_per_mtok, 24);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_price_v1, cache_write_per_mtok, 48);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_price_v1, reserved, 56);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_process_plugin_source_v1, root, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_plugin_config_v1, process_plugins, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_plugin_config_v1, host_stream_tools, 24);
@@ -1490,6 +1676,8 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_goal_update_v1, token_budget, 24
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_goal_update_v1, action_code, 32);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, goal, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, team, 72);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, auth, 80);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_auth_api_v1, import_token_response, 72);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, set_prompt_profile, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, update_permission_mode, 72);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, rewind_to_user_message, 80);

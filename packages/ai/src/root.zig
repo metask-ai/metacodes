@@ -61,6 +61,7 @@ pub const api = struct {
     pub const provider_login = @import("api/provider_login.zig");
     pub const request = @import("api/request.zig");
     pub const request_overrides = @import("api/request_overrides.zig");
+    pub const sign_out = @import("api/sign_out.zig");
     pub const token_refresh = @import("api/token_refresh.zig");
     pub const stream = @import("api/stream.zig");
     pub const web_search_admission = @import("api/web_search_admission.zig");

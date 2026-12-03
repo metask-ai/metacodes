@@ -13,10 +13,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
-const iv = cc.isolated_verifier;
-const gate_mod = cc.check_gate;
-const obs = cc.tools.tool_observation;
+const iv = core.isolated_verifier;
+const gate_mod = core.check_gate;
+const obs = core.tools.tool_observation;
 
 fn jsonString(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -145,7 +146,7 @@ fn sh(cwd: []const u8, command: []const u8) !void {
     const command_z = try a.dupeZ(u8, command);
     defer a.free(command_z);
     const argv = [_]?[*:0]const u8{ "/bin/sh", "-c", command_z.ptr, null };
-    const out = try cc.tools_common.spawnCaptureWithStderrTimed(&argv, a, null, 30_000, null, 0, cwd);
+    const out = try core.tools_common.spawnCaptureWithStderrTimed(&argv, a, null, 30_000, null, 0, cwd);
     defer a.free(out.stdout);
     defer a.free(out.stderr);
     if (out.exit_code != 0) return error.FixtureCommandFailed;
@@ -157,7 +158,7 @@ const Run = struct {
     requests: usize = 0,
     bodies: [MAX_REQUESTS]?[]u8 = [_]?[]u8{null} ** MAX_REQUESTS,
     sink: Sink = .{},
-    stop_reason: cc.agent_loop.StopReason = .end_turn,
+    stop_reason: core.agent_loop.StopReason = .end_turn,
 
     fn deinit(self: *Run, allocator: std.mem.Allocator) void {
         for (self.bodies) |b| if (b) |bytes| allocator.free(bytes);
@@ -177,7 +178,7 @@ fn runGate(
     fixture: *const Fixture,
     verifier: ?iv.Options,
     responses: []const []const u8,
-    agents: ?*const cc.agents_set.AgentSet,
+    agents: ?*const core.agents_set.AgentSet,
 ) !Run {
     var server = try harness.MockServer.startCassette(responses, 0);
     defer server.stop();
@@ -185,19 +186,19 @@ fn runGate(
     defer allocator.free(url);
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
     defer io_runtime.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "key", "model", url);
+    var client = core.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "key", "model", url);
     defer client.deinit();
-    var conversation = cc.conversation.Conversation.init(allocator);
+    var conversation = core.conversation.Conversation.init(allocator);
     defer conversation.deinit();
     try conversation.appendText(.user, TASK);
-    var permission = cc.permission.createContext(.bypass_permissions, allocator);
+    var permission = core.permission.createContext(.bypass_permissions, allocator);
     permission.no_interactive_prompt = true;
-    const defs = try cc.tools.toToolDefinitions(allocator);
+    const defs = try core.tools.toToolDefinitions(allocator);
     defer allocator.free(defs);
-    var writer = cc.writer_backend.WriterBackend.initNull();
+    var writer = core.writer_backend.WriterBackend.initNull();
     const backend = writer.backend();
     var out = Run{};
-    const result = try cc.agent_loop.run(
+    const result = try core.agent_loop.run(
         &conversation,
         client.provider(),
         defs,
@@ -446,7 +447,7 @@ test "L2 isolated verifier: a project agent named like the verifier cannot shado
         defer a.free(md);
         try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = md });
     }
-    var agents = cc.agents_set.AgentSet.init(a);
+    var agents = core.agents_set.AgentSet.init(a);
     defer agents.deinit();
     const agents_dir = try std.fmt.allocPrint(a, "{s}/.claude/agents", .{fixture.root});
     defer a.free(agents_dir);
@@ -482,14 +483,14 @@ test "L2 isolated verifier: a project agent named like the verifier cannot shado
 
 // ── The standalone entry point (what a teamwork runtime calls) ──────────────
 
-/// The owned slice `cc.tools.toToolDefinitions` returns.
-const ToolDefs = @typeInfo(@typeInfo(@TypeOf(cc.tools.toToolDefinitions)).@"fn".return_type.?).error_union.payload;
+/// The owned slice `core.tools.toToolDefinitions` returns.
+const ToolDefs = @typeInfo(@typeInfo(@TypeOf(core.tools.toToolDefinitions)).@"fn".return_type.?).error_union.payload;
 
 const Standalone = struct {
     server: *harness.MockServer,
     io_runtime: std.Io.Threaded,
-    client: cc.client_mod.Client,
-    permission: cc.permission.PermissionContext,
+    client: core.client_mod.Client,
+    permission: core.permission.PermissionContext,
     defs: ToolDefs,
     url: []u8,
 
@@ -515,10 +516,10 @@ fn standalone(allocator: std.mem.Allocator, s: *Standalone, responses: []const [
     s.server = try harness.MockServer.startCassette(responses, 0);
     s.url = try s.server.urlOwned(allocator);
     s.io_runtime = @import("platform").signal.threadedIo(allocator, .{});
-    s.client = cc.client_mod.Client.initWithBaseUrl(allocator, s.io_runtime.io(), "key", "model", s.url);
-    s.permission = cc.permission.createContext(.bypass_permissions, allocator);
+    s.client = core.client_mod.Client.initWithBaseUrl(allocator, s.io_runtime.io(), "key", "model", s.url);
+    s.permission = core.permission.createContext(.bypass_permissions, allocator);
     s.permission.no_interactive_prompt = true;
-    s.defs = try cc.tools.toToolDefinitions(allocator);
+    s.defs = try core.tools.toToolDefinitions(allocator);
 }
 
 test "L2 isolated verifier: standalone verify FAIL → contested outcome row that loses only at equal reward" {
@@ -548,9 +549,9 @@ test "L2 isolated verifier: standalone verify FAIL → contested outcome row tha
     try std.testing.expectEqual(@as(usize, 40), result.record.tree.len);
 
     // The host_run row carries the qualifier; provenance stays host_run.
-    var parsed = try cc.verdict.parseAuto(a, "ok", 0);
+    var parsed = try core.verdict.parseAuto(a, "ok", 0);
     defer parsed.deinit();
-    const row = try cc.verdict.composeOutcomesJson(a, &parsed, .{
+    const row = try core.verdict.composeOutcomesJson(a, &parsed, .{
         .task = "t",
         .attempt_key = "k",
         .provenance = .host_run,
@@ -562,7 +563,7 @@ test "L2 isolated verifier: standalone verify FAIL → contested outcome row tha
     try std.testing.expect(std.mem.indexOf(u8, row, "\"verifier\":\"fail\"") != null);
     // Stored the way ingest stores it, the row is contested: an uncontested
     // host_run row of equal reward wins regardless of recency.
-    const token = cc.self_evolution.verifierToken("host_run", @tagName(result.qualifier()));
+    const token = core.self_evolution.verifierToken("host_run", @tagName(result.qualifier()));
     const contested = try std.fmt.allocPrint(a, "task-outcome-v1: key=t#2 task=t reward=1.0000 tests=1/1 prov=host_run{s} failing=[]", .{token});
     defer a.free(contested);
     const clean = try a.dupe(u8, "task-outcome-v1: key=t#1 task=t reward=1.0000 tests=1/1 prov=host_run failing=[]");
@@ -570,7 +571,7 @@ test "L2 isolated verifier: standalone verify FAIL → contested outcome row tha
     const newest = try a.dupe(u8, "task-outcome-v1: key=t#3 task=t reward=0.0000 tests=0/1 prov=host_run failing=[x]");
     defer a.free(newest);
     var history = [_][]u8{ clean, contested, newest };
-    try std.testing.expectEqualStrings(clean, cc.scoped_recall.bestHistoryRow(&history, newest).?);
+    try std.testing.expectEqualStrings(clean, core.scoped_recall.bestHistoryRow(&history, newest).?);
 }
 
 test "L2 isolated verifier: standalone verify rejects evidence that does not match its own tool calls" {
@@ -626,7 +627,7 @@ test "L2 isolated verifier: standalone verify with no snapshot is unavailable, n
 
 // ── CLI wiring ──────────────────────────────────────────────────────────────
 
-fn parse(arena: std.mem.Allocator, argv: []const [*:0]const u8) cc.types_mod.Config {
+fn parse(arena: std.mem.Allocator, argv: []const [*:0]const u8) core.types_mod.Config {
     return cc.parseArgsForTest(argv, arena);
 }
 

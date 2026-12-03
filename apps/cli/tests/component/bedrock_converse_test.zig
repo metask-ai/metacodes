@@ -17,8 +17,9 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
-const es = cc.api_aws_event_stream;
+const es = core.api_aws_event_stream;
 const ppaths = @import("platform").paths;
 
 const EnvGuard = struct {
@@ -98,8 +99,8 @@ fn headerValue(captured: harness.CapturedRequest, name: []const u8) ?[]const u8 
     return null;
 }
 
-const HI = [_]cc.types_mod.ApiMessage{
-    .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "list the text files" }} },
+const HI = [_]core.types_mod.ApiMessage{
+    .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "list the text files" }} },
 };
 
 const SIGNED_REASONING = "{\"reasoningContent\":{\"reasoningText\":{\"text\":\"look first\",\"signature\":\"SIG-1\"}}}";
@@ -112,7 +113,7 @@ const Drained = struct {
     tool_id: ?[]u8 = null,
     tool_name: ?[]u8 = null,
     tool_input: ?[]u8 = null,
-    usage: ?cc.api_stream.UsageDelta = null,
+    usage: ?core.api_stream.UsageDelta = null,
 
     fn deinit(self: *Drained, a: std.mem.Allocator) void {
         self.text.deinit(a);
@@ -125,7 +126,7 @@ const Drained = struct {
     }
 };
 
-fn drain(a: std.mem.Allocator, handle: cc.api_stream.StreamHandle) !Drained {
+fn drain(a: std.mem.Allocator, handle: core.api_stream.StreamHandle) !Drained {
     var d: Drained = .{};
     errdefer d.deinit(a);
     while (try handle.next()) |event| switch (event) {
@@ -152,8 +153,8 @@ fn drain(a: std.mem.Allocator, handle: cc.api_stream.StreamHandle) !Drained {
     return d;
 }
 
-fn bedrockProvider(a: std.mem.Allocator, key: []const u8, model: []const u8, base: []const u8) !cc.api_provider_factory.OwnedProvider {
-    return cc.api_provider_factory.makeProviderWithOptions(a, .bedrock, .{ .fixed = key }, model, base, .chat_completions, .builtin(), .{});
+fn bedrockProvider(a: std.mem.Allocator, key: []const u8, model: []const u8, base: []const u8) !core.api_provider_factory.OwnedProvider {
+    return core.api_provider_factory.makeProviderWithOptions(a, .bedrock, .{ .fixed = key }, model, base, .chat_completions, .builtin(), .{});
 }
 
 fn has(haystack: []const u8, needle: []const u8) bool {
@@ -185,7 +186,7 @@ test "L2 bedrock: request shape, and an event stream becomes neutral events" {
     // The signed block, in its Converse request form, for the conversation to keep.
     try std.testing.expectEqual(@as(usize, 1), got.reasoning_items.items.len);
     try std.testing.expectEqualStrings(SIGNED_REASONING, got.reasoning_items.items[0]);
-    try std.testing.expectEqual(cc.api_stream.StopReason.tool_use, handle.stopReason());
+    try std.testing.expectEqual(core.api_stream.StopReason.tool_use, handle.stopReason());
     try std.testing.expectEqual(@as(u64, 11), got.usage.?.input_tokens);
     try std.testing.expectEqual(@as(u64, 5), got.usage.?.cache_read_input_tokens);
 
@@ -218,7 +219,7 @@ test "L2 bedrock: the event stream is requested uncompressed, so a server that g
     var got = try drain(a, handle);
     defer got.deinit(a);
     try std.testing.expectEqualStrings("done", got.text.items);
-    try std.testing.expectEqual(cc.api_stream.StopReason.end_turn, handle.stopReason());
+    try std.testing.expectEqual(core.api_stream.StopReason.end_turn, handle.stopReason());
 
     const captured = server.lastRequest() orelse return error.NoRequestCaptured;
     try std.testing.expectEqual(@as(?[]const u8, null), headerValue(captured, "accept-encoding"));
@@ -274,14 +275,14 @@ test "L2 bedrock: reasoning that follows text is shown but never handed on for r
     try std.testing.expectEqual(@as(usize, 0), got.reasoning_items.items.len);
 }
 
-fn runLoop(a: std.mem.Allocator, conv: *cc.conversation.Conversation, provider: cc.api_provider.Provider, root: []const u8) !cc.agent_loop.RunResult {
-    var perm = cc.permission.createContext(.bypass_permissions, a);
+fn runLoop(a: std.mem.Allocator, conv: *core.conversation.Conversation, provider: core.api_provider.Provider, root: []const u8) !core.agent_loop.RunResult {
+    var perm = core.permission.createContext(.bypass_permissions, a);
     perm.no_interactive_prompt = true;
-    const defs = try cc.tools.toToolDefinitions(a);
+    const defs = try core.tools.toToolDefinitions(a);
     defer a.free(defs);
-    var render = cc.writer_backend.WriterBackend.initNull();
+    var render = core.writer_backend.WriterBackend.initNull();
     const be = render.backend();
-    return cc.agent_loop.run(conv, provider, defs, &perm, .{
+    return core.agent_loop.run(conv, provider, defs, &perm, .{
         .max_turns = 3,
         .cwd_abs = root,
         .home_dir = root,
@@ -307,14 +308,14 @@ test "L2 bedrock: the signed reasoning of a tool turn travels in the conversatio
     const url = try server.urlOwned(a);
     defer a.free(url);
 
-    var conv = cc.conversation.Conversation.init(a);
+    var conv = core.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "list the text files");
     {
         var owned = try bedrockProvider(a, "brk-key", MODEL, origin(url));
         defer owned.deinit();
         const result = try runLoop(a, &conv, owned.provider(), root);
-        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+        try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     }
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     const turn_message = "{\"role\":\"assistant\",\"content\":[" ++ SIGNED_REASONING ++ ",{\"text\":\"Listing.\"},{\"toolUse\":{\"toolUseId\":\"tooluse_1\",\"name\":\"Glob\"";
@@ -371,10 +372,10 @@ test "L2 bedrock: an exception frame fails the stream with its category and mess
     var owned = try bedrockProvider(a, "brk-key", MODEL, origin(url));
     defer owned.deinit();
 
-    var capture: cc.api_model_error.Capture = .{};
-    const scope = cc.api_model_error.Scope.enter(&capture);
+    var capture: core.api_model_error.Capture = .{};
+    const scope = core.api_model_error.Scope.enter(&capture);
     defer scope.exit();
-    var detail: cc.api_model_error.Detail = .{};
+    var detail: core.api_model_error.Detail = .{};
 
     {
         var handle = try owned.provider().sendStream(&HI, null, null, null, null, null, "");
@@ -382,8 +383,8 @@ test "L2 bedrock: an exception frame fails the stream with its category and mess
         try std.testing.expectError(error.ApiError, handle.next());
         capture.finish(&detail);
         const view = detail.view();
-        try std.testing.expectEqual(cc.api_model_error.Category.rate_limited, view.category);
-        try std.testing.expectEqual(cc.api_model_error.Retry.retryable, view.retry);
+        try std.testing.expectEqual(core.api_model_error.Category.rate_limited, view.category);
+        try std.testing.expectEqual(core.api_model_error.Retry.retryable, view.retry);
         try std.testing.expectEqualStrings("throttlingException", view.type.?);
         try std.testing.expectEqualStrings("Too many tokens, please wait before trying again.", view.message);
     }
@@ -402,7 +403,7 @@ test "L2 bedrock: an exception frame fails the stream with its category and mess
         try std.testing.expectError(error.ContextWindowExceeded, handle.next());
         try std.testing.expectEqual(@as(?u64, 250_000), handle.contextWindowNumbers().input_actual);
         capture.finish(&detail);
-        try std.testing.expectEqual(cc.api_model_error.Category.context_window, detail.view().category);
+        try std.testing.expectEqual(core.api_model_error.Category.context_window, detail.view().category);
     }
 }
 
@@ -435,12 +436,12 @@ test "L2 bedrock: a frame cut by a closed connection is an incomplete stream, an
     defer a.free(url);
     var owned = try bedrockProvider(a, "brk-key", MODEL, origin(url));
     defer owned.deinit();
-    var conv = cc.conversation.Conversation.init(a);
+    var conv = core.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "hi");
     const result = try runLoop(a, &conv, owned.provider(), root);
     // Nothing was shown before the cut: the turn goes again and completes.
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
 }
 
@@ -480,7 +481,7 @@ test "L2 bedrock: a stream cut while a tool call's input streams is sent once; o
         try std.testing.expectError(error.StreamIncomplete, drain(a, handle));
         try std.testing.expect(handle.toolCallStarted());
     }
-    for ([_]struct { cut: []const u8, requests: usize, stop: cc.agent_loop.StopReason }{
+    for ([_]struct { cut: []const u8, requests: usize, stop: core.agent_loop.StopReason }{
         .{ .cut = tool_cut, .requests = 1, .stop = .api_error },
         .{ .cut = text_cut, .requests = 2, .stop = .end_turn },
     }) |case| {
@@ -490,7 +491,7 @@ test "L2 bedrock: a stream cut while a tool call's input streams is sent once; o
         defer a.free(url);
         var owned = try bedrockProvider(a, "brk-key", MODEL, origin(url));
         defer owned.deinit();
-        var conv = cc.conversation.Conversation.init(a);
+        var conv = core.conversation.Conversation.init(a);
         defer conv.deinit();
         try conv.appendText(.user, "hi");
         const result = try runLoop(a, &conv, owned.provider(), root);
@@ -548,8 +549,8 @@ const Env = struct {
 
 /// One request through a binding's transport, model, dialect, auth and
 /// secret, sent to `base` instead of AWS.
-fn sendThroughBinding(a: std.mem.Allocator, binding: cc.provider_runtime_binding.RuntimeBinding, base: []const u8, effort: ?cc.types_mod.ReasoningEffort) !void {
-    var owned = try cc.api_provider_factory.makeProviderWithOptions(a, binding.transport, .{ .fixed = binding.secret }, binding.request_model_id, base, binding.openai_protocol, .builtin(), .{
+fn sendThroughBinding(a: std.mem.Allocator, binding: core.provider_runtime_binding.RuntimeBinding, base: []const u8, effort: ?core.types_mod.ReasoningEffort) !void {
+    var owned = try core.api_provider_factory.makeProviderWithOptions(a, binding.transport, .{ .fixed = binding.secret }, binding.request_model_id, base, binding.openai_protocol, .builtin(), .{
         .auth_scheme = binding.auth_scheme,
         .dialect = binding.dialect,
     });
@@ -570,21 +571,21 @@ test "L2 bedrock: the built-in profile by its alias, each channel's origin and m
     const url = try server.urlOwned(a);
     defer a.free(url);
 
-    var registry = try cc.provider_registry.ProviderRegistry.initWithBuiltins(a);
+    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(a);
     defer registry.deinit();
     // `aws-bedrock` names the built-in profile; Tokyo is its own origin, and
     // its Sonnet goes through the Japan inference profile.
     {
-        const outcome = try cc.provider_startup.resolve(a, &registry, .{ .provider = "aws-bedrock", .channel = "ap-northeast-1" });
+        const outcome = try core.provider_startup.resolve(a, &registry, .{ .provider = "aws-bedrock", .channel = "ap-northeast-1" });
         try std.testing.expect(outcome == .route);
         var route = outcome.route;
         defer route.deinit();
-        try std.testing.expectEqual(cc.types_mod.ProviderKind.bedrock, route.transport);
+        try std.testing.expectEqual(core.types_mod.ProviderKind.bedrock, route.transport);
         try std.testing.expectEqualStrings("https://bedrock-runtime.ap-northeast-1.amazonaws.com", route.endpoint_url);
         try std.testing.expectEqualStrings("jp.anthropic.claude-sonnet-4-6", route.request_model_id);
     }
     {
-        const outcome = try cc.provider_startup.resolve(a, &registry, .{ .provider = "aws-bedrock", .channel = "eu-central-1" });
+        const outcome = try core.provider_startup.resolve(a, &registry, .{ .provider = "aws-bedrock", .channel = "eu-central-1" });
         try std.testing.expect(outcome == .route);
         var route = outcome.route;
         defer route.deinit();
@@ -594,16 +595,16 @@ test "L2 bedrock: the built-in profile by its alias, each channel's origin and m
 
     // The key comes from the profile's environment variable, and with the
     // Tokyo Opus offer the request names the global inference profile.
-    var catalog = try registry.buildCatalog(a, .{ .only_provider = cc.provider_ids.Slug.lit("bedrock") });
+    var catalog = try registry.buildCatalog(a, .{ .only_provider = core.provider_ids.Slug.lit("bedrock") });
     defer catalog.deinit();
     const offer = for (catalog.items()) |*item| {
         if (std.mem.eql(u8, item.request_model_id, "global.anthropic.claude-opus-4-6-v1")) break item;
     } else return error.TokyoOpusOfferMissing;
-    var reference_buffer: [cc.provider_ids.MAX_SLUG_LEN]u8 = undefined;
+    var reference_buffer: [core.provider_ids.MAX_SLUG_LEN]u8 = undefined;
     var env = Env{ .pairs = &.{.{ "AWS_BEARER_TOKEN_BEDROCK", "env-brk-key" }} };
-    const binding = try cc.provider_runtime_binding.bindOffer(&registry, offer, .{ .env = .{ .ctx = @ptrCast(&env), .getFn = Env.get } }, &reference_buffer, false);
+    const binding = try core.provider_runtime_binding.bindOffer(&registry, offer, .{ .env = .{ .ctx = @ptrCast(&env), .getFn = Env.get } }, &reference_buffer, false);
     try std.testing.expectEqualStrings("env-brk-key", binding.secret);
-    try std.testing.expectEqual(cc.types_mod.ProviderKind.bedrock, binding.transport);
+    try std.testing.expectEqual(core.types_mod.ProviderKind.bedrock, binding.transport);
     try std.testing.expectEqualStrings("https://bedrock-runtime.ap-northeast-1.amazonaws.com", binding.endpoint_url);
 
     try sendThroughBinding(a, binding, origin(url), .high);
@@ -647,19 +648,19 @@ test "L2 bedrock: a provider_catalogs entry of kind bedrock becomes an offer who
     , .{ root, root });
     defer a.free(config);
 
-    const host = try cc.provider_host.Host.create(a);
+    const host = try core.provider_host.Host.create(a);
     defer host.destroy();
     try host.ingestConfiguredCatalogs(config);
     const offer = for (host.kernel.catalogSnapshot().items()) |*item| {
         if (item.provider_id.eqlText("bedrock-team") and std.mem.eql(u8, item.request_model_id, APP_PROFILE)) break item;
     } else return error.CatalogOfferMissing;
     try std.testing.expectEqualStrings("https://bedrock-runtime.us-west-2.amazonaws.com", offer.endpoint_ref);
-    try std.testing.expectEqual(cc.api_dialect.Vendor.claude, offer.dialect.model.?);
+    try std.testing.expectEqual(core.api_dialect.Vendor.claude, offer.dialect.model.?);
 
-    var reference_buffer: [cc.provider_ids.MAX_SLUG_LEN]u8 = undefined;
+    var reference_buffer: [core.provider_ids.MAX_SLUG_LEN]u8 = undefined;
     var env = Env{ .pairs = &.{.{ "AWS_BEARER_TOKEN_BEDROCK", "catalog-key" }} };
-    const binding = try cc.provider_runtime_binding.bindOffer(&host.registry, offer, .{ .env = .{ .ctx = @ptrCast(&env), .getFn = Env.get } }, &reference_buffer, false);
-    try std.testing.expectEqual(cc.types_mod.ProviderKind.bedrock, binding.transport);
+    const binding = try core.provider_runtime_binding.bindOffer(&host.registry, offer, .{ .env = .{ .ctx = @ptrCast(&env), .getFn = Env.get } }, &reference_buffer, false);
+    try std.testing.expectEqual(core.types_mod.ProviderKind.bedrock, binding.transport);
 
     const body = try endTurn(a);
     defer a.free(body);
@@ -694,20 +695,20 @@ test "L2 bedrock: a custom provider on the bedrock_converse wire reaches the Con
         \\  "models": [{{"request_model_id": "house-sonnet", "display_name": "House Sonnet"}}]}}}}}}
     , .{origin(url)});
     defer a.free(definition);
-    var definitions = try cc.provider_custom.parse(a, definition);
+    var definitions = try core.provider_custom.parse(a, definition);
     defer definitions.deinit();
-    var registry = try cc.provider_registry.ProviderRegistry.initWithBuiltins(a);
+    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(a);
     defer registry.deinit();
     for (definitions.profiles()) |built| try registry.register(built);
 
-    const outcome = try cc.provider_startup.resolve(a, &registry, .{ .provider = "house-bedrock" });
+    const outcome = try core.provider_startup.resolve(a, &registry, .{ .provider = "house-bedrock" });
     try std.testing.expect(outcome == .route);
     var route = outcome.route;
     defer route.deinit();
-    try std.testing.expectEqual(cc.types_mod.ProviderKind.bedrock, route.transport);
-    try std.testing.expectEqual(cc.api_dialect.Vendor.claude, route.dialect.route.?);
+    try std.testing.expectEqual(core.types_mod.ProviderKind.bedrock, route.transport);
+    try std.testing.expectEqual(core.api_dialect.Vendor.claude, route.dialect.route.?);
 
-    var owned = try cc.api_provider_factory.makeProviderWithOptions(a, route.transport, .{ .fixed = "house-key" }, route.request_model_id, route.endpoint_url, route.openai_protocol, .builtin(), .{
+    var owned = try core.api_provider_factory.makeProviderWithOptions(a, route.transport, .{ .fixed = "house-key" }, route.request_model_id, route.endpoint_url, route.openai_protocol, .builtin(), .{
         .auth_scheme = route.auth_scheme,
         .dialect = route.dialect,
     });
@@ -732,22 +733,22 @@ test "L2 bedrock: model_tiers.bedrock picks the model a subagent's request names
     const url = try server.urlOwned(a);
     defer a.free(url);
 
-    var table = (try cc.model_tiers.parseTableFromConfig(a,
+    var table = (try core.model_tiers.parseTableFromConfig(a,
         \\{"model_tiers":{"bedrock":{"low":{"model":"us.anthropic.claude-haiku-4-5-20251001-v1:0"}}}}
     )).?;
     defer table.deinit();
 
     var owned = try bedrockProvider(a, "brk-key", MODEL, origin(url));
     defer owned.deinit();
-    var agents = cc.agents_set.AgentSet.init(a);
+    var agents = core.agents_set.AgentSet.init(a);
     defer agents.deinit();
-    const def = try cc.agents_def.parseAgentMd(a, "---\nname: quick\nmodel: haiku\n---\nAnswer briefly.", "/test/agent.md", .project);
+    const def = try core.agents_def.parseAgentMd(a, "---\nname: quick\nmodel: haiku\n---\nAnswer briefly.", "/test/agent.md", .project);
     {
         errdefer def.deinit(a);
         try agents.agents.append(a, def);
     }
-    const perm = cc.permission.createContext(.bypass_permissions, a);
-    var ctx = cc.tool_context.ToolContext{
+    const perm = core.permission.createContext(.bypass_permissions, a);
+    var ctx = core.tool_context.ToolContext{
         .allocator = a,
         .provider = owned.provider(),
         .tool_defs = &.{},
@@ -756,7 +757,7 @@ test "L2 bedrock: model_tiers.bedrock picks the model a subagent's request names
         .parent_model = MODEL,
     };
     ctx.model_tiers = table.forKind(.bedrock);
-    const out = try cc.agent_tool.execute(&ctx, "{\"subagent_type\":\"quick\",\"prompt\":\"go\"}");
+    const out = try core.agent_tool.execute(&ctx, "{\"subagent_type\":\"quick\",\"prompt\":\"go\"}");
     a.free(out);
     const captured = server.lastRequest() orelse return error.NoRequestCaptured;
     try std.testing.expect(std.mem.startsWith(u8, requestLine(captured), "POST /model/us.anthropic.claude-haiku-4-5-20251001-v1%3A0/converse-stream "));
@@ -771,15 +772,15 @@ test "L2 bedrock: the built-in profile's startup route drives an App to the Conv
     const url = try server.urlOwned(a);
     defer a.free(url);
 
-    var registry = try cc.provider_registry.ProviderRegistry.initWithBuiltins(a);
+    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(a);
     defer registry.deinit();
-    const outcome = try cc.provider_startup.resolve(a, &registry, .{ .provider = "bedrock", .base_url = origin(url) });
+    const outcome = try core.provider_startup.resolve(a, &registry, .{ .provider = "bedrock", .base_url = origin(url) });
     try std.testing.expect(outcome == .route);
     var route = outcome.route;
     defer route.deinit();
-    try std.testing.expectEqual(cc.types_mod.ProviderKind.bedrock, route.transport);
+    try std.testing.expectEqual(core.types_mod.ProviderKind.bedrock, route.transport);
     try std.testing.expectEqualStrings(MODEL, route.request_model_id);
-    try std.testing.expectEqual(cc.api_dialect.Vendor.claude, route.dialect.bound().?);
+    try std.testing.expectEqual(core.api_dialect.Vendor.claude, route.dialect.bound().?);
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
