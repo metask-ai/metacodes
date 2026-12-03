@@ -1502,15 +1502,14 @@ only the tool; custom requests return `InputAborted` and poison the Session.
 AgentCore maps `UI_CANCELLED` through this policy, preserving permission
 provenance `user_cancelled`. Its ABI has no timeout or unreadable status and
 rejects custom requests before invoking the Host callback; invalid callback
-answers still follow the Host failure path. The lower-level
-wire/terminal interface keeps `cancelResponse`, which translates a question's
-`UiCancelled` to `InputAborted`.
-A request nobody answered fails through
-`wire.cancelResponse(request, why)`: a permission prompt with the
-`ui_request.Unanswered` error naming the timeout, cancellation or unreadable
-answer, so the model reads that nobody answered instead of that the user
-declined; a question or a custom UI with `InputAborted`
-([WIRE_PROTOCOL.md](WIRE_PROTOCOL.md#14-requests-nobody-answered)). `tests/fixtures/wire/v1` pins one line for every event tag and request
+answers still follow the Host failure path.
+
+The wire/terminal interface uses `wire.cancelResponse(request, why)`:
+permissions retain the reason-specific `Unanswered` error, while questions
+and custom UI return `InputAborted`. Both interfaces report an unanswered
+permission prompt to the model without attributing it to the user's refusal
+([WIRE_PROTOCOL.md](WIRE_PROTOCOL.md#14-requests-nobody-answered)).
+`tests/fixtures/wire/v1` pins one line for every event tag and request
 kind, plus capability frames with core's reply to each, and doubles as
 conformance vectors for Hosts in other languages. The bundled `--web` UI
 consumes exactly these lines and declares `permission` and `ask_question`

@@ -197,12 +197,12 @@ journal lines, which a reader would then count.
 Native SessionHost and AgentCore adapters share
 `protocol.wire.noAnswerError(request, why)`; AgentSession uses the same policy
 through `isNoAnswerError(request, err)` to decide whether a callback error
-leaves the Session usable. Permissions and questions are recoverable; custom
-requests still poison the Session. AgentCore's `UI_CANCELLED` maps to
+leaves the Session usable. Permissions and questions leave the Session usable;
+custom requests poison it. AgentCore's `UI_CANCELLED` maps to
 `.cancelled`; the ABI has no timeout/unreadable status and rejects custom
 requests before invoking the Host callback. Invalid callback answers remain
 Host failures. `cancelResponse` retains the wire/terminal
-`InputAborted` result for questions. This changes no wire frames or ABI values.
+`InputAborted` result for questions.
 
 A request can close without the client's answer: `SessionHost`'s
 `ui_request_timeout_ms` runs out, an interrupt or a close cancels it, or the
