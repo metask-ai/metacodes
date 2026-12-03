@@ -43,6 +43,8 @@ const BeginRequest = struct {
     client_id: ?[]const u8 = null,
     key_page: ?[]const u8 = null,
     port: ?u16 = null,
+    paste_prompt: bool = false,
+    check: bool = true,
 };
 
 const CompleteRequest = struct {
@@ -180,7 +182,8 @@ pub fn status(failure: *Failure) Error![]u8 {
 }
 
 fn writeStatus(out: *Writer, arena: std.mem.Allocator, root: []const u8, host: *provider_host.Host) !void {
-    try out.raw("{\"state_root\":");
+    try writeHostNotices(out, host);
+    try out.raw("\"state_root\":");
     try out.string(root);
     try out.raw(",\"metask\":{\"session\":");
     try writeSession(out, arena, root, Slug.lit("metask"), true);
@@ -244,10 +247,25 @@ fn writeProvider(out: *Writer, arena: std.mem.Allocator, root: []const u8, host:
     try out.string(profile.id.slice());
     try out.raw(",\"label\":");
     try out.string(profile.display_name);
-    try out.raw(",\"sign_in\":");
+    try out.raw(",\"aliases\":[");
+    for (profile.aliases, 0..) |alias, index| {
+        if (index > 0) try out.raw(",");
+        try out.string(alias);
+    }
+    try out.raw("],\"sign_in\":");
     try writeSession(out, arena, root, profile.id, false);
     try out.raw(",\"key\":");
-    try writeStoredKey(out, arena, root, profile.id);
+    try writeStoredKey(out, arena, root, profile);
+    try out.raw(",\"oauth\":");
+    try out.boolean(if (provider_login.requireOAuthCapable(profile)) |_| true else |_| false);
+    try out.raw(",\"key_grant\":");
+    if (profile.key_grant) |grant| {
+        try out.raw("{\"origin\":");
+        try out.string(openrouter_login.origin(grant));
+        try out.raw("}");
+    } else try out.raw("null");
+    try out.raw(",\"key_setup\":");
+    try writeKeySetup(out, profile);
     try out.raw(",\"methods\":[");
     var first = true;
     const configured = host.oauthClientIdFor(profile.id);
@@ -270,12 +288,33 @@ fn writeProvider(out: *Writer, arena: std.mem.Allocator, root: []const u8, host:
 
 fn deviceCodeOffered(profile: *const provider_profile.ProviderProfile, root: []const u8, configured: ?[]const u8) bool {
     if (profile.id.eqlText("metask")) return true;
-    if (profile.key_grant != null) return false;
+    if (profile.key_grant != null) return profile.api_key_setup != null;
     _ = provider_login.prepareProfileWith(profile, .{ .method = .device_code, .state_root = root }, configured) catch return false;
     return true;
 }
 
-fn writeStoredKey(out: *Writer, arena: std.mem.Allocator, root: []const u8, id: Slug) !void {
+fn writeKeySetup(out: *Writer, profile: *const provider_profile.ProviderProfile) !void {
+    const setup = profile.api_key_setup orelse return out.raw("null");
+    try out.raw("{\"note\":");
+    try out.optionalString(setup.note);
+    try out.raw(",\"default_page\":");
+    try out.optionalString(if (profile.defaultKeyPage(profile.default_channel)) |page| page.id.slice() else null);
+    try out.raw(",\"pages\":[");
+    for (setup.pages, 0..) |page, index| {
+        if (index > 0) try out.raw(",");
+        try out.raw("{\"id\":");
+        try out.string(page.id.slice());
+        try out.raw(",\"label\":");
+        try out.string(page.label);
+        try out.raw(",\"url\":");
+        try out.optionalString(page.url);
+        try out.raw("}");
+    }
+    try out.raw("]}");
+}
+
+fn writeStoredKey(out: *Writer, arena: std.mem.Allocator, root: []const u8, profile: *const provider_profile.ProviderProfile) !void {
+    const id = profile.id;
     var stored = (api_key_store.load(arena, root, id) catch |err| {
         try out.raw("{\"state\":\"unreadable\",\"error\":");
         try out.string(@errorName(err));
@@ -293,6 +332,16 @@ fn writeStoredKey(out: *Writer, arena: std.mem.Allocator, root: []const u8, id: 
     try out.optionalString(stored.meta.expires_at);
     try out.raw(",\"stored_at\":");
     if (stored.stored_at) |at| try out.buf.writer.print("{d}", .{at}) else try out.raw("null");
+    try out.raw(",\"described\":");
+    try out.boolean(stored.meta.described);
+    try out.raw(",\"limit_usd\":");
+    try out.optionalNumber(stored.meta.limit_usd);
+    try out.raw(",\"free_tier\":");
+    if (stored.meta.free_tier) |free| try out.boolean(free) else try out.raw("null");
+    try out.raw(",\"manage_url\":");
+    const grant = profile.key_grant orelse return out.raw("null}");
+    const manage = openrouter_login.manageUrl(arena, openrouter_login.origin(grant), grant, stored.secret) catch null;
+    try out.optionalString(manage);
     try out.raw("}");
 }
 
@@ -313,11 +362,19 @@ pub const Login = struct {
         metask: *metask_sign_in.Worker,
         flow: *login_worker.LoginWorker,
         key: KeyEntry,
+        grant_code: GrantCode,
+        refused: []const u8,
+    };
+
+    const GrantCode = struct {
+        prepared: provider_login.KeyGrantPrepared,
+        pending: openrouter_login.Pending,
     };
 
     const KeyEntry = struct {
         profile: *const provider_profile.ProviderProfile,
         key_page: ?[]u8,
+        check: bool,
     };
 
     fn providerName(self: *const Login) []const u8 {
@@ -354,10 +411,11 @@ pub fn beginLogin(request_json: []const u8, failure: *Failure) Error!*Login {
         if (request.key_page) |page| if (profile.keyPage(page) == null)
             return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "unknown key page");
         const page = if (request.key_page) |text| allocator.dupe(u8, text) catch return outOfMemory(failure) else null;
-        login.stage = .{ .key = .{ .profile = profile, .key_page = page } };
+        login.stage = .{ .key = .{ .profile = profile, .key_page = page, .check = request.check } };
         return login;
     }
     if (request.key_page != null) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "key_page applies to the api_key method");
+    if (!request.check) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "check applies to the api_key method");
 
     const io = processIo();
     if (profile.id.eqlText("metask")) {
@@ -367,6 +425,7 @@ pub fn beginLogin(request_json: []const u8, failure: *Failure) Error!*Login {
             .port = request.port orelse 1455,
             .device_code = request.method == .device_code,
         }) catch return outOfMemory(failure);
+        worker.paste_box.prompt = pastePrompt(request);
         worker.startSignIn() catch {
             worker.release();
             return refuse(failure, wire.STATUS_INTERNAL_ERROR, "the sign-in thread could not start");
@@ -384,17 +443,28 @@ pub fn beginLogin(request_json: []const u8, failure: *Failure) Error!*Login {
         .callback_ports = if (request.port != null) &login.port else &.{},
         .state_root = login.root,
     };
-    const flow = provider_login.prepareFlow(profile, options, host.oauthClientIdFor(profile.id)) catch |err|
-        return refuse(failure, wire.STATUS_INVALID_ARGUMENT, provider_login.refusalText(err, options.method));
-    if (flow == .key_grant and request.method == .device_code)
-        return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "this provider's sign-in creates a key in the browser; device_code is not offered");
-    login.stage = .{ .flow = try startFlow(flow, failure) };
+    const flow = provider_login.prepareFlow(profile, options, host.oauthClientIdFor(profile.id)) catch |err| {
+        login.stage = .{ .refused = @errorName(err) };
+        return login;
+    };
+    if (flow == .key_grant and request.method == .device_code) {
+        const pending = openrouter_login.Pending.begin(allocator, flow.key_grant.origin, flow.key_grant.grant) catch
+            return refuse(failure, wire.STATUS_INTERNAL_ERROR, "the sign-in could not start");
+        login.stage = .{ .grant_code = .{ .prepared = flow.key_grant, .pending = pending } };
+        return login;
+    }
+    login.stage = .{ .flow = try startFlow(flow, pastePrompt(request), failure) };
     return login;
 }
 
-fn startFlow(flow: provider_login.Flow, failure: *Failure) Error!*login_worker.LoginWorker {
+fn pastePrompt(request: BeginRequest) ?[]const u8 {
+    return if (request.paste_prompt) core_auth.PASTE_PROMPT else null;
+}
+
+fn startFlow(flow: provider_login.Flow, paste_prompt: ?[]const u8, failure: *Failure) Error!*login_worker.LoginWorker {
     const worker = allocator.create(login_worker.LoginWorker) catch return outOfMemory(failure);
     worker.* = login_worker.LoginWorker.initFlow(allocator, processIo(), flow);
+    worker.paste_box.prompt = paste_prompt;
     worker.start() catch {
         worker.owned.deinit();
         allocator.destroy(worker);
@@ -408,7 +478,8 @@ const State = enum { awaiting_input, running, awaiting_completion, succeeded, fa
 fn stateOf(login: *Login) State {
     if (login.completed) return .succeeded;
     return switch (login.stage) {
-        .key => if (login.cancelled) .cancelled else .awaiting_input,
+        .key, .grant_code => if (login.cancelled) .cancelled else .awaiting_input,
+        .refused => .failed,
         .metask => |worker| if (login.cancelled) .cancelled else switch (worker.currentState()) {
             .idle, .signing_in => .running,
             .models_ready => .awaiting_completion,
@@ -450,8 +521,12 @@ fn writePoll(out: *Writer, login: *Login) !void {
     var account: ?[]const u8 = null;
     var gateway: ?[]const u8 = null;
     var models: ?[]const u8 = null;
+    var verification_uri: ?[]const u8 = null;
+    const user_code: ?[]const u8 = null;
     switch (login.stage) {
         .key => {},
+        .grant_code => |entry| verification_uri = entry.pending.url,
+        .refused => |name| failure_name = name,
         .metask => |worker| {
             transcript = worker.copyTranscript(&transcript_buf);
             accepts_paste = login.method == .browser and state == .running;
@@ -489,6 +564,10 @@ fn writePoll(out: *Writer, login: *Login) !void {
     try out.optionalString(gateway);
     try out.raw(",\"models_json\":");
     try out.optionalString(models);
+    try out.raw(",\"verification_uri\":");
+    try out.optionalString(verification_uri);
+    try out.raw(",\"user_code\":");
+    try out.optionalString(user_code);
     try out.raw("}");
 }
 
@@ -500,12 +579,13 @@ pub fn submitLoginInput(login: *Login, input: []const u8, failure: *Failure) Err
         .key => |entry| {
             if (state != .awaiting_input) return refuse(failure, wire.STATUS_INVALID_STATE, "the sign-in takes no input now");
             const options: provider_login.Options = .{ .state_root = login.root };
-            const prepared = provider_login.prepareApiKey(entry.profile, entry.key_page, null, input, options) catch |err| switch (err) {
+            var prepared = provider_login.prepareApiKey(entry.profile, entry.key_page, null, input, options) catch |err| switch (err) {
                 error.EmptyKey => return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "the key is empty"),
                 error.NoKeySetup, error.UnknownKeyPage => return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "this provider takes no pasted key on that page"),
             };
             if (prepared.secret.len > provider_login.MAX_KEY_LEN) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "the key is longer than any provider issues");
-            const worker = try startFlow(.{ .api_key = prepared }, failure);
+            prepared.check = entry.check;
+            const worker = try startFlow(.{ .api_key = prepared }, null, failure);
             if (entry.key_page) |page| allocator.free(page);
             login.stage = .{ .flow = worker };
         },
@@ -517,6 +597,16 @@ pub fn submitLoginInput(login: *Login, input: []const u8, failure: *Failure) Err
             if (!worker.takesPastedAddress() or state != .running) return refuse(failure, wire.STATUS_INVALID_STATE, "the sign-in takes no pasted address now");
             worker.pasteAddress(input);
         },
+        .grant_code => |*entry| {
+            if (state != .awaiting_input) return refuse(failure, wire.STATUS_INVALID_STATE, "the sign-in takes no input now");
+            if (std.mem.trim(u8, input, " \t\r\n").len == 0) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "the code is empty");
+            var prepared = entry.prepared;
+            prepared.pasted = .{ .code = input, .verifier = entry.pending.verifier() };
+            const worker = try startFlow(.{ .key_grant = prepared }, null, failure);
+            entry.pending.deinit();
+            login.stage = .{ .flow = worker };
+        },
+        .refused => return refuse(failure, wire.STATUS_INVALID_STATE, "the sign-in takes no input now"),
     }
 }
 
@@ -631,18 +721,20 @@ pub fn cancelLogin(login: *Login) void {
     _ = login.mutex.lock();
     defer _ = login.mutex.unlock();
     switch (login.stage) {
-        .key => login.cancelled = true,
+        .key, .grant_code => login.cancelled = true,
         .metask => |worker| {
             worker.cancel();
             login.cancelled = true;
         },
         .flow => |worker| worker.cancel(),
+        .refused => {},
     }
 }
 
 pub fn releaseLogin(login: *Login) void {
     switch (login.stage) {
         .key => |entry| if (entry.key_page) |page| allocator.free(page),
+        .grant_code => |*entry| entry.pending.deinit(),
         .metask => |worker| worker.release(),
         .flow => |worker| {
             worker.cancel();
@@ -650,6 +742,7 @@ pub fn releaseLogin(login: *Login) void {
             worker.owned.deinit();
             allocator.destroy(worker);
         },
+        .refused => {},
     }
     if (login.token_json) |body| {
         std.crypto.secureZero(u8, body);

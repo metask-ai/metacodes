@@ -43,10 +43,8 @@ pub const WebEnv = startup.WebEnv;
 pub const resolveWebSurface = startup.resolveWebSurface;
 const repl = @import("repl/loop.zig");
 const auth = @import("metacodes-internal").core.auth;
-const oauth_login = @import("metacodes-internal").api.oauth_login;
 const provider_login = @import("metacodes-internal").api.provider_login;
 const openrouter_login = @import("metacodes-internal").api.openrouter_login;
-const openrouter_catalog = @import("metacodes-internal").api.openrouter_catalog;
 const metask_oauth_mod = @import("metacodes-internal").api.metask_oauth;
 const catalog_mod = @import("metacodes-internal").api.catalog;
 const provider_oauth_mod = @import("metacodes-internal").provider.oauth;
@@ -69,6 +67,8 @@ const presets_mod = app_presets;
 const build_options = @import("build_info");
 pub const kernel_runtime = @import("kernel_runtime.zig");
 const kernel_auth = @import("kernel_auth.zig");
+const key_sign_in = @import("metacodes-runner").key_sign_in;
+const platform_browser = @import("metacodes-internal").platform.browser;
 
 const VERSION = @import("metacodes-internal").version.semver;
 
@@ -87,9 +87,7 @@ fn panicAfterPendingOutput(msg: []const u8, first_trace_addr: ?usize) noreturn {
 }
 
 const provider_ids = @import("metacodes-internal").provider.ids;
-const provider_credential = @import("metacodes-internal").provider.credential;
 const provider_profile = @import("metacodes-internal").provider.profile;
-const provider_registry = @import("metacodes-internal").provider.registry;
 const provider_config_store = @import("metacodes-internal").provider.config_store;
 const provider_api_key_store = @import("metacodes-internal").provider.api_key_store;
 const api_metask_sign_in = @import("metacodes-internal").api.metask_sign_in; // `/login`'s browser sign-in on a worker (#485)
@@ -426,7 +424,7 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
         return 1;
     };
     // The template lists this version's built-in providers (#486).
-    options.local_config_template = state_env_mod.renderExample(allocator, &provider_registry.BUILTIN_PROFILES) catch {
+    options.local_config_template = state_env_mod.renderBuiltinExample(allocator) catch {
         std.debug.print("error: out of memory\n", .{});
         return 1;
     };
@@ -717,7 +715,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     // PKCE is the desktop default; a headless or SSH session has no browser to
     // open and no loopback address to be redirected to, so it asks for the
     // device-code flow explicitly.
-    var login_method: oauth_login.Method = .loopback;
+    var login_method: LoginMethod = .loopback;
     // The registered OAuth client this installation presents. Not a secret,
     // but not something the profile can guess either.
     var client_id: ?[]const u8 = null;
@@ -801,22 +799,25 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     }
 
     if (provider_name) |name| {
+        var sign_ins = SignIns.read(allocator);
+        defer if (sign_ins) |*held| held.deinit();
+        const provider: ?SignInProvider = if (sign_ins) |*held| held.find(name) else null;
         // A provider whose own site hands out a key (OpenRouter's key grant)
         // signs in there unless a key is given: in the browser, or with
         // `--device-code` on another device.
-        if (mode == .browser and key_page == null and !key_from_stdin and check_key and providerDeclaresKeyGrant(allocator, name)) {
+        if (mode == .browser and key_page == null and !key_from_stdin and check_key and declaresKeyGrant(provider)) {
             if (client_id != null) {
                 std.debug.print("error: that provider signs in without an OAuth client; drop --client-id\n", .{});
                 return 2;
             }
-            return runProviderKeyGrantLogin(allocator, init.io, state_dir, name, .{
+            return runProviderKeyGrantLogin(allocator, init.io, state_dir, provider.?, .{
                 .open_browser = open_browser,
                 .other_device = login_method == .device_code,
             });
         }
         // A provider without an OAuth grant but with a page to create a key on
         // signs in with a pasted key (`ProviderProfile.api_key_setup`).
-        if (providerTakesPastedKey(allocator, name, client_id, login_method) or key_page != null or key_from_stdin or !check_key) {
+        if (takesPastedKey(provider, client_id, login_method) or key_page != null or key_from_stdin or !check_key) {
             if (mode == .oauth_json) {
                 std.debug.print("error: --oauth-token-json is for providers that sign in with OAuth\n", .{});
                 return 2;
@@ -825,7 +826,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
                 printLoginHelp();
                 return 0;
             }
-            return runProviderKeyLogin(allocator, init.io, state_dir, name, .{
+            return runProviderKeyLogin(allocator, init.io, state_dir, name, if (sign_ins) |*held| held else null, .{
                 .key = if (mode == .api_key) value else null,
                 .from_stdin = key_from_stdin,
                 .page = key_page,
@@ -845,7 +846,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
             // polling loop, and it is the only path when a token was minted
             // somewhere else entirely.
             .oauth_json => return storeProviderOAuthToken(allocator, name, value.?, client_id),
-            .browser => return runProviderOAuthLogin(allocator, init.io, name, .{
+            .browser => return runProviderOAuthLogin(allocator, name, if (sign_ins) |*held| held else null, .{
                 .method = login_method,
                 .open_browser = open_browser,
                 .client_id = client_id,
@@ -1078,16 +1079,24 @@ fn finishMetaskSignIn(allocator: std.mem.Allocator, io: std.Io, state_dir: []con
         catalog.entries.items[choice.model].model_id,
         catalog_mod.effortLabel(catalog.entries.items[choice.model].effort_vocabulary, choice.effort),
     });
-    printReplacedNote(replaced.revoke(token_json, metask_oauth_mod.siteUrl(), 5000));
+    printReplacedNote(@tagName(replaced.revoke(token_json, metask_oauth_mod.siteUrl(), 5000)));
     forgetDefaultForSignIn(allocator, state_dir);
     return 0;
 }
 
 /// What a sign-in says about the Metask session it replaced (#560).
-fn printReplacedNote(outcome: metask_oauth_mod.ReplacedOutcome) void {
-    const note = metask_oauth_mod.replacedNote(outcome) orelse return;
-    std.debug.print("{s}{s}\n", .{ if (note.warn) "warning: " else "", note.text });
+fn printReplacedNote(outcome: []const u8) void {
+    const replaced = std.meta.stringToEnum(Replaced, outcome) orelse .failed;
+    switch (replaced) {
+        .nothing_replaced => {},
+        .revoked => std.debug.print("Metask revoked the previous sign-in.\n", .{}),
+        .failed => std.debug.print("warning: Metask could not revoke the previous sign-in; it stays valid there until it expires.\n", .{}),
+        .timed_out => std.debug.print("warning: Metask did not answer the revocation of the previous sign-in in time; it may stay valid there until it expires.\n", .{}),
+        .other_site => std.debug.print("warning: The previous sign-in is from another Metask site, so it was not revoked; it stays valid there until it expires.\n", .{}),
+    }
 }
+
+const Replaced = enum { nothing_replaced, revoked, failed, timed_out, other_site };
 
 const ModelChoice = struct { model: usize, effort: types.ReasoningEffort };
 
@@ -1163,23 +1172,166 @@ fn loginMessagesUrl() []const u8 {
     return client.ANTHROPIC_API_URL;
 }
 
-/// Fetch and keep OpenRouter's listing with a key just stored, so the next
-/// start lists the account's models. A failure costs the list, not the key.
-fn fetchOpenRouterListing(allocator: std.mem.Allocator, io: std.Io, state_dir: []const u8, key: []const u8) void {
-    const count = openrouter_catalog.refresh(allocator, io, state_dir, key, null) catch |err| {
-        std.debug.print("warning: OpenRouter's model list could not be fetched ({s}); `/providers refresh` fetches it again\n", .{@errorName(err)});
-        return;
-    };
-    std.debug.print("{d} OpenRouter models take tools; /model lists them.\n", .{count});
+const SignInStatus = struct {
+    providers: []const SignInProvider = &.{},
+};
+
+const SignInProvider = struct {
+    id: []const u8,
+    label: []const u8,
+    aliases: []const []const u8 = &.{},
+    key: ?StoredKey = null,
+    oauth: bool = false,
+    key_grant: ?KeyGrantSite = null,
+    key_setup: ?KeySetup = null,
+    methods: []const []const u8 = &.{},
+
+    fn named(self: SignInProvider, name: []const u8) bool {
+        if (std.mem.eql(u8, self.id, name)) return true;
+        for (self.aliases) |alias| if (std.mem.eql(u8, alias, name)) return true;
+        return false;
+    }
+
+    fn offers(self: SignInProvider, method: []const u8) bool {
+        for (self.methods) |offered| if (std.mem.eql(u8, offered, method)) return true;
+        return false;
+    }
+};
+
+const KeyGrantSite = struct { origin: []const u8 };
+
+const KeySetup = struct {
+    note: ?[]const u8 = null,
+    default_page: ?[]const u8 = null,
+    pages: []const KeyPage = &.{},
+
+    fn page(self: KeySetup, id: []const u8) ?KeyPage {
+        for (self.pages) |candidate| if (std.mem.eql(u8, candidate.id, id)) return candidate;
+        return null;
+    }
+};
+
+const KeyPage = struct { id: []const u8, label: []const u8, url: ?[]const u8 = null };
+
+const StoredKey = struct {
+    path: []const u8 = "",
+    label: ?[]const u8 = null,
+    expires_at: ?[]const u8 = null,
+    described: bool = false,
+    limit_usd: ?f64 = null,
+    free_tier: ?bool = null,
+    manage_url: ?[]const u8 = null,
+};
+
+const SignIns = struct {
+    answer: kernel_auth.Answer,
+    status: SignInStatus,
+
+    fn read(gpa: std.mem.Allocator) ?SignIns {
+        var answer = kernel_auth.status(gpa) catch return null;
+        if (!answer.ok()) {
+            answer.deinit();
+            return null;
+        }
+        printHostNotices(&answer);
+        const status = answer.decode(SignInStatus) catch {
+            answer.deinit();
+            return null;
+        };
+        return .{ .answer = answer, .status = status };
+    }
+
+    fn find(self: *const SignIns, name: []const u8) ?SignInProvider {
+        for (self.status.providers) |provider| if (provider.named(name)) return provider;
+        return null;
+    }
+
+    fn deinit(self: *SignIns) void {
+        self.answer.deinit();
+    }
+};
+
+const LoginMethod = enum { loopback, device_code };
+
+fn declaresKeyGrant(provider: ?SignInProvider) bool {
+    const found = provider orelse return false;
+    return found.key_grant != null;
 }
 
-/// Whether `name` is a provider that declares a key grant
-/// (`ProviderProfile.key_grant`).
-fn providerDeclaresKeyGrant(allocator: std.mem.Allocator, name: []const u8) bool {
-    const host = buildProviderHost(allocator) orelse return false;
-    defer host.destroy();
-    const profile = host.registry.find(name) orelse return false;
-    return profile.key_grant != null;
+/// Whether `name` is a provider whose login is a pasted key: it declares a
+/// key page and no OAuth grant this login could run, the rule `/login`
+/// follows (`prepareFlow`). OpenAI declares a grant but no client to present
+/// with it, so it takes a key unless a client is configured for it. Asking
+/// for the grant (`--client-id`, `--device-code`) keeps it for a provider
+/// that has one, which then says what it lacks.
+fn takesPastedKey(provider: ?SignInProvider, client_id: ?[]const u8, method: LoginMethod) bool {
+    const found = provider orelse return false;
+    if (found.key_setup == null) return false;
+    if (!found.oauth) return true;
+    if (client_id != null or method != .loopback) return false;
+    return !found.offers("browser");
+}
+
+const LoginPoll = struct {
+    state: []const u8,
+    transcript: []const u8 = "",
+    accepts_pasted_address: bool = false,
+    paste_refusal: ?[]const u8 = null,
+    failure: ?[]const u8 = null,
+    failure_cause: ?[]const u8 = null,
+    verification_uri: ?[]const u8 = null,
+
+    fn is(self: LoginPoll, state: []const u8) bool {
+        return std.mem.eql(u8, self.state, state);
+    }
+};
+
+const Polled = struct {
+    answer: kernel_auth.Answer,
+    poll: LoginPoll,
+
+    fn deinit(self: *Polled) void {
+        self.answer.deinit();
+    }
+};
+
+fn pollLogin(gpa: std.mem.Allocator, login: kernel_auth.Login) !Polled {
+    var answer = try login.poll(gpa);
+    errdefer answer.deinit();
+    if (!answer.ok()) return error.PollRefused;
+    return .{ .answer = answer, .poll = try answer.decode(LoginPoll) };
+}
+
+const LoginWatch = struct {
+    paste: ?*terminal_prompt.StdinPaste = null,
+    printed: usize = 0,
+    awaiting_verdict: bool = false,
+};
+
+fn waitForLogin(gpa: std.mem.Allocator, login: kernel_auth.Login, watch: *LoginWatch) !Polled {
+    while (true) {
+        var polled = try pollLogin(gpa, login);
+        const poll = polled.poll;
+        if (poll.transcript.len > watch.printed) {
+            std.debug.print("{s}", .{poll.transcript[watch.printed..]});
+            watch.printed = poll.transcript.len;
+        }
+        if (watch.awaiting_verdict) if (poll.paste_refusal) |why| {
+            std.debug.print("{s}\n", .{terminal_prompt.pasteRefusalText(why)});
+            watch.awaiting_verdict = false;
+        };
+        if (!poll.is("running")) return polled;
+        polled.deinit();
+        if (poll.accepts_pasted_address) if (watch.paste) |paste| {
+            var line_buf: [4096]u8 = undefined;
+            if (paste.next(&line_buf)) |line| {
+                var submitted = try login.submit(gpa, line);
+                submitted.deinit();
+                watch.awaiting_verdict = true;
+            }
+        };
+        util_time.sleepMs(50);
+    }
 }
 
 const KeyGrantRequest = struct {
@@ -1193,51 +1345,56 @@ const KeyGrantRequest = struct {
 /// of the user's own account (OpenRouter): the browser here, or another
 /// device and a pasted code. The key ends in the provider's key file, as a
 /// pasted one does.
-fn runProviderKeyGrantLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []const u8, name: []const u8, request: KeyGrantRequest) u8 {
-    const host = buildProviderHost(allocator) orelse {
-        std.debug.print("error: the provider registry is unavailable\n", .{});
-        return 1;
-    };
-    defer host.destroy();
-    const profile = host.registry.find(name) orelse {
-        std.debug.print("error: unknown provider '{s}'\n", .{name});
+fn runProviderKeyGrantLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []const u8, provider: SignInProvider, request: KeyGrantRequest) u8 {
+    const site = provider.key_grant.?;
+    if (provider.key_setup == null) {
+        std.debug.print("error: {s} declares no sign-in that creates a key\n", .{provider.label});
         return 2;
-    };
-    var prepared = provider_login.prepareKeyGrant(profile, .{
-        .state_root = state_dir,
-        .open_browser = request.open_browser,
-    }) orelse {
-        std.debug.print("error: {s} declares no sign-in that creates a key\n", .{profile.display_name});
-        return 2;
-    };
+    }
     var other_device = request.other_device;
     // Over SSH a loopback redirect lands on this machine, and the browser
     // that would follow it is on another one.
-    if (!other_device and request.open_browser and auth.sshSession()) {
+    if (!other_device and request.open_browser and terminal_prompt.sshSession()) {
         std.debug.print("This looks like an SSH session: sign in on another device instead. (--no-browser keeps the browser sign-in.)\n", .{});
         other_device = true;
     }
-    const previous = openrouter_login.storedKeyManageUrl(allocator, state_dir, profile.id, prepared.origin, prepared.grant);
-    defer if (previous) |url| allocator.free(url);
+    const previous = if (provider.key) |key| key.manage_url else null;
     var retry_buf: [160]u8 = undefined;
-    const retry = std.fmt.bufPrint(&retry_buf, "`{s} login --provider {s}`", .{ invokedCommand(allocator), profile.id.slice() }) catch "the login";
+    const retry = std.fmt.bufPrint(&retry_buf, "`{s} login --provider {s}`", .{ invokedCommand(allocator), provider.id }) catch "the login";
 
-    var code_buf: [provider_login.MAX_KEY_LEN]u8 = undefined;
-    defer std.crypto.secureZero(u8, &code_buf);
-    var pending: ?openrouter_login.Pending = null;
-    defer if (pending) |*value| value.deinit();
+    if (other_device) requireInteractiveLogin() catch {
+        std.debug.print("error: no terminal to paste the code into; pass a key you created at {s}/keys with --api-key-stdin\n", .{site.origin});
+        return 2;
+    };
+    const login = switch (kernel_auth.Login.begin(allocator, .{
+        .provider = provider.id,
+        .method = if (other_device) "device_code" else "browser",
+        .open_browser = request.open_browser,
+    }) catch |err| {
+        std.debug.print("error: the sign-in could not start ({s})\n", .{@errorName(err)});
+        return 1;
+    }) {
+        .started => |started| started,
+        .refused => |refusal| {
+            var answer = refusal;
+            defer answer.deinit();
+            std.debug.print("error: the sign-in could not start ({s})\n", .{answer.diagnostic});
+            return 1;
+        },
+    };
+    defer login.release();
+    var watch: LoginWatch = .{};
     if (other_device) {
-        requireInteractiveLogin() catch {
-            std.debug.print("error: no terminal to paste the code into; pass a key you created at {s}/keys with --api-key-stdin\n", .{prepared.origin});
-            return 2;
-        };
-        pending = openrouter_login.Pending.begin(allocator, prepared.origin, prepared.grant) catch |err| {
+        var waiting = pollLogin(allocator, login) catch |err| {
             std.debug.print("error: the sign-in could not start ({s})\n", .{@errorName(err)});
             return 1;
         };
-        std.debug.print("Open this URL on any device and approve the new API key:\n{s}\n\n", .{pending.?.url});
+        defer waiting.deinit();
+        std.debug.print("Open this URL on any device and approve the new API key:\n{s}\n\n", .{waiting.poll.verification_uri orelse ""});
+        var code_buf: [key_buffer_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &code_buf);
         var prompt_buf: [160]u8 = undefined;
-        const prompt = std.fmt.bufPrint(&prompt_buf, "Paste the code {s} shows (it is not echoed) and press Enter: ", .{profile.display_name}) catch "Paste the code and press Enter: ";
+        const prompt = std.fmt.bufPrint(&prompt_buf, "Paste the code {s} shows (it is not echoed) and press Enter: ", .{provider.label}) catch "Paste the code and press Enter: ";
         const code_len = readSecretLine(prompt, &code_buf) catch |err| {
             std.debug.print("\n", .{});
             if (err == error.Interrupted) {
@@ -1252,46 +1409,89 @@ fn runProviderKeyGrantLogin(allocator: std.mem.Allocator, io: std.Io, state_dir:
             std.debug.print("No code was entered; nothing was stored.\n", .{});
             return 2;
         }
-        prepared.pasted = .{ .code = code_buf[0..code_len], .verifier = pending.?.verifier() };
-    }
-    _ = prepared.run(allocator, io, oauth_login.stderrNotify(), null) catch |err| {
-        if (err == error.Aborted) {
-            std.debug.print("Login interrupted; nothing was stored.\n", .{});
-            return 130;
+        var submitted = login.submit(allocator, code_buf[0..code_len]) catch |err| {
+            std.debug.print("error: the sign-in could not start ({s})\n", .{@errorName(err)});
+            return 1;
+        };
+        defer submitted.deinit();
+        if (!submitted.ok()) {
+            std.debug.print("error: the sign-in could not start ({s})\n", .{submitted.diagnostic});
+            return 1;
         }
-        var line_buf: [320]u8 = undefined;
-        std.debug.print("{s}\n", .{openrouter_login.failureLine(&line_buf, err, profile.display_name, retry)});
+    }
+    var settled = waitForLogin(allocator, login, &watch) catch |err| {
+        std.debug.print("error: the sign-in could not start ({s})\n", .{@errorName(err)});
         return 1;
     };
-
-    var stored = provider_api_key_store.load(allocator, state_dir, profile.id) catch null;
-    defer if (stored) |*value| value.deinit();
-    const meta: provider_api_key_store.Meta = if (stored) |value| value.meta else .{};
-    var line_buf: [512]u8 = undefined;
-    var line: std.Io.Writer = .fixed(&line_buf);
-    openrouter_login.writeSignedIn(&line, profile.display_name, meta) catch {};
-    std.debug.print("{s}\n", .{line.buffered()});
-    const current = if (stored) |value| openrouter_login.manageUrl(allocator, prepared.origin, prepared.grant, value.secret) catch null else null;
-    defer if (current) |url| allocator.free(url);
-    var notes_buf: [1024]u8 = undefined;
-    var notes: std.Io.Writer = .fixed(&notes_buf);
-    openrouter_login.writeAfterSignIn(&notes, profile.display_name, prepared.origin, meta, previous, current) catch {};
-    std.debug.print("{s}", .{notes.buffered()});
-    const key_path = provider_api_key_store.pathFor(allocator, state_dir, profile.id) catch null;
-    defer if (key_path) |path| allocator.free(path);
-    std.debug.print("The key is stored in {s}.\n", .{key_path orelse "the state root"});
-    if (stored) |value| fetchOpenRouterListing(allocator, io, state_dir, value.secret);
-    var local_config = loadLocalConfig(allocator, allocator, state_dir);
-    defer local_config.deinit();
-    if (provider_login.keyShadowedBy(profile, provider_credential.EnvLookup.process(), local_config.lookup())) |shadow| {
-        var notice_buf: [std.fs.max_path_bytes + 256]u8 = undefined;
-        var notice: std.Io.Writer = .fixed(&notice_buf);
-        provider_login.writeKeyShadowNotice(&notice, shadow, local_config.path) catch {};
-        std.debug.print("warning: {s}\n", .{notice.buffered()});
+    defer settled.deinit();
+    if (settled.poll.is("cancelled")) {
+        std.debug.print("Login interrupted; nothing was stored.\n", .{});
+        return 130;
     }
+    if (!settled.poll.is("succeeded")) {
+        var line_buf: [320]u8 = undefined;
+        std.debug.print("{s}\n", .{keyGrantFailureLine(&line_buf, settled.poll.failure orelse "", provider.label, retry)});
+        return 1;
+    }
+
+    var after = SignIns.read(allocator);
+    defer if (after) |*value| value.deinit();
+    const stored: ?StoredKey = if (after) |*value| (if (value.find(provider.id)) |found| found.key else null) else null;
+    const meta: StoredKey = stored orelse .{};
+    std.debug.print("Signed in to {s}", .{provider.label});
+    printKeyDescription(meta);
+    std.debug.print("\n", .{});
+    printAfterKeySignIn(provider.label, site.origin, meta, previous, meta.manage_url);
+    std.debug.print("The key is stored in {s}.\n", .{if (stored) |key| key.path else "the state root"});
+    if (stored != null) key_sign_in.keepOpenRouterListing(allocator, io, state_dir, provider.id);
+    _ = key_sign_in.warnShadowed(allocator, state_dir, provider.id);
     std.debug.print("No secret was printed.\n", .{});
     return 0;
 }
+
+fn keyGrantFailureLine(buffer: []u8, failure: []const u8, provider_label: []const u8, retry: []const u8) []const u8 {
+    const line = if (std.mem.eql(u8, failure, "KeyGrantDeclined"))
+        std.fmt.bufPrint(buffer, "{s} did not create a key: the request was declined. Nothing was stored.", .{provider_label})
+    else if (std.mem.eql(u8, failure, "KeyGrantCodeExpired"))
+        std.fmt.bufPrint(buffer, "That code expired (codes last 10 minutes). Run {s} again.", .{retry})
+    else if (std.mem.eql(u8, failure, "KeyGrantCodeRefused"))
+        std.fmt.bufPrint(buffer, "{s} refused the code. Copy it whole from the page that showed it, or start over with {s}.", .{ provider_label, retry })
+    else if (std.mem.eql(u8, failure, "KeyGrantExchangeFailed"))
+        std.fmt.bufPrint(buffer, "{s} answered without a key. Nothing was stored; run {s} again.", .{ provider_label, retry })
+    else
+        std.fmt.bufPrint(buffer, "Could not reach {s} ({s}). Nothing was stored.", .{ provider_label, failure });
+    return line catch "The sign-in failed. Nothing was stored.";
+}
+
+fn printKeyDescription(meta: StoredKey) void {
+    if (!meta.described) return;
+    if (meta.label) |label| {
+        std.debug.print(" · key {s} on your account", .{label});
+    } else {
+        std.debug.print(" · a new key on your account", .{});
+    }
+    if (meta.limit_usd) |limit| {
+        std.debug.print(" · spending limit ${d:.2}", .{limit});
+    } else {
+        std.debug.print(" · no spending limit", .{});
+    }
+    if (meta.expires_at) |when| {
+        std.debug.print(" · expires {s}", .{when[0..@min(when.len, 10)]});
+    } else {
+        std.debug.print(" · never expires", .{});
+    }
+}
+
+fn printAfterKeySignIn(provider_label: []const u8, origin: []const u8, meta: StoredKey, previous: ?[]const u8, current: ?[]const u8) void {
+    if (meta.free_tier orelse false) {
+        std.debug.print("Your {s} account has no credits yet: only free models (:free) answer until you add some at {s}/credits\n", .{ provider_label, origin });
+    }
+    const old = previous orelse return;
+    if (current) |now| if (std.mem.eql(u8, old, now)) return;
+    std.debug.print("The key from your previous sign-in may still work on {s}; delete it there if you no longer need it: {s}\n", .{ provider_label, old });
+}
+
+const key_buffer_len = 512;
 
 const KeyLoginRequest = struct {
     /// `--api-key <key>`.
@@ -1304,39 +1504,21 @@ const KeyLoginRequest = struct {
     check: bool = true,
 };
 
-/// Whether `name` is a provider whose login is a pasted key: it declares a
-/// key page and no OAuth grant this login could run, the rule `/login`
-/// follows (`prepareFlow`). OpenAI declares a grant but no client to present
-/// with it, so it takes a key unless a client is configured for it. Asking
-/// for the grant (`--client-id`, `--device-code`) keeps it for a provider
-/// that has one, which then says what it lacks.
-fn providerTakesPastedKey(allocator: std.mem.Allocator, name: []const u8, client_id: ?[]const u8, method: oauth_login.Method) bool {
-    const host = buildProviderHost(allocator) orelse return false;
-    defer host.destroy();
-    const profile = host.registry.find(name) orelse return false;
-    if (profile.api_key_setup == null) return false;
-    provider_login.requireOAuthCapable(profile) catch return true;
-    if (client_id != null or method != .loopback) return false;
-    _ = provider_login.prepareProfileWith(profile, .{ .state_root = "" }, host.oauthClientIdFor(profile.id)) catch return true;
-    return false;
-}
-
 /// `metacodes login --provider <id>` for a provider that signs in with an API
 /// key: the user picks the plan, the page the key is created on opens, the
 /// pasted key is read without echo, checked, and stored in the provider's own
 /// key file.
-fn runProviderKeyLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []const u8, name: []const u8, request: KeyLoginRequest) u8 {
-    const host = buildProviderHost(allocator) orelse {
+fn runProviderKeyLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []const u8, name: []const u8, sign_ins: ?*const SignIns, request: KeyLoginRequest) u8 {
+    const known = sign_ins orelse {
         std.debug.print("error: the provider registry is unavailable\n", .{});
         return 1;
     };
-    defer host.destroy();
-    const profile = host.registry.find(name) orelse {
+    const provider = known.find(name) orelse {
         std.debug.print("error: unknown provider '{s}'\n", .{name});
         return 2;
     };
-    const setup = profile.api_key_setup orelse {
-        std.debug.print("error: {s} declares no page to create an API key on; set its environment variable instead\n", .{profile.display_name});
+    const setup = provider.key_setup orelse {
+        std.debug.print("error: {s} declares no page to create an API key on; set its environment variable instead\n", .{provider.label});
         return 2;
     };
     if (request.key != null and request.from_stdin) {
@@ -1345,14 +1527,14 @@ fn runProviderKeyLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
     }
     const interactive = request.key == null and !request.from_stdin;
 
-    var page = if (request.page) |id| profile.keyPage(id) orelse {
-        std.debug.print("error: unknown key page '{s}'; {s} has:", .{ id, profile.display_name });
-        for (setup.pages) |candidate| std.debug.print(" {s}", .{candidate.id.slice()});
+    var page = if (request.page) |id| setup.page(id) orelse {
+        std.debug.print("error: unknown key page '{s}'; {s} has:", .{ id, provider.label });
+        for (setup.pages) |candidate| std.debug.print(" {s}", .{candidate.id});
         std.debug.print("\n", .{});
         return 2;
-    } else profile.defaultKeyPage(profile.default_channel).?;
+    } else setup.page(setup.default_page.?).?;
 
-    var key_buffer: [provider_login.MAX_KEY_LEN]u8 = undefined;
+    var key_buffer: [key_buffer_len]u8 = undefined;
     var key_len: usize = 0;
     // The whole buffer: a read that fails part way (too long, interrupted)
     // has written bytes past a `key_len` that is still 0.
@@ -1363,13 +1545,13 @@ fn runProviderKeyLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
             std.debug.print("error: no terminal to paste the key into; use --api-key-stdin\n", .{});
             return 2;
         };
-        if (page.url != null) std.debug.print("Create an API key for {s}.\n", .{profile.display_name});
+        if (page.url != null) std.debug.print("Create an API key for {s}.\n", .{provider.label});
         if (setup.note) |note| std.debug.print("{s}\n", .{note});
         if (request.page == null and setup.pages.len > 1) {
             std.debug.print("\nWhich plan is the key for?\n", .{});
             var default_index: usize = 0;
             for (setup.pages, 0..) |candidate, i| {
-                if (candidate.id.eql(page.id)) default_index = i;
+                if (std.mem.eql(u8, candidate.id, page.id)) default_index = i;
                 std.debug.print("  {d}. {s}\n", .{ i + 1, candidate.label });
             }
             std.debug.print("Choose [1-{d}] (Enter = {d}): ", .{ setup.pages.len, default_index + 1 });
@@ -1388,12 +1570,12 @@ fn runProviderKeyLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
         var prompt_buf: [256]u8 = undefined;
         const prompt = if (page.url) |url| prompt: {
             std.debug.print("\nOpen this page and create a key:\n{s}\n\n", .{url});
-            if (request.open_browser) auth.openBrowser(allocator, url) catch {};
+            if (request.open_browser) platform_browser.open(allocator, url) catch {};
             break :prompt "Paste the key (it is not shown) and press Enter: ";
         } else
             // A provider the user configured: the key comes from whoever
             // runs it, and there is no page to open.
-            std.fmt.bufPrint(&prompt_buf, "Paste the API key for {s} (it is not shown) and press Enter: ", .{profile.display_name}) catch "Paste the key (it is not shown) and press Enter: ";
+            std.fmt.bufPrint(&prompt_buf, "Paste the API key for {s} (it is not shown) and press Enter: ", .{provider.label}) catch "Paste the key (it is not shown) and press Enter: ";
         key_len = readSecretLine(prompt, &key_buffer) catch |err| {
             std.debug.print("\n", .{});
             if (err == error.Interrupted) {
@@ -1419,64 +1601,83 @@ fn runProviderKeyLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
         key_len = given.len;
     }
 
-    var prepared = provider_login.prepareApiKey(profile, page.id.slice(), null, key_buffer[0..key_len], .{
-        .state_root = state_dir,
-        .open_browser = false,
-    }) catch |err| {
-        std.debug.print("error: {s}\n", .{switch (err) {
-            error.EmptyKey => "no key was entered; nothing was stored",
-            error.UnknownKeyPage => "unknown key page",
-            error.NoKeySetup => "this provider declares no key page",
-        }});
+    if (std.mem.trim(u8, key_buffer[0..key_len], " \t\r\n").len == 0) {
+        std.debug.print("error: no key was entered; nothing was stored\n", .{});
         return 2;
+    }
+    const login = switch (kernel_auth.Login.begin(allocator, .{
+        .provider = provider.id,
+        .method = "api_key",
+        .key_page = page.id,
+        .check = request.check,
+    }) catch |err| {
+        std.debug.print("error: the key was not stored: {s}\n", .{@errorName(err)});
+        return 1;
+    }) {
+        .started => |started| started,
+        .refused => |refusal| {
+            var answer = refusal;
+            defer answer.deinit();
+            std.debug.print("error: the key was not stored: {s}\n", .{answer.diagnostic});
+            return 1;
+        },
     };
-    prepared.check = request.check;
-    _ = prepared.run(allocator, io, oauth_login.stderrNotify(), null) catch |err| {
-        switch (err) {
-            error.KeyRefused => std.debug.print(
-                "{s} refused this key; nothing was stored. Check that it was copied whole and that it is a key for {s}.\n",
-                .{ profile.display_name, page.label },
-            ),
-            error.KeyCheckFailed => std.debug.print(
-                "The key could not be checked (network or provider error); nothing was stored. Retry, or store it unchecked with --no-check.\n",
-                .{},
-            ),
-            else => std.debug.print("error: the key was not stored: {s}\n", .{@errorName(err)}),
-        }
+    defer login.release();
+    var submitted = login.submit(allocator, key_buffer[0..key_len]) catch |err| {
+        std.debug.print("error: the key was not stored: {s}\n", .{@errorName(err)});
         return 1;
     };
+    defer submitted.deinit();
+    if (!submitted.ok()) {
+        std.debug.print("error: the key was not stored: {s}\n", .{submitted.diagnostic});
+        return 1;
+    }
+    var watch: LoginWatch = .{};
+    var settled = waitForLogin(allocator, login, &watch) catch |err| {
+        std.debug.print("error: the key was not stored: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    defer settled.deinit();
+    if (!settled.poll.is("succeeded")) {
+        const failure = settled.poll.failure orelse settled.poll.state;
+        if (std.mem.eql(u8, failure, "KeyRefused")) {
+            std.debug.print(
+                "{s} refused this key; nothing was stored. Check that it was copied whole and that it is a key for {s}.\n",
+                .{ provider.label, page.label },
+            );
+        } else if (std.mem.eql(u8, failure, "KeyCheckFailed")) {
+            std.debug.print(
+                "The key could not be checked (network or provider error); nothing was stored. Retry, or store it unchecked with --no-check.\n",
+                .{},
+            );
+        } else {
+            std.debug.print("error: the key was not stored: {s}\n", .{failure});
+        }
+        return 1;
+    }
     // What a provider whose site creates keys (OpenRouter) said about it.
-    if (profile.key_grant != null) {
-        var stored = provider_api_key_store.load(allocator, state_dir, profile.id) catch null;
-        defer if (stored) |*value| value.deinit();
-        if (stored) |value| {
-            if (value.meta.described) {
-                var line_buf: [512]u8 = undefined;
-                var line: std.Io.Writer = .fixed(&line_buf);
-                openrouter_login.writeStored(&line, profile.display_name, value.meta) catch {};
-                std.debug.print("{s}\n", .{line.buffered()});
-                var notes_buf: [512]u8 = undefined;
-                var notes: std.Io.Writer = .fixed(&notes_buf);
-                openrouter_login.writeAfterSignIn(&notes, profile.display_name, openrouter_login.origin(profile.key_grant.?), value.meta, null, null) catch {};
-                std.debug.print("{s}", .{notes.buffered()});
+    if (provider.key_grant) |site| {
+        var after = SignIns.read(allocator);
+        defer if (after) |*value| value.deinit();
+        const stored: ?StoredKey = if (after) |*value| (if (value.find(provider.id)) |found| found.key else null) else null;
+        if (stored) |meta| {
+            if (meta.described) {
+                std.debug.print("Stored the key for {s}", .{provider.label});
+                printKeyDescription(meta);
+                std.debug.print("\n", .{});
+                printAfterKeySignIn(provider.label, site.origin, meta, null, null);
             }
-            if (request.check) fetchOpenRouterListing(allocator, io, state_dir, value.secret);
+            if (request.check) key_sign_in.keepOpenRouterListing(allocator, io, state_dir, provider.id);
         }
     }
     // A key variable for this provider in the shell or in `.env` is read
     // before the stored key (`credential.resolve`): say so, by name, rather
     // than promise that new sessions use the key just stored.
-    var local_config = loadLocalConfig(allocator, allocator, state_dir);
-    defer local_config.deinit();
-    if (provider_login.keyShadowedBy(profile, provider_credential.EnvLookup.process(), local_config.lookup())) |shadow| {
-        var notice_buf: [std.fs.max_path_bytes + 256]u8 = undefined;
-        var notice: std.Io.Writer = .fixed(&notice_buf);
-        provider_login.writeKeyShadowNotice(&notice, shadow, local_config.path) catch {};
-        std.debug.print("warning: {s}\n", .{notice.buffered()});
+    if (key_sign_in.warnShadowed(allocator, state_dir, provider.id)) {
         std.debug.print("No key was printed.\n", .{});
         return 0;
     }
-    std.debug.print("New sessions on {s} use it (`metacodes --provider {s}`, or pick a {s} model in /model). No key was printed.\n", .{ profile.display_name, profile.id.slice(), profile.display_name });
+    std.debug.print("New sessions on {s} use it (`metacodes --provider {s}`, or pick a {s} model in /model). No key was printed.\n", .{ provider.label, provider.id, provider.label });
     return 0;
 }
 
@@ -1717,14 +1918,10 @@ fn storeProviderOAuthToken(
     const provider = answer.string(&.{"provider"}) orelse provider_name;
     if (answer.ok()) {
         std.debug.print("Stored an OAuth login for provider '{s}'. No secret was printed.\n", .{provider});
-        printReplacedNote(replacedOutcome(answer.string(&.{"replaced"}) orelse "nothing_replaced"));
+        printReplacedNote(answer.string(&.{"replaced"}) orelse "nothing_replaced");
         return 0;
     }
     return reportImportRefusal(&answer, provider);
-}
-
-fn replacedOutcome(name: []const u8) metask_oauth_mod.ReplacedOutcome {
-    return std.meta.stringToEnum(metask_oauth_mod.ReplacedOutcome, name) orelse .failed;
 }
 
 fn reportImportRefusal(answer: *const kernel_auth.Answer, provider: []const u8) u8 {
@@ -1732,7 +1929,13 @@ fn reportImportRefusal(answer: *const kernel_auth.Answer, provider: []const u8) 
         std.debug.print("error: the login could not be stored ({s})\n", .{answer.diagnostic});
         return 2;
     };
-    const cause = answer.string(&.{"cause"}) orelse "unknown";
+    return printRefusal(kind, answer.string(&.{"cause"}) orelse "unknown", provider) orelse {
+        std.debug.print("error: the login could not be stored ({s})\n", .{kind});
+        return 2;
+    };
+}
+
+fn printRefusal(kind: []const u8, cause: []const u8, provider: []const u8) ?u8 {
     if (std.mem.eql(u8, kind, "UnknownProvider")) {
         std.debug.print("error: unknown provider '{s}'\n", .{provider});
         return 2;
@@ -1750,10 +1953,7 @@ fn reportImportRefusal(answer: *const kernel_auth.Answer, provider: []const u8) 
         );
         return 2;
     }
-    const err = std.meta.stringToEnum(ImportRefusal, kind) orelse {
-        std.debug.print("error: the login could not be stored ({s})\n", .{kind});
-        return 2;
-    };
+    const err = std.meta.stringToEnum(ImportRefusal, kind) orelse return null;
     return printImportRefusal(err, cause);
 }
 
@@ -1853,7 +2053,7 @@ pub fn loginProviderWithTokenResponse(
 }
 
 pub const ProviderLoginOptions = struct {
-    method: oauth_login.Method = .loopback,
+    method: LoginMethod = .loopback,
     open_browser: bool = true,
     /// Overrides the profile's declared client, and supplies one when the
     /// profile declares none.
@@ -1926,7 +2126,7 @@ fn runMetaskDeviceLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []c
         return 2;
     };
     std.debug.print("Stored Metask OAuth session. No secret was printed.\n", .{});
-    printReplacedNote(replaced.revoke(token_json, metask_oauth_mod.siteUrl(), 5000));
+    printReplacedNote(@tagName(replaced.revoke(token_json, metask_oauth_mod.siteUrl(), 5000)));
     std.debug.print("No model was chosen (not at a terminal): start with --model <id>, or choose one with /model.\n", .{});
     return 0;
 }
@@ -1942,79 +2142,82 @@ fn runMetaskDeviceLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []c
 /// both entry points converge on identical stored state.
 fn runProviderOAuthLogin(
     allocator: std.mem.Allocator,
-    io: std.Io,
     provider_name: []const u8,
+    sign_ins: ?*const SignIns,
     options: ProviderLoginOptions,
 ) u8 {
-    const host = buildProviderHost(allocator) orelse return 2;
-    defer host.destroy();
-
-    const built = host.registry.find(provider_name) orelse {
+    const known = sign_ins orelse return 2;
+    const provider = known.find(provider_name) orelse {
         std.debug.print("error: unknown provider '{s}'\n", .{provider_name});
         return 2;
     };
-    // Every refusal is decided in the kernel before anything is contacted;
-    // this only says which one, in the words the CLI has always used.
-    var stdin_paste: terminal_prompt.StdinPaste = .{};
-    const prepared = provider_login.prepareProfileWith(built, .{
-        .method = options.method,
+    const login = switch (kernel_auth.Login.begin(allocator, .{
+        .provider = provider.id,
+        .method = switch (options.method) {
+            .loopback => "browser",
+            .device_code => "device_code",
+        },
         .open_browser = options.open_browser,
         .client_id = options.client_id,
-        .state_root = hostRoot(),
-        .paste = if (options.method == .loopback) stdin_paste.source() else null,
-    }, host.oauthClientIdFor(built.id)) catch |err| switch (err) {
-        error.ProviderHasNoTokenEndpoint, error.ProviderAcceptsNoOAuthKind => {
-            _ = requireOAuthCapableProvider(built);
-            return 2;
-        },
-        error.FlowUnavailable => {
-            std.debug.print(
-                "error: provider '{s}' declares no {s} endpoint; " ++
-                    "use `metacodes login --provider {s} --oauth-token-json <file>`\n",
-                .{
-                    built.id.slice(),
-                    switch (options.method) {
-                        .loopback => "OAuth authorization",
-                        .device_code => "device authorization",
-                    },
-                    built.id.slice(),
-                },
-            );
-            return 2;
-        },
-        error.ClientIdMissing => {
-            std.debug.print(
-                "error: provider '{s}' declares no OAuth client id; " ++
-                    "pass --client-id <client> or set providers.{s}.oauth_client_id " ++
-                    "in <state root>/config.json\n" ++
-                    "(a provider defined under custom_providers can declare " ++
-                    "oauth.client_id instead; every one of these is used for refresh too)\n",
-                .{ built.id.slice(), built.id.slice() },
-            );
-            return 2;
-        },
-    };
-
-    var diagnostic: provider_login.ImportDiagnostic = .{};
-    _ = prepared.run(allocator, io, oauth_login.stderrNotify(), &diagnostic) catch |err| switch (err) {
-        error.InvalidTokenResponse,
-        error.MissingRefreshToken,
-        error.MetaskGatewayMissing,
-        error.MetaskGatewayNotOrigin,
-        error.StoreOpenFailed,
-        error.ClientRecordFailed,
-        error.TokenStoreFailed,
-        => |import_err| return reportImportFailure(@errorCast(import_err), diagnostic),
-        else => {
-            std.debug.print("error: OAuth login failed ({s})\n", .{@errorName(err)});
+        .paste_prompt = options.method == .loopback,
+    }) catch |err| {
+        std.debug.print("error: OAuth login failed ({s})\n", .{@errorName(err)});
+        return 1;
+    }) {
+        .started => |started| started,
+        .refused => |refusal| {
+            var answer = refusal;
+            defer answer.deinit();
+            std.debug.print("error: OAuth login failed ({s})\n", .{answer.diagnostic});
             return 1;
         },
     };
+    defer login.release();
+    var stdin_paste: terminal_prompt.StdinPaste = .{};
+    var watch: LoginWatch = .{ .paste = &stdin_paste };
+    var settled = waitForLogin(allocator, login, &watch) catch |err| {
+        std.debug.print("error: OAuth login failed ({s})\n", .{@errorName(err)});
+        return 1;
+    };
+    defer settled.deinit();
+    if (!settled.poll.is("succeeded")) return reportOAuthFailure(provider.id, options.method, settled.poll.failure orelse settled.poll.state, settled.poll.failure_cause);
     std.debug.print(
         "Stored an OAuth login for provider '{s}'. No secret was printed.\n",
-        .{built.id.slice()},
+        .{provider.id},
     );
     return 0;
+}
+
+fn reportOAuthFailure(provider: []const u8, method: LoginMethod, failure: []const u8, cause: ?[]const u8) u8 {
+    if (std.mem.eql(u8, failure, "FlowUnavailable")) {
+        std.debug.print(
+            "error: provider '{s}' declares no {s} endpoint; " ++
+                "use `metacodes login --provider {s} --oauth-token-json <file>`\n",
+            .{
+                provider,
+                switch (method) {
+                    .loopback => "OAuth authorization",
+                    .device_code => "device authorization",
+                },
+                provider,
+            },
+        );
+        return 2;
+    }
+    if (std.mem.eql(u8, failure, "ClientIdMissing")) {
+        std.debug.print(
+            "error: provider '{s}' declares no OAuth client id; " ++
+                "pass --client-id <client> or set providers.{s}.oauth_client_id " ++
+                "in <state root>/config.json\n" ++
+                "(a provider defined under custom_providers can declare " ++
+                "oauth.client_id instead; every one of these is used for refresh too)\n",
+            .{ provider, provider },
+        );
+        return 2;
+    }
+    if (!std.mem.eql(u8, failure, "UnknownProvider")) if (printRefusal(failure, cause orelse "unknown", provider)) |code| return code;
+    std.debug.print("error: OAuth login failed ({s})\n", .{failure});
+    return 1;
 }
 
 /// The one durable import both provider login paths end in
@@ -2037,7 +2240,7 @@ fn importProviderTokenResponse(
         "Stored an OAuth login for provider '{s}'. No secret was printed.\n",
         .{provider_id.slice()},
     );
-    printReplacedNote(replaced.revoke(token_json, metask_oauth_mod.siteUrl(), 5000));
+    printReplacedNote(@tagName(replaced.revoke(token_json, metask_oauth_mod.siteUrl(), 5000)));
     return 0;
 }
 

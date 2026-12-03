@@ -17959,6 +17959,58 @@ test "L2 auth: a Metask sign-in cancelled while it waits for the model choice is
     try std.testing.expectEqual(@as(usize, 4), site.requestCount());
 }
 
+fn statusProvider(fixture: *AuthFixture, id: []const u8) !std.json.ObjectMap {
+    const providers = (try fixture.object(try fixture.status())).get("providers").?.array;
+    for (providers.items) |item| {
+        if (std.mem.eql(u8, item.object.get("id").?.string, id)) return item.object;
+    }
+    return error.ProviderMissing;
+}
+
+test "L2 auth: status names each provider's ways in, a sign-in it cannot start fails with the reason, a key stores unchecked on request, and a key grant on another device waits for its code" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var check_env = try fixture.guard("METACODES_KEY_CHECK_URL", "http://127.0.0.1:9/models");
+    defer check_env.restore();
+
+    const zai = try statusProvider(&fixture, "zai-coding-plan");
+    try std.testing.expect(!zai.get("oauth").?.bool);
+    try std.testing.expect(zai.get("key_grant").? == .null);
+    const setup = zai.get("key_setup").?.object;
+    try std.testing.expect(setup.get("pages").?.array.items.len > 1);
+    try std.testing.expect(setup.get("default_page").? == .string);
+    try std.testing.expect(setup.get("pages").?.array.items[0].object.get("url").? == .string);
+    const openrouter = try statusProvider(&fixture, "openrouter");
+    try std.testing.expect(openrouter.get("key_grant").?.object.get("origin").? == .string);
+    try std.testing.expect((try statusProvider(&fixture, "chatgpt-codex")).get("oauth").?.bool);
+    try std.testing.expect((try statusProvider(&fixture, "gemini")).get("aliases").?.array.items.len > 0);
+
+    const unconfigured = try fixture.begin("{\"provider\":\"openai\",\"open_browser\":false}");
+    defer fixture.release(unconfigured);
+    const refused = try fixture.settle(unconfigured);
+    try std.testing.expectEqualStrings("failed", refused.get("state").?.string);
+    try std.testing.expectEqualStrings("ClientIdMissing", refused.get("failure").?.string);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, try fixture.submit(unconfigured, "http://localhost:1455/auth/callback?code=c&state=s"));
+
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try fixture.refusedBegin("{\"provider\":\"deepseek\",\"check\":false}"));
+    const unchecked = try fixture.begin("{\"provider\":\"deepseek\",\"method\":\"api_key\",\"check\":false}");
+    defer fixture.release(unchecked);
+    try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(unchecked, PROVIDER_KEY));
+    try std.testing.expectEqualStrings("succeeded", (try fixture.settle(unchecked)).get("state").?.string);
+    try std.testing.expectEqualStrings("stored", (try statusProvider(&fixture, "deepseek")).get("key").?.object.get("state").?.string);
+
+    const grant = try fixture.begin("{\"provider\":\"openrouter\",\"method\":\"device_code\",\"open_browser\":false}");
+    defer fixture.release(grant);
+    const waiting = try fixture.object(try fixture.poll(grant));
+    try std.testing.expectEqualStrings("awaiting_input", waiting.get("state").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, waiting.get("verification_uri").?.string, "code_challenge=") != null);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try fixture.submit(grant, "  "));
+    try fixture.cancel(grant);
+    try std.testing.expectEqualStrings("cancelled", (try fixture.object(try fixture.poll(grant))).get("state").?.string);
+    try std.testing.expect((try statusProvider(&fixture, "openrouter")).get("key").? == .null);
+}
+
 const PROVIDER_KEY = "sk-provider-abi-key";
 
 fn providerFixture(fixture: *AuthFixture) !std.json.ObjectMap {

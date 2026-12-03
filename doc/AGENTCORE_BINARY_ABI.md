@@ -2701,9 +2701,9 @@ key, a device code or a PKCE verifier.
 
 | Slot | Request | Result |
 |---|---|---|
-| `status(runtime, out_status_json, out_error)` | none | `{"state_root", "metask": {"session": null \| {"path","gateway","expires_at"}, "auth_file": {"path","state": "absent"\|"stored"\|"unreadable", "model","effort","api_key","browser_sign_in"}, "api_key_env"}, "providers": [{"id","label","sign_in": null \| {"path","expires_at"}, "key": null \| {"state","path","obtained","label","expires_at","stored_at"}, "methods": ["browser","device_code","api_key"]}]}` |
-| `begin_login(runtime, request_json, out_login, out_error)` | `{"provider": "metask", "method": "browser"\|"device_code"\|"api_key", "open_browser": true, "client_id": null, "key_page": null, "port": null}` | a login handle |
-| `poll_login(login, out_state_json, out_error)` | none | `{"provider","method","state","transcript","accepts_pasted_address","paste_refusal","failure","failure_cause","account","gateway","models_json"}` |
+| `status(runtime, out_status_json, out_error)` | none | `{"config_warning","shadowed_notice","state_root", "metask": {"session": null \| {"path","gateway","expires_at"}, "auth_file": {"path","state": "absent"\|"stored"\|"unreadable", "model","effort","api_key","browser_sign_in"}, "api_key_env"}, "providers": [{"id","label","aliases","sign_in": null \| {"path","expires_at"}, "key": null \| {"state","path","obtained","label","expires_at","stored_at","described","limit_usd","free_tier","manage_url"}, "oauth", "key_grant": null \| {"origin"}, "key_setup": null \| {"note","default_page","pages": [{"id","label","url"}]}, "methods": ["browser","device_code","api_key"]}]}` |
+| `begin_login(runtime, request_json, out_login, out_error)` | `{"provider": "metask", "method": "browser"\|"device_code"\|"api_key", "open_browser": true, "client_id": null, "key_page": null, "port": null, "paste_prompt": false, "check": true}` | a login handle |
+| `poll_login(login, out_state_json, out_error)` | none | `{"provider","method","state","transcript","accepts_pasted_address","paste_refusal","failure","failure_cause","account","gateway","models_json","verification_uri","user_code"}` |
 | `submit_login_input(login, input, out_error)` | the pasted callback address, or the API key | none |
 | `complete_login(login, request_json, out_result_json, out_error)` | `{"model": "<id>", "effort": "<level>"\|null}` | `{"provider":"metask","replaced","default_forgotten","default_error"}` |
 | `cancel_login(login, out_error)` | none | none |
@@ -2715,12 +2715,27 @@ key, a device code or a PKCE verifier.
 browser sign-in with PKCE on a loopback port (`port` replaces the registered
 one; 0 lets the system choose), the device code, or, for `api_key`, a handle
 that waits for the key. Metask takes `browser` and `device_code`; `api_key`
-is for a provider whose `status` lists it among its `methods`. Nothing in the table blocks on the user. The Host
+is for a provider whose `status` lists it among its `methods`, and `check`
+false stores its key without asking the provider. A provider whose site
+creates the key (`key_grant`) takes `browser`, and `device_code` for another
+device: the sign-in waits in `awaiting_input` with the page to open in
+`verification_uri`, and `submit_login_input` takes the code that page shows.
+A sign-in the provider's declaration cannot start (no token endpoint, no
+OAuth credential kind, no authorization endpoint for the method, no client
+id) begins anyway and is `failed` at once, `failure` naming why
+(`ProviderHasNoTokenEndpoint`, `ProviderAcceptsNoOAuthKind`,
+`FlowUnavailable`, `ClientIdMissing`, `ClientIdFixed`). `status` says which
+way a provider signs in before anything starts: `oauth` (it stores an OAuth
+sign-in), `key_grant`, `key_setup` (the pages a key is created on, and the
+one the provider's default channel uses) and `methods`; a stored key's
+`manage_url` is the page where a key the provider's site created is deleted.
+Nothing in the table blocks on the user. The Host
 polls: `state` is `running`, `awaiting_input` (an `api_key` sign-in without
 its key), `awaiting_completion` (a Metask sign-in that has its token and its
 gateway's model list), `succeeded`, `failed` (with `failure` and, for a
 failed store, `failure_cause`) or `cancelled`. `transcript` holds the lines to
-show the user: the address to open or the code to enter. While
+show the user: the address to open or the code to enter; `paste_prompt` adds
+the line that asks a line-based Host's user to paste the address. While
 `accepts_pasted_address` is true, `submit_login_input` takes the address the
 browser on another computer ended on; a refused one is named in
 `paste_refusal`. In `awaiting_input` it takes the key, which is checked with
