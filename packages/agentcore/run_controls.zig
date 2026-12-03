@@ -59,6 +59,7 @@ const PolicyRequest = struct {
     stall_gate: ?StallRequest = null,
     delivery_cadence: ?CadenceRequest = null,
     progress_updates_observe: bool = false,
+    background_job_notifications: bool = false,
 };
 
 pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: *Failure) Error!run_policy.RunPolicy {
@@ -84,8 +85,10 @@ pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: 
             .second = cadence.second,
         } } else null,
         .progress_updates_observe = request.progress_updates_observe,
+        .background_job_notifications = request.background_job_notifications,
     };
-    run_policy.validate(policy) catch return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the run policy is not valid", "invalid_run_policy", &.{.{ .key = "problem", .value = problem(policy) }});
+    if (run_policy.firstProblem(policy)) |problem|
+        return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the run policy is not valid", "invalid_run_policy", &.{.{ .key = "problem", .value = problem.field() }});
     return policy;
 }
 
@@ -95,7 +98,7 @@ pub fn setRunPolicy(session: *agent_session.AgentSession, request_json: []const 
     const policy = try parsePolicy(arena_state.allocator(), request_json, failure);
     session.setRunPolicy(policy) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
-        error.InvalidRunPolicy => provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the run policy is not valid", "invalid_run_policy", &.{.{ .key = "problem", .value = problem(policy) }}),
+        error.InvalidRunPolicy => provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the run policy is not valid", "invalid_run_policy", &.{.{ .key = "problem", .value = if (run_policy.firstProblem(policy)) |found| found.field() else "policy" }}),
         error.SessionBusy => auth.refuse(failure, wire.STATUS_BUSY, "the run policy changes only while the session is idle"),
         error.InvalidSessionState => auth.refuse(failure, wire.STATUS_INVALID_STATE, "the session can no longer be used"),
     };
@@ -103,18 +106,6 @@ pub fn setRunPolicy(session: *agent_session.AgentSession, request_json: []const 
     defer out.deinit();
     writePolicy(&out, session.runPolicy()) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
-}
-
-fn problem(policy: run_policy.RunPolicy) []const u8 {
-    if (policy.cost_budget_usd) |budget| {
-        if (!std.math.isFinite(budget) or budget <= 0) return "cost_budget_usd";
-    }
-    if (policy.check_gate) |gate| {
-        if (std.mem.trim(u8, gate.command, " \t\r\n").len == 0) return "check_gate.command";
-    }
-    if (policy.check_gate == null and policy.isolated_verifier != null) return "isolated_verifier";
-    if (policy.check_gate == null and policy.learning_turn != null) return "learning_turn";
-    return "delivery_cadence";
 }
 
 pub fn writePolicy(out: *Writer, policy: run_policy.RunPolicy) !void {
@@ -178,6 +169,8 @@ pub fn writePolicy(out: *Writer, policy: run_policy.RunPolicy) !void {
     } else try out.raw("null");
     try out.raw(",\"progress_updates_observe\":");
     try out.boolean(policy.progress_updates_observe);
+    try out.raw(",\"background_job_notifications\":");
+    try out.boolean(policy.background_job_notifications);
     try out.raw("}");
 }
 
