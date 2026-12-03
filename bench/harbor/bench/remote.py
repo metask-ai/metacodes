@@ -46,7 +46,7 @@ running Harbor run without stopping it (Handoff): Harbor stays with its
 keeper, the new driver serves the listening sockets the old one passes over
 (relay, egress forwarder, attach, handoff), with the relay's TLS files from
 the run directory, and the old one finishes what it had accepted. Its
-session gets a `handoff` event and attaches again, now to the new driver. Runs started by a driver from before this, and WorkBuddy runs, keep
+session gets a `handoff` event and attaches again, now to the new driver. Runs started by a driver from before this keep
 their driver to the end.
 
 With `"egress"` in the spec, the driver starts the run's egress
@@ -660,16 +660,8 @@ def run(spec_path):
         emit("error", message="missing credential line")
         return 2
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
-    argv = list(spec["argv"])
-    # Paths in the spec are relative to the executor's home directory.
-    if "/" in argv[0]:
-        argv[0] = absolute(argv[0])
-    for index, value in enumerate(argv):
-        if index and argv[index - 1] == "--ak" and not spec.get("harness") and value.split("=", 1)[0] in ("bundle", "config"):
-            key, path = value.split("=", 1)
-            argv[index] = key + "=" + absolute(path)
-        elif index and argv[index - 1] in ("-o", "-p", "--extra-docker-compose"):
-            argv[index] = absolute(value)
+    argv = [value["prefix"] + absolute(value["path"]) if isinstance(value, dict) else value
+            for value in spec["argv"]]
     env = without_host_credentials(os.environ, ()) if spec.get("harness") else dict(os.environ)
     env.update(secret_env)
     # Harbor imports the agent from this node's own runtime.
@@ -689,7 +681,7 @@ def run(spec_path):
     hung_up = threading.Event()
     try:
         if spec.get("relay"):
-            from bench.harbor.profiling import JUDGE_TOKEN_ENV, judge_argv
+            from bench.harbor.profiling import JUDGE_TOKEN_ENV, host_trust_bundle, judge_argv
             options = spec["relay"]
             if options.get("refuse_local_upstream"):
                 from bench.harbor.bench.egress import names_this_machine
@@ -714,6 +706,7 @@ def run(spec_path):
                 argv += judge_argv(judge, relay.url)
                 for role in ("api_key", "base_url", "model"):
                     env.pop(judge["env"][role], None)  # the executor's own judge settings
+                env["SSL_CERT_FILE"] = str(host_trust_bundle(relay.ca_path))
         if spec.get("egress") or spec.get("ghcr_mirror"):
             from bench.harbor.bench import egress
         if spec.get("egress"):

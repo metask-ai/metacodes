@@ -41,6 +41,12 @@ function open(t, runtimeOptions, provider, root, sessionOptions = {}) {
 }
 
 test('permission mode names map to their Revision 30 codes', () => {
+  const rows = fs.readFileSync(path.join(__dirname, '../../../tests/contract/abi/permission_modes.tsv'), 'utf8').trimEnd().split(/\r?\n/).slice(1);
+  for (const row of rows) {
+    const [name, kernelCode, , code, canonical] = row.split('\t');
+    assert.equal(metacodes.permissionModeCode(name), Number(code) || null, name);
+    if (Number(kernelCode)) assert.equal(metacodes.PERMISSION_MODE_NAMES[kernelCode], canonical, name);
+  }
   assert.equal(metacodes.ABI_REVISION, 30);
   assert.equal(metacodes.permissionModeCode('accept-edits'), 2);
   assert.equal(metacodes.permissionModeCode('bypass'), 5);
@@ -48,6 +54,28 @@ test('permission mode names map to their Revision 30 codes', () => {
   assert.equal(metacodes.permissionModeCode('plan'), null);
   for (const [code, name] of Object.entries(metacodes.PERMISSION_MODE_NAMES)) {
     assert.equal(metacodes.permissionModeCode(name), Number(code));
+  }
+});
+
+test('shared permission names reach session creation and control', { skip }, (t) => {
+  const root = workspace(t);
+  const runtime = new metacodes.Runtime({ tools: [] });
+  t.after(() => runtime.close());
+  const session = runtime.session('mock-model', { apiKey: 'test-key', workspace: root });
+  const rows = fs.readFileSync(path.join(__dirname, '../../../tests/contract/abi/permission_modes.tsv'), 'utf8').trimEnd().split(/\r?\n/).slice(1);
+  for (const row of rows) {
+    const [name, , , code] = row.split('\t');
+    if (Number(code)) {
+      const created = runtime.session('mock-model', { apiKey: 'test-key', workspace: root, permissionMode: name });
+      const expected = { 1: 'default', 2: 'accept_edits', 3: 'auto', 4: 'dont_ask', 5: 'full_access' }[code];
+      assert.equal(created.describe().permission_mode, expected, name);
+      session.setPermissionMode(name);
+      assert.equal(session.describe().permission_mode, expected, name);
+      created.close();
+    } else {
+      assert.throws(() => runtime.session('mock-model', { permissionMode: name }), /permissionMode/);
+      assert.throws(() => session.setPermissionMode(name), /permissionMode/);
+    }
   }
 });
 

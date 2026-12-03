@@ -17492,30 +17492,69 @@ test "L2 RuntimeConfigV1.preview selects preview features one bit at a time" {
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, wire.PREVIEW_MONITOR_EVENTS << 1, &.{}));
 }
 
-test "Zig SDK permission mode names agree with the kernel's parser" {
+test "shared permission names agree with the kernel and Zig SDK" {
     const mode = core.permission_mode;
-    const names = [_][]const u8{
-        "default",            "acceptEdits", "auto",               "dontAsk",      "bypassPermissions",
-        "accept_edits",       "dont_ask",    "bypass_permissions", "accept-edits", "dont-ask",
-        "bypass-permissions", "prompt",      "bypass",             "plan",         "",
-        "Default",
-    };
-    for (names) |name| {
+    const a = std.testing.allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "tests/contract/abi/permission_modes.tsv", a, .limited(64 * 1024));
+    defer a.free(bytes);
+    var names: std.StringHashMap(void) = .init(a);
+    defer names.deinit();
+    var lines = std.mem.tokenizeAny(u8, bytes, "\r\n");
+    _ = lines.next().?;
+    while (lines.next()) |line| {
+        var columns = std.mem.splitScalar(u8, line, '\t');
+        const name = columns.next().?;
+        const code = try std.fmt.parseInt(u32, columns.next().?, 10);
+        const strict_code = try std.fmt.parseInt(u32, columns.next().?, 10);
+        _ = columns.next().?;
+        const canonical_name = columns.next().?;
+        try std.testing.expect(!names.contains(name));
+        try names.put(name, {});
         const kernel = mode.parseName(name);
         const sdk_mode = wire.PermissionMode.parseName(name);
-        try std.testing.expectEqual(kernel == null, sdk_mode == null);
-        const parsed = kernel orelse continue;
-        const expected: wire.PermissionMode = switch (mode.canonical(parsed)) {
-            .default => .default,
-            .accept_edits => .accept_edits,
-            .auto => .auto,
-            .dont_ask => .dont_ask,
-            .bypass_permissions => .full_access,
-            else => return error.UnexpectedMode,
-        };
-        try std.testing.expectEqual(expected, sdk_mode.?);
-        try std.testing.expectEqual(expected, wire.PermissionMode.parseName(expected.canonicalName()).?);
+        try std.testing.expectEqual(code, if (sdk_mode) |m| @intFromEnum(m) else 0);
+        try std.testing.expectEqual(code, kernelPermissionCode(kernel));
+        try std.testing.expectEqual(strict_code, kernelPermissionCode(mode.parseStrict(name)));
+        if (sdk_mode) |m| {
+            try std.testing.expectEqualStrings(canonical_name, m.canonicalName());
+            try std.testing.expectEqual(m, wire.PermissionMode.parseName(m.canonicalName()).?);
+            try std.testing.expectEqual(code, kernelPermissionCode(mode.parseName(m.canonicalName())));
+        }
     }
+    inline for (std.meta.fields(core.types.PermissionMode)) |field| {
+        const m: core.types.PermissionMode = @enumFromInt(field.value);
+        const code = kernelPermissionCode(m);
+        const sdk_mode: wire.PermissionMode = @enumFromInt(code);
+        try std.testing.expect(names.contains(sdk_mode.canonicalName()));
+        try std.testing.expectEqual(code, kernelPermissionCode(mode.parseName(sdk_mode.canonicalName())));
+    }
+    const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "packages/guard/src/permission/mode.zig", a, .limited(64 * 1024));
+    defer a.free(source);
+    const start = std.mem.indexOf(u8, source, "pub fn parseStrict(").?;
+    const end = start + std.mem.indexOf(u8, source[start..], "pub fn disabledReason(").?;
+    const terminated = try a.dupeZ(u8, source[start..end]);
+    defer a.free(terminated);
+    var tokenizer = std.zig.Tokenizer.init(terminated);
+    while (true) {
+        const token = tokenizer.next();
+        if (token.tag == .eof) break;
+        if (token.tag != .string_literal) continue;
+        const name = terminated[token.loc.start + 1 .. token.loc.end - 1];
+        try std.testing.expect(mode.parseName(name) != null);
+        try std.testing.expect(names.contains(name));
+    }
+}
+
+fn kernelPermissionCode(value: ?core.types.PermissionMode) u32 {
+    const mode = core.permission_mode;
+    return switch (mode.canonical(value orelse return 0)) {
+        .default => wire.PERMISSION_DEFAULT,
+        .accept_edits => wire.PERMISSION_ACCEPT_EDITS,
+        .auto => wire.PERMISSION_AUTO,
+        .dont_ask => wire.PERMISSION_DONT_ASK,
+        .bypass_permissions => wire.PERMISSION_FULL_ACCESS,
+        else => unreachable,
+    };
 }
 
 const KernelSpawner = struct {
@@ -17742,14 +17781,22 @@ const AuthFixture = struct {
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.api.bufferRelease()(&diagnostic);
         try std.testing.expectEqual(wire.STATUS_OK, self.api.auth().logout()(self.runtime, sdk.bytesView(request), &out, &diagnostic));
-        return self.take(&out);
+        const json = try self.take(&out);
+        var parsed = try sdk.decodeAuthLogoutResult(std.testing.allocator, json);
+        defer parsed.deinit();
+        return json;
     }
 
     fn importToken(self: *AuthFixture, request: []const u8, token: []const u8) !struct { code: u32, json: []const u8, diagnostic: []const u8 } {
         var out = std.mem.zeroes(wire.OwnedBytesV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         const code = self.api.auth().importTokenResponse()(self.runtime, sdk.bytesView(request), sdk.bytesView(token), &out, &diagnostic);
-        return .{ .code = code, .json = try self.take(&out), .diagnostic = try self.take(&diagnostic) };
+        const json = try self.take(&out);
+        const diagnostic_text = try self.take(&diagnostic);
+        var parsed = try sdk.decodeAuthImportResult(std.testing.allocator, json);
+        defer parsed.deinit();
+        try std.testing.expectEqual(code == wire.STATUS_OK, parsed.value.outcome == .stored);
+        return .{ .code = code, .json = json, .diagnostic = diagnostic_text };
     }
 
     fn tokenJson(self: *AuthFixture, origin: []const u8, access: []const u8) ![]const u8 {
@@ -17847,18 +17894,22 @@ test "L2 auth: a Metask device-code sign-in lists the models, completes with the
 
     const imported = try fixture.importToken("{\"provider\":\"metask\"}", try fixture.tokenJson(origin, AUTH_NEXT_ACCESS));
     try std.testing.expectEqual(wire.STATUS_OK, imported.code);
-    try std.testing.expectEqualStrings("revoked", (try fixture.object(imported.json)).get("replaced").?.string);
+    var imported_result = try sdk.decodeAuthImportResult(a, imported.json);
+    defer imported_result.deinit();
+    try std.testing.expectEqual(sdk.AuthReplaced.revoked, imported_result.value.outcome.stored);
     try std.testing.expect(std.mem.startsWith(u8, authRequestLine(site, 4), "POST /api/oauth/revoke "));
     try std.testing.expect(std.mem.indexOf(u8, site.requestAt(4).?.body(), "mrt-" ++ AUTH_ACCESS) != null);
 
     const out_text = try fixture.logout("{\"provider\":\"metask\"}");
     try expectNoSecret(out_text, &secrets);
-    const out = try fixture.object(out_text);
-    try std.testing.expectEqualStrings("revoked", out.get("revocation").?.string);
-    try std.testing.expect(out.get("removed").?.object.get("session").?.bool);
-    try std.testing.expect(out.get("removed").?.object.get("auth_file").?.bool);
-    try std.testing.expect(std.mem.endsWith(u8, out.get("session_path").?.string, "metask.json"));
-    try std.testing.expect(std.mem.endsWith(u8, out.get("auth_file_path").?.string, "auth.json"));
+    var logout_result = try sdk.decodeAuthLogoutResult(a, out_text);
+    defer logout_result.deinit();
+    const out = logout_result.value.outcome.metask;
+    try std.testing.expectEqual(sdk.AuthRevocation.revoked, out.revocation);
+    try std.testing.expect(out.removed.session);
+    try std.testing.expect(out.removed.auth_file);
+    try std.testing.expect(std.mem.endsWith(u8, out.session_path, "metask.json"));
+    try std.testing.expect(std.mem.endsWith(u8, out.auth_file_path, "auth.json"));
     try std.testing.expect(std.mem.indexOf(u8, site.requestAt(5).?.body(), "mrt-" ++ AUTH_NEXT_ACCESS) != null);
     try std.testing.expect((try metaskStatus(&fixture)).get("session").? == .null);
     try std.testing.expectEqual(@as(usize, 6), site.requestCount());
@@ -17969,20 +18020,25 @@ test "L2 auth: a pasted provider key is checked, stored and listed without its v
     try std.testing.expectEqualStrings("failed", failed.get("state").?.string);
     try std.testing.expect(failed.get("failure").? == .string);
 
-    const out = try fixture.object(try fixture.logout("{\"provider\":\"deepseek\"}"));
-    try std.testing.expect(out.get("removed").?.object.get("key").?.bool);
-    try std.testing.expect(out.get("known").?.bool);
-    try std.testing.expectEqualStrings("DeepSeek", out.get("label").?.string);
-    try std.testing.expect(out.get("accepts").?.object.get("key").?.bool);
-    const quiet = try fixture.object(try fixture.logout("{\"provider\":\"nobody\"}"));
-    try std.testing.expect(!quiet.get("known").?.bool);
-    try std.testing.expect(quiet.get("config_warning").? == .null);
+    var logout_result = try sdk.decodeAuthLogoutResult(a, try fixture.logout("{\"provider\":\"deepseek\"}"));
+    defer logout_result.deinit();
+    const out = logout_result.value.outcome.provider;
+    try std.testing.expect(out.removed.key);
+    try std.testing.expectEqualStrings("DeepSeek", out.label);
+    try std.testing.expect(out.accepts.key);
+    var quiet = try sdk.decodeAuthLogoutResult(a, try fixture.logout("{\"provider\":\"nobody\"}"));
+    defer quiet.deinit();
+    try std.testing.expect(quiet.value.outcome == .unknown);
+    try std.testing.expect(quiet.value.notices.config_warning == null);
     const config_path = try std.fs.path.join(a, &.{ fixture.settings.root, "config.json" });
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = config_path, .data = "{\"custom_providers\":{\"my-relay\":5}}" });
-    const broken = try fixture.object(try fixture.logout("{\"provider\":\"my-relay\"}"));
-    try std.testing.expect(!broken.get("known").?.bool);
-    try std.testing.expect(broken.get("config_warning").? == .string);
-    try std.testing.expect(!(try fixture.object(try fixture.logout("{\"provider\":\"deepseek\"}"))).get("removed").?.object.get("key").?.bool);
+    var broken = try sdk.decodeAuthLogoutResult(a, try fixture.logout("{\"provider\":\"my-relay\"}"));
+    defer broken.deinit();
+    try std.testing.expect(broken.value.outcome == .unknown);
+    try std.testing.expect(broken.value.notices.config_warning != null);
+    var absent = try sdk.decodeAuthLogoutResult(a, try fixture.logout("{\"provider\":\"deepseek\"}"));
+    defer absent.deinit();
+    try std.testing.expect(!absent.value.outcome.provider.removed.key);
 }
 
 test "L2 auth: a refused device code fails the sign-in, a token response without a refresh token is not stored, and calls without their handles are refused" {
@@ -18012,10 +18068,14 @@ test "L2 auth: a refused device code fails the sign-in, a token response without
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, imported.code);
     try expectNoSecret(imported.diagnostic, &.{AUTH_ACCESS});
     try expectNoSecret(imported.json, &.{AUTH_ACCESS});
-    try std.testing.expectEqualStrings("MissingRefreshToken", (try fixture.object(imported.json)).get("error").?.string);
+    var imported_result = try sdk.decodeAuthImportResult(a, imported.json);
+    defer imported_result.deinit();
+    try std.testing.expectEqual(sdk.AuthImportErrorKind.MissingRefreshToken, imported_result.value.outcome.refused.@"error");
     const unknown = try fixture.importToken("{\"provider\":\"nobody\"}", no_refresh);
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, unknown.code);
-    try std.testing.expectEqualStrings("UnknownProvider", (try fixture.object(unknown.json)).get("error").?.string);
+    var unknown_result = try sdk.decodeAuthImportResult(a, unknown.json);
+    defer unknown_result.deinit();
+    try std.testing.expectEqual(sdk.AuthImportErrorKind.UnknownProvider, unknown_result.value.outcome.refused.@"error");
     const codex_token = "{\"access_token\":\"" ++ AUTH_ACCESS ++ "\",\"refresh_token\":\"mrt-codex\",\"token_type\":\"bearer\",\"expires_in\":3600}";
     const codex_path = try std.fs.path.join(a, &.{ fixture.settings.root, "oauth", "chatgpt-codex.json" });
     try std.testing.expectEqual(wire.STATUS_OK, (try fixture.importToken("{\"provider\":\"chatgpt-codex\",\"client_id\":\"explicit-client\"}", codex_token)).code);
@@ -18023,8 +18083,10 @@ test "L2 auth: a refused device code fails the sign-in, a token response without
     try std.testing.expectEqual(wire.STATUS_OK, (try fixture.importToken("{\"provider\":\"chatgpt-codex\"}", codex_token)).code);
     try std.testing.expect(std.mem.startsWith(u8, try storedClientId(&fixture, codex_path), "app_"));
     const unusable = try fixture.importToken("{\"provider\":\"metask\"}", "not json");
-    try std.testing.expectEqualStrings("InvalidTokenResponse", (try fixture.object(unusable.json)).get("error").?.string);
-    try std.testing.expect((try fixture.object(unusable.json)).get("cause").? == .string);
+    var unusable_result = try sdk.decodeAuthImportResult(a, unusable.json);
+    defer unusable_result.deinit();
+    try std.testing.expectEqual(sdk.AuthImportErrorKind.InvalidTokenResponse, unusable_result.value.outcome.refused.@"error");
+    try std.testing.expect(unusable_result.value.outcome.refused.cause != null);
     try std.testing.expect((try metaskStatus(&fixture)).get("session").? == .null);
 
     var out = std.mem.zeroes(wire.OwnedBytesV1);
@@ -19208,4 +19270,474 @@ test "L2 kg: status reports an unconfigured knowledge graph as degraded, plan_vi
     var domain = try EnvOverride.set("METACODES_KG_DOMAIN", "bad domain");
     defer domain.restore();
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, kg.status(), cwd_request), wire.STATUS_INVALID_STATE, "invalid_domain_override");
+}
+
+const SessionHost = struct {
+    fixture: *AuthFixture,
+    runtime: ?*wire.RuntimeHandle = null,
+    session: ?*wire.SessionHandle = null,
+    next_run_id: u64 = 1,
+
+    fn init(self: *SessionHost, fixture: *AuthFixture, url: []const u8, root: []const u8, tools: []const wire.BytesViewV1, settings: ?*const wire.RuntimeSettingsV1, callbacks: *const wire.SessionCallbacksV1, budget: ?*const wire.DurableBudgetProfileV1) !void {
+        self.* = .{ .fixture = fixture };
+        var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+        runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        runtime_config.builtin_tools = if (tools.len == 0) null else tools.ptr;
+        runtime_config.builtin_tool_count = tools.len;
+        runtime_config.settings = settings;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&runtime_config, null, &self.runtime, &diagnostic));
+        var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+        host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+        host_config.shell_policy_code = if (tools.len == 0) wire.SHELL_DISABLED else wire.SHELL_UNRESTRICTED;
+        host_config.api_key = sdk.bytesView("test-key");
+        host_config.base_url = sdk.bytesView(url);
+        host_config.workspace_root = sdk.bytesView(root);
+        host_config.workspace_home = sdk.bytesView(root);
+        host_config.allowed_tools = if (tools.len == 0) null else tools.ptr;
+        host_config.allowed_tool_count = tools.len;
+        host_config.durable_budget = budget;
+        var config = sessionCreateConfig(&host_config, "test-model");
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(self.runtime, &config, callbacks, &self.session, &diagnostic));
+    }
+
+    fn deinit(self: *SessionHost) void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        if (self.session) |handle| _ = self.fixture.api.session().destroy()(handle, &diagnostic);
+        if (self.runtime) |handle| _ = self.fixture.api.runtime().destroy()(handle, &diagnostic);
+        self.fixture.api.bufferRelease()(&diagnostic);
+    }
+
+    fn run(self: *SessionHost, text: []const u8) !wire.RunResultV1 {
+        var options = std.mem.zeroes(wire.RunOptionsV1);
+        options.struct_size = @sizeOf(wire.RunOptionsV1);
+        options.max_turns = 4;
+        var result = std.mem.zeroes(wire.RunResultV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        const run_id = self.next_run_id;
+        self.next_run_id += 1;
+        const code = self.fixture.api.session().runText(self.session, run_id, sdk.bytesView(text), &options, &result, &diagnostic);
+        if (code != wire.STATUS_OK) {
+            std.debug.print("run refused ({d}): {s}\n", .{ code, sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len }) catch "" });
+            return error.RunRefused;
+        }
+        return result;
+    }
+
+    fn describe(self: *SessionHost) !std.json.ObjectMap {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.fixture.api.sessionControl().describe()(self.session, &out, &diagnostic));
+        return self.fixture.object(try self.fixture.take(&out));
+    }
+};
+
+fn eventCallbacks(ctx: ?*anyopaque, on_event: wire.OnEventFnV1) wire.SessionCallbacksV1 {
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = ctx;
+    callbacks.on_event = on_event;
+    return callbacks;
+}
+
+test "L2 run policy: set_run_policy validates and echoes the policy, a Run that reaches the cost budget stops with STOP_BUDGET, and the Session stays usable" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{ teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"true\\\"}"), FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var price = std.mem.zeroes(wire.ModelPriceV1);
+    price.struct_size = @sizeOf(wire.ModelPriceV1);
+    price.model = sdk.bytesView("test-model");
+    price.input_per_mtok = 10_000_000;
+    price.output_per_mtok = 10_000_000;
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.settings.root);
+    settings.model_prices = @ptrCast(&price);
+    settings.model_price_count = 1;
+    abi.runtime_settings.resetForTest();
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, &settings, &callbacks, null);
+    defer host.deinit();
+    const control = fixture.api.sessionControl();
+
+    const refused = try expectProviderRefusal(&fixture, try sessionJson(&fixture, control.setRunPolicy(), host.session, "{\"isolated_verifier\":{\"mode\":\"enforce\"}}"), wire.STATUS_INVALID_ARGUMENT, "invalid_run_policy");
+    try std.testing.expectEqualStrings("isolated_verifier", refused.get("problem").?.string);
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, control.setRunPolicy(), host.session, "{\"cost_budget_usd\":0}"), wire.STATUS_INVALID_ARGUMENT, "invalid_run_policy");
+    const full = try expectProviderOk(&fixture, try sessionJson(&fixture, control.setRunPolicy(), host.session,
+        \\{"cost_budget_usd":1.5,"check_gate":{"command":"zig build test"},"isolated_verifier":{"mode":"observe"},"learning_turn":{},"test_integrity":{},"stall_gate":{},"delivery_cadence":{}}
+    ));
+    try expectFixtureShape(&fixture, full, "session_set_run_policy");
+    try std.testing.expectEqualStrings("zig build test", full.get("check_gate").?.object.get("command").?.string);
+    try std.testing.expectEqual(@as(i64, 3), full.get("check_gate").?.object.get("max_continuations").?.integer);
+
+    const budget = try expectProviderOk(&fixture, try sessionJson(&fixture, control.setRunPolicy(), host.session, "{\"cost_budget_usd\":1}"));
+    try std.testing.expect(budget.get("check_gate").? == .null);
+    const stopped = try host.run("run a command");
+    try std.testing.expectEqual(wire.STOP_BUDGET, stopped.stop_reason_code);
+    const description = try host.describe();
+    try std.testing.expectEqualStrings("ignored", description.get("run_control").?.object.get("project_rules").?.string);
+    try std.testing.expectEqualStrings("fail_closed", description.get("run_control").?.object.get("abandoned_run").?.string);
+
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, control.setRunPolicy(), host.session, "{}"));
+    const next = try host.run("finish");
+    try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
+}
+
+const BackgroundProbe = struct {
+    api: sdk.Api,
+    requested: u32 = 0,
+    status: u32 = wire.STATUS_OK,
+
+    fn event(ctx: ?*anyopaque, run: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *BackgroundProbe = @ptrCast(@alignCast(ctx.?));
+        if (self.requested == 0) {
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.api.bufferRelease()(&diagnostic);
+            self.status = self.api.session().requestBackground()(run.?.session, run.?.run_id, &diagnostic);
+        }
+        self.requested += 1;
+        return wire.EVENT_CONTINUE;
+    }
+};
+
+test "L2 request_background: a Host that asks from inside the Run ends it with STOP_BACKGROUNDED at the next turn, a stale or finished run id is refused, and the Session stays usable" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{ teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"true\\\"}"), FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    var probe = BackgroundProbe{ .api = fixture.api };
+    const callbacks = eventCallbacks(&probe, BackgroundProbe.event);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    const backgrounded = try host.run("start a long task");
+    try std.testing.expectEqual(wire.STATUS_OK, probe.status);
+    try std.testing.expectEqual(wire.STOP_BACKGROUNDED, backgrounded.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 0), backgrounded.turns);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_TOO_LATE, fixture.api.session().requestBackground()(host.session, 1, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_STALE_RUN, fixture.api.session().requestBackground()(host.session, 99, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.session().requestBackground()(host.session, 0, &diagnostic));
+
+    probe.requested = 1;
+    const next = try host.run("finish");
+    try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
+}
+
+test "L2 run_shell: an idle Session runs the command in its workspace, records it in the Conversation, and refuses an empty command or a Session without a shell" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    const session_api = fixture.api.session();
+
+    const ran = try expectProviderOk(&fixture, try sessionJson(&fixture, session_api.runShell(), host.session, "{\"command\":\"printf from-shell > shell.txt; pwd\"}"));
+    try expectFixtureShape(&fixture, ran, "session_run_shell");
+    try std.testing.expectEqual(@as(i64, 1), ran.get("message_position").?.integer);
+    try std.testing.expect(std.mem.indexOf(u8, ran.get("result").?.string, fixture.settings.root) != null);
+    const written_path = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "shell.txt" });
+    const written = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, written_path, fixture.arena(), .limited(64));
+    try std.testing.expectEqualStrings("from-shell", written);
+    const description = try host.describe();
+    try std.testing.expectEqual(@as(i64, 1), description.get("conversation").?.object.get("message_count").?.integer);
+
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, session_api.runShell(), host.session, "{\"command\":\"  \"}"), wire.STATUS_INVALID_ARGUMENT, "empty_command");
+    const done = try host.run("go on");
+    try std.testing.expectEqual(wire.STOP_END_TURN, done.stop_reason_code);
+
+    var bare: SessionHost = undefined;
+    try bare.init(&fixture, url, fixture.settings.root, &.{}, null, &callbacks, null);
+    defer bare.deinit();
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, session_api.runShell(), bare.session, "{\"command\":\"true\"}"), wire.STATUS_INVALID_STATE, "shell_unavailable");
+}
+
+test "L2 reload_hooks: a Session runs no hooks until the Host reloads them, then the project's PreToolUse hook runs before the tool and a local settings file with hooks is reported" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const root = fixture.settings.root;
+    const marker = try std.fs.path.join(fixture.arena(), &.{ root, "hooked" });
+    const settings_dir = try std.fs.path.join(fixture.arena(), &.{ root, ".claude" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, settings_dir);
+    const hook_settings = try std.fmt.allocPrint(fixture.arena(), "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"Bash\",\"hooks\":[{{\"type\":\"command\",\"command\":{s}}}]}}]}}}}", .{try quoted(&fixture, try std.fmt.allocPrint(fixture.arena(), "touch '{s}'", .{marker}))});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(fixture.arena(), &.{ settings_dir, "settings.json" }), .data = hook_settings });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(fixture.arena(), &.{ settings_dir, "settings.local.json" }), .data = "{\"hooks\":{\"Stop\":[]}}" });
+
+    const bodies = [_][]const u8{ teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"true\\\"}"), FINAL_SSE, teamToolSse("b2", "Bash", "{\\\"command\\\":\\\"true\\\"}"), FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    _ = try host.run("before hooks");
+    try std.testing.expect(!pfs.exists((try fixture.arena().dupeZ(u8, marker)).ptr));
+
+    const loaded = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().reloadHooks(), host.session, ""));
+    try expectFixtureShape(&fixture, loaded, "session_reload_hooks");
+    try std.testing.expectEqual(@as(i64, 1), loaded.get("pre_tool_use").?.integer);
+    const problems = loaded.get("problems").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), problems.len);
+    try std.testing.expectEqualStrings("unread_settings_file", problems[0].object.get("kind").?.string);
+
+    _ = try host.run("after hooks");
+    try std.testing.expect(pfs.exists((try fixture.arena().dupeZ(u8, marker)).ptr));
+}
+
+test "L2 teamwork.snapshot: reads a run's durable state, budget and seats under the state root, and refuses a malformed or unknown run id" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const run_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "teamwork", "approved1" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, try std.fs.path.join(arena, &.{ run_dir, "seats" }));
+    const saved = "{\"state\":\"approved\",\"detail\":null,\"repo\":\"fixture\",\"dispatched\":{},\"audits\":0,\"last_audit\":null,\"merge_conflicts\":0}";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ run_dir, "run.json" }), .data = saved });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ run_dir, "approved-config.json" }), .data = "{\"enabled\":true,\"budget_usd\":2}" });
+    const charge = "{\"seat_id\":\"implementer-1\",\"harness\":\"metacodes\",\"usd\":0.5,\"wallclock_ms\":0,\"source\":\"usage\"}\n";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ run_dir, "budget.jsonl" }), .data = charge });
+    const teamwork = fixture.api.teamwork();
+
+    const snapshot = try expectProviderOk(&fixture, try runtimeJson(&fixture, teamwork.snapshot(), "{\"run_id\":\"approved1\"}"));
+    try expectFixtureShape(&fixture, snapshot, "teamwork_snapshot");
+    try std.testing.expectEqualStrings("approved1", snapshot.get("run_id").?.string);
+    try std.testing.expectEqualStrings("approved", snapshot.get("state").?.string);
+    const budget = snapshot.get("budget").?.object;
+    try std.testing.expectEqual(@as(i64, 1), budget.get("charges").?.integer);
+    try std.testing.expectEqual(@as(f64, 1.5), budget.get("remaining_usd").?.float);
+    try std.testing.expectEqualStrings(saved, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ run_dir, "run.json" }), arena, .limited(4096)));
+
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, teamwork.snapshot(), "{\"run_id\":\"../etc\"}"), wire.STATUS_INVALID_ARGUMENT, "invalid_run_id");
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, teamwork.snapshot(), "{\"run_id\":\"missing1\"}"), wire.STATUS_INVALID_ARGUMENT, "run_not_found");
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ run_dir, "run.json" }), .data = "[]" });
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, teamwork.snapshot(), "{\"run_id\":\"approved1\"}"), wire.STATUS_CORE_ERROR, "run_unreadable");
+}
+
+const ForkSkillIds = struct { skill_id: []const u8, revision: []const u8 };
+
+fn bindForkSkill(fixture: *AuthFixture, host: *SessionHost, root: []const u8, ids_out: *ForkSkillIds) !void {
+    const a = std.testing.allocator;
+    var query = wire.SkillCatalogQueryV1{
+        .struct_size = @sizeOf(wire.SkillCatalogQueryV1),
+        .reserved0 = 0,
+        .workspace_root = sdk.bytesView(root),
+        .workspace_home = sdk.bytesView(root),
+        .workspace_epoch = sdk.bytesView("run-controls-fork-epoch"),
+        .additional_sources = null,
+        .additional_source_count = 0,
+        .default_user_source_priority = 0,
+        .default_workspace_source_priority = 0,
+    };
+    var catalog: ?*wire.SkillCatalogHandle = null;
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&descriptor);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().resolveCatalog()(host.runtime, &query, &catalog, &descriptor, &diagnostic));
+    defer if (catalog) |handle| {
+        _ = fixture.api.skill().releaseCatalog()(handle, &diagnostic);
+    };
+    const descriptor_bytes = try sdk.borrowedBytes(.{ .ptr = descriptor.ptr, .len = descriptor.len });
+    var policy = try DecodedSkillPolicy.init(a, descriptor_bytes);
+    defer policy.deinit();
+    const ids = try extractCatalogIdentities(a, descriptor_bytes, "forked");
+    defer a.free(ids.revision);
+    defer a.free(ids.skill_id);
+    ids_out.* = .{ .skill_id = try fixture.arena().dupe(u8, ids.skill_id), .revision = try fixture.arena().dupe(u8, ids.revision) };
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().bindPolicy()(host.session, catalog, &policy.policy, &diagnostic));
+}
+
+fn runForkSkill(fixture: *AuthFixture, host: *SessionHost, skill_id: []const u8, revision: []const u8) !wire.RunResultV1 {
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    const run_id = host.next_run_id;
+    host.next_run_id += 1;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runSkill(host.session, run_id, sdk.bytesView(skill_id), sdk.bytesView(revision), sdk.bytesView(""), &options, &result, &diagnostic));
+    return result;
+}
+
+test "L2 run controls reach a forked Skill Run: the cost budget stops it with STOP_BUDGET and a background request ends that Run, not the next one" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const root = fixture.settings.root;
+    try writeSkillFixture(a, root, "forked", "---\nname: Forked\ndescription: Runs in a fresh child Conversation\ncontext: fork\n---\nFORKED_SKILL_SENTINEL");
+    const bodies = [_][]const u8{ teamToolSse("f1", "Bash", "{\\\"command\\\":\\\"true\\\"}"), FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var price = std.mem.zeroes(wire.ModelPriceV1);
+    price.struct_size = @sizeOf(wire.ModelPriceV1);
+    price.model = sdk.bytesView("test-model");
+    price.input_per_mtok = 10_000_000;
+    price.output_per_mtok = 10_000_000;
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(root);
+    settings.model_prices = @ptrCast(&price);
+    settings.model_price_count = 1;
+    abi.runtime_settings.resetForTest();
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    var probe = BackgroundProbe{ .api = fixture.api, .requested = 1 };
+    const callbacks = eventCallbacks(&probe, BackgroundProbe.event);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, root, &tools, &settings, &callbacks, null);
+    defer host.deinit();
+    var ids: ForkSkillIds = undefined;
+    try bindForkSkill(&fixture, &host, root, &ids);
+
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"cost_budget_usd\":1}"));
+    const budgeted = try runForkSkill(&fixture, &host, ids.skill_id, ids.revision);
+    try std.testing.expectEqual(wire.STOP_BUDGET, budgeted.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{}"));
+
+    probe.requested = 0;
+    const backgrounded = try runForkSkill(&fixture, &host, ids.skill_id, ids.revision);
+    try std.testing.expectEqual(wire.STATUS_OK, probe.status);
+    try std.testing.expectEqual(wire.STOP_BACKGROUNDED, backgrounded.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+
+    const next = try host.run("finish");
+    try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+}
+
+test "L2 run_shell: a record that would exceed the durable budget is taken back and refused with CHECKPOINT_BUDGET_REQUIRED, and the Session keeps working" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const budget = wire.DurableBudgetProfileV1{
+        .struct_size = @sizeOf(wire.DurableBudgetProfileV1),
+        .reserved0 = 0,
+        .hard_bytes = 8 * 1024,
+        .soft_bytes = 6 * 1024,
+        .input_cap_bytes = 512,
+        .provider_request_cap_bytes = 4 * 1024,
+        .provider_result_cap_bytes = 1024,
+        .tool_result_cap_bytes = 1024,
+        .mcp_result_cap_bytes = 1024,
+        .audit_reserve_bytes = 256,
+        .terminal_reserve_bytes = 256,
+        .reserved = [_]u64{0} ** 4,
+    };
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, &budget);
+    defer host.deinit();
+    const run_shell = fixture.api.session().runShell();
+    const big = "{\"command\":\"head -c 4000 /dev/zero | tr '\\\\0' x\"}";
+
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, run_shell, host.session, big));
+    const refused = try sessionJson(&fixture, run_shell, host.session, big);
+    try std.testing.expectEqual(wire.STATUS_CHECKPOINT_BUDGET_REQUIRED, refused.code);
+    try std.testing.expect(refused.diagnostic.len > 0);
+    try std.testing.expectEqual(@as(i64, 1), (try host.describe()).get("conversation").?.object.get("message_count").?.integer);
+    const small = try expectProviderOk(&fixture, try sessionJson(&fixture, run_shell, host.session, "{\"command\":\"true\"}"));
+    try std.testing.expectEqual(@as(i64, 2), small.get("message_position").?.integer);
+}
+
+const BackgroundThenAbortProbe = struct {
+    api: sdk.Api,
+    fired: bool = false,
+    background_status: u32 = wire.STATUS_OK,
+    abort_status: u32 = wire.STATUS_OK,
+
+    fn event(ctx: ?*anyopaque, run: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *BackgroundThenAbortProbe = @ptrCast(@alignCast(ctx.?));
+        if (self.fired) return wire.EVENT_CONTINUE;
+        self.fired = true;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        self.background_status = self.api.session().requestBackground()(run.?.session, run.?.run_id, &diagnostic);
+        self.api.bufferRelease()(&diagnostic);
+        self.abort_status = self.api.session().abort()(run.?.session, run.?.run_id, wire.ABORT_USER_REQUEST, &diagnostic);
+        return wire.EVENT_CONTINUE;
+    }
+};
+
+test "L2 request_background: a request on a Run that ends another way, aborted before its Skill starts, does not carry over to the next Run" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const root = fixture.settings.root;
+    try writeSkillFixture(a, root, "forked", "---\nname: Forked\ndescription: Runs in a fresh child Conversation\ncontext: fork\n---\nFORKED_SKILL_SENTINEL");
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    var probe = BackgroundThenAbortProbe{ .api = fixture.api };
+    const callbacks = eventCallbacks(&probe, BackgroundThenAbortProbe.event);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var ids: ForkSkillIds = undefined;
+    try bindForkSkill(&fixture, &host, root, &ids);
+
+    const aborted = try runForkSkill(&fixture, &host, ids.skill_id, ids.revision);
+    try std.testing.expectEqual(wire.STATUS_OK, probe.background_status);
+    try std.testing.expectEqual(wire.STATUS_OK, probe.abort_status);
+    try std.testing.expectEqual(wire.STOP_ABORTED, aborted.stop_reason_code);
+
+    const next = try host.run("finish");
+    try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
+    try std.testing.expect(server.requestCount() >= 1);
 }
