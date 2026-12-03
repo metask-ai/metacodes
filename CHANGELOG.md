@@ -28,6 +28,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **`metacodes doctor`, `import`, `kg`, `kgd`, `ledger` and `sealed` run in
+  `metacodes-runner`.** The CLI hands them, argv unchanged, to the runner that
+  ships beside it; output and exit codes are unchanged. Without the runner
+  beside it they exit 2 and name the missing file. With `METACODES_LOG` set
+  they no longer log the AgentCore Runtime's `runtime settings applied`.
+
 - **Unanswered Host UI requests share one error and Session recovery policy.**
   SessionHost and AgentCore use the same mapping: unanswered permissions deny
   the call, cancelled questions fail the tool, and both keep the Session

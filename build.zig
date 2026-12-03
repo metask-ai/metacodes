@@ -385,6 +385,8 @@ fn isLowerHex(value: []const u8, len: usize) bool {
 /// fixed here at configure time from its own source — git, the compiler,
 /// `sdk/zig/types.zig`, the vendored manifests, the selected TinyKG input — so
 /// the executable never reads the repository at run time to describe itself.
+const runner_executable_name = "metacodes-runner";
+
 fn buildInfoOptions(
     b: *std.Build,
     target: std.Target,
@@ -410,6 +412,7 @@ fn buildInfoOptions(
     }));
     options.addOption([]const u8, "optimize", @tagName(optimize));
     options.addOption(bool, "release_layout", release_layout);
+    options.addOption([]const u8, "runner_executable", b.fmt("{s}{s}", .{ runner_executable_name, target.exeFileExt() }));
     options.addOption(u32, "abi_version", sdk_types.ABI_VERSION_V1);
     options.addOption(u32, "abi_revision", sdk_types.ABI_REVISION);
     options.addOption([]const u8, "ripgrep_version", ripgrep.version);
@@ -1314,7 +1317,7 @@ pub fn build(b: *std.Build) void {
     runner_mod.addOptions("build_info", build_info);
     addHlWithProjectHarnessActuation(b, addInternal(b, runner_mod, false), false);
     const runner_exe = b.addExecutable(.{
-        .name = "metacodes-runner",
+        .name = runner_executable_name,
         .root_module = runner_mod,
     });
     const install_runner = b.addInstallArtifact(runner_exe, .{});
