@@ -123,6 +123,10 @@ status, compatibility boundaries, and entry points are defined by
   `util.path`, `util.spawn`); the old names still point there.
 ### Fixed
 
+- **Bench trace comparisons share job visibility, status and pricing rules.**
+  Legacy trace selections use server-generated lanes, and reply labels agree
+  between lanes and the step minimap.
+
 - **MCP Tools from a server that lists them with `ttlMs: 0` can be used
   (#1086).** `ttlMs` now means what the MCP caching contract says: how long a
   listing may be reused before it is fetched again. A stale server still shows

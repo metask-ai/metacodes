@@ -167,8 +167,8 @@ def scan(job_dir: Path) -> Dict[str, Tuple[Stat, Path]]:
 def trial_prefix(relpath: str) -> Optional[str]:
     """The trial directory (relative to the job) that would own `relpath`, as
     data.trial_dirs admits them: `<task>__<id>/` at the top level, or
-    `<NESTED_RUNS>/<run>/<task>__<id>/` for runners that drive Harbor
-    themselves (WorkBuddy)."""
+    `<NESTED_RUNS>/<run>/<task>__<id>/` for the former WorkBuddy
+    runner, which drove Harbor itself."""
     parts = relpath.split("/")
     if parts[0] == data.NESTED_RUNS:
         if len(parts) >= 4 and "__" in parts[2] and parts[1] != METRICS_DIR:

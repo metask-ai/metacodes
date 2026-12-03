@@ -92,10 +92,9 @@ if os.environ.get('FAKE_JUDGE_REQUEST'):
  # Harbor's verifier: `--ve` values (templates resolved from Harbor's own
  # environment, as harbor.utils.env.resolve_env_vars does) become the test
  # script's environment; the judge then calls Chat Completions like the
- # openai SDK (base_url + /chat/completions). The CA is the host's copy of
- # the bundle the container reads from SSL_CERT_FILE.
+ # openai SDK (base_url + /chat/completions), trusting the bundle Harbor's
+ # own environment names in SSL_CERT_FILE, as httpx in a host-side judge does.
  import ssl, urllib.error, urllib.request
- ca = next(args[i + 1].removeprefix('metrics_ca=') for i, a in enumerate(args) if a == '--ak' and args[i + 1].startswith('metrics_ca='))
  ve = {{}}
  for i, a in enumerate(args):
   if a == '--ve':
@@ -107,7 +106,7 @@ if os.environ.get('FAKE_JUDGE_REQUEST'):
  for label, token in (('judge', ve['OPENAI_API_KEY']), ('agent-token', os.environ[key_env])):
   req = urllib.request.Request(ve['OPENAI_BASE_URL'] + '/chat/completions', data=body, headers={{'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}})
   try:
-   with urllib.request.urlopen(req, timeout=10, context=ssl.create_default_context(cafile=ca)) as response:
+   with urllib.request.urlopen(req, timeout=10, context=ssl.create_default_context(cafile=os.environ['SSL_CERT_FILE'])) as response:
     statuses[label] = [response.status, json.loads(response.read())['choices'][0]['message']['content']]
   except urllib.error.HTTPError as exc:
    statuses[label] = [exc.code, None]; exc.close()
@@ -1966,12 +1965,11 @@ class LayeringTest(unittest.TestCase):
         self.assertLessEqual({agent.replace('.', '/') + '.py' for agent in agents}, set(names))
         probe = ('import json, sys\n'
                  'import bench.harbor.cli, bench.harbor.viewer.server, bench.harbor.bench.worker\n'
-                 'import bench.harbor.suites.workbuddy, bench.harbor.adapters.gaia2_cli, bench.workbuddy.stage_artifacts\n'
-                 'from bench.workbuddy.install_overlay import _overlay_sources\n'
+                 'import bench.harbor.adapters.gaia2_cli, bench.harbor.adapters.workbuddy_web, bench.workbuddy.trace\n'
                  'outside = [m.__file__ for m in list(sys.modules.values())\n'
                  '           if getattr(m, "__file__", None) and not m.__file__.startswith(sys.argv[1])\n'
                  '           and m.__file__.startswith(sys.argv[2])]\n'
-                 'print(json.dumps({"overlay": sorted(p.as_posix() for p, _ in _overlay_sources()), "outside": outside}))')
+                 'print(json.dumps({"outside": outside}))')
         with tempfile.TemporaryDirectory() as temp:
             for name in names:
                 (Path(temp) / name).parent.mkdir(parents=True, exist_ok=True)
@@ -1981,7 +1979,6 @@ class LayeringTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         value = json.loads(done.stdout)
         self.assertEqual(value['outside'], [])
-        self.assertIn('src/workbuddy_bench/agents/metacodes_agent.py', value['overlay'])
 
 
 class StopServiceConnectionTest(unittest.TestCase):

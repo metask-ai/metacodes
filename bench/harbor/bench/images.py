@@ -27,9 +27,7 @@ def suite_dataset(suite: suites.Suite, ctx: suites.Context, cache_root: Path, ha
                   log: Callable[[str], None]) -> Path:
     if suite.runner == suites.HARBOR_REGISTRY:
         return executors.registry_dataset(suite.dataset, cache_root, harbor, expected=suite.tasks, log=log)
-    if suite.runner == suites.HARBOR_LOCAL:
-        return ctx.dataset_dir(suite)
-    raise ValueError(suite.name + " 的环境由 WorkBuddy 自己准备，不支持预拉镜像")
+    return ctx.dataset_dir(suite)
 
 
 def checked_image(task_dir: Path, image: str) -> str:
