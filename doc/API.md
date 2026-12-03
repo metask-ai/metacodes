@@ -822,15 +822,23 @@ prints its id, for `--resume` and `/resume`
 WorkBuddy's and CodeBuddy Code's `~/.workbuddy/projects/*/*.jsonl` and
 `~/.codebuddy/projects/*/*.jsonl`, and DeepSeek Harness's
 `~/.dsh/sessions/*/*/session.v<N>.jsonl[.zstd]` (zstd frames are
-decompressed). It keeps user and assistant text, inline base64 images, tool
-calls and their results; it drops thinking and provider reasoning, system and
-developer messages, the context those agents inject into user turns
-(`AGENTS.md`, environment context, slash-command echoes), subagent records,
-and images stored outside the file. A tool call without its result and a
-result without its call are dropped, messages of one role in a row are merged
-and the conversation starts at the first user message, so the provider accepts
-the history. The session's model reads `imported:<source>`. A file that is not
-that source's session exits 1 and stores nothing. Every
+decompressed). It keeps user and assistant text, inline base64 images
+(images a tool returned follow its result in the same user message), tool
+calls and their results. It drops thinking and provider reasoning, system and
+developer messages, subagent records, images stored outside the file, and the
+blocks those agents inject at the start of a user turn (`AGENTS.md`,
+`<environment_context>`, `<system-reminder>`, slash-command echoes), each
+only from its opening through its closing tag, so the user's words after it
+stay. A Codex session is read the way Codex resumes it: a compaction
+checkpoint replaces the history before it and a rolled-back turn is removed
+with what followed it. Claude Code and WorkBuddy sessions are read in file
+order, so a branch abandoned by rewinding or editing a prompt is imported too.
+A tool call without its result and a result without its call are dropped,
+messages of one role in a row are merged and the conversation starts at the
+first user message, so the provider accepts the history. The session's model
+reads `imported:<source>`. A file that is not that source's session, and a
+session larger than the transcript loader reads back (16 MiB per message, 128
+MiB in all), exit 1 and store nothing. Every
 NDJSON line is valid UTF-8: string fields go through the repository's JSON
 encoder, which replaces bytes that are not valid UTF-8 (binary tool output,
 such as a PDF read with `Read`) with U+FFFD while `content_bytes` and

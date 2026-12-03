@@ -4252,6 +4252,7 @@ metacodes-core.transcript.Writer.deinit: fn deinit(self: *Writer) void
 metacodes-core.transcript.Writer.rewriteOnNextFlush: fn rewriteOnNextFlush(self: *Writer) void
 metacodes-core.transcript.Writer.flush: fn flush(self: *Writer, conversation: *const Conversation) void
 metacodes-core.transcript.Writer.renderMessageJson: fn renderMessageJson(w: *std.Io.Writer, m: *const msg_mod.Message) !void
+metacodes-core.transcript.ensureLoadable: fn ensureLoadable(gpa: std.mem.Allocator, messages: []const msg_mod.Message) error{ SessionTooLarge, OutOfMemory }!void
 metacodes-core.transcript.loadTranscript: fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !void
 metacodes-core.transcript.parseMessageJson: fn parseMessageJson(json: []const u8, allocator: std.mem.Allocator) !msg_mod.Message
 metacodes-core.transcript.SessionListEntry: struct

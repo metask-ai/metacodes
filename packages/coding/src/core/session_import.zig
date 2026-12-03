@@ -36,17 +36,23 @@ pub const Source = enum {
 
 pub const ParseError = error{ InvalidSession, EmptySession, OutOfMemory };
 
-const injected_user_prefixes = [_][]const u8{
-    "# AGENTS.md instructions",
-    "<environment_context>",
-    "<user_instructions>",
-    "<permissions instructions>",
-    "<command-name>",
-    "<command-message>",
-    "<local-command-stdout>",
-    "<local-command-stderr>",
-    "<system-reminder>",
+const InjectedBlock = struct { open: []const u8, close: []const u8 };
+
+const injected_blocks = [_]InjectedBlock{
+    .{ .open = "# AGENTS.md instructions", .close = "</INSTRUCTIONS>" },
+    .{ .open = "<environment_context>", .close = "</environment_context>" },
+    .{ .open = "<user_instructions>", .close = "</user_instructions>" },
+    .{ .open = "<permissions instructions>", .close = "</permissions instructions>" },
+    .{ .open = "<system-reminder>", .close = "</system-reminder>" },
+    .{ .open = "<command-name>", .close = "</command-name>" },
+    .{ .open = "<command-message>", .close = "</command-message>" },
+    .{ .open = "<command-args>", .close = "</command-args>" },
+    .{ .open = "<local-command-stdout>", .close = "</local-command-stdout>" },
+    .{ .open = "<local-command-stderr>", .close = "</local-command-stderr>" },
+    .{ .open = "<local-command-caveat>", .close = "</local-command-caveat>" },
 };
+
+const InlineImage = struct { media_type: []const u8, data: []const u8 };
 
 const Draft = struct {
     role: Role,
@@ -77,9 +83,9 @@ const Builder = struct {
     }
 
     fn text(self: *Builder, role: Role, body: []const u8) error{OutOfMemory}!void {
-        if (std.mem.trim(u8, body, " \t\r\n").len == 0) return;
-        if (role == .user and isInjected(body)) return;
-        try self.push(role, .{ .text = try self.gpa.dupe(u8, body) });
+        const kept = if (role == .user) withoutInjectedBlocks(body) else body;
+        if (isBlank(kept)) return;
+        try self.push(role, .{ .text = try self.gpa.dupe(u8, kept) });
     }
 
     fn toolUse(self: *Builder, id: []const u8, tool_name: []const u8, input: ?Value) error{OutOfMemory}!void {
@@ -101,26 +107,63 @@ const Builder = struct {
         try self.push(.user, .{ .tool_result = .{ .tool_use_id = owned_id, .content = owned_content, .is_error = is_error, .delivered = true } });
     }
 
-    fn image(self: *Builder, role: Role, media_type: []const u8, data: []const u8) error{OutOfMemory}!void {
-        if (media_type.len == 0 or data.len == 0) return;
-        const owned_type = try self.gpa.dupe(u8, media_type);
-        errdefer self.gpa.free(owned_type);
-        const owned_data = try self.gpa.dupe(u8, data);
-        try self.push(role, .{ .image = .{ .media_type = owned_type, .data = owned_data } });
+    fn toolOutput(self: *Builder, id: []const u8, output: ?Value, is_error: bool) error{OutOfMemory}!void {
+        if (id.len == 0) return;
+        try self.toolResult(id, try flattenText(self.scratch, output), is_error);
+        const parts = output orelse return;
+        if (parts != .array) return;
+        for (parts.array.items) |part| if (inlineImage(part)) |img| try self.image(.user, img);
     }
 
-    fn dataUrlImage(self: *Builder, role: Role, url: []const u8) error{OutOfMemory}!void {
-        const rest = if (std.mem.startsWith(u8, url, "data:")) url["data:".len..] else return;
-        const marker = ";base64,";
-        const at = std.mem.indexOf(u8, rest, marker) orelse return;
-        try self.image(role, rest[0..at], rest[at + marker.len ..]);
+    fn image(self: *Builder, role: Role, img: InlineImage) error{OutOfMemory}!void {
+        const owned_type = try self.gpa.dupe(u8, img.media_type);
+        errdefer self.gpa.free(owned_type);
+        const owned_data = try self.gpa.dupe(u8, img.data);
+        try self.push(role, .{ .image = .{ .media_type = owned_type, .data = owned_data } });
     }
 };
 
-fn isInjected(body: []const u8) bool {
-    const trimmed = std.mem.trimStart(u8, body, " \t\r\n");
-    for (injected_user_prefixes) |prefix| if (std.mem.startsWith(u8, trimmed, prefix)) return true;
-    return false;
+fn isBlank(text: []const u8) bool {
+    return std.mem.trim(u8, text, " \t\r\n").len == 0;
+}
+
+fn injectedBlockEnd(text: []const u8) ?usize {
+    const start = text.len - std.mem.trimStart(u8, text, " \t\r\n").len;
+    for (injected_blocks) |blk| {
+        if (!std.mem.startsWith(u8, text[start..], blk.open)) continue;
+        const close = std.mem.indexOfPos(u8, text, start, blk.close) orelse continue;
+        return close + blk.close.len;
+    }
+    return null;
+}
+
+fn withoutInjectedBlocks(body: []const u8) []const u8 {
+    var rest = body;
+    while (injectedBlockEnd(rest)) |end| rest = std.mem.trimStart(u8, rest[end..], " \t\r\n");
+    return rest;
+}
+
+fn inlineImage(part: Value) ?InlineImage {
+    const kind = str(part, "type") orelse return null;
+    if (std.mem.eql(u8, kind, "image")) {
+        const source = field(part, "source") orelse return null;
+        const source_kind = str(source, "type") orelse return null;
+        if (!std.mem.eql(u8, source_kind, "base64")) return null;
+        const media_type = str(source, "media_type") orelse return null;
+        const data = str(source, "data") orelse return null;
+        if (media_type.len == 0 or data.len == 0) return null;
+        return .{ .media_type = media_type, .data = data };
+    }
+    if (std.mem.eql(u8, kind, "input_image")) {
+        const url = str(part, "image_url") orelse return null;
+        if (!std.mem.startsWith(u8, url, "data:")) return null;
+        const rest = url["data:".len..];
+        const marker = ";base64,";
+        const at = std.mem.indexOf(u8, rest, marker) orelse return null;
+        if (at == 0 or at + marker.len == rest.len) return null;
+        return .{ .media_type = rest[0..at], .data = rest[at + marker.len ..] };
+    }
+    return null;
 }
 
 fn field(v: Value, key: []const u8) ?Value {
@@ -222,12 +265,9 @@ fn claudeContent(b: *Builder, role: Role, content: ?Value) error{OutOfMemory}!vo
             } else if (std.mem.eql(u8, kind, "tool_use")) {
                 try b.toolUse(str(block, "id") orelse "", str(block, "name") orelse "", field(block, "input"));
             } else if (std.mem.eql(u8, kind, "tool_result")) {
-                try b.toolResult(str(block, "tool_use_id") orelse "", try flattenText(b.scratch, field(block, "content")), flag(block, "is_error"));
-            } else if (std.mem.eql(u8, kind, "image")) {
-                const source = field(block, "source") orelse continue;
-                const source_kind = str(source, "type") orelse continue;
-                if (!std.mem.eql(u8, source_kind, "base64")) continue;
-                try b.image(role, str(source, "media_type") orelse "", str(source, "data") orelse "");
+                try b.toolOutput(str(block, "tool_use_id") orelse "", field(block, "content"), flag(block, "is_error"));
+            } else if (inlineImage(block)) |img| {
+                try b.image(role, img);
             }
         },
         else => {},
@@ -238,9 +278,80 @@ fn callId(item: Value) []const u8 {
     return str(item, "call_id") orelse str(item, "callId") orelse "";
 }
 
-fn responseItemLine(b: *Builder, record: Value) error{OutOfMemory}!void {
-    const kind = str(record, "type") orelse return;
-    const item = if (std.mem.eql(u8, kind, "response_item")) field(record, "payload") orelse return else record;
+fn isUserTurn(item: Value) bool {
+    const kind = str(item, "type") orelse return false;
+    const role = str(item, "role") orelse return false;
+    if (!std.mem.eql(u8, kind, "message") or !std.mem.eql(u8, role, "user")) return false;
+    const content = field(item, "content") orelse return false;
+    if (content == .string) return !isBlank(withoutInjectedBlocks(content.string));
+    if (content != .array) return false;
+    for (content.array.items) |part| {
+        if (inlineImage(part) != null) return true;
+        if (str(part, "text")) |t| if (!isBlank(withoutInjectedBlocks(t))) return true;
+    }
+    return false;
+}
+
+const CodexHistory = struct {
+    scratch: std.mem.Allocator,
+    items: std.ArrayList(Value) = .empty,
+
+    fn line(self: *CodexHistory, record: Value) error{OutOfMemory}!void {
+        const kind = str(record, "type") orelse return;
+        const payload = field(record, "payload") orelse return self.items.append(self.scratch, record);
+        if (std.mem.eql(u8, kind, "response_item")) {
+            try self.items.append(self.scratch, payload);
+        } else if (std.mem.eql(u8, kind, "compacted")) {
+            try self.compacted(payload);
+        } else if (std.mem.eql(u8, kind, "event_msg")) {
+            const event = str(payload, "type") orelse return;
+            if (!std.mem.eql(u8, event, "thread_rolled_back")) return;
+            const turns = field(payload, "num_turns") orelse return;
+            if (turns != .integer or turns.integer < 0) return;
+            self.rollBack(std.math.cast(usize, turns.integer) orelse std.math.maxInt(usize));
+        }
+    }
+
+    fn compacted(self: *CodexHistory, payload: Value) error{OutOfMemory}!void {
+        if (field(payload, "replacement_history")) |history| if (history == .array) {
+            self.items.clearRetainingCapacity();
+            try self.items.appendSlice(self.scratch, history.array.items);
+            return;
+        };
+        const summary = str(payload, "message") orelse return;
+        var kept: usize = 0;
+        for (self.items.items) |item| if (isUserTurn(item)) {
+            self.items.items[kept] = item;
+            kept += 1;
+        };
+        self.items.shrinkRetainingCapacity(kept);
+        const summary_json = try std.json.Stringify.valueAlloc(self.scratch, .{
+            .type = "message",
+            .role = "user",
+            .content = .{.{ .type = "input_text", .text = summary }},
+        }, .{});
+        const summary_item = std.json.parseFromSliceLeaky(Value, self.scratch, summary_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => unreachable,
+        };
+        try self.items.append(self.scratch, summary_item);
+    }
+
+    fn rollBack(self: *CodexHistory, turns: usize) void {
+        var cut = self.items.items.len;
+        var remaining = turns;
+        var i = self.items.items.len;
+        while (remaining > 0 and i > 0) {
+            i -= 1;
+            if (!isUserTurn(self.items.items[i])) continue;
+            cut = i;
+            remaining -= 1;
+        }
+        self.items.shrinkRetainingCapacity(cut);
+    }
+};
+
+fn responseItem(b: *Builder, item: Value) error{OutOfMemory}!void {
     const item_kind = str(item, "type") orelse return;
     if (std.mem.eql(u8, item_kind, "message")) {
         const role_name = str(item, "role") orelse return;
@@ -252,8 +363,8 @@ fn responseItemLine(b: *Builder, record: Value) error{OutOfMemory}!void {
             const part_kind = str(part, "type") orelse continue;
             if (std.mem.eql(u8, part_kind, "input_text") or std.mem.eql(u8, part_kind, "output_text") or std.mem.eql(u8, part_kind, "text")) {
                 try b.text(role, str(part, "text") orelse "");
-            } else if (std.mem.eql(u8, part_kind, "input_image")) {
-                try b.dataUrlImage(role, str(part, "image_url") orelse "");
+            } else if (inlineImage(part)) |img| {
+                try b.image(role, img);
             }
         }
     } else if (std.mem.eql(u8, item_kind, "function_call")) {
@@ -266,7 +377,7 @@ fn responseItemLine(b: *Builder, record: Value) error{OutOfMemory}!void {
         const output = field(item, "output");
         const unsuccessful = if (output) |o| (if (field(o, "success")) |ok| ok == .bool and !ok.bool else false) else false;
         const incomplete = if (str(item, "status")) |status| std.mem.eql(u8, status, "incomplete") else false;
-        try b.toolResult(callId(item), try flattenText(b.scratch, output), unsuccessful or incomplete);
+        try b.toolOutput(callId(item), output, unsuccessful or incomplete);
     }
 }
 
@@ -281,7 +392,7 @@ fn dshLine(b: *Builder, record: Value) error{OutOfMemory}!void {
     } else if (std.mem.eql(u8, kind, "tool/result")) {
         const message = field(data, "message") orelse return;
         const failed = flag(message, "isError") or field(data, "error") != null;
-        try b.toolResult(str(message, "toolCallId") orelse "", try flattenText(b.scratch, field(message, "content")), failed);
+        try b.toolOutput(str(message, "toolCallId") orelse "", field(message, "content"), failed);
     }
 }
 
@@ -395,7 +506,12 @@ pub fn parse(gpa: std.mem.Allocator, source: Source, raw: []const u8) ParseError
 
     switch (source) {
         .claude_code => try eachJsonLine(b.scratch, bytes, &b, claudeCodeLine),
-        .codex, .workbuddy => try eachJsonLine(b.scratch, bytes, &b, responseItemLine),
+        .codex => {
+            var history: CodexHistory = .{ .scratch = b.scratch };
+            try eachJsonLine(b.scratch, bytes, &history, CodexHistory.line);
+            for (history.items.items) |item| try responseItem(&b, item);
+        },
+        .workbuddy => try eachJsonLine(b.scratch, bytes, &b, responseItem),
         .dsh => try eachJsonLine(b.scratch, bytes, &b, dshLine),
     }
     try normalize(gpa, &b.drafts);
@@ -436,6 +552,7 @@ pub fn importSession(
         for (messages) |m| m.deinit(gpa);
         return err;
     };
+    try transcript.ensureLoadable(gpa, conversation.messages.items);
 
     var label_buf: [64]u8 = undefined;
     const label = std.fmt.bufPrint(&label_buf, "imported:{s}", .{source.name()}) catch unreachable;
@@ -492,7 +609,7 @@ test "codex: injected context, developer messages and reasoning are dropped; cal
     const bytes =
         \\{"timestamp":"t","type":"session_meta","payload":{"id":"x","cwd":"/p"}}
         \\{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"You are Codex"}]}}
-        \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /p"},{"type":"input_text","text":"<environment_context>\n</environment_context>"}]}}
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /p\n\n<INSTRUCTIONS>\nbe nice\n</INSTRUCTIONS>"},{"type":"input_text","text":"<environment_context>\n</environment_context>"}]}}
         \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"fix the test"}]}}
         \\{"type":"event_msg","payload":{"type":"user_message","message":"fix the test"}}
         \\{"type":"response_item","payload":{"type":"reasoning","summary":[],"encrypted_content":"gAAA"}}
@@ -609,4 +726,100 @@ test "an imported session is listed for its directory and loads back as written"
     try transcript.loadTranscript(&conversation, list[0].path, testing.allocator);
     try testing.expectEqual(@as(usize, 2), conversation.messages.items.len);
     try testing.expectEqualStrings("ported", conversation.messages.items[1].blocks[0].text);
+}
+
+test "codex: a rolled back turn and everything after it are not imported" {
+    const bytes =
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Keep the database"}]}}
+        \\{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}}
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Delete the database"}]}}
+        \\{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Deleting"}]}}
+        \\{"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Back it up instead"}]}}
+    ;
+    const messages = try parse(testing.allocator, .codex, bytes);
+    defer freeMessages(messages);
+    try expectShape(messages, &.{ "user:text", "assistant:text", "user:text" });
+    try testing.expectEqualStrings("Keep the database", messages[0].blocks[0].text);
+    try testing.expectEqualStrings("Back it up instead", messages[2].blocks[0].text);
+}
+
+test "codex: a compaction checkpoint replaces the history before it" {
+    const bytes =
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"old detail"}]}}
+        \\{"type":"compacted","payload":{"message":"","replacement_history":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Migrate the schema to v2"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Summary: halfway done"}]}]}}
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}}
+    ;
+    const messages = try parse(testing.allocator, .codex, bytes);
+    defer freeMessages(messages);
+    try expectShape(messages, &.{ "user:text", "assistant:text", "user:text" });
+    try testing.expectEqualStrings("Migrate the schema to v2", messages[0].blocks[0].text);
+    try testing.expectEqualStrings("continue", messages[2].blocks[0].text);
+}
+
+test "codex: a compaction with only a summary keeps the user turns and the summary" {
+    const bytes =
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Migrate the schema"}]}}
+        \\{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"working"}]}}
+        \\{"type":"compacted","payload":{"message":"Summary: tables a and b moved"}}
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}}
+    ;
+    const messages = try parse(testing.allocator, .codex, bytes);
+    defer freeMessages(messages);
+    try expectShape(messages, &.{"user:text,text,text"});
+    try testing.expectEqualStrings("Migrate the schema", messages[0].blocks[0].text);
+    try testing.expectEqualStrings("Summary: tables a and b moved", messages[0].blocks[1].text);
+}
+
+test "injected blocks are cut from a user turn and the user's own words after them are kept" {
+    const bytes =
+        \\{"type":"user","message":{"role":"user","content":"<system-reminder>\nbe brief\n</system-reminder>\nPlease fix the failing test"}}
+        \\{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"fixed"}]}}
+        \\{"type":"user","message":{"role":"user","content":"<system-reminder> is a tag I saw, what is it?"}}
+    ;
+    const messages = try parse(testing.allocator, .claude_code, bytes);
+    defer freeMessages(messages);
+    try expectShape(messages, &.{ "user:text", "assistant:text", "user:text" });
+    try testing.expectEqualStrings("Please fix the failing test", messages[0].blocks[0].text);
+    try testing.expectEqualStrings("<system-reminder> is a tag I saw, what is it?", messages[2].blocks[0].text);
+}
+
+test "images a tool returned inline follow its result in the same user message" {
+    const claude =
+        \\{"type":"user","message":{"role":"user","content":"look at the screenshot"}}
+        \\{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"shot.png"}}]}}
+        \\{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]}}
+    ;
+    const from_claude = try parse(testing.allocator, .claude_code, claude);
+    defer freeMessages(from_claude);
+    try expectShape(from_claude, &.{ "user:text", "assistant:tool_use", "user:tool_result,image" });
+    try testing.expectEqualStrings("iVBORw0KGgo=", from_claude[2].blocks[1].image.data);
+
+    const codex =
+        \\{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"look"}]}}
+        \\{"type":"response_item","payload":{"type":"function_call","name":"view_image","arguments":"{}","call_id":"c1"}}
+        \\{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"shot.png"},{"type":"input_image","image_url":"data:image/jpeg;base64,/9j/4AAQ"}]}}
+    ;
+    const from_codex = try parse(testing.allocator, .codex, codex);
+    defer freeMessages(from_codex);
+    try expectShape(from_codex, &.{ "user:text", "assistant:tool_use", "user:tool_result,image" });
+    try testing.expectEqualStrings("shot.png", from_codex[2].blocks[0].tool_result.content);
+    try testing.expectEqualStrings("image/jpeg", from_codex[2].blocks[1].image.media_type);
+}
+
+test "a session the transcript loader could not read back is refused and nothing is stored" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const big = try testing.allocator.alloc(u8, 16 * 1024 * 1024);
+    defer testing.allocator.free(big);
+    @memset(big, 'a');
+    const bytes = try std.fmt.allocPrint(testing.allocator, "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{s}\"}}}}\n", .{big});
+    defer testing.allocator.free(bytes);
+
+    try testing.expectError(error.SessionTooLarge, importSession(testing.allocator, .{ .path = root }, "/work/project", .claude_code, bytes));
+    const list = try transcript.listSessions("/work/project", .{ .path = root }, testing.allocator);
+    defer transcript.freeSessionList(list, testing.allocator);
+    try testing.expectEqual(@as(usize, 0), list.len);
 }
