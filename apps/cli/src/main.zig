@@ -58,6 +58,7 @@ pub const app_providers_cli = @import("app/providers_cli.zig");
 const presets_mod = app_presets;
 const build_options = @import("build_info");
 pub const kernel_runtime = @import("kernel_runtime.zig");
+pub const permission_names = @import("permission_names.zig");
 const kernel_auth = @import("kernel_auth.zig");
 const key_sign_in = @import("metacodes-runner").key_sign_in;
 const platform_browser = @import("metacodes-internal").platform.browser;

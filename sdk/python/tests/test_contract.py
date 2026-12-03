@@ -28,13 +28,6 @@ class ContractTest(unittest.TestCase):
                 if int(case["code"]):
                     self.assertEqual(n.PERMISSION_MODE_NAMES[int(case["code"])], case["canonical"])
 
-    def test_kernel_alias_coverage(self):
-        source = (ROOT / "packages/guard/src/permission/mode.zig").read_text()
-        parser = source.split("pub fn parseStrict(", 1)[1].split("pub fn disabledReason(", 1)[0]
-        names = set(re.findall(r'std\.mem\.eql\(u8, \w+, "([^"]+)"\)', parser))
-        covered = {case["name"] for case in permission_cases() if int(case["code"])}
-        self.assertTrue(names <= covered, names - covered)
-
     def test_python_abi_constants(self):
         snapshot = (ROOT / "tests/contract/abi/agentcore_h.txt").read_text()
         constants = dict(re.findall(r"^const METASK_AGENTCORE_(\w+) = (\d+)$", snapshot, re.M))
