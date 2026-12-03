@@ -2373,7 +2373,6 @@ pub const AgentSession = struct {
         self.run_inputs.deinit();
         if (self.jobs) |*registry| registry.deinit();
         self.run_policy.deinit();
-        self.tier_tables.deinit();
         if (self.hooks) |*loaded| loaded.deinit();
         if (self.cron) |*registry| registry.deinit();
         if (self.imported_permission_rules) |*rules| rules.deinit();
@@ -2383,6 +2382,7 @@ pub const AgentSession = struct {
         self.prompt_profile.deinit();
         self.goal_state.deinit();
         if (self.swarm) |*s| s.deinit();
+        self.tier_tables.deinit();
         if (self.swarm_self_name) |n| allocator.free(n);
         self.model_capabilities.deinit();
         if (self.last_prompt_manifest) |*manifest| manifest.deinit();
