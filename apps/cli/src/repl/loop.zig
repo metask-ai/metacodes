@@ -42,6 +42,8 @@ const transcript_mod = @import("metacodes-internal").core.transcript;
 const transcript_viewer = @import("transcript_viewer.zig");
 const picker_host = @import("picker_host.zig");
 const picker_mod = @import("metacodes-runner").model_picker;
+const kernel_auth = @import("../kernel_auth.zig");
+const sdk = @import("agentcore-sdk");
 const progress = @import("progress.zig");
 const render_region_mod = @import("tui/render_region.zig");
 const resize_wake = @import("tui/resize_wake.zig");
@@ -1784,39 +1786,59 @@ fn slashCatalog(arena: std.mem.Allocator, app: *const app_mod.App) complete.Slas
 /// that sign in on their own site (OpenRouter) come first. Without a provider
 /// host yet there are none: `/login`'s own row still names `<provider>`.
 fn appendProviderRows(arena: std.mem.Allocator, entries: *std.ArrayList(complete.SlashCmd), app: *const app_mod.App) void {
-    const host = app.provider_host orelse return;
+    if (app.provider_host == null) return;
+    var answer = kernel_auth.query(arena, struct {
+        fn slot(api: sdk.Api) sdk.types.AuthStatusFnV1 {
+            return api.auth().status();
+        }
+    }.slot) catch return;
+    defer answer.deinit();
+    if (!answer.ok()) return;
+    const status = answer.decode(AuthStatus) catch return;
     for ([_]bool{ true, false }) |site_sign_in| {
-        for (host.registry.profiles.items) |*profile| {
-            // Metask is `/login` itself.
-            if (profile.id.eqlText("metask")) continue;
-            if ((profile.key_grant != null) != site_sign_in) continue;
-            const desc = loginRowText(arena, host, profile, app.stateRoot()) orelse continue;
-            const name = std.fmt.allocPrint(arena, "/login {s}", .{profile.id.slice()}) catch return;
+        for (status.providers) |provider| {
+            if (std.mem.eql(u8, provider.id, "metask")) continue;
+            if (provider.key_grant != site_sign_in) continue;
+            const desc = loginRowText(arena, provider) orelse continue;
+            const name = std.fmt.allocPrint(arena, "/login {s}", .{provider.id}) catch return;
             entries.append(arena, .{ .name = name, .desc = desc, .arg_of = "/login" }) catch return;
         }
     }
-    for (host.registry.profiles.items) |*profile| {
-        if (profile.id.eqlText("metask")) continue;
-        const path = api_key_store.pathFor(arena, app.stateRoot(), profile.id) catch continue;
-        const path_z = arena.dupeZ(u8, path) catch return;
-        if (!pfs.exists(path_z.ptr)) continue;
-        const name = std.fmt.allocPrint(arena, "/logout {s}", .{profile.id.slice()}) catch return;
-        const desc = std.fmt.allocPrint(arena, "Forget the {s} key stored here", .{profile.display_name}) catch return;
+    for (status.providers) |provider| {
+        if (std.mem.eql(u8, provider.id, "metask")) continue;
+        if (provider.key == null) continue;
+        const name = std.fmt.allocPrint(arena, "/logout {s}", .{provider.id}) catch return;
+        const desc = std.fmt.allocPrint(arena, "Forget the {s} key stored here", .{provider.label}) catch return;
         entries.append(arena, .{ .name = name, .desc = desc, .arg_of = "/logout" }) catch return;
     }
 }
 
-/// What `/login <provider>` does for `profile`, or null when it cannot sign
-/// in to it (the same test the `/login` list applies).
-fn loginRowText(arena: std.mem.Allocator, host: *const @import("metacodes-internal").provider.host.Host, profile: *const @import("metacodes-internal").provider.profile.ProviderProfile, state_root: []const u8) ?[]const u8 {
-    if (profile.key_grant != null) {
-        return std.fmt.allocPrint(arena, "Sign in to {s}: in the browser, on another device, or with a key", .{profile.display_name}) catch null;
+const AuthStatus = struct {
+    providers: []const Provider = &.{},
+
+    const Provider = struct {
+        id: []const u8,
+        label: []const u8,
+        key_grant: bool = false,
+        key: ?struct {} = null,
+        methods: []const []const u8 = &.{},
+
+        fn offers(provider: Provider, method: []const u8) bool {
+            for (provider.methods) |offered| if (std.mem.eql(u8, offered, method)) return true;
+            return false;
+        }
+    };
+};
+
+fn loginRowText(arena: std.mem.Allocator, provider: AuthStatus.Provider) ?[]const u8 {
+    if (provider.key_grant) {
+        return std.fmt.allocPrint(arena, "Sign in to {s}: in the browser, on another device, or with a key", .{provider.label}) catch null;
     }
-    if (provider_login.prepareFlow(profile, .{ .state_root = state_root }, host.oauthClientIdFor(profile.id))) |_| {
-        return std.fmt.allocPrint(arena, "Sign in to {s}", .{profile.display_name}) catch null;
-    } else |_| {}
-    if (profile.api_key_setup != null) {
-        return std.fmt.allocPrint(arena, "Store a {s} API key", .{profile.display_name}) catch null;
+    if (provider.offers("browser")) {
+        return std.fmt.allocPrint(arena, "Sign in to {s}", .{provider.label}) catch null;
+    }
+    if (provider.offers("api_key")) {
+        return std.fmt.allocPrint(arena, "Store a {s} API key", .{provider.label}) catch null;
     }
     return null;
 }

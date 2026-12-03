@@ -244,6 +244,8 @@ fn writeProvider(out: *Writer, arena: std.mem.Allocator, root: []const u8, host:
     try out.string(profile.id.slice());
     try out.raw(",\"label\":");
     try out.string(profile.display_name);
+    try out.raw(",\"key_grant\":");
+    try out.boolean(profile.key_grant != null);
     try out.raw(",\"sign_in\":");
     try writeSession(out, arena, root, profile.id, false);
     try out.raw(",\"key\":");
