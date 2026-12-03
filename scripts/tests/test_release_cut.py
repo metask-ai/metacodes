@@ -582,7 +582,11 @@ class ReleaseTagTriggerTest(unittest.TestCase):
         job = workflow["jobs"]["tag"]
         self.assertEqual(job["permissions"], {"contents": "write", "actions": "write", "pull-requests": "read"})
         self.assertNotIn("actions/checkout", json.dumps(job))
-        self.assertNotIn("head_commit", json.dumps(job["steps"]))  # the message only prefilters the job
+        # Every merge starts the job: a rebase-merged release PR can end on a
+        # review fix such as `docs: correct release notes`, so no commit
+        # message may gate it.
+        self.assertNotIn("if", job)
+        self.assertNotIn("head_commit", json.dumps(job))
 
 
 @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
@@ -634,10 +638,14 @@ class ReleaseTagLookupStepTest(unittest.TestCase):
         self.assertEqual(output, "title=release: 0.16.0\n")
         self.assertEqual(len([c for c in calls if c.startswith("api ")]), 1)  # found first time, no retry
 
-    def test_other_prs_tag_nothing_after_three_lookups(self):
-        for name, pr in (("unmerged", self.pr(merged_at=None)),
-                         ("merged as another commit", self.pr(merge_commit_sha="b" * 40)),
-                         ("other base", self.pr(base={"ref": "release-0.15"})),
+    def test_a_rebase_merged_release_pr_is_found_by_its_last_commit(self):
+        # GitHub reports the last rebased commit as merge_commit_sha; its
+        # message (here a review fix) plays no part.
+        proc, output, _ = self.run_step([self.pr()])
+        self.assertEqual((proc.returncode, output), (0, "title=release: 0.16.0\n"), proc.stderr)
+
+    def test_a_pr_merged_as_this_commit_that_is_not_a_release_stops_at_once(self):
+        for name, pr in (("other base", self.pr(base={"ref": "release-0.15"})),
                          ("fork", self.pr(head={"repo": {"full_name": "fork/r"}})),
                          ("fork deleted", self.pr(head={"repo": None})),
                          ("no release label", self.pr(labels=[{"name": "bug"}])),
@@ -647,9 +655,17 @@ class ReleaseTagLookupStepTest(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(output, "")
                 self.assertIn("nothing to tag", proc.stdout)
+                self.assertEqual([c for c in calls if c.startswith("sleep")], [])
+
+    def test_no_pr_merged_as_this_commit_is_asked_three_times(self):
+        for name, pulls in (("unmerged", [self.pr(merged_at=None)]),
+                            ("merged as another commit", [self.pr(merge_commit_sha="b" * 40)]),
+                            ("a direct push", [])):
+            with self.subTest(name):
+                proc, output, calls = self.run_step(pulls)
+                self.assertEqual((proc.returncode, output), (0, ""), proc.stderr)
+                self.assertIn("nothing to tag", proc.stdout)
                 self.assertEqual([c for c in calls if c.startswith("sleep")], ["sleep 10", "sleep 10"])
-        proc, output, _ = self.run_step([])  # a direct push: no PR at all
-        self.assertEqual((proc.returncode, output), (0, ""))
 
 
 @unittest.skipIf(os.name == "nt", "POSIX executable fixture")

@@ -115,8 +115,9 @@ status, compatibility boundaries, and entry points are defined by
   or a `release.yml` run. The tag job now runs on `push` to `main`, finds the
   release PR merged as the pushed commit through the API and applies the same
   checks (merged into `main` from this repository, `release` label,
-  `release: X.Y.Z` title matching `build.zig.zon`). Ordinary merges still
-  skip the job.
+  `release: X.Y.Z` title matching `build.zig.zon`). Every merge starts the
+  job, since a rebase-merged release PR can end on a review fix's commit;
+  an ordinary merge finds its own PR and ends green in seconds.
 
 - **The input box keeps its row while a reply runs.** It used to jump up
   whenever the part above it got shorter: when the live thinking folded into

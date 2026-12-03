@@ -10,8 +10,9 @@ name: Release tag
 # workflow file at the pushed commit, which is main itself (only merged PRs
 # get there), so a PR that edits this file still cannot run its edit with the
 # write token below before it is reviewed and merged. The job checks out
-# nothing: the PR is found through the API by its merge commit, and the
-# commit message is only a prefilter, never a release check.
+# nothing: the PR is found through the API by its merge commit. Every merge
+# starts the job, because no commit message is a reliable filter: a release
+# PR rebase-merged after a review fix ends on that fix's commit.
 on:
   push:
     branches: [main]
@@ -22,11 +23,6 @@ permissions:
 jobs:
   tag:
     name: Tag the merged release PR
-    # Cheap prefilter so ordinary merges stay skipped. The release commit's
-    # subject is `release: X.Y.Z` under every merge method (squash title,
-    # merge-commit body, rebased commit); the PR lookup below decides.
-    if: >-
-      contains(github.event.head_commit.message, 'release: ')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -42,18 +38,20 @@ jobs:
         id: pr
         run: |
           set -euo pipefail
-          # The PR must be merged into main from this repository, as exactly
-          # this commit, and carry the `release` label and a `release: ` title.
-          # The commit-to-PR index can lag the push by a few seconds.
-          query='[.[] | select(.merged_at != null and .merge_commit_sha == env.MERGE_SHA and .base.ref == "main"
-                   and .head.repo.full_name == env.GITHUB_REPOSITORY and any(.labels[]; .name == "release")
-                   and (.title | startswith("release: ")))] | first // empty | .title'
-          title=""
+          # The commit-to-PR index can lag the push by a few seconds, so ask
+          # again only while no PR merged as this commit shows up; an ordinary
+          # merge finds its own PR on the first try and stops there.
+          merged='[]'
           for attempt in 1 2 3; do
-            title=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${MERGE_SHA}/pulls" --jq "$query")
-            [ -n "$title" ] && break
+            merged=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${MERGE_SHA}/pulls" \
+              --jq '[.[] | select(.merged_at != null and .merge_commit_sha == env.MERGE_SHA)]')
+            [ "$merged" != "[]" ] && break
             if [ "$attempt" -lt 3 ]; then sleep 10; fi
           done
+          # The release PR: merged into main from this repository, with the
+          # `release` label and a `release: ` title.
+          title=$(printf '%s' "$merged" | jq -r '[.[] | select(.base.ref == "main" and .head.repo.full_name == env.GITHUB_REPOSITORY
+                   and any(.labels[]; .name == "release") and (.title | startswith("release: ")))] | first // empty | .title')
           if [ -z "$title" ]; then
             echo "$MERGE_SHA is not the merge commit of a labelled release PR; nothing to tag"
             exit 0

@@ -378,13 +378,15 @@ gave, without a repository policy exception. The job **checks out nothing**:
 every input is read through the API. It has `permissions: contents: write,
 actions: write, pull-requests: read` (tag creation, `workflow_dispatch`, and
 the commit-to-PR lookup; nothing else) and `GH_TOKEN: ${{ github.token }}` in
-`env`. The job starts only when the head commit's message contains
-`release: ` (the release commit's subject under squash, merge-commit and
-rebase merges), so ordinary merges stay `skipped`; that prefilter decides
-nothing. The job then lists `repos/{owner}/{repo}/commits/<pushed sha>/pulls`
-(three tries, ten seconds apart, because the index can lag the push) and
-continues only for a PR that holds all of these: merged with
-`merge_commit_sha` equal to the pushed commit, base `main`, the `release`
+`env`. Every push to `main` starts the job: no commit message is a reliable
+filter, because a release PR rebase-merged after a review fix ends on that
+fix's commit (`docs: correct release notes`). The job lists
+`repos/{owner}/{repo}/commits/<pushed sha>/pulls` and keeps the PRs merged
+with `merge_commit_sha` equal to the pushed commit (for a rebase merge,
+GitHub's last rebased commit). Only while there is none, which is how the
+index lagging the push looks, it asks again, three tries ten seconds apart;
+an ordinary merge finds its own PR at once and ends there. It continues only
+for a merged PR that also has base `main`, the `release`
 label, `head.repo.full_name == github.repository`, and the title
 `release: <version>` where `<version>` equals `.version` in `build.zig.zon`
 fetched with `gh api
