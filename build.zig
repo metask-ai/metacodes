@@ -2521,6 +2521,19 @@ pub fn build(b: *std.Build) void {
     contract_mod.addImport("agentcore_h", agentcore_h.createModule());
     contract_mod.addImport("agentcore_binary", b.createModule(.{ .root_source_file = b.path("scripts/agentcore_binary.zig") }));
     contract_mod.addImport("agentcore-sdk", test_cc_mod.import_table.get("agentcore-sdk").?);
+    const projection_mod = b.createModule(.{
+        .root_source_file = b.path("tests/contract/agentcore_projection.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    projection_mod.addImport("agentcore_h", agentcore_h.createModule());
+    projection_mod.addImport("agentcore-sdk", test_cc_mod.import_table.get("agentcore-sdk").?);
+    const projection_test = addRecordedTest(b, .{
+        .name = "agentcore-projection",
+        .root_module = projection_mod,
+    });
+    b.step("test:agentcore-projection", "Compare the C projection with the normative Zig ABI schema").dependOn(&addTestRunArtifact(b, projection_test).step);
     addPlatform(b, contract_mod);
     const contract_test = addRecordedTest(b, .{
         .name = "contract",

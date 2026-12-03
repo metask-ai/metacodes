@@ -12,6 +12,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Unanswered Host UI requests share one error and Session recovery policy.**
+  SessionHost and AgentCore use the same mapping: unanswered permissions deny
+  the call, cancelled questions fail the tool, and both keep the Session
+  usable. Cancelled custom requests and broken Host callbacks still poison it.
+
 - **Python and Node accept the same permission names at every Session entry.**
   Construction, mode updates and the public lookup helper now share one parser,
   retaining `full_access`. Shared cases check the SDKs and CLI against the
@@ -56,6 +61,15 @@ status, compatibility boundaries, and entry points are defined by
   Session's unread mail; the new `kg` table reports the project's knowledge
   graph, renders its plan and syncs auto-memory into it
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host's Session can run sub-agents and keep a
+  task ledger.** A Runtime that names `Task`, `TaskOutput`, `TaskStop`,
+  `TaskCreate`, `TaskGet`, `TaskList` or `TaskUpdate` in `builtin_tools` offers
+  them to the model; sub-agents run on the Session's route and credential, and
+  a background one is listed, read and stopped through the `jobs` table as
+  kind `agent`. The run policy's `background_job_notifications` makes a Run
+  wait for its background shell commands and tell the model when they end, as
+  the CLI does. The CLI and AgentCore build the sub-agent registry with the
+  same function ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore ABI revision 30: a Host controls its Session's Runs as the CLI
   does.** `session_control->set_run_policy` turns on the check gate, the
   isolated verifier, the learning turn, the test-integrity, stall and
