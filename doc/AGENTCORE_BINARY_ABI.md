@@ -2267,10 +2267,15 @@ belong to `open` and `request`, where AgentCore can act on them.
 `runtime_describe_mcp` returns `agentcore.mcp-catalog/v1`. Every server entry
 contains `server_binding_identity`, namespace, negotiated protocol,
 fingerprint, `cache_scope`, `fresh`, `ttl_remaining_ms`, and its Tool range.
-Modern TTL is capped by Runtime policy; Classic adapters receive a
-conservative default TTL. A fresh Session selection fails when its server is
-expired, restore degrades and invalidates that authority, and a newly admitted
-Run never receives stale MCP Tools. An already admitted Run keeps its immutable
+`fresh` and `ttl_remaining_ms` follow the MCP caching contract: `ttlMs` says
+how long a listing may be reused before it is fetched again, like HTTP
+`max-age`, so `ttlMs: 0` is stale on arrival and a negative value counts as
+`0`. Modern TTL is capped by Runtime policy; Classic adapters receive a
+conservative default TTL. Staleness never removes Tools: Session selection,
+`update_selection`, restore and Run admission all use the latest published
+catalog whether or not its servers are fresh. A stale server is fetched again
+by the next `refresh`, and by `apply_configuration` even when its
+configuration is unchanged. An already admitted Run keeps its immutable
 environment until terminal completion.
 
 `McpServerV1.configuration_fingerprint` is the Host's nonzero, non-secret name
