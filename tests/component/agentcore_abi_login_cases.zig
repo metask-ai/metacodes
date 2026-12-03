@@ -292,7 +292,11 @@ test "L2 kernel login ABI: an MCP login whose browser never answers fails at its
     try fixture.init();
     defer fixture.deinit();
     const a = fixture.arena();
-    var mock = try McpAuthMock.start();
+    const mock_started = core.util_time.nowMs();
+    var mock = McpAuthMock.start() catch |err| {
+        std.debug.print("the MCP auth mock did not start in {d} ms: {s}\n", .{ core.util_time.nowMs() - mock_started, @errorName(err) });
+        return err;
+    };
     defer mock.stop();
     try fixture.setEnv("METACODES_LOGIN_CALLBACK_TIMEOUT_MS", "1000");
 
@@ -307,8 +311,10 @@ test "L2 kernel login ABI: an MCP login whose browser never answers fails at its
     _ = try fixture.take(&diagnostic);
     defer mcp.releaseLogin()(login);
     const started = core.util_time.nowMs();
+    errdefer std.debug.print("MCP login checked {d} ms after it began\n", .{core.util_time.nowMs() - started});
     const settled = try waitMcpLogin(&fixture, login.?);
     const elapsed = core.util_time.nowMs() - started;
+    errdefer std.debug.print("settled after {d} ms: {s}\nmock log:\n{s}\n", .{ elapsed, std.json.Stringify.valueAlloc(a, std.json.Value{ .object = settled }, .{}) catch "?", mock.log(a) catch "?" });
 
     try testing.expectEqualStrings("failed", settled.get("state").?.string);
     try testing.expectEqualStrings("no answer from the browser in 1 second; nothing was stored", settled.get("failure_text").?.string);
