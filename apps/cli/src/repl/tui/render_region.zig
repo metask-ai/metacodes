@@ -1395,8 +1395,14 @@ pub const RenderRegion = struct {
         return rows;
     }
 
+    pub fn modelsMenuOpen(self: *RenderRegion, line: []const u8) bool {
+        self.lock();
+        defer self.unlock();
+        return complete.modelsMenuOpen(self.slashCatalog(), line);
+    }
+
     fn drawModelsPickerMenu(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App, content: []const u8) u16 {
-        if (!complete.modelsMenuOpen(content)) return 0;
+        if (!complete.modelsMenuOpen(self.slashCatalog(), content)) return 0;
         if (app.models_picker_key_index == null) return self.drawApiKeyMenu(w, app);
         if (app.models_picker_model_index != null) return self.drawReasoningMenu(w, app);
         return self.drawModelCatalogMenuForTitle(w, app, "Models for selected API key");

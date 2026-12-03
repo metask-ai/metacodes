@@ -242,7 +242,7 @@ fn dispatchKey(state: *UiState, key: input.Key, now_ms: i64, pasted: bool) Effec
         }
         if (!menus_dismissed and !(pasted and key == .enter)) {
             // ── /models 两级账号 API key / model 菜单导航。必须先于普通 slash 菜单。
-            if (complete.modelsMenuOpen(view)) {
+            if (complete.modelsMenuOpen(p.slash_catalog, view)) {
                 switch (key) {
                     .down => return .{ .action = .models_nav, .menu_step = .next },
                     .up => return .{ .action = .models_nav, .menu_step = .previous },
@@ -465,7 +465,7 @@ pub fn aboveBoxNotice(state: *const UiState) ?[]const u8 {
 pub fn suggestionMenuOpen(state: *const UiState) bool {
     const p = state.inputPhaseConst() orelse return false;
     const view = p.interaction.editor.view;
-    return complete.modelsMenuOpen(view) or complete.modelMenuOpen(view) or
+    return complete.modelsMenuOpen(p.slash_catalog, view) or complete.modelMenuOpen(view) or
         complete.slashMenuOpen(p.slash_catalog, view) or
         complete.atMenuActive(view, p.interaction.editor.cursor);
 }
@@ -691,6 +691,15 @@ test "a pasted Enter sends the draft as written, never the command or file the `
     ix.editor = .{ .view = "/models", .cursor = 7 };
     try testing.expectEqual(event.LoopAction.models_select, press(&state, .enter).action);
     try testing.expectEqual(event.LoopAction.pass_to_editor, paste(&state, .enter).action);
+}
+
+test "a typed /models opens the key menu only when the command catalog lists /models" {
+    const without_models = [_]complete.SlashCmd{.{ .name = "/model", .desc = "Choose a model" }};
+    var state = UiState.in(.{ .input = .{ .slash_catalog = .{ .entries = &without_models } } });
+    state.interaction().?.editor = .{ .view = "/models", .cursor = 7 };
+    try testing.expect(!suggestionMenuOpen(&state));
+    try testing.expect(press(&state, .enter).action != .models_select);
+    try testing.expect(press(&state, .down).action != .models_nav);
 }
 
 test "issue #16: Ctrl+O opens the picker and Ctrl+X Ctrl+O still opens the transcript" {

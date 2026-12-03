@@ -602,7 +602,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // `/model` / Ctrl+O 的跨 UI picker;两者是不同的问题,合并会让"换账号"和
         // "换模型"互相顶掉。picker 的 credential 阶段尚未落地(见架构文档未实现清单)。
         if (std.mem.eql(u8, trimmed, "/models")) {
-            cmd_output.print("/models is an interactive account-key picker: type it and use the menu. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
+            if (app.hasAccountKeyList()) {
+                cmd_output.print("/models is an interactive account-key picker: type it and use the menu. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
+            } else {
+                cmd_output.print("/models chooses one of the Metask account's API keys, and this session has no account key list. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
+            }
             continue;
         }
         // /model [name] —— 无参开 picker;有参走文本选择器(向后兼容)
@@ -1753,6 +1757,7 @@ fn slashCatalog(arena: std.mem.Allocator, app: *const app_mod.App) complete.Slas
     const base = complete.buildSlashCatalog(arena, app.currentSkills().skills.items) catch return .builtin;
     var entries = std.ArrayList(complete.SlashCmd).initCapacity(arena, base.entries.len) catch return base;
     for (base.entries) |cmd| {
+        if (std.mem.eql(u8, cmd.name, "/models") and !app.hasAccountKeyList()) continue;
         var entry = cmd;
         if (entry.kind == .skill) {
             const name = entry.name[1..];
@@ -2020,9 +2025,10 @@ fn readLineRaw(
     // 重画当前输入框(替代旧 redrawLine):同步 editor 状态 → 重画固定区。
     const redraw = struct {
         fn call(r: *render_region_mod.RenderRegion, ed: *input.LineEditor, a: *app_mod.App) void {
-            if (!complete.modelsMenuOpen(ed.view())) a.models_picker_key_index = null;
+            const key_menu = r.modelsMenuOpen(ed.view());
+            if (!key_menu) a.models_picker_key_index = null;
             // The key menu draws the account's key list, loaded on first sight.
-            if (complete.modelsMenuOpen(ed.view())) a.ensureApiKeyCatalog();
+            if (key_menu) a.ensureApiKeyCatalog();
             r.setInput(ed.view(), ed.cursor);
             r.render(a);
         }

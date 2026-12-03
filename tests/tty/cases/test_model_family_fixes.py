@@ -98,3 +98,38 @@ def test_typed_model_down_enter_submits_the_highlighted_row(bin_path):
     a, _ = _on_key_route(bin_path, TYPED_MODEL_THEN_DOWN + ["key:enter", wait_for("❯ /models")])
     if a.final.find_row("❯ /models") is None:
         a._fail("Enter did not submit the highlighted /models row")
+
+
+def _offline(bin_path, events):
+    raw = run(bin_path, events, term_size=(ROWS, COLS))
+    return TTYAssert(raw, rows=ROWS, cols=COLS)
+
+
+def _flat_text(screen):
+    return " ".join(screen.line_text(r).strip() for r in range(screen.rows) if screen.line_text(r).strip())
+
+
+def test_models_is_not_in_the_command_menu_without_an_account_key_list(bin_path):
+    a = _offline(bin_path, [READY, "type:/mo", wait_for("/model"), "sleep:0.6"])
+    names = [name for name, _ in _command_rows(a.final)]
+    if "/model" not in names:
+        a._fail(f"/mo should list /model: {names}")
+    if "/models" in names:
+        a._fail(f"/models should not be listed without an account key list: {names}")
+
+
+def test_submitted_models_without_an_account_key_list_says_what_it_is_for(bin_path):
+    a = _offline(bin_path, [READY, "type:/models", "sleep:0.8", "key:enter", wait_for("/models chooses one of")])
+    if any(sc.find_row("API keys for this account") is not None for sc in a.frame_screens):
+        a._fail("/models drew the key menu without an account key list")
+    text = _flat_text(a.final)
+    if "/models chooses one of" not in text or "Use /model (or Ctrl+O)" not in text:
+        a._fail("a submitted /models should say what it is for and point to /model")
+
+
+def test_models_on_a_route_with_an_account_key_list_opens_the_key_menu(bin_path):
+    a, keys_listed = _on_key_route(bin_path, [READY, "type:/models", wait_for("Alpha key")])
+    if a.final.find_row("API keys for this account (1)") is None or a.final.find_row("Alpha key") is None:
+        a._fail("/models on a key route should list the account's keys")
+    if len(keys_listed) != 1:
+        raise AssertionError(f"the key list should be asked once: {keys_listed!r}")

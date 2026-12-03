@@ -115,6 +115,16 @@ status, compatibility boundaries, and entry points are defined by
 - **WorkBuddy rejects unregistered harnesses before launch.** Each supported
   harness has an explicit settings builder; unknown names no longer receive
   Pi settings. Model protocols follow the shared Bench harness registry.
+- **Typing `/model` shows the command menu, and `/models` is offered only
+  with an account key list (#1074).** With the prompt reading `/model`, the
+  space under it showed the `/models` key menu while ↑/↓/Enter moved the
+  command menu hidden behind it, so ↓ then Enter ran `/models`, and typing
+  `/model` asked the account endpoint for its key list. The command menu
+  shows there now. `/models` is listed only on the Metask API-key route with
+  an account key list (a stored sign-in token, or `METACODE_API_KEYS_URL`).
+  Elsewhere the `/` menu leaves it out, and a submitted `/models` says what
+  it is for and points to `/model` (Ctrl+O) instead of a key menu that could
+  not be used.
 
 - **Large subprocess input no longer blocks capture deadlines or output.**
   Hooks and other capture callers feed stdin while collecting stdout and

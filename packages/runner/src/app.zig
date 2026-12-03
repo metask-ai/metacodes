@@ -2951,6 +2951,15 @@ pub const App = struct {
         return std.mem.eql(u8, origin, route.gateway_origin);
     }
 
+    pub fn hasAccountKeyList(app: *const App) bool {
+        if (app.api_key_catalog_load == .off or !app.onMetaskKeyRoute()) return false;
+        if (api_keys_mod.endpointNamed()) return true;
+        const auth = @import("metacodes-internal").core.auth;
+        var stored = auth.loadDefault(app.allocator, app.stateRoot()) catch return false;
+        defer stored.deinit(app.allocator);
+        return stored.oauth != null;
+    }
+
     /// Drop a loaded `/models` key list: it is the Metask account's, and the
     /// session has left the Metask route. The menu loads it again when the
     /// session is back (`ensureApiKeyCatalog`).
