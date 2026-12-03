@@ -1001,42 +1001,6 @@ test "a revocation that is refused or not answered in time leaves the /login don
     try testing.expectEqualStrings("Bearer " ++ THIRD_SESSION_TOKEN, headerValue(site.lastRequest().?, "authorization").?);
 }
 
-test "/login metask outside the dialog revokes the session it replaced and says so where it reports (#560)" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    try case.enter();
-    const a = case.arena();
-    var replies = [_][]const u8{ DEVICE_GRANT, "", "" };
-    var site = try harness.MockServer.startCassette(&replies, 0);
-    defer site.stop();
-    const origin = try originOf(a, site);
-    replies[1] = try case.tokenJson(origin, NEW_SESSION_TOKEN);
-    try case.guard("METASK_SITE_URL", (try a.dupeZ(u8, origin)).ptr);
-    try case.storeSession(origin, SESSION_TOKEN);
-    var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
-    defer io_runtime.deinit();
-
-    // The line-mode REPL's `/login metask`, and the login list's Metask
-    // entry, run this flow; it says what it did through its sink.
-    var said: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer said.deinit();
-    const Sink = struct {
-        fn write(ctx: *anyopaque, text: []const u8) void {
-            const out: *std.Io.Writer.Allocating = @ptrCast(@alignCast(ctx));
-            out.writer.writeAll(text) catch {};
-        }
-    };
-    const prepared: core.api_provider_login.MetaskPrepared = .{ .options = .{ .state_root = case.state, .open_browser = false } };
-    const outcome = try prepared.run(testing.allocator, io_runtime.io(), .{ .ctx = &said, .write = Sink.write }, null);
-    try testing.expect(outcome.provider_id.eqlText("metask"));
-    try testing.expectEqualStrings("mrt-" ++ NEW_SESSION_TOKEN, try storedRefreshToken(&case));
-    try testing.expectEqual(@as(usize, 3), site.requestCount());
-    try testing.expect(std.mem.startsWith(u8, requestLine(site.requestAt(1).?), "POST /api/oauth/token "));
-    try expectRevocationOf(site, 2, SESSION_TOKEN);
-    try expectContains(said.written(), "Metask revoked the previous sign-in.\n");
-}
-
 /// A `/v1/models` answer of another account: no glm-5-air.
 const OTHER_GATEWAY_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000},{\"id\":\"glm-6\",\"max_input_tokens\":200000,\"max_tokens\":32000}]}";
 

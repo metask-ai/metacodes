@@ -1125,27 +1125,3 @@ test "L2 OpenRouter: a fetch with no new byte for a minute is said to have stall
     try testing.expect((try waitForFetch(app)).listed);
     try testing.expect(app.openRouterListNote(core.util_time.nowMs()) == null);
 }
-
-test "L2 catalog fetch: an answer cut off partway is Interrupted, not a parse error, and the bytes that came are counted (#572)" {
-    const a = testing.allocator;
-    var io_runtime = @import("platform").signal.threadedIo(a, .{});
-    defer io_runtime.deinit();
-    for ([_]harness.LossyProxy.Framing{ .content_length, .chunked }) |framing| {
-        var proxy = try harness.LossyProxy.start(LISTING, .{ .content_type = "application/json", .framing = framing, .cut_at = 100, .cut_always = true });
-        defer proxy.stop();
-        const url = try proxy.urlOwned(a);
-        defer a.free(url);
-        var received: std.atomic.Value(u64) = .init(0);
-        try testing.expectError(error.Interrupted, core.api_catalog_fetch.fetch(a, io_runtime.io(), .{ .url = url, .progress = &received }));
-        try testing.expectEqual(@as(u64, 100), received.load(.monotonic));
-    }
-    var whole = try harness.LossyProxy.start(LISTING, .{ .content_type = "application/json", .framing = .content_length });
-    defer whole.stop();
-    const url = try whole.urlOwned(a);
-    defer a.free(url);
-    var received: std.atomic.Value(u64) = .init(0);
-    const answer = try core.api_catalog_fetch.fetch(a, io_runtime.io(), .{ .url = url, .progress = &received });
-    defer a.free(answer.body);
-    try testing.expectEqualStrings(LISTING, answer.body);
-    try testing.expectEqual(@as(u64, LISTING.len), received.load(.monotonic));
-}

@@ -2825,11 +2825,14 @@ pub fn build(b: *std.Build) void {
         "tests/component/recovery_allowance_test.zig",
         "tests/component/agent_session_host_tools_test.zig",
         "apps/cli/tests/component/plugin_runtime_test.zig",
+        "tests/component/plugin_runtime_test.zig",
         "apps/cli/tests/component/plugin_process_test.zig",
+        "tests/component/plugin_process_test.zig",
         "tests/component/agent_session_ui_test.zig",
         "tests/component/http_error_test.zig",
         "tests/component/answer_queue_test.zig",
         "apps/cli/tests/component/base_url_flag_test.zig",
+        "tests/component/base_url_flag_test.zig",
         "tests/component/task_error_test.zig",
         "tests/component/tool_loop_breaker_test.zig",
         "tests/component/rule_author_test.zig",
@@ -2848,8 +2851,10 @@ pub fn build(b: *std.Build) void {
         "tests/component/microcompact_test.zig",
         "tests/component/kg_task_projection_test.zig",
         "apps/cli/tests/component/goal_state_test.zig",
+        "tests/component/goal_state_test.zig",
         "apps/cli/tests/component/usage_report_test.zig",
         "apps/cli/tests/component/auth_test.zig",
+        "tests/component/auth_test.zig",
         "tests/component/schema_validation_test.zig",
         "tests/component/tool_schema_coverage_test.zig",
         "tests/component/tool_smoke_test.zig",
@@ -2860,6 +2865,7 @@ pub fn build(b: *std.Build) void {
         "apps/cli/tests/component/ui_state_test.zig",
         "apps/cli/tests/component/ui_render_test.zig",
         "apps/cli/tests/component/ui_backend_test.zig",
+        "tests/component/ui_backend_test.zig",
         "tests/component/ui_multifrontend_test.zig",
         "tests/component/diagnostics_test.zig",
         "tests/component/provider_vtable_test.zig",
@@ -2878,6 +2884,7 @@ pub fn build(b: *std.Build) void {
         "tests/component/swarm_dag_test.zig",
         "tests/component/swarm_security_test.zig",
         "apps/cli/tests/component/swarm_process_test.zig",
+        "tests/component/swarm_process_test.zig",
         "tests/component/add_dir_test.zig",
         "tests/component/dialect_matrix_test.zig",
     };
@@ -2954,15 +2961,13 @@ pub fn build(b: *std.Build) void {
     const kg_governance_step = b.step("test:kg-governance", "Run TinyKG evidence/freshness governance L2 tests");
     {
         const m = b.createModule(.{
-            .root_source_file = b.path("apps/cli/tests/component/kg_integration_test.zig"),
+            .root_source_file = b.path("tests/component/kg_integration_test.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         });
         m.addImport("harness", test_harness_mod);
-        m.addImport("cc", test_cc_mod);
-        m.addImport("test_core", cli_test_core_mod);
-        m.addImport("tinykg_binary", test_tinykg_binary_mod);
+        m.addImport("test_core", test_core_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
             .name = "kg-governance-l2",
@@ -2981,15 +2986,13 @@ pub fn build(b: *std.Build) void {
     const kg_ontology_feedback_step = b.step("test:kg-ontology-feedback", "Run host-execution to TinyKG ontology feedback L2");
     {
         const m = b.createModule(.{
-            .root_source_file = b.path("apps/cli/tests/component/kg_integration_test.zig"),
+            .root_source_file = b.path("tests/component/kg_integration_test.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         });
         m.addImport("harness", test_harness_mod);
-        m.addImport("cc", test_cc_mod);
-        m.addImport("test_core", cli_test_core_mod);
-        m.addImport("tinykg_binary", test_tinykg_binary_mod);
+        m.addImport("test_core", test_core_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
             .name = "kg-ontology-feedback-l2",
@@ -3008,15 +3011,13 @@ pub fn build(b: *std.Build) void {
     const kg_experience_feedback_step = b.step("test:kg-experience-feedback", "Run TinyKG prior-execution decision feedback L2");
     {
         const m = b.createModule(.{
-            .root_source_file = b.path("apps/cli/tests/component/kg_integration_test.zig"),
+            .root_source_file = b.path("tests/component/kg_integration_test.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         });
         m.addImport("harness", test_harness_mod);
-        m.addImport("cc", test_cc_mod);
-        m.addImport("test_core", cli_test_core_mod);
-        m.addImport("tinykg_binary", test_tinykg_binary_mod);
+        m.addImport("test_core", test_core_mod);
         addPlatform(b, m);
         const t = addRecordedTest(b, .{
             .name = "kg-experience-feedback-l2",
