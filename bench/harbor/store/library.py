@@ -136,6 +136,8 @@ class StoreLibrary:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._watcher: Optional[threading.Thread] = None
+        self._watch_lock = threading.Lock()
+        self._watching = threading.Event()
         self.caches = {"jobs": Cached(_load_jobs), "runs": Cached(_load_runs), "profiles": Cached(_load_profiles)}
         self._version = 0
         self._changes = threading.Condition()
@@ -153,10 +155,13 @@ class StoreLibrary:
             try:
                 results.append(ingest.ingest_root(self.store, root, verify=verify, wait=False, log=self.log,
                                                   stored_runs=lambda: self.caches["runs"].get(self.store),
-                                                  stored_profiles=lambda: self.caches["profiles"].get(self.store)))
+                                                  stored_profiles=lambda: self.caches["profiles"].get(self.store),
+                                                  written=self._written))
             except ValueError as exc:
                 self.log("bench store: " + str(exc))
-        ingest.refresh_projections(self.store, self.log)
+        for job in ingest.refresh_projections(self.store, self.log):
+            if job.changed_rows():
+                self._written("jobs", job.name)
         self._last_sync = time.monotonic()
         return results
 
@@ -191,19 +196,30 @@ class StoreLibrary:
     def watch(self, retry: float = 5.0) -> None:
         def loop() -> None:
             while not self._stop.is_set():
-                store = self.store
+                with self._watch_lock:
+                    store, until = self.store, threading.Event()
+                    self._watching = until
+                    if self._stop.is_set():
+                        return
                 try:
-                    for topics in store.watch(self._stop):
-                        if store is not self.store:
-                            break
+                    for topics in store.watch(until):
                         self._changed(topics)
                 except Exception as exc:
                     self.log(f"bench store: change feed lost: {type(exc).__name__}: {exc}")
                 self._reset(False)
-                self._stop.wait(retry)
+                if not until.is_set():
+                    self._stop.wait(retry)
 
         self._watcher = threading.Thread(target=loop, name="bench-store-changes", daemon=True)
         self._watcher.start()
+
+    def _written(self, table: str, key: str) -> None:
+        self.caches[table].changed([key])
+
+    def _written_jobs(self, jobs: Iterable[str]) -> None:
+        for job in jobs:
+            self._written("jobs", job)
+            self._written("runs", job)
 
     def _reset(self, live: bool) -> None:
         for cache in self.caches.values():
@@ -234,8 +250,13 @@ class StoreLibrary:
             self._changes.wait_for(lambda: self._version != seen or self._stop.is_set(), timeout)
             return self._version
 
+    def _rewatch(self) -> None:
+        with self._watch_lock:
+            self._watching.set()
+
     def close(self) -> None:
         self._stop.set()
+        self._rewatch()
         self._announce()
         if self.owns_store:
             # A sync in flight finishes first; it owns pooled connections.
@@ -382,6 +403,8 @@ class StoreLibrary:
             with self.store.transaction() as tx:
                 _delete_job_rows(tx, jobs, worker_jobs)
                 tx.execute("DELETE FROM profiles WHERE id = ?", (profile,))
+            self._written_jobs(jobs)
+            self._written("profiles", profile)
             try:
                 manifest.unlink(missing_ok=True)
             except OSError as exc:
@@ -404,10 +427,15 @@ class StoreLibrary:
                 _delete_job_rows(tx, [job], worker_jobs)
                 profiles = tx.query("SELECT id, record_json FROM profiles WHERE source_dir = ?",
                                     (str(jobs_dir / ingest.PROFILES_DIR),))
+                forgotten = []
                 for profile, record_json in profiles:
                     record = json.loads(record_json)
                     if forget_profile_run(record, job):
                         tx.execute("UPDATE profiles SET record_json = ? WHERE id = ?", (ingest._json(record), profile))
+                        forgotten.append(profile)
+            self._written_jobs([job])
+            for profile in forgotten:
+                self._written("profiles", profile)
 
     def _owned_sources(self, owners, label: str):
         with self.store.read() as tx:
@@ -423,7 +451,9 @@ class StoreLibrary:
         """Serve from `store` from now on; returns the previous store, which
         the caller closes. A sync in flight finishes on the old one first."""
         with self._sync_lock:
-            previous, self.store = self.store, store
+            with self._watch_lock:
+                previous, self.store = self.store, store
+                self._watching.set()
             self._last_sync = None
             self._reset(False)
         return previous

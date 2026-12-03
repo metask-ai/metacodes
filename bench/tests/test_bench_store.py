@@ -1313,6 +1313,22 @@ class ChangeFeedTest(StoreCase):
         self.assertEqual(stream.readline(), b"data: changed\n")
         self.assertTrue(wait_for(lambda: normal(viewer.overview()) == normal(file_outputs(self.root)["overview"])))
 
+    def test_after_a_database_switch_changes_come_from_the_new_database(self):
+        build_fixture(self.root)
+        old, new = self.sqlite("old.sqlite3"), self.sqlite("new.sqlite3")
+        ingest.ingest_root(old, self.root)
+        library = StoreLibrary(Store(old.config), owns_store=True)
+        self.addCleanup(library.close)
+        library.watch()
+        self.assertTrue(wait_for(lambda: library.caches["jobs"].live))
+        library.replace_store(Store(new.config)).close()
+        self.assertTrue(wait_for(lambda: library.caches["jobs"].live))
+        self.assertEqual(library.job_names(), [])
+        seen = library.change_version()
+        ingest.ingest_job(new, self.root / "glm-pilot")
+        self.assertTrue(wait_for(lambda: library.change_version() != seen))
+        self.assertEqual(library.job_names(), ["glm-pilot"])
+
     def test_sync_compares_receipts_and_profiles_with_what_it_read_before(self):
         build_fixture(self.root)
         store = self.sqlite()

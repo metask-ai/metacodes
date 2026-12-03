@@ -175,6 +175,14 @@ class ProfileTest(unittest.TestCase):
         self.addCleanup(stop_profiles_and_workers, self.manager)
         self.client = cli.Client(f'http://127.0.0.1:{self.http.server_address[1]}/')
 
+    def watch_changes(self):
+        self.workbench.watch_changes()
+        caches = self.workbench.library.caches.values()
+        deadline = time.monotonic() + 10
+        while not all(cache.live for cache in caches) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(all(cache.live for cache in caches))
+
     def request(self, **override):
         return {'model': 'tokenjoy/test-model', 'attempts': 1, 'name': '回归',
                 'items': [{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']},
@@ -976,7 +984,9 @@ class ProfileTest(unittest.TestCase):
         run = doomed['items'][0]['run']
         atomic_json(self.manager.records / 'launch-failed.json', {'name': 'launch-failed', 'status': 'failed',
                                                                   'profile': doomed['id'], 'error': 'OSError'})
+        self.watch_changes()
         self.client.request('api/profile?id=' + doomed['id'])
+        self.client.request('api/jobs?profile=all')
         before = self.client.request('api/store')['counts']
         self.assertEqual((before['profiles'], before['jobs'], before['runs']), (2, 2, 3))
 
@@ -1026,7 +1036,9 @@ class ProfileTest(unittest.TestCase):
     def test_deleting_a_job_removes_its_run_files_and_rows_and_keeps_its_profile(self):
         record = self.wait_profile(self.client.request('api/profiles/run', self.request())['id'])
         doomed, kept = [item['run'] for item in record['items']]
+        self.watch_changes()
         self.client.request('api/profile?id=' + record['id'])
+        self.client.request('api/jobs?profile=all')
 
         deleted = self.client.request('api/job/delete', {'name': doomed})
 
