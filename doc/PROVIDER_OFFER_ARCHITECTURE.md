@@ -468,13 +468,21 @@ that names no route, in a directory that remembers no preset, opens unbound
 
 Session scope is narrower, so on resume it wins: a resumed session continues on
 the route it was using, not on whatever became global in the meantime. A stored
-selection that no longer resolves is reported — as a startup error for global,
-as a warning that leaves the current route alone for session — and never
-silently replaced with a different vendor. Before a global selection is
-reported, a start looks for it in the model lists it does not hold yet:
-OpenRouter's, downloaded when it is not on the machine (#622), and, with a
-Metask session, the list the session's gateway serves, whose routes `/model`
-offers once the terminal UI has fetched it. Found there, it is used as stored.
+selection that no longer resolves is reported and never silently replaced with
+a different vendor: for session scope as a warning that leaves the current
+route alone; for global scope, and for a preset, once the start has looked for
+it in the model lists it does not hold yet. With a Metask session that is the
+list the session's gateway serves, fetched with the session, or the copy kept
+on this machine (`<state root>/cache/models/`, #995) when it cannot be fetched;
+a list the gateway serves without the route is final. Then OpenRouter's,
+downloaded when it is not on the machine (#622). Found there, it is used as
+stored. Not found, the terminal UI still opens: it passes a global selection
+over for the levels below, as it does one whose provider has no credential,
+opens unbound on a preset, and says why in one red line under the banner that
+points to `/model`. `-p`, `serve`, `--web` and a piped REPL stop with that
+reason and what to do. `metacodes logout` finds a global selection on a gateway
+route the same way, in the kept copy and then in the list the gateway serves,
+before it revokes the sign-in, so it forgets it as `/logout` does.
 
 ## Credentials
 
@@ -594,8 +602,12 @@ provider's own token and disarmed when a commit moves them elsewhere: the
 Metask sign-in from the start or the commit that binds it, a provider's
 `login --provider` sign-in from the commit that binds it or the interactive session's
 first turn boundary. A failed renewal sends the current token and leaves the
-gateway's answer to decide; for the Metask sign-in the 401 replay remains
-the fallback for clock skew, for a token another process rotated and for a
+gateway's answer to decide. A start does the same when the Metask sign-in
+cannot be renewed because Metask cannot be reached or answers with a server
+error: the terminal UI opens on the stored token and says so in one red line,
+while `-p` and the rest stop with that reason. For the Metask sign-in the 401
+replay remains the fallback for clock skew, for a token another process
+rotated and for a
 sign-in another process replaced (a provider's own sign-in has no replay). Gemini and Bedrock built-in
 profiles accept only keys; a custom provider that sends its OAuth sign-in over
 those wires is renewed at the turn boundary only.

@@ -278,18 +278,78 @@ def test_a_stored_default_on_a_gateway_model_is_found_in_the_list_the_start_fetc
             assert json.load(f)["global_selection"]["target"]["offer_id"] == offer
 
 
-def test_a_stored_default_on_a_gateway_model_still_stops_the_tui_without_a_metask_sign_in(bin_path):
-    if IS_WINDOWS:
-        raise SkipTest("the ConPTY driver waits for the TUI's first frame, and this start stops before it draws one")
+def test_a_stored_default_on_a_gateway_model_is_passed_over_in_red_without_a_metask_sign_in(bin_path):
     with MetaskMock() as mock:
         home, state, env = _case(mock)
         offer = _pin_gateway_model(mock, state)
         work = case_tmpdir("cc-tty-unfound-default-work-")
-        raw = run(bin_path, ["sleep:3"], env=env, base_url=None, cwd=work, term_size=(30, 220))
+        raw = run(bin_path, [READY, "sleep:1"], env=env, base_url=None, cwd=work, term_size=(30, 220))
         a = TTYAssert(raw, rows=30, cols=220)
-        a.assert_prose_contains(f"error: the stored selection pins offer {offer}, which the current catalog does not offer")
-        assert b"cannot be found right now" not in raw, _screen(a)
+        alert = f"The default model stored with /model (offer {offer}) cannot be used: no model list on this machine has it; choose another default with /model."
+        a.assert_prose_contains(alert)
+        assert b"\x1b[31m" + alert.encode() in raw or b"\x1b[91m" + alert.encode() in raw, _screen(a)
+        assert b"which the current catalog does not offer" not in raw, _screen(a)
         assert mock.messages == [], mock.messages
+
+
+def test_a_stored_default_on_a_gateway_model_starts_offline_from_the_list_kept_on_this_machine(bin_path):
+    with MetaskMock() as mock:
+        home, state, env = _case(mock)
+        mock.write_session(state)
+        _pin_gateway_model(mock, state)
+        work = case_tmpdir("cc-tty-kept-default-work-")
+        run(bin_path, [READY, "sleep:1"], env=env, base_url=None, cwd=work, term_size=(30, 220))
+        kept = os.path.join(state, "cache", "models")
+        assert os.path.isdir(kept) and os.listdir(kept), "the first start keeps Metask's model list"
+    raw = run(bin_path, [READY, "sleep:1"], env=env, base_url=None, cwd=work, term_size=(30, 220))
+    a = TTYAssert(raw, rows=30, cols=220)
+    a.assert_prose_contains("glm-5-air · Metask")
+    for refused in (b"could not be fetched", b"cannot be used", b"error:"):
+        assert refused not in raw, f"{refused!r} on the offline start:\n{_screen(a)}"
+
+
+def test_a_preset_on_a_model_metask_no_longer_lists_opens_the_tui_without_a_model_and_says_why_in_red(bin_path):
+    with MetaskMock() as mock:
+        home, state, env = _case(mock)
+        mock.write_session(state)
+        offer = _metask_offer_id("glm-4-retired", endpoint=f"{mock.origin}/v1/messages")
+        config = os.path.join(state, "config.json")
+        with open(config, "w") as f:
+            json.dump({"presets": {"work": {"target": {"kind": "pinned_offer", "offer_id": offer, "offer_revision": 1}}}}, f)
+        work = case_tmpdir("cc-tty-preset-gone-work-")
+        raw = run(bin_path, [READY, "type:hi", "key:enter", wait_for("No model is set up", 10), "sleep:0.5"],
+                  env=env, base_url=None, cwd=work, term_size=(30, 220), extra_args=["--preset", "work"])
+        a = TTYAssert(raw, rows=30, cols=220)
+        alert = (f"The preset work (offer {offer}) cannot be used: Metask's model list does not have it; "
+                 f"choose a model with /model, or edit the preset in {config}.")
+        a.assert_prose_contains(alert)
+        assert b"\x1b[31m" + alert.encode() in raw or b"\x1b[91m" + alert.encode() in raw, _screen(a)
+        screen = _screen(a)
+        for text in ("No model is set up: the preset work cannot be used (Metask's model list does not have it).",
+                     "Choose one for this session:  /model"):
+            assert text in screen, f"{text!r} missing:\n{screen}"
+        assert mock.messages == [], mock.messages
+
+
+def test_an_offline_start_whose_metask_sign_in_cannot_be_renewed_opens_on_it_and_says_so_in_red(bin_path):
+    with MetaskMock() as mock:
+        home, state, env = _case(mock)
+        path = mock.write_session(state)
+        work = case_tmpdir("cc-tty-stale-offline-work-")
+        run(bin_path, [READY, "sleep:1"], env=env, base_url=None, cwd=work, term_size=(30, 220))
+    with open(path) as f:
+        stored = json.load(f)
+    stored["expires_at"] = int(time.time()) - 600
+    with open(path, "w") as f:
+        json.dump(stored, f)
+    os.chmod(path, 0o600)
+    raw = run(bin_path, [READY, "sleep:1"], env=env, base_url=None, cwd=work, term_size=(30, 220))
+    a = TTYAssert(raw, rows=30, cols=220)
+    alert = "The Metask sign-in could not be renewed: Metask cannot be reached or did not answer. Requests fail until it can be renewed."
+    a.assert_prose_contains(alert)
+    assert b"\x1b[31m" + alert.encode() in raw or b"\x1b[91m" + alert.encode() in raw, _screen(a)
+    a.assert_prose_contains("glm-5 · Metask")
+    assert b"RefreshFailed" not in raw, _screen(a)
 
 
 def test_cli_login_in_the_browser_forgets_a_stored_default(bin_path):
