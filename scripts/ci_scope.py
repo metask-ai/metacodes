@@ -144,6 +144,8 @@ JOB_LEGS = {
     "tty-linux-result": ("tty",),
     "tty-windows-result": ("tty",),
     "sdk-bindings": ("sdk",),
+    "sdk-bindings-macos": ("sdk",),
+    "sdk-bindings-macos-result": ("sdk",),
     "merged-scopes": (),
     "tty-coverage": (),
 }

@@ -563,14 +563,14 @@ What it costs:
   is scarce.
 - **Concurrency.** The organization runs at most 60 hosted jobs and five
   macOS jobs at once. A run uses about thirty jobs, four of them on macOS
-  (three gate legs and `SDK bindings (macOS)`), so macOS groups the flags
+  (three gate legs and `SDK bindings (macOS) / hosted`), so macOS groups the flags
   instead of giving each its own runner. Runs that overlap can still queue
   macOS jobs; the self-hosted pool (§6), when it is on, takes the gates off
   that limit. A macOS job that would only check out reports from
   `ubuntu-latest` under the same name instead of holding one of the five:
   the `release` leg on the release fast path or a documentation-only or
   Bench-only change, the `product` leg there too unless `BENCH_TESTS` or
-  `BENCH_SMOKE` is on, and `SDK bindings (macOS)` when `SDK` is `false`.
+  `BENCH_SMOKE` is on, and `SDK bindings (macOS) / hosted` when `SDK` is `false`.
   `units-checks` always runs the version state gate and stays on macOS. An
   empty switch keeps the job on macOS; `scripts/tests/test_ci_scope.py` checks
   that a moved leg runs the same steps on Linux that it would on macOS, and
@@ -760,8 +760,22 @@ memory a hosted runner lacks, so `gates-macos-vm` and `windows-gates-vm` run
 every flag of their hosted legs in one job (`Gates (macOS) / all`, `Gates
 (Windows) / all`, the platform's shared step list, its own cache line
 `gates-all`), without the legs' repeated checkout, setup and compilation.
-Hosted runners keep the split legs of §4. TTY (Windows), the SDK jobs and
+Hosted runners keep the split legs of §4. TTY (Windows), the Linux SDK job and
 AgentCore Windows stay on hosted runners.
+
+**The macOS SDK bindings follow the gates.** `Full PR evidence` needs the
+macOS SDK bindings too, and on a hosted runner they waited for one like the
+gates did: on 2026-12-02 `SDK bindings (macOS)` queued 30 minutes to 1 hour
+40 minutes after the pool had finished the gates (#1047, #1050, #1049). So
+when the plan sends the macOS gates to the pool (`self-hosted`), the pool job
+also runs `scripts/ci_sdk_bindings.sh aarch64-macos` after them (step `SDK
+bindings on the pool host`, `SDK_ON_POOL`), on the host's own Zig cache; the
+hosted `SDK bindings (macOS) / hosted` job runs when the mode is `hosted` or
+`both`, or the watch fell back. `SDK bindings (macOS)` is a result job like
+`Gates (macOS)` (`ci_pool_plan.py verdict --platform macos --hosted-job
+sdk-bindings-macos`) and never waits for the pool job. On the pool an SDK
+failure also fails `Gates (macOS) / all`, and so `Gates (macOS)`; either
+way `Full PR evidence` needed both.
 
 **The pool host keeps its own caches.** The hosted runners start empty
 and restore `main`'s caches (§5); the macOS pool job runs on a persistent

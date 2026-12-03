@@ -1701,7 +1701,8 @@ class WorkflowTest(unittest.TestCase):
         job = self.jobs["full-pr-evidence"]
         # macOS and Windows through their result jobs: a pool job or the hosted legs.
         self.assertEqual(set(job["needs"]), {"release-fast-path", "scope", "gates-linux-result", "gates-macos-result",
-                                            "gates-windows-result", "tty-linux", "tty-windows", "sdk-bindings"})
+                                            "gates-windows-result", "tty-linux", "tty-windows", "sdk-bindings",
+                                            "sdk-bindings-macos-result"})
         self.assertIn("needs.scope.outputs.scope == 'full'", job["if"])
         self.assertIn("needs.release-fast-path.outputs.fast == 'false'", job["if"])
         self.assertIn("github.event_name == 'pull_request'", job["if"])
@@ -1744,15 +1745,15 @@ class WorkflowTest(unittest.TestCase):
         self.assertFalse({key for key in linux if key[2] == "units-checks" or key[0] in ("full", "failed") and not key[1]})
 
     def test_the_sdk_macos_row_reports_from_linux_only_when_it_runs_nothing(self) -> None:
-        job = self.jobs["sdk-bindings"]
-        for step in job["steps"]:
-            if step.get("name") != "Change scope":
-                self.assertIn("env.SDK != 'false'", step.get("if", ""), step.get("name") or step.get("uses"))
-        for row in job["strategy"]["matrix"]["include"]:
-            for sdk, expected in (("false", "ubuntu-latest"), ("true", row["runner"]), ("", row["runner"])):
-                with self.subTest(os=row["os"], sdk=sdk):
-                    values = {"needs.scope.outputs.sdk": sdk, **{f"matrix.{k}": v for k, v in row.items()}}
-                    self.assertEqual(runner_selected(job["runs-on"], values), expected)
+        for job in (self.jobs["sdk-bindings"], self.jobs["sdk-bindings-macos"]):
+            for step in job["steps"]:
+                if step.get("name") != "Change scope":
+                    self.assertIn("env.SDK != 'false'", step.get("if", ""), step.get("name") or step.get("uses"))
+            for row in job["strategy"]["matrix"]["include"]:
+                for sdk, expected in (("false", "ubuntu-latest"), ("true", row["runner"]), ("", row["runner"])):
+                    with self.subTest(os=row["os"], sdk=sdk):
+                        values = {"needs.scope.outputs.sdk": sdk, **{f"matrix.{k}": v for k, v in row.items()}}
+                        self.assertEqual(runner_selected(job["runs-on"], values), expected)
 
     def test_every_leg_reads_its_scope(self) -> None:
         for job, var in LEG_JOBS:

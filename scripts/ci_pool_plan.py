@@ -31,7 +31,9 @@ Commands, one per ci.yml job:
   otherwise it carries the release fast path decision into FAST_PATH.
 - `verdict --platform P` (the required `Gates (<OS>)` check): passes when the
   gates passed where they ran. It never waits for the pool job, which a pool
-  that is down would keep queued for GitHub's 24 hours.
+  that is down would keep queued for GitHub's 24 hours. With `--hosted-job J`
+  it judges job J in place of the hosted legs: `SDK bindings (macOS)`, whose
+  checks the macOS pool job runs when it took the gates.
 
 Python 3.9, stdlib only. Tests: scripts/tests/test_ci_pool_plan.py.
 """
@@ -296,13 +298,13 @@ def watch_lost_without_output(needs: Dict[str, dict], platform: Platform) -> boo
 
 
 def verdict(needs: Dict[str, dict], platform: Platform, *,
-            pool_conclusion: Optional[str] = None) -> Tuple[bool, str]:
+            pool_conclusion: Optional[str] = None, hosted_id: Optional[str] = None) -> Tuple[bool, str]:
     """The required `Gates (<OS>)` check over the plan, the watch and the
     hosted legs (never the pool job itself)."""
     plan = needs.get(PLAN_JOB) or {}
     outputs = plan.get("outputs") or {}
     mode = outputs.get(f"{platform.name}_mode", "") if plan.get("result") == "success" else ""
-    hosted = (needs.get(platform.hosted_id) or {}).get("result", "")
+    hosted = (needs.get(hosted_id or platform.hosted_id) or {}).get("result", "")
     watch = needs.get(platform.watch_id) or {}
     watched = watch.get("outputs") or {}
     fallback = watched.get("fallback") == "true"
@@ -469,7 +471,7 @@ def cmd_verdict(args: argparse.Namespace, env: Dict[str, str]) -> int:
             pool_conclusion = completed_pool_conclusion(jobs, platform)
         except Exception as exc:
             print(f"verdict: could not read this run's jobs ({exc})")
-    passed, reason = verdict(needs, platform, pool_conclusion=pool_conclusion)
+    passed, reason = verdict(needs, platform, pool_conclusion=pool_conclusion, hosted_id=args.hosted_job)
     print(("pass: " if passed else "fail: ") + reason)
     return 0 if passed else 1
 
@@ -492,6 +494,7 @@ def main(argv: Optional[Sequence[str]] = None, env: Optional[Dict[str, str]] = N
     stand.add_argument("--github-env", required=True)
     judge = commands.add_parser("verdict")
     judge.add_argument("--platform", choices=sorted(PLATFORMS), required=True)
+    judge.add_argument("--hosted-job")
     args = parser.parse_args(argv)
     env = dict(os.environ if env is None else env)
     if args.command == "plan":

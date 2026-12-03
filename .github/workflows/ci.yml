@@ -858,6 +858,9 @@ jobs:
         if: always() && matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false' && env.RELEASE_WORK_DIR != ''
         shell: bash
         run: rm -rf "$RELEASE_WORK_DIR"
+      - name: SDK bindings on the pool host
+        if: matrix.release && env.SDK_ON_POOL == 'true' && env.FAST_PATH != 'true'
+        run: scripts/ci_sdk_bindings.sh aarch64-macos
       # main's warm run saves what this leg built from an empty cache, so the
       # entry holds only what the current tree needs and does not grow night
       # after night. A failed leg saves nothing and the previous night's entry
@@ -965,6 +968,7 @@ jobs:
       COMPLETE: ${{ needs.scope.outputs.complete }}
       # .github/runner-pools.json, sized to the runner.
       ZIG_BUILD_JOBS: ${{ needs.runner-plan.outputs.macos_zig_build_jobs }}
+      SDK_ON_POOL: ${{ needs.runner-plan.outputs.macos_mode == 'self-hosted' && needs.scope.outputs.sdk != 'false' }}
     steps: *gates-steps
 
   # Follows the pool job of this run (scripts/ci_pool_plan.py watch): a VM
@@ -993,11 +997,13 @@ jobs:
         run: python3 scripts/ci_pool_plan.py watch --platform macos --pickup-timeout-minutes "$PICKUP_TIMEOUT_MINUTES" --github-output "$GITHUB_OUTPUT"
 
   # The Python and Node packages over the AgentCore shared library (sdk/python,
-  # sdk/node). Not a required check yet: it builds a ReleaseSafe bundle, which
-  # the required gates do not, then runs both packages' end-to-end suites
-  # against a loopback mock provider (no network, no key), including the
-  # installed wheel in a clean virtualenv. Windows waits for the Node addon's
-  # Windows port.
+  # sdk/node), through scripts/ci_sdk_bindings.sh. Not a required check yet:
+  # it builds a ReleaseSafe bundle, which the required gates do not, then runs
+  # both packages' end-to-end suites against a loopback mock provider (no
+  # network, no key), including the installed wheel in a clean virtualenv.
+  # Windows waits for the Node addon's Windows port. On macOS the pool job
+  # runs the script when it took the gates (SDK_ON_POOL), the hosted job below
+  # otherwise, and `SDK bindings (macOS)` reports wherever it ran (§6).
   sdk-bindings:
     name: SDK bindings (${{ matrix.os }})
     # A change confined to documentation or the evaluation harness (scope
@@ -1006,7 +1012,7 @@ jobs:
     # job itself always runs and reports under its own name, like the
     # required jobs (doc/CI_DESIGN.md §1), so it can be made required
     # without holding documentation-only PRs.
-    # With nothing to run, the macOS row reports from Linux.
+    # With nothing to run, `sdk-bindings-macos` reports from Linux.
     needs: scope
     if: ${{ !cancelled() }}
     timeout-minutes: 45
@@ -1017,13 +1023,10 @@ jobs:
           - os: Linux
             runner: ubuntu-latest
             target: x86_64-linux-gnu
-          - os: macOS
-            runner: macos-latest
-            target: aarch64-macos
-    runs-on: ${{ matrix.os == 'macOS' && needs.scope.outputs.sdk == 'false' && 'ubuntu-latest' || matrix.runner }}
+    runs-on: ${{ matrix.runner }}
     env:
       SDK: ${{ needs.scope.outputs.sdk }}
-    steps:
+    steps: &sdk-steps
       - name: Change scope
         env:
           REASON: ${{ needs.scope.outputs.reason }}
@@ -1043,52 +1046,46 @@ jobs:
           path: .zig-cache
           key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
           restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
-      - name: Build the AgentCore bundle
+      - name: SDK bindings
         if: env.SDK != 'false'
-        run: |
-          zig build agentcore:bundle -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk"
-          bundle=$(ls -d "$RUNNER_TEMP"/sdk/agentcore/*/ | head -n 1)
-          echo "BUNDLE=$bundle" >> "$GITHUB_ENV"
-          echo "AGENTCORE_LIB=$(python3 -c 'import json,os,sys; b=sys.argv[1]; print(os.path.join(b, json.load(open(os.path.join(b, "manifest.json")))["shared_library"]["path"]))' "$bundle")" >> "$GITHUB_ENV"
-      - name: Python package end-to-end suite
-        if: env.SDK != 'false'
-        env:
-          METACODES_PY_SDK_REQUIRE_LIB: "1"
-        run: METACODES_AGENTCORE_LIB="$AGENTCORE_LIB" python3 -m unittest discover -s sdk/python/tests -v
-      - name: Python wheel installs and passes the suite from site-packages
-        if: env.SDK != 'false'
-        env:
-          METACODES_PY_SDK_REQUIRE_LIB: "1"
-          METACODES_PY_SDK_TEST_INSTALLED: "1"
-        run: |
-          python3 sdk/python/build_wheel.py --bundle "$BUNDLE" --out "$RUNNER_TEMP/wheels"
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/python" -m pip install --no-index "$RUNNER_TEMP"/wheels/*.whl
-          mkdir -p "$RUNNER_TEMP/empty-home"
-          cd "$RUNNER_TEMP"
-          HOME="$RUNNER_TEMP/empty-home" "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s "$GITHUB_WORKSPACE/sdk/python/tests" -v
-      - name: Node addon builds against this Node's headers
-        if: env.SDK != 'false'
-        run: |
-          node --version
-          node sdk/node/scripts/build.js --bundle "$BUNDLE"
-      - name: Node package end-to-end suite
-        if: env.SDK != 'false'
-        env:
-          METACODES_NODE_SDK_REQUIRE_LIB: "1"
-        run: node --test sdk/node/test/metacodes.test.js
-      # The formal path on the real build, which no real run reaches between
-      # releases: a final version through agentcore:archive, the wheel, the Node
-      # package and the door, in a scratch worktree, tagged locally, never pushed.
-      - name: Rehearse a formal AgentCore release
-        if: env.SDK != 'false'
-        run: python3 scripts/agentcore_release.py rehearse --target ${{ matrix.target }} --work "$RUNNER_TEMP/rehearsal"
+        run: scripts/ci_sdk_bindings.sh ${{ matrix.target }}
       - name: Save the Zig cache for pull requests
         if: env.WARM_CACHE == 'true' && env.SDK != 'false'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
           key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-${{ github.run_id }}-${{ github.run_attempt }}
+
+  sdk-bindings-macos:
+    name: SDK bindings (macOS) / hosted
+    needs: [scope, runner-plan, gates-macos-watch]
+    if: ${{ !cancelled() && (needs.runner-plan.outputs.macos_mode != 'self-hosted' || needs.gates-macos-watch.outputs.fallback == 'true') }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macOS
+            runner: macos-latest
+            target: aarch64-macos
+    runs-on: ${{ needs.scope.outputs.sdk == 'false' && 'ubuntu-latest' || matrix.runner }}
+    env:
+      SDK: ${{ needs.scope.outputs.sdk }}
+    steps: *sdk-steps
+
+  sdk-bindings-macos-result:
+    name: SDK bindings (macOS)
+    needs: [runner-plan, gates-macos-watch, sdk-bindings-macos]
+    if: ${{ always() }}
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The SDK bindings passed where they ran
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci_pool_plan.py verdict --platform macos --hosted-job sdk-bindings-macos
 
   # The offline TTY suite (tests/tty) drives the debug binary in a pseudo
   # terminal and asserts the screen a person would see. No workflow ran it
@@ -1774,7 +1771,7 @@ jobs:
     name: Full PR evidence
     # macOS and Windows through their result jobs: the pool job or the hosted
     # legs, wherever the gates ran (§6).
-    needs: [release-fast-path, scope, gates-linux-result, gates-macos-result, gates-windows-result, tty-linux, tty-windows, sdk-bindings]
+    needs: [release-fast-path, scope, gates-linux-result, gates-macos-result, gates-windows-result, tty-linux, tty-windows, sdk-bindings, sdk-bindings-macos-result]
     if: ${{ always() && github.event_name == 'pull_request' && needs.scope.outputs.scope == 'full' && needs.release-fast-path.outputs.fast == 'false' }}
     timeout-minutes: 5
     runs-on: ubuntu-latest
@@ -1782,7 +1779,7 @@ jobs:
       - name: Every full-suite job passed
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: echo "$NEEDS" | jq -e 'length == 8 and all(.[]; .result == "success")' > /dev/null
+        run: echo "$NEEDS" | jq -e 'length == 9 and all(.[]; .result == "success")' > /dev/null
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2
