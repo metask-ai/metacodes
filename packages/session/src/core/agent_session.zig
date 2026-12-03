@@ -100,6 +100,17 @@ pub const WORKSPACE_BUILTIN_TOOLS = [_][]const u8{ "ApplyPatch", "NotebookEdit",
 
 pub const LSP_BUILTIN_TOOLS = [_][]const u8{ "CodeMap", "FindSymbol" };
 
+pub const ImpliedPermissionTool = struct { name: []const u8, by: []const u8 };
+
+const IMPLIED_PERMISSION_TOOLS = [_]ImpliedPermissionTool{.{ .name = "Write", .by = "ApplyPatch" }};
+
+pub fn impliedPermissionTool(name: []const u8) ?ImpliedPermissionTool {
+    for (IMPLIED_PERMISSION_TOOLS) |implied| {
+        if (std.mem.eql(u8, implied.name, name)) return implied;
+    }
+    return null;
+}
+
 pub const KG_BUILTIN_TOOLS = [_][]const u8{ "KgRemember", "KgRecall", "KgContext", "FormalAuditTask" };
 
 pub const TASK_BUILTIN_TOOLS = [_][]const u8{ "Task", "Agent", "TaskBatch", "TaskOutput", "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate" };

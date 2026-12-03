@@ -518,6 +518,10 @@ metacodes-core.agent_session.TEAM_BUILTIN_TOOLS: const = [_][]const u8{ "TeamCre
 metacodes-core.agent_session.CRON_BUILTIN_TOOLS: const = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" }
 metacodes-core.agent_session.WORKSPACE_BUILTIN_TOOLS: const = [_][]const u8{ "ApplyPatch", "NotebookEdit", "Monitor" }
 metacodes-core.agent_session.LSP_BUILTIN_TOOLS: const = [_][]const u8{ "CodeMap", "FindSymbol" }
+metacodes-core.agent_session.ImpliedPermissionTool: struct
+metacodes-core.agent_session.ImpliedPermissionTool.name: []const u8
+metacodes-core.agent_session.ImpliedPermissionTool.by: []const u8
+metacodes-core.agent_session.impliedPermissionTool: fn impliedPermissionTool(name: []const u8) ?ImpliedPermissionTool
 metacodes-core.agent_session.KG_BUILTIN_TOOLS: const = [_][]const u8{ "KgRemember", "KgRecall", "KgContext", "FormalAuditTask" }
 metacodes-core.agent_session.TASK_BUILTIN_TOOLS: const = [_][]const u8{ "Task", "Agent", "TaskBatch", "TaskOutput", "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate" }
 metacodes-core.agent_session.isCronBuiltin: fn isCronBuiltin(name: []const u8) bool

@@ -1114,9 +1114,9 @@ const AbiSession = struct {
         if (std.mem.eql(u8, tool_name, model_skill_tool.TOOL_NAME))
             return .{ .namespace = .builtin, .name = model_skill_tool.TOOL_NAME };
         const entry = self.core_session.tools.find(tool_name) orelse {
-            if (!session_permission.isKnownBuiltin(tool_name)) return error.InvalidIdentity;
-            const registered = core.tools.getTool(tool_name) orelse return error.InvalidIdentity;
-            return .{ .namespace = .builtin, .name = registered.name };
+            const implied = core.agent_session.impliedPermissionTool(tool_name) orelse return error.InvalidIdentity;
+            if (self.core_session.tools.find(implied.by) == null) return error.InvalidIdentity;
+            return .{ .namespace = .builtin, .name = implied.name };
         };
         return switch (entry.executor) {
             .builtin => if (session_permission.isKnownBuiltin(tool_name))
