@@ -307,6 +307,21 @@ status, compatibility boundaries, and entry points are defined by
   now holds Run 1's last provider response until the queued work is in place,
   so the ordering it checks no longer depends on scheduling.
 
+- **`/login` no longer starts a new Metask sign-in over one that is stored
+  (#1053).** `/login` and `/login metask` used to open the browser (or ask
+  for a device code) at once, and a finished sign-in revoked the working one
+  at Metask, moved every other metacodes window on the machine onto the new
+  one and forgot the `/model` default. With a Metask session stored they now
+  say so, with the model and reasoning level of a session running on it, and
+  offer *Keep this sign-in* (selected; Esc also keeps it), *Sign in again*
+  and *Sign out*; after Metask refused the sign-in, the step says so and
+  selects *Sign in again*. At a terminal, `metacodes login` and `metacodes
+  login --provider metask` say so, point to `metacodes login status`, and
+  change nothing; without a terminal (the Bench workbench's sign-in) they
+  behave as before.
+  `--reauth` (`/login --reauth`, `metacodes login --reauth`) signs in again
+  directly.
+
 ## 0.15.0 — 2026-12-01
 
 ### Added

@@ -1015,6 +1015,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     var key_page: ?[]const u8 = null;
     var key_from_stdin = false;
     var check_key = true;
+    var reauth = false;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--key-page")) {
             key_page = args.next() orelse {
@@ -1050,6 +1051,8 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
             };
         } else if (std.mem.eql(u8, arg, "--no-browser")) {
             open_browser = false;
+        } else if (std.mem.eql(u8, arg, "--reauth")) {
+            reauth = true;
         } else if (std.mem.eql(u8, arg, "--device-code")) {
             login_method = .device_code;
         } else if (std.mem.eql(u8, arg, "--client-id")) {
@@ -1087,6 +1090,15 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
             return 2;
         }
     }
+
+    const signs_in_to_metask = mode == .browser and key_page == null and !key_from_stdin and check_key and
+        (provider_name == null or providerIsMetask(allocator, provider_name.?));
+    if (reauth and !signs_in_to_metask and mode != .help) {
+        std.debug.print("error: --reauth goes with the Metask sign-in in the browser or with a code: login --reauth, or login --provider metask --reauth\n", .{});
+        return 2;
+    }
+    const at_terminal = platform_term.isatty(0) and platform_term.isatty(2);
+    if (signs_in_to_metask and !reauth and at_terminal and printedStoredMetaskSignIn(allocator)) return 0;
 
     if (provider_name) |name| {
         // A provider whose own site hands out a key (OpenRouter's key grant)
@@ -1174,7 +1186,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
             const token_json = auth.loginWithBrowserTokenJson(allocator, .{ .open_browser = open_browser, .timeout_ms = timeout_ms, .paste = stdin_paste.source() }) catch |err| {
                 if (err == error.CallbackTimedOut) {
                     var wait_buf: [48]u8 = undefined;
-                    std.debug.print("No answer from the browser in {s}; nothing was stored. Signing in on another computer? Run `metacodes login --provider metask`.\n", .{terminal_prompt.waitText(&wait_buf, timeout_ms.?)});
+                    std.debug.print("No answer from the browser in {s}; nothing was stored. Signing in on another computer? Run `metacodes login --provider metask{s}`.\n", .{ terminal_prompt.waitText(&wait_buf, timeout_ms.?), if (reauth) " --reauth" else "" });
                     return 1;
                 }
                 std.debug.print("OAuth browser login failed: {s}\n", .{@errorName(err)});
@@ -1233,11 +1245,20 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     }
 }
 
+fn printedStoredMetaskSignIn(allocator: std.mem.Allocator) bool {
+    if (!kernel_auth.metaskSignedIn(allocator)) return false;
+    const command = invokedCommand(allocator);
+    std.debug.print("A Metask sign-in is already stored here; `{s} login status` shows what a start uses.\n", .{command});
+    std.debug.print("`{s} login --reauth` signs in again, also when the stored one no longer works: it ends the stored sign-in at Metask and moves other metacodes windows on this machine to the new one. `{s} logout` signs out.\n", .{ command, command });
+    return true;
+}
+
 fn printLoginHelp() void {
     dumpWrite(
         \\Usage:
         \\  metacodes login
         \\  metacodes login --no-browser
+        \\  metacodes login --reauth
         \\  metacodes login status
         \\  metacodes login --oauth-token-json <token-response.json>
         \\  metacodes login --provider <id> [--client-id <client>] [--device-code] [--no-browser]
@@ -1266,6 +1287,11 @@ fn printLoginHelp() void {
         \\`login --provider metask` signs in to Metask with a code confirmed on any
         \\device; at a terminal it then asks for the model and reasoning level, as
         \\the browser sign-in does.
+        \\
+        \\At a terminal with a Metask sign-in stored, `login` and `login --provider
+        \\metask` say so and change nothing. --reauth signs in again: that ends the
+        \\stored sign-in at Metask, and other metacodes windows on this machine move
+        \\to the new one. Without a terminal they behave as before.
         \\
         \\A provider that signs in with an API key (the GLM Coding Plan) opens the
         \\page the key is created on, reads the pasted key without showing it,
@@ -2914,6 +2940,7 @@ test {
     _ = &@import("app/terminal_setup/cli.zig");
     _ = &@import("session_service.zig");
     _ = &@import("kernel_runtime.zig");
+    _ = &@import("kernel_auth.zig");
     _ = &@import("permission_names.zig");
     _ = &@import("repl/loop.zig");
     _ = &@import("repl/replay.zig");

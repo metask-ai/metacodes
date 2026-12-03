@@ -66,6 +66,59 @@ fn request(gpa: std.mem.Allocator, value: anytype) Error![]u8 {
     return std.json.Stringify.valueAlloc(gpa, value, .{}) catch error.OutOfMemory;
 }
 
+pub fn status(gpa: std.mem.Allocator) Error!Answer {
+    const kernel = try started();
+    var out: sdk.types.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
+    var diagnostic: sdk.types.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
+    const code = kernel.api.auth().status()(kernel.runtime, &out, &diagnostic);
+    return finish(gpa, kernel.api, code, &out, &diagnostic);
+}
+
+pub fn metaskSessionStored(answer: *const Answer) bool {
+    if (!answer.ok()) return false;
+    const session = lookup(answer.value, &.{ "metask", "session" }) orelse return false;
+    return session == .object;
+}
+
+pub fn metaskSignedIn(gpa: std.mem.Allocator) bool {
+    var answer = status(gpa) catch return false;
+    defer answer.deinit();
+    return metaskSessionStored(&answer);
+}
+
+fn statusAnswer(code: u32, json: []const u8) !Answer {
+    var answer: Answer = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .code = code };
+    errdefer answer.deinit();
+    answer.value = try std.json.parseFromSliceLeaky(std.json.Value, answer.arena.allocator(), json, .{});
+    return answer;
+}
+
+test "a Metask session in the status is a stored sign-in" {
+    var answer = try statusAnswer(sdk.types.STATUS_OK,
+        \\{"state_root":"/s","metask":{"session":{"path":"/s/oauth/metask.json","gateway":"https://gw.example","expires_at":1},
+        \\"auth_file":{"path":"/s/auth.json","state":"stored","model":"glm-5","effort":"low","api_key":false,"browser_sign_in":false},
+        \\"api_key_env":false},"providers":[]}
+    );
+    defer answer.deinit();
+    try std.testing.expect(metaskSessionStored(&answer));
+}
+
+test "no Metask session, a key alone in auth.json, or a refused status is no stored sign-in" {
+    var key_only = try statusAnswer(sdk.types.STATUS_OK,
+        \\{"state_root":"/s","metask":{"session":null,
+        \\"auth_file":{"path":"/s/auth.json","state":"stored","model":"glm-5","effort":null,"api_key":true,"browser_sign_in":false},
+        \\"api_key_env":true},"providers":[]}
+    );
+    defer key_only.deinit();
+    try std.testing.expect(!metaskSessionStored(&key_only));
+
+    var refused = try statusAnswer(sdk.types.STATUS_INVALID_STATE,
+        \\{"metask":{"session":{"path":"/s/oauth/metask.json","gateway":"https://gw.example","expires_at":1}}}
+    );
+    defer refused.deinit();
+    try std.testing.expect(!metaskSessionStored(&refused));
+}
+
 pub fn logout(gpa: std.mem.Allocator, provider: []const u8) Error!Answer {
     const kernel = try started();
     const body = try request(gpa, .{ .provider = provider });

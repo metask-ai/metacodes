@@ -18,7 +18,7 @@ def _wait(predicate, timeout=20.0):
     return predicate()
 
 
-def _line_mode_login(bin_path, mock, wait_for_second_turn):
+def _line_mode_login(bin_path, mock, wait_for_second_turn, command=b"/login metask --reauth\n"):
     tmp = tempfile.mkdtemp(prefix="cc-tty-line-login-")
     try:
         home, state, work = (os.path.join(tmp, d) for d in ("home", "state", "work"))
@@ -37,9 +37,10 @@ def _line_mode_login(bin_path, mock, wait_for_second_turn):
             proc.stdin.write(b"first message\n")
             proc.stdin.flush()
             assert _wait(lambda: len(mock.messages) >= 1), "the first turn never reached the gateway"
-            proc.stdin.write(b"/login metask\n")
+            proc.stdin.write(command)
             proc.stdin.flush()
-            assert _wait(lambda: len(mock.sessions) >= 2), "the second sign-in was never issued"
+            if b"--reauth" in command:
+                assert _wait(lambda: len(mock.sessions) >= 2), "the second sign-in was never issued"
             time.sleep(1.0)
             proc.stdin.write(b"second message\n")
             proc.stdin.flush()
@@ -73,3 +74,13 @@ def test_line_mode_login_metask_on_another_gateway_says_how_to_move(bin_path):
         with metask_mock.MetaskMock(distinct_sessions=True, sign_in_gateways=(None, other.origin)) as mock:
             output = _line_mode_login(bin_path, mock, wait_for_second_turn=False)
             assert "another Metask gateway than the new sign-in" in output, output
+
+
+def test_line_mode_login_metask_over_a_stored_sign_in_says_so_and_changes_nothing(bin_path):
+    with metask_mock.MetaskMock(distinct_sessions=True) as mock:
+        output = _line_mode_login(bin_path, mock, wait_for_second_turn=True, command=b"/login metask\n")
+        assert "A Metask sign-in is already stored here." in output, output
+        assert "/login metask --reauth signs in again" in output, output
+        assert len(mock.sessions) == 1 and mock.device_requests == [] and mock.revocations == [], output
+        first_access, _ = metask_mock.session_tokens(1)
+        assert [auth for auth, _ in mock.messages] == [f"Bearer {first_access}"] * 2, (mock.messages, output)

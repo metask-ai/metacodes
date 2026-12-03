@@ -591,6 +591,72 @@ fn maskFor(buffer: []u8, count: usize) []const u8 {
     return buffer[0..len];
 }
 
+pub const MetaskSignedInDialog = struct {
+    pub const Choice = enum { keep, sign_in_again, sign_out };
+
+    const labels = [_][]const u8{
+        "Keep this sign-in",
+        "Sign in again (another account, or a fresh sign-in)",
+        "Sign out",
+    };
+
+    model_and_level: []const u8 = "",
+    refused: bool = false,
+    sel: usize = 0,
+    outcome: Choice = .keep,
+
+    pub fn draw(self: *MetaskSignedInDialog, p: *Pane) !void {
+        try p.rule();
+        try p.title("Sign in to Metask");
+        try p.blank();
+        var line_buf: [256]u8 = undefined;
+        if (self.refused) {
+            try p.line(p.th.warn, "Metask no longer accepts the stored sign-in.");
+        } else {
+            try p.text(if (self.model_and_level.len == 0)
+                "Signed in to Metask"
+            else
+                std.fmt.bufPrint(&line_buf, "Signed in to Metask · {s}", .{self.model_and_level}) catch "Signed in to Metask");
+        }
+        try p.blank();
+        for (labels, 0..) |label, i| try p.option(i + 1, self.sel == i, label, "");
+        try p.blank();
+        try p.paragraph(p.th.dim, "Signing in again ends this sign-in at Metask, moves other metacodes windows on this machine to the new one, and forgets the /model default.");
+        try p.blank();
+        try p.footer("↑/↓ to select · Enter to choose · Esc to keep");
+    }
+
+    pub fn key(self: *MetaskSignedInDialog, k: input.Key) Step {
+        switch (k) {
+            .esc, .ctrl_c => return self.pick(0),
+            .up => {
+                self.sel = if (self.sel == 0) labels.len - 1 else self.sel - 1;
+                return .redraw;
+            },
+            .down => {
+                self.sel = (self.sel + 1) % labels.len;
+                return .redraw;
+            },
+            .enter => return self.pick(self.sel),
+            .char => |c| {
+                if (c < '1' or c >= '1' + labels.len) return .none;
+                return self.pick(c - '1');
+            },
+            else => return .none,
+        }
+    }
+
+    pub fn tick(self: *MetaskSignedInDialog) Step {
+        _ = self;
+        return .none;
+    }
+
+    fn pick(self: *MetaskSignedInDialog, index: usize) Step {
+        self.outcome = @enumFromInt(index);
+        return .done;
+    }
+};
+
 pub const LoginDialog = struct {
     /// Providers the list shows at once; ↑/↓ scroll the rest into view, and
     /// `/login <id>` starts any of them.
@@ -2629,4 +2695,50 @@ test "metask sign-in: a model the gateway only switches on and off offers off an
     try testing.expectEqual(MetaskSignInDialog.Outcome.chosen, dialog.outcome);
     try testing.expectEqualStrings("glm-5-air", dialog.chosenModel().?);
     try testing.expectEqual(@as(?types.ReasoningEffort, .none), dialog.effort);
+}
+
+test "metask signed in: the step names the model and level and keeps the sign-in on Enter, Esc and Ctrl+C" {
+    var dialog: MetaskSignedInDialog = .{ .model_and_level = "glm-5 · reasoning low" };
+    const plain = try renderPlain(&dialog, 160);
+    defer testing.allocator.free(plain);
+    for ([_][]const u8{ "Sign in to Metask", "Signed in to Metask · glm-5 · reasoning low", "1. Keep this sign-in", "2. Sign in again", "3. Sign out", "ends this sign-in at Metask", "Esc to keep" }) |expected| {
+        try testing.expect(std.mem.indexOf(u8, plain, expected) != null);
+    }
+    try testing.expectEqual(Step.done, dialog.key(.enter));
+    try testing.expectEqual(MetaskSignedInDialog.Choice.keep, dialog.outcome);
+
+    for ([_]input.Key{ .esc, .ctrl_c }) |k| {
+        var dismissed: MetaskSignedInDialog = .{ .sel = 1, .outcome = .sign_in_again };
+        try testing.expectEqual(Step.done, dismissed.key(k));
+        try testing.expectEqual(MetaskSignedInDialog.Choice.keep, dismissed.outcome);
+    }
+}
+
+test "metask signed in: signing in again or out is chosen by number or by moving to it" {
+    var by_number: MetaskSignedInDialog = .{};
+    try testing.expectEqual(Step.none, by_number.key(.{ .char = '4' }));
+    try testing.expectEqual(Step.done, by_number.key(.{ .char = '2' }));
+    try testing.expectEqual(MetaskSignedInDialog.Choice.sign_in_again, by_number.outcome);
+
+    var by_moving: MetaskSignedInDialog = .{};
+    try testing.expectEqual(Step.redraw, by_moving.key(.up));
+    try testing.expectEqual(@as(usize, 2), by_moving.sel);
+    try testing.expectEqual(Step.done, by_moving.key(.enter));
+    try testing.expectEqual(MetaskSignedInDialog.Choice.sign_out, by_moving.outcome);
+
+    var without_model: MetaskSignedInDialog = .{};
+    const plain = try renderPlain(&without_model, 160);
+    defer testing.allocator.free(plain);
+    try testing.expect(std.mem.indexOf(u8, plain, "Signed in to Metask\n") != null);
+}
+
+test "metask signed in: a sign-in Metask refused says so and Enter signs in again" {
+    var dialog: MetaskSignedInDialog = .{ .refused = true, .sel = 1 };
+    const plain = try renderPlain(&dialog, 160);
+    defer testing.allocator.free(plain);
+    try testing.expect(std.mem.indexOf(u8, plain, "Metask no longer accepts the stored sign-in.") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "Signed in to Metask") == null);
+    try testing.expect(std.mem.indexOf(u8, plain, "> 2. Sign in again") != null);
+    try testing.expectEqual(Step.done, dialog.key(.enter));
+    try testing.expectEqual(MetaskSignedInDialog.Choice.sign_in_again, dialog.outcome);
 }

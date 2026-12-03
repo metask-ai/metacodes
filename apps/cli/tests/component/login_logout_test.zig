@@ -1594,7 +1594,7 @@ test "metacodes login --provider metask without a terminal revokes the session i
 
     // Refused: the sign-in is stored all the same, and the run says what
     // stays valid, in sign-out's words.
-    const refused = try runCli(&case, cli, &.{site_env}, &.{ "login", "--provider", "metask", "--no-browser" });
+    const refused = try runCli(&case, cli, &.{site_env}, &.{ "login", "--provider", "metask", "--no-browser", "--reauth" });
     errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ refused.exit_code, refused.stderr });
     try testing.expectEqual(@as(i32, 0), refused.exit_code);
     try expectContains(refused.stderr, "warning: Metask could not revoke the previous sign-in; it stays valid there until it expires.\n");
@@ -1602,6 +1602,30 @@ test "metacodes login --provider metask without a terminal revokes the session i
     try testing.expectEqual(@as(usize, 6), site.requestCount());
     try expectRevocationOf(site, 5, NEW_SESSION_TOKEN);
     for (secrets) |secret| try expectAbsent(refused.stderr, secret);
+}
+
+test "metacodes login --reauth goes only with the Metask sign-in in the browser or with a code (#1053)" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const runs = [_][]const []const u8{
+        &.{ "login", "--provider", "deepseek", "--reauth" },
+        &.{ "login", "--api-key", "sk-reauth-1053", "--reauth" },
+        &.{ "login", "--provider", "metask", "--oauth-token-json", "token.json", "--reauth" },
+        &.{ "login", "--provider", "metask", "--api-key-stdin", "--reauth" },
+    };
+    for (runs) |args| {
+        const out = try runCli(&case, cli, &.{}, args);
+        errdefer std.debug.print("{s}: exit {d}; stderr:\n{s}\n", .{ args[2], out.exit_code, out.stderr });
+        try testing.expectEqual(@as(i32, 2), out.exit_code);
+        try expectContains(out.stderr, "error: --reauth goes with the Metask sign-in in the browser or with a code: login --reauth, or login --provider metask --reauth\n");
+        try expectAbsent(out.stderr, "sk-reauth-1053");
+    }
+    try testing.expect(!case.exists("state/auth.json"));
+    try testing.expect(!case.exists("state/oauth/metask.json"));
+    try testing.expect(!case.exists("state/keys/deepseek.json"));
 }
 
 test "metacodes login --provider metask --oauth-token-json revokes the session it replaced, not the same session imported again (#560)" {

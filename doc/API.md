@@ -205,6 +205,11 @@ authorization page does, ends Metask's browser sign-in and `metacodes mcp
 login` as it ends `login --provider <id>`'s OAuth: each says what the
 server said and stores nothing (#749).
 
+With a session stored, the sign-in replaces it only when asked: at a
+terminal `metacodes login` and `metacodes login --provider metask` say a
+sign-in is stored and change nothing unless given `--reauth`, and `/login`
+and `/login metask` replace it only after *Sign in again* or with `--reauth`
+(#1053); without a terminal the commands behave as before.
 Every Metask sign-in that replaces a stored session (this one, `metacodes
 login`, `/login`, `/login metask`) revokes the replaced one at
 `$METASK_SITE_URL/api/oauth/revoke`, as `metacodes logout` revokes the current
@@ -331,6 +336,12 @@ is confirmed on any device, then the model and reasoning level are chosen,
 and the sign-in is stored and used as `/login`'s (#527). In an SSH session
 `/login` alone asks which way, the device grant selected, and says why;
 `/login --no-browser` keeps the browser sign-in there (#722).
+With a Metask session stored, `/login` and `/login metask` open on a step
+that says so, with the model and reasoning level of a session running on it:
+Keep this sign-in (selected; Esc also keeps it), Sign in again, or Sign out (as
+`/logout`); `--reauth` goes straight to signing in again (#1053). After
+Metask refused the sign-in in this session, or the session started without
+it, the step says so and *Sign in again* is selected.
 `/login <id> [--device-code] [--no-browser] [--client-id <client>]` starts
 another provider's sign-in directly; it
 runs the kernel OAuth flow on a worker thread (`Esc` cancels it) and stores

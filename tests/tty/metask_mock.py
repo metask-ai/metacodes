@@ -104,7 +104,7 @@ DEFAULT_MODELS = [
 
 class MetaskMock:
     def __init__(self, keys=None, reply="METASK_MOCK_REPLY", models=None, userinfo_stalls=False,
-                 distinct_sessions=False, revoke_answers=(), sign_in_gateways=()):
+                 distinct_sessions=False, revoke_answers=(), sign_in_gateways=(), reject_messages=False):
         # [(name, secret)]: the keys an older sign-in's key route lists.
         self.keys = [("dev key", KEY_SECRET), ("ops key", OTHER_KEY_SECRET)] if keys is None else keys
         self.models = DEFAULT_MODELS if models is None else models
@@ -124,6 +124,7 @@ class MetaskMock:
         self.revoke_answers = list(revoke_answers)
         # The gateway the n-th sign-in names (None or missing: this server).
         self.sign_in_gateways = list(sign_in_gateways)
+        self.reject_messages = reject_messages
 
     def _issue(self):
         """The tokens a sign-in (a code or a device code) is answered with."""
@@ -228,6 +229,8 @@ class MetaskMock:
                         pass
                     outer.messages.append((self.headers.get("authorization"), model))
                     outer.message_bodies.append(request)
+                    if outer.reject_messages:
+                        return self._send(401, b'{"error":{"code":"invalid_api_key","message":"authorization revoked"}}')
                     return self._send(200, _sse_text(outer.reply), "text/event-stream")
                 self._send(404, b'{"error":"not found"}')
 

@@ -68,6 +68,7 @@ const types_mod = @import("metacodes-internal").types;
 const util_time = @import("metacodes-internal").util.time;
 const model_command = @import("model_command.zig");
 const session_service = @import("../session_service.zig");
+const kernel_auth = @import("../kernel_auth.zig");
 const replay = @import("replay.zig");
 const skill_cli_adapter = @import("metacodes-internal").skills.cli_adapter;
 const teamwork = @import("teamwork.zig");
@@ -1195,7 +1196,7 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
         {
             cmd_output.print(
                 "\x1b[33mwarning: the provider OAuth refresh was rejected; " ++
-                    "run `metacodes login --provider metask` to log in again\x1b[0m\n",
+                    "run `metacodes login --provider metask --reauth` to log in again\x1b[0m\n",
                 .{},
             );
         } else {
@@ -1298,6 +1299,7 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
             cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{notice});
         } else |_| cmd_output.print("\x1b[33mStopped: several turns of tool calls brought back nothing new. Type your next step to continue.\x1b[0m\n", .{});
     }
+    if (result.stop_reason == .end_turn and onMetaskSignIn(app)) g_metask_sign_in_refused = false;
     // 模型 API 撞墙:带真实错误现场告知(HTTP 状态 + body 摘要),不许塌缩成猜谜文案——
     // 2026-07-12 NUL 字节 bug 排障靠抓包才看到 "Failed to parse request body" 的教训。
     // The last line is the next step. A rejected sign-in or key, or a balance
@@ -1305,6 +1307,10 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     if (result.stop_reason == .api_error) {
         const last_error = @import("metacodes-internal").api.last_error;
         const next_step = @import("metacodes-runner").next_step;
+        if (model_failure) |*failure| {
+            const view = failure.view();
+            if (next_step.situation(view.category, view.code) == .credential_rejected and onMetaskSignIn(app)) g_metask_sign_in_refused = true;
+        }
         const next_owned: ?[]u8 = if (model_failure) |*failure|
             next_step.forFailure(allocator, app, failure, .interactive) catch null
         else
@@ -3154,13 +3160,16 @@ fn reportAliasAmbiguity(app: *app_mod.App, store: *const @import("metacodes-inte
 
 fn printLoginUsage() void {
     cmd_output.print(
-        \\Usage: /login [--no-browser]
+        \\Usage: /login [--no-browser] [--reauth]
         \\       /login <provider> [--device-code] [--no-browser] [--client-id <id>]
         \\With no provider, sign in to Metask in the browser, as `metacodes login`
         \\does, and choose a model and a reasoning level; the session and new
         \\sessions use it. /login metask does the same with a code confirmed on
         \\any device; in an SSH session /login asks which way, the code first
-        \\(--no-browser keeps the browser there). A browser on another computer
+        \\(--no-browser keeps the browser there). Signed in to Metask already,
+        \\/login and /login metask say so and keep the sign-in unless you choose
+        \\to sign in again (--reauth goes straight there): that ends the current
+        \\sign-in at Metask. A browser on another computer
         \\ends on a page that does not load: paste that page's address into the
         \\pane to finish the sign-in here. With another provider, sign in to that provider; the login
         \\is stored where `metacodes login --provider <id>` stores it. A provider
@@ -3171,7 +3180,7 @@ fn printLoginUsage() void {
     , .{});
 }
 
-const LoginArgs = struct { provider: ?[]const u8, options: provider_login.Options };
+const LoginArgs = struct { provider: ?[]const u8, options: provider_login.Options, reauth: bool = false };
 const LoginParse = union(enum) { usage, unknown: []const u8, ok: LoginArgs };
 
 /// `/login` takes the CLI's flags with the CLI's rule: an argument it does not
@@ -3180,10 +3189,13 @@ const LoginParse = union(enum) { usage, unknown: []const u8, ok: LoginArgs };
 fn parseLoginArgs(rest: []const u8, state_root: []const u8) LoginParse {
     var provider_name: ?[]const u8 = null;
     var options: provider_login.Options = .{ .state_root = state_root };
+    var reauth = false;
     var parts = std.mem.tokenizeAny(u8, rest, " \t");
     while (parts.next()) |arg| {
         if (std.mem.eql(u8, arg, "--device-code")) {
             options.method = .device_code;
+        } else if (std.mem.eql(u8, arg, "--reauth")) {
+            reauth = true;
         } else if (std.mem.eql(u8, arg, "--no-browser")) {
             options.open_browser = false;
         } else if (std.mem.eql(u8, arg, "--client-id")) {
@@ -3194,7 +3206,59 @@ fn parseLoginArgs(rest: []const u8, state_root: []const u8) LoginParse {
             provider_name = arg;
         }
     }
-    return .{ .ok = .{ .provider = provider_name, .options = options } };
+    return .{ .ok = .{ .provider = provider_name, .options = options, .reauth = reauth } };
+}
+
+var g_metask_sign_in_refused = false;
+
+fn keptMetaskSignIn(app: *app_mod.App) bool {
+    if (!kernel_auth.metaskSignedIn(app.allocator)) return false;
+    const refused = g_metask_sign_in_refused or startedWithoutMetaskSignIn(app);
+    var line_buf: [192]u8 = undefined;
+    var dialog: dialogs.MetaskSignedInDialog = .{
+        .model_and_level = if (refused) "" else sessionModelAndLevel(app, &line_buf),
+        .refused = refused,
+        .sel = if (refused) 1 else 0,
+    };
+    runDialog(dialogs.MetaskSignedInDialog, &dialog, app);
+    switch (dialog.outcome) {
+        .keep => cmd_output.print("{s}\n", .{if (refused)
+            "Kept the stored Metask sign-in · /login --reauth signs in again"
+        else
+            "Still signed in to Metask · /model to change the model"}),
+        .sign_out => handleLogout(app, ""),
+        .sign_in_again => return false,
+    }
+    return true;
+}
+
+fn startedWithoutMetaskSignIn(app: *const app_mod.App) bool {
+    const why = app.unbound() orelse return false;
+    return switch (why) {
+        .missing_credential => |id| id.eqlText("metask"),
+        else => false,
+    };
+}
+
+fn onMetaskSignIn(app: *const app_mod.App) bool {
+    if (!app.config.metask_oauth_selected) return false;
+    if (app.live_route) |live| return live.provider.eqlText("metask");
+    return true;
+}
+
+fn sessionModelAndLevel(app: *const app_mod.App, buffer: []u8) []const u8 {
+    if (!onMetaskSignIn(app)) return "";
+    const model = app.activeModel();
+    const effort = app.config.reasoning_effort orelse return model;
+    if (!effort.active()) return model;
+    return std.fmt.bufPrint(buffer, "{s} · reasoning {s}", .{ model, effort.name() }) catch model;
+}
+
+fn printedStoredMetaskSignIn(app: *app_mod.App) bool {
+    if (!kernel_auth.metaskSignedIn(app.allocator)) return false;
+    cmd_output.print("A Metask sign-in is already stored here.\n", .{});
+    cmd_output.print("/login metask --reauth signs in again, also when the stored one no longer works: it ends the stored sign-in at Metask and moves other metacodes windows on this machine to the new one. /logout signs out.\n", .{});
+    return true;
 }
 
 /// Terminal rows, for sizing a dialog's lists.
@@ -3249,6 +3313,7 @@ fn saveSkillOverrides(app: *app_mod.App, dialog: *const dialogs.SkillsDialog) vo
 fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
     const th = session_theme.theme;
     var named: ?[]const u8 = null;
+    var reauth = false;
     const options: provider_login.Options = switch (parseLoginArgs(rest, app.stateRoot())) {
         .usage => return printLoginUsage(),
         .unknown => |arg| {
@@ -3257,6 +3322,7 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
         },
         .ok => |value| blk: {
             named = value.provider;
+            reauth = value.reauth;
             break :blk value.options;
         },
     };
@@ -3264,6 +3330,7 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
     // `metacodes login` runs (#485); over SSH it asks which way, the device
     // code first (#722); the provider list is `/login <provider>`.
     if (named == null and options.method == .loopback and options.client_id == null) {
+        if (!reauth and keptMetaskSignIn(app)) return;
         const over_ssh = options.open_browser and auth_mod.sshSession();
         return handleMetaskSignIn(app, options.open_browser, false, over_ssh);
     }
@@ -3277,9 +3344,16 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
     // compiled default, which the gateway does not serve.
     if (named) |name| if (options.client_id == null) {
         for (host.registry.profiles.items) |*profile| {
-            if (profile.id.eqlText("metask") and profile.matchesName(name)) return handleMetaskSignIn(app, options.open_browser, true, false);
+            if (profile.id.eqlText("metask") and profile.matchesName(name)) {
+                if (!reauth and keptMetaskSignIn(app)) return;
+                return handleMetaskSignIn(app, options.open_browser, true, false);
+            }
         }
     };
+    if (reauth) {
+        cmd_output.print("{s}--reauth goes with the Metask sign-in: /login --reauth, or /login metask --reauth{s}\n", .{ th.danger, th.reset });
+        return;
+    }
 
     var dialog: dialogs.LoginDialog = .{
         .allocator = app.allocator,
@@ -3512,6 +3586,7 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
         }
         return;
     }
+    g_metask_sign_in_refused = false;
     cmd_output.print("Signed in to Metask", .{});
     // Who signed in, when the server said (a second account is easy to pick
     // up from a browser already signed in).
@@ -3684,6 +3759,12 @@ fn handleLogin(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
         cmd_output.print("\x1b[31mUnknown provider '{s}'\x1b[0m\n", .{name});
         return;
     };
+    if (built.id.eqlText("metask")) {
+        if (!args.reauth and printedStoredMetaskSignIn(app)) return;
+    } else if (args.reauth) {
+        cmd_output.print("\x1b[31m--reauth goes with the Metask sign-in: /login metask --reauth\x1b[0m\n", .{});
+        return;
+    }
     const flow = provider_login.prepareFlow(built, options, host.oauthClientIdFor(built.id)) catch |err| {
         if (built.api_key_setup != null) {
             // A pasted key needs a hidden prompt; without a dialog there is
@@ -6241,6 +6322,16 @@ test "/login parses the CLI's flags and fails closed on an argument it does not 
     const typo = parseLoginArgs("relay --device-cod", "/state");
     try std.testing.expect(typo == .unknown);
     try std.testing.expectEqualStrings("--device-cod", typo.unknown);
+}
+
+test "/login --reauth goes to the Metask sign-in without the signed-in step, with or without the name" {
+    const bare = parseLoginArgs("--reauth", "/state");
+    try std.testing.expect(bare == .ok and bare.ok.provider == null and bare.ok.reauth);
+    const named = parseLoginArgs("metask --reauth --no-browser", "/state");
+    try std.testing.expect(named == .ok and named.ok.reauth and !named.ok.options.open_browser);
+    try std.testing.expectEqualStrings("metask", named.ok.provider.?);
+    try std.testing.expect(!parseLoginArgs("metask", "/state").ok.reauth);
+    try std.testing.expect(parseLoginArgs("--reauth metask extra", "/state") == .unknown);
 }
 
 test "/loop gate: requires active goal, no queued input, non-aborted run" {
