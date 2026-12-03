@@ -201,6 +201,7 @@ pub const jev = struct {
     pub const runtime = @import("metacodes-jev").runtime;
 };
 pub const kg = struct {
+    pub const autostart = @import("metacodes-coding").kg.autostart;
     pub const autosync = @import("metacodes-coding").kg.autosync;
     pub const client = @import("metacodes-coding").kg.client;
     pub const inject = @import("metacodes-coding").kg.inject;
@@ -214,6 +215,7 @@ pub const kg = struct {
     pub const provider_audit = @import("metacodes-coding").kg.provider_audit;
     pub const reserved_types = @import("metacodes-coding").kg.reserved_types;
     pub const scoped_recall = @import("metacodes-coding").kg.scoped_recall;
+    pub const startup = @import("metacodes-coding").kg.startup;
     pub const task_projection = @import("metacodes-coding").kg.task_projection;
     pub const transport = @import("metacodes-coding").kg.transport;
     pub const kgd = struct {
