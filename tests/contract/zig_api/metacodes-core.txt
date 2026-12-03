@@ -4136,7 +4136,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.Route.limits: ?@import("model
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.token_renewal: client_mod.TokenRenewal = .{}
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.capability_declarations: image_capability.Declarations = .{}
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.background_jobs_ask_host: bool = true
-metacodes-core.agent_job_registry.AgentJobRegistry.initForRoute: fn initForRoute(route: Route) !AgentJobRegistry
+metacodes-core.agent_job_registry.AgentJobRegistry.initForRoute: fn initForRoute(route: Route) error{OutOfMemory}!AgentJobRegistry
 metacodes-core.agent_job_registry.AgentJobRegistry.init: fn init( allocator: std.mem.Allocator, api_key: []const u8, base_url: ?[]const u8, model: []const u8, provider_kind: types_mod.ProviderKind, ) !AgentJobRegistry
 metacodes-core.agent_job_registry.AgentJobRegistry.initWithDialectResolver: fn initWithDialectResolver( allocator: std.mem.Allocator, api_key: []const u8, base_url: ?[]const u8, model: []const u8, provider_kind: types_mod.ProviderKind, openai_protocol: types_mod.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, ) !AgentJobRegistry
 metacodes-core.agent_job_registry.AgentJobRegistry.setModel: fn setModel(self: *AgentJobRegistry, model: []const u8) !void
