@@ -98,6 +98,8 @@ pub const CRON_BUILTIN_TOOLS = [_][]const u8{ "CronCreate", "CronDelete", "CronL
 
 pub const WORKSPACE_BUILTIN_TOOLS = [_][]const u8{ "ApplyPatch", "NotebookEdit", "Monitor" };
 
+pub const LSP_BUILTIN_TOOLS = [_][]const u8{ "CodeMap", "FindSymbol" };
+
 pub const KG_BUILTIN_TOOLS = [_][]const u8{ "KgRemember", "KgRecall", "KgContext", "FormalAuditTask" };
 
 pub const TASK_BUILTIN_TOOLS = [_][]const u8{ "Task", "Agent", "TaskBatch", "TaskOutput", "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate" };
@@ -120,6 +122,7 @@ pub fn isSessionBuiltin(name: []const u8) bool {
     if (containsToolName(&TASK_BUILTIN_TOOLS, name)) return true;
     if (containsToolName(&KG_BUILTIN_TOOLS, name)) return true;
     if (containsToolName(&WORKSPACE_BUILTIN_TOOLS, name)) return true;
+    if (containsToolName(&LSP_BUILTIN_TOOLS, name)) return true;
     for (SESSION_BUILTIN_TOOLS) |supported| {
         if (std.mem.eql(u8, supported, name)) return true;
     }
@@ -1764,6 +1767,7 @@ pub const AgentSession = struct {
     agent_jobs: ?AgentJobRegistry = null,
     tasks: TaskStore,
     kg: ?*kg_attachment.Attachment = null,
+    lsp: ?*@import("metacodes-lsp").service.Service = null,
     run_policy: run_policy_mod.Owned,
     background_request: std.atomic.Value(bool) = .init(false),
     hooks: ?hook_files.Loaded = null,
@@ -2144,6 +2148,15 @@ pub const AgentSession = struct {
                 break;
             }
         }
+        for (LSP_BUILTIN_TOOLS) |name| {
+            if (selected_tools.contains(name)) {
+                self.lsp = @import("metacodes-lsp").service.Service.create(self.allocator, self.workspace.root, @import("metacodes-lsp").transport.AbortCheck.fromSignal(&self.abort_signal)) catch |err| blk: {
+                    log.warn("lsp", "language servers unavailable: {s}", .{@errorName(err)});
+                    break :blk null;
+                };
+                break;
+            }
+        }
         return self;
     }
 
@@ -2295,6 +2308,7 @@ pub const AgentSession = struct {
         const lender = self.permission_lender;
         if (self.agent_jobs) |*registry| registry.deinit();
         if (self.kg) |kg| kg.destroy();
+        if (self.lsp) |service| service.shutdown();
         self.tasks.deinit();
         self.provider.deinit();
         self.conversation.deinit();
@@ -3820,6 +3834,7 @@ pub const AgentSession = struct {
             // Issue #277: the team tools execute against this; the SWARM
             // addendum rides the system prompt while a team is active.
             .swarm = if (self.swarm) |*s| s else null,
+            .lsp = self.lsp,
             .kg = kg_inputs.kg,
             .kg_projects_dir = kg_inputs.projects_dir,
             .memdir_abs = kg_inputs.memdir_abs,

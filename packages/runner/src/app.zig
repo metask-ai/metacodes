@@ -1331,14 +1331,7 @@ pub const App = struct {
         // best-effort:创建失败仅 log,不阻断启动。
         // abort 适配:app.abort(AbortSignal)→ LSP 中立 AbortCheck,让 LSP 等待可 Ctrl+C 中断(M2)。
         if (config.lsp_enabled) {
-            const lsp_abort = @import("metacodes-internal").lsp.transport.AbortCheck{
-                .ctx = @ptrCast(&app.abort),
-                .isAbortedFn = struct {
-                    fn f(c: *anyopaque) bool {
-                        return @as(*const AbortSignal, @ptrCast(@alignCast(c))).isAborted();
-                    }
-                }.f,
-            };
+            const lsp_abort = @import("metacodes-internal").lsp.transport.AbortCheck.fromSignal(&app.abort);
             app.lsp_service = @import("metacodes-internal").lsp.service.Service.create(allocator, app.cwdAbs(), lsp_abort) catch |err| blk: {
                 @import("metacodes-internal").util.log.warn("lsp", "service init failed: {s} (LSP disabled)", .{@errorName(err)});
                 break :blk null;

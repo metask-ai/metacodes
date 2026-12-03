@@ -21114,6 +21114,38 @@ test "L2 workspace tools: ApplyPatch adds a file in the workspace, NotebookEdit 
     try std.testing.expectEqualStrings("printf MONITORED", shell[0].object.get("command").?.string);
 }
 
+test "L2 symbol tools: CodeMap and FindSymbol reach the Session's language-server service instead of reporting it disabled" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "notes.qqq" }), .data = "alpha\n" });
+    const bodies = [_][]const u8{
+        teamToolSse("c1", "CodeMap", "{\\\"path\\\":\\\"notes.qqq\\\"}"),
+        teamToolSse("f1", "FindSymbol", "{\\\"name\\\":\\\"alpha\\\"}"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("CodeMap"), sdk.bytesView("FindSymbol") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    const result = try host.run("map the notes");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    const first = try requestBody(server, 0);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"CodeMap\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"FindSymbol\"") != null);
+    for (1..3) |index| try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, index), "language server integration is not available") == null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "no language server is registered for this file type") != null);
+}
+
 test "L2 task tools: a process-only tool such as PushNotification is still refused" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
