@@ -6,7 +6,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const pfs = @import("metacodes-internal").platform.fs;
 const platform_term = @import("metacodes-internal").platform.terminal;
-const auth = @import("metacodes-internal").core.auth;
 
 /// Both ends a prompt needs are terminals: stdin to answer on, stderr to ask
 /// on. Without them a command takes its answers as arguments instead.
@@ -82,15 +81,6 @@ pub const StdinPaste = struct {
     line: [4096]u8 = undefined,
     line_len: usize = 0,
 
-    pub fn source(self: *StdinPaste) auth.PasteSource {
-        return .{ .ctx = self, .take = take, .refused = refused, .prompt = auth.PASTE_PROMPT };
-    }
-
-    fn take(ctx: *anyopaque, out: []u8) ?[]const u8 {
-        const self: *StdinPaste = @ptrCast(@alignCast(ctx));
-        return self.next(out);
-    }
-
     pub fn next(self: *StdinPaste, out: []u8) ?[]const u8 {
         if (out.len == 0) return null;
         const room = @min(self.line.len, out.len);
@@ -121,11 +111,6 @@ pub const StdinPaste = struct {
         @memcpy(out[0..n], self.line[0..n]);
         self.line_len = 0;
         return out[0..n];
-    }
-
-    fn refused(ctx: *anyopaque, why: auth.PasteRefusal) void {
-        _ = ctx;
-        std.debug.print("{s}\n", .{pasteRefusalText(@tagName(why))});
     }
 };
 

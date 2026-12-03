@@ -1055,17 +1055,14 @@ pub fn importTokenResponse(request_json: []const u8, token_response: []const u8,
     const profile = host.registry.find(request.provider) orelse
         return refuseWith(failure, wire.STATUS_INVALID_ARGUMENT, "unknown provider", host, request.provider, "UnknownProvider", null);
     const metask = profile.id.eqlText("metask");
-    provider_login.requireOAuthCapable(profile) catch |err|
-        return refuseWith(failure, wire.STATUS_INVALID_ARGUMENT, "this provider takes no OAuth login", host, profile.id.slice(), @errorName(err), null);
-    const client_id = request.client_id orelse host.oauthClientIdFor(profile.id) orelse profile.oauth_client_id;
     var replaced = if (metask) metask_oauth.Replaced.capture(allocator, root) else metask_oauth.Replaced.none;
     defer replaced.deinit();
     var diagnostic: provider_login.ImportDiagnostic = .{};
-    provider_login.importTokenResponse(allocator, root, profile.id, token_response, client_id, &diagnostic) catch |err|
-        return refuseWith(failure, switch (err) {
-            error.InvalidTokenResponse, error.MissingRefreshToken, error.MetaskGatewayMissing, error.MetaskGatewayNotOrigin => wire.STATUS_INVALID_ARGUMENT,
-            else => wire.STATUS_CORE_ERROR,
-        }, importMessage(err), host, profile.id.slice(), @errorName(err), diagnostic.cause);
+    provider_login.importForProfile(allocator, root, profile, token_response, request.client_id, host.oauthClientIdFor(profile.id), &diagnostic) catch |err| switch (err) {
+        error.ProviderHasNoTokenEndpoint, error.ProviderAcceptsNoOAuthKind => return refuseWith(failure, wire.STATUS_INVALID_ARGUMENT, "this provider takes no OAuth login", host, profile.id.slice(), @errorName(err), null),
+        error.InvalidTokenResponse, error.MissingRefreshToken, error.MetaskGatewayMissing, error.MetaskGatewayNotOrigin => return refuseWith(failure, wire.STATUS_INVALID_ARGUMENT, importMessage(err), host, profile.id.slice(), @errorName(err), diagnostic.cause),
+        error.StoreOpenFailed, error.ClientRecordFailed, error.TokenStoreFailed => return refuseWith(failure, wire.STATUS_CORE_ERROR, importMessage(err), host, profile.id.slice(), @errorName(err), diagnostic.cause),
+    };
     const outcome = replaced.revoke(token_response, metask_oauth.siteUrl(), REVOKE_WAIT_MS);
     var out = Writer.init();
     defer out.deinit();

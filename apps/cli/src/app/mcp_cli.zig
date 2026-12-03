@@ -308,7 +308,6 @@ fn login(arena: std.mem.Allocator, here: Here, name: []const u8, open_browser: b
     defer kernel.api.mcp().releaseLogin()(handle);
 
     var paste: terminal_prompt.StdinPaste = .{};
-    const source = paste.source();
     var shown: usize = 0;
     while (true) {
         var polled: kernel_auth.Out = .{};
@@ -333,7 +332,7 @@ fn login(arena: std.mem.Allocator, here: Here, name: []const u8, open_browser: b
         }
         if (state.accepts_pasted_address) {
             var line: [4096]u8 = undefined;
-            if (source.take(source.ctx, &line)) |pasted| {
+            if (paste.next(&line)) |pasted| {
                 var ignored: sdk.types.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
                 _ = kernel.api.mcp().submitLoginInput()(handle, sdk.bytesView(pasted), &ignored);
                 kernel.api.bufferRelease()(&ignored);

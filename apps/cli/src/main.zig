@@ -41,9 +41,6 @@ pub const resolveVerifier = startup.resolveVerifier;
 pub const WebEnv = startup.WebEnv;
 pub const resolveWebSurface = startup.resolveWebSurface;
 const repl = @import("repl/loop.zig");
-const provider_login = @import("metacodes-internal").api.provider_login;
-const openrouter_login = @import("metacodes-internal").api.openrouter_login;
-const metask_oauth_mod = @import("metacodes-internal").api.metask_oauth;
 const version_info = @import("metacodes-internal").version_info;
 const invocation = @import("metacodes-runner").app.invocation;
 const teammate_route_mod = @import("metacodes-runner").app.teammate_route;
@@ -81,9 +78,6 @@ fn panicAfterPendingOutput(msg: []const u8, first_trace_addr: ?usize) noreturn {
     std.debug.defaultPanic(msg, first_trace_addr);
 }
 
-const provider_ids = @import("metacodes-internal").provider.ids;
-const provider_profile = @import("metacodes-internal").provider.profile;
-const provider_api_key_store = @import("metacodes-internal").provider.api_key_store;
 const compact_summary = @import("metacodes-internal").core.compact_summary;
 const util_time = @import("metacodes-internal").util.time;
 const platform_fs = @import("metacodes-internal").platform.fs;
@@ -1928,51 +1922,6 @@ fn printRemainingMetaskKeys(allocator: std.mem.Allocator, state_dir: []const u8)
     }
 }
 
-/// `logoutProviderKey` for a resolved profile; `revoke_wait_ms` bounds the
-/// revocation (a test points the profile's endpoint at its own mock).
-pub fn logoutProviderProfile(
-    allocator: std.mem.Allocator,
-    state_dir: []const u8,
-    profile: *const provider_profile.ProviderProfile,
-    revoke_wait_ms: u64,
-) u8 {
-    const oauth_revoke = @import("metacodes-internal").api.oauth_revoke;
-    // A key a provider's site created (OpenRouter) outlives this file: only
-    // its owner can delete it there, so its page is named before the file,
-    // which holds the key it is computed from, goes.
-    const manage = if (profile.key_grant) |grant|
-        openrouter_login.storedKeyManageUrl(allocator, state_dir, profile.id, openrouter_login.origin(grant), grant)
-    else
-        null;
-    defer if (manage) |url| allocator.free(url);
-    const removed = provider_api_key_store.remove(allocator, state_dir, profile.id) catch |err| {
-        std.debug.print("Logout failed: {s}\n", .{@errorName(err)});
-        return 1;
-    };
-    const sign_in = oauth_revoke.forgetStoredLogin(allocator, state_dir, profile, revoke_wait_ms) catch |err| {
-        std.debug.print("Logout failed: {s}\n", .{@errorName(err)});
-        return 1;
-    };
-    if (sign_in.removed) {
-        std.debug.print("Signed out of {s}: removed the sign-in and its refresh token.\n", .{profile.display_name});
-        switch (sign_in.revoke) {
-            .revoked => std.debug.print("{s} revoked it too.\n", .{profile.display_name}),
-            .nothing_stored, .not_offered => {},
-            .failed => std.debug.print("{s} could not revoke it; it stays valid there until it expires.\n", .{profile.display_name}),
-            .timed_out => std.debug.print("{s} did not answer the revocation in time; it may stay valid there until it expires.\n", .{profile.display_name}),
-        }
-    }
-    if (removed and profile.key_grant != null) {
-        std.debug.print("Removed the {s} key stored on this machine.\n", .{profile.display_name});
-        if (manage) |url| std.debug.print("It still works on {s} until you delete it there: {s}\n", .{ profile.display_name, url });
-    } else if (removed) {
-        std.debug.print("Removed the stored key for {s}.\n", .{profile.display_name});
-    } else if (!sign_in.removed) {
-        std.debug.print("{s} is stored for {s}.\n", .{ provider_login.nothingStoredText(profile), profile.display_name });
-    }
-    return 0;
-}
-
 fn requireInteractiveLogin() !void {
     if (!platform_term.isatty(0) or !platform_term.isatty(2)) return error.InteractiveTerminalRequired;
 }
@@ -2129,58 +2078,6 @@ fn printImportRefusal(refusal: ImportRefusal, cause: []const u8) u8 {
     }
 }
 
-/// Refuse, with the reason, a provider whose stored login could never be used.
-/// Both login paths ask this before doing anything the user would have to
-/// undo — the token-JSON import before it writes, the interactive flow before
-/// it sends anyone to a browser. The decision is `provider_login`'s; this
-/// only prints it.
-fn requireOAuthCapableProvider(built: *const provider_profile.ProviderProfile) bool {
-    provider_login.requireOAuthCapable(built) catch |err| {
-        switch (err) {
-            error.ProviderHasNoTokenEndpoint => std.debug.print(
-                "error: provider '{s}' declares no OAuth token endpoint\n",
-                .{built.id.slice()},
-            ),
-            error.ProviderAcceptsNoOAuthKind => std.debug.print(
-                "error: provider '{s}' accepts no OAuth credential kind; " ++
-                    "a stored login would never be consulted. Declare one under " ++
-                    "credential_kinds (e.g. \"openai_oauth\") for a configured provider.\n",
-                .{built.id.slice()},
-            ),
-        }
-        return false;
-    };
-    return true;
-}
-
-/// Finish a provider login from a token response, the way both entry points
-/// do. Public so the wiring — not just the parts — is testable against a
-/// profile, without a provider host or a home directory.
-///
-/// `explicit_client_id` is what the user passed on the command line and
-/// `configured_client_id` what the installation declared under
-/// `providers.<id>.oauth_client_id` (#87); the precedence is the one
-/// `provider_login.prepareProfileWith` applies to the interactive grant —
-/// explicit, then configured, then the profile's declaration — so an imported
-/// login records the same client an interactive one would, and the refresh
-/// grant presents the right one. Ignoring a client here while accepting it
-/// elsewhere is exactly the defect this function replaced.
-pub fn loginProviderWithTokenResponse(
-    allocator: std.mem.Allocator,
-    built: *const provider_profile.ProviderProfile,
-    token_json: []const u8,
-    explicit_client_id: ?[]const u8,
-    configured_client_id: ?[]const u8,
-) u8 {
-    if (!requireOAuthCapableProvider(built)) return 2;
-    return importProviderTokenResponse(
-        allocator,
-        built.id,
-        token_json,
-        explicit_client_id orelse configured_client_id orelse built.oauth_client_id,
-    );
-}
-
 pub const ProviderLoginOptions = struct {
     method: LoginMethod = .loopback,
     open_browser: bool = true,
@@ -2276,50 +2173,6 @@ fn reportOAuthFailure(provider: []const u8, method: LoginMethod, failure: []cons
     if (!std.mem.eql(u8, failure, "UnknownProvider")) if (printRefusal(failure, cause orelse "unknown", provider)) |code| return code;
     std.debug.print("error: OAuth login failed ({s})\n", .{failure});
     return 1;
-}
-
-/// The one durable import both provider login paths end in
-/// (`provider_login.importTokenResponse`). Keeping it single is what makes
-/// "logged in interactively" and "imported a token response" indistinguishable
-/// to everything downstream; this only reports the outcome.
-fn importProviderTokenResponse(
-    allocator: std.mem.Allocator,
-    provider_id: provider_ids.Slug,
-    token_json: []const u8,
-    client_id: ?[]const u8,
-) u8 {
-    // A Metask session this replaces (#560), revoked once it is stored.
-    var replaced = if (provider_id.eqlText("metask")) metask_oauth_mod.Replaced.capture(allocator, hostRoot()) else metask_oauth_mod.Replaced.none;
-    defer replaced.deinit();
-    var diagnostic: provider_login.ImportDiagnostic = .{};
-    provider_login.importTokenResponse(allocator, hostRoot(), provider_id, token_json, client_id, &diagnostic) catch |err|
-        return reportImportFailure(err, diagnostic);
-    std.debug.print(
-        "Stored an OAuth login for provider '{s}'. No secret was printed.\n",
-        .{provider_id.slice()},
-    );
-    printReplacedNote(@tagName(replaced.revoke(token_json, metask_oauth_mod.siteUrl(), 5000)));
-    return 0;
-}
-
-/// The import's refusal in the words the CLI has always used, with the exit
-/// code it has always returned: 1 for a token response that cannot be used,
-/// 2 for a store that could not be written.
-fn reportImportFailure(err: provider_login.ImportError, diagnostic: provider_login.ImportDiagnostic) u8 {
-    const refusal: ImportRefusal = switch (err) {
-        error.InvalidTokenResponse => .InvalidTokenResponse,
-        error.MissingRefreshToken => .MissingRefreshToken,
-        error.MetaskGatewayMissing => .MetaskGatewayMissing,
-        error.MetaskGatewayNotOrigin => .MetaskGatewayNotOrigin,
-        error.StoreOpenFailed => .StoreOpenFailed,
-        error.ClientRecordFailed => .ClientRecordFailed,
-        error.TokenStoreFailed => .TokenStoreFailed,
-    };
-    return printImportRefusal(refusal, causeName(diagnostic));
-}
-
-fn causeName(diagnostic: provider_login.ImportDiagnostic) []const u8 {
-    return if (diagnostic.cause) |cause| @errorName(cause) else "unknown";
 }
 
 pub fn resolveProviderScopedSecret(
