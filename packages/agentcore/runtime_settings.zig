@@ -42,6 +42,7 @@ const Settings = struct {
     modules: []const log.ModuleFilter,
     log_file: []const u8,
     state_dir: []const u8,
+    kg_service_executable: []const u8,
     prices: []const pricing.ModelPrice,
     stderr_enabled: bool,
     layout: toolchain.Layout,
@@ -51,7 +52,8 @@ const Settings = struct {
     fn eql(a: Settings, b: Settings) bool {
         if (a.level != b.level or a.stderr_enabled != b.stderr_enabled or a.layout != b.layout or
             a.sigpipe_ignored != b.sigpipe_ignored or a.telemetry != b.telemetry) return false;
-        if (!std.mem.eql(u8, a.log_file, b.log_file) or !std.mem.eql(u8, a.state_dir, b.state_dir)) return false;
+        if (!std.mem.eql(u8, a.log_file, b.log_file) or !std.mem.eql(u8, a.state_dir, b.state_dir) or
+            !std.mem.eql(u8, a.kg_service_executable, b.kg_service_executable)) return false;
         if (a.modules.len != b.modules.len or a.prices.len != b.prices.len) return false;
         for (a.modules, b.modules) |x, y| {
             if (x.level != y.level or !std.mem.eql(u8, x.name, y.name)) return false;
@@ -106,6 +108,13 @@ pub fn telemetryEnabled() bool {
     return applied.telemetry;
 }
 
+pub fn kgServiceExecutable() []const u8 {
+    _ = g_mutex.lock();
+    defer _ = g_mutex.unlock();
+    const applied = g_applied orelse return "";
+    return applied.kg_service_executable;
+}
+
 pub fn resetForTest() void {
     _ = g_mutex.lock();
     defer _ = g_mutex.unlock();
@@ -142,6 +151,7 @@ fn decode(arena: std.mem.Allocator, raw: *const wire.RuntimeSettingsV1) Error!Se
     };
     const log_file = try absolutePath(raw.log_file);
     const state_dir = try absolutePath(raw.state_dir);
+    const kg_service_executable = try absolutePath(raw.kg_service_executable);
     const stderr_enabled = switch (raw.log_stderr_code) {
         wire.LOG_STDERR_ALLOWED => true,
         wire.LOG_STDERR_SUPPRESSED => false,
@@ -167,6 +177,7 @@ fn decode(arena: std.mem.Allocator, raw: *const wire.RuntimeSettingsV1) Error!Se
         .modules = modules,
         .log_file = log_file,
         .state_dir = state_dir,
+        .kg_service_executable = kg_service_executable,
         .prices = try decodePrices(arena, raw),
         .stderr_enabled = stderr_enabled,
         .layout = layout,
@@ -211,6 +222,7 @@ fn persist(gpa: std.mem.Allocator, settings: Settings) Error!Settings {
     copy.prices = prices;
     copy.log_file = try gpa.dupe(u8, settings.log_file);
     copy.state_dir = try gpa.dupe(u8, settings.state_dir);
+    copy.kg_service_executable = try gpa.dupe(u8, settings.kg_service_executable);
     return copy;
 }
 

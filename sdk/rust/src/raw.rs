@@ -872,7 +872,8 @@ pub struct metask_agentcore_runtime_settings_v1 {
     pub install_layout_code: u32,
     pub signal_policy_code: u32,
     pub telemetry_code: u32,
-    pub reserved: [u64; 4usize],
+    pub kg_service_executable: metask_agentcore_bytes_view_v1,
+    pub reserved: [u64; 2usize],
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -902,8 +903,10 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_runtime_settings_v1, signal_policy_code) - 80usize];
     ["Offset of field: metask_agentcore_runtime_settings_v1::telemetry_code"]
         [::std::mem::offset_of!(metask_agentcore_runtime_settings_v1, telemetry_code) - 84usize];
+    ["Offset of field: metask_agentcore_runtime_settings_v1::kg_service_executable"]
+        [::std::mem::offset_of!(metask_agentcore_runtime_settings_v1, kg_service_executable) - 88usize];
     ["Offset of field: metask_agentcore_runtime_settings_v1::reserved"]
-        [::std::mem::offset_of!(metask_agentcore_runtime_settings_v1, reserved) - 88usize];
+        [::std::mem::offset_of!(metask_agentcore_runtime_settings_v1, reserved) - 104usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

@@ -43,7 +43,8 @@ pub fn start(input: Input) StartError!void {
         .install_layout_code = if (input.release_layout) sdk.types.INSTALL_LAYOUT_RELEASE else sdk.types.INSTALL_LAYOUT_DEVELOPMENT,
         .signal_policy_code = sdk.types.SIGNAL_POLICY_SIGPIPE_IGNORED,
         .telemetry_code = sdk.types.TELEMETRY_OFF,
-        .reserved = .{ 0, 0, 0, 0 },
+        .kg_service_executable = view(""),
+        .reserved = .{ 0, 0 },
     };
     const config: sdk.types.RuntimeConfigV1 = .{
         .struct_size = @sizeOf(sdk.types.RuntimeConfigV1),

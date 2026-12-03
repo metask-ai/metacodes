@@ -19842,6 +19842,92 @@ const KgEnv = struct {
     }
 };
 
+const KgServiceStandIn = struct {
+    marker: []const u8,
+    port: u16,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn serve(self: *KgServiceStandIn) void {
+        const net = @import("platform").net;
+        var waited: u32 = 0;
+        while (!pathExists(self.marker)) : (waited += 50) {
+            if (waited > 15_000 or self.stop.load(.acquire)) return;
+            std.Io.sleep(std.testing.io, .fromMilliseconds(50), .awake) catch {};
+        }
+        const listener = net.listenLoopback(self.port, 4) catch return;
+        defer net.closeSocket(listener.sock);
+        while (!self.stop.load(.acquire)) {
+            if (!net.pollReadable(listener.sock, 100)) continue;
+            if (net.acceptConn(listener.sock)) |conn| net.closeSocket(conn);
+        }
+    }
+};
+
+test "L2 RuntimeSettingsV1.kg_service_executable: a KG Session that finds the install's service down starts it with the Host's executable; a relative path is refused" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const net = @import("platform").net;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cleared = [_][*:0]const u8{
+        "METACODES_KG_TRANSPORT",  "METACODES_KG_BIN",               "METACODES_KG_STORE",
+        "METACODES_KG_CONFIG",     "METACODES_KG_URL",               "METACODES_KG_API_KEY",
+        "METACODES_KG_AUTOSTART",  "METACODES_KG_EXPECTED_BUILD_ID", "METACODES_KG_DOMAIN",
+    };
+    var env: [cleared.len]EnvOverride = undefined;
+    for (cleared, 0..) |name, index| env[index] = try EnvOverride.clear(name);
+    defer for (&env) |*entry| entry.restore();
+
+    const probe = try net.listenLoopback(0, 1);
+    const port = probe.port;
+    net.closeSocket(probe.sock);
+    const kg_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "kg" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, kg_dir);
+    const config_path = try std.fs.path.joinZ(arena, &.{ kg_dir, "daemon.json" });
+    const config = try std.fmt.allocPrint(arena, "{{\"url\":\"http://127.0.0.1:{d}\",\"api_key\":\"stand-in\",\"expected_build_id\":\"sha256:{s}\"}}", .{ port, "0" ** 64 });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = config_path, .data = config });
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(config_path.ptr, 0o600));
+    const marker = try std.fs.path.join(arena, &.{ fixture.settings.root, "kgd-argv" });
+    const executable = try std.fs.path.joinZ(arena, &.{ fixture.settings.root, "host-kgd" });
+    const script = try std.fmt.allocPrint(arena, "#!/bin/sh\nprintf '%s ' \"$@\" > '{s}'\n", .{marker});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = executable, .data = script });
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(executable.ptr, 0o755));
+
+    var stand_in: KgServiceStandIn = .{ .marker = marker, .port = port };
+    const thread = try std.Thread.spawn(.{}, KgServiceStandIn.serve, .{&stand_in});
+    defer {
+        stand_in.stop.store(true, .release);
+        thread.join();
+    }
+
+    const bodies = [_][]const u8{FINAL_SSE};
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    abi.runtime_settings.resetForTest();
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.settings.root);
+    settings.kg_service_executable = sdk.bytesView(executable);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("KgRemember")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    {
+        var host: SessionHost = undefined;
+        try host.init(&fixture, url, fixture.settings.root, &tools, &settings, &callbacks, null);
+        defer host.deinit();
+        _ = try host.run("note the parser rule");
+    }
+    const argv = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, marker, arena, .limited(4096));
+    const expected = try std.fmt.allocPrint(arena, "--state-dir {s} kgd ", .{fixture.settings.root});
+    try std.testing.expectEqualStrings(expected, argv);
+
+    abi.runtime_settings.resetForTest();
+    settings.kg_service_executable = sdk.bytesView("relative/kgd");
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(&settings, 0, &.{}));
+}
+
 test "L2 knowledge graph: a Session that names KgRemember remembers through TinyKG, and a later Session's prompt carries the recalled memory" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

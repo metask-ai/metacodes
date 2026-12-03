@@ -1,4 +1,4 @@
-agentcore.h sha256 5a4b68cab810d2e9170f478492ce6c0103867264a2aab0b6e775f59303d32abc
+agentcore.h sha256 4b984d8c3f6fe2dad0c435e39ab80c3040920735208db9dd432b4d46380239d4
 
 opaque metask_agentcore_runtime
 
@@ -184,7 +184,8 @@ struct metask_agentcore_runtime_settings_v1 size 120 align 8
     76   4 install_layout_code: u32
     80   4 signal_policy_code: u32
     84   4 telemetry_code: u32
-    88  32 reserved: [4]u64
+    88  16 kg_service_executable: metask_agentcore_bytes_view_v1
+   104  16 reserved: [2]u64
 
 struct metask_agentcore_runtime_config_v1 size 96 align 8
      0   4 struct_size: u32

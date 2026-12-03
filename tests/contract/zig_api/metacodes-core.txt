@@ -671,6 +671,7 @@ metacodes-core.agent_session.SessionConfig.permission_mode: types.PermissionMode
 metacodes-core.agent_session.SessionConfig.permission_rules: ?permission_settings.RuleSetInput = null
 metacodes-core.agent_session.SessionConfig.workspace: WorkspaceConfig
 metacodes-core.agent_session.SessionConfig.kg_state_root: []const u8 = ""
+metacodes-core.agent_session.SessionConfig.kg_service_executable: []const u8 = ""
 metacodes-core.agent_session.SessionConfig.artifact_store: ArtifactStoreConfig = .disabled
 metacodes-core.agent_session.SessionConfig.run_journal: RunJournalConfig = .ephemeral
 metacodes-core.agent_session.SessionConfig.run_control: RunControlConfig = .{}

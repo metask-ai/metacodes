@@ -924,6 +924,7 @@ pub const SessionConfig = struct {
     permission_rules: ?permission_settings.RuleSetInput = null,
     workspace: WorkspaceConfig,
     kg_state_root: []const u8 = "",
+    kg_service_executable: []const u8 = "",
     /// Session-stable recoverable Tool Result storage. AgentCore uses
     /// `session_under_workspace_home`; CLI callers that already own a
     /// transcript directory use `exact_root` at the lower agent-loop seam.
@@ -2165,7 +2166,7 @@ pub const AgentSession = struct {
         }
         for (KG_BUILTIN_TOOLS) |name| {
             if (selected_tools.contains(name)) {
-                self.attachKg(config.kg_state_root);
+                self.attachKg(config.kg_state_root, config.kg_service_executable);
                 break;
             }
         }
@@ -2181,12 +2182,13 @@ pub const AgentSession = struct {
         return self;
     }
 
-    fn attachKg(self: *AgentSession, state_root: []const u8) void {
+    fn attachKg(self: *AgentSession, state_root: []const u8, service_executable: []const u8) void {
         const kg = kg_attachment.Attachment.attach(self.allocator, .{
             .state_root = if (state_root.len > 0) state_root else self.workspace.state_root,
             .workspace_root = self.workspace.root,
             .home = self.workspace.home,
             .identity = self.session_id.asSlice(),
+            .service_executable = service_executable,
         }) catch |err| {
             log.warn("kg", "knowledge graph unavailable: {s}", .{@errorName(err)});
             return;

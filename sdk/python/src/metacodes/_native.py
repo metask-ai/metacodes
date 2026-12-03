@@ -220,7 +220,8 @@ class RuntimeSettings(ctypes.Structure):
         ("install_layout_code", ctypes.c_uint32),
         ("signal_policy_code", ctypes.c_uint32),
         ("telemetry_code", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint64 * 4),
+        ("kg_service_executable", BytesView),
+        ("reserved", ctypes.c_uint64 * 2),
     ]
 
 

@@ -826,7 +826,8 @@ pub const RuntimeSettingsV1 = extern struct {
     install_layout_code: u32,
     signal_policy_code: u32,
     telemetry_code: u32,
-    reserved: [4]u64,
+    kg_service_executable: BytesViewV1,
+    reserved: [2]u64,
 };
 
 /// Explicit executable authority supplied by the embedding Host. `root` is an
@@ -1943,7 +1944,8 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 76), @offsetOf(RuntimeSettingsV1, "install_layout_code"));
     try std.testing.expectEqual(@as(usize, 80), @offsetOf(RuntimeSettingsV1, "signal_policy_code"));
     try std.testing.expectEqual(@as(usize, 84), @offsetOf(RuntimeSettingsV1, "telemetry_code"));
-    try std.testing.expectEqual(@as(usize, 88), @offsetOf(RuntimeSettingsV1, "reserved"));
+    try std.testing.expectEqual(@as(usize, 88), @offsetOf(RuntimeSettingsV1, "kg_service_executable"));
+    try std.testing.expectEqual(@as(usize, 104), @offsetOf(RuntimeSettingsV1, "reserved"));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(ModelPriceV1));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(ModelPriceV1, "model"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(ModelPriceV1, "input_per_mtok"));

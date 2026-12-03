@@ -6809,6 +6809,7 @@ fn buildAbiSession(
         .permission_rules = config.permission_rules,
         .workspace = config.workspace,
         .kg_state_root = if (core.state_root.resolve()) |resolved| resolved.path else |_| "",
+        .kg_service_executable = runtime_settings.kgServiceExecutable(),
         .artifact_store = .session_under_workspace_home,
         .run_journal = config.run_journal,
         .allowed_tools = config.allowed_tools,
