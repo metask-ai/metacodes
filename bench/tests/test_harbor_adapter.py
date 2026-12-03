@@ -65,6 +65,19 @@ class BundleTest(unittest.TestCase):
         with self.assertRaisesRegex(cmd.BundleError, "manifest.json"):
             cmd.check_bundle(self.tmp / "bare")
 
+    def test_the_runner_must_be_in_the_bundle_that_runs_it(self):
+        bundle = _write_bundle(self.tmp / "runner")
+        with self.assertRaisesRegex(cmd.BundleError, "bin/metacodes-runner"):
+            cmd.check_bundle(bundle, "metacodes-runner")
+        (bundle / "bin" / "metacodes-runner").write_bytes(b"\x7fELF")
+        self.assertEqual(cmd.check_bundle(bundle, "metacodes-runner")["target"]["os"], "linux")
+        self.assertEqual(cmd.remote_binary("metacodes-runner"), "/opt/metacodes/bin/metacodes-runner")
+
+    def test_only_the_cli_and_the_runner_are_executables(self):
+        self.assertEqual(cmd.checked_executable("metacodes-runner"), "metacodes-runner")
+        with self.assertRaisesRegex(ValueError, "metacodes-runner"):
+            cmd.checked_executable("metacodes-debug")
+
 
 class ModelAndFlagsTest(unittest.TestCase):
     def test_provider_prefix_becomes_provider_flag(self):
