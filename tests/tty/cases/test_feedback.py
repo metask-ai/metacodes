@@ -22,6 +22,9 @@ from tty_driver import READY, case_tmpdir, run, wait_for  # noqa: E402
 
 ROWS, COLS = 40, 200
 SECRET = "sk-feedbacktest1234567890"
+JSON_SECRET = "opaqueCredential123"
+QUOTED_SECRET = "anotherOpaque456"
+PROMPT = 'my key is %s, save {"api_key":"%s"} with password="%s"' % (SECRET, JSON_SECRET, QUOTED_SECRET)
 BAD_REQUEST = HttpError(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "max_tokens is too large"}})
 
 
@@ -116,7 +119,7 @@ def test_feedback_sends_a_suggestion_with_the_environment(bin_path):
 def test_bug_with_the_session_previews_then_uploads_it_with_secrets_masked(bin_path):
     with FeedbackService([(201, {"id": "FB-TEST-BUG", "duplicate": False})]) as service:
         screen, _ = drive(bin_path, service, [
-            "type:my key is %s" % SECRET, "key:enter", READY,
+            "type:" + PROMPT, "key:enter", READY,
             "type:/bug the reply ignored my question", "key:enter", wait_for("[y/N]"),
             "type:y", "key:enter", wait_for("Upload them?"),
             "type:y", "key:enter", wait_for("Bug reported as FB-TEST-BUG"),
@@ -130,10 +133,14 @@ def test_bug_with_the_session_previews_then_uploads_it_with_secrets_masked(bin_p
     assert report["session_id"], report
     assert set(files) >= {"transcript.jsonl", "meta.json"}, sorted(files)
     transcript = files["transcript.jsonl"].decode()
-    assert SECRET.encode() not in requests[0]["body"], "the secret left the machine"
+    for secret in (SECRET, JSON_SECRET, QUOTED_SECRET):
+        assert secret.encode() not in requests[0]["body"], "the secret %s left the machine" % secret
     assert "my key is [REDACTED]" in transcript, transcript
     for line in transcript.strip().split("\n"):
         assert set(json.loads(line)) >= {"role", "blocks"}, line
+    for name, data in files.items():
+        for line in data.decode().strip().split("\n"):
+            json.loads(line)
 
 
 def test_a_refused_upload_offers_the_report_as_a_zip(bin_path):

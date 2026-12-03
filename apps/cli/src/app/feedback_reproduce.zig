@@ -78,6 +78,7 @@ fn describe(err: anyerror) []const u8 {
         error.TimedOut => "the feedback service did not answer in time",
         error.TooLarge => "the report bundle is larger than metacodes accepts",
         error.NoSessionAttached => "the report has no session attached (files/transcript.jsonl)",
+        error.UnsafeBundleEntry => "the bundle has an entry other than report.json and files/<name>; nothing was extracted",
         error.FileNotFound => "the report or one of its files was not found",
         else => @errorName(err),
     };
@@ -158,9 +159,30 @@ fn extract(io: std.Io, zip_path: []const u8, dest_path: []const u8) !void {
     defer file.close(io);
     var buffer: [16 * 1024]u8 = undefined;
     var reader = file.reader(io, &buffer);
+    try checkEntries(&reader);
     const dest = try std.Io.Dir.cwd().openDir(io, dest_path, .{});
     defer dest.close(io);
     try std.zip.extract(dest, &reader, .{});
+}
+
+fn checkEntries(reader: *std.Io.File.Reader) !void {
+    var iter = try std.zip.Iterator.init(reader);
+    var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+    while (try iter.next()) |entry| {
+        if (entry.filename_len > name_buf.len) return error.UnsafeBundleEntry;
+        const name = name_buf[0..entry.filename_len];
+        try reader.seekTo(entry.header_zip_offset + @sizeOf(std.zip.CentralDirectoryFileHeader));
+        try reader.interface.readSliceAll(name);
+        if (!isBundleEntry(name)) return error.UnsafeBundleEntry;
+    }
+}
+
+pub fn isBundleEntry(name: []const u8) bool {
+    if (std.mem.eql(u8, name, "report.json") or std.mem.eql(u8, name, "files/")) return true;
+    const file = if (std.mem.startsWith(u8, name, "files/")) name["files/".len..] else return false;
+    if (file.len == 0 or std.mem.eql(u8, file, ".") or std.mem.eql(u8, file, "..")) return false;
+    for (file) |byte| if (!(std.ascii.isAlphanumeric(byte) or byte == '.' or byte == '_' or byte == '-')) return false;
+    return true;
 }
 
 fn readOptional(arena: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) ?[]u8 {
@@ -269,6 +291,33 @@ fn resumeSession(arena: std.mem.Allocator, state_root: []const u8, session_id: [
 }
 
 const testing = std.testing;
+
+test "a bundle entry is report.json or a plain name under files/" {
+    for ([_][]const u8{ "report.json", "files/", "files/transcript.jsonl", "files/meta.json" }) |name| try testing.expect(isBundleEntry(name));
+    for ([_][]const u8{ "C:/Users/x/Startup/feedback.cmd", "c:evil", "/etc/passwd", "../x", "files/../x", "files/a/b", "files/..", "files/a\\b", "files/a:b", "other.txt", "" }) |name| {
+        try testing.expect(!isBundleEntry(name));
+    }
+}
+
+test "a bundle with a drive-letter entry is refused before anything is extracted" {
+    const zip = try @import("feedback_bundle.zig").zipStore(testing.allocator, &.{
+        .{ .name = "report.json", .bytes = "{}" },
+        .{ .name = "C:/escape/feedback.cmd", .bytes = "echo pwned" },
+    });
+    defer testing.allocator.free(zip);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bundle.zip", .data = zip });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const zip_path = try std.fs.path.join(arena_state.allocator(), &.{ root, "bundle.zip" });
+    const dest = try std.fs.path.join(arena_state.allocator(), &.{ root, "out" });
+    try testing.expectError(error.UnsafeBundleEntry, extract(testing.io, zip_path, dest));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "out/report.json", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "out/C:/escape/feedback.cmd", .{}));
+}
 
 test "the restored meta keeps the reported model and summary, and names the report" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
