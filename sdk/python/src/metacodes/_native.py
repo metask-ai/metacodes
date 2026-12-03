@@ -125,6 +125,8 @@ STOP_REASONS = {
     6: "tool_loop",
     7: "checkpoint_budget_exhausted",
     8: "checkpoint_resource_limit",
+    9: "budget",
+    10: "backgrounded",
 }
 RUN_INPUT_TEXT = 1
 EVENT_CONTINUE = 0
@@ -451,6 +453,8 @@ class SessionApi(ctypes.Structure):
         ("abort", SessionAbortFn),
         ("submit_input", SessionSubmitInputFn),
         ("update_credential", SessionUpdateCredentialFn),
+        ("run_shell", ctypes.c_void_p),
+        ("request_background", ctypes.c_void_p),
     ]
 
 
@@ -468,6 +472,8 @@ class SessionControlApi(ctypes.Structure):
         ("set_prompt_profile", ctypes.c_void_p),
         ("update_permission_mode", SessionUpdateModeFn),
         ("rewind_to_user_message", SessionRewindFn),
+        ("set_run_policy", ctypes.c_void_p),
+        ("reload_hooks", ctypes.c_void_p),
     ]
 
 
@@ -490,6 +496,7 @@ AgentsApi = _slot_table("AgentsApi", 1)
 TranscriptApi = _slot_table("TranscriptApi", 3)
 JobsApi = _slot_table("JobsApi", 3)
 KgApi = _slot_table("KgApi", 3)
+TeamworkApi = _slot_table("TeamworkApi", 1)
 
 
 class ApiV1(ctypes.Structure):
@@ -513,12 +520,13 @@ class ApiV1(ctypes.Structure):
         ("transcript", ctypes.POINTER(TranscriptApi)),
         ("jobs", ctypes.POINTER(JobsApi)),
         ("kg", ctypes.POINTER(KgApi)),
+        ("teamwork", ctypes.POINTER(TeamworkApi)),
     ]
 
 
-assert ctypes.sizeof(ApiV1) == 136, "AgentCore Revision 30 root is 136 bytes"
-assert ctypes.sizeof(SessionApi) == 56, "AgentCore Revision 28 Session table is 56 bytes"
-assert ctypes.sizeof(SessionControlApi) == 88, "AgentCore Revision 28 Session Control table is 88 bytes"
+assert ctypes.sizeof(ApiV1) == 144, "AgentCore Revision 30 root is 144 bytes"
+assert ctypes.sizeof(SessionApi) == 72, "AgentCore Revision 30 Session table is 72 bytes"
+assert ctypes.sizeof(SessionControlApi) == 104, "AgentCore Revision 30 Session Control table is 104 bytes"
 assert ctypes.sizeof(RunOptions) == 40, "AgentCore Revision 28 RunOptionsV1 is 40 bytes"
 
 
@@ -605,6 +613,7 @@ class Library:
             ("transcript", TranscriptApi),
             ("jobs", JobsApi),
             ("kg", KgApi),
+            ("teamwork", TeamworkApi),
         )
         for name, layout in tables:
             pointer = getattr(api, name)
