@@ -405,7 +405,7 @@ EOF2
 | 会话记录的回看 | `core.conversation`、`core.message`、`core.host_injection_meter`、`core.session_id` 中回放和查看器的部分（约 11） | `repl/replay.zig`、`repl/transcript_viewer.zig` | `transcript` 表的 `read_messages`、`resolve_session_id` | 有（Runtime 级） |
 | 知识图谱命令 | `kg.client`、`kg.plan_view`、`kg.autosync`（3） | `repl/loop.zig` | `kg` 表的 `status`、`plan_view`、`sync` | 有（Runtime 级） |
 | 内核自有子命令 | `feedback_reproduce`、`kernel_commands`、`headless`、`startup`、`login_status`、`key_sign_in`、`app.*` 启动项（约 15，runner） | `main.zig`、`app/` | 转给运行器可执行文件（META-328 的做法）或 `auth`、`provider` 表 | 有 |
-| 呈现逻辑和值类型 | `types`（12）、`api.catalog`、`core.usage`（4）、`api.model_error`（4）、`core.shutdown`（3） | 各处 | 搬进 TUI 或 `base`（任务 3.11）；模型错误走 `on_event` 的模型失败详情 | 不需要新表；用量事件和关停标志 main 上没有 |
+| 呈现逻辑和值类型 | `types`（12）、`api.catalog`、`core.usage`（4）、`api.model_error`（4）、`core.shutdown`（3） | 各处 | 搬进 TUI 或 `base`（任务 3.11）；用量和模型错误走 `on_event` 的 `usage` 和模型失败详情 | 不需要新表；`usage` 事件有，随 ABI Session 消费；关停标志 main 上没有 |
 | 权限对话 | `permission.bash_parser`、`tools.ask_user`、`tools.context`、`core.protocol` 中对话的部分 | `repl/tui/dialog/` | `on_ui_request`，权限请求带“难以撤销”标记 | 标记没有（META-367 第 2 部分剩余项） |
 | 事件和 UI 后端 | `core.protocol`（17）、`api.stream`、`core.*_backend`（4） | `repl/tui/tui_backend.zig`、`web/backend.zig`、`daemon/` | `on_event`、`on_ui_request` | 有，但要 Session |
 | 运行策略 | `core.check_gate`、`isolated_verifier`、`learning_turn`、`test_integrity`、`delivery_cadence`、`stall_gate`（7） | `repl/loop.zig`、`web/session.zig` | `session_control.set_run_policy` | 有（#1096），要 Session |
@@ -421,7 +421,7 @@ EOF2
 另外用到团队（a2）和扩展（d），所以三个宿主的运行路径都要等 META-367 做完。现在就能做、且不碰
 teamwork 文件的是前三组和“呈现逻辑和值类型”里不需要新接口的部分：会话回看改走 `transcript` 表，
 `/kg` 命令改走 `kg` 表，内核自有子命令转给运行器，值类型和呈现逻辑搬进 TUI 或 `base`，合计约 50 处。
-“用量事件”“关停标志”“难以撤销标记”“读事件日志”这几项 ABI 在 main 上还没有，也不在 META-367 的
+“关停标志”“难以撤销标记”“读事件日志”这几项 ABI 在 main 上还没有，也不在 META-367 的
 a2、b、c、d 列表里，要先在 META-367 确认归属。
 
 ## 8. 第 2、3 步的任务分解
