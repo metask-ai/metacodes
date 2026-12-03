@@ -2767,7 +2767,7 @@ by its id. A model is named by its provider's id and its request id, as
 | `list(runtime, out_list_json, out_error)` | none | `{"config_warning","shadowed_notice","state_root","config_path","config_revision","custom_providers_error","default","providers":[…],"leftovers":[{"id","key_path","login_path"}]}`; each provider is `{"id","display_name","custom","enabled","subscription_plan","aliases","auth","credential_kinds","channels":[{"id","display_name","base_url","routes":[{"protocol","wire","dialect"}]}],"models":[{"id","display_name","dialect"}],"key":{"env":[{"name","kind","set"}],"stored_path"},"login_path"}` |
 | `describe(runtime, request_json, out_result_json, out_error)` | `{"provider": "<id or alias>"}` | `list`'s head with `"provider"`, one entry of `providers` |
 | `add_custom(runtime, request_json, api_key, out_result_json, out_error)` | `{"id","replace":false,"dry_run":false,"display_name","subscription_plan","auth":"bearer"\|"header:<name>"\|"header:<name>:<prefix>","key_env","dialect","base_url","channels":[{"protocol","base_url"}],"models":[{"id","display_name","context_window","max_output_tokens"}],"expected_revision"}` | `{"dry_run":false,"id","replaced","config_path","config_revision","channels","models","key_stored","key_error","key_path","had_stored_key"}`; a dry run `{"dry_run":true,"id","config_path","existing","stored_key","auth","probe_target","channels","models","max_models","inferred_dialects":[{"model","dialect"}]}` |
-| `remove_custom(runtime, request_json, out_result_json, out_error)` | `{"provider","expected_revision","credentials_only":false}` | `{"provider","config_path","config_revision","definition","settings","default_forgotten","key":{"path","removed","left"},"login":{"path","removed","left"}}` |
+| `remove_custom(runtime, request_json, out_result_json, out_error)` | `{"provider","expected_revision","credentials_only":false,"require_definition":false}` | `{"provider","config_path","config_revision","definition","settings","default_forgotten","key":{"path","removed","left"},"login":{"path","removed","left"}}` |
 | `set_default(runtime, request_json, out_result_json, out_error)` | `{"provider","model","effort","expected_revision"}`; a null `provider` clears it | `{"config_path","config_revision","cleared","default": null \| {"provider","model","effort","resolved"}}` |
 | `probe(runtime, request_json, api_key, out_result_json, out_error)` | `{"provider","base_url","channels":[{"protocol","base_url"}],"auth"}` | `{"auth","key_from","results":[{"label","protocol","base_url","url","outcome","status","cause","models":[{"id","name","context_window","max_output_tokens"}],"dropped"}]}` |
 
@@ -2798,7 +2798,11 @@ for. `remove_custom` removes the definition, its `providers.<id>` settings, a
 default on one of its models, its stored key and its stored login (not
 revoked); a built-in provider is `builtin_id`. With `credentials_only` it
 removes only the stored key and login and leaves `config.json` as it is,
-which `metacodes logout --provider <id>` uses for an id no profile defines.
+which `metacodes logout --provider <id>` uses for an id no profile defines. With
+`require_definition` an id that `custom_providers` does not name, as
+written in `config.json`, is `not_defined` and nothing is removed; a
+definition that does not load still counts, so the TUI's `/providers remove`
+takes it whole and removes only the settings of any other id.
 
 `set_default` stores the `/model` default on one of the provider's models,
 with `effort` as its `reasoning_effort`, after the catalog accepts the choice.

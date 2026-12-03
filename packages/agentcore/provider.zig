@@ -66,6 +66,7 @@ const RemoveRequest = struct {
     provider: []const u8,
     expected_revision: ?u64 = null,
     credentials_only: bool = false,
+    require_definition: bool = false,
 };
 
 const DefaultRequest = struct {
@@ -714,6 +715,8 @@ pub fn removeCustom(request_json: []const u8, failure: *Failure) Error![]u8 {
     const root = try auth.resolvedRoot(failure);
     var file = try openStore(failure, root);
     defer file.deinit();
+    if (request.require_definition and !definedInFile(arena, &file, request.provider))
+        return invalid(failure, "not_defined", &.{.{ .key = "id", .value = request.provider }});
     const removed = if (request.credentials_only)
         try forgetCredentialsOnly(arena, root, id, request.provider, failure)
     else
@@ -727,6 +730,13 @@ pub fn removeCustom(request_json: []const u8, failure: *Failure) Error![]u8 {
     defer out.deinit();
     writeRemoval(&out, arena, root, file.path, id, removed) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
+}
+
+fn definedInFile(arena: std.mem.Allocator, file: *const config_store.Store, id: []const u8) bool {
+    const text = file.readText() catch return false;
+    defer allocator.free(text);
+    const section = (admin.customSection(arena, text) catch return false) orelse return false;
+    return section.get(id) != null;
 }
 
 fn forgetCredentialsOnly(arena: std.mem.Allocator, root: []const u8, id: Slug, name: []const u8, failure: *Failure) Error!admin.Removal {

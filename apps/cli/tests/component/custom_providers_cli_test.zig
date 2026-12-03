@@ -841,6 +841,11 @@ test "the TUI's /providers remove takes a defined provider whole, and a built-in
     const shipped = try cc.app_providers_cli.removeFromSession(app, Slug.lit("deepseek"));
     try testing.expect(!shipped.definition);
     try expectAbsent(try case.read("state/config.json"), "\"deepseek\"");
+
+    try defineByHand(&case, "broken", "{\"channels\":\"unreadable\",\"models\":[{\"request_model_id\":\"m\"}]}");
+    const broken = try cc.app_providers_cli.removeFromSession(app, Slug.lit("broken"));
+    try testing.expect(broken.definition);
+    try testing.expect((try case.definition("broken")) == null);
 }
 
 // ── a coding plan of one's own ───────────────────────────────────────────────

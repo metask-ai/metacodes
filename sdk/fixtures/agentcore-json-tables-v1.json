@@ -459,6 +459,9 @@
     "not_configured": [
       "id"
     ],
+    "not_defined": [
+      "id"
+    ],
     "nothing_to_replace": [],
     "invalid_display_name": [],
     "unknown_dialect": [

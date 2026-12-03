@@ -18177,6 +18177,9 @@ test "L2 provider: add_custom writes the definition and the key, list, describe 
     try std.testing.expect(!try keyFileExists(&fixture, "my-relay"));
     try std.testing.expect(listedProvider(try providerList(&fixture), "my-relay") != null);
     _ = try expectProviderRefusal(&fixture, try providerCall(&fixture, .remove_custom, "{\"provider\":\"my-relay\",\"credentials_only\":true}"), wire.STATUS_INVALID_ARGUMENT, "not_configured");
+    _ = try expectProviderRefusal(&fixture, try providerCall(&fixture, .remove_custom, "{\"provider\":\"nobody-here\",\"require_definition\":true}"), wire.STATUS_INVALID_ARGUMENT, "not_defined");
+    const defined = try expectProviderOk(&fixture, try providerCall(&fixture, .remove_custom, "{\"provider\":\"my-relay\",\"require_definition\":true}"));
+    try std.testing.expect(defined.get("definition").?.bool);
 }
 
 const ConcurrentAdd = struct {

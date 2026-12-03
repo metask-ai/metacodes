@@ -1174,10 +1174,12 @@ pub const Removal = struct {
 
 pub const RemoveError = error{ NotConfigured, Rejected, ConfigUnavailable, RuntimeNotStarted, OutOfMemory };
 
-fn removeCustom(arena: std.mem.Allocator, id: Slug) RemoveError!Removed {
-    return switch (answered(Removed, kernel_auth.call(arena, slots.removeCustom, .{ .provider = id.slice() }))) {
+fn removeDefinition(arena: std.mem.Allocator, id: Slug) RemoveError!?Removed {
+    return switch (answered(Removed, kernel_auth.call(arena, slots.removeCustom, .{ .provider = id.slice(), .require_definition = true }))) {
         .ok => |removed| removed,
-        .refused => |refusal| if (refusal.is("not_configured"))
+        .refused => |refusal| if (refusal.is("not_defined") or refusal.is("builtin_id"))
+            null
+        else if (refusal.is("not_configured"))
             error.NotConfigured
         else if (refusal.is("rejected"))
             error.Rejected
@@ -1202,12 +1204,10 @@ pub fn removeFromSession(app: *App, id: Slug) !Removal {
     var arena_state = std.heap.ArenaAllocator.init(app.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const defined = if (describe(arena, id.slice())) |provider| provider.custom else false;
-    if (!defined) {
+    const removed = try removeDefinition(arena, id) orelse {
         try app.removeProviderSettings(id);
         return .{ .settings = true };
-    }
-    const removed = try removeCustom(arena, id);
+    };
     if (removed.config_revision) |revision| try app.reapplyProviderConfigurationAt(revision);
     if (removed.default_forgotten) (try app.providerHost()).kernel.forgetGlobalSelection();
     return .{
