@@ -13,8 +13,8 @@ const ansi = @import("tui/ansi.zig");
 const theme_mod = @import("tui/theme.zig");
 const term = @import("tui/term.zig");
 const picker_mod = @import("metacodes-runner").model_picker;
-const offer_mod = @import("metacodes-internal").provider.offer;
-const selection_mod = @import("metacodes-internal").provider.selection;
+const Scope = picker_mod.Scope;
+const Quote = @FieldType(picker_mod.OfferSummary, "quote");
 
 pub const Theme = theme_mod.Theme;
 pub const Picker = picker_mod.Picker;
@@ -253,8 +253,8 @@ fn writeSize(w: *std.Io.Writer, bytes: u64) void {
 /// silently outlived the session would be a surprise the user cannot undo
 /// from here, so the choice is on screen, not only under a key. Right-aligned
 /// when the row is wide enough; just the one in use when it is not.
-fn writeScopes(w: *std.Io.Writer, th: Theme, scope: selection_mod.Scope, cols: usize, used: usize) void {
-    const order = [_]selection_mod.Scope{ .session, .global, .once };
+fn writeScopes(w: *std.Io.Writer, th: Theme, scope: Scope, cols: usize, used: usize) void {
+    const order = [_]Scope{ .session, .global, .once };
     var full: usize = "apply to".len + "   tab".len + 2;
     for (order) |candidate| full += 2 + scopeLabel(candidate).len;
     const room = cols -| 1;
@@ -277,7 +277,7 @@ fn writeScopes(w: *std.Io.Writer, th: Theme, scope: selection_mod.Scope, cols: u
     w.print("{s}[{s}]{s}{s} · tab{s}", .{ th.accent, scopeLabel(scope), th.reset, th.dim, th.reset }) catch {};
 }
 
-fn scopeLabel(scope: selection_mod.Scope) []const u8 {
+fn scopeLabel(scope: Scope) []const u8 {
     return switch (scope) {
         .session => "this session",
         .global => "from now on",
@@ -668,7 +668,7 @@ fn paint(w: *std.Io.Writer, th: Theme, selected: bool, current: bool) void {
 /// The context window, right-aligned in six columns: `200K`, `1M`. Unknown
 /// is printed, not omitted: a blank reads as "no limit", and admission
 /// actually fails closed here.
-fn writeWindow(w: *std.Io.Writer, limits: offer_mod.EffectiveLimits) void {
+fn writeWindow(w: *std.Io.Writer, limits: @FieldType(picker_mod.OfferSummary, "limits")) void {
     var text_buf: [16]u8 = undefined;
     const text = if (limits.context_window) |window| compactTokens(&text_buf, window) else "?";
     writeSpaces(w, 6 -| text.len);
@@ -697,7 +697,7 @@ test "a window reads as people say it" {
 
 /// The price per million (or per the billing unit), when the catalog says;
 /// nothing when it does not.
-fn writePrice(w: *std.Io.Writer, quote: offer_mod.Quote) void {
+fn writePrice(w: *std.Io.Writer, quote: Quote) void {
     const priced = quote.priced() orelse return;
     const input = priced.input_price_micros orelse return;
     const output = priced.output_price_micros orelse return;
@@ -712,7 +712,7 @@ fn writePrice(w: *std.Io.Writer, quote: offer_mod.Quote) void {
     if (priced.estimated) w.writeAll(" est") catch {};
 }
 
-fn unitText(unit: offer_mod.BillingUnit) []const u8 {
+fn unitText(unit: @FieldType(@FieldType(Quote, "known"), "billing_unit")) []const u8 {
     return switch (unit) {
         .per_million_tokens => "1M",
         .per_thousand_tokens => "1K",
@@ -741,7 +741,7 @@ fn newline(w: *std.Io.Writer) void {
 
 /// How the host's line after a commit says the scope: "switched to glm-5.3
 /// for this session".
-pub fn scopePhrase(scope: selection_mod.Scope) []const u8 {
+pub fn scopePhrase(scope: Scope) []const u8 {
     return switch (scope) {
         .session => "for this session",
         .global => "from now on",
@@ -752,15 +752,15 @@ pub fn scopePhrase(scope: selection_mod.Scope) []const u8 {
 // ── tests ────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
-const ids = @import("metacodes-internal").provider.ids;
-const control_plane = @import("metacodes-internal").provider.control_plane;
-const controls_mod = @import("metacodes-internal").provider.controls;
+const ControlSpec = std.meta.Child(@FieldType(picker_mod.OfferSummary, "controls"));
+const ControlText = @FieldType(@typeInfo(@FieldType(ControlSpec, "default_value")).optional.child, "text");
+const Currency = @FieldType(@FieldType(Quote, "known"), "currency");
 
-fn offerOf(provider: []const u8, channel: []const u8, model: []const u8, protocol: []const u8) control_plane.OfferSummary {
-    const provider_id = ids.Slug.parse(provider) catch unreachable;
-    const channel_id = ids.Slug.parse(channel) catch unreachable;
+fn offerOf(provider: []const u8, channel: []const u8, model: []const u8, protocol: []const u8) picker_mod.OfferSummary {
+    const provider_id = picker_mod.Slug.parse(provider) catch unreachable;
+    const channel_id = picker_mod.Slug.parse(channel) catch unreachable;
     return .{
-        .offer_id = ids.OfferId.derive(.{
+        .offer_id = picker_mod.OfferId.derive(.{
             .provider_id = provider_id,
             .channel_id = channel_id,
             .protocol = protocol,
@@ -788,7 +788,7 @@ fn offerOf(provider: []const u8, channel: []const u8, model: []const u8, protoco
     };
 }
 
-fn seed(picker: *Picker, offers: []const control_plane.OfferSummary, current: ?ids.OfferId) !void {
+fn seed(picker: *Picker, offers: []const picker_mod.OfferSummary, current: ?picker_mod.OfferId) !void {
     try picker.adopt(.{
         .meta = .{ .config_revision = .initial, .catalog_revision = .initial },
         .offers = offers,
@@ -834,7 +834,7 @@ fn screen(arena: std.mem.Allocator, picker: *const Picker, cols: usize) ![]const
     return std.mem.join(arena, "\n", rows);
 }
 
-const REASONING = [_]controls_mod.ControlSpec{.{
+const REASONING = [_]ControlSpec{.{
     .id = "reasoning_effort",
     .label = "Reasoning effort",
     .kind = .enumeration,
@@ -842,7 +842,7 @@ const REASONING = [_]controls_mod.ControlSpec{.{
 }};
 
 /// Every level a reasoning control may name.
-const ALL_LEVELS = [_]controls_mod.ControlSpec{.{
+const ALL_LEVELS = [_]ControlSpec{.{
     .id = "reasoning_effort",
     .label = "Reasoning effort",
     .kind = .enumeration,
@@ -859,11 +859,11 @@ test "a heading per provider says where its key comes from and who bills it; a r
     big.limits = .{ .context_window = 1_048_576 };
     var other = offerOf("deepseek", "anthropic", "DeepSeek V4 Pro", "anthropic_messages");
     other.limits = big.limits;
-    const offers = [_]control_plane.OfferSummary{ offerOf("metask", "default", "glm-5.3-flash", "anthropic_messages"), big, other };
+    const offers = [_]picker_mod.OfferSummary{ offerOf("metask", "default", "glm-5.3-flash", "anthropic_messages"), big, other };
     try seed(&picker, &offers, offers[0].offer_id);
     const notes = [_]picker_mod.ProviderNote{
-        picker_mod.ProviderNote.init(ids.Slug.lit("metask"), "Metask", .signed_in),
-        picker_mod.ProviderNote.init(ids.Slug.lit("deepseek"), "DeepSeek", .local_config),
+        picker_mod.ProviderNote.init(picker_mod.Slug.lit("metask"), "Metask", .signed_in),
+        picker_mod.ProviderNote.init(picker_mod.Slug.lit("deepseek"), "DeepSeek", .local_config),
     };
     try picker.setReadiness(&.{ true, true, true }, &notes);
     const text = try screen(arena, &picker, 120);
@@ -885,7 +885,7 @@ test "a channel longer than the column does not run into its protocol" {
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const offers = [_]control_plane.OfferSummary{
+    const offers = [_]picker_mod.OfferSummary{
         offerOf("kimi", "cn-openai", "kimi-k3.1-pro", "openai_chat"),
         offerOf("kimi", "global-anthropic", "kimi-k3.1-pro", "anthropic_messages"),
     };
@@ -901,7 +901,7 @@ test "the routes of the model under the cursor are listed under it, in words, th
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const offers = [_]control_plane.OfferSummary{
+    const offers = [_]picker_mod.OfferSummary{
         offerOf("deepseek", "default", "deepseek-v4-pro", "openai_chat"),
         offerOf("deepseek", "anthropic", "deepseek-v4-pro", "anthropic_messages"),
     };
@@ -920,7 +920,7 @@ test "unknown limits render as unknown, never as absent" {
     defer picker.deinit();
     var offer = offerOf("metask", "default", "mystery", "anthropic_messages");
     offer.limits = .{};
-    const offers = [_]control_plane.OfferSummary{offer};
+    const offers = [_]picker_mod.OfferSummary{offer};
     try seed(&picker, &offers, null);
     const text = try screen(arena, &picker, 120);
     try testing.expect(std.mem.indexOf(u8, text, "mystery") != null);
@@ -935,7 +935,7 @@ test "the header names the three scopes, the one Enter applies to bracketed; the
     defer picker.deinit();
     var offer = offerOf("metask", "default", "glm-5.3", "anthropic_messages");
     offer.controls = &REASONING;
-    const offers = [_]control_plane.OfferSummary{offer};
+    const offers = [_]picker_mod.OfferSummary{offer};
     try seed(&picker, &offers, null);
     var text = try screen(arena, &picker, 120);
     try testing.expect(std.mem.indexOf(u8, text, "apply to  [this session]  from now on  this turn   tab") != null);
@@ -952,7 +952,7 @@ test "a stale or failed catalog says so on screen" {
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const offers = [_]control_plane.OfferSummary{offerOf("metask", "default", "m", "anthropic_messages")};
+    const offers = [_]picker_mod.OfferSummary{offerOf("metask", "default", "m", "anthropic_messages")};
     try seed(&picker, &offers, null);
     picker.markStale();
     try testing.expect(std.mem.indexOf(u8, try screen(arena, &picker, 120), "(stale — refreshing)") != null);
@@ -966,7 +966,7 @@ test "the reasoning line shows default and the vocabulary, the level shown brack
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const short = [_]controls_mod.ControlSpec{.{
+    const short = [_]ControlSpec{.{
         .id = "reasoning_effort",
         .label = "Reasoning effort",
         .kind = .enumeration,
@@ -977,7 +977,7 @@ test "the reasoning line shows default and the vocabulary, the level shown brack
     var narrow = offerOf("metask", "default", "hy4", "anthropic_messages");
     narrow.controls = &short;
     const plain = offerOf("metask", "default", "no-levels", "anthropic_messages");
-    const offers = [_]control_plane.OfferSummary{ wide, narrow, plain };
+    const offers = [_]picker_mod.OfferSummary{ wide, narrow, plain };
     try seed(&picker, &offers, null);
     var text = try screen(arena, &picker, 120);
     try testing.expect(std.mem.indexOf(u8, text, "Reasoning effort  [default]  low   medium   high   max   ←/→") != null);
@@ -1000,12 +1000,12 @@ test "a control that declares its default shows it bracketed, with no default sl
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const declared = [_]controls_mod.ControlSpec{.{
+    const declared = [_]ControlSpec{.{
         .id = "reasoning_effort",
         .label = "Reasoning effort",
         .kind = .enumeration,
         .allowed_values = &.{ "none", "low", "high", "max" },
-        .default_value = .{ .text = controls_mod.ControlText.parse("high") catch unreachable },
+        .default_value = .{ .text = ControlText.parse("high") catch unreachable },
     }};
     var offer = offerOf("deepseek", "default", "deepseek-v4-pro", "openai_chat");
     offer.controls = &declared;
@@ -1025,7 +1025,7 @@ test "the filter caret stands after the typed text, counted in columns, and a wi
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const offers = [_]control_plane.OfferSummary{offerOf("metask", "default", "glm-4.6", "anthropic_messages")};
+    const offers = [_]picker_mod.OfferSummary{offerOf("metask", "default", "glm-4.6", "anthropic_messages")};
     try seed(&picker, &offers, null);
     try testing.expectEqual(FilterCaret{ .row = 0, .col = 10 }, filterCaret(&picker, 80).?);
     for ("abcd") |byte| _ = picker.onKey(.{ .char = byte });
@@ -1046,7 +1046,7 @@ test "a provider with no credential is not drawn, and a filter does not find it 
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const offers = [_]control_plane.OfferSummary{
+    const offers = [_]picker_mod.OfferSummary{
         offerOf("deepseek", "default", "deepseek-v4-pro", "openai_chat"),
         offerOf("openai", "default", "gpt-6", "openai_chat"),
         offerOf("gemini", "default", "gemini-3", "gemini_generate"),
@@ -1072,7 +1072,7 @@ test "with no provider configured, the list says /login and this install's .env,
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const offers = [_]control_plane.OfferSummary{
+    const offers = [_]picker_mod.OfferSummary{
         offerOf("metask", "default", "m1", "anthropic_messages"),
         offerOf("kimi", "default", "k1", "openai_chat"),
     };
@@ -1109,7 +1109,7 @@ test "with no provider configured, a filter typed, q first, still names only the
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const offers = [_]control_plane.OfferSummary{
+    const offers = [_]picker_mod.OfferSummary{
         offerOf("metask", "default", "m1", "anthropic_messages"),
         offerOf("qwen", "default", "qwen3", "openai_chat"),
     };
@@ -1130,10 +1130,10 @@ test "the setup stage shows the variable, this install's .env and the guide, and
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const offers = [_]control_plane.OfferSummary{offerOf("kimi", "default", "k3", "openai_chat")};
+    const offers = [_]picker_mod.OfferSummary{offerOf("kimi", "default", "k3", "openai_chat")};
     try seed(&picker, &offers, null);
     picker.setLocalConfig("/home/u/.local/opt/metacodes/state/.env", "https://example.invalid/guide");
-    picker.enterSetup(.{ .provider = ids.Slug.lit("kimi"), .variable = "MOONSHOT_API_KEY" });
+    picker.enterSetup(.{ .provider = picker_mod.Slug.lit("kimi"), .variable = "MOONSHOT_API_KEY" });
     const text = try screen(arena, &picker, 120);
     try testing.expect(std.mem.indexOf(u8, text, "kimi not configured") != null);
     try testing.expect(std.mem.indexOf(u8, text, "Set MOONSHOT_API_KEY in /home/u/.local/opt/metacodes/state/.env, then restart") != null);
@@ -1149,10 +1149,10 @@ test "the setup stage of a provider that signs in on its own site names /login <
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const offers = [_]control_plane.OfferSummary{offerOf("openrouter", "auto", "deepseek/deepseek-v4.1-flash", "openai_chat")};
+    const offers = [_]picker_mod.OfferSummary{offerOf("openrouter", "auto", "deepseek/deepseek-v4.1-flash", "openai_chat")};
     try seed(&picker, &offers, null);
     picker.setLocalConfig("/home/u/.local/opt/metacodes/state/.env", "");
-    picker.enterSetup(.{ .provider = ids.Slug.lit("openrouter"), .variable = "OPENROUTER_API_KEY", .sign_in = true });
+    picker.enterSetup(.{ .provider = picker_mod.Slug.lit("openrouter"), .variable = "OPENROUTER_API_KEY", .sign_in = true });
     const text = try screen(arena, &picker, 120);
     try testing.expect(std.mem.indexOf(u8, text, "openrouter not signed in") != null);
     try testing.expect(std.mem.indexOf(u8, text, "Sign in: /login openrouter") != null);
@@ -1165,8 +1165,8 @@ test "a filter keeps the headings, so a match says which route it goes through a
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const priced: offer_mod.Quote = .{ .known = .{
-        .currency = offer_mod.Currency.lit("USD"),
+    const priced: Quote = .{ .known = .{
+        .currency = Currency.lit("USD"),
         .billing_unit = .per_million_tokens,
         .input_price_micros = 35_000,
         .output_price_micros = 150_000,
@@ -1177,11 +1177,11 @@ test "a filter keeps the headings, so a match says which route it goes through a
     dated.quote = priced;
     var plain = offerOf("openrouter", "auto", "DeepSeek: DeepSeek V4.1 Flash", "openai_chat");
     plain.quote = priced;
-    const offers = [_]control_plane.OfferSummary{ direct, offerOf("openrouter", "auto", "Qwen: Qwen4 Max", "openai_chat"), dated, plain };
+    const offers = [_]picker_mod.OfferSummary{ direct, offerOf("openrouter", "auto", "Qwen: Qwen4 Max", "openai_chat"), dated, plain };
     try seed(&picker, &offers, offers[0].offer_id);
     const notes = [_]picker_mod.ProviderNote{
-        picker_mod.ProviderNote.init(ids.Slug.lit("deepseek"), "DeepSeek", .environment),
-        picker_mod.ProviderNote.init(ids.Slug.lit("openrouter"), "OpenRouter", .signed_in),
+        picker_mod.ProviderNote.init(picker_mod.Slug.lit("deepseek"), "DeepSeek", .environment),
+        picker_mod.ProviderNote.init(picker_mod.Slug.lit("openrouter"), "OpenRouter", .signed_in),
     };
     try picker.setReadiness(&.{ true, true, true, true }, &notes);
     for ("deepseek") |byte| _ = picker.onKey(.{ .char = byte });
@@ -1209,7 +1209,7 @@ test "a long OpenRouter list opens on its latest models, folds the rest, and nam
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
     var names: [44][32]u8 = undefined;
-    var offers: [46]control_plane.OfferSummary = undefined;
+    var offers: [46]picker_mod.OfferSummary = undefined;
     offers[0] = offerOf("openrouter", "auto", "~anthropic/claude-sonnet-latest", "openai_chat");
     offers[0].display_name = "Anthropic: Claude Sonnet Latest";
     offers[1] = offerOf("openrouter", "auto", "~z-ai/glm-latest", "openai_chat");
@@ -1221,7 +1221,7 @@ test "a long OpenRouter list opens on its latest models, folds the rest, and nam
         slot.display_name = try std.fmt.allocPrint(arena, "{s}: Model {d:0>2}", .{ if (odd) "Anthropic" else "Qwen", index });
     }
     try seed(&picker, &offers, null);
-    const notes = [_]picker_mod.ProviderNote{picker_mod.ProviderNote.init(ids.Slug.lit("openrouter"), "OpenRouter", .environment)};
+    const notes = [_]picker_mod.ProviderNote{picker_mod.ProviderNote.init(picker_mod.Slug.lit("openrouter"), "OpenRouter", .environment)};
     var ready: [46]bool = undefined;
     @memset(&ready, true);
     try picker.setReadiness(&ready, &notes);
@@ -1251,7 +1251,7 @@ test "a window scrolled into a group opens with that group's heading, never over
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
     var names: [20][24]u8 = undefined;
-    var offers: [21]control_plane.OfferSummary = undefined;
+    var offers: [21]picker_mod.OfferSummary = undefined;
     offers[0] = offerOf("deepseek", "default", "DeepSeek V4 Pro", "openai_chat");
     for (offers[1..], 0..) |*slot, index| {
         const name = std.fmt.bufPrint(&names[index], "Vendor: Model {d:0>2}", .{index}) catch unreachable;
@@ -1259,8 +1259,8 @@ test "a window scrolled into a group opens with that group's heading, never over
     }
     try seed(&picker, &offers, offers[0].offer_id);
     const notes = [_]picker_mod.ProviderNote{
-        picker_mod.ProviderNote.init(ids.Slug.lit("deepseek"), "DeepSeek", .environment),
-        picker_mod.ProviderNote.init(ids.Slug.lit("openrouter"), "OpenRouter", .environment),
+        picker_mod.ProviderNote.init(picker_mod.Slug.lit("deepseek"), "DeepSeek", .environment),
+        picker_mod.ProviderNote.init(picker_mod.Slug.lit("openrouter"), "OpenRouter", .environment),
     };
     var ready: [21]bool = undefined;
     @memset(&ready, true);
@@ -1294,7 +1294,7 @@ test "a name is cut where its row ends, not at a third of the width (#600)" {
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const offers = [_]control_plane.OfferSummary{
+    const offers = [_]picker_mod.OfferSummary{
         offerOf("openrouter", "auto", "NVIDIA: Nemotron 3.5 Super VL", "openai_chat"),
         offerOf("openrouter", "auto", "NVIDIA: Nemotron 3.5 Super VL (free)", "openai_chat"),
         offerOf("openrouter", "auto", "Google: Nano Banana Pro (Gemini 3 Pro Image)", "openai_chat"),
@@ -1320,7 +1320,7 @@ test "consecutive pages show every model between them, down and back up (#600)" 
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
     var names: [36][8]u8 = undefined;
-    var offers: [36]control_plane.OfferSummary = undefined;
+    var offers: [36]picker_mod.OfferSummary = undefined;
     for (&offers, 0..) |*slot, index| {
         const name = std.fmt.bufPrint(&names[index], "model-{d:0>2}", .{index}) catch unreachable;
         slot.* = offerOf("openrouter", "auto", name, "openai_chat");
@@ -1349,7 +1349,7 @@ test "a full-width name is measured in terminal columns, so its row stays inside
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
     const wide = "全角" ** 17 ++ "名";
-    const offers = [_]control_plane.OfferSummary{
+    const offers = [_]picker_mod.OfferSummary{
         offerOf("openrouter", "auto", wide, "openai_chat"),
         offerOf("openrouter", "auto", "ascii-model", "openai_chat"),
     };
@@ -1372,14 +1372,14 @@ test "a heading drawn over the model whose routes are listed names that model to
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const offers = [_]control_plane.OfferSummary{
+    const offers = [_]picker_mod.OfferSummary{
         offerOf("deepseek", "default", "DeepSeek V4 Pro", "openai_chat"),
         offerOf("deepseek", "anthropic", "DeepSeek V4 Pro", "anthropic_messages"),
         offerOf("deepseek", "default", "DeepSeek V4.1 Flash", "openai_chat"),
     };
     try seed(&picker, &offers, null);
     const notes = [_]picker_mod.ProviderNote{
-        picker_mod.ProviderNote.init(ids.Slug.lit("deepseek"), "DeepSeek", .environment),
+        picker_mod.ProviderNote.init(picker_mod.Slug.lit("deepseek"), "DeepSeek", .environment),
     };
     try picker.setReadiness(&.{ true, true, true }, &notes);
     picker.page_rows = 3;
@@ -1404,7 +1404,7 @@ test "a long list scrolls with a position indicator that counts models, not head
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
     var names: [30][4]u8 = undefined;
-    var offers: [30]control_plane.OfferSummary = undefined;
+    var offers: [30]picker_mod.OfferSummary = undefined;
     for (&offers, 0..) |*slot, index| {
         const id = std.fmt.bufPrint(&names[index], "m{d:0>2}", .{index}) catch unreachable;
         slot.* = offerOf("metask", "default", id, "anthropic_messages");
@@ -1426,7 +1426,7 @@ test "every row fits an 80-column terminal" {
     defer picker.deinit();
     var long = offerOf("metask", "default", "DeepSeek-V4.1-Flash-1017-with-a-much-longer-name-than-usual", "anthropic_messages");
     long.controls = &REASONING;
-    const offers = [_]control_plane.OfferSummary{
+    const offers = [_]picker_mod.OfferSummary{
         long,
         offerOf("deepseek", "default", "deepseek-v4-pro", "openai_chat"),
         offerOf("deepseek", "anthropic", "deepseek-v4-pro", "anthropic_messages"),
@@ -1438,8 +1438,8 @@ test "every row fits an 80-column terminal" {
     };
     try seed(&picker, &offers, offers[0].offer_id);
     const notes = [_]picker_mod.ProviderNote{
-        picker_mod.ProviderNote.init(ids.Slug.lit("metask"), "Metask", .signed_in),
-        picker_mod.ProviderNote.init(ids.Slug.lit("deepseek"), "DeepSeek", .environment),
+        picker_mod.ProviderNote.init(picker_mod.Slug.lit("metask"), "Metask", .signed_in),
+        picker_mod.ProviderNote.init(picker_mod.Slug.lit("deepseek"), "DeepSeek", .environment),
     };
     try picker.setReadiness(&.{ true, true, true, false, false, false, false, false }, &notes);
     picker.presetControl("reasoning_effort", "high");
@@ -1471,7 +1471,7 @@ test "all seven reasoning levels and a note fit an 80-column terminal, and the r
     seven.controls = &ALL_LEVELS;
     var four = offerOf("metask", "default", "glm-5.3", "anthropic_messages");
     four.controls = &REASONING;
-    const offers = [_]control_plane.OfferSummary{ seven, four };
+    const offers = [_]picker_mod.OfferSummary{ seven, four };
     try seed(&picker, &offers, offers[0].offer_id);
     // The whole screen at 80 and 120 columns; the reasoning rows alone at
     // narrower widths. On the seven-level model, then on the four-level one,
@@ -1511,7 +1511,7 @@ test "a notice of several lines is drawn a row per line, every row inside the wi
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const offers = [_]control_plane.OfferSummary{offerOf("metask", "default", "m", "anthropic_messages")};
+    const offers = [_]picker_mod.OfferSummary{offerOf("metask", "default", "m", "anthropic_messages")};
     try seed(&picker, &offers, null);
     picker.setNotice("no credential for kimi\nSet MOONSHOT_API_KEY in /a/very/long/path/that/keeps/going/and/going/state/.env, then restart\nHow to: https://example.invalid/a/long/guide", .{});
     const buffer = try arena.alloc(u8, 32 * 1024);
@@ -1540,27 +1540,27 @@ test "an empty result explains itself instead of drawing a blank box" {
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const offers = [_]control_plane.OfferSummary{offerOf("metask", "default", "glm-5.3", "anthropic_messages")};
+    const offers = [_]picker_mod.OfferSummary{offerOf("metask", "default", "glm-5.3", "anthropic_messages")};
     try seed(&picker, &offers, null);
     for ("zzz") |byte| _ = picker.onKey(.{ .char = byte });
     try testing.expect(std.mem.indexOf(u8, try screen(arena, &picker, 120), "nothing matches this filter — Esc clears it") != null);
 }
 
 fn seedWaitingForOpenRouter(picker: *Picker) !void {
-    const offers = [_]control_plane.OfferSummary{
+    const offers = [_]picker_mod.OfferSummary{
         offerOf("openrouter", "auto", "Auto Router", "openai_chat"),
         offerOf("deepseek", "default", "deepseek-v4-pro", "openai_chat"),
     };
     try seed(picker, &offers, null);
     const notes = [_]picker_mod.ProviderNote{
-        picker_mod.ProviderNote.init(ids.Slug.lit("openrouter"), "OpenRouter", .saved_key),
-        picker_mod.ProviderNote.init(ids.Slug.lit("deepseek"), "DeepSeek", .local_config),
+        picker_mod.ProviderNote.init(picker_mod.Slug.lit("openrouter"), "OpenRouter", .saved_key),
+        picker_mod.ProviderNote.init(picker_mod.Slug.lit("deepseek"), "DeepSeek", .local_config),
     };
     try picker.setReadiness(&.{ true, true }, &notes);
 }
 
 fn openRouterNote(state: picker_mod.ListNote.State) picker_mod.ListNote {
-    return picker_mod.ListNote.init(ids.Slug.lit("openrouter"), "OpenRouter", state);
+    return picker_mod.ListNote.init(picker_mod.Slug.lit("openrouter"), "OpenRouter", state);
 }
 
 fn expectRowsFit(text: []const u8, cols: usize) !void {
@@ -1643,12 +1643,12 @@ test "no line about a list the picker does not show: no provider listed, or the 
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
     try seedWaitingForOpenRouter(&picker);
-    try picker.setReadiness(&.{ false, true }, &.{picker_mod.ProviderNote.init(ids.Slug.lit("deepseek"), "DeepSeek", .local_config)});
+    try picker.setReadiness(&.{ false, true }, &.{picker_mod.ProviderNote.init(picker_mod.Slug.lit("deepseek"), "DeepSeek", .local_config)});
     _ = picker.setListNote(openRouterNote(.{ .failed = .connection }));
     var text = try screen(arena, &picker, 80);
     try testing.expect(std.mem.indexOf(u8, text, "OpenRouter") == null);
     try seedWaitingForOpenRouter(&picker);
-    picker.enterSetup(.{ .provider = ids.Slug.lit("openrouter"), .sign_in = true });
+    picker.enterSetup(.{ .provider = picker_mod.Slug.lit("openrouter"), .sign_in = true });
     text = try screen(arena, &picker, 80);
     try testing.expect(std.mem.indexOf(u8, text, "did not download") == null);
 }

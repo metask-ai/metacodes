@@ -41,6 +41,7 @@ const render_mod = @import("render.zig");
 const transcript_mod = @import("metacodes-internal").core.transcript;
 const transcript_viewer = @import("transcript_viewer.zig");
 const picker_host = @import("picker_host.zig");
+const picker_mod = @import("metacodes-runner").model_picker;
 const progress = @import("progress.zig");
 const render_region_mod = @import("tui/render_region.zig");
 const resize_wake = @import("tui/resize_wake.zig");
@@ -64,8 +65,6 @@ const terminal_title = @import("tui/terminal_title.zig");
 const goal_mod = @import("metacodes-internal").core.goal;
 const usage_mod = @import("metacodes-internal").core.usage;
 const types_mod = @import("metacodes-internal").types;
-const dialect_mod = @import("metacodes-internal").api.dialect;
-const request_overrides = @import("metacodes-internal").api.request_overrides;
 const util_time = @import("metacodes-internal").util.time;
 const model_command = @import("model_command.zig");
 const session_service = @import("../session_service.zig");
@@ -1760,7 +1759,16 @@ fn isSlashCommandLine(line: []const u8) bool {
 /// The `/` catalog for this session: built-ins, then user-invocable Skills
 /// labelled with their tier. Entries live in `arena`.
 fn slashCatalog(arena: std.mem.Allocator, app: *const app_mod.App) complete.SlashCatalog {
-    const base = complete.buildSlashCatalog(arena, app.currentSkills().skills.items) catch return .builtin;
+    const skills = app.currentSkills().skills.items;
+    const slash_skills = arena.alloc(complete.SlashSkill, skills.len) catch return .builtin;
+    for (skills, slash_skills) |skill, *slash_skill| slash_skill.* = .{
+        .name = skill.name,
+        .description = skill.description,
+        .argument_hint = skill.argument_hint,
+        .takes_arguments = skill.arguments.len != 0,
+        .user_invocable = skill.user_invocable,
+    };
+    const base = complete.buildSlashCatalog(arena, slash_skills) catch return .builtin;
     var entries = std.ArrayList(complete.SlashCmd).initCapacity(arena, base.entries.len) catch return base;
     for (base.entries) |cmd| {
         var entry = cmd;
@@ -2357,8 +2365,8 @@ fn readLineRaw(
                         redraw(region, &editor, app);
                         continue;
                     }
-                    var efforts_buf: @import("metacodes-internal").api.catalog.ReasoningOptions = undefined;
-                    const efforts = @import("metacodes-internal").api.catalog.reasoningOptions(entries[model_idx].reasoning_mask, &efforts_buf);
+                    const levels = entries[model_idx].reasoningLevels();
+                    const efforts = levels.slice();
                     const effort_idx = @min(region.ui.phase.input.slash_sel, efforts.len - 1);
                     try app.setReasoningEffort(efforts[effort_idx]);
                     const line = try std.fmt.allocPrint(allocator, "/model use {s}", .{entries[model_idx].model_id});
@@ -2989,7 +2997,7 @@ fn handleOverridesCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []c
             return;
         }
     } else if (std.mem.eql(u8, field, "response_format")) {
-        const rf: dialect_mod.ResponseFormatRequest = if (std.mem.eql(u8, value, "json_object"))
+        const rf: @typeInfo(@TypeOf(ov.response_format)).optional.child = if (std.mem.eql(u8, value, "json_object"))
             .{ .kind = .json_object, .schema = null }
         else if (std.mem.eql(u8, value, "json_schema"))
             .{ .kind = .json_schema, .schema = null }
@@ -3056,11 +3064,7 @@ fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
                 cmd_output.print("usage: /model use <model-id>\n", .{});
                 return;
             }
-            const resolved = @import("metacodes-internal").tools.agent.resolveModelSelection(
-                app.activeModelTiers(),
-                target_raw,
-                null,
-            ).model orelse target_raw;
+            const resolved = model_command.resolveTier(app.activeModelTiers(), target_raw);
             // issue #16: the offer catalog answers first. It knows routes the
             // legacy path cannot express — another vendor, another protocol,
             // another region — and it refuses to guess between them.
@@ -3077,7 +3081,7 @@ fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
                         .{ resolved, candidates_found.total },
                     );
                     for (candidates_found.ids[0..candidates_found.len]) |offer_id| {
-                        cmd_output.print("  {s}\n", .{offer_id});
+                        cmd_output.print("  {s}\n", .{&offer_id.render()});
                     }
                     if (candidates_found.total > candidates_found.len) {
                         cmd_output.print("  … and {d} more\n", .{candidates_found.total - candidates_found.len});
@@ -3925,7 +3929,7 @@ fn handleProviders(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
             cmd_output.print("usage: /providers [refresh | enable <id> | disable <id> | remove <id>]\n", .{});
             return;
         };
-        const id = @import("metacodes-internal").provider.ids.Slug.parse(target) catch {
+        const id = picker_mod.Slug.parse(target) catch {
             cmd_output.print("\x1b[31minvalid provider id '{s}'\x1b[0m\n", .{target});
             return;
         };
@@ -3984,7 +3988,7 @@ fn handleProviders(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
         cmd_output.print("\x1b[31mprovider control plane unavailable: {s}\x1b[0m\n", .{@errorName(err)});
         return;
     };
-    var page: std.ArrayList(@import("metacodes-internal").provider.control_plane.OfferSummary) = .empty;
+    var page: std.ArrayList(picker_mod.OfferSummary) = .empty;
     defer page.deinit(allocator);
     const listed = host.kernel.modelList(.{}, .{}, allocator, &page) catch |err| {
         cmd_output.print("\x1b[31mmodel.list failed: {s}\x1b[0m\n", .{@errorName(err)});
@@ -4051,12 +4055,12 @@ fn printModelList(
     var last_group: []const u8 = "";
     for (candidates) |c| {
         if (group_filter) |g| if (!model_command.matchesGroup(c, g)) continue;
-        if (cap_filter) |cap| if (!model_command.supports(c.provider, c.id, cap)) continue;
+        if (cap_filter) |cap| if (!model_command.supports(app, c.id, cap)) continue;
         if (!std.mem.eql(u8, last_group, c.group)) {
             last_group = c.group;
             cmd_output.print("\n{s}:\n", .{c.group});
         }
-        printModelCandidate(c, std.mem.eql(u8, c.id, app.activeModel()));
+        printModelCandidate(app, c, std.mem.eql(u8, c.id, app.activeModel()));
         listed += 1;
     }
 
@@ -4066,7 +4070,7 @@ fn printModelList(
     cmd_output.print("\nusage: /model use <model-id>  |  /model group <name>  |  /model capability <name>\n", .{});
 }
 
-fn printModelCandidate(c: model_command.Candidate, current: bool) void {
+fn printModelCandidate(app: *app_mod.App, c: model_command.Candidate, current: bool) void {
     if (current) {
         cmd_output.print("  \x1b[36m*{s}\x1b[0m", .{c.id});
     } else {
@@ -4076,22 +4080,21 @@ fn printModelCandidate(c: model_command.Candidate, current: bool) void {
     if (c.max_input_tokens) |v| cmd_output.print(" context={d}", .{v});
     if (c.max_tokens) |v| cmd_output.print(" max_output={d}", .{v});
     cmd_output.print(" capabilities=", .{});
-    printCapabilities(c.provider, c.id);
+    printCapabilities(app, c.id);
     cmd_output.print("\n", .{});
 }
 
 fn reasoningOptionCount(app: *const app_mod.App) usize {
     const idx = app.models_picker_model_index orelse return 0;
     if (idx >= app.api_client.catalog.entries.items.len) return 0;
-    var buf: @import("metacodes-internal").api.catalog.ReasoningOptions = undefined;
-    return @import("metacodes-internal").api.catalog.reasoningOptions(app.api_client.catalog.entries.items[idx].reasoning_mask, &buf).len;
+    return app.api_client.catalog.entries.items[idx].reasoningLevels().len;
 }
 
-fn printCapabilities(provider: types_mod.ProviderKind, model: []const u8) void {
+fn printCapabilities(app: *app_mod.App, model: []const u8) void {
     const caps = [_]model_command.Capability{ .web_search, .server_tool, .extended_thinking, .prompt_cache, .structured_output };
     var first = true;
     for (caps) |cap| {
-        if (!model_command.supports(provider, model, cap)) continue;
+        if (!model_command.supports(app, model, cap)) continue;
         if (!first) cmd_output.print(",", .{});
         cmd_output.print("{s}", .{model_command.capabilityLabel(cap)});
         first = false;
@@ -5102,7 +5105,6 @@ fn writeCommandList(w: *std.Io.Writer, catalog: complete.SlashCatalog, kind: com
 /// (以目录名代替)。失败、跳过与缺描述都必须可见——
 /// 静默丢 skill 或静默降级正是兼容问题最难排查的形态。
 pub fn writeSkillsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writer.Error!void {
-    const catalog = @import("metacodes-internal").skills.runtime.catalog;
     const snapshot = app.skill_runtime.currentSnapshot() orelse {
         try w.writeAll("Skills unavailable (catalog not loaded; run with METACODES_LOG=warn for the reason)\n");
         return;
@@ -5189,8 +5191,8 @@ pub fn writeSkillsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
         try w.print("\x1b[33mSkipped skills root\x1b[0m {s} ({s})\n", .{
             skipped.root,
             switch (skipped.reason) {
-                catalog.SkipReason.unreadable => "unreadable",
-                catalog.SkipReason.scan_limit => "too many entries to scan",
+                .unreadable => "unreadable",
+                .scan_limit => "too many entries to scan",
             },
         });
     }
@@ -5467,7 +5469,6 @@ fn printMcpConnecting(app: *const app_mod.App, startup: *const @import("metacode
 /// /agents:列出已加载的 subagent 定义(builtin / personal / project / plugin),缺 `description`
 /// 的 agent(Task 工具按描述列出,模型据此决定委托),以及没加载成的 agent 文件。
 pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writer.Error!void {
-    const agent_set = @import("metacodes-internal").agents.set;
     const failures = app.agents.load_failures.items;
     if (app.agents.len() == 0 and failures.len == 0) {
         try w.writeAll("(no subagents loaded)\n");
@@ -5475,20 +5476,19 @@ pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
     }
 
     // 按来源分组打印
-    const Origin = @import("metacodes-internal").agents.def.Origin;
-    const origins = [_]struct { tag: Origin, label: []const u8, color: []const u8 }{
-        .{ .tag = .builtin, .label = "Built-in", .color = "\x1b[33m" },
-        .{ .tag = .personal, .label = "Personal", .color = "\x1b[36m" },
-        .{ .tag = .project, .label = "Project", .color = "\x1b[32m" },
-        .{ .tag = .plugin, .label = "Plugin", .color = "\x1b[35m" },
-        .{ .tag = .cli, .label = "CLI", .color = "\x1b[34m" },
+    const origins = [_]struct { tag: []const u8, label: []const u8, color: []const u8 }{
+        .{ .tag = "builtin", .label = "Built-in", .color = "\x1b[33m" },
+        .{ .tag = "personal", .label = "Personal", .color = "\x1b[36m" },
+        .{ .tag = "project", .label = "Project", .color = "\x1b[32m" },
+        .{ .tag = "plugin", .label = "Plugin", .color = "\x1b[35m" },
+        .{ .tag = "cli", .label = "CLI", .color = "\x1b[34m" },
     };
 
     try w.print("\x1b[1mAvailable subagents ({d})\x1b[0m\n", .{app.agents.len()});
     for (origins) |og| {
         var first = true;
         for (app.agents.agents.items) |*a| {
-            if (a.origin != og.tag) continue;
+            if (!std.mem.eql(u8, @tagName(a.origin), og.tag)) continue;
             if (first) {
                 try w.print("\n{s}{s}\x1b[0m:\n", .{ og.color, og.label });
                 first = false;
@@ -5518,8 +5518,7 @@ pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
                 try w.print("    model: {s}\n", .{a.model});
             }
             if (a.permission_mode) |m| {
-                const agent_tool = @import("metacodes-internal").tools.agent;
-                const refused = !app.permission_ctx.modeAllowed(agent_tool.mapPermissionMode(m));
+                const refused = !app.permission_ctx.modeAllowed(@import("../permission_names.zig").parse(@tagName(m)));
                 try w.print("    permissionMode: {s}{s}\n", .{
                     @tagName(m),
                     if (refused) " \x1b[33m(disabled by settings; runs as default)\x1b[0m" else "",
@@ -5543,7 +5542,7 @@ pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
     if (undescribed != 0) {
         try w.print("\n\x1b[33mNo description ({d}):\x1b[0m\n", .{undescribed});
         for (app.agents.agents.items) |*a| {
-            if (!agent_set.AgentSet.missingDescription(a)) continue;
+            if (!@TypeOf(app.agents).missingDescription(a)) continue;
             try w.print("  {s}: no `description` in {s}; the model cannot tell when to delegate to it\n", .{ a.name, a.source_path });
         }
     }

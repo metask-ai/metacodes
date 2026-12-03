@@ -25,7 +25,7 @@ const term = @import("../term.zig");
 const render_mod = @import("../../render.zig");
 const highlight = @import("metacodes-internal").highlight.highlight;
 const hl_adapter = @import("metacodes-internal").highlight.hl_adapter;
-const mcp_naming = @import("metacodes-internal").mcp.naming;
+const sdk_types = @import("agentcore-sdk").types;
 const Theme = theme_mod.Theme;
 
 pub const RenderOpts = struct {
@@ -1701,7 +1701,7 @@ fn extractRawField(args: []const u8, key: []const u8) ?[]const u8 {
 }
 
 fn isMcpTool(tool_name: []const u8) bool {
-    return std.mem.startsWith(u8, tool_name, mcp_naming.PREFIX);
+    return std.mem.startsWith(u8, tool_name, sdk_types.MCP_TOOL_PREFIX);
 }
 
 const ARG_SUMMARY_COLS: usize = 60;
