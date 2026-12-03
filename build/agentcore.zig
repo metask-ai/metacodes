@@ -561,6 +561,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
                 b.getInstallPath(.prefix, b.fmt(".cargo-agentcore-test/{s}", .{resolved_agentcore_target})),
             });
             rust_test_cmd.setEnvironmentVariable("METASK_AGENTCORE_BUNDLE_DIR", agentcore_install_root_abs);
+            rust_test_cmd.setEnvironmentVariable("METACODES_PERMISSION_MODES_FIXTURE", b.pathFromRoot("tests/contract/abi/permission_modes.tsv"));
             rust_test_cmd.setCwd(b.path("."));
             rust_test_cmd.step.dependOn(&manifest_cmd.step);
             agentcore_gate_step.dependOn(&rust_test_cmd.step);

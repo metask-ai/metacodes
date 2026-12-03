@@ -17492,30 +17492,69 @@ test "L2 RuntimeConfigV1.preview selects preview features one bit at a time" {
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, wire.PREVIEW_MONITOR_EVENTS << 1, &.{}));
 }
 
-test "Zig SDK permission mode names agree with the kernel's parser" {
+test "shared permission names agree with the kernel and Zig SDK" {
     const mode = core.permission_mode;
-    const names = [_][]const u8{
-        "default",            "acceptEdits", "auto",               "dontAsk",      "bypassPermissions",
-        "accept_edits",       "dont_ask",    "bypass_permissions", "accept-edits", "dont-ask",
-        "bypass-permissions", "prompt",      "bypass",             "plan",         "",
-        "Default",
-    };
-    for (names) |name| {
+    const a = std.testing.allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "tests/contract/abi/permission_modes.tsv", a, .limited(64 * 1024));
+    defer a.free(bytes);
+    var names: std.StringHashMap(void) = .init(a);
+    defer names.deinit();
+    var lines = std.mem.tokenizeAny(u8, bytes, "\r\n");
+    _ = lines.next().?;
+    while (lines.next()) |line| {
+        var columns = std.mem.splitScalar(u8, line, '\t');
+        const name = columns.next().?;
+        const code = try std.fmt.parseInt(u32, columns.next().?, 10);
+        const strict_code = try std.fmt.parseInt(u32, columns.next().?, 10);
+        _ = columns.next().?;
+        const canonical_name = columns.next().?;
+        try std.testing.expect(!names.contains(name));
+        try names.put(name, {});
         const kernel = mode.parseName(name);
         const sdk_mode = wire.PermissionMode.parseName(name);
-        try std.testing.expectEqual(kernel == null, sdk_mode == null);
-        const parsed = kernel orelse continue;
-        const expected: wire.PermissionMode = switch (mode.canonical(parsed)) {
-            .default => .default,
-            .accept_edits => .accept_edits,
-            .auto => .auto,
-            .dont_ask => .dont_ask,
-            .bypass_permissions => .full_access,
-            else => return error.UnexpectedMode,
-        };
-        try std.testing.expectEqual(expected, sdk_mode.?);
-        try std.testing.expectEqual(expected, wire.PermissionMode.parseName(expected.canonicalName()).?);
+        try std.testing.expectEqual(code, if (sdk_mode) |m| @intFromEnum(m) else 0);
+        try std.testing.expectEqual(code, kernelPermissionCode(kernel));
+        try std.testing.expectEqual(strict_code, kernelPermissionCode(mode.parseStrict(name)));
+        if (sdk_mode) |m| {
+            try std.testing.expectEqualStrings(canonical_name, m.canonicalName());
+            try std.testing.expectEqual(m, wire.PermissionMode.parseName(m.canonicalName()).?);
+            try std.testing.expectEqual(code, kernelPermissionCode(mode.parseName(m.canonicalName())));
+        }
     }
+    inline for (std.meta.fields(core.types.PermissionMode)) |field| {
+        const m: core.types.PermissionMode = @enumFromInt(field.value);
+        const code = kernelPermissionCode(m);
+        const sdk_mode: wire.PermissionMode = @enumFromInt(code);
+        try std.testing.expect(names.contains(sdk_mode.canonicalName()));
+        try std.testing.expectEqual(code, kernelPermissionCode(mode.parseName(sdk_mode.canonicalName())));
+    }
+    const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "packages/guard/src/permission/mode.zig", a, .limited(64 * 1024));
+    defer a.free(source);
+    const start = std.mem.indexOf(u8, source, "pub fn parseStrict(").?;
+    const end = start + std.mem.indexOf(u8, source[start..], "pub fn disabledReason(").?;
+    const terminated = try a.dupeZ(u8, source[start..end]);
+    defer a.free(terminated);
+    var tokenizer = std.zig.Tokenizer.init(terminated);
+    while (true) {
+        const token = tokenizer.next();
+        if (token.tag == .eof) break;
+        if (token.tag != .string_literal) continue;
+        const name = terminated[token.loc.start + 1 .. token.loc.end - 1];
+        try std.testing.expect(mode.parseName(name) != null);
+        try std.testing.expect(names.contains(name));
+    }
+}
+
+fn kernelPermissionCode(value: ?core.types.PermissionMode) u32 {
+    const mode = core.permission_mode;
+    return switch (mode.canonical(value orelse return 0)) {
+        .default => wire.PERMISSION_DEFAULT,
+        .accept_edits => wire.PERMISSION_ACCEPT_EDITS,
+        .auto => wire.PERMISSION_AUTO,
+        .dont_ask => wire.PERMISSION_DONT_ASK,
+        .bypass_permissions => wire.PERMISSION_FULL_ACCESS,
+        else => unreachable,
+    };
 }
 
 const KernelSpawner = struct {

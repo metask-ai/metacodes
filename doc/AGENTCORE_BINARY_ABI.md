@@ -754,7 +754,19 @@ Host accepts from people: snake_case, hyphens for the underscores, and the
 historical `prompt` and `bypass`. The Zig SDK's `PermissionMode.parseName`
 and `canonicalName`, Python's `permission_mode_code`, Node's
 `permissionModeCode` and Rust's `permission_mode_code` implement those rules,
-and an L2 test holds the Zig SDK to the kernel's own parser.
+and shared contract cases hold the SDKs and CLI to the kernel's own parser.
+Python and Node Session construction and permission-mode updates use the same
+parser as their public lookup helper. They also retain the SDK alias
+`full_access` (and its hyphenated spelling `full-access`) for code 5; these
+aliases do not extend the kernel or CLI vocabulary. Unknown Session names raise
+`ValueError` in Python and `Error` in Node.
+
+`tests/contract/abi/permission_modes.tsv` lists the name, kernel `parseName`
+code, kernel `parseStrict` code, Python/Node code and canonical name; zero means rejection.
+The kernel test checks the strict parser's string literals against this fixture
+so a new alias requires new shared evidence. Python also checks its mirrored
+constants, structure sizes, alignment and field offsets against
+`tests/contract/abi/agentcore_h.txt`, including the Runtime table's spawn locks.
 
 ### Process-plugin Runtime configuration
 

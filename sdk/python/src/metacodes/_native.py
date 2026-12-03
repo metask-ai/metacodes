@@ -60,13 +60,6 @@ STATUS_OK = 0
 PROVIDERS = {"anthropic": 1, "openai": 2, "gemini": 3}
 PROTOCOL_DEFAULT = 0
 OPENAI_PROTOCOL_RESPONSES = 1
-PERMISSION_MODES = {
-    "default": 1,
-    "accept_edits": 2,
-    "auto": 3,
-    "dont_ask": 4,
-    "full_access": 5,
-}
 PERMISSION_MODE_NAMES = {
     1: "default",
     2: "acceptEdits",
@@ -74,7 +67,7 @@ PERMISSION_MODE_NAMES = {
     4: "dontAsk",
     5: "bypassPermissions",
 }
-_PERMISSION_MODE_SPELLINGS = {
+PERMISSION_MODES = {
     "default": 1,
     "acceptEdits": 2,
     "auto": 3,
@@ -85,13 +78,14 @@ _PERMISSION_MODE_SPELLINGS = {
     "bypass_permissions": 5,
     "prompt": 1,
     "bypass": 5,
+    "full_access": 5,
 }
 
 
 def permission_mode_code(name: str) -> Optional[int]:
     if len(name) > 32:
         return None
-    return _PERMISSION_MODE_SPELLINGS.get(name, _PERMISSION_MODE_SPELLINGS.get(name.replace("-", "_")))
+    return PERMISSION_MODES.get(name, PERMISSION_MODES.get(name.replace("-", "_")))
 
 
 SHELL_POLICIES = {"disabled": 1, "sandboxed": 2, "unrestricted": 3}
@@ -524,10 +518,10 @@ class ApiV1(ctypes.Structure):
     ]
 
 
-assert ctypes.sizeof(ApiV1) == 144, "AgentCore Revision 30 root is 144 bytes"
-assert ctypes.sizeof(SessionApi) == 72, "AgentCore Revision 30 Session table is 72 bytes"
-assert ctypes.sizeof(SessionControlApi) == 104, "AgentCore Revision 30 Session Control table is 104 bytes"
-assert ctypes.sizeof(RunOptions) == 40, "AgentCore Revision 28 RunOptionsV1 is 40 bytes"
+assert ctypes.sizeof(ApiV1) == 144, "AgentCore root is 144 bytes"
+assert ctypes.sizeof(SessionApi) == 72, "AgentCore Session table is 72 bytes"
+assert ctypes.sizeof(SessionControlApi) == 104, "AgentCore Session Control table is 104 bytes"
+assert ctypes.sizeof(RunOptions) == 40, "AgentCore RunOptionsV1 is 40 bytes"
 
 
 class AgentCoreError(RuntimeError):

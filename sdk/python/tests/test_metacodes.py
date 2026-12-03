@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import csv
 import os
 import shutil
 import subprocess
@@ -52,6 +53,30 @@ def with_restart_request(request):
 
 
 class PythonSdkTest(unittest.TestCase):
+    def test_shared_permission_names_reach_session_and_control(self):
+        fixture = Path(__file__).resolve().parents[3] / "tests/contract/abi/permission_modes.tsv"
+        with fixture.open() as source:
+            cases = list(csv.DictReader(source, delimiter="\t"))
+        with metacodes.Runtime(tools=()) as runtime:
+            session = runtime.session("mock-model", api_key="test-key", workspace=str(self.root))
+            for case in cases:
+                name, code = case["name"], int(case["sdk_code"])
+                with self.subTest(name=name):
+                    if code:
+                        created = runtime.session(
+                            "mock-model", api_key="test-key", workspace=str(self.root), permission_mode=name
+                        )
+                        expected = {1: "default", 2: "accept_edits", 3: "auto", 4: "dont_ask", 5: "full_access"}[code]
+                        self.assertEqual(created.describe()["permission_mode"], expected)
+                        session.set_permission_mode(name)
+                        self.assertEqual(session.describe()["permission_mode"], expected)
+                        created.close()
+                    else:
+                        with self.assertRaises(ValueError):
+                            runtime.session("mock-model", permission_mode=name)
+                        with self.assertRaises(ValueError):
+                            session.set_permission_mode(name)
+
     def setUp(self) -> None:
         self.workspace = tempfile.TemporaryDirectory()
         self.addCleanup(self.workspace.cleanup)
