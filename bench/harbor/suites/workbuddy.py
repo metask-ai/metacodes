@@ -40,7 +40,8 @@ try:
 except ImportError:
     fcntl = None
 
-from bench.harbor.command import HARNESSES, harness_effort, split_model, without_host_credentials
+from bench.harbor.command import (CLAUDE_CODE_ENV, HARNESSES, claude_code_settings_document, default_settings,
+                                  harness_effort, split_model, without_host_credentials)
 from bench.workbuddy import WORKBUDDY_JUDGE_KEY_ENV, WORKBUDDY_PINNED_COMMIT
 
 CHECKOUT_ENV = "METACODES_WORKBUDDY_CHECKOUT"
@@ -62,14 +63,9 @@ FEATURE_PARAMS = {
 }
 AGENT = Path("src/workbuddy_bench/agents/metacodes_agent.py")
 CLAUDE_CODE = "claude-code"
-CLAUDE_CODE_SETTINGS = "configs/harnesses/claude-code/presets/settings/v2_1.json"
-CLAUDE_CODE_ENV = {
-    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-    "DISABLE_AUTOUPDATER": "1",
-    "DISABLE_TELEMETRY": "1",
-    "DISABLE_UPDATES": "1",
-    "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
-}
+CLAUDE_CODE_PRESETS = Path("configs/harnesses/claude-code/presets/settings")
+CONTEXT_WINDOW = 200000
+COMPACT_PCT = 92
 OVERLAY_SOURCE = Path(__file__).resolve().parents[2] / "workbuddy" / "overlay"
 
 
@@ -160,10 +156,10 @@ def judge_slug(spec) -> str:
 
 
 def model_document(name: str, spec, protocol: str = "anthropic", url_env: str = BASE_URL_ENV,
-                   max_output_tokens: Optional[int] = None) -> dict:
+                   max_output_tokens: Optional[int] = None, context_window: int = CONTEXT_WINDOW) -> dict:
     return {"model": {"name": name, "protocols": [protocol],
                       "backend_url_env": url_env, "backend_key_env": KEY_ENV,
-                      "context_window": 200000, "max_concurrent": spec["concurrency"],
+                      "context_window": context_window, "max_concurrent": spec["concurrency"],
                       "params": {"max_output_tokens": max_output_tokens or 32768}}}
 
 
@@ -173,11 +169,16 @@ def job_documents(spec) -> Tuple[dict, dict]:
     name = (spec.get("harness") or {}).get("name")
     if spec.get("harness"):
         harness_builder(name)
+    window, compact_pct = CONTEXT_WINDOW, COMPACT_PCT
+    if name == CLAUDE_CODE:
+        settings = agent_settings(spec)
+        window, compact_pct = settings["auto_compact_window"], settings["auto_compact_pct"]
     if name and HARNESSES[name]["protocol"].startswith("openai"):
         model = model_document(split_model(spec["model"])[1], spec, "openai", JUDGE_BASE_URL_ENV,
                                max_output_tokens=spec.get("max_tokens"))
     else:
-        model = model_document(split_model(spec["model"])[1], spec, max_output_tokens=spec.get("max_tokens"))
+        model = model_document(split_model(spec["model"])[1], spec, max_output_tokens=spec.get("max_tokens"),
+                               context_window=window)
     params = {}
     if spec.get("harness"):
         harness = spec["harness"]["name"] + "/" + slug(spec["name"])
@@ -196,7 +197,7 @@ def job_documents(spec) -> Tuple[dict, dict]:
            "extra_allowed_hosts": ["host.docker.internal"],
            "task_selection": {"mode": "name", "names": list(spec["tasks"])},
            "orchestrator_override": {"n_concurrent_trials": spec["concurrency"]},
-           "context_window": 200000, "context_compact_pct": 92}
+           "context_window": window, "context_compact_pct": compact_pct}
     if params:
         job["harness_params_override"] = params
     if spec.get("workbuddy_judge"):
@@ -250,6 +251,8 @@ def config_paths(spec) -> List[Path]:
     paths = [repo / "configs" / "models" / name, repo / "configs" / "jobs" / name]
     if spec.get("harness"):
         paths.append(repo / harness_versions(spec["harness"]["name"]) / name)
+        if spec["harness"]["name"] == CLAUDE_CODE:
+            paths.append(repo / CLAUDE_CODE_PRESETS / (slug(spec["name"]) + ".json"))
     elif spec["workbuddy"].get("harness_image"):
         paths.append(repo / HARNESS_VERSIONS / name)
     if spec.get("workbuddy_judge"):
@@ -277,33 +280,50 @@ def harness_version_file(spec) -> dict:
     return {"harness": {**harness_settings(spec), "mount": {"image_prefix": HARNESS_IMAGE_PREFIX}}}
 
 
+def agent_settings(spec) -> dict:
+    name = spec["harness"]["name"]
+    settings = spec["harness"].get("settings")
+    if settings is not None:
+        return settings
+    effort = harness_effort(name, spec.get("reasoning_effort"))
+    legacy = {**default_settings(name), **({"reasoning_effort": effort} if effort else {})}
+    return {key: value for key, value in legacy.items() if value is not None}
+
+
 def harness_settings(spec) -> dict:
     name, version = spec["harness"]["name"], spec["harness"]["version"]
-    builder = harness_builder(name)
-    effort = harness_effort(name, spec.get("reasoning_effort"))
-    return builder(version, effort)
+    return harness_builder(name)(version, agent_settings(spec), spec["name"])
 
 
-def claude_code_settings(version: str, effort: Optional[str]) -> dict:
-    return {"params": {"CLAUDE_CODE_VERSION": version},
-            "settings_file": CLAUDE_CODE_SETTINGS,
-            "env": {**CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": effort or "max"}}
+def claude_code_settings(version: str, settings: dict, run: str) -> dict:
+    return {"params": {"CLAUDE_CODE_VERSION": version, "CLAUDE_CODE_MAX_TURNS": settings["max_turns"]},
+            "settings_file": str(CLAUDE_CODE_PRESETS / (slug(run) + ".json")),
+            "env": {**CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": settings["reasoning_effort"]}}
 
 
-def codex_settings(version: str, effort: Optional[str]) -> dict:
-    params = {"CODEX_VERSION": version}
-    return {"params": {**params, "reasoning_effort": effort} if effort else params}
+def codex_settings(version: str, settings: dict, run: str) -> dict:
+    return {"params": {"CODEX_VERSION": version, **settings}}
 
 
-def pi_settings(version: str, effort: Optional[str]) -> dict:
+def pi_settings(version: str, settings: dict, run: str) -> dict:
     params = {"PI_VERSION": version}
-    return {"params": {**params, "PI_THINKING": effort} if effort else params}
+    if "reasoning_effort" in settings:
+        params["PI_THINKING"] = settings["reasoning_effort"]
+    return {"params": params}
+
+
+UNSUPPORTED_SETTINGS = {"pi": ("max_turns",)}
+
+
+def unsupported_settings(harness) -> List[str]:
+    settings = harness.get("settings") or {}
+    return [key for key in UNSUPPORTED_SETTINGS.get(harness["name"], ()) if key in settings]
 
 
 WORKBUDDY_HARNESSES = {CLAUDE_CODE: claude_code_settings, "codex": codex_settings, "pi": pi_settings}
 
 
-def harness_builder(name: str) -> Callable[[str, Optional[str]], dict]:
+def harness_builder(name: str) -> Callable[[str, dict, str], dict]:
     try:
         return WORKBUDDY_HARNESSES[name]
     except KeyError:
@@ -323,6 +343,8 @@ def launch(spec, env) -> Tuple[List[str], str, Dict[str, str]]:
     documents = [json.dumps(model, indent=2), json.dumps(job, indent=2)]
     if spec.get("harness"):
         documents.append(json.dumps(harness_version_file(spec), indent=2))
+        if spec["harness"]["name"] == CLAUDE_CODE:
+            documents.append(json.dumps(claude_code_settings_document(agent_settings(spec)), indent=2))
     elif wb.get("harness_image"):
         documents.append(harness_version_document(Path(wb["checkout"]), wb["harness_image"]).rstrip("\n"))
     if spec.get("workbuddy_judge"):

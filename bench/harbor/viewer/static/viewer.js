@@ -411,6 +411,9 @@ const profileActive = (b) => ['queued', 'running', 'cancelling'].includes(b.stat
 const profileName = (b) => b.name || b.default_name || b.id;
 const profileHref = (b) => '#/profile/' + encodeURIComponent(b.id);
 const featuresText = (b) => (b.features || []).join(', ') || '未开启';
+const harnessSettingsText = (harness) => harness.settings_view
+  ? harness.settings_view.map((x) => `${x.label} ${x.value === '' ? '（无）' : x.value}`).join(' · ') || 'harness 默认'
+  : '未记录（创建于 agent 设置之前）';
 const skippedFeatures = (b, item) => item.features ? (b.features || []).filter((name) => !item.features.includes(name)) : [];
 
 // Fills the run form for another run on profile `b` with one model (the
@@ -1075,7 +1078,8 @@ async function renderProfile(id) {
           h('dt', { text: '编号' }), h('dd', { class: 'mono', text: b.id }),
           ...(b.harness ? [
             h('dt', { text: 'Harness' }), h('dd', {}, h('b', { class: 'mono', text: b.harness.label }),
-              h('span', { class: 'muted', text: ' · Harbor 内置 agent，按版本冻结' }))] : [
+              h('span', { class: 'muted', text: ' · Harbor 内置 agent，按版本和 agent 设置冻结' })),
+            h('dt', { text: 'Agent 设置' }), h('dd', { class: 'mono', text: harnessSettingsText(b.harness) })] : [
             h('dt', { text: 'metacodes 版本' }), h('dd', {}, h('b', { class: 'mono', text: m.label || '—' }), m.release ? h('span', { class: 'muted', text: ' · 发行包 ' + m.release }) : null),
             h('dt', { text: '冻结' }), h('dd', { class: 'mono', text: m.digest ? `内容摘要 ${m.digest}${m.commit ? ' · commit ' + m.commit : ''}` : '—' }),
             h('dt', { text: '二进制 SHA-256' }), h('dd', { class: 'mono', text: m.binary_sha256 || '—' }),
@@ -1546,6 +1550,36 @@ function runForm(c, refreshForm, dialog, close) {
   const chosenHarnesses = new Set((draft.harnesses || []).filter((id) => harnesses.some((x) => x.id === id)));
   const harnessVersions = draft.harnessVersions || (draft.harnessVersions = {});
   const versionOf = (id) => (harnessVersions[id] || '').trim();
+  const harnessSettings = draft.harnessSettings || (draft.harnessSettings = {});
+  const settingsDraft = (x) => harnessSettings[x.id] || (harnessSettings[x.id] = Object.fromEntries(
+    (x.settings || []).map((f) => [f.key, f.default === undefined || f.default === null ? '' : String(f.default)])));
+  const settingsOf = (x) => Object.fromEntries((x.settings || []).flatMap((f) => {
+    const raw = String(settingsDraft(x)[f.key] ?? '').trim();
+    if (f.kind === 'tools') return [[f.key, raw]];
+    if (raw === '') return f.optional ? [] : [[f.key, null]];
+    return [[f.key, f.kind === 'integer' ? Number(raw) : raw]];
+  }));
+  const settingsIssues = (x) => (x.settings || []).flatMap((f) => {
+    const raw = String(settingsDraft(x)[f.key] ?? '').trim();
+    if (f.kind !== 'integer' || (raw === '' && f.optional)) return [];
+    const n = Number(raw);
+    return raw !== '' && Number.isInteger(n) && n >= f.min && n <= f.max ? [] : [`${x.label} 的「${f.label}」需要 ${f.min}–${f.max} 的整数`];
+  });
+  function settingsField(x, f, enabled) {
+    const values = settingsDraft(x);
+    const update = (value) => { values[f.key] = value; syncSubmit(); };
+    const shown = f.default === undefined ? '' : `默认 ${f.default}`;
+    const control = f.kind === 'choice'
+      ? h('select', { disabled: !enabled, 'aria-label': `${x.label} 的${f.label}`, onchange: (e) => update(e.target.value) },
+        ...(f.optional ? [h('option', { value: '', selected: values[f.key] === '', text: '默认（harness 自己决定）' })] : []),
+        ...f.choices.map((c) => h('option', { value: c, selected: values[f.key] === c, text: c })))
+      : h('input', { type: f.kind === 'integer' ? 'number' : 'text', disabled: !enabled, value: values[f.key],
+        min: f.min, max: f.max, maxlength: f.kind === 'tools' ? 600 : null,
+        placeholder: f.kind === 'tools' ? '逗号分隔，留空为不禁用' : (f.optional ? '留空为 harness 默认' : ''),
+        'aria-label': `${x.label} 的${f.label}`, oninput: (e) => update(e.target.value) });
+    return h('label', { class: 'harness-setting' }, h('span', { text: f.label }), control,
+      shown ? h('small', { class: 'muted', text: shown }) : null);
+  }
   const harnessRows = h('div', {});
   function drawHarnessRows(releases) {
     harnessRows.replaceChildren(...harnesses.map((x) => {
@@ -1567,14 +1601,20 @@ function runForm(c, refreshForm, dialog, close) {
         if (check.checked) chosenHarnesses.add(x.id); else chosenHarnesses.delete(x.id);
         draft.harnesses = harnesses.filter((y) => chosenHarnesses.has(y.id)).map((y) => y.id);
         pick.disabled = custom.disabled = !check.checked;
+        settings?.querySelectorAll('input, select').forEach((el) => { el.disabled = !check.checked; });
         drawHarness(); syncSubmit();
       } });
       check.checked = chosenHarnesses.has(x.id);
       pick.disabled = custom.disabled = !check.checked;
       const note = !releases ? '读取版本列表…' : known.error;
+      const settings = (x.settings || []).length ? h('details', { class: 'harness-settings', open: Boolean(state.harnessSettingsOpen?.[x.id]),
+        ontoggle: (e) => { (state.harnessSettingsOpen ||= {})[x.id] = e.target.open; } },
+        h('summary', { text: 'Agent 设置' }),
+        ...x.settings.map((f) => settingsField(x, f, check.checked))) : null;
       return h('div', { class: 'harness-option' },
         h('label', { class: 'task-option', title: `Harbor 内置，${x.protocol}` }, check, h('span', { text: x.label })),
-        h('div', { class: 'harness-version' }, versions.length ? pick : null, custom, note ? h('small', { class: 'muted', text: note }) : null));
+        h('div', { class: 'harness-version' }, versions.length ? pick : null, custom, note ? h('small', { class: 'muted', text: note }) : null),
+        settings);
     }));
   }
   drawHarnessRows(state.harnessReleases);
@@ -1589,7 +1629,7 @@ function runForm(c, refreshForm, dialog, close) {
   }
   const targets = () => [
     ...bundles.filter((b) => chosenBundles.has(b.id)).map((b) => ({ bundle: b.id })),
-    ...harnesses.filter((x) => chosenHarnesses.has(x.id)).map((x) => ({ harness: { name: x.id, version: versionOf(x.id) } }))];
+    ...harnesses.filter((x) => chosenHarnesses.has(x.id)).map((x) => ({ harness: { name: x.id, version: versionOf(x.id), settings: settingsOf(x) } }))];
   const commitBox = h('div', { class: 'commit-builder', hidden: !state.commitsOpen });
   const commitToggle = h('button', { type: 'button', class: 'button', onclick: () => {
     state.commitsOpen = !state.commitsOpen;
@@ -1665,6 +1705,7 @@ function runForm(c, refreshForm, dialog, close) {
         const missing = chosenHarnesses.has(x.id) && !versionOf(x.id);
         harnessRows.querySelector(`input[data-harness="${x.id}"]`)?.classList.toggle('missing', missing);
         if (missing) harnessIssues.push(`填写 ${x.label} 的版本`);
+        if (chosenHarnesses.has(x.id)) harnessIssues.push(...settingsIssues(x));
       }
     }
     const modelNames = models.filter((m) => chosenModels.has(m.id)).map((m) => m.label);
