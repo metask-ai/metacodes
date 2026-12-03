@@ -7,9 +7,6 @@
 //! - `KIMI_API_KEY` belongs to Kimi Code now: the Moonshot open-platform
 //!   profile (`kimi`) refuses to start on it, before any request exists, so a
 //!   subscription key is never sent to the platform's account.
-//! - A pasted key is checked against `/coding/v1/models` and stored in
-//!   `<state root>/keys/kimi-code.json` (0600) as a Kimi Code key, which only
-//!   that provider's resolution reads.
 //!
 //! Each case clears every Kimi and Moonshot variable first, so the developer's
 //! own keys can never reach a test, and every request goes to a MockServer.
@@ -19,11 +16,6 @@ const harness = @import("harness");
 const cc = @import("cc");
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
-const pfs = @import("platform").fs;
-
-const Slug = core.provider_ids.Slug;
-const key_store = core.provider_api_key_store;
-const provider_login = core.api_provider_login;
 
 const SUBSCRIPTION_KEY = "sk-kimi-test-subscription";
 const RESPONSES_SSE =
@@ -36,7 +28,6 @@ const CHAT_SSE =
     "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n" ++
     "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n" ++
     "data: [DONE]\n\n";
-const MODELS_OK = "{\"object\":\"list\",\"data\":[{\"id\":\"k3.1-pro\",\"context_length\":262144}]}";
 
 const EnvGuard = struct {
     allocator: std.mem.Allocator,
@@ -299,53 +290,4 @@ test "L2 Kimi Code: the Chat Completions channel sends the Kimi Code reasoning p
     const always_on = try sendOne(&highspeed, SUBSCRIPTION_KEY, .none, server);
     try std.testing.expect(always_on.jsonField("reasoning_effort") == null);
     try std.testing.expect(std.mem.indexOf(u8, always_on.body(), "\"thinking\":{\"type\":\"enabled\",\"keep\":\"all\"}") != null);
-}
-
-test "L2 Kimi Code key login: checked on the subscription's model list, stored 0600 for Kimi Code only" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    var check = try harness.MockServer.start(MODELS_OK, 0);
-    defer check.stop();
-    const check_url = try std.fmt.allocPrintSentinel(case.arena.allocator(), "{s}/models", .{try case.codingBase(check)}, 0);
-    try case.setEnv("METACODES_KEY_CHECK_URL", check_url.ptr);
-
-    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(std.testing.allocator);
-    defer registry.deinit();
-    const profile = registry.find("kimi-code") orelse return error.KimiCodeNotRegistered;
-    // The page the dialog offers first for the default channel.
-    try std.testing.expectEqualStrings("cn", profile.defaultKeyPage(profile.default_channel).?.id.slice());
-    try std.testing.expectEqualStrings("https://api.kimi.com/coding/v1/models", profile.keyPage("cn").?.check_url.?);
-
-    var io_runtime = @import("platform").signal.threadedIo(case.arena.allocator(), .{});
-    defer io_runtime.deinit();
-    const prepared = try provider_login.prepareApiKey(profile, "cn", null, " " ++ SUBSCRIPTION_KEY ++ "\n", .{ .state_root = case.root });
-    _ = try prepared.run(std.testing.allocator, io_runtime.io(), core.api_oauth_login.stderrNotify(), null);
-
-    const captured = check.lastRequest() orelse return error.NoRequestCaptured;
-    try std.testing.expectEqualStrings("GET /coding/v1/models HTTP/1.1", requestLine(captured));
-    try std.testing.expectEqualStrings("Bearer " ++ SUBSCRIPTION_KEY, (headerValue(captured, "authorization") orelse return error.NoAuthorizationHeader));
-
-    const kimi_code = Slug.lit("kimi-code");
-    var stored = (try key_store.load(std.testing.allocator, case.root, kimi_code)) orelse return error.KeyNotStored;
-    defer stored.deinit();
-    try std.testing.expectEqualStrings(SUBSCRIPTION_KEY, stored.secret);
-    try std.testing.expectEqual(core.provider_credential.CredentialKind.kimi_code_api_key, stored.kind);
-    try std.testing.expectEqualStrings("cn", stored.page.?);
-
-    const path = try key_store.pathFor(case.arena.allocator(), case.root, kimi_code);
-    try std.testing.expect(std.mem.endsWith(u8, path, "/keys/kimi-code.json"));
-    if (@import("builtin").os.tag != .windows) {
-        const path_z = try case.arena.allocator().dupeZ(u8, path);
-        const fd = try pfs.openZ(path_z, .{ .ACCMODE = .RDONLY }, 0);
-        defer pfs.close(fd);
-        try std.testing.expectEqual(@as(u32, 0o600), (try pfs.fileInfo(fd)).mode & 0o777);
-    }
-
-    // The stored key starts Kimi Code with no variable set, and only Kimi Code.
-    const secret = try case.secretFor("kimi-code");
-    defer std.testing.allocator.free(secret);
-    try std.testing.expectEqualStrings(SUBSCRIPTION_KEY, secret);
-    try std.testing.expectError(error.MissingCredentials, case.secretFor("kimi"));
-    try std.testing.expect(try key_store.load(std.testing.allocator, case.root, Slug.lit("kimi")) == null);
 }

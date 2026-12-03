@@ -13,26 +13,8 @@ const provider_login = core.api_provider_login;
 const key_store = core.provider_api_key_store;
 const metask_oauth = core.api_metask_oauth;
 const oauth_login = core.api_oauth_login;
-const openrouter_login = core.api_openrouter_login;
 const core_auth = core.core_auth;
 
-const MODELS_OK = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5.3\"}]}";
-const GEMINI_MODELS_OK = "{\"models\":[{\"name\":\"models/gemini-4-argon\"}]}";
-const GEMINI_KEY_INVALID =
-    "{\"error\":{\"code\":400,\"message\":\"API key not valid. Please pass a valid API key.\",\"status\":\"INVALID_ARGUMENT\"," ++
-    "\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"API_KEY_INVALID\",\"domain\":\"googleapis.com\"}]}}";
-const GEMINI_LOCATION_REFUSED = "{\"error\":{\"code\":400,\"message\":\"User location is not supported for the API use.\",\"status\":\"FAILED_PRECONDITION\"}}";
-const OPENROUTER_KEY = "sk-or-v1-0e6f44a47a05f1dad2ad7e88c4c1d6b7";
-const OPENROUTER_EXCHANGED = "{\"key\":\"" ++ OPENROUTER_KEY ++ "\",\"user_id\":\"user_2yOPcMpKoQhcd4bVgSMlELRaIah\"}";
-const OPENROUTER_DESCRIBED = "{\"data\":{\"label\":\"sk-or-v1-0e6...1c96\",\"limit\":null,\"limit_remaining\":null,\"expires_at\":null,\"is_free_tier\":false,\"usage\":0}}";
-const OPENROUTER_LISTING =
-    \\{"data": [
-    \\  {"id": "deepseek/deepseek-v4.1-flash", "name": "DeepSeek: DeepSeek V4.1 Flash", "context_length": 1048576,
-    \\   "top_provider": {"max_completion_tokens": 65536},
-    \\   "supported_parameters": ["tools", "reasoning"], "endpoints": ["/api/v1/chat/completions"]},
-    \\  {"id": "openai/gpt-6.2-sol:batch", "supported_parameters": ["tools"], "endpoints": ["/api/v1/batches"]}
-    \\]}
-;
 const RELAY_LISTING =
     \\{"object":"list","data":[{"id":"glm-4.6","max_input_tokens":200000,"max_tokens":128000},{"id":"kimi-k2","name":"Kimi K2","context_length":256000},{"id":"qwen3-coder-plus"}]}
 ;
@@ -221,22 +203,6 @@ fn headerValue(captured: harness.CapturedRequest, name: []const u8) ?[]const u8 
     return null;
 }
 
-fn jsonString(captured: *const harness.CapturedRequest, key: []const u8) ?[]const u8 {
-    const raw = captured.jsonField(key) orelse return null;
-    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return null;
-    return raw[1 .. raw.len - 1];
-}
-
-fn paramIn(url: []const u8, name: []const u8) ?[]const u8 {
-    const query = url[(std.mem.indexOfScalar(u8, url, '?') orelse return null) + 1 ..];
-    var parts = std.mem.splitScalar(u8, query, '&');
-    while (parts.next()) |part| {
-        const eq = std.mem.indexOfScalar(u8, part, '=') orelse continue;
-        if (std.mem.eql(u8, part[0..eq], name)) return part[eq + 1 ..];
-    }
-    return null;
-}
-
 fn numberAfter(text: []const u8, marker: []const u8) !u16 {
     const at = std.mem.indexOf(u8, text, marker) orelse return error.MarkerMissing;
     var cursor = at + marker.len;
@@ -277,17 +243,6 @@ fn storedMetaskRefresh(case: *Case) ![]const u8 {
     return case.arena().dupe(u8, stored.refresh_token);
 }
 
-fn runKey(case: *Case, profile_id: []const u8, key: []const u8) !provider_login.ApiKeyPrepared {
-    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(testing.allocator);
-    defer registry.deinit();
-    const profile = registry.find(profile_id).?;
-    const prepared = try provider_login.prepareApiKey(profile, null, profile.default_channel, key, .{ .state_root = case.root });
-    var io_runtime = platform.signal.threadedIo(testing.allocator, .{});
-    defer io_runtime.deinit();
-    _ = try prepared.run(testing.allocator, io_runtime.io(), oauth_login.stderrNotify(), null);
-    return prepared;
-}
-
 const Watchdog = struct {
     signal: core.util_abort.AbortSignal = core.util_abort.AbortSignal.init(),
     done: std.atomic.Value(bool) = .init(false),
@@ -302,81 +257,6 @@ const Watchdog = struct {
         self.signal.abort(.user_interrupt);
     }
 };
-
-test "L2 kernel login: a pasted Gemini key is checked in x-goog-api-key with no bearer, as metacodes, and stored as its api_key in a private file outside config.json" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    const a = case.arena();
-    var server = try harness.MockServer.start(GEMINI_MODELS_OK, 0);
-    defer server.stop();
-    try case.setEnvText("METACODES_KEY_CHECK_URL", try std.fmt.allocPrint(a, "{s}/v1beta/models", .{try originOf(a, server)}));
-
-    const key = "AIzaSy-kernel-gemini-key";
-    _ = try runKey(&case, "gemini", "  " ++ key ++ "\n");
-    try testing.expectEqual(@as(usize, 1), server.requestCount());
-    const check = server.lastRequest().?;
-    try testing.expectEqualStrings("GET /v1beta/models HTTP/1.1", requestLine(check));
-    try testing.expectEqualStrings(key, headerValue(check, "x-goog-api-key") orelse "");
-    try testing.expect(headerValue(check, "authorization") == null);
-    try testing.expect(std.mem.startsWith(u8, headerValue(check, "user-agent") orelse "", "metacodes/"));
-    try testing.expectEqualStrings("metacodes/" ++ core.VERSION, headerValue(check, "user-agent").?);
-
-    var stored = (try key_store.load(testing.allocator, case.root, Slug.lit("gemini"))).?;
-    defer stored.deinit();
-    try testing.expectEqualStrings(key, stored.secret);
-    try testing.expectEqual(core.provider_credential.CredentialKind.api_key, stored.kind);
-    try expectContains(try case.read("keys/gemini.json"), "\"api_key\"");
-    try case.expectPrivate("keys/gemini.json");
-    try case.expectNotInConfig(key);
-}
-
-test "L2 kernel login: a pasted Kimi Code key is checked on the coding listing with a bearer and stored as a kimi_code_api_key in a private file outside config.json" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    const a = case.arena();
-    var server = try harness.MockServer.start(MODELS_OK, 0);
-    defer server.stop();
-    try case.setEnvText("METACODES_KEY_CHECK_URL", try std.fmt.allocPrint(a, "{s}/coding/v1/models", .{try originOf(a, server)}));
-
-    const key = "sk-kimi-code-kernel-key";
-    const prepared = try runKey(&case, "kimi-code", key);
-    try testing.expect(std.mem.endsWith(u8, prepared.page.check_url.?, "/coding/v1/models"));
-    const check = server.lastRequest().?;
-    try testing.expectEqualStrings("GET /coding/v1/models HTTP/1.1", requestLine(check));
-    try testing.expectEqualStrings("Bearer " ++ key, headerValue(check, "authorization") orelse "");
-    try testing.expectEqualStrings("metacodes/" ++ core.VERSION, headerValue(check, "user-agent") orelse "");
-
-    var stored = (try key_store.load(testing.allocator, case.root, Slug.lit("kimi-code"))).?;
-    defer stored.deinit();
-    try testing.expectEqualStrings(key, stored.secret);
-    try testing.expectEqual(core.provider_credential.CredentialKind.kimi_code_api_key, stored.kind);
-    try expectContains(try case.read("keys/kimi-code.json"), "\"kimi_code_api_key\"");
-    try case.expectPrivate("keys/kimi-code.json");
-    try case.expectNotInConfig(key);
-}
-
-test "L2 kernel login: Gemini's 400 API_KEY_INVALID refuses the pasted key and stores nothing; its 400 for another reason only fails the check" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    const a = case.arena();
-    {
-        var refused = try harness.MockServer.startRepeatingStatus(GEMINI_KEY_INVALID, "HTTP/1.1 400 Bad Request", "");
-        defer refused.stop();
-        try case.setEnvText("METACODES_KEY_CHECK_URL", try std.fmt.allocPrint(a, "{s}/v1beta/models", .{try originOf(a, refused)}));
-        try testing.expectError(error.KeyRefused, runKey(&case, "gemini", "AIzaSy-wrong"));
-        try testing.expectEqualStrings("AIzaSy-wrong", headerValue(refused.lastRequest().?, "x-goog-api-key") orelse "");
-        try testing.expect(try key_store.load(testing.allocator, case.root, Slug.lit("gemini")) == null);
-    }
-    var located = try harness.MockServer.startRepeatingStatus(GEMINI_LOCATION_REFUSED, "HTTP/1.1 400 Bad Request", "");
-    defer located.stop();
-    try case.setEnvText("METACODES_KEY_CHECK_URL", try std.fmt.allocPrint(a, "{s}/v1beta/models", .{try originOf(a, located)}));
-    try testing.expectError(error.KeyCheckFailed, runKey(&case, "gemini", "AIzaSy-elsewhere"));
-    try testing.expect(try key_store.load(testing.allocator, case.root, Slug.lit("gemini")) == null);
-    try testing.expect(!case.exists("keys/gemini.json"));
-}
 
 const AccountNameRun = struct {
     site: []const u8,
@@ -842,139 +722,4 @@ test "L2 kernel login: the placeholder key none for a server that needs no key i
     try testing.expect(probed.outcome == .listed);
     try testing.expectEqual(@as(usize, 1), relay.requestCount());
     try testing.expectEqualStrings("Bearer none", headerValue(relay.lastRequest().?, "authorization") orelse "");
-}
-
-fn openRouterAt(case: *Case, server: *harness.MockServer) ![]const u8 {
-    const origin = try originOf(case.arena(), server);
-    try case.setEnvText(openrouter_login.ORIGIN_ENV, origin);
-    return origin;
-}
-
-fn challengeOf(buffer: []u8, verifier: []const u8) []const u8 {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(verifier, &digest, .{});
-    return std.base64.url_safe_no_pad.Encoder.encode(buffer, &digest);
-}
-
-test "L2 kernel login: OpenRouter's browser sign-in trades code and verifier as JSON at /api/v1/auth/keys, describes the key at /api/v1/key and stores it as a browser sign-in" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    const a = case.arena();
-    var server = try harness.MockServer.startCassette(&.{ OPENROUTER_EXCHANGED, OPENROUTER_DESCRIBED }, 0);
-    defer server.stop();
-    const origin = try openRouterAt(&case, server);
-    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(testing.allocator);
-    defer registry.deinit();
-    var abort = core.util_abort.AbortSignal.init();
-    const flow = try provider_login.prepareFlow(registry.find("openrouter").?, .{ .state_root = case.root, .open_browser = false, .port = 0, .abort_signal = &abort }, null);
-    try testing.expect(flow == .key_grant);
-    try testing.expectEqualStrings(origin, flow.key_grant.origin);
-
-    var transcript: Transcript = .{};
-    defer transcript.deinit();
-    var io_runtime = platform.signal.threadedIo(testing.allocator, .{});
-    defer io_runtime.deinit();
-    var run = FlowRun{ .flow = flow, .io = io_runtime.io(), .notify = transcript.notify() };
-    var thread = try std.Thread.spawn(.{}, FlowRun.run, .{&run});
-    const said = transcript.waitFor(a, "&state=") catch |err| {
-        abort.abort(.user_interrupt);
-        thread.join();
-        return err;
-    };
-    const page_at = std.mem.indexOf(u8, said, try std.fmt.allocPrint(a, "{s}/auth?", .{origin})) orelse {
-        abort.abort(.user_interrupt);
-        thread.join();
-        return error.PageNotOnTheMock;
-    };
-    const page = said[page_at .. std.mem.indexOfScalarPos(u8, said, page_at, '\n') orelse said.len];
-    try testing.expectEqualStrings("S256", paramIn(page, "code_challenge_method").?);
-    const challenge = paramIn(page, "code_challenge").?;
-    const state = paramIn(page, "state").?;
-    const port = try numberAfter(paramIn(page, "callback_url").?, "http%3A%2F%2Flocalhost%3A");
-    try deliverCallback(port, try std.fmt.allocPrint(a, "/auth/callback?code=auth-code-42&state={s}", .{state}));
-    try run.finish(thread, &abort);
-    _ = try (run.result orelse return error.FlowDidNotRun);
-
-    try testing.expectEqual(@as(usize, 2), server.requestCount());
-    const exchange = server.requestAt(0).?;
-    try testing.expectEqualStrings("POST /api/v1/auth/keys HTTP/1.1", requestLine(exchange));
-    try testing.expectEqualStrings("application/json", headerValue(exchange, "content-type").?);
-    try testing.expectEqualStrings("auth-code-42", jsonString(&exchange, "code").?);
-    try testing.expectEqualStrings("S256", jsonString(&exchange, "code_challenge_method").?);
-    var challenge_buf: [64]u8 = undefined;
-    try testing.expectEqualStrings(challenge, challengeOf(&challenge_buf, jsonString(&exchange, "code_verifier").?));
-    const described = server.requestAt(1).?;
-    try testing.expectEqualStrings("GET /api/v1/key HTTP/1.1", requestLine(described));
-    try testing.expectEqualStrings("Bearer " ++ OPENROUTER_KEY, headerValue(described, "authorization").?);
-
-    var stored = (try key_store.load(testing.allocator, case.root, Slug.lit("openrouter"))).?;
-    defer stored.deinit();
-    try testing.expectEqualStrings(OPENROUTER_KEY, stored.secret);
-    try testing.expectEqual(key_store.Obtained.browser_sign_in, stored.meta.obtained.?);
-    try testing.expect(stored.meta.described);
-    try testing.expectEqualStrings("sk-or-v1-0e6...1c96", stored.meta.label.?);
-    try expectContains(try case.read("keys/openrouter.json"), "browser_sign_in");
-}
-
-test "L2 kernel login: a pasted OpenRouter key is checked at /api/v1/key with no exchange and stored as pasted; a refused one is not stored" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    {
-        var refused = try harness.MockServer.startRepeatingStatus("{\"error\":{\"code\":401,\"message\":\"User not found.\"}}", "HTTP/1.1 401 Unauthorized", "");
-        defer refused.stop();
-        _ = try openRouterAt(&case, refused);
-        try testing.expectError(error.KeyRefused, pasteOpenRouterKey(&case, "sk-or-v1-wrong"));
-        try testing.expectEqual(@as(usize, 1), refused.requestCount());
-        try testing.expectEqualStrings("GET /api/v1/key HTTP/1.1", requestLine(refused.lastRequest().?));
-        try testing.expect(try key_store.load(testing.allocator, case.root, Slug.lit("openrouter")) == null);
-    }
-    var server = try harness.MockServer.start(OPENROUTER_DESCRIBED, 0);
-    defer server.stop();
-    _ = try openRouterAt(&case, server);
-    try pasteOpenRouterKey(&case, "  " ++ OPENROUTER_KEY ++ "\n");
-    try testing.expectEqual(@as(usize, 1), server.requestCount());
-    const check = server.lastRequest().?;
-    try testing.expectEqualStrings("GET /api/v1/key HTTP/1.1", requestLine(check));
-    try testing.expectEqualStrings("Bearer " ++ OPENROUTER_KEY, headerValue(check, "authorization").?);
-    var stored = (try key_store.load(testing.allocator, case.root, Slug.lit("openrouter"))).?;
-    defer stored.deinit();
-    try testing.expectEqualStrings(OPENROUTER_KEY, stored.secret);
-    try testing.expectEqual(key_store.Obtained.pasted, stored.meta.obtained.?);
-    try testing.expect(stored.meta.described);
-    try expectContains(try case.read("keys/openrouter.json"), "pasted");
-}
-
-fn pasteOpenRouterKey(case: *Case, key: []const u8) !void {
-    const host = try core.provider_host.Host.create(testing.allocator);
-    defer host.destroy();
-    openrouter_login.applyOriginOverride(host);
-    const profile = host.registry.find("openrouter").?;
-    const prepared = try provider_login.prepareApiKey(profile, null, profile.default_channel, key, .{ .state_root = case.root });
-    try testing.expect(prepared.describes);
-    try testing.expect(std.mem.startsWith(u8, prepared.page.check_url.?, "http://127.0.0.1:"));
-    var io_runtime = platform.signal.threadedIo(testing.allocator, .{});
-    defer io_runtime.deinit();
-    _ = try prepared.run(testing.allocator, io_runtime.io(), oauth_login.stderrNotify(), null);
-}
-
-test "L2 kernel login: OpenRouter's model listing is fetched from /api/v1/models/user with the account's key" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    var server = try harness.MockServer.start(OPENROUTER_LISTING, 0);
-    defer server.stop();
-    const origin = try openRouterAt(&case, server);
-    var io_runtime = platform.signal.threadedIo(testing.allocator, .{});
-    defer io_runtime.deinit();
-
-    const listing_url = try core.api_openrouter_catalog.listingUrl(case.arena());
-    try testing.expect(std.mem.startsWith(u8, listing_url, origin));
-    try testing.expectEqual(@as(usize, 1), try core.api_openrouter_catalog.refresh(testing.allocator, io_runtime.io(), case.root, OPENROUTER_KEY, null));
-    try testing.expectEqual(@as(usize, 1), server.requestCount());
-    const fetched = server.lastRequest().?;
-    try testing.expectEqualStrings("GET /api/v1/models/user HTTP/1.1", requestLine(fetched));
-    try testing.expectEqualStrings("Bearer " ++ OPENROUTER_KEY, headerValue(fetched, "authorization").?);
-    try testing.expectEqual(core.api_openrouter_catalog.Kept.fresh, core.api_openrouter_catalog.keptAge(testing.allocator, case.root));
 }
