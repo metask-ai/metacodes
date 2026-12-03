@@ -130,6 +130,26 @@ status, compatibility boundaries, and entry points are defined by
   `util.path`, `util.spawn`); the old names still point there.
 ### Fixed
 
+- **MCP Tools from a server that lists them with `ttlMs: 0` can be used
+  (#1086).** `ttlMs` now means what the MCP caching contract says: how long a
+  listing may be reused before it is fetched again. A stale server still shows
+  `fresh: false` and is fetched again by the next refresh, but its Tools stay
+  selectable by `session.create` and `update_selection`, survive restore and
+  reach new Runs. Before, `ttlMs: 0` made every selection fail with
+  `MCP_NOT_REFRESHED` and dropped the Tools from every Run, and an expired
+  positive TTL did the same until the Host refreshed. A negative `ttlMs`
+  counts as `0` instead of rejecting the server's catalog.
+- **A merged release PR is tagged again.** Since 2026-12-02 GitHub blocks
+  `pull_request_target` workflows on public repositories unless an Actions
+  policy allows them, so every `release-tag.yml` run ended in
+  `startup_failure` and the next release PR would have merged without a tag
+  or a `release.yml` run. The tag job now runs on `push` to `main`, finds the
+  release PR merged as the pushed commit through the API and applies the same
+  checks (merged into `main` from this repository, `release` label,
+  `release: X.Y.Z` title matching `build.zig.zon`). Every merge starts the
+  job, since a rebase-merged release PR can end on a review fix's commit;
+  an ordinary merge finds its own PR and ends green in seconds.
+
 - **The input box keeps its row while a reply runs.** It used to jump up
   whenever the part above it got shorter: when the live thinking folded into
   one line, when a tool card finished and when the reply ended. The rows that
