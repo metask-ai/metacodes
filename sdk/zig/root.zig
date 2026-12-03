@@ -705,13 +705,17 @@ pub const TranscriptApi = struct {
     pub fn resolveSessionId(self: TranscriptApi) types.JsonRequestFnV1 {
         return self.raw.resolve_session_id.?;
     }
+    pub fn importSession(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.import_session.?;
+    }
 };
 
 fn validateTranscriptApi(raw: ?*const types.TranscriptApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.TranscriptApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.TranscriptApiV1) and api.reserved0 == 0 and
-        api.list_sessions != null and api.read_messages != null and api.resolve_session_id != null;
+        api.list_sessions != null and api.read_messages != null and api.resolve_session_id != null and
+        api.import_session != null;
 }
 
 pub const JobsApi = struct {

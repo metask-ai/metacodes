@@ -19,6 +19,12 @@ status, compatibility boundaries, and entry points are defined by
   `metacodes --resume <id>` or `/resume`. Text, images, tool calls and their
   results are kept; thinking and injected context are not
   ([doc/API.md](doc/API.md)).
+- **AgentCore Hosts share the CLI's saved sessions.** With
+  `SessionCreateConfigV1.persist_transcript`, a Session created through the
+  ABI saves itself where `metacodes --resume` finds it; `saved_session_id`
+  opens any saved session, the CLI's included, and continues it; and
+  `transcript->import_session` is `metacodes import` for a Host
+  ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#saved-sessions)).
 
 ### Changed
 

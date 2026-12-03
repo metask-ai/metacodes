@@ -69,7 +69,7 @@ _Static_assert(offsetof(metask_agentcore_api_v1, transcript) == 112 &&
                    offsetof(metask_agentcore_api_v1, jobs) == 120 &&
                    offsetof(metask_agentcore_api_v1, kg) == 128,
                "AgentCore root transcript, jobs and kg tables moved");
-_Static_assert(sizeof(metask_agentcore_transcript_api_v1) == 32 &&
+_Static_assert(sizeof(metask_agentcore_transcript_api_v1) == 40 &&
                    sizeof(metask_agentcore_jobs_api_v1) == 32 &&
                    sizeof(metask_agentcore_kg_api_v1) == 32,
                "Transcript, Jobs and Kg table layouts changed");

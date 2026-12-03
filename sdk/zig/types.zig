@@ -1077,7 +1077,9 @@ pub const SessionCreateConfigV1 = extern struct {
     /// Optional. Frozen into the Session (and its checkpoints) at creation;
     /// replaced only through `set_prompt_profile` while idle.
     prompt_profile: ?*const PromptProfileV1,
-    reserved: [3]u64,
+    persist_transcript: u32,
+    reserved1: u32,
+    saved_session_id: BytesViewV1,
 };
 
 /// One additional directory using the canonical Agent Skill format. Registering
@@ -1779,6 +1781,7 @@ pub const TranscriptApiV1 = extern struct {
     list_sessions: ?JsonRequestFnV1,
     read_messages: ?JsonRequestFnV1,
     resolve_session_id: ?JsonRequestFnV1,
+    import_session: ?JsonRequestFnV1,
 };
 
 pub const JobsApiV1 = extern struct {
@@ -1864,7 +1867,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 112), @offsetOf(ApiV1, "transcript"));
     try std.testing.expectEqual(@as(usize, 120), @offsetOf(ApiV1, "jobs"));
     try std.testing.expectEqual(@as(usize, 128), @offsetOf(ApiV1, "kg"));
-    try std.testing.expectEqual(@as(usize, 32), @sizeOf(TranscriptApiV1));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(TranscriptApiV1));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(JobsApiV1));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(KgApiV1));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(ApiV1, "goal"));
@@ -1938,7 +1941,8 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(SessionCreateConfigV1, "host"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(SessionCreateConfigV1, "model"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(SessionCreateConfigV1, "prompt_profile"));
-    try std.testing.expectEqual(@as(usize, 40), @offsetOf(SessionCreateConfigV1, "reserved"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(SessionCreateConfigV1, "persist_transcript"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(SessionCreateConfigV1, "saved_session_id"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(PromptSectionV1, "id"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(PromptSectionV1, "order"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(PromptSectionV1, "text"));

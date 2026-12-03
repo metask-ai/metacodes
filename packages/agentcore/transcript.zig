@@ -4,6 +4,7 @@ const auth = @import("auth.zig");
 const provider = @import("provider.zig");
 const pfs = @import("platform").fs;
 const transcript = @import("metacodes-coding").core.transcript;
+const session_import = @import("metacodes-coding").core.session_import;
 const host_injection_meter = @import("metacodes-coding").core.host_injection_meter;
 const message = @import("metacodes-kernel").message;
 const Conversation = @import("metacodes-kernel").conversation.Conversation;
@@ -32,6 +33,44 @@ const ReadRequest = struct {
     offset: usize = 0,
     limit: usize = DEFAULT_PAGE,
 };
+
+const ImportRequest = struct {
+    cwd: []const u8,
+    source: []const u8,
+    path: []const u8,
+};
+
+pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const request = try provider.parse(ImportRequest, arena, request_json, failure);
+    try requireCwd(request.cwd, failure);
+    const source = session_import.Source.fromName(request.source) orelse
+        return provider.invalid(failure, "invalid_source", &.{.{ .key = "source", .value = request.source }});
+    if (request.path.len == 0 or !std.fs.path.isAbsolute(request.path))
+        return provider.invalid(failure, "invalid_path", &.{.{ .key = "path", .value = request.path }});
+    const root = try stateRoot(failure);
+    const imported = session_import.importFile(allocator, root, request.cwd, source, request.path) catch |err| return switch (err) {
+        error.OutOfMemory => auth.outOfMemory(failure),
+        error.FileNotReadable => importRefused(failure, "the session file cannot be read", "file_not_readable", request),
+        error.SessionFileTooLarge => importRefused(failure, "the session file is larger than 256 MiB", "file_too_large", request),
+        error.InvalidSession => importRefused(failure, "the file is not a session this source writes", "not_a_session", request),
+        error.EmptySession => importRefused(failure, "the session holds no messages", "empty_session", request),
+        error.SessionTooLarge => importRefused(failure, "the session is larger than a saved session can be (16 MiB per message, 128 MiB in all)", "session_too_large", request),
+        else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the imported session cannot be saved", "transcript_unwritable", &.{.{ .key = "cause", .value = @errorName(err) }}),
+    };
+    const sessions = transcript.listSessions(request.cwd, root, arena) catch return unreadable(failure);
+    const entry = transcript.findSession(sessions, imported.id.bytes[0..]) orelse return unreadable(failure);
+    var out = Writer.init();
+    defer out.deinit();
+    writeEntry(&out, entry.*) catch return auth.outOfMemory(failure);
+    return out.finish() catch auth.outOfMemory(failure);
+}
+
+fn importRefused(failure: *Failure, text: []const u8, kind: []const u8, request: ImportRequest) Error {
+    return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, text, kind, &.{ .{ .key = "source", .value = request.source }, .{ .key = "path", .value = request.path } });
+}
 
 pub fn listSessions(request_json: []const u8, failure: *Failure) Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);

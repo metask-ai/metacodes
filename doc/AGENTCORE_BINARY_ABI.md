@@ -99,9 +99,9 @@ optional-capability negotiation, or compatibility shim:
 - `metask_agentcore_api_v1` is 136 bytes and requires `abi_revision == 30`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, and Kg tables are respectively 40, 56, 88,
-  40, 104, 40, 40, 80, 56, 40, 16, 32, 32, and 32 bytes;
-- the root plus child tables expose 74 functions: root `buffer_release` and
-  73 domain slots;
+  40, 104, 40, 40, 80, 56, 40, 16, 40, 32, and 32 bytes;
+- the root plus child tables expose 75 functions: root `buffer_release` and
+  74 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
@@ -144,7 +144,10 @@ optional-capability negotiation, or compatibility shim:
 - `SubmittedInputV1` and `InputReceiptV1` are respectively 48 and 24 bytes;
 - `PromptSectionV1`, `PromptProfileV1`, and `ContextBlockV1` are respectively
   72, 56, and 56 bytes; `SessionCreateConfigV1` replaces one reserved word with
-  the nullable `prompt_profile` pointer (offset 32), and the 40-byte
+  the nullable `prompt_profile` pointer (offset 32) and, in Revision 30, its
+  last three with `persist_transcript` (offset 40), `reserved1` (offset 44,
+  zero) and the `saved_session_id` view (offset 48) described in "Saved
+  sessions", and the 40-byte
   `RunOptionsV1` replaces two with the `context_blocks` pointer (offset 8) and
   `context_block_count` (offset 16), its next with `time_context_code`
   (offset 24) and `utc_offset_minutes` (offset 28), and its last with the
@@ -223,7 +226,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 88 | `provider` | non-null 56-byte table |
 | 96 | `models` | non-null 40-byte table |
 | 104 | `agents` | non-null 16-byte table |
-| 112 | `transcript` | non-null 32-byte table |
+| 112 | `transcript` | non-null 40-byte table |
 | 120 | `jobs` | non-null 32-byte table |
 | 128 | `kg` | non-null 32-byte table |
 
@@ -243,7 +246,7 @@ these mandatory slots in this order:
 | Provider | `list`, `describe`, `add_custom`, `remove_custom`, `set_default`, `probe` |
 | Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota` |
 | Agents | `list` |
-| Transcript | `list_sessions`, `read_messages`, `resolve_session_id` |
+| Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session` |
 | Jobs | `list`, `describe`, `cancel` |
 | Kg | `status`, `plan_view`, `sync` |
 
@@ -3011,14 +3014,42 @@ under `<state root>/projects/<cwd hash>/<session id>/` (`transcript.jsonl` and
 `meta.json`). A Session is named by its 24-hex logical id, a byte string on
 the ABI; anything else is `session_not_found`, so an id never becomes a path.
 Every request names the working directory `cwd` (absolute) the sessions were
-saved for. Restoring a Session still goes through `session_control->restore`
-and its own checkpoint bytes.
+saved for.
+
+A Session created through the ABI saves itself there when
+`SessionCreateConfigV1.persist_transcript` is 1: under its logical id and its
+canonical `workspace_root` as `cwd`, in the state root the Runtime resolved
+(`RuntimeSettingsV1.state_dir`, else `METACODES_HOME`; neither is
+`INVALID_STATE`). It writes the committed Conversation after every Run,
+compact and `rewind_to_user_message`, and a `set_model` changes the model the
+listing shows; a Session the CLI saved and one a Host saved are the same kind
+of record, and each side lists, reads and continues the other's. A
+non-empty `saved_session_id` (which needs `persist_transcript = 1`) makes
+`session->create` open that saved Session instead of a fresh one: the
+Session takes the saved id, its Conversation and compact state are read from
+the transcript, and later Runs append to it. An id that is not a session id,
+or names no saved session for that `workspace_root`, is `INVALID_ARGUMENT`;
+one a live Session already holds is `LOGICAL_SESSION_CONFLICT`. Other values
+of `persist_transcript` are `INVALID_ARGUMENT`. `persist_transcript = 0`
+(the default) saves nothing, as before. A checkpoint `session_control->restore`
+does not save a transcript; it restores the checkpoint's own state.
 
 | Slot | Request | Result |
 |---|---|---|
 | `transcript->list_sessions(runtime, request_json, out_result_json, out_error)` | `{"cwd"}` | `{"project_dir","sessions":[{"session_id","title","model","last_modified_ns","message_count"}]}`, newest first |
 | `transcript->resolve_session_id(runtime, request_json, out_result_json, out_error)` | `{"cwd","query"}` | the newest session whose id starts with `query`, as one `sessions` entry; none is `no_matching_session` |
 | `transcript->read_messages(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","offset":0,"limit":100}` | `{"session_id","total","offset","next_offset","compact_boundary","compact_summary","messages":[{"index","role","origin","blocks":[…]}]}` |
+| `transcript->import_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","source","path"}` | the new saved session, as one `sessions` entry |
+
+`import_session` reads another agent's saved session file at the absolute
+`path` and saves it as a new session of `cwd`, the same conversion
+`metacodes import` does (doc/API.md): `source` is `claude-code`, `codex`,
+`workbuddy` or `dsh`. The entry's `model` is `imported:<source>`; open it with
+`saved_session_id`. It is refused, storing nothing, as `invalid_source`,
+`invalid_path` (not absolute), `file_not_readable`, `file_too_large` (over
+256 MiB), `not_a_session`, `empty_session` or `session_too_large` (more than a
+saved session can hold, 16 MiB per message and 128 MiB in all), each with
+`source` and `path`.
 
 `limit` is 1 to 1000. `next_offset` is null on the last page. `origin` is
 `participant` or `host`; a `text` block's `host_injected` is true for text the

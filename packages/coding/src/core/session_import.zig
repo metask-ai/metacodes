@@ -3,6 +3,7 @@ const msg_mod = @import("metacodes-kernel").message;
 const Conversation = @import("metacodes-kernel").conversation.Conversation;
 const session_id = @import("metacodes-kernel").session_id;
 const transcript = @import("transcript.zig");
+const pfs = @import("platform").fs;
 
 const Value = std.json.Value;
 const Block = msg_mod.Block;
@@ -562,6 +563,38 @@ pub fn importSession(
     writer.flush(&conversation);
     if (writer.needs_repair) return error.WriteFailed;
     return .{ .id = sid, .message_count = messages.len };
+}
+
+pub fn readSessionFile(gpa: std.mem.Allocator, path: []const u8) error{ FileNotReadable, SessionFileTooLarge, OutOfMemory }![]u8 {
+    const path_z = try gpa.dupeZ(u8, path);
+    defer gpa.free(path_z);
+    const fd = pfs.openReadShared(path_z.ptr);
+    if (fd < 0) return error.FileNotReadable;
+    defer pfs.close(fd);
+    var bytes: std.ArrayList(u8) = .empty;
+    errdefer bytes.deinit(gpa);
+    var chunk: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = pfs.read(fd, &chunk);
+        if (n < 0) return error.FileNotReadable;
+        if (n == 0) break;
+        const count: usize = @intCast(n);
+        if (bytes.items.len + count > MAX_SESSION_BYTES) return error.SessionFileTooLarge;
+        try bytes.appendSlice(gpa, chunk[0..count]);
+    }
+    return bytes.toOwnedSlice(gpa);
+}
+
+pub fn importFile(
+    gpa: std.mem.Allocator,
+    state_root: transcript.StateRoot,
+    cwd: []const u8,
+    source: Source,
+    path: []const u8,
+) !Imported {
+    const bytes = try readSessionFile(gpa, path);
+    defer gpa.free(bytes);
+    return importSession(gpa, state_root, cwd, source, bytes);
 }
 
 const testing = std.testing;

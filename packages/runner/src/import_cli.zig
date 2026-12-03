@@ -23,7 +23,7 @@ fn stdoutPrint(comptime fmt: []const u8, args: anytype) void {
     _ = pfs.writeAll(1, line);
 }
 
-pub fn run(args: anytype, allocator: std.mem.Allocator, io: std.Io, state_dir: []const u8, command_name: []const u8) u8 {
+pub fn run(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, state_dir: []const u8, command_name: []const u8) u8 {
     const source_name = args.next() orelse {
         std.debug.print("{s}", .{usage});
         return 2;
@@ -45,19 +45,16 @@ pub fn run(args: anytype, allocator: std.mem.Allocator, io: std.Io, state_dir: [
         return 2;
     }
 
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(session_import.MAX_SESSION_BYTES)) catch |err| {
-        std.debug.print("error: cannot read {s}: {s}\n", .{ path, @errorName(err) });
-        return 1;
-    };
-    defer allocator.free(bytes);
     const cwd = util_fs.getCwd(allocator) catch {
         std.debug.print("error: cannot read the current directory\n", .{});
         return 1;
     };
     defer allocator.free(cwd);
 
-    const imported = session_import.importSession(allocator, .{ .path = state_dir }, cwd, source, bytes) catch |err| {
+    const imported = session_import.importFile(allocator, .{ .path = state_dir }, cwd, source, path) catch |err| {
         const why = switch (err) {
+            error.FileNotReadable => "the file cannot be read",
+            error.SessionFileTooLarge => "the file is larger than 256 MiB",
             error.InvalidSession => "it is not a session file this source writes",
             error.EmptySession => "it holds no messages",
             error.SessionTooLarge => "it is larger than a session metacodes can load (16 MiB per message, 128 MiB in all)",
