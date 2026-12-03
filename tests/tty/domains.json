@@ -35,6 +35,7 @@
       "test_line_mode_login",
       "test_login",
       "test_login_logout",
+      "test_model_family_fixes",
       "test_model_menu",
       "test_model_paging",
       "test_model_picker",

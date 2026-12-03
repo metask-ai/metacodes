@@ -1,0 +1,100 @@
+import http.server
+import json
+import threading
+
+from tty_driver import READY, run, wait_for
+from asserts import TTYAssert
+
+
+ROWS, COLS = 30, 110
+
+
+def _serve_gateway(keys_listed):
+    class Gateway(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _send_json(self, payload):
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.send_header("connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path.startswith("/api/v1/keys"):
+                keys_listed.append(self.path)
+                self._send_json({"code": 0, "message": "success", "data": {"items": [
+                    {"id": 1, "name": "Alpha key", "key": "KEY_ALPHA_1111", "status": "active",
+                     "group": {"name": "Alpha"}},
+                ]}})
+                return
+            if self.path == "/v1/models":
+                self._send_json({"data": [
+                    {"id": "claude-gateway-sonnet-20260702", "max_tokens": 8192, "max_input_tokens": 200000},
+                ]})
+                return
+            self.send_error(404)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def _on_key_route(bin_path, events):
+    keys_listed = []
+    server = _serve_gateway(keys_listed)
+    base_url = f"http://127.0.0.1:{server.server_port}/v1/messages"
+    keys_url = base_url.replace("/v1/messages", "/api/v1/keys?page=1&page_size=100")
+    try:
+        raw = run(
+            bin_path,
+            events,
+            term_size=(ROWS, COLS),
+            base_url=base_url,
+            env={"METACODES_NO_PROBE": None, "METACODE_API_KEYS_URL": keys_url},
+            startup_drain=1.2,
+            per_key_drain=0.08,
+        )
+    finally:
+        server.shutdown()
+    return TTYAssert(raw, rows=ROWS, cols=COLS), keys_listed
+
+
+def _screen_text(screen):
+    return "\n".join(screen.line_text(r) for r in range(screen.rows))
+
+
+def _command_rows(screen):
+    rows = []
+    for r in range(screen.rows):
+        text = screen.line_text(r)
+        if text.strip().startswith("/"):
+            col = text.index("/")
+            rows.append((text.strip().split()[0], screen.grid[r][col].border_class))
+    return rows
+
+
+TYPED_MODEL_THEN_DOWN = [READY, "type:/model", wait_for("/models"), "sleep:0.3", "key:down", "sleep:0.6"]
+
+
+def test_typed_model_draws_the_command_menu_not_the_key_menu(bin_path):
+    a, keys_listed = _on_key_route(bin_path, TYPED_MODEL_THEN_DOWN)
+    if "API keys for this account" in _screen_text(a.final):
+        a._fail("a typed /model drew the /models key menu")
+    rows = _command_rows(a.final)
+    if [name for name, _ in rows][:2] != ["/model", "/models"]:
+        a._fail(f"a typed /model should list /model and /models as commands: {rows}")
+    highlighted = [name for name, cls in rows if cls == "accent"]
+    if highlighted != ["/models"]:
+        a._fail(f"after Down only /models should be highlighted: {highlighted}, {rows}")
+    if keys_listed:
+        raise AssertionError(f"a typed /model asked for the account key list: {keys_listed!r}")
+
+
+def test_typed_model_down_enter_submits_the_highlighted_row(bin_path):
+    a, _ = _on_key_route(bin_path, TYPED_MODEL_THEN_DOWN + ["key:enter", wait_for("❯ /models")])
+    if a.final.find_row("❯ /models") is None:
+        a._fail("Enter did not submit the highlighted /models row")

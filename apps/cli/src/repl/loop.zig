@@ -2022,7 +2022,7 @@ fn readLineRaw(
         fn call(r: *render_region_mod.RenderRegion, ed: *input.LineEditor, a: *app_mod.App) void {
             if (!complete.modelsMenuOpen(ed.view())) a.models_picker_key_index = null;
             // The key menu draws the account's key list, loaded on first sight.
-            if (complete.modelsPickerLine(ed.view())) a.ensureApiKeyCatalog();
+            if (complete.modelsMenuOpen(ed.view())) a.ensureApiKeyCatalog();
             r.setInput(ed.view(), ed.cursor);
             r.render(a);
         }
