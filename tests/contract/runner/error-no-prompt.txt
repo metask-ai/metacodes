@@ -1,0 +1,5 @@
+$ metacodes-runner --state-dir <ROOT>/state
+exit: 2
+--- stdout
+--- stderr
+error: no prompt: pass -p <prompt>, `-` to read it from stdin, or --resume-response <json> (an interactive session belongs to `metacodes`)

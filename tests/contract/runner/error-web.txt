@@ -1,0 +1,5 @@
+$ metacodes-runner --state-dir <ROOT>/state --web 0 -p x
+exit: 2
+--- stdout
+--- stderr
+error: --web belongs to `metacodes`; metacodes-runner runs one prompt

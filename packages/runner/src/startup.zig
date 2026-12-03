@@ -83,6 +83,43 @@ const teammate_route_mod = @import("app/teammate_route.zig");
 /// such a server ignores the `Authorization` header this is sent in.
 pub const no_key_placeholder = "none";
 
+/// `unexpected_error_tracing`: Debug builds of Zig 0.16.0 print
+/// `error.Unexpected NTSTATUS=…` and a stack trace to stderr for every status
+/// the Windows network layer does not map. Esc aborts the reply's socket
+/// (CONNECTION_ABORTED on the next read) and the trace landed on top of the
+/// TUI (#221). The error itself still propagates and is logged where it is
+/// handled; only the unconditional print goes. A test binary's root is the
+/// test runner, so the evidence is the TTY case
+/// `test_refused_endpoint_retries_without_system_error_noise`.
+///
+/// `signal_stack_size`: std gives every thread a 256 KiB alternate signal
+/// stack, a `threadlocal` array that only std's segfault handler runs on, and
+/// std installs that handler only in builds with runtime safety. glibc zeroes
+/// a thread's whole static TLS block when it sets the thread up, so in the
+/// ReleaseSmall binary the unused stack was 256 KiB of RSS in every thread,
+/// the main one included (the idle red line of
+/// doc/PERF_MEMORY_PRINCIPLES.md §2). Builds that install the handler keep it.
+///
+/// `allow_stack_tracing`: std defaults it to "built with debug info", and on it
+/// links in about 100 KB of std.debug unwinding code. The ReleaseSmall executable never
+/// traces. A stripped build already has it off, and is byte-identical with or
+/// without this line. With `-Drelease-symbols` the executable links with DWARF
+/// for the split symbol file, and this keeps its code within a few bytes of
+/// the stripped build's (doc/RELEASE_RUNNER.md, "Debug symbols").
+pub const std_options: std.Options = .{
+    .unexpected_error_tracing = false,
+    .signal_stack_size = if (std.debug.default_enable_segfault_handler) (std.Options{}).signal_stack_size else null,
+    .allow_stack_tracing = !builtin.strip_debug_info and builtin.mode != .ReleaseSmall,
+};
+
+pub fn helpRequestedFirst(init: std.process.Init) bool {
+    var args = argsIter(init);
+    defer args.deinit();
+    _ = args.next();
+    const first = args.next() orelse return false;
+    return std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "-h");
+}
+
 pub const Frontend = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
@@ -100,9 +137,12 @@ pub const Frontend = struct {
     };
 };
 
+pub fn recordInvocation(init: std.process.Init, allocator: std.mem.Allocator) void {
+    started_as = firstArgument(init, allocator);
+}
+
 pub fn begin(init: std.process.Init, allocator: std.mem.Allocator) LeadingStateDir {
     keepRuntimeKeyFdFromChildren();
-    started_as = firstArgument(init, allocator);
 
     // `--state-dir` as argv[1] is a global option: it precedes, and applies
     // to, every subcommand below (login, doctor, kg, ...).
@@ -120,10 +160,6 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
 
     if (config.parse_error) |parse_err| {
         std.debug.print("error: {s} (use --help to list supported flags)\n", .{parse_err});
-        std.process.exit(2);
-    }
-    if (frontend.vtable.refuse(&config)) |refusal| {
-        std.debug.print("error: {s}\n", .{refusal});
         std.process.exit(2);
     }
     // The web surface's bind address and token (#252/#253): environment
@@ -279,6 +315,12 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
         std.process.exit(checkProviders(allocator));
     }
 
+    if (teamwork_request == null) {
+        if (frontend.vtable.refuse(&config)) |refusal| {
+            std.debug.print("error: {s}\n", .{refusal});
+            std.process.exit(2);
+        }
+    }
     if (interactiveRepl(config)) frontend.vtable.offerUpdate(init, allocator, config.state_root);
 
     // --- <state root>/.env (#486) ---

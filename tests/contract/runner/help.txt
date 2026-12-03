@@ -1,0 +1,20 @@
+$ metacodes-runner --state-dir <ROOT>/state --help
+exit: 0
+--- stdout
+metacodes-runner: run one prompt without a terminal UI, then exit.
+
+Usage:
+  metacodes-runner [--state-dir <dir>] [options] -p <prompt>
+  metacodes-runner [--state-dir <dir>] [options] - < <prompt-file>
+  metacodes-runner [--state-dir <dir>] [options] --resume-response <json>
+  metacodes-runner [--state-dir <dir>] --preview=teamwork teamwork run --request-file <file> --approve [...]
+  metacodes-runner --version [--json]
+
+It takes the print-mode options of `metacodes`, among them --provider,
+--model, --permission, --preview, --no-theme, --json and --stream-json
+(`metacodes --help` lists them all), and prints the same output: with
+--json --stream-json, one NDJSON event per line on stdout.
+
+An interactive session, --web and serve belong to `metacodes`; so do
+login, install and the other subcommands.
+--- stderr

@@ -1296,6 +1296,23 @@ pub fn build(b: *std.Build) void {
     const install_cli = cli_install.step;
     b.getInstallStep().dependOn(install_cli);
 
+    const runner_mod = b.createModule(.{
+        .root_source_file = b.path("packages/runner/src/runner_main.zig"),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .link_libc = true,
+        .unwind_tables = if (target.result.os.tag == .linux) std.builtin.UnwindTables.none else null,
+    });
+    runner_mod.addOptions("build_info", build_info);
+    addHlWithProjectHarnessActuation(b, addInternal(b, runner_mod, false), false);
+    const runner_exe = b.addExecutable(.{
+        .name = "metacodes-runner",
+        .root_module = runner_mod,
+    });
+    const install_runner = b.addInstallArtifact(runner_exe, .{});
+    const runner_step = b.step("runner", "Build and install the headless runner, bin/metacodes-runner");
+    runner_step.dependOn(&install_runner.step);
+
     // A small trusted executor opens native tool files inside the platform
     // sandbox and passes the resulting fd back. Library hosts receive the
     // same helper in their bundle; neither path depends on Python or PATH.
@@ -2511,6 +2528,7 @@ pub fn build(b: *std.Build) void {
     contract_run.setEnvironmentVariable("METACODES_CONTRACT_VERSION", manifest.version);
     contract_run.setEnvironmentVariable("METACODES_CONTRACT_AGENTCORE_HEADER", b.pathFromRoot("sdk/metask/agentcore.h"));
     contract_run.setEnvironmentVariable("METACODES_TEST_CLI_BIN", b.getInstallPath(.bin, exe.out_filename));
+    contract_run.setEnvironmentVariable("METACODES_TEST_RUNNER_BIN", b.getInstallPath(.bin, runner_exe.out_filename));
     contract_run.setEnvironmentVariable("METACODES_CONTRACT_MOCK_MCP", b.getInstallPath(.bin, mock_mcp_exe.out_filename));
     const contract_agentcore_shared = b.addInstallArtifact(agentcore_shared_lib, .{
         .dest_dir = .{ .override = .{ .custom = "contract" } },
@@ -2542,6 +2560,7 @@ pub fn build(b: *std.Build) void {
     wireTinyKgTestInput(contract_run, staged_tinykg);
     wireTinyKgdTestInput(contract_run, staged_tinykgd);
     contract_run.step.dependOn(install_cli);
+    contract_run.step.dependOn(&install_runner.step);
     contract_run.step.dependOn(&install_mock_mcp.step);
     contract_step.dependOn(&contract_run.step);
 
