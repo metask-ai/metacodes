@@ -962,9 +962,8 @@ class Workbench:
         def add_job_items(job_name: str, header: Dict[str, Any], items, run: Optional[Dict[str, Any]]) -> None:
             nonlocal seen_visible
             seen_visible = True
-            suite_info = suites.label((run or {}).get("suite")) or suites.label(suites.infer(header.get("dataset")))
-            job_suite = suite_info.get("suite")
-            job_suite_name = suite_info.get("suite_name") or header.get("dataset")
+            job_suite = header.get("suite")
+            job_suite_name = header.get("suite_name") or header.get("dataset")
             job_model = (run or {}).get("model") or header.get("model")
             if job_suite:
                 suites_seen[job_suite] = job_suite_name or job_suite

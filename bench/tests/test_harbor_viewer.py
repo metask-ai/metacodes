@@ -525,6 +525,17 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("attachment", headers["Content-Disposition"])
 
+    def test_task_traces_picks_are_resolved_by_server(self):
+        picks = urllib.parse.quote(json.dumps([{"job": "pilot", "trial": "task__aaa"}]))
+        with patch.object(self.server.workbench.library, "task_jobs", return_value=[]):
+            status, _, body = self.get("/api/task-traces?task=task&picks=" + picks)
+        self.assertEqual(status, 200)
+        trial = json.loads(body)["groups"][0]["trials"][0]
+        self.assertEqual(trial["trial"], "task__aaa")
+        self.assertEqual(trial["spans"][0]["label"], "回复")
+        for picks in ("null", "%7B%7D", "invalid"):
+            self.assertEqual(self.get("/api/task-traces?task=task&picks=" + picks)[0], 404)
+
     def test_task_traces_groups_cross_harness_and_multi_attempt(self):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root, True)
@@ -631,7 +642,7 @@ class ServerTest(unittest.TestCase):
                             "observations": [{"call": "c2", "content": "err", "is_error": True}]}]},
         }
 
-        def fake_worker_read(run, op, trial=None):
+        def fake_worker_read(run, op, trial=None, *, stored=None):
             if op == "job":
                 return {**remote_run["worker_summary"]["view"], "rows": remote_rows}
             return remote_details.get(trial)
