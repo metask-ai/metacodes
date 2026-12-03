@@ -4147,16 +4147,8 @@ fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
     const th = session_theme.theme;
     var problems_buf: [160]u8 = undefined;
     const problems = formatConfigProblems(&problems_buf, app.configProblems());
-    cmd_output.print("Model:            {s}\n", .{app.displayModel()});
-    cmd_output.print("Permission mode:  {s}\n", .{modeName(app.permission_ctx.modeValue())});
-    if (app.api_key.len > 0) {
-        cmd_output.print("Credential:       set\n", .{});
-    } else {
-        cmd_output.print("Credential:       {s}missing · /login or set an API key{s}\n", .{ th.danger, th.reset });
-    }
     cmd_output.print("Transcript:       {s}\n", .{if (app.transcript_writer != null) "on" else "off"});
     cmd_output.print("Background jobs:  {s}\n", .{if (app.jobs != null) "on" else "off"});
-    cmd_output.print("Skills:           {d}\n", .{app.currentSkills().len()});
     cmd_output.print("Permission rules: {d}\n", .{if (app.rule_set) |r| r.rules.items.len else 0});
     if (problems.len != 0) {
         cmd_output.print("Config problems:  {s}{s}{s}\n", .{ th.warn, problems[CONFIG_PROBLEMS_PREFIX.len..], th.reset });

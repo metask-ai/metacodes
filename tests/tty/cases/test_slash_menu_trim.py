@@ -68,3 +68,13 @@ def test_config_prints_the_status_and_config_path_still_works(bin_path):
         a._fail(f"/config path does not print the path alone:\n{screen}")
     if "Permissions:" in screen:
         a._fail(f"/config path printed the status:\n{screen}")
+
+
+def test_doctor_no_longer_repeats_the_status(bin_path):
+    a, screen = _screen(run(bin_path, submit("/doctor", "metacodes doctor"), term_size=(40, 180)))
+    for line in ("Transcript:", "Background jobs:", "Permission rules:", "Config problems:", "Keyboard:", "Working dir:"):
+        if line not in screen:
+            a._fail(f"/doctor has no {line!r}:\n{screen}")
+    for line in ("Permission mode:", "Credential:", "Skills:"):
+        if line in screen:
+            a._fail(f"/doctor still repeats /status ({line!r}):\n{screen}")

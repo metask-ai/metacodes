@@ -53,6 +53,9 @@ status, compatibility boundaries, and entry points are defined by
   `/` menu and no longer prints its own summary (theme, verbose output and
   subagent count included); `/config path` still prints where `config.json`
   is.
+- **`/doctor` no longer repeats `/status` (#1075).** Its model, permission
+  mode, credential and Skill lines are gone; `/status` shows them. It still
+  ends by pointing to `metacodes doctor` for the full installation check.
 
 ### Added
 
