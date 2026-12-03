@@ -75,3 +75,13 @@ pub fn logout(gpa: std.mem.Allocator, provider: []const u8) Error!Answer {
     const code = kernel.api.auth().logout()(kernel.runtime, sdk.bytesView(body), &out, &diagnostic);
     return finish(gpa, kernel.api, code, &out, &diagnostic);
 }
+
+pub fn importTokenResponse(gpa: std.mem.Allocator, provider: []const u8, client_id: ?[]const u8, token_response: []const u8) Error!Answer {
+    const kernel = try started();
+    const body = try request(gpa, .{ .provider = provider, .client_id = client_id });
+    defer gpa.free(body);
+    var out: sdk.types.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
+    var diagnostic: sdk.types.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
+    const code = kernel.api.auth().importTokenResponse()(kernel.runtime, sdk.bytesView(body), sdk.bytesView(token_response), &out, &diagnostic);
+    return finish(gpa, kernel.api, code, &out, &diagnostic);
+}

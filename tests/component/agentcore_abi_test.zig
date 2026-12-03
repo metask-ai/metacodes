@@ -17688,6 +17688,11 @@ fn expectNoSecret(text: []const u8, secrets: []const []const u8) !void {
     }
 }
 
+fn storedClientId(fixture: *AuthFixture, path: []const u8) ![]const u8 {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, fixture.arena(), .limited(64 * 1024));
+    return (try fixture.object(bytes)).get("client_id").?.string;
+}
+
 fn metaskStatus(fixture: *AuthFixture) !std.json.ObjectMap {
     const all = try fixture.object(try fixture.status());
     return all.get("metask").?.object;
@@ -17902,6 +17907,20 @@ test "L2 auth: a refused device code fails the sign-in, a token response without
     const imported = try fixture.importToken("{\"provider\":\"metask\"}", no_refresh);
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, imported.code);
     try expectNoSecret(imported.diagnostic, &.{AUTH_ACCESS});
+    try expectNoSecret(imported.json, &.{AUTH_ACCESS});
+    try std.testing.expectEqualStrings("MissingRefreshToken", (try fixture.object(imported.json)).get("error").?.string);
+    const unknown = try fixture.importToken("{\"provider\":\"nobody\"}", no_refresh);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, unknown.code);
+    try std.testing.expectEqualStrings("UnknownProvider", (try fixture.object(unknown.json)).get("error").?.string);
+    const codex_token = "{\"access_token\":\"" ++ AUTH_ACCESS ++ "\",\"refresh_token\":\"mrt-codex\",\"token_type\":\"bearer\",\"expires_in\":3600}";
+    const codex_path = try std.fs.path.join(a, &.{ fixture.settings.root, "oauth", "chatgpt-codex.json" });
+    try std.testing.expectEqual(wire.STATUS_OK, (try fixture.importToken("{\"provider\":\"chatgpt-codex\",\"client_id\":\"explicit-client\"}", codex_token)).code);
+    try std.testing.expectEqualStrings("explicit-client", try storedClientId(&fixture, codex_path));
+    try std.testing.expectEqual(wire.STATUS_OK, (try fixture.importToken("{\"provider\":\"chatgpt-codex\"}", codex_token)).code);
+    try std.testing.expect(std.mem.startsWith(u8, try storedClientId(&fixture, codex_path), "app_"));
+    const unusable = try fixture.importToken("{\"provider\":\"metask\"}", "not json");
+    try std.testing.expectEqualStrings("InvalidTokenResponse", (try fixture.object(unusable.json)).get("error").?.string);
+    try std.testing.expect((try fixture.object(unusable.json)).get("cause").? == .string);
     try std.testing.expect((try metaskStatus(&fixture)).get("session").? == .null);
 
     var out = std.mem.zeroes(wire.OwnedBytesV1);

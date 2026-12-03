@@ -8989,8 +8989,11 @@ fn authImportTokenResponse(
     const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
     const request = authBytes(request_json, wire.MAX_AUTH_REQUEST_BYTES_V1, "request_json must be UTF-8 JSON within MAX_AUTH_REQUEST_BYTES_V1", out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
     const body = authBytes(token_response, wire.MAX_CREDENTIAL_BYTES_V1, "token_response must be UTF-8 within MAX_CREDENTIAL_BYTES_V1", out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
-    var failure: auth_login.Failure = undefined;
-    const encoded = auth_login.importTokenResponse(request, body, &failure) catch return authFailed(failure, out_error);
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const encoded = auth_login.importTokenResponse(request, body, &failure) catch {
+        if (failure.result) |result| out.* = .{ .ptr = result.ptr, .len = result.len };
+        return authFailed(failure, out_error);
+    };
     return ownedJson(out, encoded);
 }
 

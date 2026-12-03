@@ -27,6 +27,7 @@ const REVOKE_WAIT_MS: u64 = 5_000;
 pub const Failure = struct {
     status: u32,
     message: []const u8,
+    result: ?[]u8 = null,
 };
 
 pub const Error = error{Refused};
@@ -69,6 +70,26 @@ fn processIo() std.Io {
 fn refuse(failure: *Failure, code: u32, message: []const u8) Error {
     failure.* = .{ .status = code, .message = message };
     return error.Refused;
+}
+
+fn refuseWith(failure: *Failure, code: u32, message: []const u8, host: *provider_host.Host, provider: []const u8, kind: []const u8, cause: ?anyerror) Error {
+    failure.* = .{ .status = code, .message = message };
+    var out = Writer.init();
+    defer out.deinit();
+    writeRefusal(&out, host, provider, kind, cause) catch return error.Refused;
+    failure.result = out.finish() catch null;
+    return error.Refused;
+}
+
+fn writeRefusal(out: *Writer, host: *provider_host.Host, provider: []const u8, kind: []const u8, cause: ?anyerror) !void {
+    try writeHostNotices(out, host);
+    try out.raw("\"provider\":");
+    try out.string(provider);
+    try out.raw(",\"error\":");
+    try out.string(kind);
+    try out.raw(",\"cause\":");
+    try out.optionalString(if (cause) |err| @errorName(err) else null);
+    try out.raw("}");
 }
 
 fn outOfMemory(failure: *Failure) Error {
@@ -770,32 +791,32 @@ pub fn importTokenResponse(request_json: []const u8, token_response: []const u8,
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const request = try parseRequest(ImportRequest, arena_state.allocator(), request_json, failure);
-    if (token_response.len == 0) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "token_response is required");
     const host = try createHost(failure, root);
     defer host.destroy();
-    const profile = try findProfile(host, request.provider, failure);
+    const profile = host.registry.find(request.provider) orelse
+        return refuseWith(failure, wire.STATUS_INVALID_ARGUMENT, "unknown provider", host, request.provider, "UnknownProvider", null);
     const metask = profile.id.eqlText("metask");
-    if (metask and request.client_id != null) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "Metask signs in with its own client; drop client_id");
-    provider_login.requireOAuthCapable(profile) catch
-        return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "this provider takes no OAuth login");
+    provider_login.requireOAuthCapable(profile) catch |err|
+        return refuseWith(failure, wire.STATUS_INVALID_ARGUMENT, "this provider takes no OAuth login", host, profile.id.slice(), @errorName(err), null);
     const client_id = request.client_id orelse host.oauthClientIdFor(profile.id) orelse profile.oauth_client_id;
     var replaced = if (metask) metask_oauth.Replaced.capture(allocator, root) else metask_oauth.Replaced.none;
     defer replaced.deinit();
     var diagnostic: provider_login.ImportDiagnostic = .{};
     provider_login.importTokenResponse(allocator, root, profile.id, token_response, client_id, &diagnostic) catch |err|
-        return refuse(failure, switch (err) {
+        return refuseWith(failure, switch (err) {
             error.InvalidTokenResponse, error.MissingRefreshToken, error.MetaskGatewayMissing, error.MetaskGatewayNotOrigin => wire.STATUS_INVALID_ARGUMENT,
             else => wire.STATUS_CORE_ERROR,
-        }, importMessage(err));
+        }, importMessage(err), host, profile.id.slice(), @errorName(err), diagnostic.cause);
     const outcome = replaced.revoke(token_response, metask_oauth.siteUrl(), REVOKE_WAIT_MS);
     var out = Writer.init();
     defer out.deinit();
-    writeImport(&out, profile.id.slice(), outcome) catch return outOfMemory(failure);
+    writeImport(&out, host, profile.id.slice(), outcome) catch return outOfMemory(failure);
     return out.finish() catch outOfMemory(failure);
 }
 
-fn writeImport(out: *Writer, provider: []const u8, outcome: metask_oauth.ReplacedOutcome) !void {
-    try out.raw("{\"provider\":");
+fn writeImport(out: *Writer, host: *provider_host.Host, provider: []const u8, outcome: metask_oauth.ReplacedOutcome) !void {
+    try writeHostNotices(out, host);
+    try out.raw("\"provider\":");
     try out.string(provider);
     try out.raw(",\"replaced\":");
     try out.string(@tagName(outcome));
