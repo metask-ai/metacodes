@@ -1754,6 +1754,7 @@ fn slashCatalog(arena: std.mem.Allocator, app: *const app_mod.App) complete.Slas
     var entries = std.ArrayList(complete.SlashCmd).initCapacity(arena, base.entries.len) catch return base;
     for (base.entries) |cmd| {
         var entry = cmd;
+        if (!app.config.preview.features().teamwork and std.mem.eql(u8, cmd.name, "/teamwork")) continue;
         if (entry.kind == .skill) {
             const name = entry.name[1..];
             // A Skill `skillOverrides` turns off leaves the menu (Claude Code).

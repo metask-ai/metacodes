@@ -44,6 +44,10 @@ status, compatibility boundaries, and entry points are defined by
   `/providers` and `/alias` are no longer listed in the menu, in `/help` or
   as a "Did you mean" suggestion. Typed in full, each is listed and runs as
   before.
+- **`/teamwork` is listed only when its preview is on (#1075).** With the
+  `teamwork` preview off, the `/` menu, `/help` and "Did you mean" no longer
+  offer a command whose only answer is that it is off. Typed in full it still
+  says how to turn the preview on, and `/teamwork status` works as before.
 
 ### Added
 

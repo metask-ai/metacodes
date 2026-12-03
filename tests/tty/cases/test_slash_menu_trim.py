@@ -30,3 +30,11 @@ def test_a_hidden_command_is_never_the_suggestion(bin_path):
         a._fail("the unknown-command report is missing")
     if "Did you mean" in a.final.line_text(row):
         a._fail(f"a hidden command was suggested: {a.final.line_text(row)!r}")
+
+
+def test_teamwork_is_listed_only_with_its_preview(bin_path):
+    for extra_args, listed in (([], False), (["--preview=teamwork"], True), (["--preview=execute_code"], False)):
+        raw = run(bin_path, ["sleep:0.8", "type:/team"], per_key_drain=0.05, extra_args=extra_args)
+        a, menu = _menu(raw)
+        if ("/teamwork" in menu) != listed:
+            a._fail(f"with {extra_args or 'no preview'} the menu should {'' if listed else 'not '}list /teamwork:\n{menu}")
