@@ -360,12 +360,34 @@ pub fn putCustomProvider(
     validate: ?Validator,
     operation_id: ?[]const u8,
 ) StoreError!CommitResult {
+    return putCustomProviderAt(store, id, entry_json, validate, null, operation_id);
+}
+
+pub fn putCustomProviderExpecting(
+    store: *const Store,
+    id: ids.Slug,
+    entry_json: []const u8,
+    validate: ?Validator,
+    expected: ?ConfigRevision,
+) StoreError!CommitResult {
+    return putCustomProviderAt(store, id, entry_json, validate, expected, null);
+}
+
+fn putCustomProviderAt(
+    store: *const Store,
+    id: ids.Slug,
+    entry_json: []const u8,
+    validate: ?Validator,
+    expected: ?ConfigRevision,
+    operation_id: ?[]const u8,
+) StoreError!CommitResult {
     const Noop = struct {
         fn run(_: *anyopaque, _: *Document) anyerror!void {}
     };
     var anchor: u8 = 0;
     const edits = [_]MemberField{.{ .object_key = CUSTOM_PROVIDERS_KEY, .member_key = id.slice(), .json = entry_json }};
     return store.commit(.{
+        .expected_config_revision = expected,
         .operation_id = operation_id,
         .mutation = .{ .ctx = @ptrCast(&anchor), .applyFn = Noop.run },
         .member_edits = &edits,
@@ -394,6 +416,27 @@ pub fn removeCustomProvider(
     validate: ?Validator,
     operation_id: ?[]const u8,
 ) StoreError!CustomRemoval {
+    return removeCustomProviderAt(store, id, forget_default, validate, null, operation_id);
+}
+
+pub fn removeCustomProviderExpecting(
+    store: *const Store,
+    id: ids.Slug,
+    forget_default: ?config_doc.RuntimeSelection,
+    validate: ?Validator,
+    expected: ?ConfigRevision,
+) StoreError!CustomRemoval {
+    return removeCustomProviderAt(store, id, forget_default, validate, expected, null);
+}
+
+fn removeCustomProviderAt(
+    store: *const Store,
+    id: ids.Slug,
+    forget_default: ?config_doc.RuntimeSelection,
+    validate: ?Validator,
+    expected: ?ConfigRevision,
+    operation_id: ?[]const u8,
+) StoreError!CustomRemoval {
     const Apply = struct {
         id: ids.Slug,
         forget_default: ?config_doc.RuntimeSelection,
@@ -414,6 +457,7 @@ pub fn removeCustomProvider(
     var apply = Apply{ .id = id, .forget_default = forget_default };
     const edits = [_]MemberField{.{ .object_key = CUSTOM_PROVIDERS_KEY, .member_key = id.slice(), .json = null }};
     const result = try store.commit(.{
+        .expected_config_revision = expected,
         .operation_id = operation_id,
         .mutation = .{ .ctx = @ptrCast(&apply), .applyFn = Apply.run },
         .member_edits = &edits,
@@ -488,10 +532,24 @@ pub fn setGlobalSelection(
 /// Forget the global selection (#485): the next plain start resolves its
 /// route from the sign-in or `.env` instead. No selection stored is not an
 /// error; the result says whether one was.
+pub const Clearing = struct { cleared: bool, result: CommitResult };
+
 pub fn clearGlobalSelection(
     store: *const Store,
     operation_id: ?[]const u8,
-) StoreError!struct { cleared: bool, result: CommitResult } {
+) StoreError!Clearing {
+    return clearGlobalSelectionAt(store, null, operation_id);
+}
+
+pub fn clearGlobalSelectionExpecting(store: *const Store, expected: ?ConfigRevision) StoreError!Clearing {
+    return clearGlobalSelectionAt(store, expected, null);
+}
+
+fn clearGlobalSelectionAt(
+    store: *const Store,
+    expected: ?ConfigRevision,
+    operation_id: ?[]const u8,
+) StoreError!Clearing {
     const Apply = struct {
         cleared: bool = false,
         fn run(ctx: *anyopaque, document: *Document) anyerror!void {
@@ -502,6 +560,7 @@ pub fn clearGlobalSelection(
     };
     var apply = Apply{};
     const result = try store.commit(.{
+        .expected_config_revision = expected,
         .operation_id = operation_id,
         .mutation = .{ .ctx = @ptrCast(&apply), .applyFn = Apply.run },
     });

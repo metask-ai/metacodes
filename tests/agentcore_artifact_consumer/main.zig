@@ -77,7 +77,8 @@ comptime {
         wire.MAX_TEAM_MEMBER_BYTES_V1 != 64 or
         @intFromEnum(wire.Status.message_position_out_of_range) != 31 or
         @intFromEnum(wire.Status.not_user_message) != 32 or
-        @intFromEnum(wire.Status.message_position_compacted) != 33)
+        @intFromEnum(wire.Status.message_position_compacted) != 33 or
+        @intFromEnum(wire.Status.config_conflict) != 34)
         @compileError("source-free Revision 23-27 codes must match the public contract");
     if (@hasDecl(wire, "SessionRefreshSkillCatalogFnV1") or
         @hasField(wire.ApiV1, "session_refresh_skill_catalog"))
@@ -766,6 +767,9 @@ pub fn main(init: std.process.Init) !void {
         _ = api.runtime().destroy()(handle, &diagnostic);
     };
     try exerciseAuth(a, api, runtime.?, state_dir);
+    try exerciseProvider(a, api, runtime.?, state_dir);
+    try exerciseManagement(a, api, runtime.?);
+    try exerciseHistory(a, api, runtime.?, workspace);
     var mcp_configuration = std.mem.zeroes(wire.McpConfigurationV1);
     mcp_configuration.struct_size = @sizeOf(wire.McpConfigurationV1);
     mcp_configuration.desired_revision = 1;
@@ -1338,7 +1342,7 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus(.ok, api.runtime().destroy()(runtime, &diagnostic), diagnostic);
     runtime = null;
 
-    std.debug.print("AgentCore source-free consumer: Revision 30 Agent Runtime, runtime settings, auth status, login and logout, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
+    std.debug.print("AgentCore source-free consumer: Revision 30 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions and knowledge graph status, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
 }
 
 /// Revision 25 (#336): one Session's provider credential, rotated twice
@@ -1569,6 +1573,79 @@ fn exerciseAuth(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle
     try expectStatus(.ok, auth.logout()(runtime, sdk.bytesView("{\"provider\":\"metask\"}"), &out, &diagnostic), diagnostic);
     const logout = try authJson(a, api, &out);
     if (!std.mem.eql(u8, logout.object.get("revocation").?.string, "nothing_stored")) return error.UnexpectedRevocation;
+}
+
+fn exerciseProvider(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, state_dir: []const u8) !void {
+    const provider = api.provider();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    try expectStatus(.ok, provider.addCustom()(runtime, sdk.bytesView(
+        \\{"id":"consumer-relay","channels":[{"protocol":"openai_chat","base_url":"http://127.0.0.1:9/v1"}],"models":[{"id":"relay-model"}]}
+    ), sdk.bytesView(""), &out, &diagnostic), diagnostic);
+    const added = try authJson(a, api, &out);
+    const revision = added.object.get("config_revision").?.integer;
+    try expectStatus(.ok, provider.list()(runtime, &out, &diagnostic), diagnostic);
+    const listed = try authJson(a, api, &out);
+    if (!std.mem.eql(u8, listed.object.get("state_root").?.string, state_dir)) return error.ProviderStateRootMismatch;
+    const found = for (listed.object.get("providers").?.array.items) |entry| {
+        if (std.mem.eql(u8, entry.object.get("id").?.string, "consumer-relay")) break entry;
+    } else return error.CustomProviderNotListed;
+    if (!found.object.get("custom").?.bool) return error.CustomProviderNotCustom;
+    try expectStatus(.config_conflict, provider.removeCustom()(runtime, sdk.bytesView(
+        try std.fmt.allocPrint(a, "{{\"provider\":\"consumer-relay\",\"expected_revision\":{d}}}", .{revision - 1}),
+    ), &out, &diagnostic), diagnostic);
+    api.bufferRelease()(&diagnostic);
+    api.bufferRelease()(&out);
+    try expectStatus(.ok, provider.removeCustom()(runtime, sdk.bytesView("{\"provider\":\"consumer-relay\"}"), &out, &diagnostic), diagnostic);
+    if (!(try authJson(a, api, &out)).object.get("definition").?.bool) return error.CustomProviderNotRemoved;
+}
+
+fn exerciseHistory(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, workspace: []const u8) !void {
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var request: std.Io.Writer.Allocating = .init(a);
+    try request.writer.writeAll("{\"cwd\":");
+    try std.json.Stringify.value(workspace, .{}, &request.writer);
+    try request.writer.writeAll("}");
+    try expectStatus(.ok, api.transcript().listSessions()(runtime, sdk.bytesView(request.written()), &out, &diagnostic), diagnostic);
+    const sessions = try authJson(a, api, &out);
+    if (sessions.object.get("sessions").? != .array) return error.SessionsNotListed;
+    try expectStatus(.ok, api.kg().status()(runtime, sdk.bytesView(request.written()), &out, &diagnostic), diagnostic);
+    const kg = try authJson(a, api, &out);
+    if (kg.object.get("ready").? != .bool) return error.KgStatusMissing;
+}
+
+fn exerciseManagement(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle) !void {
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    try expectStatus(.ok, api.models().listOffers()(runtime, sdk.bytesView("{\"provider\":\"deepseek\"}"), &out, &diagnostic), diagnostic);
+    const offers = try authJson(a, api, &out);
+    if (offers.object.get("total").?.integer == 0) return error.NoOffers;
+    const first = offers.object.get("offers").?.array.items[0].object;
+    if (!std.mem.eql(u8, first.get("provider").?.string, "deepseek")) return error.OfferProviderMismatch;
+
+    try expectStatus(.ok, api.agents().list()(runtime, sdk.bytesView("{}"), &out, &diagnostic), diagnostic);
+    const agents = try authJson(a, api, &out);
+    const builtin = for (agents.object.get("agents").?.array.items) |agent| {
+        if (std.mem.eql(u8, agent.object.get("origin").?.string, "builtin")) break true;
+    } else false;
+    if (!builtin) return error.NoBuiltinAgent;
+
+    try expectStatus(.ok, api.mcp().editConfiguration()(runtime, sdk.bytesView(
+        \\{"action":"add","name":"consumer-mcp","entry":{"type":"http","url":"https://mcp.example.com/mcp"}}
+    ), &out, &diagnostic), diagnostic);
+    api.bufferRelease()(&out);
+    try expectStatus(.ok, api.mcp().listConfiguration()(runtime, sdk.bytesView("{}"), &out, &diagnostic), diagnostic);
+    const servers = try authJson(a, api, &out);
+    const listed = for (servers.object.get("servers").?.array.items) |server| {
+        if (std.mem.eql(u8, server.object.get("name").?.string, "consumer-mcp")) break true;
+    } else false;
+    if (!listed) return error.McpServerNotListed;
+    try expectStatus(.ok, api.mcp().editConfiguration()(runtime, sdk.bytesView("{\"action\":\"remove\",\"name\":\"consumer-mcp\"}"), &out, &diagnostic), diagnostic);
+    api.bufferRelease()(&out);
 }
 
 fn expectStatus(expected: sdk.Status, actual_code: u32, diagnostic: wire.OwnedBytesV1) !void {

@@ -12,8 +12,27 @@ _Static_assert(sizeof(metask_agentcore_model_price_v1) == 72,
                "ModelPriceV1 layout changed");
 _Static_assert(METASK_AGENTCORE_PREVIEW_ALL == 0x1fULL,
                "preview bits changed");
-_Static_assert(sizeof(metask_agentcore_api_v1) == 88,
+_Static_assert(sizeof(metask_agentcore_api_v1) == 136,
                "AgentCore root layout changed");
+_Static_assert(offsetof(metask_agentcore_api_v1, provider) == 88,
+               "AgentCore root provider table moved");
+_Static_assert(sizeof(metask_agentcore_provider_api_v1) == 56,
+               "Provider table layout changed");
+_Static_assert(offsetof(metask_agentcore_provider_api_v1, probe) == 48,
+               "Provider table probe moved");
+_Static_assert(offsetof(metask_agentcore_api_v1, models) == 96 &&
+                   offsetof(metask_agentcore_api_v1, agents) == 104,
+               "AgentCore root models and agents tables moved");
+_Static_assert(sizeof(metask_agentcore_models_api_v1) == 40 &&
+                   sizeof(metask_agentcore_agents_api_v1) == 16,
+               "Models and Agents table layouts changed");
+_Static_assert(offsetof(metask_agentcore_mcp_api_v1, logout) == 96 &&
+                   offsetof(metask_agentcore_skill_api_v1, set_overrides) == 32,
+               "MCP and Skill management slots moved");
+_Static_assert(METASK_AGENTCORE_MAX_JSON_REQUEST_BYTES_V1 == 65536ULL,
+               "provider request byte limit changed");
+_Static_assert(METASK_AGENTCORE_STATUS_CONFIG_CONFLICT == 34u,
+               "config conflict status changed");
 _Static_assert(offsetof(metask_agentcore_api_v1, auth) == 80,
                "AgentCore root auth table moved");
 _Static_assert(sizeof(metask_agentcore_auth_api_v1) == 80,
@@ -40,13 +59,23 @@ _Static_assert(METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 == 16384ULL,
                "credential byte limit changed");
 _Static_assert(sizeof(metask_agentcore_session_control_api_v1) == 88,
                "Session Control table layout changed");
-_Static_assert(sizeof(metask_agentcore_skill_api_v1) == 32,
+_Static_assert(sizeof(metask_agentcore_skill_api_v1) == 40,
                "Skill table layout changed");
-_Static_assert(sizeof(metask_agentcore_mcp_api_v1) == 40,
+_Static_assert(sizeof(metask_agentcore_mcp_api_v1) == 104,
                "MCP table layout changed");
 _Static_assert(sizeof(metask_agentcore_goal_api_v1) == 40,
                "Goal table layout changed");
-_Static_assert(sizeof(metask_agentcore_team_api_v1) == 24,
+_Static_assert(offsetof(metask_agentcore_api_v1, transcript) == 112 &&
+                   offsetof(metask_agentcore_api_v1, jobs) == 120 &&
+                   offsetof(metask_agentcore_api_v1, kg) == 128,
+               "AgentCore root transcript, jobs and kg tables moved");
+_Static_assert(sizeof(metask_agentcore_transcript_api_v1) == 32 &&
+                   sizeof(metask_agentcore_jobs_api_v1) == 32 &&
+                   sizeof(metask_agentcore_kg_api_v1) == 32,
+               "Transcript, Jobs and Kg table layouts changed");
+_Static_assert(offsetof(metask_agentcore_team_api_v1, read_inbox) == 32,
+               "Team read_inbox moved");
+_Static_assert(sizeof(metask_agentcore_team_api_v1) == 40,
                "Team table layout changed");
 _Static_assert(sizeof(metask_agentcore_team_config_v1) == 88,
                "Team config layout changed");

@@ -43,6 +43,63 @@ empty `### Migration`.
   thread behind a `metask_agentcore_login` handle the Host polls.
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) bounds a request. The Zig SDK exposes it
   as `Api.auth()`, Rust as `Api::auth()`.
+- The Provider table (56 bytes, Revision 30), the root's ninth: `list`,
+  `describe`, `add_custom`, `remove_custom`, `set_default` and `probe` list the
+  providers the state root offers, add, change and remove the user's own
+  (`custom_providers` in `config.json`, with the key), store the `/model`
+  default and ask an endpoint which models it serves, with JSON requests and
+  results that never carry a key; `sdk/fixtures/agentcore-json-tables-v1.json` holds
+  their schema. A provider is named by its id. A write that passes
+  `expected_revision` returns the new status `CONFIG_CONFLICT` (34) when
+  `config.json` moved past it, and writes nothing.
+  `MAX_JSON_REQUEST_BYTES_V1` (64 KiB) bounds a request of this and the
+  tables below. The Zig SDK exposes it as `Api.provider()`, Rust as
+  `Api::provider()`.
+- The Models table (40 bytes, Revision 30), the root's tenth:
+  `list_offers` lists the model offers of the state root's catalog (filter by
+  provider, search, protocol or capability, paged; `refresh` asks Metask's
+  gateway first), `validate_selection` checks a model and reasoning effort as
+  a commit would, `resolve_selection` turns what a user typed (an offer id,
+  `provider/model`, a model id or a tier name) into offers, and `usage_quota`
+  reads a Codex usage refusal. The Zig SDK exposes it as `Api.models()`, Rust
+  as `Api::models()`.
+- The Agents table (16 bytes, Revision 30), the root's eleventh: `list`
+  names the built-in, user and project agents with their origin.
+- The MCP table (104 bytes, Revision 30) adds `list_configuration`,
+  `edit_configuration` (`metacodes mcp add`/`remove` on `config.json`),
+  `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`,
+  `release_login` (an MCP server's OAuth login behind a
+  `metask_agentcore_mcp_login` handle the Host polls) and `logout`; the
+  header names the tool-name prefix and separator
+  (`METASK_AGENTCORE_MCP_TOOL_PREFIX`, `METASK_AGENTCORE_MCP_TOOL_SEPARATOR`).
+- The Skill table (40 bytes, Revision 30) adds `set_overrides`, Claude Code's
+  per-Skill visibility in the project's local settings. Each Skill catalog
+  descriptor entry now carries `argument_hint` and `user_invocable`, which a
+  Host's `/` completion needs.
+- The Transcript table (32 bytes, Revision 30), the root's twelfth:
+  `list_sessions`, `resolve_session_id` and `read_messages` list the sessions
+  saved for a working directory, resolve an id prefix as `--resume` does and
+  read a session's messages a page at a time, each text block marked
+  `host_injected` when the Host or the harness added it. The Zig SDK exposes
+  it as `Api.transcript()`, Rust as `Api::transcript()`.
+- The Jobs table (32 bytes, Revision 30), the root's thirteenth: `list`,
+  `describe` and `cancel` take the Session handle and list, read the output
+  of and stop its background shell commands and cron jobs; `list` returns a
+  `revision` and, given the last one in `if_changed_from`, says whether
+  anything changed. The Zig SDK exposes it as `Api.jobs()`, Rust as
+  `Api::jobs()`.
+- The Kg table (32 bytes, Revision 30), the root's fourteenth: `status`,
+  `plan_view` and `sync` report the project's TinyKG with the reason and fix
+  when it cannot be reached, render its plan and re-import auto-memory, as
+  `/kg`, `/kg plan` and `/kg sync` do. The Zig SDK exposes it as `Api.kg()`,
+  Rust as `Api::kg()`.
+- The Team table (40 bytes, Revision 30) adds `deliver_message`, which sends a
+  teammate mail the way `SendMessage` does, and `read_inbox`, which reads a
+  Session's unread mail without taking it.
+- `metask_agentcore_session_json_request_fn_v1` is the slot type of the Jobs
+  table and the new Team slots: a JSON request on a Session handle.
+- `sdk/fixtures/agentcore-json-tables-v1.json` holds one result of every slot
+  of these tables and the fields of every refusal.
 - The header names each permission mode's spellings; the Zig SDK's
   `PermissionMode` (`parseName`, `canonicalName`, `fromCode`), Python's
   `permission_mode_code`, Node's `permissionModeCode` and Rust's
@@ -68,9 +125,17 @@ empty `### Migration`.
   loopback callback server uses Winsock. The manifest's
   `link.system_libraries` lists it, so a build that reads them (the Zig SDK's
   `build.zig`, the Rust crate) needs no change.
-- A hand-written root validator expects 88 bytes and a non-null 80-byte
-  `auth` table at offset 80 with all nine slots; the header's
+- A hand-written root validator expects 136 bytes, a non-null 80-byte `auth`
+  table at offset 80 with all nine slots, a 56-byte `provider` table at 88
+  with all six, a 40-byte `models` table at 96, a 16-byte `agents` table at
+  104, and 32-byte `transcript`, `jobs` and `kg` tables at 112, 120 and 128
+  with three slots each, a 104-byte MCP table with twelve slots, a 40-byte
+  Skill table with four and a 40-byte Team table with four; the header's
   `metask_agentcore_api_v1_is_compatible` and every SDK do so already.
+- A consumer that decodes the Skill catalog descriptor strictly accepts the
+  new `argument_hint` and `user_invocable` fields; the Zig SDK's
+  `SkillDescriptor` has them.
+- A Host that maps status codes to names adds `CONFIG_CONFLICT` (34).
 - A hand-written Runtime table or validator expects 40 bytes and the two
   lock slots; the header's `metask_agentcore_api_v1_is_compatible` and every
   SDK do so already.

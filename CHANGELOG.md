@@ -38,8 +38,29 @@ status, compatibility boundaries, and entry points are defined by
   The new `auth` table reports what the state root stores, runs the Metask and
   provider sign-ins (browser with PKCE, device code, pasted key) behind a
   handle the Host polls, signs out and imports a token response, with the same
-  code and files as `metacodes login` and `metacodes logout`; the ABI root
-  grows to 88 bytes ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+  code and files as `metacodes login` and `metacodes logout`, in the root's
+  eighth table ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host configures providers, models, MCP
+  servers, Skills and agents through the library.** The new `provider` table
+  lists the providers the state root offers, adds, changes and removes the
+  user's own, stores the `/model` default and probes an endpoint for its
+  models, with the same code and files as `metacodes providers`; a
+  conditional write that lost a race returns the new `CONFIG_CONFLICT`
+  status. The new `models` table lists, checks and resolves model offers; the
+  MCP table edits `mcpServers` and runs an MCP server's OAuth login, the
+  Skill table sets per-Skill visibility, and the new `agents` table lists the
+  custom agents. The ABI root grows to 112 bytes
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host reads saved sessions, background jobs,
+  team mail and the knowledge graph through the library.** The new
+  `transcript` table lists the sessions saved for a working directory,
+  resolves an id prefix and reads a session's messages a page at a time,
+  marking the text the Host added; the new `jobs` table lists, reads and stops
+  a Session's background shell commands and cron jobs and tells a Host when
+  they changed; the Team table delivers a message to a teammate and reads a
+  Session's unread mail; the new `kg` table reports the project's knowledge
+  graph, renders its plan and syncs auto-memory into it. The ABI root grows to
+  136 bytes ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **Bench is its own program, `metacodes-bench`.** The workbench no longer
   ships inside the `metacodes` binary: install the `bench/` Python package
   (`python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"`)
@@ -118,6 +139,14 @@ status, compatibility boundaries, and entry points are defined by
   the same `--version --json`. The Harbor agent takes
   `--ak executable=metacodes-runner` (or `METACODES_HARBOR_EXECUTABLE`) to run
   trials on it; the default stays `metacodes`.
+- **`metacodes-runner` has the kernel's own subcommands.** `doctor`, `kg`,
+  `kgd`, `ledger`, `sealed` and `teamwork run|status|resume` now live in the
+  `runner` package, and `metacodes-runner <subcommand>` takes the same
+  arguments and prints the same output and exit code as
+  `metacodes <subcommand>`, which calls the same entry. Contract tests run
+  every case through both executables, including Bench's
+  `--preview=teamwork teamwork run --request-file … --approve`
+  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md#kernel-subcommands)).
 
 ### Changed
 

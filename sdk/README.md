@@ -19,8 +19,8 @@ C ABI v1 revision 30:
   see gets an entry here.
 
 Do not copy individual files into a release. Consume the complete generated bundle
-and validate its manifest, hashes, target, ABI version, exact 88-byte root, all
-eight mandatory typed tables, function slots, and reserved fields. Pin the bundle
+and validate its manifest, hashes, target, ABI version, exact 136-byte root, all
+fourteen mandatory typed tables, function slots, and reserved fields. Pin the bundle
 in a lock entry, per platform: a formal release by its version, any commit of
 `main` or of a `release/X.Y` maintenance branch by its commit, whose development
 bundle `.github/workflows/agentcore-dev.yml` publishes for 90 days.
