@@ -127,16 +127,17 @@ status, compatibility boundaries, and entry points are defined by
   gateway's list could not be fetched: offline, or while `/v1/models` failed
   and requests still worked. A start now uses the copy of that list kept on
   this machine (#995) when the current one cannot be fetched, and looks in
-  Metask's list before it downloads OpenRouter's, so an OpenRouter key no
-  longer adds a 30 s wait and then an exit. A preset that pins a gateway model
-  is looked up the same way instead of always stopping. When no list has the
-  model, the terminal UI starts anyway: it passes a default over for the levels
-  below, opens without a model on a preset, and says why in one red line under
-  its banner that points to `/model`. `-p`, `serve`, `--web` and a piped REPL
-  stop with exit code 2 and say what to do. `metacodes logout` now forgets a
-  default on a gateway model, as `/logout` does, so later starts no longer
-  stop on it, and `metacodes login status` says which of these a start will
-  do.
+  Metask's list before it downloads OpenRouter's: with an OpenRouter key set
+  and no OpenRouter list kept, a default on a model Metask's list has no
+  longer waits up to 30 s for that download and then stops. A preset that pins
+  a gateway model is looked up the same way instead of always stopping. When
+  no list has the model, the terminal UI starts anyway: it passes a default
+  over for the levels below, opens without a model on a preset, and says why
+  in one red line under its banner that points to `/model`. `-p`, `serve`,
+  `--web` and a piped REPL stop with exit code 2 and say what to do.
+  `metacodes logout` now forgets a default on a gateway model, as `/logout`
+  does, so later starts no longer stop on it, and `metacodes login status`
+  says which of these a start will do.
 - **An offline start on a Metask sign-in whose access token has expired no
   longer exits (#1089).** The token lasts about an hour, so this was the usual
   offline case: the terminal UI printed `error: RefreshFailed`, and `-p`
