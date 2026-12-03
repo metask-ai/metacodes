@@ -19209,3 +19209,7 @@ test "L2 kg: status reports an unconfigured knowledge graph as degraded, plan_vi
     defer domain.restore();
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, kg.status(), cwd_request), wire.STATUS_INVALID_STATE, "invalid_domain_override");
 }
+
+test {
+    _ = @import("agentcore_abi_login_cases.zig");
+}

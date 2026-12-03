@@ -166,6 +166,7 @@ test {
     _ = @import("component/plugin_runtime_test.zig");
     _ = @import("component/prompt_tool_coupling_test.zig");
     _ = @import("component/provider_oauth_login_test.zig");
+    _ = @import("component/provider_login_wire_test.zig");
     _ = @import("component/provider_offer_test.zig");
     _ = @import("component/swarm_process_test.zig");
     _ = @import("component/symbol_capability_test.zig");

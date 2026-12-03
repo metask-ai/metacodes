@@ -240,3 +240,5 @@ pub const provider_controls = @import("metacodes-internal").provider.controls;
 pub const provider_offer = @import("metacodes-internal").provider.offer;
 pub const symbol_provider = @import("metacodes-internal").tools.symbol_provider;
 pub const api_capability_activation = @import("metacodes-internal").api.capability_activation;
+pub const api_model_probe = @import("metacodes-internal").api.model_probe;
+pub const provider_model_listing = @import("metacodes-internal").provider.model_listing;
