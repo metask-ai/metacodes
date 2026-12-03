@@ -26,7 +26,7 @@ const reflow = @import("../reflow.zig");
 const input_mod = @import("../../input.zig");
 const util_time = @import("metacodes-base").util.time;
 const answer_gate = @import("answer_gate.zig");
-const hard_to_undo = @import("hard_to_undo.zig");
+const hard_to_undo = @import("metacodes-internal").permission.hard_to_undo;
 const Theme = theme_mod.Theme;
 
 /// PermissionChoice 已移到中立协议位置(core/protocol/);此处 re-export 保 UI 端引用兼容。

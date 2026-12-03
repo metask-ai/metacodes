@@ -5925,45 +5925,10 @@ pub const App = struct {
     /// 再按 warn 打日志。`.claude/settings.local.json` 与 `--settings` 不读 hook,其中写了
     /// `hooks` 也报告,而不是静默不生效。
     fn loadHooks(app: *App, home: ?[]const u8) !void {
-        const hooks_mod = @import("metacodes-internal").permission.hooks;
         const log = @import("metacodes-internal").util.log;
-        var diag = hooks_mod.Diagnostics.init(app.allocator);
-        errdefer diag.deinit();
-
-        const candidates = [_]?[]const u8{
-            if (app.project_dir) |r| (std.fmt.allocPrint(app.allocator, "{s}/.claude/settings.json", .{r}) catch null) else null,
-            if (home) |h| (std.fmt.allocPrint(app.allocator, "{s}/.claude/settings.json", .{h}) catch null) else null,
-        };
-        defer for (candidates) |p| if (p) |x| app.allocator.free(x);
-
-        // 读各层文件内容 → 交给可测 seam parseAndMerge(5 类事件跨层合并 + 诊断)。
-        var layers: std.ArrayList(hooks_mod.Layer) = .empty;
-        defer {
-            for (layers.items) |layer| app.allocator.free(layer.content);
-            layers.deinit(app.allocator);
-        }
-        for (candidates) |maybe_path| {
-            const path = maybe_path orelse continue;
-            const content = readFileAlloc(app.allocator, path) catch continue;
-            layers.append(app.allocator, .{ .path = path, .content = content }) catch app.allocator.free(content);
-        }
-
-        // metacodes 读权限、但不读 hook 的 settings 文件。
-        const project_local = if (app.project_dir) |r| (std.fmt.allocPrint(app.allocator, "{s}/.claude/settings.local.json", .{r}) catch null) else null;
-        defer if (project_local) |p| app.allocator.free(p);
-        for ([_]?[]const u8{ project_local, app.config.settings_path }) |maybe_path| {
-            const path = maybe_path orelse continue;
-            const loaded = for (layers.items) |layer| {
-                if (std.mem.eql(u8, layer.path, path)) break true;
-            } else false;
-            if (loaded) continue;
-            const content = readFileAlloc(app.allocator, path) catch continue;
-            defer app.allocator.free(content);
-            try hooks_mod.reportUnreadFile(app.allocator, &diag, path, content);
-        }
-
-        var hs = try hooks_mod.parseAndMerge(app.allocator, layers.items, &diag);
-        for (diag.items()) |problem| {
+        const unread: []const []const u8 = if (app.config.settings_path) |path| &.{path} else &.{};
+        var loaded = try @import("metacodes-internal").permission.hook_files.loadWith(app.allocator, app.project_dir, home, unread);
+        for (loaded.diagnostics.items()) |problem| {
             log.warn("hook", "{s}{s}{s}: {s}", .{
                 problem.source,
                 if (problem.location.len != 0) " " else "",
@@ -5972,13 +5937,13 @@ pub const App = struct {
             });
         }
         if (app.hook_diagnostics) |*old| old.deinit();
-        app.hook_diagnostics = diag;
+        app.hook_diagnostics = loaded.diagnostics;
 
-        if (hs.isEmpty()) {
-            hs.deinit();
+        if (loaded.set.isEmpty()) {
+            loaded.set.deinit();
             return;
         }
-        app.hooks = hs;
+        app.hooks = loaded.set;
         app.permission_ctx.hooks = &app.hooks.?;
         log.info("hook", "loaded hooks: Pre={d} Post={d} Stop={d} PreCompact={d} PostCompact={d} (merged across layers)", .{ app.hooks.?.pre_tool_use.len, app.hooks.?.post_tool_use.len, app.hooks.?.stop.len, app.hooks.?.pre_compact.len, app.hooks.?.post_compact.len });
     }
