@@ -554,7 +554,7 @@ test "L2 provider refusal remove reports LockBusy and preserves the configuratio
     defer case.deinit();
     try (try case.run(&.{}, &.{ "providers", "add", "relay", "--base-url", "https://relay.example.com/v1", "--protocol", "openai_chat", "--model", "m" })).expectExit(0);
     const before = try case.read("state/config.json");
-    try case.write("state/config.json.lock", try std.fmt.allocPrint(case.arena(), "{d} 4102444800000", .{std.c.getpid()}));
+    try case.write("state/config.json.lock", try std.fmt.allocPrint(case.arena(), "{d} 4102444800000", .{@import("platform").process.currentPid()}));
     const refused = try case.run(&.{}, &.{ "providers", "remove", "relay" });
     try refused.expectExit(1);
     try expectContains(refused.stderr, "was not written (LockBusy)");
@@ -865,7 +865,7 @@ test "the TUI's /providers remove takes a defined provider whole, and a built-in
     defer cc.kernel_runtime.stop();
     try cc.kernel_runtime.start(.{ .state_dir = case.state, .release_layout = false, .quiet_stderr = true });
 
-    try case.write("state/config.json.lock", try std.fmt.allocPrint(a, "{d} 4102444800000", .{std.c.getpid()}));
+    try case.write("state/config.json.lock", try std.fmt.allocPrint(a, "{d} 4102444800000", .{@import("platform").process.currentPid()}));
     try testing.expectError(error.LockBusy, cc.app_providers_cli.removeFromSession(app, Slug.lit("relay")));
     try testing.expect((try case.definition("relay")) != null);
     try testing.expect(case.exists("state/keys/relay.json"));
