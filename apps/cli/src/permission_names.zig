@@ -39,40 +39,30 @@ fn fromKernel(mode: types.PermissionMode) sdk.types.PermissionMode {
     };
 }
 
-test "names parse as the kernel's parseName, parseStrict and parse do" {
-    const Case = struct { name: []const u8, named: ?types.PermissionMode, strict: ?types.PermissionMode };
-    const cases = [_]Case{
-        .{ .name = "default", .named = .default, .strict = .default },
-        .{ .name = "acceptEdits", .named = .accept_edits, .strict = .accept_edits },
-        .{ .name = "auto", .named = .auto, .strict = .auto },
-        .{ .name = "dontAsk", .named = .dont_ask, .strict = .dont_ask },
-        .{ .name = "bypassPermissions", .named = .bypass_permissions, .strict = .bypass_permissions },
-        .{ .name = "accept_edits", .named = .accept_edits, .strict = .accept_edits },
-        .{ .name = "dont_ask", .named = .dont_ask, .strict = .dont_ask },
-        .{ .name = "bypass_permissions", .named = .bypass_permissions, .strict = .bypass_permissions },
-        .{ .name = "prompt", .named = .default, .strict = .default },
-        .{ .name = "bypass", .named = .bypass_permissions, .strict = .bypass_permissions },
-        .{ .name = "accept-edits", .named = .accept_edits, .strict = null },
-        .{ .name = "dont-ask", .named = .dont_ask, .strict = null },
-        .{ .name = "bypass-permissions", .named = .bypass_permissions, .strict = null },
-        .{ .name = "plan", .named = null, .strict = null },
-        .{ .name = "", .named = null, .strict = null },
-        .{ .name = "-", .named = null, .strict = null },
-        .{ .name = "accept edits", .named = null, .strict = null },
-        .{ .name = "accept-Edits", .named = null, .strict = null },
-        .{ .name = "Default", .named = null, .strict = null },
-        .{ .name = "full_access", .named = null, .strict = null },
-        .{ .name = "a" ** 33, .named = null, .strict = null },
-    };
-    for (cases) |case| {
-        try std.testing.expectEqual(case.named, parseName(case.name));
-        try std.testing.expectEqual(case.strict, parseStrict(case.name));
-        try std.testing.expectEqual(case.strict orelse .default, parse(case.name));
+test "shared permission names match the kernel parsers and canonical names" {
+    const kernel = @import("metacodes-internal").permission.mode;
+    const a = std.testing.allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "tests/contract/abi/permission_modes.tsv", a, .limited(64 * 1024));
+    defer a.free(bytes);
+    var lines = std.mem.tokenizeAny(u8, bytes, "\r\n");
+    _ = lines.next().?;
+    while (lines.next()) |line| {
+        var columns = std.mem.splitScalar(u8, line, '\t');
+        const name = columns.next().?;
+        _ = columns.next().?;
+        _ = columns.next().?;
+        _ = columns.next().?;
+        const canonical_name = columns.next().?;
+        try std.testing.expectEqual(kernel.parseName(name), parseName(name));
+        try std.testing.expectEqual(kernel.parseStrict(name), parseStrict(name));
+        try std.testing.expectEqual(kernel.parse(name), parse(name));
+        if (kernel.parseName(name)) |mode| {
+            try std.testing.expectEqualStrings(canonical_name, canonicalName(mode));
+            try std.testing.expectEqual(mode, kernel.parseName(canonicalName(mode)).?);
+        }
     }
-    try std.testing.expectEqualStrings("default", canonicalName(.prompt));
-    try std.testing.expectEqualStrings("bypassPermissions", canonicalName(.bypass));
-    try std.testing.expectEqualStrings("acceptEdits", canonicalName(.accept_edits));
-    try std.testing.expectEqualStrings("dontAsk", canonicalName(.dont_ask));
-    try std.testing.expectEqualStrings("auto", canonicalName(.auto));
-    try std.testing.expectEqualStrings("bypassPermissions", canonicalName(.bypass_permissions));
+    inline for (std.meta.fields(types.PermissionMode)) |field| {
+        const mode: types.PermissionMode = @enumFromInt(field.value);
+        try std.testing.expectEqual(kernel.canonical(mode), kernel.parseName(canonicalName(mode)).?);
+    }
 }

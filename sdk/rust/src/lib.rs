@@ -1125,6 +1125,19 @@ mod tests {
 
     #[test]
     fn permission_mode_names_map_to_their_codes() {
+        let path = std::env::var("METACODES_PERMISSION_MODES_FIXTURE")
+            .unwrap_or_else(|_| "tests/contract/abi/permission_modes.tsv".into());
+        let fixture = std::fs::read_to_string(path).unwrap();
+        for row in fixture.lines().skip(1) {
+            let mut columns = row.split('\t');
+            let name = columns.next().unwrap();
+            let code: u32 = columns.next().unwrap().parse().unwrap();
+            assert_eq!(permission_mode_code(name), if code == 0 { None } else { Some(code) }, "{name}");
+            if code != 0 {
+                let canonical = row.split('\t').nth(4).unwrap();
+                assert_eq!(permission_mode_name(code), Some(canonical), "{name}");
+            }
+        }
         assert_eq!(permission_mode_code("accept-edits"), Some(raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS));
         assert_eq!(permission_mode_code("bypass"), Some(raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS));
         assert_eq!(permission_mode_code("prompt"), Some(raw::METASK_AGENTCORE_PERMISSION_DEFAULT));

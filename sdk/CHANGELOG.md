@@ -124,6 +124,11 @@ empty `### Migration`.
 
 ### Changed
 
+- Python and Node Session creation and mode updates accept the canonical,
+  underscore, hyphenated and historical names their public permission lookup
+  accepts, preserving `full_access`. Shared permission cases cover all SDKs,
+  and Python's constants and ctypes layouts are checked against the ABI snapshot.
+
 - ABI revision 30. `RuntimeConfigV1.preview` is a set of `PREVIEW_*` bits,
   one per preview feature (`EXECUTE_CODE` 1, `TEAMWORK` 2, `COMMENT_GUARD` 4,
   `BACKGROUND_WATCHDOG` 8, `MONITOR_EVENTS` 16, `PREVIEW_ALL` 31), instead of
