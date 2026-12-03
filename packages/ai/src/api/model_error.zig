@@ -419,6 +419,117 @@ pub fn maskFailure(out: *MaskedFailure, raw: []const u8, credential: ?SecretPrin
 /// Text cut at a bound can end in part of the credential, which no longer
 /// matches its print. Such a part is shorter than the credential, so dropping
 /// that many bytes from the end removes it, whatever the text was.
+pub const Redacted = struct {
+    text: []u8,
+    hit_lines: []u32,
+
+    pub fn deinit(self: *Redacted, gpa: std.mem.Allocator) void {
+        gpa.free(self.text);
+        gpa.free(self.hit_lines);
+        self.* = undefined;
+    }
+};
+
+pub fn redactAlloc(gpa: std.mem.Allocator, src: []const u8) error{OutOfMemory}!Redacted {
+    var text: std.ArrayList(u8) = try .initCapacity(gpa, src.len);
+    errdefer text.deinit(gpa);
+    var hit_lines: std.ArrayList(u32) = .empty;
+    errdefer hit_lines.deinit(gpa);
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    var number: u32 = 0;
+    while (lines.next()) |line| {
+        number += 1;
+        if (number > 1) try text.append(gpa, '\n');
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const redacted = try redactLine(arena_state.allocator(), line);
+        try text.appendSlice(gpa, redacted orelse line);
+        if (redacted != null) try hit_lines.append(gpa, number);
+    }
+    return .{ .text = try text.toOwnedSlice(gpa), .hit_lines = try hit_lines.toOwnedSlice(gpa) };
+}
+
+const JsonRedaction = union(enum) { not_json, clean, redacted: []const u8 };
+
+fn redactLine(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}!?[]const u8 {
+    return switch (try redactJson(arena, line)) {
+        .not_json => redactText(arena, line),
+        .clean => null,
+        .redacted => |json| json,
+    };
+}
+
+fn redactJson(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!JsonRedaction {
+    const trimmed = std.mem.trim(u8, text, " \t\r");
+    if (trimmed.len == 0 or (trimmed[0] != '{' and trimmed[0] != '[')) return .not_json;
+    var value = std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .not_json,
+    };
+    if (!try redactValue(arena, &value)) return .clean;
+    return .{ .redacted = std.json.Stringify.valueAlloc(arena, value, .{}) catch return error.OutOfMemory };
+}
+
+fn redactValue(arena: std.mem.Allocator, value: *std.json.Value) error{OutOfMemory}!bool {
+    switch (value.*) {
+        .string => |string| {
+            const redacted = switch (try redactJson(arena, string)) {
+                .not_json => try redactText(arena, string),
+                .clean => null,
+                .redacted => |json| json,
+            } orelse return false;
+            value.* = .{ .string = redacted };
+            return true;
+        },
+        .array => |*array| {
+            var hit = false;
+            for (array.items) |*item| hit = (try redactValue(arena, item)) or hit;
+            return hit;
+        },
+        .object => |*object| {
+            var hit = false;
+            var it = object.iterator();
+            while (it.next()) |entry| {
+                if (isFileSecretKey(entry.key_ptr.*) and isScalarSecret(entry.value_ptr.*)) {
+                    entry.value_ptr.* = .{ .string = REDACTED };
+                    hit = true;
+                } else {
+                    hit = (try redactValue(arena, entry.value_ptr)) or hit;
+                }
+            }
+            return hit;
+        },
+        else => return false,
+    }
+}
+
+fn isFileSecretKey(name: []const u8) bool {
+    for (FILE_SECRET_KEYS) |key| if (std.ascii.eqlIgnoreCase(name, key)) return true;
+    return false;
+}
+
+fn isScalarSecret(value: std.json.Value) bool {
+    return switch (value) {
+        .string => |text| text.len > 0 and !std.mem.eql(u8, text, REDACTED),
+        .integer, .float, .number_string => true,
+        else => false,
+    };
+}
+
+fn redactText(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}!?[]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var hit = false;
+    var i: usize = 0;
+    while (i < line.len) {
+        const piece = nextPiece(line, i, null, &FILE_SECRET_KEYS);
+        i += piece.consumed;
+        try out.appendSlice(arena, piece.keep);
+        try out.appendSlice(arena, piece.mask);
+        hit = hit or piece.mask.len > 0;
+    }
+    return if (hit) out.items else null;
+}
+
 pub fn withoutCutCredential(text: []const u8, credential: ?SecretPrint) []const u8 {
     const print = credential orelse return text;
     return text[0..text.len -| (print.len - 1)];
@@ -808,7 +919,9 @@ const SECRET_PREFIXES = [_][]const u8{ "sk-", "sk_", "rk-", "pk-", "ak-", "AIza"
 const SECRET_MIN_BYTES = 8;
 
 /// A word followed by `:` or `=` whose value is a secret, whatever it looks like.
-const SECRET_KEYS = [_][]const u8{ "x-api-key", "api_key", "api-key", "apikey", "access_token", "refresh_token", "auth_token", "id_token", "token", "secret", "client_secret", "password", "passwd", "authorization", "key", "x-goog-api-key" };
+const SECRET_KEYS = FILE_SECRET_KEYS ++ [_][]const u8{"key"};
+
+const FILE_SECRET_KEYS = [_][]const u8{ "x-api-key", "api_key", "api-key", "apikey", "access_token", "refresh_token", "auth_token", "id_token", "token", "secret", "client_secret", "password", "passwd", "authorization", "x-goog-api-key" };
 
 /// Copies `src` to `out`, masking the credential and secret shapes, and stops
 /// short of a split code point. Masking runs before the cap applies, so the cap
@@ -817,7 +930,7 @@ fn redactInto(out: []u8, src: []const u8, secret: ?SecretPrint) Written {
     var written: usize = 0;
     var i: usize = 0;
     while (i < src.len) {
-        const piece = nextPiece(src, i, secret);
+        const piece = nextPiece(src, i, secret, &SECRET_KEYS);
         i += piece.consumed;
         for ([_][]const u8{ piece.keep, piece.mask }) |part| {
             if (part.len == 0) continue;
@@ -833,7 +946,7 @@ fn redactInto(out: []u8, src: []const u8, secret: ?SecretPrint) Written {
 
 const Piece = struct { keep: []const u8, mask: []const u8, consumed: usize };
 
-fn nextPiece(src: []const u8, i: usize, secret: ?SecretPrint) Piece {
+fn nextPiece(src: []const u8, i: usize, secret: ?SecretPrint, keys: []const []const u8) Piece {
     if (secret) |print| if (print.matches(src[i..]))
         return .{ .keep = "", .mask = REDACTED, .consumed = print.len };
 
@@ -849,7 +962,7 @@ fn nextPiece(src: []const u8, i: usize, secret: ?SecretPrint) Piece {
             const end = tokenEnd(src, value_at);
             if (end > value_at) return .{ .keep = src[i .. i + "bearer ".len], .mask = REDACTED, .consumed = end - i };
         }
-        for (SECRET_KEYS) |key| {
+        for (keys) |key| {
             if (!startsWithIgnoreCase(src[i..], key)) continue;
             const value_at = secretValueAt(src, i + key.len) orelse continue;
             const end = valueEnd(src, value_at);
@@ -1088,6 +1201,45 @@ test "maskFailure masks what it is given, and needs no Run to do it" {
         "bad [REDACTED] key: [REDACTED] [REDACTED]",
         maskFailure(&masked, "bad plainsecretvalue key: abc sk-abcdefgh1234", SecretPrint.of("plainsecretvalue")),
     );
+}
+
+test "redactAlloc masks a whole file line by line and says which lines" {
+    const src = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"plain\"}]}\n" ++
+        "{\"text\":\"use sk-abcdefgh1234 and token=abc\nnext\"}\n" ++
+        "{\"text\":\"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9\"}\n";
+    var redacted = try redactAlloc(testing.allocator, src);
+    defer redacted.deinit(testing.allocator);
+    try testing.expectEqualStrings(
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"plain\"}]}\n" ++
+            "{\"text\":\"use [REDACTED] and token=[REDACTED]\nnext\"}\n" ++
+            "{\"text\":\"Authorization: Bearer [REDACTED]\"}\n",
+        redacted.text,
+    );
+    try testing.expectEqualSlices(u32, &.{ 2, 4 }, redacted.hit_lines);
+
+    const span = "{\"attributes\":[{\"key\":\"gen_ai.request.model\",\"value\":{\"stringValue\":\"m\"}}]}\n";
+    var clean = try redactAlloc(testing.allocator, span);
+    defer clean.deinit(testing.allocator);
+    try testing.expectEqualStrings(span, clean.text);
+    try testing.expectEqual(@as(usize, 0), clean.hit_lines.len);
+}
+
+test "redactAlloc masks secrets inside JSON strings and keeps every JSONL record valid" {
+    const src = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"use password=\\\"anotherOpaque456\\\" now\"}]}\n" ++
+        "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Write\",\"input\":\"{\\\"content\\\":\\\"{\\\\\\\"api_key\\\\\\\":\\\\\\\"opaqueCredential123\\\\\\\"}\\\"}\"}]}\n" ++
+        "{\"api_key\":\"opaqueCredential789\",\"input_tokens\":5}\n";
+    var redacted = try redactAlloc(testing.allocator, src);
+    defer redacted.deinit(testing.allocator);
+    for ([_][]const u8{ "anotherOpaque456", "opaqueCredential123", "opaqueCredential789" }) |secret| {
+        try testing.expect(std.mem.indexOf(u8, redacted.text, secret) == null);
+    }
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, redacted.hit_lines);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, redacted.text, "\n"), '\n');
+    while (lines.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, line, .{});
+        parsed.deinit();
+    }
+    try testing.expect(std.mem.indexOf(u8, redacted.text, "\"input_tokens\":5") != null);
 }
 
 test "a credential cut at a bound leaves nothing behind" {

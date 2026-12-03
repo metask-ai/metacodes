@@ -175,8 +175,12 @@ class DecideTest(unittest.TestCase):
         # Each run queued ahead may hold the next free VM for its whole limit.
         one = replace(ON, slots=1)
         self.assertEqual(plan.pickup_minutes(one, plan.Occupancy(1, 1, 60.0, 20 * 60.0)), 5 + 40 + 60)
-        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 1, 60.0, 20 * 60.0)), 5 + 40)
         self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 2, 60.0, 20 * 60.0)), 5 + 40 + 60)
+        # Two slots, jobs 20 and 10 minutes in, one run queued: the queued run
+        # takes the slot freed at 40, the other frees at 50, past 5 + 40. A
+        # partial round counts as a whole one.
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 1, 60.0, 20 * 60.0)), 5 + 40 + 60)
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 3, 60.0, 20 * 60.0)), 5 + 40 + 2 * 60)
 
     def test_mains_warm_run_fills_both_cache_lines(self) -> None:
         self.assertEqual(decide(warm_cache="true", pool=None)[0], "both")

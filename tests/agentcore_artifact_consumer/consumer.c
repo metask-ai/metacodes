@@ -860,6 +860,7 @@ int main(int argc, char **argv) {
         api->agents->list != raw_api->agents->list ||
         api->transcript != raw_api->transcript ||
         api->transcript->read_messages != raw_api->transcript->read_messages ||
+        api->transcript->import_session != raw_api->transcript->import_session ||
         api->jobs != raw_api->jobs ||
         api->jobs->cancel != raw_api->jobs->cancel ||
         api->kg != raw_api->kg ||

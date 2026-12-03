@@ -35,6 +35,11 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+if __package__:
+    from .zon_parser import parse_zon
+else:
+    from zon_parser import parse_zon
+
 DEFAULT_FACTS = Path("release/doc_facts.json")
 SCHEMA = "metacodes.doc-facts/v1"
 
@@ -84,6 +89,22 @@ def load_facts(path: Path) -> list[dict]:
         if not isinstance(fact_id, str) or not fact_id or fact_id in seen:
             raise FactsError(f"{fact_id!r}: fact id must be a unique non-empty string")
         seen.add(fact_id)
+        kind = fact.get("kind", "scalar")
+        if kind not in ("scalar", "layers_table"):
+            raise FactsError(f"{fact_id}: unknown kind {kind!r}")
+        if kind == "layers_table":
+            source = fact.get("source")
+            if not isinstance(source, dict) or set(source) != {"file"} or not isinstance(source["file"], str):
+                raise FactsError(f"{fact_id}: layers_table source must be {{file}}")
+            assertions = fact.get("assert_in")
+            if not isinstance(assertions, list) or not assertions:
+                raise FactsError(f"{fact_id}: assert_in must be a non-empty list")
+            for spec in assertions:
+                if (not isinstance(spec, dict) or set(spec) != {"file", "section"}
+                        or not all(isinstance(spec[key], str) and spec[key] for key in spec)
+                        or not re.fullmatch(r"## [^\n]+", spec["section"])):
+                    raise FactsError(f"{fact_id}: layers_table assertion needs file and a level-two section heading")
+            continue
         source = fact.get("source")
         if not isinstance(source, dict) or set(source) not in ({"file", "regex"}, {"file", "json"}):
             raise FactsError(f"{fact_id}: source must be {{file, regex}} or {{file, json}}")
@@ -120,6 +141,8 @@ def source_value(root: Path, fact: dict) -> tuple[str, str]:
 
 def check_fact(root: Path, fact: dict) -> list[Finding]:
     """Every assertion point of one fact against its authority."""
+    if fact.get("kind") == "layers_table":
+        return check_layers_table(root, fact)
     expected, source_file = source_value(root, fact)
     findings: list[Finding] = []
     for spec in fact["assert_in"]:
@@ -151,6 +174,114 @@ def check_fact(root: Path, fact: dict) -> list[Finding]:
                 )
             )
     return findings
+
+
+def dependency_names(cell: str, previous: list[str]) -> list[str]:
+    if cell == "无":
+        return []
+    if cell == "以上各包":
+        return previous.copy()
+    excluded = re.fullmatch(r"除 (.+) 外的以上各包", cell)
+    listed = excluded[1] if excluded else cell
+    name_pattern = r"(?:[a-z][a-z0-9_]*|`[a-z][a-z0-9_]*`)"
+    if not re.fullmatch(rf"{name_pattern}(?:、{name_pattern})*", listed):
+        raise ValueError(f"unrecognized import cell {cell!r}")
+    names = listed.replace("`", "").split("、")
+    if len(set(names)) != len(names):
+        raise ValueError("duplicate imports")
+    if excluded:
+        if not set(names) <= set(previous):
+            raise ValueError("excluded packages must name preceding rows")
+        return [name for name in previous if name not in names]
+    return names
+
+
+def check_layers_table(root: Path, fact: dict) -> list[Finding]:
+    """One package per row, in authority order; split merged rows before checking.
+
+    Imports accept 无, 以上各包, 除 X 外的以上各包, or names separated by 、
+    with optional backticks. Above means preceding table rows. The middle two
+    columns remain prose and are not interpreted.
+    """
+    source = fact["source"]["file"]
+    try:
+        layout = parse_zon((root / source).read_text(encoding="utf-8"))
+        packages = layout["packages"]
+        if not isinstance(packages, list) or not packages:
+            raise ValueError("packages must be a non-empty list")
+        dependencies = {}
+        for package in packages:
+            name, allowed = package["name"], package["allowed_dependencies"]
+            if (not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", name)
+                    or name in dependencies or not isinstance(allowed, list)
+                    or not all(isinstance(item, str) for item in allowed)
+                    or len(set(allowed)) != len(allowed) or not set(allowed) <= set(dependencies)):
+                raise ValueError(f"invalid package or dependencies: {name!r}")
+            dependencies[name] = allowed
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise FactsError(f"{fact['id']}: cannot parse authority {source}: {exc}") from exc
+    findings = []
+    for spec in fact["assert_in"]:
+        try:
+            lines = (root / spec["file"]).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            findings.append(Finding(spec["file"], None, fact["id"], "file not found"))
+            continue
+
+        def report(line: int | None, message: str) -> None:
+            findings.append(Finding(spec["file"], line, fact["id"], message))
+
+        sections = [index for index, line in enumerate(lines) if line == spec["section"]]
+        if len(sections) != 1:
+            report(None, f"sensor detached: section {spec['section']!r} matched {len(sections)} times")
+            continue
+        start = sections[0] + 1
+        end = next((index for index in range(start, len(lines)) if re.match(r"#{1,2} ", lines[index])), len(lines))
+        header = ["包", "目录和 named module", "里面是什么", "可以 import 的包"]
+        headers = [index for index in range(start, end) if markdown_cells(lines[index]) == header]
+        if len(headers) != 1:
+            report(start, f"sensor detached: package table header matched {len(headers)} times")
+            continue
+        table = headers[0]
+        separator = markdown_cells(lines[table + 1]) if table + 1 < end else []
+        if len(separator) != 4 or not all(re.fullmatch(r":?-{3,}:?", cell) for cell in separator):
+            report(table + 2, "sensor detached: invalid package table separator")
+            continue
+        rows = []
+        for index in range(table + 2, end):
+            if not lines[index].strip():
+                break
+            cells = markdown_cells(lines[index])
+            name = re.fullmatch(r"`([a-z][a-z0-9_]*)`(?:[（(][^`|]*[)）])?", cells[0]) if len(cells) == 4 else None
+            if name is None:
+                report(index + 1, "sensor detached: unparseable package row; expected one package per row")
+                continue
+            rows.append((name[1], cells[3], index + 1))
+        order = list(dependencies)
+        names = [name for name, _, _ in rows]
+        if names != order:
+            location = next((line for pos, (name, _, line) in enumerate(rows)
+                             if pos >= len(order) or name != order[pos]), table + 3 + len(rows))
+            report(location, f"package order expected {order} (from {source}), found {names}; "
+                   f"missing {sorted(set(order) - set(names))}, extra {sorted(set(names) - set(order))}")
+        previous = []
+        for name, cell, line in rows:
+            try:
+                actual = dependency_names(cell, previous)
+            except ValueError as exc:
+                report(line, f"sensor detached: {name}: {exc}")
+            else:
+                if name in dependencies and set(actual) != set(dependencies[name]):
+                    expected = dependencies[name]
+                    report(line, f"{name} imports expected {expected} (from {source}), found {actual}; "
+                           f"missing {sorted(set(expected) - set(actual))}, extra {sorted(set(actual) - set(expected))}")
+            previous.append(name)
+    return findings
+
+
+def markdown_cells(line: str) -> list[str]:
+    text = line.strip()
+    return [cell.strip() for cell in text[1:-1].split("|")] if text.startswith("|") and text.endswith("|") else []
 
 
 def check(root: Path, facts_path: Path) -> list[Finding]:

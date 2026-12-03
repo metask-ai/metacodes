@@ -52,6 +52,7 @@
       "test_copy_on_select",
       "test_dialog_keys",
       "test_editing",
+      "test_feedback",
       "test_generating",
       "test_goal_loop_compact",
       "test_keyboard_probe",

@@ -161,6 +161,7 @@ pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     startup.initializeProcess(init, null, printHelp);
     defer startup.restoreProcess();
+    @import("metacodes-runner").feedback.build = .{ .commit = build_options.commit, .dirty = build_options.dirty };
     startup.recordInvocation(init, allocator);
     const leading_state_dir = startup.begin(init, allocator);
 
@@ -638,7 +639,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     _ = args.next(); // 跳过 argv[0](程序名)
     for (0..leading) |_| _ = args.next(); // a leading --state-dir, already applied
     const cmd = args.next() orelse return null;
-    const subcommands = [_][]const u8{ "bench", "install", "logout", "login", "mcp", "providers", "terminal-setup", "update" };
+    const subcommands = [_][]const u8{ "bench", "feedback", "install", "logout", "login", "mcp", "providers", "terminal-setup", "update" };
     for (subcommands) |name| {
         if (std.mem.eql(u8, cmd, name)) break;
     } else return null;
@@ -655,6 +656,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     }
     const state_dir = hostStateRoot() catch return 2;
     kernel_runtime.start(.{ .state_dir = state_dir, .release_layout = build_options.release_layout }) catch return 2;
+    if (std.mem.eql(u8, cmd, "feedback")) return @import("metacodes-runner").feedback_reproduce.run(&args, allocator, init.io, state_dir);
     if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
     if (std.mem.eql(u8, cmd, "providers")) return @import("app/providers_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
     if (std.mem.eql(u8, cmd, "terminal-setup")) return @import("app/terminal_setup/cli.zig").run(&args, allocator, init.io, state_dir);
@@ -2011,6 +2013,9 @@ fn printHelp() void {
         \\  terminal-setup [--dry-run | --restore] [--terminal <name>] [--keybindings <file>]
         \\                        Bind Shift+Enter to a newline in Apple Terminal or VS Code (and forks),
         \\                        after a backup; --restore undoes it (terminal-setup --help for more)
+        \\  import <claude-code|codex|workbuddy|dsh> <session-file>
+        \\                        Copy another agent's saved session into this directory's sessions, to
+        \\                        continue with --resume; import --help for where each agent keeps them
         \\  mcp add <name> --url <url> | mcp add <name> -- <command> [<arg>...] | mcp remove <name>
         \\  | mcp list | mcp login <server> [--no-browser] | mcp logout <server>
         \\                        Install an MCP server in config.json (checked on the spot), list each
@@ -2224,6 +2229,7 @@ test {
     _ = &@import("app/release_fetch.zig");
     _ = &@import("app/update.zig");
     _ = &@import("app/update_notice.zig");
+    _ = &@import("repl/feedback_flow.zig");
     _ = &@import("app/terminal_setup/jsonc.zig");
     _ = &@import("app/terminal_setup/files.zig");
     _ = &@import("app/terminal_setup/vscode.zig");

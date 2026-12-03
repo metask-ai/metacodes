@@ -2,6 +2,14 @@
   "schema": "metacodes.doc-facts/v1",
   "facts": [
     {
+      "id": "package_layers",
+      "kind": "layers_table",
+      "source": {"file": "layers.zon"},
+      "assert_in": [
+        {"file": "doc/CORE_REFERENCE.md", "section": "## 2. 模块地图与依赖方向"}
+      ]
+    },
+    {
       "id": "abi_revision",
       "source": {
         "file": "sdk/zig/types.zig",

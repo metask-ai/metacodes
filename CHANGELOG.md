@@ -10,6 +10,22 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Added
+
+- **`metacodes import` brings in sessions from other agents.**
+  `metacodes import <claude-code|codex|workbuddy|dsh> <session-file>` turns a
+  Claude Code, Codex, WorkBuddy (or CodeBuddy Code) or DeepSeek Harness session
+  file into a session of the current directory, to continue with
+  `metacodes --resume <id>` or `/resume`. Text, images, tool calls and their
+  results are kept; thinking and injected context are not
+  ([doc/API.md](doc/API.md)).
+- **AgentCore Hosts share the CLI's saved sessions.** With
+  `SessionCreateConfigV1.persist_transcript`, a Session created through the
+  ABI saves itself where `metacodes --resume` finds it; `saved_session_id`
+  opens any saved session, the CLI's included, and continues it; and
+  `transcript->import_session` is `metacodes import` for a Host
+  ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#saved-sessions)).
+
 ### Changed
 
 - Linux symbol archives include both `metacodes.debug` and
@@ -96,6 +112,18 @@ status, compatibility boundaries, and entry points are defined by
   until setup replaces it. Bench depends on metacodes only through a release
   bundle, published or built from a git revision of `source_repo`.
 ### Added
+
+- **Feedback from the TUI, and reproducing it.** `/feedback` sends a
+  suggestion and `/bug` a bug report to `https://support.metask-ai.com`,
+  with the version, commit, platform, terminal, model and provider labels.
+  `/bug` can attach the session's transcript, metadata and spans after a
+  preview of each file, its size and the lines where secrets were masked; a
+  refused upload is offered as a local zip. A turn that ends in a model
+  failure sends its structured diagnostics in the background, without any
+  message or session content, and says once per session that `/bug` can send
+  the session too; `METACODES_ERROR_REPORTS=off` turns that off.
+  `metacodes feedback reproduce <FB-id|zip>` restores a report's session as a
+  new local session and resumes it ([doc/API.md](doc/API.md#feedback)).
 
 - **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
   or to a `release/X.Y` maintenance branch publishes that commit's AgentCore

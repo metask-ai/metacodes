@@ -819,7 +819,32 @@ same, then shows the command and what it restored. An id that names no session e
 transcript is on disk exits (`/exit`, Ctrl+C or Ctrl+D twice, EOF), the REPL
 prints, dim, `Resume this session with:` and `metacodes --resume <id>` (with
 `--state-dir <dir>` when that flag chose the state root); a session that never
-persisted a turn, and a run whose stdin is not a terminal, print nothing. Every
+persisted a turn, and a run whose stdin is not a terminal, print nothing.
+`metacodes import <claude-code|codex|workbuddy|dsh> <session-file>` copies a
+session another agent saved into a new session of the working directory and
+prints its id, for `--resume` and `/resume`
+(`packages/coding/src/core/session_import.zig`). It reads Claude Code's
+`~/.claude/projects/*/*.jsonl`, Codex's `~/.codex/sessions/**/rollout-*.jsonl`,
+WorkBuddy's and CodeBuddy Code's `~/.workbuddy/projects/*/*.jsonl` and
+`~/.codebuddy/projects/*/*.jsonl`, and DeepSeek Harness's
+`~/.dsh/sessions/*/*/session.v<N>.jsonl[.zstd]` (zstd frames are
+decompressed). It keeps user and assistant text, inline base64 images
+(images a tool returned follow its result in the same user message), tool
+calls and their results. It drops thinking and provider reasoning, system and
+developer messages, subagent records, images stored outside the file, and the
+blocks those agents inject at the start of a user turn (`AGENTS.md`,
+`<environment_context>`, `<system-reminder>`, slash-command echoes), each
+only from its opening through its closing tag, so the user's words after it
+stay. A Codex session is read the way Codex resumes it: a compaction
+checkpoint replaces the history before it and a rolled-back turn is removed
+with what followed it. Claude Code and WorkBuddy sessions are read in file
+order, so a branch abandoned by rewinding or editing a prompt is imported too.
+A tool call without its result and a result without its call are dropped,
+messages of one role in a row are merged and the conversation starts at the
+first user message, so the provider accepts the history. The session's model
+reads `imported:<source>`. A file that is not that source's session, and a
+session larger than the transcript loader reads back (16 MiB per message, 128
+MiB in all), exit 1 and store nothing. Every
 NDJSON line is valid UTF-8: string fields go through the repository's JSON
 encoder, which replaces bytes that are not valid UTF-8 (binary tool output,
 such as a PDF read with `Read`) with U+FFFD while `content_bytes` and
@@ -837,6 +862,24 @@ placeholders rather than a claim of free work. Explicit numeric zero usage is
 writes one `warning: MCP server '<name>' did not connect: <detail>` line per
 server to stderr before it starts; with every server connected, neither
 appears. Flag removals or semantic changes require a changelog entry.
+
+### Feedback
+
+Feedback goes to `https://support.metask-ai.com` (`POST /v1/feedback`).
+`METACODES_FEEDBACK_URL` names another origin: `https://`, or `http://` to
+this machine only. Each report carries its own `Idempotency-Key`, and a
+signed-in Metask session's unexpired access token as `Authorization: Bearer`.
+Every report carries the environment as `client`: `product`, `version`,
+`commit`, `dirty`, `os`, `arch`, `terminal` (`TERM_PROGRAM`, else `TERM`), and
+the labels of the `model` and `provider` in use.
+
+| Surface | Contract |
+|---|---|
+| `/feedback [text]` | sends `kind=suggestion` with the text (asked for when not given) and prints the report id |
+| `/bug [text]` | asks for a description when not given, then whether to attach this session. Attaching shows `transcript.jsonl`, `meta.json` and `spans.jsonl` of the session directory with their sizes and the lines where secrets were masked, and uploads them only after a second yes. Secrets are masked with the shapes `model_error` masks (key prefixes such as `sk-`, `Bearer` tokens, `api_key=`/`token:`-style values). A line that is JSON is masked inside its decoded string values, JSON nested in a string included, and the value of a field named like a secret (`api_key`, `token`, `password`, …) is replaced; the record is written back as valid JSON. Sends `kind=bug` and prints the report id. A refused upload (a 413 included) or an unreachable service offers the same report as a zip, `<state root>/feedback/metacodes-feedback-<key>.zip` (`report.json` and `files/<name>`) |
+| model failure | a turn the TUI ends with `api_error` sends `kind=error` in the background with the environment and `diagnostics`: `stop_reason`, `category`, `retry`, `code`, `http_status`, `request_id`, `attempts`. No message, description or session content is sent. The first such failure of a session adds `To report this with the session attached, use /bug.` under the error. Leaving the TUI waits up to 3 s for a report still being sent |
+| `METACODES_ERROR_REPORTS=off` | turns the background error reports off (`0`, `false` and `no` too); `/feedback` and `/bug` stay available |
+| `metacodes feedback reproduce <FB-id \| report.zip> [--no-resume]` | for maintainers: downloads `GET /api/reports/<id>/bundle` with `METACODES_FEEDBACK_TOKEN` as the Bearer token (or reads a local zip of the same layout), prints the report's kind, version, commit, platform, model, provider, diagnostics and description, refuses a bundle with any entry other than `report.json` and `files/<name>` before extracting it, restores `files/transcript.jsonl` and `files/meta.json` as a new session of the working directory, and resumes it with `--resume` on the reported model. `--no-resume` stops after the restore and prints the `--resume` command. Exit 1 when the report has no session or cannot be fetched, 2 for invalid arguments |
 
 ### System-One memory advisor (optional)
 

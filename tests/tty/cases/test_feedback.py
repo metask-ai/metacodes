@@ -1,0 +1,225 @@
+"""/feedback, /bug and the silent error report reach the feedback service; `feedback reproduce`
+restores a reported session.
+
+Offline: a local feedback service (METACODES_FEEDBACK_URL) records what the CLI sends, and the
+slow mock server stands in for the model.
+"""
+import glob
+import http.server
+import json
+import os
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from asserts import TTYAssert  # noqa: E402
+from slow_mock_server import HttpError, SlowMockServer, slow_text_then_end  # noqa: E402
+from tty_driver import READY, case_tmpdir, run, wait_for  # noqa: E402
+
+ROWS, COLS = 40, 200
+SECRET = "sk-feedbacktest1234567890"
+JSON_SECRET = "opaqueCredential123"
+QUOTED_SECRET = "anotherOpaque456"
+PROMPT = 'my key is %s, save {"api_key":"%s"} with password="%s"' % (SECRET, JSON_SECRET, QUOTED_SECRET)
+BAD_REQUEST = HttpError(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "max_tokens is too large"}})
+
+
+class FeedbackService:
+    """Answers POST /v1/feedback with the next (status, body) in `answers` and keeps each request."""
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.requests = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                outer.requests.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body})
+                status, payload = outer.answers.pop(0) if outer.answers else (500, {"error": "no answer"})
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+
+    def __enter__(self):
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def wait(self, count, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while len(self.requests) < count and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return self.requests
+
+
+def report_of(request):
+    content_type = request["headers"]["content-type"]
+    if content_type == "application/json":
+        return json.loads(request["body"]), {}
+    boundary = content_type.split("boundary=", 1)[1].encode()
+    report, files = None, {}
+    for part in request["body"].split(b"--" + boundary)[1:-1]:
+        head, _, data = part.strip(b"\r\n").partition(b"\r\n\r\n")
+        if b'name="report"' in head:
+            report = json.loads(data)
+        else:
+            name = head.split(b'filename="', 1)[1].split(b'"', 1)[0].decode()
+            files[name] = data
+    return report, files
+
+
+def screen_of(raw):
+    a = TTYAssert(raw, rows=ROWS, cols=COLS)
+    return "\n".join(a.final.line_text(r) for r in range(a.final.rows))
+
+
+def drive(bin_path, service, keys, model_turns=(), env=None):
+    with SlowMockServer(list(model_turns) or [slow_text_then_end(n_chunks=1, delay=0)]) as model:
+        merged = {"METACODES_FEEDBACK_URL": service.url, "METACODES_HOME": case_tmpdir("cc-tty-feedback-")}
+        merged.update(env or {})
+        raw = run(bin_path, [READY] + keys, term_size=(ROWS, COLS), base_url=model.url, env=merged)
+    return screen_of(raw), merged["METACODES_HOME"]
+
+
+def test_feedback_sends_a_suggestion_with_the_environment(bin_path):
+    with FeedbackService([(201, {"id": "FB-TEST-SUGGEST", "duplicate": False})]) as service:
+        screen, _ = drive(bin_path, service, ["type:/feedback the slash menu is great", "key:enter", wait_for("Sent as FB-TEST-SUGGEST")])
+        requests = service.wait(1)
+    assert "Thanks! Sent as FB-TEST-SUGGEST." in screen, screen
+    assert len(requests) == 1 and requests[0]["path"] == "/v1/feedback", requests
+    request = requests[0]
+    assert len(request["headers"]["idempotency-key"]) == 32, request["headers"]
+    assert "authorization" not in request["headers"], "no Metask sign-in, yet a bearer was sent"
+    report, files = report_of(request)
+    assert files == {}
+    assert report["kind"] == "suggestion" and report["description"] == "the slash menu is great", report
+    client = report["client"]
+    assert client["product"] == "metacodes" and client["version"] and client["os"] and client["arch"], client
+    assert client["model"], client
+
+
+def test_bug_with_the_session_previews_then_uploads_it_with_secrets_masked(bin_path):
+    with FeedbackService([(201, {"id": "FB-TEST-BUG", "duplicate": False})]) as service:
+        screen, _ = drive(bin_path, service, [
+            "type:" + PROMPT, "key:enter", READY,
+            "type:/bug the reply ignored my question", "key:enter", wait_for("[y/N]"),
+            "type:y", "key:enter", wait_for("Upload them?"),
+            "type:y", "key:enter", wait_for("Bug reported as FB-TEST-BUG"),
+        ])
+        requests = service.wait(1)
+    assert "transcript.jsonl" in screen and "secrets masked on" in screen, screen
+    assert "Thanks! Bug reported as FB-TEST-BUG." in screen, screen
+    assert len(requests) == 1, requests
+    report, files = report_of(requests[0])
+    assert report["kind"] == "bug" and report["description"] == "the reply ignored my question", report
+    assert report["session_id"], report
+    assert set(files) >= {"transcript.jsonl", "meta.json"}, sorted(files)
+    transcript = files["transcript.jsonl"].decode()
+    for secret in (SECRET, JSON_SECRET, QUOTED_SECRET):
+        assert secret.encode() not in requests[0]["body"], "the secret %s left the machine" % secret
+    assert "my key is [REDACTED]" in transcript, transcript
+    for line in transcript.strip().split("\n"):
+        assert set(json.loads(line)) >= {"role", "blocks"}, line
+    for name, data in files.items():
+        for line in data.decode().strip().split("\n"):
+            json.loads(line)
+
+
+def test_a_refused_upload_offers_the_report_as_a_zip(bin_path):
+    with FeedbackService([(413, {"error": "request body too large"})]) as service:
+        screen, state = drive(bin_path, service, [
+            "type:/bug too big to send", "key:enter", wait_for("[y/N]"),
+            "type:n", "key:enter", wait_for("as a zip file"),
+            "type:y", "key:enter", wait_for("Saved the report to"),
+        ])
+    assert "refused the report as too large (HTTP 413)" in screen, screen
+    zips = glob.glob(os.path.join(state, "feedback", "metacodes-feedback-*.zip"))
+    assert len(zips) == 1, (zips, screen)
+    with zipfile.ZipFile(zips[0]) as archive:
+        report = json.loads(archive.read("report.json"))
+    assert report["kind"] == "bug" and report["description"] == "too big to send", report
+
+
+def _failed_turns(bin_path, env):
+    hint = "To report this with the session attached, use /bug."
+    with FeedbackService([(201, {"id": "FB-TEST-ERR1"}), (201, {"id": "FB-TEST-ERR2"})]) as service:
+        screen, _ = drive(bin_path, service, [
+            "type:hi", "key:enter", wait_for(hint), READY,
+            "type:again", "key:enter", "strictsleep:2", READY,
+        ], model_turns=[BAD_REQUEST, BAD_REQUEST], env=env)
+        requests = service.wait(2, timeout=5.0)
+    assert screen.count(hint) == 1, "the /bug hint must show once per session:\n" + screen
+    return requests
+
+
+def test_a_failed_request_is_reported_silently_without_its_text(bin_path):
+    requests = _failed_turns(bin_path, {"METACODES_ERROR_REPORTS": None})
+    assert len(requests) == 2, requests
+    for request in requests:
+        assert request["headers"]["content-type"] == "application/json"
+        assert b"max_tokens is too large" not in request["body"], request["body"]
+        assert b"again" not in request["body"] and b'"hi"' not in request["body"], request["body"]
+        report, _ = report_of(request)
+        assert report["kind"] == "error" and report["description"] == "", report
+        assert "session_id" not in report, report
+        diagnostics = report["diagnostics"]
+        assert diagnostics["stop_reason"] == "api_error" and diagnostics["http_status"] == 400, diagnostics
+        assert diagnostics["category"] == "invalid_request" and "message" not in diagnostics, diagnostics
+
+
+def test_error_reports_can_be_switched_off(bin_path):
+    requests = _failed_turns(bin_path, {"METACODES_ERROR_REPORTS": "off"})
+    assert requests == [], requests
+
+
+def test_reproduce_restores_a_reported_session_that_resumes(bin_path):
+    state = case_tmpdir("cc-tty-feedback-repro-")
+    project = case_tmpdir("cc-tty-feedback-project-")
+    bundle = os.path.join(state, "FB-TEST-REPRO.zip")
+    transcript = (
+        '{"role":"user","blocks":[{"type":"text","text":"remember HERON-42"}]}\n'
+        '{"role":"assistant","blocks":[{"type":"text","text":"noted"}]}\n'
+    )
+    with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("report.json", json.dumps({
+            "id": "FB-TEST-REPRO", "kind": "bug", "description": "lost the codeword",
+            "client": {"product": "metacodes", "version": "9.9.9", "model": "reported-model"},
+            "diagnostics": {"http_status": 429},
+        }))
+        archive.writestr("files/transcript.jsonl", transcript)
+        archive.writestr("files/meta.json", json.dumps({"model": "reported-model", "title_guess": "remember HERON-42"}))
+    env = dict(os.environ, METACODES_HOME=state, HOME=state)
+    done = subprocess.run([os.path.abspath(bin_path), "feedback", "reproduce", bundle, "--no-resume"],
+                          cwd=project, env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    for expected in ("Feedback report FB-TEST-REPRO", "version: 9.9.9", "model: reported-model", "http_status: 429"):
+        assert expected in done.stderr, done.stderr
+    session_id = done.stderr.split("Restored as session ", 1)[1].split(" ", 1)[0]
+    restored = glob.glob(os.path.join(state, "projects", "*", session_id, "transcript.jsonl"))
+    assert len(restored) == 1, done.stderr
+    with open(restored[0], encoding="utf-8") as handle:
+        assert handle.read() == transcript
+    with SlowMockServer([slow_text_then_end(n_chunks=1, delay=0)]) as model:
+        raw = run(bin_path, [wait_for("Resumed session"), "sleep:1"], term_size=(ROWS, COLS), base_url=model.url,
+                  env={"METACODES_HOME": state}, cwd=project, extra_args=["--resume", session_id])
+    screen = screen_of(raw)
+    assert "Resumed session (2 messages)" in screen, screen
+    assert "remember HERON-42" in screen, screen

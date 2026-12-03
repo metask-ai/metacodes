@@ -279,6 +279,7 @@ session supplies its authenticated gateway by default; use `--base-url` or
 ```sh
 metacodes                                   # interactive TUI
 metacodes --resume <id>                     # the TUI, back in a session of this directory
+metacodes import codex <rollout.jsonl>      # bring a Codex session here (also claude-code, workbuddy, dsh)
 metacodes -p "explain src/main.zig" --json  # headless: one prompt, one NDJSON result
 metacodes -p - --stream-json < task.txt     # headless, streaming every event as NDJSON
 metacodes --web                             # browser UI on 127.0.0.1:7777
@@ -300,7 +301,10 @@ the answer when it comes.
 
 Leaving a session that has run a turn prints the command that reopens it,
 `metacodes --resume <id>`; inside the TUI, `/resume` lists this directory's
-sessions.
+sessions. To continue a conversation started in Claude Code, Codex, WorkBuddy
+or DeepSeek Harness, run `metacodes import <claude-code|codex|workbuddy|dsh>
+<session-file>` in the project directory and resume the id it prints;
+`metacodes import --help` lists where each agent keeps its sessions.
 
 In the prompt, Enter submits and Shift+Enter starts a new line where the
 terminal can tell the two apart. When the footer says `\ + ⏎ for newline`, end
