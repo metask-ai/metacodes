@@ -914,6 +914,8 @@ class ExecutorConfigTest(unittest.TestCase):
         argv = remote_spec["argv"]
         self.assertEqual(argv[argv.index("-a") + 1], "bench.harbor.harnesses:ClaudeCodeHarness")
         self.assertFalse([a for a in argv if a.startswith("bundle=")])
+        settings = json.loads(next(a for a in argv if a.startswith("config="))[len("config="):])
+        self.assertEqual(settings["permissions"]["deny"], ["WebSearch", "AskUserQuestion"])
 
 class ExecutorEntryTest(SetupFixture):
     def test_rejected_executor_changes_leave_config_and_backups_untouched(self):
@@ -1370,6 +1372,8 @@ class SshRunTest(SetupFixture):
         argv = json.loads((local / "argv.json").read_text())
         self.assertEqual(argv[argv.index("-a") + 1], "bench.harbor.harnesses:ClaudeCodeHarness")
         self.assertFalse([a for a in argv if a.startswith("bundle=")])
+        settings = json.loads(next(a for a in argv if a.startswith("config="))[len("config="):])
+        self.assertEqual(settings["permissions"]["deny"], ["WebSearch", "AskUserQuestion"])
         harbor_env = json.loads((local / "harbor-env.json").read_text())
         self.assertFalse(set(node_credentials) & set(harbor_env))
         self.assertTrue(harbor_env["METASK_API_KEY"].startswith("mcb-"))
