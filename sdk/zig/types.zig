@@ -260,6 +260,8 @@ pub const StopReason = enum(u32) {
     tool_loop = 6,
     checkpoint_budget_exhausted = 7,
     checkpoint_resource_limit = 8,
+    budget = 9,
+    backgrounded = 10,
 
     pub fn fromCode(code: u32) error{UnknownStopReason}!StopReason {
         return switch (code) {
@@ -271,6 +273,8 @@ pub const StopReason = enum(u32) {
             @intFromEnum(StopReason.tool_loop) => .tool_loop,
             @intFromEnum(StopReason.checkpoint_budget_exhausted) => .checkpoint_budget_exhausted,
             @intFromEnum(StopReason.checkpoint_resource_limit) => .checkpoint_resource_limit,
+            @intFromEnum(StopReason.budget) => .budget,
+            @intFromEnum(StopReason.backgrounded) => .backgrounded,
             else => error.UnknownStopReason,
         };
     }
@@ -284,6 +288,8 @@ pub const STOP_API_ERROR: u32 = @intFromEnum(StopReason.api_error);
 pub const STOP_TOOL_LOOP: u32 = @intFromEnum(StopReason.tool_loop);
 pub const STOP_CHECKPOINT_BUDGET_EXHAUSTED: u32 = @intFromEnum(StopReason.checkpoint_budget_exhausted);
 pub const STOP_CHECKPOINT_RESOURCE_LIMIT: u32 = @intFromEnum(StopReason.checkpoint_resource_limit);
+pub const STOP_BUDGET: u32 = @intFromEnum(StopReason.budget);
+pub const STOP_BACKGROUNDED: u32 = @intFromEnum(StopReason.backgrounded);
 
 /// V1 resource limits guard allocation-amplifying Host inputs. They are part
 /// of the public contract, not a claim that the same-process Host is untrusted.
@@ -312,6 +318,8 @@ pub const MAX_AUTH_REQUEST_BYTES_V1: u64 = 4 * 1024;
 pub const MAX_JSON_REQUEST_BYTES_V1: u64 = 64 * 1024;
 pub const MCP_TOOL_PREFIX = "mcp__";
 pub const MCP_TOOL_SEPARATOR = "__";
+pub const MAX_ASK_QUESTIONS_V1: u64 = 9;
+pub const ASK_CHAT_SENTINEL = "\x00__cc_chat_about_this__";
 /// Base64 payload cap for one image part. This is exactly the standard base64
 /// encoding of the Read tool's 3.75 MB raw-image limit, so an image that the
 /// built-in Read tool can attach is also submittable through the ABI.
@@ -1596,6 +1604,11 @@ pub const SessionJsonRequestFnV1 = *const fn (
     out_result_json: ?*OwnedBytesV1,
     out_diagnostic: ?*OwnedBytesV1,
 ) callconv(.c) u32;
+pub const SessionRequestBackgroundFnV1 = *const fn (
+    session: ?*SessionHandle,
+    run_id: u64,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
 pub const McpBeginLoginFnV1 = *const fn (
     runtime: ?*RuntimeHandle,
     request_json: BytesViewV1,
@@ -1648,6 +1661,8 @@ pub const SessionApiV1 = extern struct {
     abort: ?SessionAbortFnV1,
     submit_input: ?SessionSubmitInputFnV1,
     update_credential: ?SessionUpdateCredentialFnV1,
+    run_shell: ?SessionJsonRequestFnV1,
+    request_background: ?SessionRequestBackgroundFnV1,
 };
 
 pub const SessionControlApiV1 = extern struct {
@@ -1663,6 +1678,8 @@ pub const SessionControlApiV1 = extern struct {
     set_prompt_profile: ?SessionSetPromptProfileFnV1,
     update_permission_mode: ?SessionUpdatePermissionModeFnV1,
     rewind_to_user_message: ?SessionRewindToUserMessageFnV1,
+    set_run_policy: ?SessionJsonRequestFnV1,
+    reload_hooks: ?SessionJsonRequestFnV1,
 };
 
 pub const SkillApiV1 = extern struct {
@@ -1721,6 +1738,7 @@ pub const ApiV1 = extern struct {
     transcript: ?*const TranscriptApiV1,
     jobs: ?*const JobsApiV1,
     kg: ?*const KgApiV1,
+    teamwork: ?*const TeamworkApiV1,
 };
 
 /// Revision 24 (issue #277): the Session's host-scheduled team.
@@ -1789,6 +1807,12 @@ pub const JobsApiV1 = extern struct {
     cancel: ?SessionJsonRequestFnV1,
 };
 
+pub const TeamworkApiV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    snapshot: ?JsonRequestFnV1,
+};
+
 pub const KgApiV1 = extern struct {
     struct_size: u32,
     reserved0: u32,
@@ -1845,8 +1869,8 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(RuntimeApiV1));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeApiV1, "lock_process_spawn"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RuntimeApiV1, "unlock_process_spawn"));
-    try std.testing.expectEqual(@as(usize, 56), @sizeOf(SessionApiV1));
-    try std.testing.expectEqual(@as(usize, 88), @sizeOf(SessionControlApiV1));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(SessionApiV1));
+    try std.testing.expectEqual(@as(usize, 104), @sizeOf(SessionControlApiV1));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(SkillApiV1));
     try std.testing.expectEqual(@as(usize, 104), @sizeOf(McpApiV1));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(GoalApiV1));
@@ -1860,7 +1884,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(GoalUpdateV1, "objective"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(GoalUpdateV1, "token_budget"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(GoalUpdateV1, "action_code"));
-    try std.testing.expectEqual(@as(usize, 136), @sizeOf(ApiV1));
+    try std.testing.expectEqual(@as(usize, 144), @sizeOf(ApiV1));
+    try std.testing.expectEqual(@as(usize, 136), @offsetOf(ApiV1, "teamwork"));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(TeamworkApiV1));
     try std.testing.expectEqual(@as(usize, 112), @offsetOf(ApiV1, "transcript"));
     try std.testing.expectEqual(@as(usize, 120), @offsetOf(ApiV1, "jobs"));
     try std.testing.expectEqual(@as(usize, 128), @offsetOf(ApiV1, "kg"));
@@ -2028,7 +2054,9 @@ test "typed status and stop reason validate every public code" {
     try std.testing.expectError(error.UnknownStatus, Status.fromCode(std.math.maxInt(u32)));
     try std.testing.expectError(error.UnknownStopReason, StopReason.fromCode(0));
     try std.testing.expectEqual(StopReason.checkpoint_resource_limit, try StopReason.fromCode(8));
-    try std.testing.expectError(error.UnknownStopReason, StopReason.fromCode(9));
+    try std.testing.expectEqual(StopReason.budget, try StopReason.fromCode(9));
+    try std.testing.expectEqual(StopReason.backgrounded, try StopReason.fromCode(10));
+    try std.testing.expectError(error.UnknownStopReason, StopReason.fromCode(11));
     try std.testing.expectError(error.UnknownStopReason, StopReason.fromCode(std.math.maxInt(u32)));
 }
 

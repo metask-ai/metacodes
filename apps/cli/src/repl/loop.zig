@@ -3650,7 +3650,7 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
     const model = dialog.chosenModel() orelse return;
     const login = dialog.login orelse return;
 
-    var completed = login.complete(app.allocator, .{ .action = "store", .model = model, .effort = dialog.effort }) catch |err| {
+    var completed = login.complete(app.allocator, .{ .action = "store", .model = model, .effort = if (dialog.effort) |effort| effort.name() else null }) catch |err| {
         cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, @errorName(err), th.reset });
         return;
     };
@@ -3666,11 +3666,10 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
         cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, result.@"error" orelse completed.diagnostic, th.reset });
         return;
     }
-    const Effort = @typeInfo(@FieldType(app_mod.App.MetaskSession, "effort")).optional.child;
     app.bindMetaskSession(.{
         .gateway = dialog.gateway,
         .model = model,
-        .effort = if (dialog.effort) |name| Effort.parse(name) else null,
+        .effort = dialog.effort,
         .models_json = dialog.models_json,
     }) catch |err| {
         var rolled_back = login.completeJson(app.allocator, "{\"action\":\"rollback\"}") catch {
