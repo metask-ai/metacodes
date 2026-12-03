@@ -87,7 +87,11 @@ tests/
 ([doc/REPO_SPLIT_DESIGN.md](../doc/REPO_SPLIT_DESIGN.md) 第 4 步)。所以 TTY 用例只负责"TUI 把内核的结果画对、把输入交对":
 用例里顺带验证的内核行为(凭据和配置落盘、发给 provider 的请求、MCP/TinyKG 启动、teamwork 路由、
 信号收尾、账本),在 `tests/component`、`tests/integration` 或 `tests/contract` 里要有一条不经终端、
-行为改坏就失败的测试。新增 TTY 用例时同样先看它验证的是哪一边。
+行为改坏就失败的测试。每个 TTY 用例在 `tests/tty/kernel_equivalents.json` 里登记一类
+(`tui`、`harness`、`mixed`、`kernel`);`mixed` 和 `kernel` 列出等价的内核侧测试(`<文件>: <test 名>`,
+或 `tests/contract/scenarios/<场景>`)。`zig build test:tty-kernel-equivalents`(在 `gate:static` 和
+`test:units` 里)检查每个用例都有条目、`mixed`/`kernel` 至少列了一个测试、列出的测试确实存在且不在
+`apps/` 下。新增 TTY 用例或给内核测试改名时同步改这张表。
 
 新增 component/integration 测试文件必须登记进 `tests/integration_suite.zig`;
 `apps/cli/tests/component/` 下的登记进 `apps/cli/tests/suite.zig`
