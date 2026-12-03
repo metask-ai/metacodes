@@ -28,6 +28,7 @@ const state_env = @import("metacodes-runner").app.state_env;
 const prompt = @import("terminal_prompt.zig");
 const App = @import("metacodes-runner").app_root.App;
 const Slug = @import("metacodes-runner").model_picker.Slug;
+const kernel_admin = @import("../kernel_admin.zig");
 const kernel_auth = @import("../kernel_auth.zig");
 
 const USAGE =
@@ -254,41 +255,9 @@ const Removed = struct {
     login: Gone,
 };
 
-const Refusal = struct {
-    @"error": []const u8,
-    id: ?[]const u8 = null,
-    builtin: ?[]const u8 = null,
-    path: ?[]const u8 = null,
-    cause: ?[]const u8 = null,
-    name: ?[]const u8 = null,
-    problem: ?[]const u8 = null,
-    provider: ?[]const u8 = null,
-    suggestion: ?[]const u8 = null,
-    protocol: ?[]const u8 = null,
-    base_url: ?[]const u8 = null,
-    origin: ?[]const u8 = null,
-    key_path: ?[]const u8 = null,
-    stage: ?[]const u8 = null,
-
-    fn is(self: Refusal, kind: []const u8) bool {
-        return std.mem.eql(u8, self.@"error", kind);
-    }
-};
-
-fn Reply(comptime T: type) type {
-    return union(enum) {
-        ok: T,
-        refused: Refusal,
-        failed: []const u8,
-    };
-}
-
-fn answered(comptime T: type, sent: kernel_auth.Error!kernel_auth.Answer) Reply(T) {
-    var answer = sent catch |err| return .{ .failed = @errorName(err) };
-    if (answer.ok()) return if (answer.decode(T)) |value| .{ .ok = value } else |err| .{ .failed = @errorName(err) };
-    if (answer.decode(Refusal)) |refusal| return .{ .refused = refusal } else |_| {}
-    return .{ .failed = answer.diagnostic };
-}
+const Refusal = sdk.ProviderRefusal;
+const Reply = kernel_admin.Client(Refusal).Reply;
+const answered = kernel_admin.Client(Refusal).answered;
 
 const slots = struct {
     fn list(api: sdk.Api) sdk.types.JsonQueryFnV1 {
@@ -491,7 +460,7 @@ const Cli = struct {
             const secret = if (key) |found| found.secret orelse "" else "";
             const probed = switch (answered(Probed, kernel_auth.callKeyed(arena, slots.probe, request, secret))) {
                 .ok => |value| value,
-                .refused => |refusal| return kernelFailure(refusal.@"error"),
+                .refused => |refusal| return kernelFailure(@tagName(refusal.@"error")),
                 .failed => |why| return kernelFailure(why),
             };
             const result = probed.results[0];
@@ -539,11 +508,6 @@ const Cli = struct {
             std.debug.print("error: name at least one model with --model, or ask the endpoint with --probe\n", .{});
             return 2;
         }
-        if (models.items.len > dry.max_models) {
-            std.debug.print("error: {d} models; a provider holds at most {d}\n", .{ models.items.len, dry.max_models });
-            return 2;
-        }
-
         var request = base;
         request.models = models.items;
         const key: []const u8 = if (args.no_key) no_key_placeholder else if (listed != null) args.pasted_key orelse "" else "";
@@ -591,82 +555,90 @@ const Cli = struct {
     fn addRefused(self: Cli, refusal: Refusal, id: []const u8) u8 {
         const arena = self.arena;
         const path = refusal.path orelse "config.json";
-        if (refusal.is("invalid_id")) {
-            std.debug.print("error: '{s}' cannot be an id: lowercase letters, digits, '-', '_' and '.', starting with a letter or digit, at most 64\n", .{id});
-            return 2;
+        switch (refusal.@"error") {
+            .invalid_id => {
+                std.debug.print("error: '{s}' cannot be an id: lowercase letters, digits, '-', '_' and '.', starting with a letter or digit, at most 64\n", .{id});
+                return 2;
+            },
+            .builtin_id => {
+                std.debug.print("error: '{s}' is {s}, a provider metacodes ships; a provider of your own needs another id\n", .{ id, refusal.builtin orelse id });
+                return 2;
+            },
+            .config_unreadable => {
+                std.debug.print("error: {s} cannot be read ({s}); nothing was written\n", .{ path, refusal.cause orelse "unreadable" });
+                return 1;
+            },
+            .config_invalid => {
+                return reportConfigFailure(refusal, self.command);
+            },
+            .exists => {
+                std.debug.print("error: {s} already defines '{s}'. Change it with `{s} providers add {s} --replace …` (its id stays), or remove it first.\n", .{ path, id, self.command, id });
+                return 2;
+            },
+            .not_found => {
+                std.debug.print("error: there is no '{s}' in {s} to replace; leave out --replace to add it\n", .{ id, path });
+                return 2;
+            },
+            .nothing_to_replace => {
+                std.debug.print("error: --replace changes what you give with it (--display-name, --model, --protocol, …); nothing was given\n", .{});
+                return 2;
+            },
+            .key_env => {
+                std.debug.print("error: --key-env {s}: {s}\n", .{ refusal.name orelse "", keyEnvWhy(arena, withId(refusal, id)) });
+                return 2;
+            },
+            .duplicate_protocol => {
+                std.debug.print("error: --protocol {s} is given twice\n", .{refusal.protocol orelse ""});
+                return 2;
+            },
+            .missing_address => {
+                const wire = refusal.protocol orelse "";
+                std.debug.print("error: --protocol {s} needs an address: --base-url <url>, or --protocol {s}=<url>\n", .{ wire, wire });
+                return 2;
+            },
+            .invalid_base_url => {
+                std.debug.print("error: {s} cannot be an endpoint: {s}. Nothing was written.\n", .{ refusal.base_url orelse "", baseUrlWhy(refusal.problem orelse "") });
+                return 2;
+            },
+            .missing_protocol => {
+                std.debug.print("error: --base-url needs --protocol <wire> to say what it speaks: {s}\n", .{wireNames()});
+                return 2;
+            },
+            .no_channels => {
+                std.debug.print("error: give its address and protocol: --base-url <url> --protocol <wire> ({s})\n", .{wireNames()});
+                return 2;
+            },
+            .key_would_move => {
+                std.debug.print("error: a key is stored for '{s}' ({s}), and it would now go to {s}. Forget it first with `{s} logout --provider {s}`, then replace the address; nothing was written.\n", .{
+                    id, refusal.key_path orelse "keys/<id>.json", refusal.origin orelse "", self.command, id,
+                });
+                return 2;
+            },
+            .no_models => {
+                std.debug.print("error: name at least one model with --model, or ask the endpoint with --probe\n", .{});
+                return 2;
+            },
+            .definition_unreadable => {
+                std.debug.print("error: its definition in {s} cannot be read; nothing was written\n", .{path});
+                return 1;
+            },
+            .rejected => {
+                reportRejected(path, refusal);
+                return 1;
+            },
+            .write_failed, .lock_busy, .revision_conflict => {
+                return reportConfigFailure(refusal, self.command);
+            },
+            .too_many_channels => {
+                std.debug.print("error: a provider supports at most {d} channels; remove extra --protocol entries\n", .{sdk.protocol.MAX_PROVIDER_CHANNELS});
+                return 1;
+            },
+            .too_many_models => {
+                std.debug.print("error: a provider supports at most {d} models; remove extra --model entries or use fewer --probe results\n", .{sdk.protocol.MAX_PROVIDER_MODELS});
+                return 2;
+            },
+            .unknown_provider, .invalid_display_name, .unknown_dialect, .invalid_auth, .unknown_protocol, .not_defined, .not_configured, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected => return kernelFailure(@tagName(refusal.@"error")),
         }
-        if (refusal.is("builtin_id")) {
-            std.debug.print("error: '{s}' is {s}, a provider metacodes ships; a provider of your own needs another id\n", .{ id, refusal.builtin orelse id });
-            return 2;
-        }
-        if (refusal.is("config_unreadable")) {
-            std.debug.print("error: {s} cannot be read ({s}); nothing was written\n", .{ path, refusal.cause orelse "unreadable" });
-            return 1;
-        }
-        if (refusal.is("config_invalid")) {
-            std.debug.print("error: {s} is not a JSON object with a custom_providers object; nothing was written. `{s} --check-providers` says more.\n", .{ path, self.command });
-            return 1;
-        }
-        if (refusal.is("exists")) {
-            std.debug.print("error: {s} already defines '{s}'. Change it with `{s} providers add {s} --replace …` (its id stays), or remove it first.\n", .{ path, id, self.command, id });
-            return 2;
-        }
-        if (refusal.is("not_found")) {
-            std.debug.print("error: there is no '{s}' in {s} to replace; leave out --replace to add it\n", .{ id, path });
-            return 2;
-        }
-        if (refusal.is("nothing_to_replace")) {
-            std.debug.print("error: --replace changes what you give with it (--display-name, --model, --protocol, …); nothing was given\n", .{});
-            return 2;
-        }
-        if (refusal.is("key_env")) {
-            std.debug.print("error: --key-env {s}: {s}\n", .{ refusal.name orelse "", keyEnvWhy(arena, withId(refusal, id)) });
-            return 2;
-        }
-        if (refusal.is("duplicate_protocol")) {
-            std.debug.print("error: --protocol {s} is given twice\n", .{refusal.protocol orelse ""});
-            return 2;
-        }
-        if (refusal.is("missing_address")) {
-            const wire = refusal.protocol orelse "";
-            std.debug.print("error: --protocol {s} needs an address: --base-url <url>, or --protocol {s}=<url>\n", .{ wire, wire });
-            return 2;
-        }
-        if (refusal.is("invalid_base_url")) {
-            std.debug.print("error: {s} cannot be an endpoint: {s}. Nothing was written.\n", .{ refusal.base_url orelse "", baseUrlWhy(refusal.problem orelse "") });
-            return 2;
-        }
-        if (refusal.is("missing_protocol")) {
-            std.debug.print("error: --base-url needs --protocol <wire> to say what it speaks: {s}\n", .{wireNames()});
-            return 2;
-        }
-        if (refusal.is("no_channels")) {
-            std.debug.print("error: give its address and protocol: --base-url <url> --protocol <wire> ({s})\n", .{wireNames()});
-            return 2;
-        }
-        if (refusal.is("key_would_move")) {
-            std.debug.print("error: a key is stored for '{s}' ({s}), and it would now go to {s}. Forget it first with `{s} logout --provider {s}`, then replace the address; nothing was written.\n", .{
-                id, refusal.key_path orelse "keys/<id>.json", refusal.origin orelse "", self.command, id,
-            });
-            return 2;
-        }
-        if (refusal.is("no_models")) {
-            std.debug.print("error: name at least one model with --model, or ask the endpoint with --probe\n", .{});
-            return 2;
-        }
-        if (refusal.is("definition_unreadable")) {
-            std.debug.print("error: its definition in {s} cannot be read; nothing was written\n", .{path});
-            return 1;
-        }
-        if (refusal.is("rejected")) {
-            reportRejected(path, refusal);
-            return 1;
-        }
-        if (refusal.is("write_failed") or refusal.is("lock_busy") or refusal.is("revision_conflict")) {
-            std.debug.print("error: {s} was not written ({s})\n", .{ path, refusal.cause orelse writeCause(refusal) });
-            return 1;
-        }
-        return kernelFailure(refusal.@"error");
     }
 
     fn probeKey(self: Cli, args: *AddArgs, id: []const u8, dry: DryRun) !?ResolvedKey {
@@ -813,20 +785,26 @@ const Cli = struct {
     }
 
     fn probeRefused(self: Cli, refusal: Refusal) u8 {
-        if (refusal.is("builtin_id")) {
-            std.debug.print("error: {s} is a provider metacodes ships, and its models come with it (see /model); probe asks the providers you added\n", .{refusal.builtin orelse ""});
-            return 2;
+        switch (refusal.@"error") {
+            .builtin_id => {
+                std.debug.print("error: {s} is a provider metacodes ships, and its models come with it (see /model); probe asks the providers you added\n", .{refusal.builtin orelse ""});
+                return 2;
+            },
+            .unknown_provider => {
+                return self.unknownProvider(refusal.provider orelse "");
+            },
+            .missing_address => {
+                std.debug.print("error: --protocol {s} needs an address\n", .{refusal.protocol orelse ""});
+                return 2;
+            },
+            .invalid_base_url => {
+                std.debug.print("error: {s} cannot be an endpoint: {s}\n", .{ refusal.base_url orelse "", baseUrlWhy(refusal.problem orelse "") });
+                return 2;
+            },
+            .revision_conflict, .lock_busy, .write_failed, .config_unreadable, .invalid_id, .no_models, .definition_unreadable, .rejected, .config_invalid, .exists, .not_found, .nothing_to_replace, .invalid_display_name, .unknown_dialect, .invalid_auth, .key_env, .unknown_protocol, .duplicate_protocol, .missing_protocol, .no_channels, .too_many_channels, .key_would_move, .too_many_models, .not_defined, .not_configured, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected => {
+                return kernelFailure(@tagName(refusal.@"error"));
+            },
         }
-        if (refusal.is("unknown_provider")) return self.unknownProvider(refusal.provider orelse "");
-        if (refusal.is("missing_address")) {
-            std.debug.print("error: --protocol {s} needs an address\n", .{refusal.protocol orelse ""});
-            return 2;
-        }
-        if (refusal.is("invalid_base_url")) {
-            std.debug.print("error: {s} cannot be an endpoint: {s}\n", .{ refusal.base_url orelse "", baseUrlWhy(refusal.problem orelse "") });
-            return 2;
-        }
-        return kernelFailure(refusal.@"error");
     }
 
     fn unknownProvider(self: Cli, name: []const u8) u8 {
@@ -840,11 +818,15 @@ const Cli = struct {
         const listing = switch (answered(Listing, kernel_auth.query(self.arena, slots.list))) {
             .ok => |value| value,
             .refused => |refusal| {
-                if (refusal.is("config_unreadable")) {
-                    std.debug.print("error: {s} cannot be read ({s})\n", .{ refusal.path orelse "config.json", refusal.cause orelse "unreadable" });
-                    return 1;
+                switch (refusal.@"error") {
+                    .config_unreadable => {
+                        std.debug.print("error: {s} cannot be read ({s})\n", .{ refusal.path orelse "config.json", refusal.cause orelse "unreadable" });
+                        return 1;
+                    },
+                    .revision_conflict, .lock_busy, .write_failed, .unknown_provider, .invalid_id, .builtin_id, .no_models, .definition_unreadable, .rejected, .config_invalid, .exists, .not_found, .nothing_to_replace, .invalid_display_name, .unknown_dialect, .invalid_auth, .key_env, .unknown_protocol, .duplicate_protocol, .missing_address, .invalid_base_url, .missing_protocol, .no_channels, .too_many_channels, .key_would_move, .too_many_models, .not_defined, .not_configured, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected => {
+                        return kernelFailure(@tagName(refusal.@"error"));
+                    },
                 }
-                return kernelFailure(refusal.@"error");
             },
             .failed => |why| return kernelFailure(why),
         };
@@ -917,20 +899,27 @@ const Cli = struct {
         const removed = switch (answered(Removed, kernel_auth.call(self.arena, slots.removeCustom, .{ .provider = id }))) {
             .ok => |value| value,
             .refused => |refusal| {
-                if (refusal.is("invalid_id")) {
-                    std.debug.print("error: '{s}' is not a provider id\n", .{id});
-                    return 2;
-                }
-                if (refusal.is("builtin_id")) {
-                    std.debug.print("error: {s} is a provider metacodes ships and cannot be removed. `/providers disable {s}` hides it; `{s} logout --provider {s}` forgets its key.\n", .{ refusal.builtin orelse id, id, self.command, id });
-                    return 2;
-                }
-                if (refusal.is("not_configured")) {
-                    std.debug.print("No provider '{s}' is configured here; nothing to remove.\n", .{id});
-                } else if (refusal.is("rejected")) {
-                    std.debug.print("error: the configuration was not written: without '{s}' part of it would not load. `{s} --check-providers` shows the file as it is now.\n", .{ id, self.command });
-                } else {
-                    std.debug.print("error: nothing was removed (ConfigUnavailable)\n", .{});
+                switch (refusal.@"error") {
+                    .invalid_id => {
+                        std.debug.print("error: '{s}' is not a provider id\n", .{id});
+                        return 2;
+                    },
+                    .builtin_id => {
+                        std.debug.print("error: {s} is a provider metacodes ships and cannot be removed. `/providers disable {s}` hides it; `{s} logout --provider {s}` forgets its key.\n", .{ refusal.builtin orelse id, id, self.command, id });
+                        return 2;
+                    },
+                    .not_configured => {
+                        std.debug.print("No provider '{s}' is configured here; nothing to remove.\n", .{id});
+                    },
+                    .rejected => {
+                        std.debug.print("error: the configuration was not written: without '{s}' part of it would not load. `{s} --check-providers` shows the file as it is now.\n", .{ id, self.command });
+                    },
+                    .lock_busy, .revision_conflict, .write_failed => {
+                        return reportConfigFailure(refusal, self.command);
+                    },
+                    .config_unreadable, .unknown_provider, .no_models, .definition_unreadable, .config_invalid, .exists, .not_found, .nothing_to_replace, .invalid_display_name, .unknown_dialect, .invalid_auth, .key_env, .unknown_protocol, .duplicate_protocol, .missing_address, .invalid_base_url, .missing_protocol, .no_channels, .too_many_channels, .key_would_move, .too_many_models, .not_defined, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected => {
+                        std.debug.print("error: nothing was removed (ConfigUnavailable)\n", .{});
+                    },
                 }
                 return 1;
             },
@@ -962,15 +951,22 @@ const Cli = struct {
             if (answer.len == 0) continue;
             switch (dryRun(arena, .{ .id = answer })) {
                 .refused => |refusal| {
-                    if (refusal.is("invalid_id")) {
-                        std.debug.print("  lowercase letters, digits, '-', '_' and '.', starting with a letter or digit\n", .{});
-                        continue;
+                    switch (refusal.@"error") {
+                        .invalid_id => {
+                            std.debug.print("  lowercase letters, digits, '-', '_' and '.', starting with a letter or digit\n", .{});
+                            continue;
+                        },
+                        .builtin_id => {
+                            std.debug.print("  that is {s}, which metacodes ships; pick another\n", .{refusal.builtin orelse answer});
+                            continue;
+                        },
+                        .exists => {
+                            args.existing = true;
+                        },
+                        .revision_conflict, .lock_busy, .write_failed, .config_unreadable, .unknown_provider, .no_models, .definition_unreadable, .rejected, .config_invalid, .not_found, .nothing_to_replace, .invalid_display_name, .unknown_dialect, .invalid_auth, .key_env, .unknown_protocol, .duplicate_protocol, .missing_address, .invalid_base_url, .missing_protocol, .no_channels, .too_many_channels, .key_would_move, .too_many_models, .not_defined, .not_configured, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected => {
+                            args.existing = false;
+                        },
                     }
-                    if (refusal.is("builtin_id")) {
-                        std.debug.print("  that is {s}, which metacodes ships; pick another\n", .{refusal.builtin orelse answer});
-                        continue;
-                    }
-                    args.existing = refusal.is("exists");
                 },
                 else => {},
             }
@@ -984,7 +980,7 @@ const Cli = struct {
             const answer = ask(arena, "Base URL (https://…, or http://127.0.0.1:<port>/… on this machine): ") orelse return 130;
             if (answer.len == 0) continue;
             const channels = [_]ChannelRequest{.{ .protocol = "openai_chat", .base_url = answer }};
-            if (self.refusedWhy(&args, &channels, null, "invalid_base_url")) |refusal| {
+            if (self.refusedWhy(&args, &channels, null, .invalid_base_url)) |refusal| {
                 std.debug.print("  {s}\n", .{baseUrlWhy(refusal.problem orelse "")});
                 continue;
             }
@@ -1034,7 +1030,7 @@ const Cli = struct {
                 const suggested = suggestedKeyEnv(arena, id);
                 const answer = ask(arena, std.fmt.allocPrint(arena, "Variable name (Enter: {s}): ", .{suggested}) catch return outOfMemory()) orelse return 130;
                 const chosen = if (answer.len == 0) suggested else answer;
-                if (self.refusedWhy(&args, &.{}, chosen, "key_env")) |refusal| {
+                if (self.refusedWhy(&args, &.{}, chosen, .key_env)) |refusal| {
                     std.debug.print("  {s}\n", .{keyEnvWhy(arena, withId(refusal, id))});
                     continue;
                 }
@@ -1073,10 +1069,10 @@ const Cli = struct {
         return self.finishAdd(&args);
     }
 
-    fn refusedWhy(self: Cli, args: *const AddArgs, channels: []const ChannelRequest, key_env: ?[]const u8, kind: []const u8) ?Refusal {
+    fn refusedWhy(self: Cli, args: *const AddArgs, channels: []const ChannelRequest, key_env: ?[]const u8, kind: sdk.ProviderRefusalKind) ?Refusal {
         const request: AddRequest = .{ .id = args.id.?, .replace = args.existing, .channels = channels, .key_env = key_env };
         return switch (dryRun(self.arena, request)) {
-            .refused => |refusal| if (refusal.is(kind)) refusal else null,
+            .refused => |refusal| if (refusal.@"error" == kind) refusal else null,
             else => null,
         };
     }
@@ -1130,10 +1126,14 @@ fn withId(refusal: Refusal, id: []const u8) Refusal {
     return named;
 }
 
-fn writeCause(refusal: Refusal) []const u8 {
-    if (refusal.is("lock_busy")) return "LockBusy";
-    if (refusal.is("revision_conflict")) return "RevisionConflict";
-    return "WriteFailed";
+fn reportConfigFailure(refusal: Refusal, command: []const u8) u8 {
+    const kind: kernel_admin.ConfigFailure = switch (refusal.@"error") {
+        .lock_busy => .lock_busy,
+        .revision_conflict => .revision_conflict,
+        .config_invalid => .config_invalid,
+        else => .write_failed,
+    };
+    return kernel_admin.reportProviderConfigFailure(kind, refusal.path orelse "config.json", refusal.cause, command);
 }
 
 fn reportRejected(path: []const u8, refusal: Refusal) void {
@@ -1172,19 +1172,21 @@ pub const Removal = struct {
     login_left: bool = false,
 };
 
-pub const RemoveError = error{ NotConfigured, Rejected, ConfigUnavailable, RuntimeNotStarted, OutOfMemory };
+pub const RemoveError = error{ NotConfigured, Rejected, ConfigUnavailable, RuntimeNotStarted, OutOfMemory, LockBusy, RevisionConflict, WriteFailed };
 
 fn removeDefinition(arena: std.mem.Allocator, id: Slug) RemoveError!?Removed {
     return switch (answered(Removed, kernel_auth.call(arena, slots.removeCustom, .{ .provider = id.slice(), .require_definition = true }))) {
         .ok => |removed| removed,
-        .refused => |refusal| if (refusal.is("not_defined") or refusal.is("builtin_id"))
-            null
-        else if (refusal.is("not_configured"))
-            error.NotConfigured
-        else if (refusal.is("rejected"))
-            error.Rejected
-        else
-            error.ConfigUnavailable,
+        .refused => |refusal| switch (refusal.@"error") {
+            .not_defined => null,
+            .builtin_id => null,
+            .not_configured => error.NotConfigured,
+            .rejected => error.Rejected,
+            .lock_busy => error.LockBusy,
+            .revision_conflict => error.RevisionConflict,
+            .write_failed => error.WriteFailed,
+            .config_unreadable, .unknown_provider, .invalid_id, .no_models, .definition_unreadable, .config_invalid, .exists, .not_found, .nothing_to_replace, .invalid_display_name, .unknown_dialect, .invalid_auth, .key_env, .unknown_protocol, .duplicate_protocol, .missing_address, .invalid_base_url, .missing_protocol, .no_channels, .too_many_channels, .key_would_move, .too_many_models, .config_unavailable, .missing_model, .unknown_model, .invalid_effort, .selection_rejected => error.ConfigUnavailable,
+        },
         .failed => |why| if (std.mem.eql(u8, why, "RuntimeNotStarted"))
             error.RuntimeNotStarted
         else if (std.mem.eql(u8, why, "OutOfMemory"))

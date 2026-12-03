@@ -1176,7 +1176,118 @@ pub fn encodeSkillArguments(
     return encoded;
 }
 
+pub const MAX_PROVIDER_CHANNELS: usize = 16;
+pub const MAX_PROVIDER_MODELS: usize = 128;
+
+pub const ProviderRefusalKind = enum {
+    revision_conflict,
+    lock_busy,
+    write_failed,
+    config_unreadable,
+    unknown_provider,
+    invalid_id,
+    builtin_id,
+    no_models,
+    definition_unreadable,
+    rejected,
+    config_invalid,
+    exists,
+    not_found,
+    nothing_to_replace,
+    invalid_display_name,
+    unknown_dialect,
+    invalid_auth,
+    key_env,
+    unknown_protocol,
+    duplicate_protocol,
+    missing_address,
+    invalid_base_url,
+    missing_protocol,
+    no_channels,
+    too_many_channels,
+    key_would_move,
+    too_many_models,
+    not_defined,
+    not_configured,
+    config_unavailable,
+    missing_model,
+    unknown_model,
+    invalid_effort,
+    selection_rejected,
+};
+
+pub const McpRefusalKind = enum {
+    lock_busy,
+    config_invalid,
+    write_failed,
+    invalid_name,
+    missing_entry,
+    invalid_entry,
+    configured_elsewhere,
+    server_exists,
+    legacy_entry,
+    server_not_found,
+    unknown_server,
+    stdio_server,
+    remove_failed,
+    sends_authorization,
+};
+
+pub const ProviderRefusal = struct {
+    @"error": ProviderRefusalKind,
+    auth: ?[]const u8 = null,
+    dialect: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    effort: ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+    id: ?[]const u8 = null,
+    builtin: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+    cause: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    problem: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
+    suggestion: ?[]const u8 = null,
+    protocol: ?[]const u8 = null,
+    base_url: ?[]const u8 = null,
+    origin: ?[]const u8 = null,
+    key_path: ?[]const u8 = null,
+    stage: ?[]const u8 = null,
+};
+
+pub fn decodeProviderRefusal(allocator: std.mem.Allocator, encoded: []const u8) DecodeError!std.json.Parsed(ProviderRefusal) {
+    return decode(ProviderRefusal, allocator, encoded);
+}
+
+pub const McpRefusal = struct {
+    @"error": McpRefusalKind,
+    name: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+    label: ?[]const u8 = null,
+    legacy: ?[]const u8 = null,
+    problem: ?[]const u8 = null,
+    cause: ?[]const u8 = null,
+};
+
+pub fn decodeMcpRefusal(allocator: std.mem.Allocator, encoded: []const u8) DecodeError!std.json.Parsed(McpRefusal) {
+    return decode(McpRefusal, allocator, encoded);
+}
+
 pub const AuthRevocation = enum { revoked, nothing_stored, not_offered, failed, timed_out };
+
+test "provider and MCP refusal decoders retain fields and reject unknown reasons" {
+    var provider = try decodeProviderRefusal(std.testing.allocator, "{\"error\":\"lock_busy\",\"path\":\"config.json\",\"extra\":true}");
+    defer provider.deinit();
+    try std.testing.expectEqual(ProviderRefusalKind.lock_busy, provider.value.@"error");
+    try std.testing.expectEqualStrings("config.json", provider.value.path.?);
+    var mcp = try decodeMcpRefusal(std.testing.allocator, "{\"error\":\"invalid_entry\",\"problem\":\"missing command\"}");
+    defer mcp.deinit();
+    try std.testing.expectEqual(McpRefusalKind.invalid_entry, mcp.value.@"error");
+    try std.testing.expectEqualStrings("missing command", mcp.value.problem.?);
+    try std.testing.expectError(error.InvalidPayload, decodeProviderRefusal(std.testing.allocator, "{\"error\":\"future_reason\"}"));
+    try std.testing.expectError(error.InvalidPayload, decodeMcpRefusal(std.testing.allocator, "{\"error\":\"invalid_id\"}"));
+    try std.testing.expectError(error.InvalidPayload, decodeProviderRefusal(std.testing.allocator, "{}"));
+}
 pub const AuthReplaced = enum { nothing_replaced, revoked, failed, timed_out, other_site };
 pub const AuthImportErrorKind = enum {
     UnknownProvider,
