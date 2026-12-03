@@ -30,8 +30,8 @@ metacodes-core 是一个**无 UI、无 CLI** 的 LLM 编码-agent 引擎。它�
    `@import`(含函数体与 test 块)检查这条规则;现存的几条边记在只减不增的 baseline 里,
    `packages/coding/src/core/` 没有 baseline。前端再多,core 不被污染,core 不依赖任何前端。
    同一个 gate 也管反方向的一条(#445):`apps/cli/src/daemon/`、`apps/cli/src/web/` 下的文件不得直接
-   import `packages/coding/src/core/agent_loop.zig`(宿主经 `core/session_host.zig` 驱动内核),现存的两条
-   (`daemon/app_driver.zig`、`web/session.zig`)记在只减不增的 baseline 里。
+   import `packages/coding/src/core/agent_loop.zig`(宿主经 `core/session_host.zig` 驱动内核),#1080 起
+   两者都经 `HostedSession` 运行,这条的 baseline 已经清空。
 
 2. **窄腰协议(narrow waist)**。core↔UI 全部走 `UiBackend` 的 **emit/poll 两个函数指针** +
    一个**全可序列化**的 `CoreEvent`/`UiEvent` union。无指针、无闭包穿过协议 → 同一协议可进程内
