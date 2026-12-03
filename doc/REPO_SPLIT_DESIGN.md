@@ -394,6 +394,36 @@ EOF2
 取值：它们是 ABI 宿主的约定（Run 身份、宿主工具、Skill 目录、候选回复观察、流式重试次数、按工作区
 解析相对路径、不着色），TUI 设了会改变发给 provider 的字节或终端显示。
 
+**剩余引用清单（任务 3.12，main `e4c714a59`）。** `apps/cli/src` 里 `metacodes-internal` 162 处、
+`metacodes-runner` 56 处，`layer:check` 让两个数都只减不增（`doc/CI_DESIGN.md` §2）。TUI 现在经
+`apps/cli/src/kernel_runtime.zig` 持有一个进程级的 ABI Runtime，没有 ABI Session，所以 Runtime 级的表现在
+就能用，Session 级的表要等 TUI 改为持有 ABI Session，后者又要 Session 能提供 TUI 的全部工具和对象
+（META-367 第 3 部分的 a2、b、c、d）。下表按改走的地方分组，处数是 `"metacodes-…").路径` 的出现次数：
+
+| 组 | 引用（处数） | 主要文件 | 改走 | main 上有没有 |
+|---|---|---|---|---|
+| 会话记录的回看 | `core.conversation`、`core.message`、`core.host_injection_meter`、`core.session_id` 中回放和查看器的部分（约 11） | `repl/replay.zig`、`repl/transcript_viewer.zig` | `transcript` 表的 `read_messages`、`resolve_session_id` | 有（Runtime 级） |
+| 知识图谱命令 | `kg.client`、`kg.plan_view`、`kg.autosync`（3） | `repl/loop.zig` | `kg` 表的 `status`、`plan_view`、`sync` | 有（Runtime 级） |
+| 内核自有子命令 | `feedback_reproduce`、`kernel_commands`、`headless`、`startup`、`login_status`、`key_sign_in`、`app.*` 启动项（约 15，runner） | `main.zig`、`app/` | 转给运行器可执行文件（META-328 的做法）或 `auth`、`provider` 表 | 有 |
+| 呈现逻辑和值类型 | `types`（12）、`api.catalog`、`core.usage`（4）、`api.model_error`（4）、`core.shutdown`（3） | 各处 | 搬进 TUI 或 `base`（任务 3.11）；模型错误走 `on_event` 的模型失败详情 | 不需要新表；用量事件和关停标志 main 上没有 |
+| 权限对话 | `permission.bash_parser`、`tools.ask_user`、`tools.context`、`core.protocol` 中对话的部分 | `repl/tui/dialog/` | `on_ui_request`，权限请求带“难以撤销”标记 | 标记没有（META-367 第 2 部分剩余项） |
+| 事件和 UI 后端 | `core.protocol`（17）、`api.stream`、`core.*_backend`（4） | `repl/tui/tui_backend.zig`、`web/backend.zig`、`daemon/` | `on_event`、`on_ui_request` | 有，但要 Session |
+| 运行策略 | `core.check_gate`、`isolated_verifier`、`learning_turn`、`test_integrity`、`delivery_cadence`、`stall_gate`（7） | `repl/loop.zig`、`web/session.zig` | `session_control.set_run_policy` | 有（#1096），要 Session |
+| 后台任务和子 agent | `core.agent_job_registry`（8）、`core.task_store`（3）、`core.subagent` | `repl/tui/`、`web/session.zig` | `jobs` 表 | 有（#1117、#1119），要 Session |
+| 事件日志和运行记录 | `core.event_journal`（5）、`core.tool_observation_journal`（3）、`core.project_rule_activation`（3）、`core.transcript`（2） | `web/`、`daemon/` | 订阅事件后宿主自己落盘；`describe` 的 `run_control` | 读事件日志的接口没有（META-367 第 2 部分剩余项） |
+| 团队和 teamwork | `teamwork.*`（13）、`swarm.*`（9）、`teamwork_host` | `repl/teamwork*.zig`、`repl/tui/widget/agent_tree.zig`、`repl/loop.zig` | `team`、`teamwork` 表 | `snapshot` 有，`prepare`/`start`/`interview` 等 META-367 a2 |
+| 知识图谱召回 | `kg.inject`、`kg.scoped_recall`（6） | `repl/loop.zig`、`web/session.zig`、`daemon/app_driver.zig` | 在 Session 的 Run 内召回 | 等 META-367 b |
+| 运行环境 | `telemetry.*`（3）、`client`、`api.last_error` | `web/`、`session_service.zig` | Session 持有，遥测开关进运行时配置 | 等 META-367 c |
+| 扩展、工具和权限对象 | `app.mcp_startup`（5）、`skills.cli_adapter`、`tools_root`、`tools.bash`、`permission_root`、`permission.mode`、`permission.hooks`、`core.hosted_session`、`core.agent_loop` | `session_service.zig`、`repl/loop.zig` | Session 持有，和 `mcp`、`skill` 表对齐 | 等 META-367 d |
+| `App` 和模型选择器 | `app_root`（17）、`model_picker`（9）、`app.*` 其余、`feedback*`、`next_step`、`web_surface` | 几乎每个宿主文件 | 宿主持有 ABI Session；选择器经 `models` 表和 Session 取数据 | 要 Session |
+
+**哪个宿主现在就能切：没有一个能整体切。** web 和 daemon 的运行路径用到知识图谱召回（b）和遥测（c），REPL
+另外用到团队（a2）和扩展（d），所以三个宿主的运行路径都要等 META-367 做完。现在就能做、且不碰
+teamwork 文件的是前三组和“呈现逻辑和值类型”里不需要新接口的部分：会话回看改走 `transcript` 表，
+`/kg` 命令改走 `kg` 表，内核自有子命令转给运行器，值类型和呈现逻辑搬进 TUI 或 `base`，合计约 50 处。
+“用量事件”“关停标志”“难以撤销标记”“读事件日志”这几项 ABI 在 main 上还没有，也不在 META-367 的
+a2、b、c、d 列表里，要先在 META-367 确认归属。
+
 ## 8. 第 2、3 步的任务分解
 
 规模按改动量估：S 是一个 PR、几百行以内；M 是两三个 PR 或一两千行；L 是五个以上 PR 或跨多个大文件的移动。估计基于上面的归类，没有试做。
@@ -435,7 +465,7 @@ grep -rl '@import("cc")' apps/cli/tests | wc -l                                 
 
 | 编号 | 任务 | 对应 | 依赖 | 规模 |
 |---|---|---|---|---|
-| 3.0 | 在 `layer:check` 里把 `apps/cli/src` 对 `metacodes-internal` 的引用数设成只减不增（现在 1331）：和 PR 的 base 比，`cli-internal-growth` 标签放行紧急修复（`doc/CI_DESIGN.md` §2） | — | 无 | S |
+| 3.0 | 在 `layer:check` 里把 `apps/cli/src` 对 `metacodes-internal` 和 `metacodes-runner` 的引用数设成只减不增（开始时 1331，`metacodes-runner` 后来加入，当时 56）：和 PR 的 base 比，`cli-internal-growth` 标签放行紧急修复（`doc/CI_DESIGN.md` §2） | — | 无 | S |
 | 3.1 | 运行时配置：扩展 Runtime 和 Session 配置，传入 §4.3 的设置（含宿主声明的信号策略，内核创建 I/O 时遵守）；解决 `platform/process.zig` 两份 fork 锁的问题 | §4.3、§6.6 | 2.6 | M |
 | 3.2 | TUI、web、daemon 在 Zig 层换到 `AgentSession`，补齐 §7 的 46 个字段 | §6.4、§7 | 2.2 | L |
 | 3.3 | ABI：登录与凭据 | §6.1 | 3.1 | M |

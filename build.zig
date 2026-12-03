@@ -3198,13 +3198,13 @@ fn addLayerCheck(b: *std.Build, gate_static_step: *std.Build.Step, units_test_st
     if (b.option([]const u8, "layer-base", "Git ref whose layer_baseline.zon and kernel_budget layer:check may not exceed")) |base| {
         layer_run.addArgs(&.{ "--base", base });
     }
-    if (b.option(bool, "layer-allow-cli-internal-growth", "layer:check: let apps/cli/src use metacodes-internal more often than the base (the PR's cli-internal-growth label)") orelse false) {
+    if (b.option(bool, "layer-allow-cli-internal-growth", "layer:check: let apps/cli/src use metacodes-internal or metacodes-runner more often than the base (the PR's cli-internal-growth label)") orelse false) {
         layer_run.addArg("--allow-cli-internal-growth");
     }
     if (b.option(bool, "layer-allow-widening", "layer:check: let allowed_dependencies widen against the base (the PR's layer-widening label)") orelse false) {
         layer_run.addArg("--allow-widening");
     }
-    if (b.option([]const u8, "layer-summary", "layer:check: Markdown file to append the apps/cli/src count of metacodes-internal uses to")) |summary| {
+    if (b.option([]const u8, "layer-summary", "layer:check: Markdown file to append the apps/cli/src counts of metacodes-internal and metacodes-runner uses to")) |summary| {
         layer_run.addArgs(&.{ "--summary", summary });
     }
     layer_run.addFileInput(b.path("layers.zon"));

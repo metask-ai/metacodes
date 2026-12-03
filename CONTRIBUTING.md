@@ -86,8 +86,8 @@ reviewer (human or agent) applies. The ideas behind it:
 - Follow the [direct merge commands](doc/CI_DESIGN.md#3-pr-only-validation-and-merge-policy)
   when merging a reviewed PR into main.
 - Keep each pull request to one outcome and describe it from the user's side.
-- Do not add uses of `metacodes-internal` under `apps/cli/src`; CI fails a
-  PR that has more than its base. An urgent fix that needs one carries the
+- Do not add uses of `metacodes-internal` or `metacodes-runner` under
+  `apps/cli/src`; CI fails a PR that has more of either than its base. An urgent fix that needs one carries the
   `cli-internal-growth` label and says why in the description
   ([doc/CI_DESIGN.md](doc/CI_DESIGN.md#2-change-scope)).
 - Run `zig build gate:pr` and paste the tail of its `Build Summary` into the
