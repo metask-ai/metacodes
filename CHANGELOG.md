@@ -59,6 +59,11 @@ status, compatibility boundaries, and entry points are defined by
 - **`/goal run [n]` and `/goal stop` continue toward the goal and stop
   (#1075).** They do what `/loop on [n]` and `/loop off` did, 10 turns by
   default. `/loop` leaves the `/` menu but still works, `status` included.
+- **`/agents` and `/kg` speak to the user (#1075).** `/agents` ends by saying
+  the model calls these agents through its `Task` tool, instead of printing
+  the call written for the model. `/kg`'s usage line lists `mem`, `plan` and
+  `sync`; the maintenance subcommands still work. The reason `/kg` gives when
+  the local TinyKG daemon is not configured is now in English.
 
 ### Added
 

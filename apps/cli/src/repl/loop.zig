@@ -4467,7 +4467,7 @@ fn handleKg(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !
         return;
     }
 
-    cmd_output.print("Usage: /kg [mem | plan | projects | sync | gc[!] | merge <from> <to> | forget[!] <id> | refs <task> | confirm <task> <rel> <concept> | correct <task> <rel> <old> <new-name>]\n", .{});
+    cmd_output.print("Usage: /kg [mem | plan | sync]\n", .{});
 }
 
 /// ref 关系白名单(改动二的 3+1)。confirm/correct 只作用于分类性引用边。
@@ -5472,7 +5472,7 @@ pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
 
     try w.writeAll(
         \\
-        \\Use via the `Task` tool: `Task(subagent_type="<name>", description="...", prompt="...")`.
+        \\The model calls these agents through its `Task` tool.
         \\
     );
 }

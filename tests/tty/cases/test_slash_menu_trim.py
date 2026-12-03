@@ -103,3 +103,11 @@ def test_history_and_overrides_are_unknown_commands(bin_path):
         a = TTYAssert(run(bin_path, submit(command, "Unknown command")))
         if a.final.find_row(f"Unknown command: {command}") is None:
             a._fail(f"{command} should be reported as an unknown command")
+
+
+def test_agents_ends_with_a_line_for_people(bin_path):
+    a, screen = _screen(run(bin_path, submit("/agents", "through its `Task` tool"), term_size=(40, 180)))
+    if "The model calls these agents through its `Task` tool." not in screen:
+        a._fail(f"/agents does not end by saying the model calls them through Task:\n{screen}")
+    if "subagent_type=" in screen:
+        a._fail(f"/agents still prints the call written for the model:\n{screen}")
