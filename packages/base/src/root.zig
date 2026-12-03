@@ -34,6 +34,7 @@ pub const util = struct {
     pub const toolchain = @import("util/toolchain.zig");
     pub const utf8 = @import("util/utf8.zig");
 };
+pub const kernel_command = @import("kernel_command.zig");
 pub const version = @import("version.zig");
 pub const version_info = @import("version_info.zig");
 pub const platform = @import("platform");

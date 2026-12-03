@@ -85,3 +85,19 @@ test "ending metacodes ends the runner it handed a long-running subcommand to" {
     } else false;
     try testing.expect(closed);
 }
+
+test "metacodes-runner --help shows a usage line for every kernel subcommand metacodes hands it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const paths = try bins(a);
+    const help = try pprocess.capture(&.{ paths.runner.ptr, "--help", null }, a, .{ .timeout_ms = 60_000, .inherit_env = true });
+    try testing.expectEqual(@as(i32, 0), help.exit_code);
+    for (std.enums.values(@import("metacodes-base").kernel_command.KernelCommand)) |command| {
+        const usage = try std.fmt.allocPrint(a, "metacodes-runner [--state-dir <dir>] {s} ", .{@tagName(command)});
+        testing.expect(std.mem.indexOf(u8, help.stdout, usage) != null) catch |err| {
+            std.debug.print("no usage line for {s} in:\n{s}\n", .{ @tagName(command), help.stdout });
+            return err;
+        };
+    }
+}

@@ -17,7 +17,7 @@ const localConfigAllowlist = startup.localConfigAllowlist;
 
 pub const StartKernel = *const fn (state_dir: []const u8) bool;
 
-const StateCommand = enum { import, kg, kgd, ledger, sealed };
+const KernelCommand = @import("metacodes-internal").kernel_command.KernelCommand;
 
 pub fn run(init: std.process.Init, allocator: std.mem.Allocator, leading: u8, start_kernel: StartKernel) ?u8 {
     var args = startup.argsIter(init);
@@ -25,14 +25,11 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, leading: u8, st
     _ = args.next();
     for (0..leading) |_| _ = args.next();
     const cmd = args.next() orelse return null;
-    if (std.mem.eql(u8, cmd, "doctor")) {
-        if (!start_kernel("")) return 2;
-        return runDoctor(&args, allocator, init.io);
-    }
-    const command = std.meta.stringToEnum(StateCommand, cmd) orelse return null;
-    const state_dir = startup.hostStateRoot() catch return 2;
+    const command = std.meta.stringToEnum(KernelCommand, cmd) orelse return null;
+    const state_dir = if (command == .doctor) "" else startup.hostStateRoot() catch return 2;
     if (!start_kernel(state_dir)) return 2;
     return switch (command) {
+        .doctor => runDoctor(&args, allocator, init.io),
         .import => import_cli.run(&args, allocator, state_dir, startup.invokedCommand(allocator)),
         .kgd => runKgd(&args, allocator),
         .kg => runKg(&args, allocator),
