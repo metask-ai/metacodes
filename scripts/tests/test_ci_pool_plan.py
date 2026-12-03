@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -140,12 +141,42 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(decide(full, hosted=backlog, hosted_slots=MACOS.hosted_slots, member_pr=False)[0],
                          "hosted")
 
+    def test_each_further_round_of_waiting_hosted_jobs_lets_one_more_run_queue_behind_the_pool(self) -> None:
+        one = replace(ON, slots=1)
+        def rounds(n: int) -> plan.Occupancy:
+            return plan.Occupancy(MACOS.hosted_slots, n * MACOS.hosted_slots, 600.0)
+
+        queued = plan.Occupancy(1, 1, 10 * 60.0, 20 * 60.0)
+        mode, reason = decide(queued, switch=one, hosted=rounds(2), hosted_slots=MACOS.hosted_slots)
+        self.assertEqual(mode, "self-hosted")
+        self.assertIn("queued behind the pool (1 running, 1 waiting", reason)
+        cases = {
+            "one round waits": decide(queued, switch=one, hosted=rounds(1), hosted_slots=MACOS.hosted_slots),
+            "almost two rounds wait": decide(queued, switch=one, hosted=plan.Occupancy(5, 9, 600.0),
+                                             hosted_slots=MACOS.hosted_slots),
+            "at most two runs queue behind the pool": decide(
+                plan.Occupancy(1, plan.MAX_RUNS_BEHIND_THE_POOL, 10 * 60.0), switch=one, hosted=rounds(10),
+                hosted_slots=MACOS.hosted_slots),
+            "the queued run outwaited a running job's limit": decide(
+                plan.Occupancy(1, 1, (one.pickup_timeout_minutes + one.timeout_minutes) * 60.0 + 1), switch=one,
+                hosted=rounds(2), hosted_slots=MACOS.hosted_slots),
+        }
+        for case, (mode, reason) in cases.items():
+            with self.subTest(case=case):
+                self.assertEqual(mode, "hosted", reason)
+        self.assertEqual(plan.runs_allowed_behind_the_pool(rounds(2), WINDOWS.hosted_slots), 0)
+
     def test_behind_a_full_pool_the_pickup_timeout_covers_the_running_jobs_time_limit(self) -> None:
         self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(1, 0, 0.0, 50 * 60.0)), 5)
         self.assertEqual(plan.pickup_minutes(ON, None), 5)
         self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 0, 0.0, 20 * 60.0 + 1)), 5 + 40)
         self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 0, 0.0, 0.0)), 5 + 60)
         self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 0, 0.0, 90 * 60.0)), 5)
+        # Each run queued ahead may hold the next free VM for its whole limit.
+        one = replace(ON, slots=1)
+        self.assertEqual(plan.pickup_minutes(one, plan.Occupancy(1, 1, 60.0, 20 * 60.0)), 5 + 40 + 60)
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 1, 60.0, 20 * 60.0)), 5 + 40)
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 2, 60.0, 20 * 60.0)), 5 + 40 + 60)
 
     def test_mains_warm_run_fills_both_cache_lines(self) -> None:
         self.assertEqual(decide(warm_cache="true", pool=None)[0], "both")
@@ -387,6 +418,22 @@ class CommandTest(unittest.TestCase):
         got = self.outputs()
         self.assertEqual((got["macos_mode"], got["macos_pickup_timeout_minutes"]), ("hosted", "5"))
 
+    def test_plan_queues_a_second_run_behind_the_pool_while_two_rounds_of_hosted_jobs_wait(self) -> None:
+        self.switch.write_text(json.dumps({**SWITCHES, "macos": {**SWITCHES["macos"], "slots": 1},
+                                           "windows": {**SWITCHES["windows"], "self_hosted": False}}),
+                               encoding="utf-8")
+        hosted = [job("queued", labels=("macos-latest",), name="Gates (macOS) / product")
+                  for _ in range(2 * MACOS.hosted_slots)]
+        pool = [job("in_progress", started=NOW - 25 * 60), job("queued", created=NOW - 8 * 60)]
+        self.plan(FakeAPI(self.plan_routes(pool + hosted)))
+        got = self.outputs()
+        self.assertEqual(got["macos_mode"], "self-hosted")
+        self.assertIn("queued behind the pool (1 running, 1 waiting", got["macos_reason"])
+        self.assertEqual(got["macos_pickup_timeout_minutes"], str(5 + 35 + 60))
+        self.output.unlink()
+        self.plan(FakeAPI(self.plan_routes(pool + hosted[1:])))
+        self.assertEqual(self.outputs()["macos_mode"], "hosted")
+
     def test_watch_follows_a_taken_job_to_its_end(self) -> None:
         api = FakeAPI({ATTEMPT_JOBS: [{"jobs": [job("queued", name=WINDOWS.pool_job)]},
                                       {"jobs": [job("in_progress", name=WINDOWS.pool_job)]},
@@ -562,7 +609,8 @@ class WorkflowTest(unittest.TestCase):
                                                    "vm_result": "${{ steps.watch.outputs.vm_result }}"})
                 # The watch outlives the pool job's own limit, behind a running pool job too.
                 limit = plan.load_switches(ROOT / plan.SWITCH)[name]
-                queued = limit.timeout_minutes if plan.PLATFORMS[name].hosted_slots else 0
+                queued = (limit.timeout_minutes * plan.MAX_RUNS_BEHIND_THE_POOL
+                          if plan.PLATFORMS[name].hosted_slots else 0)
                 self.assertGreater(spec["timeout-minutes"],
                                    queued + limit.timeout_minutes + limit.pickup_timeout_minutes)
 
