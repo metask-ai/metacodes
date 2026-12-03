@@ -10,6 +10,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Added
+
+- **`metacodes import` brings in sessions from other agents.**
+  `metacodes import <claude-code|codex|workbuddy|dsh> <session-file>` turns a
+  Claude Code, Codex, WorkBuddy (or CodeBuddy Code) or DeepSeek Harness session
+  file into a session of the current directory, to continue with
+  `metacodes --resume <id>` or `/resume`. Text, images, tool calls and their
+  results are kept; thinking and injected context are not
+  ([doc/API.md](doc/API.md)).
+
 ### Changed
 
 - **Bench tests cover the shipped WorkBuddy trace auditor and overlay.**
