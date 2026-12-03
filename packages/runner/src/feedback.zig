@@ -1,20 +1,20 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const internal = @import("metacodes-internal");
-const http_connection = internal.api.http_connection;
-const http_status = internal.api.http_status;
-const deadline_race = internal.api.deadline_race;
-const model_error = internal.api.model_error;
-const oauth = internal.provider.oauth;
-const provider_ids = internal.provider.ids;
-const platform = internal.platform;
-const util_time = internal.util.time;
+const http_connection = @import("metacodes-internal").api.http_connection;
+const http_status = @import("metacodes-internal").api.http_status;
+const deadline_race = @import("metacodes-internal").api.deadline_race;
+const model_error = @import("metacodes-internal").api.model_error;
+const oauth = @import("metacodes-internal").provider.oauth;
+const provider_ids = @import("metacodes-internal").provider.ids;
+const platform = @import("metacodes-internal").platform;
+const util_time = @import("metacodes-internal").util.time;
 
 pub const default_origin = "https://support.metask-ai.com";
 pub const origin_env = "METACODES_FEEDBACK_URL";
 pub const error_reports_env = "METACODES_ERROR_REPORTS";
 pub const token_env = "METACODES_FEEDBACK_TOKEN";
 pub const product = "metacodes";
+pub const ModelFailure = model_error.Detail;
 
 pub const submit_timeout_ms: u32 = 60_000;
 pub const error_report_timeout_ms: u32 = 15_000;
@@ -31,7 +31,7 @@ pub var build: Build = .{};
 
 pub const Client = struct {
     product: []const u8 = product,
-    version: []const u8 = internal.version.semver,
+    version: []const u8 = @import("metacodes-internal").version.semver,
     commit: []const u8,
     dirty: bool,
     os: []const u8 = @tagName(builtin.os.tag),
@@ -435,7 +435,7 @@ test "a report carries the environment labels and drops what it does not have" {
     try testing.expectEqualStrings("", root.get("description").?.string);
     const env = root.get("client").?.object;
     try testing.expectEqualStrings("metacodes", env.get("product").?.string);
-    try testing.expectEqualStrings(internal.version.semver, env.get("version").?.string);
+    try testing.expectEqualStrings(@import("metacodes-internal").version.semver, env.get("version").?.string);
     try testing.expectEqualStrings("Metask", env.get("provider").?.string);
     try testing.expect(env.get("terminal") == null);
     const diag = root.get("diagnostics").?.object;

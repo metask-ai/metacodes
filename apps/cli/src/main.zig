@@ -176,7 +176,7 @@ pub fn main(init: std.process.Init) !void {
         printHelp();
         std.process.exit(0);
     }
-    @import("app/feedback.zig").build = .{ .commit = build_options.commit, .dirty = build_options.dirty };
+    @import("metacodes-runner").feedback.build = .{ .commit = build_options.commit, .dirty = build_options.dirty };
     startup.recordInvocation(init, allocator);
     const leading_state_dir = startup.begin(init, allocator);
 
@@ -671,7 +671,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     }
     const state_dir = hostStateRoot() catch return 2;
     kernel_runtime.start(.{ .state_dir = state_dir, .release_layout = build_options.release_layout }) catch return 2;
-    if (std.mem.eql(u8, cmd, "feedback")) return @import("app/feedback_reproduce.zig").run(&args, allocator, init.io, state_dir);
+    if (std.mem.eql(u8, cmd, "feedback")) return @import("metacodes-runner").feedback_reproduce.run(&args, allocator, init.io, state_dir);
     if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
     if (std.mem.eql(u8, cmd, "providers")) return @import("app/providers_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
     if (std.mem.eql(u8, cmd, "terminal-setup")) return @import("app/terminal_setup/cli.zig").run(&args, allocator, init.io, state_dir);
@@ -2406,9 +2406,6 @@ test {
     _ = &@import("app/release_fetch.zig");
     _ = &@import("app/update.zig");
     _ = &@import("app/update_notice.zig");
-    _ = &@import("app/feedback.zig");
-    _ = &@import("app/feedback_bundle.zig");
-    _ = &@import("app/feedback_reproduce.zig");
     _ = &@import("repl/feedback_flow.zig");
     _ = &@import("app/terminal_setup/jsonc.zig");
     _ = &@import("app/terminal_setup/files.zig");

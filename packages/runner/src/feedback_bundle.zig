@@ -1,7 +1,6 @@
 const std = @import("std");
-const internal = @import("metacodes-internal");
-const model_error = internal.api.model_error;
-const util_fs = internal.util.fs;
+const model_error = @import("metacodes-internal").api.model_error;
+const util_fs = @import("metacodes-internal").util.fs;
 const feedback = @import("feedback.zig");
 
 pub const session_files = [_][]const u8{ "transcript.jsonl", "meta.json", "spans.jsonl" };

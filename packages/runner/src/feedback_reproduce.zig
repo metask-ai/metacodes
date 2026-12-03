@@ -1,10 +1,8 @@
 const std = @import("std");
-const internal = @import("metacodes-internal");
-const transcript = internal.core.transcript;
-const util_fs = internal.util.fs;
-const util_json = internal.util.json;
-const util_time = internal.util.time;
-const platform = internal.platform;
+const transcript = @import("metacodes-internal").core.transcript;
+const util_fs = @import("metacodes-internal").util.fs;
+const util_time = @import("metacodes-internal").util.time;
+const platform = @import("metacodes-internal").platform;
 const feedback = @import("feedback.zig");
 
 const usage =

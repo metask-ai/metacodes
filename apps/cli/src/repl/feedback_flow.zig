@@ -1,10 +1,9 @@
 const std = @import("std");
 const app_mod = @import("metacodes-runner").app_root;
-const model_error = @import("metacodes-internal").api.model_error;
 const cmd_output = @import("cmd_output.zig");
 const session_theme = @import("tui/session_theme.zig");
-const feedback = @import("../app/feedback.zig");
-const feedback_bundle = @import("../app/feedback_bundle.zig");
+const feedback = @import("metacodes-runner").feedback;
+const feedback_bundle = @import("metacodes-runner").feedback_bundle;
 
 const error_report_grace_ms: u64 = 3_000;
 
@@ -189,7 +188,7 @@ pub const Flow = struct {
         cmd_output.print("{s}Feedback could not be prepared: {s}{s}\n", .{ session_theme.theme.danger, why, session_theme.theme.reset });
     }
 
-    pub fn reportError(self: *Flow, app: *app_mod.App, stop_reason: []const u8, failure: ?*const model_error.Detail) void {
+    pub fn reportError(self: *Flow, app: *app_mod.App, stop_reason: []const u8, failure: ?*const feedback.ModelFailure) void {
         if (feedback.errorReportsEnabled()) send: {
             const endpoint = feedback.Endpoint.fromEnv() catch break :send;
             const json = feedback.reportJson(self.gpa, .{
