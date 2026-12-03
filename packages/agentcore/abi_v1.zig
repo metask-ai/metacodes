@@ -13787,7 +13787,7 @@ test "Revision 6 restore preserves Conversation and invalidates unavailable MCP 
 }
 
 test "ABI Runtime rejects process-only built-ins as invalid input" {
-    const names = [_]wire.BytesViewV1{view("TaskCreate")};
+    const names = [_]wire.BytesViewV1{view("Monitor")};
     var config = std.mem.zeroes(wire.RuntimeConfigV1);
     config.struct_size = @sizeOf(wire.RuntimeConfigV1);
     config.builtin_tools = &names;

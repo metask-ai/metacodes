@@ -4120,6 +4120,8 @@ metacodes-core.agent_job_registry.AgentJobRegistry.stream_idle_timeout_ms: ?u64 
 metacodes-core.agent_job_registry.AgentJobRegistry.stream_body_idle_timeout_ms: ?u64 = null
 metacodes-core.agent_job_registry.AgentJobRegistry.token_renewal: client_mod.TokenRenewal = .{}
 metacodes-core.agent_job_registry.AgentJobRegistry.credential_cell: ?*credential_mod.Cell = null
+metacodes-core.agent_job_registry.AgentJobRegistry.capability_declarations: image_capability.Declarations = .{}
+metacodes-core.agent_job_registry.AgentJobRegistry.background_jobs_ask_host: bool = true
 metacodes-core.agent_job_registry.AgentJobRegistry.seq: u32 = 0
 metacodes-core.agent_job_registry.AgentJobRegistry.Route: struct
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.credential: credential_mod.Credential
@@ -4132,6 +4134,8 @@ metacodes-core.agent_job_registry.AgentJobRegistry.Route.auth_scheme: ?@import("
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.dialect: dialect_mod.DialectDeclaration = .{}
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.limits: ?@import("model_limits.zig").ModelLimitsSource = null
 metacodes-core.agent_job_registry.AgentJobRegistry.Route.token_renewal: client_mod.TokenRenewal = .{}
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.capability_declarations: image_capability.Declarations = .{}
+metacodes-core.agent_job_registry.AgentJobRegistry.Route.background_jobs_ask_host: bool = true
 metacodes-core.agent_job_registry.AgentJobRegistry.initForRoute: fn initForRoute(route: Route) !AgentJobRegistry
 metacodes-core.agent_job_registry.AgentJobRegistry.init: fn init( allocator: std.mem.Allocator, api_key: []const u8, base_url: ?[]const u8, model: []const u8, provider_kind: types_mod.ProviderKind, ) !AgentJobRegistry
 metacodes-core.agent_job_registry.AgentJobRegistry.initWithDialectResolver: fn initWithDialectResolver( allocator: std.mem.Allocator, api_key: []const u8, base_url: ?[]const u8, model: []const u8, provider_kind: types_mod.ProviderKind, openai_protocol: types_mod.OpenAIProtocol, dialect_resolver: dialect_mod.Resolver, ) !AgentJobRegistry

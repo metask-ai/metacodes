@@ -66,7 +66,7 @@ const search_tools = tools_root.SEARCH_TOOLS;
 
 pub const DEFAULT_BUILTIN_TOOLS = first_party_plugins.CODING_TOOLS ++ first_party_plugins.ARTIFACT_TOOLS;
 /// Built-ins whose complete execution dependencies are owned by AgentSession.
-/// Process-level tools (Task, Cron, KG, MCP, worktree, notifications, etc.) are
+/// Process-level tools (Cron, KG, MCP, worktree, notifications, etc.) are
 /// deliberately rejected at Runtime creation instead of being advertised with
 /// null Host state. Membership here is a name-level claim only: built-ins that
 /// declare an external executable dependency are verified
@@ -2127,6 +2127,8 @@ pub const AgentSession = struct {
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
             .auth_scheme = self.auth_scheme,
             .dialect = self.dialect,
+            .capability_declarations = self.model_capabilities,
+            .background_jobs_ask_host = false,
         };
     }
 
@@ -2379,7 +2381,7 @@ pub const AgentSession = struct {
             self.mutex.unlock();
             return error.PermissionsInherited;
         }
-        if (self.in_flight_provider_cancels != 0) {
+        if (self.in_flight_provider_cancels != 0 or self.agentJobsRunning()) {
             self.mutex.unlock();
             return error.SessionBusy;
         }
@@ -2734,6 +2736,7 @@ pub const AgentSession = struct {
     pub fn reloadHooks(self: *AgentSession) (error{ OutOfMemory, SessionBusy, InvalidSessionState })!HookSummary {
         try self.beginGoalMutation();
         defer self.endGoalMutation();
+        if (self.agentJobsRunning()) return error.SessionBusy;
         var next = try hook_files.load(self.allocator, self.workspace.root, self.workspace.home);
         return self.installHooks(&next);
     }
@@ -3304,6 +3307,8 @@ pub const AgentSession = struct {
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
             .auth_scheme = auth_scheme,
             .dialect = route.dialect,
+            .capability_declarations = self.model_capabilities,
+            .background_jobs_ask_host = false,
         }) else null;
         errdefer if (agent_jobs) |*registry| registry.deinit();
 

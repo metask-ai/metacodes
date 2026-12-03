@@ -2421,8 +2421,8 @@ A Host states standing policy as three lists of rule strings,
 `permission_rule_set_v1.allow`, `.ask` and `.deny`: at Session creation
 (`permission_rules` in the Session configuration) and later through
 `session_control.update_permission_rules`. An update replaces the whole set
-atomically at the idle boundary (`BUSY` while any facade call or Run is
-active, `INVALID_STATE` on a poisoned Session), starts a new policy generation
+atomically at the idle boundary (`BUSY` while any facade call, Run or
+background sub-agent is active, `INVALID_STATE` on a poisoned Session), starts a new policy generation
 and so clears every Session grant. A set holds at most 1024 rules, each 1 to
 65,536 bytes of UTF-8 and 1 MiB in total; exceeding a limit returns
 `RESOURCE_LIMIT` and any rule that does not parse returns `INVALID_ARGUMENT`,
@@ -3097,10 +3097,14 @@ credential replaced with `update_credential`, and its sandbox and workspace.
 A Session's task ledger lives as
 long as the Session and is not part of its checkpoint.
 
-A background sub-agent is a `jobs` entry of kind `agent`. While one runs,
-`set_model` and changing the route are BUSY, since the sub-agent runs on that
-model and route; stop it with `jobs->cancel` or wait for it. Destroying the
-Session stops every sub-agent it started.
+A background sub-agent is a `jobs` entry of kind `agent`. It never reaches
+the Host's `on_ui_request`: that callback belongs to the Run that is active,
+and a background sub-agent outlives the Run that started it, so a tool call
+it would have to ask about is denied. While one runs, `set_model`, changing
+the route, `update_permission_rules` and `reload_hooks` are BUSY, since the
+sub-agent runs on that model and route and decides with those rules and
+hooks; stop it with `jobs->cancel` or wait for it. Destroying the Session
+stops every sub-agent it started.
 
 ### Knowledge graph
 
@@ -3181,7 +3185,7 @@ A Session runs no Claude Code hooks until the Host calls `reload_hooks`, so a
 Host that does not use them sees no change. Each call reads the `hooks` of
 `<workspace root>/.claude/settings.json` and `<workspace home>/.claude/settings.json`
 again and replaces the Session's set; the counts are the entries now in
-effect. `problems` reports what was skipped, such as hooks declared in
+effect. It is `BUSY` while a background sub-agent runs. `problems` reports what was skipped, such as hooks declared in
 `.claude/settings.local.json`, which are never run. The hooks run as they do in
 the CLI: `PreToolUse` before a tool call, `PostToolUse` after it, `Stop` at the
 end of a Run's final turn and `PreCompact`/`PostCompact` around a compaction

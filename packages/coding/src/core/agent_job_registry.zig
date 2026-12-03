@@ -24,6 +24,7 @@ const sync = @import("platform").sync;
 const client_mod = @import("metacodes-ai").client;
 const pf = @import("metacodes-ai").api.provider_factory;
 const credential_mod = @import("metacodes-ai").api.credential_cell;
+const image_capability = @import("metacodes-ai").api.image_capability;
 const dialect_mod = @import("metacodes-ai").api.dialect;
 const types_mod = @import("metacodes-ai").types;
 const json_mod = @import("metacodes-ai").json;
@@ -515,6 +516,8 @@ pub const AgentJobRegistry = struct {
     stream_body_idle_timeout_ms: ?u64 = null,
     token_renewal: client_mod.TokenRenewal = .{},
     credential_cell: ?*credential_mod.Cell = null,
+    capability_declarations: image_capability.Declarations = .{},
+    background_jobs_ask_host: bool = true,
     seq: u32 = 0,
 
     pub const Route = struct {
@@ -528,6 +531,8 @@ pub const AgentJobRegistry = struct {
         dialect: dialect_mod.DialectDeclaration = .{},
         limits: ?@import("metacodes-ai").api.model_limits.ModelLimitsSource = null,
         token_renewal: client_mod.TokenRenewal = .{},
+        capability_declarations: image_capability.Declarations = .{},
+        background_jobs_ask_host: bool = true,
     };
 
     pub fn initForRoute(route: Route) !AgentJobRegistry {
@@ -541,6 +546,8 @@ pub const AgentJobRegistry = struct {
         registry.auth_scheme = route.auth_scheme;
         registry.dialect = route.dialect;
         registry.token_renewal = route.token_renewal;
+        registry.capability_declarations = route.capability_declarations;
+        registry.background_jobs_ask_host = route.background_jobs_ask_host;
         registry.credential_cell = switch (route.credential) {
             .fixed => null,
             .replaceable => |cell| cell,
@@ -874,7 +881,7 @@ pub const AgentJobRegistry = struct {
             self.base_url,
             self.openai_protocol,
             self.dialect_resolver,
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal },
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations },
         ) catch |err| {
             self.listUnlock();
             return err;
@@ -940,6 +947,7 @@ pub const AgentJobRegistry = struct {
         permission_owned.match_ctx.home = home_owned;
         permission_owned.match_ctx.additional_dirs = adirs_owned;
         permission_owned.match_ctx.alloc = a;
+        if (!self.background_jobs_ask_host) permission_owned.ui_requester = null;
 
         var active_skill_owned: ?ActiveSkillState = if (p.permission_ctx.active_skill) |skill|
             try ActiveSkillState.initFromPolicyFrame(a, skill.skill_name, skill.policy_frame)
@@ -1457,7 +1465,7 @@ pub const AgentJobRegistry = struct {
             self.base_url,
             self.openai_protocol,
             self.dialect_resolver,
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal },
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations },
         );
     }
 
