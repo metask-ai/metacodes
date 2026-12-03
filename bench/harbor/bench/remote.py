@@ -665,7 +665,7 @@ def run(spec_path):
     if "/" in argv[0]:
         argv[0] = absolute(argv[0])
     for index, value in enumerate(argv):
-        if index and argv[index - 1] == "--ak" and value.split("=", 1)[0] in ("bundle", "config"):
+        if index and argv[index - 1] == "--ak" and not spec.get("harness") and value.split("=", 1)[0] in ("bundle", "config"):
             key, path = value.split("=", 1)
             argv[index] = key + "=" + absolute(path)
         elif index and argv[index - 1] in ("-o", "-p", "--extra-docker-compose"):
