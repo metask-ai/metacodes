@@ -1142,6 +1142,7 @@ fn addAggregateSuite(
 /// the test probes, and the staged TinyKG, Lean kernels and ripgrep.
 const AggregateSuiteInputs = struct {
     cli_bin: []const u8,
+    runner_bin: []const u8,
     installs: []const *std.Build.Step,
     tinykg: ?StagedTinyKg,
     tinykgd: ?StagedTinyKgd,
@@ -1151,6 +1152,7 @@ const AggregateSuiteInputs = struct {
 
 fn wireAggregateSuiteInputs(b: *std.Build, run: *std.Build.Step.Run, inputs: AggregateSuiteInputs) void {
     run.setEnvironmentVariable("METACODES_TEST_CLI_BIN", inputs.cli_bin);
+    run.setEnvironmentVariable("METACODES_TEST_RUNNER_BIN", inputs.runner_bin);
     for (inputs.installs) |install| run.step.dependOn(install);
     wireTinyKgTestInput(run, inputs.tinykg);
     wireTinyKgdTestInput(run, inputs.tinykgd);
@@ -2721,7 +2723,8 @@ pub fn build(b: *std.Build) void {
     const integration_suite_test = addAggregateSuite(b, "integration-suite", integration_suite_mod, tfilter);
     const aggregate_suite_inputs: AggregateSuiteInputs = .{
         .cli_bin = b.getInstallPath(.bin, exe.out_filename),
-        .installs = &.{ install_cli, &install_mock_mcp.step, &install_selfexe_probe.step, &install_update_unit_probe.step },
+        .runner_bin = b.getInstallPath(.bin, runner_exe.out_filename),
+        .installs = &.{ install_cli, &install_runner.step, &install_mock_mcp.step, &install_selfexe_probe.step, &install_update_unit_probe.step },
         .tinykg = staged_tinykg,
         .tinykgd = staged_tinykgd,
         .lean_kernels = staged_lean_kernels,
