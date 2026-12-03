@@ -276,6 +276,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         .file_change_journal = ctx.file_change_journal,
         .sandbox = ctx.sandbox,
         .cwd_abs = ctx.cwd_abs,
+        .resolve_relative_paths = ctx.resolve_relative_paths,
         .home_dir = ctx.home_dir,
         .additional_dirs = ctx.additional_dirs,
         .model_tiers = ctx.model_tiers,

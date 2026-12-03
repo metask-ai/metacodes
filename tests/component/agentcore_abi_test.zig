@@ -20621,6 +20621,56 @@ test "L2 task tools: a TaskBatch child runs under the sandbox that refuses the p
     try std.testing.expect(!child_exists);
 }
 
+fn expectRelativeChildWriteInWorkspace(comptime tool: []const u8, comptime tool_args: []const u8, comptime name: []const u8, max_turns: u32) !void {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("p1", tool, tool_args),
+        teamToolSse("w1", "Write", "{\\\"file_path\\\":\\\"" ++ name ++ "\\\",\\\"content\\\":\\\"x\\\"}"),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView(tool), sdk.bytesView("TaskOutput"), sdk.bytesView("Write") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionMode()(host.session, wire.PERMISSION_ACCEPT_EDITS, &diagnostic));
+    const process_cwd = try core.util_fs.getCwd(a);
+    defer a.free(process_cwd);
+    try std.testing.expect(!std.mem.eql(u8, process_cwd, fixture.settings.root));
+    const stray = try std.fs.path.join(a, &.{ process_cwd, name });
+    defer a.free(stray);
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, stray) catch {};
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = max_turns;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(host.session, 1, sdk.bytesView("delegate the write"), &options, &result, &diagnostic));
+    const expected = try std.fs.path.join(a, &.{ fixture.settings.root, name });
+    defer a.free(expected);
+    var waited: u32 = 0;
+    while (!pathExists(expected) and waited < 500) : (waited += 1) core.util_time.sleepMs(10);
+    try std.testing.expect(pathExists(expected));
+    try std.testing.expect(!pathExists(stray));
+}
+
+test "L2 task tools: a sub-agent's relative Write lands in the Session's workspace, not the host process's cwd, for TaskBatch and foreground and background Task" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    try expectRelativeChildWriteInWorkspace("TaskBatch", "{\\\"prompt_template\\\":\\\"Write {name}\\\",\\\"items\\\":[{\\\"name\\\":\\\"one\\\"}]}", "relative-batch-child.txt", 4);
+    try expectRelativeChildWriteInWorkspace("Task", "{\\\"description\\\":\\\"probe\\\",\\\"prompt\\\":\\\"write it\\\"}", "relative-task-child.txt", 4);
+    try expectRelativeChildWriteInWorkspace("Task", "{\\\"description\\\":\\\"probe\\\",\\\"prompt\\\":\\\"write it\\\",\\\"run_in_background\\\":true}", "relative-background-child.txt", 1);
+}
+
 test "L2 task tools: a process-only tool such as Monitor is still refused" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));

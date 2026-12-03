@@ -4091,6 +4091,7 @@ metacodes-core.agent_job_registry.SpawnParams.kg: ?*@import("client.zig").KgClie
 metacodes-core.agent_job_registry.SpawnParams.kg_projects_dir: []const u8 = ""
 metacodes-core.agent_job_registry.SpawnParams.sandbox: ?*const @import("config.zig").SandboxSettings = null
 metacodes-core.agent_job_registry.SpawnParams.cwd_abs: []const u8 = ""
+metacodes-core.agent_job_registry.SpawnParams.resolve_relative_paths: bool = false
 metacodes-core.agent_job_registry.SpawnParams.home_dir: []const u8 = ""
 metacodes-core.agent_job_registry.SpawnParams.state_root: []const u8 = ""
 metacodes-core.agent_job_registry.SpawnParams.artifact_root: []const u8 = ""
