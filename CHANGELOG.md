@@ -162,6 +162,22 @@ status, compatibility boundaries, and entry points are defined by
   already holds, so the answer is immediate and the PID cannot be reused
   before `taskkill`. A command line it cannot read still leaves the process
   running.
+- **The model picker no longer leaves an old input box behind in a narrow
+  terminal (#1078).** At 48 columns the picker's key hints, its next-turn line, the
+  "no level to choose" line and long route rows were wider than the
+  terminal; the terminal wrapped them while the picker counted one row each,
+  so closing the picker left the top of the previous frame above the input
+  box. Every row now fits: the key hints and the two sentences wrap, and a
+  route row, the "All models" row and the title row's filter are cut at the
+  edge.
+- **A version skipped in one terminal stays skipped (#1079).** The background update
+  check wrote back the skipped version it had read at start, so with two
+  terminals open, "Skip until the next version" answered in one could be
+  undone by the other and the notice came back at the next start. The check
+  now keeps the skipped version on disk.
+- **`/login`'s provider list says which `/login <id>` each row is (#1027).**
+  Each row shows the provider's id, its name and how it signs in, in aligned
+  columns, matching the `/login <id>` rows of the `/` menu.
 
 - **The SessionHost cron ordering tests no longer depend on thread timing.**
   The #445 and #493 tests check that a due cron prompt waits for work queued
