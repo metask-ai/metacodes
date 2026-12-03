@@ -94,6 +94,18 @@ status, compatibility boundaries, and entry points are defined by
   bundle, published or built from a git revision of `source_repo`.
 ### Added
 
+- **Feedback from the TUI, and reproducing it.** `/feedback` sends a
+  suggestion and `/bug` a bug report to `https://support.metask-ai.com`,
+  with the version, commit, platform, terminal, model and provider labels.
+  `/bug` can attach the session's transcript, metadata and spans after a
+  preview of each file, its size and the lines where secrets were masked; a
+  refused upload is offered as a local zip. A turn that ends in a model
+  failure sends its structured diagnostics in the background, without any
+  message or session content, and says once per session that `/bug` can send
+  the session too; `METACODES_ERROR_REPORTS=off` turns that off.
+  `metacodes feedback reproduce <FB-id|zip>` restores a report's session as a
+  new local session and resumes it ([doc/API.md](doc/API.md#feedback)).
+
 - **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
   or to a `release/X.Y` maintenance branch publishes that commit's AgentCore
   development bundle for Linux x86_64, macOS ARM64 and Windows x86_64 as a

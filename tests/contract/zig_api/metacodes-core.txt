@@ -8087,6 +8087,11 @@ metacodes-core.api_model_error.MaskedLocation: const = Text(http_status.REDIRECT
 metacodes-core.api_model_error.maskLocation: fn maskLocation(out: *MaskedLocation, location: []const u8, credential: []const u8) ?[]const u8
 metacodes-core.api_model_error.MaskedFailure: const = Text(8 * 1024)
 metacodes-core.api_model_error.maskFailure: fn maskFailure(out: *MaskedFailure, raw: []const u8, credential: ?SecretPrint) []const u8
+metacodes-core.api_model_error.Redacted: struct
+metacodes-core.api_model_error.Redacted.text: []u8
+metacodes-core.api_model_error.Redacted.hit_lines: []u32
+metacodes-core.api_model_error.Redacted.deinit: fn deinit(self: *Redacted, gpa: std.mem.Allocator) void
+metacodes-core.api_model_error.redactAlloc: fn redactAlloc(gpa: std.mem.Allocator, src: []const u8) error{OutOfMemory}!Redacted
 metacodes-core.api_model_error.withoutCutCredential: fn withoutCutCredential(text: []const u8, credential: ?SecretPrint) []const u8
 metacodes-core.api_model_error.noteStreamError: fn noteStreamError(payload: []const u8) void
 metacodes-core.api_model_error.isOverloaded: fn isOverloaded(payload: []const u8) bool

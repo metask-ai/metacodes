@@ -1691,8 +1691,7 @@ pub const App = struct {
         const host: ?*provider_host_mod.Host = app.providerHost() catch null;
         const offer = if (host) |found| if (found.kernel.currentOfferId()) |id| found.kernel.catalogSnapshot().find(id) else null else null;
         if (offer) |current| {
-            const profile = host.?.registry.findById(current.provider_id);
-            try w.print("  Provider:    {s}\n", .{if (profile) |built| built.display_name else current.provider_id.slice()});
+            try w.print("  Provider:    {s}\n", .{app.providerLabel().?});
             try w.print("  Route:       {s} · {s}\n", .{ current.channel_id.slice(), current.protocol });
             try w.print("  Endpoint:    {s}\n", .{current.endpoint_ref});
         }
@@ -1711,6 +1710,15 @@ pub const App = struct {
             shortTokens(&window_buf, window),
             if (window == 0) 0 else @min(100, used * 100 / window),
         });
+    }
+
+    pub fn providerLabel(app: *App) ?[]const u8 {
+        if (app.unbound() != null) return null;
+        const host = app.providerHost() catch return null;
+        const id = host.kernel.currentOfferId() orelse return null;
+        const current = host.kernel.catalogSnapshot().find(id) orelse return null;
+        const profile = host.registry.findById(current.provider_id);
+        return if (profile) |built| built.display_name else current.provider_id.slice();
     }
 
     pub fn contextTokens(app: *const App) usize {
