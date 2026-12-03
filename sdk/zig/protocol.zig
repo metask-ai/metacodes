@@ -676,8 +676,15 @@ pub const DurableBudgetOutcome = enum {
     resource_limit,
 };
 
+pub const ProjectRules = enum { ignored, enforced };
+pub const AbandonedRun = enum { fail_closed, record_abandoned };
+
 pub const SessionDescription = struct {
     schema: []const u8,
+    run_control: struct {
+        project_rules: ProjectRules,
+        abandoned_run: AbandonedRun,
+    },
     session_id: []const u8,
     origin: LogicalSessionOrigin,
     lifecycle: SessionLifecycle,

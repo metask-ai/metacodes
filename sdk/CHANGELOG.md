@@ -108,6 +108,24 @@ empty `### Migration`.
   Session's unread mail without taking it.
 - `metask_agentcore_session_json_request_fn_v1` is the slot type of the Jobs
   table and the new Team slots: a JSON request on a Session handle.
+- The Session Control table (104 bytes, Revision 30) adds `set_run_policy`
+  (the check gate, isolated verifier, learning turn, test-integrity, stall and
+  delivery-cadence gates and a cost budget for every later Run) and
+  `reload_hooks` (the project's and user's Claude Code hooks, off until the
+  Host calls it).
+- The Session table (72 bytes, Revision 30) adds `run_shell` (the CLI's
+  `!command`, recorded in the Conversation) and `request_background` (ends the
+  named Run at its next turn).
+- New stop reasons `STOP_BUDGET` (9) and `STOP_BACKGROUNDED` (10); a Run that
+  ends with either leaves the Session usable.
+- Permission requests carry `hard_to_undo`. The header names the
+  AskUserQuestion limit and chat answer (`MAX_ASK_QUESTIONS_V1`,
+  `ASK_CHAT_SENTINEL`, `ASK_CHAT_SENTINEL_BYTES`). `describe` reports
+  `run_control` (`project_rules`, `abandoned_run`).
+- The Teamwork table (16 bytes, Revision 30), the root's fifteenth:
+  `snapshot` reads a Teamwork run's state as `metacodes teamwork status`
+  prints it. The Zig SDK exposes it as `Api.teamwork()`, Rust as
+  `Api::teamwork()`.
 - `sdk/fixtures/agentcore-json-tables-v1.json` holds one result of every slot
   of these tables and the fields of every refusal.
 - The Provider table's `add_custom` dry run reports `max_models` and the
@@ -142,13 +160,19 @@ empty `### Migration`.
   loopback callback server uses Winsock. The manifest's
   `link.system_libraries` lists it, so a build that reads them (the Zig SDK's
   `build.zig`, the Rust crate) needs no change.
-- A hand-written root validator expects 136 bytes, a non-null 80-byte `auth`
+- A hand-written root validator expects 144 bytes, a non-null 80-byte `auth`
   table at offset 80 with all nine slots, a 56-byte `provider` table at 88
   with all six, a 40-byte `models` table at 96, a 16-byte `agents` table at
-  104, and 32-byte `transcript`, `jobs` and `kg` tables at 112, 120 and 128
-  with three slots each, a 104-byte MCP table with twelve slots, a 40-byte
-  Skill table with four and a 40-byte Team table with four; the header's
+  104, 32-byte `transcript`, `jobs` and `kg` tables at 112, 120 and 128 with
+  three slots each and a 16-byte `teamwork` table at 136, a 72-byte Session
+  table with eight slots, a 104-byte Session Control table with twelve, a
+  104-byte MCP table with twelve slots, a 40-byte Skill table with four and a
+  40-byte Team table with four; the header's
   `metask_agentcore_api_v1_is_compatible` and every SDK do so already.
+- A Host that switches exhaustively over stop reasons adds `budget` (9) and
+  `backgrounded` (10); one that decodes `describe` strictly accepts
+  `run_control`, and one that decodes permission requests strictly accepts
+  `hard_to_undo`.
 - A consumer that decodes the Skill catalog descriptor strictly accepts the
   new `argument_hint` and `user_invocable` fields; the Zig SDK's
   `SkillDescriptor` has them.

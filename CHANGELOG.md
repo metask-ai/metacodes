@@ -49,8 +49,20 @@ status, compatibility boundaries, and entry points are defined by
   a Session's background shell commands and cron jobs and tells a Host when
   they changed; the Team table delivers a message to a teammate and reads a
   Session's unread mail; the new `kg` table reports the project's knowledge
-  graph, renders its plan and syncs auto-memory into it. The ABI root grows to
-  136 bytes ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+  graph, renders its plan and syncs auto-memory into it
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host controls its Session's Runs as the CLI
+  does.** `session_control->set_run_policy` turns on the check gate, the
+  isolated verifier, the learning turn, the test-integrity, stall and
+  delivery-cadence gates and a cost budget; `session->request_background`
+  ends a Run at its next turn; `session->run_shell` runs `!command` and keeps
+  its output in the Conversation; `session_control->reload_hooks` turns on the
+  project's and the user's Claude Code hooks. A Run that reaches the budget or
+  is sent to the background ends with the new stop reasons `budget` and
+  `backgrounded` and the Session stays usable. Permission requests carry
+  `hard_to_undo`, `describe` reports whether project rules gate the Session,
+  and the new `teamwork` table reads a Teamwork run's state. The ABI root grows
+  to 144 bytes ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **Bench is its own program, `metacodes-bench`.** The workbench no longer
   ships inside the `metacodes` binary: install the `bench/` Python package
   (`python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"`)

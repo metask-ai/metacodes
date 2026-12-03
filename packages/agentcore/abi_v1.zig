@@ -47,11 +47,16 @@ pub const transcript_admin = @import("transcript.zig");
 pub const jobs_admin = @import("jobs.zig");
 pub const team_mail = @import("team_mail.zig");
 pub const kg_admin = @import("kg.zig");
+pub const run_controls = @import("run_controls.zig");
+pub const teamwork_admin = @import("teamwork_admin.zig");
 
 comptime {
     const naming = @import("metacodes-guard").mcp.naming;
     if (!std.mem.eql(u8, wire.MCP_TOOL_PREFIX, naming.PREFIX) or !std.mem.eql(u8, wire.MCP_TOOL_SEPARATOR, naming.SEPARATOR))
         @compileError("MCP_TOOL_PREFIX and MCP_TOOL_SEPARATOR must match guard/mcp/naming.zig");
+    if (wire.MAX_ASK_QUESTIONS_V1 != @import("metacodes-coding").tools.ask_user.MAX_QUESTIONS or
+        !std.mem.eql(u8, wire.ASK_CHAT_SENTINEL, core.protocol.CHAT_SENTINEL))
+        @compileError("MAX_ASK_QUESTIONS_V1 and ASK_CHAT_SENTINEL must match tools/ask_user.zig and protocol/chat_sentinel.zig");
 }
 
 const allocator = std.heap.c_allocator;
@@ -2825,6 +2830,7 @@ const AbiSession = struct {
             .invalidated_mcp_bindings = self.invalidated_mcp_bindings,
             .prompt_profile = prompt_profile,
             .prompt_manifest = prompt_manifest,
+            .run_control = self.core_session.run_control,
         };
     }
 
@@ -4454,6 +4460,14 @@ const ForkExecutorContext = struct {
                 .execution_policy = execution_policy,
                 .tool_observer = evidence.tool_observer,
                 .execution_boundary = evidence.execution_boundary,
+                .cost_budget_usd = switch (mode) {
+                    .external_run_root => evidence.cost_budget_usd,
+                    .model_tool => null,
+                },
+                .background_request = switch (mode) {
+                    .external_run_root => evidence.background_request,
+                    .model_tool => null,
+                },
                 .host_run = host_run,
                 // SubagentResult has no resumable suspend payload. Allowing a
                 // child UI request here would lose that payload at this
@@ -5237,7 +5251,9 @@ fn stopReason(self: *AbiSession, reason: core.agent_loop.StopReason) error{Unsup
         // The stall gate is a controlled breaker stop; the frozen v1 wire
         // enum does not grow, so it projects onto the breaker code.
         .tool_loop, .stalled => wire.STOP_TOOL_LOOP,
-        .suspended, .backgrounded, .budget => {
+        .budget => wire.STOP_BUDGET,
+        .backgrounded => wire.STOP_BACKGROUNDED,
+        .suspended => {
             // The stateful Run has already committed Conversation changes.
             // Returning an error while leaving the facade reusable would make
             // a Host retry ambiguous and could repeat side effects.
@@ -7095,6 +7111,10 @@ const PromptManifestJson = struct {
 
 const SessionDescriptionJson = struct {
     schema: []const u8 = "agentcore.session-description/v1",
+    run_control: struct {
+        project_rules: []const u8,
+        abandoned_run: []const u8,
+    },
     session_id: []const u8,
     origin: []const u8,
     lifecycle: []const u8,
@@ -7228,6 +7248,10 @@ fn encodeSessionDescription(
         .interpolate = section.interpolate,
     };
     const dto = SessionDescriptionJson{
+        .run_control = .{
+            .project_rules = @tagName(description.run_control.project_rules),
+            .abandoned_run = @tagName(description.run_control.abandoned_run),
+        },
         .session_id = description.session_id.asSlice(),
         .origin = @tagName(description.origin),
         .lifecycle = @tagName(description.lifecycle),
@@ -8771,6 +8795,8 @@ const session_api_v1 = wire.SessionApiV1{
     .abort = sessionAbort,
     .submit_input = sessionSubmitInput,
     .update_credential = sessionUpdateCredential,
+    .run_shell = SessionJsonCall(sessionRunShell).run,
+    .request_background = sessionRequestBackground,
 };
 
 const session_control_api_v1 = wire.SessionControlApiV1{
@@ -8786,6 +8812,8 @@ const session_control_api_v1 = wire.SessionControlApiV1{
     .set_prompt_profile = sessionSetPromptProfile,
     .update_permission_mode = sessionUpdatePermissionMode,
     .rewind_to_user_message = sessionRewindToUserMessage,
+    .set_run_policy = SessionJsonCall(sessionSetRunPolicy).run,
+    .reload_hooks = SessionJsonCall(sessionReloadHooks).run,
 };
 
 const skill_api_v1 = wire.SkillApiV1{
@@ -8899,6 +8927,61 @@ fn teamReadInbox(self: *AbiSession, request: []const u8, failure: *auth_login.Fa
     return team_mail.readInbox(if (self.core_session.swarm) |*sw| sw else null, failure);
 }
 
+fn sessionSetRunPolicy(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return run_controls.setRunPolicy(self.core_session, request, failure);
+}
+
+fn sessionReloadHooks(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    _ = request;
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return run_controls.reloadHooks(self.core_session, failure);
+}
+
+fn sessionRunShell(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    var record = try run_controls.runShell(self.core_session, request, failure);
+    defer record.deinit();
+    const usage = self.measureDurableUsage() catch |err| {
+        self.core_session.discardShellRecord(record.record) catch {};
+        return switch (err) {
+            error.ResourceLimit => shellOverBudget(failure),
+            error.OutOfMemory => auth_login.outOfMemory(failure),
+            else => auth_login.refuse(failure, wire.STATUS_INTERNAL_ERROR, "the session's durable size cannot be measured"),
+        };
+    };
+    if (usage.total_bytes > self.budget_state.profile.hard_bytes) {
+        self.core_session.discardShellRecord(record.record) catch {};
+        return shellOverBudget(failure);
+    }
+    self.commitDurableReplacement(usage.total_bytes);
+    return record.takeResult();
+}
+
+fn shellOverBudget(failure: *auth_login.Failure) auth_login.Error {
+    return auth_login.refuse(failure, wire.STATUS_CHECKPOINT_BUDGET_REQUIRED, "the shell output would exceed the session's durable budget; nothing was recorded");
+}
+
+fn sessionRequestBackground(handle: ?*wire.SessionHandle, run_id: u64, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    emptyError(out_error);
+    const self = sessionFrom(handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
+    if (self.facade_poisoned.load(.acquire))
+        return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+    if (run_id == 0) return fail(wire.STATUS_INVALID_ARGUMENT, "run_id must be nonzero", out_error);
+    self.core_session.requestBackground(run_id) catch |err| return failError(switch (err) {
+        error.StaleRun => wire.STATUS_STALE_RUN,
+        error.AbortTooLate => wire.STATUS_TOO_LATE,
+        error.InvalidSessionState => wire.STATUS_INVALID_STATE,
+    }, err, out_error);
+    return wire.STATUS_OK;
+}
+
 fn jobsList(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return jobs_admin.list(self.core_session, request, failure);
@@ -8948,6 +9031,12 @@ const jobs_api_v1 = wire.JobsApiV1{
     .list = SessionJsonCall(jobsList).run,
     .describe = SessionJsonCall(jobsDescribe).run,
     .cancel = SessionJsonCall(jobsCancel).run,
+};
+
+const teamwork_api_v1 = wire.TeamworkApiV1{
+    .struct_size = @sizeOf(wire.TeamworkApiV1),
+    .reserved0 = 0,
+    .snapshot = JsonCall(teamwork_admin.snapshot).run,
 };
 
 const kg_api_v1 = wire.KgApiV1{
@@ -9298,6 +9387,7 @@ const api_v1 = wire.ApiV1{
     .transcript = &transcript_api_v1,
     .jobs = &jobs_api_v1,
     .kg = &kg_api_v1,
+    .teamwork = &teamwork_api_v1,
 };
 
 pub export fn metask_agentcore_get_api(requested_abi: u32) callconv(.c) ?*const anyopaque {
@@ -9499,18 +9589,19 @@ test "ABI discovery is versioned" {
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
     try std.testing.expectEqual(@as(u32, 30), api.abi_revision);
-    try std.testing.expectEqual(@as(usize, 136), api.struct_size);
+    try std.testing.expectEqual(@as(usize, 144), api.struct_size);
+    try std.testing.expectEqual(@as(u32, 16), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 40), api.team.?.struct_size);
     try std.testing.expect(api.team.?.read_inbox != null);
     try std.testing.expectEqual(@as(u32, 32), api.transcript.?.struct_size);
     try std.testing.expectEqual(@as(u32, 32), api.jobs.?.struct_size);
     try std.testing.expectEqual(@as(u32, 32), api.kg.?.struct_size);
-    try std.testing.expectEqual(@as(u32, 56), api.session.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 72), api.session.?.struct_size);
     try std.testing.expect(api.session.?.update_credential != null);
     try std.testing.expect(api.runtime != null);
     try std.testing.expect(api.session != null);
     try std.testing.expect(api.session_control != null);
-    try std.testing.expectEqual(@as(u32, 88), api.session_control.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 104), api.session_control.?.struct_size);
     try std.testing.expect(api.session_control.?.rewind_to_user_message != null);
     try std.testing.expect(api.skill != null);
     try std.testing.expect(api.mcp != null);
@@ -12580,7 +12671,7 @@ test "diagnostic allocation failure leaves canonical empty output" {
     try std.testing.expectEqual(@as(u64, 0), diagnostic.len);
 }
 
-test "internal continuation states poison the ABI facade" {
+test "a suspended Run poisons the ABI facade while budget and background stops leave it usable" {
     var fake = AbiSession{
         .callbacks = std.mem.zeroes(wire.SessionCallbacksV1),
         .callback_status = .init(wire.STATUS_OK),
@@ -12590,11 +12681,9 @@ test "internal continuation states poison the ABI facade" {
     try std.testing.expectError(error.UnsupportedStopReason, stopReason(&fake, .suspended));
     try std.testing.expect(fake.facade_poisoned.load(.acquire));
     fake.facade_poisoned.store(false, .release);
-    try std.testing.expectError(error.UnsupportedStopReason, stopReason(&fake, .backgrounded));
-    try std.testing.expect(fake.facade_poisoned.load(.acquire));
-    fake.facade_poisoned.store(false, .release);
-    try std.testing.expectError(error.UnsupportedStopReason, stopReason(&fake, .budget));
-    try std.testing.expect(fake.facade_poisoned.load(.acquire));
+    try std.testing.expectEqual(wire.STOP_BACKGROUNDED, try stopReason(&fake, .backgrounded));
+    try std.testing.expectEqual(wire.STOP_BUDGET, try stopReason(&fake, .budget));
+    try std.testing.expect(!fake.facade_poisoned.load(.acquire));
 }
 
 test "issue #394: max-token exhaustion projects onto api_error without poisoning the facade" {
