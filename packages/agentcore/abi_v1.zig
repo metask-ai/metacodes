@@ -39,6 +39,16 @@ const model_binding = @import("model_binding.zig");
 const sandbox_admission = @import("sandbox_admission.zig");
 pub const runtime_settings = @import("runtime_settings.zig");
 pub const auth_login = @import("auth.zig");
+pub const provider_config = @import("provider.zig");
+pub const models_config = @import("models.zig");
+pub const mcp_admin = @import("mcp_admin.zig");
+pub const workspace_admin = @import("workspace_admin.zig");
+
+comptime {
+    const naming = @import("metacodes-guard").mcp.naming;
+    if (!std.mem.eql(u8, wire.MCP_TOOL_PREFIX, naming.PREFIX) or !std.mem.eql(u8, wire.MCP_TOOL_SEPARATOR, naming.SEPARATOR))
+        @compileError("MCP_TOOL_PREFIX and MCP_TOOL_SEPARATOR must match guard/mcp/naming.zig");
+}
 
 const allocator = std.heap.c_allocator;
 const test_long_running_command = if (builtin.os.tag == .windows)
@@ -4950,6 +4960,7 @@ fn statusText(status: u32) []const u8 {
         wire.STATUS_MESSAGE_POSITION_OUT_OF_RANGE => "message position out of range",
         wire.STATUS_NOT_USER_MESSAGE => "not a user message",
         wire.STATUS_MESSAGE_POSITION_COMPACTED => "message position compacted",
+        wire.STATUS_CONFIG_CONFLICT => "config conflict",
         wire.STATUS_OUT_OF_MEMORY => "out of memory",
         wire.STATUS_BUSY => "busy",
         wire.STATUS_STALE_RUN => "stale run",
@@ -8779,6 +8790,7 @@ const skill_api_v1 = wire.SkillApiV1{
     .resolve_catalog = runtimeQuerySkillCatalog,
     .release_catalog = skillCatalogRelease,
     .bind_policy = sessionUpdateSkills,
+    .set_overrides = JsonCall(workspace_admin.setSkillOverrides).run,
 };
 
 const mcp_api_v1 = wire.McpApiV1{
@@ -8788,6 +8800,14 @@ const mcp_api_v1 = wire.McpApiV1{
     .refresh = runtimeRefreshMcp,
     .describe = runtimeDescribeMcp,
     .update_selection = sessionUpdateMcp,
+    .list_configuration = JsonCall(mcp_admin.listConfiguration).run,
+    .edit_configuration = JsonCall(mcp_admin.editConfiguration).run,
+    .begin_login = mcpBeginLogin,
+    .poll_login = mcpPollLogin,
+    .submit_login_input = mcpSubmitLoginInput,
+    .cancel_login = mcpCancelLogin,
+    .release_login = mcpReleaseLogin,
+    .logout = JsonCall(mcp_admin.logout).run,
 };
 
 const goal_api_v1 = wire.GoalApiV1{
@@ -9011,6 +9031,163 @@ const auth_api_v1 = wire.AuthApiV1{
     .import_token_response = authImportTokenResponse,
 };
 
+fn jsonFailed(failure: auth_login.Failure, out: *wire.OwnedBytesV1, out_error: ?*wire.OwnedBytesV1) u32 {
+    if (failure.result) |result| out.* = .{ .ptr = result.ptr, .len = result.len };
+    return fail(failure.status, failure.message, out_error);
+}
+
+fn jsonRequest(v: wire.BytesViewV1, out_error: ?*wire.OwnedBytesV1) ?[]const u8 {
+    return authBytes(v, wire.MAX_JSON_REQUEST_BYTES_V1, "request_json must be UTF-8 JSON within MAX_JSON_REQUEST_BYTES_V1", out_error);
+}
+
+fn providerKey(v: wire.BytesViewV1, out_error: ?*wire.OwnedBytesV1) ?[]const u8 {
+    return authBytes(v, wire.MAX_CREDENTIAL_BYTES_V1, "api_key must be UTF-8 within MAX_CREDENTIAL_BYTES_V1", out_error);
+}
+
+fn providerList(
+    runtime: ?*wire.RuntimeHandle,
+    out_list_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_list_json) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    if (runtime == null) return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error);
+    const out = out_list_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_list_json is required", out_error);
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const encoded = provider_config.list(&failure) catch return jsonFailed(failure, out, out_error);
+    return ownedJson(out, encoded);
+}
+
+fn JsonCall(comptime call: fn ([]const u8, *auth_login.Failure) auth_login.Error![]u8) type {
+    return struct {
+        fn run(
+            runtime: ?*wire.RuntimeHandle,
+            request_json: wire.BytesViewV1,
+            out_result_json: ?*wire.OwnedBytesV1,
+            out_error: ?*wire.OwnedBytesV1,
+        ) callconv(.c) u32 {
+            if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+            emptyError(out_error);
+            if (runtime == null) return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error);
+            const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+            const request = jsonRequest(request_json, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+            var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+            const encoded = call(request, &failure) catch return jsonFailed(failure, out, out_error);
+            return ownedJson(out, encoded);
+        }
+    };
+}
+
+fn JsonKeyedCall(comptime call: fn ([]const u8, []const u8, *auth_login.Failure) auth_login.Error![]u8) type {
+    return struct {
+        fn run(
+            runtime: ?*wire.RuntimeHandle,
+            request_json: wire.BytesViewV1,
+            api_key: wire.BytesViewV1,
+            out_result_json: ?*wire.OwnedBytesV1,
+            out_error: ?*wire.OwnedBytesV1,
+        ) callconv(.c) u32 {
+            if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+            emptyError(out_error);
+            if (runtime == null) return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error);
+            const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+            const request = jsonRequest(request_json, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+            const key = providerKey(api_key, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+            var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+            const encoded = call(request, key, &failure) catch return jsonFailed(failure, out, out_error);
+            return ownedJson(out, encoded);
+        }
+    };
+}
+
+const provider_api_v1 = wire.ProviderApiV1{
+    .struct_size = @sizeOf(wire.ProviderApiV1),
+    .reserved0 = 0,
+    .list = providerList,
+    .describe = JsonCall(provider_config.describe).run,
+    .add_custom = JsonKeyedCall(provider_config.addCustom).run,
+    .remove_custom = JsonCall(provider_config.removeCustom).run,
+    .set_default = JsonCall(provider_config.setDefault).run,
+    .probe = JsonKeyedCall(provider_config.probe).run,
+};
+
+fn mcpLoginFrom(handle: *wire.McpLoginHandle) *mcp_admin.McpLogin {
+    return @ptrCast(@alignCast(handle));
+}
+
+fn mcpBeginLogin(
+    runtime: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_login: ?*?*wire.McpLoginHandle,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_login) |out| out.* = null;
+    emptyError(out_error);
+    if (runtime == null) return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error);
+    const out = out_login orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_login is required", out_error);
+    const request = jsonRequest(request_json, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const login = mcp_admin.beginLogin(request, &failure) catch {
+        if (failure.result) |result| allocator.free(result);
+        return fail(failure.status, failure.message, out_error);
+    };
+    out.* = @ptrCast(login);
+    return wire.STATUS_OK;
+}
+
+fn mcpPollLogin(
+    login: ?*wire.McpLoginHandle,
+    out_state_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_state_json) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    const self = mcpLoginFrom(login orelse return fail(wire.STATUS_INVALID_ARGUMENT, "login is required", out_error));
+    const out = out_state_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_state_json is required", out_error);
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const encoded = mcp_admin.pollLogin(self, &failure) catch return authFailed(failure, out_error);
+    return ownedJson(out, encoded);
+}
+
+fn mcpSubmitLoginInput(
+    login: ?*wire.McpLoginHandle,
+    input: wire.BytesViewV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    emptyError(out_error);
+    const self = mcpLoginFrom(login orelse return fail(wire.STATUS_INVALID_ARGUMENT, "login is required", out_error));
+    const bytes = authBytes(input, wire.MAX_CREDENTIAL_BYTES_V1, "input must be UTF-8 within MAX_CREDENTIAL_BYTES_V1", out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    mcp_admin.submitLoginInput(self, bytes, &failure) catch return authFailed(failure, out_error);
+    return wire.STATUS_OK;
+}
+
+fn mcpCancelLogin(login: ?*wire.McpLoginHandle, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    emptyError(out_error);
+    const self = mcpLoginFrom(login orelse return fail(wire.STATUS_INVALID_ARGUMENT, "login is required", out_error));
+    mcp_admin.cancelLogin(self);
+    return wire.STATUS_OK;
+}
+
+fn mcpReleaseLogin(login: ?*wire.McpLoginHandle) callconv(.c) void {
+    mcp_admin.releaseLogin(mcpLoginFrom(login orelse return));
+}
+
+const models_api_v1 = wire.ModelsApiV1{
+    .struct_size = @sizeOf(wire.ModelsApiV1),
+    .reserved0 = 0,
+    .list_offers = JsonCall(models_config.listOffers).run,
+    .validate_selection = JsonCall(models_config.validateSelection).run,
+    .resolve_selection = JsonCall(models_config.resolveSelection).run,
+    .usage_quota = JsonCall(models_config.usageQuota).run,
+};
+
+const agents_api_v1 = wire.AgentsApiV1{
+    .struct_size = @sizeOf(wire.AgentsApiV1),
+    .reserved0 = 0,
+    .list = JsonCall(workspace_admin.listAgents).run,
+};
+
 const api_v1 = wire.ApiV1{
     .struct_size = @sizeOf(wire.ApiV1),
     .abi_version = wire.ABI_VERSION_V1,
@@ -9025,6 +9202,9 @@ const api_v1 = wire.ApiV1{
     .goal = &goal_api_v1,
     .team = &team_api_v1,
     .auth = &auth_api_v1,
+    .provider = &provider_api_v1,
+    .models = &models_api_v1,
+    .agents = &agents_api_v1,
 };
 
 pub export fn metask_agentcore_get_api(requested_abi: u32) callconv(.c) ?*const anyopaque {
@@ -9226,7 +9406,7 @@ test "ABI discovery is versioned" {
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
     try std.testing.expectEqual(@as(u32, 30), api.abi_revision);
-    try std.testing.expectEqual(@as(usize, 88), api.struct_size);
+    try std.testing.expectEqual(@as(usize, 112), api.struct_size);
     try std.testing.expectEqual(@as(u32, 56), api.session.?.struct_size);
     try std.testing.expect(api.session.?.update_credential != null);
     try std.testing.expect(api.runtime != null);
@@ -9239,6 +9419,12 @@ test "ABI discovery is versioned" {
     try std.testing.expect(api.goal != null);
     try std.testing.expectEqual(@as(u32, 80), api.auth.?.struct_size);
     try std.testing.expect(api.auth.?.import_token_response != null);
+    try std.testing.expectEqual(@as(u32, 56), api.provider.?.struct_size);
+    try std.testing.expect(api.provider.?.probe != null);
+    try std.testing.expectEqual(@as(u32, 40), api.models.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 16), api.agents.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 104), api.mcp.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 40), api.skill.?.struct_size);
 }
 
 test "UI response parser owns AskUserQuestion answers" {
