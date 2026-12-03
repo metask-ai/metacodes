@@ -74,6 +74,10 @@ fn writeInbox(out: *Writer, owner: []const u8, messages: []const swarm_mailbox.M
         try out.optionalString(m.summary);
         try out.raw(",\"timestamp\":");
         try out.string(m.timestamp);
+        try out.raw(",\"session_id\":");
+        try out.optionalString(m.session_id);
+        try out.raw(",\"lease_id\":");
+        try out.optionalString(m.lease_id);
         try out.raw("}");
     }
     try out.raw("]}");

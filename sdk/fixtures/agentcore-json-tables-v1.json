@@ -533,7 +533,9 @@
         "from": "reviewer",
         "text": "done",
         "summary": null,
-        "timestamp": "2026-12-03T05:00:00.000Z"
+        "timestamp": "2026-12-03T05:00:00.000Z",
+        "session_id": "0196b2c0a1f2000000000001",
+        "lease_id": "0196b2c0a1f2000000000002"
       }
     ]
   },

@@ -1465,8 +1465,11 @@ checked and written as the `SendMessage` tool does: `to` is a member of the
 Session's own team, `team-lead`, or `*` for every member. It writes
 `{"to","delivered"}`. `team->read_inbox(session, request_json,
 out_result_json, out_error)` writes this Session's unread mail,
-`{"owner","messages":[{"from","text","summary","timestamp"}]}`, without
-marking it read: the lead's `poll` and a member's next Run still take it.
+`{"owner","messages":[{"from","text","summary","timestamp","session_id","lease_id"}]}`,
+without marking it read: the lead's `poll` and a member's next Run still take
+it. `session_id` and `lease_id` are the sender's team session and per-spawn
+lease (null in mail older than them): mail from an earlier spawn of a member
+with the same name carries an older lease.
 `deliver_message` waits for no Run and is refused BUSY like a mutation;
 `read_inbox` is refused BUSY like `describe`. A Session without a team, or a
 lead before its `TeamCreate`, is refused `no_team`; an unknown teammate is

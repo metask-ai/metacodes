@@ -18871,12 +18871,15 @@ test "L2 team mail: a lead and a member deliver to each other's inboxes, read_in
     try std.testing.expectEqualStrings("team-lead", mail[0].object.get("from").?.string);
     try std.testing.expectEqualStrings("please rebase", mail[0].object.get("text").?.string);
     try std.testing.expectEqualStrings("rebase", mail[0].object.get("summary").?.string);
+    try std.testing.expectEqualStrings(decoded_lead.value.session_id, mail[0].object.get("session_id").?.string);
+    try std.testing.expectEqualStrings(decoded_lead.value.session_id, mail[0].object.get("lease_id").?.string);
     const again = try expectProviderOk(&fixture, try sessionJson(&fixture, team.readInbox(), member, ""));
     try std.testing.expectEqual(@as(usize, 1), again.get("messages").?.array.items.len);
 
     _ = try expectProviderOk(&fixture, try sessionJson(&fixture, team.deliverMessage(), member, "{\"to\":\"team-lead\",\"text\":\"rebased\"}"));
     const lead_inbox = try expectProviderOk(&fixture, try sessionJson(&fixture, team.readInbox(), lead, ""));
     try std.testing.expectEqualStrings("rebased", lead_inbox.get("messages").?.array.items[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings(lease.asSlice(), lead_inbox.get("messages").?.array.items[0].object.get("lease_id").?.string);
     var poll_json = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
     defer fixture.api.bufferRelease()(&poll_json);
     try std.testing.expectEqual(wire.STATUS_OK, team.poll()(lead, &poll_json, &diagnostic));
