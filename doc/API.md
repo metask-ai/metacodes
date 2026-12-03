@@ -351,7 +351,10 @@ the reasoning level, and about how much of the input window the conversation
 fills, counted as the provider's measured prompt tokens of the last request
 plus an estimate of the messages added since (the conversation's own estimate
 when no request has reported usage). A session with no model prints `Model:
-not set — /login, or configure .env` and nothing else.
+not set — /login, or configure .env` in place of all of these. The permission
+mode, the number of Skills and MCP servers, and the path of `config.json`
+follow either way. `/config` prints the same; `/config path` prints only the
+path.
 
 The picker lists only routes a commit can apply as they are (#488): a route is
 listed when a credential resolves for it now, by the same resolution a commit

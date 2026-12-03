@@ -88,7 +88,7 @@ pub const SLASH_COMMAND_TABLE = [_]SlashCmd{
     .{ .name = "/clear", .desc = "Start a new session with empty context" },
     .{ .name = "/commit", .desc = "Create a git commit" },
     .{ .name = "/compact", .desc = "Free up context by dropping the oldest messages" },
-    .{ .name = "/config", .desc = "Show configuration" },
+    .{ .name = "/config", .desc = "Same as /status; /config path prints the config file's path", .hidden = true },
     .{ .name = "/cost", .desc = "Show token usage and cost" },
     .{ .name = "/doctor", .desc = "Diagnose the installation and configuration" },
     .{ .name = "/edit", .desc = "Edit one of your messages and rerun from it", .hint = "<n> <text>", .takes_args = true },
@@ -472,10 +472,11 @@ test "slash completion: /he -> /help" {
     try testing.expectEqual(@as(usize, 0), r.replace_start);
 }
 
-test "slash completion: /co -> commit/compact/config/cost" {
+test "slash completion: /co -> commit/compact/cost" {
     var r = try compute(testing.allocator, .builtin, "/co", 3);
     defer r.deinit(testing.allocator);
     try testing.expect(r.candidates.len >= 3);
+    for (r.candidates) |candidate| try testing.expect(!std.mem.eql(u8, candidate, "/config"));
     const pfx = commonPrefix(r.candidates);
     try testing.expectEqualStrings("/co", pfx);
 }
@@ -634,7 +635,7 @@ test "the built-in table hides the developer commands, which still run by name" 
     for (SLASH_COMMAND_TABLE) |cmd| {
         if (cmd.hidden) try hidden.append(testing.allocator, cmd.name);
     }
-    const expected = [_][]const u8{ "/alias", "/providers", "/tools" };
+    const expected = [_][]const u8{ "/alias", "/config", "/providers", "/tools" };
     try testing.expectEqual(expected.len, hidden.items.len);
     for (expected, hidden.items) |want, got| try testing.expectEqualStrings(want, got);
 

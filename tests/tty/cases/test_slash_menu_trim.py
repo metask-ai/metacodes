@@ -13,7 +13,7 @@ def _menu(raw):
 
 
 def test_hidden_commands_are_listed_only_once_typed_in_full(bin_path):
-    for partial, full in (("/too", "/tools"), ("/provi", "/providers"), ("/alia", "/alias")):
+    for partial, full in (("/too", "/tools"), ("/provi", "/providers"), ("/alia", "/alias"), ("/conf", "/config")):
         a, menu = _menu(run(bin_path, ["sleep:0.8", f"type:{partial}"], per_key_drain=0.05))
         if full in menu:
             a._fail(f"`{partial}` lists the hidden {full}:\n{menu}")
@@ -38,3 +38,33 @@ def test_teamwork_is_listed_only_with_its_preview(bin_path):
         a, menu = _menu(raw)
         if ("/teamwork" in menu) != listed:
             a._fail(f"with {extra_args or 'no preview'} the menu should {'' if listed else 'not '}list /teamwork:\n{menu}")
+
+
+STATUS_LINES = ("Status", "Permissions:", "Skills:", "MCP servers:", "Config file:")
+
+
+def _screen(raw):
+    a = TTYAssert(raw, rows=40, cols=180)
+    return a, "\n".join(a.final.line_text(r) for r in range(a.final.rows))
+
+
+def test_status_shows_permissions_skills_mcp_and_the_config_file(bin_path):
+    a, screen = _screen(run(bin_path, submit("/status", "Config file:"), term_size=(40, 180)))
+    for line in STATUS_LINES:
+        if line not in screen:
+            a._fail(f"/status has no {line!r}:\n{screen}")
+
+
+def test_config_prints_the_status_and_config_path_still_works(bin_path):
+    a, screen = _screen(run(bin_path, submit("/config", "Config file:"), term_size=(40, 180)))
+    for line in STATUS_LINES:
+        if line not in screen:
+            a._fail(f"/config does not print the status ({line!r} missing):\n{screen}")
+    if "Theme:" in screen or "Verbose output:" in screen:
+        a._fail(f"/config still prints its own summary:\n{screen}")
+    a, screen = _screen(run(bin_path, submit("/config path", "config.json"), term_size=(40, 180)))
+    row = a.final.find_row("config.json")
+    if row is None or "Config file:" in a.final.line_text(row):
+        a._fail(f"/config path does not print the path alone:\n{screen}")
+    if "Permissions:" in screen:
+        a._fail(f"/config path printed the status:\n{screen}")

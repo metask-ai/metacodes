@@ -1837,11 +1837,27 @@ fn refusedUnbound(app: *app_mod.App) bool {
 fn printStatus(app: *app_mod.App) void {
     var out: std.Io.Writer.Allocating = .init(app.allocator);
     defer out.deinit();
-    app.writeStatus(&out.writer) catch {
+    writeSessionStatus(app, &out.writer) catch {
         cmd_output.print("{s}(out of memory rendering the status){s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
         return;
     };
     cmd_output.print("{s}", .{out.written()});
+}
+
+fn writeSessionStatus(app: *app_mod.App, w: *std.Io.Writer) !void {
+    try app.writeStatus(w);
+    try w.print("  Permissions: {s}\n", .{modeName(app.permMode())});
+    try w.print("  Skills:      {d}\n", .{app.currentSkills().len()});
+    if (app.mcpStartupInFlight()) |startup| {
+        try w.print("  MCP servers: {d} connecting (see /mcp)\n", .{startup.connecting});
+    } else {
+        try w.print("  MCP servers: {d}\n", .{app.mcp_sessions.items.len});
+    }
+    const root = app.stateRoot();
+    if (root.len == 0) return w.writeAll("  Config file: none, HOME is not set\n");
+    const path = try std.fs.path.joinZ(app.allocator, &.{ root, "config.json" });
+    defer app.allocator.free(path);
+    try w.print("  Config file: {s}{s}\n", .{ path, if (pfs.exists(path.ptr)) "" else " (not created yet)" });
 }
 
 fn printFirstStartNotice(app: *app_mod.App) void {
@@ -4169,39 +4185,21 @@ fn injectCompactStressHistory(app: *app_mod.App, allocator: std.mem.Allocator) !
 }
 
 fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
+    if (rest.len == 0 or std.mem.eql(u8, rest, "show")) {
+        printStatus(app);
+        return;
+    }
+    if (!std.mem.eql(u8, rest, "path")) {
+        cmd_output.print("Usage: /config [show|path]\n", .{});
+        return;
+    }
     if (app.stateRoot().len == 0) {
         cmd_output.print("No state root: HOME is not set.\n", .{});
         return;
     }
     const cfg_path = try std.fs.path.join(allocator, &.{ app.stateRoot(), "config.json" });
     defer allocator.free(cfg_path);
-
-    if (rest.len == 0 or std.mem.eql(u8, rest, "show")) {
-        // The summary only: the file itself is the user's to open, and a raw
-        // dump would echo whatever was hand-written into it.
-        const theme_mod = @import("tui/theme.zig");
-        cmd_output.print("Model:            {s}\n", .{app.displayModel()});
-        cmd_output.print("Permission mode:  {s}\n", .{modeName(app.permMode())});
-        cmd_output.print("Theme:            {s}\n", .{theme_mod.variantName(session_theme.variant)});
-        cmd_output.print("Verbose output:   {}\n", .{app.config.verbose});
-        cmd_output.print("Skills:           {d}\n", .{app.currentSkills().len()});
-        cmd_output.print("Subagents:        {d}\n", .{app.agents.len()});
-        if (app.mcpStartupInFlight()) |startup| {
-            cmd_output.print("MCP servers:      {d} connecting (see /mcp)\n", .{startup.connecting});
-        } else {
-            cmd_output.print("MCP servers:      {d}\n", .{app.mcp_sessions.items.len});
-        }
-        const cfg_z = try allocator.dupeZ(u8, cfg_path);
-        defer allocator.free(cfg_z);
-        const exists = pfs.exists(cfg_z.ptr);
-        cmd_output.print("Config file:      {s}{s}\n", .{ cfg_path, if (exists) "" else " (not created yet)" });
-        return;
-    }
-    if (std.mem.eql(u8, rest, "path")) {
-        cmd_output.print("{s}\n", .{cfg_path});
-        return;
-    }
-    cmd_output.print("Usage: /config [show|path]\n", .{});
+    cmd_output.print("{s}\n", .{cfg_path});
 }
 
 pub const GoalCommand = union(enum) {

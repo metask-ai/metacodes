@@ -48,6 +48,11 @@ status, compatibility boundaries, and entry points are defined by
   `teamwork` preview off, the `/` menu, `/help` and "Did you mean" no longer
   offer a command whose only answer is that it is off. Typed in full it still
   says how to turn the preview on, and `/teamwork status` works as before.
+- **`/status` also shows the permission mode, Skills, MCP servers and the
+  config file, and `/config` prints the same (#1075).** `/config` leaves the
+  `/` menu and no longer prints its own summary (theme, verbose output and
+  subagent count included); `/config path` still prints where `config.json`
+  is.
 
 ### Added
 
