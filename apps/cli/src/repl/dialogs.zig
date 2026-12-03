@@ -1035,15 +1035,30 @@ pub const LoginDialog = struct {
         };
     }
 
-    const Columns = struct { number: usize, id: usize, name: usize };
+    const Form = enum { ids, names, flowing };
+    const Columns = struct { form: Form, number: usize, id: usize, name: usize };
 
-    fn columnWidths(self: *const LoginDialog) Columns {
-        var widths: Columns = .{ .number = std.fmt.count("{d}", .{self.choices_len}), .id = 0, .name = 0 };
+    fn columnWidths(self: *const LoginDialog, pane_cols: usize) Columns {
+        var widths: Columns = .{ .form = .ids, .number = std.fmt.count("{d}", .{self.choices_len}), .id = 0, .name = 0 };
+        var way: usize = 0;
         for (self.choices[0..self.choices_len]) |*choice| {
             widths.id = @max(widths.id, term.displayWidth(choice.profile.id.slice()));
             widths.name = @max(widths.name, term.displayWidth(label(choice)));
+            var way_buf: [64]u8 = undefined;
+            way = @max(way, term.displayWidth(wayOf(choice, &way_buf)));
         }
+        const room = pane_cols -| (pane_mod.INDENT.len + 1);
+        const lead = 2 + widths.number + 2;
+        if (lead + widths.id + 2 + widths.name + 2 + way <= room) return widths;
+        widths.form = .names;
+        if (lead + widths.name + 2 + way <= room) return widths;
+        widths.form = .flowing;
         return widths;
+    }
+
+    fn wayOf(choice: *const Choice, buf: []u8) []const u8 {
+        if (choice.profile.oauth_support != .unofficial) return method(choice);
+        return std.fmt.bufPrint(buf, "{s} · unofficial", .{method(choice)}) catch method(choice);
     }
 
     fn drawChoice(p: *Pane, choice: *const Choice, number: usize, selected: bool, widths: Columns) !void {
@@ -1054,18 +1069,23 @@ pub const LoginDialog = struct {
         var row: std.Io.Writer = .fixed(&row_buf);
         writePadding(&row, widths.number -| std.fmt.count("{d}", .{number}));
         row.print("{d}. ", .{number}) catch {};
-        writeColumn(&row, choice.profile.id.slice(), widths.id + 2);
-        writeColumn(&row, label(choice), widths.name + 2);
-        var how_buf: [64]u8 = undefined;
-        const how = if (choice.profile.oauth_support == .unofficial)
-            std.fmt.bufPrint(&how_buf, "{s} · unofficial", .{method(choice)}) catch method(choice)
-        else
-            method(choice);
+        switch (widths.form) {
+            .ids => {
+                writeColumn(&row, choice.profile.id.slice(), widths.id + 2);
+                writeColumn(&row, label(choice), widths.name + 2);
+            },
+            .names => writeColumn(&row, label(choice), widths.name + 2),
+            .flowing => row.writeAll(label(choice)) catch {},
+        }
+        var way_buf: [64]u8 = undefined;
+        var after_buf: [80]u8 = undefined;
+        const way = wayOf(choice, &way_buf);
+        const after = if (widths.form == .flowing) std.fmt.bufPrint(&after_buf, " · {s}", .{way}) catch way else way;
         const style = if (selected) th.accent else "";
         try p.spans(&.{
             .{ .style = style, .text = pointer },
             .{ .style = style, .text = row.buffered() },
-            .{ .style = th.dim, .text = how },
+            .{ .style = th.dim, .text = after },
         });
     }
 
@@ -1100,7 +1120,7 @@ pub const LoginDialog = struct {
                     var above_buf: [32]u8 = undefined;
                     try p.dim(std.fmt.bufPrint(&above_buf, "  ↑ {d} more", .{self.top}) catch "  ↑ more");
                 }
-                const widths = self.columnWidths();
+                const widths = self.columnWidths(p.cols);
                 for (self.choices[self.top .. self.top + window], self.top..) |*choice, i| {
                     try drawChoice(p, choice, i + 1, i == self.sel, widths);
                 }
@@ -2368,6 +2388,87 @@ test "login: the list lines up each provider's /login id, name and way of signin
     try testing.expect(std.mem.indexOf(u8, listed, "  > 1. kimi        Moonshot Kimi  API key\n") != null);
     try testing.expect(std.mem.indexOf(u8, listed, "    2. kimi-code   Kimi Code      API key\n") != null);
     try testing.expect(std.mem.indexOf(u8, listed, "    3. openrouter  OpenRouter     browser sign-in\n") != null);
+}
+
+test "login: at 48, 60 and 80 columns every provider keeps its name and way of signing in, the id column first to go (#1027)" {
+    const named = [_]struct { []const u8, []const u8 }{
+        .{ "openai", "OpenAI" },
+        .{ "gemini", "Google Gemini" },
+        .{ "zai-coding-plan", "Z.AI GLM Coding Plan" },
+        .{ "deepseek", "DeepSeek" },
+        .{ "kimi", "Moonshot Kimi" },
+        .{ "kimi-code", "Kimi Code" },
+        .{ "qwen", "Alibaba Qwen" },
+        .{ "minimax", "MiniMax" },
+        .{ "bedrock", "Amazon Bedrock" },
+    };
+    var keyed = comptime manyKeyProviders(named.len);
+    inline for (named, 0..) |pair, i| {
+        keyed[i].id = provider_profile.Slug.lit(pair[0]);
+        keyed[i].display_name = pair[1];
+    }
+    const kinds = [_]provider_profile.CredentialKind{.openai_oauth};
+    const codex = provider_profile.ProviderProfile{
+        .id = provider_profile.Slug.lit("chatgpt-codex"),
+        .implementation_id = provider_profile.Slug.lit("chatgpt-codex"),
+        .display_name = "ChatGPT (Codex)",
+        .channels = &.{},
+        .accepted_credential_kinds = &kinds,
+        .oauth_token_url = "http://127.0.0.1:1/token",
+        .oauth_authorize_url = "http://127.0.0.1:1/authorize",
+        .oauth_client_id = "dialog-client",
+        .oauth_support = .unofficial,
+    };
+    var dialog = LoginDialog{ .allocator = testing.allocator, .io = undefined, .key_options = .{ .state_root = "", .open_browser = false } };
+    defer dialog.deinit();
+    for (&keyed) |*profile| dialog.add(.{ .profile = profile, .method = .api_key });
+    dialog.add(.{ .profile = &codex, .method = .{ .flow = try provider_login.prepareFlow(&codex, .{ .state_root = "", .open_browser = false, .port = 0 }, null) } });
+    dialog.add(openrouterChoice(.{ .state_root = "", .open_browser = false }));
+
+    const expected = [_]struct { usize, []const []const u8, []const u8 }{
+        .{ 80, &.{
+            "     5. kimi             Moonshot Kimi         API key\n",
+            "    10. chatgpt-codex    ChatGPT (Codex)       browser sign-in · unofficial\n",
+        }, "" },
+        .{ 60, &.{
+            "     5. Moonshot Kimi         API key\n",
+            "    10. ChatGPT (Codex)       browser sign-in · unofficial\n",
+        }, "kimi-code" },
+        .{ 48, &.{
+            "     3. Z.AI GLM Coding Plan · API key\n",
+            "    11. OpenRouter · browser sign-in\n",
+            "    10. ChatGPT (Codex) · browser sign-in",
+        }, "zai-coding-plan" },
+    };
+    for (expected) |case| {
+        const cols, const rows, const hidden = case;
+        const listed = try renderPlain(&dialog, cols);
+        defer testing.allocator.free(listed);
+        for (rows) |row| {
+            if (std.mem.indexOf(u8, listed, row) == null) {
+                std.debug.print("at {d} columns, no row \"{s}\" in:\n{s}\n", .{ cols, row, listed });
+                return error.TestExpectedEqual;
+            }
+        }
+        if (hidden.len > 0) try testing.expect(std.mem.indexOf(u8, listed, hidden) == null);
+        var lines = std.mem.splitScalar(u8, listed, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.trim(u8, line, "-").len == 0) continue;
+            try testing.expect(term.displayWidth(line) < cols);
+        }
+    }
+
+    var long_name = keyed[0];
+    long_name.id = provider_profile.Slug.lit("house-relay");
+    long_name.display_name = "A Very Long Custom Provider Display Name";
+    var custom = LoginDialog{ .allocator = testing.allocator, .io = undefined, .key_options = .{ .state_root = "", .open_browser = false } };
+    defer custom.deinit();
+    custom.add(.{ .profile = &long_name, .method = .api_key });
+    custom.add(.{ .profile = &codex, .method = .{ .flow = try provider_login.prepareFlow(&codex, .{ .state_root = "", .open_browser = false, .port = 0 }, null) } });
+    const custom_listed = try renderPlain(&custom, 80);
+    defer testing.allocator.free(custom_listed);
+    try testing.expect(std.mem.indexOf(u8, custom_listed, "  > 1. A Very Long Custom Provider Display Name  API key\n") != null);
+    try testing.expect(std.mem.indexOf(u8, custom_listed, "browser sign-in · unofficial\n") != null);
 }
 
 /// `count` key providers `p1`…`p<count>` (the GLM Coding Plan's setup).
