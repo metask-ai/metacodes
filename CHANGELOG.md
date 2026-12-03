@@ -76,6 +76,14 @@ status, compatibility boundaries, and entry points are defined by
   the same `--version --json`. The Harbor agent takes
   `--ak executable=metacodes-runner` (or `METACODES_HARBOR_EXECUTABLE`) to run
   trials on it; the default stays `metacodes`.
+- **`metacodes-runner` has the kernel's own subcommands.** `doctor`, `kg`,
+  `kgd`, `ledger`, `sealed` and `teamwork run|status|resume` now live in the
+  `runner` package, and `metacodes-runner <subcommand>` takes the same
+  arguments and prints the same output and exit code as
+  `metacodes <subcommand>`, which calls the same entry. Contract tests run
+  every case through both executables, including Bench's
+  `--preview=teamwork teamwork run --request-file … --approve`
+  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md#kernel-subcommands)).
 
 ### Changed
 
