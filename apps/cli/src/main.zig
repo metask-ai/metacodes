@@ -29,8 +29,6 @@ pub const app_state_env = @import("metacodes-runner").app.state_env; // pub: com
 const state_env_mod = app_state_env;
 pub const app_route_state = @import("metacodes-runner").app.route_state; // pub: component tests read the banner and the reminder
 const route_state_mod = app_route_state;
-pub const app_sign_out = @import("metacodes-runner").app.sign_out; // pub: component tests sign out in process
-const sign_out_mod = app_sign_out;
 const app_startup_order = @import("metacodes-runner").app.startup_order;
 const startup_order = app_startup_order;
 pub const app_presets = @import("metacodes-runner").app.presets;
@@ -43,6 +41,7 @@ pub const kg_autostart = @import("metacodes-runner").app.kg_autostart; // pub: t
 const kgd_runtime = @import("metacodes-internal").kg.kgd.runtime;
 const build_options = @import("build_info");
 pub const kernel_runtime = @import("kernel_runtime.zig");
+const kernel_auth = @import("kernel_auth.zig");
 
 pub const VERSION = @import("metacodes-internal").version.semver;
 
@@ -3140,14 +3139,12 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
                     std.debug.print("error: unknown logout argument '{s}'\n", .{more});
                     return 2;
                 }
-                // Metask's sign-ins are what a plain `logout` removes.
-                if (providerIsMetask(allocator, name)) return logoutMetask(allocator, state_dir);
-                return logoutProviderKey(allocator, state_dir, name);
+                return logoutThroughKernel(allocator, state_dir, name);
             }
             std.debug.print("error: unknown logout argument '{s}'\n", .{extra});
             return 2;
         }
-        return logoutMetask(allocator, state_dir);
+        return logoutThroughKernel(allocator, state_dir, "metask");
     }
     if (!std.mem.eql(u8, cmd, "login")) return null;
 
@@ -3934,52 +3931,98 @@ const readLine = terminal_prompt.readLine;
 /// refresh token and all — and a stored default that is Metask's, and say
 /// which were there. A key in `.env` or the shell is not a sign-in: it is
 /// named, never removed.
-fn logoutMetask(allocator: std.mem.Allocator, state_dir: []const u8) u8 {
-    if (state_dir.len == 0 and std.c.getenv(auth.AUTH_FILE_ENV) == null and std.c.getenv("METACODES_OAUTH_DIR") == null) {
+fn logoutThroughKernel(allocator: std.mem.Allocator, state_dir: []const u8, provider: []const u8) u8 {
+    if (std.ascii.eqlIgnoreCase(provider, "metask") and state_dir.len == 0 and std.c.getenv(auth.AUTH_FILE_ENV) == null and std.c.getenv("METACODES_OAUTH_DIR") == null) {
         std.debug.print("No state root (set HOME or --state-dir); no credentials cleared.\n", .{});
         return 1;
     }
-    // At the server first (#527): the refresh token is read from the file
-    // removed below.
-    const revoke = metask_oauth_mod.revokeStoredSession(state_dir, metask_oauth_mod.siteUrl(), 5000);
-    const removed = sign_out_mod.removeMetaskSignIns(allocator, state_dir) catch |err| {
+    var answer = kernel_auth.logout(allocator, provider) catch |err| {
         std.debug.print("Logout failed: {s}\n", .{@errorName(err)});
         return 1;
     };
-    // A Metask key stored with `login --provider metask --api-key` is a
-    // Metask credential too.
-    const key_removed = provider_api_key_store.remove(allocator, state_dir, provider_ids_mod.Slug.lit("metask")) catch |err| {
-        std.debug.print("Logout failed: {s}\n", .{@errorName(err)});
+    defer answer.deinit();
+    if (answer.lacksStateRoot()) {
+        std.debug.print("No state root (set HOME or --state-dir); no credentials cleared.\n", .{});
         return 1;
+    }
+    if (!answer.ok()) {
+        std.debug.print("Logout failed: {s}\n", .{answer.diagnostic});
+        return 1;
+    }
+    printHostNotices(&answer);
+    if (!answer.flag(&.{"known"})) return @import("app/providers_cli.zig").logoutLeftover(allocator, state_dir, provider);
+    if (std.mem.eql(u8, answer.string(&.{"provider"}) orelse "", "metask")) return printMetaskLogout(allocator, state_dir, &answer);
+    return printProviderLogout(&answer);
+}
+
+fn printHostNotices(answer: *const kernel_auth.Answer) void {
+    if (answer.string(&.{"config_warning"})) |why| if (!startup_warning_reported) {
+        startup_warning_reported = true;
+        std.debug.print(
+            "warning: part of <state root>/config.json did not apply ({s}); " ++
+                "run `metacodes --check-providers` for details\n",
+            .{why},
+        );
     };
-    var default_cleared = false;
-    if (buildProviderHost(allocator)) |host| {
-        defer host.destroy();
-        default_cleared = (sign_out_mod.clearMetaskDefault(allocator, state_dir, host.kernel.catalogSnapshot()) catch |err| blk: {
-            std.debug.print("warning: the stored default could not be checked ({s})\n", .{@errorName(err)});
-            break :blk null;
-        }) != null;
+    if (answer.string(&.{"shadowed_notice"})) |notice| if (!shadowed_notice_reported) {
+        shadowed_notice_reported = true;
+        std.debug.print("warning: {s}\n", .{notice});
+    };
+}
+
+fn printMetaskLogout(allocator: std.mem.Allocator, state_dir: []const u8, answer: *const kernel_auth.Answer) u8 {
+    if (answer.string(&.{"default_error"})) |why| std.debug.print("warning: the stored default could not be checked ({s})\n", .{why});
+    const key_removed = answer.flag(&.{ "removed", "key" });
+    const session_removed = answer.flag(&.{ "removed", "session" });
+    const auth_file_removed = answer.flag(&.{ "removed", "auth_file" });
+    if (session_removed) std.debug.print("Removed the Metask sign-in and its refresh token ({s}).\n", .{answer.string(&.{"session_path"}) orelse "oauth/metask.json"});
+    const revocation = answer.string(&.{"revocation"}) orelse "";
+    if (std.mem.eql(u8, revocation, "revoked")) {
+        std.debug.print("Metask revoked it too.\n", .{});
+    } else if (std.mem.eql(u8, revocation, "failed")) {
+        std.debug.print("warning: Metask could not revoke it; it stays valid there until it expires.\n", .{});
+    } else if (std.mem.eql(u8, revocation, "timed_out")) {
+        std.debug.print("warning: Metask did not answer the revocation in time; it may stay valid there until it expires.\n", .{});
     }
-    if (removed.device) std.debug.print("Removed the Metask sign-in and its refresh token ({s}).\n", .{metaskSessionPathForDisplay(allocator, state_dir)});
-    switch (revoke) {
-        .revoked => std.debug.print("Metask revoked it too.\n", .{}),
-        .nothing_stored => {},
-        .failed => std.debug.print("warning: Metask could not revoke it; it stays valid there until it expires.\n", .{}),
-        .timed_out => std.debug.print("warning: Metask did not answer the revocation in time; it may stay valid there until it expires.\n", .{}),
-    }
-    if (removed.browser) std.debug.print("Removed {s} (an older browser sign-in, a key, or the model choice).\n", .{authPathForDisplay(allocator, state_dir)});
+    if (auth_file_removed) std.debug.print("Removed {s} (an older browser sign-in, a key, or the model choice).\n", .{answer.string(&.{"auth_file_path"}) orelse "auth.json"});
     if (key_removed) std.debug.print("Removed the stored key for Metask.\n", .{});
-    if (!removed.any() and !key_removed) std.debug.print("No Metask sign-in was stored.\n", .{});
-    if (default_cleared) std.debug.print("Forgot the default model, which was a Metask one.\n", .{});
+    if (!session_removed and !auth_file_removed and !key_removed) std.debug.print("No Metask sign-in was stored.\n", .{});
+    if (answer.flag(&.{"default_cleared"})) std.debug.print("Forgot the default model, which was a Metask one.\n", .{});
     printRemainingMetaskKeys(allocator, state_dir);
     std.debug.print("Logged out. No secret was printed.\n", .{});
     return 0;
 }
 
-/// `<state root>/auth.json` as the removal names it ("auth.json" when it
-/// cannot be built).
-fn authPathForDisplay(allocator: std.mem.Allocator, state_dir: []const u8) []const u8 {
-    return auth.authFilePath(allocator, state_dir) catch "auth.json";
+fn printProviderLogout(answer: *const kernel_auth.Answer) u8 {
+    const label = answer.string(&.{"label"}) orelse answer.string(&.{"provider"}) orelse "";
+    const key_removed = answer.flag(&.{ "removed", "key" });
+    const sign_in_removed = answer.flag(&.{ "removed", "sign_in" });
+    if (sign_in_removed) {
+        std.debug.print("Signed out of {s}: removed the sign-in and its refresh token.\n", .{label});
+        const revocation = answer.string(&.{"revocation"}) orelse "";
+        if (std.mem.eql(u8, revocation, "revoked")) {
+            std.debug.print("{s} revoked it too.\n", .{label});
+        } else if (std.mem.eql(u8, revocation, "failed")) {
+            std.debug.print("{s} could not revoke it; it stays valid there until it expires.\n", .{label});
+        } else if (std.mem.eql(u8, revocation, "timed_out")) {
+            std.debug.print("{s} did not answer the revocation in time; it may stay valid there until it expires.\n", .{label});
+        }
+    }
+    if (key_removed and answer.flag(&.{"key_grant"})) {
+        std.debug.print("Removed the {s} key stored on this machine.\n", .{label});
+        if (answer.string(&.{"key_manage_url"})) |url| std.debug.print("It still works on {s} until you delete it there: {s}\n", .{ label, url });
+    } else if (key_removed) {
+        std.debug.print("Removed the stored key for {s}.\n", .{label});
+    } else if (!sign_in_removed) {
+        std.debug.print("{s} is stored for {s}.\n", .{ nothingStoredText(answer.flag(&.{ "accepts", "key" }), answer.flag(&.{ "accepts", "sign_in" })), label });
+    }
+    return 0;
+}
+
+fn nothingStoredText(key: bool, sign_in: bool) []const u8 {
+    if (sign_in and !key) return "No sign-in";
+    if (sign_in and key) return "No key or sign-in";
+    return "No key";
 }
 
 fn metaskSessionPathForDisplay(allocator: std.mem.Allocator, state_dir: []const u8) []const u8 {
@@ -4001,19 +4044,6 @@ fn printRemainingMetaskKeys(allocator: std.mem.Allocator, state_dir: []const u8)
     if (local.get(auth.METASK_API_KEY_ENV) != null) {
         std.debug.print("METASK_API_KEY is still set in {s}; remove it there to stay signed out.\n", .{local.path});
     }
-}
-
-/// `metacodes logout --provider <id>`: forget the API key stored for it, and
-/// its own OAuth sign-in, revoked at the provider first where the profile
-/// says (`api/oauth_revoke.zig`).
-fn logoutProviderKey(allocator: std.mem.Allocator, state_dir: []const u8, name: []const u8) u8 {
-    const host = buildProviderHost(allocator) orelse {
-        std.debug.print("error: the provider registry is unavailable\n", .{});
-        return 1;
-    };
-    defer host.destroy();
-    const profile = host.registry.find(name) orelse return @import("app/providers_cli.zig").logoutLeftover(allocator, state_dir, name);
-    return logoutProviderProfile(allocator, state_dir, profile, @import("metacodes-internal").api.oauth_revoke.DEFAULT_WAIT_MS);
 }
 
 /// `logoutProviderKey` for a resolved profile; `revoke_wait_ms` bounds the

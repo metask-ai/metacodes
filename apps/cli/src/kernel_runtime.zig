@@ -78,6 +78,12 @@ fn stopAtExit() callconv(.c) void {
     stop();
 }
 
+pub const Started = struct { api: sdk.Api, runtime: *sdk.types.RuntimeHandle };
+
+pub fn started() ?Started {
+    return .{ .api = g_api orelse return null, .runtime = g_runtime orelse return null };
+}
+
 pub fn stop() void {
     const api = g_api orelse return;
     var diagnostic: sdk.types.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
