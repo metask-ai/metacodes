@@ -4504,16 +4504,6 @@ fn storeProviderOAuthToken(
     path: []const u8,
     explicit_client_id: ?[]const u8,
 ) u8 {
-    // The same runtime a session builds, so a provider defined in the config —
-    // or one that came from a catalog — can be logged into by name.
-    const host = buildProviderHost(allocator) orelse return 2;
-    defer host.destroy();
-
-    const built = host.registry.find(provider_name) orelse {
-        std.debug.print("error: unknown provider '{s}'\n", .{provider_name});
-        return 2;
-    };
-
     const text = readFileArg(allocator, path) catch |err| {
         std.debug.print("error: could not read {s}: {s}\n", .{ path, @errorName(err) });
         return 2;
@@ -4522,8 +4512,96 @@ fn storeProviderOAuthToken(
         std.crypto.secureZero(u8, text);
         allocator.free(text);
     }
+    var answer = kernel_auth.importTokenResponse(allocator, provider_name, explicit_client_id, text) catch |err| {
+        std.debug.print("error: the login could not be stored ({s})\n", .{@errorName(err)});
+        return 2;
+    };
+    defer answer.deinit();
+    printHostNotices(&answer);
+    const provider = answer.string(&.{"provider"}) orelse provider_name;
+    if (answer.ok()) {
+        std.debug.print("Stored an OAuth login for provider '{s}'. No secret was printed.\n", .{provider});
+        printReplacedNote(replacedOutcome(answer.string(&.{"replaced"}) orelse "nothing_replaced"));
+        return 0;
+    }
+    return reportImportRefusal(&answer, provider);
+}
 
-    return loginProviderWithTokenResponse(allocator, built, text, explicit_client_id, host.oauthClientIdFor(built.id));
+fn replacedOutcome(name: []const u8) metask_oauth_mod.ReplacedOutcome {
+    return std.meta.stringToEnum(metask_oauth_mod.ReplacedOutcome, name) orelse .failed;
+}
+
+fn reportImportRefusal(answer: *const kernel_auth.Answer, provider: []const u8) u8 {
+    const kind = answer.string(&.{"error"}) orelse {
+        std.debug.print("error: the login could not be stored ({s})\n", .{answer.diagnostic});
+        return 2;
+    };
+    const cause = answer.string(&.{"cause"}) orelse "unknown";
+    if (std.mem.eql(u8, kind, "UnknownProvider")) {
+        std.debug.print("error: unknown provider '{s}'\n", .{provider});
+        return 2;
+    }
+    if (std.mem.eql(u8, kind, "ProviderHasNoTokenEndpoint")) {
+        std.debug.print("error: provider '{s}' declares no OAuth token endpoint\n", .{provider});
+        return 2;
+    }
+    if (std.mem.eql(u8, kind, "ProviderAcceptsNoOAuthKind")) {
+        std.debug.print(
+            "error: provider '{s}' accepts no OAuth credential kind; " ++
+                "a stored login would never be consulted. Declare one under " ++
+                "credential_kinds (e.g. \"openai_oauth\") for a configured provider.\n",
+            .{provider},
+        );
+        return 2;
+    }
+    const err = std.meta.stringToEnum(ImportRefusal, kind) orelse {
+        std.debug.print("error: the login could not be stored ({s})\n", .{kind});
+        return 2;
+    };
+    return printImportRefusal(err, cause);
+}
+
+const ImportRefusal = enum {
+    InvalidTokenResponse,
+    MissingRefreshToken,
+    MetaskGatewayMissing,
+    MetaskGatewayNotOrigin,
+    StoreOpenFailed,
+    ClientRecordFailed,
+    TokenStoreFailed,
+};
+
+fn printImportRefusal(refusal: ImportRefusal, cause: []const u8) u8 {
+    switch (refusal) {
+        .InvalidTokenResponse => {
+            std.debug.print("error: the token endpoint did not return a token response ({s})\n", .{cause});
+            return 1;
+        },
+        .MissingRefreshToken => {
+            std.debug.print("error: the token response carries no refresh_token; it could never be refreshed\n", .{});
+            return 1;
+        },
+        .MetaskGatewayMissing => {
+            std.debug.print("error: the Metask token response must include gateway_url and models_url\n", .{});
+            return 1;
+        },
+        .MetaskGatewayNotOrigin => {
+            std.debug.print("error: Metask gateway_url must be an http(s) origin (no /v1 path)\n", .{});
+            return 1;
+        },
+        .StoreOpenFailed => {
+            std.debug.print("error: could not open the OAuth store ({s})\n", .{cause});
+            return 2;
+        },
+        .ClientRecordFailed => {
+            std.debug.print("error: could not record the OAuth client ({s})\n", .{cause});
+            return 2;
+        },
+        .TokenStoreFailed => {
+            std.debug.print("error: could not store the token ({s})\n", .{cause});
+            return 2;
+        },
+    }
 }
 
 /// Refuse, with the reason, a provider whose stored login could never be used.
@@ -4771,36 +4849,16 @@ fn importProviderTokenResponse(
 /// code it has always returned: 1 for a token response that cannot be used,
 /// 2 for a store that could not be written.
 fn reportImportFailure(err: provider_login.ImportError, diagnostic: provider_login.ImportDiagnostic) u8 {
-    switch (err) {
-        error.InvalidTokenResponse => {
-            std.debug.print("error: the token endpoint did not return a token response ({s})\n", .{causeName(diagnostic)});
-            return 1;
-        },
-        error.MissingRefreshToken => {
-            std.debug.print("error: the token response carries no refresh_token; it could never be refreshed\n", .{});
-            return 1;
-        },
-        error.MetaskGatewayMissing => {
-            std.debug.print("error: the Metask token response must include gateway_url and models_url\n", .{});
-            return 1;
-        },
-        error.MetaskGatewayNotOrigin => {
-            std.debug.print("error: Metask gateway_url must be an http(s) origin (no /v1 path)\n", .{});
-            return 1;
-        },
-        error.StoreOpenFailed => {
-            std.debug.print("error: could not open the OAuth store ({s})\n", .{causeName(diagnostic)});
-            return 2;
-        },
-        error.ClientRecordFailed => {
-            std.debug.print("error: could not record the OAuth client ({s})\n", .{causeName(diagnostic)});
-            return 2;
-        },
-        error.TokenStoreFailed => {
-            std.debug.print("error: could not store the token ({s})\n", .{causeName(diagnostic)});
-            return 2;
-        },
-    }
+    const refusal: ImportRefusal = switch (err) {
+        error.InvalidTokenResponse => .InvalidTokenResponse,
+        error.MissingRefreshToken => .MissingRefreshToken,
+        error.MetaskGatewayMissing => .MetaskGatewayMissing,
+        error.MetaskGatewayNotOrigin => .MetaskGatewayNotOrigin,
+        error.StoreOpenFailed => .StoreOpenFailed,
+        error.ClientRecordFailed => .ClientRecordFailed,
+        error.TokenStoreFailed => .TokenStoreFailed,
+    };
+    return printImportRefusal(refusal, causeName(diagnostic));
 }
 
 fn causeName(diagnostic: provider_login.ImportDiagnostic) []const u8 {

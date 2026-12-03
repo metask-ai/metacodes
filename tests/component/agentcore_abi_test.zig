@@ -17902,6 +17902,14 @@ test "L2 auth: a refused device code fails the sign-in, a token response without
     const imported = try fixture.importToken("{\"provider\":\"metask\"}", no_refresh);
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, imported.code);
     try expectNoSecret(imported.diagnostic, &.{AUTH_ACCESS});
+    try expectNoSecret(imported.json, &.{AUTH_ACCESS});
+    try std.testing.expectEqualStrings("MissingRefreshToken", (try fixture.object(imported.json)).get("error").?.string);
+    const unknown = try fixture.importToken("{\"provider\":\"nobody\"}", no_refresh);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, unknown.code);
+    try std.testing.expectEqualStrings("UnknownProvider", (try fixture.object(unknown.json)).get("error").?.string);
+    const unusable = try fixture.importToken("{\"provider\":\"metask\"}", "not json");
+    try std.testing.expectEqualStrings("InvalidTokenResponse", (try fixture.object(unusable.json)).get("error").?.string);
+    try std.testing.expect((try fixture.object(unusable.json)).get("cause").? == .string);
     try std.testing.expect((try metaskStatus(&fixture)).get("session").? == .null);
 
     var out = std.mem.zeroes(wire.OwnedBytesV1);
