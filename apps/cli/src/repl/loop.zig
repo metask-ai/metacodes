@@ -214,6 +214,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // 生成期重画合并窗口(#328):tool progress / spinner / 流式文本 / 打字回显在一个窗口内合成一帧。
     // 在 region 落到最终地址后打开(定时线程持有它)。
     if (tui_region) |*r| r.enableMergeWindow();
+    if (tui_region) |*r| watchCommandOutput(r);
+    defer cmd_output.watch(null);
 
     // `--resume <id>`: the conversation under the banner, as Claude Code shows
     // a resumed session, then what was restored.
@@ -1685,6 +1687,15 @@ fn idleLeadReport(allocator: std.mem.Allocator, swarm: *@import("metacodes-inter
     return @import("metacodes-internal").swarm.tools.pollLeadInbox(allocator, swarm) catch null;
 }
 
+pub fn watchCommandOutput(region: *render_region_mod.RenderRegion) void {
+    cmd_output.watch(.{ .ctx = region, .wrote = noteRegionText });
+}
+
+fn noteRegionText(ctx: *anyopaque, bytes: []const u8) void {
+    const region: *render_region_mod.RenderRegion = @ptrCast(@alignCast(ctx));
+    region.noteOutsideText(bytes);
+}
+
 /// Leave the generation phase of the shared region (idempotent). #220: a
 /// picker opened during the reply stays open after it, so the hand-off to the
 /// next input read is recorded before the region leaves generation. Called
@@ -2449,6 +2460,7 @@ fn readLineRaw(
                     region.clear();
                     input.stopSelf();
                     _ = input.reconcileAfterResume(fd);
+                    region.forgetKeptRows();
                     redraw(region, &editor, app);
                     continue;
                 },

@@ -89,6 +89,12 @@ status, compatibility boundaries, and entry points are defined by
   `util.path`, `util.spawn`); the old names still point there.
 ### Fixed
 
+- **The input box keeps its row while a reply runs.** It used to jump up
+  whenever the part above it got shorter: when the live thinking folded into
+  one line, when a tool card finished and when the reply ended. The rows that
+  go away above the box now stay as blank rows under the spinner and the tool
+  cards until new output fills them, so the box moves down only when the
+  history needs the room (#1042).
 - **A Host that cancels a permission request no longer poisons the AgentCore
   Session (#1024).** `UI_CANCELLED` on a permission request now denies only
   that tool call: the model receives the recoverable "did not run, cancelled

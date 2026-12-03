@@ -236,6 +236,7 @@ pub const repl_headless = @import("metacodes-runner").headless;
 pub const repl_next_step = @import("metacodes-runner").next_step; // pub: the component test reads the route a /model pick moved to
 pub const repl_stream_json = @import("metacodes-runner").stream_json_backend;
 pub const repl_loop = @import("repl/loop.zig");
+pub const repl_cmd_output = @import("repl/cmd_output.zig");
 pub const app_module = @import("metacodes-runner").app_root;
 pub const teamwork_command = @import("metacodes-internal").teamwork.command;
 pub const teamwork_config = @import("metacodes-internal").teamwork.config;

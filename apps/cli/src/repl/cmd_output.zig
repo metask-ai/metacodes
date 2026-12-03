@@ -185,6 +185,22 @@ var block: ?Shaper = null;
 /// reported in its place, as Claude Code does.
 var echo: ?[]u8 = null;
 
+pub const Watcher = struct {
+    ctx: *anyopaque,
+    wrote: *const fn (ctx: *anyopaque, bytes: []const u8) void,
+};
+
+var watcher: ?Watcher = null;
+
+pub fn watch(w: ?Watcher) void {
+    watcher = w;
+}
+
+fn noteWrite(bytes: []const u8) void {
+    const w = watcher orelse return;
+    w.wrote(w.ctx, bytes);
+}
+
 /// Open a result block: until `end`, `print` shapes its output. `echo_line`
 /// (copied) is the command's echo, emitted ahead of the first result line.
 pub fn begin(cols: usize, dim: []const u8, reset: []const u8, gutter: []const u8, echo_line: []const u8) void {
@@ -202,6 +218,7 @@ pub fn flushEcho() void {
     defer std.heap.c_allocator.free(line);
     screen_mirror.feed(2, line);
     std.debug.print("{s}", .{line});
+    noteWrite(line);
 }
 
 /// Forget the held echo: the command is reported some other way.
@@ -223,6 +240,7 @@ pub fn end() void {
     if (out.items.len > 0) {
         screen_mirror.feed(2, out.items);
         std.debug.print("{s}", .{out.items});
+        noteWrite(out.items);
     }
 }
 
@@ -237,15 +255,20 @@ pub fn print(comptime fmt: []const u8, args: anytype) void {
     defer std.heap.c_allocator.free(text);
     const b = if (block) |*value| value else {
         screen_mirror.feed(2, text);
-        return std.debug.print("{s}", .{text});
+        std.debug.print("{s}", .{text});
+        return noteWrite(text);
     };
     flushEcho();
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.heap.c_allocator);
-    b.feed(&out, text) catch return std.debug.print("{s}", .{text});
+    b.feed(&out, text) catch {
+        std.debug.print("{s}", .{text});
+        return noteWrite(text);
+    };
     if (out.items.len > 0) {
         screen_mirror.feed(2, out.items);
         std.debug.print("{s}", .{out.items});
+        noteWrite(out.items);
     }
 }
 
@@ -284,6 +307,7 @@ pub fn notice(cols: usize, marker: []const u8, text: []const u8) void {
         return std.debug.print("{s} {s}\n", .{ marker, text });
     screen_mirror.feed(2, out.items);
     std.debug.print("{s}", .{out.items});
+    noteWrite(out.items);
 }
 
 fn noticeInto(out: *std.ArrayList(u8), allocator: std.mem.Allocator, cols: usize, marker: []const u8, text: []const u8) !void {
