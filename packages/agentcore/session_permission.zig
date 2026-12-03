@@ -1623,7 +1623,7 @@ fn hashValue(
 }
 
 pub fn isKnownBuiltin(name: []const u8) bool {
-    return core.agent_session.isSessionBuiltin(name);
+    return core.agent_session.isSessionBuiltin(name) or core.agent_session.isCronBuiltin(name);
 }
 
 fn hashToolIdentity(hasher: *std.crypto.hash.sha2.Sha256, tool: ToolIdentity) void {

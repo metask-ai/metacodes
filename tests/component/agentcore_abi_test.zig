@@ -20003,6 +20003,196 @@ test "L2 teamwork.snapshot: reads a run's durable state, budget and seats under 
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, teamwork.snapshot(), "{\"run_id\":\"approved1\"}"), wire.STATUS_CORE_ERROR, "run_unreadable");
 }
 
+const teamwork_fake_claude =
+    \\#!/bin/sh
+    \\case "$1" in
+    \\--version) echo '2.1.323 (Claude Code)'; exit 0 ;;
+    \\--help) echo '--print --output-format stream-json --verbose --add-dir --permission-mode acceptEdits dontAsk --permission-prompts host none --no-session-persistence --model --effort --max-budget-usd --append-system-prompt --strict-mcp-config --mcp-config'; exit 0 ;;
+    \\esac
+    \\seat=''; prev=''
+    \\for arg in "$@"; do
+    \\  if [ "$prev" = '--add-dir' ]; then seat="$arg"; fi
+    \\  prev="$arg"
+    \\done
+    \\case "$seat" in
+    \\*interviewer-*)
+    \\  cat > "$seat/handoff.md" <<'HANDOFF'
+    \\## Observation
+    \\o
+    \\## Reasoning
+    \\r
+    \\## Caveats
+    \\c
+    \\## Conclusion
+    \\Create feature.txt.
+    \\## Verification
+    \\test -f feature.txt
+    \\HANDOFF
+    \\  ;;
+    \\esac
+    \\echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.1}'
+    \\
+;
+
+const TeamworkHost = struct {
+    fixture: *AuthFixture,
+    runtime: ?*wire.RuntimeHandle = null,
+    session: ?*wire.SessionHandle = null,
+    repo: []const u8,
+
+    fn init(self: *TeamworkHost, fixture: *AuthFixture, home_tmp: *std.testing.TmpDir) !void {
+        const arena = fixture.arena();
+        const state = fixture.settings.root;
+        var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const home = try arena.dupe(u8, home_buf[0..try home_tmp.dir.realPath(std.testing.io, &home_buf)]);
+        const repo = try std.fs.path.join(arena, &.{ home, "repo" });
+        self.* = .{ .fixture = fixture, .repo = repo };
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, repo);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ repo, "README" }), .data = "fixture\n" });
+        const init_repo = try std.fmt.allocPrintSentinel(arena, "cd '{s}' && git init -q && git add README && git -c user.name=t -c user.email=t@example.invalid -c commit.gpgSign=false commit -qm init", .{repo}, 0);
+        const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", init_repo };
+        const out = try @import("platform").process.capture(&argv, arena, .{ .timeout_ms = 60_000, .max_bytes = 1 << 16 });
+        try std.testing.expectEqual(@as(i32, 0), out.exit_code);
+        const claude = try std.fs.path.join(arena, &.{ home, "claude-fixture" });
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = claude, .data = teamwork_fake_claude });
+        try std.testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(try arena.dupeZ(u8, claude), 0o755));
+        const config = try std.fmt.allocPrint(arena,
+            \\{{"teamwork":{{"budget_usd":2,"max_rounds":1,"seats":{{"interviewer":{{"harness":"claude_code","command":"{s}"}},"implementer":{{"harness":"claude_code","command":"{s}"}}}}}}}}
+        , .{ claude, claude });
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ state, "config.json" }), .data = config });
+
+        var settings = runtimeSettings();
+        settings.state_dir = sdk.bytesView(state);
+        var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+        runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        runtime_config.settings = &settings;
+        runtime_config.preview = wire.PREVIEW_TEAMWORK;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&runtime_config, null, &self.runtime, &diagnostic));
+        var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+        host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+        host_config.shell_policy_code = wire.SHELL_DISABLED;
+        host_config.api_key = sdk.bytesView("test-key");
+        host_config.base_url = sdk.bytesView("http://127.0.0.1:9/v1/messages");
+        host_config.workspace_root = sdk.bytesView(repo);
+        host_config.workspace_home = sdk.bytesView(home);
+        var config_view = sessionCreateConfig(&host_config, "test-model");
+        const callbacks = eventCallbacks(null, acceptEvent);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(self.runtime, &config_view, &callbacks, &self.session, &diagnostic));
+    }
+
+    fn deinit(self: *TeamworkHost) void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        if (self.session) |handle| _ = self.fixture.api.session().destroy()(handle, &diagnostic);
+        if (self.runtime) |handle| _ = self.fixture.api.runtime().destroy()(handle, &diagnostic);
+        self.fixture.api.bufferRelease()(&diagnostic);
+    }
+
+    fn call(self: *TeamworkHost, slot: wire.SessionJsonRequestFnV1, request: []const u8) !ProviderAnswer {
+        return sessionJson(self.fixture, slot, self.session, request);
+    }
+
+    fn runPath(self: *TeamworkHost, run_id: []const u8, rel: []const u8) ![]const u8 {
+        return std.fs.path.join(self.fixture.arena(), &.{ self.fixture.settings.root, "teamwork", run_id, rel });
+    }
+};
+
+fn pathExists(path: []const u8) bool {
+    std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return false;
+    return true;
+}
+
+test "L2 teamwork prepare, interview and start: the interviewer drafts, a rejection starts nothing, an edited approval starts a background run the Session owns" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var home_tmp = std.testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    var host: TeamworkHost = undefined;
+    try host.init(&fixture, &home_tmp);
+    defer host.deinit();
+    const teamwork = fixture.api.teamwork();
+    const arena = fixture.arena();
+
+    _ = try expectProviderRefusal(&fixture, try host.call(teamwork.start(), "{\"run_id\":\"none\",\"decision\":\"approve\"}"), wire.STATUS_INVALID_STATE, "no_proposal");
+    const first = try host.call(teamwork.prepare(), "{\"request\":\"Add feature.txt\"}");
+    if (first.code != wire.STATUS_OK and std.mem.indexOf(u8, first.json, "teamwork_unavailable") != null) return error.SkipZigTest;
+    const prepared = try expectProviderOk(&fixture, first);
+    try expectFixtureShape(&fixture, prepared, "teamwork_prepare");
+    try std.testing.expect(!prepared.get("skip_interview").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, prepared.get("terms").?.string, "Approving also authorizes spend up to $2") != null);
+    const rejected_id = try arena.dupe(u8, prepared.get("run_id").?.string);
+
+    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_BUSY, fixture.api.sessionControl().updatePermissionRules()(host.session, &rules, &diagnostic));
+    try std.testing.expectEqual(wire.STATUS_BUSY, (try host.call(fixture.api.sessionControl().reloadHooks(), "{}")).code);
+    _ = try expectProviderRefusal(&fixture, try host.call(teamwork.interview(), "{\"run_id\":\"other\"}"), wire.STATUS_INVALID_ARGUMENT, "run_id_mismatch");
+    _ = try expectProviderRefusal(&fixture, try host.call(teamwork.start(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\",\"decision\":\"approve\"}}", .{rejected_id})), wire.STATUS_INVALID_STATE, "not_interviewed");
+
+    const drafted = try expectProviderOk(&fixture, try host.call(teamwork.interview(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\"}}", .{rejected_id})));
+    try expectFixtureShape(&fixture, drafted, "teamwork_interview");
+    try std.testing.expectEqualStrings("drafted", drafted.get("outcome").?.string);
+    try std.testing.expect(std.mem.startsWith(u8, drafted.get("proposal").?.string, "Create feature.txt.\n\n## Acceptance checks\n\ntest -f feature.txt"));
+    const rejected = try expectProviderOk(&fixture, try host.call(teamwork.start(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\",\"decision\":\"reject\"}}", .{rejected_id})));
+    try expectFixtureShape(&fixture, rejected, "teamwork_start");
+    try std.testing.expectEqualStrings("rejected", rejected.get("outcome").?.string);
+    try std.testing.expect(!pathExists(try host.runPath(rejected_id, "ORIGINAL_REQUEST.md")));
+    try std.testing.expect(pathExists(try host.runPath(rejected_id, "seats/interviewer-1/handoff.md")));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionRules()(host.session, &rules, &diagnostic));
+
+    const again = try expectProviderOk(&fixture, try host.call(teamwork.prepare(), "{\"request\":\"Add feature.txt\"}"));
+    const run_id = try arena.dupe(u8, again.get("run_id").?.string);
+    _ = try expectProviderOk(&fixture, try host.call(teamwork.interview(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\"}}", .{run_id})));
+    const edited = "Ship feature.txt holding the word feature.";
+    const started = try expectProviderOk(&fixture, try host.call(teamwork.start(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\",\"decision\":\"approve\",\"text\":\"{s}\"}}", .{ run_id, edited })));
+    try std.testing.expectEqualStrings("started", started.get("outcome").?.string);
+    try std.testing.expectEqualStrings(edited, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try host.runPath(run_id, "ORIGINAL_REQUEST.md"), arena, .limited(4096)));
+    const saved = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try host.runPath(run_id, "run.json"), arena, .limited(1 << 20)), .{});
+    try std.testing.expectEqualStrings("user_edited", saved.object.get("request_source").?.string);
+    const snapshot = try expectProviderOk(&fixture, try runtimeJson(&fixture, teamwork.snapshot(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\"}}", .{run_id})));
+    try std.testing.expectEqualStrings(run_id, snapshot.get("run_id").?.string);
+}
+
+test "L2 teamwork prepare: a skip-interview request needs no interviewer, and a Runtime without the teamwork preview refuses it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var home_tmp = std.testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    var host: TeamworkHost = undefined;
+    try host.init(&fixture, &home_tmp);
+    defer host.deinit();
+    const teamwork = fixture.api.teamwork();
+    const arena = fixture.arena();
+
+    const first = try host.call(teamwork.prepare(), "{\"request\":\"[skip-interview] Add feature.txt\"}");
+    if (first.code != wire.STATUS_OK and std.mem.indexOf(u8, first.json, "teamwork_unavailable") != null) return error.SkipZigTest;
+    const prepared = try expectProviderOk(&fixture, first);
+    try std.testing.expect(prepared.get("skip_interview").?.bool);
+    const run_id = try arena.dupe(u8, prepared.get("run_id").?.string);
+    const drafted = try expectProviderOk(&fixture, try host.call(teamwork.interview(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\"}}", .{run_id})));
+    try std.testing.expectEqualStrings("Add feature.txt", drafted.get("proposal").?.string);
+    try std.testing.expect(!pathExists(try host.runPath(run_id, "seats/interviewer-1")));
+    const started = try expectProviderOk(&fixture, try host.call(teamwork.start(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\",\"decision\":\"approve\"}}", .{run_id})));
+    try std.testing.expectEqualStrings("started", started.get("outcome").?.string);
+    const saved = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try host.runPath(run_id, "run.json"), arena, .limited(1 << 20)), .{});
+    try std.testing.expectEqualStrings("skip_interview", saved.object.get("request_source").?.string);
+
+    var plain: SessionHost = undefined;
+    const callbacks = eventCallbacks(null, acceptEvent);
+    try plain.init(&fixture, "http://127.0.0.1:9/v1/messages", host.repo, &.{}, null, &callbacks, null);
+    defer plain.deinit();
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, teamwork.prepare(), plain.session, "{\"request\":\"Add feature.txt\"}"), wire.STATUS_INVALID_STATE, "preview_disabled");
+}
+
 const ForkSkillIds = struct { skill_id: []const u8, revision: []const u8 };
 
 fn bindForkSkill(fixture: *AuthFixture, host: *SessionHost, root: []const u8, ids_out: *ForkSkillIds) !void {
@@ -20255,12 +20445,238 @@ test "L2 task tools: a foreground Task runs a sub-agent on the Session's route a
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "CHILD_ANSWER") != null);
 }
 
-test "L2 task tools: Task stays out of a Runtime that does not name it, and TaskBatch is still refused" {
+fn childAnswerSse(comptime text: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"child\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" ++ text ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+}
+
+test "L2 task tools: the Agent alias runs a sub-agent as Task does, and TaskBatch fans one prompt over its items and returns every answer" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("a1", "Agent", "{\\\"description\\\":\\\"probe\\\",\\\"prompt\\\":\\\"ALIAS_PROMPT\\\"}"),
+        childAnswerSse("ALIAS_ANSWER"),
+        teamToolSse("b1", "TaskBatch", "{\\\"prompt_template\\\":\\\"Inspect {name}\\\",\\\"items\\\":[{\\\"name\\\":\\\"ITEM_ONE\\\"},{\\\"name\\\":\\\"ITEM_TWO\\\"}]}"),
+        childAnswerSse("BATCH_ANSWER"),
+        childAnswerSse("BATCH_ANSWER"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("Agent"), sdk.bytesView("TaskBatch") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    const result = try host.run("delegate");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 6), server.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "ALIAS_PROMPT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "ALIAS_ANSWER") != null);
+    const children = [_][]const u8{ try requestBody(server, 3), try requestBody(server, 4) };
+    for ([_][]const u8{ "Inspect ITEM_ONE", "Inspect ITEM_TWO" }) |prompt| {
+        const found = for (children) |body| {
+            if (std.mem.indexOf(u8, body, prompt) != null) break true;
+        } else false;
+        try std.testing.expect(found);
+    }
+    const last = try requestBody(server, 5);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, last, "BATCH_ANSWER"));
+}
+
+test "L2 task tools: a TaskBatch child's tool call that needs approval is denied on its worker thread without reaching the Host" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("b1", "TaskBatch", "{\\\"prompt_template\\\":\\\"Write {name}\\\",\\\"items\\\":[{\\\"name\\\":\\\"batch.txt\\\"}]}"),
+        teamToolSse("w1", "Write", "{\\\"file_path\\\":\\\"batch.txt\\\",\\\"content\\\":\\\"x\\\"}"),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("TaskBatch"), sdk.bytesView("Write") };
+    var probe = Issue494WriteProbe{};
+    var callbacks = eventCallbacks(&probe, acceptEvent);
+    callbacks.on_ui_request = Issue494WriteProbe.ui;
+    callbacks.release_response = Issue494WriteProbe.releaseUi;
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionMode()(host.session, wire.PERMISSION_DEFAULT, &diagnostic));
+
+    const result = try host.run("fan out");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    try std.testing.expectEqual(@as(u32, 0), probe.ui_calls);
+    const written = try std.fs.path.join(a, &.{ fixture.settings.root, "batch.txt" });
+    defer a.free(written);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, written, .{}));
+}
+
+test "L2 jobs.take_due: a Runtime that names CronCreate admits the cron tools, and the Host takes a due prompt once to run it" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("c1", "CronCreate", "{\\\"prompt\\\":\\\"CRON_PROMPT\\\",\\\"delaySeconds\\\":0,\\\"recurring\\\":false}"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("CronCreate")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    const jobs = fixture.api.jobs();
+
+    const result = try host.run("remind me");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 0), "\"CronCreate\"") != null);
+    const listed = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), host.session, "{}"));
+    try std.testing.expectEqual(@as(usize, 1), listed.get("scheduled").?.array.items.len);
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, jobs.takeDue(), host.session, "{\"limit\":0}"), wire.STATUS_INVALID_ARGUMENT, "invalid_limit");
+    const due = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.takeDue(), host.session, "{}"));
+    try expectFixtureShape(&fixture, due, "jobs_take_due");
+    const prompts = due.get("prompts").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), prompts.len);
+    try std.testing.expectEqualStrings("CRON_PROMPT", prompts[0].string);
+    const again = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.takeDue(), host.session, "{\"limit\":4}"));
+    try std.testing.expectEqual(@as(usize, 0), again.get("prompts").?.array.items.len);
+    const after = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), host.session, "{}"));
+    try std.testing.expectEqual(@as(usize, 0), after.get("scheduled").?.array.items.len);
+}
+
+test "L2 task tools: a TaskBatch child runs under the sandbox that refuses the parent's Bash write outside the workspace" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var outside_tmp = std.testing.tmpDir(.{});
+    defer outside_tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const outside = try a.dupe(u8, path_buf[0..try outside_tmp.dir.realPath(std.testing.io, &path_buf)]);
+    const direct_file = try std.fs.path.join(a, &.{ outside, "direct.txt" });
+    const child_file = try std.fs.path.join(a, &.{ outside, "child.txt" });
+    const direct_args = try std.json.Stringify.valueAlloc(a, .{ .command = try std.fmt.allocPrint(a, "pwd; printf DIRECT > '{s}'", .{direct_file}) }, .{});
+    const child_args = try std.json.Stringify.valueAlloc(a, .{ .command = try std.fmt.allocPrint(a, "pwd; printf CHILD > '{s}'", .{child_file}) }, .{});
+    const bodies = [_][]const u8{
+        try issue494ToolTurnSse(a, &.{.{ .id = "direct", .name = "Bash", .args = direct_args }}),
+        try issue494ToolTurnSse(a, &.{.{ .id = "batch", .name = "TaskBatch", .args = "{\"prompt_template\":\"check {name}\",\"items\":[{\"name\":\"sandbox\"}]}" }}),
+        try issue494ToolTurnSse(a, &.{.{ .id = "child", .name = "Bash", .args = child_args }}),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("TaskBatch"), sdk.bytesView("Bash") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().destroy()(host.session, &diagnostic));
+    host.session = null;
+    var config = std.mem.zeroes(wire.SessionHostConfigV1);
+    config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    config.shell_policy_code = wire.SHELL_SANDBOXED;
+    config.api_key = sdk.bytesView("test-key");
+    config.base_url = sdk.bytesView(url);
+    config.workspace_root = sdk.bytesView(fixture.settings.root);
+    config.workspace_home = sdk.bytesView(fixture.settings.root);
+    config.allowed_tools = &tools;
+    config.allowed_tool_count = tools.len;
+    var create = sessionCreateConfig(&config, "test-model");
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(host.runtime, &create, &callbacks, &host.session, &diagnostic));
+    const result = try host.run("test sandbox inheritance");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    const direct_exists = pathExists(direct_file);
+    const child_exists = pathExists(child_file);
+    try std.testing.expect(!direct_exists);
+    try std.testing.expect(!child_exists);
+}
+
+fn expectRelativeChildWriteInWorkspace(comptime tool: []const u8, comptime tool_args: []const u8, comptime name: []const u8, max_turns: u32) !void {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("p1", tool, tool_args),
+        teamToolSse("w1", "Write", "{\\\"file_path\\\":\\\"" ++ name ++ "\\\",\\\"content\\\":\\\"x\\\"}"),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView(tool), sdk.bytesView("TaskOutput"), sdk.bytesView("Write") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionMode()(host.session, wire.PERMISSION_ACCEPT_EDITS, &diagnostic));
+    const process_cwd = try core.util_fs.getCwd(a);
+    defer a.free(process_cwd);
+    try std.testing.expect(!std.mem.eql(u8, process_cwd, fixture.settings.root));
+    const stray = try std.fs.path.join(a, &.{ process_cwd, name });
+    defer a.free(stray);
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, stray) catch {};
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = max_turns;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(host.session, 1, sdk.bytesView("delegate the write"), &options, &result, &diagnostic));
+    const expected = try std.fs.path.join(a, &.{ fixture.settings.root, name });
+    defer a.free(expected);
+    var waited: u32 = 0;
+    while (!pathExists(expected) and waited < 500) : (waited += 1) core.util_time.sleepMs(10);
+    try std.testing.expect(pathExists(expected));
+    try std.testing.expect(!pathExists(stray));
+}
+
+test "L2 task tools: a sub-agent's relative Write lands in the Session's workspace, not the host process's cwd, for TaskBatch and foreground and background Task" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    try expectRelativeChildWriteInWorkspace("TaskBatch", "{\\\"prompt_template\\\":\\\"Write {name}\\\",\\\"items\\\":[{\\\"name\\\":\\\"one\\\"}]}", "relative-batch-child.txt", 4);
+    try expectRelativeChildWriteInWorkspace("Task", "{\\\"description\\\":\\\"probe\\\",\\\"prompt\\\":\\\"write it\\\"}", "relative-task-child.txt", 4);
+    try expectRelativeChildWriteInWorkspace("Task", "{\\\"description\\\":\\\"probe\\\",\\\"prompt\\\":\\\"write it\\\",\\\"run_in_background\\\":true}", "relative-background-child.txt", 1);
+}
+
+test "L2 task tools: a process-only tool such as Monitor is still refused" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&diagnostic);
-    const batch = [_]wire.BytesViewV1{sdk.bytesView("TaskBatch")};
+    const batch = [_]wire.BytesViewV1{sdk.bytesView("Monitor")};
     var config = std.mem.zeroes(wire.RuntimeConfigV1);
     config.struct_size = @sizeOf(wire.RuntimeConfigV1);
     config.builtin_tools = &batch;

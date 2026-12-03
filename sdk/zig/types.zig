@@ -1808,12 +1808,16 @@ pub const JobsApiV1 = extern struct {
     list: ?SessionJsonRequestFnV1,
     describe: ?SessionJsonRequestFnV1,
     cancel: ?SessionJsonRequestFnV1,
+    take_due: ?SessionJsonRequestFnV1,
 };
 
 pub const TeamworkApiV1 = extern struct {
     struct_size: u32,
     reserved0: u32,
     snapshot: ?JsonRequestFnV1,
+    prepare: ?SessionJsonRequestFnV1,
+    interview: ?SessionJsonRequestFnV1,
+    start: ?SessionJsonRequestFnV1,
 };
 
 pub const KgApiV1 = extern struct {
@@ -1889,12 +1893,12 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(GoalUpdateV1, "action_code"));
     try std.testing.expectEqual(@as(usize, 144), @sizeOf(ApiV1));
     try std.testing.expectEqual(@as(usize, 136), @offsetOf(ApiV1, "teamwork"));
-    try std.testing.expectEqual(@as(usize, 16), @sizeOf(TeamworkApiV1));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(TeamworkApiV1));
     try std.testing.expectEqual(@as(usize, 112), @offsetOf(ApiV1, "transcript"));
     try std.testing.expectEqual(@as(usize, 120), @offsetOf(ApiV1, "jobs"));
     try std.testing.expectEqual(@as(usize, 128), @offsetOf(ApiV1, "kg"));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(TranscriptApiV1));
-    try std.testing.expectEqual(@as(usize, 32), @sizeOf(JobsApiV1));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(JobsApiV1));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(KgApiV1));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(ApiV1, "goal"));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(ApiV1, "team"));

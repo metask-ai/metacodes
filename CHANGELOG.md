@@ -77,10 +77,16 @@ status, compatibility boundaries, and entry points are defined by
   Session's unread mail; the new `kg` table reports the project's knowledge
   graph, renders its plan and syncs auto-memory into it
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host's Session starts Teamwork runs.** The
+  `teamwork` table's `prepare`, `interview` and `start` take a Session through
+  the steps `/teamwork` takes: the interviewer drafts the task, the user
+  approves, edits or rejects it, and an approved run continues in the
+  background, owned by the Session. The CLI and the library share one
+  implementation of these steps ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore ABI revision 30: a Host's Session can run sub-agents and keep a
-  task ledger.** A Runtime that names `Task`, `TaskOutput`, `TaskStop`,
-  `TaskCreate`, `TaskGet`, `TaskList` or `TaskUpdate` in `builtin_tools` offers
-  them to the model; sub-agents run on the Session's route and credential, and
+  task ledger.** A Runtime that names `Task`, `Agent`, `TaskBatch`,
+  `TaskOutput`, `TaskStop`, `TaskCreate`, `TaskGet`, `TaskList` or `TaskUpdate`
+  in `builtin_tools` offers them to the model; sub-agents run on the Session's route and credential, and
   a background one is listed, read and stopped through the `jobs` table as
   kind `agent`. The run policy's `background_job_notifications` makes a Run
   wait for its background shell commands and tell the model when they end, as

@@ -107,9 +107,12 @@ empty `### Migration`.
   it. `saved_session_id` (offset 48) opens a saved session, the CLI's, a
   Host's or an imported one, and continues it. Both take the last three
   reserved words; a Host that zeroes the config keeps today's behavior.
-- The Jobs table (32 bytes, Revision 30), the root's thirteenth: `list`,
+- The Jobs table (40 bytes, Revision 30), the root's thirteenth: `list`,
   `describe` and `cancel` take the Session handle and list, read the output
-  of and stop its background shell commands and cron jobs; `list` returns a
+  of and stop its background shell commands and cron jobs; `take_due` hands
+  the Host the cron prompts due now, to run as Runs. Naming a cron tool in
+  `builtin_tools` admits `CronCreate`, `CronDelete`, `CronList` and
+  `ScheduleWakeup`; `list` returns a
   `revision` and, given the last one in `if_changed_from`, says whether
   anything changed. The Zig SDK exposes it as `Api.jobs()`, Rust as
   `Api::jobs()`.
@@ -123,13 +126,14 @@ empty `### Migration`.
   Session's unread mail without taking it.
 - `metask_agentcore_session_json_request_fn_v1` is the slot type of the Jobs
   table and the new Team slots: a JSON request on a Session handle.
-- A Runtime may name `Task`, `TaskOutput`, `TaskStop`, `TaskCreate`, `TaskGet`,
-  `TaskList` and `TaskUpdate` in `builtin_tools`; the Session runs sub-agents on
-  its own route and credential and keeps a task ledger. The `jobs` table lists,
-  describes and cancels background sub-agents as kind `agent`. The run policy
-  adds `background_job_notifications` (off by default). A background
-  sub-agent never calls `on_ui_request`; a tool call it would have to ask
-  about is denied. While one runs, `set_model`, changing the route,
+- A Runtime may name `Task`, `Agent`, `TaskBatch`, `TaskOutput`, `TaskStop`,
+  `TaskCreate`, `TaskGet`, `TaskList` and `TaskUpdate` in `builtin_tools`; the
+  Session runs sub-agents on its own route and credential and keeps a task
+  ledger. The `jobs` table lists, describes and cancels background sub-agents
+  as kind `agent`. The run policy adds `background_job_notifications` (off by
+  default). A background or `TaskBatch` sub-agent never calls
+  `on_ui_request`; a tool call it would have to ask about is denied. While a
+  background sub-agent runs, `set_model`, changing the route,
   `update_permission_rules` and `reload_hooks` are BUSY.
 - The Session Control table (104 bytes, Revision 30) adds `set_run_policy`
   (the check gate, isolated verifier, learning turn, test-integrity, stall and
@@ -145,9 +149,11 @@ empty `### Migration`.
   AskUserQuestion limit and chat answer (`MAX_ASK_QUESTIONS_V1`,
   `ASK_CHAT_SENTINEL`, `ASK_CHAT_SENTINEL_BYTES`). `describe` reports
   `run_control` (`project_rules`, `abandoned_run`).
-- The Teamwork table (16 bytes, Revision 30), the root's fifteenth:
+- The Teamwork table (40 bytes, Revision 30), the root's fifteenth:
   `snapshot` reads a Teamwork run's state as `metacodes teamwork status`
-  prints it. The Zig SDK exposes it as `Api.teamwork()`, Rust as
+  prints it; `prepare`, `interview` and `start` take a Session through the
+  CLI's `/teamwork` steps (draft, approve or reject, start in the
+  background), and the Session owns the started run. The Zig SDK exposes it as `Api.teamwork()`, Rust as
   `Api::teamwork()`.
 - `sdk/fixtures/agentcore-json-tables-v1.json` holds one result of every slot
   of these tables and the fields of every refusal.

@@ -50,6 +50,7 @@ pub const team_mail = @import("team_mail.zig");
 pub const kg_admin = @import("kg.zig");
 pub const run_controls = @import("run_controls.zig");
 pub const teamwork_admin = @import("teamwork_admin.zig");
+pub const teamwork_session = @import("teamwork_session.zig");
 
 comptime {
     const naming = @import("metacodes-guard").mcp.naming;
@@ -831,6 +832,7 @@ const AbiSession = struct {
     call_state: CallState = .idle,
     transcript_writer: ?core.transcript.Writer = null,
     transcript_model: []u8 = &.{},
+    teamwork: teamwork_session.State = .{},
     checkpoint_generation: u64 = 0,
     policy_generation: u64 = 1,
     policy_fingerprint: session_permission.PolicyFingerprint = [_]u8{0} ** 32,
@@ -5944,6 +5946,16 @@ fn runtimeCreateImpl(
     for (builtin_names) |name| {
         if (!validToolName(name)) return fail(wire.STATUS_INVALID_ARGUMENT, "invalid builtin tool name", out_error);
     }
+    const named_cron = for (builtin_names) |name| {
+        if (core.agent_session.isCronBuiltin(name)) break true;
+    } else false;
+    const explicit_builtins = if (named_cron) blk: {
+        var kept: std.ArrayList([]const u8) = .empty;
+        for (builtin_names) |name| {
+            if (!core.agent_session.isCronBuiltin(name)) kept.append(a, name) catch return failError(wire.STATUS_OUT_OF_MEMORY, error.OutOfMemory, out_error);
+        }
+        break :blk kept.items;
+    } else builtin_names;
     if (config.host_tool_count > wire.MAX_TOOL_COUNT_V1 or
         host_stream_count_u64 > wire.MAX_TOOL_COUNT_V1 - config.host_tool_count or
         config.builtin_tool_count > wire.MAX_TOOL_COUNT_V1 - config.host_tool_count - host_stream_count_u64)
@@ -6062,12 +6074,13 @@ fn runtimeCreateImpl(
         self.mcp_manager = null;
     };
     self.core_runtime = core.agent_session.AgentRuntime.create(allocator, .{
-        .builtin_tools = builtin_names,
+        .builtin_tools = explicit_builtins,
         .host_sync_tools = native_tools,
         .host_stream_tools = native_stream_tools,
         .process_plugins = process_plugins,
         // Issue #277: nonzero admits the team tools into the catalog.
         .enable_teams = config.enable_teams != 0,
+        .enable_cron = named_cron,
         .preview = preview,
         .progress_updates = config.progress_updates == 1,
     }) catch |err| {
@@ -7826,6 +7839,7 @@ fn sessionDestroy(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) 
         return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
     if (!self.tryBeginDestroy()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    self.teamwork.deinit();
     self.core_session.destroy() catch |err| {
         self.cancelDestroy();
         return failError(if (err == error.SessionBusy) wire.STATUS_BUSY else wire.STATUS_INVALID_STATE, err, out_error);
@@ -8125,6 +8139,8 @@ fn sessionUpdatePermissionRules(
     defer scratch.deinit();
     const input = parsePermissionRuleSet(scratch.allocator(), rules) catch |err|
         return failError(inputErrorStatus(err), err, out_error);
+    if (self.teamwork.holdsSession())
+        return fail(wire.STATUS_BUSY, "a teamwork proposal or run still uses the Session's permission rules", out_error);
     self.updatePermissionRulesAdmitted(input) catch |err|
         return failError(sessionMutationStatus(err), err, out_error);
     return wire.STATUS_OK;
@@ -9049,7 +9065,29 @@ fn sessionReloadHooks(self: *AbiSession, request: []const u8, failure: *auth_log
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    if (self.teamwork.holdsSession()) return auth_login.refuse(failure, wire.STATUS_BUSY, "a teamwork proposal or run still uses the Session's hooks");
     return run_controls.reloadHooks(self.core_session, failure);
+}
+
+fn teamworkPrepare(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return teamwork_session.prepare(self.core_session, &self.teamwork, request, failure);
+}
+
+fn teamworkInterview(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return teamwork_session.interviewProposal(&self.teamwork, request, failure);
+}
+
+fn teamworkStart(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return teamwork_session.start(&self.teamwork, request, failure);
 }
 
 fn sessionRunShell(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
@@ -9107,6 +9145,11 @@ fn jobsCancel(self: *AbiSession, request: []const u8, failure: *auth_login.Failu
     return jobs_admin.cancel(self.core_session, request, failure);
 }
 
+fn jobsTakeDue(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return jobs_admin.takeDue(self.core_session, request, failure);
+}
+
 fn SessionJsonCall(comptime call: fn (*AbiSession, []const u8, *auth_login.Failure) auth_login.Error![]u8) type {
     return struct {
         fn run(
@@ -9142,12 +9185,16 @@ const jobs_api_v1 = wire.JobsApiV1{
     .list = SessionJsonCall(jobsList).run,
     .describe = SessionJsonCall(jobsDescribe).run,
     .cancel = SessionJsonCall(jobsCancel).run,
+    .take_due = SessionJsonCall(jobsTakeDue).run,
 };
 
 const teamwork_api_v1 = wire.TeamworkApiV1{
     .struct_size = @sizeOf(wire.TeamworkApiV1),
     .reserved0 = 0,
     .snapshot = JsonCall(teamwork_admin.snapshot).run,
+    .prepare = SessionJsonCall(teamworkPrepare).run,
+    .interview = SessionJsonCall(teamworkInterview).run,
+    .start = SessionJsonCall(teamworkStart).run,
 };
 
 const kg_api_v1 = wire.KgApiV1{
@@ -9701,11 +9748,11 @@ test "ABI discovery is versioned" {
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
     try std.testing.expectEqual(@as(u32, 30), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
-    try std.testing.expectEqual(@as(u32, 16), api.teamwork.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 40), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 40), api.team.?.struct_size);
     try std.testing.expect(api.team.?.read_inbox != null);
     try std.testing.expectEqual(@as(u32, 40), api.transcript.?.struct_size);
-    try std.testing.expectEqual(@as(u32, 32), api.jobs.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 40), api.jobs.?.struct_size);
     try std.testing.expectEqual(@as(u32, 32), api.kg.?.struct_size);
     try std.testing.expectEqual(@as(u32, 72), api.session.?.struct_size);
     try std.testing.expect(api.session.?.update_credential != null);

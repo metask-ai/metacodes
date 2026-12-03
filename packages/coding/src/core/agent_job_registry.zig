@@ -367,6 +367,7 @@ pub const SpawnParams = struct {
     /// /add-dir realloc,借用悬挂 → 快照)。
     sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings = null,
     cwd_abs: []const u8 = "",
+    resolve_relative_paths: bool = false,
     home_dir: []const u8 = "",
     /// Host state root; job-owned copy in JobInput (survives the parent turn).
     state_root: []const u8 = "",
@@ -420,6 +421,7 @@ const JobInput = struct {
     // 深拷贝(job-owned;additional_dirs 深拷贝外层+每条,防 /add-dir realloc 悬挂)。cleanup 释放。
     sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings,
     cwd_abs: []u8,
+    resolve_relative_paths: bool,
     home_dir: []u8,
     state_root: []u8,
     artifact_root: []u8,
@@ -517,7 +519,7 @@ pub const AgentJobRegistry = struct {
     token_renewal: client_mod.TokenRenewal = .{},
     credential_cell: ?*credential_mod.Cell = null,
     capability_declarations: image_capability.Declarations = .{},
-    background_jobs_ask_host: bool = true,
+    ask_host_off_run_thread: bool = true,
     seq: u32 = 0,
 
     pub const Endpoint = struct {
@@ -536,7 +538,7 @@ pub const AgentJobRegistry = struct {
         limits: ?@import("metacodes-ai").api.model_limits.ModelLimitsSource = null,
         token_renewal: client_mod.TokenRenewal = .{},
         capability_declarations: image_capability.Declarations = .{},
-        background_jobs_ask_host: bool = true,
+        ask_host_off_run_thread: bool = true,
     };
 
     pub fn initForRoute(route: Route) error{OutOfMemory}!AgentJobRegistry {
@@ -549,7 +551,7 @@ pub const AgentJobRegistry = struct {
         registry.credential_cell = credentialCell(endpoint.credential);
         registry.token_renewal = route.token_renewal;
         registry.capability_declarations = route.capability_declarations;
-        registry.background_jobs_ask_host = route.background_jobs_ask_host;
+        registry.ask_host_off_run_thread = route.ask_host_off_run_thread;
         return registry;
     }
 
@@ -954,7 +956,7 @@ pub const AgentJobRegistry = struct {
         permission_owned.match_ctx.home = home_owned;
         permission_owned.match_ctx.additional_dirs = adirs_owned;
         permission_owned.match_ctx.alloc = a;
-        if (!self.background_jobs_ask_host) permission_owned.ui_requester = null;
+        if (!self.ask_host_off_run_thread) permission_owned.ui_requester = null;
 
         var active_skill_owned: ?ActiveSkillState = if (p.permission_ctx.active_skill) |skill|
             try ActiveSkillState.initFromPolicyFrame(a, skill.skill_name, skill.policy_frame)
@@ -991,6 +993,7 @@ pub const AgentJobRegistry = struct {
             .kg_projects_dir = p.kg_projects_dir,
             .sandbox = p.sandbox, // task#12:borrow(App-lifetime)
             .cwd_abs = cwd_owned,
+            .resolve_relative_paths = p.resolve_relative_paths,
             .home_dir = home_owned,
             .state_root = state_root_owned,
             .artifact_root = artifact_root_owned,
@@ -1801,6 +1804,7 @@ fn jobThreadMain(input: *JobInput) void {
         // task#12:后台 subagent 继承父 sandbox(否则 Bash 绕过用户 sandbox 配置)。
         .sandbox = input.sandbox,
         .cwd_abs = input.cwd_abs,
+        .resolve_relative_paths = input.resolve_relative_paths,
         .home_dir = input.home_dir,
         .state_root = input.state_root,
         .artifact_root = input.artifact_root,

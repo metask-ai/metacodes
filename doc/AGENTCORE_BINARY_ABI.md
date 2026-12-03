@@ -74,7 +74,7 @@ which lists and reads the saved sessions (see "Saved sessions"), a
 thirteenth, `jobs`, which lists, reads and stops a Session's background jobs
 (see "Background jobs"), a fourteenth, `kg`, which reads and syncs the
 project's knowledge graph (see "Knowledge graph"), and a fifteenth,
-`teamwork`, which reads a Teamwork run's state (see "Teamwork snapshot"),
+`teamwork`, which reads a Teamwork run's state and starts one (see "Teamwork"),
 which grow the root from 80 to 144 bytes; the MCP table grows from 40 to 104
 bytes with the configuration and login slots, the Skill table from 32 to 40
 with `set_overrides`, the Team table from 24 to 40 with `deliver_message` and
@@ -232,9 +232,9 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 96 | `models` | non-null 40-byte table |
 | 104 | `agents` | non-null 16-byte table |
 | 112 | `transcript` | non-null 40-byte table |
-| 120 | `jobs` | non-null 32-byte table |
+| 120 | `jobs` | non-null 40-byte table |
 | 128 | `kg` | non-null 32-byte table |
-| 136 | `teamwork` | non-null 16-byte table |
+| 136 | `teamwork` | non-null 40-byte table |
 
 Each child begins with `{uint32_t struct_size, uint32_t reserved0}` followed by
 these mandatory slots in this order:
@@ -253,9 +253,9 @@ these mandatory slots in this order:
 | Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota` |
 | Agents | `list` |
 | Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session` |
-| Jobs | `list`, `describe`, `cancel` |
+| Jobs | `list`, `describe`, `cancel`, `take_due` |
 | Kg | `status`, `plan_view`, `sync` |
-| Teamwork | `snapshot` |
+| Teamwork | `snapshot`, `prepare`, `interview`, `start` |
 
 A validator first checks non-null root alignment and only the stable
 `struct_size`/`abi_version` prefix. It may read later root fields only after the
@@ -3144,6 +3144,7 @@ tasks"). A Session sees only its own jobs.
 | `jobs->list(session, request_json, out_result_json, out_error)` | `{"if_changed_from"}` (optional) | `{"revision","changed":true,"shell":[…],"scheduled":[…],"agent":[…]}`, or `{"revision","changed":false}` when `revision` equals `if_changed_from` |
 | `jobs->describe(session, request_json, out_result_json, out_error)` | `{"kind","id","max_output_bytes":16384}` | `{"job":{…},"stdout":{"total_bytes","tail"},"stderr":{…}}` for `shell`, `{"job":{…}}` for `scheduled`, `{"job":{…},"output":{"total_bytes","tail"}}` for `agent` |
 | `jobs->cancel(session, request_json, out_result_json, out_error)` | `{"kind","id"}` | `{"job":{…}}` after it stopped |
+| `jobs->take_due(session, request_json, out_result_json, out_error)` | `{"limit":16}` | `{"prompts":[…]}` |
 
 A `shell` job is `{"kind":"shell","id","monitor","status","exit_code","started_ms","ended_ms","command"}`
 with `status` `running`, `exited`, `killed` or `failed`; a `scheduled` job is
@@ -3161,23 +3162,35 @@ stream, null once its spool is gone. Stopping a shell job uses the same
 process-group stop as `KillShell`; a job that already ended is `job_finished`
 and an unknown one `job_not_found`.
 
+A Runtime that names any of the cron tools `CronCreate`, `CronDelete`,
+`CronList` and `ScheduleWakeup` in `builtin_tools` admits all four; a
+Session that selects one keeps its cron jobs as long as it lives, outside its
+checkpoint. The library never fires a prompt on its own:
+the Host calls `take_due` while the Session is idle (BUSY otherwise), which
+returns the prompts due now, oldest job first, at most `limit` (1 to 256), and
+reschedules a recurring job or removes a one-shot one; the Host then runs each
+prompt as a Run, as `metacodes` does between turns. A prompt beyond `limit`
+stays due for the next call.
+
 ### Sub-agents and tasks
 
 A Runtime that names them in `builtin_tools` offers a Session's model the
 CLI's sub-agent and task tools: `Task` (a sub-agent, in the foreground or with
-`run_in_background`), `TaskOutput` and `TaskStop` for background sub-agents,
-and the task ledger `TaskCreate`, `TaskGet`, `TaskList` and `TaskUpdate`. A
-Runtime that does not name them is unchanged, its requests carry the same
-bytes; `TaskBatch` and the `Agent` alias are not offered. A sub-agent runs on
+`run_in_background`) and its alias `Agent`, `TaskBatch` (one prompt template
+fanned out over a list of items, up to eight sub-agents at once), `TaskOutput`
+and `TaskStop` for background sub-agents, and the task ledger `TaskCreate`,
+`TaskGet`, `TaskList` and `TaskUpdate`. A Runtime that does not name them is
+unchanged, its requests carry the same bytes. A sub-agent runs on
 the Session's route: its model, endpoint and credential, including a
 credential replaced with `update_credential`, and its sandbox and workspace.
 A Session's task ledger lives as
 long as the Session and is not part of its checkpoint.
 
-A background sub-agent is a `jobs` entry of kind `agent`. It never reaches
-the Host's `on_ui_request`: that callback belongs to the Run that is active,
-and a background sub-agent outlives the Run that started it, so a tool call
-it would have to ask about is denied. While one runs, `set_model`, changing
+A background sub-agent is a `jobs` entry of kind `agent`. Neither it nor a
+`TaskBatch` sub-agent reaches the Host's `on_ui_request`: that callback belongs
+to the Run's own path, and these sub-agents run on threads of their own (a
+background one outlives the Run that started it), so a tool call they would
+have to ask about is denied. While one runs, `set_model`, changing
 the route, `update_permission_rules` and `reload_hooks` are BUSY, since the
 sub-agent runs on that model and route and decides with those rules and
 hooks; stop it with `jobs->cancel` or wait for it. A finished sub-agent stays
@@ -3283,7 +3296,7 @@ through `AdmittedRun` results), the goal continuation prompt (the
 process's progress tick. Model-attempt boundaries are the
 `output_segment_begin`/`output_segment_end` events and retries `retry_notice`.
 
-### Teamwork snapshot
+### Teamwork
 
 `teamwork->snapshot(runtime, request_json, out_result_json, out_error)` takes
 `{"run_id"}` and writes the Teamwork run's durable state as
@@ -3292,8 +3305,43 @@ process's progress tick. Model-attempt boundaries are the
 `budget` (`cap_usd`, `spent_usd`, `remaining_usd`, `charges`, `torn_tail`,
 `pending`, `manager_hold`) and `seats`. It reads `<state root>/teamwork/<run_id>`
 and repairs nothing. A run id that is not one is `invalid_run_id`, an unknown
-run `run_not_found`, unreadable state `run_unreadable`. Starting a run and its
-interview are not in this revision.
+run `run_not_found`, unreadable state `run_unreadable`.
+
+A Session starts a Teamwork run in the three steps the CLI's `/teamwork` takes
+in one: the interviewer drafts the task, the user approves, edits or rejects it,
+and an approved run continues in the background. Each step is a Session-scoped
+JSON slot that needs the Runtime's `PREVIEW_TEAMWORK` bit (`preview_disabled`
+otherwise) and runs only while the Session is idle (`BUSY` otherwise).
+
+| Slot | Request | Result |
+|---|---|---|
+| `teamwork->prepare(session, request_json, out_result_json, out_error)` | `{"request"}` | `{"run_id","request","skip_interview","terms"}` |
+| `teamwork->interview(session, request_json, out_result_json, out_error)` | `{"run_id"}` | `{"run_id","outcome","proposal"}` |
+| `teamwork->start(session, request_json, out_result_json, out_error)` | `{"run_id","decision","text"}` | `{"run_id","outcome"}` |
+
+`prepare` reads the request's `[skip-interview]` and `[seats=...]` segments,
+merges the seats into the Teamwork configuration under the state root and the
+workspace's repository, and returns the run id and the spending `terms` the
+user approves; it spends nothing. The Session keeps this one pending proposal: a
+second `prepare` discards the first. `interview` runs the interviewer seat on a
+snapshot of the repository and returns `outcome` `drafted` with the
+`proposal`, or `interview_failed`, `budget_exhausted` or `aborted` with
+`proposal` null, which also discards the proposal; for a `[skip-interview]`
+request it returns the request as the proposal and spends nothing. `start`
+with `decision` `reject` records the decision and starts nothing (`outcome`
+`rejected`); with `approve` it starts the run on the proposal, or on `text`
+when the user edited it, and returns `outcome` `started`. A `run_id` that is
+not the pending proposal's is `run_id_mismatch`, no pending proposal
+`no_proposal`, `start` before `interview` `not_interviewed`.
+
+The seats run on the Session's model, route and credential, its permission
+rules, hooks and sandbox, and are offered their role's tools among the
+Session's built-ins. The Session owns the started run: `snapshot` reads its
+progress, and destroying the Session stops it, as leaving the CLI does
+(`metacodes --preview teamwork resume <run id> --approve` continues it). While a
+proposal is pending or a run is going, `update_permission_rules` and
+`reload_hooks` are BUSY. The interviewer cannot be cancelled through the ABI
+yet; its budget bounds it.
 
 ### Callback and concurrency matrix
 

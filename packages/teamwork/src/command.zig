@@ -591,55 +591,129 @@ pub const Background = struct {
 };
 
 pub fn startInteractive(app: AppHost, workspace: []const u8, text: []const u8, prompter: interview.Prompter, display: progress.Display) !Interactive {
-    const view = app.view();
-    if (!view.seat.preview.teamwork) return error.PreviewDisabled;
-    if (!runtime.platform_supported) return error.UnsupportedPlatform;
-    const generated = @import("metacodes-kernel").session_id.gen();
-    const job = try Background.create(try types.RunId.parse(generated.asSlice()));
-    var started = false;
-    defer if (!started) job.stop();
-    const arena = job.arena_state.allocator();
-    const gpa = std.heap.c_allocator;
-
-    const segments = try interview.parseSegments(arena, text);
-    const repo = try merge_back.toplevel(arena, workspace, null);
-    var cfg = try validated(config.merge(try configuredLayer(arena, view.seat.state_root, repo), segments.seats));
-    try requireExternalState(arena, view.seat.state_root, repo);
-    pinInheritedModels(&cfg, view.active_model);
-    job.owned = try app.vtable.makeBackgroundProvider(app.ctx);
-    const host = try Host.createOwned(arena, app, cfg, &job.owned.?);
-    try checkClaudeState(arena, host.view, cfg, repo);
-    var deps = host.deps();
-    deps.cli_approval = .{ .config_json = try policyJson(arena, cfg), .host_sha256 = try host.policyFingerprint(arena) };
-    deps.observer = display.observer;
-    const options: runtime.StartOptions = .{ .state_root = view.seat.state_root, .run_id = job.id, .workspace = repo };
-
-    const terms = try approvalTerms(arena, cfg, repo);
-    const verdict: ?interview.Approved = if (segments.skip_interview)
-        try interview.approve(segments.request, .skip_interview, terms, prompter)
-    else blk: {
-        var drafted = try draftInterruptibly(view.abort, job, deps, cfg, options, segments.request);
-        defer drafted.deinit(gpa);
-        switch (drafted) {
-            .text => |proposal| {
-                const decision = interview.approve(proposal, .interview, terms, prompter);
-                try interview.finishApproval(gpa, deps, cfg, options, segments.request);
-                const decided = try decision orelse break :blk null;
-                break :blk interview.Approved{ .text = try arena.dupe(u8, decided.text), .source = decided.source };
-            },
-            .failed => return .{ .interview_failed = job.id },
-            .budget_exhausted => return .{ .budget_exhausted = job.id },
-            .aborted => return .{ .aborted = job.id },
-        }
+    const proposal = try Proposal.create(app, workspace, text, display.observer);
+    defer proposal.destroy();
+    const id = proposal.id;
+    const draft = switch (try proposal.runInterview(app.view().abort)) {
+        .text => |drafted| drafted,
+        .failed => return .{ .interview_failed = id },
+        .budget_exhausted => return .{ .budget_exhausted = id },
+        .aborted => return .{ .aborted = id },
     };
-    const approved = verdict orelse return .{ .rejected = job.id };
-    job.manager_options = host.claudeCodeOptions();
-    job.run = try runtime.Run.start(gpa, deps, .{ .text = approved.text, .source = approved.source }, cfg, options);
+    const decision = interview.approve(draft, proposal.unchangedSource(), proposal.terms, prompter);
+    try proposal.settleInterview();
+    const approved = try decision orelse return .{ .rejected = id };
+    const job = try proposal.start(approved);
+    errdefer job.stop();
     try display.show(.ofRun(job.run.?.status()));
-    job.thread = try platform.thread.spawn(.full, Background.drive, .{job});
-    started = true;
     return .{ .started = job };
 }
+
+pub const Proposal = struct {
+    id: RunId,
+    job: ?*Background,
+    host: *Host,
+    deps: runtime.Deps,
+    cfg: config.Config.Enabled,
+    options: runtime.StartOptions,
+    request: []const u8,
+    skip_interview: bool,
+    terms: []const u8,
+    draft: ?[]const u8 = null,
+    interviewed: bool = false,
+
+    pub const Drafted = union(enum) {
+        text: []const u8,
+        failed: types.SeatError,
+        budget_exhausted,
+        aborted,
+    };
+
+    pub fn create(app: AppHost, workspace: []const u8, text: []const u8, observer: ?progress.Observer) !*Proposal {
+        const view = app.view();
+        if (!view.seat.preview.teamwork) return error.PreviewDisabled;
+        if (!runtime.platform_supported) return error.UnsupportedPlatform;
+        const generated = @import("metacodes-kernel").session_id.gen();
+        const job = try Background.create(try types.RunId.parse(generated.asSlice()));
+        errdefer job.stop();
+        const arena = job.arena_state.allocator();
+
+        const segments = try interview.parseSegments(arena, text);
+        const repo = try merge_back.toplevel(arena, workspace, null);
+        var cfg = try validated(config.merge(try configuredLayer(arena, view.seat.state_root, repo), segments.seats));
+        try requireExternalState(arena, view.seat.state_root, repo);
+        pinInheritedModels(&cfg, try arena.dupe(u8, view.active_model));
+        job.owned = try app.vtable.makeBackgroundProvider(app.ctx);
+        const host = try Host.createOwned(arena, app, cfg, &job.owned.?);
+        try checkClaudeState(arena, host.view, cfg, repo);
+        var deps = host.deps();
+        deps.cli_approval = .{ .config_json = try policyJson(arena, cfg), .host_sha256 = try host.policyFingerprint(arena) };
+        deps.observer = observer;
+
+        const self = try std.heap.c_allocator.create(Proposal);
+        self.* = .{
+            .id = job.id,
+            .job = job,
+            .host = host,
+            .deps = deps,
+            .cfg = cfg,
+            .options = .{ .state_root = view.seat.state_root, .run_id = job.id, .workspace = repo },
+            .request = segments.request,
+            .skip_interview = segments.skip_interview,
+            .terms = try approvalTerms(arena, cfg, repo),
+        };
+        return self;
+    }
+
+    pub fn destroy(self: *Proposal) void {
+        if (self.job) |job| job.stop();
+        std.heap.c_allocator.destroy(self);
+    }
+
+    pub fn unchangedSource(self: *const Proposal) runtime.RequestSource {
+        return if (self.skip_interview) .skip_interview else .interview;
+    }
+
+    pub fn runInterview(self: *Proposal, abort: *types.AbortSignal) !Drafted {
+        const job = self.job orelse return error.ProposalStarted;
+        if (self.draft) |text| return .{ .text = text };
+        if (self.skip_interview) {
+            self.draft = self.request;
+            return .{ .text = self.request };
+        }
+        const gpa = std.heap.c_allocator;
+        var drafted = try draftInterruptibly(abort, job, self.deps, self.cfg, self.options, self.request);
+        defer drafted.deinit(gpa);
+        return switch (drafted) {
+            .text => |proposal| blk: {
+                const text = try job.arena_state.allocator().dupe(u8, proposal);
+                self.draft = text;
+                self.interviewed = true;
+                break :blk .{ .text = text };
+            },
+            .failed => |err| .{ .failed = err },
+            .budget_exhausted => .budget_exhausted,
+            .aborted => .aborted,
+        };
+    }
+
+    pub fn settleInterview(self: *Proposal) !void {
+        if (!self.interviewed) return;
+        self.interviewed = false;
+        try interview.finishApproval(std.heap.c_allocator, self.deps, self.cfg, self.options, self.request);
+    }
+
+    pub fn start(self: *Proposal, approved: interview.Approved) !*Background {
+        const job = self.job orelse return error.ProposalStarted;
+        if (self.draft == null) return error.NotInterviewed;
+        const text = try job.arena_state.allocator().dupe(u8, approved.text);
+        job.manager_options = self.host.claudeCodeOptions();
+        job.run = try runtime.Run.start(std.heap.c_allocator, self.deps, .{ .text = text, .source = approved.source }, self.cfg, self.options);
+        job.thread = try platform.thread.spawn(.full, Background.drive, .{job});
+        self.job = null;
+        return job;
+    }
+};
 
 fn draftInterruptibly(abort: *types.AbortSignal, job: *Background, deps: runtime.Deps, cfg: config.Config.Enabled, options: runtime.StartOptions, request: []const u8) !interview.Draft {
     var stopped = std.atomic.Value(bool).init(false);
