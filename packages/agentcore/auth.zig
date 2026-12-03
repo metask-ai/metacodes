@@ -34,7 +34,7 @@ pub const Failure = struct {
 
 pub const Error = error{Refused};
 
-pub const Method = enum { browser, device_code, api_key };
+pub const Method = enum { browser, device_code, api_key, token_response };
 
 const BeginRequest = struct {
     provider: []const u8 = "metask",
@@ -45,10 +45,13 @@ const BeginRequest = struct {
     port: ?u16 = null,
     paste_prompt: bool = false,
     check: bool = true,
+    timeout_ms: ?u64 = null,
+    progress: bool = true,
+    list_models: bool = true,
 };
 
 const CompleteRequest = struct {
-    model: []const u8,
+    model: ?[]const u8 = null,
     effort: ?[]const u8 = null,
 };
 
@@ -363,8 +366,11 @@ pub const Login = struct {
         flow: *login_worker.LoginWorker,
         key: KeyEntry,
         grant_code: GrantCode,
-        refused: []const u8,
+        metask_input: metask_sign_in.Options,
+        refused: Refused,
     };
+
+    const Refused = struct { failure: []const u8, step: ?[]const u8 = null };
 
     const GrantCode = struct {
         prepared: provider_login.KeyGrantPrepared,
@@ -389,6 +395,8 @@ pub fn beginLogin(request_json: []const u8, failure: *Failure) Error!*Login {
     const request = try parseRequest(BeginRequest, arena_state.allocator(), request_json, failure);
     if (request.port != null and request.method != .browser)
         return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "port applies to the browser method");
+    if (request.timeout_ms != null and request.method != .browser)
+        return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "timeout_ms applies to the browser method");
 
     const login = allocator.create(Login) catch return outOfMemory(failure);
     errdefer allocator.destroy(login);
@@ -404,6 +412,15 @@ pub fn beginLogin(request_json: []const u8, failure: *Failure) Error!*Login {
     @memcpy(login.provider[0..id.len], id);
     login.provider_len = id.len;
 
+    if (profile.id.eqlText("metask")) {
+        try beginMetask(login, request, failure);
+        return login;
+    }
+    if (request.method == .token_response)
+        return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "token_response applies to Metask; use import_token_response");
+    if (request.timeout_ms != null)
+        return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "timeout_ms applies to Metask's browser sign-in");
+
     if (request.method == .api_key) {
         if (request.client_id != null) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "client_id applies to OAuth sign-ins");
         if (profile.api_key_setup == null)
@@ -417,23 +434,6 @@ pub fn beginLogin(request_json: []const u8, failure: *Failure) Error!*Login {
     if (request.key_page != null) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "key_page applies to the api_key method");
     if (!request.check) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "check applies to the api_key method");
 
-    const io = processIo();
-    if (profile.id.eqlText("metask")) {
-        if (request.client_id != null) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "Metask signs in with its own client; drop client_id");
-        const worker = metask_sign_in.Worker.create(allocator, io, .{
-            .open_browser = request.open_browser,
-            .port = request.port orelse 1455,
-            .device_code = request.method == .device_code,
-        }) catch return outOfMemory(failure);
-        worker.paste_box.prompt = pastePrompt(request);
-        worker.startSignIn() catch {
-            worker.release();
-            return refuse(failure, wire.STATUS_INTERNAL_ERROR, "the sign-in thread could not start");
-        };
-        login.stage = .{ .metask = worker };
-        return login;
-    }
-
     if (request.port) |port| login.port[0] = port;
     const options: provider_login.Options = .{
         .method = if (request.method == .device_code) .device_code else .loopback,
@@ -444,7 +444,7 @@ pub fn beginLogin(request_json: []const u8, failure: *Failure) Error!*Login {
         .state_root = login.root,
     };
     const flow = provider_login.prepareFlow(profile, options, host.oauthClientIdFor(profile.id)) catch |err| {
-        login.stage = .{ .refused = @errorName(err) };
+        login.stage = .{ .refused = .{ .failure = @errorName(err) } };
         return login;
     };
     if (flow == .key_grant and request.method == .device_code) {
@@ -455,6 +455,43 @@ pub fn beginLogin(request_json: []const u8, failure: *Failure) Error!*Login {
     }
     login.stage = .{ .flow = try startFlow(flow, pastePrompt(request), failure) };
     return login;
+}
+
+fn beginMetask(login: *Login, request: BeginRequest, failure: *Failure) Error!void {
+    if (request.client_id != null) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "Metask signs in with its own client; drop client_id");
+    if (request.key_page != null) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "key_page applies to a provider's key pages");
+    if (!request.check) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "check applies to a provider's key pages");
+    const options: metask_sign_in.Options = .{
+        .open_browser = request.open_browser,
+        .port = request.port orelse 1455,
+        .device_code = request.method == .device_code,
+        .timeout_ms = request.timeout_ms,
+        .progress = request.progress,
+        .list_models = request.list_models,
+    };
+    switch (request.method) {
+        .api_key => {
+            var stored = core_auth.loadDefault(allocator, login.root) catch |err| switch (err) {
+                error.NotFound, error.NoHome => core_auth.StoredCredentials{},
+                else => {
+                    login.stage = .{ .refused = .{ .failure = @errorName(err), .step = "credentials" } };
+                    return;
+                },
+            };
+            stored.deinit(allocator);
+            login.stage = .{ .metask_input = options };
+        },
+        .token_response => login.stage = .{ .metask_input = options },
+        .browser, .device_code => {
+            const worker = metask_sign_in.Worker.create(allocator, processIo(), options) catch return outOfMemory(failure);
+            worker.paste_box.prompt = pastePrompt(request);
+            worker.startSignIn() catch {
+                worker.release();
+                return refuse(failure, wire.STATUS_INTERNAL_ERROR, "the sign-in thread could not start");
+            };
+            login.stage = .{ .metask = worker };
+        },
+    }
 }
 
 fn pastePrompt(request: BeginRequest) ?[]const u8 {
@@ -478,7 +515,7 @@ const State = enum { awaiting_input, running, awaiting_completion, succeeded, fa
 fn stateOf(login: *Login) State {
     if (login.completed) return .succeeded;
     return switch (login.stage) {
-        .key, .grant_code => if (login.cancelled) .cancelled else .awaiting_input,
+        .key, .grant_code, .metask_input => if (login.cancelled) .cancelled else .awaiting_input,
         .refused => .failed,
         .metask => |worker| if (login.cancelled) .cancelled else switch (worker.currentState()) {
             .idle, .signing_in => .running,
@@ -522,20 +559,35 @@ fn writePoll(out: *Writer, login: *Login) !void {
     var gateway: ?[]const u8 = null;
     var models: ?[]const u8 = null;
     var verification_uri: ?[]const u8 = null;
-    const user_code: ?[]const u8 = null;
+    var user_code: ?[]const u8 = null;
+    var failure_step: ?[]const u8 = null;
+    var listed: ?*metask_sign_in.Worker = null;
+    var uri_buf: [1024]u8 = undefined;
+    var code_buf: [128]u8 = undefined;
     switch (login.stage) {
-        .key => {},
+        .key, .metask_input => {},
         .grant_code => |entry| verification_uri = entry.pending.url,
-        .refused => |name| failure_name = name,
+        .refused => |refused| {
+            failure_name = refused.failure;
+            failure_step = refused.step;
+        },
         .metask => |worker| {
             transcript = worker.copyTranscript(&transcript_buf);
             accepts_paste = login.method == .browser and state == .running;
             paste_refusal = worker.pasteRefusal();
-            if (state == .failed) failure_name = worker.failureName();
+            if (worker.copyDeviceCode(&uri_buf, &code_buf)) |device| {
+                verification_uri = device.uri;
+                user_code = device.user_code;
+            }
+            if (state == .failed) {
+                failure_name = worker.failureName();
+                failure_step = if (worker.failure_step) |step| @tagName(step) else null;
+            }
             if (state == .awaiting_completion or state == .succeeded) {
                 account = worker.accountName();
                 gateway = worker.gateway;
                 models = worker.models_json;
+                listed = worker;
             }
         },
         .flow => |worker| {
@@ -558,6 +610,8 @@ fn writePoll(out: *Writer, login: *Login) !void {
     try out.optionalString(failure_name);
     try out.raw(",\"failure_cause\":");
     try out.optionalString(failure_cause);
+    try out.raw(",\"failure_step\":");
+    try out.optionalString(failure_step);
     try out.raw(",\"account\":");
     try out.optionalString(account);
     try out.raw(",\"gateway\":");
@@ -568,7 +622,41 @@ fn writePoll(out: *Writer, login: *Login) !void {
     try out.optionalString(verification_uri);
     try out.raw(",\"user_code\":");
     try out.optionalString(user_code);
+    try out.raw(",\"models\":");
+    if (listed) |worker| try writeModels(out, worker) else try out.raw("null");
     try out.raw("}");
+}
+
+fn loadOffered(catalog: *catalog_mod.Catalog, worker: *const metask_sign_in.Worker) void {
+    catalog.loadFromModelsListJson(worker.models_json orelse "") catch {};
+    if (worker.api_key == null) catalog.dropMessagesUnsupported();
+}
+
+fn writeModels(out: *Writer, worker: *const metask_sign_in.Worker) !void {
+    if (worker.models_json == null) return out.raw("null");
+    var catalog = catalog_mod.Catalog.init(allocator);
+    defer catalog.deinit();
+    loadOffered(&catalog, worker);
+    try out.raw("[");
+    for (catalog.entries.items, 0..) |entry, index| {
+        if (index > 0) try out.raw(",");
+        try out.raw("{\"id\":");
+        try out.string(entry.model_id);
+        try out.raw(",\"max_input_tokens\":");
+        try out.optionalNumber(entry.max_input_tokens);
+        try out.raw(",\"max_output_tokens\":");
+        try out.optionalNumber(entry.max_tokens);
+        try out.raw(",\"efforts\":[");
+        var options_buf: catalog_mod.ReasoningOptions = undefined;
+        for (catalog_mod.reasoningOptions(entry.reasoning_mask, &options_buf), 0..) |effort, effort_index| {
+            if (effort_index > 0) try out.raw(",");
+            try out.string(effort.name());
+        }
+        try out.raw("],\"effort_vocabulary\":");
+        try out.string(@tagName(entry.effort_vocabulary));
+        try out.raw("}");
+    }
+    try out.raw("]");
 }
 
 pub fn submitLoginInput(login: *Login, input: []const u8, failure: *Failure) Error!void {
@@ -606,6 +694,23 @@ pub fn submitLoginInput(login: *Login, input: []const u8, failure: *Failure) Err
             entry.pending.deinit();
             login.stage = .{ .flow = worker };
         },
+        .metask_input => |options| {
+            if (state != .awaiting_input) return refuse(failure, wire.STATUS_INVALID_STATE, "the sign-in takes no input now");
+            const given: metask_sign_in.Given = if (login.method == .api_key) given: {
+                const key = std.mem.trim(u8, input, " \t\r\n");
+                if (key.len == 0) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "the key is empty");
+                break :given .{ .api_key = key };
+            } else .{ .token_response = input };
+            const worker = metask_sign_in.Worker.create(allocator, processIo(), options) catch return outOfMemory(failure);
+            worker.startWith(given) catch |err| {
+                worker.release();
+                return switch (err) {
+                    error.OutOfMemory => outOfMemory(failure),
+                    else => refuse(failure, wire.STATUS_INTERNAL_ERROR, "the sign-in thread could not start"),
+                };
+            };
+            login.stage = .{ .metask = worker };
+        },
         .refused => return refuse(failure, wire.STATUS_INVALID_STATE, "the sign-in takes no input now"),
     }
 }
@@ -622,12 +727,20 @@ pub fn completeLogin(login: *Login, request_json: []const u8, failure: *Failure)
         error.OutOfMemory => return outOfMemory(failure),
         else => return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "request_json must be {\"model\":\"<id>\",\"effort\":\"<level>\"|null}"),
     };
-    if (request.model.len == 0) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "model is required");
     const effort: ?types.ReasoningEffort = if (request.effort) |name|
         types.ReasoningEffort.parse(name) orelse return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "unknown reasoning effort")
     else
         null;
-    try requireOffered(worker.models_json orelse "", request.model, effort, failure);
+    if (request.model) |model| {
+        if (model.len == 0) return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "model is required");
+        try requireOffered(worker, model, effort, failure);
+    }
+    if (worker.api_key) |key| {
+        const model = request.model orelse return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "a key is stored with its model; model is required");
+        try recordKey(login.root, key, model, effort, failure);
+        login.completed = true;
+        return finishCompletion(.nothing_replaced, .none, failure);
+    }
     if (login.token_json == null) login.token_json = worker.takeTokenJson();
     const token_json = login.token_json orelse return refuse(failure, wire.STATUS_INVALID_STATE, "the sign-in holds no token response");
 
@@ -635,31 +748,46 @@ pub fn completeLogin(login: *Login, request_json: []const u8, failure: *Failure)
     defer replaced.deinit();
     var diagnostic: provider_login.ImportDiagnostic = .{};
     provider_login.importTokenResponse(allocator, login.root, Slug.lit("metask"), token_json, null, &diagnostic) catch |err|
-        return refuse(failure, wire.STATUS_CORE_ERROR, importMessage(diagnostic.cause orelse err));
-    recordChoice(login.root, request.model, effort) catch |err|
-        return refuse(failure, wire.STATUS_CORE_ERROR, switch (err) {
-            error.OutOfMemory => "out of memory",
-            else => "signed in, but the model choice could not be stored in auth.json",
-        });
+        return refuseStep(failure, importMessage(diagnostic.cause orelse err), diagnostic.cause orelse err, "session");
+    if (request.model) |model| try recordChoice(login.root, model, effort, failure);
     const outcome = replaced.revoke(token_json, metask_oauth.siteUrl(), REVOKE_WAIT_MS);
-    const forgotten = forgetDefault(login.root);
-    if (worker.gateway) |gateway| offer_catalog.rememberMetask(login.root, gateway, worker.models_json orelse "");
+    const forgotten: DefaultForgotten = if (request.model != null) forgetDefault(login.root) else .none;
+    if (worker.gateway) |gateway| if (worker.models_json) |models| offer_catalog.rememberMetask(login.root, gateway, models);
     login.completed = true;
+    return finishCompletion(outcome, forgotten, failure);
+}
 
+fn finishCompletion(outcome: metask_oauth.ReplacedOutcome, forgotten: DefaultForgotten, failure: *Failure) Error![]u8 {
     var out = Writer.init();
     defer out.deinit();
     writeCompletion(&out, outcome, forgotten) catch return outOfMemory(failure);
     return out.finish() catch outOfMemory(failure);
 }
 
-fn requireOffered(models_json: []const u8, model: []const u8, effort: ?types.ReasoningEffort, failure: *Failure) Error!void {
+fn refuseStep(failure: *Failure, message: []const u8, err: anyerror, step: []const u8) Error {
+    failure.* = .{ .status = if (err == error.OutOfMemory) wire.STATUS_OUT_OF_MEMORY else wire.STATUS_CORE_ERROR, .message = message };
+    var out = Writer.init();
+    defer out.deinit();
+    writeStepRefusal(&out, err, step) catch return error.Refused;
+    failure.result = out.finish() catch null;
+    return error.Refused;
+}
+
+fn writeStepRefusal(out: *Writer, err: anyerror, step: []const u8) !void {
+    try out.raw("{\"error\":");
+    try out.string(@errorName(err));
+    try out.raw(",\"step\":");
+    try out.string(step);
+    try out.raw("}");
+}
+
+fn requireOffered(worker: *const metask_sign_in.Worker, model: []const u8, effort: ?types.ReasoningEffort, failure: *Failure) Error!void {
     var catalog = catalog_mod.Catalog.init(allocator);
     defer catalog.deinit();
-    catalog.loadFromModelsListJson(models_json) catch {};
-    catalog.dropMessagesUnsupported();
+    loadOffered(&catalog, worker);
     const entry = for (catalog.entries.items) |candidate| {
         if (std.mem.eql(u8, candidate.model_id, model)) break candidate;
-    } else return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "model is not one models_json lists for /v1/messages");
+    } else return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "model is not one the sign-in's model list offers");
     const chosen = effort orelse return;
     var options_buf: catalog_mod.ReasoningOptions = undefined;
     for (catalog_mod.reasoningOptions(entry.reasoning_mask, &options_buf)) |offered| {
@@ -668,17 +796,40 @@ fn requireOffered(models_json: []const u8, model: []const u8, effort: ?types.Rea
     return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "effort is not one this model offers");
 }
 
-fn recordChoice(root: []const u8, model: []const u8, effort: ?types.ReasoningEffort) !void {
-    var stored = core_auth.loadDefault(allocator, root) catch |err| switch (err) {
+const auth_file_message = "signed in, but the model choice could not be stored in auth.json";
+
+fn loadStored(root: []const u8, failure: *Failure) Error!core_auth.StoredCredentials {
+    return core_auth.loadDefault(allocator, root) catch |err| switch (err) {
         error.NotFound, error.NoHome => core_auth.StoredCredentials{},
-        else => return err,
+        else => refuseStep(failure, auth_file_message, err, "auth_file_read"),
     };
-    defer stored.deinit(allocator);
-    try stored.recordSessionChoice(allocator, model, effort);
-    try core_auth.saveDefault(allocator, root, stored);
 }
 
-const DefaultForgotten = union(enum) { none, forgotten, failed: anyerror };
+fn saveStored(root: []const u8, stored: core_auth.StoredCredentials, failure: *Failure) Error!void {
+    core_auth.saveDefault(allocator, root, stored) catch |err| return refuseStep(failure, auth_file_message, err, "auth_file_write");
+}
+
+fn recordChoice(root: []const u8, model: []const u8, effort: ?types.ReasoningEffort, failure: *Failure) Error!void {
+    var stored = try loadStored(root, failure);
+    defer stored.deinit(allocator);
+    stored.recordSessionChoice(allocator, model, effort) catch return outOfMemory(failure);
+    try saveStored(root, stored, failure);
+}
+
+fn recordKey(root: []const u8, key: []const u8, model: []const u8, effort: ?types.ReasoningEffort, failure: *Failure) Error!void {
+    var stored = try loadStored(root, failure);
+    defer stored.deinit(allocator);
+    const key_copy = allocator.dupe(u8, key) catch return outOfMemory(failure);
+    if (stored.api_key) |old| core_auth.secureFree(allocator, old);
+    stored.api_key = key_copy;
+    const model_copy = allocator.dupe(u8, model) catch return outOfMemory(failure);
+    if (stored.selected_model) |old| allocator.free(old);
+    stored.selected_model = model_copy;
+    stored.reasoning_effort = effort;
+    try saveStored(root, stored, failure);
+}
+
+const DefaultForgotten = union(enum) { none, forgotten, unreadable: anyerror, failed: anyerror };
 
 fn forgetDefault(root: []const u8) DefaultForgotten {
     var store = config_store.Store.initHome(allocator, root) catch |err| switch (err) {
@@ -686,7 +837,7 @@ fn forgetDefault(root: []const u8) DefaultForgotten {
         else => return .{ .failed = err },
     };
     defer store.deinit();
-    var document = store.load() catch |err| return .{ .failed = err };
+    var document = store.load() catch |err| return .{ .unreadable = err };
     defer document.deinit();
     if (document.global_selection == null) return .none;
     const outcome = config_store.clearGlobalSelection(&store, null) catch |err| return .{ .failed = err };
@@ -700,9 +851,11 @@ fn writeCompletion(out: *Writer, outcome: metask_oauth.ReplacedOutcome, forgotte
     try out.boolean(forgotten == .forgotten);
     try out.raw(",\"default_error\":");
     try out.optionalString(switch (forgotten) {
-        .failed => |err| @errorName(err),
+        .failed, .unreadable => |err| @errorName(err),
         else => null,
     });
+    try out.raw(",\"default_unreadable\":");
+    try out.boolean(forgotten == .unreadable);
     try out.raw("}");
 }
 
@@ -721,7 +874,7 @@ pub fn cancelLogin(login: *Login) void {
     _ = login.mutex.lock();
     defer _ = login.mutex.unlock();
     switch (login.stage) {
-        .key, .grant_code => login.cancelled = true,
+        .key, .grant_code, .metask_input => login.cancelled = true,
         .metask => |worker| {
             worker.cancel();
             login.cancelled = true;
@@ -735,6 +888,7 @@ pub fn releaseLogin(login: *Login) void {
     switch (login.stage) {
         .key => |entry| if (entry.key_page) |page| allocator.free(page),
         .grant_code => |*entry| entry.pending.deinit(),
+        .metask_input => {},
         .metask => |worker| worker.release(),
         .flow => |worker| {
             worker.cancel();

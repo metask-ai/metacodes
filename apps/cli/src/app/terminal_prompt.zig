@@ -142,6 +142,13 @@ pub fn pasteRefusalText(why: []const u8) []const u8 {
     };
 }
 
+pub fn loginWaitMs() ?u64 {
+    const default_ms = 10 * std.time.ms_per_min;
+    const raw = std.c.getenv("METACODES_LOGIN_CALLBACK_TIMEOUT_MS") orelse return default_ms;
+    const value = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch return default_ms;
+    return if (value == 0) null else value;
+}
+
 pub fn sshSession() bool {
     for ([_][*:0]const u8{ "SSH_CONNECTION", "SSH_TTY" }) |name| {
         const value = std.c.getenv(name) orelse continue;

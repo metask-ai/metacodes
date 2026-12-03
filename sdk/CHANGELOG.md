@@ -46,7 +46,11 @@ empty `### Migration`.
   provider's declaration cannot start is `failed` at once with the reason in
   `failure`; `check` false stores a pasted key unchecked, `paste_prompt` adds
   the paste prompt to the transcript, and a key-grant provider's
-  `device_code` waits for the code shown at `verification_uri`.
+  `device_code` waits for the code shown at `verification_uri`. A Metask
+  sign-in lists its models in `models`, names a failure's `failure_step`,
+  takes `timeout_ms`, `progress`, a token response (`token_response`) or a
+  key (`api_key`), and `complete_login` without a model stores the session
+  alone; its refusals name the `error` and `step`.
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) bounds a request. The Zig SDK exposes it
   as `Api.auth()`, Rust as `Api::auth()`.
 - The Provider table (56 bytes, Revision 30), the root's ninth: `list`,

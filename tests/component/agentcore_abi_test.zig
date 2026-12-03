@@ -17724,6 +17724,13 @@ test "L2 auth: a Metask device-code sign-in lists the models, completes with the
     try std.testing.expectEqualStrings(origin, state.get("gateway").?.string);
     try std.testing.expectEqualStrings(AUTH_MODELS, state.get("models_json").?.string);
     try std.testing.expect(std.mem.indexOf(u8, state.get("transcript").?.string, "CODE-334") != null);
+    try std.testing.expectEqualStrings("CODE-334", state.get("user_code").?.string);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/device", state.get("verification_uri").?.string);
+    const listed = state.get("models").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqualStrings("glm-5", listed[0].object.get("id").?.string);
+    try std.testing.expectEqual(@as(i64, 200000), listed[0].object.get("max_input_tokens").?.integer);
+    try std.testing.expectEqualStrings("high", listed[0].object.get("efforts").?.array.items[listed[0].object.get("efforts").?.array.items.len - 1].string);
     try expectNoSecret(try fixture.poll(login), &secrets);
     try std.testing.expectEqual(@as(u32, wire.STATUS_INVALID_STATE), try fixture.submit(login, "http://localhost/x?code=c&state=s"));
 
@@ -17901,6 +17908,7 @@ test "L2 auth: a refused device code fails the sign-in, a token response without
     const failed = try fixture.settle(login);
     try std.testing.expectEqualStrings("failed", failed.get("state").?.string);
     try std.testing.expect(failed.get("failure").? == .string);
+    try std.testing.expectEqualStrings("sign_in", failed.get("failure_step").?.string);
     try std.testing.expectEqual(wire.STATUS_INVALID_STATE, (try fixture.complete(login, "{\"model\":\"glm-5\"}")).code);
 
     const no_refresh = "{\"access_token\":\"" ++ AUTH_ACCESS ++ "\",\"token_type\":\"bearer\",\"expires_in\":3600}";
@@ -17957,6 +17965,71 @@ test "L2 auth: a Metask sign-in cancelled while it waits for the model choice is
     try std.testing.expect(metask.get("session").? == .null);
     try std.testing.expectEqualStrings("absent", metask.get("auth_file").?.object.get("state").?.string);
     try std.testing.expectEqual(@as(usize, 4), site.requestCount());
+}
+
+test "L2 auth: a Metask token response or key lists its models before anything is stored; a sign-in completes without a model as the session alone, and a refused completion names its step" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.startCassette(&.{ AUTH_MODELS, AUTH_USERINFO, AUTH_MODELS }, 0);
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+    var base_env = try fixture.guard("METACODES_BASE_URL", try std.fmt.allocPrint(a, "{s}/v1/messages", .{origin}));
+    defer base_env.restore();
+    const token = try fixture.tokenJson(origin, AUTH_ACCESS);
+    const secrets = [_][]const u8{ AUTH_ACCESS, "mrt-" ++ AUTH_ACCESS, AUTH_KEY };
+
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try fixture.refusedBegin("{\"provider\":\"deepseek\",\"method\":\"token_response\"}"));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try fixture.refusedBegin("{\"method\":\"device_code\",\"timeout_ms\":1000}"));
+    const session_only = try fixture.begin("{\"method\":\"token_response\",\"progress\":false,\"list_models\":false}");
+    defer fixture.release(session_only);
+    try std.testing.expectEqualStrings("awaiting_input", (try fixture.object(try fixture.poll(session_only))).get("state").?.string);
+    try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(session_only, token));
+    const listed = try fixture.settle(session_only);
+    try std.testing.expectEqualStrings("awaiting_completion", listed.get("state").?.string);
+    try std.testing.expectEqualStrings("", listed.get("transcript").?.string);
+    try std.testing.expect(listed.get("models").? == .null);
+    try std.testing.expectEqual(@as(usize, 0), site.requestCount());
+    try expectNoSecret(try fixture.poll(session_only), &secrets);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(session_only, "{\"model\":\"glm-5\"}")).code);
+    try std.testing.expectEqual(wire.STATUS_OK, (try fixture.complete(session_only, "{\"model\":null}")).code);
+    const metask = try metaskStatus(&fixture);
+    try std.testing.expect(metask.get("session").? == .object);
+    try std.testing.expectEqualStrings("absent", metask.get("auth_file").?.object.get("state").?.string);
+
+    const unwritable = try fixture.begin("{\"method\":\"token_response\"}");
+    defer fixture.release(unwritable);
+    try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(unwritable, token));
+    const unwritable_list = try fixture.settle(unwritable);
+    try std.testing.expectEqualStrings("awaiting_completion", unwritable_list.get("state").?.string);
+    try std.testing.expectEqualStrings("Ada", unwritable_list.get("account").?.string);
+    var auth_file_env = try fixture.guard("METACODES_AUTH_FILE", fixture.settings.root);
+    const refused = try fixture.complete(unwritable, "{\"model\":\"glm-5\",\"effort\":\"low\"}");
+    try std.testing.expectEqual(wire.STATUS_CORE_ERROR, refused.code);
+    try std.testing.expectEqualStrings("auth_file_read", (try fixture.object(refused.json)).get("step").?.string);
+    const unreadable = try fixture.begin("{\"method\":\"api_key\"}");
+    defer fixture.release(unreadable);
+    try std.testing.expectEqualStrings("credentials", (try fixture.object(try fixture.poll(unreadable))).get("failure_step").?.string);
+    auth_file_env.restore();
+
+    const keyed = try fixture.begin("{\"method\":\"api_key\"}");
+    defer fixture.release(keyed);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try fixture.submit(keyed, "  "));
+    try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(keyed, AUTH_KEY));
+    const keyed_list = try fixture.settle(keyed);
+    try std.testing.expectEqualStrings("awaiting_completion", keyed_list.get("state").?.string);
+    try std.testing.expectEqual(@as(usize, 2), keyed_list.get("models").?.array.items.len);
+    try expectNoSecret(try fixture.poll(keyed), &secrets);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(keyed, "{\"model\":null}")).code);
+    try std.testing.expectEqual(wire.STATUS_OK, (try fixture.complete(keyed, "{\"model\":\"glm-5\",\"effort\":\"low\"}")).code);
+    const stored = (try metaskStatus(&fixture)).get("auth_file").?.object;
+    try std.testing.expect(stored.get("api_key").?.bool);
+    try std.testing.expectEqualStrings("glm-5", stored.get("model").?.string);
+    try std.testing.expectEqualStrings("low", stored.get("effort").?.string);
+    try expectNoSecret(try fixture.status(), &secrets);
 }
 
 fn statusProvider(fixture: *AuthFixture, id: []const u8) !std.json.ObjectMap {
