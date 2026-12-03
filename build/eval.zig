@@ -63,24 +63,12 @@ pub fn add(b: *std.Build, inputs: Inputs) void {
         eval_test_step.dependOn(&eval_test_cmd.step);
         slot.* = eval_test_cmd;
     }
-    const bench_unit_cmd = b.addSystemCommand(&.{
-        eval_python_exe,
-        "scripts/eval/tests/run_shard.py",
-        "--bench-only",
-        "--jobs",
-        "4",
-        "-v",
-    });
-    bench_test_step.dependOn(&bench_unit_cmd.step);
+    bench_test_step.dependOn(&b.addSystemCommand(&.{ eval_python_exe, "bench/tests/run.py", "--jobs", "4", "-v" }).step);
+    bench_smoke_step.dependOn(&b.addSystemCommand(&.{ eval_python_exe, "bench/bench_cli_smoke.py" }).step);
     const runtime_tests_can_execute_target =
         target.result.os.tag == @import("builtin").os.tag and
         target.result.cpu.arch == @import("builtin").cpu.arch;
     if (runtime_tests_can_execute_target) {
-        const bench_cli_smoke = b.addSystemCommand(&.{ eval_python_exe, "bench/bench_cli_smoke.py", "--binary" });
-        bench_cli_smoke.addArtifactArg(exe);
-        eval_test_step.dependOn(&bench_cli_smoke.step);
-        product_runtime_step.dependOn(&bench_cli_smoke.step);
-        bench_smoke_step.dependOn(&bench_cli_smoke.step);
         if (staged_tinykg) |tinykg| {
             // Native Python cases discover the installed TinyKG by path.  On
             // a clean checkout they must wait for installation; otherwise

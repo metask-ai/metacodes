@@ -1,19 +1,19 @@
-"""`metacodes bench node`: this installation as a Bench node another one drives over SSH.
+"""`metacodes-bench node`: this installation as a Bench node another one drives over SSH.
 
 Every machine with `metacodes` installed is a node. A workbench reaches
 another node the way an editor reaches a remote host: it runs that node's
 own `metacodes` over SSH and talks to it on the channel's stdin/stdout.
 
-    metacodes bench node info [--json] [--peer NAME]
-    metacodes bench node peers [--json]
-    metacodes bench node run <spec.json>
-    metacodes bench node attach <spec.json>
-    metacodes bench node upgrade <spec.json | runs-dir>
-    metacodes bench node build                   # {"ref", "repo"} on stdin
-    metacodes bench node results <summary|final|job|log|trial> <job-dir> [trial]
-    metacodes bench node manifest <job-dir>
-    metacodes bench node pack <job-dir>          # JSON items on stdin
-    metacodes bench node egress-probe <json>
+    metacodes-bench node info [--json] [--peer NAME]
+    metacodes-bench node peers [--json]
+    metacodes-bench node run <spec.json>
+    metacodes-bench node attach <spec.json>
+    metacodes-bench node upgrade <spec.json | runs-dir>
+    metacodes-bench node build                   # {"ref", "repo"} on stdin
+    metacodes-bench node results <summary|final|job|log|trial> <job-dir> [trial]
+    metacodes-bench node manifest <job-dir>
+    metacodes-bench node pack <job-dir>          # JSON items on stdin
+    metacodes-bench node egress-probe <json>
 
 `info` describes this node from its own point of view: version, protocol,
 machine, Docker and Harbor, and the WorkBuddy suites prepared here (their
@@ -30,7 +30,7 @@ later lines a refreshed token or `cancel`; stdout carries JSON events.
 directory) to a driver of this node's version without interrupting it; it is
 what setup runs after updating the node.
 `build` builds one git revision's Linux unit in this node's own Docker,
-exactly as `metacodes bench build` does on its own machine (builds.py), and
+exactly as `metacodes-bench build` does on its own machine (builds.py), and
 prints the unit as the last stdout line; closing stdin cancels it.
 `manifest`, `pack` and `egress-probe` are remote.py's job copy-back and
 setup's container egress check.
@@ -73,7 +73,7 @@ class Node:
 
     def docker_reasons(self):
         facts = executors.local_facts(executors.LocalExecutor(executors.DEFAULT_LOCAL, self.cfg.get("harbor")))
-        return executors.docker_reasons(facts, "；在这台机器上运行 metacodes bench setup")
+        return executors.docker_reasons(facts, "；在这台机器上运行 metacodes-bench setup")
 
     def buildx_reasons(self):
         # WorkBuddy runs here build their mount image with `docker buildx`.
@@ -84,8 +84,8 @@ class Node:
                 return []
         except (OSError, subprocess.SubprocessError):
             pass
-        return ["缺少 docker buildx 插件（WorkBuddy 构建挂载镜像需要）；在这台机器上运行 metacodes bench setup，"
-                "或由工作台对它运行 metacodes bench setup --executor <名称>"]
+        return ["缺少 docker buildx 插件（WorkBuddy 构建挂载镜像需要）；在这台机器上运行 metacodes-bench setup，"
+                "或由工作台对它运行 metacodes-bench setup --executor <名称>"]
 
     def workbuddy(self):
         ctx, docker = self.context(), self.docker_reasons() + self.buildx_reasons()
@@ -260,14 +260,14 @@ def main(argv, state_root, version) -> int:
         os._exit(code)
     if action in ("manifest", "pack", "egress-probe") and len(args) == 1:
         return remote.main([action, args[0]])
-    print("usage: metacodes bench node info [--json] | peers [--json] | run <spec> | attach <spec> | "
+    print("usage: metacodes-bench node info [--json] | peers [--json] | run <spec> | attach <spec> | "
           "upgrade <spec|runs-dir> | build | "
           "results <summary|final|job|log|trial> <dir> [trial] | manifest <dir> | pack <dir> | egress-probe <json>", file=sys.stderr)
     return 2
 
 
 def render_info(value) -> str:
-    lines = [f"metacodes {value['version']} 节点 {value['host']}（{value['os']} {value['arch']}，协议 {value['protocol']}）"]
+    lines = [f"Bench {value['version']} 节点 {value['host']}（{value['os']} {value['arch']}，协议 {value['protocol']}）"]
     for suite_id, entry in value["workbuddy"].items():
         state = "可运行" if not entry["reasons"] else "；".join(entry["reasons"])
         lines.append(f"  {suite_id}：{state}")

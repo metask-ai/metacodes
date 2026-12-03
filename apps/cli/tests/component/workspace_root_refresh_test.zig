@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
 const EnvGuard = struct {
@@ -126,7 +127,7 @@ test "workspace root: 记录的目录不存在而进程 cwd 解析成新名字 �
     try std.testing.expect(outcome == .renamed);
 
     // 新根 = 进程 cwd(内核句柄的现名)。
-    const process_cwd = try cc.util_fs.getCwd(a);
+    const process_cwd = try core.util_fs.getCwd(a);
     defer a.free(process_cwd);
     try std.testing.expectEqualStrings(process_cwd, outcome.renamed);
     try std.testing.expectEqualStrings(process_cwd, app.cwdAbs());

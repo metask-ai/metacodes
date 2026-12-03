@@ -1,6 +1,6 @@
 """Linux bundles built from any git revision of metacodes.
 
-`metacodes bench build --ref <ref> [--executor <name>]` builds that commit's
+`metacodes-bench build --ref <ref> [--executor <name>]` builds that commit's
 x86_64 Linux release unit on the executor's node, the machine whose Docker
 also runs the evaluations. Every node builds the same way: it resolves the
 ref in its own mirror of the source repository and builds in its own Docker.
@@ -506,7 +506,7 @@ def build_on(executor, ref, bench_dir, repo=None, cancelled=lambda: False, popen
 
 
 def _node_build(executor, ref, repo, cancelled, popen):
-    """`metacodes bench node build` on the executor: the request on stdin,
+    """`metacodes-bench node build` on the executor: the request on stdin,
     the build log on stderr, the result as the last stdout line. Closing
     stdin cancels it there."""
     argv = executors.node_argv(executor, "build")
@@ -530,7 +530,7 @@ def _node_build(executor, ref, repo, cancelled, popen):
     _close(process.stdout)
     if process.returncode:
         raise BuildError(f"执行机器 {executor.name} 上的编译失败（退出码 {process.returncode}），详见上方日志；"
-                         f"节点不认识 build 时，先运行 metacodes bench setup --executor {executor.name} 更新节点")
+                         f"节点不认识 build 时，先运行 metacodes-bench setup --executor {executor.name} 更新节点")
     try:
         result = json.loads(lines[-1])
     except (IndexError, ValueError):

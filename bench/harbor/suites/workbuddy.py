@@ -1,6 +1,6 @@
 """The `workbuddy` runner kind: WorkBuddy-Bench subsets under the workbench worker.
 
-This drives the existing pinned integration (scripts/eval/workbuddy): a
+This drives the pinned integration in bench/workbuddy: a
 checkout provisioned by `provision_checkout.sh` (pinned commit, metacodes
 overlay, locked `.venv`) and an official subset fetched by WorkBuddy's
 `scripts/dataset/fetch-dataset.sh`. Every metacodes run mounts an image of
@@ -21,7 +21,7 @@ run directories (data.trial_dirs).
 
 Scope: these are ordinary (unbudgeted) WorkBuddy runs with the execution
 host's Metask account key, not launch-gate receipts; their results are not
-quality evidence for the paired studies in scripts/eval/workbuddy/README.md.
+quality evidence for the paired studies of the metacodes evaluation harness.
 The Web and Office subsets run WorkBuddy's in-container LLM judge through
 the same account route as the agent, with the model `judges.<suite id>.model`
 from workbench.json (default `DEFAULT_JUDGE_MODEL`).
@@ -41,7 +41,7 @@ except ImportError:
     fcntl = None
 
 from bench.harbor.command import HARNESSES, harness_effort, split_model, without_host_credentials
-from scripts.eval.workbuddy import WORKBUDDY_JUDGE_KEY_ENV, WORKBUDDY_PINNED_COMMIT
+from bench.workbuddy import WORKBUDDY_JUDGE_KEY_ENV, WORKBUDDY_PINNED_COMMIT
 
 CHECKOUT_ENV = "METACODES_WORKBUDDY_CHECKOUT"
 TARGET_PLATFORM = "linux/amd64"  # stage_artifacts.TARGET_PLATFORM
@@ -70,7 +70,7 @@ CLAUDE_CODE_ENV = {
     "DISABLE_UPDATES": "1",
     "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
 }
-OVERLAY_SOURCE = Path(__file__).resolve().parents[3] / "scripts" / "eval" / "workbuddy" / "overlay"
+OVERLAY_SOURCE = Path(__file__).resolve().parents[2] / "workbuddy" / "overlay"
 
 
 def dataset_rel(subset: str) -> str:
@@ -107,8 +107,8 @@ def task_ids(suite, ctx) -> List[str]:
     from bench.harbor.suites import TASK, Unavailable, local_tasks
     repo = checkout(ctx)
     if repo is None:
-        raise Unavailable(f"未配置 WorkBuddy checkout：metacodes bench --workbuddy-checkout <目录>，或设置 {CHECKOUT_ENV}"
-                          "（用 scripts/eval/workbuddy/provision_checkout.sh 准备）")
+        raise Unavailable(f"未配置 WorkBuddy checkout：metacodes-bench --workbuddy-checkout <目录>，或设置 {CHECKOUT_ENV}"
+                          "（用 bench/workbuddy/provision_checkout.sh 准备）")
     found = [t for t in local_tasks(repo / dataset_rel(suite.subset)) if TASK.fullmatch(t)]
     if not found:
         raise Unavailable(f"{suite.name} 数据集未下载：在 WorkBuddy checkout 中运行 scripts/dataset/fetch-dataset.sh {suite.subset}")
@@ -129,7 +129,7 @@ def readiness(suite, ctx) -> List[str]:
                 reasons.append(f"WorkBuddy checkout 必须是固定提交 {WORKBUDDY_PINNED_COMMIT[:12]}（当前 {head[:12] or '未知'}）")
             overlay = _json(repo / OVERLAY) or {}
             if overlay.get("workbuddy_commit") != WORKBUDDY_PINNED_COMMIT:
-                reasons.append("WorkBuddy checkout 未安装 metacodes overlay：python3 -m scripts.eval.workbuddy.install_overlay <checkout>")
+                reasons.append("WorkBuddy checkout 未安装 metacodes overlay：python3 -m bench.workbuddy.install_overlay <checkout>")
             if not (repo / ".venv").is_dir():
                 reasons.append("WorkBuddy checkout 缺少 .venv：用 provision_checkout.sh 准备（uv sync --frozen）")
     for tool in ("docker", "uv", "bash"):
@@ -216,14 +216,14 @@ def overlay_current(repo: Path) -> bool:
 def refresh_overlay(repo: Path) -> None:
     if overlay_current(repo):
         return
-    from scripts.eval.workbuddy.install_overlay import OverlayError, install
+    from bench.workbuddy.install_overlay import OverlayError, install
     try:
         with overlay_lock(repo):
             if not overlay_current(repo):
                 install(repo)
     except (OSError, OverlayError) as exc:
         raise ValueError(f"WorkBuddy checkout 的 metacodes overlay 不是当前版本，自动重装失败（{exc}）："
-                         "python3 -m scripts.eval.workbuddy.install_overlay <checkout> 重新安装") from None
+                         "python3 -m bench.workbuddy.install_overlay <checkout> 重新安装") from None
 
 
 @contextlib.contextmanager
@@ -374,7 +374,7 @@ def finish(spec):
 
 # environment_preflight.DEFAULT_HARNESS_IMAGE: the shared split-mount image
 # run.sh derives when a run names no image of its own.
-HARNESS_IMAGE = "workbuddy-bench/harness/metacodes:0.1.0"
+HARNESS_IMAGE = "workbuddy-bench/harness/" + HARNESS.replace("/", ":")
 HARNESS_CONTEXT = Path("configs/harnesses/metacodes/docker")
 HARNESS_VERSIONS = Path("configs/harnesses/metacodes/versions")
 # (component, SPDX, file under the bundle's share/licenses)
@@ -385,7 +385,7 @@ BUNDLE_LICENSES = (("metacodes", "MIT", "metacodes-LICENSE"), ("tinykg", "Apache
 def stage_bundle(bundle: Path, output: Path) -> None:
     """Stage a Linux bundle's metacodes, TinyKG, formal kernel and ripgrep
     as split-mount artifacts in `output`."""
-    from scripts.eval.workbuddy.stage_artifacts import StageError, stage
+    from bench.workbuddy.stage_artifacts import StageError, stage
     bundle = Path(bundle)
     source = (_json(bundle / "manifest.json") or {}).get("source") or {}
     tinykg = _json(bundle / "vendor/tinykg/tinykg.provenance.json") or {}

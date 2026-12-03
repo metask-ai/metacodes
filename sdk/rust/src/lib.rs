@@ -63,6 +63,7 @@ impl Api {
             || !unsafe { validate_mcp_api(table.mcp) }
             || !unsafe { validate_goal_api(table.goal) }
             || !unsafe { validate_team_api(table.team) }
+            || !unsafe { validate_auth_api(table.auth) }
         {
             return Err(AbiError::UnsupportedAbi);
         }
@@ -129,6 +130,12 @@ impl Api {
             raw: NonNull::new(self.table().team.cast_mut()).expect("validated Team API"),
         }
     }
+
+    pub fn auth(self) -> AuthApi {
+        AuthApi {
+            raw: NonNull::new(self.table().auth.cast_mut()).expect("validated Auth API"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -147,6 +154,14 @@ impl RuntimeApi {
 
     pub fn destroy(self) -> raw::metask_agentcore_runtime_destroy_fn_v1 {
         self.table().destroy
+    }
+
+    pub fn lock_process_spawn(self) -> raw::metask_agentcore_lock_process_spawn_fn_v1 {
+        self.table().lock_process_spawn
+    }
+
+    pub fn unlock_process_spawn(self) -> raw::metask_agentcore_unlock_process_spawn_fn_v1 {
+        self.table().unlock_process_spawn
     }
 }
 
@@ -353,6 +368,65 @@ unsafe fn validate_team_api(ptr: *const raw::metask_agentcore_team_api_v1) -> bo
         && table.poll.is_some()
 }
 
+#[derive(Clone, Copy)]
+pub struct AuthApi {
+    raw: NonNull<raw::metask_agentcore_auth_api_v1>,
+}
+
+impl AuthApi {
+    fn table(self) -> &'static raw::metask_agentcore_auth_api_v1 {
+        unsafe { self.raw.as_ref() }
+    }
+
+    pub fn status(self) -> raw::metask_agentcore_auth_status_fn_v1 {
+        self.table().status
+    }
+    pub fn begin_login(self) -> raw::metask_agentcore_auth_begin_login_fn_v1 {
+        self.table().begin_login
+    }
+    pub fn poll_login(self) -> raw::metask_agentcore_auth_poll_login_fn_v1 {
+        self.table().poll_login
+    }
+    pub fn submit_login_input(self) -> raw::metask_agentcore_auth_submit_login_input_fn_v1 {
+        self.table().submit_login_input
+    }
+    pub fn complete_login(self) -> raw::metask_agentcore_auth_complete_login_fn_v1 {
+        self.table().complete_login
+    }
+    pub fn cancel_login(self) -> raw::metask_agentcore_auth_cancel_login_fn_v1 {
+        self.table().cancel_login
+    }
+    pub fn release_login(self) -> raw::metask_agentcore_auth_release_login_fn_v1 {
+        self.table().release_login
+    }
+    pub fn logout(self) -> raw::metask_agentcore_auth_logout_fn_v1 {
+        self.table().logout
+    }
+    pub fn import_token_response(self) -> raw::metask_agentcore_auth_import_token_response_fn_v1 {
+        self.table().import_token_response
+    }
+}
+
+unsafe fn validate_auth_api(ptr: *const raw::metask_agentcore_auth_api_v1) -> bool {
+    if ptr.is_null()
+        || (ptr as usize) % std::mem::align_of::<raw::metask_agentcore_auth_api_v1>() != 0
+    {
+        return false;
+    }
+    let table = unsafe { &*ptr };
+    table.struct_size as usize == size_of::<raw::metask_agentcore_auth_api_v1>()
+        && table.reserved0 == 0
+        && table.status.is_some()
+        && table.begin_login.is_some()
+        && table.poll_login.is_some()
+        && table.submit_login_input.is_some()
+        && table.complete_login.is_some()
+        && table.cancel_login.is_some()
+        && table.release_login.is_some()
+        && table.logout.is_some()
+        && table.import_token_response.is_some()
+}
+
 unsafe fn validate_runtime_api(ptr: *const raw::metask_agentcore_runtime_api_v1) -> bool {
     if ptr.is_null()
         || (ptr as usize) % std::mem::align_of::<raw::metask_agentcore_runtime_api_v1>() != 0
@@ -364,6 +438,8 @@ unsafe fn validate_runtime_api(ptr: *const raw::metask_agentcore_runtime_api_v1)
         && table.reserved0 == 0
         && table.create.is_some()
         && table.destroy.is_some()
+        && table.lock_process_spawn.is_some()
+        && table.unlock_process_spawn.is_some()
 }
 
 unsafe fn validate_session_api(ptr: *const raw::metask_agentcore_session_api_v1) -> bool {
@@ -712,14 +788,55 @@ impl raw::metask_agentcore_checkpoint_source_v1 {
     }
 }
 
+pub fn permission_mode_code(name: &str) -> Option<u32> {
+    if name.len() > 32 {
+        return None;
+    }
+    let spelled = |candidate: &str| match candidate {
+        "default" | "prompt" => Some(raw::METASK_AGENTCORE_PERMISSION_DEFAULT),
+        "acceptEdits" | "accept_edits" => Some(raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS),
+        "auto" => Some(raw::METASK_AGENTCORE_PERMISSION_AUTO),
+        "dontAsk" | "dont_ask" => Some(raw::METASK_AGENTCORE_PERMISSION_DONT_ASK),
+        "bypassPermissions" | "bypass_permissions" | "bypass" => Some(raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS),
+        _ => None,
+    };
+    spelled(name).or_else(|| spelled(&name.replace('-', "_")))
+}
+
+pub fn permission_mode_name(code: u32) -> Option<&'static str> {
+    match code {
+        raw::METASK_AGENTCORE_PERMISSION_DEFAULT => Some("default"),
+        raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS => Some("acceptEdits"),
+        raw::METASK_AGENTCORE_PERMISSION_AUTO => Some("auto"),
+        raw::METASK_AGENTCORE_PERMISSION_DONT_ASK => Some("dontAsk"),
+        raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS => Some("bypassPermissions"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn permission_mode_names_map_to_their_codes() {
+        assert_eq!(permission_mode_code("accept-edits"), Some(raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS));
+        assert_eq!(permission_mode_code("bypass"), Some(raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS));
+        assert_eq!(permission_mode_code("prompt"), Some(raw::METASK_AGENTCORE_PERMISSION_DEFAULT));
+        assert_eq!(permission_mode_code("plan"), None);
+        for code in 1..=5 {
+            assert_eq!(permission_mode_code(permission_mode_name(code).unwrap()), Some(code));
+        }
+    }
+
+    #[test]
     fn revision_fifteen_layout_codes_and_host_buffer_helpers_are_exact() {
-        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 29);
+        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 30);
+        assert_eq!(raw::METASK_AGENTCORE_PREVIEW_ALL, 31);
+        assert_eq!(std::mem::size_of::<raw::metask_agentcore_runtime_settings_v1>(), 120);
+        assert_eq!(std::mem::size_of::<raw::metask_agentcore_model_price_v1>(), 72);
         assert_eq!(raw::METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1, 16_384);
+        assert_eq!(raw::METASK_AGENTCORE_MAX_AUTH_REQUEST_BYTES_V1, 4_096);
         assert_eq!(raw::METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1, 64);
         assert_eq!(raw::METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1, 16_777_216);
         assert_eq!(size_of::<raw::metask_agentcore_submitted_input_v1>(), 48);
@@ -780,7 +897,7 @@ mod tests {
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_APPLIED, 1);
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_SUPERSEDED, 2);
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_REJECTED, 3);
-        assert_eq!(size_of::<raw::metask_agentcore_runtime_api_v1>(), 24);
+        assert_eq!(size_of::<raw::metask_agentcore_runtime_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_session_api_v1>(), 56);
         assert_eq!(
             size_of::<raw::metask_agentcore_session_control_api_v1>(),
@@ -797,7 +914,8 @@ mod tests {
         assert_eq!(raw::METASK_AGENTCORE_TEAM_ROLE_MEMBER, 2);
         assert_eq!(raw::METASK_AGENTCORE_MAX_TEAM_NAME_BYTES_V1, 64);
         assert_eq!(raw::METASK_AGENTCORE_MAX_TEAM_MEMBER_BYTES_V1, 64);
-        assert_eq!(size_of::<raw::metask_agentcore_api_v1>(), 80);
+        assert_eq!(size_of::<raw::metask_agentcore_auth_api_v1>(), 80);
+        assert_eq!(size_of::<raw::metask_agentcore_api_v1>(), 88);
         assert_eq!(
             size_of::<raw::metask_agentcore_process_plugin_source_v1>(),
             48

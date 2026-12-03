@@ -168,7 +168,7 @@ fn unknownArgument(arg: []const u8) u8 {
 fn resolveServers(arena: std.mem.Allocator, state_root: []const u8) !mcp_config.Resolved {
     var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const cwd = try arena.dupe(u8, pfs.getCwd(&cwd_buffer) orelse "");
-    const workspace_root = @import("metacodes-internal").skills.skill.findRepoRoot(arena, cwd) catch cwd;
+    const workspace_root = @import("metacodes-internal").util.path.findRepoRoot(arena, cwd) catch cwd;
     return mcp_config.load(arena, .{
         .state_root = state_root,
         .home = paths.homeDir() orelse "",
@@ -327,7 +327,7 @@ fn checkServers(arena: std.mem.Allocator, io: std.Io, state_root: []const u8, se
     status.* = .{};
     var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const cwd = arena.dupe(u8, pfs.getCwd(&cwd_buffer) orelse "") catch return null;
-    const workspace_root = @import("metacodes-internal").skills.skill.findRepoRoot(arena, cwd) catch cwd;
+    const workspace_root = @import("metacodes-internal").util.path.findRepoRoot(arena, cwd) catch cwd;
     const startup = mcp_startup.Startup.begin(arena, status, .{
         .io = io,
         .state_root = state_root,

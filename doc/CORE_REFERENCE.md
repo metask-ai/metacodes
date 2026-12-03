@@ -956,7 +956,7 @@ connector、process plugin 与公开 Host stream ABI 都复用同一 CAS/receipt
   `auto_compact_threshold`
   `auto_compact_keep_recent=10` `agent_depth=0` `colorize=true` `emit_tool_cards=false`
   `model_override` `explicit_invocation` …
-- **DEPS(注入的依赖句柄)**:`abort` `read_state` `edit_hl_cache` `jobs` `agent_jobs` `tasks`
+- **DEPS(注入的依赖句柄)**:`abort` `read_state` `jobs` `agent_jobs` `tasks`
   `api_client`(仅 Anthropic `web_search` 专用) `provider_factory` `tool_defs` `dyn_registry`
   `agents` `skills_set` `cron_registry` `sandbox`
   `mcp_sessions` `mcp_unavailable` `output_ledger`(§3.2.1) `file_change_journal`(§3.2.2) …

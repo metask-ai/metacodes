@@ -74,12 +74,7 @@ const SessionHost = registry.SessionHost;
 const SessionId = session_id_mod.SessionId;
 const CreateError = server_mod.CreateError;
 
-/// `--max-sessions` when not given. Each live session holds a driver thread,
-/// an io runtime with its own worker threads, its App (MCP servers, language
-/// servers, the TinyKG client) and a bounded journal; the HTTP server serves
-/// at most `server.MAX_CONNS` (64) connections, so 32 sessions with one SSE
-/// stream each leave half of them for requests.
-pub const DEFAULT_MAX_SESSIONS: usize = 32;
+pub const DEFAULT_MAX_SESSIONS = @import("metacodes-runner").web_surface.DEFAULT_MAX_SESSIONS;
 
 pub const Options = struct {
     /// Sessions created before the transports start (`--sessions N`).

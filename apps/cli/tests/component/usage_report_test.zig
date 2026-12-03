@@ -14,6 +14,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
 const Totals = cc.app_module.UsageTotals;
 
@@ -24,25 +25,25 @@ const Charged = struct {
 };
 
 fn runLoop(a: std.mem.Allocator, provider: anytype) !Charged {
-    var state = cc.core_goal.State.init(a);
+    var state = core.core_goal.State.init(a);
     defer state.deinit();
     try state.setNew("count the usage", null);
-    var meter = cc.core_goal.Meter.init(&state);
+    var meter = core.core_goal.Meter.init(&state);
 
-    var conv = cc.conversation.Conversation.init(a);
+    var conv = core.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "count the usage");
-    var perm = cc.permission.createContext(.bypass_permissions, a);
+    var perm = core.permission.createContext(.bypass_permissions, a);
     perm.no_interactive_prompt = true;
 
     var charged = Charged{};
-    var writer = cc.writer_backend.WriterBackend.initNullWithUsage(&charged.totals);
+    var writer = core.writer_backend.WriterBackend.initNullWithUsage(&charged.totals);
     const be = writer.backend();
-    const result = try cc.agent_loop.run(&conv, provider, &.{}, &perm, .{
+    const result = try core.agent_loop.run(&conv, provider, &.{}, &perm, .{
         .max_turns = 4,
         .goal_meter = &meter,
     }, &be, a);
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     charged.goal_tokens = state.current.?.tokens_used;
     charged.context_tokens = if (conv.usageAnchor()) |anchor| anchor.context_tokens else 0;
     return charged;
@@ -55,7 +56,7 @@ fn runAnthropic(a: std.mem.Allocator, bodies: []const []const u8) !Charged {
     defer a.free(url);
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
-    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "key", "model", url);
+    var client = core.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "key", "model", url);
     defer client.deinit();
     return runLoop(a, client.provider());
 }
@@ -155,7 +156,7 @@ test "L2 usage: an OpenAI-compatible usage object repeated on every chunk settle
     defer a.free(url);
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
-    var client = cc.api_openai.OpenAIClient.init(a, io_rt.io(), "key", "gpt-4o", url);
+    var client = core.api_openai.OpenAIClient.init(a, io_rt.io(), "key", "gpt-4o", url);
     defer client.deinit();
     try expectTotals(try runLoop(a, client.provider()), 1000, 3, 9000);
 }
@@ -172,14 +173,14 @@ test "L2 usage: Gemini usageMetadata repeated on several chunks settles to final
     defer a.free(url);
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
-    var client = cc.api_gemini.GeminiClient.init(a, io_rt.io(), "key", "gemini-2.5-flash", url);
+    var client = core.api_gemini.GeminiClient.init(a, io_rt.io(), "key", "gemini-2.5-flash", url);
     defer client.deinit();
     try expectTotals(try runLoop(a, client.provider()), 1000, 4, 9000);
 }
 
 test "L2 usage: a Bedrock Converse metadata report revised in one response settles to final report" {
     const a = std.testing.allocator;
-    const es = cc.api_aws_event_stream;
+    const es = core.api_aws_event_stream;
     const events = [_][2][]const u8{
         .{ "messageStart", "{\"role\":\"assistant\"}" },
         .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"done\"}}" },
@@ -199,7 +200,7 @@ test "L2 usage: a Bedrock Converse metadata report revised in one response settl
     defer srv.stop();
     const url = try srv.urlOwned(a);
     defer a.free(url);
-    var owned = try cc.api_provider_factory.makeProviderWithOptions(
+    var owned = try core.api_provider_factory.makeProviderWithOptions(
         a,
         .bedrock,
         .{ .fixed = "brk-key" },

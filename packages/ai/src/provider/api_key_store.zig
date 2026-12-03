@@ -1,7 +1,7 @@
 //! Provider-scoped API keys at rest.
 //!
 //! `<state_root>/keys/<provider>.json`, mode 0600, written atomically like an
-//! OAuth login (`oauth.writeAtomicPrivate`). One file per provider is the
+//! OAuth login (`util.fs.writeAtomicPrivate`). One file per provider is the
 //! scope: the resolver is handed a provider's own file and nothing else, so a
 //! key stored for one vendor cannot satisfy another. `config.json` stays free
 //! of secrets — it may only name environment variables.
@@ -153,7 +153,7 @@ pub fn saveWithMeta(
         try std.json.Stringify.value(meta.free_tier, .{}, w);
     }
     try w.print(",\"stored_at\":{d}}}\n", .{now_seconds});
-    try oauth.writeAtomicPrivate(allocator, path, out.writer.buffer[0..out.writer.end]);
+    try @import("metacodes-base").util.fs.writeAtomicPrivate(allocator, path, out.writer.buffer[0..out.writer.end]);
 }
 
 /// `provider_id`'s stored key, or null when none is stored. A file that does

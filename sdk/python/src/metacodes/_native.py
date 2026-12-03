@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 ABI_V1 = 1
-ABI_REVISION = 29
+ABI_REVISION = 30
 
 # Status codes (METASK_AGENTCORE_STATUS_*).
 STATUS_NAMES = {
@@ -66,7 +66,54 @@ PERMISSION_MODES = {
     "dont_ask": 4,
     "full_access": 5,
 }
+PERMISSION_MODE_NAMES = {
+    1: "default",
+    2: "acceptEdits",
+    3: "auto",
+    4: "dontAsk",
+    5: "bypassPermissions",
+}
+_PERMISSION_MODE_SPELLINGS = {
+    "default": 1,
+    "acceptEdits": 2,
+    "auto": 3,
+    "dontAsk": 4,
+    "bypassPermissions": 5,
+    "accept_edits": 2,
+    "dont_ask": 4,
+    "bypass_permissions": 5,
+    "prompt": 1,
+    "bypass": 5,
+}
+
+
+def permission_mode_code(name: str) -> Optional[int]:
+    if len(name) > 32:
+        return None
+    return _PERMISSION_MODE_SPELLINGS.get(name, _PERMISSION_MODE_SPELLINGS.get(name.replace("-", "_")))
+
+
 SHELL_POLICIES = {"disabled": 1, "sandboxed": 2, "unrestricted": 3}
+LOG_LEVEL_FROM_ENVIRONMENT = 0
+LOG_LEVEL_DEBUG = 1
+LOG_LEVEL_INFO = 2
+LOG_LEVEL_WARN = 3
+LOG_LEVEL_ERROR = 4
+LOG_STDERR_ALLOWED = 0
+LOG_STDERR_SUPPRESSED = 1
+INSTALL_LAYOUT_DEVELOPMENT = 0
+INSTALL_LAYOUT_RELEASE = 1
+SIGNAL_POLICY_DEFAULT = 0
+SIGNAL_POLICY_SIGPIPE_IGNORED = 1
+PREVIEW_EXECUTE_CODE = 1 << 0
+PREVIEW_TEAMWORK = 1 << 1
+PREVIEW_COMMENT_GUARD = 1 << 2
+PREVIEW_BACKGROUND_WATCHDOG = 1 << 3
+PREVIEW_MONITOR_EVENTS = 1 << 4
+PREVIEW_ALL = (
+    PREVIEW_EXECUTE_CODE | PREVIEW_TEAMWORK | PREVIEW_COMMENT_GUARD | PREVIEW_BACKGROUND_WATCHDOG | PREVIEW_MONITOR_EVENTS
+)
+MAX_MODEL_PRICES = 256
 ABORT_USER_REQUEST = 1
 STOP_REASONS = {
     1: "end_turn",
@@ -148,6 +195,36 @@ class HostTool(ctypes.Structure):
     ]
 
 
+class ModelPrice(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("model", BytesView),
+        ("input_per_mtok", ctypes.c_double),
+        ("output_per_mtok", ctypes.c_double),
+        ("cache_read_per_mtok", ctypes.c_double),
+        ("cache_write_per_mtok", ctypes.c_double),
+        ("reserved", ctypes.c_uint64 * 2),
+    ]
+
+
+class RuntimeSettings(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("log_level_code", ctypes.c_uint32),
+        ("log_modules", BytesView),
+        ("log_file", BytesView),
+        ("state_dir", BytesView),
+        ("model_prices", ctypes.POINTER(ModelPrice)),
+        ("model_price_count", ctypes.c_uint64),
+        ("log_stderr_code", ctypes.c_uint32),
+        ("install_layout_code", ctypes.c_uint32),
+        ("signal_policy_code", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint64 * 4),
+    ]
+
+
 class RuntimeConfig(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_uint32),
@@ -161,7 +238,8 @@ class RuntimeConfig(ctypes.Structure):
         ("mcp_catalog_limits", ctypes.c_void_p),
         ("enable_teams", ctypes.c_uint64),
         ("preview", ctypes.c_uint64),
-        ("reserved", ctypes.c_uint64 * 2),
+        ("progress_updates", ctypes.c_uint64),
+        ("settings", ctypes.POINTER(RuntimeSettings)),
     ]
 
 
@@ -348,6 +426,7 @@ SessionUpdateRulesFn = ctypes.CFUNCTYPE(
 SessionUpdateModeFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.c_uint32, _DIAG)
 SessionRewindFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.c_uint64, _DIAG)
 BufferReleaseFn = ctypes.CFUNCTYPE(None, ctypes.POINTER(OwnedBytes))
+ProcessSpawnLockFn = ctypes.CFUNCTYPE(None)
 
 
 class RuntimeApi(ctypes.Structure):
@@ -356,6 +435,8 @@ class RuntimeApi(ctypes.Structure):
         ("reserved0", ctypes.c_uint32),
         ("create", RuntimeCreateFn),
         ("destroy", RuntimeDestroyFn),
+        ("lock_process_spawn", ProcessSpawnLockFn),
+        ("unlock_process_spawn", ProcessSpawnLockFn),
     ]
 
 
@@ -401,6 +482,7 @@ SkillApi = _slot_table("SkillApi", 3)
 McpApi = _slot_table("McpApi", 4)
 GoalApi = _slot_table("GoalApi", 4)
 TeamApi = _slot_table("TeamApi", 2)
+AuthApi = _slot_table("AuthApi", 9)
 
 
 class ApiV1(ctypes.Structure):
@@ -417,10 +499,11 @@ class ApiV1(ctypes.Structure):
         ("mcp", ctypes.POINTER(McpApi)),
         ("goal", ctypes.POINTER(GoalApi)),
         ("team", ctypes.POINTER(TeamApi)),
+        ("auth", ctypes.POINTER(AuthApi)),
     ]
 
 
-assert ctypes.sizeof(ApiV1) == 80, "AgentCore Revision 28 root is 80 bytes"
+assert ctypes.sizeof(ApiV1) == 88, "AgentCore Revision 30 root is 88 bytes"
 assert ctypes.sizeof(SessionApi) == 56, "AgentCore Revision 28 Session table is 56 bytes"
 assert ctypes.sizeof(SessionControlApi) == 88, "AgentCore Revision 28 Session Control table is 88 bytes"
 assert ctypes.sizeof(RunOptions) == 40, "AgentCore Revision 28 RunOptionsV1 is 40 bytes"
@@ -502,6 +585,7 @@ class Library:
             ("mcp", McpApi),
             ("goal", GoalApi),
             ("team", TeamApi),
+            ("auth", AuthApi),
         )
         for name, layout in tables:
             pointer = getattr(api, name)

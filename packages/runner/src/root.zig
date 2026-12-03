@@ -2,8 +2,10 @@ const std = @import("std");
 
 pub const app_root = @import("app.zig");
 pub const app = struct {
+    pub const invocation = @import("app/invocation.zig");
     pub const kg_autostart = @import("app/kg_autostart.zig");
     pub const kg_startup = @import("app/kg_startup.zig");
+    pub const launcher = @import("app/launcher.zig");
     pub const mcp_hotplug = @import("app/mcp_hotplug.zig");
     pub const mcp_startup = @import("app/mcp_startup.zig");
     pub const metask_session_list = @import("app/metask_session_list.zig");
@@ -15,7 +17,13 @@ pub const app = struct {
     pub const state_env = @import("app/state_env.zig");
     pub const teammate_route = @import("app/teammate_route.zig");
 };
+pub const headless = @import("headless.zig");
 pub const model_picker = @import("model_picker.zig");
+pub const next_step = @import("next_step.zig");
+pub const startup = @import("startup.zig");
+pub const stream_json_backend = @import("stream_json_backend.zig");
+pub const teamwork_host = @import("teamwork_host.zig");
+pub const web_surface = @import("web_surface.zig");
 
 test {
     std.testing.refAllDecls(@This());

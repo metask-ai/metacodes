@@ -18,7 +18,10 @@ Commands, one per ci.yml job:
 - `plan` (`runner-plan`): reads the switch, the pull request author's
   association and this repository's queued and running CI jobs, and writes, per platform, `<platform>_mode`
   (`self-hosted`, `hosted` or `both`) plus the pool's label, build jobs and
-  limits. Any doubt is `hosted`; it always exits 0.
+  limits. A full pool sends the gates to the hosted legs, unless a whole
+  round of hosted jobs already waits: then they queue behind the pool's
+  running job, and the pickup timeout covers what is left of its time limit.
+  Any doubt is `hosted`; it always exits 0.
 - `watch --platform P` (`<P> pool watch`): follows the run's pool job. A VM
   that takes it within the pickup timeout is followed to the end
   (`vm_result`); otherwise `fallback=true` hands the gates to the hosted legs.
@@ -28,7 +31,9 @@ Commands, one per ci.yml job:
   otherwise it carries the release fast path decision into FAST_PATH.
 - `verdict --platform P` (the required `Gates (<OS>)` check): passes when the
   gates passed where they ran. It never waits for the pool job, which a pool
-  that is down would keep queued for GitHub's 24 hours.
+  that is down would keep queued for GitHub's 24 hours. With `--hosted-job J`
+  it judges job J in place of the hosted legs: `SDK bindings (macOS)`, whose
+  checks the macOS pool job runs when it took the gates.
 
 Python 3.9, stdlib only. Tests: scripts/tests/test_ci_pool_plan.py.
 """
@@ -36,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -77,12 +83,15 @@ class Platform:
     watch_id: str     # the watch job's id in ci.yml
     hosted_id: str    # the hosted legs' job id in ci.yml
     max_slots: int    # macOS: two guests per Mac (Virtualization.framework)
+    hosted_label: str
+    hosted_slots: int  # the organization's hosted jobs at once; 0 when hosted runners do not queue
 
 
 PLATFORMS: Dict[str, Platform] = {
-    "macos": Platform("macos", "Gates (macOS) / all", "macOS pool watch", "gates-macos-watch", "gates-macos", 2),
+    "macos": Platform("macos", "Gates (macOS) / all", "macOS pool watch", "gates-macos-watch", "gates-macos", 2,
+                      "macos-latest", 5),
     "windows": Platform("windows", "Gates (Windows) / all", "Windows pool watch", "windows-gates-watch",
-                        "windows-gates", 8),
+                        "windows-gates", 8, "windows-latest", 0),
 }
 
 
@@ -153,6 +162,7 @@ class Occupancy:
     running: int
     waiting: int
     oldest_wait_seconds: float
+    longest_run_seconds: float = 0.0
 
 
 def parse_time(value: Optional[str]) -> Optional[float]:
@@ -164,19 +174,22 @@ def parse_time(value: Optional[str]) -> Optional[float]:
 def occupancy(jobs: Sequence[dict], label: str, now: float) -> Occupancy:
     """How many pool jobs of other runs hold a VM or wait for one."""
     running = waiting = 0
-    oldest = 0.0
+    oldest = longest = 0.0
     for job in jobs:
         if label not in (job.get("labels") or []):
             continue
         status = job.get("status")
         if status in RUNNING:
             running += 1
+            started = parse_time(job.get("started_at"))
+            if started is not None:
+                longest = max(longest, now - started)
         elif status in WAITING:
             waiting += 1
             created = parse_time(job.get("created_at"))
             if created is not None:
                 oldest = max(oldest, now - created)
-    return Occupancy(running, waiting, oldest)
+    return Occupancy(running, waiting, oldest, longest)
 
 
 def is_member_pr(event: str, association: str) -> bool:
@@ -186,7 +199,7 @@ def is_member_pr(event: str, association: str) -> bool:
 
 def decide(switch: Optional[Switch], *, fast_path: str, suites: str, warm_cache: str,
            pool: Optional[Occupancy], member_pr: bool, author: str = "",
-           doubt: str = "") -> Tuple[str, str]:
+           doubt: str = "", hosted: Optional[Occupancy] = None, hosted_slots: int = 0) -> Tuple[str, str]:
     """(mode, reason). Every doubt is `hosted`: hosted runners always exist."""
     if switch is None:
         return "hosted", f"hosted: no usable switch ({doubt})"
@@ -203,6 +216,10 @@ def decide(switch: Optional[Switch], *, fast_path: str, suites: str, warm_cache:
                           f"the self-hosted runner ({author or 'not a pull request'})")
     if pool is None:
         return "hosted", f"hosted: the pool's occupancy is unknown ({doubt})"
+    if hosted is not None and queues_behind_the_pool(switch, pool, hosted, hosted_slots):
+        return "self-hosted", (f"self-hosted: queued behind the pool ({pool.running} running, {switch.slots} "
+                               f"slots): {hosted.waiting} hosted jobs already wait for the "
+                               f"{hosted_slots} hosted runners")
     if pool.running + pool.waiting >= switch.slots:
         return "hosted", (f"hosted: the pool is full ({pool.running} running, {pool.waiting} waiting, "
                           f"{switch.slots} slots)")
@@ -211,6 +228,18 @@ def decide(switch: Optional[Switch], *, fast_path: str, suites: str, warm_cache:
                           "for a VM; the pool may be down")
     free = switch.slots - pool.running - pool.waiting
     return "self-hosted", f"self-hosted: {free} of {switch.slots} slots free"
+
+
+def queues_behind_the_pool(switch: Switch, pool: Occupancy, hosted: Occupancy, hosted_slots: int) -> bool:
+    return (hosted_slots > 0 and hosted.waiting >= hosted_slots
+            and pool.waiting == 0 and pool.running >= switch.slots)
+
+
+def pickup_minutes(switch: Switch, pool: Optional[Occupancy]) -> int:
+    if pool is None or pool.running < switch.slots:
+        return switch.pickup_timeout_minutes
+    left = max(0.0, switch.timeout_minutes * 60 - pool.longest_run_seconds)
+    return switch.pickup_timeout_minutes + math.ceil(left / 60)
 
 
 def watch_step(jobs: Sequence[dict], since: float, now: float, timeout_seconds: float,
@@ -269,13 +298,13 @@ def watch_lost_without_output(needs: Dict[str, dict], platform: Platform) -> boo
 
 
 def verdict(needs: Dict[str, dict], platform: Platform, *,
-            pool_conclusion: Optional[str] = None) -> Tuple[bool, str]:
+            pool_conclusion: Optional[str] = None, hosted_id: Optional[str] = None) -> Tuple[bool, str]:
     """The required `Gates (<OS>)` check over the plan, the watch and the
     hosted legs (never the pool job itself)."""
     plan = needs.get(PLAN_JOB) or {}
     outputs = plan.get("outputs") or {}
     mode = outputs.get(f"{platform.name}_mode", "") if plan.get("result") == "success" else ""
-    hosted = (needs.get(platform.hosted_id) or {}).get("result", "")
+    hosted = (needs.get(hosted_id or platform.hosted_id) or {}).get("result", "")
     watch = needs.get(platform.watch_id) or {}
     watched = watch.get("outputs") or {}
     fallback = watched.get("fallback") == "true"
@@ -362,16 +391,19 @@ def cmd_plan(args: argparse.Namespace, env: Dict[str, str], now: Callable[[], fl
     for name in PLATFORMS:
         switch = switches.get(name)
         pool = occupancy(jobs, switch.label, now()) if switch is not None and jobs is not None else None
+        hosted = occupancy(jobs, PLATFORMS[name].hosted_label, now()) if jobs is not None else None
         mode, reason = decide(switch, fast_path=env.get("FAST_PATH", ""), suites=env.get("SUITES", ""),
                               warm_cache=env.get("WARM_CACHE", ""), pool=pool, member_pr=member_pr,
-                              author=author, doubt=doubt)
+                              author=author, doubt=doubt, hosted=hosted,
+                              hosted_slots=PLATFORMS[name].hosted_slots)
         # Without a usable switch the mode is hosted and the pool job never
         # runs; the defaults only keep every output defined.
         limits = switch or FALLBACK_LIMITS[name]
+        pickup = pickup_minutes(limits, pool) if mode == "self-hosted" else limits.pickup_timeout_minutes
         values.update({f"{name}_mode": mode, f"{name}_reason": reason, f"{name}_label": limits.label,
                        f"{name}_zig_build_jobs": str(limits.zig_build_jobs),
                        f"{name}_timeout_minutes": str(limits.timeout_minutes),
-                       f"{name}_pickup_timeout_minutes": str(limits.pickup_timeout_minutes)})
+                       f"{name}_pickup_timeout_minutes": str(pickup)})
         print(f"{name}: {reason}")
         summary.append(f"- **{name}**: {mode}. {reason}")
     write_lines(args.github_output, values)
@@ -439,7 +471,7 @@ def cmd_verdict(args: argparse.Namespace, env: Dict[str, str]) -> int:
             pool_conclusion = completed_pool_conclusion(jobs, platform)
         except Exception as exc:
             print(f"verdict: could not read this run's jobs ({exc})")
-    passed, reason = verdict(needs, platform, pool_conclusion=pool_conclusion)
+    passed, reason = verdict(needs, platform, pool_conclusion=pool_conclusion, hosted_id=args.hosted_job)
     print(("pass: " if passed else "fail: ") + reason)
     return 0 if passed else 1
 
@@ -462,6 +494,7 @@ def main(argv: Optional[Sequence[str]] = None, env: Optional[Dict[str, str]] = N
     stand.add_argument("--github-env", required=True)
     judge = commands.add_parser("verdict")
     judge.add_argument("--platform", choices=sorted(PLATFORMS), required=True)
+    judge.add_argument("--hosted-job")
     args = parser.parse_args(argv)
     env = dict(os.environ if env is None else env)
     if args.command == "plan":

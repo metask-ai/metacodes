@@ -1,6 +1,8 @@
 // Type declarations for the `metacodes` Node package (index.js).
 
 export const ABI_REVISION: number;
+export const PERMISSION_MODE_NAMES: Readonly<Record<number, string>>;
+export function permissionModeCode(name: string): number | null;
 export const BUILTIN_TOOLS: readonly string[];
 export const DEFAULT_TOOLS: readonly string[];
 

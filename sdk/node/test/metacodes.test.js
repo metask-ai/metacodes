@@ -40,6 +40,17 @@ function open(t, runtimeOptions, provider, root, sessionOptions = {}) {
   return { runtime, session };
 }
 
+test('permission mode names map to their Revision 30 codes', () => {
+  assert.equal(metacodes.ABI_REVISION, 30);
+  assert.equal(metacodes.permissionModeCode('accept-edits'), 2);
+  assert.equal(metacodes.permissionModeCode('bypass'), 5);
+  assert.equal(metacodes.permissionModeCode('prompt'), 1);
+  assert.equal(metacodes.permissionModeCode('plan'), null);
+  for (const [code, name] of Object.entries(metacodes.PERMISSION_MODE_NAMES)) {
+    assert.equal(metacodes.permissionModeCode(name), Number(code));
+  }
+});
+
 test('preview must be enabled before a preview tool enters the native runtime', { skip }, async (t) => {
   assert.throws(() => new metacodes.Runtime({ tools: ['ExecuteCode'] }), /PreviewFeatureDisabled/);
   const provider = await withProvider(t, [

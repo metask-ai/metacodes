@@ -6,9 +6,10 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const core = @import("test_core");
 
 const headless = cc.repl_headless;
-const RunResult = cc.agent_loop.RunResult;
+const RunResult = core.agent_loop.RunResult;
 const UsageTotals = cc.app_module.UsageTotals;
 
 test "L2 headless --json: result 行字段完整 + 合法 JSON + text 转义" {
@@ -70,7 +71,7 @@ test "L2 headless --json: unknown usage is explicit and does not look like known
 test "L2 headless --json: stop_reason 各值都能序列化(含 tool_loop、stalled)" {
     const a = std.testing.allocator;
     const usage = UsageTotals{};
-    for ([_]cc.agent_loop.StopReason{ .end_turn, .max_turns, .aborted, .api_error, .tool_error, .tool_loop, .stalled }) |sr| {
+    for ([_]core.agent_loop.StopReason{ .end_turn, .max_turns, .aborted, .api_error, .tool_error, .tool_loop, .stalled }) |sr| {
         const line = try headless.buildResultLine(a, "", "none", null, null, &.{}, .{ .stop_reason = sr, .turns = 1, .tool_calls = 0 }, &usage, "m");
         defer a.free(line);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, std.mem.trimEnd(u8, line, "\n"), .{});
@@ -93,10 +94,10 @@ test "L2 headless 退出码:受控停止含 tool_loop → 0,硬错误 → 1" {
 
 test "L2 headless breaker fallback:跳过只有 tool_use 的尾消息" {
     const a = std.testing.allocator;
-    var conv = cc.conversation.Conversation.init(a);
+    var conv = core.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.assistant, "work completed before breaker");
-    const blocks = try a.alloc(cc.message.Block, 1);
+    const blocks = try a.alloc(core.message.Block, 1);
     blocks[0] = .{ .tool_use = .{
         .id = try a.dupe(u8, "tu-final"),
         .name = try a.dupe(u8, "Read"),
