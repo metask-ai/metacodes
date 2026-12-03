@@ -746,6 +746,10 @@ automation uses `-p/--print` (or `-` for stdin) with `--json`/`--stream-json`
 NDJSON output; introspection uses `--dump-prompt` and `--dump-plugins`.
 `metacodes-runner` takes the same print-mode options and prints the same
 output without the terminal UI; see [HEADLESS_RUNNER.md](HEADLESS_RUNNER.md).
+It also has the kernel's own subcommands, `doctor`, `kg`, `kgd`, `ledger`,
+`sealed` and `teamwork`, with the same arguments, output and exit codes as
+`metacodes <subcommand>`, which runs the same code
+([HEADLESS_RUNNER.md](HEADLESS_RUNNER.md#kernel-subcommands)).
 Two independent preview features default to off and are selected only by
 their own switches; the shared preview setting neither selects nor blocks them.
 `--harnessmm` / `--no-harnessmm`
