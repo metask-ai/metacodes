@@ -6,6 +6,8 @@ const feedback = @import("metacodes-runner").feedback;
 const feedback_bundle = @import("metacodes-runner").feedback_bundle;
 
 const error_report_grace_ms: u64 = 3_000;
+const max_error_reports: usize = 16;
+const SessionId = @FieldType(app_mod.App, "session_id");
 
 pub const Step = enum { idle, suggestion_text, bug_description, bug_attach, bug_confirm, bug_export };
 
@@ -17,9 +19,12 @@ pub const Flow = struct {
     report_json: ?[]u8 = null,
     key: feedback.IdempotencyKey = undefined,
     hinted_bug: bool = false,
+    error_reports: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    error_session: ?SessionId = null,
 
     pub fn deinit(self: *Flow) void {
         self.reset();
+        self.error_reports.deinit(self.gpa);
         feedback.awaitErrorReports(error_report_grace_ms);
     }
 
@@ -108,7 +113,7 @@ pub const Flow = struct {
         const json = feedback.reportJson(self.gpa, .{
             .kind = .suggestion,
             .description = text,
-            .client = feedback.client(app.activeModel(), app.providerLabel()),
+            .client = feedback.client(app.displayModel(), app.providerLabel()),
         }) catch return self.fail("out of memory");
         defer self.gpa.free(json);
         var outcome = self.submit(app, json, &.{});
@@ -125,7 +130,7 @@ pub const Flow = struct {
         self.report_json = feedback.reportJson(self.gpa, .{
             .kind = .bug,
             .description = self.description orelse "",
-            .client = feedback.client(app.activeModel(), app.providerLabel()),
+            .client = feedback.client(app.displayModel(), app.providerLabel()),
             .session_id = if (with_session) session_id else null,
         }) catch return self.fail("out of memory");
         if (!with_session) if (self.bundle) |*bundle| {
@@ -168,19 +173,28 @@ pub const Flow = struct {
     }
 
     fn submit(self: *Flow, app: *app_mod.App, report_json: []const u8, attachments: []const feedback.Attachment) feedback.Outcome {
-        const endpoint = feedback.Endpoint.fromEnv() catch return .{ .failed = "InvalidFeedbackUrl" };
-        const bearer = feedback.metaskAccessToken(self.gpa, app.stateRoot());
-        defer if (bearer) |token| {
-            std.crypto.secureZero(u8, token);
-            self.gpa.free(token);
-        };
+        var sender = feedback.Sender.prepare(self.gpa, app.stateRoot()) catch return .{ .failed = "InvalidFeedbackUrl" };
+        defer sender.deinit(self.gpa);
         cmd_output.print("{s}Sending…{s}\n", .{ session_theme.theme.dim, session_theme.theme.reset });
-        return feedback.submit(self.gpa, endpoint, .{
+        return feedback.submit(self.gpa, sender.endpoint, .{
             .report_json = report_json,
             .attachments = attachments,
             .idempotency_key = self.key,
-            .bearer = bearer,
+            .bearer = sender.bearer,
         });
+    }
+
+    fn enterSession(self: *Flow, session: SessionId) void {
+        if (self.error_session) |current| if (std.mem.eql(u8, current.asSlice(), session.asSlice())) return;
+        self.error_session = session;
+        self.error_reports.clearRetainingCapacity();
+        self.hinted_bug = false;
+    }
+
+    fn reported(self: *Flow, report_json: []const u8) bool {
+        if (self.error_reports.count() >= max_error_reports) return true;
+        const seen = self.error_reports.getOrPut(self.gpa, std.hash.Wyhash.hash(0, report_json)) catch return true;
+        return seen.found_existing;
     }
 
     fn fail(self: *Flow, why: []const u8) void {
@@ -189,20 +203,18 @@ pub const Flow = struct {
     }
 
     pub fn reportError(self: *Flow, app: *app_mod.App, stop_reason: []const u8, failure: ?*const feedback.ModelFailure) void {
+        self.enterSession(app.session_id);
         if (feedback.errorReportsEnabled()) send: {
-            const endpoint = feedback.Endpoint.fromEnv() catch break :send;
+            var sender = feedback.Sender.prepare(self.gpa, app.stateRoot()) catch break :send;
+            defer sender.deinit(self.gpa);
             const json = feedback.reportJson(self.gpa, .{
                 .kind = .@"error",
-                .client = feedback.client(app.activeModel(), app.providerLabel()),
+                .client = feedback.client(app.displayModel(), app.providerLabel()),
                 .diagnostics = feedback.diagnostics(stop_reason, failure),
             }) catch break :send;
             defer self.gpa.free(json);
-            const bearer = feedback.metaskAccessToken(self.gpa, app.stateRoot());
-            defer if (bearer) |token| {
-                std.crypto.secureZero(u8, token);
-                self.gpa.free(token);
-            };
-            feedback.submitErrorInBackground(endpoint, json, bearer);
+            if (self.reported(json)) break :send;
+            feedback.submitErrorInBackground(sender.endpoint, json, sender.bearer);
         }
         if (self.hinted_bug) return;
         self.hinted_bug = true;

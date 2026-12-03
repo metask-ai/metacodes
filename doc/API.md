@@ -867,8 +867,12 @@ appears. Flag removals or semantic changes require a changelog entry.
 
 Feedback goes to `https://support.metask-ai.com` (`POST /v1/feedback`).
 `METACODES_FEEDBACK_URL` names another origin: `https://`, or `http://` to
-this machine only. Each report carries its own `Idempotency-Key`, and a
-signed-in Metask session's unexpired access token as `Authorization: Bearer`.
+this machine only. Each report carries its own `Idempotency-Key`. A
+signed-in Metask session's unexpired access token goes along as
+`Authorization: Bearer` only when the report goes to the built-in origin: a
+token goes only to the server it belongs to, so a report sent to the origin
+`METACODES_FEEDBACK_URL` names carries none, and the token is never refreshed
+for a report.
 Every report carries the environment as `client`: `product`, `version`,
 `commit`, `dirty`, `os`, `arch`, `terminal` (`TERM_PROGRAM`, else `TERM`), and
 the labels of the `model` and `provider` in use.
@@ -877,7 +881,7 @@ the labels of the `model` and `provider` in use.
 |---|---|
 | `/feedback [text]` | sends `kind=suggestion` with the text (asked for when not given) and prints the report id |
 | `/bug [text]` | asks for a description when not given, then whether to attach this session. Attaching shows `transcript.jsonl`, `meta.json` and `spans.jsonl` of the session directory with their sizes and the lines where secrets were masked, and uploads them only after a second yes. Secrets are masked with the shapes `model_error` masks (key prefixes such as `sk-`, `Bearer` tokens, `api_key=`/`token:`-style values). A line that is JSON is masked inside its decoded string values, JSON nested in a string included, and the value of a field named like a secret (`api_key`, `token`, `password`, …) is replaced; the record is written back as valid JSON. Sends `kind=bug` and prints the report id. A refused upload (a 413 included) or an unreachable service offers the same report as a zip, `<state root>/feedback/metacodes-feedback-<key>.zip` (`report.json` and `files/<name>`) |
-| model failure | a turn the TUI ends with `api_error` sends `kind=error` in the background with the environment and `diagnostics`: `stop_reason`, `category`, `retry`, `code`, `http_status`, `request_id`, `attempts`. No message, description or session content is sent. The first such failure of a session adds `To report this with the session attached, use /bug.` under the error. Leaving the TUI waits up to 3 s for a report still being sent |
+| model failure | a turn the TUI ends with `api_error` sends `kind=error` in the background with the environment and `diagnostics`: `stop_reason`, `category`, `retry`, `code`, `http_status`, `request_id`, `attempts`. No message, description or session content is sent. A session sends the same report once, and at most 16 different ones; a new session (`/clear`, `/resume`) starts over. The first such failure of a session adds `To report this with the session attached, use /bug.` under the error. Leaving the TUI waits up to 3 s for a report still being sent |
 | `METACODES_ERROR_REPORTS=off` | turns the background error reports off (`0`, `false` and `no` too); `/feedback` and `/bug` stay available |
 | `metacodes feedback reproduce <FB-id \| report.zip> [--no-resume]` | for maintainers: downloads `GET /api/reports/<id>/bundle` with `METACODES_FEEDBACK_TOKEN` as the Bearer token (or reads a local zip of the same layout), prints the report's kind, version, commit, platform, model, provider, diagnostics and description, refuses a bundle with any entry other than `report.json` and `files/<name>` before extracting it, restores `files/transcript.jsonl` and `files/meta.json` as a new session of the working directory, and resumes it with `--resume` on the reported model. `--no-resume` stops after the restore and prints the `--resume` command. Exit 1 when the report has no session or cannot be fetched, 2 for invalid arguments |
 
