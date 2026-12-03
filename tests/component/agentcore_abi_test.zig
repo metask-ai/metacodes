@@ -20567,6 +20567,60 @@ test "L2 jobs.take_due: a Runtime that names CronCreate admits the cron tools, a
     try std.testing.expectEqual(@as(usize, 0), after.get("scheduled").?.array.items.len);
 }
 
+test "L2 task tools: a TaskBatch child runs under the sandbox that refuses the parent's Bash write outside the workspace" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var outside_tmp = std.testing.tmpDir(.{});
+    defer outside_tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const outside = try a.dupe(u8, path_buf[0..try outside_tmp.dir.realPath(std.testing.io, &path_buf)]);
+    const direct_file = try std.fs.path.join(a, &.{ outside, "direct.txt" });
+    const child_file = try std.fs.path.join(a, &.{ outside, "child.txt" });
+    const direct_args = try std.json.Stringify.valueAlloc(a, .{ .command = try std.fmt.allocPrint(a, "pwd; printf DIRECT > '{s}'", .{direct_file}) }, .{});
+    const child_args = try std.json.Stringify.valueAlloc(a, .{ .command = try std.fmt.allocPrint(a, "pwd; printf CHILD > '{s}'", .{child_file}) }, .{});
+    const bodies = [_][]const u8{
+        try issue494ToolTurnSse(a, &.{.{ .id = "direct", .name = "Bash", .args = direct_args }}),
+        try issue494ToolTurnSse(a, &.{.{ .id = "batch", .name = "TaskBatch", .args = "{\"prompt_template\":\"check {name}\",\"items\":[{\"name\":\"sandbox\"}]}" }}),
+        try issue494ToolTurnSse(a, &.{.{ .id = "child", .name = "Bash", .args = child_args }}),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("TaskBatch"), sdk.bytesView("Bash") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().destroy()(host.session, &diagnostic));
+    host.session = null;
+    var config = std.mem.zeroes(wire.SessionHostConfigV1);
+    config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    config.shell_policy_code = wire.SHELL_SANDBOXED;
+    config.api_key = sdk.bytesView("test-key");
+    config.base_url = sdk.bytesView(url);
+    config.workspace_root = sdk.bytesView(fixture.settings.root);
+    config.workspace_home = sdk.bytesView(fixture.settings.root);
+    config.allowed_tools = &tools;
+    config.allowed_tool_count = tools.len;
+    var create = sessionCreateConfig(&config, "test-model");
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(host.runtime, &create, &callbacks, &host.session, &diagnostic));
+    const result = try host.run("test sandbox inheritance");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    const direct_exists = pathExists(direct_file);
+    const child_exists = pathExists(child_file);
+    try std.testing.expect(!direct_exists);
+    try std.testing.expect(!child_exists);
+}
+
 test "L2 task tools: a process-only tool such as Monitor is still refused" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));

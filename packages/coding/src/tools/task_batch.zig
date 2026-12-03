@@ -251,6 +251,10 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const sub_tool_defs = try stripTool(ctx.allocator, def_filtered, "TaskBatch");
     defer ctx.allocator.free(sub_tool_defs);
 
+    var child_tool_policy = @import("context.zig").ToolSetExecutionPolicy{
+        .definitions = sub_tool_defs,
+        .parent = ctx.execution_policy,
+    };
     const shared_opts = subagent.SpawnOptions{
         .max_turns = max_turns,
         .session = ctx.session,
@@ -259,6 +263,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         .state_root = ctx.state_root,
         .dyn_registry = ctx.dyn_registry,
         .tool_defs_override = sub_tool_defs, // 始终 override(含剥 TaskBatch);spawnAgentSink 内 override 赢
+        .execution_policy = child_tool_policy.executionPolicy(),
         .host_services = if (ctx.host_services) |hs| hs.skillOnly() else null,
         .tool_observer = ctx.tool_observer,
         .execution_boundary = ctx.execution_boundary,
@@ -269,6 +274,11 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         .artifact_root = ctx.artifact_root,
         .tool_result_metrics = ctx.tool_result_metrics,
         .file_change_journal = ctx.file_change_journal,
+        .sandbox = ctx.sandbox,
+        .cwd_abs = ctx.cwd_abs,
+        .home_dir = ctx.home_dir,
+        .additional_dirs = ctx.additional_dirs,
+        .model_tiers = ctx.model_tiers,
     };
 
     // 展开每个 item 的 prompt(c_allocator owned;并发线程与串行都用)。
