@@ -1169,6 +1169,218 @@ pub fn encodeSkillArguments(
     return encoded;
 }
 
+pub const AuthRevocation = enum { revoked, nothing_stored, not_offered, failed, timed_out };
+pub const AuthReplaced = enum { nothing_replaced, revoked, failed, timed_out, other_site };
+pub const AuthImportErrorKind = enum {
+    UnknownProvider,
+    ProviderHasNoTokenEndpoint,
+    ProviderAcceptsNoOAuthKind,
+    InvalidTokenResponse,
+    MissingRefreshToken,
+    MetaskGatewayMissing,
+    MetaskGatewayNotOrigin,
+    StoreOpenFailed,
+    ClientRecordFailed,
+    TokenStoreFailed,
+};
+
+pub const AuthHostNotices = struct {
+    config_warning: ?[]const u8,
+    shadowed_notice: ?[]const u8,
+};
+
+pub const AuthMetaskLogout = struct {
+    session_path: []const u8,
+    auth_file_path: []const u8,
+    removed: struct { session: bool, auth_file: bool, key: bool },
+    revocation: AuthRevocation,
+    default_cleared: bool,
+    default_error: ?[]const u8,
+    api_key_env: bool,
+};
+
+pub const AuthProviderLogout = struct {
+    label: []const u8,
+    key_grant: bool,
+    accepts: struct { key: bool, sign_in: bool },
+    removed: struct { key: bool, sign_in: bool },
+    revocation: AuthRevocation,
+    key_manage_url: ?[]const u8,
+};
+
+pub const AuthLogoutResult = struct {
+    notices: AuthHostNotices,
+    provider: []const u8,
+    outcome: union(enum) { metask: AuthMetaskLogout, provider: AuthProviderLogout, unknown },
+};
+
+pub const AuthImportRefusal = struct {
+    @"error": AuthImportErrorKind,
+    cause: ?[]const u8,
+};
+
+pub const AuthImportResult = struct {
+    notices: AuthHostNotices,
+    provider: []const u8,
+    outcome: union(enum) { stored: AuthReplaced, refused: AuthImportRefusal },
+};
+
+pub fn decodeAuthLogoutResult(allocator: std.mem.Allocator, encoded: []const u8) DecodeError!std.json.Parsed(AuthLogoutResult) {
+    var parsed = try decode(std.json.Value, allocator, encoded);
+    errdefer parsed.deinit();
+    const arena = parsed.arena.allocator();
+    const header = try authFields(struct { provider: []const u8, known: bool }, arena, parsed.value);
+    return .{ .arena = parsed.arena, .value = .{
+        .notices = try authFields(AuthHostNotices, arena, parsed.value),
+        .provider = header.provider,
+        .outcome = if (!header.known) .unknown else if (std.mem.eql(u8, header.provider, "metask"))
+            .{ .metask = try authFields(AuthMetaskLogout, arena, parsed.value) }
+        else
+            .{ .provider = try authFields(AuthProviderLogout, arena, parsed.value) },
+    } };
+}
+
+pub fn decodeAuthImportResult(allocator: std.mem.Allocator, encoded: []const u8) DecodeError!std.json.Parsed(AuthImportResult) {
+    var parsed = try decode(std.json.Value, allocator, encoded);
+    errdefer parsed.deinit();
+    const arena = parsed.arena.allocator();
+    const header = try authFields(struct { provider: []const u8 }, arena, parsed.value);
+    if (parsed.value.object.contains("error") == parsed.value.object.contains("replaced")) return error.InvalidPayload;
+    return .{ .arena = parsed.arena, .value = .{
+        .notices = try authFields(AuthHostNotices, arena, parsed.value),
+        .provider = header.provider,
+        .outcome = if (parsed.value.object.contains("error"))
+            .{ .refused = try authFields(AuthImportRefusal, arena, parsed.value) }
+        else
+            .{ .stored = (try authFields(struct { replaced: AuthReplaced }, arena, parsed.value)).replaced },
+    } };
+}
+
+fn authFields(comptime T: type, arena: std.mem.Allocator, value: std.json.Value) DecodeError!T {
+    return std.json.parseFromValueLeaky(T, arena, value, .{ .ignore_unknown_fields = true }) catch |err| return normalizeDecodeError(err);
+}
+
+const auth_test_notices = "\"config_warning\":null,\"shadowed_notice\":null,";
+const auth_test_metask = "{" ++ auth_test_notices ++
+    "\"provider\":\"metask\",\"known\":true,\"session_path\":\"oauth/metask.json\",\"auth_file_path\":\"auth.json\"," ++
+    "\"removed\":{\"session\":true,\"auth_file\":false,\"key\":false},\"revocation\":\"revoked\"," ++
+    "\"default_cleared\":false,\"default_error\":null,\"api_key_env\":false}";
+const auth_test_provider = "{" ++ auth_test_notices ++
+    "\"provider\":\"example\",\"known\":true,\"label\":\"Example\",\"key_grant\":false," ++
+    "\"accepts\":{\"key\":true,\"sign_in\":true},\"removed\":{\"key\":false,\"sign_in\":true}," ++
+    "\"revocation\":\"timed_out\",\"key_manage_url\":null}";
+const auth_test_unknown = "{" ++ auth_test_notices ++ "\"provider\":\"unknown\",\"known\":false}";
+const auth_test_import = "{" ++ auth_test_notices ++ "\"provider\":\"metask\",\"replaced\":\"other_site\"}";
+const auth_test_refusal = "{" ++ auth_test_notices ++ "\"provider\":\"example\",\"error\":\"MissingRefreshToken\",\"cause\":null}";
+
+test "auth codecs decode all logout variants and import outcomes" {
+    const a = std.testing.allocator;
+    var metask = try decodeAuthLogoutResult(a, auth_test_metask);
+    defer metask.deinit();
+    try std.testing.expect(metask.value.outcome.metask.removed.session);
+    try std.testing.expectEqual(AuthRevocation.revoked, metask.value.outcome.metask.revocation);
+    var provider = try decodeAuthLogoutResult(a, auth_test_provider);
+    defer provider.deinit();
+    try std.testing.expectEqual(AuthRevocation.timed_out, provider.value.outcome.provider.revocation);
+    try std.testing.expectEqualStrings("Example", provider.value.outcome.provider.label);
+    var unknown = try decodeAuthLogoutResult(a, auth_test_unknown);
+    defer unknown.deinit();
+    try std.testing.expect(unknown.value.outcome == .unknown);
+    var imported = try decodeAuthImportResult(a, auth_test_import);
+    defer imported.deinit();
+    try std.testing.expectEqual(AuthReplaced.other_site, imported.value.outcome.stored);
+    var refused = try decodeAuthImportResult(a, auth_test_refusal);
+    defer refused.deinit();
+    try std.testing.expectEqual(AuthImportErrorKind.MissingRefreshToken, refused.value.outcome.refused.@"error");
+    try std.testing.expect(refused.value.outcome.refused.cause == null);
+}
+
+fn expectAuthMissingFields(comptime decodeResult: anytype, encoded: []const u8, path: []const []const u8) !void {
+    const a = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
+    defer parsed.deinit();
+    var object = &parsed.value.object;
+    for (path) |key| object = &object.getPtr(key).?.object;
+    for (object.keys()) |key| {
+        var copy = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
+        defer copy.deinit();
+        var target = &copy.value.object;
+        for (path) |part| target = &target.getPtr(part).?.object;
+        try std.testing.expect(target.orderedRemove(key));
+        const mutated = try std.json.Stringify.valueAlloc(a, copy.value, .{});
+        defer a.free(mutated);
+        try std.testing.expectError(error.InvalidPayload, decodeResult(a, mutated));
+    }
+}
+
+test "auth codecs reject missing required fields including nullable notices and nested removal flags" {
+    try expectAuthMissingFields(decodeAuthLogoutResult, auth_test_metask, &.{});
+    try expectAuthMissingFields(decodeAuthLogoutResult, auth_test_metask, &.{"removed"});
+    try expectAuthMissingFields(decodeAuthLogoutResult, auth_test_provider, &.{});
+    try expectAuthMissingFields(decodeAuthLogoutResult, auth_test_provider, &.{"removed"});
+    try expectAuthMissingFields(decodeAuthLogoutResult, auth_test_provider, &.{"accepts"});
+    try expectAuthMissingFields(decodeAuthLogoutResult, auth_test_unknown, &.{});
+    try expectAuthMissingFields(decodeAuthImportResult, auth_test_import, &.{});
+    try expectAuthMissingFields(decodeAuthImportResult, auth_test_refusal, &.{});
+}
+
+test "auth codecs reject unknown enum values and ambiguous import outcomes" {
+    const a = std.testing.allocator;
+    for ([_]struct { json: []const u8, field: []const u8, logout: bool }{
+        .{ .json = auth_test_metask, .field = "revocation", .logout = true },
+        .{ .json = auth_test_provider, .field = "revocation", .logout = true },
+        .{ .json = auth_test_import, .field = "replaced", .logout = false },
+        .{ .json = auth_test_refusal, .field = "error", .logout = false },
+    }) |case| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, case.json, .{});
+        defer parsed.deinit();
+        parsed.value.object.getPtr(case.field).?.* = .{ .string = "new_wire_value" };
+        const mutated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+        defer a.free(mutated);
+        if (case.logout) {
+            try std.testing.expectError(error.InvalidPayload, decodeAuthLogoutResult(a, mutated));
+        } else {
+            try std.testing.expectError(error.InvalidPayload, decodeAuthImportResult(a, mutated));
+        }
+    }
+    try std.testing.expectError(error.InvalidPayload, decodeAuthImportResult(a, "{" ++ auth_test_notices ++ "\"provider\":\"metask\",\"replaced\":\"revoked\",\"error\":\"UnknownProvider\",\"cause\":null}"));
+}
+
+test "auth codecs reject malformed roots and duplicate fields while accepting additive fields" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "null", "[]", "false", "{}" }) |encoded| {
+        try std.testing.expectError(error.InvalidPayload, decodeAuthLogoutResult(a, encoded));
+        try std.testing.expectError(error.InvalidPayload, decodeAuthImportResult(a, encoded));
+    }
+    try std.testing.expectError(error.MalformedJson, decodeAuthLogoutResult(a, "{"));
+    try std.testing.expectError(error.MalformedJson, decodeAuthImportResult(a, "{"));
+    try std.testing.expectError(error.InvalidPayload, decodeAuthLogoutResult(a, "{" ++ auth_test_notices ++ "\"provider\":\"x\",\"provider\":\"y\",\"known\":false}"));
+    try std.testing.expectError(error.InvalidPayload, decodeAuthImportResult(a, "{" ++ auth_test_notices ++ "\"provider\":\"x\",\"replaced\":\"revoked\",\"replaced\":\"failed\"}"));
+    var logout = try decodeAuthLogoutResult(a, "{" ++ auth_test_notices ++ "\"provider\":\"x\",\"known\":false,\"future\":true}");
+    defer logout.deinit();
+    try std.testing.expect(logout.value.outcome == .unknown);
+    var imported = try decodeAuthImportResult(a, "{" ++ auth_test_notices ++ "\"provider\":\"x\",\"replaced\":\"nothing_replaced\",\"future\":true}");
+    defer imported.deinit();
+    try std.testing.expectEqual(AuthReplaced.nothing_replaced, imported.value.outcome.stored);
+}
+
+fn authLogoutAllocationFailure(a: std.mem.Allocator, encoded: []const u8) !void {
+    var parsed = try decodeAuthLogoutResult(a, encoded);
+    defer parsed.deinit();
+}
+
+fn authImportAllocationFailure(a: std.mem.Allocator, encoded: []const u8) !void {
+    var parsed = try decodeAuthImportResult(a, encoded);
+    defer parsed.deinit();
+}
+
+test "auth codecs release allocations on every failure path" {
+    for ([_][]const u8{ auth_test_metask, auth_test_provider, auth_test_unknown }) |encoded|
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, authLogoutAllocationFailure, .{encoded});
+    for ([_][]const u8{ auth_test_import, auth_test_refusal }) |encoded|
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, authImportAllocationFailure, .{encoded});
+}
+
 fn decode(comptime T: type, allocator: std.mem.Allocator, encoded: []const u8) DecodeError!std.json.Parsed(T) {
     return std.json.parseFromSlice(T, allocator, encoded, .{
         .allocate = .alloc_always,

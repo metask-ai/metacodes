@@ -41,6 +41,7 @@ from bench.harbor import gateway as gateway_script
 from bench.harbor.command import check_bundle
 from bench.harbor.bench import data, executors
 from bench.harbor.bench.executors import LocalExecutor, SshExecutor, display, shell_argv
+from bench import workbuddy
 
 UV_VERSION = "0.13.9"
 HARBOR_VERSION = "0.26.0"
@@ -324,29 +325,62 @@ def record_harbor(s: Setup, path):
     s.set_executor_value("harbor", path)
 
 
+def harbor_workbuddy(s: Setup, path) -> str:
+    if not path:
+        return ""
+    if s.remote:
+        receipt = s.out(f'cat "$(dirname "$(readlink -f {shlex.quote(path)})")/../uv-receipt.toml" 2>/dev/null')
+    else:
+        receipt = workbuddy.harbor_receipt(path)
+    return workbuddy.installed_commit(receipt) or ""
+
+
+def workbuddy_package(s: Setup) -> str:
+    root = workbuddy.source(s.config_path.parent)
+    if not s.remote:
+        return str(root)
+    destination = s.executor.remote("workbuddy", workbuddy.source_name())
+    executors.ship(s.executor, root, workbuddy.package_files(root), destination, log=s.log,
+                   runner=s.runner, popen=s.popen)
+    return destination
+
+
 def step_harbor(s: Setup):
     s.require_shell()
     path, version = harbor_state(s)
     recorded = s.executor.harbor if s.remote else s.cfg.get("harbor")
-    if path and version == HARBOR_VERSION:
+    pinned = workbuddy.WORKBUDDY_PINNED_COMMIT
+    label = f"Harbor {HARBOR_VERSION} + WorkBuddy-Bench {pinned[:12]}"
+    installed = harbor_workbuddy(s, path) if path and version == HARBOR_VERSION else ""
+    if installed == pinned:
         if recorded != path:
             record_harbor(s, path)
-        return "ok", f"Harbor {version}（{path}）"
+        return "ok", f"{label}（{path}）"
     if not s.found("uv") and not s.dry_run:
         raise Failed("需要先安装 uv")
+    if s.dry_run:
+        s.log(f"将获取 WorkBuddy-Bench {pinned[:12]} 并装进 Harbor 的 uv tool 环境")
+        package = (s.executor.remote("workbuddy", workbuddy.source_name()) if s.remote
+                   else str(s.config_path.parent / "workbuddy" / workbuddy.source_name()))
+    else:
+        try:
+            package = workbuddy_package(s)
+        except ValueError as exc:
+            raise Failed(str(exc)) from None
     # An executor's pypi_index (e.g. a PyPI mirror where pypi.org is slow)
     # serves this install only; nothing else on the host changes.
     index = s.effective("pypi_index") if s.remote else None
     prefix = f"env UV_DEFAULT_INDEX={shlex.quote(index)} " if index else ""
-    s.sh(f"{prefix}uv tool install --force --python {HARBOR_PYTHON} harbor=={HARBOR_VERSION}", mutate=True,
-         check=True)
+    s.sh(f"{prefix}uv tool install --force --python {HARBOR_PYTHON} harbor=={HARBOR_VERSION} "
+         f"--with {shlex.quote(package)}", mutate=True, check=True)
     if s.dry_run:
-        return "planned", (f"将把 Harbor {version} 换成 {HARBOR_VERSION}" if version else f"将安装 Harbor {HARBOR_VERSION}")
+        return "planned", (f"将把 Harbor {version} 换成 {label}" if version else f"将安装 {label}")
     path, version = harbor_state(s)
-    if not path or version != HARBOR_VERSION:
-        raise Failed(f"Harbor 安装后验证失败（找到 {path or '无'} {version}）")
+    if not path or version != HARBOR_VERSION or harbor_workbuddy(s, path) != pinned:
+        raise Failed(f"Harbor 安装后验证失败（找到 {path or '无'} {version}，WorkBuddy-Bench "
+                     f"{harbor_workbuddy(s, path)[:12] or '无'}）")
     record_harbor(s, path)
-    return "done", f"Harbor {version}（{path}）"
+    return "done", f"{label}（{path}）"
 
 
 # ----------------------------------------------------------------- docker
@@ -517,7 +551,7 @@ def step_docker_linux(s: Setup):
                 s.log("已加入 docker 组：新的登录会话生效（SSH 执行机器下次连接即生效）")
             else:
                 root("systemctl enable --now docker", "Docker daemon 未运行，需要 root 启动")
-        for plugin in ("compose", "buildx"):  # buildx: WorkBuddy's mount image
+        for plugin in ("compose", "buildx"):
             if s.sh(f"docker {plugin} version >/dev/null 2>&1").returncode != 0:
                 package = f"docker-{plugin}-plugin"
                 installer = f"apt-get install -y {package}" if s.found("apt-get") else f"dnf install -y {package}"
@@ -1920,7 +1954,7 @@ def plan(s: Setup):
     if s.remote:
         steps += [("ssh", "SSH 访问", step_ssh), ("python", "Python 3.9+", step_python),
                   ("network", "网络与镜像", step_network)]
-    steps += [("uv", "uv", step_uv), ("harbor", "Harbor " + HARBOR_VERSION, step_harbor),
+    steps += [("uv", "uv", step_uv), ("harbor", "Harbor " + HARBOR_VERSION + " + WorkBuddy-Bench", step_harbor),
               ("docker", "Docker" + ("" if s.remote else "（macOS: Colima）"), step_docker)]
     if s.remote:
         steps += [("docker_pools", "Docker 子网地址池", step_docker_pools),

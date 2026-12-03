@@ -1059,8 +1059,7 @@ def reasons(executor: Executor, facts: Dict) -> List[str]:
 
 
 def reach_reasons(executor: SshExecutor, facts: Dict) -> List[str]:
-    """What keeps the workbench from reaching a compatible node; suites the
-    node prepares itself (WorkBuddy) add only the node's own report."""
+    """What keeps the workbench from reaching a compatible node."""
     if facts.get("error"):
         return reasons(executor, facts)
     problem = node_problem(executor, facts)
@@ -1596,15 +1595,12 @@ class RemoteRun:
         return self.executor.remote("jobs", self.spec["name"])
 
     def stage(self) -> None:
-        """Ship the bundle and the run's dataset. A WorkBuddy run needs only
-        the bundle: the node runs its own WorkBuddy checkout. Another
-        harness installs itself in each task container and needs no bundle."""
+        """Ship the bundle and the run's dataset. Another harness installs
+        itself in each task container and needs no bundle."""
         self.node = resolve_node(self.executor, self.runner)
         if not self.spec.get("harness"):
             self.bundle = ship_bundle(self.executor, Path(self.spec["bundle"]), log=self.log,
                                       runner=self.runner, popen=self.popen)
-        if self.spec.get("runner") == "workbuddy":
-            return
         registry = self.spec.get("registry_download")
         local = None
         if registry:
@@ -1712,13 +1708,6 @@ class RemoteRun:
 
     def remote_spec(self, upstream=None, auth=("Authorization", "Bearer "), record=True) -> Dict:
         from bench.harbor.bench.worker import command
-        if self.spec.get("runner") == "workbuddy":
-            # The node stages the run's mount image from this shipped bundle.
-            return {"schema_version": 1, "runner": "workbuddy", "jobs_dir": self.executor.remote("jobs"),
-                    "bundle": self.bundle, "detach_grace": self.reconnect_window,
-                    **{k: self.spec.get(k) for k in ("name", "suite", "model", "tasks", "attempts", "concurrency",
-                                                     "reasoning_effort", "account_gateway", "workbuddy_judge",
-                                                     "features", "max_tokens", "harness")}}
         run_dir = self.executor.remote("runs", self.spec["name"])
         remote = {**self.spec, "harbor": self.spec.get("remote_harbor") or self.executor.harbor or ".local/bin/harbor",
                   "bundle": self.bundle, "jobs_dir": self.executor.remote("jobs")}

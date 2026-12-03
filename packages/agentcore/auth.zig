@@ -27,6 +27,29 @@ const allocator = std.heap.c_allocator;
 const Slug = provider_ids.Slug;
 const REVOKE_WAIT_MS = stored_sign_in.REVOKE_WAIT_MS;
 
+comptime {
+    const protocol = @import("metask_agentcore_protocol");
+    const import_errors = @typeInfo(provider_login.ImportError || provider_login.CapabilityError || error{UnknownProvider}).error_set.?;
+    if (import_errors.len != std.meta.fields(protocol.AuthImportErrorKind).len)
+        @compileError("auth import error kinds must match the SDK");
+    for (import_errors) |kind| {
+        if (!@hasField(protocol.AuthImportErrorKind, kind.name))
+            @compileError("auth import error kind missing from the SDK: " ++ kind.name);
+    }
+    for (.{ metask_oauth.RevokeOutcome, oauth_revoke.RevokeOutcome }) |Outcome| {
+        for (std.meta.fields(Outcome)) |field| {
+            if (!@hasField(protocol.AuthRevocation, field.name))
+                @compileError("auth revocation missing from the SDK: " ++ field.name);
+        }
+    }
+    if (std.meta.fields(protocol.AuthReplaced).len != std.meta.fields(metask_oauth.ReplacedOutcome).len)
+        @compileError("auth replacement outcomes must match the SDK");
+    for (std.meta.fields(metask_oauth.ReplacedOutcome)) |field| {
+        if (!@hasField(protocol.AuthReplaced, field.name))
+            @compileError("auth replacement outcome missing from the SDK: " ++ field.name);
+    }
+}
+
 pub const Failure = struct {
     status: u32,
     message: []const u8,

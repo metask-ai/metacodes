@@ -14,8 +14,7 @@ from pathlib import Path
 from bench.harbor import live_concurrency
 from bench.harbor.command import HARNESSES, harness_agent_kwargs, split_model, without_host_credentials
 from bench.harbor.bench.runner import acquire_worker_lock, atomic_json, now, release_worker_lock, runtime_env
-from bench.harbor.bench.account import Account
-from bench.harbor.profiling import (JUDGE_TOKEN_ENV, TimingRelay, auth_for, judge_argv, placeholder,
+from bench.harbor.profiling import (JUDGE_TOKEN_ENV, TimingRelay, auth_for, host_trust_bundle, judge_argv, placeholder,
                                            route_problem, upstream_for)
 from bench.harbor.bench import credentials
 from bench.harbor.store.ingest import WorkerSync
@@ -57,8 +56,15 @@ def command(spec):
     if spec.get("model_price"):
         price = {k: v for k, v in spec["model_price"].items() if k in ("input", "output", "cached_input", "cache_write")}
         argv += ["--ak", "model_price=" + json.dumps(price, separators=(",", ":"))]
+    options = spec.get("harbor_options") or {}
+    if options.get("timeout_multiplier"):
+        argv += ["--timeout-multiplier", str(options["timeout_multiplier"])]
     if spec.get("agent_timeout_multiplier"):
         argv += ["--agent-timeout-multiplier", str(spec["agent_timeout_multiplier"])]
+    if options.get("verifier"):
+        argv += ["--verifier", options["verifier"]]
+    for name, value in (options.get("verifier_env") or {}).items():
+        argv += ["--ve", name + "=" + value]
     if spec.get("metrics_proxy"):
         argv += ["--ak", "metrics_proxy=" + spec["metrics_proxy"]]
     if spec.get("metrics_ca"):
@@ -76,31 +82,15 @@ def command(spec):
 
 def child_process(spec, env):
     """(argv, cwd, env) of the evaluation child for this spec's runner."""
-    if spec.get("runner") == "workbuddy":
-        from bench.harbor.suites import workbuddy
-        return workbuddy.launch(spec, env)
     if spec.get("harness"):
         env = without_host_credentials(env, [spec["key_env"], JUDGE_TOKEN_ENV, *(spec.get("forward_env") or ())])
+    if spec.get("judge") and spec.get("metrics_ca"):
+        env = {**env, "SSL_CERT_FILE": str(host_trust_bundle(Path(spec["metrics_ca"])))}
     return command(spec), None, {**env, "TZ": "UTC"}
 
 
 class LaunchRefused(ValueError):
     """A launch refused for a reason the run record states."""
-
-
-def with_run_image(spec):
-    """A local WorkBuddy spec whose trials mount an image of the run's own
-    tag, staged from the run's bundle."""
-    from bench.harbor.suites import workbuddy
-    tag = workbuddy.run_image_tag(spec["name"])
-    try:
-        workbuddy.build_harness_image(Path(spec["workbuddy"]["checkout"]), Path(spec["bundle"]), tag,
-                                      threading.Event())
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise LaunchRefused(f"WorkBuddy 启动失败：{exc}") from None
-    except ValueError as exc:
-        raise LaunchRefused(str(exc)) from None
-    return {**spec, "workbuddy": {**spec["workbuddy"], "harness_image": tag}}
 
 
 def prepare(spec, env):
@@ -110,28 +100,6 @@ def prepare(spec, env):
     Harbor and its task containers see only a random run-scoped placeholder
     in `key_env`; the relay beside the Docker daemon accepts exactly that
     placeholder and forwards upstream with the real, current credential."""
-    if spec.get("runner") == "workbuddy":
-        if (spec.get("executor") or {}).get("kind") == "ssh":
-            # The node runs its own checkout behind a relay that holds the
-            # access token; a session login is refreshed here and pushed.
-            try:
-                source, gateway = credentials.for_run(spec, env)
-            except ValueError as exc:  # account messages are user-facing, secret-free
-                raise LaunchRefused(str(exc)) from None
-            spec = {**spec, "account_gateway": gateway}
-            remote = RemoteRun(spec)
-            try:
-                remote.stage()
-            except ValueError as exc:  # staging messages are user-facing, secret-free
-                raise LaunchRefused(str(exc)) from None
-            return {**spec, "remote_spec_path": remote.upload_run(remote.remote_spec())}, remote, source
-        # WorkBuddy's own host proxy holds the key; its task containers get
-        # only that proxy's route token.
-        if spec.get("auth_mode") == "metask":
-            account = Account(spec.get("account_state_dir"), spec.get("account_gateway"))
-            env["METASK_API_KEY"] = account.credential(spec["model"], key_id=spec.get("account_key_id"))
-            spec = {**spec, "account_gateway": account.gateway}
-        return (spec if spec.get("harness") else with_run_image(spec)), None, None
     problem = route_problem(spec)
     if problem:
         raise LaunchRefused(problem)
@@ -210,15 +178,12 @@ def adjusted_concurrency(spec_path, record, live):
 
 
 def supervise_remote(remote, spec, env, spec_path, record_path, record, source=None):
-    secret_env = {}
-    if spec.get("runner") != "workbuddy":
-        # The run's key plus the suite's execution-host variables (a judge
-        # key), all over the SSH channel's stdin. A WorkBuddy node needs only
-        # the credential for its relay.
-        secret_env = {name: env[name] for name in spec.get("forward_env") or () if env.get(name)}
-        secret_env[spec["key_env"]] = env[spec["key_env"]]  # the placeholder
-        if spec.get("judge"):
-            secret_env[JUDGE_TOKEN_ENV] = env[JUDGE_TOKEN_ENV]  # the judge's placeholder
+    # The run's key plus the suite's execution-host variables (a judge
+    # key), all over the SSH channel's stdin.
+    secret_env = {name: env[name] for name in spec.get("forward_env") or () if env.get(name)}
+    secret_env[spec["key_env"]] = env[spec["key_env"]]  # the placeholder
+    if spec.get("judge"):
+        secret_env[JUDGE_TOKEN_ENV] = env[JUDGE_TOKEN_ENV]  # the judge's placeholder
     # The real access token goes beside it for the remote relay only; a
     # refreshed one follows on the same channel. The refresh token stays here.
     if getattr(source, "refreshing", False):
@@ -258,7 +223,7 @@ def supervise_remote(remote, spec, env, spec_path, record_path, record, source=N
         if now_s - remote.last_event > remote.heartbeat_timeout and remote.process.poll() is None:
             remote.log("远程执行机器心跳超时，断开重连")
             remote.drop()
-        if spec.get("runner") != "workbuddy" and cancelled_at is None:
+        if cancelled_at is None:
             wanted = adjusted_concurrency(spec_path, record, remote.live_concurrency)
             if remote.concurrency != wanted:
                 remote.set_concurrency(wanted)
@@ -372,8 +337,7 @@ def main(argv=None):
             if remote is not None:
                 supervise_remote(remote, spec, env, spec_path, record_path, record, source)
                 return 0 if record.get("status") == "finished" else 1
-            if spec.get("runner") != "workbuddy":
-                env[live_concurrency.FILE_ENV] = str(spec_path.with_suffix(".concurrency"))
+            env[live_concurrency.FILE_ENV] = str(spec_path.with_suffix(".concurrency"))
             argv, cwd, child_env = child_process(spec, env)
             process = subprocess.Popen(argv, env=child_env, cwd=cwd, stdin=subprocess.DEVNULL,
                                        start_new_session=True)
@@ -428,21 +392,7 @@ def main(argv=None):
                 relay.__exit__(None, None, None)
             if remote is not None:
                 remote.close()  # the run's egress proxy, if any
-            if spec.get("runner") == "workbuddy":
-                from bench.harbor.suites import workbuddy
-                try:
-                    workbuddy.finish(spec)
-                except OSError:
-                    record["error"] = record.get("error") or "WorkBuddy 临时配置清理失败"
-                tag = spec["workbuddy"].get("harness_image")
-                if tag:
-                    try:
-                        subprocess.run(["docker", "image", "rm", tag], stdin=subprocess.DEVNULL, capture_output=True,
-                                       timeout=60)
-                    except (OSError, subprocess.SubprocessError):
-                        pass
-            # The final ingest, run row included, precedes the terminal receipt
-            # (and follows the WorkBuddy job's finished_at stamp), so a finished
+            # The final ingest, run row included, precedes the terminal receipt, so a finished
             # run's results are already in the store and nothing writes them once
             # the run has ended; touching the receipt keeps the worker visibly
             # alive meanwhile.

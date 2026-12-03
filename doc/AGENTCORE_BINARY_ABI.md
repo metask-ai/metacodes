@@ -2744,6 +2744,17 @@ key, a device code or a PKCE verifier.
 | `logout(runtime, request_json, out_result_json, out_error)` | `{"provider": "metask"}` | Metask: `{"provider","known": true,"session_path","auth_file_path","removed": {"session","auth_file","key"}, "revocation", "default_cleared", "default_error", "api_key_env"}`; another provider: `{"provider","known": true,"label","key_grant","accepts": {"key","sign_in"},"removed": {"key","sign_in"}, "revocation", "key_manage_url"}`; a provider no profile defines: `{"provider","known": false}`, nothing removed. Every logout result also carries `config_warning` (why part of `config.json` did not apply, or null) and `shadowed_notice` (a configured provider a built-in one now replaces, or null), which the CLI prints as warnings |
 | `import_token_response(runtime, request_json, token_response, out_result_json, out_error)` | `{"provider": "metask", "client_id": null}` plus the token endpoint's answer | `{"config_warning","shadowed_notice","provider","replaced"}`; a refusal also writes `{"config_warning","shadowed_notice","provider","error","cause"}`, where `error` is `UnknownProvider`, `ProviderHasNoTokenEndpoint`, `ProviderAcceptsNoOAuthKind`, `InvalidTokenResponse`, `MissingRefreshToken`, `MetaskGatewayMissing`, `MetaskGatewayNotOrigin`, `StoreOpenFailed`, `ClientRecordFailed` or `TokenStoreFailed` and `cause` names the failing step's own error or is null; Metask ignores `client_id` |
 
+The Zig SDK exposes `decodeAuthLogoutResult` and `decodeAuthImportResult`,
+each returning an owned `std.json.Parsed` value that the caller releases with
+`deinit`. Logout distinguishes `.metask`, `.provider` and `.unknown` outcomes;
+import distinguishes `.stored` (`AuthReplaced`) and `.refused`
+(`AuthImportRefusal`, with `AuthImportErrorKind` and a nullable cause).
+Both carry `AuthHostNotices`. Required fields, including nullable fields,
+must be present; unknown enum values and duplicate fields fail decoding.
+Additive fields are ignored. `AuthRevocation` includes `not_offered` for a
+provider that has no revocation endpoint, as well as `revoked`,
+`nothing_stored`, `failed` and `timed_out`.
+
 `begin_login` starts the sign-in on a library thread and returns at once: the
 browser sign-in with PKCE on a loopback port (`port` replaces the registered
 one; 0 lets the system choose), the device code, or, for `api_key`, a handle
