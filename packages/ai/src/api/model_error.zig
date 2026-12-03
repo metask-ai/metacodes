@@ -419,6 +419,41 @@ pub fn maskFailure(out: *MaskedFailure, raw: []const u8, credential: ?SecretPrin
 /// Text cut at a bound can end in part of the credential, which no longer
 /// matches its print. Such a part is shorter than the credential, so dropping
 /// that many bytes from the end removes it, whatever the text was.
+pub const Redacted = struct {
+    text: []u8,
+    hit_lines: []u32,
+
+    pub fn deinit(self: *Redacted, gpa: std.mem.Allocator) void {
+        gpa.free(self.text);
+        gpa.free(self.hit_lines);
+        self.* = undefined;
+    }
+};
+
+pub fn redactAlloc(gpa: std.mem.Allocator, src: []const u8) error{OutOfMemory}!Redacted {
+    var text: std.ArrayList(u8) = try .initCapacity(gpa, src.len);
+    errdefer text.deinit(gpa);
+    var hit_lines: std.ArrayList(u32) = .empty;
+    errdefer hit_lines.deinit(gpa);
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    var number: u32 = 0;
+    while (lines.next()) |line| {
+        number += 1;
+        if (number > 1) try text.append(gpa, '\n');
+        var hit = false;
+        var i: usize = 0;
+        while (i < line.len) {
+            const piece = nextPiece(line, i, null, &FILE_SECRET_KEYS);
+            i += piece.consumed;
+            try text.appendSlice(gpa, piece.keep);
+            try text.appendSlice(gpa, piece.mask);
+            hit = hit or piece.mask.len > 0;
+        }
+        if (hit) try hit_lines.append(gpa, number);
+    }
+    return .{ .text = try text.toOwnedSlice(gpa), .hit_lines = try hit_lines.toOwnedSlice(gpa) };
+}
+
 pub fn withoutCutCredential(text: []const u8, credential: ?SecretPrint) []const u8 {
     const print = credential orelse return text;
     return text[0..text.len -| (print.len - 1)];
@@ -808,7 +843,9 @@ const SECRET_PREFIXES = [_][]const u8{ "sk-", "sk_", "rk-", "pk-", "ak-", "AIza"
 const SECRET_MIN_BYTES = 8;
 
 /// A word followed by `:` or `=` whose value is a secret, whatever it looks like.
-const SECRET_KEYS = [_][]const u8{ "x-api-key", "api_key", "api-key", "apikey", "access_token", "refresh_token", "auth_token", "id_token", "token", "secret", "client_secret", "password", "passwd", "authorization", "key", "x-goog-api-key" };
+const SECRET_KEYS = FILE_SECRET_KEYS ++ [_][]const u8{"key"};
+
+const FILE_SECRET_KEYS = [_][]const u8{ "x-api-key", "api_key", "api-key", "apikey", "access_token", "refresh_token", "auth_token", "id_token", "token", "secret", "client_secret", "password", "passwd", "authorization", "x-goog-api-key" };
 
 /// Copies `src` to `out`, masking the credential and secret shapes, and stops
 /// short of a split code point. Masking runs before the cap applies, so the cap
@@ -817,7 +854,7 @@ fn redactInto(out: []u8, src: []const u8, secret: ?SecretPrint) Written {
     var written: usize = 0;
     var i: usize = 0;
     while (i < src.len) {
-        const piece = nextPiece(src, i, secret);
+        const piece = nextPiece(src, i, secret, &SECRET_KEYS);
         i += piece.consumed;
         for ([_][]const u8{ piece.keep, piece.mask }) |part| {
             if (part.len == 0) continue;
@@ -833,7 +870,7 @@ fn redactInto(out: []u8, src: []const u8, secret: ?SecretPrint) Written {
 
 const Piece = struct { keep: []const u8, mask: []const u8, consumed: usize };
 
-fn nextPiece(src: []const u8, i: usize, secret: ?SecretPrint) Piece {
+fn nextPiece(src: []const u8, i: usize, secret: ?SecretPrint, keys: []const []const u8) Piece {
     if (secret) |print| if (print.matches(src[i..]))
         return .{ .keep = "", .mask = REDACTED, .consumed = print.len };
 
@@ -849,7 +886,7 @@ fn nextPiece(src: []const u8, i: usize, secret: ?SecretPrint) Piece {
             const end = tokenEnd(src, value_at);
             if (end > value_at) return .{ .keep = src[i .. i + "bearer ".len], .mask = REDACTED, .consumed = end - i };
         }
-        for (SECRET_KEYS) |key| {
+        for (keys) |key| {
             if (!startsWithIgnoreCase(src[i..], key)) continue;
             const value_at = secretValueAt(src, i + key.len) orelse continue;
             const end = valueEnd(src, value_at);
@@ -1088,6 +1125,27 @@ test "maskFailure masks what it is given, and needs no Run to do it" {
         "bad [REDACTED] key: [REDACTED] [REDACTED]",
         maskFailure(&masked, "bad plainsecretvalue key: abc sk-abcdefgh1234", SecretPrint.of("plainsecretvalue")),
     );
+}
+
+test "redactAlloc masks a whole file line by line and says which lines" {
+    const src = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"plain\"}]}\n" ++
+        "{\"text\":\"use sk-abcdefgh1234 and token=abc\nnext\"}\n" ++
+        "{\"text\":\"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9\"}\n";
+    var redacted = try redactAlloc(testing.allocator, src);
+    defer redacted.deinit(testing.allocator);
+    try testing.expectEqualStrings(
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"plain\"}]}\n" ++
+            "{\"text\":\"use [REDACTED] and token=[REDACTED]\nnext\"}\n" ++
+            "{\"text\":\"Authorization: Bearer [REDACTED]\"}\n",
+        redacted.text,
+    );
+    try testing.expectEqualSlices(u32, &.{ 2, 4 }, redacted.hit_lines);
+
+    const span = "{\"attributes\":[{\"key\":\"gen_ai.request.model\",\"value\":{\"stringValue\":\"m\"}}]}\n";
+    var clean = try redactAlloc(testing.allocator, span);
+    defer clean.deinit(testing.allocator);
+    try testing.expectEqualStrings(span, clean.text);
+    try testing.expectEqual(@as(usize, 0), clean.hit_lines.len);
 }
 
 test "a credential cut at a bound leaves nothing behind" {

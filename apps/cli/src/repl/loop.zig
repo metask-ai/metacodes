@@ -71,6 +71,7 @@ const session_service = @import("../session_service.zig");
 const replay = @import("replay.zig");
 const skill_cli_adapter = @import("metacodes-internal").skills.cli_adapter;
 const teamwork = @import("teamwork.zig");
+const feedback_flow_mod = @import("feedback_flow.zig");
 
 fn hasPendingRunInput(ctx: *anyopaque) bool {
     const queue: *msg_queue_mod.MsgQueue = @ptrCast(@alignCast(ctx));
@@ -244,6 +245,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     defer lead_reports.deinit(allocator);
     var unsent_draft: ?input.LineEditor = null;
     defer if (unsent_draft) |*draft| draft.deinit();
+    var feedback_flow: feedback_flow_mod.Flow = .{ .gpa = allocator };
+    defer feedback_flow.deinit();
 
     const turn_host: TurnHost = .{
         .app = app,
@@ -257,6 +260,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .eval_runtime = &eval_runtime,
         .eval_execution_policy = eval_execution_policy,
         .spawn_tick = spawn_tick,
+        .feedback = &feedback_flow,
     };
 
     var teamwork_session: teamwork.Session = .{};
@@ -342,6 +346,19 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // until it prints, so an unknown command is reported in place of the
         // echo; anything that hands the turn to the model flushes and closes
         // the block first (`runTurn`).
+        if (feedback_flow.active()) {
+            if (std.mem.eql(u8, trimmed, "/cancel")) {
+                feedback_flow.cancel();
+                continue;
+            }
+            if (trimmed[0] == '/') {
+                feedback_flow.cancel();
+            } else {
+                feedback_flow.answer(app, trimmed);
+                continue;
+            }
+        }
+
         const shaped = tty and isSlashCommandLine(trimmed);
         if (shaped) beginCommandBlock(trimmed);
         defer if (shaped) cmd_output.end();
@@ -581,6 +598,14 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         }
         if (std.mem.eql(u8, trimmed, "/status")) {
             printStatus(app);
+            continue;
+        }
+        if (std.mem.eql(u8, trimmed, "/feedback") or std.mem.startsWith(u8, trimmed, "/feedback ")) {
+            feedback_flow.startSuggestion(app, std.mem.trim(u8, trimmed["/feedback".len..], " \t"));
+            continue;
+        }
+        if (std.mem.eql(u8, trimmed, "/bug") or std.mem.startsWith(u8, trimmed, "/bug ")) {
+            feedback_flow.startBug(std.mem.trim(u8, trimmed["/bug".len..], " \t"));
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/cost")) {
@@ -919,6 +944,7 @@ const TurnHost = struct {
     eval_runtime: *?evaluation_backend_mod.RuntimeConfig,
     eval_execution_policy: ?@import("metacodes-internal").tools_root.ToolExecutionPolicy,
     spawn_tick: ?*const fn (u64, []const u8) void,
+    feedback: *feedback_flow_mod.Flow,
 };
 
 /// Who handed this turn to the model. Every kind renders the same way —
@@ -1414,6 +1440,7 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
         } else {
             cmd_output.print("\x1b[31mAPI request failed (retries exhausted, server error, or context too long); the turn stopped.\n{s}\x1b[0m\n", .{next});
         }
+        host.feedback.reportError(app, @tagName(result.stop_reason), if (model_failure) |*failure| failure else null);
     }
     // 工具不可恢复错误撞墙:明确告知,非静默。
     if (result.stop_reason == .tool_error) {
