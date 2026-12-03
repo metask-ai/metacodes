@@ -1,0 +1,216 @@
+const std = @import("std");
+const wire = @import("metask_agentcore_types");
+const auth = @import("auth.zig");
+const provider = @import("provider.zig");
+const agent_session = @import("metacodes-session").core.agent_session;
+const AgentSession = agent_session.AgentSession;
+const job_registry = @import("metacodes-coding").core.job_registry;
+const cron_registry = @import("metacodes-coding").core.cron_registry;
+
+const allocator = std.heap.c_allocator;
+const Failure = auth.Failure;
+const Error = auth.Error;
+const Writer = auth.Writer;
+const BackgroundView = job_registry.JobRegistry.BackgroundView;
+
+const DEFAULT_OUTPUT_BYTES: usize = 16 * 1024;
+const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+pub const Kind = enum { shell, scheduled };
+
+const ListRequest = struct {
+    if_changed_from: ?u64 = null,
+};
+
+const JobRequest = struct {
+    kind: Kind,
+    id: []const u8,
+    max_output_bytes: ?usize = null,
+};
+
+pub fn list(session: *AgentSession, request_json: []const u8, failure: *Failure) Error![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const request = try provider.parse(ListRequest, arena, request_json, failure);
+
+    const shell = session.backgroundJobs(arena) catch return auth.outOfMemory(failure);
+    const scheduled: ?[]cron_registry.JobView = session.cronJobs(arena) catch |err| switch (err) {
+        error.OutOfMemory => return auth.outOfMemory(failure),
+        error.SessionBusy => null,
+        error.InvalidSessionState => return auth.refuse(failure, wire.STATUS_INVALID_STATE, "the session can no longer be used"),
+    };
+
+    var body = Writer.init();
+    defer body.deinit();
+    writeJobs(&body, shell, scheduled) catch return auth.outOfMemory(failure);
+    const jobs_json = body.buf.written();
+    const revision = std.hash.Wyhash.hash(0, jobs_json) >> 11;
+
+    var out = Writer.init();
+    defer out.deinit();
+    writeList(&out, revision, if (request.if_changed_from == revision) null else jobs_json) catch return auth.outOfMemory(failure);
+    return out.finish() catch auth.outOfMemory(failure);
+}
+
+pub fn describe(session: *AgentSession, request_json: []const u8, failure: *Failure) Error![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const request = try provider.parse(JobRequest, arena, request_json, failure);
+    var out = Writer.init();
+    defer out.deinit();
+    switch (request.kind) {
+        .shell => {
+            const job = session.backgroundJob(request.id) orelse return notFound(failure, request);
+            const max = request.max_output_bytes orelse DEFAULT_OUTPUT_BYTES;
+            if (max > MAX_OUTPUT_BYTES) return provider.invalid(failure, "invalid_max_output_bytes", &.{});
+            writeShellDetail(&out, arena, job, max) catch return auth.outOfMemory(failure);
+        },
+        .scheduled => {
+            const view = try findScheduled(session, arena, request, failure);
+            out.raw("{\"job\":") catch return auth.outOfMemory(failure);
+            writeScheduled(&out, view) catch return auth.outOfMemory(failure);
+            out.raw("}") catch return auth.outOfMemory(failure);
+        },
+    }
+    return out.finish() catch auth.outOfMemory(failure);
+}
+
+pub fn cancel(session: *AgentSession, request_json: []const u8, failure: *Failure) Error![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const request = try provider.parse(JobRequest, arena, request_json, failure);
+    var out = Writer.init();
+    defer out.deinit();
+    switch (request.kind) {
+        .shell => {
+            const before = session.backgroundJob(request.id) orelse return notFound(failure, request);
+            if (before.status != .running) return finished(failure, request, @tagName(before.status));
+            const after = session.stopBackgroundJob(request.id) catch return notFound(failure, request);
+            out.raw("{\"job\":") catch return auth.outOfMemory(failure);
+            writeShell(&out, after) catch return auth.outOfMemory(failure);
+            out.raw("}") catch return auth.outOfMemory(failure);
+        },
+        .scheduled => {
+            const view = try findScheduled(session, arena, request, failure);
+            const removed = session.cancelCronJob(view.id) catch |err| return cronFailed(failure, err);
+            if (!removed) return notFound(failure, request);
+            out.raw("{\"job\":") catch return auth.outOfMemory(failure);
+            writeScheduled(&out, view) catch return auth.outOfMemory(failure);
+            out.raw("}") catch return auth.outOfMemory(failure);
+        },
+    }
+    return out.finish() catch auth.outOfMemory(failure);
+}
+
+fn findScheduled(session: *AgentSession, arena: std.mem.Allocator, request: JobRequest, failure: *Failure) Error!cron_registry.JobView {
+    const id = cron_registry.JobId.parse(request.id) catch return notFound(failure, request);
+    const views = session.cronJobs(arena) catch |err| return cronFailed(failure, err);
+    for (views) |view| if (view.id.eql(id)) return view;
+    return notFound(failure, request);
+}
+
+fn cronFailed(failure: *Failure, err: agent_session.CronAccessError) Error {
+    return switch (err) {
+        error.OutOfMemory => auth.outOfMemory(failure),
+        error.SessionBusy => auth.refuse(failure, wire.STATUS_BUSY, "scheduled jobs can be read and cancelled only while the session is idle"),
+        error.InvalidSessionState => auth.refuse(failure, wire.STATUS_INVALID_STATE, "the session can no longer be used"),
+    };
+}
+
+fn notFound(failure: *Failure, request: JobRequest) Error {
+    return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "no such job in this session", "job_not_found", &.{
+        .{ .key = "kind", .value = @tagName(request.kind) },
+        .{ .key = "id", .value = request.id },
+    });
+}
+
+fn finished(failure: *Failure, request: JobRequest, status: []const u8) Error {
+    return provider.reject(failure, wire.STATUS_INVALID_STATE, "the job has already ended", "job_finished", &.{
+        .{ .key = "kind", .value = @tagName(request.kind) },
+        .{ .key = "id", .value = request.id },
+        .{ .key = "status", .value = status },
+    });
+}
+
+fn writeList(out: *Writer, revision: u64, jobs_json: ?[]const u8) !void {
+    try out.raw("{\"revision\":");
+    try out.number(revision);
+    try out.raw(",\"changed\":");
+    try out.boolean(jobs_json != null);
+    if (jobs_json) |json| {
+        try out.raw(",");
+        try out.raw(json);
+    }
+    try out.raw("}");
+}
+
+fn writeJobs(out: *Writer, shell: []const BackgroundView, scheduled: ?[]const cron_registry.JobView) !void {
+    try out.raw("\"shell\":[");
+    for (shell, 0..) |job, index| {
+        if (index > 0) try out.raw(",");
+        try writeShell(out, job);
+    }
+    try out.raw("],\"scheduled\":");
+    if (scheduled) |views| {
+        try out.raw("[");
+        for (views, 0..) |view, index| {
+            if (index > 0) try out.raw(",");
+            try writeScheduled(out, view);
+        }
+        try out.raw("]");
+    } else try out.raw("null");
+}
+
+fn writeShell(out: *Writer, job: BackgroundView) !void {
+    try out.raw("{\"kind\":\"shell\",\"id\":");
+    try out.string(&job.id);
+    try out.raw(",\"monitor\":");
+    try out.boolean(job.monitor);
+    try out.raw(",\"status\":");
+    try out.string(@tagName(job.status));
+    try out.raw(",\"exit_code\":");
+    try out.optionalNumber(job.exit_code);
+    try out.raw(",\"started_ms\":");
+    try out.number(job.started_ms);
+    try out.raw(",\"ended_ms\":");
+    try out.optionalNumber(job.ended_ms);
+    try out.raw(",\"command\":");
+    try out.string(job.command_preview);
+    try out.raw("}");
+}
+
+fn writeScheduled(out: *Writer, view: cron_registry.JobView) !void {
+    try out.raw("{\"kind\":\"scheduled\",\"id\":");
+    try out.string(view.id.slice());
+    try out.raw(",\"next_fire_unix\":");
+    try out.number(view.next_fire_unix);
+    try out.raw(",\"recurring\":");
+    switch (view.schedule) {
+        .once => try out.raw("null"),
+        .recurring => |expression| try out.string(expression),
+    }
+    try out.raw("}");
+}
+
+fn writeShellDetail(out: *Writer, arena: std.mem.Allocator, job: BackgroundView, max: usize) !void {
+    try out.raw("{\"job\":");
+    try writeShell(out, job);
+    try out.raw(",\"stdout\":");
+    try writeTail(out, arena, job.stdout_path, max);
+    try out.raw(",\"stderr\":");
+    try writeTail(out, arena, job.stderr_path, max);
+    try out.raw("}");
+}
+
+fn writeTail(out: *Writer, arena: std.mem.Allocator, path: ?[]const u8, max: usize) !void {
+    const spool = path orelse return out.raw("null");
+    const tail = job_registry.readSpoolTailAlloc(arena, spool, max) catch return out.raw("null");
+    try out.raw("{\"total_bytes\":");
+    try out.number(tail.total);
+    try out.raw(",\"tail\":");
+    try out.string(tail.bytes);
+    try out.raw("}");
+}

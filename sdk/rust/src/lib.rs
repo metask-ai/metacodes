@@ -67,6 +67,9 @@ impl Api {
             || !unsafe { validate_provider_api(table.provider) }
             || !unsafe { validate_models_api(table.models) }
             || !unsafe { validate_agents_api(table.agents) }
+            || !unsafe { validate_transcript_api(table.transcript) }
+            || !unsafe { validate_jobs_api(table.jobs) }
+            || !unsafe { validate_kg_api(table.kg) }
         {
             return Err(AbiError::UnsupportedAbi);
         }
@@ -155,6 +158,25 @@ impl Api {
     pub fn agents(self) -> AgentsApi {
         AgentsApi {
             raw: NonNull::new(self.table().agents.cast_mut()).expect("validated Agents API"),
+        }
+    }
+
+    pub fn transcript(self) -> TranscriptApi {
+        TranscriptApi {
+            raw: NonNull::new(self.table().transcript.cast_mut())
+                .expect("validated Transcript API"),
+        }
+    }
+
+    pub fn jobs(self) -> JobsApi {
+        JobsApi {
+            raw: NonNull::new(self.table().jobs.cast_mut()).expect("validated Jobs API"),
+        }
+    }
+
+    pub fn kg(self) -> KgApi {
+        KgApi {
+            raw: NonNull::new(self.table().kg.cast_mut()).expect("validated Kg API"),
         }
     }
 }
@@ -401,6 +423,12 @@ impl TeamApi {
     pub fn poll(self) -> raw::metask_agentcore_team_poll_fn_v1 {
         self.table().poll
     }
+    pub fn deliver_message(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().deliver_message
+    }
+    pub fn read_inbox(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().read_inbox
+    }
 }
 
 unsafe fn validate_team_api(ptr: *const raw::metask_agentcore_team_api_v1) -> bool {
@@ -414,6 +442,8 @@ unsafe fn validate_team_api(ptr: *const raw::metask_agentcore_team_api_v1) -> bo
         && table.reserved0 == 0
         && table.describe.is_some()
         && table.poll.is_some()
+        && table.deliver_message.is_some()
+        && table.read_inbox.is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -569,6 +599,111 @@ unsafe fn validate_agents_api(ptr: *const raw::metask_agentcore_agents_api_v1) -
     table.struct_size as usize == size_of::<raw::metask_agentcore_agents_api_v1>()
         && table.reserved0 == 0
         && table.list.is_some()
+}
+
+#[derive(Clone, Copy)]
+pub struct TranscriptApi {
+    raw: NonNull<raw::metask_agentcore_transcript_api_v1>,
+}
+
+impl TranscriptApi {
+    fn table(self) -> &'static raw::metask_agentcore_transcript_api_v1 {
+        unsafe { self.raw.as_ref() }
+    }
+
+    pub fn list_sessions(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().list_sessions
+    }
+    pub fn read_messages(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().read_messages
+    }
+    pub fn resolve_session_id(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().resolve_session_id
+    }
+}
+
+unsafe fn validate_transcript_api(ptr: *const raw::metask_agentcore_transcript_api_v1) -> bool {
+    if ptr.is_null()
+        || (ptr as usize) % std::mem::align_of::<raw::metask_agentcore_transcript_api_v1>() != 0
+    {
+        return false;
+    }
+    let table = unsafe { &*ptr };
+    table.struct_size as usize == size_of::<raw::metask_agentcore_transcript_api_v1>()
+        && table.reserved0 == 0
+        && table.list_sessions.is_some()
+        && table.read_messages.is_some()
+        && table.resolve_session_id.is_some()
+}
+
+#[derive(Clone, Copy)]
+pub struct JobsApi {
+    raw: NonNull<raw::metask_agentcore_jobs_api_v1>,
+}
+
+impl JobsApi {
+    fn table(self) -> &'static raw::metask_agentcore_jobs_api_v1 {
+        unsafe { self.raw.as_ref() }
+    }
+
+    pub fn list(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().list
+    }
+    pub fn describe(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().describe
+    }
+    pub fn cancel(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().cancel
+    }
+}
+
+unsafe fn validate_jobs_api(ptr: *const raw::metask_agentcore_jobs_api_v1) -> bool {
+    if ptr.is_null()
+        || (ptr as usize) % std::mem::align_of::<raw::metask_agentcore_jobs_api_v1>() != 0
+    {
+        return false;
+    }
+    let table = unsafe { &*ptr };
+    table.struct_size as usize == size_of::<raw::metask_agentcore_jobs_api_v1>()
+        && table.reserved0 == 0
+        && table.list.is_some()
+        && table.describe.is_some()
+        && table.cancel.is_some()
+}
+
+#[derive(Clone, Copy)]
+pub struct KgApi {
+    raw: NonNull<raw::metask_agentcore_kg_api_v1>,
+}
+
+impl KgApi {
+    fn table(self) -> &'static raw::metask_agentcore_kg_api_v1 {
+        unsafe { self.raw.as_ref() }
+    }
+
+    pub fn status(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().status
+    }
+    pub fn plan_view(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().plan_view
+    }
+    pub fn sync(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().sync
+    }
+}
+
+unsafe fn validate_kg_api(ptr: *const raw::metask_agentcore_kg_api_v1) -> bool {
+    if ptr.is_null()
+        || (ptr as usize) % std::mem::align_of::<raw::metask_agentcore_kg_api_v1>() != 0
+    {
+        return false;
+    }
+    let table = unsafe { &*ptr };
+    table.struct_size as usize == size_of::<raw::metask_agentcore_kg_api_v1>()
+        && table.reserved0 == 0
+        && table.status.is_some()
+        && table.plan_view.is_some()
+        && table.sync.is_some()
 }
 
 unsafe fn validate_provider_api(ptr: *const raw::metask_agentcore_provider_api_v1) -> bool {
@@ -1079,7 +1214,7 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_goal_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_goal_set_v1>(), 56);
         assert_eq!(size_of::<raw::metask_agentcore_goal_update_v1>(), 64);
-        assert_eq!(size_of::<raw::metask_agentcore_team_api_v1>(), 24);
+        assert_eq!(size_of::<raw::metask_agentcore_team_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_team_config_v1>(), 88);
         assert_eq!(raw::METASK_AGENTCORE_TEAM_ROLE_LEAD, 1);
         assert_eq!(raw::METASK_AGENTCORE_TEAM_ROLE_MEMBER, 2);
@@ -1089,7 +1224,10 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_provider_api_v1>(), 56);
         assert_eq!(size_of::<raw::metask_agentcore_models_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_agents_api_v1>(), 16);
-        assert_eq!(size_of::<raw::metask_agentcore_api_v1>(), 112);
+        assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 32);
+        assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 32);
+        assert_eq!(size_of::<raw::metask_agentcore_kg_api_v1>(), 32);
+        assert_eq!(size_of::<raw::metask_agentcore_api_v1>(), 136);
         assert_eq!(
             size_of::<raw::metask_agentcore_process_plugin_source_v1>(),
             48

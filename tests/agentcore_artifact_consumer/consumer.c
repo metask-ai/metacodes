@@ -858,6 +858,13 @@ int main(int argc, char **argv) {
         api->models->list_offers != raw_api->models->list_offers ||
         api->agents != raw_api->agents ||
         api->agents->list != raw_api->agents->list ||
+        api->transcript != raw_api->transcript ||
+        api->transcript->read_messages != raw_api->transcript->read_messages ||
+        api->jobs != raw_api->jobs ||
+        api->jobs->cancel != raw_api->jobs->cancel ||
+        api->kg != raw_api->kg ||
+        api->kg->sync != raw_api->kg->sync ||
+        api->team->read_inbox != raw_api->team->read_inbox ||
         api->mcp->begin_login != raw_api->mcp->begin_login ||
         api->skill->set_overrides != raw_api->skill->set_overrides ||
         api->session->create != raw_api->session->create ||
@@ -966,6 +973,31 @@ int main(int argc, char **argv) {
             METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
         mcp_login != NULL) {
         return release_error(api, &diagnostic, 71);
+    }
+    api->buffer_release(&diagnostic);
+    static const uint8_t relative_cwd[] = "{\"cwd\":\"relative\"}";
+    metask_agentcore_bytes_view_v1 relative_view = {relative_cwd, sizeof(relative_cwd) - 1};
+    if (api->transcript->list_sessions(runtime, relative_view, &provider_list, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
+        provider_list.ptr == NULL ||
+        !owned_contains(&provider_list, "invalid_cwd")) {
+        return release_error(api, &diagnostic, 72);
+    }
+    api->buffer_release(&provider_list);
+    api->buffer_release(&diagnostic);
+    if (api->kg->status(runtime, relative_view, &provider_list, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
+        !owned_contains(&provider_list, "invalid_cwd")) {
+        return release_error(api, &diagnostic, 73);
+    }
+    api->buffer_release(&provider_list);
+    api->buffer_release(&diagnostic);
+    if (api->jobs->list(NULL, relative_view, &provider_list, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
+        provider_list.ptr != NULL ||
+        api->team->read_inbox(NULL, relative_view, &provider_list, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT) {
+        return release_error(api, &diagnostic, 74);
     }
     api->buffer_release(&diagnostic);
     metask_agentcore_mcp_configuration_v1 mcp_configuration = {0};

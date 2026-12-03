@@ -41,6 +41,16 @@ status, compatibility boundaries, and entry points are defined by
   Skill table sets per-Skill visibility, and the new `agents` table lists the
   custom agents. The ABI root grows to 112 bytes
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host reads saved sessions, background jobs,
+  team mail and the knowledge graph through the library.** The new
+  `transcript` table lists the sessions saved for a working directory,
+  resolves an id prefix and reads a session's messages a page at a time,
+  marking the text the Host added; the new `jobs` table lists, reads and stops
+  a Session's background shell commands and cron jobs and tells a Host when
+  they changed; the Team table delivers a message to a teammate and reads a
+  Session's unread mail; the new `kg` table reports the project's knowledge
+  graph, renders its plan and syncs auto-memory into it. The ABI root grows to
+  136 bytes ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **Bench is its own program, `metacodes-bench`.** The workbench no longer
   ships inside the `metacodes` binary: install the `bench/` Python package
   (`python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"`)

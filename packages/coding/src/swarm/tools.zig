@@ -240,9 +240,13 @@ pub fn executeSendMessage(ctx: *const ToolContext, args: []const u8) anyerror![]
         null;
     defer if (summary) |s| ctx.allocator.free(s);
 
+    return sendMessage(ctx.allocator, sw, to, message, summary);
+}
+
+pub fn sendMessage(allocator: std.mem.Allocator, sw: *SwarmContext, to: []const u8, message: []const u8, summary: ?[]const u8) ![]u8 {
     if (std.mem.eql(u8, to, "*")) {
-        const n = try broadcast(ctx, sw, message, summary);
-        return std.fmt.allocPrint(ctx.allocator, "{{\"to\":\"*\",\"delivered\":{d}}}", .{n});
+        const n = try broadcast(allocator, sw, message, summary);
+        return std.fmt.allocPrint(allocator, "{{\"to\":\"*\",\"delivered\":{d}}}", .{n});
     }
 
     // 单点投递。收件人 = to(或字面 "team-lead")。
@@ -251,7 +255,7 @@ pub fn executeSendMessage(ctx: *const ToolContext, args: []const u8) anyerror![]
     // 收件人存在性校验:必须是 lead 或在 roster。
     if (!std.mem.eql(u8, to_s, team_mod.TEAM_LEAD_NAME)) {
         var cfgbuf: [std.fs.max_path_bytes]u8 = undefined;
-        var tf = team_mod.load(ctx.allocator, sw.configPath(&cfgbuf)) orelse return error.NoActiveTeam;
+        var tf = team_mod.load(allocator, sw.configPath(&cfgbuf)) orelse return error.NoActiveTeam;
         defer tf.deinit();
         const member = tf.findMember(to_s) orelse return error.UnknownRecipient;
         const member_sid = member.session_id orelse return error.UnknownRecipient;
@@ -279,7 +283,7 @@ pub fn executeSendMessage(ctx: *const ToolContext, args: []const u8) anyerror![]
     const inbox = team_mod.inboxPath(sw.state_root, sw.team_sanitized, to_s, &inbox_buf);
     const sender_lease = sw.senderLease();
     try mailbox.deliverWithIdentity(
-        ctx.allocator,
+        allocator,
         inbox,
         sw.self_name,
         message,
@@ -288,7 +292,7 @@ pub fn executeSendMessage(ctx: *const ToolContext, args: []const u8) anyerror![]
         sw.session.asSlice(),
         sender_lease.asSlice(),
     );
-    var out: std.Io.Writer.Allocating = .init(ctx.allocator);
+    var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     try out.writer.writeAll("{\"to\":");
     try util_json.writeJsonString(&out.writer, to_s);
@@ -389,9 +393,9 @@ pub fn executeSpawnTeammate(ctx: *const ToolContext, args: []const u8) anyerror!
 }
 
 /// 广播给所有 roster 成员(除自己)+ lead(若发送者非 lead)。返回投递数。
-fn broadcast(ctx: *const ToolContext, sw: *SwarmContext, message: []const u8, summary: ?[]const u8) !usize {
+fn broadcast(allocator: std.mem.Allocator, sw: *SwarmContext, message: []const u8, summary: ?[]const u8) !usize {
     var cfgbuf: [std.fs.max_path_bytes]u8 = undefined;
-    var tf = team_mod.load(ctx.allocator, sw.configPath(&cfgbuf)) orelse return error.NoActiveTeam;
+    var tf = team_mod.load(allocator, sw.configPath(&cfgbuf)) orelse return error.NoActiveTeam;
     defer tf.deinit();
     var n: usize = 0;
     for (tf.members.items) |*m| {
@@ -420,7 +424,7 @@ fn broadcast(ctx: *const ToolContext, sw: *SwarmContext, message: []const u8, su
         const inbox = team_mod.inboxPath(sw.state_root, sw.team_sanitized, m.name, &inbox_buf);
         const sender_lease = sw.senderLease();
         mailbox.deliverWithIdentity(
-            ctx.allocator,
+            allocator,
             inbox,
             sw.self_name,
             message,
@@ -440,7 +444,7 @@ fn broadcast(ctx: *const ToolContext, sw: *SwarmContext, message: []const u8, su
         const inbox = team_mod.inboxPath(sw.state_root, sw.team_sanitized, team_mod.TEAM_LEAD_NAME, &inbox_buf);
         const sender_lease = sw.senderLease();
         mailbox.deliverWithIdentity(
-            ctx.allocator,
+            allocator,
             inbox,
             sw.self_name,
             message,

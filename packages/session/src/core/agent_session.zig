@@ -2605,6 +2605,23 @@ pub const AgentSession = struct {
         return registry.clear();
     }
 
+    pub fn backgroundJobs(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}![]JobRegistry.BackgroundView {
+        const registry = if (self.jobs) |*registry| registry else return allocator.alloc(JobRegistry.BackgroundView, 0);
+        return registry.backgroundJobsForOwner(allocator, self.session_id);
+    }
+
+    pub fn backgroundJob(self: *AgentSession, id: []const u8) ?JobRegistry.BackgroundView {
+        const registry = if (self.jobs) |*registry| registry else return null;
+        return registry.backgroundJobForOwner(id, self.session_id);
+    }
+
+    pub fn stopBackgroundJob(self: *AgentSession, id: []const u8) error{JobNotFound}!JobRegistry.BackgroundView {
+        const registry = if (self.jobs) |*registry| registry else return error.JobNotFound;
+        if (registry.backgroundJobForOwner(id, self.session_id) == null) return error.JobNotFound;
+        registry.killForOwner(id, self.session_id) catch return error.JobNotFound;
+        return registry.backgroundJobForOwner(id, self.session_id) orelse error.JobNotFound;
+    }
+
     /// Caller holds `mutex`.
     fn requireIdleForCron(self: *const AgentSession) error{ SessionBusy, InvalidSessionState }!void {
         switch (self.state) {

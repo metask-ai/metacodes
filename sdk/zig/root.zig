@@ -168,7 +168,9 @@ pub const Api = struct {
             !validateSkillApi(raw.skill) or !validateMcpApi(raw.mcp) or
             !validateGoalApi(raw.goal) or !validateTeamApi(raw.team) or
             !validateAuthApi(raw.auth) or !validateProviderApi(raw.provider) or
-            !validateModelsApi(raw.models) or !validateAgentsApi(raw.agents))
+            !validateModelsApi(raw.models) or !validateAgentsApi(raw.agents) or
+            !validateTranscriptApi(raw.transcript) or !validateJobsApi(raw.jobs) or
+            !validateKgApi(raw.kg))
             return error.UnsupportedAbi;
         return .{ .raw = raw };
     }
@@ -205,6 +207,15 @@ pub const Api = struct {
     }
     pub fn agents(self: Api) AgentsApi {
         return .{ .raw = self.raw.agents.? };
+    }
+    pub fn transcript(self: Api) TranscriptApi {
+        return .{ .raw = self.raw.transcript.? };
+    }
+    pub fn jobs(self: Api) JobsApi {
+        return .{ .raw = self.raw.jobs.? };
+    }
+    pub fn kg(self: Api) KgApi {
+        return .{ .raw = self.raw.kg.? };
     }
     pub fn bufferRelease(self: Api) types.BufferReleaseFnV1 {
         return self.raw.buffer_release.?;
@@ -508,13 +519,20 @@ pub const TeamApi = struct {
     pub fn poll(self: TeamApi) types.TeamPollFnV1 {
         return self.raw.poll.?;
     }
+    pub fn deliverMessage(self: TeamApi) types.SessionJsonRequestFnV1 {
+        return self.raw.deliver_message.?;
+    }
+    pub fn readInbox(self: TeamApi) types.SessionJsonRequestFnV1 {
+        return self.raw.read_inbox.?;
+    }
 };
 
 fn validateTeamApi(raw: ?*const types.TeamApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.TeamApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.TeamApiV1) and api.reserved0 == 0 and
-        api.describe != null and api.poll != null;
+        api.describe != null and api.poll != null and api.deliver_message != null and
+        api.read_inbox != null;
 }
 
 pub const AuthApi = struct {
@@ -673,6 +691,69 @@ fn validateAgentsApi(raw: ?*const types.AgentsApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.AgentsApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.AgentsApiV1) and api.reserved0 == 0 and api.list != null;
+}
+
+pub const TranscriptApi = struct {
+    raw: *const types.TranscriptApiV1,
+
+    pub fn listSessions(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.list_sessions.?;
+    }
+    pub fn readMessages(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.read_messages.?;
+    }
+    pub fn resolveSessionId(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.resolve_session_id.?;
+    }
+};
+
+fn validateTranscriptApi(raw: ?*const types.TranscriptApiV1) bool {
+    const api = raw orelse return false;
+    if (@intFromPtr(api) % @alignOf(types.TranscriptApiV1) != 0) return false;
+    return api.struct_size == @sizeOf(types.TranscriptApiV1) and api.reserved0 == 0 and
+        api.list_sessions != null and api.read_messages != null and api.resolve_session_id != null;
+}
+
+pub const JobsApi = struct {
+    raw: *const types.JobsApiV1,
+
+    pub fn list(self: JobsApi) types.SessionJsonRequestFnV1 {
+        return self.raw.list.?;
+    }
+    pub fn describe(self: JobsApi) types.SessionJsonRequestFnV1 {
+        return self.raw.describe.?;
+    }
+    pub fn cancel(self: JobsApi) types.SessionJsonRequestFnV1 {
+        return self.raw.cancel.?;
+    }
+};
+
+fn validateJobsApi(raw: ?*const types.JobsApiV1) bool {
+    const api = raw orelse return false;
+    if (@intFromPtr(api) % @alignOf(types.JobsApiV1) != 0) return false;
+    return api.struct_size == @sizeOf(types.JobsApiV1) and api.reserved0 == 0 and
+        api.list != null and api.describe != null and api.cancel != null;
+}
+
+pub const KgApi = struct {
+    raw: *const types.KgApiV1,
+
+    pub fn status(self: KgApi) types.JsonRequestFnV1 {
+        return self.raw.status.?;
+    }
+    pub fn planView(self: KgApi) types.JsonRequestFnV1 {
+        return self.raw.plan_view.?;
+    }
+    pub fn sync(self: KgApi) types.JsonRequestFnV1 {
+        return self.raw.sync.?;
+    }
+};
+
+fn validateKgApi(raw: ?*const types.KgApiV1) bool {
+    const api = raw orelse return false;
+    if (@intFromPtr(api) % @alignOf(types.KgApiV1) != 0) return false;
+    return api.struct_size == @sizeOf(types.KgApiV1) and api.reserved0 == 0 and
+        api.status != null and api.plan_view != null and api.sync != null;
 }
 
 fn allZero(values: anytype) bool {

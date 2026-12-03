@@ -76,6 +76,28 @@ empty `### Migration`.
   per-Skill visibility in the project's local settings. Each Skill catalog
   descriptor entry now carries `argument_hint` and `user_invocable`, which a
   Host's `/` completion needs.
+- The Transcript table (32 bytes, Revision 30), the root's twelfth:
+  `list_sessions`, `resolve_session_id` and `read_messages` list the sessions
+  saved for a working directory, resolve an id prefix as `--resume` does and
+  read a session's messages a page at a time, each text block marked
+  `host_injected` when the Host or the harness added it. The Zig SDK exposes
+  it as `Api.transcript()`, Rust as `Api::transcript()`.
+- The Jobs table (32 bytes, Revision 30), the root's thirteenth: `list`,
+  `describe` and `cancel` take the Session handle and list, read the output
+  of and stop its background shell commands and cron jobs; `list` returns a
+  `revision` and, given the last one in `if_changed_from`, says whether
+  anything changed. The Zig SDK exposes it as `Api.jobs()`, Rust as
+  `Api::jobs()`.
+- The Kg table (32 bytes, Revision 30), the root's fourteenth: `status`,
+  `plan_view` and `sync` report the project's TinyKG with the reason and fix
+  when it cannot be reached, render its plan and re-import auto-memory, as
+  `/kg`, `/kg plan` and `/kg sync` do. The Zig SDK exposes it as `Api.kg()`,
+  Rust as `Api::kg()`.
+- The Team table (40 bytes, Revision 30) adds `deliver_message`, which sends a
+  teammate mail the way `SendMessage` does, and `read_inbox`, which reads a
+  Session's unread mail without taking it.
+- `metask_agentcore_session_json_request_fn_v1` is the slot type of the Jobs
+  table and the new Team slots: a JSON request on a Session handle.
 - `sdk/fixtures/agentcore-json-tables-v1.json` holds one result of every slot
   of these tables and the fields of every refusal.
 - The header names each permission mode's spellings; the Zig SDK's
@@ -103,12 +125,13 @@ empty `### Migration`.
   loopback callback server uses Winsock. The manifest's
   `link.system_libraries` lists it, so a build that reads them (the Zig SDK's
   `build.zig`, the Rust crate) needs no change.
-- A hand-written root validator expects 112 bytes, a non-null 80-byte `auth`
+- A hand-written root validator expects 136 bytes, a non-null 80-byte `auth`
   table at offset 80 with all nine slots, a 56-byte `provider` table at 88
-  with all six, a 40-byte `models` table at 96 and a 16-byte `agents` table at
-  104, a 104-byte MCP table with twelve slots and a 40-byte Skill table with
-  four; the header's `metask_agentcore_api_v1_is_compatible` and every SDK do
-  so already.
+  with all six, a 40-byte `models` table at 96, a 16-byte `agents` table at
+  104, and 32-byte `transcript`, `jobs` and `kg` tables at 112, 120 and 128
+  with three slots each, a 104-byte MCP table with twelve slots, a 40-byte
+  Skill table with four and a 40-byte Team table with four; the header's
+  `metask_agentcore_api_v1_is_compatible` and every SDK do so already.
 - A consumer that decodes the Skill catalog descriptor strictly accepts the
   new `argument_hint` and `user_invocable` fields; the Zig SDK's
   `SkillDescriptor` has them.
