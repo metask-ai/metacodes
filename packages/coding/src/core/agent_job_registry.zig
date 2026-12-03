@@ -535,14 +535,14 @@ pub const AgentJobRegistry = struct {
         background_jobs_ask_host: bool = true,
     };
 
-    pub fn initForRoute(route: Route) !AgentJobRegistry {
+    pub fn initForRoute(route: Route) error{OutOfMemory}!AgentJobRegistry {
         const key: []const u8 = switch (route.credential) {
             .fixed => |bytes| bytes,
             .replaceable => "",
         };
         var registry = try initWithDialectResolver(std.heap.c_allocator, key, route.base_url, route.model, route.provider_kind, route.openai_protocol, route.dialect_resolver);
         errdefer registry.deinit();
-        if (route.limits) |limits| try registry.setLimits(limits);
+        if (route.limits) |limits| try registry.installLimits(limits);
         registry.auth_scheme = route.auth_scheme;
         registry.dialect = route.dialect;
         registry.token_renewal = route.token_renewal;
@@ -627,16 +627,13 @@ pub const AgentJobRegistry = struct {
         // that catalog; keeping the lock across the clone prevents a caller
         // racing close from reading the borrowed catalog after teardown starts.
         self.listLock();
-        if (self.closing) {
-            self.listUnlock();
-            return error.RegistryClosed;
-        }
-        var snapshot: ?@import("metacodes-ai").api.catalog.Catalog = null;
-        if (source.catalog) |catalog| snapshot = catalog.clone(self.allocator) catch |err| {
-            self.listUnlock();
-            return err;
-        };
         defer self.listUnlock();
+        if (self.closing) return error.RegistryClosed;
+        try self.installLimits(source);
+    }
+
+    fn installLimits(self: *AgentJobRegistry, source: @import("metacodes-ai").api.model_limits.ModelLimitsSource) error{OutOfMemory}!void {
+        const snapshot: ?@import("metacodes-ai").api.catalog.Catalog = if (source.catalog) |catalog| try catalog.clone(self.allocator) else null;
         if (self.catalog_snapshot) |*old| old.deinit();
         self.catalog_snapshot = snapshot;
         self.limits = source;
