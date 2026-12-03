@@ -51,7 +51,7 @@
         .{
             .name = "session",
             .paths = .{"packages/session/"},
-            .allowed_dependencies = .{ "base", "ai", "kernel", "guard", "coding" },
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding" },
             .root = "packages/session/src/root.zig",
         },
         .{
@@ -68,7 +68,7 @@
         .{
             .name = "agentcore",
             .paths = .{"packages/agentcore/"},
-            .allowed_dependencies = .{ "base", "ai", "kernel", "guard", "coding", "session" },
+            .allowed_dependencies = .{ "base", "ai", "kernel", "guard", "coding", "session", "teamwork" },
         },
         .{
             .name = "runner",
