@@ -2,14 +2,26 @@ import http.server
 import json
 import threading
 
-from tty_driver import READY, run, wait_for
+from tty_driver import READY, run, submit, wait_for
 from asserts import TTYAssert
 
 
 ROWS, COLS = 30, 110
 
 
-def _serve_gateway(keys_listed):
+GATEWAY_MODELS = [{"id": "claude-gateway-sonnet-20260702", "max_tokens": 8192, "max_input_tokens": 200000}]
+LEVELLED_MODELS = [
+    {"id": "glm-5.3-flash", "display_name": "glm-5.3-flash", "max_input_tokens": 1048576, "max_tokens": 131072,
+     "capabilities": {"endpoints": {"messages": {"supported": True}},
+                      "reasoning": {"disable": {"supported": False}, "efforts": ["low", "high", "max"],
+                                    "supported": True, "translated": True},
+                      "thinking": {"types": {"enabled": {"supported": True}, "adaptive": {"supported": False}},
+                                   "supported": True}}},
+    {"id": "kimi-k3", "display_name": "Kimi K3", "max_input_tokens": 262144, "max_tokens": 32768},
+]
+
+
+def _serve_gateway(keys_listed, models=GATEWAY_MODELS):
     class Gateway(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             return
@@ -32,9 +44,7 @@ def _serve_gateway(keys_listed):
                 ]}})
                 return
             if self.path == "/v1/models":
-                self._send_json({"data": [
-                    {"id": "claude-gateway-sonnet-20260702", "max_tokens": 8192, "max_input_tokens": 200000},
-                ]})
+                self._send_json({"data": models})
                 return
             self.send_error(404)
 
@@ -133,3 +143,60 @@ def test_models_on_a_route_with_an_account_key_list_opens_the_key_menu(bin_path)
         a._fail("/models on a key route should list the account's keys")
     if len(keys_listed) != 1:
         raise AssertionError(f"the key list should be asked once: {keys_listed!r}")
+
+
+def _on_levelled_gateway(bin_path, events, model):
+    server = _serve_gateway([], LEVELLED_MODELS)
+    try:
+        raw = run(
+            bin_path,
+            events,
+            term_size=(ROWS, COLS),
+            base_url=f"http://127.0.0.1:{server.server_port}/v1/messages",
+            env={"METACODES_NO_PROBE": None},
+            extra_args=["--model", model],
+            startup_drain=1.2,
+            per_key_drain=0.08,
+        )
+    finally:
+        server.shutdown()
+    return TTYAssert(raw, rows=ROWS, cols=COLS)
+
+
+def test_effort_lists_and_takes_only_the_levels_the_route_declares(bin_path):
+    a = _on_levelled_gateway(
+        bin_path,
+        submit("/effort", "Usage: /effort <low|high|max>")
+        + submit("/effort medium", "does not take this reasoning level")
+        + submit("/effort max", "reasoning effort set to max"),
+        "glm-5.3-flash",
+    )
+    text = _flat_text(a.final)
+    if "Current reasoning effort: not set (the route's default)" not in text:
+        a._fail("an unset level should read as the route's default")
+    if "/effort failed: the current model does not take this reasoning level" not in text:
+        a._fail("/effort medium should be refused on a route that declares low, high and max")
+    if "reasoning effort set to medium" in text:
+        a._fail("/effort medium was applied")
+
+
+def test_effort_on_a_model_that_takes_no_level_is_refused(bin_path):
+    a = _on_levelled_gateway(
+        bin_path,
+        submit("/effort", "takes no reasoning level to choose") + submit("/effort high", "/effort failed"),
+        "kimi-k3",
+    )
+    text = _flat_text(a.final)
+    if "/effort failed: the current model takes no reasoning level to choose" not in text:
+        a._fail("/effort high should be refused on a model that takes no level")
+    if "reasoning effort set to high" in text:
+        a._fail("/effort high was applied")
+
+
+def test_effort_without_a_catalog_entry_lists_every_level_and_takes_max(bin_path):
+    a = _offline(bin_path, submit("/effort", "Usage: /effort") + submit("/effort max", "reasoning effort set to max"))
+    text = _flat_text(a.final)
+    if "Current reasoning effort: not set (the route's default)" not in text:
+        a._fail("an unset level should read as the route's default")
+    if "Usage: /effort <none|minimal|low|medium|high|xhigh|max>" not in text:
+        a._fail("without a catalog entry the usage should list every level, max included")

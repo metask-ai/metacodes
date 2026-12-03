@@ -137,7 +137,7 @@ pub const SessionService = struct {
         if (eql(u8, verb, "effort")) {
             if (args.len == 0) return .{ .kind = .unhandled, .ok = true }; // 无参=展示当前→caller
             const effort = types.ReasoningEffort.parse(args) orelse {
-                return .{ .kind = .err, .ok = false, .data = .{ .text = "invalid effort (none|minimal|low|medium|high|xhigh)" } };
+                return .{ .kind = .err, .ok = false, .data = .{ .text = "invalid effort (none|minimal|low|medium|high|xhigh|max)" } };
             };
             return self.setReasoningEffort(effort);
         }
@@ -263,6 +263,10 @@ pub const SessionService = struct {
     }
 
     pub fn setReasoningEffort(self: *SessionService, effort: types.ReasoningEffort) CommandOutcome {
+        if (self.app.routeReasoningLevels()) |levels| {
+            if (levels.count() == 0) return .{ .kind = .err, .ok = false, .data = .{ .text = "the current model takes no reasoning level to choose" } };
+            if (!levels.contains(effort)) return .{ .kind = .err, .ok = false, .data = .{ .text = "the current model does not take this reasoning level" } };
+        }
         self.app.setReasoningEffort(effort) catch |e| {
             return .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(e) } };
         };

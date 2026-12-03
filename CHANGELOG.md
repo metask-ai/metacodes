@@ -125,6 +125,15 @@ status, compatibility boundaries, and entry points are defined by
   Elsewhere the `/` menu leaves it out, and a submitted `/models` says what
   it is for and points to `/model` (Ctrl+O) instead of a key menu that could
   not be used.
+- **`/effort` takes only the levels the current route declares (#1074).** It
+  accepted any of its words and sent it, so `/effort high` on a model the
+  picker shows with no level to choose went out as adaptive thinking at high
+  effort. It now takes the levels the route's catalog entry declares (the
+  ones `/model` offers), refuses with a sentence on a model that takes none,
+  and lists the route's levels in its usage, `max` included. With no catalog
+  entry for the route, as with `--base-url` and no gateway answer, it takes
+  any level as before. An unset level reads "not set (the route's default)".
+  The web and daemon `effort` verb applies the same check.
 
 - **Large subprocess input no longer blocks capture deadlines or output.**
   Hooks and other capture callers feed stdin while collecting stdout and

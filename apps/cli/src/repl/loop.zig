@@ -654,7 +654,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             app.pending_overlay = .transcript;
             continue;
         }
-        // /effort [level] —— 无参显示当前 reasoning_effort;有参切换(none|minimal|low|medium|high|xhigh)
+        // /effort [level] —— 无参显示当前 reasoning_effort 与当前路由可选的档位;有参切换(只收路由声明的档位)
         if (std.mem.eql(u8, trimmed, "/effort") or std.mem.startsWith(u8, trimmed, "/effort ")) {
             const rest = std.mem.trim(u8, trimmed[7..], " \t");
             try handleEffort(app, allocator, rest);
@@ -2907,26 +2907,49 @@ fn historyPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
 /// /model：按分组/能力浏览模型，或切换当前 provider 内的模型。
 fn handleEffort(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
     _ = allocator;
+    const levels = app.routeReasoningLevels();
     if (rest.len == 0) {
         // 无参:显示当前
         const cur = app.provider().reasoningEffort();
-        const cur_str = if (cur) |e| @tagName(e) else "default (none)";
+        const cur_str = if (cur) |e| @tagName(e) else "not set (the route's default)";
         cmd_output.print("Current reasoning effort: {s}\n", .{cur_str});
-        cmd_output.print("Usage: /effort <none|minimal|low|medium|high|xhigh>\n", .{});
+        printEffortChoices(levels orelse .initFull());
         return;
     }
     const effort = types_mod.ReasoningEffort.parse(rest) orelse {
-        cmd_output.print("\x1b[31minvalid effort '{s}'. Valid: none|minimal|low|medium|high|xhigh\x1b[0m\n", .{rest});
+        cmd_output.print("\x1b[31minvalid effort '{s}'\x1b[0m\n", .{rest});
+        printEffortChoices(levels orelse .initFull());
         return;
     };
     // U11:设置经 service,渲染留此。
     var svc = session_service.SessionService.init(app);
     const o = svc.setReasoningEffort(effort);
     if (!o.ok) {
-        cmd_output.print("\x1b[31m/effort failed: {s}\x1b[0m\n", .{o.data.err_name});
+        const why = switch (o.data) {
+            .err_name => |name| name,
+            .text => |text| text,
+            else => "",
+        };
+        cmd_output.print("\x1b[31m/effort failed: {s}\x1b[0m\n", .{why});
+        if (levels) |set| if (set.count() > 0) printEffortChoices(set);
         return;
     }
     cmd_output.print("reasoning effort set to {s}\n", .{@tagName(effort)});
+}
+
+fn printEffortChoices(levels: std.EnumSet(types_mod.ReasoningEffort)) void {
+    if (levels.count() == 0) {
+        cmd_output.print("The current model takes no reasoning level to choose.\n", .{});
+        return;
+    }
+    var buf: [96]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var it = levels.iterator();
+    while (it.next()) |level| {
+        if (w.end > 0) w.writeByte('|') catch {};
+        w.writeAll(level.name()) catch {};
+    }
+    cmd_output.print("Usage: /effort <{s}>\n", .{w.buffered()});
 }
 
 fn handleOverridesCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {

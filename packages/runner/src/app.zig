@@ -4581,6 +4581,20 @@ pub const App = struct {
         app.emitConfig(.{ .reasoning = effort }); // U4:reasoning 单写侧 emit
     }
 
+    pub fn routeReasoningLevels(app: *App) ?std.EnumSet(types.ReasoningEffort) {
+        const host = app.providerHost() catch return null;
+        const offer_id = host.kernel.currentOfferId() orelse return null;
+        const offer = host.kernel.catalogSnapshot().find(offer_id) orelse return null;
+        const spec = @import("metacodes-internal").provider.controls.findSpec(offer.controls, "reasoning_effort") orelse return .initEmpty();
+        if (spec.kind != .enumeration or spec.allowed_values.len == 0) return null;
+        var levels: std.EnumSet(types.ReasoningEffort) = .initEmpty();
+        for (spec.allowed_values) |value| {
+            if (types.ReasoningEffort.parse(value)) |level| levels.insert(level);
+        }
+        if (levels.count() == 0) return null;
+        return levels;
+    }
+
     /// 覆盖方言字段(temperature/top_p/prompt_cache_key/parallel_tool_calls/response_format)。
     /// 非 null 字段 = 显式覆盖,null = 不变。provider 不支持(Anthropic)→ setRequestOverrides 返 error,
     /// 上层打印警告。reasoning_effort 不走此(它有独立 setter,保持单写侧 emit 路径)。
