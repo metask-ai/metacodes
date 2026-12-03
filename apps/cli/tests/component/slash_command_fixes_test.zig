@@ -243,3 +243,76 @@ test "L2 a user Skill named like a test command runs when the test hooks are off
     try testing.expectEqual(@as(usize, 1), fx.server.requestCount());
     try expectContains(try fx.request(0), "Run the md-test skill steps.");
 }
+
+const Piped = struct {
+    arena_state: std.heap.ArenaAllocator,
+    tmp: testing.TmpDir,
+    root: []const u8,
+    work: []const u8,
+    cli: []const u8,
+    server: *harness.MockServer,
+
+    fn init(self: *Piped) !void {
+        const raw_cli = std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest;
+        self.arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        errdefer self.arena_state.deinit();
+        const a = self.arena_state.allocator();
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        self.root = try a.dupe(u8, root_buffer[0..try self.tmp.dir.realPath(testing.io, &root_buffer)]);
+        for ([_][]const u8{ "home", "state", "work/.git" }) |dir| try self.tmp.dir.createDirPath(testing.io, dir);
+        self.work = try std.fs.path.join(a, &.{ self.root, "work" });
+        self.cli = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, std.mem.span(raw_cli), a);
+        self.server = try harness.MockServer.startCassette(&.{REPLY_SSE}, 0);
+    }
+
+    fn deinit(self: *Piped) void {
+        self.server.stop();
+        self.tmp.cleanup();
+        self.arena_state.deinit();
+    }
+
+    fn run(self: *Piped, input: []const u8) ![]const u8 {
+        const a = self.arena_state.allocator();
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "input", .data = input });
+        const args = [_][]const u8{
+            "/bin/sh",
+            "-c",
+            "exec \"$@\" < \"$0\"",
+            try std.fs.path.join(a, &.{ self.root, "input" }),
+            "/usr/bin/env",
+            "-i",
+            try std.fmt.allocPrint(a, "HOME={s}/home", .{self.root}),
+            "PATH=/usr/bin:/bin",
+            "METACODES_KG_AUTOSTART=0",
+            "METACODES_JEV_URL=off",
+            "METACODES_NO_PROBE=1",
+            "METASK_API_KEY=sk-placeholder-never-sent",
+            try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}", .{try self.server.urlOwned(a)}),
+            self.cli,
+            "--state-dir",
+            try std.fs.path.join(a, &.{ self.root, "state" }),
+        };
+        var argv: std.ArrayList(?[*:0]const u8) = .empty;
+        for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+        try argv.append(a, null);
+        const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, self.work);
+        errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+        try testing.expectEqual(@as(i32, 0), out.exit_code);
+        return out.stderr;
+    }
+};
+
+test "L2 /btw without a question prints its usage, not an unknown command (#1073)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var piped: Piped = undefined;
+    try piped.init();
+    defer piped.deinit();
+    const stderr = try piped.run("/btw\n/btw   \n");
+    errdefer std.debug.print("stderr:\n{s}\n", .{stderr});
+
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, stderr, "usage: /btw <question>"));
+    try expectAbsent(stderr, "Unknown command");
+    try testing.expectEqual(@as(usize, 0), piped.server.requestCount());
+}

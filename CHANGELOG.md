@@ -102,6 +102,9 @@ status, compatibility boundaries, and entry points are defined by
   commands, and a user Skill with one of these names runs. Before, `/md-test`
   added a made-up exchange that the next request sent to the model, and the
   others left tasks and agents on screen that never finished.
+- **`/btw` without a question prints its usage (#1073).** Typing `/btw` alone,
+  or choosing it in the menu and pressing Enter twice, reported
+  `Unknown command: /btw`.
 - **A Host that cancels a permission request no longer poisons the AgentCore
   Session (#1024).** `UI_CANCELLED` on a permission request now denies only
   that tool call: the model receives the recoverable "did not run, cancelled

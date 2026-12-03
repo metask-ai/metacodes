@@ -65,3 +65,14 @@ def test_a_skill_named_like_a_test_command_runs_without_the_test_hooks(bin_path)
         a._fail("/md-test should run the user Skill of that name")
     if a.final.find_row("[md-test]") is not None:
         a._fail("the test command must not run without METACODES_TEST_HOOKS")
+
+
+def test_btw_without_a_question_prints_its_usage(bin_path):
+    raw = run(bin_path, [READY, "type:/btw", "key:enter", "strictsleep:0.5", "key:enter",
+                         wait_for("usage: /btw", 10), "strictsleep:0.5"])
+    a = TTYAssert(raw)
+    if a.final.find_row("usage: /btw <question>") is None:
+        a._fail("/btw without a question should print its usage")
+    if a.final.find_row("Unknown command") is not None:
+        a._fail("/btw without a question is not an unknown command")
+    a.assert_box_present()

@@ -634,10 +634,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             continue;
         }
         // /btw <question>:侧问,不进对话历史(用临时 conversation 跑一次)
-        if (std.mem.startsWith(u8, trimmed, "/btw ")) {
+        if (std.mem.eql(u8, trimmed, "/btw") or std.mem.startsWith(u8, trimmed, "/btw ")) {
+            const question = std.mem.trim(u8, trimmed["/btw".len..], " \t");
             if (refusedUnbound(app)) continue;
-            if (!try awaitMcpServers(&turn_host)) continue;
-            try handleBtw(app, allocator, std.mem.trim(u8, trimmed[5..], " \t"));
+            if (question.len > 0 and !try awaitMcpServers(&turn_host)) continue;
+            try handleBtw(app, allocator, question);
             continue;
         }
         // /recap:生成会话一行总结(不进历史)
