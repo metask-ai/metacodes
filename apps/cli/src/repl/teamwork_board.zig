@@ -1,5 +1,5 @@
 const std = @import("std");
-const sync = @import("metacodes-internal").platform.sync;
+const sync = @import("platform").sync;
 const progress = @import("metacodes-internal").teamwork.progress;
 
 pub const Board = struct {

@@ -13,10 +13,10 @@
 
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
-const pfs = @import("metacodes-internal").platform.fs;
-const paths = @import("metacodes-internal").platform.paths;
+const pfs = @import("platform").fs;
+const paths = @import("platform").paths;
 const mcp_startup = @import("metacodes-runner").app.mcp_startup;
-const util_time = @import("metacodes-internal").util.time;
+const util_time = @import("metacodes-base").util.time;
 const terminal_prompt = @import("terminal_prompt.zig");
 const kernel_auth = @import("../kernel_auth.zig");
 
@@ -154,7 +154,7 @@ const Here = struct {
     fn current(arena: std.mem.Allocator) error{OutOfMemory}!Here {
         var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const cwd = try arena.dupe(u8, pfs.getCwd(&cwd_buffer) orelse "");
-        return .{ .cwd = cwd, .workspace_root = @import("metacodes-internal").util.path.findRepoRoot(arena, cwd) catch cwd };
+        return .{ .cwd = cwd, .workspace_root = @import("metacodes-base").util.path.findRepoRoot(arena, cwd) catch cwd };
     }
 };
 

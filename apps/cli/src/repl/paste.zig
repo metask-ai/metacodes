@@ -9,8 +9,8 @@
 //! 占位符 → 真实内容的还原由调用方在提交时做（expandPlaceholders）。
 
 const std = @import("std");
-const pfs = @import("metacodes-internal").platform.fs;
-const pdir = @import("metacodes-internal").platform.dir;
+const pfs = @import("platform").fs;
+const pdir = @import("platform").dir;
 const LineEditor = @import("input.zig").LineEditor;
 
 /// 触发外部存储的阈值：行数 > 此值 或 字节数 > 此值。
@@ -225,9 +225,9 @@ test "isLarge by bytes" {
 test "store + load + expand round trip" {
     const a = testing.allocator;
     var home_buf: [512]u8 = undefined;
-    const state_root = @import("metacodes-internal").util.fs.testing.perPidDir(&home_buf, "cc-zig-paste-state_root");
+    const state_root = @import("metacodes-base").util.fs.testing.perPidDir(&home_buf, "cc-zig-paste-state_root");
     _ = pfs.mkdir(state_root.ptr, 0o700);
-    defer @import("metacodes-internal").util.fs.testing.rmrfBestEffort(state_root);
+    defer @import("metacodes-base").util.fs.testing.rmrfBestEffort(state_root);
     defer {
         // cleanup
         var pz: [256]u8 = undefined;
@@ -257,9 +257,9 @@ test "store + load + expand round trip" {
 test "store placeholder count = lines - 1 (cc v2.1.172)" {
     const a = testing.allocator;
     var home_buf: [512]u8 = undefined;
-    const state_root = @import("metacodes-internal").util.fs.testing.perPidDir(&home_buf, "cc-zig-paste-state_root");
+    const state_root = @import("metacodes-base").util.fs.testing.perPidDir(&home_buf, "cc-zig-paste-state_root");
     _ = pfs.mkdir(state_root.ptr, 0o700);
-    defer @import("metacodes-internal").util.fs.testing.rmrfBestEffort(state_root);
+    defer @import("metacodes-base").util.fs.testing.rmrfBestEffort(state_root);
     defer {
         var pz: [256]u8 = undefined;
         inline for (.{ 1, 2 }) |id| {
@@ -301,7 +301,7 @@ test "expandPlaceholders missing file keeps placeholder" {
 }
 
 fn freshStateRoot(buf: []u8) [:0]const u8 {
-    const root = @import("metacodes-internal").util.fs.testing.uniqueDir(buf, "cc-zig-paste-numbers");
+    const root = @import("metacodes-base").util.fs.testing.uniqueDir(buf, "cc-zig-paste-numbers");
     _ = pfs.mkdir(root.ptr, 0o700);
     return root;
 }
@@ -325,7 +325,7 @@ test "a paste stored while another one waits in the same state root gets the nex
     const a = testing.allocator;
     var buf: [512]u8 = undefined;
     const state_root = freshStateRoot(&buf);
-    defer @import("metacodes-internal").util.fs.testing.rmrfBestEffort(state_root);
+    defer @import("metacodes-base").util.fs.testing.rmrfBestEffort(state_root);
 
     const waiting = (try store(a, state_root, "A0\nA1\nA2\nA3\nA4")).?;
     defer a.free(waiting);
@@ -343,7 +343,7 @@ test "a number another process takes between the scan and the create moves the p
     const a = testing.allocator;
     var buf: [512]u8 = undefined;
     const state_root = freshStateRoot(&buf);
-    defer @import("metacodes-internal").util.fs.testing.rmrfBestEffort(state_root);
+    defer @import("metacodes-base").util.fs.testing.rmrfBestEffort(state_root);
     try writePasteFile(state_root, "1.txt", "TAKEN_ONE");
     try writePasteFile(state_root, "2.txt", "TAKEN_TWO");
 
@@ -362,7 +362,7 @@ test "pastes an earlier version stored keep expanding and new pastes are numbere
     const a = testing.allocator;
     var buf: [512]u8 = undefined;
     const state_root = freshStateRoot(&buf);
-    defer @import("metacodes-internal").util.fs.testing.rmrfBestEffort(state_root);
+    defer @import("metacodes-base").util.fs.testing.rmrfBestEffort(state_root);
     try writePasteFile(state_root, "3.txt", "OLD_THREE\nOLD_THREE_B\nOLD_THREE_C");
     try writePasteFile(state_root, "7.txt", "OLD_SEVEN\nOLD_SEVEN_B\nOLD_SEVEN_C");
     for ([_][]const u8{ "notes.txt", "12.txt.bak", "x99.txt", "99x.txt", "1_00.txt", ".txt", "40" }) |name|

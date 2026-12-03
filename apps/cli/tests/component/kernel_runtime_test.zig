@@ -7,6 +7,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
 const internal = @import("metacodes-internal");
+const log = @import("metacodes-base").util.log;
+const state_root = @import("metacodes-base").util.state_root;
+const toolchain = @import("metacodes-base").util.toolchain;
 const abi = @import("agentcore-abi");
 const process = @import("platform").process;
 const paths = @import("platform").paths;
@@ -18,12 +21,12 @@ test "L2 the CLI's kernel Runtime carries --state-dir, the install layout, stder
     const len = try tmp.dir.realPath(std.testing.io, &path_buf);
     const state_dir = path_buf[0..len];
 
-    const log_before = internal.util.log.snapshotForTest();
-    defer internal.util.log.restoreForTest(log_before);
-    internal.util.state_root.resetForTest();
-    defer internal.util.state_root.resetForTest();
-    internal.util.toolchain.resetLayoutForTest();
-    defer internal.util.toolchain.resetLayoutForTest();
+    const log_before = log.snapshotForTest();
+    defer log.restoreForTest(log_before);
+    state_root.resetForTest();
+    defer state_root.resetForTest();
+    toolchain.resetLayoutForTest();
+    defer toolchain.resetLayoutForTest();
     defer internal.core.context_caps.configureStateRoot("");
     defer abi.runtime_settings.resetForTest();
     defer process.stopSharingSpawnLockForTest();
@@ -32,12 +35,12 @@ test "L2 the CLI's kernel Runtime carries --state-dir, the install layout, stder
 
     try cc.kernel_runtime.start(.{ .state_dir = state_dir, .release_layout = true, .quiet_stderr = true });
 
-    const resolved = try internal.util.state_root.resolve();
+    const resolved = try state_root.resolve();
     try std.testing.expectEqualStrings(state_dir, resolved.path);
     var caps_buf: [std.fs.max_path_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(state_dir, internal.core.context_caps.configuredStateRoot(&caps_buf));
-    try std.testing.expectEqual(internal.util.toolchain.Layout.release, internal.util.toolchain.currentLayout());
-    try std.testing.expect(!internal.util.log.stderrEnabled());
+    try std.testing.expectEqual(toolchain.Layout.release, toolchain.currentLayout());
+    try std.testing.expect(!log.stderrEnabled());
     const shared = process.sharedSpawnLock() orelse return error.SpawnLockNotShared;
     try std.testing.expect(shared.lock == process.localSpawnSerialLock and shared.unlock == process.localSpawnSerialUnlock);
     if (builtin.os.tag != .windows) {
@@ -68,19 +71,19 @@ test "L2 a state root the CLI already resolved from METACODES_HOME reaches the k
     };
     paths.setEnv("METACODES_HOME", state_dir);
 
-    const log_before = internal.util.log.snapshotForTest();
-    defer internal.util.log.restoreForTest(log_before);
-    internal.util.state_root.resetForTest();
-    defer internal.util.state_root.resetForTest();
-    internal.util.toolchain.resetLayoutForTest();
-    defer internal.util.toolchain.resetLayoutForTest();
+    const log_before = log.snapshotForTest();
+    defer log.restoreForTest(log_before);
+    state_root.resetForTest();
+    defer state_root.resetForTest();
+    toolchain.resetLayoutForTest();
+    defer toolchain.resetLayoutForTest();
     defer internal.core.context_caps.configureStateRoot("");
     defer abi.runtime_settings.resetForTest();
     defer process.stopSharingSpawnLockForTest();
     defer cc.kernel_runtime.stop();
 
-    const resolved = try internal.util.state_root.resolve();
-    try std.testing.expectEqual(internal.util.state_root.Source.env, resolved.source);
+    const resolved = try state_root.resolve();
+    try std.testing.expectEqual(state_root.Source.env, resolved.source);
     try cc.kernel_runtime.start(.{ .state_dir = resolved.path, .release_layout = false });
     var caps_buf: [std.fs.max_path_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(state_dir, internal.core.context_caps.configuredStateRoot(&caps_buf));

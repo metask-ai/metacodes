@@ -1,11 +1,11 @@
 const std = @import("std");
-const model_name = @import("metacodes-internal").api.model_name;
+const model_name = @import("metacodes-base").api.model_name;
 const builtin = @import("builtin");
-const platform_term = @import("metacodes-internal").platform.terminal;
+const platform_term = @import("platform").terminal;
 const terminal_prompt = @import("app/terminal_prompt.zig");
-const pfs = @import("metacodes-internal").platform.fs;
-const platform_signal = @import("metacodes-internal").platform.signal;
-const platform_net = @import("metacodes-internal").platform.net;
+const pfs = @import("platform").fs;
+const platform_signal = @import("platform").signal;
+const platform_net = @import("platform").net;
 const types = @import("metacodes-internal").types;
 const app_mod = @import("metacodes-runner").app_root;
 const startup = @import("metacodes-runner").startup;
@@ -41,7 +41,7 @@ pub const resolveVerifier = startup.resolveVerifier;
 pub const WebEnv = startup.WebEnv;
 pub const resolveWebSurface = startup.resolveWebSurface;
 const repl = @import("repl/loop.zig");
-const version_info = @import("metacodes-internal").version_info;
+const version_info = @import("metacodes-base").version_info;
 const invocation = @import("metacodes-runner").app.invocation;
 const teammate_route_mod = @import("metacodes-runner").app.teammate_route;
 const kernel_commands = @import("metacodes-runner").kernel_commands;
@@ -60,9 +60,9 @@ const build_options = @import("build_info");
 pub const kernel_runtime = @import("kernel_runtime.zig");
 const kernel_auth = @import("kernel_auth.zig");
 const key_sign_in = @import("metacodes-runner").key_sign_in;
-const platform_browser = @import("metacodes-internal").platform.browser;
+const platform_browser = @import("platform").browser;
 
-const VERSION = @import("metacodes-internal").version.semver;
+const VERSION = @import("metacodes-base").version.semver;
 
 pub const std_options = startup.std_options;
 
@@ -79,8 +79,8 @@ fn panicAfterPendingOutput(msg: []const u8, first_trace_addr: ?usize) noreturn {
 }
 
 const compact_summary = @import("metacodes-internal").core.compact_summary;
-const util_time = @import("metacodes-internal").util.time;
-const platform_fs = @import("metacodes-internal").platform.fs;
+const util_time = @import("metacodes-base").util.time;
+const platform_fs = @import("platform").fs;
 pub const repl_headless = @import("metacodes-runner").headless;
 pub const repl_next_step = @import("metacodes-runner").next_step; // pub: the component test reads the route a /model pick moved to
 pub const repl_loop = @import("repl/loop.zig");
@@ -260,7 +260,7 @@ const Terminal = struct {
     }
 
     fn host(_: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const types.Config, api_key: []const u8, running_version: []const u8) void {
-        const log = @import("metacodes-internal").util.log;
+        const log = @import("metacodes-base").util.log;
         // U10-D:`serve [port]` daemon 模式 → 经 registry/host/app_driver 跑 session,SIGINT 优雅关停。
         // --sessions N(N ≥ 0)或 --uds → serveMulti(sessions under /s/<id>/*, created and
         // destroyed over HTTP, U10-C/#254)。
@@ -402,11 +402,11 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
         return 2;
     }
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const exe = @import("metacodes-internal").platform.paths.selfExeRealPath(&exe_buf) orelse {
+    const exe = @import("platform").paths.selfExeRealPath(&exe_buf) orelse {
         std.debug.print("error: cannot locate this executable\n", .{});
         return 1;
     };
-    const source_root = @import("metacodes-internal").util.state_root.prefixOf(exe) orelse {
+    const source_root = @import("metacodes-base").util.state_root.prefixOf(exe) orelse {
         std.debug.print("error: this executable is not inside a release unit (<root>/bin/metacodes)\n", .{});
         return 1;
     };
@@ -514,11 +514,11 @@ fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator
     }
     if (leadingStateDir(init, allocator).value) |dir| options.state_dir = absolutePath(allocator, dir) orelse return 2;
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const exe = @import("metacodes-internal").platform.paths.selfExeRealPath(&exe_buf) orelse {
+    const exe = @import("platform").paths.selfExeRealPath(&exe_buf) orelse {
         std.debug.print("error: cannot locate this executable\n", .{});
         return 1;
     };
-    options.prefix = @import("metacodes-internal").util.state_root.prefixOf(exe) orelse {
+    options.prefix = @import("metacodes-base").util.state_root.prefixOf(exe) orelse {
         std.debug.print("error: this executable is not inside an install (<prefix>/bin/metacodes)\n", .{});
         return 1;
     };

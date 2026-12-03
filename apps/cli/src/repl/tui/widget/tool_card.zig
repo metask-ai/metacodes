@@ -23,8 +23,8 @@ const theme_mod = @import("../theme.zig");
 const layout = @import("../layout.zig");
 const term = @import("../term.zig");
 const render_mod = @import("../../render.zig");
-const highlight = @import("metacodes-internal").highlight.highlight;
-const hl_adapter = @import("metacodes-internal").highlight.hl_adapter;
+const highlight = @import("metacodes-base").highlight.highlight;
+const hl_adapter = @import("metacodes-base").highlight.hl_adapter;
 const sdk_types = @import("agentcore-sdk").types;
 const Theme = theme_mod.Theme;
 

@@ -22,7 +22,7 @@ const Theme = @import("../theme.zig").Theme;
 const term = @import("../term.zig");
 const registry = @import("metacodes-internal").core.agent_job_registry;
 const tool_card = @import("tool_card.zig");
-const util_time = @import("metacodes-internal").util.time;
+const util_time = @import("metacodes-base").util.time;
 const progress = @import("metacodes-internal").teamwork.progress;
 const teamwork_types = @import("metacodes-internal").teamwork.types;
 const TerminalEnv = @import("../term.zig").TerminalEnv;
@@ -294,7 +294,7 @@ fn plural(n: anytype) []const u8 {
 const testing = std.testing;
 const theme_mod = @import("../theme.zig");
 const capture = @import("../test_capture.zig");
-const ppaths = @import("metacodes-internal").platform.paths;
+const ppaths = @import("platform").paths;
 
 fn mkSnap(id: []u8, status: JobStatus, desc: []u8, agent_type: []u8, tool_calls: u32, tokens: u64, current_tool: []u8, current_tool_input: []u8) JobSnapshot {
     return .{
