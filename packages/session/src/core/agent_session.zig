@@ -96,6 +96,8 @@ pub const TEAM_BUILTIN_TOOLS = [_][]const u8{ "TeamCreate", "TeamDelete", "SendM
 /// idle, as `SessionHost` and the C ABI's `jobs->take_due` do.
 pub const CRON_BUILTIN_TOOLS = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" };
 
+pub const WORKSPACE_BUILTIN_TOOLS = [_][]const u8{ "ApplyPatch", "NotebookEdit", "Monitor" };
+
 pub const KG_BUILTIN_TOOLS = [_][]const u8{ "KgRemember", "KgRecall", "KgContext", "FormalAuditTask" };
 
 pub const TASK_BUILTIN_TOOLS = [_][]const u8{ "Task", "Agent", "TaskBatch", "TaskOutput", "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate" };
@@ -117,6 +119,7 @@ pub fn isSessionBuiltin(name: []const u8) bool {
     if (isTeamBuiltin(name)) return true;
     if (containsToolName(&TASK_BUILTIN_TOOLS, name)) return true;
     if (containsToolName(&KG_BUILTIN_TOOLS, name)) return true;
+    if (containsToolName(&WORKSPACE_BUILTIN_TOOLS, name)) return true;
     for (SESSION_BUILTIN_TOOLS) |supported| {
         if (std.mem.eql(u8, supported, name)) return true;
     }
@@ -6291,7 +6294,7 @@ test "restored AgentSession preserves logical identity and operation continuity"
 
 test "AgentRuntime rejects process-only built-ins that AgentSession cannot wire" {
     try std.testing.expectError(error.UnsupportedBuiltinTool, AgentRuntime.create(std.testing.allocator, .{
-        .builtin_tools = &.{"Monitor"},
+        .builtin_tools = &.{"PushNotification"},
     }));
 }
 

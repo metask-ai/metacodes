@@ -1113,8 +1113,11 @@ const AbiSession = struct {
         // candidate during the Permission checkpoint child.
         if (std.mem.eql(u8, tool_name, model_skill_tool.TOOL_NAME))
             return .{ .namespace = .builtin, .name = model_skill_tool.TOOL_NAME };
-        const entry = self.core_session.tools.find(tool_name) orelse
-            return error.InvalidIdentity;
+        const entry = self.core_session.tools.find(tool_name) orelse {
+            if (!session_permission.isKnownBuiltin(tool_name)) return error.InvalidIdentity;
+            const registered = core.tools.getTool(tool_name) orelse return error.InvalidIdentity;
+            return .{ .namespace = .builtin, .name = registered.name };
+        };
         return switch (entry.executor) {
             .builtin => if (session_permission.isKnownBuiltin(tool_name))
                 .{ .namespace = .builtin, .name = entry.definition.name }
@@ -14068,7 +14071,7 @@ test "Revision 6 restore preserves Conversation and invalidates unavailable MCP 
 }
 
 test "ABI Runtime rejects process-only built-ins as invalid input" {
-    const names = [_]wire.BytesViewV1{view("Monitor")};
+    const names = [_]wire.BytesViewV1{view("PushNotification")};
     var config = std.mem.zeroes(wire.RuntimeConfigV1);
     config.struct_size = @sizeOf(wire.RuntimeConfigV1);
     config.builtin_tools = &names;

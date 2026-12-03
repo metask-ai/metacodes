@@ -21075,12 +21075,51 @@ test "L2 task tools: a sub-agent's relative Write lands in the Session's workspa
     try expectRelativeChildWriteInWorkspace("Task", "{\\\"description\\\":\\\"probe\\\",\\\"prompt\\\":\\\"write it\\\",\\\"run_in_background\\\":true}", "relative-background-child.txt", 1);
 }
 
-test "L2 task tools: a process-only tool such as Monitor is still refused" {
+test "L2 workspace tools: ApplyPatch adds a file in the workspace, NotebookEdit replaces a cell and Monitor starts a background command the jobs table lists" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const notebook = "{\"cells\":[{\"cell_type\":\"code\",\"id\":\"c1\",\"metadata\":{},\"source\":[\"OLD_SOURCE\"],\"outputs\":[],\"execution_count\":null}],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":5}";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "nb.ipynb" }), .data = notebook });
+    const bodies = [_][]const u8{
+        teamToolSse("p1", "ApplyPatch", "{\\\"patch\\\":\\\"*** Begin Patch\\\\n*** Add File: patched.txt\\\\n+PATCHED\\\\n*** End Patch\\\"}"),
+        teamToolSse("n1", "NotebookEdit", "{\\\"notebook_path\\\":\\\"nb.ipynb\\\",\\\"cell_id\\\":\\\"c1\\\",\\\"new_source\\\":\\\"NEW_SOURCE\\\"}"),
+        teamToolSse("m1", "Monitor", "{\\\"command\\\":\\\"printf MONITORED\\\",\\\"description\\\":\\\"watch\\\"}"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("ApplyPatch"), sdk.bytesView("NotebookEdit"), sdk.bytesView("Monitor") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    const result = try host.run("edit the workspace");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    for (1..4) |index| try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, index), "\"is_error\":true") == null);
+    const patched = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "patched.txt" }), fixture.arena(), .limited(4096));
+    try std.testing.expectEqualStrings("PATCHED\n", patched);
+    const edited = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "nb.ipynb" }), fixture.arena(), .limited(1 << 16));
+    try std.testing.expect(std.mem.indexOf(u8, edited, "NEW_SOURCE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, edited, "OLD_SOURCE") == null);
+    const listed = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+    const shell = listed.get("shell").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), shell.len);
+    try std.testing.expectEqualStrings("printf MONITORED", shell[0].object.get("command").?.string);
+}
+
+test "L2 task tools: a process-only tool such as PushNotification is still refused" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&diagnostic);
-    const batch = [_]wire.BytesViewV1{sdk.bytesView("Monitor")};
+    const batch = [_]wire.BytesViewV1{sdk.bytesView("PushNotification")};
     var config = std.mem.zeroes(wire.RuntimeConfigV1);
     config.struct_size = @sizeOf(wire.RuntimeConfigV1);
     config.builtin_tools = &batch;
