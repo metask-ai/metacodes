@@ -607,6 +607,10 @@ fn readBounded(gpa: std.mem.Allocator, path: []const u8) ReadResult {
 
 /// `<state root>/.env.example`: every provider in `profiles` with its
 /// canonical variable, plus the selection variables. No value in it.
+pub fn renderBuiltinExample(arena: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    return renderExample(arena, &registry_mod.BUILTIN_PROFILES);
+}
+
 pub fn renderExample(arena: std.mem.Allocator, profiles: []const profile_mod.ProviderProfile) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     errdefer out.deinit();

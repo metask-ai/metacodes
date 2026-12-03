@@ -300,7 +300,7 @@ releases with the main project (§2a).
 ```
 A cut ──▶ release PR ──(human merges)──▶ B tag ──▶ C build+draft ──(human publishes)──▶ D reopen dev
    release_cut.py (maintainer)   release-tag.yml      release.yml (dispatched by B,     release_cut.py --reopen
-                                 (pull_request_target) or a hand-pushed tag)            (maintainer)
+                                 (push to main)        or a hand-pushed tag)            (maintainer)
 ```
 
 ### Stage A — cut (`scripts/release_cut.py`, run by a maintainer)
@@ -367,27 +367,36 @@ fast path below instead of the suites.
 
 ### Stage B — tag (`release-tag.yml`)
 
-`on: pull_request_target: types: [closed], branches: [main]` (and
-`base.ref == 'main'` in the job condition, so a labelled PR merged into an
-unprotected branch cannot mint a tag) — not `pull_request`: a
-`pull_request` run executes the workflow file from the PR's merge commit, so a
-PR that edited `release-tag.yml` would run its own edit with the write token
-below. `pull_request_target` runs the file from the base branch, and the job
-**checks out nothing**: every input is read through the API. It has
-`permissions: contents: write, actions: write` (tag creation and
-`workflow_dispatch`; nothing else) and `GH_TOKEN: ${{ github.token }}` in
-`env`. It runs only when all of these hold: `merged == true`, the `release`
-label is present, `head.repo.full_name == github.repository`, and the PR
-title is `release: <version>` where `<version>` equals `.version` in
-`build.zig.zon` fetched with `gh api
-repos/{owner}/{repo}/contents/build.zig.zon?ref=<merge_commit_sha>` and
-carries no `-dev`. It never uses `GITHUB_SHA` / `GITHUB_REF` (for a closed PR
-those name the base branch and its latest merge, which a later merge can move);
-the tag is created through the git-data API at
-`github.event.pull_request.merge_commit_sha`. If the tag already exists it must
-peel to that same SHA (a hand-made tag at the right commit is fine); a tag at
-another commit **fails the job** with both SHAs in the log, it is never
-silently accepted.
+`on: push: branches: [main]`. The workflow first ran on
+`pull_request_target: closed`; since 2026-12-02 GitHub blocks that event on
+public repositories unless an Actions event policy allows it, and every run
+ended in `startup_failure` (META-374). A push run executes the workflow file
+at the pushed commit, which is `main` itself, so a PR that edits
+`release-tag.yml` still cannot run its own edit with the write token below
+before it is reviewed and merged — the same guarantee `pull_request_target`
+gave, without a repository policy exception. The job **checks out nothing**:
+every input is read through the API. It has `permissions: contents: write,
+actions: write, pull-requests: read` (tag creation, `workflow_dispatch`, and
+the commit-to-PR lookup; nothing else) and `GH_TOKEN: ${{ github.token }}` in
+`env`. Every push to `main` starts the job: no commit message is a reliable
+filter, because a release PR rebase-merged after a review fix ends on that
+fix's commit (`docs: correct release notes`). The job lists
+`repos/{owner}/{repo}/commits/<pushed sha>/pulls` and keeps the PRs merged
+with `merge_commit_sha` equal to the pushed commit (for a rebase merge,
+GitHub's last rebased commit). Only while there is none, which is how the
+index lagging the push looks, it asks again, three tries ten seconds apart;
+an ordinary merge finds its own PR at once and ends there. It continues only
+for a merged PR that also has base `main`, the `release`
+label, `head.repo.full_name == github.repository`, and the title
+`release: <version>` where `<version>` equals `.version` in `build.zig.zon`
+fetched with `gh api
+repos/{owner}/{repo}/contents/build.zig.zon?ref=<merge commit>` and carries no
+`-dev`. Anything else ends the job green with "nothing to tag". The tag is
+created through the git-data API at that merge commit. If the tag already
+exists it must peel to that same SHA (a hand-made tag at the right commit is
+fine); a tag at another commit **fails the job** with both SHAs in the log, it
+is never silently accepted. A merge made with a workflow's own `GITHUB_TOKEN`
+fires no push run (recursion guard); release PRs are merged by a maintainer.
 
 A tag created with `GITHUB_TOKEN` does not fire `release.yml`'s `push: tags`
 trigger (recursion guard), so the job then starts stage C explicitly:
@@ -614,7 +623,7 @@ further PRs. The branch is kept, not deleted, so its commits stay reachable.
 | `sdk/agentcore-releases.json`, `sdk/CHANGELOG.md` (new, §2a) | the ledger; AgentCore's own release notes |
 | `scripts/check_version_state.py` (new, wired into `doc:check`) | a bare version is legal only on the tagged commit or a `release/<version>` head; closes the reopen window |
 | `scripts/tests/test_release_cut.py` (new) | level table, floor rule, changelog rewrite idempotence, refusal cases |
-| `.github/workflows/release-tag.yml` (new) | stage B: `pull_request_target: closed`, API-only, tag at `merge_commit_sha`, dispatch `release.yml` |
+| `.github/workflows/release-tag.yml` (new) | stage B: `push` to `main` (was `pull_request_target: closed` until GitHub blocked it by default), API-only PR lookup, tag at the merge commit, dispatch `release.yml` |
 | `.github/workflows/release.yml` | tag trigger, event-aware `RELEASE_REF`/`DRY_RUN` replacing every `inputs.tag`, publish only for bare tags, rerun-safe draft handling, notes from changelog |
 | `release/LAYOUT.md` | fix "ReleaseSafe" (the executable is `ReleaseSmall`, `build.zig`), publish flow with stages A–D |
 | `README.md` | Lean kernels are not in the release unit (matches `release/LAYOUT.md`) |

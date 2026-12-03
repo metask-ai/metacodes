@@ -43,6 +43,10 @@ pub const provider_config = @import("provider.zig");
 pub const models_config = @import("models.zig");
 pub const mcp_admin = @import("mcp_admin.zig");
 pub const workspace_admin = @import("workspace_admin.zig");
+pub const transcript_admin = @import("transcript.zig");
+pub const jobs_admin = @import("jobs.zig");
+pub const team_mail = @import("team_mail.zig");
+pub const kg_admin = @import("kg.zig");
 
 comptime {
     const naming = @import("metacodes-guard").mcp.naming;
@@ -8869,6 +8873,89 @@ const team_api_v1 = wire.TeamApiV1{
     .reserved0 = 0,
     .describe = teamDescribe,
     .poll = teamPoll,
+    .deliver_message = SessionJsonCall(teamDeliverMessage).run,
+    .read_inbox = SessionJsonCall(teamReadInbox).run,
+};
+
+fn sessionBusy(failure: *auth_login.Failure) auth_login.Error {
+    return auth_login.refuse(failure, wire.STATUS_BUSY, "the session is running, compacting or being changed");
+}
+
+fn sessionUnusable(failure: *auth_login.Failure) auth_login.Error {
+    return auth_login.refuse(failure, wire.STATUS_INVALID_STATE, "the session can no longer be used");
+}
+
+fn teamDeliverMessage(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return team_mail.deliver(if (self.core_session.swarm) |*sw| sw else null, request, failure);
+}
+
+fn teamReadInbox(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    _ = request;
+    if (!self.tryBeginCheckpoint()) return sessionBusy(failure);
+    defer self.finishCheckpoint();
+    return team_mail.readInbox(if (self.core_session.swarm) |*sw| sw else null, failure);
+}
+
+fn jobsList(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return jobs_admin.list(self.core_session, request, failure);
+}
+
+fn jobsDescribe(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return jobs_admin.describe(self.core_session, request, failure);
+}
+
+fn jobsCancel(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return jobs_admin.cancel(self.core_session, request, failure);
+}
+
+fn SessionJsonCall(comptime call: fn (*AbiSession, []const u8, *auth_login.Failure) auth_login.Error![]u8) type {
+    return struct {
+        fn run(
+            handle: ?*wire.SessionHandle,
+            request_json: wire.BytesViewV1,
+            out_result_json: ?*wire.OwnedBytesV1,
+            out_error: ?*wire.OwnedBytesV1,
+        ) callconv(.c) u32 {
+            if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+            emptyError(out_error);
+            const self = sessionFrom(handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
+            const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+            const request = jsonRequest(request_json, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+            var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+            const encoded = call(self, request, &failure) catch return jsonFailed(failure, out, out_error);
+            return ownedJson(out, encoded);
+        }
+    };
+}
+
+const transcript_api_v1 = wire.TranscriptApiV1{
+    .struct_size = @sizeOf(wire.TranscriptApiV1),
+    .reserved0 = 0,
+    .list_sessions = JsonCall(transcript_admin.listSessions).run,
+    .read_messages = JsonCall(transcript_admin.readMessages).run,
+    .resolve_session_id = JsonCall(transcript_admin.resolveSessionId).run,
+};
+
+const jobs_api_v1 = wire.JobsApiV1{
+    .struct_size = @sizeOf(wire.JobsApiV1),
+    .reserved0 = 0,
+    .list = SessionJsonCall(jobsList).run,
+    .describe = SessionJsonCall(jobsDescribe).run,
+    .cancel = SessionJsonCall(jobsCancel).run,
+};
+
+const kg_api_v1 = wire.KgApiV1{
+    .struct_size = @sizeOf(wire.KgApiV1),
+    .reserved0 = 0,
+    .status = JsonCall(kg_admin.status).run,
+    .plan_view = JsonCall(kg_admin.planView).run,
+    .sync = JsonCall(kg_admin.sync).run,
 };
 
 fn loginFrom(handle: *wire.LoginHandle) *auth_login.Login {
@@ -8964,8 +9051,11 @@ fn authCompleteLogin(
     const self = loginFrom(login orelse return fail(wire.STATUS_INVALID_ARGUMENT, "login is required", out_error));
     const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
     const request = authBytes(request_json, wire.MAX_AUTH_REQUEST_BYTES_V1, "request_json must be UTF-8 JSON within MAX_AUTH_REQUEST_BYTES_V1", out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
-    var failure: auth_login.Failure = undefined;
-    const encoded = auth_login.completeLogin(self, request, &failure) catch return authFailed(failure, out_error);
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const encoded = auth_login.completeLogin(self, request, &failure) catch {
+        if (failure.result) |result| out.* = .{ .ptr = result.ptr, .len = result.len };
+        return authFailed(failure, out_error);
+    };
     return ownedJson(out, encoded);
 }
 
@@ -9205,6 +9295,9 @@ const api_v1 = wire.ApiV1{
     .provider = &provider_api_v1,
     .models = &models_api_v1,
     .agents = &agents_api_v1,
+    .transcript = &transcript_api_v1,
+    .jobs = &jobs_api_v1,
+    .kg = &kg_api_v1,
 };
 
 pub export fn metask_agentcore_get_api(requested_abi: u32) callconv(.c) ?*const anyopaque {
@@ -9406,7 +9499,12 @@ test "ABI discovery is versioned" {
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
     try std.testing.expectEqual(@as(u32, 30), api.abi_revision);
-    try std.testing.expectEqual(@as(usize, 112), api.struct_size);
+    try std.testing.expectEqual(@as(usize, 136), api.struct_size);
+    try std.testing.expectEqual(@as(u32, 40), api.team.?.struct_size);
+    try std.testing.expect(api.team.?.read_inbox != null);
+    try std.testing.expectEqual(@as(u32, 32), api.transcript.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 32), api.jobs.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 32), api.kg.?.struct_size);
     try std.testing.expectEqual(@as(u32, 56), api.session.?.struct_size);
     try std.testing.expect(api.session.?.update_credential != null);
     try std.testing.expect(api.runtime != null);

@@ -1590,6 +1590,12 @@ pub const JsonRequestFnV1 = *const fn (
     out_result_json: ?*OwnedBytesV1,
     out_diagnostic: ?*OwnedBytesV1,
 ) callconv(.c) u32;
+pub const SessionJsonRequestFnV1 = *const fn (
+    session: ?*SessionHandle,
+    request_json: BytesViewV1,
+    out_result_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
 pub const McpBeginLoginFnV1 = *const fn (
     runtime: ?*RuntimeHandle,
     request_json: BytesViewV1,
@@ -1712,6 +1718,9 @@ pub const ApiV1 = extern struct {
     provider: ?*const ProviderApiV1,
     models: ?*const ModelsApiV1,
     agents: ?*const AgentsApiV1,
+    transcript: ?*const TranscriptApiV1,
+    jobs: ?*const JobsApiV1,
+    kg: ?*const KgApiV1,
 };
 
 /// Revision 24 (issue #277): the Session's host-scheduled team.
@@ -1720,6 +1729,8 @@ pub const TeamApiV1 = extern struct {
     reserved0: u32,
     describe: ?TeamDescribeFnV1,
     poll: ?TeamPollFnV1,
+    deliver_message: ?SessionJsonRequestFnV1,
+    read_inbox: ?SessionJsonRequestFnV1,
 };
 
 pub const AuthApiV1 = extern struct {
@@ -1760,6 +1771,30 @@ pub const AgentsApiV1 = extern struct {
     struct_size: u32,
     reserved0: u32,
     list: ?JsonRequestFnV1,
+};
+
+pub const TranscriptApiV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    list_sessions: ?JsonRequestFnV1,
+    read_messages: ?JsonRequestFnV1,
+    resolve_session_id: ?JsonRequestFnV1,
+};
+
+pub const JobsApiV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    list: ?SessionJsonRequestFnV1,
+    describe: ?SessionJsonRequestFnV1,
+    cancel: ?SessionJsonRequestFnV1,
+};
+
+pub const KgApiV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    status: ?JsonRequestFnV1,
+    plan_view: ?JsonRequestFnV1,
+    sync: ?JsonRequestFnV1,
 };
 
 test "ABI v1 public layouts are fixed on supported 64-bit targets" {
@@ -1815,7 +1850,8 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(SkillApiV1));
     try std.testing.expectEqual(@as(usize, 104), @sizeOf(McpApiV1));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(GoalApiV1));
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(TeamApiV1));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(TeamApiV1));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(TeamApiV1, "read_inbox"));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(TeamConfigV1));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(GoalSetV1));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(GoalUpdateV1));
@@ -1824,7 +1860,13 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(GoalUpdateV1, "objective"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(GoalUpdateV1, "token_budget"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(GoalUpdateV1, "action_code"));
-    try std.testing.expectEqual(@as(usize, 112), @sizeOf(ApiV1));
+    try std.testing.expectEqual(@as(usize, 136), @sizeOf(ApiV1));
+    try std.testing.expectEqual(@as(usize, 112), @offsetOf(ApiV1, "transcript"));
+    try std.testing.expectEqual(@as(usize, 120), @offsetOf(ApiV1, "jobs"));
+    try std.testing.expectEqual(@as(usize, 128), @offsetOf(ApiV1, "kg"));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(TranscriptApiV1));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(JobsApiV1));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(KgApiV1));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(ApiV1, "goal"));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(ApiV1, "team"));
     try std.testing.expectEqual(@as(usize, 80), @offsetOf(ApiV1, "auth"));

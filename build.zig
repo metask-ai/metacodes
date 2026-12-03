@@ -104,7 +104,7 @@ const lower_package_deps = [lower_packages.len][]const []const u8{
     &.{ "base", "ai", "guard" },
     &.{ "base", "ai", "kernel", "guard" },
     &.{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry" },
-    &.{ "base", "ai", "kernel", "guard", "coding" },
+    &.{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding" },
     &.{ "base", "ai", "kernel", "guard", "coding" },
 };
 const PackageModules = [lower_packages.len]*std.Build.Module;
@@ -173,8 +173,7 @@ fn addPackages(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) v
 fn addAgentCorePackages(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) void {
     const modules = packageModules(b, evaluation_shadow);
     for (modules, lower_packages) |dependency, name| {
-        if (std.mem.eql(u8, name, "teamwork") or
-            std.mem.eql(u8, name, "lsp") or
+        if (std.mem.eql(u8, name, "lsp") or
             std.mem.eql(u8, name, "jev") or
             std.mem.eql(u8, name, "telemetry")) continue;
         mod.addImport(b.fmt("metacodes-{s}", .{name}), dependency);
@@ -2744,6 +2743,7 @@ pub fn build(b: *std.Build) void {
     cli_suite_mod.addImport("test_core", cli_test_core_mod);
     cli_suite_mod.addImport("metacodes-internal", test_cc_mod.import_table.get("metacodes-internal").?);
     cli_suite_mod.addImport("agentcore-abi", test_cc_mod.import_table.get("agentcore-abi").?);
+    cli_suite_mod.addImport("metacodes-runner", test_cc_mod.import_table.get("metacodes-runner").?);
     cli_suite_mod.addImport("tinykg_binary", test_tinykg_binary_mod);
     cli_suite_mod.addAnonymousImport("vterm_screen_parity", .{ .root_source_file = b.path("tests/fixtures/vterm/screen_parity.jsonl") });
     addPlatform(b, cli_suite_mod);

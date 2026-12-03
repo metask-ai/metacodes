@@ -769,6 +769,7 @@ pub fn main(init: std.process.Init) !void {
     try exerciseAuth(a, api, runtime.?, state_dir);
     try exerciseProvider(a, api, runtime.?, state_dir);
     try exerciseManagement(a, api, runtime.?);
+    try exerciseHistory(a, api, runtime.?, workspace);
     var mcp_configuration = std.mem.zeroes(wire.McpConfigurationV1);
     mcp_configuration.struct_size = @sizeOf(wire.McpConfigurationV1);
     mcp_configuration.desired_revision = 1;
@@ -1341,7 +1342,7 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus(.ok, api.runtime().destroy()(runtime, &diagnostic), diagnostic);
     runtime = null;
 
-    std.debug.print("AgentCore source-free consumer: Revision 30 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
+    std.debug.print("AgentCore source-free consumer: Revision 30 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions and knowledge graph status, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
 }
 
 /// Revision 25 (#336): one Session's provider credential, rotated twice
@@ -1598,6 +1599,22 @@ fn exerciseProvider(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHa
     api.bufferRelease()(&out);
     try expectStatus(.ok, provider.removeCustom()(runtime, sdk.bytesView("{\"provider\":\"consumer-relay\"}"), &out, &diagnostic), diagnostic);
     if (!(try authJson(a, api, &out)).object.get("definition").?.bool) return error.CustomProviderNotRemoved;
+}
+
+fn exerciseHistory(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, workspace: []const u8) !void {
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var request: std.Io.Writer.Allocating = .init(a);
+    try request.writer.writeAll("{\"cwd\":");
+    try std.json.Stringify.value(workspace, .{}, &request.writer);
+    try request.writer.writeAll("}");
+    try expectStatus(.ok, api.transcript().listSessions()(runtime, sdk.bytesView(request.written()), &out, &diagnostic), diagnostic);
+    const sessions = try authJson(a, api, &out);
+    if (sessions.object.get("sessions").? != .array) return error.SessionsNotListed;
+    try expectStatus(.ok, api.kg().status()(runtime, sdk.bytesView(request.written()), &out, &diagnostic), diagnostic);
+    const kg = try authJson(a, api, &out);
+    if (kg.object.get("ready").? != .bool) return error.KgStatusMissing;
 }
 
 fn exerciseManagement(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle) !void {
