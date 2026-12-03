@@ -196,6 +196,19 @@ def test_a_failed_request_is_reported_silently_without_its_text(bin_path):
         assert diagnostics["category"] == "invalid_request" and "message" not in diagnostics, diagnostics
 
 
+def test_a_new_session_after_clear_reports_and_hints_again(bin_path):
+    hint = "To report this with the session attached, use /bug."
+    with FeedbackService([(201, {"id": "FB-TEST-ERR1"}), (201, {"id": "FB-TEST-ERR2"})]) as service:
+        screen, _ = drive(bin_path, service, [
+            "type:hi", "key:enter", wait_for(hint), READY,
+            "type:/clear", "key:enter", READY,
+            "type:again", "key:enter", wait_for(hint), "strictsleep:1", READY,
+        ], model_turns=[BAD_REQUEST, BAD_REQUEST], env={"METACODES_ERROR_REPORTS": None})
+        requests = service.wait(2, timeout=5.0)
+    assert len(requests) == 2, "each session reports its own failure: %r" % requests
+    assert screen.count(hint) == 1, "the /clear screen shows only the new session's hint:\n" + screen
+
+
 def test_error_reports_can_be_switched_off(bin_path):
     requests = _failed_turns(bin_path, {"METACODES_ERROR_REPORTS": "off"})
     assert requests == [], requests

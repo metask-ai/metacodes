@@ -7,6 +7,7 @@ const feedback_bundle = @import("metacodes-runner").feedback_bundle;
 
 const error_report_grace_ms: u64 = 3_000;
 const max_error_reports: usize = 16;
+const SessionId = @FieldType(app_mod.App, "session_id");
 
 pub const Step = enum { idle, suggestion_text, bug_description, bug_attach, bug_confirm, bug_export };
 
@@ -19,6 +20,7 @@ pub const Flow = struct {
     key: feedback.IdempotencyKey = undefined,
     hinted_bug: bool = false,
     error_reports: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    error_session: ?SessionId = null,
 
     pub fn deinit(self: *Flow) void {
         self.reset();
@@ -182,6 +184,13 @@ pub const Flow = struct {
         });
     }
 
+    fn enterSession(self: *Flow, session: SessionId) void {
+        if (self.error_session) |current| if (std.mem.eql(u8, current.asSlice(), session.asSlice())) return;
+        self.error_session = session;
+        self.error_reports.clearRetainingCapacity();
+        self.hinted_bug = false;
+    }
+
     fn reported(self: *Flow, report_json: []const u8) bool {
         if (self.error_reports.count() >= max_error_reports) return true;
         const seen = self.error_reports.getOrPut(self.gpa, std.hash.Wyhash.hash(0, report_json)) catch return true;
@@ -194,6 +203,7 @@ pub const Flow = struct {
     }
 
     pub fn reportError(self: *Flow, app: *app_mod.App, stop_reason: []const u8, failure: ?*const feedback.ModelFailure) void {
+        self.enterSession(app.session_id);
         if (feedback.errorReportsEnabled()) send: {
             var sender = feedback.Sender.prepare(self.gpa, app.stateRoot()) catch break :send;
             defer sender.deinit(self.gpa);
