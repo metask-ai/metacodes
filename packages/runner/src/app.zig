@@ -158,7 +158,7 @@ const mcp_hotplug = @import("app/mcp_hotplug.zig");
 const mcp_config_mod = @import("metacodes-internal").mcp.config;
 const tool_changes_mod = @import("metacodes-internal").core.tool_changes;
 const util_time_mod = @import("metacodes-internal").util.time;
-const kg_startup = @import("app/kg_startup.zig");
+const kg_startup = @import("metacodes-internal").kg.startup;
 const time_context_mod = @import("metacodes-internal").core.time_context;
 const McpSession = @import("metacodes-internal").mcp.registry_bridge.McpSession;
 const ActiveSkillState = @import("metacodes-internal").skills.active.ActiveSkillState;
@@ -731,7 +731,7 @@ pub const App = struct {
     kg: ?@import("metacodes-internal").kg.client.KgClient = null,
     /// Starts this install's TinyKG service when a session needs it; owned
     /// here, shared by `kg` and every clone of it (address-stable).
-    kg_autostart: ?*@import("app/kg_autostart.zig").Autostart = null,
+    kg_autostart: ?*@import("metacodes-internal").kg.autostart.Autostart = null,
     /// per-project 指针目录 `{home}/.metacodes/projects/<hash>`(kg_root/kg_inbox 落此)。owned。
     kg_projects_dir: []u8 = &.{},
     /// KG 启动注入快照(kg/inject.zig;owned)。空串=空态(不注入)。
@@ -4901,14 +4901,7 @@ pub const App = struct {
     fn initMemdir(app: *App) void {
         const memdir = @import("metacodes-internal").core.memory.memdir;
         if (!app.config.long_horizon_arm.usesAutoMemory(memdir.isEnabled())) return;
-        const state_dir = app.stateRoot();
-        const cwd = app.cwdAbs();
-        if (state_dir.len == 0 or cwd.len == 0) return;
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = memdir.memdirPath(state_dir, cwd, &buf);
-        if (path.len == 0) return;
-        memdir.ensureDir(state_dir, cwd) catch {}; // mkdir 失败不致命:写盘时模型拿到错误
-        app.memdir_abs = app.allocator.dupe(u8, path) catch return;
+        app.memdir_abs = memdir.ensure(app.allocator, app.stateRoot(), app.cwdAbs()) orelse return;
         // 挂到 permission_ctx:写 memdir 子树内文件任何模式豁免(decision isAutoMemPath)。
         app.permission_ctx.memdir_abs = app.memdir_abs;
     }
@@ -5331,38 +5324,21 @@ pub const App = struct {
         // **domain/指针目录都锚定 git 根**(H5:同一仓库无论从哪个子目录启动都是同一
         // domain,否则记忆按 cwd 碎片化——BM25/隔离/global 全建立在"一仓一 domain"上)。
         // project_dir = findRepoRoot(沿 cwd 上溯 .git);非 git repo 退 cwd。
-        const anchor = app.project_dir orelse cwd;
-        const anchor_hash = @import("metacodes-internal").core.transcript.hashCwd(anchor);
-        app.kg_projects_dir = std.fmt.allocPrint(app.allocator, "{s}/projects/{s}", .{ state_dir, anchor_hash[0..] }) catch return;
-        // **必须建目录**(Linus H1):否则从 git 子目录启动时 anchor_hash != cwd_hash,
-        // projects/<anchor_hash> 无人 mkdir → plan 落图的 kg_root 指针 writeIdPointer 失败
-        // 被 catch{} 吞 → frontier 永不呈现 → 整个 P2 跨会话恢复静默半死。逐级 mkdir。
-        mkdirKgProjectsDir(app.allocator, state_dir, anchor_hash);
-
-        // domain = git 根 basename + git 根 hash 前 8(可读 + 防撞)。
-        const domain_override: ?[]const u8 = if (std.c.getenv("METACODES_KG_DOMAIN")) |value|
-            std.mem.span(value)
-        else
-            null;
-        const domain = @import("metacodes-internal").kg.project.domain(app.allocator, anchor, domain_override) catch |err| {
-            @import("metacodes-internal").util.log.warn("kg", "project domain override rejected: {s}", .{@errorName(err)});
-            return;
-        };
-        defer app.allocator.free(domain);
-
         // Nobody should have to remember `metacodes kgd`: the client asks this
         // host to provision and start the install's service when it needs it.
-        if (app.kg_autostart == null) app.kg_autostart = @import("app/kg_autostart.zig").Autostart.create(app.allocator, state_dir);
-        var client = @import("metacodes-internal").kg.client.KgClient.init(app.allocator, .{
+        if (app.kg_autostart == null) app.kg_autostart = @import("metacodes-internal").kg.autostart.Autostart.create(app.allocator, state_dir);
+        const opened = kg_startup.open(app.allocator, .{
             .state_root = state_dir,
-            .domain = domain,
-            .config_bin = null, // config.json kg_bin(P2 接线)
-            .config_store = null,
-            // exe_dir 不传:与 rg / kernel 同走 platform.paths.selfExeRealPath(OS 级 self-exe +
-            // realpath),不再从 argv[0] 推导;字段只留给测试注入。
+            .anchor = app.project_dir orelse cwd,
             .io = app.api_client.http_client.io,
             .autostart = if (app.kg_autostart) |starter| starter.hook() else null,
-        }) catch return;
+        }) catch |err| {
+            @import("metacodes-internal").util.log.warn("kg", "knowledge graph unavailable: {s}", .{@errorName(err)});
+            return;
+        };
+        app.kg_projects_dir = opened.projects_dir;
+        app.allocator.free(opened.domain);
+        var client = opened.client;
         const identity = app.session_id.asSlice();
         if (app.config.kg_connect == .first_request) {
             if (kg_startup.Startup.begin(app.allocator, client, app.kg_projects_dir, identity)) |startup| {
@@ -5468,24 +5444,6 @@ pub const App = struct {
 
     /// 逐级建 `{home}/.metacodes/projects/<hash>`(Linus H1)。best-effort:失败静默
     /// (下游 writeIdPointer 会 log.warn;此处仅尽量把目录建出来)。
-    fn mkdirKgProjectsDir(allocator: std.mem.Allocator, state_dir: []const u8, hash: [16]u8) void {
-        // The state root itself is created with its parents (an install's
-        // `<prefix>/state` or a --state-dir); below it, one level at a time.
-        @import("metacodes-internal").util.fs.mkdirParents(state_dir) catch return;
-        {
-            const dir = std.fmt.allocPrint(allocator, "{s}/projects", .{state_dir}) catch return;
-            defer allocator.free(dir);
-            const dz = allocator.dupeZ(u8, dir) catch return;
-            defer allocator.free(dz);
-            _ = pfs.mkdir(dz, 0o700);
-        }
-        const full = std.fmt.allocPrint(allocator, "{s}/projects/{s}", .{ state_dir, hash[0..] }) catch return;
-        defer allocator.free(full);
-        const fz = allocator.dupeZ(u8, full) catch return;
-        defer allocator.free(fz);
-        _ = pfs.mkdir(fz, 0o700);
-    }
-
     /// Shift+Tab 的纯状态机:当前 mode → 下一个 mode。
     /// 循环档(default/acceptEdits)两者轮转;非循环档(bypass/auto/dont_ask)→ default。
     /// 抽成纯函数让状态机可纯单测(不构造 App),cyclePermMode 只做副作用接线。

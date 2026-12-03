@@ -157,7 +157,7 @@ const InProcessService = struct {
     /// Why the last launch failed, for the test's own failure message.
     last_error: ?anyerror = null,
 
-    fn launcher(self: *InProcessService) cc.kg_autostart.Autostart.Launcher {
+    fn launcher(self: *InProcessService) core.kg_autostart.Autostart.Launcher {
         return .{ .ctx = self, .launch = launch };
     }
 
@@ -266,7 +266,7 @@ test "Kgd: a service of another state root on this install's port is never taken
     // own service there.
     var service = InProcessService{ .allocator = a };
     defer service.deinit();
-    const autostart = cc.kg_autostart.Autostart.create(a, root) orelse return error.SkipZigTest;
+    const autostart = core.kg_autostart.Autostart.create(a, root) orelse return error.SkipZigTest;
     defer autostart.destroy();
     autostart.launcher = service.launcher();
     var kg = try core.kg_client.KgClient.init(a, .{
@@ -394,7 +394,7 @@ test "Kgd: a session holding a stale pin has the host repin this install's servi
     // and store.
     var unused = InProcessService{ .allocator = a };
     defer unused.deinit();
-    const autostart = cc.kg_autostart.Autostart.create(a, root) orelse return error.SkipZigTest;
+    const autostart = core.kg_autostart.Autostart.create(a, root) orelse return error.SkipZigTest;
     defer autostart.destroy();
     autostart.launcher = unused.launcher();
     var kg = try core.kg_client.KgClient.init(a, .{ .state_root = root, .domain = "stale-pin-probe", .io = io_runtime.io(), .autostart = autostart.hook() });
@@ -447,7 +447,7 @@ test "Kgd: the host pins the installed binaries before it starts the service, so
 
     var service = InProcessService{ .allocator = a };
     defer service.deinit();
-    const autostart = cc.kg_autostart.Autostart.create(a, root) orelse return error.SkipZigTest;
+    const autostart = core.kg_autostart.Autostart.create(a, root) orelse return error.SkipZigTest;
     defer autostart.destroy();
     autostart.launcher = service.launcher();
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
@@ -501,7 +501,7 @@ test "Kgd: a stale pin in a METACODES_KG_CONFIG file is reported, never rewritte
     try service.start(root, config_path);
     var unused = InProcessService{ .allocator = a };
     defer unused.deinit();
-    const autostart = cc.kg_autostart.Autostart.create(a, root) orelse return error.SkipZigTest;
+    const autostart = core.kg_autostart.Autostart.create(a, root) orelse return error.SkipZigTest;
     defer autostart.destroy();
     autostart.launcher = unused.launcher();
     var io_runtime = @import("platform").signal.threadedIo(a, .{});

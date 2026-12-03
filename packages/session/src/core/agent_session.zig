@@ -45,6 +45,7 @@ const ToolDefinition = @import("metacodes-ai").json.ToolDefinition;
 const tool_observation_journal = @import("metacodes-guard").core.tool_observation_journal;
 const project_rule_activation = @import("metacodes-coding").core.project_rule_activation;
 const learning_turn = @import("metacodes-coding").core.learning_turn;
+const kg_attachment = @import("kg_attachment.zig");
 const log = @import("metacodes-base").util.log;
 const util_fs = @import("metacodes-base").util.fs;
 const prompt_sections = @import("metacodes-guard").core.prompt_sections;
@@ -95,6 +96,8 @@ pub const TEAM_BUILTIN_TOOLS = [_][]const u8{ "TeamCreate", "TeamDelete", "SendM
 /// idle, as `SessionHost` and the C ABI's `jobs->take_due` do.
 pub const CRON_BUILTIN_TOOLS = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" };
 
+pub const KG_BUILTIN_TOOLS = [_][]const u8{ "KgRemember", "KgRecall", "KgContext", "FormalAuditTask" };
+
 pub const TASK_BUILTIN_TOOLS = [_][]const u8{ "Task", "Agent", "TaskBatch", "TaskOutput", "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate" };
 
 const AGENT_JOB_TOOLS = [_][]const u8{ "Task", "Agent", "TaskBatch", "TaskOutput", "TaskStop" };
@@ -113,6 +116,7 @@ pub fn isTeamBuiltin(name: []const u8) bool {
 pub fn isSessionBuiltin(name: []const u8) bool {
     if (isTeamBuiltin(name)) return true;
     if (containsToolName(&TASK_BUILTIN_TOOLS, name)) return true;
+    if (containsToolName(&KG_BUILTIN_TOOLS, name)) return true;
     for (SESSION_BUILTIN_TOOLS) |supported| {
         if (std.mem.eql(u8, supported, name)) return true;
     }
@@ -895,6 +899,7 @@ pub const SessionConfig = struct {
     permission_mode: types.PermissionMode = .default,
     permission_rules: ?permission_settings.RuleSetInput = null,
     workspace: WorkspaceConfig,
+    kg_state_root: []const u8 = "",
     /// Session-stable recoverable Tool Result storage. AgentCore uses
     /// `session_under_workspace_home`; CLI callers that already own a
     /// transcript directory use `exact_root` at the lower agent-loop seam.
@@ -1755,6 +1760,7 @@ pub const AgentSession = struct {
     jobs: ?JobRegistry,
     agent_jobs: ?AgentJobRegistry = null,
     tasks: TaskStore,
+    kg: ?*kg_attachment.Attachment = null,
     run_policy: run_policy_mod.Owned,
     background_request: std.atomic.Value(bool) = .init(false),
     hooks: ?hook_files.Loaded = null,
@@ -2129,7 +2135,86 @@ pub const AgentSession = struct {
                 break;
             }
         }
+        for (KG_BUILTIN_TOOLS) |name| {
+            if (selected_tools.contains(name)) {
+                self.attachKg(config.kg_state_root);
+                break;
+            }
+        }
         return self;
+    }
+
+    fn attachKg(self: *AgentSession, state_root: []const u8) void {
+        const kg = kg_attachment.Attachment.attach(self.allocator, .{
+            .state_root = if (state_root.len > 0) state_root else self.workspace.state_root,
+            .workspace_root = self.workspace.root,
+            .home = self.workspace.home,
+            .identity = self.session_id.asSlice(),
+        }) catch |err| {
+            log.warn("kg", "knowledge graph unavailable: {s}", .{@errorName(err)});
+            return;
+        };
+        self.kg = kg;
+        if (kg.memdir_abs.len > 0) self.permission_ctx.memdir_abs = kg.memdir_abs;
+    }
+
+    pub const KgRunInputs = struct {
+        kg: ?*@import("metacodes-coding").kg.client.KgClient = null,
+        projects_dir: []const u8 = "",
+        memdir_abs: []const u8 = "",
+        jev: ?*@import("metacodes-jev").advisor.Advisor = null,
+        ready: bool = false,
+    };
+
+    pub fn kgRunInputs(self: *AgentSession) KgRunInputs {
+        const kg = self.kg orelse return .{};
+        kg.settle();
+        return .{
+            .kg = if (kg.client) |*client| client else null,
+            .projects_dir = kg.projects_dir,
+            .memdir_abs = kg.memdir_abs,
+            .jev = kg.advisor(),
+            .ready = kg.ready,
+        };
+    }
+
+    pub const KgFirstRequest = struct {
+        allocator: std.mem.Allocator,
+        user_context: ?[]const u8 = null,
+        recall: ?[]u8 = null,
+
+        pub fn deinit(self: *KgFirstRequest) void {
+            if (self.recall) |text| self.allocator.free(text);
+            self.* = undefined;
+        }
+    };
+
+    pub fn kgFirstRequest(self: *AgentSession, prompt: []const u8) KgFirstRequest {
+        var result: KgFirstRequest = .{ .allocator = self.allocator, .user_context = self.kgUserContext() };
+        var conversation = Conversation.init(self.allocator);
+        defer conversation.deinit();
+        conversation.appendText(.user, prompt) catch return result;
+        result.recall = self.kgRecallFrom(&conversation);
+        return result;
+    }
+
+    fn kgRecall(self: *AgentSession) ?[]u8 {
+        return self.kgRecallFrom(&self.conversation);
+    }
+
+    fn kgRecallFrom(self: *AgentSession, conversation: *const Conversation) ?[]u8 {
+        const kg = self.kg orelse return null;
+        const client = kg.readyClient() orelse return null;
+        return @import("metacodes-coding").kg.scoped_recall.build(self.allocator, client, conversation, &self.abort_signal, .{ .advisor = kg.advisor() }) catch |err| {
+            log.warn("kg", "recall skipped: {s}", .{@errorName(err)});
+            return null;
+        };
+    }
+
+    fn kgUserContext(self: *AgentSession) ?[]const u8 {
+        const kg = self.kg orelse return null;
+        kg.settle();
+        return kg.firstUserContext(self.workspace.root);
     }
 
     fn agentJobRoute(self: *const AgentSession) AgentJobRegistry.Route {
@@ -2206,6 +2291,7 @@ pub const AgentSession = struct {
         const sid = self.session_id;
         const lender = self.permission_lender;
         if (self.agent_jobs) |*registry| registry.deinit();
+        if (self.kg) |kg| kg.destroy();
         self.tasks.deinit();
         self.provider.deinit();
         self.conversation.deinit();
@@ -3609,6 +3695,7 @@ pub const AgentSession = struct {
         };
         defer self.allocator.free(sp_names);
         for (tool_definitions, 0..) |d, i| sp_names[i] = d.name;
+        const kg_inputs = self.kgRunInputs();
         var rendered_prompt = system_prompt_mod.renderSessionPrompt(self.allocator, .{
             .preview = self.runtime.preview,
             .model = self.model,
@@ -3616,6 +3703,8 @@ pub const AgentSession = struct {
             .enabled_tool_names = sp_names,
             .tool_defs = tool_definitions,
             .profile = self.promptProfile(),
+            .memdir_abs = kg_inputs.memdir_abs,
+            .kg_ready = kg_inputs.ready,
         }) catch |err| {
             _ = self.poisonRun();
             return err;
@@ -3660,6 +3749,12 @@ pub const AgentSession = struct {
         };
 
         const policy = self.run_policy.policy;
+        const kg_recall: ?[]u8 = switch (input) {
+            .prompts, .led_prompts, .record => self.kgRecall(),
+            .resumption => null,
+        };
+        defer if (kg_recall) |text| self.allocator.free(text);
+        const kg_context = self.kgUserContext();
         const run_options: agent_loop.Options = .{
             .background_request = &self.background_request,
             .pending_input = .{ .ctx = @ptrCast(&self.run_inputs), .hasPendingFn = runInputPending },
@@ -3722,6 +3817,12 @@ pub const AgentSession = struct {
             // Issue #277: the team tools execute against this; the SWARM
             // addendum rides the system prompt while a team is active.
             .swarm = if (self.swarm) |*s| s else null,
+            .kg = kg_inputs.kg,
+            .kg_projects_dir = kg_inputs.projects_dir,
+            .memdir_abs = kg_inputs.memdir_abs,
+            .jev = kg_inputs.jev,
+            .inject_user_context = kg_context,
+            .synthetic_user_input = kg_recall,
         };
         const run_provider = provider_override orelse self.provider.provider();
         var native_result = (switch (input) {

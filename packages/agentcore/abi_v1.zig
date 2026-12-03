@@ -4449,6 +4449,12 @@ const ForkExecutorContext = struct {
             break :conversation conversation;
         } else null;
 
+        const kg_inputs = self.session.kgRunInputs();
+        var kg_first_request: core.agent_session.AgentSession.KgFirstRequest = switch (mode) {
+            .external_run_root => self.session.kgFirstRequest(self.activation.rendered_body),
+            .model_tool => .{ .allocator = allocator },
+        };
+        defer kg_first_request.deinit();
         const child = core.subagent.spawnAgentSink(
             output_allocator,
             child_provider.provider(),
@@ -4516,6 +4522,10 @@ const ForkExecutorContext = struct {
                 .state_root = self.session.workspace.state_root,
                 .additional_dirs = self.session.permission_ctx.match_ctx.additional_dirs,
                 .prebuilt_conversation = child_conversation,
+                .inject_user_context = kg_first_request.user_context,
+                .synthetic_user_input = kg_first_request.recall,
+                .kg = kg_inputs.kg,
+                .kg_projects_dir = kg_inputs.projects_dir,
             },
             &child_backend,
         ) catch |run_error| {
@@ -6794,6 +6804,7 @@ fn buildAbiSession(
         .permission_mode = config.permission_mode,
         .permission_rules = config.permission_rules,
         .workspace = config.workspace,
+        .kg_state_root = if (core.state_root.resolve()) |resolved| resolved.path else |_| "",
         .artifact_store = .session_under_workspace_home,
         .run_journal = config.run_journal,
         .allowed_tools = config.allowed_tools,

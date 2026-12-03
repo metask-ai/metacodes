@@ -516,6 +516,7 @@ metacodes-core.agent_session.DEFAULT_BUILTIN_TOOLS: const = first_party_plugins.
 metacodes-core.agent_session.SESSION_BUILTIN_TOOLS: const = DEFAULT_BUILTIN_TOOLS ++ first_party_plugins.PREVIEW_TOOLS ++ [_][]const u8{"AskUserQuestion"} ++ search_tools
 metacodes-core.agent_session.TEAM_BUILTIN_TOOLS: const = [_][]const u8{ "TeamCreate", "TeamDelete", "SendMessage", "SpawnTeammate" }
 metacodes-core.agent_session.CRON_BUILTIN_TOOLS: const = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" }
+metacodes-core.agent_session.KG_BUILTIN_TOOLS: const = [_][]const u8{ "KgRemember", "KgRecall", "KgContext", "FormalAuditTask" }
 metacodes-core.agent_session.TASK_BUILTIN_TOOLS: const = [_][]const u8{ "Task", "Agent", "TaskBatch", "TaskOutput", "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate" }
 metacodes-core.agent_session.isCronBuiltin: fn isCronBuiltin(name: []const u8) bool
 metacodes-core.agent_session.isTeamBuiltin: fn isTeamBuiltin(name: []const u8) bool
@@ -661,6 +662,7 @@ metacodes-core.agent_session.SessionConfig.model_capabilities: []const image_cap
 metacodes-core.agent_session.SessionConfig.permission_mode: types.PermissionMode = .default
 metacodes-core.agent_session.SessionConfig.permission_rules: ?permission_settings.RuleSetInput = null
 metacodes-core.agent_session.SessionConfig.workspace: WorkspaceConfig
+metacodes-core.agent_session.SessionConfig.kg_state_root: []const u8 = ""
 metacodes-core.agent_session.SessionConfig.artifact_store: ArtifactStoreConfig = .disabled
 metacodes-core.agent_session.SessionConfig.run_journal: RunJournalConfig = .ephemeral
 metacodes-core.agent_session.SessionConfig.run_control: RunControlConfig = .{}
@@ -784,6 +786,7 @@ metacodes-core.agent_session.AgentSession.read_state: ReadState
 metacodes-core.agent_session.AgentSession.jobs: ?JobRegistry
 metacodes-core.agent_session.AgentSession.agent_jobs: ?AgentJobRegistry = null
 metacodes-core.agent_session.AgentSession.tasks: TaskStore
+metacodes-core.agent_session.AgentSession.kg: ?*kg_attachment.Attachment = null
 metacodes-core.agent_session.AgentSession.run_policy: run_policy_mod.Owned
 metacodes-core.agent_session.AgentSession.background_request: std.atomic.Value(bool) = .init(false)
 metacodes-core.agent_session.AgentSession.hooks: ?hook_files.Loaded = null
@@ -828,6 +831,19 @@ metacodes-core.agent_session.AgentSession.callback_failed: bool = false
 metacodes-core.agent_session.AgentSession.makeDetachedProvider: fn makeDetachedProvider(self: *AgentSession) !provider_factory.OwnedProvider
 metacodes-core.agent_session.AgentSession.create: fn create(runtime: *AgentRuntime, config: SessionConfig) !*AgentSession
 metacodes-core.agent_session.AgentSession.createRestored: fn createRestored( runtime: *AgentRuntime, config: SessionConfig, restored: RestoredSessionState, ) !*AgentSession
+metacodes-core.agent_session.AgentSession.KgRunInputs: struct
+metacodes-core.agent_session.AgentSession.KgRunInputs.kg: ?*@import("client.zig").KgClient = null
+metacodes-core.agent_session.AgentSession.KgRunInputs.projects_dir: []const u8 = ""
+metacodes-core.agent_session.AgentSession.KgRunInputs.memdir_abs: []const u8 = ""
+metacodes-core.agent_session.AgentSession.KgRunInputs.jev: ?*@import("advisor.zig").Advisor = null
+metacodes-core.agent_session.AgentSession.KgRunInputs.ready: bool = false
+metacodes-core.agent_session.AgentSession.kgRunInputs: fn kgRunInputs(self: *AgentSession) KgRunInputs
+metacodes-core.agent_session.AgentSession.KgFirstRequest: struct
+metacodes-core.agent_session.AgentSession.KgFirstRequest.allocator: std.mem.Allocator
+metacodes-core.agent_session.AgentSession.KgFirstRequest.user_context: ?[]const u8 = null
+metacodes-core.agent_session.AgentSession.KgFirstRequest.recall: ?[]u8 = null
+metacodes-core.agent_session.AgentSession.KgFirstRequest.deinit: fn deinit(self: *KgFirstRequest) void
+metacodes-core.agent_session.AgentSession.kgFirstRequest: fn kgFirstRequest(self: *AgentSession, prompt: []const u8) KgFirstRequest
 metacodes-core.agent_session.AgentSession.destroy: fn destroy(self: *AgentSession) LifecycleError!void
 metacodes-core.agent_session.AgentSession.isPoisoned: fn isPoisoned(self: *AgentSession) bool
 metacodes-core.agent_session.AgentSession.pluginGeneration: fn pluginGeneration(self: *const AgentSession) plugin_contract.GenerationId
@@ -1249,6 +1265,8 @@ metacodes-core.subagent.SpawnOptions.max_turns: u32 = 20
 metacodes-core.subagent.SpawnOptions.retractable_stream_retries: u8 = 0
 metacodes-core.subagent.SpawnOptions.model_error_out: ?*?@import("model_error.zig").Detail = null
 metacodes-core.subagent.SpawnOptions.system_prompt: ?[]const u8 = null
+metacodes-core.subagent.SpawnOptions.inject_user_context: ?[]const u8 = null
+metacodes-core.subagent.SpawnOptions.synthetic_user_input: ?[]const u8 = null
 metacodes-core.subagent.SpawnOptions.cost_budget_usd: ?f64 = null
 metacodes-core.subagent.SpawnOptions.background_request: ?*const std.atomic.Value(bool) = null
 metacodes-core.subagent.SpawnOptions.goal_meter: ?*@import("goal.zig").Meter = null
@@ -4678,6 +4696,8 @@ metacodes-core.system_prompt.SessionPromptInput.cwd: []const u8
 metacodes-core.system_prompt.SessionPromptInput.enabled_tool_names: []const []const u8
 metacodes-core.system_prompt.SessionPromptInput.tool_defs: []const @import("json.zig").ToolDefinition
 metacodes-core.system_prompt.SessionPromptInput.profile: prompt_sections.Profile = .{}
+metacodes-core.system_prompt.SessionPromptInput.memdir_abs: []const u8 = ""
+metacodes-core.system_prompt.SessionPromptInput.kg_ready: bool = false
 metacodes-core.system_prompt.renderSessionPrompt: fn renderSessionPrompt(allocator: std.mem.Allocator, input: SessionPromptInput) !prompt_sections.Rendered
 metacodes-core.system_prompt.kernel_infos: const = blk: { const fields = std.meta.fields(KernelSection); var infos: [fields.len]prompt_sections.KernelInfo = undefined; for (fields, &infos) |field, *info| { const s = @as(KernelSection, @enumFromInt(field.value)).spec(); info.* = .{ .id = s.id, .class = s.class }; } const result = infos; break :blk result; }
 metacodes-core.system_prompt.validateProfile: fn validateProfile(profile: prompt_sections.Profile) ?prompt_sections.Diagnostic

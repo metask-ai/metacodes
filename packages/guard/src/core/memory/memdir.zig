@@ -48,6 +48,14 @@ pub fn memoryIndexPath(state_root: []const u8, cwd: []const u8, buf: []u8) []con
 }
 
 /// 确保 memdir 存在(mkdir -p)。失败返回 error,调用方决定是否致命(通常降级:不注入)。
+pub fn ensure(gpa: std.mem.Allocator, state_root: []const u8, cwd: []const u8) ?[]u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = memdirPath(state_root, cwd, &buf);
+    if (path.len == 0) return null;
+    ensureDir(state_root, cwd) catch {};
+    return gpa.dupe(u8, path) catch null;
+}
+
 pub fn ensureDir(state_root: []const u8, cwd: []const u8) !void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = memdirPath(state_root, cwd, &buf);

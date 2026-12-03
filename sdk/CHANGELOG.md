@@ -129,6 +129,10 @@ empty `### Migration`.
   Session's unread mail without taking it.
 - `metask_agentcore_session_json_request_fn_v1` is the slot type of the Jobs
   table and the new Team slots: a JSON request on a Session handle.
+- A Runtime may name `KgRemember`, `KgRecall`, `KgContext` and
+  `FormalAuditTask` in `builtin_tools`; a Session that selects one opens the
+  project's knowledge graph (it starts no TinyKG service) and its Runs carry
+  the graph's summary, the auto-memory index and recalled memories.
 - A Runtime may name `Task`, `Agent`, `TaskBatch`, `TaskOutput`, `TaskStop`,
   `TaskCreate`, `TaskGet`, `TaskList` and `TaskUpdate` in `builtin_tools`; the
   Session runs sub-agents on its own route and credential and keeps a task

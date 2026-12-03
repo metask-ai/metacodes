@@ -83,6 +83,13 @@ status, compatibility boundaries, and entry points are defined by
   Session's unread mail; the new `kg` table reports the project's knowledge
   graph, renders its plan and syncs auto-memory into it
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host's Session remembers through the
+  knowledge graph.** A Runtime that names `KgRemember`, `KgRecall`,
+  `KgContext` or `FormalAuditTask` gives its Sessions the project's TinyKG:
+  the tools work, and each Run's prompt carries the graph's summary, the
+  auto-memory index and the recalled memories, as the CLI's does. The CLI and
+  the library open the graph with one function
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore ABI revision 30: a Host's Session starts Teamwork runs.** The
   `teamwork` table's `prepare`, `interview` and `start` take a Session through
   the steps `/teamwork` takes: the interviewer drafts the task, the user

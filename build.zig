@@ -589,7 +589,7 @@ pub const StagedTinyKgd = struct {
     source_sha256: []const u8,
 };
 
-fn wireTinyKgTestInput(run: *std.Build.Step.Run, staged: ?StagedTinyKg) void {
+pub fn wireTinyKgTestInput(run: *std.Build.Step.Run, staged: ?StagedTinyKg) void {
     const tinykg = staged orelse return;
     run.step.dependOn(tinykg.install_step);
     run.setEnvironmentVariable("METACODES_TEST_TINYKG_BIN", tinykg.installed_path);
@@ -1869,6 +1869,7 @@ pub fn build(b: *std.Build) void {
         .test_harness_mod = test_harness_mod,
         .sandbox_helper_exe = sandbox_helper_exe,
         .http_status_gate_step = http_status_gate_step,
+        .tinykg = staged_tinykg,
     });
     const agentcore_manifest_types_mod = agentcore_outputs.agentcore_manifest_types_mod;
     const agentcore_abi_test_mod = agentcore_outputs.agentcore_abi_test_mod;

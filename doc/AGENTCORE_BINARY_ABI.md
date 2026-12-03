@@ -3231,6 +3231,20 @@ does. Both are refused `kg_unavailable` with the same `kind`, `message` and
 `hint` when the graph is not ready. The table has no recall slot: what a Run
 recalls is the Session's concern, not the Host's.
 
+A Runtime that names any of `KgRemember`, `KgRecall`, `KgContext` and
+`FormalAuditTask` in `builtin_tools` gives each Session that selects one the
+project's graph, opened as `kg` opens it: the workspace root's git root is the
+project and the Runtime's state root holds the graph. The Session probes the
+graph in the background from its creation and waits for that probe before its
+first Run or Skill invocation, and a forked Skill's child uses the same graph; it starts no TinyKG service either,
+so a graph that is not reachable leaves the tools reporting it unavailable.
+With a ready graph every Run's first request carries what the CLI's carries:
+the graph's startup summary and the auto-memory index as user context, and the
+memories the BM25 recall gate finds for the prompt; the learning turn
+(`set_run_policy`) can store lessons, named by the Run's journal id when the
+Session has a durable run journal. A Runtime that names none of them is
+unchanged, its requests carry the same bytes.
+
 ### Run policy, shell commands and hooks
 
 These slots give an embedding Host the run controls the CLI gives its own

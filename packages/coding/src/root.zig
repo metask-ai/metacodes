@@ -108,6 +108,7 @@ pub const formal = struct {
     pub const task_audit = @import("formal/task_audit.zig");
 };
 pub const kg = struct {
+    pub const autostart = @import("kg/autostart.zig");
     pub const autosync = @import("kg/autosync.zig");
     pub const client = @import("kg/client.zig");
     pub const execution_knowledge = @import("kg/execution_knowledge.zig");
@@ -131,6 +132,7 @@ pub const kg = struct {
     pub const reserved_types = @import("kg/reserved_types.zig");
     pub const retrieval_protocol = @import("kg/retrieval_protocol.zig");
     pub const scoped_recall = @import("kg/scoped_recall.zig");
+    pub const startup = @import("kg/startup.zig");
     pub const task_projection = @import("kg/task_projection.zig");
     pub const task_protocol = @import("kg/task_protocol.zig");
     pub const transport = @import("kg/transport.zig");
