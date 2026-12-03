@@ -195,7 +195,13 @@ fn addInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) *
     return internal;
 }
 
+fn addCliBase(b: *std.Build, mod: *std.Build.Module) void {
+    mod.addImport("metacodes-base", baseModule(b));
+    addPlatform(b, mod);
+}
+
 fn addAppInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) void {
+    addCliBase(b, mod);
     const internal = addInternal(b, mod, evaluation_shadow);
     addHlWithProjectHarnessActuation(b, internal, evaluation_shadow);
     mod.addImport("metacodes-runner", runnerModule(b, mod, internal));
@@ -1712,6 +1718,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    addCliBase(b, install_probe_root_mod);
     const install_probe_internal = addInternal(b, install_probe_root_mod, false);
     addPlatform(b, install_probe_internal);
     install_probe_root_mod.addImport("metacodes-runner", runnerModule(b, install_probe_root_mod, install_probe_internal));
@@ -2161,6 +2168,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    addCliBase(b, picker_test_mod);
     const picker_internal = addInternal(b, picker_test_mod, false);
     addPlatform(b, picker_internal);
     picker_test_mod.addImport("metacodes-runner", runnerModule(b, picker_test_mod, picker_internal));
@@ -2746,7 +2754,7 @@ pub fn build(b: *std.Build) void {
     cli_suite_mod.addImport("metacodes-runner", test_cc_mod.import_table.get("metacodes-runner").?);
     cli_suite_mod.addImport("tinykg_binary", test_tinykg_binary_mod);
     cli_suite_mod.addAnonymousImport("vterm_screen_parity", .{ .root_source_file = b.path("tests/fixtures/vterm/screen_parity.jsonl") });
-    addPlatform(b, cli_suite_mod);
+    addCliBase(b, cli_suite_mod);
     const cli_suite_test = addAggregateSuite(b, "cli-suite", cli_suite_mod, tfilter);
     cli_test_step.dependOn(addAggregateSuiteRun(b, cli_suite_test, "apps/cli/tests/", integration_test_shards, core_shard_reporter, aggregate_suite_inputs));
 
