@@ -25,6 +25,7 @@ pub const RunPolicy = struct {
     stall_gate: ?Stall = null,
     delivery_cadence: ?Cadence = null,
     progress_updates_observe: bool = false,
+    background_job_notifications: bool = false,
 };
 
 pub const Error = error{ OutOfMemory, InvalidRunPolicy };
@@ -59,18 +60,41 @@ pub const Owned = struct {
     }
 };
 
-pub fn validate(policy: RunPolicy) error{InvalidRunPolicy}!void {
+pub const Problem = enum {
+    cost_budget_usd,
+    check_gate_command,
+    isolated_verifier_without_check_gate,
+    learning_turn_without_check_gate,
+    delivery_cadence_thresholds,
+
+    pub fn field(self: Problem) []const u8 {
+        return switch (self) {
+            .cost_budget_usd => "cost_budget_usd",
+            .check_gate_command => "check_gate.command",
+            .isolated_verifier_without_check_gate => "isolated_verifier",
+            .learning_turn_without_check_gate => "learning_turn",
+            .delivery_cadence_thresholds => "delivery_cadence",
+        };
+    }
+};
+
+pub fn firstProblem(policy: RunPolicy) ?Problem {
     if (policy.cost_budget_usd) |budget| {
-        if (!std.math.isFinite(budget) or budget <= 0) return error.InvalidRunPolicy;
+        if (!std.math.isFinite(budget) or budget <= 0) return .cost_budget_usd;
     }
     if (policy.check_gate) |gate| {
-        if (std.mem.trim(u8, gate.command, " \t\r\n").len == 0) return error.InvalidRunPolicy;
+        if (std.mem.trim(u8, gate.command, " \t\r\n").len == 0) return .check_gate_command;
     }
-    if (policy.check_gate == null and (policy.isolated_verifier != null or policy.learning_turn != null))
-        return error.InvalidRunPolicy;
+    if (policy.check_gate == null and policy.isolated_verifier != null) return .isolated_verifier_without_check_gate;
+    if (policy.check_gate == null and policy.learning_turn != null) return .learning_turn_without_check_gate;
     if (policy.delivery_cadence) |cadence| {
-        if (cadence.thresholds.first == 0 or cadence.thresholds.second <= cadence.thresholds.first) return error.InvalidRunPolicy;
+        if (cadence.thresholds.first == 0 or cadence.thresholds.second <= cadence.thresholds.first) return .delivery_cadence_thresholds;
     }
+    return null;
+}
+
+pub fn validate(policy: RunPolicy) error{InvalidRunPolicy}!void {
+    if (firstProblem(policy) != null) return error.InvalidRunPolicy;
 }
 
 test "a copied run policy owns its strings and outlives the caller's buffers" {
@@ -88,12 +112,29 @@ test "a copied run policy owns its strings and outlives the caller's buffers" {
     try std.testing.expectEqualStrings("verifier-model", owned.policy.isolated_verifier.?.model.?);
 }
 
-test "a verifier or learning turn without a check gate, a blank command or a non-positive budget is refused" {
-    try std.testing.expectError(error.InvalidRunPolicy, validate(.{ .isolated_verifier = .{ .mode = .enforce } }));
-    try std.testing.expectError(error.InvalidRunPolicy, validate(.{ .learning_turn = .{ .mode = .observe } }));
-    try std.testing.expectError(error.InvalidRunPolicy, validate(.{ .check_gate = .{ .command = "  ", .mode = .enforce } }));
-    try std.testing.expectError(error.InvalidRunPolicy, validate(.{ .cost_budget_usd = 0 }));
-    try std.testing.expectError(error.InvalidRunPolicy, validate(.{ .cost_budget_usd = std.math.inf(f64) }));
-    try std.testing.expectError(error.InvalidRunPolicy, validate(.{ .delivery_cadence = .{ .thresholds = .{ .first = 5, .second = 5 } } }));
-    try validate(.{});
+test "a non-positive or non-finite cost budget is a cost_budget_usd problem" {
+    try std.testing.expectEqual(Problem.cost_budget_usd, firstProblem(.{ .cost_budget_usd = 0 }).?);
+    try std.testing.expectEqual(Problem.cost_budget_usd, firstProblem(.{ .cost_budget_usd = std.math.inf(f64) }).?);
+}
+
+test "a blank check gate command is a check_gate.command problem" {
+    try std.testing.expectEqual(Problem.check_gate_command, firstProblem(.{ .check_gate = .{ .command = "  ", .mode = .enforce } }).?);
+}
+
+test "an isolated verifier without a check gate is refused" {
+    try std.testing.expectEqual(Problem.isolated_verifier_without_check_gate, firstProblem(.{ .isolated_verifier = .{ .mode = .enforce } }).?);
+}
+
+test "a learning turn without a check gate is refused" {
+    try std.testing.expectEqual(Problem.learning_turn_without_check_gate, firstProblem(.{ .learning_turn = .{ .mode = .observe } }).?);
+}
+
+test "delivery cadence thresholds that do not rise are refused" {
+    try std.testing.expectEqual(Problem.delivery_cadence_thresholds, firstProblem(.{ .delivery_cadence = .{ .thresholds = .{ .first = 5, .second = 5 } } }).?);
+    try std.testing.expectEqual(Problem.delivery_cadence_thresholds, firstProblem(.{ .delivery_cadence = .{ .thresholds = .{ .first = 0, .second = 5 } } }).?);
+}
+
+test "an empty policy and a complete one have no problem" {
+    try std.testing.expectEqual(@as(?Problem, null), firstProblem(.{}));
+    try std.testing.expectEqual(@as(?Problem, null), firstProblem(.{ .cost_budget_usd = 1, .check_gate = .{ .command = "make test", .mode = .enforce }, .isolated_verifier = .{ .mode = .observe }, .learning_turn = .{ .mode = .enforce } }));
 }
