@@ -1005,10 +1005,13 @@ pub const StoredLookup = struct {
 };
 
 pub fn applyStoredDefault(config: *types.Config, allocator: std.mem.Allocator, metask: ?MetaskSearch) bool {
-    const stored = lookUpStoredDefault(allocator, config.*, metask) orelse return applyStoredSelection(config, allocator, null);
+    var scratch_state = std.heap.ArenaAllocator.init(allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const stored = lookUpStoredDefault(scratch, config.*, metask) orelse return applyStoredSelection(config, allocator, null);
     return switch (stored.lookup) {
         .found => |list| applyStoredSelection(config, allocator, list),
-        .missing => |missing| failUnavailableDefault(allocator, .{ .pin = stored.pin, .why = missing.why, .sign_in_again = missing.sign_in_again }, stored.config_path, metask != null),
+        .missing => |missing| failUnavailableDefault(scratch, .{ .pin = stored.pin, .why = missing.why, .sign_in_again = missing.sign_in_again }, stored.config_path, metask != null),
     };
 }
 
@@ -1133,6 +1136,7 @@ pub fn applyStoredSelection(config: *types.Config, allocator: std.mem.Allocator,
     };
     defer host.destroy();
     if (list) |found| host.ingestMetask(found.gateway, found.body, .messages_and_chat) catch {};
+    if (unresolvedIn(allocator, host, selection)) _ = openrouter_catalog.adoptKept(host, allocator, config.state_root);
     applyStartupOutcome(config, allocator, resolveStoredSelection(allocator, host, selection));
     return true;
 }
@@ -1172,10 +1176,14 @@ pub fn lookUpPin(allocator: std.mem.Allocator, config: types.Config, selection: 
 
 fn unresolvedIn(allocator: std.mem.Allocator, host: *provider_host.Host, selection: provider_selection.RuntimeSelection) bool {
     const outcome = provider_startup.resolveSelection(allocator, &host.registry, selection) catch return false;
-    return switch (outcome) {
-        .route => false,
-        .failure => |failure| failure == .unresolved_selection,
-    };
+    switch (outcome) {
+        .route => |route| {
+            var owned = route;
+            owned.deinit();
+            return false;
+        },
+        .failure => |failure| return failure == .unresolved_selection,
+    }
 }
 
 const MetaskLookup = union(enum) {
