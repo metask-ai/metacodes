@@ -666,7 +666,11 @@ pub const Proposal = struct {
     }
 
     pub fn destroy(self: *Proposal) void {
-        if (self.job) |job| job.stop();
+        if (self.job) |job| {
+            self.settleInterview() catch |err|
+                @import("metacodes-base").util.log.warn("teamwork", "run {s} interview settlement failed: {s}", .{ self.id.slice(), @errorName(err) });
+            job.stop();
+        }
         std.heap.c_allocator.destroy(self);
     }
 

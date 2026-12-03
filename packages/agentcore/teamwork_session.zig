@@ -13,6 +13,7 @@ const Error = auth.Error;
 const Writer = auth.Writer;
 
 pub const State = struct {
+    host: ?Host = null,
     proposal: ?*command.Proposal = null,
     runs: std.ArrayList(*command.Background) = .empty,
     abort: types.AbortSignal = types.AbortSignal.init(),
@@ -133,8 +134,8 @@ pub fn prepare(session: *AgentSession, state: *State, request_json: []const u8, 
     if (std.mem.trim(u8, request.request, " \t\r\n").len == 0) return provider.invalid(failure, "empty_request", &.{});
     state.state_root = try auth.resolvedRoot(failure);
     state.discardProposal();
-    var host: Host = .{ .session = session, .state = state };
-    const proposal = command.Proposal.create(host.appHost(), session.workspace.root, request.request, null) catch |err|
+    if (state.host == null) state.host = .{ .session = session, .state = state };
+    const proposal = command.Proposal.create(state.host.?.appHost(), session.workspace.root, request.request, null) catch |err|
         return refused(failure, err);
     state.proposal = proposal;
     var out = Writer.init();
