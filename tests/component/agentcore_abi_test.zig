@@ -18005,6 +18005,13 @@ fn expectShape(actual: std.json.Value, expected: std.json.Value, path: []const u
     }
 }
 
+fn mentionsPath(problems: []const std.json.Value, dir: []const u8) bool {
+    for (problems) |problem| {
+        if (std.mem.startsWith(u8, problem.object.get("origin_path").?.string, dir)) return true;
+    }
+    return false;
+}
+
 fn expectFixtureShape(fixture: *AuthFixture, actual: std.json.ObjectMap, kind: []const u8) !void {
     const shapes = try providerFixture(fixture);
     const wanted = shapes.get(kind) orelse return error.ResultNotInFixture;
@@ -18166,6 +18173,18 @@ test "L2 provider: add_custom writes the definition and the key, list, describe 
     try std.testing.expect(after.get("default").? == .null);
     _ = try expectProviderRefusal(&fixture, try providerCall(&fixture, .remove_custom, "{\"provider\":\"my-relay\"}"), wire.STATUS_INVALID_ARGUMENT, "not_configured");
     _ = try expectProviderRefusal(&fixture, try providerCall(&fixture, .remove_custom, "{\"provider\":\"deepseek\"}"), wire.STATUS_INVALID_ARGUMENT, "builtin_id");
+
+    _ = try expectProviderOk(&fixture, try providerKeyed(&fixture, .add_custom, RELAY_REQUEST, PROVIDER_KEY));
+    const forgotten = try expectProviderOk(&fixture, try providerCall(&fixture, .remove_custom, "{\"provider\":\"my-relay\",\"credentials_only\":true}"));
+    try expectFixtureShape(&fixture, forgotten, "remove_custom");
+    try std.testing.expect(!forgotten.get("definition").?.bool);
+    try std.testing.expect(forgotten.get("key").?.object.get("removed").?.bool);
+    try std.testing.expect(!try keyFileExists(&fixture, "my-relay"));
+    try std.testing.expect(listedProvider(try providerList(&fixture), "my-relay") != null);
+    _ = try expectProviderRefusal(&fixture, try providerCall(&fixture, .remove_custom, "{\"provider\":\"my-relay\",\"credentials_only\":true}"), wire.STATUS_INVALID_ARGUMENT, "not_configured");
+    _ = try expectProviderRefusal(&fixture, try providerCall(&fixture, .remove_custom, "{\"provider\":\"nobody-here\",\"require_definition\":true}"), wire.STATUS_INVALID_ARGUMENT, "not_defined");
+    const defined = try expectProviderOk(&fixture, try providerCall(&fixture, .remove_custom, "{\"provider\":\"my-relay\",\"require_definition\":true}"));
+    try std.testing.expect(defined.get("definition").?.bool);
 }
 
 const ConcurrentAdd = struct {
@@ -18242,6 +18261,12 @@ test "L2 provider: probe asks a custom provider's endpoint with its stored key, 
     try std.testing.expect(dry.get("dry_run").?.bool);
     try expectFixtureShape(&fixture, dry, "add_custom_dry_run");
     try std.testing.expectEqualStrings("openai_chat", dry.get("probe_target").?.object.get("protocol").?.string);
+    const inferred = try expectProviderOk(&fixture, try providerKeyed(&fixture, .add_custom, try std.fmt.allocPrint(a, "{{\"id\":\"probe-relay\",\"dry_run\":true,\"channels\":[{{\"protocol\":\"openai_chat\",\"base_url\":\"{s}\"}}],\"models\":[{{\"id\":\"glm-4.6\"}},{{\"id\":\"house-model\"}}]}}", .{base}), ""));
+    try expectFixtureShape(&fixture, inferred, "add_custom_dry_run");
+    const dialects = inferred.get("inferred_dialects").?.array.items;
+    try std.testing.expectEqualStrings("glm", dialects[0].object.get("dialect").?.string);
+    try std.testing.expect(dialects[1].object.get("dialect").? == .null);
+    try std.testing.expect(inferred.get("max_models").?.integer > 0);
     try std.testing.expect(std.mem.indexOf(u8, try configText(&fixture), "probe-relay") == null);
 
     _ = try expectProviderOk(&fixture, try providerKeyed(&fixture, .add_custom, try std.fmt.allocPrint(a, "{{\"id\":\"probe-relay\",\"channels\":[{{\"protocol\":\"openai_chat\",\"base_url\":\"{s}\"}}],\"models\":[{{\"id\":\"m1\"}}]}}", .{base}), PROVIDER_KEY));
@@ -18389,11 +18414,30 @@ test "L2 mcp management: edit_configuration adds, replaces and removes a server 
     ));
     try std.testing.expect(replaced.get("replaced").?.bool);
     try std.testing.expectEqualStrings("sse", replaced.get("transport").?.string);
-    _ = try expectProviderRefusal(&fixture, try tableCall(&fixture, mcp.editConfiguration(), "{\"action\":\"add\",\"name\":\"broken\",\"entry\":{\"type\":\"http\"}}"), wire.STATUS_INVALID_ARGUMENT, "invalid_entry");
+    const broken = try expectProviderRefusal(&fixture, try tableCall(&fixture, mcp.editConfiguration(), "{\"action\":\"add\",\"name\":\"broken\",\"entry\":{\"type\":\"http\"}}"), wire.STATUS_INVALID_ARGUMENT, "invalid_entry");
+    try std.testing.expect(std.mem.indexOf(u8, broken.get("problem").?.string, "no url") != null);
     _ = try expectProviderRefusal(&fixture, try tableCall(&fixture, mcp.editConfiguration(), "{\"action\":\"add\",\"name\":\"no entry\"}"), wire.STATUS_INVALID_ARGUMENT, "invalid_name");
 
+    _ = try expectProviderOk(&fixture, try tableCall(&fixture, mcp.editConfiguration(),
+        \\{"action":"add","name":"bearer","entry":{"type":"http","url":"http://127.0.0.1:9/b","bearerTokenEnvVar":"METACODES_TEST_SURELY_UNSET_TOKEN"}}
+    ));
+    _ = try expectProviderOk(&fixture, try tableCall(&fixture, mcp.editConfiguration(),
+        \\{"action":"add","name":"keyed","entry":{"type":"http","url":"http://127.0.0.1:9/k","headers":{"Authorization":"Bearer k"}}}
+    ));
     const listed = try expectProviderOk(&fixture, try tableCall(&fixture, mcp.listConfiguration(), try std.fmt.allocPrint(a, "{{\"workspace_root\":{s}}}", .{workspace_json})));
     try expectFixtureShape(&fixture, listed, "mcp_list");
+    for (listed.get("servers").?.array.items) |item| {
+        const server = item.object;
+        if (std.mem.eql(u8, server.get("name").?.string, "bearer")) try std.testing.expectEqualStrings("unusable", server.get("credentials").?.string);
+        if (std.mem.eql(u8, server.get("name").?.string, "keyed")) try std.testing.expectEqualStrings("configured", server.get("credentials").?.string);
+    }
+    const nested = try std.fs.path.join(a, &.{ workspace, "sub" });
+    const nested_codex = try std.fs.path.join(a, &.{ nested, ".codex" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, nested_codex);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ nested_codex, "config.toml" }), .data = "[mcp_servers.inner]\ncommand = \"npx\"\n" });
+    const from_nested = try expectProviderOk(&fixture, try tableCall(&fixture, mcp.listConfiguration(), try std.fmt.allocPrint(a, "{{\"workspace_root\":{s},\"cwd\":{s}}}", .{ workspace_json, try std.json.Stringify.valueAlloc(a, nested, .{}) })));
+    try std.testing.expect(mentionsPath(from_nested.get("problems").?.array.items, nested_codex));
+    try std.testing.expect(!mentionsPath(listed.get("problems").?.array.items, nested_codex));
     var names: [2]bool = .{ false, false };
     for (listed.get("servers").?.array.items) |item| {
         const server = item.object;
@@ -18401,6 +18445,8 @@ test "L2 mcp management: edit_configuration adds, replaces and removes a server 
             names[0] = true;
             try std.testing.expectEqualStrings("sse", server.get("transport").?.string);
             try std.testing.expectEqualStrings("none", server.get("auth").?.string);
+            try std.testing.expectEqualStrings("none", server.get("credentials").?.string);
+            try std.testing.expect(server.get("login").? == .null);
         }
         if (std.mem.eql(u8, server.get("name").?.string, "local-tool")) names[1] = true;
     }
@@ -18424,6 +18470,18 @@ test "L2 mcp management: edit_configuration adds, replaces and removes a server 
     try std.testing.expectEqual(wire.STATUS_INVALID_STATE, mcp.submitLoginInput()(login, sdk.bytesView("http://localhost/callback?code=x"), &diagnostic));
     _ = try fixture.take(&diagnostic);
     mcp.releaseLogin()(login);
+
+    _ = try expectProviderOk(&fixture, try tableCall(&fixture, mcp.editConfiguration(),
+        \\{"action":"add","name":"env-auth","entry":{"type":"http","url":"http://127.0.0.1:9/e","envHttpHeaders":{"Authorization":"METACODES_TEST_SURELY_UNSET_TOKEN"}}}
+    ));
+    var env_login: ?*wire.McpLoginHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, mcp.beginLogin()(fixture.runtime, sdk.bytesView("{\"name\":\"env-auth\",\"open_browser\":false}"), &env_login, &diagnostic));
+    _ = try fixture.take(&diagnostic);
+    mcp.releaseLogin()(env_login);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, mcp.beginLogin()(fixture.runtime, sdk.bytesView("{\"name\":\"keyed\"}"), &env_login, &diagnostic));
+    _ = try fixture.take(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, mcp.beginLogin()(fixture.runtime, sdk.bytesView("{\"name\":\"bearer\"}"), &env_login, &diagnostic));
+    _ = try fixture.take(&diagnostic);
 
     const logged_out = try expectProviderOk(&fixture, try tableCall(&fixture, mcp.logout(), "{\"name\":\"docs\"}"));
     try expectFixtureShape(&fixture, logged_out, "mcp_logout");

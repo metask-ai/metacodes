@@ -105,7 +105,14 @@
         "base_url": "https://relay.example.com/v1"
       }
     ],
-    "models": 0
+    "models": 1,
+    "max_models": 128,
+    "inferred_dialects": [
+      {
+        "model": "glm-4.6",
+        "dialect": "glm"
+      }
+    ]
   },
   "add_custom": {
     "dry_run": false,
@@ -307,7 +314,13 @@
         "command": null,
         "args": [],
         "auth": "oauth",
-        "login_path": "/home/ada/.metacodes/mcp-oauth/docs.json"
+        "login_path": "/home/ada/.metacodes/mcp-oauth/docs.json",
+        "credentials": "none",
+        "login": {
+          "issuer": "https://auth.example.com",
+          "expires_at": 1796270000,
+          "refreshable": true
+        }
       }
     ],
     "disabled": [
@@ -426,7 +439,8 @@
       "cause"
     ],
     "config_invalid": [
-      "path"
+      "path",
+      "cause"
     ],
     "config_unavailable": [
       "path"
@@ -443,6 +457,9 @@
       "path"
     ],
     "not_configured": [
+      "id"
+    ],
+    "not_defined": [
       "id"
     ],
     "nothing_to_replace": [],

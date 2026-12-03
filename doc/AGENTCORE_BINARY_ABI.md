@@ -2769,8 +2769,8 @@ by its id. A model is named by its provider's id and its request id, as
 |---|---|---|
 | `list(runtime, out_list_json, out_error)` | none | `{"config_warning","shadowed_notice","state_root","config_path","config_revision","custom_providers_error","default","providers":[…],"leftovers":[{"id","key_path","login_path"}]}`; each provider is `{"id","display_name","custom","enabled","subscription_plan","aliases","auth","credential_kinds","channels":[{"id","display_name","base_url","routes":[{"protocol","wire","dialect"}]}],"models":[{"id","display_name","dialect"}],"key":{"env":[{"name","kind","set"}],"stored_path"},"login_path"}` |
 | `describe(runtime, request_json, out_result_json, out_error)` | `{"provider": "<id or alias>"}` | `list`'s head with `"provider"`, one entry of `providers` |
-| `add_custom(runtime, request_json, api_key, out_result_json, out_error)` | `{"id","replace":false,"dry_run":false,"display_name","subscription_plan","auth":"bearer"\|"header:<name>"\|"header:<name>:<prefix>","key_env","dialect","base_url","channels":[{"protocol","base_url"}],"models":[{"id","display_name","context_window","max_output_tokens"}],"expected_revision"}` | `{"dry_run":false,"id","replaced","config_path","config_revision","channels","models","key_stored","key_error","key_path","had_stored_key"}`; a dry run `{"dry_run":true,"id","config_path","existing","stored_key","auth","probe_target","channels","models"}` |
-| `remove_custom(runtime, request_json, out_result_json, out_error)` | `{"provider","expected_revision"}` | `{"provider","config_path","config_revision","definition","settings","default_forgotten","key":{"path","removed","left"},"login":{"path","removed","left"}}` |
+| `add_custom(runtime, request_json, api_key, out_result_json, out_error)` | `{"id","replace":false,"dry_run":false,"display_name","subscription_plan","auth":"bearer"\|"header:<name>"\|"header:<name>:<prefix>","key_env","dialect","base_url","channels":[{"protocol","base_url"}],"models":[{"id","display_name","context_window","max_output_tokens"}],"expected_revision"}` | `{"dry_run":false,"id","replaced","config_path","config_revision","channels","models","key_stored","key_error","key_path","had_stored_key"}`; a dry run `{"dry_run":true,"id","config_path","existing","stored_key","auth","probe_target","channels","models","max_models","inferred_dialects":[{"model","dialect"}]}` |
+| `remove_custom(runtime, request_json, out_result_json, out_error)` | `{"provider","expected_revision","credentials_only":false,"require_definition":false}` | `{"provider","config_path","config_revision","definition","settings","default_forgotten","key":{"path","removed","left"},"login":{"path","removed","left"}}` |
 | `set_default(runtime, request_json, out_result_json, out_error)` | `{"provider","model","effort","expected_revision"}`; a null `provider` clears it | `{"config_path","config_revision","cleared","default": null \| {"provider","model","effort","resolved"}}` |
 | `probe(runtime, request_json, api_key, out_result_json, out_error)` | `{"provider","base_url","channels":[{"protocol","base_url"}],"auth"}` | `{"auth","key_from","results":[{"label","protocol","base_url","url","outcome","status","cause","models":[{"id","name","context_window","max_output_tokens"}],"dropped"}]}` |
 
@@ -2793,11 +2793,19 @@ what the request gives and keeps what was written by hand; the id is
 permanent. A non-empty `api_key` is stored as the provider's key once the
 definition is written. `dry_run` runs every check and writes nothing; its
 `probe_target` is the channel the CLI asks for a model list before it picks
-the models. A definition with a key stored for it does not move to a new
+the models, `max_models` is how many one provider holds, and
+`inferred_dialects` names, for each requested model, the vendor its name
+implies on the first channel's protocol (null when none does). A definition with a key stored for it does not move to a new
 origin (`key_would_move`): the key would go to an address it was not stored
 for. `remove_custom` removes the definition, its `providers.<id>` settings, a
 default on one of its models, its stored key and its stored login (not
-revoked); a built-in provider is `builtin_id`.
+revoked); a built-in provider is `builtin_id`. With `credentials_only` it
+removes only the stored key and login and leaves `config.json` as it is,
+which `metacodes logout --provider <id>` uses for an id no profile defines. With
+`require_definition` an id that `custom_providers` does not name, as
+written in `config.json`, is `not_defined` and nothing is removed; a
+definition that does not load still counts, so the TUI's `/providers remove`
+takes it whole and removes only the settings of any other id.
 
 `set_default` stores the `/model` default on one of the provider's models,
 with `effort` as its `reasoning_effort`, after the catalog accepts the choice.
@@ -2887,25 +2895,37 @@ These slots change the configuration a Runtime starts from; a running
 Runtime's MCP view still changes only through `apply_configuration` and
 `refresh`. Every request may name a `workspace_root` (an absolute path; the
 project whose `.mcp.json`, `.claude/settings*.json` and `.claude/agents` are
-read); without it only the user's files count.
+read) and a `cwd` (the directory in it the user works from, which picks the
+`.mcp.json` files between the two and Claude Code's per-project entries;
+`workspace_root` when absent); without them only the user's files count.
 
 | Slot | Request | Result |
 |---|---|---|
-| `mcp->list_configuration(runtime, request_json, out_result_json, out_error)` | `{"workspace_root"}` | `{"config_path","servers":[{"name","origin","origin_label","origin_path","startup_timeout_ms","tool_timeout_ms","enabled_tools","disabled_tools","transport","url","command","args","auth","login_path"}],"disabled","pending":[{"name","origin_path","reason"}],"problems":[{"origin","origin_path","server","message"}]}` |
-| `mcp->edit_configuration(runtime, request_json, out_result_json, out_error)` | `{"action":"add","name","entry":{…},"replace":false,"workspace_root"}` or `{"action":"remove","name","workspace_root"}` | add: `{"action","name","config_path","replaced","disabled","transport","shadows_legacy","shadows","problems"}`; remove: `{"action","name","config_path","still_configured","login_removed"}` |
-| `mcp->begin_login(runtime, request_json, out_login, out_error)` | `{"name","workspace_root","open_browser":true}` | an MCP login handle |
+| `mcp->list_configuration(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","cwd"}` | `{"config_path","servers":[{"name","origin","origin_label","origin_path","startup_timeout_ms","tool_timeout_ms","enabled_tools","disabled_tools","transport","url","command","args","auth","login_path","credentials","login": null \| {"issuer","expires_at","refreshable"}}],"disabled","pending":[{"name","origin_path","reason"}],"problems":[{"origin","origin_path","server","message"}]}` |
+| `mcp->edit_configuration(runtime, request_json, out_result_json, out_error)` | `{"action":"add","name","entry":{…},"replace":false,"workspace_root","cwd"}` or `{"action":"remove","name","workspace_root","cwd"}` | add: `{"action","name","config_path","replaced","disabled","transport","shadows_legacy","shadows","problems"}`; remove: `{"action","name","config_path","still_configured","login_removed"}` |
+| `mcp->begin_login(runtime, request_json, out_login, out_error)` | `{"name","workspace_root","cwd","open_browser":true}` | an MCP login handle |
 | `mcp->poll_login(login, out_state_json, out_error)` | none | `{"name","state","transcript","accepts_pasted_address","paste_refusal","failure","failure_text","result": null \| {"login_path","issuer","scope","expires_at","verification","status"}}` |
 | `mcp->submit_login_input(login, input, out_error)` | the address the browser ended on | none |
 | `mcp->cancel_login(login, out_error)`, `mcp->release_login(login)` | none | none |
-| `mcp->logout(runtime, request_json, out_result_json, out_error)` | `{"name","workspace_root"}` | `{"name","login_path","removed"}` |
+| `mcp->logout(runtime, request_json, out_result_json, out_error)` | `{"name","workspace_root","cwd"}` | `{"name","login_path","removed"}` |
 | `skill->set_overrides(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","changes":[{"name","state"}],"names":[…]}` | `{"settings_path","states":[{"name","state","model_invocable","user_invocable"}]}` |
 | `agents->list(runtime, request_json, out_result_json, out_error)` | `{"workspace_root"}` | `{"agents":[{"name","description","origin","source_path","model","effort","permission_mode","tools","disallowed_tools","background","color","missing_description"}],"load_failures":[{"path","reason"}]}` |
+
+`auth` says how a server's configuration authenticates (`bearer_env`,
+`header`, `oauth` or `none`); `credentials` says what a session started now
+would send: `configured` (an Authorization header, its variables set),
+`unusable` (its `bearerTokenEnvVar` is unset, so it does not start) or `none`.
+`login` is the stored OAuth login for the server's URL, with whether a
+refresh token can renew it after `expires_at`.
 
 `edit_configuration` writes `mcpServers.<name>` of `<state root>/config.json`
 the way `metacodes mcp add` and `remove` do: `entry` is the server's JSON
 object as it is written there (`type` `http` or `sse` with `url`, or
 `command` with `args`), checked as a session would read it first; an entry
-no session could use is `invalid_entry`. A name another source configures
+no session could use is `invalid_entry`, whose `problem` lists what is wrong
+with it, separated by `; `. A `config.json` that is not JSON, or whose
+`mcpServers` is not an object, is `config_invalid` with `cause`
+`InvalidJson` or `NotAnObject`. A name another source configures
 (`~/.claude.json`, a project's `.mcp.json`, Codex) is
 `configured_elsewhere` unless `replace`, which then defines it here, where it
 takes precedence. Removing a server forgets its stored login unless another
@@ -2917,11 +2937,15 @@ source still configures the same URL. A server is offered to the model as
 mcp login` does: discovery, a browser with PKCE on a loopback callback, the
 token exchange, and a check of the token against the server, which is stored
 for every later session. It is refused for a stdio server
-(`stdio_server`) and for one whose configuration already sends an
-Authorization header (`sends_authorization`). The Host polls; `state` is
+(`stdio_server`) and for one whose `credentials` are not `none`
+(`sends_authorization`): an Authorization header from a variable that is
+unset does not count. The Host polls; `state` is
 `running`, `succeeded`, `failed` (with `failure` and its text) or `cancelled`.
-`transcript` holds the address to open. While `running`, `submit_login_input`
-takes the address a browser on another computer ended on. `cancel_login` ends
+`transcript` holds the address to open, the line asking for the address a
+browser on another computer ended on, and why a pasted one was refused. While
+`running`, `submit_login_input` takes that address. A login that waited past
+`METACODES_LOGIN_CALLBACK_TIMEOUT_MS` fails with `CallbackTimedOut`, and its
+`failure_text` names the wait. `cancel_login` ends
 the wait; `release_login` cancels, waits for the thread and frees the handle.
 
 `set_overrides` writes `skillOverrides` of the project's

@@ -2671,7 +2671,6 @@ test {
     _ = &@import("repl/tui/widget/pager.zig");
     _ = &@import("repl/tui/config.zig");
     _ = &@import("app/mcp_cli.zig");
-    _ = &@import("app/mcp_config_edit.zig");
     _ = &@import("app/terminal_prompt.zig");
     _ = &@import("app/providers_cli.zig");
     _ = &@import("web/backend.zig");
