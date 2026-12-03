@@ -24,7 +24,7 @@ metacodes-core 是一个**无 UI、无 CLI** 的 LLM 编码-agent 引擎。它�
 ### 1.1 四条 load-bearing 设计不变式(前端开发者必须知道)
 
 1. **core↔UI 隔离**。`src/lib.zig` 的 import 闭包不得进入应用侧(`apps/cli/src/` 下的 `repl/`、`web/`、
-   `daemon/`、`app/`、`main.zig`、`app.zig`、`session_service.zig`、`session_intent.zig`,以及 `packages/runner/`)。
+   `daemon/`、`app/`、`main.zig`、`session_service.zig`、`session_intent.zig`,以及 `packages/runner/`)。
    `zig build test:lib` 只证明库能单独编译:惰性分析不编译没人调用的 import,证明不了隔离。
    `zig build subsystem:boundary`(`scripts/subsystem_boundary_gate.zig`)在源码层沿每条
    `@import`(含函数体与 test 块)检查这条规则;现存的几条边记在只减不增的 baseline 里,
@@ -72,9 +72,10 @@ provenance sidecar 各按自己的 artifact schema 校验（formal v4 manifest +
 | `teamwork` | `packages/teamwork/src/` · `metacodes-teamwork` | 团队角色、seat、manager、judge、SWE loop、teamwork MCP server | base、ai、kernel、guard、coding |
 | `facade` | `src/` | `lib.zig`(`metacodes-core` 的对外门面,汇总导出除 lsp 外的以上各包) · `internal.zig`(cli 和 runner 访问下层的唯一入口,不对外) | 以上各包 |
 | `agentcore` | `packages/agentcore/` | C ABI v1 | base、ai、kernel、guard、coding、session |
-| `runner` | `packages/runner/src/` · `metacodes-runner` | cli 和 headless 运行器共用的启动与 headless 运行代码(拆仓库第 2 步迁入,见[拆仓库方案](REPO_SPLIT_DESIGN.md) §8.1);和 cli 一样只经 `metacodes-internal` 访问下层 | 除 `agentcore` 外的以上各包 |
-| `cli`(前端,不在 core 里) | `apps/cli/` | `repl/` · `web/` · `daemon/` · `app/` · `main` · `app` · `session_service` · `session_intent` | 除 `agentcore` 外的以上各包 |
-| `testing` / `tests` | `tests/_harness/`、`tests/helpers/` / 其余 `tests/`、`apps/cli/tests/` | 测试工具 / 测试 | 产品包;`tests` 还可以用 `testing` |
+| `runner` | `packages/runner/src/` · `metacodes-runner` | cli 和 [headless 运行器](HEADLESS_RUNNER.md)共用的启动与 headless 运行代码:`startup` · `app` · `app/` · `headless` · `stream_json_backend` · `model_picker` · `next_step` · `teamwork_host` · `web_surface`,以及运行器可执行文件 `metacodes-runner` 的入口 `runner_main`;和 cli 一样只经 `metacodes-internal` 访问下层 | 除 `agentcore` 外的以上各包 |
+| `cli`(前端,不在 core 里) | `apps/cli/` | `repl/` · `web/` · `daemon/` · `app/` · `main` · `session_service` · `session_intent`;经 `agentcore-sdk`、`agentcore-abi` 用 AgentCore 的 C ABI(见[拆仓库方案](REPO_SPLIT_DESIGN.md) §8.2) | 以上各包 |
+| `testing` / `tests` | `tests/_harness/`、`tests/helpers/` / 其余 `tests/` | 测试工具 / 测试 | 除 `cli` 外的产品包;`tests` 还可以用 `testing` |
+| `cli_tests` | `apps/cli/tests/` | 用到 cli 的测试和只给 CLI 用的 harness | 以上各包 |
 
 每个下层包是一个 named module,根文件是 `packages/<包>/src/root.zig`。跨包只能写 `@import("metacodes-<包>")`,并点名用到的文件
 (`@import("metacodes-base").util.log`):根文件按路径重新导出本包的文件(和目录同名的文件叫 `<名字>_root`),新文件在加入时同步
