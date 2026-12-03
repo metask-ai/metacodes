@@ -96,3 +96,10 @@ def test_goal_run_continues_toward_the_goal_and_goal_stop_ends_it(bin_path):
     a.assert_prose_contains("Loop continuation stopped.")
     if sent == 0:
         a._fail("/goal run sent no continuation turn")
+
+
+def test_history_and_overrides_are_unknown_commands(bin_path):
+    for command in ("/history", "/overrides"):
+        a = TTYAssert(run(bin_path, submit(command, "Unknown command")))
+        if a.final.find_row(f"Unknown command: {command}") is None:
+            a._fail(f"{command} should be reported as an unknown command")

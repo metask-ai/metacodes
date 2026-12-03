@@ -44,13 +44,11 @@ pub const BUILTIN_VERBS = [_]VerbSpec{
     .{ .name = "clear", .class = .local },
     .{ .name = "tools", .class = .local },
     .{ .name = "skills", .class = .local },
-    .{ .name = "history", .class = .local },
     .{ .name = "goal", .class = .local }, // 状态迁移 + 调度耦合,迁移列 deferred(issue #3 回复)
     .{ .name = "loop", .class = .local },
     .{ .name = "kg", .class = .local },
     .{ .name = "cost", .class = .local },
     .{ .name = "models", .class = .local },
-    .{ .name = "overrides", .class = .local }, // 方言覆盖含 per-provider 校验展示,deferred
     .{ .name = "resume", .class = .local }, // 会话轴(U5/U8),显式排除见 U2 §1.5
     .{ .name = "doctor", .class = .local },
     .{ .name = "config", .class = .local },

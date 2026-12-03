@@ -4,7 +4,7 @@
 //! - tty 输入：raw mode + LineEditor（↑↓←→/Home/End/Ctrl+A/E/U/K）+ History + Markdown 渲染
 //! - 非 tty 输入（pipe / 重定向 / CI）：退化到行缓冲模式（保持 M0 行为，便于自动化测试）
 //! - 多行：行尾 `\` 续行；独占 `"""` 切换块模式（M4.4 Accumulator）
-//! - 命令：/help /clear /tools /exit /retry /compact /history
+//! - 命令：/help /clear /tools /exit /retry /compact
 //! - Ctrl+C：输入阶段 → 清 buffer（ISIG=false 让字节 0x03 落到 LineEditor）；生成阶段 → SIGINT → app.abort
 
 const std = @import("std");
@@ -64,8 +64,6 @@ const terminal_title = @import("tui/terminal_title.zig");
 const goal_mod = @import("metacodes-internal").core.goal;
 const usage_mod = @import("metacodes-internal").core.usage;
 const types_mod = @import("metacodes-internal").types;
-const dialect_mod = @import("metacodes-internal").api.dialect;
-const request_overrides = @import("metacodes-internal").api.request_overrides;
 const util_time = @import("metacodes-internal").util.time;
 const model_command = @import("model_command.zig");
 const session_service = @import("../session_service.zig");
@@ -522,10 +520,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             printReport(app, writeHooksReport);
             continue;
         }
-        if (std.mem.eql(u8, trimmed, "/history")) {
-            printHistory(&history);
-            continue;
-        }
         if (std.mem.eql(u8, trimmed, "/compact")) {
             // U11:经 SessionService.compact(canonical 命令面),渲染留此。
             // 投影:len() 不变(原始不删),真正收缩的是活跃窗口 → 显示活跃计数,否则 N→N 误导用户。
@@ -663,12 +657,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             const o = if (rest.len == 0) svc.cyclePermMode() else svc.setPermModeNamed(rest);
             var obuf: [128]u8 = undefined;
             cmd_output.print("{s}\n", .{o.render(&obuf)});
-            continue;
-        }
-        // /overrides [field value | clear] —— 查看/清/单字段设方言覆盖
-        if (std.mem.eql(u8, trimmed, "/overrides") or std.mem.startsWith(u8, trimmed, "/overrides ")) {
-            const rest = std.mem.trim(u8, trimmed[10..], " \t");
-            try handleOverridesCmd(app, allocator, rest);
             continue;
         }
         // /resume [id] —— 无参列最近 10 个 session；有参加载
@@ -2896,14 +2884,6 @@ test "shellQuoteSingle: 元字符被单引号包死,不被 shell 拆(Linus #1)" 
     try testing.expectEqualStrings("'/home/u/.claude/CLAUDE.md'", q3);
 }
 
-fn printHistory(history: *const history_mod.History) void {
-    cmd_output.print("History ({d} entries):\n", .{history.entries.items.len});
-    const start: usize = if (history.entries.items.len > 20) history.entries.items.len - 20 else 0;
-    for (history.entries.items[start..], start..) |entry, i| {
-        cmd_output.print("  {d}  {s}\n", .{ i + 1, entry });
-    }
-}
-
 fn historyPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
     if (state_root.len == 0) return error.NoHome;
     return std.fs.path.join(allocator, &.{ state_root, "history" });
@@ -2938,93 +2918,6 @@ fn handleEffort(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
         return;
     }
     cmd_output.print("reasoning effort set to {s}\n", .{@tagName(effort)});
-}
-
-fn handleOverridesCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
-    _ = allocator;
-    if (rest.len == 0) {
-        // 无参:显示当前所有 overrides
-        const o = app.provider().requestOverrides();
-        cmd_output.print("Request overrides:\n", .{});
-        cmd_output.print("  temperature: {s}\n", .{fmtOptF32(o.temperature)});
-        cmd_output.print("  top_p:       {s}\n", .{fmtOptF32(o.top_p)});
-        cmd_output.print("  prompt_cache_key: {s}\n", .{fmtOptStr(o.prompt_cache_key)});
-        cmd_output.print("  parallel_tool_calls: {s}\n", .{fmtOptBool(o.parallel_tool_calls)});
-        const rf_str = if (o.response_format) |rf| switch (rf.kind) {
-            .json_object => "json_object",
-            .json_schema => "json_schema",
-            .none => "none",
-        } else "(none)";
-        cmd_output.print("  response_format: {s}\n", .{rf_str});
-        cmd_output.print("Usage: /overrides <field> <value> | clear\n", .{});
-        cmd_output.print("  fields: temperature, top_p, prompt_cache_key, parallel_tool_calls, response_format\n", .{});
-        return;
-    }
-    if (std.mem.eql(u8, rest, "clear")) {
-        app.clearRequestOverrides();
-        cmd_output.print("All overrides cleared.\n", .{});
-        return;
-    }
-    // /overrides <field> <value>
-    const space = std.mem.indexOfScalar(u8, rest, ' ') orelse {
-        cmd_output.print("\x1b[31musage: /overrides <field> <value>\x1b[0m\n", .{});
-        return;
-    };
-    const field = rest[0..space];
-    const value = std.mem.trim(u8, rest[space + 1 ..], " \t");
-    var ov = app.provider().requestOverrides();
-    if (std.mem.eql(u8, field, "temperature")) {
-        ov.temperature = std.fmt.parseFloat(f32, value) catch {
-            cmd_output.print("\x1b[31minvalid float: {s}\x1b[0m\n", .{value});
-            return;
-        };
-    } else if (std.mem.eql(u8, field, "top_p")) {
-        ov.top_p = std.fmt.parseFloat(f32, value) catch {
-            cmd_output.print("\x1b[31minvalid float: {s}\x1b[0m\n", .{value});
-            return;
-        };
-    } else if (std.mem.eql(u8, field, "prompt_cache_key")) {
-        ov.prompt_cache_key = value;
-    } else if (std.mem.eql(u8, field, "parallel_tool_calls")) {
-        if (std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1")) {
-            ov.parallel_tool_calls = true;
-        } else if (std.mem.eql(u8, value, "false") or std.mem.eql(u8, value, "0")) {
-            ov.parallel_tool_calls = false;
-        } else {
-            cmd_output.print("\x1b[31minvalid bool: {s} (true|false)\x1b[0m\n", .{value});
-            return;
-        }
-    } else if (std.mem.eql(u8, field, "response_format")) {
-        const rf: dialect_mod.ResponseFormatRequest = if (std.mem.eql(u8, value, "json_object"))
-            .{ .kind = .json_object, .schema = null }
-        else if (std.mem.eql(u8, value, "json_schema"))
-            .{ .kind = .json_schema, .schema = null }
-        else {
-            cmd_output.print("\x1b[31minvalid response_format: {s} (json_object|json_schema)\x1b[0m\n", .{value});
-            return;
-        };
-        ov.response_format = rf;
-    } else {
-        cmd_output.print("\x1b[31munknown field: {s}. Valid: temperature, top_p, prompt_cache_key, parallel_tool_calls, response_format\x1b[0m\n", .{field});
-        return;
-    }
-    app.setRequestOverrides(ov) catch |err| {
-        cmd_output.print("\x1b[31m/overrides failed (provider may not support dialect fields): {s}\x1b[0m\n", .{@errorName(err)});
-        return;
-    };
-    cmd_output.print("{s} set to {s}\n", .{ field, value });
-}
-
-fn fmtOptF32(v: ?f32) []const u8 {
-    return if (v) |_| "(set)" else "(none)";
-}
-
-fn fmtOptStr(v: ?[]const u8) []const u8 {
-    return if (v) |s| s else "(none)";
-}
-
-fn fmtOptBool(v: ?bool) []const u8 {
-    return if (v) |b| if (b) "true" else "false" else "(none)";
 }
 
 fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {

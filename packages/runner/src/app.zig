@@ -4572,37 +4572,6 @@ pub const App = struct {
         app.emitConfig(.{ .reasoning = effort }); // U4:reasoning 单写侧 emit
     }
 
-    /// 覆盖方言字段(temperature/top_p/prompt_cache_key/parallel_tool_calls/response_format)。
-    /// 非 null 字段 = 显式覆盖,null = 不变。provider 不支持(Anthropic)→ setRequestOverrides 返 error,
-    /// 上层打印警告。reasoning_effort 不走此(它有独立 setter,保持单写侧 emit 路径)。
-    pub fn setRequestOverrides(app: *App, o: request_overrides.RequestOverrides) !void {
-        try app.provider().setRequestOverrides(o);
-        // 同步 config(持久化 + /overrides 显示用)
-        if (o.temperature != null) app.config.temperature = o.temperature;
-        if (o.top_p != null) app.config.top_p = o.top_p;
-        if (o.prompt_cache_key != null) app.config.prompt_cache_key = o.prompt_cache_key;
-        if (o.parallel_tool_calls != null) app.config.parallel_tool_calls = o.parallel_tool_calls;
-        if (o.response_format != null) {
-            // response_format 是 enum,config 存字符串形式
-            const rf_str: ?[]const u8 = switch (o.response_format.?.kind) {
-                .json_object => "json_object",
-                .json_schema => "json_schema",
-                .none => null,
-            };
-            if (rf_str) |s| app.config.response_format = s;
-        }
-    }
-
-    /// 清所有方言覆盖(全 null)。provider 不支持则静默跳过(无覆盖可清)。
-    pub fn clearRequestOverrides(app: *App) void {
-        app.provider().setRequestOverrides(.{}) catch {};
-        app.config.temperature = null;
-        app.config.top_p = null;
-        app.config.prompt_cache_key = null;
-        app.config.parallel_tool_calls = null;
-        app.config.response_format = null;
-    }
-
     pub fn persistLoginSelection(app: *App) void {
         const auth_mod = @import("metacodes-internal").core.auth;
         var stored = auth_mod.loadDefault(app.allocator, app.stateRoot()) catch |err| switch (err) {

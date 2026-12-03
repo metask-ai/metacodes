@@ -107,6 +107,16 @@ status, compatibility boundaries, and entry points are defined by
   instead. `writeAtomicPrivate`, `findRepoRoot` and the stdout capture behind
   `spawnCaptureStdoutAbortableTimed` now live in `base` (`util.fs`,
   `util.path`, `util.spawn`); the old names still point there.
+
+### Removed
+
+- **`/history` and `/overrides` (#1075).** `/history` listed the prompts sent
+  to the model but not the commands, so a session of commands read `History
+  (0 entries)`; ↑ and Ctrl+R reach the history anyway. `/overrides` set
+  request dialect fields that the default Metask route rejects. Both are now
+  unknown commands, and `App.setRequestOverrides` and
+  `App.clearRequestOverrides`, left without callers, are gone.
+
 ### Fixed
 
 - **A Host that cancels a permission request no longer poisons the AgentCore
