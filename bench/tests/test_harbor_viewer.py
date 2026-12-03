@@ -525,6 +525,17 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("attachment", headers["Content-Disposition"])
 
+    def test_task_traces_picks_are_resolved_by_server(self):
+        picks = urllib.parse.quote(json.dumps([{"job": "pilot", "trial": "task__aaa"}]))
+        with patch.object(self.server.workbench.library, "task_jobs", return_value=[]):
+            status, _, body = self.get("/api/task-traces?task=task&picks=" + picks)
+        self.assertEqual(status, 200)
+        trial = json.loads(body)["groups"][0]["trials"][0]
+        self.assertEqual(trial["trial"], "task__aaa")
+        self.assertEqual(trial["spans"][0]["label"], "回复")
+        for picks in ("null", "%7B%7D", "invalid"):
+            self.assertEqual(self.get("/api/task-traces?task=task&picks=" + picks)[0], 404)
+
     def test_task_traces_groups_cross_harness_and_multi_attempt(self):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root, True)
@@ -559,6 +570,40 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(by_label["cc-job"]["trials"][0]["spans"][0]["label"], "Bash")
         self.assertIsNone(wb.task_traces("missing-task"))
 
+    def test_task_traces_uses_job_visibility_and_stopped_status(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        job = _job(root, "stopped", "m1", planned=1, finished=False)
+        _trial(job, "fix-git__a1", reward=None, finished=False)
+        wb = Workbench(data.Library([root]))
+        self.addCleanup(wb.close)
+        wb.library.maybe_sync()
+        run = {"name": "stopped", "status": "interrupted"}
+        with patch.object(wb, "result_records", return_value={"stopped": run}):
+            view = wb.job_view("stopped", runs={"stopped": run})
+            traces = wb.task_traces("fix-git")
+        self.assertEqual(view["rows"][0]["status"], "invalid")
+        self.assertEqual(traces["groups"][0]["trials"][0]["status"], "invalid")
+        with patch.object(wb.library, "worker_only", side_effect=lambda name=None: True if name else {"stopped"}):
+            self.assertIsNone(wb.job_view("stopped", runs={}))
+            self.assertIsNone(wb.task_traces("fix-git"))
+
+    def test_task_traces_does_not_use_local_rows_for_foreign_worker(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        job = _job(root, "foreign", "m1", planned=1)
+        _trial(job, "fix-git__a1", reward=1.0)
+        wb = Workbench(data.Library([root]))
+        self.addCleanup(wb.close)
+        wb.library.maybe_sync()
+        run = {"name": "foreign", "status": "finished", "result_owner": "other-worker",
+               "worker_summary": {"store_id": "another-library", "source": "/remote/foreign"}}
+        with patch.object(wb, "result_records", return_value={"foreign": run}):
+            with self.assertRaises(results.WorkerUnavailable):
+                wb.job_view("foreign", runs={"foreign": run})
+            with self.assertRaises(results.WorkerUnavailable):
+                wb.task_traces("fix-git")
+
     def test_task_traces_aggregates_remote_worker_with_independent_db(self):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root, True)
@@ -586,6 +631,8 @@ class ServerTest(unittest.TestCase):
              "total_tokens": 2400, "cost_usd": 0.04, "elapsed_s": 24.0, "started_at": "2026-11-20T10:01:01Z",
              "phases": {"agent": 20.0}},
         ]
+        for idx, row in enumerate(remote_rows, 1):
+            row.update(reward=1.0 if idx == 1 else 0.0, attempt_number=idx, first_attempt=idx == 1)
         remote_details = {
             "fix-git__r1": {"row": remote_rows[0], "steps": [{"id": 1, "source": "agent", "message": "ok",
                             "tool_calls": [{"id": "c1", "name": "bash", "arguments": "git reflog", "elapsed_ms": 80}],
@@ -595,14 +642,15 @@ class ServerTest(unittest.TestCase):
                             "observations": [{"call": "c2", "content": "err", "is_error": True}]}]},
         }
 
-        def fake_worker_read(run, op, trial=None):
+        def fake_worker_read(run, op, trial=None, *, stored=None):
             if op == "job":
                 return {**remote_run["worker_summary"]["view"], "rows": remote_rows}
             return remote_details.get(trial)
 
         with patch.object(wb, "result_records", return_value={"remote-job": remote_run}), \
-             patch.object(wb, "worker_read", side_effect=fake_worker_read):
+             patch.object(wb, "worker_read", side_effect=fake_worker_read) as read_worker:
             result = wb.task_traces("fix-git")
+        self.assertEqual(read_worker.call_count, 3)
         self.assertIsNotNone(result)
         self.assertIn("fix-git", result["tasks"])
         self.assertEqual(len(result["groups"]), 1)
@@ -1648,7 +1696,15 @@ ctx.api = async () => {
 
   ctx.location.hash = '#/trace/task/fix-git?job=remote-only&trial=fix-git__r1';
   ctx.api = async (url) => {
-    if (url.startsWith('/api/task-traces')) throw new Error('no such task');
+    if (url.startsWith('/api/task-traces')) {
+      const picks = JSON.parse(new URLSearchParams(url.split('?')[1]).get('picks'));
+      if (picks[0].job !== 'remote-only') throw new Error('missing picks');
+      return { task: 'fix-git', groups: [{
+        id: 'remote-only', label: 'remote-only', jobs: ['remote-only'], passed: 1, valid: 1, total: 1,
+        trials: [{ job: 'remote-only', trial: 'fix-git__r1', status: 'pass', step_count: 1,
+          spans: [{ id: 1, kind: 'think', label: '回复' }] }],
+      }] };
+    }
     if (url.startsWith('/api/trial')) {
       return {
         suite: 'terminal-bench-2.1', suite_name: 'Terminal-Bench 2.1',
@@ -1668,6 +1724,8 @@ ctx.api = async () => {
   console.log(JSON.stringify({
     stepsPhase1, fetchesPhase1, stepsPhase2, fetchesPhase2, fetchesPhase3,
     sameBoxAfterStepClick, scrollAfterStepClick, step2Active, step3IgnoredSummary, scrollAfterRedraw, fallbackLanes,
+    replyLabels: walk(rFallback).filter((n) => (n.className || '').split(' ').includes('tc-mini-pill')).map((n) => n.textContent),
+
   }));
 })();
 """)
@@ -1682,6 +1740,7 @@ ctx.api = async () => {
         self.assertTrue(result["step3IgnoredSummary"])
         self.assertEqual(result["scrollAfterRedraw"], 800)
         self.assertEqual(result["fallbackLanes"], 1)
+        self.assertEqual(result["replyLabels"], ["#1 回复"])
 
 
 if __name__ == "__main__":
