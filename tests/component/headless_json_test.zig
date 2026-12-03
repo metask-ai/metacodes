@@ -5,7 +5,7 @@
 //! input_tokens/output_tokens/cost_usd/text)、退出码逻辑正确。
 
 const std = @import("std");
-const cc = @import("cc");
+const cc = @import("test_runner");
 const core = @import("test_core");
 
 const headless = cc.repl_headless;

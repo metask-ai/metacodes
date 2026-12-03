@@ -199,7 +199,7 @@ test "U11 parity: run Options 装配单源(web 只比 canonical 多 ui_requester
     defer wb.deinit();
 
     const canonical = session_service.buildRunOptions(app, null);
-    var web_opts = cc.web_session.buildWebOptions(app, &wb, null);
+    var web_opts = core.hosted_session.loopOptions(app.session_id, &app.abort, cc.web_session.webHostedOptions(app, &wb, null));
     // web 宿主专属字段:ui_requester(WebBackend 对话框)。抹平后必须与 canonical 完全一致
     // ——web 再漏字段(旧病:缺 lsp/swarm/background_request)会在此变红。
     try std.testing.expect(web_opts.ui_requester != null);

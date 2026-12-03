@@ -122,7 +122,7 @@ macOS 套件设 `METACODES_TEST_REQUIRE_TLS=1`,缺工具也算失败。Windows �
 里的 `parseArgsForTest` 等函数,或经 `METACODES_TEST_CLI_BIN` 只测 CLI 自身的 help、preset)放
 `apps/cli/tests/component/`,其余留在 `tests/component/`。`tests/component/`、`tests/integration/`、
 `tests/contract/` 和 `tests/helpers/` 用 `@import("test_core")`,根是 `tests/helpers/test_core.zig`,只经
-`metacodes-internal` 导出内核侧的名字,编译不依赖 `apps/cli/`。`apps/cli/tests/` 经
+`metacodes-internal` 导出内核侧的名字,编译不依赖 `apps/cli/`。测运行器(`packages/runner`,headless 运行、stream-json 输出、App 启动)的用例同样放 `tests/component/`,经 `@import("test_runner")`(根是 `tests/helpers/test_runner.zig`)取运行器的名字,它和 `test_core` 共用同一份 `metacodes-internal`。`apps/cli/tests/` 经
 `@import("cc")`(根是 `apps/cli/src/main.zig`)只取 CLI 自己的声明,内核侧的名字同样经
 `@import("test_core")` 取;这里的 `test_core` 和 `cc` 共用同一份 `metacodes-internal`,两边的类型才是同一个。
 下面的命令列出仍经 `cc` 取内核名字的地方,应当没有输出:

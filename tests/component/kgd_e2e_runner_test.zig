@@ -11,10 +11,10 @@
 //! rather than in a degraded session.
 
 const std = @import("std");
-const cc = @import("cc");
+const cc = @import("test_runner");
 const core = @import("test_core");
 const platform = @import("platform");
-const tinykg_binary = @import("tinykg_binary");
+const tinykg_binary = @import("tinykg_binary.zig");
 
 const Supervisor = core.kgd_server.Supervisor;
 const WebTransport = core.kg_transport.WebTransport;
