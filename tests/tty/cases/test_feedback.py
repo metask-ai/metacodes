@@ -86,6 +86,15 @@ def report_of(request):
     return report, files
 
 
+def signed_in_state():
+    state = case_tmpdir("cc-tty-feedback-signed-in-")
+    os.makedirs(os.path.join(state, "oauth"))
+    with open(os.path.join(state, "oauth", "metask.json"), "w", encoding="utf-8") as handle:
+        json.dump({"access_token": "at-feedback-tty", "refresh_token": "rt-feedback-tty",
+                   "token_type": "Bearer", "expires_at": int(time.time()) + 3600}, handle)
+    return state
+
+
 def screen_of(raw):
     a = TTYAssert(raw, rows=ROWS, cols=COLS)
     return "\n".join(a.final.line_text(r) for r in range(a.final.rows))
@@ -101,13 +110,14 @@ def drive(bin_path, service, keys, model_turns=(), env=None):
 
 def test_feedback_sends_a_suggestion_with_the_environment(bin_path):
     with FeedbackService([(201, {"id": "FB-TEST-SUGGEST", "duplicate": False})]) as service:
-        screen, _ = drive(bin_path, service, ["type:/feedback the slash menu is great", "key:enter", wait_for("Sent as FB-TEST-SUGGEST")])
+        screen, _ = drive(bin_path, service, ["type:/feedback the slash menu is great", "key:enter", wait_for("Sent as FB-TEST-SUGGEST")],
+                          env={"METACODES_HOME": signed_in_state()})
         requests = service.wait(1)
     assert "Thanks! Sent as FB-TEST-SUGGEST." in screen, screen
     assert len(requests) == 1 and requests[0]["path"] == "/v1/feedback", requests
     request = requests[0]
     assert len(request["headers"]["idempotency-key"]) == 32, request["headers"]
-    assert "authorization" not in request["headers"], "no Metask sign-in, yet a bearer was sent"
+    assert "authorization" not in request["headers"], "the Metask token went to a feedback service that is not ours"
     report, files = report_of(request)
     assert files == {}
     assert report["kind"] == "suggestion" and report["description"] == "the slash menu is great", report
@@ -171,10 +181,11 @@ def _failed_turns(bin_path, env):
 
 
 def test_a_failed_request_is_reported_silently_without_its_text(bin_path):
-    requests = _failed_turns(bin_path, {"METACODES_ERROR_REPORTS": None})
-    assert len(requests) == 2, requests
+    requests = _failed_turns(bin_path, {"METACODES_ERROR_REPORTS": None, "METACODES_HOME": signed_in_state()})
+    assert len(requests) == 1, "the same failure twice in one session is reported once: %r" % requests
     for request in requests:
         assert request["headers"]["content-type"] == "application/json"
+        assert "authorization" not in request["headers"], "the Metask token went to a feedback service that is not ours"
         assert b"max_tokens is too large" not in request["body"], request["body"]
         assert b"again" not in request["body"] and b'"hi"' not in request["body"], request["body"]
         report, _ = report_of(request)
