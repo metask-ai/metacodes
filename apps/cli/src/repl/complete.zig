@@ -31,6 +31,7 @@ pub const SlashCmd = struct {
     /// only by prefix, so a word inside the argument does not bring it up
     /// under other commands.
     arg_of: []const u8 = "",
+    hidden: bool = false,
 };
 
 /// `/` 菜单与 Tab 补全的命令源:内建命令在前,可由用户调用的 skill 在后。
@@ -82,12 +83,12 @@ pub fn menuWindow(len: usize, selected: usize, rows: usize) MenuWindow {
 pub const SLASH_COMMAND_TABLE = [_]SlashCmd{
     .{ .name = "/add-dir", .desc = "Add a working directory", .hint = "<path>", .takes_args = true },
     .{ .name = "/agents", .desc = "List available subagents" },
-    .{ .name = "/alias", .desc = "Name a route: pin, float, use, or remove" },
+    .{ .name = "/alias", .desc = "Name a route: pin, float, use, or remove", .hidden = true },
     .{ .name = "/btw", .desc = "Ask a side question without adding it to the conversation", .hint = "<question>", .takes_args = true },
     .{ .name = "/clear", .desc = "Start a new session with empty context" },
     .{ .name = "/commit", .desc = "Create a git commit" },
     .{ .name = "/compact", .desc = "Free up context by dropping the oldest messages" },
-    .{ .name = "/config", .desc = "Show configuration" },
+    .{ .name = "/config", .desc = "Same as /status; /config path prints the config file's path", .hidden = true },
     .{ .name = "/cost", .desc = "Show token usage and cost" },
     .{ .name = "/doctor", .desc = "Diagnose the installation and configuration" },
     .{ .name = "/edit", .desc = "Edit one of your messages and rerun from it", .hint = "<n> <text>", .takes_args = true },
@@ -95,21 +96,19 @@ pub const SLASH_COMMAND_TABLE = [_]SlashCmd{
     .{ .name = "/exit", .desc = "Exit metacodes" },
     .{ .name = "/goal", .desc = "View or manage the session goal" },
     .{ .name = "/help", .desc = "Show help and available commands" },
-    .{ .name = "/history", .desc = "Show input history" },
     .{ .name = "/hooks", .desc = "List hooks and hook configuration problems" },
     .{ .name = "/init", .desc = "Write a CLAUDE.md that documents the codebase" },
     .{ .name = "/kg", .desc = "Knowledge graph: status, memory, plan, cleanup" },
     .{ .name = "/login", .desc = "Sign in to Metask, or to a provider: /login <provider>" },
     .{ .name = "/logout", .desc = "Sign out of Metask, or forget a provider's key" },
-    .{ .name = "/loop", .desc = "Control automatic continuation" },
+    .{ .name = "/loop", .desc = "Same as /goal run and /goal stop: on [n], off, status", .hidden = true },
     .{ .name = "/mcp", .desc = "List MCP servers, or connect new and failed ones: /mcp reconnect [server]" },
     .{ .name = "/memory", .desc = "List or edit memory files" },
     .{ .name = "/mode", .desc = "Cycle or set the permission mode" },
     .{ .name = "/model", .desc = "Choose a provider, model, and channel (Ctrl+O)" },
     .{ .name = "/models", .desc = "Choose the account API key for this session" },
-    .{ .name = "/overrides", .desc = "Show or set request dialect overrides" },
     .{ .name = "/permissions", .desc = "Show permission rules and mode" },
-    .{ .name = "/providers", .desc = "List routes; refresh, enable, disable, or remove one" },
+    .{ .name = "/providers", .desc = "List routes; refresh, enable, disable, or remove one", .hidden = true },
     .{ .name = "/recap", .desc = "Summarize this session in one line" },
     .{ .name = "/resume", .desc = "Resume a previous session" },
     .{ .name = "/retry", .desc = "Resend the last message" },
@@ -119,7 +118,7 @@ pub const SLASH_COMMAND_TABLE = [_]SlashCmd{
     .{ .name = "/teamwork", .desc = "Interview, approve and run a teamwork task (preview)", .hint = "[skip-interview] <request> | status", .takes_args = true },
     .{ .name = "/terminal-setup", .desc = "Make Shift+Enter insert a newline in this terminal" },
     .{ .name = "/theme", .desc = "Show or switch the color theme" },
-    .{ .name = "/tools", .desc = "List available tools" },
+    .{ .name = "/tools", .desc = "List available tools", .hidden = true },
     .{ .name = "/transcript", .desc = "Browse the conversation (Ctrl+X Ctrl+O)" },
 };
 
@@ -140,10 +139,10 @@ pub fn isBuiltinCommand(name: []const u8) bool {
 }
 
 /// The command `query` (with its `/`) most likely meant, for "Did you mean
-/// …?": the closest built-in or Skill name within two edits (a transposition
-/// counts as one), ignoring case, and closer than the query's own length so
-/// a one-letter typo is not matched against everything. Ties go to catalog
-/// order (built-ins first).
+/// …?": the closest built-in or Skill name the menu lists within two edits (a
+/// transposition counts as one), ignoring case, and closer than the query's
+/// own length so a one-letter typo is not matched against everything. Ties go
+/// to catalog order (built-ins first).
 pub fn closestCommand(catalog: SlashCatalog, query: []const u8) ?[]const u8 {
     if (query.len < 2 or query[0] != '/') return null;
     const needle = query[1..];
@@ -152,6 +151,7 @@ pub fn closestCommand(catalog: SlashCatalog, query: []const u8) ?[]const u8 {
     for (catalog.entries) |cmd| {
         // A row with its argument spelled out is not a command name to suggest.
         if (cmd.arg_of.len > 0) continue;
+        if (cmd.hidden) continue;
         const distance = editDistance(needle, cmd.name[1..]) orelse continue;
         if (distance == 0 or distance >= best_distance or distance >= needle.len) continue;
         best = cmd.name;
@@ -216,6 +216,7 @@ fn slashQuery(line: []const u8) ?[]const u8 {
 
 /// 匹配分档(对齐 cc 的命令联想:先前缀,再名字内子串)。0 = 不匹配。
 fn matchTier(cmd: SlashCmd, query: []const u8) u2 {
+    if (cmd.hidden) return if (std.mem.eql(u8, cmd.name, query)) 1 else 0;
     if (cmd.arg_of.len > 0) {
         const typed_in_full = std.mem.startsWith(u8, query, cmd.arg_of);
         return if (typed_in_full and std.mem.startsWith(u8, cmd.name, query)) 1 else 0;
@@ -363,6 +364,7 @@ fn slashCandidates(allocator: std.mem.Allocator, catalog: SlashCatalog, prefix: 
     var list = std.ArrayList([]const u8).empty;
     errdefer list.deinit(allocator);
     for (catalog.entries) |cmd| {
+        if (cmd.hidden and !std.mem.eql(u8, cmd.name, prefix)) continue;
         if (std.mem.startsWith(u8, cmd.name, prefix)) try list.append(allocator, cmd.name);
     }
     return .{ .candidates = try list.toOwnedSlice(allocator), .replace_start = start, .owns_candidates = false };
@@ -458,10 +460,11 @@ test "slash completion: /he -> /help" {
     try testing.expectEqual(@as(usize, 0), r.replace_start);
 }
 
-test "slash completion: /co -> commit/compact/config/cost" {
+test "slash completion: /co -> commit/compact/cost" {
     var r = try compute(testing.allocator, .builtin, "/co", 3);
     defer r.deinit(testing.allocator);
     try testing.expect(r.candidates.len >= 3);
+    for (r.candidates) |candidate| try testing.expect(!std.mem.eql(u8, candidate, "/config"));
     const pfx = commonPrefix(r.candidates);
     try testing.expectEqualStrings("/co", pfx);
 }
@@ -590,9 +593,53 @@ test "slash completion: a row with its argument is offered once its command is t
     try testing.expect(closestCommand(catalog, "/openroutr") == null);
 }
 
+test "slash completion: a hidden command is offered only once typed in full, and never suggested" {
+    const entries = [_]SlashCmd{
+        .{ .name = "/tooltip", .desc = "Listed" },
+        .{ .name = "/tools", .desc = "Hidden", .hidden = true },
+    };
+    const catalog: SlashCatalog = .{ .entries = &entries };
+    try testing.expectEqualStrings("/tooltip", slashNthMatch(catalog, "/too", 0).?.name);
+    try testing.expect(slashNthMatch(catalog, "/too", 1) == null);
+    try testing.expect(!slashMenuOpen(catalog, "/ools"));
+    try testing.expectEqual(@as(usize, 1), slashFilterCount(catalog, "/tools"));
+    try testing.expectEqualStrings("/tools", slashNthMatch(catalog, "/tools", 0).?.name);
+    try testing.expect(closestCommand(catalog, "/toolz") == null);
+    try testing.expect(closestCommand(catalog, "/tolos") == null);
+
+    var by_prefix = try compute(testing.allocator, catalog, "/too", 4);
+    defer by_prefix.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), by_prefix.candidates.len);
+    try testing.expectEqualStrings("/tooltip", by_prefix.candidates[0]);
+    var in_full = try compute(testing.allocator, catalog, "/tools", 6);
+    defer in_full.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), in_full.candidates.len);
+    try testing.expectEqualStrings("/tools", in_full.candidates[0]);
+}
+
+test "the built-in table hides the developer commands, which still run by name" {
+    var hidden: std.ArrayList([]const u8) = .empty;
+    defer hidden.deinit(testing.allocator);
+    for (SLASH_COMMAND_TABLE) |cmd| {
+        if (cmd.hidden) try hidden.append(testing.allocator, cmd.name);
+    }
+    const expected = [_][]const u8{ "/alias", "/config", "/loop", "/providers", "/tools" };
+    try testing.expectEqual(expected.len, hidden.items.len);
+    for (expected, hidden.items) |want, got| try testing.expectEqualStrings(want, got);
+
+    const catalog = SlashCatalog.builtin;
+    var index: usize = 0;
+    while (slashNthMatch(catalog, "/", index)) |cmd| : (index += 1) try testing.expect(!cmd.hidden);
+    try testing.expectEqual(SLASH_COMMAND_TABLE.len - expected.len, index);
+    for (expected) |name| {
+        try testing.expect(isBuiltinCommand(name));
+        try testing.expectEqualStrings(name, slashNthMatch(catalog, name, 0).?.name);
+    }
+}
+
 test "closestCommand: suggests the nearest command within two edits" {
     const catalog = SlashCatalog.builtin;
-    try std.testing.expectEqualStrings("/loop", closestCommand(catalog, "/foo").?);
+    try std.testing.expect(closestCommand(catalog, "/foo") == null);
     try std.testing.expectEqualStrings("/help", closestCommand(catalog, "/hlep").?);
     try std.testing.expectEqualStrings("/compact", closestCommand(catalog, "/COMAPCT").?);
     try std.testing.expectEqualStrings("/login", closestCommand(catalog, "/logni").?);

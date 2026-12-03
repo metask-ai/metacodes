@@ -70,6 +70,7 @@
       "test_shell_mode",
       "test_shrink_jitter",
       "test_slash_menu",
+      "test_slash_menu_trim",
       "test_startup_splash",
       "test_startup_suggestion",
       "test_stream_render",

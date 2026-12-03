@@ -4,7 +4,7 @@
 //! - tty 输入：raw mode + LineEditor（↑↓←→/Home/End/Ctrl+A/E/U/K）+ History + Markdown 渲染
 //! - 非 tty 输入（pipe / 重定向 / CI）：退化到行缓冲模式（保持 M0 行为，便于自动化测试）
 //! - 多行：行尾 `\` 续行；独占 `"""` 切换块模式（M4.4 Accumulator）
-//! - 命令：/help /clear /tools /exit /retry /compact /history
+//! - 命令：/help /clear /tools /exit /retry /compact
 //! - Ctrl+C：输入阶段 → 清 buffer（ISIG=false 让字节 0x03 落到 LineEditor）；生成阶段 → SIGINT → app.abort
 
 const std = @import("std");
@@ -64,8 +64,6 @@ const terminal_title = @import("tui/terminal_title.zig");
 const goal_mod = @import("metacodes-internal").core.goal;
 const usage_mod = @import("metacodes-internal").core.usage;
 const types_mod = @import("metacodes-internal").types;
-const dialect_mod = @import("metacodes-internal").api.dialect;
-const request_overrides = @import("metacodes-internal").api.request_overrides;
 const util_time = @import("metacodes-internal").util.time;
 const model_command = @import("model_command.zig");
 const session_service = @import("../session_service.zig");
@@ -524,19 +522,10 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             printReport(app, writeHooksReport);
             continue;
         }
-        if (std.mem.eql(u8, trimmed, "/history")) {
-            printHistory(&history);
-            continue;
-        }
         if (std.mem.eql(u8, trimmed, "/compact")) {
             // U11:经 SessionService.compact(canonical 命令面),渲染留此。
             // 投影:len() 不变(原始不删),真正收缩的是活跃窗口 → 显示活跃计数,否则 N→N 误导用户。
-            const r = svc.compact().data.compact;
-            if (r.dropped == 0) {
-                cmd_output.print("Nothing to compact: {d} messages, under the threshold.\n", .{r.after});
-            } else {
-                cmd_output.print("Compacted {d} old messages; {d} remain in context.\n", .{ r.dropped, r.after });
-            }
+            printCompactReport(app, svc.compact().data.compact);
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/goal") or std.mem.startsWith(u8, trimmed, "/goal ")) {
@@ -669,12 +658,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             const o = if (rest.len == 0) svc.cyclePermMode() else svc.setPermModeNamed(rest);
             var obuf: [128]u8 = undefined;
             cmd_output.print("{s}\n", .{o.render(&obuf)});
-            continue;
-        }
-        // /overrides [field value | clear] —— 查看/清/单字段设方言覆盖
-        if (std.mem.eql(u8, trimmed, "/overrides") or std.mem.startsWith(u8, trimmed, "/overrides ")) {
-            const rest = std.mem.trim(u8, trimmed[10..], " \t");
-            try handleOverridesCmd(app, allocator, rest);
             continue;
         }
         // /resume [id] —— 无参列最近 10 个 session；有参加载
@@ -1769,6 +1752,7 @@ fn slashCatalog(arena: std.mem.Allocator, app: *const app_mod.App) complete.Slas
     for (base.entries) |cmd| {
         if (std.mem.eql(u8, cmd.name, "/models") and !app.hasAccountKeyList()) continue;
         var entry = cmd;
+        if (!app.config.preview.features().teamwork and std.mem.eql(u8, cmd.name, "/teamwork")) continue;
         if (entry.kind == .skill) {
             const name = entry.name[1..];
             // A Skill `skillOverrides` turns off leaves the menu (Claude Code).
@@ -1851,11 +1835,83 @@ fn refusedUnbound(app: *app_mod.App) bool {
 fn printStatus(app: *app_mod.App) void {
     var out: std.Io.Writer.Allocating = .init(app.allocator);
     defer out.deinit();
-    app.writeStatus(&out.writer) catch {
+    writeSessionStatus(app, &out.writer) catch {
         cmd_output.print("{s}(out of memory rendering the status){s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
         return;
     };
     cmd_output.print("{s}", .{out.written()});
+}
+
+fn printCompactReport(app: *app_mod.App, result: app_mod.App.CompactResult) void {
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    writeCompactReport(&w, result, app.api_client.resolveMaxInputTokens()) catch {};
+    cmd_output.print("{s}", .{w.buffered()});
+}
+
+fn writeCompactReport(w: *std.Io.Writer, r: app_mod.App.CompactResult, window: usize) std.Io.Writer.Error!void {
+    if (r.dropped != 0) return w.print("Dropped the older half of the conversation, {d} messages, without a summary; {d} remain in context.\n", .{ r.dropped, r.after });
+    if (r.before == 0) return w.writeAll("Nothing to compact: 0 messages.\n");
+    if (r.context_tokens > r.threshold) return w.print("Nothing to compact: {d} messages, too few to drop the older half.\n", .{r.before});
+    var used_buf: [16]u8 = undefined;
+    var window_buf: [16]u8 = undefined;
+    var threshold_buf: [16]u8 = undefined;
+    try w.print("Nothing to compact: {d} messages use about {s} of {s} tokens, and /compact acts past {s}. Nearer the limit, metacodes compacts on its own and keeps a summary.\n", .{
+        r.before,
+        approxTokens(&used_buf, r.context_tokens),
+        approxTokens(&window_buf, window),
+        approxTokens(&threshold_buf, r.threshold),
+    });
+}
+
+fn approxTokens(buf: []u8, tokens: usize) []const u8 {
+    if (tokens >= 1_000_000) return std.fmt.bufPrint(buf, "{d:.1}M", .{@as(f64, @floatFromInt(tokens)) / 1_000_000.0}) catch "?";
+    if (tokens >= 1_000) return std.fmt.bufPrint(buf, "{d:.1}K", .{@as(f64, @floatFromInt(tokens)) / 1_000.0}) catch "?";
+    return std.fmt.bufPrint(buf, "{d}", .{tokens}) catch "?";
+}
+
+test "/compact says how full the context is, and that dropping skips the summary" {
+    var buf: [512]u8 = undefined;
+    const Case = struct { result: app_mod.App.CompactResult, text: []const u8 };
+    const cases = [_]Case{
+        .{
+            .result = .{ .dropped = 6, .before = 12, .after = 6, .context_tokens = 120_000, .threshold = 100_000 },
+            .text = "Dropped the older half of the conversation, 6 messages, without a summary; 6 remain in context.\n",
+        },
+        .{
+            .result = .{ .dropped = 0, .before = 12, .after = 12, .context_tokens = 36_200, .threshold = 100_000 },
+            .text = "Nothing to compact: 12 messages use about 36.2K of 200.0K tokens, and /compact acts past 100.0K. Nearer the limit, metacodes compacts on its own and keeps a summary.\n",
+        },
+        .{
+            .result = .{ .dropped = 0, .before = 2, .after = 2, .context_tokens = 150_000, .threshold = 100_000 },
+            .text = "Nothing to compact: 2 messages, too few to drop the older half.\n",
+        },
+        .{
+            .result = .{ .dropped = 0, .before = 0, .after = 0, .context_tokens = 0, .threshold = 100_000 },
+            .text = "Nothing to compact: 0 messages.\n",
+        },
+    };
+    for (cases) |case| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeCompactReport(&w, case.result, 200_000);
+        try std.testing.expectEqualStrings(case.text, w.buffered());
+    }
+}
+
+fn writeSessionStatus(app: *app_mod.App, w: *std.Io.Writer) !void {
+    try app.writeStatus(w);
+    try w.print("  Permissions: {s}\n", .{modeName(app.permMode())});
+    try w.print("  Skills:      {d}\n", .{app.currentSkills().len()});
+    if (app.mcpStartupInFlight()) |startup| {
+        try w.print("  MCP servers: {d} connecting (see /mcp)\n", .{startup.connecting});
+    } else {
+        try w.print("  MCP servers: {d}\n", .{app.mcp_sessions.items.len});
+    }
+    const root = app.stateRoot();
+    if (root.len == 0) return w.writeAll("  Config file: none, HOME is not set\n");
+    const path = try std.fs.path.joinZ(app.allocator, &.{ root, "config.json" });
+    defer app.allocator.free(path);
+    try w.print("  Config file: {s}{s}\n", .{ path, if (pfs.exists(path.ptr)) "" else " (not created yet)" });
 }
 
 fn printFirstStartNotice(app: *app_mod.App) void {
@@ -1880,7 +1936,7 @@ fn printUnboundReminder(app: *app_mod.App) void {
     while (lines.next()) |line| cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.danger, line, session_theme.theme.reset });
 }
 
-/// `⏺ Unknown command: /foo. Did you mean /loop?` in place of the command's
+/// `⏺ Unknown command: /hlep. Did you mean /help?` in place of the command's
 /// echo (Claude Code).
 fn reportUnknownCommand(app: *const app_mod.App, line: []const u8) void {
     const th = session_theme.theme;
@@ -2860,14 +2916,6 @@ test "shellQuoteSingle: 元字符被单引号包死,不被 shell 拆(Linus #1)" 
     try testing.expectEqualStrings("'/home/u/.claude/CLAUDE.md'", q3);
 }
 
-fn printHistory(history: *const history_mod.History) void {
-    cmd_output.print("History ({d} entries):\n", .{history.entries.items.len});
-    const start: usize = if (history.entries.items.len > 20) history.entries.items.len - 20 else 0;
-    for (history.entries.items[start..], start..) |entry, i| {
-        cmd_output.print("  {d}  {s}\n", .{ i + 1, entry });
-    }
-}
-
 fn historyPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
     if (state_root.len == 0) return error.NoHome;
     return std.fs.path.join(allocator, &.{ state_root, "history" });
@@ -2924,93 +2972,6 @@ fn printEffortChoices(levels: std.EnumSet(types_mod.ReasoningEffort)) void {
         w.writeAll(level.name()) catch {};
     }
     cmd_output.print("Usage: /effort <{s}>\n", .{w.buffered()});
-}
-
-fn handleOverridesCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
-    _ = allocator;
-    if (rest.len == 0) {
-        // 无参:显示当前所有 overrides
-        const o = app.provider().requestOverrides();
-        cmd_output.print("Request overrides:\n", .{});
-        cmd_output.print("  temperature: {s}\n", .{fmtOptF32(o.temperature)});
-        cmd_output.print("  top_p:       {s}\n", .{fmtOptF32(o.top_p)});
-        cmd_output.print("  prompt_cache_key: {s}\n", .{fmtOptStr(o.prompt_cache_key)});
-        cmd_output.print("  parallel_tool_calls: {s}\n", .{fmtOptBool(o.parallel_tool_calls)});
-        const rf_str = if (o.response_format) |rf| switch (rf.kind) {
-            .json_object => "json_object",
-            .json_schema => "json_schema",
-            .none => "none",
-        } else "(none)";
-        cmd_output.print("  response_format: {s}\n", .{rf_str});
-        cmd_output.print("Usage: /overrides <field> <value> | clear\n", .{});
-        cmd_output.print("  fields: temperature, top_p, prompt_cache_key, parallel_tool_calls, response_format\n", .{});
-        return;
-    }
-    if (std.mem.eql(u8, rest, "clear")) {
-        app.clearRequestOverrides();
-        cmd_output.print("All overrides cleared.\n", .{});
-        return;
-    }
-    // /overrides <field> <value>
-    const space = std.mem.indexOfScalar(u8, rest, ' ') orelse {
-        cmd_output.print("\x1b[31musage: /overrides <field> <value>\x1b[0m\n", .{});
-        return;
-    };
-    const field = rest[0..space];
-    const value = std.mem.trim(u8, rest[space + 1 ..], " \t");
-    var ov = app.provider().requestOverrides();
-    if (std.mem.eql(u8, field, "temperature")) {
-        ov.temperature = std.fmt.parseFloat(f32, value) catch {
-            cmd_output.print("\x1b[31minvalid float: {s}\x1b[0m\n", .{value});
-            return;
-        };
-    } else if (std.mem.eql(u8, field, "top_p")) {
-        ov.top_p = std.fmt.parseFloat(f32, value) catch {
-            cmd_output.print("\x1b[31minvalid float: {s}\x1b[0m\n", .{value});
-            return;
-        };
-    } else if (std.mem.eql(u8, field, "prompt_cache_key")) {
-        ov.prompt_cache_key = value;
-    } else if (std.mem.eql(u8, field, "parallel_tool_calls")) {
-        if (std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1")) {
-            ov.parallel_tool_calls = true;
-        } else if (std.mem.eql(u8, value, "false") or std.mem.eql(u8, value, "0")) {
-            ov.parallel_tool_calls = false;
-        } else {
-            cmd_output.print("\x1b[31minvalid bool: {s} (true|false)\x1b[0m\n", .{value});
-            return;
-        }
-    } else if (std.mem.eql(u8, field, "response_format")) {
-        const rf: dialect_mod.ResponseFormatRequest = if (std.mem.eql(u8, value, "json_object"))
-            .{ .kind = .json_object, .schema = null }
-        else if (std.mem.eql(u8, value, "json_schema"))
-            .{ .kind = .json_schema, .schema = null }
-        else {
-            cmd_output.print("\x1b[31minvalid response_format: {s} (json_object|json_schema)\x1b[0m\n", .{value});
-            return;
-        };
-        ov.response_format = rf;
-    } else {
-        cmd_output.print("\x1b[31munknown field: {s}. Valid: temperature, top_p, prompt_cache_key, parallel_tool_calls, response_format\x1b[0m\n", .{field});
-        return;
-    }
-    app.setRequestOverrides(ov) catch |err| {
-        cmd_output.print("\x1b[31m/overrides failed (provider may not support dialect fields): {s}\x1b[0m\n", .{@errorName(err)});
-        return;
-    };
-    cmd_output.print("{s} set to {s}\n", .{ field, value });
-}
-
-fn fmtOptF32(v: ?f32) []const u8 {
-    return if (v) |_| "(set)" else "(none)";
-}
-
-fn fmtOptStr(v: ?[]const u8) []const u8 {
-    return if (v) |s| s else "(none)";
-}
-
-fn fmtOptBool(v: ?bool) []const u8 {
-    return if (v) |b| if (b) "true" else "false" else "(none)";
 }
 
 fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
@@ -4060,16 +4021,8 @@ fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
     const th = session_theme.theme;
     var problems_buf: [160]u8 = undefined;
     const problems = formatConfigProblems(&problems_buf, app.configProblems());
-    cmd_output.print("Model:            {s}\n", .{app.displayModel()});
-    cmd_output.print("Permission mode:  {s}\n", .{modeName(app.permission_ctx.modeValue())});
-    if (app.api_key.len > 0) {
-        cmd_output.print("Credential:       set\n", .{});
-    } else {
-        cmd_output.print("Credential:       {s}missing · /login or set an API key{s}\n", .{ th.danger, th.reset });
-    }
     cmd_output.print("Transcript:       {s}\n", .{if (app.transcript_writer != null) "on" else "off"});
     cmd_output.print("Background jobs:  {s}\n", .{if (app.jobs != null) "on" else "off"});
-    cmd_output.print("Skills:           {d}\n", .{app.currentSkills().len()});
     cmd_output.print("Permission rules: {d}\n", .{if (app.rule_set) |r| r.rules.items.len else 0});
     if (problems.len != 0) {
         cmd_output.print("Config problems:  {s}{s}{s}\n", .{ th.warn, problems[CONFIG_PROBLEMS_PREFIX.len..], th.reset });
@@ -4098,39 +4051,21 @@ fn injectCompactStressHistory(app: *app_mod.App, allocator: std.mem.Allocator) !
 }
 
 fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
+    if (rest.len == 0 or std.mem.eql(u8, rest, "show")) {
+        printStatus(app);
+        return;
+    }
+    if (!std.mem.eql(u8, rest, "path")) {
+        cmd_output.print("Usage: /config [show|path]\n", .{});
+        return;
+    }
     if (app.stateRoot().len == 0) {
         cmd_output.print("No state root: HOME is not set.\n", .{});
         return;
     }
     const cfg_path = try std.fs.path.join(allocator, &.{ app.stateRoot(), "config.json" });
     defer allocator.free(cfg_path);
-
-    if (rest.len == 0 or std.mem.eql(u8, rest, "show")) {
-        // The summary only: the file itself is the user's to open, and a raw
-        // dump would echo whatever was hand-written into it.
-        const theme_mod = @import("tui/theme.zig");
-        cmd_output.print("Model:            {s}\n", .{app.displayModel()});
-        cmd_output.print("Permission mode:  {s}\n", .{modeName(app.permMode())});
-        cmd_output.print("Theme:            {s}\n", .{theme_mod.variantName(session_theme.variant)});
-        cmd_output.print("Verbose output:   {}\n", .{app.config.verbose});
-        cmd_output.print("Skills:           {d}\n", .{app.currentSkills().len()});
-        cmd_output.print("Subagents:        {d}\n", .{app.agents.len()});
-        if (app.mcpStartupInFlight()) |startup| {
-            cmd_output.print("MCP servers:      {d} connecting (see /mcp)\n", .{startup.connecting});
-        } else {
-            cmd_output.print("MCP servers:      {d}\n", .{app.mcp_sessions.items.len});
-        }
-        const cfg_z = try allocator.dupeZ(u8, cfg_path);
-        defer allocator.free(cfg_z);
-        const exists = pfs.exists(cfg_z.ptr);
-        cmd_output.print("Config file:      {s}{s}\n", .{ cfg_path, if (exists) "" else " (not created yet)" });
-        return;
-    }
-    if (std.mem.eql(u8, rest, "path")) {
-        cmd_output.print("{s}\n", .{cfg_path});
-        return;
-    }
-    cmd_output.print("Usage: /config [show|path]\n", .{});
+    cmd_output.print("{s}\n", .{cfg_path});
 }
 
 pub const GoalCommand = union(enum) {
@@ -4144,6 +4079,8 @@ pub const GoalCommand = union(enum) {
     resume_goal: void,
     complete: void,
     blocked: void,
+    run: u32,
+    stop: void,
     invalid: void,
 };
 
@@ -4164,7 +4101,19 @@ pub fn parseGoalCommand(rest_raw: []const u8) GoalCommand {
     if (std.mem.eql(u8, rest, "resume")) return .{ .resume_goal = {} };
     if (std.mem.eql(u8, rest, "complete")) return .{ .complete = {} };
     if (std.mem.eql(u8, rest, "blocked") or std.mem.eql(u8, rest, "block")) return .{ .blocked = {} };
+    if (std.mem.eql(u8, rest, "run") or std.mem.startsWith(u8, rest, "run ")) {
+        const n = parseContinuations(rest["run".len..]) orelse return .{ .invalid = {} };
+        return .{ .run = n };
+    }
+    if (std.mem.eql(u8, rest, "stop")) return .{ .stop = {} };
     return .{ .invalid = {} };
+}
+
+fn parseContinuations(raw: []const u8) ?u32 {
+    const text = std.mem.trim(u8, raw, " \t");
+    if (text.len == 0) return 10;
+    const n = std.fmt.parseInt(u32, text, 10) catch return null;
+    return if (n == 0) null else n;
 }
 
 /// /kg —— KG 用户面(设计 v3-final §7:状态/记忆列表/删除/导出)。
@@ -4499,7 +4448,7 @@ fn handleKg(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !
         return;
     }
 
-    cmd_output.print("Usage: /kg [mem | plan | projects | sync | gc[!] | merge <from> <to> | forget[!] <id> | refs <task> | confirm <task> <rel> <concept> | correct <task> <rel> <old> <new-name>]\n", .{});
+    cmd_output.print("Usage: /kg [mem | plan | sync]\n", .{});
 }
 
 /// ref 关系白名单(改动二的 3+1)。confirm/correct 只作用于分类性引用边。
@@ -4677,9 +4626,17 @@ fn handleGoal(app: *app_mod.App, rest: []const u8) !void {
             applyGoalAction(app, .block);
             return;
         },
+        .run => |n| {
+            startContinuation(app, n);
+            return;
+        },
+        .stop => {
+            stopContinuation(app);
+            return;
+        },
         .invalid => {},
     }
-    cmd_output.print("usage: /goal [view|set <objective>|edit <objective>|budget <tokens|none>|pause|resume|complete|blocked|clear]\n", .{});
+    cmd_output.print("usage: /goal [view|set <objective>|edit <objective>|budget <tokens|none>|pause|resume|run [n]|stop|complete|blocked|clear]\n", .{});
 }
 
 fn applyGoalAction(app: *app_mod.App, action: goal_mod.Action) void {
@@ -4715,6 +4672,8 @@ fn printGoalHelp() void {
         \\  /goal edit <objective>        Edit the current objective
         \\  /goal budget <tokens|none>    Set or clear token budget
         \\  /goal pause|resume            Pause the goal, or make it active again
+        \\  /goal run [n]                 Keep working toward the goal for up to n turns (10 by default)
+        \\  /goal stop                    Stop working toward the goal
         \\  /goal complete|blocked        Mark final status
         \\  /goal clear                   Remove the goal
         \\
@@ -4748,9 +4707,7 @@ pub fn parseLoopCommand(rest_raw: []const u8) LoopCommand {
     if (rest.len == 0 or std.mem.eql(u8, rest, "status")) return .{ .status = {} };
     if (std.mem.eql(u8, rest, "off") or std.mem.eql(u8, rest, "stop")) return .{ .off = {} };
     if (std.mem.eql(u8, rest, "on") or std.mem.startsWith(u8, rest, "on ")) {
-        const n_raw = if (rest.len > 2) std.mem.trim(u8, rest[2..], " \t") else "";
-        const n = if (n_raw.len == 0) @as(u32, 10) else std.fmt.parseInt(u32, n_raw, 10) catch return .{ .invalid = {} };
-        if (n == 0) return .{ .invalid = {} };
+        const n = parseContinuations(rest["on".len..]) orelse return .{ .invalid = {} };
         return .{ .on = n };
     }
     return .{ .invalid = {} };
@@ -4763,29 +4720,37 @@ fn handleLoop(app: *app_mod.App, rest: []const u8) void {
             return;
         },
         .off => {
-            app.loop_enabled = false;
-            app.loop_remaining = 0;
-            _ = app.cron_registry.stopWakeup();
-            cmd_output.print("Loop continuation stopped.\n", .{});
+            stopContinuation(app);
             return;
         },
         .on => |n| {
-            if (app.goal_state.current == null) {
-                cmd_output.print("Set a goal first: /goal set <objective>\n", .{});
-                return;
-            }
-            if (app.goal_state.current.?.status != .active) {
-                cmd_output.print("Goal must be active before loop continuation can start.\n", .{});
-                return;
-            }
-            app.loop_enabled = true;
-            app.loop_remaining = n;
-            printLoopStatus(app);
+            startContinuation(app, n);
             return;
         },
         .invalid => {},
     }
     cmd_output.print("usage: /loop [status|on [max-continuations]|off]\n", .{});
+}
+
+fn startContinuation(app: *app_mod.App, n: u32) void {
+    if (app.goal_state.current == null) {
+        cmd_output.print("Set a goal first: /goal set <objective>\n", .{});
+        return;
+    }
+    if (app.goal_state.current.?.status != .active) {
+        cmd_output.print("Goal must be active before loop continuation can start.\n", .{});
+        return;
+    }
+    app.loop_enabled = true;
+    app.loop_remaining = n;
+    printLoopStatus(app);
+}
+
+fn stopContinuation(app: *app_mod.App) void {
+    app.loop_enabled = false;
+    app.loop_remaining = 0;
+    _ = app.cron_registry.stopWakeup();
+    cmd_output.print("Loop continuation stopped.\n", .{});
 }
 
 fn printLoopStatus(app: *const app_mod.App) void {
@@ -4996,14 +4961,14 @@ fn writeCommandList(w: *std.Io.Writer, catalog: complete.SlashCatalog, kind: com
     var width: usize = 0;
     var any = false;
     for (catalog.entries) |cmd| {
-        if (cmd.kind != kind) continue;
+        if (cmd.kind != kind or cmd.hidden) continue;
         any = true;
         width = @max(width, tui_term_root.displayWidth(cmd.name) + (if (cmd.hint.len != 0) 1 + tui_term_root.displayWidth(cmd.hint) else 0));
     }
     if (!any) return;
     try w.print("{s}\n", .{title});
     for (catalog.entries) |cmd| {
-        if (cmd.kind != kind) continue;
+        if (cmd.kind != kind or cmd.hidden) continue;
         try w.print("  {s}", .{cmd.name});
         var used = tui_term_root.displayWidth(cmd.name);
         if (cmd.hint.len != 0) {
@@ -5014,6 +4979,21 @@ fn writeCommandList(w: *std.Io.Writer, catalog: complete.SlashCatalog, kind: com
         try w.print("{s}\n", .{cmd.desc});
     }
     try w.writeAll("\n");
+}
+
+test "/help as text leaves out the hidden commands" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeCommandList(&out.writer, .builtin, .builtin, "Commands");
+    const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, "/add-dir <path>") != null);
+    var hidden: usize = 0;
+    for (complete.SLASH_COMMAND_TABLE) |cmd| {
+        if (!cmd.hidden) continue;
+        hidden += 1;
+        try std.testing.expect(std.mem.indexOf(u8, text, cmd.name) == null);
+    }
+    try std.testing.expect(hidden > 0);
 }
 
 /// /skills:列出已加载 skill(来源 scope + 根目录)、加载失败的 skill(issue)、被跳过的根目录,
@@ -5473,7 +5453,7 @@ pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
 
     try w.writeAll(
         \\
-        \\Use via the `Task` tool: `Task(subagent_type="<name>", description="...", prompt="...")`.
+        \\The model calls these agents through its `Task` tool.
         \\
     );
 }
@@ -6367,6 +6347,25 @@ test "/goal command parser covers user input command surface" {
     try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .complete), std.meta.activeTag(parseGoalCommand("complete")));
     try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .blocked), std.meta.activeTag(parseGoalCommand("block")));
     try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .invalid), std.meta.activeTag(parseGoalCommand("budget nope")));
+}
+
+test "/goal run and /goal stop parse as /loop on and /loop off do" {
+    try std.testing.expectEqual(@as(u32, 10), parseGoalCommand("run").run);
+    try std.testing.expectEqual(@as(u32, 3), parseGoalCommand(" run  3 ").run);
+    try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .stop), std.meta.activeTag(parseGoalCommand("stop")));
+    for ([_][]const u8{ "run 0", "run nope", "run -1", "running", "stop now" }) |rest| {
+        try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .invalid), std.meta.activeTag(parseGoalCommand(rest)));
+    }
+    for ([_][]const u8{ "", "3", "0", "x", " 12 " }) |count| {
+        var goal_buf: [16]u8 = undefined;
+        var loop_buf: [16]u8 = undefined;
+        const goal = parseGoalCommand(try std.fmt.bufPrint(&goal_buf, "run {s}", .{count}));
+        const loop = parseLoopCommand(try std.fmt.bufPrint(&loop_buf, "on {s}", .{count}));
+        switch (loop) {
+            .on => |n| try std.testing.expectEqual(n, goal.run),
+            else => try std.testing.expectEqual(@as(std.meta.Tag(GoalCommand), .invalid), std.meta.activeTag(goal)),
+        }
+    }
 }
 
 test "/loop command parser covers user input command surface" {

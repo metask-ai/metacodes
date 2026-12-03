@@ -40,6 +40,38 @@ status, compatibility boundaries, and entry points are defined by
   ships the bench package to SSH nodes; a node set up earlier keeps working
   until setup replaces it. Bench depends on metacodes only through a release
   bundle, published or built from a git revision of `source_repo`.
+- **The `/` menu leaves out three developer commands (#1075).** `/tools`,
+  `/providers` and `/alias` are no longer listed in the menu, in `/help` or
+  as a "Did you mean" suggestion. Typed in full, each is listed and runs as
+  before.
+- **`/teamwork` is listed only when its preview is on (#1075).** With the
+  `teamwork` preview off, the `/` menu, `/help` and "Did you mean" no longer
+  offer a command whose only answer is that it is off. Typed in full it still
+  says how to turn the preview on, and `/teamwork status` works as before.
+- **`/status` also shows the permission mode, Skills, MCP servers and the
+  config file, and `/config` prints the same (#1075).** `/config` leaves the
+  `/` menu and no longer prints its own summary (theme, verbose output and
+  subagent count included); `/config path` still prints where `config.json`
+  is.
+- **`/doctor` no longer repeats `/status` (#1075).** Its model, permission
+  mode, credential and Skill lines are gone; `/status` shows them. It still
+  ends by pointing to `metacodes doctor` for the full installation check.
+- **`/goal run [n]` and `/goal stop` continue toward the goal and stop
+  (#1075).** They do what `/loop on [n]` and `/loop off` did, 10 turns by
+  default. `/loop` leaves the `/` menu but still works, `status` included.
+- **`/agents` and `/kg` speak to the user (#1075).** `/agents` ends by saying
+  the model calls these agents through its `Task` tool, instead of printing
+  the call written for the model. `/kg`'s usage line lists `mem`, `plan` and
+  `sync`; the maintenance subcommands still work. The reason `/kg` gives when
+  the local TinyKG daemon is not configured is now in English.
+- **`/compact` acts past half of the model's window and says what it did
+  (#1075).** It used to act only above a fixed 100K estimated tokens, so on a
+  model with a smaller window it never could. It now acts once the context,
+  counted as `/status` counts it, passes half of the model's input window.
+  Below that it says how full the context is and that metacodes compacts on
+  its own, with a summary, nearer the limit; when it acts, it says it dropped
+  the older half of the conversation without a summary.
+
 ### Added
 
 - **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
@@ -96,6 +128,16 @@ status, compatibility boundaries, and entry points are defined by
   instead. `writeAtomicPrivate`, `findRepoRoot` and the stdout capture behind
   `spawnCaptureStdoutAbortableTimed` now live in `base` (`util.fs`,
   `util.path`, `util.spawn`); the old names still point there.
+
+### Removed
+
+- **`/history` and `/overrides` (#1075).** `/history` listed the prompts sent
+  to the model but not the commands, so a session of commands read `History
+  (0 entries)`; ↑ and Ctrl+R reach the history anyway. `/overrides` set
+  request dialect fields that the default Metask route rejects. Both are now
+  unknown commands, and `App.setRequestOverrides` and
+  `App.clearRequestOverrides`, left without callers, are gone.
+
 ### Fixed
 
 - **The input box keeps its row while a reply runs.** It used to jump up

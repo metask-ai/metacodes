@@ -480,7 +480,7 @@ test "slashNthMatch: 顺序与表一致" {
     // The table is alphabetical (Claude Code's menu order).
     const c0 = complete.slashNthMatch(.builtin, "/", 0).?;
     try testing.expectEqualStrings("/add-dir", c0.name);
-    // /c 前缀:/clear /commit /compact /config /cost(按表顺序)
+    // /c 前缀:/clear /commit /compact /cost(按表顺序)
     const cc0 = complete.slashNthMatch(.builtin, "/c", 0).?;
     try testing.expectEqualStrings("/clear", cc0.name);
     try testing.expectEqualStrings("/commit", complete.slashNthMatch(.builtin, "/c", 1).?.name);

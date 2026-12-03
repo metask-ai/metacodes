@@ -4596,37 +4596,6 @@ pub const App = struct {
         return levels;
     }
 
-    /// 覆盖方言字段(temperature/top_p/prompt_cache_key/parallel_tool_calls/response_format)。
-    /// 非 null 字段 = 显式覆盖,null = 不变。provider 不支持(Anthropic)→ setRequestOverrides 返 error,
-    /// 上层打印警告。reasoning_effort 不走此(它有独立 setter,保持单写侧 emit 路径)。
-    pub fn setRequestOverrides(app: *App, o: request_overrides.RequestOverrides) !void {
-        try app.provider().setRequestOverrides(o);
-        // 同步 config(持久化 + /overrides 显示用)
-        if (o.temperature != null) app.config.temperature = o.temperature;
-        if (o.top_p != null) app.config.top_p = o.top_p;
-        if (o.prompt_cache_key != null) app.config.prompt_cache_key = o.prompt_cache_key;
-        if (o.parallel_tool_calls != null) app.config.parallel_tool_calls = o.parallel_tool_calls;
-        if (o.response_format != null) {
-            // response_format 是 enum,config 存字符串形式
-            const rf_str: ?[]const u8 = switch (o.response_format.?.kind) {
-                .json_object => "json_object",
-                .json_schema => "json_schema",
-                .none => null,
-            };
-            if (rf_str) |s| app.config.response_format = s;
-        }
-    }
-
-    /// 清所有方言覆盖(全 null)。provider 不支持则静默跳过(无覆盖可清)。
-    pub fn clearRequestOverrides(app: *App) void {
-        app.provider().setRequestOverrides(.{}) catch {};
-        app.config.temperature = null;
-        app.config.top_p = null;
-        app.config.prompt_cache_key = null;
-        app.config.parallel_tool_calls = null;
-        app.config.response_format = null;
-    }
-
     pub fn persistLoginSelection(app: *App) void {
         const auth_mod = @import("metacodes-internal").core.auth;
         var stored = auth_mod.loadDefault(app.allocator, app.stateRoot()) catch |err| switch (err) {
@@ -5540,15 +5509,16 @@ pub const App = struct {
         return app.config.vim_mode;
     }
 
-    pub const CompactResult = struct { dropped: usize, before: usize, after: usize };
+    pub const CompactResult = struct { dropped: usize, before: usize, after: usize, context_tokens: usize, threshold: usize };
 
     /// 压缩上下文窗口(投影语义:原始消息不删,推进 boundary)。返回结构化结果供各 UI 渲染。
     /// U2 S1:抽出原 loop.zig /compact 与 web execCommand /compact 的**逐字重复**逻辑,两源共用。
-    pub fn compactWindow(app: *App) CompactResult {
+    pub fn compactWindow(app: *App, threshold: usize) CompactResult {
         const before = app.conversation.activeMessages().len;
-        const dropped = app.conversation.compact(100_000) catch 0;
+        const context_tokens = app.contextTokens();
+        const dropped = if (context_tokens > threshold) app.conversation.compact(0) catch 0 else 0;
         const after = app.conversation.activeMessages().len;
-        return .{ .dropped = dropped, .before = before, .after = after };
+        return .{ .dropped = dropped, .before = before, .after = after, .context_tokens = context_tokens, .threshold = threshold };
     }
 
     /// Ctrl+X Ctrl+K:杀所有 running 后台任务,返回 killed 数。两期共用。
@@ -7769,9 +7739,27 @@ test "U2 S1: compactWindow 结构化返回 {dropped,before,after}(loop/web 共�
     app.file_change_journal = @import("metacodes-internal").core.file_change.Journal.init(std.heap.c_allocator);
     defer app.conversation.deinit();
     // 空对话:compact 无可丢 → dropped=0, before=after=0(投影语义,活跃计数)
-    const r = app.compactWindow();
+    const r = app.compactWindow(0);
     try std.testing.expectEqual(@as(usize, 0), r.dropped);
     try std.testing.expectEqual(r.before, r.after); // 空窗口不缩
+}
+
+test "compactWindow drops the older half only past the threshold it is given" {
+    const a = std.testing.allocator;
+    var app: App = undefined;
+    app.conversation = Conversation.init(a);
+    defer app.conversation.deinit();
+    for (0..6) |i| try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, "a message long enough to count");
+    const used = app.contextTokens();
+    const kept = app.compactWindow(used);
+    try std.testing.expectEqual(@as(usize, 0), kept.dropped);
+    try std.testing.expectEqual(used, kept.context_tokens);
+    try std.testing.expectEqual(used, kept.threshold);
+    try std.testing.expectEqual(@as(usize, 6), kept.after);
+    const r = app.compactWindow(used - 1);
+    try std.testing.expectEqual(@as(usize, 6), r.before);
+    try std.testing.expectEqual(@as(usize, 3), r.dropped);
+    try std.testing.expectEqual(@as(usize, 3), r.after);
 }
 
 test "U2 S2: permission_mode 单一源 — permMode 读 ctx,cyclePermMode 只写 ctx,工具 setMode 即时反映" {

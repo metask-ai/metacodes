@@ -43,7 +43,7 @@ def test_T18_slash_menu_appears(bin_path):
 
 
 def test_T18b_slash_prefix_filters(bin_path):
-    # 打 `/co` → 菜单只剩 /commit /compact /config /cost(前缀过滤),不含 /help。
+    # 打 `/co` → 菜单只剩 /commit /compact /cost(前缀过滤),不含 /help。
     raw = run(bin_path, ["sleep:0.8", "type:/co"], per_key_drain=0.05)
     a = TTYAssert(raw)
     bot = a.box_bottom_row()

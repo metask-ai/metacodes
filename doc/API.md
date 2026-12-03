@@ -351,7 +351,15 @@ the reasoning level, and about how much of the input window the conversation
 fills, counted as the provider's measured prompt tokens of the last request
 plus an estimate of the messages added since (the conversation's own estimate
 when no request has reported usage). A session with no model prints `Model:
-not set — /login, or configure .env` and nothing else.
+not set — /login, or configure .env` in place of all of these. The permission
+mode, the number of Skills and MCP servers, and the path of `config.json`
+follow either way. `/config` prints the same; `/config path` prints only the
+path.
+
+The `/` menu, `/help` and the "Did you mean" suggestion leave out `/tools`,
+`/providers`, `/alias`, `/config` and `/loop`; typed in full, each is listed
+and runs as before. `/teamwork` is listed only while the `teamwork` preview
+feature is on.
 
 The picker lists only routes a commit can apply as they are (#488): a route is
 listed when a credential resolves for it now, by the same resolution a commit
@@ -2152,10 +2160,12 @@ up; the Run is not cut off. `AgentSession` owns a goal (`setGoal`,
 is the same core `swarm` seam: with `RuntimeConfigV1.enable_teams` the lead and
 member Sessions carry a `SessionHostConfigV1.team`, delegation records a spawn
 request the Host fulfils, and the `team` table's `describe` and `poll` read the
-roster and take a teammate's reply. The CLI's `/goal` and `/loop` use the
-same rules, and every CLI entry point - REPL, web, daemon, forked Skills,
-headless - charges the App's goal through `session_service.buildRunOptions` and
-writes goal.json when it changes.
+roster and take a teammate's reply. The CLI's `/goal` uses the same rules;
+`/goal run [n]` continues toward the goal for up to n turns and `/goal stop`
+ends that (`/loop on [n]` and `/loop off` still do the same). Every CLI entry
+point - REPL, web, daemon, forked Skills, headless - charges the App's goal
+through `session_service.buildRunOptions` and writes goal.json when it
+changes.
 
 ## Errors and ownership
 

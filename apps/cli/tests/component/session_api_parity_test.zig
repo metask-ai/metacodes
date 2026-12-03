@@ -131,6 +131,7 @@ test "U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/com
     // /compact 结构化载荷(TUI/web 各自渲染同一份数据)。
     const d_compact = session_service.execLine(&svc, alloc, "/compact");
     try std.testing.expectEqual(session_service.CommandOutcome.Kind.compacted, d_compact.outcome.kind);
+    try std.testing.expectEqual(@as(usize, app.api_client.resolveMaxInputTokens() / 2), d_compact.outcome.data.compact.threshold);
 
     // 终端表达类(.local)动词在 service 层 unhandled——web/daemon 报 unsupported,
     // TUI 自渲染;它们**不产生**任何会话 mutation。

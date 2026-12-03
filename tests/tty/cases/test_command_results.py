@@ -43,12 +43,12 @@ def test_local_command_result_hangs_off_the_gutter(bin_path):
 
 
 def test_unknown_command_replaces_its_echo_with_a_suggestion(bin_path):
-    raw = run(bin_path, submit("/foo", "Unknown command"))
+    raw = run(bin_path, submit("/hlep", "Unknown command"))
     a = TTYAssert(raw)
-    row = a.final.find_row("Unknown command: /foo. Did you mean /loop?")
+    row = a.final.find_row("Unknown command: /hlep. Did you mean /help?")
     if row is None:
         a._fail("the unknown-command report with its suggestion is missing")
-    if a.final.find_row("❯ /foo") is not None:
+    if a.final.find_row("❯ /hlep") is not None:
         a._fail("an unknown command is reported in place of its echo")
 
 

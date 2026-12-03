@@ -252,7 +252,7 @@ pub const SessionService = struct {
     }
 
     pub fn compact(self: *SessionService) CommandOutcome {
-        const r = self.app.compactWindow();
+        const r = self.app.compactWindow(self.app.api_client.resolveMaxInputTokens() / 2);
         return .{ .kind = .compacted, .ok = true, .data = .{ .compact = r } };
     }
 
@@ -753,12 +753,37 @@ test "SessionService: compact → compacted + 结构化 data + render" {
     var app: app_mod.App = undefined;
     app.conversation = @import("metacodes-internal").core.conversation.Conversation.init(a);
     defer app.conversation.deinit();
+    app.api_client.model = "test-model";
+    app.api_client.model_context = null;
+    app.api_client.catalog = .init(a);
+    defer app.api_client.catalog.deinit();
     var svc = SessionService.init(&app);
     const o = svc.exec(testing.allocator, "compact", "");
     try testing.expectEqual(CommandOutcome.Kind.compacted, o.kind);
     try testing.expectEqual(@as(usize, 0), o.data.compact.dropped); // 空对话
     var buf: [80]u8 = undefined;
     try testing.expectEqualStrings("compacted 0 messages (0 → 0 active)", o.render(&buf));
+}
+
+test "SessionService: compact acts past half of the model's input window" {
+    const a = testing.allocator;
+    var app: app_mod.App = undefined;
+    app.conversation = conversation_mod.Conversation.init(a);
+    defer app.conversation.deinit();
+    app.api_client.model = "small-window";
+    app.api_client.model_context = null;
+    app.api_client.catalog = .init(a);
+    defer app.api_client.catalog.deinit();
+    for (0..6) |i| try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, "a message long enough to count");
+    var svc = SessionService.init(&app);
+    const kept = svc.exec(a, "compact", "").data.compact;
+    try testing.expectEqual(@as(usize, 100_000), kept.threshold);
+    try testing.expectEqual(@as(usize, 0), kept.dropped);
+    try app.api_client.catalog.entries.append(a, .{ .model_id = try a.dupe(u8, "small-window"), .max_tokens = null, .max_input_tokens = 40 });
+    const dropped = svc.exec(a, "compact", "").data.compact;
+    try testing.expectEqual(@as(usize, 20), dropped.threshold);
+    try testing.expect(dropped.context_tokens > dropped.threshold);
+    try testing.expectEqual(@as(usize, 3), dropped.dropped);
 }
 
 test "SessionService: add-dir 无参 → noop + usage 提示" {
