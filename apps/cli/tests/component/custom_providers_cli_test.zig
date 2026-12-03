@@ -39,6 +39,7 @@ const harness = @import("harness");
 const cc = @import("cc");
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
+const internal = @import("metacodes-internal");
 
 const testing = std.testing;
 const Slug = core.provider_ids.Slug;
@@ -818,6 +819,18 @@ test "the TUI's /providers remove takes a defined provider whole, and a built-in
     const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
     try app.setProviderEnabled(Slug.lit("deepseek"), false);
+
+    const log_before = internal.util.log.snapshotForTest();
+    defer internal.util.log.restoreForTest(log_before);
+    internal.util.state_root.resetForTest();
+    defer internal.util.state_root.resetForTest();
+    internal.util.toolchain.resetLayoutForTest();
+    defer internal.util.toolchain.resetLayoutForTest();
+    defer internal.core.context_caps.configureStateRoot("");
+    defer @import("agentcore-abi").runtime_settings.resetForTest();
+    defer @import("platform").process.stopSharingSpawnLockForTest();
+    defer cc.kernel_runtime.stop();
+    try cc.kernel_runtime.start(.{ .state_dir = case.state, .release_layout = false, .quiet_stderr = true });
 
     const removed = try cc.app_providers_cli.removeFromSession(app, Slug.lit("relay"));
     try testing.expect(removed.definition);

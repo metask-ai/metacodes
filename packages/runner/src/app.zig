@@ -5069,6 +5069,19 @@ pub const App = struct {
         try app.reapplyProviderConfiguration(&store, result.config_revision);
     }
 
+    pub fn removeProviderSettings(app: *App, id: provider_ids_mod.Slug) !void {
+        var store = try provider_config_store.Store.initHome(app.allocator, app.stateRoot());
+        defer store.deinit();
+        const result = try provider_config_store.removeProvider(&store, id, null);
+        try app.reapplyProviderConfiguration(&store, result.config_revision);
+    }
+
+    pub fn reapplyProviderConfigurationAt(app: *App, revision: u64) !void {
+        var store = try provider_config_store.Store.initHome(app.allocator, app.stateRoot());
+        defer store.deinit();
+        try app.reapplyProviderConfiguration(&store, @enumFromInt(revision));
+    }
+
     /// True when the session's committed route belongs to `id`.
     ///
     /// Disabling or removing a provider does not tear a session off the route
