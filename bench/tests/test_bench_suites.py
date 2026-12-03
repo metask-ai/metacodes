@@ -956,9 +956,31 @@ class SuiteLaunchTest(unittest.TestCase):
         codex = cmd.checked_harness({"name": "codex", "version": "1.0.0", "settings": {
             "reasoning_summary": "concise", "web_search": "disabled"}}, with_defaults=True)
         params = wb.harness_version_file({**spec, "harness": codex})["harness"]["params"]
-        self.assertEqual(params, {"CODEX_VERSION": "1.0.0", "reasoning_summary": "concise", "web_search": "disabled"})
+        self.assertEqual(params, {"CODEX_VERSION": "1.0.0", "reasoning_effort": "low", "reasoning_summary": "concise",
+                                  "web_search": "disabled"})
         pi = cmd.checked_harness({"name": "pi", "version": "1.0.0", "settings": {"max_turns": 10}})
         self.assertEqual(wb.unsupported_settings(pi), ["max_turns"])
+
+    def test_a_profile_without_its_own_effort_takes_the_accounts_on_both_paths(self):
+        from bench.harbor.bench.worker import command
+        for name, account, field, value in (("codex", "max", "reasoning_effort", "max"),
+                                            ("pi", "none", "PI_THINKING", "off"),
+                                            ("pi", "high", "PI_THINKING", "high")):
+            harness = cmd.checked_harness({"name": name, "version": "1.0.0"}, with_defaults=True)
+            self.assertEqual(harness["settings"], {})
+            spec = {"harness": harness, "name": "run", "model": "metask/m", "reasoning_effort": account}
+            with self.subTest(harness=name, account=account):
+                params = wb.harness_version_file(spec)["harness"]["params"]
+                self.assertEqual(params[field], value)
+                argv = command({**spec, "harbor": "harbor", "dataset": "d", "key_env": "K", "attempts": 1,
+                                "concurrency": 1, "jobs_dir": "/j", "tasks": ["t"]})
+                self.assertEqual([a for a in argv if a.startswith("reasoning_effort=")], ["reasoning_effort=" + account])
+            own = {**spec, "harness": {**harness, "settings": {"reasoning_effort": "low"}}}
+            with self.subTest(harness=name, own="low"):
+                self.assertEqual(wb.harness_version_file(own)["harness"]["params"][field], "low")
+                argv = command({**own, "harbor": "harbor", "dataset": "d", "key_env": "K", "attempts": 1,
+                                "concurrency": 1, "jobs_dir": "/j", "tasks": ["t"]})
+                self.assertEqual([a for a in argv if a.startswith("reasoning_effort=")], ["reasoning_effort=low"])
 
     def test_a_judged_workbuddy_subset_runs_its_judge_on_the_account_route(self):
         state, upstream, _ = session_fixture(self.root)

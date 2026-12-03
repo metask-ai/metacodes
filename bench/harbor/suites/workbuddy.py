@@ -283,11 +283,11 @@ def harness_version_file(spec) -> dict:
 def agent_settings(spec) -> dict:
     name = spec["harness"]["name"]
     settings = spec["harness"].get("settings")
-    if settings is not None:
-        return settings
     effort = harness_effort(name, spec.get("reasoning_effort"))
-    legacy = {**default_settings(name), **({"reasoning_effort": effort} if effort else {})}
-    return {key: value for key, value in legacy.items() if value is not None}
+    account = {"reasoning_effort": effort} if effort else {}
+    if settings is None:
+        return {**default_settings(name), **account}
+    return {**account, **settings}
 
 
 def harness_settings(spec) -> dict:

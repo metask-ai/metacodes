@@ -1709,7 +1709,8 @@ runs Claude Code with: `max_turns` 256, `reasoning_effort` `max`,
 disallowed tools complete as its `permissions.deny`. Codex CLI
 (`reasoning_effort`, `reasoning_summary`, `web_search`) and Pi
 (`reasoning_effort`, `max_turns`) have no defaults: a setting left empty is
-the harness's own. A profile's reasoning effort replaces the account's. The
+the harness's own, except the reasoning effort, which falls back to the
+account's on both paths. A profile's own reasoning effort replaces the account's. The
 profile's id is derived from the name, version and settings, so the same
 version with the same settings is always the same profile, and one request
 can compare one version under several settings. A profile created before
