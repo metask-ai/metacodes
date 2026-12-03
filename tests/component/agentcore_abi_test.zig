@@ -19720,6 +19720,122 @@ test "L2 kg: status reports an unconfigured knowledge graph as degraded, plan_vi
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, kg.status(), cwd_request), wire.STATUS_INVALID_STATE, "invalid_domain_override");
 }
 
+const KgEnv = struct {
+    env: [6]EnvOverride,
+
+    fn init(self: *KgEnv, fixture: *AuthFixture) !bool {
+        const bin = std.c.getenv("METACODES_TEST_TINYKG_BIN") orelse return false;
+        const store = try std.fmt.allocPrintSentinel(fixture.arena(), "{s}/kg-store.kg", .{fixture.settings.root}, 0);
+        self.env = .{
+            try EnvOverride.set("METACODES_KG_TRANSPORT", "cli-exclusive"),
+            try EnvOverride.set("METACODES_KG_BIN", bin),
+            try EnvOverride.set("METACODES_KG_STORE", store.ptr),
+            try EnvOverride.clear("METACODES_KG_DOMAIN"),
+            try EnvOverride.clear("CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
+            try EnvOverride.set("METACODES_RECALL_FLOOR", "0.01"),
+        };
+        return true;
+    }
+
+    fn deinit(self: *KgEnv) void {
+        for (&self.env) |*entry| entry.restore();
+    }
+};
+
+test "L2 knowledge graph: a Session that names KgRemember remembers through TinyKG, and a later Session's prompt carries the recalled memory" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var kg_env: KgEnv = undefined;
+    if (!try kg_env.init(&fixture)) return error.SkipZigTest;
+    defer kg_env.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("r1", "KgRemember", "{\\\"text\\\":\\\"The zebrafish parser rejects tabs in headers.\\\",\\\"kind\\\":\\\"decision\\\"}"),
+        teamToolSse("r2", "KgRemember", "{\\\"text\\\":\\\"Release builds are signed on the build farm only.\\\",\\\"kind\\\":\\\"decision\\\"}"),
+        teamToolSse("r3", "KgRemember", "{\\\"text\\\":\\\"The billing service retries webhooks three times.\\\",\\\"kind\\\":\\\"decision\\\"}"),
+        FINAL_SSE,
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("KgRemember"), sdk.bytesView("KgRecall"), sdk.bytesView("KgContext"), sdk.bytesView("FormalAuditTask") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    {
+        var writer: SessionHost = undefined;
+        try writer.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+        defer writer.deinit();
+        const first = try writer.run("note how the zebrafish parser handles tabs");
+        try std.testing.expectEqual(wire.STOP_END_TURN, first.stop_reason_code);
+        for (1..4) |index| try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, index), "\"is_error\":true") == null);
+    }
+    var reader: SessionHost = undefined;
+    try reader.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer reader.deinit();
+    const second = try reader.run("why the zebrafish parser rejects tabs in headers");
+    try std.testing.expectEqual(wire.STOP_END_TURN, second.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 5), server.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "The zebrafish parser rejects tabs in headers.") != null);
+
+    var plain: SessionHost = undefined;
+    const no_tools = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    try plain.init(&fixture, url, fixture.settings.root, &no_tools, null, &callbacks, null);
+    defer plain.deinit();
+    _ = try plain.run("why the zebrafish parser rejects tabs in headers");
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 5), "The zebrafish parser rejects tabs in headers.") == null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 5), "# Knowledge Graph") == null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "# Knowledge Graph") != null);
+}
+
+test "L2 knowledge graph: a learning turn on a Session with a durable run journal names its lessons by the journal's run id" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var kg_env: KgEnv = undefined;
+    if (!try kg_env.init(&fixture)) return error.SkipZigTest;
+    defer kg_env.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("w1", "Write", "{\\\"file_path\\\":\\\"tidy.txt\\\",\\\"content\\\":\\\"tidy\\\"}"),
+        FINAL_SSE,
+        FINAL_SSE,
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("KgRemember"), sdk.bytesView("Write") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.initJournaled(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null, wire.RUN_JOURNAL_DURABLE_WORKSPACE);
+    defer host.deinit();
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"check_gate\":{\"command\":\"true\"},\"learning_turn\":{}}"));
+
+    const result = try host.run("tidy the parser");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    const marker = "verdict=passed task=- run=";
+    const label = for (0..server.requestCount()) |index| {
+        const body = try requestBody(server, index);
+        const at = std.mem.indexOf(u8, body, marker) orelse continue;
+        const rest = body[at + marker.len ..];
+        const end = std.mem.indexOfAny(u8, rest, " \\\"") orelse rest.len;
+        break rest[0..end];
+    } else return error.NoLearningTurnRequest;
+    try std.testing.expect(!std.mem.eql(u8, label, "run-1"));
+    const session_id = (try host.describe()).get("session_id").?.string;
+    const journal = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, ".metacodes", "agentcore", "sessions", session_id, "tool-observations.jsonl" });
+    const records = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, journal, fixture.arena(), .limited(1 << 22));
+    const field = try std.fmt.allocPrint(fixture.arena(), "\"run_id\":\"{s}\"", .{label});
+    try std.testing.expect(std.mem.indexOf(u8, records, field) != null);
+}
+
 const SessionHost = struct {
     fixture: *AuthFixture,
     runtime: ?*wire.RuntimeHandle = null,
@@ -19727,6 +19843,10 @@ const SessionHost = struct {
     next_run_id: u64 = 1,
 
     fn init(self: *SessionHost, fixture: *AuthFixture, url: []const u8, root: []const u8, tools: []const wire.BytesViewV1, settings: ?*const wire.RuntimeSettingsV1, callbacks: *const wire.SessionCallbacksV1, budget: ?*const wire.DurableBudgetProfileV1) !void {
+        return self.initJournaled(fixture, url, root, tools, settings, callbacks, budget, wire.RUN_JOURNAL_EPHEMERAL);
+    }
+
+    fn initJournaled(self: *SessionHost, fixture: *AuthFixture, url: []const u8, root: []const u8, tools: []const wire.BytesViewV1, settings: ?*const wire.RuntimeSettingsV1, callbacks: *const wire.SessionCallbacksV1, budget: ?*const wire.DurableBudgetProfileV1, run_journal_mode_code: u32) !void {
         self.* = .{ .fixture = fixture };
         var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
         runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
@@ -19748,6 +19868,7 @@ const SessionHost = struct {
         host_config.allowed_tools = if (tools.len == 0) null else tools.ptr;
         host_config.allowed_tool_count = tools.len;
         host_config.durable_budget = budget;
+        host_config.run_journal_mode_code = run_journal_mode_code;
         var config = sessionCreateConfig(&host_config, "test-model");
         try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(self.runtime, &config, callbacks, &self.session, &diagnostic));
     }

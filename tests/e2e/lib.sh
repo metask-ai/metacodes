@@ -439,7 +439,7 @@ PY
 
   # A session that needed TinyKG started this install's service in the fake
   # HOME's state root, and the service outlives the session on purpose
-  # (packages/coding/src/kg/autostart.zig). Nothing reaches it once the scenario is over.
+  # (src/app/kg_autostart.zig). Nothing reaches it once the scenario is over.
   stop_scenario_kgd "$fake_home" >> "$logfile" 2>&1
 
   # --- worktree 兜底清理(Stage 5)---

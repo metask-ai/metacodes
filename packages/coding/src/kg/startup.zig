@@ -18,24 +18,31 @@ pub const OpenOptions = struct {
 pub const Opened = struct {
     client: KgClient,
     projects_dir: []u8,
+    domain: []u8,
+
+    pub fn deinit(self: *Opened, gpa: std.mem.Allocator) void {
+        self.client.deinit();
+        gpa.free(self.projects_dir);
+        gpa.free(self.domain);
+        self.* = undefined;
+    }
 };
 
 pub fn open(gpa: std.mem.Allocator, options: OpenOptions) !Opened {
     if (options.state_root.len == 0 or options.anchor.len == 0) return error.KgUnconfigured;
-    const anchor_hash = @import("../core/transcript.zig").hashCwd(options.anchor);
-    const projects_dir = try std.fmt.allocPrint(gpa, "{s}/projects/{s}", .{ options.state_root, anchor_hash[0..] });
-    errdefer gpa.free(projects_dir);
-    makeProjectsDir(gpa, options.state_root, projects_dir);
     const domain_override: ?[]const u8 = if (std.c.getenv("METACODES_KG_DOMAIN")) |value| std.mem.span(value) else null;
     const domain = try @import("project.zig").domain(gpa, options.anchor, domain_override);
-    defer gpa.free(domain);
+    errdefer gpa.free(domain);
+    const projects_dir = try @import("project.zig").projectsDir(gpa, options.state_root, options.anchor);
+    errdefer gpa.free(projects_dir);
+    makeProjectsDir(gpa, options.state_root, projects_dir);
     const client = try KgClient.init(gpa, .{
         .state_root = options.state_root,
         .domain = domain,
         .io = options.io,
         .autostart = options.autostart,
     });
-    return .{ .client = client, .projects_dir = projects_dir };
+    return .{ .client = client, .projects_dir = projects_dir, .domain = domain };
 }
 
 fn makeProjectsDir(gpa: std.mem.Allocator, state_root: []const u8, projects_dir: []const u8) void {

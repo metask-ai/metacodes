@@ -45,6 +45,7 @@ const ToolDefinition = @import("metacodes-ai").json.ToolDefinition;
 const tool_observation_journal = @import("metacodes-guard").core.tool_observation_journal;
 const project_rule_activation = @import("metacodes-coding").core.project_rule_activation;
 const learning_turn = @import("metacodes-coding").core.learning_turn;
+const kg_attachment = @import("kg_attachment.zig");
 const log = @import("metacodes-base").util.log;
 const util_fs = @import("metacodes-base").util.fs;
 const prompt_sections = @import("metacodes-guard").core.prompt_sections;
@@ -95,6 +96,8 @@ pub const TEAM_BUILTIN_TOOLS = [_][]const u8{ "TeamCreate", "TeamDelete", "SendM
 /// idle, as `SessionHost` and the C ABI's `jobs->take_due` do.
 pub const CRON_BUILTIN_TOOLS = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" };
 
+pub const KG_BUILTIN_TOOLS = [_][]const u8{ "KgRemember", "KgRecall", "KgContext", "FormalAuditTask" };
+
 pub const TASK_BUILTIN_TOOLS = [_][]const u8{ "Task", "Agent", "TaskBatch", "TaskOutput", "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate" };
 
 const AGENT_JOB_TOOLS = [_][]const u8{ "Task", "Agent", "TaskBatch", "TaskOutput", "TaskStop" };
@@ -113,6 +116,7 @@ pub fn isTeamBuiltin(name: []const u8) bool {
 pub fn isSessionBuiltin(name: []const u8) bool {
     if (isTeamBuiltin(name)) return true;
     if (containsToolName(&TASK_BUILTIN_TOOLS, name)) return true;
+    if (containsToolName(&KG_BUILTIN_TOOLS, name)) return true;
     for (SESSION_BUILTIN_TOOLS) |supported| {
         if (std.mem.eql(u8, supported, name)) return true;
     }
@@ -1755,6 +1759,7 @@ pub const AgentSession = struct {
     jobs: ?JobRegistry,
     agent_jobs: ?AgentJobRegistry = null,
     tasks: TaskStore,
+    kg: ?*kg_attachment.Attachment = null,
     run_policy: run_policy_mod.Owned,
     background_request: std.atomic.Value(bool) = .init(false),
     hooks: ?hook_files.Loaded = null,
@@ -2129,7 +2134,54 @@ pub const AgentSession = struct {
                 break;
             }
         }
+        for (KG_BUILTIN_TOOLS) |name| {
+            if (selected_tools.contains(name)) {
+                self.attachKg();
+                break;
+            }
+        }
         return self;
+    }
+
+    fn attachKg(self: *AgentSession) void {
+        const resolved = if (self.workspace.state_root.len == 0) @import("metacodes-base").util.state_root.resolve() catch |err| {
+            log.warn("kg", "no state root for the knowledge graph: {s}", .{@errorName(err)});
+            return;
+        } else null;
+        const kg = kg_attachment.Attachment.attach(self.allocator, .{
+            .state_root = if (resolved) |root| root.path else self.workspace.state_root,
+            .workspace_root = self.workspace.root,
+            .home = self.workspace.home,
+            .identity = self.session_id.asSlice(),
+        }) catch |err| {
+            log.warn("kg", "knowledge graph unavailable: {s}", .{@errorName(err)});
+            return;
+        };
+        self.kg = kg;
+        if (kg.memdir_abs.len > 0) self.permission_ctx.memdir_abs = kg.memdir_abs;
+    }
+
+    fn kgRecall(self: *AgentSession) ?[]u8 {
+        const kg = self.kg orelse return null;
+        const client = kg.readyClient() orelse return null;
+        return @import("metacodes-coding").kg.scoped_recall.build(self.allocator, client, &self.conversation, &self.abort_signal, .{ .advisor = kg.advisor() }) catch |err| {
+            log.warn("kg", "recall skipped: {s}", .{@errorName(err)});
+            return null;
+        };
+    }
+
+    fn kgUserContext(self: *AgentSession) ?[]u8 {
+        const kg = self.kg orelse return null;
+        const memory_index: []u8 = if (kg.memdir_abs.len == 0) &.{} else (@import("metacodes-guard").core.memory.memdir.readIndexTruncated(self.allocator, kg.state_root, self.workspace.root) catch null) orelse &.{};
+        defer if (memory_index.len > 0) self.allocator.free(memory_index);
+        if (kg.summary.len == 0 and memory_index.len == 0) return null;
+        return @import("metacodes-coding").core.memory.user_context.build(self.allocator, .{
+            .auto_mem = memory_index,
+            .kg_summary = kg.summary,
+        }) catch |err| {
+            log.warn("kg", "knowledge graph context skipped: {s}", .{@errorName(err)});
+            return null;
+        };
     }
 
     fn agentJobRoute(self: *const AgentSession) AgentJobRegistry.Route {
@@ -2206,6 +2258,7 @@ pub const AgentSession = struct {
         const sid = self.session_id;
         const lender = self.permission_lender;
         if (self.agent_jobs) |*registry| registry.deinit();
+        if (self.kg) |kg| kg.destroy();
         self.tasks.deinit();
         self.provider.deinit();
         self.conversation.deinit();
@@ -3660,6 +3713,14 @@ pub const AgentSession = struct {
         };
 
         const policy = self.run_policy.policy;
+        if (self.kg) |kg| kg.settle();
+        const kg_recall: ?[]u8 = switch (input) {
+            .prompts, .led_prompts, .record => self.kgRecall(),
+            .resumption => null,
+        };
+        defer if (kg_recall) |text| self.allocator.free(text);
+        const kg_context = self.kgUserContext();
+        defer if (kg_context) |text| self.allocator.free(text);
         const run_options: agent_loop.Options = .{
             .background_request = &self.background_request,
             .pending_input = .{ .ctx = @ptrCast(&self.run_inputs), .hasPendingFn = runInputPending },
@@ -3722,6 +3783,12 @@ pub const AgentSession = struct {
             // Issue #277: the team tools execute against this; the SWARM
             // addendum rides the system prompt while a team is active.
             .swarm = if (self.swarm) |*s| s else null,
+            .kg = if (self.kg) |kg| (if (kg.client) |*client| client else null) else null,
+            .kg_projects_dir = if (self.kg) |kg| kg.projects_dir else "",
+            .memdir_abs = if (self.kg) |kg| kg.memdir_abs else "",
+            .jev = if (self.kg) |kg| kg.advisor() else null,
+            .inject_user_context = kg_context,
+            .synthetic_user_input = kg_recall,
         };
         const run_provider = provider_override orelse self.provider.provider();
         var native_result = (switch (input) {

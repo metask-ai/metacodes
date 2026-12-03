@@ -4901,14 +4901,7 @@ pub const App = struct {
     fn initMemdir(app: *App) void {
         const memdir = @import("metacodes-internal").core.memory.memdir;
         if (!app.config.long_horizon_arm.usesAutoMemory(memdir.isEnabled())) return;
-        const state_dir = app.stateRoot();
-        const cwd = app.cwdAbs();
-        if (state_dir.len == 0 or cwd.len == 0) return;
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = memdir.memdirPath(state_dir, cwd, &buf);
-        if (path.len == 0) return;
-        memdir.ensureDir(state_dir, cwd) catch {}; // mkdir 失败不致命:写盘时模型拿到错误
-        app.memdir_abs = app.allocator.dupe(u8, path) catch return;
+        app.memdir_abs = memdir.ensure(app.allocator, app.stateRoot(), app.cwdAbs()) orelse return;
         // 挂到 permission_ctx:写 memdir 子树内文件任何模式豁免(decision isAutoMemPath)。
         app.permission_ctx.memdir_abs = app.memdir_abs;
     }
@@ -5344,6 +5337,7 @@ pub const App = struct {
             return;
         };
         app.kg_projects_dir = opened.projects_dir;
+        app.allocator.free(opened.domain);
         var client = opened.client;
         const identity = app.session_id.asSlice();
         if (app.config.kg_connect == .first_request) {

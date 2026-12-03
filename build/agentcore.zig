@@ -18,6 +18,7 @@ pub const Inputs = struct {
     test_harness_mod: *std.Build.Module,
     sandbox_helper_exe: *std.Build.Step.Compile,
     http_status_gate_step: *std.Build.Step,
+    tinykg: ?root.StagedTinyKg,
 };
 
 pub const Outputs = struct {
@@ -204,7 +205,9 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .root_module = agentcore_contract_mod,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
-    agentcore_test_step.dependOn(&addTestRunArtifact(b, agentcore_contract_test).step);
+    const agentcore_contract_run = addTestRunArtifact(b, agentcore_contract_test);
+    root.wireTinyKgTestInput(agentcore_contract_run, inputs.tinykg);
+    agentcore_test_step.dependOn(&agentcore_contract_run.step);
 
     const agentcore_lib = b.addLibrary(.{
         .name = "metask_agentcore",

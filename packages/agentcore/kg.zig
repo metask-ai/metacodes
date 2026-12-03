@@ -3,7 +3,7 @@ const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
 const provider = @import("provider.zig");
 const kg_client = @import("metacodes-coding").kg.client;
-const kg_project = @import("metacodes-coding").kg.project;
+const kg_startup = @import("metacodes-coding").kg.startup;
 const kg_inject = @import("metacodes-coding").kg.inject;
 const plan_view = @import("metacodes-coding").kg.plan_view;
 const autosync = @import("metacodes-coding").kg.autosync;
@@ -28,12 +28,12 @@ const PlanRequest = struct {
 const Project = struct {
     root: []const u8,
     anchor: []const u8,
+    opened: kg_startup.Opened,
     domain: []const u8,
     projects_dir: []const u8,
-    client: KgClient,
 
     fn deinit(self: *Project) void {
-        self.client.deinit();
+        self.opened.deinit(allocator);
     }
 };
 
@@ -44,7 +44,7 @@ pub fn status(request_json: []const u8, failure: *Failure) Error![]u8 {
     const request = try provider.parse(StatusRequest, arena, request_json, failure);
     var project = try open(arena, request.cwd, failure);
     defer project.deinit();
-    _ = project.client.retryReadyNow();
+    _ = project.opened.client.retryReadyNow();
     var out = Writer.init();
     defer out.deinit();
     writeStatus(&out, &project) catch return auth.outOfMemory(failure);
@@ -61,7 +61,7 @@ pub fn planView(request_json: []const u8, failure: *Failure) Error![]u8 {
     const root_id = request.root_id orelse kg_inject.readIdPointer(arena, project.projects_dir, "kg_root") orelse
         return provider.reject(failure, wire.STATUS_INVALID_STATE, "this project has no plan in the knowledge graph", "no_plan", &.{.{ .key = "domain", .value = project.domain }});
     try requireReady(&project, failure);
-    const markdown = plan_view.render(arena, &project.client, root_id) catch |err| return switch (err) {
+    const markdown = plan_view.render(arena, &project.opened.client, root_id) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the plan cannot be read from the knowledge graph", "plan_unreadable", &.{ .{ .key = "domain", .value = project.domain }, .{ .key = "cause", .value = @errorName(err) } }),
     };
@@ -83,7 +83,7 @@ pub fn sync(request_json: []const u8, failure: *Failure) Error![]u8 {
     const memory_dir = memdir.memdirPath(project.root, request.cwd, &buf);
     if (memory_dir.len == 0) return provider.reject(failure, wire.STATUS_INVALID_STATE, "auto memory is turned off", "memory_disabled", &.{});
     try requireReady(&project, failure);
-    const stats = autosync.syncAll(arena, &project.client, memory_dir);
+    const stats = autosync.syncAll(arena, &project.opened.client, memory_dir);
     var out = Writer.init();
     defer out.deinit();
     writeSync(&out, memory_dir, stats) catch return auth.outOfMemory(failure);
@@ -95,25 +95,20 @@ fn open(arena: std.mem.Allocator, cwd: []const u8, failure: *Failure) Error!Proj
         return provider.invalid(failure, "invalid_cwd", &.{.{ .key = "cwd", .value = cwd }});
     const root = try auth.resolvedRoot(failure);
     const anchor = find_repo_root(arena, cwd) catch cwd;
-    const override: ?[]const u8 = if (std.c.getenv("METACODES_KG_DOMAIN")) |value| std.mem.span(value) else null;
-    const domain = kg_project.domain(arena, anchor, override) catch |err| return switch (err) {
+    const opened = kg_startup.open(allocator, .{ .state_root = root, .anchor = anchor, .io = auth.processIo() }) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         error.InvalidKgDomainOverride => provider.reject(failure, wire.STATUS_INVALID_STATE, "METACODES_KG_DOMAIN is not a short ASCII identifier", "invalid_domain_override", &.{}),
-    };
-    const projects_dir = kg_project.projectsDir(arena, root, anchor) catch return auth.outOfMemory(failure);
-    const client = KgClient.init(allocator, .{ .state_root = root, .domain = domain, .io = auth.processIo() }) catch |err| return switch (err) {
-        error.OutOfMemory => auth.outOfMemory(failure),
         else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the knowledge graph client cannot be set up", "kg_setup_failed", &.{.{ .key = "cause", .value = @errorName(err) }}),
     };
-    return .{ .root = root, .anchor = anchor, .domain = domain, .projects_dir = projects_dir, .client = client };
+    return .{ .root = root, .anchor = anchor, .opened = opened, .domain = opened.domain, .projects_dir = opened.projects_dir };
 }
 
 fn requireReady(project: *Project, failure: *Failure) Error!void {
-    if (project.client.retryReadyNow()) return;
-    const kind = project.client.degradedKind() orelse .unconfigured;
+    if (project.opened.client.retryReadyNow()) return;
+    const kind = project.opened.client.degradedKind() orelse .unconfigured;
     return provider.reject(failure, wire.STATUS_INVALID_STATE, "the knowledge graph is not available", "kg_unavailable", &.{
         .{ .key = "kind", .value = @tagName(kind) },
-        .{ .key = "message", .value = project.client.degradedMessage() },
+        .{ .key = "message", .value = project.opened.client.degradedMessage() },
         .{ .key = "hint", .value = KgClient.hintFor(kind) },
     });
 }
@@ -124,20 +119,20 @@ fn writeStatus(out: *Writer, project: *Project) !void {
     try out.raw(",\"project_root\":");
     try out.string(project.anchor);
     try out.raw(",\"transport\":");
-    try out.string(project.client.transportName());
+    try out.string(project.opened.client.transportName());
     try out.raw(",\"ready\":");
-    try out.boolean(project.client.ready);
+    try out.boolean(project.opened.client.ready);
     try out.raw(",\"plan_root_id\":");
     try out.optionalNumber(kg_inject.readIdPointer(allocator, project.projects_dir, "kg_root"));
     try out.raw(",\"degraded\":");
-    if (project.client.ready) {
+    if (project.opened.client.ready) {
         try out.raw("null");
     } else {
-        const kind = project.client.degradedKind() orelse .unconfigured;
+        const kind = project.opened.client.degradedKind() orelse .unconfigured;
         try out.raw("{\"kind\":");
         try out.string(@tagName(kind));
         try out.raw(",\"message\":");
-        try out.string(project.client.degradedMessage());
+        try out.string(project.opened.client.degradedMessage());
         try out.raw(",\"hint\":");
         try out.string(KgClient.hintFor(kind));
         try out.raw("}");
