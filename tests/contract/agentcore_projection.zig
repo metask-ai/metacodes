@@ -13,6 +13,14 @@ const constant_aliases = .{
     },
 };
 
+const derived_constants = .{
+    .{
+        .c_name = "METASK_AGENTCORE_ASK_CHAT_SENTINEL_BYTES",
+        .expected = sdk.ASK_CHAT_SENTINEL.len,
+        .reason = "C needs an explicit length for the leading-NUL sentinel; Zig uses ASK_CHAT_SENTINEL.len.",
+    },
+};
+
 const field_aliases = .{
     .{
         .c_struct = "metask_agentcore_mcp_server_v1",
@@ -87,6 +95,13 @@ test "AgentCore C projection matches sdk.types constants and layouts in both dir
             if (alias.reason.len == 0) @compileError(alias.sdk_name ++ ": alias needs a reason");
             if (!@hasDecl(sdk, alias.sdk_name) or !@hasDecl(c, alias.c_name)) @compileError(alias.c_name ++ ": stale constant alias");
         }
+        for (derived_constants) |derived| {
+            if (derived.reason.len == 0) @compileError(derived.c_name ++ ": derived constant needs a reason");
+            if (!@hasDecl(c, derived.c_name)) @compileError(derived.c_name ++ ": missing derived C constant");
+            const value = @field(c, derived.c_name);
+            if (!integer(@TypeOf(value))) @compileError(derived.c_name ++ ": derived C constant is not an integer");
+            if (value != derived.expected) @compileError(derived.c_name ++ ": value differs from sdk.types derivation");
+        }
         for (field_aliases) |alias| {
             if (alias.reason.len == 0) @compileError(alias.c_struct ++ ": field alias needs a reason");
             if (!@hasDecl(c, alias.c_struct) or !@hasField(@field(c, alias.c_struct), alias.c_name)) @compileError(alias.c_struct ++ "." ++ alias.c_name ++ ": stale field alias");
@@ -113,6 +128,9 @@ test "AgentCore C projection matches sdk.types constants and layouts in both dir
                 var matched = false;
                 for (@typeInfo(sdk).@"struct".decls) |z| {
                     if (integer(@TypeOf(@field(sdk, z.name))) and std.mem.eql(u8, decl.name, constantName(z.name))) matched = true;
+                }
+                for (derived_constants) |derived| {
+                    if (std.mem.eql(u8, decl.name, derived.c_name)) matched = true;
                 }
                 if (!matched) @compileError(decl.name ++ ": missing sdk.types constant");
             } else if (@TypeOf(value) == type and std.mem.startsWith(u8, decl.name, struct_prefix) and versionedStruct(value, decl.name, "_v1")) {

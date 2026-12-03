@@ -181,7 +181,9 @@ ONLCR 回放进去。只走公共入口驱动 render_region,只读屏幕/scrollb
 `zig build test:agentcore-projection` 可单独运行这项检查,不生成或更新快照。
 `tests/contract/agentcore_projection.zig` 的别名清单记录 C 的 `ABI_V1` 与 Zig 的
 `ABI_VERSION_V1`、C 的 `namespace_` 与 Zig 的 `namespace` 之间的命名差异及原因;
-这些别名仍须通过数值或布局核对,没有跳过项。缺失或新增的单侧声明也会失败并报出名字。
+`derived_constants` 另将 C 的 `ASK_CHAT_SENTINEL_BYTES` 与 Zig 的
+`ASK_CHAT_SENTINEL.len` 比较:字符串以 NUL 开头,C 调用方不能用 `strlen` 获取长度。
+这些别名和派生常量仍须通过数值或布局核对,没有跳过项。缺失或新增的单侧声明也会失败并报出名字。
 
 `-p` 场景:`single_turn`、`tool_multi_turn`(Read 后 Write)、`parallel_tools`(一轮两个 Read)、
 `permission_denied`(无人确认时 Write 被拒、规则禁止 Bash)、`subagent`(Task 派 Explore)、`mcp_tool`
