@@ -39,11 +39,8 @@ const EnvGuard = struct {
 };
 
 fn runnerBin(a: std.mem.Allocator) ![]const u8 {
-    if (std.c.getenv("METACODES_TEST_RUNNER_BIN")) |raw| return std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, std.mem.span(raw), a) catch error.SkipZigTest;
-    const cli = std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest;
-    const dir = std.fs.path.dirname(std.mem.span(cli)) orelse return error.SkipZigTest;
-    const sibling = try std.fs.path.join(a, &.{ dir, "metacodes-runner" });
-    return std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, sibling, a) catch error.SkipZigTest;
+    const raw = std.c.getenv("METACODES_TEST_RUNNER_BIN") orelse return error.SkipZigTest;
+    return std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, std.mem.span(raw), a);
 }
 
 var g_runner_exe: []const u8 = "";
