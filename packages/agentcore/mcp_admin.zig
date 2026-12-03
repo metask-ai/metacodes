@@ -554,9 +554,9 @@ pub fn beginLogin(request_json: []const u8, failure: *Failure) Error!*McpLogin {
         .http => |http| http,
         .stdio => return provider.invalid(failure, "stdio_server", &.{.{ .key = "name", .value = request.name }}),
     };
-    if (http.bearer_token_env_var != null or sendsAuthorization(http.headers) or sendsAuthorization(http.env_headers))
-        return provider.invalid(failure, "sends_authorization", &.{.{ .key = "name", .value = request.name }});
     const environment = mcp_config.Environment.fromProcess(arena) catch return auth.outOfMemory(failure);
+    if (!std.mem.eql(u8, credentialsOf(http, environment), "none"))
+        return provider.invalid(failure, "sends_authorization", &.{.{ .key = "name", .value = request.name }});
 
     const login = allocator.create(McpLogin) catch return auth.outOfMemory(failure);
     login.* = .{

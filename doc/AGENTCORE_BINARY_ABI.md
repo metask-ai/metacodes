@@ -2930,8 +2930,9 @@ source still configures the same URL. A server is offered to the model as
 mcp login` does: discovery, a browser with PKCE on a loopback callback, the
 token exchange, and a check of the token against the server, which is stored
 for every later session. It is refused for a stdio server
-(`stdio_server`) and for one whose configuration already sends an
-Authorization header (`sends_authorization`). The Host polls; `state` is
+(`stdio_server`) and for one whose `credentials` are not `none`
+(`sends_authorization`): an Authorization header from a variable that is
+unset does not count. The Host polls; `state` is
 `running`, `succeeded`, `failed` (with `failure` and its text) or `cancelled`.
 `transcript` holds the address to open, the line asking for the address a
 browser on another computer ended on, and why a pasted one was refused. While

@@ -18463,6 +18463,18 @@ test "L2 mcp management: edit_configuration adds, replaces and removes a server 
     _ = try fixture.take(&diagnostic);
     mcp.releaseLogin()(login);
 
+    _ = try expectProviderOk(&fixture, try tableCall(&fixture, mcp.editConfiguration(),
+        \\{"action":"add","name":"env-auth","entry":{"type":"http","url":"http://127.0.0.1:9/e","envHttpHeaders":{"Authorization":"METACODES_TEST_SURELY_UNSET_TOKEN"}}}
+    ));
+    var env_login: ?*wire.McpLoginHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, mcp.beginLogin()(fixture.runtime, sdk.bytesView("{\"name\":\"env-auth\",\"open_browser\":false}"), &env_login, &diagnostic));
+    _ = try fixture.take(&diagnostic);
+    mcp.releaseLogin()(env_login);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, mcp.beginLogin()(fixture.runtime, sdk.bytesView("{\"name\":\"keyed\"}"), &env_login, &diagnostic));
+    _ = try fixture.take(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, mcp.beginLogin()(fixture.runtime, sdk.bytesView("{\"name\":\"bearer\"}"), &env_login, &diagnostic));
+    _ = try fixture.take(&diagnostic);
+
     const logged_out = try expectProviderOk(&fixture, try tableCall(&fixture, mcp.logout(), "{\"name\":\"docs\"}"));
     try expectFixtureShape(&fixture, logged_out, "mcp_logout");
     try std.testing.expect(!logged_out.get("removed").?.bool);
