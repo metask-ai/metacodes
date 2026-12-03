@@ -42,6 +42,32 @@ def _write(path: Path, value) -> None:
                     if isinstance(value, list) else json.dumps(value), encoding="utf-8")
 
 
+class HarnessSettingsTest(unittest.TestCase):
+    def test_every_harness_defines_valid_settings(self):
+        for name, entry in cmd.HARNESSES.items():
+            with self.subTest(harness=name, setting='settings'):
+                self.assertIn('settings', entry)
+                self.assertIsInstance(entry['settings'], dict)
+            for key, spec in entry.get('settings', {}).items():
+                with self.subTest(harness=name, setting=key):
+                    self.assertIsInstance(spec, dict)
+                    self.assertIsInstance(spec['label'], str)
+                    self.assertIn(spec['kind'], ('integer', 'choice', 'tools'))
+                    if 'optional' in spec:
+                        self.assertIsInstance(spec['optional'], bool)
+                    if spec['kind'] == 'integer':
+                        self.assertIs(type(spec['min']), int)
+                        self.assertIs(type(spec['max']), int)
+                        self.assertLessEqual(spec['min'], spec['max'])
+                    if spec['kind'] == 'choice':
+                        self.assertIsInstance(spec['choices'], (tuple, list))
+                        self.assertTrue(spec['choices'])
+                        self.assertTrue(all(isinstance(choice, str) for choice in spec['choices']))
+                        self.assertEqual(len(spec['choices']), len(set(spec['choices'])))
+                    if 'default' in spec:
+                        self.assertEqual(cmd.checked_setting(entry['label'], spec, spec['default']), spec['default'])
+
+
 class CompositionTest(unittest.TestCase):
     def test_anthropic_messages_split_by_part(self):
         body = json.dumps({"system": "S" * 100, "tools": [{"name": "Bash", "input_schema": {}}],
@@ -2114,6 +2140,17 @@ class ProfileTest(unittest.TestCase):
         listed = {x['id']: x for x in self.client.request('api/workbench')['harnesses']}
         self.assertEqual({f['key']: f.get('default') for f in listed['claude-code']['settings']}, CLAUDE_DEFAULTS)
         self.assertEqual([f['key'] for f in listed['pi']['settings']], ['reasoning_effort', 'max_turns'])
+
+    def test_harness_with_no_settings_needs_only_one_registry_entry(self):
+        harness = {'name': 'opencode', 'version': '1.0.0'}
+        entry = {**cmd.HARNESSES['codex'], 'label': 'OpenCode', 'settings': {}}
+        with patch.dict(cmd.HARNESSES, opencode=entry):
+            self.assertEqual(cmd.checked_harness(harness, with_defaults=True), {**harness, 'settings': {}})
+            self.assertEqual(cmd.checked_harness(harness), harness)
+            self.assertEqual(cmd.harness_view({**harness, 'settings': {}})['settings_view'], [])
+            listed = self.client.request('api/workbench')['harnesses']
+            self.assertEqual(listed[-1], {'id': 'opencode', 'label': 'OpenCode',
+                                         'protocol': entry['protocol'], 'settings': []})
 
     def test_agent_settings_are_refused_when_they_are_not_the_harness_own(self):
         self.offer_anthropic_messages()
