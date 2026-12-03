@@ -445,6 +445,69 @@
           "regex": "The Kg table \\((\\d+) bytes"
         }
       ]
+    },
+    {
+      "id": "teamwork_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(TeamworkApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_teamwork_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 136 \\| `teamwork` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Teamwork table \\((\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "session_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(SessionApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_session_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 32 \\| `session` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Session table \\((\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "session_control_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(SessionControlApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_session_control_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 40 \\| `session_control` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Session Control table \\((\\d+) bytes"
+        }
+      ]
     }
   ]
 }

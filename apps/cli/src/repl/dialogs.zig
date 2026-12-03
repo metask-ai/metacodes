@@ -15,7 +15,6 @@ const ui = @import("tui/ui.zig");
 const term = @import("tui/term.zig");
 const ansi = @import("tui/ansi.zig");
 const Theme = @import("tui/theme.zig").Theme;
-const browser = @import("platform").browser;
 const kernel_auth = @import("../kernel_auth.zig");
 const sign_in = @import("sign_in.zig");
 const terminal_prompt = @import("../app/terminal_prompt.zig");
@@ -1313,7 +1312,7 @@ pub const LoginDialog = struct {
                     if (self.keyPages().len == 0) return .none;
                     if (self.open_browser) if (self.keyPages()[self.key_page].url) |url| {
                         // Best effort: the page is also printed whole to copy.
-                        browser.open(self.allocator, url) catch {};
+                        sign_in.openKeyPage(self.allocator, url) catch {};
                     };
                     self.stage = .key_entry;
                     return .redraw;
@@ -1548,7 +1547,7 @@ pub const MetaskSignInDialog = struct {
     models_json: []const u8 = "",
     account: ?[]const u8 = null,
     model_index: usize = 0,
-    effort: ?[]const u8 = null,
+    effort: ?sign_in.Effort = null,
     outcome: Outcome = .cancelled,
 
     pub fn init(allocator: std.mem.Allocator) MetaskSignInDialog {
@@ -1607,8 +1606,8 @@ pub const MetaskSignInDialog = struct {
         return self.models[self.model_index].id;
     }
 
-    pub fn chosenVocabulary(self: *const MetaskSignInDialog) []const u8 {
-        if (self.model_index >= self.models.len) return "neutral";
+    pub fn chosenVocabulary(self: *const MetaskSignInDialog) sign_in.Vocabulary {
+        if (self.model_index >= self.models.len) return .neutral;
         return self.models[self.model_index].effort_vocabulary;
     }
 
@@ -1619,7 +1618,7 @@ pub const MetaskSignInDialog = struct {
         self.stage = .failed;
     }
 
-    fn efforts(self: *const MetaskSignInDialog) []const []const u8 {
+    fn efforts(self: *const MetaskSignInDialog) []const sign_in.Effort {
         if (self.model_index >= self.models.len) return &.{};
         return self.models[self.model_index].efforts;
     }
@@ -1819,14 +1818,13 @@ pub const MetaskSignInDialog = struct {
         const listed = state.models orelse &.{};
         const models = try arena.alloc(sign_in.Model, listed.len);
         for (listed, models) |entry, *model| {
-            const levels = try arena.alloc([]const u8, entry.efforts.len);
-            for (entry.efforts, levels) |effort, *level| level.* = try arena.dupe(u8, effort);
+            const levels = try arena.dupe(sign_in.Effort, entry.efforts);
             model.* = .{
                 .id = try arena.dupe(u8, entry.id),
                 .max_input_tokens = entry.max_input_tokens,
                 .max_output_tokens = entry.max_output_tokens,
                 .efforts = levels,
-                .effort_vocabulary = try arena.dupe(u8, entry.effort_vocabulary),
+                .effort_vocabulary = entry.effort_vocabulary,
             };
         }
         self.models = models;
@@ -2470,8 +2468,8 @@ test "metask sign-in: a model the gateway only switches on and off offers off an
     var dialog = MetaskSignInDialog.init(testing.allocator);
     defer dialog.deinit();
     const models = [_]sign_in.Model{
-        .{ .id = "hy4", .efforts = &.{ "none", "high" }, .effort_vocabulary = "on_off" },
-        .{ .id = "glm-5-air", .efforts = &.{"none"} },
+        .{ .id = "hy4", .efforts = &.{ .none, .high }, .effort_vocabulary = .on_off },
+        .{ .id = "glm-5-air", .efforts = &.{.none} },
     };
     dialog.models = &models;
     dialog.stage = .choose_model;
@@ -2485,7 +2483,7 @@ test "metask sign-in: a model the gateway only switches on and off offers off an
     try testing.expectEqual(@as(usize, 1), dialog.sel);
     try testing.expectEqual(Step.done, dialog.key(.enter));
     try testing.expectEqual(MetaskSignInDialog.Outcome.chosen, dialog.outcome);
-    try testing.expectEqualStrings("high", dialog.effort.?);
+    try testing.expectEqual(sign_in.Effort.high, dialog.effort.?);
 
     dialog.stage = .choose_model;
     dialog.outcome = .cancelled;
@@ -2493,5 +2491,5 @@ test "metask sign-in: a model the gateway only switches on and off offers off an
     try testing.expectEqual(Step.done, dialog.key(.{ .char = '2' }));
     try testing.expectEqual(MetaskSignInDialog.Outcome.chosen, dialog.outcome);
     try testing.expectEqualStrings("glm-5-air", dialog.chosenModel().?);
-    try testing.expectEqualStrings("none", dialog.effort.?);
+    try testing.expectEqual(sign_in.Effort.none, dialog.effort.?);
 }

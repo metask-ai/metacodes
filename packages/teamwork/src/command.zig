@@ -703,6 +703,11 @@ fn forwardAbort(source: *const types.AbortSignal, dest: *types.AbortSignal, stop
 /// Read-only status: no App, global config, credentials, reopening/recovery
 /// mutations, git operations, ledger repair or provider startup.
 pub fn status(arena: std.mem.Allocator, state_root: []const u8, id: types.RunId) !void {
+    const json = try statusJson(arena, state_root, id);
+    if (!pfs.writeAll(1, json) or !pfs.writeAll(1, "\n")) return error.WriteFailed;
+}
+
+pub fn statusJson(arena: std.mem.Allocator, state_root: []const u8, id: types.RunId) ![]u8 {
     var dir = try run_dir.RunDir.open(arena, state_root, id);
     defer dir.deinit(arena);
     var buf: run_dir.PathBuf = undefined;
@@ -786,8 +791,7 @@ pub fn status(arena: std.mem.Allocator, state_root: []const u8, id: types.RunId)
     }
     try s.endArray();
     try s.endObject();
-    try out.writer.writeByte('\n');
-    if (!pfs.writeAll(1, out.written())) return error.WriteFailed;
+    return out.toOwnedSlice();
 }
 
 const Receipt = struct { seat_id: []const u8, harness: types.Harness, usd: f64, source: []const u8 };

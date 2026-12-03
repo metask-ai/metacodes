@@ -1742,7 +1742,8 @@ class RemoteRun:
         if relay and self.spec.get("judge"):
             # The driver appends the judge's `--ve` once its relay listens.
             relay["judge"] = self.spec["judge"]
-        return {"schema_version": 1, "name": self.spec["name"], "argv": command(remote),
+        return {"schema_version": 2, "name": self.spec["name"],
+                "argv": command(remote, path_arg=lambda path, prefix="": {"path": path, "prefix": prefix}),
                 "concurrency": self.spec["concurrency"], "auto_concurrency": self.spec.get("auto_concurrency") is True,
                 "key_env": self.spec["key_env"], "harness": self.spec.get("harness"), "relay": relay, "detach_grace": self.reconnect_window,
                 "egress": self.egress_spec(), "ghcr_mirror": self.executor.ghcr_mirror}

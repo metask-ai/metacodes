@@ -818,7 +818,7 @@ each platform, first match wins:
 | Release fast path, or a documentation-only change | `hosted` (the gates only check out) |
 | `main`'s warm run (§5) | `both`, so both cache lines stay warm |
 | Not a pull request, or its author is not an organization `MEMBER`, `OWNER` or `COLLABORATOR` | `hosted` |
-| Running pool jobs fill the slots, none waits for the pool, and at least as many hosted jobs wait as the organization runs at once (macOS: 5) | `self-hosted`, queued behind the running job |
+| Running pool jobs fill the slots, and fewer runs wait for the pool than whole rounds of hosted jobs wait (a round is as many as the organization runs at once, macOS: 5; at most 2 runs) | `self-hosted`, queued behind the running job |
 | Running plus waiting pool jobs fill the slots | `hosted` |
 | A pool job has waited longer than the pickup timeout | `hosted`: the pool may be down |
 | Otherwise | `self-hosted` |
@@ -837,9 +837,22 @@ pool's running job instead, and sets the pickup timeout to the usual one plus
 what is left of that job's `timeout_minutes`: the running job ends by then
 whatever happens, so a pool that keeps working takes the gates before the
 watch gives up, and a pool that died mid-job costs at most that time before
-the hosted legs take over. At most one run queues behind the pool: the next
-plan sees it waiting and goes `hosted`. Windows' hosted runners do not queue,
-so its gates never queue behind its pool.
+the hosted legs take over.
+
+A deeper hosted backlog lets more runs queue: one per whole round of waiting
+hosted jobs, at most two (`MAX_RUNS_BEHIND_THE_POOL`). From 2026-12-02 13:09
+to 12-03 10:00 UTC, 11 runs queued first behind the pool and started their
+gates after a median of 5.5 minutes; 19 runs that found one run already
+queued went hosted and started after a median of 57 minutes (72 at most),
+while a pool job ran the gates in about 21. A run second in line starts after
+at most two pool jobs; a third would start no sooner than on the hosted
+runners, hence the cap. Each run queued ahead adds its whole
+`timeout_minutes` to the pickup timeout (macOS at most 5 + 60 + 60 minutes),
+and the watch's own `timeout-minutes` covers that plus the pool job's limit.
+A run that has waited longer than a running job's limit plus the pickup
+timeout means the pool stopped taking jobs, and the next plan goes `hosted`.
+Windows' hosted runners do not queue, so its gates never queue behind its
+pool.
 
 **Falling back after dispatch.** Two runs can see the same free slot, and a
 pool can fail after a run chose it. `gates-macos-watch` and
@@ -867,7 +880,8 @@ on the new pool job instead of the old `vm_result`; a watch that falls back
 succeeds. Costs: the plan adds a few seconds before
 the macOS and Windows gates; a run on a pool keeps an ubuntu watch job beside
 it; a fallback after dispatch costs the pickup timeout, behind a busy pool up
-to what is left of its running job's time limit as well; on the nightly `both`
+to what is left of its running job's time limit and the limit of each run
+queued ahead as well; on the nightly `both`
 run the hosted legs start after the pool job ends, since they wait for the
 watch; a pool job no VM ever takes stays queued in its run until a VM takes
 it (and stands down) or GitHub's 24 hours pass, without affecting the

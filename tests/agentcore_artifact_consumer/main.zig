@@ -1342,7 +1342,7 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus(.ok, api.runtime().destroy()(runtime, &diagnostic), diagnostic);
     runtime = null;
 
-    std.debug.print("AgentCore source-free consumer: Revision 30 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions and knowledge graph status, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
+    std.debug.print("AgentCore source-free consumer: Revision 30 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
 }
 
 /// Revision 25 (#336): one Session's provider credential, rotated twice
@@ -1615,6 +1615,9 @@ fn exerciseHistory(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHan
     try expectStatus(.ok, api.kg().status()(runtime, sdk.bytesView(request.written()), &out, &diagnostic), diagnostic);
     const kg = try authJson(a, api, &out);
     if (kg.object.get("ready").? != .bool) return error.KgStatusMissing;
+    try expectStatus(.invalid_argument, api.teamwork().snapshot()(runtime, sdk.bytesView("{\"run_id\":\"absent1\"}"), &out, &diagnostic), diagnostic);
+    const missing = try authJson(a, api, &out);
+    if (!std.mem.eql(u8, missing.object.get("error").?.string, "run_not_found")) return error.TeamworkRunNotRefused;
 }
 
 fn exerciseManagement(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle) !void {

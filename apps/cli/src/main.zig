@@ -42,6 +42,13 @@ pub const WebEnv = startup.WebEnv;
 pub const resolveWebSurface = startup.resolveWebSurface;
 const repl = @import("repl/loop.zig");
 const auth_sdk = @import("agentcore-sdk");
+const sign_in = @import("repl/sign_in.zig");
+const SignIns = sign_in.Read;
+const SignInProvider = sign_in.Provider;
+const StoredKey = sign_in.StoredKey;
+const MetaskModel = sign_in.Model;
+const LoginPoll = sign_in.Poll;
+const Polled = sign_in.Polled;
 const version_info = @import("metacodes-base").version_info;
 const invocation = @import("metacodes-runner").app.invocation;
 const teammate_route_mod = @import("metacodes-runner").app.teammate_route;
@@ -59,9 +66,9 @@ pub const app_providers_cli = @import("app/providers_cli.zig");
 const presets_mod = app_presets;
 const build_options = @import("build_info");
 pub const kernel_runtime = @import("kernel_runtime.zig");
+pub const permission_names = @import("permission_names.zig");
 const kernel_auth = @import("kernel_auth.zig");
 const key_sign_in = @import("metacodes-runner").key_sign_in;
-const platform_browser = @import("platform").browser;
 
 const VERSION = @import("metacodes-base").version.semver;
 
@@ -787,7 +794,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     }
 
     if (provider_name) |name| {
-        var sign_ins = SignIns.read(allocator);
+        var sign_ins = readSignIns(allocator);
         defer if (sign_ins) |*held| held.deinit();
         const provider: ?SignInProvider = if (sign_ins) |*held| held.find(name) else null;
         // A provider whose own site hands out a key (OpenRouter's key grant)
@@ -976,21 +983,7 @@ fn printReplacedNote(replaced: auth_sdk.AuthReplaced) void {
     std.debug.print("{s}{s}\n", .{ if (note.warn) "warning: " else "", note.text });
 }
 
-const MetaskModel = struct {
-    id: []const u8,
-    max_input_tokens: ?u64 = null,
-    max_output_tokens: ?u64 = null,
-    efforts: []const []const u8 = &.{},
-    effort_vocabulary: []const u8 = "neutral",
-};
-
-const ModelChoice = struct { model: MetaskModel, effort: []const u8 };
-
-fn effortLabel(vocabulary: []const u8, effort: []const u8) []const u8 {
-    if (std.mem.eql(u8, vocabulary, "on_off")) return if (std.mem.eql(u8, effort, "none") or std.mem.eql(u8, effort, "minimal")) "off" else "on";
-    if (std.mem.eql(u8, vocabulary, "max") and std.mem.eql(u8, effort, "xhigh")) return "max";
-    return effort;
-}
+const ModelChoice = struct { model: MetaskModel, effort: sign_in.Effort };
 
 /// The model and reasoning level, chosen line by line from `models`.
 fn promptModelAndEffort(allocator: std.mem.Allocator, models: []const MetaskModel) !ModelChoice {
@@ -1006,12 +999,12 @@ fn promptModelAndEffort(allocator: std.mem.Allocator, models: []const MetaskMode
     const model = models[try promptChoice(allocator, models.len)];
     const efforts = model.efforts;
     if (efforts.len == 1) {
-        std.debug.print("\nReasoning effort: {s} (the only choice {s} offers)\n", .{ effortLabel(model.effort_vocabulary, efforts[0]), model.id });
+        std.debug.print("\nReasoning effort: {s} (the only choice {s} offers)\n", .{ sign_in.effortLabel(model.effort_vocabulary, efforts[0]), model.id });
         return .{ .model = model, .effort = efforts[0] };
     }
     std.debug.print("\nSelect reasoning effort:\n", .{});
     for (efforts, 0..) |effort, i| {
-        std.debug.print("  {d}. {s}\n", .{ i + 1, effortLabel(model.effort_vocabulary, effort) });
+        std.debug.print("  {d}. {s}\n", .{ i + 1, sign_in.effortLabel(model.effort_vocabulary, effort) });
     }
     return .{ .model = model, .effort = efforts[try promptChoice(allocator, efforts.len)] };
 }
@@ -1102,7 +1095,7 @@ fn finishMetaskSignIn(allocator: std.mem.Allocator, login: kernel_auth.Login, se
         std.debug.print("Login setup failed: {s}; nothing was stored.\n", .{@errorName(err)});
         return 1;
     };
-    var answer = login.complete(allocator, .{ .model = choice.model.id, .effort = choice.effort }) catch |err| {
+    var answer = login.complete(allocator, .{ .model = choice.model.id, .effort = choice.effort.name() }) catch |err| {
         std.debug.print("The sign-in was not stored: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -1124,7 +1117,7 @@ fn finishMetaskSignIn(allocator: std.mem.Allocator, login: kernel_auth.Login, se
         if (poll.account != null) " as " else "",
         poll.account orelse "",
         choice.model.id,
-        effortLabel(choice.model.effort_vocabulary, choice.effort),
+        sign_in.effortLabel(choice.model.effort_vocabulary, choice.effort),
     });
     printReplacedNote(completion.replaced);
     if (completion.default_error) |why| {
@@ -1237,7 +1230,7 @@ fn runMetaskTokenLogin(allocator: std.mem.Allocator, token_json: []const u8) u8 
 fn runMetaskKeyLogin(allocator: std.mem.Allocator, key: []const u8) u8 {
     const login = beginMetask(allocator, .{ .method = "api_key" }, .{ .prefix = "Could not read existing credentials: " }) orelse return 1;
     defer login.release();
-    var waiting = pollLogin(allocator, login) catch |err| {
+    var waiting = sign_in.poll(allocator, login) catch |err| {
         std.debug.print("Could not read existing credentials: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -1265,7 +1258,7 @@ fn runMetaskKeyLogin(allocator: std.mem.Allocator, key: []const u8) u8 {
         std.debug.print("Login setup failed after API key import: {s}\n", .{@errorName(err)});
         return 1;
     };
-    var answer = login.complete(allocator, .{ .model = choice.model.id, .effort = choice.effort }) catch |err| {
+    var answer = login.complete(allocator, .{ .model = choice.model.id, .effort = choice.effort.name() }) catch |err| {
         std.debug.print("error: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -1283,88 +1276,11 @@ fn runMetaskKeyLogin(allocator: std.mem.Allocator, key: []const u8) u8 {
     return 0;
 }
 
-const SignInStatus = struct {
-    providers: []const SignInProvider = &.{},
-};
-
-const SignInProvider = struct {
-    id: []const u8,
-    label: []const u8,
-    aliases: []const []const u8 = &.{},
-    key: ?StoredKey = null,
-    oauth: bool = false,
-    key_grant: ?KeyGrantSite = null,
-    key_setup: ?KeySetup = null,
-    methods: []const []const u8 = &.{},
-
-    fn named(self: SignInProvider, name: []const u8) bool {
-        if (std.mem.eql(u8, self.id, name)) return true;
-        for (self.aliases) |alias| if (std.mem.eql(u8, alias, name)) return true;
-        return false;
-    }
-
-    fn offers(self: SignInProvider, method: []const u8) bool {
-        for (self.methods) |offered| if (std.mem.eql(u8, offered, method)) return true;
-        return false;
-    }
-};
-
-const KeyGrantSite = struct { origin: []const u8 };
-
-const KeySetup = struct {
-    note: ?[]const u8 = null,
-    default_page: ?[]const u8 = null,
-    pages: []const KeyPage = &.{},
-
-    fn page(self: KeySetup, id: []const u8) ?KeyPage {
-        for (self.pages) |candidate| if (std.mem.eql(u8, candidate.id, id)) return candidate;
-        return null;
-    }
-};
-
-const KeyPage = struct { id: []const u8, label: []const u8, url: ?[]const u8 = null };
-
-const StoredKey = struct {
-    path: []const u8 = "",
-    label: ?[]const u8 = null,
-    expires_at: ?[]const u8 = null,
-    described: bool = false,
-    limit_usd: ?f64 = null,
-    free_tier: ?bool = null,
-    manage_url: ?[]const u8 = null,
-};
-
-const SignIns = struct {
-    answer: kernel_auth.Answer,
-    status: SignInStatus,
-
-    fn read(gpa: std.mem.Allocator) ?SignIns {
-        var answer = kernel_auth.status(gpa) catch return null;
-        if (!answer.ok()) {
-            answer.deinit();
-            return null;
-        }
-        const notices = answer.decode(auth_sdk.AuthHostNotices) catch {
-            answer.deinit();
-            return null;
-        };
-        printHostNotices(notices);
-        const status = answer.decode(SignInStatus) catch {
-            answer.deinit();
-            return null;
-        };
-        return .{ .answer = answer, .status = status };
-    }
-
-    fn find(self: *const SignIns, name: []const u8) ?SignInProvider {
-        for (self.status.providers) |provider| if (provider.named(name)) return provider;
-        return null;
-    }
-
-    fn deinit(self: *SignIns) void {
-        self.answer.deinit();
-    }
-};
+fn readSignIns(gpa: std.mem.Allocator) ?SignIns {
+    const held = sign_in.read(gpa) orelse return null;
+    printHostNotices(held.notices);
+    return held;
+}
 
 const LoginMethod = enum { loopback, device_code };
 
@@ -1387,40 +1303,6 @@ fn takesPastedKey(provider: ?SignInProvider, client_id: ?[]const u8, method: Log
     return !found.offers("browser");
 }
 
-const LoginPoll = struct {
-    state: []const u8,
-    transcript: []const u8 = "",
-    accepts_pasted_address: bool = false,
-    paste_refusal: ?[]const u8 = null,
-    failure: ?[]const u8 = null,
-    failure_cause: ?[]const u8 = null,
-    failure_step: ?[]const u8 = null,
-    account: ?[]const u8 = null,
-    verification_uri: ?[]const u8 = null,
-    user_code: ?[]const u8 = null,
-    models: ?[]const MetaskModel = null,
-
-    fn is(self: LoginPoll, state: []const u8) bool {
-        return std.mem.eql(u8, self.state, state);
-    }
-};
-
-const Polled = struct {
-    answer: kernel_auth.Answer,
-    poll: LoginPoll,
-
-    fn deinit(self: *Polled) void {
-        self.answer.deinit();
-    }
-};
-
-fn pollLogin(gpa: std.mem.Allocator, login: kernel_auth.Login) !Polled {
-    var answer = try login.poll(gpa);
-    errdefer answer.deinit();
-    if (!answer.ok()) return error.PollRefused;
-    return .{ .answer = answer, .poll = try answer.decode(LoginPoll) };
-}
-
 const LoginWatch = struct {
     paste: ?*terminal_prompt.StdinPaste = null,
     printed: usize = 0,
@@ -1430,7 +1312,7 @@ const LoginWatch = struct {
 
 fn waitForLogin(gpa: std.mem.Allocator, login: kernel_auth.Login, watch: *LoginWatch) !Polled {
     while (true) {
-        var polled = try pollLogin(gpa, login);
+        var polled = try sign_in.poll(gpa, login);
         const poll = polled.poll;
         if (watch.device_lines) if (poll.user_code) |code| {
             std.debug.print("METASK_VERIFICATION_URI={s}\n", .{poll.verification_uri orelse ""});
@@ -1510,7 +1392,7 @@ fn runProviderKeyGrantLogin(allocator: std.mem.Allocator, io: std.Io, state_dir:
     defer login.release();
     var watch: LoginWatch = .{};
     if (other_device) {
-        var waiting = pollLogin(allocator, login) catch |err| {
+        var waiting = sign_in.poll(allocator, login) catch |err| {
             std.debug.print("error: the sign-in could not start ({s})\n", .{@errorName(err)});
             return 1;
         };
@@ -1555,65 +1437,27 @@ fn runProviderKeyGrantLogin(allocator: std.mem.Allocator, io: std.Io, state_dir:
     }
     if (!settled.poll.is("succeeded")) {
         var line_buf: [320]u8 = undefined;
-        std.debug.print("{s}\n", .{keyGrantFailureLine(&line_buf, settled.poll.failure orelse "", provider.label, retry)});
+        std.debug.print("{s}\n", .{sign_in.keyGrantFailureLine(&line_buf, settled.poll.failure orelse "", provider.label, retry)});
         return 1;
     }
 
-    var after = SignIns.read(allocator);
+    var after = readSignIns(allocator);
     defer if (after) |*value| value.deinit();
     const stored: ?StoredKey = if (after) |*value| (if (value.find(provider.id)) |found| found.key else null) else null;
     const meta: StoredKey = stored orelse .{};
     std.debug.print("Signed in to {s}", .{provider.label});
-    printKeyDescription(meta);
+    var description_buffer: [512]u8 = undefined;
+    var description = std.Io.File.stderr().writerStreaming(io, &description_buffer);
+    sign_in.writeKeyDescription(&description.interface, meta) catch {};
+    description.interface.flush() catch {};
     std.debug.print("\n", .{});
-    printAfterKeySignIn(provider.label, site.origin, meta, previous, meta.manage_url);
+    sign_in.writeAfterSignIn(&description.interface, provider.label, site.origin, meta, previous, meta.manage_url) catch {};
+    description.interface.flush() catch {};
     std.debug.print("The key is stored in {s}.\n", .{if (stored) |key| key.path else "the state root"});
     if (stored != null) key_sign_in.keepOpenRouterListing(allocator, io, state_dir, provider.id);
     _ = key_sign_in.warnShadowed(allocator, state_dir, provider.id);
     std.debug.print("No secret was printed.\n", .{});
     return 0;
-}
-
-fn keyGrantFailureLine(buffer: []u8, failure: []const u8, provider_label: []const u8, retry: []const u8) []const u8 {
-    const line = if (std.mem.eql(u8, failure, "KeyGrantDeclined"))
-        std.fmt.bufPrint(buffer, "{s} did not create a key: the request was declined. Nothing was stored.", .{provider_label})
-    else if (std.mem.eql(u8, failure, "KeyGrantCodeExpired"))
-        std.fmt.bufPrint(buffer, "That code expired (codes last 10 minutes). Run {s} again.", .{retry})
-    else if (std.mem.eql(u8, failure, "KeyGrantCodeRefused"))
-        std.fmt.bufPrint(buffer, "{s} refused the code. Copy it whole from the page that showed it, or start over with {s}.", .{ provider_label, retry })
-    else if (std.mem.eql(u8, failure, "KeyGrantExchangeFailed"))
-        std.fmt.bufPrint(buffer, "{s} answered without a key. Nothing was stored; run {s} again.", .{ provider_label, retry })
-    else
-        std.fmt.bufPrint(buffer, "Could not reach {s} ({s}). Nothing was stored.", .{ provider_label, failure });
-    return line catch "The sign-in failed. Nothing was stored.";
-}
-
-fn printKeyDescription(meta: StoredKey) void {
-    if (!meta.described) return;
-    if (meta.label) |label| {
-        std.debug.print(" · key {s} on your account", .{label});
-    } else {
-        std.debug.print(" · a new key on your account", .{});
-    }
-    if (meta.limit_usd) |limit| {
-        std.debug.print(" · spending limit ${d:.2}", .{limit});
-    } else {
-        std.debug.print(" · no spending limit", .{});
-    }
-    if (meta.expires_at) |when| {
-        std.debug.print(" · expires {s}", .{when[0..@min(when.len, 10)]});
-    } else {
-        std.debug.print(" · never expires", .{});
-    }
-}
-
-fn printAfterKeySignIn(provider_label: []const u8, origin: []const u8, meta: StoredKey, previous: ?[]const u8, current: ?[]const u8) void {
-    if (meta.free_tier orelse false) {
-        std.debug.print("Your {s} account has no credits yet: only free models (:free) answer until you add some at {s}/credits\n", .{ provider_label, origin });
-    }
-    const old = previous orelse return;
-    if (current) |now| if (std.mem.eql(u8, old, now)) return;
-    std.debug.print("The key from your previous sign-in may still work on {s}; delete it there if you no longer need it: {s}\n", .{ provider_label, old });
 }
 
 const key_buffer_len = 512;
@@ -1695,7 +1539,7 @@ fn runProviderKeyLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
         var prompt_buf: [256]u8 = undefined;
         const prompt = if (page.url) |url| prompt: {
             std.debug.print("\nOpen this page and create a key:\n{s}\n\n", .{url});
-            if (request.open_browser) platform_browser.open(allocator, url) catch {};
+            if (request.open_browser) sign_in.openKeyPage(allocator, url) catch {};
             break :prompt "Paste the key (it is not shown) and press Enter: ";
         } else
             // A provider the user configured: the key comes from whoever
@@ -1782,15 +1626,19 @@ fn runProviderKeyLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
     }
     // What a provider whose site creates keys (OpenRouter) said about it.
     if (provider.key_grant) |site| {
-        var after = SignIns.read(allocator);
+        var after = readSignIns(allocator);
         defer if (after) |*value| value.deinit();
         const stored: ?StoredKey = if (after) |*value| (if (value.find(provider.id)) |found| found.key else null) else null;
         if (stored) |meta| {
             if (meta.described) {
                 std.debug.print("Stored the key for {s}", .{provider.label});
-                printKeyDescription(meta);
+                var description_buffer: [512]u8 = undefined;
+                var description = std.Io.File.stderr().writerStreaming(io, &description_buffer);
+                sign_in.writeKeyDescription(&description.interface, meta) catch {};
+                description.interface.flush() catch {};
                 std.debug.print("\n", .{});
-                printAfterKeySignIn(provider.label, site.origin, meta, null, null);
+                sign_in.writeAfterSignIn(&description.interface, provider.label, site.origin, meta, null, null) catch {};
+                description.interface.flush() catch {};
             }
             if (request.check) key_sign_in.keepOpenRouterListing(allocator, io, state_dir, provider.id);
         }
@@ -1897,15 +1745,9 @@ fn printProviderLogout(result: auth_sdk.AuthProviderLogout) u8 {
     } else if (key_removed) {
         std.debug.print("Removed the stored key for {s}.\n", .{label});
     } else if (!sign_in_removed) {
-        std.debug.print("{s} is stored for {s}.\n", .{ nothingStoredText(result.accepts.key, result.accepts.sign_in), label });
+        std.debug.print("{s} is stored for {s}.\n", .{ sign_in.nothingStoredText(result.accepts.key, result.accepts.sign_in), label });
     }
     return 0;
-}
-
-fn nothingStoredText(key: bool, sign_in: bool) []const u8 {
-    if (sign_in and !key) return "No sign-in";
-    if (sign_in and key) return "No key or sign-in";
-    return "No key";
 }
 
 /// A `METASK_API_KEY` that signs a plain start in again, though nothing was
