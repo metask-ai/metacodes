@@ -40,6 +40,9 @@ const cc = @import("cc");
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const internal = @import("metacodes-internal");
+const log = @import("metacodes-base").util.log;
+const state_root = @import("metacodes-base").util.state_root;
+const toolchain = @import("metacodes-base").util.toolchain;
 
 const testing = std.testing;
 const Slug = core.provider_ids.Slug;
@@ -820,12 +823,12 @@ test "the TUI's /providers remove takes a defined provider whole, and a built-in
     defer app.deinit();
     try app.setProviderEnabled(Slug.lit("deepseek"), false);
 
-    const log_before = internal.util.log.snapshotForTest();
-    defer internal.util.log.restoreForTest(log_before);
-    internal.util.state_root.resetForTest();
-    defer internal.util.state_root.resetForTest();
-    internal.util.toolchain.resetLayoutForTest();
-    defer internal.util.toolchain.resetLayoutForTest();
+    const log_before = log.snapshotForTest();
+    defer log.restoreForTest(log_before);
+    state_root.resetForTest();
+    defer state_root.resetForTest();
+    toolchain.resetLayoutForTest();
+    defer toolchain.resetLayoutForTest();
     defer internal.core.context_caps.configureStateRoot("");
     defer @import("agentcore-abi").runtime_settings.resetForTest();
     defer @import("platform").process.stopSharingSpawnLockForTest();

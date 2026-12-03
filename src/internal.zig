@@ -62,6 +62,7 @@ pub const api = struct {
     pub const request = @import("metacodes-ai").api.request;
     pub const request_overrides = @import("metacodes-ai").api.request_overrides;
     pub const sign_out = @import("metacodes-ai").api.sign_out;
+    pub const stored_sign_in = @import("metacodes-ai").api.stored_sign_in;
     pub const stream = @import("metacodes-ai").api.stream;
     pub const dialects = struct {
         pub const registry = @import("metacodes-ai").api.dialects.registry;
@@ -191,10 +192,6 @@ pub const formal = struct {
     pub const runtime = @import("metacodes-guard").formal.runtime;
     pub const task_audit = @import("metacodes-coding").formal.task_audit;
     pub const test_kernel = @import("metacodes-guard").formal.test_kernel;
-};
-pub const highlight = struct {
-    pub const highlight = @import("metacodes-base").highlight.highlight;
-    pub const hl_adapter = @import("metacodes-base").highlight.hl_adapter;
 };
 pub const jev = struct {
     pub const advisor = @import("metacodes-jev").advisor;
@@ -421,19 +418,16 @@ pub const util = struct {
     pub const abort = @import("metacodes-base").util.abort;
     pub const file_lock = @import("metacodes-base").util.file_lock;
     pub const fs = @import("metacodes-base").util.fs;
-    pub const http = @import("metacodes-base").util.http;
     pub const json = @import("metacodes-base").util.json;
     pub const json_merge = @import("metacodes-base").util.json_merge;
     pub const log = @import("metacodes-base").util.log;
     pub const model = @import("metacodes-base").util.model;
     pub const path = @import("metacodes-base").util.path;
     pub const pricing = @import("metacodes-base").util.pricing;
-    pub const spawn = @import("metacodes-base").util.spawn;
     pub const state_root = @import("metacodes-base").util.state_root;
     pub const time = @import("metacodes-base").util.time;
     pub const toml = @import("metacodes-base").util.toml;
     pub const toolchain = @import("metacodes-base").util.toolchain;
-    pub const utf8 = @import("metacodes-base").util.utf8;
 };
 
 test {
@@ -445,7 +439,6 @@ test {
     std.testing.refAllDecls(core.memory);
     std.testing.refAllDecls(core.protocol);
     std.testing.refAllDecls(formal);
-    std.testing.refAllDecls(highlight);
     std.testing.refAllDecls(jev);
     std.testing.refAllDecls(kg);
     std.testing.refAllDecls(kg.kgd);

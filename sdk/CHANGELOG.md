@@ -16,6 +16,14 @@ empty `### Migration`.
 
 ### Added
 
+- Metask completion now shares transactional storage and byte-preserving rollback
+  with the runner. The optional `complete_login` JSON `action` (`store`, `finish`,
+  `rollback`) lets a host bind its session before revoking the previous one;
+  omitting it preserves single-call completion. No C layout or revision change.
+  Auth-file symlinks keep their target and link on rollback. A delayed rollback
+  or finish refuses superseded credentials with `SignInChanged`, preserving a
+  later key login, token import or logout.
+
 - `RuntimeConfigV1.progress_updates` (offset 80, Revision 30, #1046): 1 sends
   a Run whose tool rounds stay silent the bounded progress-update reminder;
   0, the default, never does. Other values are `INVALID_ARGUMENT`.
@@ -177,6 +185,9 @@ empty `### Migration`.
 
 ### Migration
 
+- Existing `complete_login` callers need no change. A Host that needs live-session
+  rollback may use `action: "store"`, bind its session, then explicitly finish or
+  roll back the pending login.
 - Pin the revision-30 library, manifest, header and SDK together; a
   revision-29 consumer is refused at discovery.
 - Initialize `RuntimeConfigV1.progress_updates` to 0 and `settings` to null

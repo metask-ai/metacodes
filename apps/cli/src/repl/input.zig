@@ -10,15 +10,15 @@
 
 const std = @import("std");
 const TerminalEnv = @import("tui/term.zig").TerminalEnv;
-const ppaths = @import("metacodes-internal").platform.paths;
-const pfs = @import("metacodes-internal").platform.fs;
-const platform_term = @import("metacodes-internal").platform.terminal;
-const win32_input = @import("metacodes-internal").platform.win32_input;
-const platform_signal = @import("metacodes-internal").platform.signal;
-const process = @import("metacodes-internal").platform.process;
+const ppaths = @import("platform").paths;
+const pfs = @import("platform").fs;
+const platform_term = @import("platform").terminal;
+const win32_input = @import("platform").win32_input;
+const platform_signal = @import("platform").signal;
+const process = @import("platform").process;
 const shutdown = @import("metacodes-internal").core.shutdown;
 const bg_probe = @import("tui/bg_probe.zig");
-const util_time = @import("metacodes-internal").util.time;
+const util_time = @import("metacodes-base").util.time;
 
 // ============================================================================
 // Key 抽象
@@ -1286,7 +1286,7 @@ fn collectStartupInput(fd: c_int, settle_ms: i32) void {
         text.feed(chunk[0..@intCast(n)]);
     }
     text.finish();
-    @import("metacodes-internal").util.log.debug("input", "startup input before the first prompt: {d} bytes of text", .{text.text().len});
+    @import("metacodes-base").util.log.debug("input", "startup input before the first prompt: {d} bytes of text", .{text.text().len});
     if (text.text().len == 0 and !text.dropped) return text.deinit();
     g_startup_text = text;
 }
@@ -2745,7 +2745,7 @@ test "readKey(Windows 控制台):ESC CR 同批读到是 Shift+Enter,ESC 读走�
     // 编译期跳过:否则别的平台也要分析下面对 Windows API 的调用(macOS 不认 winapi 调用约定,
     // Linux 链接不到 kernel32 的符号)。
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
-    var console = try @import("metacodes-internal").platform.test_support.PrivateConsole.begin();
+    var console = try @import("platform").test_support.PrivateConsole.begin();
     defer console.end();
     var p = KeyParser{};
     var b: [1]u8 = undefined;
@@ -2785,7 +2785,7 @@ test "readKey(Windows 控制台):ESC CR 同批读到是 Shift+Enter,ESC 读走�
 test "readInput(Windows 控制台送按键记录):读出的是键,抬键记录不叫醒等待,半截的不是记录照原样" {
     // win32-input-mode 开着时控制台把一条记录逐字符排进队列(sendChars),与真机同形。
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
-    var console = try @import("metacodes-internal").platform.test_support.PrivateConsole.begin();
+    var console = try @import("platform").test_support.PrivateConsole.begin();
     defer console.end();
     defer platform_term.resetConsoleInputForTesting();
     platform_term.decodeKeyRecords();
@@ -2821,7 +2821,7 @@ test "readInput(Windows 控制台送按键记录):读出的是键,抬键记录�
 
 test "readInput(Windows 控制台送按键记录):一条记录被 ReadConsoleW 的 256 字符一批切开,读出的仍是那个键" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
-    var console = try @import("metacodes-internal").platform.test_support.PrivateConsole.begin();
+    var console = try @import("platform").test_support.PrivateConsole.begin();
     defer console.end();
     defer platform_term.resetConsoleInputForTesting();
     platform_term.decodeKeyRecords();
@@ -2843,7 +2843,7 @@ test "readInput(Windows 控制台送按键记录):一条记录被 ReadConsoleW �
 
 test "lendTerminal(Windows 控制台):编辑器拿到的控制台没有 win32-input-mode 和括号粘贴,还回来再打开" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
-    var console = try @import("metacodes-internal").platform.test_support.PrivateConsole.begin();
+    var console = try @import("platform").test_support.PrivateConsole.begin();
     defer console.end();
     defer platform_term.resetConsoleInputForTesting();
     // 控制台模式序列写进一个文件(这里 stdout 不是控制台),按写入顺序核对。
@@ -2896,7 +2896,7 @@ fn expectFile(path: [:0]const u8, want: []const u8) !void {
 
 test "readKey(Windows 控制台送按键记录):Esc 记录后面排着 Enter 也是两个键;终端写来的 ESC CR 是 Shift+Enter" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
-    var console = try @import("metacodes-internal").platform.test_support.PrivateConsole.begin();
+    var console = try @import("platform").test_support.PrivateConsole.begin();
     defer console.end();
     defer platform_term.resetConsoleInputForTesting();
     platform_term.decodeKeyRecords();
@@ -3010,7 +3010,7 @@ test "a resize between ESC and [ interrupts readKey and leaves the sequence in t
     // before it blocks.
     var rounds: usize = 0;
     while (rounds < 100 and !reader.finished.load(.acquire)) : (rounds += 1) {
-        @import("metacodes-internal").platform.sync.sleepMs(2);
+        @import("platform").sync.sleepMs(2);
         _ = std.c.pthread_kill(thread.getHandle(), std.posix.SIG.WINCH);
     }
     thread.join();
@@ -3726,7 +3726,7 @@ test "feedRead: a multi-line burst written at once gives line breaks, and Enter 
     var text: [32]u8 = undefined;
     try testing.expect(pfs.writeAll(fds[1], "line one\rline two\r"));
     try testing.expectEqualStrings("line one\nline two\n", typedText(try readKeys(fds[0], &parser, 18, &buf), &text));
-    @import("metacodes-internal").platform.sync.sleepMs(60);
+    @import("platform").sync.sleepMs(60);
     try testing.expect(pfs.writeAll(fds[1], "\r"));
     try testing.expectEqual(Key.enter, (try readKeys(fds[0], &parser, 1, &buf))[0]);
 }
@@ -3743,7 +3743,7 @@ test "feedRead: bytes already waiting count as one burst however slowly they are
     try testing.expect(pfs.writeAll(fds[1], "line one\rline two\r"));
     for (0..18) |_| {
         n += typedText(&.{try readEditorKey(fds[0], &parser)}, text[n..]).len;
-        @import("metacodes-internal").platform.sync.sleepMs(15);
+        @import("platform").sync.sleepMs(15);
     }
     try testing.expectEqualStrings("line one\nline two\n", text[0..n]);
 }
@@ -3761,7 +3761,7 @@ test "feedRead: one line and its Enter written at once is sent, and a CR LF is o
     try testing.expectEqualStrings("hello\r", typedText(try readKeys(fds[0], &parser, 6, &buf), &text));
     try testing.expect(pfs.writeAll(fds[1], "again\r\n"));
     try testing.expectEqualStrings("again\r", typedText(try readKeys(fds[0], &parser, 6, &buf), &text));
-    @import("metacodes-internal").platform.sync.sleepMs(60);
+    @import("platform").sync.sleepMs(60);
     try testing.expect(pfs.writeAll(fds[1], "\r"));
     try testing.expectEqual(Key.enter, try readEditorKey(fds[0], &parser));
     try testing.expectEqual(@as(i32, 0), platform_term.waitReadable(fds[0], 0));
@@ -3778,7 +3778,7 @@ test "feedRead: an IME commit, then Enter 150 ms later, submits" {
     var text: [32]u8 = undefined;
     try testing.expect(pfs.writeAll(fds[1], "你好世界"));
     try testing.expectEqualStrings("你好世界", typedText(try readKeys(fds[0], &parser, 12, &buf), &text));
-    @import("metacodes-internal").platform.sync.sleepMs(150);
+    @import("platform").sync.sleepMs(150);
     try testing.expect(pfs.writeAll(fds[1], "\r"));
     try testing.expectEqual(Key.enter, (try readKeys(fds[0], &parser, 1, &buf))[0]);
 }
@@ -3804,7 +3804,7 @@ test "feedRead: after a bracketed paste read the way the prompt reads it, the ne
         n += 1;
     }
     try testing.expectEqualStrings("p1\np2\np3", pasted[0..n]);
-    @import("metacodes-internal").platform.sync.sleepMs(30);
+    @import("platform").sync.sleepMs(30);
     try testing.expect(pfs.writeAll(fds[1], "\r"));
     try testing.expectEqual(Key.enter, (try readKeys(fds[0], &parser, 1, &buf))[0]);
 }
@@ -3879,7 +3879,7 @@ test "feedEditorRead: a paste read at the prompt says it is one, its Tabs as tab
     try testing.expectEqualSlices(bool, &.{ true, true, true, true }, pasted[0..4]);
 
     for ([_][]const u8{ "?", "\t", "\r" }, [_]Key{ .{ .char = '?' }, .tab, .enter }) |typed, key| {
-        @import("metacodes-internal").platform.sync.sleepMs(60);
+        @import("platform").sync.sleepMs(60);
         try testing.expect(pfs.writeAll(fds[1], typed));
         try testing.expectEqual(key, try readEditorKey(fds[0], &parser));
         try testing.expect(!parser.pasting());
@@ -3913,7 +3913,7 @@ test "feedEditorRead: bytes read for an overlay end the editor's burst, so the n
     var b: [1]u8 = undefined;
     try testing.expectEqual(@as(isize, 1), platform_term.readInput(fds[0], &b));
     try testing.expectEqual(Key{ .char = 'b' }, parser.feedRead(fds[0], b[0]).?);
-    @import("metacodes-internal").platform.sync.sleepMs(30);
+    @import("platform").sync.sleepMs(30);
     try testing.expect(pfs.writeAll(fds[1], "?"));
     try testing.expectEqual(Key{ .char = '?' }, try readEditorKey(fds[0], &parser));
     try testing.expect(!parser.pasting());
@@ -4241,7 +4241,7 @@ test "collectStartupInput: it waits two round trips of the terminal for the rest
         try testing.expect(pfs.writeAll(fds[1], "line1\rline2\r"));
         const Later = struct {
             fn send(fd: c_int, gap_ms: u64) void {
-                @import("metacodes-internal").util.time.sleepMs(gap_ms);
+                @import("metacodes-base").util.time.sleepMs(gap_ms);
                 _ = pfs.writeAll(fd, "line3\rline4");
             }
         };

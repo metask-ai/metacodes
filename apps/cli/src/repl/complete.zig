@@ -8,9 +8,9 @@
 //! 调用方（loop.zig）负责：唯一候选直接补全；多候选打印列表 + 补到公共前缀。
 
 const std = @import("std");
-const tt = @import("metacodes-internal").tools.test_tmp; // 测试 fixture 唯一路径(并发隔离)
-const pfs = @import("metacodes-internal").platform.fs;
-const pdir = @import("metacodes-internal").platform.dir;
+const tt = @import("metacodes-base").tools.test_tmp; // 测试 fixture 唯一路径(并发隔离)
+const pfs = @import("platform").fs;
+const pdir = @import("platform").dir;
 
 pub const SlashKind = enum { builtin, skill };
 

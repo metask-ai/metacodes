@@ -1,0 +1,440 @@
+{
+  "schema": "metacodes.tty-kernel-equivalents/v1",
+  "cases": {
+    "test_agent_switcher": {
+      "kind": "tui"
+    },
+    "test_at_menu": {
+      "kind": "tui"
+    },
+    "test_autowrap_align": {
+      "kind": "tui"
+    },
+    "test_catalog_wait": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/runner_metask_key_catalog_test.zig: runner startup catalog: a cold start waits for a /v1/models that never answers only for the startup wait, then goes on",
+        "tests/component/runner_metask_key_catalog_test.zig: runner key menu: opening it returns at once while the account key list never answers",
+        "tests/component/runner_metask_key_catalog_test.zig: runner key menu: picking another account key lists that key's models and sends the turn with that key and model, without thinking"
+      ]
+    },
+    "test_color_links": {
+      "kind": "tui"
+    },
+    "test_command_results": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "packages/coding/src/skills/overrides.zig: commit: writes the local layer and keeps every other key"
+      ]
+    },
+    "test_console_key_records": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/frontend_capabilities_test.zig: L2 SessionHost: AskUserQuestion and permission prompts are routed by the declared capabilities",
+        "tests/component/permission_unanswered_test.zig: L2 #463 a real Deny still reads \\\"user declined '<tool>' via prompt\\\", byte for byte",
+        "tests/component/ask_question_cancel_test.zig: L2 a question the user cancels reaches the model as InputAborted, never as one of its options"
+      ]
+    },
+    "test_copy_on_select": {
+      "kind": "tui"
+    },
+    "test_custom_providers": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/provider_login_wire_test.zig: L2 kernel login: a pasted key for a provider of one's own is checked at its own /v1/models with a bearer and stored privately in keys/<id>.json, never in config.json",
+        "tests/component/provider_login_wire_test.zig: L2 kernel login: a custom provider's probed listing carries max_input_tokens and max_tokens into the definition's limits",
+        "tests/component/provider_login_wire_test.zig: L2 kernel login: the placeholder key none for a server that needs no key is stored as the provider's key and the probe sends it as Bearer none",
+        "tests/component/runner_startup_route_test.zig: runner start: a custom provider stored with the placeholder key none starts and its chat request carries Bearer none"
+      ]
+    },
+    "test_dialog_keys": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/frontend_capabilities_test.zig: L2 SessionHost: AskUserQuestion and permission prompts are routed by the declared capabilities",
+        "tests/component/permission_unanswered_test.zig: L2 #463 a real Deny still reads \\\"user declined '<tool>' via prompt\\\", byte for byte",
+        "tests/component/ask_question_cancel_test.zig: L2 a question the user cancels reaches the model as InputAborted, never as one of its options",
+        "tests/component/permission_settings_file_test.zig: L2 allow always in a project is written where the next start reads it, and that start runs the tool unasked"
+      ]
+    },
+    "test_e2e_ask_question": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "packages/coding/src/tools/ask_user.zig: AskUserQuestion: Chat about this 哨兵 → 自由回复结果(不当答案塞模型,bug2)",
+        "packages/coding/src/tools/ask_user.zig: AskUserQuestion: 恰好 9 问通过校验(放宽后边界,经应答队列)",
+        "tests/component/agent_session_ui_test.zig: L2 AgentSession routes AskUserQuestion through the Host UiRequester"
+      ]
+    },
+    "test_e2e_codemap": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/tool_schema_coverage_test.zig: L2 端到端: 序列化请求体里每个有 required 的工具 properties 含其字段+type(非空 {})",
+        "tests/component/symbol_capability_test.zig: L2 issue #17: CodeMap 报具体原因,不把能力缺失写成 (no symbols)"
+      ]
+    },
+    "test_e2e_dag_loop": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/kg_integration_test.zig: L2 KG: DAG 驱动闭环经工具 — TaskList 呈现 frontier + TaskUpdate kg- 闭合解锁"
+      ]
+    },
+    "test_e2e_hard_tools": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "packages/coding/src/tools/cron.zig: CronCreate + List + Delete cycle",
+        "tests/integration/mcp_e2e_test.zig: MCP: registerResourceTools adds list_resources + read_resource",
+        "tests/component/runner_worktree_root_test.zig: L2 EnterWorktree without a path creates a named git worktree and the headless session's root and its next tool call move into it",
+        "packages/coding/src/tools/ask_user.zig: AskUserQuestion: 对象数组 options 经应答队列解析(单选数字)"
+      ]
+    },
+    "test_e2e_memory": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/user_context_inject_test.zig: L2: inject_user_context → 首条 message 进请求体",
+        "packages/coding/src/core/memory/user_context.zig: build: disabled via env CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 drops CLAUDE.md and memory but keeps the date",
+        "tests/component/runner_memdir_carveout_test.zig: L2 a headless session in default permission mode writes into its memory directory without asking and still refuses a write outside it"
+      ]
+    },
+    "test_e2e_metask_device": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/agentcore_abi_test.zig: L2 auth: a Metask device-code sign-in lists the models, completes with the chosen model, and status, logout and every output keep the tokens out",
+        "tests/component/runner_process_test.zig: L2 runner: on the Metask provider each completed request leaves one ledger record with its request id and usage"
+      ]
+    },
+    "test_e2e_tools": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/tool_smoke_test.zig: L2 smoke: Bash echo → stdout 含输出, exit_code 0",
+        "tests/component/tool_smoke_test.zig: L2 smoke: Write 新文件 → Read 读回内容一致",
+        "tests/component/tool_smoke_test.zig: L2 smoke: Edit 替换字符串 → Read 读回新内容",
+        "tests/component/tool_smoke_test.zig: L2 smoke: TaskCreate → TaskList → TaskUpdate(完整 CRUD 经 dispatch)",
+        "packages/coding/src/tools/task_tools.zig: TaskUpdate: 裸数字 taskId 容错(真 bug:模型发 \\\"taskId\\\":1 非 \\\"1\\\" → 旧版误报 MissingTaskId)",
+        "tests/component/agent_background_test.zig: L2 后台B: TaskOutput running→done 拿到 final_text + stop_reason"
+      ]
+    },
+    "test_e2e_tui_bugs": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/tool_smoke_test.zig: L2 smoke: Bash 非零退出 → exit_code 透传",
+        "packages/coding/src/tools/bash.zig: BashTool auto-backgrounds after 15s",
+        "packages/coding/src/core/agent_job_registry.zig: JobEntry backend 消费 CoreEvent.progress 实时回写 tool_calls(L1:#6 进度=事件)"
+      ]
+    },
+    "test_editing": {
+      "kind": "tui"
+    },
+    "test_generating": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/contract/scenarios/user_interrupt",
+        "tests/contract/scenarios/interrupt_stalled_stream",
+        "tests/contract/scenarios/provider_5xx_retry",
+        "tests/component/stream_retry_test.zig: L2 #221: a refused connection is retried and the summary names the cause",
+        "tests/component/session_host_test.zig: L2 SessionHost interrupt releases a pending prompt and stops the Run"
+      ]
+    },
+    "test_goal_loop_compact": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/goal_state_test.zig: L2 goal: set active goal, account tokens, cross budget, persist and reload",
+        "tests/component/compact_summary_test.zig: L2 compact摘要: 消息少于 keep_n → 不丢不总结",
+        "tests/component/auto_compact_request_test.zig: L2 auto-compact request: summary enters next request without compact prompt leakage",
+        "tests/contract/scenarios/compaction"
+      ]
+    },
+    "test_helpers_unit": {
+      "kind": "harness"
+    },
+    "test_key_login": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/provider_key_check_test.zig: L2 key login (phase 2): OpenAI, Gemini, Qwen, MiniMax and Kimi check a pasted key where their requests carry it, and store it as theirs",
+        "tests/component/provider_key_check_test.zig: L2 key login (phase 2): Gemini's 400 API_KEY_INVALID refuses the key; that 400 from a bearer vendor, or a 400 for another reason, only fails the check",
+        "tests/component/provider_key_check_test.zig: L2 Kimi Code key login: checked on the subscription's model list, stored 0600 for Kimi Code only",
+        "tests/component/agentcore_abi_test.zig: L2 auth: a pasted provider key is checked, stored and listed without its value, a refused one fails, and logout removes it",
+        "packages/ai/src/api/provider_login.zig: key login: a key variable set in the shell, else in .env, is named as winning over the stored key"
+      ]
+    },
+    "test_keyboard_probe": {
+      "kind": "tui"
+    },
+    "test_kg_startup": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/runner_kg_background_startup_test.zig: L2 runner App: TinyKG that accepts and never answers leaves init prompt and unsettled, and leaving does not wait for it",
+        "tests/component/runner_kg_background_startup_test.zig: L2 runner App: the provider-visible surface is built only once the TinyKG startup settles, so nothing reaches the provider before it"
+      ]
+    },
+    "test_kitty_csi_u_keys": {
+      "kind": "tui"
+    },
+    "test_layout": {
+      "kind": "tui"
+    },
+    "test_line_mode_login": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/runner_metask_session_route_test.zig: runner /login: a second sign-in's very next request carries its own token to its own gateway"
+      ]
+    },
+    "test_login": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/agentcore_abi_test.zig: L2 auth: a Metask browser sign-in takes the pasted callback address, exchanges the code with PKCE, and a cancelled one stores nothing",
+        "tests/component/chatgpt_codex_test.zig: L2 chatgpt-codex: the browser sign-in asks for the Codex client on a registered port and stores the workspace",
+        "tests/component/provider_login_wire_test.zig: L2 kernel login: over SSH the ChatGPT-Codex sign-in names the ssh -L forward for the callback port it took"
+      ]
+    },
+    "test_login_logout": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/provider_login_wire_test.zig: L2 kernel login: a Metask sign-in gives up the account name within its bound when userinfo never answers",
+        "tests/component/provider_login_wire_test.zig: L2 kernel login: replacing a Metask session whose revocation is refused keeps the new sign-in stored and does not call it revoked",
+        "tests/component/provider_login_wire_test.zig: L2 kernel login: replacing a Metask session whose revocation is never answered ends the wait at its bound, keeps the new sign-in and does not call it revoked",
+        "tests/component/provider_login_wire_test.zig: L2 kernel login: the Metask session in oauth/metask.json and the choice in auth.json are written private to the user",
+        "tests/component/provider_login_wire_test.zig: L2 kernel login: a Metask authorization page that refuses with the sign-in's state ends the browser wait at once and sends no token request",
+        "tests/component/provider_login_wire_test.zig: L2 kernel login: a Metask browser wait with a bound ends at it, sends no token request and stores nothing",
+        "tests/component/provider_login_wire_test.zig: L2 kernel login: over SSH the Metask browser sign-in names the ssh -L forward for the port it bound",
+        "tests/component/agentcore_abi_login_cases.zig: L2 kernel login ABI: a Metask sign-in that replaces a session whose revocation is refused completes, stores the new session and reports the replacement as failed",
+        "tests/component/agentcore_abi_login_cases.zig: L2 kernel login ABI: a Metask browser sign-in cancelled while a session is stored revokes nothing and leaves the stored session's bytes as they were",
+        "tests/component/runner_metask_session_route_test.zig: runner /login: an unbound session takes the stored Metask sign-in at once, its access token and chosen model on every turn",
+        "tests/component/runner_metask_session_route_test.zig: runner /logout: a session on Metask moves to the .env provider with its key and never sends the Metask key again",
+        "tests/component/runner_metask_session_route_test.zig: runner /logout: with nothing in .env to fall back to the session is unbound and nothing more is sent",
+        "tests/component/runner_startup_route_test.zig: runner start: a plain -p with only a stored Metask sign-in sends its access token to the gateway it names with the model it chose, ahead of .env",
+        "tests/component/runner_startup_route_test.zig: runner start: a stored default pinned to a model only the Metask gateway lists is found in the list the start fetches with the session, and runs there",
+        "tests/component/login_logout_test.zig: /login metask outside the dialog revokes the session it replaced and says so where it reports (#560)"
+      ]
+    },
+    "test_mcp_login": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/integration/mcp_sse_oauth_test.zig: MCP OAuth: over SSH the instructions name the ssh -L forward for the port the redirect uses (#740)",
+        "tests/integration/mcp_sse_oauth_test.zig: MCP OAuth: the address a browser on another computer ended on, pasted back, finishes the login (#740)",
+        "tests/integration/mcp_sse_oauth_test.zig: MCP OAuth: a refusal on the authorization page ends the login, says why and stores nothing (#749)",
+        "tests/component/agentcore_abi_login_cases.zig: L2 kernel login ABI: an MCP login whose browser never answers fails at its bound saying so, sends no token request and stores nothing in mcp-oauth"
+      ]
+    },
+    "test_mcp_permission": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/agentcore_abi_test.zig: L2 MCP endpoint swap asks again instead of reusing an allow_session grant (#389)",
+        "packages/coding/src/mcp/registry_bridge.zig: registerToolsFromJson: every tool a server lists is classified execute, whatever its annotations claim (#473)"
+      ]
+    },
+    "test_mcp_startup": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/contract/scenarios/mcp_tool",
+        "tests/component/runner_mcp_background_startup_test.zig: L2 runner App: a deferred MCP join builds nothing before the server answers, then the first request lists its tools byte for byte as a synchronous start",
+        "tests/component/runner_mcp_background_startup_test.zig: L2 runner App: a model switch made before the deferred MCP join is what the published system prompt names",
+        "tests/component/runner_mcp_background_startup_test.zig: L2 runner App: leaving while an MCP server is still starting returns promptly, sends no provider request and reaps the server"
+      ]
+    },
+    "test_mode_commit": {
+      "kind": "tui"
+    },
+    "test_model_menu": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/runner_metask_key_catalog_test.zig: runner key menu: picking another account key lists that key's models and sends the turn with that key and model, without thinking",
+        "tests/component/provider_offer_test.zig: L2: a session-scoped commit never reaches config.json, and a global one does"
+      ]
+    },
+    "test_model_paging": {
+      "kind": "tui"
+    },
+    "test_model_picker": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/runner_metask_key_catalog_test.zig: runner key menu: picking another account key lists that key's models and sends the turn with that key and model, without thinking",
+        "tests/component/agentcore_abi_test.zig: L2 models: a refreshed Metask listing stays in the catalog validate_selection, resolve_selection, set_default and provider.list read, and a Metask logout drops it"
+      ]
+    },
+    "test_next_step": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "packages/runner/src/next_step.zig: HTTP 402 says top up or switch provider",
+        "tests/component/runner_startup_route_test.zig: runner -p: a rejected Metask sign-in, a used-up balance and a suspended account are sent once and say what to do next",
+        "tests/component/runner_startup_route_test.zig: runner -p: a provider key the provider rejects, or whose balance ran out, is sent once and names its variable, never the key"
+      ]
+    },
+    "test_openrouter_login": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/openrouter_login_flow_test.zig: L2 OpenRouter: the browser sign-in takes only its own state back, trades code and verifier as JSON, and stores the key with what OpenRouter said",
+        "tests/component/openrouter_login_flow_test.zig: L2 OpenRouter: a pasted key is checked at /api/v1/key, stored as pasted with what that said, and a refused one is not stored",
+        "tests/component/openrouter_login_flow_test.zig: L2 OpenRouter: the account's listing is fetched with the key, kept, and a start lists it without a request",
+        "tests/component/runner_openrouter_listing_test.zig: L2 OpenRouter background listing: a dropped connection is tried once more with the key, and the second answer is kept",
+        "tests/component/runner_openrouter_listing_test.zig: L2 OpenRouter background listing: a connection dropped twice is tried exactly twice, fails as a connection failure and keeps nothing",
+        "tests/component/runner_openrouter_listing_test.zig: L2 OpenRouter: a session with a stored key and no listing kept downloads the listing in the background once it builds its model catalog, and lists the models"
+      ]
+    },
+    "test_overlay": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/background_main_test.zig: Ctrl+B: background_request 置位 → run 在 turn 边界返回 .backgrounded(对话不损)"
+      ]
+    },
+    "test_pane_signals": {
+      "kind": "tui"
+    },
+    "test_paste_burst": {
+      "kind": "tui"
+    },
+    "test_paste_numbers": {
+      "kind": "tui"
+    },
+    "test_phase_ownership": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/frontend_capabilities_test.zig: L2 SessionHost: AskUserQuestion and permission prompts are routed by the declared capabilities"
+      ]
+    },
+    "test_presets": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "packages/runner/src/app/startup_order.zig: an unknown preset decides nothing, and the start reports it once its level is reached (#489)",
+        "tests/component/runner_startup_route_test.zig: runner start: a Metask key in .env beside a non-Metask METACODES_PRESET does not sign the start in; the preset's provider answers (#748)",
+        "tests/component/runner_startup_route_test.zig: runner start: with global_default false a directory's preset still decides, and a directory with none stops before any request",
+        "tests/component/runner_metask_session_route_test.zig: runner /logout: the .env preset comes before the file's provider, with its key, model and reasoning effort"
+      ]
+    },
+    "test_prompt_keys": {
+      "kind": "tui"
+    },
+    "test_pty_driver": {
+      "kind": "harness"
+    },
+    "test_redraw_coalesce": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/contract/scenarios/user_interrupt"
+      ]
+    },
+    "test_resize_keys": {
+      "kind": "tui"
+    },
+    "test_resume": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/agent_session_transcript_resume_test.zig: L2 AgentSession Host resumes its transcript under the default state root <home>/.metacodes",
+        "tests/component/transcript_roundtrip_test.zig: L2 transcript: openExisting resume 续写不重复已刷盘消息",
+        "tests/component/runner_startup_route_test.zig: runner start: --resume of an unknown session exits 1 naming it before anything starts, and creates no session directory"
+      ]
+    },
+    "test_run_lease": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/runner_process_test.zig: L2 runner: SIGTERM during a Run stops it, closes its journal with run_finished and gives the lease up",
+        "tests/component/runner_process_test.zig: L2 runner: SIGHUP during a Run stops it, closes its journal with run_finished and gives the lease up",
+        "tests/component/runner_process_test.zig: L2 runner: a hangup inherited as ignored stays ignored and the Run finishes",
+        "packages/guard/src/core/tool_observation_journal.zig: a Run whose owner died stays closed under fail_closed and is abandoned under record_abandoned",
+        "packages/guard/src/core/tool_observation_journal.zig: an older metacodes' empty marker is busy while a process holds it and abandoned once none does",
+        "packages/guard/src/core/tool_observation_journal.zig: a live owner keeps the session busy and the report names its process"
+      ]
+    },
+    "test_runner_shards": {
+      "kind": "harness"
+    },
+    "test_screen_resize": {
+      "kind": "harness"
+    },
+    "test_sgr_color": {
+      "kind": "harness"
+    },
+    "test_shell_mode": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/tool_smoke_test.zig: L2 smoke: Bash echo → stdout 含输出, exit_code 0"
+      ]
+    },
+    "test_shrink_jitter": {
+      "kind": "tui"
+    },
+    "test_slash_menu": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "packages/coding/src/tools.zig: Glob and Grep are registered only when the Bash tool runs PowerShell or cmd and ripgrep resolves"
+      ]
+    },
+    "test_startup_splash": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/runner_process_test.zig: L2 runner: the legacy METACODES_EVAL_METADATA channel is refused before any request",
+        "tests/component/runner_process_test.zig: L2 runner: a --plugin-dir that does not exist stops the start before any request",
+        "packages/coding/src/core/transcript.zig: 旧的含 PDF 会话:明确拒绝,且绝不半读(撤回兼容策略)",
+        "tests/component/runner_metask_key_catalog_test.zig: runner startup catalog: a cold start waits for a /v1/models that never answers only for the startup wait, then goes on"
+      ]
+    },
+    "test_startup_suggestion": {
+      "kind": "tui"
+    },
+    "test_stream_render": {
+      "kind": "tui"
+    },
+    "test_task_tab": {
+      "kind": "tui"
+    },
+    "test_teammate_process_route": {
+      "kind": "kernel",
+      "kernel_tests": [
+        "tests/component/runner_teammate_route_test.zig: L2 a process teammate runs on the lead's provider, model and reasoning, not the preset its state root names",
+        "tests/component/runner_teammate_route_test.zig: L2 a process teammate starts on the lead's route when the state root turns global_default off",
+        "tests/component/runner_teammate_route_test.zig: L2 a process teammate follows the route the lead moved to mid-session",
+        "tests/component/swarm_process_test.zig: L2: a process teammate's inbox holds its Task prompt from the lead once it is spawned",
+        "packages/coding/src/swarm/teammate_process.zig: applyTaskRoute: the Task's model and effort come after the lead's, and a named model without an effort drops the lead's"
+      ]
+    },
+    "test_teammate_wake": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/swarm_tools_test.zig: L2 SW2 端到端: TeamCreate → Task spawn teammate → SendMessage → pollLeadInbox",
+        "packages/coding/src/swarm/tools.zig: pollLeadInbox: plain + idle_notification 消费,协议回执留未读"
+      ]
+    },
+    "test_terminal_behaviors": {
+      "kind": "tui"
+    },
+    "test_terminal_compat": {
+      "kind": "tui"
+    },
+    "test_thinking_display": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/output_semantics_test.zig: L2 输出语义:流内失败回滚的那段标 discarded,重试后的才是 final",
+        "tests/component/stream_retry_default_test.zig: issue #461: a response cut after thinking only is re-issued and its thinking stays out of the history"
+      ]
+    },
+    "test_tmux_wide_chars": {
+      "kind": "tui"
+    },
+    "test_ui_tools": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/file_change_test.zig: L2 文件修改可观测:Write 新建 + Edit 修改,上层拿到实际改动而不解析 tool_result",
+        "tests/component/tool_smoke_test.zig: L2 smoke: TaskCreate → TaskList → TaskUpdate(完整 CRUD 经 dispatch)",
+        "tests/component/session_host_test.zig: L2 #445 SessionHost cron: a CronCreate prompt fires as the Session's next Run once it is idle, after queued work, as the CLI fires it",
+        "packages/coding/src/tools/cron.zig: CronCreate: delaySeconds alone is one-shot, gone after it fires"
+      ]
+    },
+    "test_unbound": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/runner_metask_session_route_test.zig: runner unbound App: init sends nothing, opens no session directory, and a request is refused before it leaves",
+        "tests/component/runner_startup_route_test.zig: runner start: with no provider decided -p stops non-zero, sends nothing and creates no session directory",
+        "tests/component/runner_startup_route_test.zig: runner start: an auth.json holding only an OAuth sign-in, no key and no model, stops -p, sends nothing and creates no session directory",
+        "tests/component/provider_offer_test.zig: L2: a durable selection survives a reload and does not clobber other keys"
+      ]
+    },
+    "test_vterm_parity": {
+      "kind": "harness"
+    },
+    "test_wrap_resize": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "tests/component/agent_session_ui_test.zig: L2 AgentSession routes permission prompts through the same Host UiRequester",
+        "tests/component/agent_session_ui_test.zig: L2 AgentSession routes AskUserQuestion through the Host UiRequester"
+      ]
+    }
+  }
+}

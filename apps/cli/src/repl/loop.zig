@@ -8,9 +8,9 @@
 //! - Ctrl+C：输入阶段 → 清 buffer（ISIG=false 让字节 0x03 落到 LineEditor）；生成阶段 → SIGINT → app.abort
 
 const std = @import("std");
-const pfs = @import("metacodes-internal").platform.fs;
-const platform_sync = @import("metacodes-internal").platform.sync;
-const platform_term = @import("metacodes-internal").platform.terminal;
+const pfs = @import("platform").fs;
+const platform_sync = @import("platform").sync;
+const platform_term = @import("platform").terminal;
 const posix = std.posix;
 const app_mod = @import("metacodes-runner").app_root;
 const Conversation = @import("metacodes-internal").core.conversation.Conversation;
@@ -53,7 +53,7 @@ const tui_theme = @import("tui/theme.zig");
 const session_theme = @import("tui/session_theme.zig");
 const providers_cli = @import("../app/providers_cli.zig");
 const splash_player = @import("tui/splash_player.zig");
-const util_fs = @import("metacodes-internal").util.fs;
+const util_fs = @import("metacodes-base").util.fs;
 const ui_backend_mod = @import("metacodes-internal").core.protocol.ui_backend;
 const writer_backend_mod = @import("metacodes-internal").core.writer_backend;
 const tee_backend_mod = @import("metacodes-internal").core.tee_backend;
@@ -66,7 +66,7 @@ const terminal_title = @import("tui/terminal_title.zig");
 const goal_mod = @import("metacodes-internal").core.goal;
 const usage_mod = @import("metacodes-internal").core.usage;
 const types_mod = @import("metacodes-internal").types;
-const util_time = @import("metacodes-internal").util.time;
+const util_time = @import("metacodes-base").util.time;
 const model_command = @import("model_command.zig");
 const session_service = @import("../session_service.zig");
 const replay = @import("replay.zig");
@@ -132,7 +132,7 @@ pub const Splash = union(enum) {
 pub fn startSplash(allocator: std.mem.Allocator, variant: tui_theme.Variant, state_root: []const u8) Splash {
     const plan = splashPlan(allocator, state_root) orelse return .off;
     const bg = splash_player.Background.start(allocator, plan, splashStyle(variant), splashSeed()) catch |err| {
-        @import("metacodes-internal").util.log.debug("splash", "background start failed: {s}; playing after init", .{@errorName(err)});
+        @import("metacodes-base").util.log.debug("splash", "background start failed: {s}; playing after init", .{@errorName(err)});
         return .not_started;
     };
     return .{ .playing = bg };
@@ -157,7 +157,7 @@ fn endSplash(bg: *splash_player.Background, how: enum { wait, stop }) void {
 }
 
 fn logSplash(outcome: splash_player.Outcome, plan: splash_player.Plan, mode: @import("tui/splash.zig").ColorMode) void {
-    @import("metacodes-internal").util.log.debug("splash", "{s} ({d}x{d}, {s})", .{ @tagName(outcome), plan.layout.cols, plan.layout.rows, @tagName(mode) });
+    @import("metacodes-base").util.log.debug("splash", "{s} ({d}x{d}, {s})", .{ @tagName(outcome), plan.layout.cols, plan.layout.rows, @tagName(mode) });
 }
 
 pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !void {
@@ -3600,7 +3600,7 @@ fn printKeyGrantSignedIn(app: *app_mod.App, provider: sign_in.Provider, previous
     // The account's own models, so /model lists them.
     switch (fetch) {
         .background => app.startOpenRouterRefresh(true) catch |err| {
-            @import("metacodes-internal").util.log.debug("catalog", "OpenRouter listing not fetched in the background ({s}); fetching now", .{@errorName(err)});
+            @import("metacodes-base").util.log.debug("catalog", "OpenRouter listing not fetched in the background ({s}); fetching now", .{@errorName(err)});
             fetchListingNow(app, provider.label);
         },
         .now => fetchListingNow(app, provider.label),
@@ -3674,7 +3674,7 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
     const model = dialog.chosenModel() orelse return;
     const login = dialog.login orelse return;
 
-    var completed = login.complete(app.allocator, .{ .model = model, .effort = if (dialog.effort) |effort| effort.name() else null }) catch |err| {
+    var completed = login.complete(app.allocator, .{ .action = "store", .model = model, .effort = if (dialog.effort) |effort| effort.name() else null }) catch |err| {
         cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, @errorName(err), th.reset });
         return;
     };
@@ -3690,15 +3690,36 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
         cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, result.@"error" orelse completed.diagnostic, th.reset });
         return;
     }
-    app.adoptMetaskSignIn(.{
+    app.bindMetaskSession(.{
         .gateway = dialog.gateway,
         .model = model,
         .effort = dialog.effort,
         .models_json = dialog.models_json,
-    }, result.default_forgotten) catch |err| {
-        cmd_output.print("{s}Login failed: {s}; the sign-in is stored, but this session stays on its previous route{s}\n", .{ th.danger, @errorName(err), th.reset });
+    }) catch |err| {
+        var rolled_back = login.completeJson(app.allocator, "{\"action\":\"rollback\"}") catch {
+            login.cancel();
+            cmd_output.print("{s}Login failed: {s}; the previous sign-in could not be restored{s}\n", .{ th.danger, @errorName(err), th.reset });
+            return;
+        };
+        defer rolled_back.deinit();
+        if (!rolled_back.ok()) {
+            cmd_output.print("{s}Login failed: {s}; the previous sign-in could not be restored ({s}){s}\n", .{ th.danger, @errorName(err), rolled_back.diagnostic, th.reset });
+        } else {
+            cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, @errorName(err), th.reset });
+        }
         return;
     };
+    var finished = login.completeJson(app.allocator, "{\"action\":\"finish\"}") catch |err| {
+        cmd_output.print("{s}Login completion failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
+        return;
+    };
+    defer finished.deinit();
+    if (!finished.ok()) {
+        cmd_output.print("{s}Login completion failed: {s}{s}\n", .{ th.danger, finished.diagnostic, th.reset });
+        return;
+    }
+    const committed = finished.decode(Completed) catch Completed{};
+    if (committed.default_forgotten) app.adoptMetaskDefault();
     cmd_output.print("Signed in to Metask", .{});
     // Who signed in, when the server said (a second account is easy to pick
     // up from a browser already signed in).
@@ -3707,16 +3728,16 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
     if (dialog.effort) |effort| cmd_output.print(" · reasoning {s}", .{sign_in.effortLabel(dialog.chosenVocabulary(), effort)});
     cmd_output.print("\n", .{});
     // The session this sign-in replaced, revoked at Metask (#560).
-    if (replacedNote(result.replaced)) |note| {
+    if (replacedNote(committed.replaced)) |note| {
         cmd_output.print("{s}{s}{s}\n", .{ if (note.warn) th.warn else th.dim, note.text, th.reset });
     }
-    if (result.default_error) |why| {
+    if (committed.default_error) |why| {
         cmd_output.print("{s}The stored default model could not be cleared ({s}); the next start may use it{s}\n", .{ th.warn, why, th.reset });
     } else {
         cmd_output.print("{s}New sessions start on Metask{s}{s}.{s}\n", .{
             th.dim,
             " too",
-            if (result.default_forgotten) " (the previous default model is forgotten)" else "",
+            if (committed.default_forgotten) " (the previous default model is forgotten)" else "",
             th.reset,
         });
     }
@@ -4282,7 +4303,7 @@ fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
         cmd_output.print("Config problems:  none\n", .{});
     }
     cmd_output.print("Keyboard:         {s}\n", .{input.keyboardSummary()});
-    cmd_output.print("Home:             {s}\n", .{@import("metacodes-internal").platform.paths.homeDir() orelse "unset"});
+    cmd_output.print("Home:             {s}\n", .{@import("platform").paths.homeDir() orelse "unset"});
     if (util_fs.getCwd(allocator)) |cwd| {
         defer allocator.free(cwd);
         cmd_output.print("Working dir:      {s}\n", .{cwd});
@@ -4724,7 +4745,7 @@ fn extractGcCount(summary: []const u8, key: []const u8) usize {
 fn firstLine(text: []const u8) []const u8 {
     const end = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
     if (end <= 100) return text[0..end];
-    return text[0..@import("metacodes-internal").util.utf8.prefixEnd(text, 100)]; // 不切半个 CJK 字
+    return text[0..@import("metacodes-base").util.utf8.prefixEnd(text, 100)]; // 不切半个 CJK 字
 }
 
 /// max_turns backstop 可配(METACODES_MAX_TURNS 覆盖;默认 400)。非法值退默认。
@@ -5857,7 +5878,7 @@ fn editMemorySlot(app: *app_mod.App, allocator: std.mem.Allocator, home: []const
     };
 
     // mkdir 父目录(~/.claude 等可能不存在);创建空文件(保留已存在,wx 语义)。
-    if (std.fs.path.dirname(path)) |d| @import("metacodes-internal").util.fs.mkdirParents(d) catch {};
+    if (std.fs.path.dirname(path)) |d| @import("metacodes-base").util.fs.mkdirParents(d) catch {};
     {
         var zb: [std.fs.max_path_bytes]u8 = undefined;
         if (path.len + 1 <= zb.len) {
@@ -5946,7 +5967,7 @@ fn printBanner(app: *const app_mod.App) void {
     // 去掉旧的 64 封顶——宽窗口下旧版框 64 列、分隔线满宽,两条线不等长(用户实测割裂)。
     const inner: usize = if (cols > 3) cols - 3 else 60;
 
-    const title = " metacodes v" ++ @import("metacodes-internal").version.semver ++ " ";
+    const title = " metacodes v" ++ @import("metacodes-base").version.semver ++ " ";
     // 顶边框:╭─ metacodes ───…──╮
     cmd_output.print("{s}{s}{s}{s}", .{ th.accent, th.box_tl, th.box_h, title });
     var filled: usize = 1 + displayWidthAscii(title); // box_h(1) + title
@@ -5986,7 +6007,7 @@ fn splashPlan(allocator: std.mem.Allocator, state_root: []const u8) ?splash_play
     const config = if (state_root.len > 0) @import("tui/config.zig").loadStartupAnimation(allocator, state_root) else null;
     return switch (splash_player.decide(splash_player.gateFromEnv(config))) {
         .skip => |why| {
-            @import("metacodes-internal").util.log.debug("splash", "skipped: {s}", .{@tagName(why)});
+            @import("metacodes-base").util.log.debug("splash", "skipped: {s}", .{@tagName(why)});
             return null;
         },
         .play => |plan| plan,
@@ -6077,7 +6098,7 @@ const StartupSuggestionGit = struct {
     mutex: platform_sync.Mutex = .{},
     cond: platform_sync.Condition = .{},
     /// Raised by `finish`; the capture checks it while it waits on git.
-    stop: @import("metacodes-internal").util.abort.AbortSignal = .init(),
+    stop: @import("metacodes-base").util.abort.AbortSignal = .init(),
     thread: ?std.Thread = null,
     started_ms: i64 = 0,
     done: bool = false,
@@ -6086,12 +6107,12 @@ const StartupSuggestionGit = struct {
 
     fn start(self: *StartupSuggestionGit) void {
         self.started_ms = util_time.nowMs();
-        self.thread = @import("metacodes-internal").platform.thread.spawn(.full, fetch, .{self}) catch null;
+        self.thread = @import("platform").thread.spawn(.full, fetch, .{self}) catch null;
     }
 
     fn fetch(self: *StartupSuggestionGit) void {
         const argv = [_]?[*:0]const u8{ "/usr/bin/env", "git", "log", "-1", "--name-only", "--pretty=format:", null };
-        const out = @import("metacodes-internal").util.spawn.captureStdout(argv[0..], std.heap.c_allocator, &self.stop, STARTUP_SUGGESTION_GIT_LIMIT_MS, 0) catch null;
+        const out = @import("metacodes-base").util.spawn.captureStdout(argv[0..], std.heap.c_allocator, &self.stop, STARTUP_SUGGESTION_GIT_LIMIT_MS, 0) catch null;
         self.mutex.lock();
         defer self.mutex.unlock();
         self.out = out;
@@ -6638,7 +6659,7 @@ test "vim INSERT mode dispatches every key but its Esc; NORMAL mode runs vim's k
 
 test "L2 #16: /resume 切 app.session_id + permission_ctx.session(路由键随会话)" {
     const a = std.testing.allocator;
-    const ppaths = @import("metacodes-internal").platform.paths;
+    const ppaths = @import("platform").paths;
     var home_buf: [512]u8 = undefined;
     const home = util_fs.testing.perPidDir(&home_buf, "cc-zig-resume-l2-16");
     _ = pfs.mkdir(home.ptr, 0o755);
@@ -6652,7 +6673,7 @@ test "L2 #16: /resume 切 app.session_id + permission_ctx.session(路由键随�
     // App 用独立 arena(App 是 arena 生命周期设计,避免 testing.allocator 噪声);测试自身用 a。
     var app_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer app_arena.deinit();
-    var io_rt = @import("metacodes-internal").platform.signal.threadedIo(a, .{});
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
     const cfg = types_mod.Config{ .model = "claude-sonnet-4-20250514" };
     const app = try app_mod.App.init(app_arena.allocator(), io_rt.io(), cfg, "test-key");
@@ -6697,8 +6718,8 @@ const LeadInboxFixture = struct {
     fn init(self: *LeadInboxFixture) !void {
         const internal = @import("metacodes-internal");
         const a = testing.allocator;
-        self.home = internal.util.fs.testing.uniqueDir(&self.home_buf, "cc-zig-lead-wake");
-        try internal.util.fs.mkdirParents(self.home);
+        self.home = @import("metacodes-base").util.fs.testing.uniqueDir(&self.home_buf, "cc-zig-lead-wake");
+        try @import("metacodes-base").util.fs.mkdirParents(self.home);
         self.swarm = .{ .allocator = a, .state_root = self.home, .api_key = "k", .model = "m" };
         const ctx = internal.tools.context.ToolContext{ .allocator = a, .swarm = &self.swarm };
         a.free(try internal.swarm.tools.executeTeamCreate(&ctx, "{\"name\":\"proj\"}"));
@@ -6719,7 +6740,7 @@ const LeadInboxFixture = struct {
 
     fn deinit(self: *LeadInboxFixture) void {
         self.swarm.deinit();
-        @import("metacodes-internal").util.fs.testing.rmrfBestEffort(self.home);
+        @import("metacodes-base").util.fs.testing.rmrfBestEffort(self.home);
     }
 
     fn deliver(self: *LeadInboxFixture, text: []const u8) !void {

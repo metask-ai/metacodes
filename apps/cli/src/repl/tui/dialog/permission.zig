@@ -16,15 +16,15 @@
 //! - promptLoop():render + 读键循环(调用方负责 raw mode 与终端接管,见 TuiBackend)
 
 const std = @import("std");
-const pfs = @import("metacodes-internal").platform.fs;
-const platform_term = @import("metacodes-internal").platform.terminal;
+const pfs = @import("platform").fs;
+const platform_term = @import("platform").terminal;
 const ansi = @import("../ansi.zig");
 const theme_mod = @import("../theme.zig");
 const layout = @import("../layout.zig");
 const term = @import("../term.zig");
 const reflow = @import("../reflow.zig");
 const input_mod = @import("../../input.zig");
-const util_time = @import("metacodes-internal").util.time;
+const util_time = @import("metacodes-base").util.time;
 const answer_gate = @import("answer_gate.zig");
 const hard_to_undo = @import("hard_to_undo.zig");
 const Theme = theme_mod.Theme;
@@ -585,7 +585,7 @@ test "promptLoop: a call that is hard to undo answers Enter with No, has no a, a
     defer _ = pfs.close(sink);
     const Later = struct {
         fn send(fd: c_int, bytes: []const u8) void {
-            @import("metacodes-internal").platform.sync.sleepMs(300);
+            @import("platform").sync.sleepMs(300);
             _ = pfs.writeAll(fd, bytes);
             _ = std.c.close(fd);
         }
@@ -610,7 +610,7 @@ test "promptLoop: a call that is hard to undo answers Enter with No, has no a, a
 
 test "promptLoop: Tab shows the rest of long arguments, and Tab again folds them" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const sync = @import("metacodes-internal").platform.sync;
+    const sync = @import("platform").sync;
     const Screen = struct {
         bytes: std.ArrayList(u8) = .empty,
         fn take(self: *@This(), fd: c_int) void {
@@ -658,7 +658,7 @@ test "promptLoop 读 Windows 控制台送来的按键记录:y、n、Ctrl+C 各�
     // win32-input-mode 开着时每个键都是一条记录(控制台逐字符排进队列,sendChars)。对话框读的是
     // 还原后的键;读原始字节时一个也认不出,工具调用一直等着(#388 审查)。
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
-    var console = try @import("metacodes-internal").platform.test_support.PrivateConsole.begin();
+    var console = try @import("platform").test_support.PrivateConsole.begin();
     defer console.end();
     defer platform_term.resetConsoleInputForTesting();
     platform_term.decodeKeyRecords();
@@ -683,7 +683,7 @@ test "promptLoop with no answer delay reads whole keys: Ctrl+C sent as CSI u ref
     defer _ = pfs.close(sink);
     const Later = struct {
         fn send(fd: c_int, bytes: []const u8) void {
-            @import("metacodes-internal").platform.sync.sleepMs(300);
+            @import("platform").sync.sleepMs(300);
             _ = pfs.writeAll(fd, bytes);
             _ = std.c.close(fd);
         }
@@ -716,10 +716,10 @@ test "promptLoop answers only a key that follows a quiet spell: keys typed as th
     const Script = struct {
         fn play(fd: c_int, steps: []const Step) void {
             for (steps) |step| {
-                @import("metacodes-internal").platform.sync.sleepMs(step.after_ms);
+                @import("platform").sync.sleepMs(step.after_ms);
                 _ = pfs.writeAll(fd, step.bytes);
             }
-            @import("metacodes-internal").platform.sync.sleepMs(300);
+            @import("platform").sync.sleepMs(300);
             _ = std.c.close(fd);
         }
     };
@@ -752,7 +752,7 @@ test "promptLoop answers only a key that follows a quiet spell: keys typed as th
 
 test "promptLoop counts the quiet spell from when the box is on screen: a key typed while a slow terminal takes the first frame does not answer" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const sync = @import("metacodes-internal").platform.sync;
+    const sync = @import("platform").sync;
     var screen: [2]std.c.fd_t = undefined;
     try testing.expectEqual(@as(c_int, 0), std.c.pipe(&screen));
     defer _ = std.c.close(screen[0]);

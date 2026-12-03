@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const process = @import("metacodes-internal").platform.process;
-const platform_thread = @import("metacodes-internal").platform.thread;
+const process = @import("platform").process;
+const platform_thread = @import("platform").thread;
 const CopyNotice = @import("ui_state.zig").CopyNotice;
 const input = @import("../input.zig");
 const TerminalEnv = @import("term.zig").TerminalEnv;
@@ -234,7 +234,7 @@ test "osc52: the text goes base64 encoded to the clipboard selection" {
 
 test "turnedOn: only config.json's \"mouse\": true turns drag-to-copy on, and METACODES_NO_MOUSE keeps it off even then" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const paths = @import("metacodes-internal").platform.paths;
+    const paths = @import("platform").paths;
     const previous = if (std.c.getenv(no_mouse_env)) |raw| try testing.allocator.dupeZ(u8, std.mem.span(raw)) else null;
     defer {
         if (previous) |value| {
