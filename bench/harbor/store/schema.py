@@ -29,7 +29,7 @@ Layers:
 """
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 TRIAL_STATUSES = ("pass", "partial", "fail", "timeout", "invalid", "running")
 RUN_STATUSES = ("queued", "starting", "running", "cancelling", "finished", "failed", "cancelled", "interrupted")
@@ -39,6 +39,10 @@ FILE_KINDS = ("job_config", "job_result", "request_metrics", "trial_config", "tr
 FILE_STATES = ("stored", "oversize")
 BLOB_ENCODINGS = ("identity", "zlib")
 COST_SOURCES = ("metacodes_catalog_estimate", "unavailable")
+
+
+class Postgres(NamedTuple):
+    sql: str
 
 
 def _enum(values) -> str:
@@ -246,13 +250,30 @@ V5 = [
     )""",
 ]
 
+CHANGE_CHANNEL = "bench_changes"
+CHANGE_KEYS = (("jobs", "name"), ("trials", "job"), ("worker_jobs", "job"), ("runs", "name"), ("profiles", "id"))
+V6 = [Postgres(f"""CREATE FUNCTION bench_notify_change() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF TG_OP = 'DELETE' THEN
+            PERFORM pg_notify('{CHANGE_CHANNEL}', TG_TABLE_NAME || ':' || (to_jsonb(OLD) ->> TG_ARGV[0]));
+        ELSE
+            PERFORM pg_notify('{CHANGE_CHANNEL}', TG_TABLE_NAME || ':' || (to_jsonb(NEW) ->> TG_ARGV[0]));
+        END IF;
+        RETURN NULL;
+    END $$""")] + [
+    Postgres(f"CREATE TRIGGER {table}_notify_change AFTER INSERT OR UPDATE OR DELETE ON {table} "
+             f"FOR EACH ROW EXECUTE FUNCTION bench_notify_change('{key}')")
+    for table, key in CHANGE_KEYS
+]
+
 # (version, description, statements). Append only.
-MIGRATIONS: List[Tuple[int, str, List[str]]] = [
+MIGRATIONS: List[Tuple[int, str, list]] = [
     (1, "evaluation store: raw files, jobs, trials, requests, tests, runs", V1),
     (2, "bounded tail of oversize files", V2),
     (3, "batches: a frozen metacodes version across datasets", V3),
     (4, "profiles replace batches: a frozen metacodes version with fixed features", V4),
     (5, "worker-owned job details and execution log", V5),
+    (6, "PostgreSQL announces changed jobs, runs and profiles", V6),
 ]
 LATEST = MIGRATIONS[-1][0]
 
@@ -300,5 +321,7 @@ BOOLEANS: Dict[str, Tuple[str, ...]] = {
 }
 
 
-def render(statement: str, dialect: str) -> str:
+def render(statement, dialect: str) -> Optional[str]:
+    if isinstance(statement, Postgres):
+        return statement.sql if dialect == "postgres" else None
     return statement.replace("{blob}", "BLOB" if dialect == "sqlite" else "BYTEA")

@@ -12,10 +12,10 @@ import json
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
 from bench.harbor.store import ingest
-from bench.harbor.store.backend import Store
+from bench.harbor.store.backend import Store, Tx
 from bench.harbor.bench import data
 from bench.harbor.bench.profiles import forget_profile_run
 
@@ -24,6 +24,101 @@ HIDDEN_WORKER_JOBS = ".hidden-worker-jobs"
 
 def _refresh(row: Dict[str, Any], moment: dt.datetime) -> Dict[str, Any]:
     return data.refresh_running(row, moment)
+
+
+class Cached:
+    def __init__(self, load: Callable[[Tx, Optional[List[str]]], Dict[str, Any]]):
+        self.load = load
+        self.live = False
+        self._lock = threading.Lock()
+        self._loading = threading.Lock()
+        self._values: Dict[str, Any] = {}
+        self._complete = False
+        self._dirty: Set[str] = set()
+        self._epoch = 0
+
+    def reset(self, live: bool) -> None:
+        with self._lock:
+            self.live = live
+            self._epoch += 1
+            self._values, self._complete, self._dirty = {}, False, set()
+
+    def changed(self, keys: Iterable[str]) -> None:
+        with self._lock:
+            self._dirty.update(keys)
+
+    def get(self, store: Store, keys: Optional[List[str]] = None) -> Dict[str, Any]:
+        if not self.live:
+            with store.read() as tx:
+                return self.load(tx, keys)
+        with self._loading:
+            with self._lock:
+                live, complete, dirty, epoch = self.live, self._complete, self._dirty, self._epoch
+                self._dirty = set()
+            if live and complete and not dirty:
+                return self._pick(keys)
+            if live:
+                with store.read() as tx:
+                    fresh = self.load(tx, sorted(dirty) if complete else None)
+                if self._store(fresh, complete, dirty, epoch):
+                    return self._pick(keys)
+        with store.read() as tx:
+            return self.load(tx, keys)
+
+    def _store(self, fresh: Dict[str, Any], complete: bool, dirty: Set[str], epoch: int) -> bool:
+        with self._lock:
+            if epoch != self._epoch:
+                return False
+            if not complete:
+                self._values, self._complete = fresh, True
+                return True
+            for key in dirty:
+                if key in fresh:
+                    self._values[key] = fresh[key]
+                else:
+                    self._values.pop(key, None)
+            return True
+
+    def _pick(self, keys: Optional[List[str]]) -> Dict[str, Any]:
+        with self._lock:
+            if keys is None:
+                return dict(self._values)
+            return {key: self._values[key] for key in keys if key in self._values}
+
+
+def _in(column: str, keys: Optional[List[str]]) -> Tuple[str, List[str]]:
+    if keys is None:
+        return "", []
+    return f" WHERE {column} IN ({', '.join('?' * len(keys))})", list(keys)
+
+
+def _load_jobs(tx: Tx, names: Optional[List[str]]) -> Dict[str, Any]:
+    if names is not None and not names:
+        return {}
+    where, args = _in("name", names)
+    headers = tx.query("SELECT name, source_dir, header_json FROM jobs" + where, args)
+    where, args = _in("job", names)
+    trials: Dict[str, List[Tuple[str, str]]] = {}
+    for job, key, row_json in tx.query("SELECT job, name, row_json FROM trials" + where, args):
+        trials.setdefault(job, []).append((key, row_json))
+    return {name: (source, header_json, tuple(trials.get(name, ()))) for name, source, header_json in headers}
+
+
+def _load_runs(tx: Tx, names: Optional[List[str]]) -> Dict[str, Any]:
+    if names is not None and not names:
+        return {}
+    where, args = _in("name", names)
+    return {row[0]: row[1:] for row in tx.query(f"SELECT name, {ingest.RUN_STATE} FROM runs" + where, args)}
+
+
+def _load_profiles(tx: Tx, ids: Optional[List[str]]) -> Dict[str, Any]:
+    if ids is not None and not ids:
+        return {}
+    where, args = _in("id", ids)
+    return dict(tx.query("SELECT id, record_json FROM profiles" + where, args))
+
+
+TOPIC_TABLES = {"jobs": "jobs", "trials": "jobs", "worker_jobs": "jobs", "runs": "runs", "profiles": "profiles"}
 
 
 class StoreLibrary:
@@ -40,6 +135,12 @@ class StoreLibrary:
         self._last_sync: Optional[float] = None
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._watcher: Optional[threading.Thread] = None
+        self._watch_lock = threading.Lock()
+        self._watching = threading.Event()
+        self.caches = {"jobs": Cached(_load_jobs), "runs": Cached(_load_runs), "profiles": Cached(_load_profiles)}
+        self._version = 0
+        self._changes = threading.Condition()
 
     # ------------------------------------------------------------------- sync
 
@@ -52,10 +153,15 @@ class StoreLibrary:
         results = []
         for root in self.roots:
             try:
-                results.append(ingest.ingest_root(self.store, root, verify=verify, wait=False, log=self.log))
+                results.append(ingest.ingest_root(self.store, root, verify=verify, wait=False, log=self.log,
+                                                  stored_runs=lambda: self.caches["runs"].get(self.store),
+                                                  stored_profiles=lambda: self.caches["profiles"].get(self.store),
+                                                  written=self._written))
             except ValueError as exc:
                 self.log("bench store: " + str(exc))
-        ingest.refresh_projections(self.store, self.log)
+        for job in ingest.refresh_projections(self.store, self.log):
+            if job.changed_rows():
+                self._written("jobs", job.name)
         self._last_sync = time.monotonic()
         return results
 
@@ -87,8 +193,71 @@ class StoreLibrary:
         self._thread = threading.Thread(target=loop, name="bench-store-sync", daemon=True)
         self._thread.start()
 
+    def watch(self, retry: float = 5.0) -> None:
+        def loop() -> None:
+            while not self._stop.is_set():
+                with self._watch_lock:
+                    store, until = self.store, threading.Event()
+                    self._watching = until
+                    if self._stop.is_set():
+                        return
+                try:
+                    for topics in store.watch(until):
+                        self._changed(topics)
+                except Exception as exc:
+                    self.log(f"bench store: change feed lost: {type(exc).__name__}: {exc}")
+                self._reset(False)
+                if not until.is_set():
+                    self._stop.wait(retry)
+
+        self._watcher = threading.Thread(target=loop, name="bench-store-changes", daemon=True)
+        self._watcher.start()
+
+    def _written(self, table: str, key: str) -> None:
+        self.caches[table].changed([key])
+
+    def _written_jobs(self, jobs: Iterable[str]) -> None:
+        for job in jobs:
+            self._written("jobs", job)
+            self._written("runs", job)
+
+    def _reset(self, live: bool) -> None:
+        for cache in self.caches.values():
+            cache.reset(live)
+        self._announce()
+
+    def _changed(self, topics: Optional[FrozenSet[str]]) -> None:
+        if topics is None:
+            self._reset(True)
+            return
+        for topic in topics:
+            table, _, key = topic.partition(":")
+            if table in TOPIC_TABLES:
+                self.caches[TOPIC_TABLES[table]].changed([key])
+        self._announce()
+
+    def _announce(self) -> None:
+        with self._changes:
+            self._version += 1
+            self._changes.notify_all()
+
+    def change_version(self) -> int:
+        with self._changes:
+            return self._version
+
+    def wait_change(self, seen: int, timeout: float) -> int:
+        with self._changes:
+            self._changes.wait_for(lambda: self._version != seen or self._stop.is_set(), timeout)
+            return self._version
+
+    def _rewatch(self) -> None:
+        with self._watch_lock:
+            self._watching.set()
+
     def close(self) -> None:
         self._stop.set()
+        self._rewatch()
+        self._announce()
         if self.owns_store:
             # A sync in flight finishes first; it owns pooled connections.
             with self._sync_lock:
@@ -97,6 +266,8 @@ class StoreLibrary:
     # ------------------------------------------------------------------- read
 
     def job_names(self) -> List[str]:
+        if self.caches["jobs"].live:
+            return sorted(self.caches["jobs"].get(self.store))
         with self.store.read() as tx:
             return sorted(row[0] for row in tx.query("SELECT name FROM jobs"))
 
@@ -107,22 +278,12 @@ class StoreLibrary:
         if names is not None and not names:
             return {}
         moment = dt.datetime.now(dt.timezone.utc)
-        with self.store.read() as tx:
-            if names is None:
-                headers = tx.query("SELECT name, source_dir, header_json FROM jobs")
-                trials = tx.query("SELECT job, name, row_json FROM trials")
-            else:
-                names = sorted(set(names))
-                marks = ", ".join("?" * len(names))
-                headers = tx.query(f"SELECT name, source_dir, header_json FROM jobs WHERE name IN ({marks})", names)
-                trials = tx.query(f"SELECT job, name, row_json FROM trials WHERE job IN ({marks})", names)
-        rows: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
-        for job, key, row_json in trials:
-            rows.setdefault(job, []).append((key, _refresh(json.loads(row_json), moment)))
+        jobs = self.caches["jobs"].get(self.store, None if names is None else sorted(set(names)))
         views = {}
-        for name, source, header_json in headers:
+        for name, (source, header_json, trials) in jobs.items():
+            rows = [(key, _refresh(json.loads(row_json), moment)) for key, row_json in trials]
             # data.trial_dirs' order: by name, then by path (the key).
-            job_rows = [row for _, row in sorted(rows.get(name, []), key=lambda item: (item[1]["trial"], item[0]))]
+            job_rows = [row for _, row in sorted(rows, key=lambda item: (item[1]["trial"], item[0]))]
             views[name] = (source, data.assemble_view(json.loads(header_json), job_rows, with_rows))
         return views
 
@@ -217,19 +378,14 @@ class StoreLibrary:
     def run_record(self, name: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(name, str) or not data.NAME.match(name):
             return None
-        with self.store.read() as tx:
-            row = tx.one("SELECT record_json FROM runs WHERE name = ?", (name,))
+        row = self.caches["runs"].get(self.store, [name]).get(name)
         return json.loads(row[0]) if row else None
 
     def profile_records(self) -> List[Dict[str, Any]]:
-        with self.store.read() as tx:
-            rows = tx.query("SELECT record_json FROM profiles")
-        return [json.loads(row[0]) for row in rows]
+        return [json.loads(record_json) for record_json in self.caches["profiles"].get(self.store).values()]
 
     def run_records(self) -> List[Dict[str, Any]]:
-        with self.store.read() as tx:
-            rows = tx.query("SELECT record_json FROM runs")
-        return [json.loads(row[0]) for row in rows]
+        return [json.loads(row[0]) for row in self.caches["runs"].get(self.store).values()]
 
     def delete_profile(self, profile: str, jobs: List[str], jobs_dir: Path, manifest: Path,
                        remove_files: Callable[[set], None], worker_jobs=()) -> None:
@@ -247,6 +403,8 @@ class StoreLibrary:
             with self.store.transaction() as tx:
                 _delete_job_rows(tx, jobs, worker_jobs)
                 tx.execute("DELETE FROM profiles WHERE id = ?", (profile,))
+            self._written_jobs(jobs)
+            self._written("profiles", profile)
             try:
                 manifest.unlink(missing_ok=True)
             except OSError as exc:
@@ -269,10 +427,15 @@ class StoreLibrary:
                 _delete_job_rows(tx, [job], worker_jobs)
                 profiles = tx.query("SELECT id, record_json FROM profiles WHERE source_dir = ?",
                                     (str(jobs_dir / ingest.PROFILES_DIR),))
+                forgotten = []
                 for profile, record_json in profiles:
                     record = json.loads(record_json)
                     if forget_profile_run(record, job):
                         tx.execute("UPDATE profiles SET record_json = ? WHERE id = ?", (ingest._json(record), profile))
+                        forgotten.append(profile)
+            self._written_jobs([job])
+            for profile in forgotten:
+                self._written("profiles", profile)
 
     def _owned_sources(self, owners, label: str):
         with self.store.read() as tx:
@@ -288,8 +451,11 @@ class StoreLibrary:
         """Serve from `store` from now on; returns the previous store, which
         the caller closes. A sync in flight finishes on the old one first."""
         with self._sync_lock:
-            previous, self.store = self.store, store
+            with self._watch_lock:
+                previous, self.store = self.store, store
+                self._watching.set()
             self._last_sync = None
+            self._reset(False)
         return previous
 
     def storage(self) -> Dict[str, Any]:

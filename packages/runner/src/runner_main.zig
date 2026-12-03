@@ -1,6 +1,7 @@
 const std = @import("std");
 const startup = @import("startup.zig");
 const app_mod = @import("app.zig");
+const kernel_commands = @import("kernel_commands.zig");
 const types = @import("metacodes-internal").types;
 const platform_signal = @import("metacodes-internal").platform.signal;
 const platform_term = @import("metacodes-internal").platform.terminal;
@@ -16,6 +17,12 @@ const help =
     \\  metacodes-runner [--state-dir <dir>] [options] - < <prompt-file>
     \\  metacodes-runner [--state-dir <dir>] [options] --resume-response <json>
     \\  metacodes-runner [--state-dir <dir>] --preview=teamwork teamwork run --request-file <file> --approve [...]
+    \\  metacodes-runner [--state-dir <dir>] teamwork status <id> [--json] | teamwork resume <id> --approve
+    \\  metacodes-runner [--state-dir <dir>] doctor [--json | --plain] [--strict]
+    \\  metacodes-runner [--state-dir <dir>] kg install [--config <path>] [--store <path>] [--port <port>]
+    \\  metacodes-runner [--state-dir <dir>] kgd [--config <path>] [--store <path>]
+    \\  metacodes-runner [--state-dir <dir>] ledger metask
+    \\  metacodes-runner [--state-dir <dir>] sealed <install|list|bind|unbind|ledger|serve> [...]
     \\  metacodes-runner --version [--json]
     \\
     \\It takes the print-mode options of `metacodes`, among them --provider,
@@ -23,8 +30,11 @@ const help =
     \\(`metacodes --help` lists them all), and prints the same output: with
     \\--json --stream-json, one NDJSON event per line on stdout.
     \\
+    \\doctor, kg, kgd, ledger, sealed and teamwork take the same arguments and
+    \\print the same output as the `metacodes` subcommands of the same name.
+    \\
     \\An interactive session, --web and serve belong to `metacodes`; so do
-    \\login, install and the other subcommands.
+    \\login, logout, install, update, mcp, providers and terminal-setup.
     \\
 ;
 
@@ -39,8 +49,16 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(0);
     }
     const leading_state_dir = startup.begin(init, allocator);
+    if (kernel_commands.run(init, allocator, leading_state_dir.consumed, startKernelForCommand)) |code| {
+        std.process.exit(code);
+    }
     var headless: Headless = .{};
     try startup.start(init, leading_state_dir, headless.frontend());
+}
+
+fn startKernelForCommand(state_dir: []const u8) bool {
+    if (state_dir.len > 0) @import("metacodes-internal").core.context_caps.configureStateRoot(state_dir);
+    return true;
 }
 
 fn printHelp() void {

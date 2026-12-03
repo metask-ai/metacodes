@@ -2131,7 +2131,7 @@ reachability probes for 60 seconds and Docker's disk usage for 10 minutes
 hammers the mirrors, nor loads the machine it watches. The script reads CPU
 and network before it starts anything else, so those readings do not include
 its own work. The page refreshes every 10
-seconds and keeps the last 120 samples in the browser for the sparklines
+seconds while its tab is visible and keeps the last 120 samples in the browser for the sparklines
 (drawn from zero; CPU and memory against 100%, load against the CPU count);
 closing the page drops them. A machine that cannot be reached, or whose
 script returns nothing within 30 seconds, is shown with that reason; a
@@ -2324,6 +2324,21 @@ own files or request metrics change: Harbor rewriting the job's
 `result.json` after each trial updates the job header, not every trial. A
 trial that cannot be derived is logged and retried on the next pass without
 keeping the job's other trials out.
+
+The page does not poll the database. Since schema v6, PostgreSQL triggers on
+`jobs`, `trials`, `worker_jobs`, `runs` and `profiles` announce every
+committed change on the `bench_changes` channel as `<table>:<key>`, whichever
+node or process wrote it; the service listens and keeps the jobs, launch
+receipts and profiles it last read, so a page or a sync reads again only the
+jobs, receipts and profiles a change names. A SQLite store tells only that
+something changed (`PRAGMA data_version`), so the service reads it again
+whole. While the connection that listens is down, every read goes to the
+database as before, and the cache starts again when it reconnects. The
+service streams changes to the page over `GET /api/changes` (server-sent
+events); a page whose tab is hidden closes the stream and refreshes once
+when it is shown again. Only pages whose data is not in the database (the
+monitor, a Metask login in progress) still refresh on a timer, and only while
+visible.
 
 Text that a database cannot hold is stored the same way in SQLite and
 PostgreSQL: in the normalized text columns (file paths, verifier messages,

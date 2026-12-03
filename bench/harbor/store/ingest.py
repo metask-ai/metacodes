@@ -404,6 +404,9 @@ class JobResult:
     def to_json(self) -> Dict[str, Any]:
         return {k: v for k, v in self.__dict__.items() if v is not None and not (k == "trials_failed" and not v)}
 
+    def changed_rows(self) -> bool:
+        return self.outcome in ("new", "updated") or bool(self.trials_derived or self.trials_removed)
+
 
 @dataclass
 class RootResult:
@@ -683,7 +686,9 @@ def refresh_projections(store: Store, log: Callable[[str], None] = lambda messag
 # -------------------------------------------------------------------- runs
 
 
-def ingest_runs(store: Store, records_dir: Path) -> int:
+def ingest_runs(store: Store, records_dir: Path,
+                stored_runs: Optional[Callable[[], Dict[str, Tuple[Any, ...]]]] = None,
+                written_run: Callable[[str], None] = lambda name: None) -> int:
     """Workbench launch receipts, specs and worker logs under `.bench-runs`."""
     records_dir = Path(records_dir)
     written = 0
@@ -691,15 +696,20 @@ def ingest_runs(store: Store, records_dir: Path) -> int:
         paths = sorted(p for p in records_dir.glob("*.json") if p.is_file() and not p.is_symlink())
     except OSError:
         return 0
-    with store.read() as tx:
-        stored = {row[0]: row[1:] for row in tx.query(f"SELECT name, {RUN_STATE} FROM runs")}
+    if stored_runs is not None:
+        stored = stored_runs()
+    else:
+        with store.read() as tx:
+            stored = {row[0]: row[1:] for row in tx.query(f"SELECT name, {RUN_STATE} FROM runs")}
     for path in paths:
         record = data.read_json(path)
         if not isinstance(record, dict) or not data.NAME.fullmatch(str(record.get("name", ""))):
             continue
         if record["name"] != path.stem or record.get("status") not in schema.RUN_STATUSES:
             continue
-        written += _write_run(store, records_dir, record, stored.get(record["name"]))
+        if _write_run(store, records_dir, record, stored.get(record["name"])):
+            written += 1
+            written_run(record["name"])
     return written
 
 
@@ -766,15 +776,20 @@ def _write_run(store: Store, records_dir: Path, record: Dict[str, Any], existing
 PROFILES_DIR = ".bench-profiles"
 
 
-def ingest_profiles(store: Store, profiles_dir: Path) -> int:
+def ingest_profiles(store: Store, profiles_dir: Path,
+                    stored_profiles: Optional[Callable[[], Dict[str, str]]] = None,
+                    written_profile: Callable[[str], None] = lambda profile: None) -> int:
     """Workbench profile records under `.bench-profiles` (one JSON each)."""
     written = 0
     try:
         paths = sorted(p for p in Path(profiles_dir).glob("*.json") if p.is_file() and not p.is_symlink())
     except OSError:
         return 0
-    with store.read() as tx:
-        stored = dict(tx.query("SELECT id, record_json FROM profiles"))
+    if stored_profiles is not None:
+        stored = stored_profiles()
+    else:
+        with store.read() as tx:
+            stored = dict(tx.query("SELECT id, record_json FROM profiles"))
     for path in paths:
         record = data.read_json(path)
         if not isinstance(record, dict) or record.get("id") != path.stem or not safe_name(record.get("id")):
@@ -792,6 +807,7 @@ def ingest_profiles(store: Store, profiles_dir: Path) -> int:
         with store.transaction() as tx:
             tx.execute(_upsert_sql("profiles", ("id",)), tuple(values[c] for c in schema.COLUMNS["profiles"]))
         written += 1
+        written_profile(record["id"])
     return written
 
 
@@ -843,14 +859,20 @@ def root_lock(root: Path, wait: bool = True) -> Iterator[None]:
 
 
 def ingest_root(store: Store, root: Path, *, verify: bool = False, wait: bool = True,
-                log: Callable[[str], None] = lambda message: None) -> RootResult:
+                log: Callable[[str], None] = lambda message: None,
+                stored_runs: Optional[Callable[[], Dict[str, Tuple[Any, ...]]]] = None,
+                stored_profiles: Optional[Callable[[], Dict[str, str]]] = None,
+                written: Callable[[str, str], None] = lambda table, key: None) -> RootResult:
     """Every job directory and launch record under one Harbor jobs directory."""
     root = Path(root).expanduser().resolve()
     with root_lock(root, wait):
-        return _ingest_root(store, root, verify, log)
+        return _ingest_root(store, root, verify, log, stored_runs, stored_profiles, written)
 
 
-def _ingest_root(store: Store, root: Path, verify: bool, log: Callable[[str], None]) -> RootResult:
+def _ingest_root(store: Store, root: Path, verify: bool, log: Callable[[str], None],
+                 stored_runs: Optional[Callable[[], Dict[str, Tuple[Any, ...]]]] = None,
+                 stored_profiles: Optional[Callable[[], Dict[str, str]]] = None,
+                 written: Callable[[str, str], None] = lambda table, key: None) -> RootResult:
     result = RootResult(str(root))
     try:
         children = sorted(root.iterdir())
@@ -860,12 +882,17 @@ def _ingest_root(store: Store, root: Path, verify: bool, log: Callable[[str], No
         if not is_job_dir(child):
             continue
         try:
-            result.jobs.append(ingest_job(store, child, verify=verify, log=log))
+            job = ingest_job(store, child, verify=verify, log=log)
         except Exception as exc:  # one damaged job must not stop the others
             log(f"bench store: ingesting {child.name} failed: {type(exc).__name__}: {exc}")
-            result.jobs.append(JobResult(child.name, "skipped", reason=type(exc).__name__))
-    result.runs_written = ingest_runs(store, root / ".bench-runs")
-    result.profiles_written = ingest_profiles(store, root / PROFILES_DIR)
+            written("jobs", child.name)
+            job = JobResult(child.name, "skipped", reason=type(exc).__name__)
+        if job.changed_rows():
+            written("jobs", job.name)
+        result.jobs.append(job)
+    result.runs_written = ingest_runs(store, root / ".bench-runs", stored_runs, lambda name: written("runs", name))
+    result.profiles_written = ingest_profiles(store, root / PROFILES_DIR, stored_profiles,
+                                              lambda profile: written("profiles", profile))
     return result
 
 

@@ -76,6 +76,14 @@ status, compatibility boundaries, and entry points are defined by
   the same `--version --json`. The Harbor agent takes
   `--ak executable=metacodes-runner` (or `METACODES_HARBOR_EXECUTABLE`) to run
   trials on it; the default stays `metacodes`.
+- **`metacodes-runner` has the kernel's own subcommands.** `doctor`, `kg`,
+  `kgd`, `ledger`, `sealed` and `teamwork run|status|resume` now live in the
+  `runner` package, and `metacodes-runner <subcommand>` takes the same
+  arguments and prints the same output and exit code as
+  `metacodes <subcommand>`, which calls the same entry. Contract tests run
+  every case through both executables, including Bench's
+  `--preview=teamwork teamwork run --request-file … --approve`
+  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md#kernel-subcommands)).
 
 ### Changed
 
@@ -162,6 +170,17 @@ status, compatibility boundaries, and entry points are defined by
   already holds, so the answer is immediate and the PID cannot be reused
   before `taskkill`. A command line it cannot read still leaves the process
   running.
+
+- **The SessionHost cron ordering tests no longer depend on thread timing.**
+  The #445 and #493 tests check that a due cron prompt waits for work queued
+  behind the current Run. They queued that work with a second call right
+  after the first submission, assuming the call lands before Run 1's two
+  loopback requests finish. On a loaded macOS runner it did not, so the
+  driver found an empty queue and a due job, the prompt ran as Run 2, and
+  the #445 test failed. SessionHost already runs queued work first: it pops
+  the queue before it checks cron, under the lock `submit` takes. Each test
+  now holds Run 1's last provider response until the queued work is in place,
+  so the ordering it checks no longer depends on scheduling.
 
 ## 0.15.0 — 2026-12-01
 
