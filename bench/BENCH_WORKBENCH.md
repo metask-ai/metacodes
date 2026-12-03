@@ -351,11 +351,15 @@ and `src/` to an SSH executor. A suite whose verifier is in `workbuddy_bench`
 is ready on an executor only when Harbor's `uv-receipt.toml` names the pinned
 commit (an SSH node reports it in `node info`).
 
-The Web and Office judges run in the task container and read
-`WORKBUDDY_VERIFIER_LLM_BASE_URL`, `_API_KEY` and `_MODEL`; the adapters'
-`JUDGE` points them at the run's relay like GAIA2's judge, with the model
-`judges.<suite id>.model` in `workbench.json` (default `kimi-k3.1-pro`).
-They therefore need Metask account authentication.
+The Web judge runs in the task container and the Office judge in Harbor's
+own process on the executor; both read `WORKBUDDY_VERIFIER_LLM_BASE_URL`,
+`_API_KEY` and `_MODEL`. The adapters' `JUDGE` points them at the run's relay
+like GAIA2's judge, with the model `judges.<suite id>.model` in
+`workbench.json` (default `kimi-k3.1-pro`), so they need Metask account
+authentication. For a run with such a judge, Harbor's environment carries
+`SSL_CERT_FILE` naming a run-scoped bundle of the system CAs and the relay's
+CA (`profiling.host_trust_bundle`, beside the relay's `ca.pem`), so a judge
+in Harbor's own process trusts the relay as the container's does.
 
 ## Configure execution
 
