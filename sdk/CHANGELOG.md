@@ -16,6 +16,10 @@ empty `### Migration`.
 
 ### Added
 
+- Zig SDK provider and MCP refusal decoders expose typed reason enums and
+  diagnostic fields. Unknown reasons fail decoding; wire JSON and ABI revision
+  are unchanged.
+
 - `RuntimeConfigV1.progress_updates` (offset 80, Revision 30, #1046): 1 sends
   a Run whose tool rounds stay silent the bounded progress-update reminder;
   0, the default, never does. Other values are `INVALID_ARGUMENT`.

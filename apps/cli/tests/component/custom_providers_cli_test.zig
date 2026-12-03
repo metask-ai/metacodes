@@ -548,6 +548,39 @@ test "add --probe writes what the listing says; a refused key writes nothing" {
     try testing.expectEqualStrings("RELAY_KEY", try stringAt(try item(try get(relay, "env_aliases"), 0), "name"));
 }
 
+test "L2 provider refusal remove reports LockBusy and preserves the configuration" {
+    var case: Case = undefined;
+    if (!try case.init()) return error.SkipZigTest;
+    defer case.deinit();
+    try (try case.run(&.{}, &.{ "providers", "add", "relay", "--base-url", "https://relay.example.com/v1", "--protocol", "openai_chat", "--model", "m" })).expectExit(0);
+    const before = try case.read("state/config.json");
+    try case.write("state/config.json.lock", try std.fmt.allocPrint(case.arena(), "{d} 4102444800000", .{std.c.getpid()}));
+    const refused = try case.run(&.{}, &.{ "providers", "remove", "relay" });
+    try refused.expectExit(1);
+    try expectContains(refused.stderr, "was not written (LockBusy)");
+    try expectAbsent(refused.stderr, "ConfigUnavailable");
+    try testing.expectEqualStrings(before, try case.read("state/config.json"));
+    try case.tmp.dir.deleteFile(testing.io, "state/config.json.lock");
+    try (try case.run(&.{}, &.{ "providers", "remove", "relay" })).expectExit(0);
+}
+
+test "L2 provider refusal too many models reports the limit and a remedy" {
+    var case: Case = undefined;
+    if (!try case.init()) return error.SkipZigTest;
+    defer case.deinit();
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.appendSlice(case.arena(), &.{ "providers", "add", "relay", "--base-url", "https://relay.example.com/v1", "--protocol", "openai_chat" });
+    for (0..129) |index| {
+        try args.appendSlice(case.arena(), &.{ "--model", try std.fmt.allocPrint(case.arena(), "model-{d}", .{index}) });
+    }
+    const refused = try case.run(&.{}, args.items);
+    try refused.expectExit(2);
+    try expectContains(refused.stderr, "at most 128 models");
+    try expectContains(refused.stderr, "remove extra --model entries");
+    try expectAbsent(refused.stderr, "too_many_models");
+    try testing.expect(!case.exists("state/config.json"));
+}
+
 test "remove takes the definition, its settings, its stored key and a default on its models" {
     var case: Case = undefined;
     if (!try case.init()) return error.SkipZigTest;
@@ -832,6 +865,11 @@ test "the TUI's /providers remove takes a defined provider whole, and a built-in
     defer cc.kernel_runtime.stop();
     try cc.kernel_runtime.start(.{ .state_dir = case.state, .release_layout = false, .quiet_stderr = true });
 
+    try case.write("state/config.json.lock", try std.fmt.allocPrint(a, "{d} 4102444800000", .{std.c.getpid()}));
+    try testing.expectError(error.LockBusy, cc.app_providers_cli.removeFromSession(app, Slug.lit("relay")));
+    try testing.expect((try case.definition("relay")) != null);
+    try testing.expect(case.exists("state/keys/relay.json"));
+    try case.tmp.dir.deleteFile(testing.io, "state/config.json.lock");
     const removed = try cc.app_providers_cli.removeFromSession(app, Slug.lit("relay"));
     try testing.expect(removed.definition);
     try testing.expect(removed.key);

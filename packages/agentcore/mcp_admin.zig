@@ -9,6 +9,33 @@ const mcp_config = @import("metacodes-coding").mcp.config;
 const config_edit = @import("metacodes-coding").mcp.config_edit;
 const mcp_oauth = @import("metacodes-coding").mcp.oauth;
 
+pub const RefusalKind = enum {
+    lock_busy,
+    config_invalid,
+    write_failed,
+    invalid_name,
+    missing_entry,
+    invalid_entry,
+    configured_elsewhere,
+    server_exists,
+    legacy_entry,
+    server_not_found,
+    unknown_server,
+    stdio_server,
+    remove_failed,
+    sends_authorization,
+};
+
+comptime {
+    const Kind = @import("metask_agentcore_protocol").McpRefusalKind;
+    for (std.meta.fields(RefusalKind)) |field| {
+        if (!@hasField(Kind, field.name)) @compileError("kernel refusal missing from SDK: " ++ field.name);
+    }
+    for (std.meta.fields(Kind)) |field| {
+        if (!@hasField(RefusalKind, field.name)) @compileError("SDK refusal missing from kernel: " ++ field.name);
+    }
+}
+
 const allocator = std.heap.c_allocator;
 const Failure = auth.Failure;
 const Error = auth.Error;
@@ -292,9 +319,9 @@ fn configuredElsewhere(servers: mcp_config.Resolved, name: []const u8) ?Elsewher
 fn editFailure(failure: *Failure, err: config_edit.EditError, path: []const u8) Error {
     return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
-        error.LockBusy => provider.reject(failure, wire.STATUS_BUSY, "another writer holds config.json", "lock_busy", &.{.{ .key = "path", .value = path }}),
-        error.InvalidJson, error.NotAnObject => provider.reject(failure, wire.STATUS_INVALID_STATE, "config.json or its mcpServers is not a JSON object", "config_invalid", &.{ .{ .key = "path", .value = path }, .{ .key = "cause", .value = @errorName(err) } }),
-        else => provider.reject(failure, wire.STATUS_CORE_ERROR, "config.json was not written", "write_failed", &.{ .{ .key = "path", .value = path }, .{ .key = "cause", .value = @errorName(err) } }),
+        error.LockBusy => reject(failure, wire.STATUS_BUSY, "another writer holds config.json", .lock_busy, &.{.{ .key = "path", .value = path }}),
+        error.InvalidJson, error.NotAnObject => reject(failure, wire.STATUS_INVALID_STATE, "config.json or its mcpServers is not a JSON object", .config_invalid, &.{ .{ .key = "path", .value = path }, .{ .key = "cause", .value = @errorName(err) } }),
+        else => reject(failure, wire.STATUS_CORE_ERROR, "config.json was not written", .write_failed, &.{ .{ .key = "path", .value = path }, .{ .key = "cause", .value = @errorName(err) } }),
     };
 }
 
@@ -303,7 +330,7 @@ pub fn editConfiguration(request_json: []const u8, failure: *Failure) Error![]u8
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try provider.parse(EditRequest, arena, request_json, failure);
-    if (!mcp_config.validServerName(request.name)) return provider.invalid(failure, "invalid_name", &.{.{ .key = "name", .value = request.name }});
+    if (!mcp_config.validServerName(request.name)) return invalid(failure, .invalid_name, &.{.{ .key = "name", .value = request.name }});
     const root = try auth.resolvedRoot(failure);
     const path = try configPath(arena, root, failure);
     const before = try resolved(arena, root, request.workspace_root, request.cwd, failure);
@@ -311,20 +338,20 @@ pub fn editConfiguration(request_json: []const u8, failure: *Failure) Error![]u8
     defer out.deinit();
     switch (request.action) {
         .add => {
-            const entry = request.entry orelse return provider.invalid(failure, "missing_entry", &.{});
-            if (entry != .object) return provider.invalid(failure, "missing_entry", &.{});
+            const entry = request.entry orelse return invalid(failure, .missing_entry, &.{});
+            if (entry != .object) return invalid(failure, .missing_entry, &.{});
             const entry_json = std.json.Stringify.valueAlloc(arena, entry, .{}) catch return auth.outOfMemory(failure);
             const reading = readEntry(arena, path, request.name, entry_json) catch return auth.outOfMemory(failure);
             if (reading.server == null and !reading.disabled) {
                 const problem: ?[]const u8 = if (reading.problems.len > 0) (std.mem.join(arena, "; ", reading.problems) catch return auth.outOfMemory(failure)) else null;
-                return provider.invalid(failure, "invalid_entry", &.{ .{ .key = "name", .value = request.name }, .{ .key = "problem", .value = problem } });
+                return invalid(failure, .invalid_entry, &.{ .{ .key = "name", .value = request.name }, .{ .key = "problem", .value = problem } });
             }
             const elsewhere = configuredElsewhere(before, request.name);
             if (elsewhere) |other| if (!request.replace)
-                return provider.invalid(failure, "configured_elsewhere", &.{ .{ .key = "name", .value = request.name }, .{ .key = "path", .value = other.path }, .{ .key = "label", .value = other.label } });
+                return invalid(failure, .configured_elsewhere, &.{ .{ .key = "name", .value = request.name }, .{ .key = "path", .value = other.path }, .{ .key = "label", .value = other.label } });
             const outcome = config_edit.change(allocator, path, request.name, .{ .put = .{ .entry_json = entry_json, .replace = request.replace } }) catch |err| return editFailure(failure, err, path);
             if (!outcome.written)
-                return provider.invalid(failure, "server_exists", &.{ .{ .key = "name", .value = request.name }, .{ .key = "path", .value = path }, .{ .key = "legacy", .value = if (outcome.before.servers) null else "mcp_servers" } });
+                return invalid(failure, .server_exists, &.{ .{ .key = "name", .value = request.name }, .{ .key = "path", .value = path }, .{ .key = "legacy", .value = if (outcome.before.servers) null else "mcp_servers" } });
             writeAdded(&out, request.name, path, reading, outcome, elsewhere) catch return auth.outOfMemory(failure);
         },
         .remove => {
@@ -337,10 +364,10 @@ pub fn editConfiguration(request_json: []const u8, failure: *Failure) Error![]u8
             } else null;
             const outcome = config_edit.change(allocator, path, request.name, .remove) catch |err| return editFailure(failure, err, path);
             if (!outcome.written) {
-                if (outcome.before.legacy) return provider.invalid(failure, "legacy_entry", &.{ .{ .key = "name", .value = request.name }, .{ .key = "path", .value = path } });
+                if (outcome.before.legacy) return invalid(failure, .legacy_entry, &.{ .{ .key = "name", .value = request.name }, .{ .key = "path", .value = path } });
                 if (configuredElsewhere(before, request.name)) |other|
-                    return provider.invalid(failure, "configured_elsewhere", &.{ .{ .key = "name", .value = request.name }, .{ .key = "path", .value = other.path }, .{ .key = "label", .value = other.label } });
-                return provider.invalid(failure, "server_not_found", &.{ .{ .key = "name", .value = request.name }, .{ .key = "path", .value = path } });
+                    return invalid(failure, .configured_elsewhere, &.{ .{ .key = "name", .value = request.name }, .{ .key = "path", .value = other.path }, .{ .key = "label", .value = other.label } });
+                return invalid(failure, .server_not_found, &.{ .{ .key = "name", .value = request.name }, .{ .key = "path", .value = path } });
             }
             const after = try resolved(arena, root, request.workspace_root, request.cwd, failure);
             const still = findServer(after, request.name);
@@ -420,11 +447,11 @@ pub fn logout(request_json: []const u8, failure: *Failure) Error![]u8 {
     const root = try auth.resolvedRoot(failure);
     const servers = try resolved(arena, root, request.workspace_root, request.cwd, failure);
     const server = findServer(servers, request.name) orelse
-        return provider.invalid(failure, "unknown_server", &.{.{ .key = "name", .value = request.name }});
+        return invalid(failure, .unknown_server, &.{.{ .key = "name", .value = request.name }});
     const path = loginPath(arena, root, server) orelse
-        return provider.invalid(failure, "stdio_server", &.{.{ .key = "name", .value = request.name }});
+        return invalid(failure, .stdio_server, &.{.{ .key = "name", .value = request.name }});
     const removed = mcp_oauth.removeRecord(allocator, path) catch |err|
-        return provider.reject(failure, wire.STATUS_CORE_ERROR, "the stored login could not be removed", "remove_failed", &.{ .{ .key = "path", .value = path }, .{ .key = "cause", .value = @errorName(err) } });
+        return reject(failure, wire.STATUS_CORE_ERROR, "the stored login could not be removed", .remove_failed, &.{ .{ .key = "path", .value = path }, .{ .key = "cause", .value = @errorName(err) } });
     var out = Writer.init();
     defer out.deinit();
     writeLogout(&out, request.name, path, removed) catch return auth.outOfMemory(failure);
@@ -549,14 +576,14 @@ pub fn beginLogin(request_json: []const u8, failure: *Failure) Error!*McpLogin {
     const root = try auth.resolvedRoot(failure);
     const servers = try resolved(arena, root, request.workspace_root, request.cwd, failure);
     const server = findServer(servers, request.name) orelse
-        return provider.invalid(failure, "unknown_server", &.{.{ .key = "name", .value = request.name }});
+        return invalid(failure, .unknown_server, &.{.{ .key = "name", .value = request.name }});
     const http = switch (server.transport) {
         .http => |http| http,
-        .stdio => return provider.invalid(failure, "stdio_server", &.{.{ .key = "name", .value = request.name }}),
+        .stdio => return invalid(failure, .stdio_server, &.{.{ .key = "name", .value = request.name }}),
     };
     const environment = mcp_config.Environment.fromProcess(arena) catch return auth.outOfMemory(failure);
     if (!std.mem.eql(u8, credentialsOf(http, environment), "none"))
-        return provider.invalid(failure, "sends_authorization", &.{.{ .key = "name", .value = request.name }});
+        return invalid(failure, .sends_authorization, &.{.{ .key = "name", .value = request.name }});
 
     const login = allocator.create(McpLogin) catch return auth.outOfMemory(failure);
     login.* = .{
@@ -661,4 +688,12 @@ pub fn releaseLogin(login: *McpLogin) void {
     if (login.result) |*result| result.deinit(allocator);
     login.owned.deinit();
     allocator.destroy(login);
+}
+
+fn reject(failure: *Failure, code: u32, message: []const u8, kind: RefusalKind, fields: []const provider.Field) Error {
+    return provider.reject(failure, code, message, @tagName(kind), fields);
+}
+
+fn invalid(failure: *Failure, kind: RefusalKind, fields: []const provider.Field) Error {
+    return reject(failure, wire.STATUS_INVALID_ARGUMENT, @tagName(kind), kind, fields);
 }

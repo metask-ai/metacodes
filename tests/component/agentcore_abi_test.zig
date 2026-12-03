@@ -18247,6 +18247,38 @@ test "L2 auth: status names each provider's ways in, a sign-in it cannot start f
 
 const PROVIDER_KEY = "sk-provider-abi-key";
 
+test "L2 provider and MCP refusal kinds match the SDK and fixture" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const shapes = try providerFixture(&fixture);
+    const refusals = shapes.get("refusals").?.object;
+    const tables = shapes.get("refusal_tables").?.object;
+    inline for (.{ sdk.protocol.ProviderRefusalKind, sdk.protocol.McpRefusalKind }, .{ "provider", "mcp" }) |Kind, table| {
+        const registered = tables.get(table).?.array.items;
+        inline for (std.meta.fields(Kind)) |field| {
+            if (!refusals.contains(field.name)) {
+                std.debug.print("SDK refusal missing from fixture: {s}\n", .{field.name});
+                return error.RefusalMissingFromFixture;
+            }
+            const found = for (registered) |name| {
+                if (std.mem.eql(u8, name.string, field.name)) break true;
+            } else false;
+            if (!found) {
+                std.debug.print("SDK refusal missing from fixture table {s}: {s}\n", .{ table, field.name });
+                return error.RefusalMissingFromFixture;
+            }
+        }
+        for (registered) |name| {
+            if (std.meta.stringToEnum(Kind, name.string) == null) {
+                std.debug.print("fixture refusal missing from SDK {s}: {s}\n", .{ table, name.string });
+                return error.RefusalMissingFromSdk;
+            }
+        }
+        try std.testing.expectEqual(std.meta.fields(Kind).len, registered.len);
+    }
+}
+
 fn providerFixture(fixture: *AuthFixture) !std.json.ObjectMap {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "sdk/fixtures/agentcore-json-tables-v1.json", fixture.arena(), .limited(256 * 1024));
     return fixture.object(bytes);
@@ -18354,6 +18386,15 @@ fn expectProviderRefusal(fixture: *AuthFixture, answer: ProviderAnswer, code: u3
     try expectNoSecret(answer.json, &.{PROVIDER_KEY});
     const result = try fixture.object(answer.json);
     try std.testing.expectEqualStrings(kind, result.get("error").?.string);
+    if (std.meta.stringToEnum(sdk.ProviderRefusalKind, kind)) |expected| {
+        var typed = try sdk.decodeProviderRefusal(std.testing.allocator, answer.json);
+        defer typed.deinit();
+        try std.testing.expectEqual(expected, typed.value.@"error");
+    } else if (std.meta.stringToEnum(sdk.McpRefusalKind, kind)) |expected| {
+        var typed = try sdk.decodeMcpRefusal(std.testing.allocator, answer.json);
+        defer typed.deinit();
+        try std.testing.expectEqual(expected, typed.value.@"error");
+    }
     const fields = (try providerFixture(fixture)).get("refusals").?.object.get(kind) orelse return error.RefusalNotInFixture;
     try std.testing.expectEqual(fields.array.items.len + 1, result.count());
     for (fields.array.items) |field| try std.testing.expect(result.get(field.string) != null);

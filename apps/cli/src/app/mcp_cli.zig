@@ -18,6 +18,7 @@ const paths = @import("metacodes-internal").platform.paths;
 const mcp_startup = @import("metacodes-runner").app.mcp_startup;
 const util_time = @import("metacodes-internal").util.time;
 const terminal_prompt = @import("terminal_prompt.zig");
+const kernel_admin = @import("../kernel_admin.zig");
 const kernel_auth = @import("../kernel_auth.zig");
 
 const USAGE =
@@ -223,33 +224,9 @@ const LoginState = struct {
     result: ?LoginResult = null,
 };
 
-const Refusal = struct {
-    @"error": []const u8,
-    path: ?[]const u8 = null,
-    label: ?[]const u8 = null,
-    legacy: ?[]const u8 = null,
-    problem: ?[]const u8 = null,
-    cause: ?[]const u8 = null,
-
-    fn is(self: Refusal, kind: []const u8) bool {
-        return std.mem.eql(u8, self.@"error", kind);
-    }
-};
-
-fn Reply(comptime T: type) type {
-    return union(enum) {
-        ok: T,
-        refused: Refusal,
-        failed: []const u8,
-    };
-}
-
-fn answered(comptime T: type, sent: kernel_auth.Error!kernel_auth.Answer) Reply(T) {
-    var answer = sent catch |err| return .{ .failed = @errorName(err) };
-    if (answer.ok()) return if (answer.decode(T)) |value| .{ .ok = value } else |err| .{ .failed = @errorName(err) };
-    if (answer.decode(Refusal)) |refusal| return .{ .refused = refusal } else |_| {}
-    return .{ .failed = answer.diagnostic };
-}
+const Refusal = sdk.McpRefusal;
+const Reply = kernel_admin.Client(Refusal).Reply;
+const answered = kernel_admin.Client(Refusal).answered;
 
 const slots = struct {
     fn listConfiguration(api: sdk.Api) sdk.types.JsonRequestFnV1 {
@@ -277,7 +254,7 @@ fn readFailure(why: []const u8) u8 {
 fn login(arena: std.mem.Allocator, here: Here, name: []const u8, open_browser: bool, command: []const u8) u8 {
     const servers = switch (configuration(arena, here)) {
         .ok => |value| value,
-        .refused => |refusal| return readFailure(refusal.@"error"),
+        .refused => |refusal| return readFailure(@tagName(refusal.@"error")),
         .failed => |why| return readFailure(why),
     };
     const server = servers.find(name) orelse return noServer(name, command);
@@ -299,11 +276,21 @@ fn login(arena: std.mem.Allocator, here: Here, name: []const u8, open_browser: b
             std.debug.print("error: login to '{s}' failed: {s}\n", .{ name, begun.diagnostic });
             return 1;
         };
-        if (refusal.is("unknown_server")) return noServer(name, command);
-        if (refusal.is("stdio_server")) return stdioServer(name);
-        if (refusal.is("sends_authorization")) return sendsAuthorizationAlready(name);
-        std.debug.print("error: login to '{s}' failed: {s}\n", .{ name, begun.diagnostic });
-        return 1;
+        switch (refusal.@"error") {
+            .unknown_server => {
+                return noServer(name, command);
+            },
+            .stdio_server => {
+                return stdioServer(name);
+            },
+            .sends_authorization => {
+                return sendsAuthorizationAlready(name);
+            },
+            .lock_busy, .config_invalid, .write_failed, .invalid_name, .missing_entry, .invalid_entry, .configured_elsewhere, .server_exists, .legacy_entry, .server_not_found, .remove_failed => {
+                std.debug.print("error: login to '{s}' failed: {s}\n", .{ name, begun.diagnostic });
+                return 1;
+            },
+        }
     }
     defer kernel.api.mcp().releaseLogin()(handle);
 
@@ -384,11 +371,19 @@ fn logout(arena: std.mem.Allocator, here: Here, name: []const u8, command: []con
     const logged_out = switch (answered(LoggedOut, kernel_auth.call(arena, slots.logout, .{ .name = name, .workspace_root = here.workspace_root, .cwd = here.cwd }))) {
         .ok => |value| value,
         .refused => |refusal| {
-            if (refusal.is("unknown_server")) return noServer(name, command);
-            if (refusal.is("stdio_server")) return stdioServer(name);
-            const cause = refusal.cause orelse "";
-            std.debug.print("error: could not remove {s}: {s}\n", .{ refusal.path orelse "", if (std.mem.eql(u8, cause, "McpOAuthPersistFailed")) "the token could not be stored" else cause });
-            return 1;
+            switch (refusal.@"error") {
+                .unknown_server => {
+                    return noServer(name, command);
+                },
+                .stdio_server => {
+                    return stdioServer(name);
+                },
+                .lock_busy, .config_invalid, .write_failed, .invalid_name, .missing_entry, .invalid_entry, .configured_elsewhere, .server_exists, .legacy_entry, .server_not_found, .remove_failed, .sends_authorization => {
+                    const cause = refusal.cause orelse "";
+                    std.debug.print("error: could not remove {s}: {s}\n", .{ refusal.path orelse "", if (std.mem.eql(u8, cause, "McpOAuthPersistFailed")) "the token could not be stored" else cause });
+                    return 1;
+                },
+            }
         },
         .failed => |why| return readFailure(why),
     };
@@ -406,7 +401,7 @@ fn logout(arena: std.mem.Allocator, here: Here, name: []const u8, command: []con
 fn list(io: std.Io, arena: std.mem.Allocator, here: Here, state_root: []const u8, check_servers: bool, command: []const u8) u8 {
     const servers = switch (configuration(arena, here)) {
         .ok => |value| value,
-        .refused => |refusal| return readFailure(refusal.@"error"),
+        .refused => |refusal| return readFailure(@tagName(refusal.@"error")),
         .failed => |why| return readFailure(why),
     };
     const checked: ?*mcp_startup.Startup = if (check_servers and servers.servers.len != 0) blk: {
@@ -528,16 +523,13 @@ fn configPath(arena: std.mem.Allocator, state_root: []const u8) ![]const u8 {
 }
 
 fn editFailure(refusal: Refusal) []const u8 {
-    if (refusal.is("lock_busy")) return "another process is writing it; try again";
-    if (refusal.is("config_invalid")) {
-        if (std.mem.eql(u8, refusal.cause orelse "", "InvalidJson")) return "it is not valid JSON; fix it first";
-        return "it (or its \"mcpServers\") is not a JSON object; fix it first";
-    }
-    const cause = refusal.cause orelse "";
-    if (std.mem.eql(u8, cause, "PathTooLong")) return "its path is too long";
-    if (std.mem.eql(u8, cause, "ReadFailed")) return "it could not be read";
-    if (std.mem.eql(u8, cause, "OutOfMemory")) return "out of memory";
-    return "it could not be written";
+    const kind: ?kernel_admin.ConfigFailure = switch (refusal.@"error") {
+        .lock_busy => .lock_busy,
+        .write_failed => .write_failed,
+        .config_invalid => .config_invalid,
+        .invalid_name, .missing_entry, .invalid_entry, .configured_elsewhere, .server_exists, .legacy_entry, .server_not_found, .unknown_server, .stdio_server, .remove_failed, .sends_authorization => null,
+    };
+    return kernel_admin.editFailure(kind, refusal.cause);
 }
 
 fn add(io: std.Io, arena: std.mem.Allocator, here: Here, state_root: []const u8, request: AddRequest, command: []const u8) u8 {
@@ -559,26 +551,30 @@ fn add(io: std.Io, arena: std.mem.Allocator, here: Here, state_root: []const u8,
     const added = switch (answered(Added, sent)) {
         .ok => |value| value,
         .refused => |refusal| {
-            if (refusal.is("invalid_entry")) {
-                std.debug.print("error: no session could use this entry for '{s}'", .{name});
-                if (refusal.problem) |problem| std.debug.print("; {s}", .{problem});
-                std.debug.print("\n", .{});
-                return 2;
+            switch (refusal.@"error") {
+                .invalid_entry => {
+                    std.debug.print("error: no session could use this entry for '{s}'", .{name});
+                    if (refusal.problem) |problem| std.debug.print("; {s}", .{problem});
+                    std.debug.print("\n", .{});
+                    return 2;
+                },
+                .configured_elsewhere => {
+                    std.debug.print("error: an MCP server named '{s}' is already configured in {s} ({s}); pass --force to define it in {s} instead, which takes precedence\n", .{ name, refusal.path orelse "", refusal.label orelse "", path });
+                    return 1;
+                },
+                .server_exists => {
+                    std.debug.print("error: an MCP server named '{s}' is already configured in {s}{s}; pass --force to replace it\n", .{
+                        name,
+                        path,
+                        if (refusal.legacy == null) "" else " (legacy \"mcp_servers\" array)",
+                    });
+                    return 1;
+                },
+                .lock_busy, .config_invalid, .write_failed, .invalid_name, .missing_entry, .legacy_entry, .server_not_found, .unknown_server, .stdio_server, .remove_failed, .sends_authorization => {
+                    std.debug.print("error: could not update {s}: {s}\n", .{ path, editFailure(refusal) });
+                    return 1;
+                },
             }
-            if (refusal.is("configured_elsewhere")) {
-                std.debug.print("error: an MCP server named '{s}' is already configured in {s} ({s}); pass --force to define it in {s} instead, which takes precedence\n", .{ name, refusal.path orelse "", refusal.label orelse "", path });
-                return 1;
-            }
-            if (refusal.is("server_exists")) {
-                std.debug.print("error: an MCP server named '{s}' is already configured in {s}{s}; pass --force to replace it\n", .{
-                    name,
-                    path,
-                    if (refusal.legacy == null) "" else " (legacy \"mcp_servers\" array)",
-                });
-                return 1;
-            }
-            std.debug.print("error: could not update {s}: {s}\n", .{ path, editFailure(refusal) });
-            return 1;
         },
         .failed => |why| {
             std.debug.print("error: could not update {s}: {s}\n", .{ path, why });
@@ -645,14 +641,19 @@ fn remove(arena: std.mem.Allocator, here: Here, state_root: []const u8, name: []
     const removed = switch (answered(Removed, sent)) {
         .ok => |value| value,
         .refused => |refusal| {
-            if (refusal.is("legacy_entry")) {
-                std.debug.print("error: '{s}' is an entry of the legacy \"mcp_servers\" array in {s}; `mcp remove` edits only \"mcpServers\", so delete that entry by hand\n", .{ name, path });
-            } else if (refusal.is("configured_elsewhere")) {
-                std.debug.print("error: '{s}' is configured in {s} ({s}), which metacodes does not edit; to turn it off for metacodes, add \"{s}\": {{\"enabled\": false}} to \"mcpServers\" in {s}\n", .{ name, refusal.path orelse "", refusal.label orelse "", name, path });
-            } else if (refusal.is("server_not_found")) {
-                std.debug.print("error: no MCP server named '{s}' in {s} (see `{s} mcp list`)\n", .{ name, path, command });
-            } else {
-                std.debug.print("error: could not update {s}: {s}\n", .{ path, editFailure(refusal) });
+            switch (refusal.@"error") {
+                .legacy_entry => {
+                    std.debug.print("error: '{s}' is an entry of the legacy \"mcp_servers\" array in {s}; `mcp remove` edits only \"mcpServers\", so delete that entry by hand\n", .{ name, path });
+                },
+                .configured_elsewhere => {
+                    std.debug.print("error: '{s}' is configured in {s} ({s}), which metacodes does not edit; to turn it off for metacodes, add \"{s}\": {{\"enabled\": false}} to \"mcpServers\" in {s}\n", .{ name, refusal.path orelse "", refusal.label orelse "", name, path });
+                },
+                .server_not_found => {
+                    std.debug.print("error: no MCP server named '{s}' in {s} (see `{s} mcp list`)\n", .{ name, path, command });
+                },
+                .lock_busy, .config_invalid, .write_failed, .invalid_name, .missing_entry, .invalid_entry, .server_exists, .unknown_server, .stdio_server, .remove_failed, .sends_authorization => {
+                    std.debug.print("error: could not update {s}: {s}\n", .{ path, editFailure(refusal) });
+                },
             }
             return 1;
         },

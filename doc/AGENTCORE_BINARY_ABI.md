@@ -468,6 +468,15 @@ not in the consumer bundle.
 
 ## Typed Zig SDK
 
+Provider and MCP administration retain their existing refusal JSON objects.
+`decodeProviderRefusal` and `decodeMcpRefusal` return owned `std.json.Parsed`
+values with `ProviderRefusalKind` and `McpRefusalKind` enum discriminators.
+The `error` field is required; unknown reasons and duplicate fields fail
+decoding, additive fields are ignored, and absent optional diagnostic fields
+default to null. Release each result with `deinit`. The SDK limits
+`MAX_PROVIDER_CHANNELS` (16) and `MAX_PROVIDER_MODELS` (128) match the kernel.
+These typed views do not change wire bytes or ABI revision.
+
 The shipped Zig SDK remains source-free. `bindings/zig/src/types.zig`
 contains the raw ABI declarations plus validated `Status` and `StopReason`
 enums. `bindings/zig/src/protocol.zig` owns the ABI v1 `CoreEvent`,

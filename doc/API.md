@@ -2051,6 +2051,11 @@ Zig hosts decode auth logout and token-import JSON with
 expose typed outcomes, notices and enums; missing required fields and unknown
 enum values fail decoding. Release each result with `deinit`.
 
+Provider and MCP administration refusals decode with `decodeProviderRefusal`
+and `decodeMcpRefusal`. Their `error` fields are `ProviderRefusalKind` and
+`McpRefusalKind` enums; unknown reasons fail decoding. Optional diagnostic
+fields remain available, and each owned result is released with `deinit`.
+
 The source-free bundle is one coordinate root: `sdk/metask/agentcore.h`
 (C11/C++17), the `sdk/zig` and `sdk/rust` bindings, one target-specific static
 library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
