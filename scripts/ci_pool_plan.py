@@ -255,11 +255,14 @@ def queues_behind_the_pool(switch: Switch, pool: Occupancy, hosted: Occupancy, h
 
 def pickup_minutes(switch: Switch, pool: Optional[Occupancy]) -> int:
     """The usual pickup timeout; behind a full pool, plus what is left of the
-    running jobs' time limit and the whole limit of each run queued ahead."""
+    running jobs' time limit and the whole limit of each round of runs queued
+    ahead. A partial round counts as a whole one: with two slots and one run
+    queued, the run that started last may hold the second slot for its whole
+    limit after the queued run took the first."""
     if pool is None or pool.running < switch.slots:
         return switch.pickup_timeout_minutes
     left = max(0.0, switch.timeout_minutes * 60 - pool.longest_run_seconds)
-    ahead = pool.waiting // switch.slots * switch.timeout_minutes
+    ahead = math.ceil(pool.waiting / switch.slots) * switch.timeout_minutes
     return switch.pickup_timeout_minutes + math.ceil(left / 60) + ahead
 
 
