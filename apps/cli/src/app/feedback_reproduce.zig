@@ -315,8 +315,10 @@ test "a bundle with a drive-letter entry is refused before anything is extracted
     const zip_path = try std.fs.path.join(arena_state.allocator(), &.{ root, "bundle.zip" });
     const dest = try std.fs.path.join(arena_state.allocator(), &.{ root, "out" });
     try testing.expectError(error.UnsafeBundleEntry, extract(testing.io, zip_path, dest));
-    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "out/report.json", .{}));
-    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "out/C:/escape/feedback.cmd", .{}));
+    var out = try tmp.dir.openDir(testing.io, "out", .{ .iterate = true });
+    defer out.close(testing.io);
+    var entries = out.iterate();
+    try testing.expectEqual(@as(?std.Io.Dir.Entry, null), try entries.next(testing.io));
 }
 
 test "the restored meta keeps the reported model and summary, and names the report" {
