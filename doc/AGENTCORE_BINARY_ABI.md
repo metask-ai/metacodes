@@ -2701,29 +2701,41 @@ key, a device code or a PKCE verifier.
 
 | Slot | Request | Result |
 |---|---|---|
-| `status(runtime, out_status_json, out_error)` | none | `{"state_root", "metask": {"session": null \| {"path","gateway","expires_at"}, "auth_file": {"path","state": "absent"\|"stored"\|"unreadable", "model","effort","api_key","browser_sign_in"}, "api_key_env"}, "providers": [{"id","label","key_grant","sign_in": null \| {"path","expires_at"}, "key": null \| {"state","path","obtained","label","expires_at","stored_at"}, "methods": ["browser","device_code","api_key"]}]}` |
-| `begin_login(runtime, request_json, out_login, out_error)` | `{"provider": "metask", "method": "browser"\|"device_code"\|"api_key", "open_browser": true, "client_id": null, "key_page": null, "port": null}` | a login handle |
-| `poll_login(login, out_state_json, out_error)` | none | `{"provider","method","state","transcript","accepts_pasted_address","paste_refusal","failure","failure_cause","account","gateway","models_json"}` |
-| `submit_login_input(login, input, out_error)` | the pasted callback address, or the API key | none |
-| `complete_login(login, request_json, out_result_json, out_error)` | `{"model": "<id>", "effort": "<level>"\|null}` | `{"provider":"metask","replaced","default_forgotten","default_error"}` |
+| `status(runtime, out_status_json, out_error)` | none | `{"config_warning","shadowed_notice","state_root", "metask": {"session": null \| {"path","gateway","expires_at"}, "auth_file": {"path","state": "absent"\|"stored"\|"unreadable", "model","effort","api_key","browser_sign_in"}, "api_key_env"}, "providers": [{"id","label","aliases","sign_in": null \| {"path","expires_at"}, "key": null \| {"state","path","obtained","label","expires_at","stored_at","described","limit_usd","free_tier","manage_url"}, "oauth", "key_grant": null \| {"origin"}, "key_setup": null \| {"note","default_page","pages": [{"id","label","url"}]}, "methods": ["browser","device_code","api_key"]}]}` |
+| `begin_login(runtime, request_json, out_login, out_error)` | `{"provider": "metask", "method": "browser"\|"device_code"\|"api_key"\|"token_response", "open_browser": true, "client_id": null, "key_page": null, "port": null, "paste_prompt": false, "check": true, "timeout_ms": null, "progress": true, "list_models": true}` | a login handle |
+| `poll_login(login, out_state_json, out_error)` | none | `{"provider","method","state","transcript","accepts_pasted_address","paste_refusal","failure","failure_cause","failure_step","account","gateway","models_json","verification_uri","user_code","models": null \| [{"id","max_input_tokens","max_output_tokens","efforts","effort_vocabulary"}]}` |
+| `submit_login_input(login, input, out_error)` | the pasted callback address, the API key, a key grant's code, or a Metask token response | none |
+| `complete_login(login, request_json, out_result_json, out_error)` | `{"model": "<id>"\|null, "effort": "<level>"\|null}` | `{"provider":"metask","replaced","default_forgotten","default_error","default_unreadable"}`; a refusal after the checks also writes `{"error","step": "session"\|"auth_file_read"\|"auth_file_write"}` |
 | `cancel_login(login, out_error)` | none | none |
 | `release_login(login)` | none | none |
 | `logout(runtime, request_json, out_result_json, out_error)` | `{"provider": "metask"}` | Metask: `{"provider","known": true,"session_path","auth_file_path","removed": {"session","auth_file","key"}, "revocation", "default_cleared", "default_error", "api_key_env"}`; another provider: `{"provider","known": true,"label","key_grant","accepts": {"key","sign_in"},"removed": {"key","sign_in"}, "revocation", "key_manage_url"}`; a provider no profile defines: `{"provider","known": false}`, nothing removed. Every logout result also carries `config_warning` (why part of `config.json` did not apply, or null) and `shadowed_notice` (a configured provider a built-in one now replaces, or null), which the CLI prints as warnings |
 | `import_token_response(runtime, request_json, token_response, out_result_json, out_error)` | `{"provider": "metask", "client_id": null}` plus the token endpoint's answer | `{"config_warning","shadowed_notice","provider","replaced"}`; a refusal also writes `{"config_warning","shadowed_notice","provider","error","cause"}`, where `error` is `UnknownProvider`, `ProviderHasNoTokenEndpoint`, `ProviderAcceptsNoOAuthKind`, `InvalidTokenResponse`, `MissingRefreshToken`, `MetaskGatewayMissing`, `MetaskGatewayNotOrigin`, `StoreOpenFailed`, `ClientRecordFailed` or `TokenStoreFailed` and `cause` names the failing step's own error or is null; Metask ignores `client_id` |
 
-`key_grant` says the provider's browser sign-in creates a key on its own
-site (OpenRouter) rather than storing an OAuth login.
-
 `begin_login` starts the sign-in on a library thread and returns at once: the
 browser sign-in with PKCE on a loopback port (`port` replaces the registered
 one; 0 lets the system choose), the device code, or, for `api_key`, a handle
 that waits for the key. Metask takes `browser` and `device_code`; `api_key`
-is for a provider whose `status` lists it among its `methods`. Nothing in the table blocks on the user. The Host
+is for a provider whose `status` lists it among its `methods`, and `check`
+false stores its key without asking the provider. A provider whose site
+creates the key (`key_grant`) takes `browser`, and `device_code` for another
+device: the sign-in waits in `awaiting_input` with the page to open in
+`verification_uri`, and `submit_login_input` takes the code that page shows.
+A sign-in the provider's declaration cannot start (no token endpoint, no
+OAuth credential kind, no authorization endpoint for the method, no client
+id) begins anyway and is `failed` at once, `failure` naming why
+(`ProviderHasNoTokenEndpoint`, `ProviderAcceptsNoOAuthKind`,
+`FlowUnavailable`, `ClientIdMissing`, `ClientIdFixed`). `status` says which
+way a provider signs in before anything starts: `oauth` (it stores an OAuth
+sign-in), `key_grant`, `key_setup` (the pages a key is created on, and the
+one the provider's default channel uses) and `methods`; a stored key's
+`manage_url` is the page where a key the provider's site created is deleted.
+Nothing in the table blocks on the user. The Host
 polls: `state` is `running`, `awaiting_input` (an `api_key` sign-in without
 its key), `awaiting_completion` (a Metask sign-in that has its token and its
 gateway's model list), `succeeded`, `failed` (with `failure` and, for a
 failed store, `failure_cause`) or `cancelled`. `transcript` holds the lines to
-show the user: the address to open or the code to enter. While
+show the user: the address to open or the code to enter; `paste_prompt` adds
+the line that asks a line-based Host's user to paste the address. While
 `accepts_pasted_address` is true, `submit_login_input` takes the address the
 browser on another computer ended on; a refused one is named in
 `paste_refusal`. In `awaiting_input` it takes the key, which is checked with
@@ -2734,7 +2746,8 @@ until `complete_login` names the model and reasoning level: a model
 `models_json` lists as served on `/v1/messages` and a level that model offers,
 anything else being `INVALID_ARGUMENT` with the sign-in still waiting. A
 sign-in cancelled while it waits is `cancelled` and stores nothing. It stores the session and the choice, forgets a stored `/model`
-default, and revokes the Metask session it replaced, reporting the outcome as
+default (`default_unreadable` says the stored default could not be read,
+rather than cleared), and revokes the Metask session it replaced, reporting the outcome as
 `replaced` (`nothing_replaced`, `revoked`, `failed`, `timed_out`,
 `other_site`). `cancel_login` may be called from any thread and ends the wait
 at its next check; `release_login` cancels and frees the handle, after which
@@ -2743,6 +2756,27 @@ Host. `logout` revokes at the server first, then removes the stored files;
 `revocation` is `revoked`, `nothing_stored`, `not_offered`, `failed` or
 `timed_out`. `import_token_response` stores a token response obtained
 elsewhere for a provider that signs in with OAuth.
+
+A Metask sign-in also lists the models the Host chooses from: once it is
+`awaiting_completion`, `models` holds each model `complete_login` takes, in
+the gateway's order, with its limits, the reasoning levels it offers
+(`efforts`) and how the route names them (`effort_vocabulary`: `neutral`,
+`max` when its top level is called max, `on_off` when it only switches
+reasoning). `timeout_ms` bounds the browser wait (`failure`
+`CallbackTimedOut`); `progress` false leaves the progress line out of the
+transcript; `list_models` false keeps the token response without asking the
+gateway for models or the account (`models` is null, so only a null `model`
+completes it); `verification_uri` and `user_code` carry the device code's page
+and code once they are shown. A failed Metask sign-in names its
+`failure_step`: `sign_in` (getting the token), `token_response` (a token
+response the session cannot keep), `models` (listing the models) or
+`credentials` (an `auth.json` that cannot be read). `token_response` starts
+from a token response obtained elsewhere, taken by `submit_login_input`.
+`api_key` takes a Metask key, lists the models its endpoint
+(`METACODES_BASE_URL`, else Metask's) answers, and `complete_login` stores
+the key with the choice in `auth.json`, without a session. `complete_login`
+with a null `model` stores only the session: no choice, and a stored `/model`
+default stays.
 
 ### Provider configuration
 
@@ -2769,8 +2803,8 @@ by its id. A model is named by its provider's id and its request id, as
 |---|---|---|
 | `list(runtime, out_list_json, out_error)` | none | `{"config_warning","shadowed_notice","state_root","config_path","config_revision","custom_providers_error","default","providers":[…],"leftovers":[{"id","key_path","login_path"}]}`; each provider is `{"id","display_name","custom","enabled","subscription_plan","aliases","auth","credential_kinds","channels":[{"id","display_name","base_url","routes":[{"protocol","wire","dialect"}]}],"models":[{"id","display_name","dialect"}],"key":{"env":[{"name","kind","set"}],"stored_path"},"login_path"}` |
 | `describe(runtime, request_json, out_result_json, out_error)` | `{"provider": "<id or alias>"}` | `list`'s head with `"provider"`, one entry of `providers` |
-| `add_custom(runtime, request_json, api_key, out_result_json, out_error)` | `{"id","replace":false,"dry_run":false,"display_name","subscription_plan","auth":"bearer"\|"header:<name>"\|"header:<name>:<prefix>","key_env","dialect","base_url","channels":[{"protocol","base_url"}],"models":[{"id","display_name","context_window","max_output_tokens"}],"expected_revision"}` | `{"dry_run":false,"id","replaced","config_path","config_revision","channels","models","key_stored","key_error","key_path","had_stored_key"}`; a dry run `{"dry_run":true,"id","config_path","existing","stored_key","auth","probe_target","channels","models","max_models","inferred_dialects":[{"model","dialect"}]}` |
-| `remove_custom(runtime, request_json, out_result_json, out_error)` | `{"provider","expected_revision","credentials_only":false,"require_definition":false}` | `{"provider","config_path","config_revision","definition","settings","default_forgotten","key":{"path","removed","left"},"login":{"path","removed","left"}}` |
+| `add_custom(runtime, request_json, api_key, out_result_json, out_error)` | `{"id","replace":false,"dry_run":false,"display_name","subscription_plan","auth":"bearer"\|"header:<name>"\|"header:<name>:<prefix>","key_env","dialect","base_url","channels":[{"protocol","base_url"}],"models":[{"id","display_name","context_window","max_output_tokens"}],"expected_revision"}` | `{"dry_run":false,"id","replaced","config_path","config_revision","channels","models","key_stored","key_error","key_path","had_stored_key"}`; a dry run `{"dry_run":true,"id","config_path","existing","stored_key","auth","probe_target","channels","models"}` |
+| `remove_custom(runtime, request_json, out_result_json, out_error)` | `{"provider","expected_revision"}` | `{"provider","config_path","config_revision","definition","settings","default_forgotten","key":{"path","removed","left"},"login":{"path","removed","left"}}` |
 | `set_default(runtime, request_json, out_result_json, out_error)` | `{"provider","model","effort","expected_revision"}`; a null `provider` clears it | `{"config_path","config_revision","cleared","default": null \| {"provider","model","effort","resolved"}}` |
 | `probe(runtime, request_json, api_key, out_result_json, out_error)` | `{"provider","base_url","channels":[{"protocol","base_url"}],"auth"}` | `{"auth","key_from","results":[{"label","protocol","base_url","url","outcome","status","cause","models":[{"id","name","context_window","max_output_tokens"}],"dropped"}]}` |
 
@@ -2793,19 +2827,11 @@ what the request gives and keeps what was written by hand; the id is
 permanent. A non-empty `api_key` is stored as the provider's key once the
 definition is written. `dry_run` runs every check and writes nothing; its
 `probe_target` is the channel the CLI asks for a model list before it picks
-the models, `max_models` is how many one provider holds, and
-`inferred_dialects` names, for each requested model, the vendor its name
-implies on the first channel's protocol (null when none does). A definition with a key stored for it does not move to a new
+the models. A definition with a key stored for it does not move to a new
 origin (`key_would_move`): the key would go to an address it was not stored
 for. `remove_custom` removes the definition, its `providers.<id>` settings, a
 default on one of its models, its stored key and its stored login (not
-revoked); a built-in provider is `builtin_id`. With `credentials_only` it
-removes only the stored key and login and leaves `config.json` as it is,
-which `metacodes logout --provider <id>` uses for an id no profile defines. With
-`require_definition` an id that `custom_providers` does not name, as
-written in `config.json`, is `not_defined` and nothing is removed; a
-definition that does not load still counts, so the TUI's `/providers remove`
-takes it whole and removes only the settings of any other id.
+revoked); a built-in provider is `builtin_id`.
 
 `set_default` stores the `/model` default on one of the provider's models,
 with `effort` as its `reasoning_effort`, after the catalog accepts the choice.
@@ -2895,37 +2921,25 @@ These slots change the configuration a Runtime starts from; a running
 Runtime's MCP view still changes only through `apply_configuration` and
 `refresh`. Every request may name a `workspace_root` (an absolute path; the
 project whose `.mcp.json`, `.claude/settings*.json` and `.claude/agents` are
-read) and a `cwd` (the directory in it the user works from, which picks the
-`.mcp.json` files between the two and Claude Code's per-project entries;
-`workspace_root` when absent); without them only the user's files count.
+read); without it only the user's files count.
 
 | Slot | Request | Result |
 |---|---|---|
-| `mcp->list_configuration(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","cwd"}` | `{"config_path","servers":[{"name","origin","origin_label","origin_path","startup_timeout_ms","tool_timeout_ms","enabled_tools","disabled_tools","transport","url","command","args","auth","login_path","credentials","login": null \| {"issuer","expires_at","refreshable"}}],"disabled","pending":[{"name","origin_path","reason"}],"problems":[{"origin","origin_path","server","message"}]}` |
-| `mcp->edit_configuration(runtime, request_json, out_result_json, out_error)` | `{"action":"add","name","entry":{…},"replace":false,"workspace_root","cwd"}` or `{"action":"remove","name","workspace_root","cwd"}` | add: `{"action","name","config_path","replaced","disabled","transport","shadows_legacy","shadows","problems"}`; remove: `{"action","name","config_path","still_configured","login_removed"}` |
-| `mcp->begin_login(runtime, request_json, out_login, out_error)` | `{"name","workspace_root","cwd","open_browser":true}` | an MCP login handle |
+| `mcp->list_configuration(runtime, request_json, out_result_json, out_error)` | `{"workspace_root"}` | `{"config_path","servers":[{"name","origin","origin_label","origin_path","startup_timeout_ms","tool_timeout_ms","enabled_tools","disabled_tools","transport","url","command","args","auth","login_path"}],"disabled","pending":[{"name","origin_path","reason"}],"problems":[{"origin","origin_path","server","message"}]}` |
+| `mcp->edit_configuration(runtime, request_json, out_result_json, out_error)` | `{"action":"add","name","entry":{…},"replace":false,"workspace_root"}` or `{"action":"remove","name","workspace_root"}` | add: `{"action","name","config_path","replaced","disabled","transport","shadows_legacy","shadows","problems"}`; remove: `{"action","name","config_path","still_configured","login_removed"}` |
+| `mcp->begin_login(runtime, request_json, out_login, out_error)` | `{"name","workspace_root","open_browser":true}` | an MCP login handle |
 | `mcp->poll_login(login, out_state_json, out_error)` | none | `{"name","state","transcript","accepts_pasted_address","paste_refusal","failure","failure_text","result": null \| {"login_path","issuer","scope","expires_at","verification","status"}}` |
 | `mcp->submit_login_input(login, input, out_error)` | the address the browser ended on | none |
 | `mcp->cancel_login(login, out_error)`, `mcp->release_login(login)` | none | none |
-| `mcp->logout(runtime, request_json, out_result_json, out_error)` | `{"name","workspace_root","cwd"}` | `{"name","login_path","removed"}` |
+| `mcp->logout(runtime, request_json, out_result_json, out_error)` | `{"name","workspace_root"}` | `{"name","login_path","removed"}` |
 | `skill->set_overrides(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","changes":[{"name","state"}],"names":[…]}` | `{"settings_path","states":[{"name","state","model_invocable","user_invocable"}]}` |
 | `agents->list(runtime, request_json, out_result_json, out_error)` | `{"workspace_root"}` | `{"agents":[{"name","description","origin","source_path","model","effort","permission_mode","tools","disallowed_tools","background","color","missing_description"}],"load_failures":[{"path","reason"}]}` |
-
-`auth` says how a server's configuration authenticates (`bearer_env`,
-`header`, `oauth` or `none`); `credentials` says what a session started now
-would send: `configured` (an Authorization header, its variables set),
-`unusable` (its `bearerTokenEnvVar` is unset, so it does not start) or `none`.
-`login` is the stored OAuth login for the server's URL, with whether a
-refresh token can renew it after `expires_at`.
 
 `edit_configuration` writes `mcpServers.<name>` of `<state root>/config.json`
 the way `metacodes mcp add` and `remove` do: `entry` is the server's JSON
 object as it is written there (`type` `http` or `sse` with `url`, or
 `command` with `args`), checked as a session would read it first; an entry
-no session could use is `invalid_entry`, whose `problem` lists what is wrong
-with it, separated by `; `. A `config.json` that is not JSON, or whose
-`mcpServers` is not an object, is `config_invalid` with `cause`
-`InvalidJson` or `NotAnObject`. A name another source configures
+no session could use is `invalid_entry`. A name another source configures
 (`~/.claude.json`, a project's `.mcp.json`, Codex) is
 `configured_elsewhere` unless `replace`, which then defines it here, where it
 takes precedence. Removing a server forgets its stored login unless another
@@ -2937,15 +2951,11 @@ source still configures the same URL. A server is offered to the model as
 mcp login` does: discovery, a browser with PKCE on a loopback callback, the
 token exchange, and a check of the token against the server, which is stored
 for every later session. It is refused for a stdio server
-(`stdio_server`) and for one whose `credentials` are not `none`
-(`sends_authorization`): an Authorization header from a variable that is
-unset does not count. The Host polls; `state` is
+(`stdio_server`) and for one whose configuration already sends an
+Authorization header (`sends_authorization`). The Host polls; `state` is
 `running`, `succeeded`, `failed` (with `failure` and its text) or `cancelled`.
-`transcript` holds the address to open, the line asking for the address a
-browser on another computer ended on, and why a pasted one was refused. While
-`running`, `submit_login_input` takes that address. A login that waited past
-`METACODES_LOGIN_CALLBACK_TIMEOUT_MS` fails with `CallbackTimedOut`, and its
-`failure_text` names the wait. `cancel_login` ends
+`transcript` holds the address to open. While `running`, `submit_login_input`
+takes the address a browser on another computer ended on. `cancel_login` ends
 the wait; `release_login` cancels, waits for the thread and frees the handle.
 
 `set_overrides` writes `skillOverrides` of the project's

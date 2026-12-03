@@ -88,6 +88,10 @@ pub const StdinPaste = struct {
 
     fn take(ctx: *anyopaque, out: []u8) ?[]const u8 {
         const self: *StdinPaste = @ptrCast(@alignCast(ctx));
+        return self.next(out);
+    }
+
+    pub fn next(self: *StdinPaste, out: []u8) ?[]const u8 {
         if (out.len == 0) return null;
         const room = @min(self.line.len, out.len);
         while (!self.closed and platform_term.waitReadable(self.fd, 0) > 0) {
@@ -121,9 +125,37 @@ pub const StdinPaste = struct {
 
     fn refused(ctx: *anyopaque, why: auth.PasteRefusal) void {
         _ = ctx;
-        std.debug.print("{s}\n", .{auth.pasteRefusalText(why)});
+        std.debug.print("{s}\n", .{pasteRefusalText(@tagName(why))});
     }
 };
+
+const PasteRefusal = enum { not_an_address, other_page, other_sign_in, no_code, refused };
+
+pub fn pasteRefusalText(why: []const u8) []const u8 {
+    const refusal = std.meta.stringToEnum(PasteRefusal, why) orelse return why;
+    return switch (refusal) {
+        .not_an_address => "That is not an address. Paste the whole address the browser ended on (it starts with http://localhost).",
+        .other_page => "That is not this sign-in's page. Paste the address the browser ended on after you signed in.",
+        .other_sign_in => "That address is from another sign-in. Paste the address from this sign-in's page.",
+        .no_code => "That address carries no code. Paste the address the browser ended on after you signed in.",
+        .refused => "The sign-in was refused on that page. Sign in again in the browser, then paste the new address.",
+    };
+}
+
+pub fn loginWaitMs() ?u64 {
+    const default_ms = 10 * std.time.ms_per_min;
+    const raw = std.c.getenv("METACODES_LOGIN_CALLBACK_TIMEOUT_MS") orelse return default_ms;
+    const value = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch return default_ms;
+    return if (value == 0) null else value;
+}
+
+pub fn sshSession() bool {
+    for ([_][*:0]const u8{ "SSH_CONNECTION", "SSH_TTY" }) |name| {
+        const value = std.c.getenv(name) orelse continue;
+        if (std.mem.span(value).len > 0) return true;
+    }
+    return false;
+}
 
 pub fn waitText(buffer: []u8, ms: u64) []const u8 {
     const minute = std.time.ms_per_min;

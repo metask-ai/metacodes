@@ -103,6 +103,14 @@ pub fn callKeyed(gpa: std.mem.Allocator, comptime slot: anytype, body: anytype, 
     return finish(gpa, kernel.api, code, &out);
 }
 
+pub fn status(gpa: std.mem.Allocator) Error!Answer {
+    return query(gpa, struct {
+        fn slot(api: sdk.Api) sdk.types.AuthStatusFnV1 {
+            return api.auth().status();
+        }
+    }.slot);
+}
+
 pub fn logout(gpa: std.mem.Allocator, provider: []const u8) Error!Answer {
     return call(gpa, struct {
         fn slot(api: sdk.Api) sdk.types.AuthLogoutFnV1 {
@@ -119,3 +127,51 @@ pub fn importTokenResponse(gpa: std.mem.Allocator, provider: []const u8, client_
     const code = kernel.api.auth().importTokenResponse()(kernel.runtime, sdk.bytesView(body), sdk.bytesView(token_response), &out.result, &out.diagnostic);
     return finish(gpa, kernel.api, code, &out);
 }
+
+pub const Login = struct {
+    api: sdk.Api,
+    handle: *sdk.types.LoginHandle,
+
+    pub const Begun = union(enum) { started: Login, refused: Answer };
+
+    pub fn begin(gpa: std.mem.Allocator, body: anytype) Error!Begun {
+        const kernel = try started();
+        const bytes = try encode(gpa, body);
+        defer gpa.free(bytes);
+        var handle: ?*sdk.types.LoginHandle = null;
+        var out: Out = .{};
+        const code = kernel.api.auth().beginLogin()(kernel.runtime, sdk.bytesView(bytes), &handle, &out.diagnostic);
+        if (handle) |login| if (code == sdk.types.STATUS_OK) return .{ .started = .{ .api = kernel.api, .handle = login } };
+        return .{ .refused = try finish(gpa, kernel.api, code, &out) };
+    }
+
+    pub fn poll(self: Login, gpa: std.mem.Allocator) Error!Answer {
+        var out: Out = .{};
+        const code = self.api.auth().pollLogin()(self.handle, &out.result, &out.diagnostic);
+        return finish(gpa, self.api, code, &out);
+    }
+
+    pub fn submit(self: Login, gpa: std.mem.Allocator, input: []const u8) Error!Answer {
+        var out: Out = .{};
+        const code = self.api.auth().submitLoginInput()(self.handle, sdk.bytesView(input), &out.diagnostic);
+        return finish(gpa, self.api, code, &out);
+    }
+
+    pub fn complete(self: Login, gpa: std.mem.Allocator, body: anytype) Error!Answer {
+        const bytes = try encode(gpa, body);
+        defer gpa.free(bytes);
+        var out: Out = .{};
+        const code = self.api.auth().completeLogin()(self.handle, sdk.bytesView(bytes), &out.result, &out.diagnostic);
+        return finish(gpa, self.api, code, &out);
+    }
+
+    pub fn cancel(self: Login) void {
+        var diagnostic: sdk.types.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
+        _ = self.api.auth().cancelLogin()(self.handle, &diagnostic);
+        self.api.bufferRelease()(&diagnostic);
+    }
+
+    pub fn release(self: Login) void {
+        self.api.auth().releaseLogin()(self.handle);
+    }
+};

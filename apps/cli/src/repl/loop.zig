@@ -1798,7 +1798,7 @@ fn appendProviderRows(arena: std.mem.Allocator, entries: *std.ArrayList(complete
     for ([_]bool{ true, false }) |site_sign_in| {
         for (status.providers) |provider| {
             if (std.mem.eql(u8, provider.id, "metask")) continue;
-            if (provider.key_grant != site_sign_in) continue;
+            if ((provider.key_grant != null) != site_sign_in) continue;
             const desc = loginRowText(arena, provider) orelse continue;
             const name = std.fmt.allocPrint(arena, "/login {s}", .{provider.id}) catch return;
             entries.append(arena, .{ .name = name, .desc = desc, .arg_of = "/login" }) catch return;
@@ -1819,7 +1819,7 @@ const AuthStatus = struct {
     const Provider = struct {
         id: []const u8,
         label: []const u8,
-        key_grant: bool = false,
+        key_grant: ?struct {} = null,
         key: ?struct {} = null,
         methods: []const []const u8 = &.{},
 
@@ -1831,7 +1831,7 @@ const AuthStatus = struct {
 };
 
 fn loginRowText(arena: std.mem.Allocator, provider: AuthStatus.Provider) ?[]const u8 {
-    if (provider.key_grant) {
+    if (provider.key_grant != null) {
         return std.fmt.allocPrint(arena, "Sign in to {s}: in the browser, on another device, or with a key", .{provider.label}) catch null;
     }
     if (provider.offers("browser")) {
