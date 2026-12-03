@@ -627,7 +627,8 @@
     },
     "progress_updates_observe": false,
     "background_job_notifications": false,
-    "project_instructions": false
+    "project_instructions": false,
+    "model_tiers": null
   },
   "session_run_shell": {
     "result": "<tool result JSON>",

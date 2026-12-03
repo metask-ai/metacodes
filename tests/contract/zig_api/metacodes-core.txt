@@ -672,6 +672,7 @@ metacodes-core.agent_session.SessionConfig.permission_rules: ?permission_setting
 metacodes-core.agent_session.SessionConfig.workspace: WorkspaceConfig
 metacodes-core.agent_session.SessionConfig.kg_state_root: []const u8 = ""
 metacodes-core.agent_session.SessionConfig.kg_service_executable: []const u8 = ""
+metacodes-core.agent_session.SessionConfig.metask_ledger: bool = false
 metacodes-core.agent_session.SessionConfig.artifact_store: ArtifactStoreConfig = .disabled
 metacodes-core.agent_session.SessionConfig.run_journal: RunJournalConfig = .ephemeral
 metacodes-core.agent_session.SessionConfig.run_control: RunControlConfig = .{}
@@ -800,6 +801,7 @@ metacodes-core.agent_session.AgentSession.first_context: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.first_context_built: bool = false
 metacodes-core.agent_session.AgentSession.lsp: ?*@import("service.zig").Service = null
 metacodes-core.agent_session.AgentSession.telemetry: ?telemetry_mod.RunTelemetry = null
+metacodes-core.agent_session.AgentSession.metask_ledger: bool = false
 metacodes-core.agent_session.AgentSession.run_policy: run_policy_mod.Owned
 metacodes-core.agent_session.AgentSession.background_request: std.atomic.Value(bool) = .init(false)
 metacodes-core.agent_session.AgentSession.hooks: ?hook_files.Loaded = null
@@ -8742,6 +8744,7 @@ metacodes-core.provider_metask_ledger.Record.output_tokens: u64 = 0
 metacodes-core.provider_metask_ledger.Record.cache_read_tokens: u64 = 0
 metacodes-core.provider_metask_ledger.Record.cache_creation_tokens: u64 = 0
 metacodes-core.provider_metask_ledger.Record.wall_elapsed_ms: u64 = 0
+metacodes-core.provider_metask_ledger.protocolFor: fn protocolFor(kind: @import("types.zig").ProviderKind) []const u8
 metacodes-core.provider_metask_ledger.ledgerPath: fn ledgerPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8
 metacodes-core.provider_metask_ledger.render: fn render(allocator: std.mem.Allocator, record: Record) ![]u8
 metacodes-core.provider_metask_ledger.append: fn append(allocator: std.mem.Allocator, state_root: []const u8, record: Record) !void

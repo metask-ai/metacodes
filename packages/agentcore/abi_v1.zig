@@ -6661,6 +6661,15 @@ fn restoreHealth(
 
 /// Construct a facade only from canonical, already-bounded inputs. The caller
 /// retains `skill_binding` on failure and transfers it on success.
+fn usesMetaskGateway(base_url: ?[]const u8) bool {
+    const base = base_url orelse return false;
+    const root = core.state_root.resolve() catch return false;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const gateway = auth_login.metaskGateway(arena.allocator(), root.path) orelse return false;
+    return auth_login.underGateway(base, gateway);
+}
+
 fn buildAbiSession(
     runtime: *AbiRuntime,
     config: SessionBuildConfig,
@@ -6810,6 +6819,7 @@ fn buildAbiSession(
         .workspace = config.workspace,
         .kg_state_root = if (core.state_root.resolve()) |resolved| resolved.path else |_| "",
         .kg_service_executable = runtime_settings.kgServiceExecutable(),
+        .metask_ledger = usesMetaskGateway(config.base_url),
         .artifact_store = .session_under_workspace_home,
         .run_journal = config.run_journal,
         .allowed_tools = config.allowed_tools,

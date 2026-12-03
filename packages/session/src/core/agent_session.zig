@@ -925,6 +925,7 @@ pub const SessionConfig = struct {
     workspace: WorkspaceConfig,
     kg_state_root: []const u8 = "",
     kg_service_executable: []const u8 = "",
+    metask_ledger: bool = false,
     /// Session-stable recoverable Tool Result storage. AgentCore uses
     /// `session_under_workspace_home`; CLI callers that already own a
     /// transcript directory use `exact_root` at the lower agent-loop seam.
@@ -1790,6 +1791,7 @@ pub const AgentSession = struct {
     first_context_built: bool = false,
     lsp: ?*@import("metacodes-lsp").service.Service = null,
     telemetry: ?telemetry_mod.RunTelemetry = null,
+    metask_ledger: bool = false,
     run_policy: run_policy_mod.Owned,
     background_request: std.atomic.Value(bool) = .init(false),
     hooks: ?hook_files.Loaded = null,
@@ -2100,6 +2102,7 @@ pub const AgentSession = struct {
             .conversation = conversation,
             .workspace = workspace,
             .artifact_root = artifact_root,
+            .metask_ledger = config.metask_ledger,
             .run_journal_root = run_journal_root,
             .run_control = config.run_control,
             .tools = selected_tools,
@@ -3872,6 +3875,7 @@ pub const AgentSession = struct {
             } else null,
             .ui_requester = self.permission_ctx.ui_requester,
             .response_observer = self.response_observer,
+            .metask_ledger_protocol = if (self.metask_ledger) @import("metacodes-ai").provider.metask_ledger.protocolFor(self.provider.kind()) else null,
             .compaction_control = self.compaction_control,
             .run_inputs = &self.run_inputs,
             .emit_tool_cards = true,
@@ -3885,6 +3889,7 @@ pub const AgentSession = struct {
             .tool_result_metrics = &self.tool_result_metrics,
             .sandbox = self.workspace.sandbox(),
             .parent_model = self.model,
+            .model_tiers = if (self.run_policy.policy.model_tiers != null) &self.run_policy.policy.model_tiers.? else null,
             .colorize = false,
             .system_prompt = system_prompt,
             .goal_meter = &self.goal_meter,

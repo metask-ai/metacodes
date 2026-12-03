@@ -658,7 +658,7 @@ pub fn buildOptions(
         .state_root = app.stateRoot(),
         .artifact_root = app.sessionDir() orelse "",
         .metask_ledger_protocol = if (std.ascii.eqlIgnoreCase(app.config.provider_profile orelse "", "metask"))
-            if (app.config.provider_kind == .openai) "openai_chat" else "anthropic_messages"
+            @import("metacodes-internal").provider.metask_ledger.protocolFor(app.config.provider_kind)
         else
             null,
         .tool_result_metrics = &app.tool_result_metrics,

@@ -657,7 +657,7 @@ pub fn buildHostedOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) 
             .rsi = app.config.rsi,
             .rsi_policy = if (app.rsi_policy) |*policy| &policy.parsed.value else null,
             .metask_ledger_protocol = if (std.ascii.eqlIgnoreCase(app.config.provider_profile orelse "", "metask"))
-                if (app.config.provider_kind == .openai) "openai_chat" else "anthropic_messages"
+                @import("metacodes-internal").provider.metask_ledger.protocolFor(app.config.provider_kind)
             else
                 null,
             .verbose = app.config.verbose,

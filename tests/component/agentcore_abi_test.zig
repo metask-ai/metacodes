@@ -19842,6 +19842,40 @@ const KgEnv = struct {
     }
 };
 
+test "L2 Metask ledger: a Session whose base_url is the Metask model gateway appends each request to the Session's ledger as the CLI does; another base_url appends nothing" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var ledger_dir = try EnvOverride.clear("METACODES_LEDGER_DIR");
+    defer ledger_dir.restore();
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const ledger = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, ".metacodes", "ledger", "metask.ndjson" });
+    const callbacks = eventCallbacks(null, acceptEvent);
+    {
+        var plain: SessionHost = undefined;
+        try plain.init(&fixture, url, fixture.settings.root, &.{}, null, &callbacks, null);
+        defer plain.deinit();
+        _ = try plain.run("hello");
+    }
+    try std.testing.expect(!pathExists(ledger));
+
+    const origin = url[0 .. std.mem.indexOf(u8, url, "/v1/") orelse url.len];
+    var gateway = try EnvOverride.set("METASK_GATEWAY_URL", try fixture.arena().dupeZ(u8, origin));
+    defer gateway.restore();
+    var metask: SessionHost = undefined;
+    try metask.init(&fixture, url, fixture.settings.root, &.{}, null, &callbacks, null);
+    defer metask.deinit();
+    _ = try metask.run("hello");
+    const records = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, ledger, fixture.arena(), .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, records, "\"protocol\":\"anthropic_messages\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, records, "\"model\":\"test-model\"") != null);
+}
+
 const KgServiceStandIn = struct {
     marker: []const u8,
     port: u16,
@@ -20992,6 +21026,43 @@ test "L2 task tools: a foreground Task runs a sub-agent on the Session's route a
     try std.testing.expect(std.mem.indexOf(u8, child, "CHILD_PROMPT") != null);
     try std.testing.expectEqualStrings("\"test-model\"", (server.requestAt(1) orelse return error.NoRequestCaptured).jsonField("model").?);
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "CHILD_ANSWER") != null);
+}
+
+test "L2 run policy: model_tiers resolves a Task's tier name to the Host's model and effort, and a policy without it keeps the sub-agent on the parent's model" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("t1", "Task", "{\\\"description\\\":\\\"probe\\\",\\\"prompt\\\":\\\"TIERED\\\",\\\"model\\\":\\\"haiku\\\"}"),
+        childAnswerSse("TIER_ANSWER"),
+        FINAL_SSE,
+        teamToolSse("t2", "Task", "{\\\"description\\\":\\\"probe\\\",\\\"prompt\\\":\\\"UNTIERED\\\",\\\"model\\\":\\\"low\\\"}"),
+        childAnswerSse("PLAIN_ANSWER"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("Task"), sdk.bytesView("TaskOutput") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    const echoed = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"model_tiers\":{\"low\":{\"model\":\"tier-low-model\",\"effort\":\"low\"}}}"));
+    const low = echoed.get("model_tiers").?.object.get("low").?.object;
+    try std.testing.expectEqualStrings("tier-low-model", low.get("model").?.string);
+    try std.testing.expectEqualStrings("low", low.get("effort").?.string);
+    _ = try host.run("delegate");
+    try std.testing.expectEqualStrings("\"tier-low-model\"", (server.requestAt(1) orelse return error.NoRequestCaptured).jsonField("model").?);
+
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{}"));
+    _ = try host.run("delegate again");
+    try std.testing.expectEqualStrings("\"test-model\"", (server.requestAt(4) orelse return error.NoRequestCaptured).jsonField("model").?);
+
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"model_tiers\":{\"mid\":{\"model\":\" \"}}}"), wire.STATUS_INVALID_ARGUMENT, "invalid_run_policy");
 }
 
 fn childAnswerSse(comptime text: []const u8) []const u8 {
