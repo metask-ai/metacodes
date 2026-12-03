@@ -1314,7 +1314,7 @@ function concurrencyControl(setting, canRun, onChange = render) {
   const result = state.concurrencyResult;
   const warning = result?.concurrency === setting.concurrency && result.warning;
   const hint = '所有 Profile 同时运行的 trial 总数：运行中和等待的评测集轮流各分到 1 个，余下的平均分给它们';
-  const autoHint = '勾选后这个数是上限：执行机器 CPU 或内存超过 80% 时少开 trial，空闲时逐步加到上限（WorkBuddy 不支持）';
+  const autoHint = '勾选后这个数是上限：执行机器 CPU 或内存超过 80% 时少开 trial，空闲时逐步加到上限';
   const feedback = h('span', { class: 'muted', role: 'status', text: warning || hint });
   const form = h('form', { class: 'rename' }, input,
     h('label', { class: 'check', title: autoHint }, auto, h('span', { text: '按负载自动调整' })),
@@ -1447,7 +1447,7 @@ const SETUP_RESULT = { running: '进行中', ready: '已就绪', planned: '预�
 const RUN_STATUS = { queued: '等待启动', starting: '准备环境', running: '运行中',
   cancelling: '正在停止', cancelled: '已停止', finished: '运行完成', failed: '执行失败', interrupted: '执行中断' };
 
-const RUNNERS = { 'harbor-registry': 'Harbor 注册表', 'harbor-local': '本地生成数据集', workbuddy: 'WorkBuddy' };
+const RUNNERS = { 'harbor-registry': 'Harbor 注册表', 'harbor-local': '本地生成数据集' };
 // The LLM judge that scores a suite/run: model id and how it is reached.
 const judgeText = (j) => '评委 ' + j.model + (j.via === 'metask' ? '（Metask 网关）' : j.via === 'host_env' ? '（执行机器环境变量）' : '');
 
@@ -1680,9 +1680,7 @@ function runForm(c, refreshForm, dialog, close) {
   const facts = h('span', { class: 'form-facts' });
 
   function setupReasons() {
-    const harbor = [...state.suitePick.keys()].some((id) => (byId.get(id) || {}).runner !== 'workbuddy');
-    return [...(c.global_reasons || []), ...(harbor ? (c.harbor_reasons || []) : []),
-      ...(harbor ? (selectedExecutor().reasons || []) : [])];
+    return [...(c.global_reasons || []), ...(c.harbor_reasons || []), ...(selectedExecutor().reasons || [])];
   }
   function syncSubmit() {
     const picked = [...state.suitePick.entries()];

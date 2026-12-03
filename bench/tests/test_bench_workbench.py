@@ -1966,12 +1966,11 @@ class LayeringTest(unittest.TestCase):
         self.assertLessEqual({agent.replace('.', '/') + '.py' for agent in agents}, set(names))
         probe = ('import json, sys\n'
                  'import bench.harbor.cli, bench.harbor.viewer.server, bench.harbor.bench.worker\n'
-                 'import bench.harbor.suites.workbuddy, bench.harbor.adapters.gaia2_cli, bench.workbuddy.stage_artifacts\n'
-                 'from bench.workbuddy.install_overlay import _overlay_sources\n'
+                 'import bench.harbor.adapters.gaia2_cli, bench.harbor.adapters.workbuddy_web, bench.workbuddy.trace\n'
                  'outside = [m.__file__ for m in list(sys.modules.values())\n'
                  '           if getattr(m, "__file__", None) and not m.__file__.startswith(sys.argv[1])\n'
                  '           and m.__file__.startswith(sys.argv[2])]\n'
-                 'print(json.dumps({"overlay": sorted(p.as_posix() for p, _ in _overlay_sources()), "outside": outside}))')
+                 'print(json.dumps({"outside": outside}))')
         with tempfile.TemporaryDirectory() as temp:
             for name in names:
                 (Path(temp) / name).parent.mkdir(parents=True, exist_ok=True)
@@ -1981,7 +1980,6 @@ class LayeringTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         value = json.loads(done.stdout)
         self.assertEqual(value['outside'], [])
-        self.assertIn('src/workbuddy_bench/agents/metacodes_agent.py', value['overlay'])
 
 
 class StopServiceConnectionTest(unittest.TestCase):

@@ -46,7 +46,7 @@ running Harbor run without stopping it (Handoff): Harbor stays with its
 keeper, the new driver serves the listening sockets the old one passes over
 (relay, egress forwarder, attach, handoff), with the relay's TLS files from
 the run directory, and the old one finishes what it had accepted. Its
-session gets a `handoff` event and attaches again, now to the new driver. Runs started by a driver from before this, and WorkBuddy runs, keep
+session gets a `handoff` event and attaches again, now to the new driver. Runs started by a driver from before this keep
 their driver to the end.
 
 With `"egress"` in the spec, the driver starts the run's egress

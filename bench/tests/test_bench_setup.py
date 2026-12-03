@@ -39,6 +39,7 @@ from bench.harbor import cli, live_concurrency
 from bench.harbor.command import BUNDLE_EXECUTABLES, check_bundle
 from bench.harbor.bench import data, executors, remote, setup, worker
 from bench.harbor.bench import node as node_protocol
+from bench import workbuddy
 from bench.harbor.viewer import server
 from bench.harbor.bench.runner import RunManager, atomic_json
 from bench.harbor.bench.workbench import Workbench
@@ -52,6 +53,16 @@ from bench.tests.test_bench_workbench import (FAKE_HARBOR, RotatingGateway, gaia
 # ephemeral or randomly drawn ports, so bench/tests/run.py runs the classes
 # side by side.
 SPLIT_BY_CLASS = True
+
+
+def workbuddy_source(state_root):
+    root = state_root / "workbuddy" / workbuddy.source_name()
+    (root / "src/workbuddy_bench").mkdir(parents=True)
+    (root / "src/workbuddy_bench/__init__.py").write_text("")
+    (root / "pyproject.toml").write_text("[project]\nname = \"workbuddy-bench\"\n")
+    (root / "LICENSE").write_text("license\n")
+    (root / workbuddy.SOURCE_COMPLETE).touch()
+    return root
 
 FAKES = r'''
 import json, os, shutil, subprocess, sys, time
@@ -91,6 +102,8 @@ elif name == "uv":
     elif args[:2] == ["tool", "install"]:
         place("harbor", Path(env["HOME"]) / ".local/bin")
         (state / "harbor").touch()
+        requirements = [args[i + 1] for i, arg in enumerate(args) if arg == "--with"]
+        (Path(env["HOME"]) / ".local/uv-receipt.toml").write_text(json.dumps(requirements))
 elif name == "curl":
     url = args[-1]
     if "astral.sh/uv/" in url:
@@ -304,27 +317,6 @@ elif name == "metacodes":
     print("METASK_VERIFICATION_URI=https://example.invalid/device", file=sys.stderr, flush=True)
     print("METASK_USER_CODE=ABCD-1234", file=sys.stderr, flush=True)
     print("Open https://example.invalid/device and enter the code ABCD-1234", file=sys.stderr, flush=True)
-'''
-
-# Appended to test_bench_suites.FAKE_UV: WorkBuddy's host proxy making model
-# requests for a while, through whatever endpoint and key it was given.
-FAKE_UV_REQUESTS = r'''
-import time, urllib.error, urllib.request
-statuses = []
-for _ in range(int(os.environ.get('FAKE_RELAY_REQUESTS') or 0)):
-    request = urllib.request.Request(os.environ[spec['backend_url_env']], data=b'{}', method='POST',
-                                     headers={'Authorization': 'Bearer ' + os.environ[spec['backend_key_env']]})
-    try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            response.read()
-            statuses.append(response.status)
-    except urllib.error.HTTPError as exc:
-        statuses.append(exc.code)
-    time.sleep(float(os.environ.get('FAKE_RELAY_INTERVAL') or 0))
-(jobs_dir.parent / 'relay-statuses.json').write_text(json.dumps(statuses))
-observed = json.loads((jobs_dir.parent / 'observed.json').read_text())
-observed['key'] = os.environ.get(spec['backend_key_env'])
-(jobs_dir.parent / 'observed.json').write_text(json.dumps(observed))
 '''
 
 SIMPLE = ("uname", "brew", "uv", "curl", "sudo", "docker", "colima", "ssh", "zig", "metacodes", "sysctl",
@@ -544,6 +536,7 @@ class SetupFixture(unittest.TestCase):
         atomic_json(native, {"custom_providers": {"tokenjoy": {
             "channels": [{"id": "default", "protocol": "openai_chat", "base_url": "https://tokenjoy.invalid/v1"}],
             "models": [{"request_model_id": "test-model"}]}}})
+        self.workbuddy_source = workbuddy_source(self.state / "bench")
         atomic_json(self.config, {"auth_mode": "provider", "provider_config": str(native), "model": "tokenjoy/test-model",
                                   "key_env": "TOKENJOY_API_KEY", "jobs_dir": str(self.state / "bench/jobs"),
                                   "metacodes": {"binary": str(self.templates / "metacodes"), "version": "9.9.9"},
@@ -582,7 +575,8 @@ class LocalSetupTest(SetupFixture):
         progress = setup.run_setup(self.config, dry_run=True)
         planned = self.mutations(progress)
         self.assertIn("brew install uv", planned)
-        self.assertTrue(any(c.endswith("uv tool install --force --python 3.12 harbor==0.26.0'") for c in planned), planned)
+        self.assertTrue(any(c.endswith(f"uv tool install --force --python 3.12 harbor==0.26.0 --with {self.workbuddy_source}'")
+                            for c in planned), planned)
         self.assertIn("brew install docker docker-compose docker-buildx colima", planned)
         start = next(c for c in planned if c.startswith("colima start"))
         for flag in ("--vm-type vz", "--vz-rosetta", "--arch aarch64", "--runtime docker", "--mount " + str(self.home.resolve()) + ":w"):
@@ -604,7 +598,8 @@ class LocalSetupTest(SetupFixture):
         brew = [c[1] for c in self.calls("brew") if c[1][:1] == ["install"]]
         self.assertEqual(brew, [["install", "uv"], ["install", "docker", "docker-compose", "docker-buildx", "colima"]])
         self.assertEqual([c[1][:2] for c in self.calls("uv") if c[1][:2] == ["tool", "install"]], [["tool", "install"]])
-        self.assertIn(["tool", "install", "--force", "--python", "3.12", "harbor==0.26.0"], [c[1] for c in self.calls("uv")])
+        self.assertIn(["tool", "install", "--force", "--python", "3.12", "harbor==0.26.0", "--with", str(self.workbuddy_source)],
+                      [c[1] for c in self.calls("uv")])
         start = next(c[1] for c in self.calls("colima") if c[1][:1] == ["start"])
         self.assertEqual(start[start.index("--vm-type") + 1], "vz")
         self.assertIn(["run", "--rm", "--platform", "linux/amd64", "alpine:3.20", "uname", "-m"], [c[1] for c in self.calls("docker")])
@@ -985,6 +980,7 @@ class ExecutorEntryTest(SetupFixture):
         harbor = home / ".local/bin/harbor"
         harbor.write_text('#!/bin/sh\necho "harbor 0.26.0"\n')
         harbor.chmod(0o755)
+        (home / ".local/uv-receipt.toml").write_text(json.dumps([workbuddy.source_name()]))
         os.symlink(self.templates / "uv", self.remote_bin / "uv")
         (self.root / "state-remote").mkdir(exist_ok=True)
         (self.root / "state-remote" / "harbor").touch()
@@ -1025,7 +1021,7 @@ class SshExecutorTest(SetupFixture):
         ssh_commands = [c[1][-1] for c in self.calls("ssh")]
         self.assertTrue(all(c[1][c[1].index("-p") + 1] == "22" and "bench@10.126.126.1" in c[1] for c in self.calls("ssh")))
         self.assertTrue(any("astral.sh/uv/0.13.9/install.sh" in c and "UV_INSTALL_DIR" in c for c in ssh_commands))
-        self.assertTrue(any("uv tool install --force --python 3.12 harbor==0.26.0" in c for c in ssh_commands))
+        self.assertTrue(any("uv tool install --force --python 3.12 harbor==0.26.0 --with " in c for c in ssh_commands))
         self.assertIn(["-n", "sh", "-c", "curl -fsSL https://get.docker.com | sh"],
                       [c[1] for c in self.calls("sudo", "remote")])
         self.assertEqual([c for c in self.calls() if c[0] in ("brew", "colima")], [])
@@ -1166,8 +1162,8 @@ class SshRunTest(SetupFixture):
         harbor.chmod(0o755)
         os.symlink(self.templates / "docker", self.remote_bin / "docker")
         os.environ["FAKE_REMOTE_DOCKER_DAEMON"] = "1"
-        from bench.tests.test_bench_suites import workbuddy_bundle
-        bundle = workbuddy_bundle(self.root / "bundle")
+        from bench.tests.test_bench_suites import linux_bundle
+        bundle = linux_bundle(self.root / "bundle")
         self.add_ssh_executor(metrics_bind="127.0.0.1", metrics_enabled=profile)
         cfg = self.cfg()
         cfg.update(auth_mode="metask", account_state_dir=str(state), bundle=str(bundle), metrics_enabled=profile,
@@ -2253,14 +2249,9 @@ class SuiteOnExecutorTest(SetupFixture):
         self.assertEqual((catalog["ready"], catalog["reasons"]), (False, local["reasons"]))
         self.assertEqual(tb["reasons"], local["reasons"])
         wb = suites_by_id["workbuddy-code"]
-        # On the SSH executor its readiness is what the node reports about
-        # its own WorkBuddy checkout.
         on_ssh = wb["executors"]["relay-4090"]["reasons"]
-        self.assertTrue(any("未配置 WorkBuddy checkout" in r for r in on_ssh), on_ssh)
-        # WorkBuddy brings its own Harbor: the local executor's Harbor/Docker
-        # probe is not its readiness (it checks its own tools).
-        self.assertFalse(set(local["reasons"]) & set(wb["executors"]["devbox-mac"]["reasons"]) - set(wb["suite_reasons"]))
-        with self.assertRaisesRegex(ValueError, "未配置 WorkBuddy checkout"):
+        self.assertTrue(any("relay-4090 的 Harbor 环境没有装 WorkBuddy-Bench" in r for r in on_ssh), on_ssh)
+        with self.assertRaisesRegex(ValueError, "WorkBuddy-Bench"):
             client.request("api/runs", {"suite": "workbuddy-code", "model": "metask/session-model",
                                         "tasks": ["bug_fix-easy-alpha"], "executor": "relay-4090"})
         with self.assertRaisesRegex(ValueError, "Docker"):
@@ -2273,264 +2264,6 @@ class SuiteOnExecutorTest(SetupFixture):
         self.assertIn("执行机器：relay-4090", text)
         self.assertIn("竞赛数学：", text)
         self.assertIn(f"执行机器：relay-4090（SSH bench@10.126.126.1:22） · Bench {bench.VERSION}：已就绪", text)
-
-    def test_workbuddy_runs_on_the_ssh_node_with_the_nodes_own_checkout(self):
-        """The node reports its WorkBuddy checkout, tasks and readiness; a run
-        uses that checkout there with an image staged from the run's bundle,
-        behind the node's relay, which receives each refreshed session token
-        over the SSH stdin."""
-        from bench.harbor.bench.setup import sha256_file
-        from bench.harbor.suites import workbuddy as wb_suite
-        from bench.tests.test_bench_suites import FAKE_UV, workbuddy_checkout
-        from bench.workbuddy import WORKBUDDY_JUDGE_KEY_ENV
-        gateway = RotatingGateway(self.root, lifetime=4)
-        self.addCleanup(gateway.close)
-        manager, client, _ = self.prepare_remote(gateway=gateway)
-        os.environ.update(METACODES_BENCH_REFRESH_MARGIN="2", METACODES_BENCH_REFRESH_INTERVAL="0.2",
-                          FAKE_RELAY_REQUESTS="30", FAKE_RELAY_INTERVAL="0.3")
-        uv = self.remote_home / ".local/bin/uv"
-        uv.write_text(FAKE_UV.format(python=sys.executable, judge=WORKBUDDY_JUDGE_KEY_ENV) + FAKE_UV_REQUESTS)
-        uv.chmod(0o755)
-        # WorkBuddy brings its own Harbor: the executor's missing Harbor CLI
-        # keeps Harbor suites from running there, not WorkBuddy.
-        (self.remote_home / ".local/bin/harbor").unlink()
-        repo = self.node_checkout(workbuddy_checkout)
-        # The mount image is built with buildx: a node without it says so.
-        os.environ["FAKE_NO_BUILDX"] = "1"
-        catalog = client.request("api/workbench")
-        wb = next(s for s in catalog["suites"] if s["id"] == "workbuddy-code")
-        self.assertTrue(any("buildx" in r for r in wb["executors"]["relay-4090"]["reasons"]), wb["executors"])
-        del os.environ["FAKE_NO_BUILDX"]
-        manager.probe_cache.clear()
-        catalog = client.request("api/workbench")
-        wb = next(s for s in catalog["suites"] if s["id"] == "workbuddy-code")
-        tb = next(s for s in catalog["suites"] if s["id"] == "terminal-bench-2.1")
-        self.assertTrue(wb["executors"]["relay-4090"]["ready"], wb["executors"]["relay-4090"])
-        self.assertFalse(tb["executors"]["relay-4090"]["ready"])
-        self.assertFalse(wb["executors"]["devbox-mac"]["ready"])  # no checkout on the workbench machine
-        relay = next(e for e in catalog["executors"] if e["name"] == "relay-4090")
-        self.assertEqual(relay["node"]["version"], bench.VERSION)
-        self.assertIn(f"Bench {bench.VERSION}", relay["label"])
-        self.assertEqual(len(client.request("api/suite?id=workbuddy-code&executor=relay-4090")["tasks"]), 3)
-        self.assertEqual(client.request("api/suite?id=workbuddy-code")["tasks"], [])
-        with self.assertRaisesRegex(ValueError, "没有这些任务"):
-            client.request("api/runs", {"suite": "workbuddy-code", "model": "metask/session-model",
-                                        "tasks": ["not-a-workbuddy-task"], "executor": "relay-4090"})
-        # The mount image of an earlier staging is cached under the shared
-        # tag, which run.sh would reuse (and another workbench could move):
-        # the run mounts an image of its own tag, staged from its bundle.
-        images = Path(os.environ["FAKE_REMOTE_STATE"]) / "images"
-        images.mkdir(parents=True, exist_ok=True)
-        (images / wb_suite.HARNESS_IMAGE.replace("/", "_")).touch()
-        run = client.request("api/runs", {"suite": "workbuddy-code", "model": "metask/session-model",
-                                          "tasks": ["bug_fix-easy-alpha", "data_quality-hard-beta"],
-                                          "attempts": 1, "concurrency": 2, "executor": "relay-4090"})
-        final = wait_run(manager, run["name"], timeout=60)
-        self.assertEqual(final["status"], "finished", data.tail(manager.records / (run["name"] + ".log")))
-        local = self.remote_home / ".metacodes-bench/jobs" / run["name"]
-        observed = json.loads((local / "observed.json").read_text())
-        self.assertEqual(Path(observed["cwd"]).resolve(), repo.resolve())
-        self.assertEqual(final["features"], run["features"])
-        self.assertEqual({key: value for key, value in observed["job"]["harness_params_override"].items()
-                          if key != "METACODES_REASONING_EFFORT"},
-                         {wb_suite.FEATURE_PARAMS[name]: True for name in run["features"]})
-        # WorkBuddy holds a placeholder and talks to the node's loopback relay.
-        self.assertTrue(observed["key"].startswith("mcb-"), observed["key"])
-        self.assertTrue(observed["base_url"].startswith("http://127.0.0.1:"), observed["base_url"])
-        self.assertTrue(observed["base_url"].endswith("/workbuddy/v1/messages"), observed["base_url"])
-        # Every request across 2.5 token lifetimes was authorized upstream with
-        # tokens that could only have arrived over the channel.
-        self.assertEqual(json.loads((local / "relay-statuses.json").read_text()), [200] * 30)
-        self.assertGreaterEqual(len({token for token, _, _ in gateway.requests}), 3)
-        self.assertTrue(all(ok for _, ok, _ in gateway.requests), gateway.requests)
-        self.assertGreaterEqual(final["credential"]["refresh_count"], 2)
-        slug = "metacodes-" + run["name"]
-        self.assertFalse((repo / "configs/jobs" / (slug + ".yaml")).exists())
-        view = client.request("api/job?name=" + run["name"])
-        self.assertEqual((view["summary"]["counts"]["pass"], view["summary"]["counts"]["fail"]), (1, 1))
-        builds = [c[1] for c in self.calls("docker", "remote") if c[1][:2] == ["buildx", "build"]]
-        tag = wb_suite.run_image_tag(run["name"])
-        self.assertEqual(len(builds), 1, builds)
-        self.assertEqual(builds[0][builds[0].index("--tag") + 1], tag)
-        self.assertNotEqual(Path(builds[0][-1]).resolve(), (repo / wb_suite.HARNESS_CONTEXT).resolve())
-        staged = json.loads((images / (tag + ".manifest").replace("/", "_")).read_text())
-        self.assertEqual({label: row["sha256"] for label, row in staged["executables"].items()},
-                         {"metacodes": sha256_file(self.root / "bundle/bin/metacodes"),
-                          "tinykg": sha256_file(self.root / "bundle/vendor/tinykg/tinykg"),
-                          "metacodes-formal-kernel":
-                              sha256_file(self.root / "bundle/libexec/metacodes/metacodes-formal-kernel"),
-                          "ripgrep": sha256_file(self.root / "bundle/bin/rg")})
-        # WorkBuddy resolved that tag through the run's own harness version,
-        # the pinned one plus the image; both transient files are gone and the
-        # run's tag is removed (the shared one is untouched).
-        self.assertEqual(observed["job"]["harness"], "metacodes/" + slug)
-        pinned = (repo / wb_suite.HARNESS_VERSIONS / "0.1.0.yaml").read_text()
-        self.assertEqual(observed["harness_version"], pinned.rstrip("\n") + f'\n  mount:\n    images:\n      local: "{tag}"\n')
-        self.assertFalse((repo / wb_suite.HARNESS_VERSIONS / (slug + ".yaml")).exists())
-        self.assertIn(["image", "rm", tag], [c[1] for c in self.calls("docker", "remote")])
-        self.assertTrue((images / wb_suite.HARNESS_IMAGE.replace("/", "_")).exists())
-        self.assertIsNotNone(json.loads((self.remote_home / ".metacodes-bench/jobs" / run["name"] / "result.json").read_text())["finished_at"])
-        remote_files = [p for p in self.remote_home.rglob("*") if p.is_file() and ".metacodes-bench/" in str(p)]
-        public = b"".join(p.read_bytes() for p in remote_files + list(manager.records.iterdir())
-                          + [p for p in local.rglob("*") if p.is_file()])
-        for secret in gateway.issued:
-            self.assertNotIn(secret.encode(), public, secret)
-
-    def test_claude_code_runs_workbuddy_on_the_ssh_node_without_a_bundle_or_run_image(self):
-        from bench.harbor.suites import workbuddy as wb_suite
-        from bench.tests.test_bench_suites import FAKE_UV, workbuddy_checkout
-        from bench.workbuddy import WORKBUDDY_JUDGE_KEY_ENV
-        gateway = RotatingGateway(self.root, lifetime=60)
-        self.addCleanup(gateway.close)
-        manager, client, _ = self.prepare_remote(gateway=gateway)
-        uv = self.remote_home / ".local/bin/uv"
-        uv.write_text(FAKE_UV.format(python=sys.executable, judge=WORKBUDDY_JUDGE_KEY_ENV) + FAKE_UV_REQUESTS)
-        uv.chmod(0o755)
-        repo = self.node_checkout(workbuddy_checkout)
-        run = manager.launch({"suite": "workbuddy-code", "model": "metask/session-model",
-                              "tasks": ["bug_fix-easy-alpha"], "attempts": 1, "concurrency": 1,
-                              "executor": "relay-4090"}, harness={"name": "claude-code", "version": "2.1.333"})
-        final = wait_run(manager, run["name"], timeout=60)
-        self.assertEqual(final["status"], "finished", data.tail(manager.records / (run["name"] + ".log")))
-        observed = json.loads((self.remote_home / ".metacodes-bench/jobs" / run["name"] / "observed.json").read_text())
-        slug = "metacodes-" + run["name"]
-        self.assertEqual(observed["job"]["harness"], "claude-code/" + slug)
-        self.assertEqual(json.loads(observed["harness_version"])["harness"]["params"],
-                         {"CLAUDE_CODE_VERSION": "2.1.333", "CLAUDE_CODE_MAX_TURNS": 256})
-        self.assertTrue(observed["base_url"].endswith("/workbuddy/v1/messages"), observed["base_url"])
-        self.assertTrue(observed["key"].startswith("mcb-"), observed["key"])
-        self.assertFalse((repo / wb_suite.harness_versions("claude-code") / (slug + ".yaml")).exists())
-        docker = [c[1] for c in self.calls("docker", "remote")]
-        self.assertFalse([c for c in docker if c[:2] == ["buildx", "build"] or c[:2] == ["image", "rm"]], docker)
-        self.assertFalse(list((self.remote_home / ".metacodes-bench").rglob("bundles/*")))
-
-    def node_checkout(self, workbuddy_checkout):
-        """A WorkBuddy checkout the node prepared."""
-        repo = workbuddy_checkout(self.remote_home)
-        atomic_json(self.remote_home / ".metacodes/bench/workbench.json", {"workbuddy_checkout": str(repo)})
-        return repo
-
-    def test_a_slow_mount_image_build_keeps_the_channel_alive_and_cancels(self):
-        """The node builds the run's mount image under heartbeats; a cancel
-        during the build kills it and ends the run before WorkBuddy starts."""
-        from bench.tests.test_bench_suites import workbuddy_checkout
-        self.prepare_remote()
-        uv = self.remote_home / ".local/bin/uv"
-        uv.write_text("#!/bin/sh\ntouch \"$HOME/uv-ran\"\n")
-        uv.chmod(0o755)
-        self.node_checkout(workbuddy_checkout)
-        spec = {"schema_version": 1, "runner": "workbuddy", "jobs_dir": "jobs", "name": "slow", "suite": "workbuddy-code",
-                "model": "metask/session-model", "tasks": ["bug_fix-easy-alpha"], "attempts": 1, "concurrency": 1,
-                "account_gateway": "http://127.0.0.1:9", "bundle": str(self.root / "bundle")}
-        (self.remote_home / "spec.json").write_text(json.dumps(spec))
-        relay = executors.find(self.cfg(), "relay-4090")
-        env = {**os.environ, "FAKE_BUILD_DELAY": "60"}
-        process = subprocess.Popen(executors.node_argv(relay, "run", "spec.json"), stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, env=env)
-        self.addCleanup(process.kill)
-        process.stdin.write(b'{"env": {}, "credential": "access"}\n')
-        process.stdin.flush()
-        beats = [json.loads(process.stdout.readline()) for _ in range(2)]
-        self.assertEqual([(e["event"], e.get("phase")) for e in beats], [("heartbeat", "prepare")] * 2)
-        started = time.monotonic()
-        process.stdin.write(b"cancel\n")
-        process.stdin.flush()
-        events = [json.loads(line) for line in process.stdout]
-        # The process itself ends with the reported code (the stdin reader
-        # never holds up its exit) while the channel is still open.
-        self.assertEqual(process.wait(30), 130)
-        self.assertLess(time.monotonic() - started, 10)
-        self.assertEqual(events[-1], {"event": "exit", "code": 130, "cancelled": True})
-        self.assertNotIn("started", [e["event"] for e in events])
-        self.assertFalse((self.remote_home / "uv-ran").exists())
-
-    def test_cleanup_runs_under_heartbeats_before_the_one_terminal_event(self):
-        """A finished WorkBuddy run removes its tag and transient harness
-        version (slowly here) while heartbeats continue, then reports once."""
-        from bench.harbor.suites import workbuddy as wb_suite
-        from bench.tests.test_bench_suites import workbuddy_checkout
-        self.prepare_remote()
-        uv = self.remote_home / ".local/bin/uv"
-        uv.write_text("#!/bin/sh\nexit 0\n")
-        uv.chmod(0o755)
-        repo = self.node_checkout(workbuddy_checkout)
-        spec = {"schema_version": 1, "runner": "workbuddy", "jobs_dir": "jobs", "name": "quick",
-                "suite": "workbuddy-code", "model": "metask/session-model", "tasks": ["bug_fix-easy-alpha"],
-                "attempts": 1, "concurrency": 1, "account_gateway": "http://127.0.0.1:9", "bundle": str(self.root / "bundle")}
-        (self.remote_home / "spec.json").write_text(json.dumps(spec))
-        relay = executors.find(self.cfg(), "relay-4090")
-        env = {**os.environ, "FAKE_RM_DELAY": "5"}
-        process = subprocess.Popen(executors.node_argv(relay, "run", "spec.json"), stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, env=env)
-        self.addCleanup(process.kill)
-        process.stdin.write(b'{"env": {}, "credential": "access"}\n')
-        process.stdin.flush()
-        events = [json.loads(line) for line in process.stdout]
-        self.assertEqual(process.wait(30), 0)
-        kinds = [(e["event"], e.get("phase")) for e in events]
-        exit_at = kinds.index(("exit", None))
-        self.assertEqual(exit_at, len(events) - 1, kinds)
-        self.assertEqual(events[-1], {"event": "exit", "code": 0, "cancelled": False})
-        self.assertGreaterEqual(kinds[kinds.index(("started", None)):].count(("heartbeat", "finish")), 2, kinds)
-        self.assertIn(["image", "rm", wb_suite.run_image_tag("quick")], [c[1] for c in self.calls("docker", "remote")])
-        self.assertFalse((repo / wb_suite.HARNESS_VERSIONS / "metacodes-quick.yaml").exists())
-
-    def test_a_workbuddy_launch_failure_cleans_up_and_reports_the_real_error(self):
-        """uv breaks after the readiness check: the node removes the run's tag
-        and transient harness versions, then reports why it could not start."""
-        from bench.harbor.suites import workbuddy as wb_suite
-        from bench.tests.test_bench_suites import workbuddy_checkout
-        manager, client, _ = self.prepare_remote()
-        uv = self.remote_home / ".local/bin/uv"
-        uv.write_text("#!/bin/sh\nexit 0\n")
-        uv.chmod(0o755)
-        repo = self.node_checkout(workbuddy_checkout)
-        os.environ["FAKE_BUILD_BREAKS"] = str(uv)
-        spec = {"schema_version": 1, "runner": "workbuddy", "jobs_dir": "jobs", "name": "broken",
-                "suite": "workbuddy-code", "model": "metask/session-model", "tasks": ["bug_fix-easy-alpha"],
-                "attempts": 1, "concurrency": 1, "account_gateway": "http://127.0.0.1:9", "bundle": str(self.root / "bundle")}
-        (self.remote_home / "spec.json").write_text(json.dumps(spec))
-        relay = executors.find(self.cfg(), "relay-4090")
-        process = subprocess.Popen(executors.node_argv(relay, "run", "spec.json"), stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE)
-        self.addCleanup(process.kill)
-        process.stdin.write(b'{"env": {}, "credential": "access"}\n')
-        process.stdin.flush()
-        events = [json.loads(line) for line in process.stdout]
-        self.assertEqual(process.wait(30), 2)
-        self.assertNotIn("started", [e["event"] for e in events])
-        self.assertEqual(events[-1]["event"], "error", events)
-        self.assertIn("启动失败", events[-1]["message"])
-        self.assertIn(str(uv), events[-1]["message"])
-        self.assertIn(["image", "rm", wb_suite.run_image_tag("broken")], [c[1] for c in self.calls("docker", "remote")])
-        self.assertEqual(list((repo / wb_suite.HARNESS_VERSIONS).glob("metacodes-broken*")), [])
-        self.assertEqual(list((repo / "configs").rglob("metacodes-broken*")), [])
-        # Through the worker, the run fails with that reason, not a lost channel.
-        uv.chmod(0o755)
-        run = client.request("api/runs", {"suite": "workbuddy-code", "model": "metask/session-model",
-                                          "tasks": ["bug_fix-easy-alpha"], "executor": "relay-4090"})
-        final = wait_run(manager, run["name"], timeout=60)
-        self.assertEqual(final["status"], "failed", final)
-        self.assertIn("启动失败", final["error"])
-        self.assertNotIn("SSH 连接中断", final["error"])
-        self.assertEqual(list((repo / "configs").rglob("metacodes-" + run["name"] + "*")), [])
-
-    def test_a_stale_node_overlay_refuses_a_workbuddy_run_with_gates(self):
-        from bench.harbor.suites import workbuddy as wb_suite
-        from bench.tests.test_bench_suites import workbuddy_checkout
-        manager, client, _ = self.prepare_remote()
-        uv = self.remote_home / ".local/bin/uv"
-        uv.write_text("#!/bin/sh\nexit 0\n")
-        uv.chmod(0o755)
-        repo = self.node_checkout(workbuddy_checkout)
-        (repo / wb_suite.AGENT).write_text("# an older overlay\n")
-        run = client.request("api/runs", {"suite": "workbuddy-code", "model": "metask/session-model",
-                                          "tasks": ["bug_fix-easy-alpha"], "executor": "relay-4090",
-                                          "features": ["stall_gate"]})
-        final = wait_run(manager, run["name"], timeout=60)
-        self.assertEqual(final["status"], "failed", final)
-        self.assertIn("install_overlay", final["error"])
-        self.assertEqual(list((repo / "configs").rglob("metacodes-" + run["name"] + "*")), [])
 
     def test_registry_suite_runs_on_ssh_executor_into_the_store(self):
         """A registry suite on an SSH executor is downloaded on the workbench

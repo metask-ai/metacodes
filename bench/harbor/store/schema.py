@@ -20,7 +20,7 @@ Layers:
 - normalized: `jobs`, `trials`, `requests`, `usage_events`,
   `verifier_tests`, queryable with SQL. A trial is keyed by its directory
   relative to the job (`task__id`, or `workbuddy/<run>/task__id` for a
-  WorkBuddy launch), so one name in two nested runs is two trials, as on
+  launch of the former WorkBuddy runner), so one name in two nested runs is two trials, as on
   disk; `row_json.trial` is the directory name the page shows.
 - projection: `jobs.header_json`, `trials.row_json` and `trials.detail_json`
   are exactly what bench/harbor/bench/data.py computes from the stored
