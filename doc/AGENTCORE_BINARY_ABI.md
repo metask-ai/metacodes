@@ -2829,6 +2829,15 @@ existing `error`/`step` refusal result. Hosts should use explicit rollback
 when they need to observe restoration errors; cancel/release are best effort.
 The response shape and the C table layout are unchanged.
 
+Before a delayed rollback or finish, the transaction checks both saved files'
+identity, timestamps and content digest against its completed writes. A later
+key login, token import or logout therefore takes precedence: explicit rollback
+or finish returns `CORE_ERROR` with `error: "SignInChanged"` and `step: "session"`,
+without restoring either file, clearing the default or revoking the old session.
+Cancel/release silently abandon the stale snapshots. A valid auth-file symlink
+is retained: save and restore address its resolved target; an unresolved auth
+link is refused before the token or auth file is written.
+
 All completion paths share `packages/ai/src/api/stored_sign_in.zig`. A failed
 model-choice write restores the exact previous bytes of `auth.json` and
 `oauth/metask.json`, including when a partial write already truncated the auth

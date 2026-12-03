@@ -743,7 +743,11 @@ pub fn completeLogin(login: *Login, request_json: []const u8, failure: *Failure)
             if (restore_error) |err| return refuseStep(failure, importMessage(err), err, "session");
             return finishCompletion(.nothing_replaced, .none, failure);
         }
-        const completion = pending.finish(login.token_json.?);
+        const completion = pending.finish(login.token_json.?) catch |err| {
+            pending.deinit();
+            login.pending = null;
+            return refuseStep(failure, importMessage(err), err, "session");
+        };
         pending.deinit();
         login.pending = null;
         rememberLoginModels(login);
@@ -788,7 +792,7 @@ pub fn completeLogin(login: *Login, request_json: []const u8, failure: *Failure)
         transferred = true;
         return response;
     }
-    const completion = transaction.finish(token_json);
+    const completion = transaction.finish(token_json) catch |err| return refuseStep(failure, importMessage(err), err, "session");
     const outcome = completion.replaced;
     const forgotten = completion.default;
     rememberLoginModels(login);

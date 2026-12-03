@@ -20,6 +20,9 @@ empty `### Migration`.
   with the runner. The optional `complete_login` JSON `action` (`store`, `finish`,
   `rollback`) lets a host bind its session before revoking the previous one;
   omitting it preserves single-call completion. No C layout or revision change.
+  Auth-file symlinks keep their target and link on rollback. A delayed rollback
+  or finish refuses superseded credentials with `SignInChanged`, preserving a
+  later key login, token import or logout.
 
 - `RuntimeConfigV1.progress_updates` (offset 80, Revision 30, #1046): 1 sends
   a Run whose tool rounds stay silent the bounded progress-update reminder;

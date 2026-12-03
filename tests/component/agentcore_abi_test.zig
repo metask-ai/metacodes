@@ -18227,6 +18227,114 @@ test "L2 auth: deferred Metask completion waits for the host, rejects duplicate 
     }
 }
 
+test "L2 auth: an overridden auth symlink and its target survive rollback cancel and release" {
+    const Ending = enum { rollback, cancel, release };
+    for (std.enums.values(Ending)) |ending| {
+        var fixture: AuthFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const a = fixture.arena();
+        var site = try harness.MockServer.startCassette(&.{ AUTH_MODELS, AUTH_USERINFO }, 0);
+        defer site.stop();
+        const origin = try authOrigin(a, site);
+        var site_env = try fixture.guard("METASK_SITE_URL", origin);
+        defer site_env.restore();
+        const target = try std.fmt.allocPrint(a, "{s}/shared-auth.json", .{fixture.settings.root});
+        const source = try std.fmt.allocPrint(a, "{s}/auth-link.json", .{fixture.settings.root});
+        const original = "{ \"api_key\": \"old-key\", \"selected_model\": \"old\" }\n";
+        try core.util_fs.writeAtomicPrivate(a, target, original);
+        try @import("platform").test_support.symlinkOrSkip(std.Io.Dir.cwd(), std.testing.io, "shared-auth.json", source, .{});
+        var auth_env = try fixture.guard("METACODES_AUTH_FILE", source);
+        defer auth_env.restore();
+        const login = try fixture.begin("{\"method\":\"token_response\"}");
+        var released = false;
+        defer if (!released) fixture.release(login);
+        try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(login, try fixture.tokenJson(origin, AUTH_ACCESS)));
+        _ = try fixture.settle(login);
+        try std.testing.expectEqual(wire.STATUS_OK, (try fixture.complete(login, "{\"action\":\"store\",\"model\":\"glm-5\",\"effort\":\"low\"}")).code);
+        switch (ending) {
+            .rollback => try std.testing.expectEqual(wire.STATUS_OK, (try fixture.complete(login, "{\"action\":\"rollback\"}")).code),
+            .cancel => try fixture.cancel(login),
+            .release => {
+                fixture.release(login);
+                released = true;
+            },
+        }
+        try std.testing.expect(@import("platform").fs.isSymlink(try a.dupeZ(u8, source)));
+        try std.testing.expectEqualStrings(original, (try authFileOrAbsent(&fixture, target)).?);
+        try std.testing.expectEqualStrings(original, (try authFileOrAbsent(&fixture, source)).?);
+        try std.testing.expectEqual(@as(usize, 2), site.requestCount());
+    }
+}
+
+fn authFileOrAbsent(fixture: *AuthFixture, path: []const u8) !?[]const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, fixture.arena(), .limited(65536)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+}
+
+test "L2 auth: pending completion never undoes a later key login token import or logout" {
+    const Change = enum { key, token, logout };
+    const Ending = enum { rollback, cancel, release, finish };
+    for (std.enums.values(Change)) |change| for (std.enums.values(Ending)) |ending| {
+        var fixture: AuthFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const a = fixture.arena();
+        var site = try harness.MockServer.startCassette(&.{ AUTH_MODELS, AUTH_USERINFO, if (change == .key) AUTH_MODELS else "" }, 0);
+        defer site.stop();
+        const origin = try authOrigin(a, site);
+        var site_env = try fixture.guard("METASK_SITE_URL", origin);
+        defer site_env.restore();
+        var base_env = try fixture.guard("METACODES_BASE_URL", try std.fmt.allocPrint(a, "{s}/v1/messages", .{origin}));
+        defer base_env.restore();
+        try std.testing.expectEqual(wire.STATUS_OK, (try fixture.importToken("{}", try fixture.tokenJson(origin, AUTH_ACCESS))).code);
+        const path = (try metaskStatus(&fixture)).get("session").?.object.get("path").?.string;
+        const auth_path = try std.fmt.allocPrint(a, "{s}/auth.json", .{fixture.settings.root});
+        const login = try fixture.begin("{\"method\":\"token_response\"}");
+        var released = false;
+        defer if (!released) fixture.release(login);
+        try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(login, try fixture.tokenJson(origin, AUTH_NEXT_ACCESS)));
+        _ = try fixture.settle(login);
+        try std.testing.expectEqual(wire.STATUS_OK, (try fixture.complete(login, "{\"action\":\"store\",\"model\":\"glm-5\",\"effort\":\"low\"}")).code);
+        switch (change) {
+            .key => {
+                const later = try fixture.begin("{\"method\":\"api_key\"}");
+                defer fixture.release(later);
+                try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(later, AUTH_KEY));
+                _ = try fixture.settle(later);
+                try std.testing.expectEqual(wire.STATUS_OK, (try fixture.complete(later, "{\"model\":\"glm-5\",\"effort\":\"low\"}")).code);
+            },
+            .token => try std.testing.expectEqual(wire.STATUS_OK, (try fixture.importToken("{}", try fixture.tokenJson(origin, "at-auth-abi-later"))).code),
+            .logout => {
+                const result = try fixture.object(try fixture.logout("{}"));
+                try std.testing.expectEqualStrings("revoked", result.get("revocation").?.string);
+                try std.testing.expect((try authFileOrAbsent(&fixture, path)) == null);
+                try std.testing.expect((try authFileOrAbsent(&fixture, auth_path)) == null);
+            },
+        }
+        const before_auth = try authFileOrAbsent(&fixture, auth_path);
+        const before_session = try authFileOrAbsent(&fixture, path);
+        const requests = site.requestCount();
+        switch (ending) {
+            .rollback, .finish => {
+                const result = try fixture.complete(login, if (ending == .rollback) "{\"action\":\"rollback\"}" else "{\"action\":\"finish\"}");
+                try std.testing.expectEqual(wire.STATUS_CORE_ERROR, result.code);
+                try std.testing.expectEqualStrings("SignInChanged", (try fixture.object(result.json)).get("error").?.string);
+            },
+            .cancel => try fixture.cancel(login),
+            .release => {
+                fixture.release(login);
+                released = true;
+            },
+        }
+        try std.testing.expectEqualDeep(before_auth, try authFileOrAbsent(&fixture, auth_path));
+        try std.testing.expectEqualDeep(before_session, try authFileOrAbsent(&fixture, path));
+        try std.testing.expectEqual(requests, site.requestCount());
+    };
+}
+
 fn statusProvider(fixture: *AuthFixture, id: []const u8) !std.json.ObjectMap {
     const providers = (try fixture.object(try fixture.status())).get("providers").?.array;
     for (providers.items) |item| {

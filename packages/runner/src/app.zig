@@ -2209,7 +2209,10 @@ pub const App = struct {
             applied.rollback_error = transaction.rollback();
             return applied;
         };
-        const completion = transaction.finish(token_json);
+        const completion = transaction.finish(token_json) catch |err| {
+            applied.storage_error = err;
+            return applied;
+        };
         applied.replaced = completion.replaced;
         switch (completion.default) {
             .none => app.adoptMetaskDefault(),
