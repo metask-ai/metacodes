@@ -169,4 +169,12 @@ test {
     _ = @import("component/ui_backend_test.zig");
     _ = @import("component/vendor_dialect_test.zig");
     _ = @import("component/verification_checkpoint_test.zig");
+    _ = @import("component/formal_kernel_runner_test.zig");
+    _ = @import("component/headless_json_test.zig");
+    _ = @import("component/kg_integration_runner_test.zig");
+    _ = @import("component/kgd_e2e_runner_test.zig");
+    _ = @import("component/max_tokens_exhaustion_test.zig");
+    _ = @import("component/mcp_startup_oauth_test.zig");
+    _ = @import("component/output_semantics_runner_test.zig");
+    _ = @import("component/usage_report_test.zig");
 }

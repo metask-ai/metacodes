@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const cc = @import("cc");
+const cc = @import("test_runner");
 const core = @import("test_core");
 const process = @import("platform").process;
 

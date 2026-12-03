@@ -587,7 +587,7 @@ pub const TuiBackend = struct {
         const a = snap.alloc orelse return null;
 
         self.stopInput();
-        self.region.enterExclusiveOverlay();
+        self.region.enterExclusiveOverlay(.main);
         defer {
             self.region.exitExclusiveOverlay(app);
             self.startInput(fd, app, a) catch {};
@@ -620,7 +620,7 @@ pub const TuiBackend = struct {
                 const app = snap.app orelse return error.NotATty;
                 const th = if (self.theme) |t| t.* else theme_mod.dark;
                 self.stopInput();
-                self.region.enterExclusiveOverlay();
+                self.region.enterExclusiveOverlay(.main);
                 defer {
                     self.region.exitExclusiveOverlay(app);
                     if (snap.alloc) |a| self.startInput(fd, app, a) catch {};
@@ -851,7 +851,7 @@ pub const TuiBackend = struct {
             },
             .suspend_process => {
                 if (@import("builtin").os.tag == .windows) return;
-                self.region.enterExclusiveOverlay();
+                self.region.enterExclusiveOverlay(.main);
                 input.stopSelf();
                 _ = input.reconcileAfterResume(snap.fd);
                 self.region.exitExclusiveOverlay(app);
@@ -909,7 +909,7 @@ pub const TuiBackend = struct {
                 const sz = term.getSize(snap.fd);
                 const rows: usize = if (sz) |s| s.rows else 24;
                 const th = if (self.theme) |t| t.* else theme_mod.dark;
-                self.region.enterExclusiveOverlay();
+                self.region.enterExclusiveOverlay(.alternate);
                 // anchor_hint:DEAD since 2026-06-13 alt-screen 切换 —— viewer 已 `_ = anchor_hint;` 丢弃
                 // (独立缓冲全屏绝对定位,不需区顶 anchor)。此调用 + overlayAnchorHint/overlay_region_height
                 // 整条链路现为死代码,保留仅为遵守"其他保持不变"scope;后续清理时一并删。

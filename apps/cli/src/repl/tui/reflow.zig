@@ -111,6 +111,47 @@ pub const Anchor = struct {
     }
 };
 
+pub const Advance = struct {
+    rows: u32 = 0,
+    col: u16 = 0,
+
+    pub fn through(self: Advance, bytes: []const u8, cols: u16) Advance {
+        const width: usize = @max(cols, 1);
+        var rows = self.rows;
+        var col: usize = self.col;
+        var i: usize = 0;
+        while (i < bytes.len) {
+            switch (bytes[i]) {
+                0x1b => {
+                    i += @max(escapeLen(bytes[i..]), 1);
+                    continue;
+                },
+                '\r' => col = 0,
+                '\n' => {
+                    rows +|= 1;
+                    col = 0;
+                },
+                0x0b, 0x0c => rows +|= 1,
+                0x08 => col -|= 1,
+                '\t' => col = @max(col, @min((col / 8 + 1) * 8, width - 1)),
+                else => |b| if (b >= 0x20) {
+                    const len = @min(std.unicode.utf8ByteSequenceLength(b) catch 1, bytes.len - i);
+                    const glyph = term.displayWidth(bytes[i .. i + len]);
+                    if (glyph > 0 and col + glyph > width) {
+                        rows +|= 1;
+                        col = 0;
+                    }
+                    col += glyph;
+                    i += len;
+                    continue;
+                },
+            }
+            i += 1;
+        }
+        return .{ .rows = rows, .col = clampWidth(col) };
+    }
+};
+
 const Row = struct {
     /// Widest column the row reached.
     width: usize,
@@ -156,8 +197,10 @@ fn clampWidth(width: usize) u16 {
     return @intCast(@min(width, std.math.maxInt(u16)));
 }
 
-/// Bytes of the escape sequence at `s[0] == ESC`: CSI up to its final byte,
-/// OSC up to BEL or ST, anything else two bytes.
+/// Bytes of the escape sequence at `s[0] == ESC`: CSI up to its final byte;
+/// OSC up to BEL or ST; DCS, SOS, PM and APC up to ST; an escape with
+/// intermediate bytes (`ESC ( B`) up to its final byte, or up to the byte
+/// that cannot end it; anything else two bytes.
 fn escapeLen(s: []const u8) usize {
     if (s.len < 2) return s.len;
     switch (s[1]) {
@@ -168,13 +211,18 @@ fn escapeLen(s: []const u8) usize {
             }
             return s.len;
         },
-        ']' => {
+        ']', 'P', 'X', '^', '_' => {
             var j: usize = 2;
             while (j < s.len) : (j += 1) {
-                if (s[j] == 0x07) return j + 1;
+                if (s[1] == ']' and s[j] == 0x07) return j + 1;
                 if (s[j] == 0x1b and j + 1 < s.len and s[j + 1] == '\\') return j + 2;
             }
             return s.len;
+        },
+        0x20...0x2f => {
+            var j: usize = 2;
+            while (j < s.len and s[j] >= 0x20 and s[j] <= 0x2f) : (j += 1) {}
+            return if (j < s.len and s[j] >= 0x30 and s[j] <= 0x7e) j + 1 else j;
         },
         else => return 2,
     }
@@ -324,4 +372,57 @@ test "a frame with nothing below its cursor is never lowered" {
     const dialog = Anchor.atEnd("╭" ++ "─" ** 62 ++ "╮\n│" ++ " " ** 62 ++ "│\n╰" ++ "─" ** 62 ++ "╯", 80);
     try testing.expectEqual(@as(u16, 0), dialog.rowsBelow(40, true));
     try testing.expectEqual(@as(u16, 0), dialog.lowering(40, true, 23, 23));
+}
+
+test "advance moves down one row per line feed and ends at column 0 after one" {
+    const moved = (Advance{}).through("first\nsecond\n", 80);
+    try testing.expectEqual(@as(u32, 2), moved.rows);
+    try testing.expectEqual(@as(u16, 0), moved.col);
+}
+
+test "advance wraps a line wider than the terminal and waits at the last column of a full one" {
+    const wrapped = (Advance{}).through("x" ** 100, 80);
+    try testing.expectEqual(@as(u32, 1), wrapped.rows);
+    try testing.expectEqual(@as(u16, 20), wrapped.col);
+    const full = (Advance{}).through("x" ** 80, 80);
+    try testing.expectEqual(@as(u32, 0), full.rows);
+    try testing.expectEqual(@as(u16, 80), full.col);
+    try testing.expectEqual(@as(u32, 1), full.through("\n", 80).rows);
+}
+
+test "advance skips escapes, restarts the row at a carriage return and counts wide glyphs twice" {
+    const styled = (Advance{}).through("\x1b[31mabc\x1b[0m\x1b]8;;https://x\x07de\rf", 80);
+    try testing.expectEqual(@as(u32, 0), styled.rows);
+    try testing.expectEqual(@as(u16, 1), styled.col);
+    const wide = (Advance{ .col = 78 }).through("中文", 80);
+    try testing.expectEqual(@as(u32, 1), wide.rows);
+    try testing.expectEqual(@as(u16, 2), wide.col);
+}
+
+test "advance continues a half line from its column" {
+    const moved = (Advance{ .col = 78 }).through("abcd\n", 80);
+    try testing.expectEqual(@as(u32, 2), moved.rows);
+    try testing.expectEqual(@as(u16, 0), moved.col);
+}
+
+test "advance moves a tab to the next stop and stops it at the last column without wrapping" {
+    try testing.expectEqual(@as(u16, 8), (Advance{}).through("ab\t", 80).col);
+    const edge = (Advance{ .col = 77 }).through("\t", 80);
+    try testing.expectEqual(@as(u32, 0), edge.rows);
+    try testing.expectEqual(@as(u16, 79), edge.col);
+}
+
+test "advance counts VT and FF as a line down and a backspace as a column back" {
+    const down = (Advance{ .col = 5 }).through("\x0b\x0c", 80);
+    try testing.expectEqual(@as(u32, 2), down.rows);
+    try testing.expectEqual(@as(u16, 5), down.col);
+    const back = (Advance{}).through("x" ** 80 ++ "\x08y", 80);
+    try testing.expectEqual(@as(u32, 0), back.rows);
+    try testing.expectEqual(@as(u16, 80), back.col);
+}
+
+test "advance skips charset designations and DCS, SOS, PM and APC strings" {
+    const moved = (Advance{}).through("\x1b(Bab\x1bPq#0;2\x07\x1b\\cd\x1b_hid\x07den\x1b\\e\x1b(\x1b[31mfg", 80);
+    try testing.expectEqual(@as(u32, 0), moved.rows);
+    try testing.expectEqual(@as(u16, 7), moved.col);
 }
