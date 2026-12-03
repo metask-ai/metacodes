@@ -842,7 +842,7 @@ jobs:
           python3 -m unittest "${modules[@]}" -v
       - name: CI evidence unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
-        run: python3 -m unittest scripts.tests.test_ci_evidence -v
+        run: python3 -m unittest scripts.tests.test_ci_evidence scripts.tests.test_premerge_check -v
       - name: SDK package version unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
         run: python3 -m unittest scripts.tests.test_sdk_package_versions -v

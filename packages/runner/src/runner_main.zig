@@ -48,6 +48,7 @@ pub fn main(init: std.process.Init) !void {
         printHelp();
         std.process.exit(0);
     }
+    startup.recordForwardedCommand(allocator);
     const leading_state_dir = startup.begin(init, allocator);
     if (kernel_commands.run(init, allocator, leading_state_dir.consumed, startKernelForCommand)) |code| {
         std.process.exit(code);
