@@ -3116,11 +3116,14 @@ gate, a non-positive or non-finite cost budget, or delivery-cadence
 thresholds that do not rise is `invalid_run_policy` with the field in
 `problem`. The cost budget is the Run's charge at the rates of
 `RuntimeSettingsV1.model_prices`; a Run that reaches it ends with `budget` at
-the next turn. The call is a mutation: BUSY while a Run, compact, checkpoint
-or other mutation is in progress.
+the next turn. The cost budget holds for every Run, a Skill invocation that
+runs in its own context included; the gates hold for text Runs, as the CLI
+arms them only for a prompt. The call is a mutation: BUSY while a Run,
+compact, checkpoint or other mutation is in progress.
 
-`request_background` names the active Run by `run_id`. The Run ends with
-`backgrounded` at its next turn start, before any further provider request;
+`request_background` names the active Run by `run_id`, a Skill invocation
+Run included. The Run ends with `backgrounded` at its next turn start, before
+any further provider request; a request never carries over to a later Run;
 what it did so far stays in the Conversation. Like `abort` it may be called
 from another thread or from inside the Run's own callbacks. A different run id
 is `STALE_RUN`, the Run that just finished `TOO_LATE`, and zero
