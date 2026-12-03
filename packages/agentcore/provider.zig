@@ -1,6 +1,7 @@
 const std = @import("std");
 const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
+const catalog_mod = @import("catalog.zig");
 const time = @import("metacodes-base").util.time;
 const ai = @import("metacodes-ai");
 const admin = ai.provider.custom_admin;
@@ -159,7 +160,7 @@ const Loaded = struct {
         const text = store.readText() catch |err|
             return reject(failure, wire.STATUS_CORE_ERROR, "config.json cannot be read", "config_unreadable", &.{ .{ .key = "path", .value = store.path }, .{ .key = "cause", .value = @errorName(err) } });
         errdefer allocator.free(text);
-        const host = try auth.createHost(failure, root);
+        const host = (try catalog_mod.build(failure, root, false)).host;
         var definitions_error: ?anyerror = null;
         const definitions = custom_provider.parse(allocator, text) catch |err| blk: {
             definitions_error = err;
@@ -745,7 +746,7 @@ pub fn setDefault(request_json: []const u8, failure: *Failure) Error![]u8 {
         return out.finish() catch auth.outOfMemory(failure);
     };
     const model = request.model orelse return invalid(failure, "missing_model", &.{});
-    const host = try auth.createHost(failure, root);
+    const host = (try catalog_mod.build(failure, root, false)).host;
     defer host.destroy();
     const profile = host.registry.find(provider_name) orelse
         return invalid(failure, "unknown_provider", &.{.{ .key = "provider", .value = provider_name }});

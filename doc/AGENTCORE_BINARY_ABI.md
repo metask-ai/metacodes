@@ -2849,6 +2849,15 @@ for its models with the stored sign-in first, renewing it when it is stale;
 `refresh.outcome` is `listed`, `not_signed_in` or `failed`, and a failed
 refresh still lists everything else.
 
+Every slot that reads offers reads the same catalog: `list_offers`,
+`validate_selection`, `resolve_selection`, the provider table's `list`,
+`describe` and `set_default`, and the `auth` table's Metask `logout`, which
+forgets a stored Metask default. It holds OpenRouter's kept listing and the
+last Metask listing this process has: the one a `refresh` fetched or the one
+a Metask sign-in (`complete_login`) listed. A model a Host shows from
+`list_offers` is therefore one it can validate, resolve and store as the
+default. A Metask `logout` drops that listing.
+
 `validate_selection` checks a provider's model and a reasoning effort the way
 a commit would: `valid` false with `reason` `unknown_model`, an unavailable
 route's reason, or `unsupported_by_offer` / `invalid_value` naming the
@@ -2859,8 +2868,10 @@ dropped, its warnings and whether it wants the user's confirmation.
 `provider/model` pair, a model's request, canonical or variant id, or a tier
 name (`low`/`haiku`, `mid`/`sonnet`, `high`/`opus`) that the state root's tier
 table maps to a model and effort for the provider named in the request, the
-rule a sub-agent's `model` follows. `resolved` is the only match, `ambiguous`
-says there were several and `matches` lists them all.
+rule a sub-agent's `model` follows. With `provider`, only that provider's
+offers match, an `offer_id` included. `resolved` is the only match,
+`ambiguous` says there were several (Metask serves a model on both the
+Messages and Chat routes) and `matches` lists them all.
 
 `usage_quota` reads a failed request's answer: a Codex usage refusal
 (`limit_reached` with its reset time, or `not_included`) and the text the CLI

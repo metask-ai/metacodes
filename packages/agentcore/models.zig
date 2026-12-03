@@ -2,6 +2,7 @@ const std = @import("std");
 const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
 const provider = @import("provider.zig");
+const catalog_mod = @import("catalog.zig");
 const platform = @import("platform");
 const time = @import("metacodes-base").util.time;
 const ai = @import("metacodes-ai");
@@ -12,12 +13,6 @@ const registry_mod = ai.provider.registry;
 const controls_mod = ai.provider.controls;
 const offer_mod = ai.provider.offer;
 const ids = ai.provider.ids;
-const provider_oauth = ai.provider.oauth;
-const openrouter_catalog = ai.api.openrouter_catalog;
-const catalog_fetch = ai.api.catalog_fetch;
-const metask_oauth = ai.api.metask_oauth;
-const oauth_exchange = ai.api.oauth_exchange;
-const models_cache = ai.api.models_cache;
 const model_tiers = ai.api.model_tiers;
 const codex_usage = ai.api.codex_usage;
 const types = ai.types;
@@ -58,25 +53,15 @@ const QuotaRequest = struct {
     offset_minutes: ?i32 = null,
 };
 
-const Refresh = union(enum) {
-    not_asked,
-    listed,
-    not_signed_in,
-    failed: []const u8,
-};
-
 const Catalog = struct {
     root: []const u8,
     host: *provider_host.Host,
-    refresh: Refresh = .not_asked,
+    refresh: catalog_mod.Refresh,
 
     fn init(failure: *Failure, refresh: bool) Error!Catalog {
         const root = try auth.resolvedRoot(failure);
-        const host = try auth.createHost(failure, root);
-        _ = openrouter_catalog.adoptKept(host, allocator, root);
-        var catalog: Catalog = .{ .root = root, .host = host };
-        if (refresh) catalog.refresh = refreshMetask(host, root);
-        return catalog;
+        const built = try catalog_mod.build(failure, root, refresh);
+        return .{ .root = root, .host = built.host, .refresh = built.refresh };
     }
 
     fn deinit(self: *Catalog) void {
@@ -89,36 +74,6 @@ const Catalog = struct {
         return resolution.primary();
     }
 };
-
-fn refreshMetask(host: *provider_host.Host, root: []const u8) Refresh {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var session = provider_oauth.Session.initHome(allocator, root, Slug.lit("metask")) catch return .not_signed_in;
-    defer session.deinit();
-    const loaded = session.load() catch return .not_signed_in;
-    if (!loaded or session.tokens == null) return .not_signed_in;
-    const io = auth.processIo();
-    const bearer = oauth_exchange.metaskAccessToken(&session, io, time.nowUnix(), oauth_exchange.EXCHANGE_TIMEOUT_MS) catch return .{ .failed = "the Metask sign-in could not be renewed" };
-    defer provider_oauth.secureFree(allocator, bearer);
-    const gateway = (metask_oauth.modelGateway(session.tokens.?.gateway_url) catch null) orelse return .{ .failed = "the Metask session names no model gateway" };
-    const owned_gateway = arena.dupe(u8, gateway) catch return .{ .failed = "out of memory" };
-    const url = std.fmt.allocPrint(arena, "{s}/v1/models", .{owned_gateway}) catch return .{ .failed = "out of memory" };
-    const fetched = catalog_fetch.fetchModelPages(allocator, io, .{
-        .url = url,
-        .bearer = bearer,
-        .timeout_ms = models_cache.STARTUP_WAIT_MS,
-    }) catch |err| return .{ .failed = switch (err) {
-        error.Unauthorized => "the Metask sign-in was refused",
-        error.RateLimited => "rate limited",
-        error.TimedOut => "no answer in time",
-        error.TooLarge => "the list is too large",
-        else => "no connection",
-    } };
-    defer allocator.free(fetched.body);
-    host.ingestMetask(owned_gateway, fetched.body, .messages_and_chat) catch return .{ .failed = "the answer was not a model list" };
-    return .listed;
-}
 
 pub fn listOffers(request_json: []const u8, failure: *Failure) Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -381,7 +336,10 @@ pub fn resolveSelection(request_json: []const u8, failure: *Failure) Error![]u8 
 
     var matches: std.ArrayList(*const ModelOffer) = .empty;
     if (ids.OfferId.parse(input)) |offer_id| {
-        if (catalog.host.kernel.catalogSnapshot().find(offer_id)) |offer| try provider.append(*const ModelOffer, arena, &matches, offer, failure);
+        if (catalog.host.kernel.catalogSnapshot().find(offer_id)) |offer| {
+            const in_scope = if (profile) |found| offer.provider_id.eql(found.id) else true;
+            if (in_scope) try provider.append(*const ModelOffer, arena, &matches, offer, failure);
+        }
     } else |_| if (named.model) |model| {
         const wanted_provider, const wanted_model = splitQualified(catalog.host, model, profile);
         for (catalog.host.kernel.catalogSnapshot().items()) |*offer| {

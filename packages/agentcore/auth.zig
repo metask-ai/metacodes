@@ -20,6 +20,8 @@ const config_store = @import("metacodes-ai").provider.config_store;
 const types = @import("metacodes-ai").types;
 const catalog_mod = @import("metacodes-ai").api.catalog;
 
+const offer_catalog = @import("catalog.zig");
+
 const allocator = std.heap.c_allocator;
 const Slug = provider_ids.Slug;
 const REVOKE_WAIT_MS: u64 = 5_000;
@@ -551,6 +553,7 @@ pub fn completeLogin(login: *Login, request_json: []const u8, failure: *Failure)
         });
     const outcome = replaced.revoke(token_json, metask_oauth.siteUrl(), REVOKE_WAIT_MS);
     const forgotten = forgetDefault(login.root);
+    if (worker.gateway) |gateway| offer_catalog.rememberMetask(login.root, gateway, worker.models_json orelse "");
     login.completed = true;
 
     var out = Writer.init();
@@ -663,7 +666,7 @@ pub fn logout(request_json: []const u8, failure: *Failure) Error![]u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try parseRequest(ProviderRequest, arena, request_json, failure);
-    const host = try createHost(failure, root);
+    const host = (try offer_catalog.build(failure, root, false)).host;
     defer host.destroy();
     var out = Writer.init();
     defer out.deinit();
@@ -698,6 +701,7 @@ fn writeUnknownLogout(out: *Writer, name: []const u8) !void {
 fn logoutMetask(out: *Writer, arena: std.mem.Allocator, root: []const u8, host: *provider_host.Host, failure: *Failure) Error!void {
     const paths = metaskPaths(arena, root);
     const revocation = metask_oauth.revokeStoredSession(root, metask_oauth.siteUrl(), REVOKE_WAIT_MS);
+    offer_catalog.forgetMetask();
     const removed = sign_out.removeMetaskSignIns(allocator, root) catch |err| return switch (err) {
         error.OutOfMemory => outOfMemory(failure),
         error.RemoveFailed => refuse(failure, wire.STATUS_CORE_ERROR, "the Metask sign-in could not be removed"),
