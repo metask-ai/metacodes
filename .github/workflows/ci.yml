@@ -723,6 +723,21 @@ jobs:
           fi
           zig build release:sums -Drelease-layout=true --prefix "$RELEASE_WORK_DIR/release-prefix" $KERNEL_PINS $RELEASE_SYMBOLS -Drelease-archive-dir="$RELEASE_WORK_DIR/dist-1"
           cat "$RELEASE_WORK_DIR"/dist-1/metacodes-*-SHA256SUMS
+      - name: Linux release symbol evidence
+        if: matrix.release && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in metacodes metacodes-runner; do
+            executable="$RELEASE_WORK_DIR/release-prefix/bin/$name"
+            echo "$name"
+            readelf -n "$executable"
+            readelf --string-dump=.gnu_debuglink "$executable"
+            wc -c "$executable"
+          done
+          for archive in "$RELEASE_WORK_DIR"/dist-1/metacodes-*-debug.tar.gz; do
+            tar -tzf "$archive"
+          done
       # Keep the native ARM64 baseline in PR CI. Intel macOS is built and
       # tested on its own runner by release.yml, rather than cross-built here.
       - name: macOS release executables need no more than their targets
