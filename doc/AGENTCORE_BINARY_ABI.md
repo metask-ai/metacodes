@@ -3050,15 +3050,18 @@ The `transcript` table reads the sessions the CLI and AgentCore Hosts save
 under `<state root>/projects/<cwd hash>/<session id>/` (`transcript.jsonl` and
 `meta.json`). A Session is named by its 24-hex logical id, a byte string on
 the ABI; anything else is `session_not_found`, so an id never becomes a path.
-Every request names the working directory `cwd` (absolute) the sessions were
-saved for.
+Every request names the working directory `cwd` the sessions were saved for:
+an absolute path to an existing directory, resolved the way a Session resolves
+its `workspace_root` (symbolic links followed), so a link and its target name
+the same sessions; anything else is `invalid_cwd`.
 
 A Session created through the ABI saves itself there when
 `SessionCreateConfigV1.persist_transcript` is 1: under its logical id and its
 canonical `workspace_root` as `cwd`, in the state root the Runtime resolved
 (`RuntimeSettingsV1.state_dir`, else `METACODES_HOME`; neither is
 `INVALID_STATE`). It writes the committed Conversation after every Run,
-compact and `rewind_to_user_message`, and a `set_model` changes the model the
+compact and `rewind_to_user_message`, also while a background job it started
+is still running, and a `set_model` changes the model the
 listing shows; a Session the CLI saved and one a Host saved are the same kind
 of record, and each side lists, reads and continues the other's. A
 non-empty `saved_session_id` (which needs `persist_transcript = 1`) makes

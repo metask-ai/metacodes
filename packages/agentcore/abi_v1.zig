@@ -2131,7 +2131,8 @@ const AbiSession = struct {
 
     fn persistTranscript(self: *AbiSession) void {
         const writer = if (self.transcript_writer) |*writer| writer else return;
-        var lease = self.core_session.snapshotCommitted() catch return;
+        self.core_session.awaitProviderCancelsDrained();
+        var lease = self.core_session.snapshotCommittedForRunMeasurement() catch return;
         defer lease.deinit();
         writer.flush(lease.conversation);
     }
