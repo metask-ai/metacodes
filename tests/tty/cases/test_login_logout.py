@@ -1045,3 +1045,40 @@ def test_login_ends_when_the_authorization_page_refuses_and_stores_nothing(bin_p
             a._fail("the pane should say that nothing was stored")
         assert not os.path.exists(os.path.join(state, "oauth", "metask.json"))
         assert not any(path.startswith("/api/oauth/token") for _, path, _ in mock.requests), mock.requests
+
+
+def test_cli_auth_write_failure_restores_both_login_files_and_does_not_revoke(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("file-size failure injection uses POSIX resource limits")
+    import resource
+    import signal
+
+    def limit_auth_write():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (2048, hard))
+
+    model = dict(DEFAULT_MODELS[0], id="m" * 3000)
+    with MetaskMock(models=[model], distinct_sessions=True) as mock:
+        home, state, env = _case(mock)
+        mock.sessions.append(session_tokens(1))
+        mock.write_session(state)
+        auth_path = os.path.join(state, "auth.json")
+        session_path = os.path.join(state, "oauth", "metask.json")
+        before_auth = b'{ "api_key": "old-key", "unknown": true }\n'
+        with open(auth_path, "wb") as f:
+            f.write(before_auth)
+        os.chmod(auth_path, 0o600)
+        with open(session_path, "rb") as f:
+            before_session = f.read()
+        code, out = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser"], _cli_env(env), [
+            ("Select model:", "1\r"),
+            ("Select reasoning effort:", "1\r"),
+        ], before_exec=limit_auth_write)
+        assert code == 1, out.decode("utf-8", "replace")
+        assert b"model choice was not stored: WriteFailed" in out, out.decode("utf-8", "replace")
+        with open(auth_path, "rb") as f:
+            assert f.read() == before_auth
+        with open(session_path, "rb") as f:
+            assert f.read() == before_session
+        assert mock.revocations == [], mock.revocations

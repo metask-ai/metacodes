@@ -2165,7 +2165,7 @@ pub const App = struct {
 
     pub fn adoptMetaskSignIn(app: *App, sign_in: MetaskSession, default_forgotten: bool) !void {
         try app.bindMetaskSession(sign_in);
-        if (default_forgotten) app.adoptForgottenDefault();
+        if (default_forgotten) app.adoptMetaskDefault();
     }
 
     fn keepMetaskSessionList(app: *App, gateway: []const u8, models_json: []const u8) void {
@@ -2192,96 +2192,34 @@ pub const App = struct {
         diagnostic: ?*@import("metacodes-internal").api.provider_login.ImportDiagnostic,
     ) SignInApplied {
         var applied: SignInApplied = .{};
-        const auth = @import("metacodes-internal").core.auth;
-        var had_auth = true;
-        var previous = auth.loadDefault(app.allocator, app.stateRoot()) catch |err| switch (err) {
-            error.NotFound, error.NoHome => blk: {
-                had_auth = false;
-                break :blk auth.StoredCredentials{};
-            },
-            else => {
-                applied.storage_error = err;
-                return applied;
-            },
-        };
-        defer previous.deinit(app.allocator);
-        var candidate = previous.clone(app.allocator) catch |err| {
+        const storage = @import("metacodes-internal").api.stored_sign_in;
+        var failure: storage.Failure = .{};
+        var transaction = storage.StoredSignIn.prepare(app.allocator, app.stateRoot(), sign_in.model, sign_in.effort, &failure) catch |err| {
             applied.storage_error = err;
             return applied;
         };
-        defer candidate.deinit(app.allocator);
-        candidate.recordSessionChoice(app.allocator, sign_in.model, sign_in.effort) catch |err| {
-            applied.storage_error = err;
-            return applied;
-        };
-        var snapshot = provider_oauth_mod.StoredSnapshot.capture(
-            app.allocator,
-            app.stateRoot(),
-            provider_ids_mod.Slug.lit("metask"),
-        ) catch |err| {
-            applied.storage_error = err;
-            return applied;
-        };
-        defer snapshot.deinit();
-
-        @import("metacodes-internal").api.provider_login.importTokenResponse(
-            app.allocator,
-            app.stateRoot(),
-            provider_ids_mod.Slug.lit("metask"),
-            token_json,
-            null,
-            diagnostic,
-        ) catch |err| {
+        defer transaction.deinit();
+        transaction.commit(token_json, diagnostic, &failure) catch |err| {
             applied.storage_error = if (diagnostic) |out| out.cause orelse err else err;
+            applied.rollback_error = failure.rollback_error;
             return applied;
         };
-        auth.saveDefault(app.allocator, app.stateRoot(), candidate) catch |err| {
-            applied.storage_error = err;
-            applied.rollback_error = app.rollbackMetaskSession(&snapshot, &previous, had_auth);
-            return applied;
-        };
-
         app.bindMetaskSession(sign_in) catch |err| {
             applied.switch_error = err;
-            applied.rollback_error = app.rollbackMetaskSession(&snapshot, &previous, had_auth);
+            applied.rollback_error = transaction.rollback();
             return applied;
         };
-        if (app.forgetStoredDefault()) |forgotten| {
-            applied.default_forgotten = forgotten;
-        } else |err| {
-            applied.default_error = err;
+        const completion = transaction.finish(token_json);
+        applied.replaced = completion.replaced;
+        switch (completion.default) {
+            .none => app.adoptMetaskDefault(),
+            .forgotten => {
+                applied.default_forgotten = true;
+                app.adoptMetaskDefault();
+            },
+            .failed, .unreadable => |err| applied.default_error = err,
         }
-        // Stored and bound: the session the snapshot holds, which a rollback
-        // would have put back, is revoked at Metask now (#560), bounded as
-        // `/logout`. Left alone it would stay valid there, with nothing
-        // here that could end it.
-        applied.replaced = metask_oauth_mod.revokeReplaced(app.allocator, snapshot.contents, token_json, metask_oauth_mod.siteUrl(), 3000);
         return applied;
-    }
-
-    /// Restore both durable halves, attempting the auth file even if the
-    /// session restore failed. The live OAuth object was never retired.
-    fn rollbackMetaskSession(
-        app: *App,
-        snapshot: *const provider_oauth_mod.StoredSnapshot,
-        previous: *const @import("metacodes-internal").core.auth.StoredCredentials,
-        had_auth: bool,
-    ) ?anyerror {
-        var first_error: ?anyerror = null;
-        snapshot.restore() catch |err| {
-            first_error = err;
-        };
-        const auth = @import("metacodes-internal").core.auth;
-        if (had_auth) {
-            auth.saveDefault(app.allocator, app.stateRoot(), previous.*) catch |err| {
-                if (first_error == null) first_error = err;
-            };
-        } else {
-            auth.clearDefault(app.allocator, app.stateRoot()) catch |err| {
-                if (first_error == null) first_error = err;
-            };
-        }
-        return first_error;
     }
 
     /// Undo the Metask inventory a failed `/login` ingested (#485): the
@@ -2398,7 +2336,7 @@ pub const App = struct {
 
     pub fn adoptMetaskSignOut(app: *App, default_cleared: bool) !MetaskSignedOut {
         const host = try app.providerHost();
-        if (default_cleared) app.adoptForgottenDefault();
+        if (default_cleared) app.adoptMetaskDefault();
         const on_metask = switch (app.route_state) {
             .bound => |origin| origin == .metask,
             .unbound => false,
@@ -2435,7 +2373,7 @@ pub const App = struct {
         };
     }
 
-    fn adoptForgottenDefault(app: *App) void {
+    pub fn adoptMetaskDefault(app: *App) void {
         const host = app.provider_host orelse return;
         var store = provider_config_store.Store.initHome(app.allocator, app.stateRoot()) catch return;
         defer store.deinit();
@@ -2460,17 +2398,12 @@ pub const App = struct {
     /// #485: the most recent explicit choice is the sign-in). True when one
     /// was stored.
     pub fn forgetStoredDefault(app: *App) !bool {
-        var store = provider_config_store.Store.initHome(app.allocator, app.stateRoot()) catch |err| switch (err) {
-            error.NoHome => return false,
-            else => return err,
-        };
-        defer store.deinit();
-        const outcome = try provider_config_store.clearGlobalSelection(&store, null);
-        if (app.provider_host) |host| {
-            host.kernel.adoptConfigRevision(outcome.result.config_revision);
-            host.kernel.forgetGlobalSelection();
+        const outcome = @import("metacodes-internal").api.stored_sign_in.forgetDefault(app.allocator, app.stateRoot());
+        switch (outcome) {
+            .none, .forgotten => app.adoptMetaskDefault(),
+            .failed, .unreadable => |err| return err,
         }
-        return outcome.cleared;
+        return outcome == .forgotten;
     }
 
     /// What `/logout <provider>` did (#485).

@@ -2738,7 +2738,7 @@ key, a device code or a PKCE verifier.
 | `begin_login(runtime, request_json, out_login, out_error)` | `{"provider": "metask", "method": "browser"\|"device_code"\|"api_key"\|"token_response", "open_browser": true, "client_id": null, "key_page": null, "port": null, "paste_prompt": false, "check": true, "timeout_ms": null, "progress": true, "list_models": true}` | a login handle |
 | `poll_login(login, out_state_json, out_error)` | none | `{"provider","method","state","transcript","accepts_pasted_address","paste_refusal","failure","failure_cause","failure_step","account","gateway","models_json","verification_uri","user_code","models": null \| [{"id","max_input_tokens","max_output_tokens","efforts","effort_vocabulary"}]}` |
 | `submit_login_input(login, input, out_error)` | the pasted callback address, the API key, a key grant's code, or a Metask token response | none |
-| `complete_login(login, request_json, out_result_json, out_error)` | `{"model": "<id>"\|null, "effort": "<level>"\|null}` | `{"provider":"metask","replaced","default_forgotten","default_error","default_unreadable"}`; a refusal after the checks also writes `{"error","step": "session"\|"auth_file_read"\|"auth_file_write"}` |
+| `complete_login(login, request_json, out_result_json, out_error)` | `{"model": "<id>"\|null, "effort": "<level>"\|null, "action": "complete"\|"store"\|"finish"\|"rollback"}` | `{"provider":"metask","replaced","default_forgotten","default_error","default_unreadable"}`; a refusal after the checks also writes `{"error","step": "session"\|"auth_file_read"\|"auth_file_write"}` |
 | `cancel_login(login, out_error)` | none | none |
 | `release_login(login)` | none | none |
 | `logout(runtime, request_json, out_result_json, out_error)` | `{"provider": "metask"}` | Metask: `{"provider","known": true,"session_path","auth_file_path","removed": {"session","auth_file","key"}, "revocation", "default_cleared", "default_error", "api_key_env"}`; another provider: `{"provider","known": true,"label","key_grant","accepts": {"key","sign_in"},"removed": {"key","sign_in"}, "revocation", "key_manage_url"}`; a provider no profile defines: `{"provider","known": false}`, nothing removed. Every logout result also carries `config_warning` (why part of `config.json` did not apply, or null) and `shadowed_notice` (a configured provider a built-in one now replaces, or null), which the CLI prints as warnings |
@@ -2811,6 +2811,28 @@ from a token response obtained elsewhere, taken by `submit_login_input`.
 the key with the choice in `auth.json`, without a session. `complete_login`
 with a null `model` stores only the session: no choice, and a stored `/model`
 default stays.
+
+### Deferred Metask completion
+
+`auth.complete_login` accepts an optional `action` in its JSON request. The
+omitted action, `complete`, keeps the single-call behavior. `store` requires
+a Metask token session and an offered model/effort, stores both files with
+rollback snapshots, and leaves the login in `awaiting_completion`. It does not
+revoke the previous session or clear the stored model default. A host can now
+bind its live session. It then calls `{"action":"finish"}` to revoke the
+previous session (bounded to 5000 ms), forget the default, and mark the login
+`succeeded`, or `{"action":"rollback"}` to restore both original files.
+These two actions take no model or effort. A second store/complete while one
+is pending is refused with `INVALID_STATE`. Cancel and release also roll back
+a pending store. An explicit rollback reports restoration errors through the
+existing `error`/`step` refusal result. Hosts should use explicit rollback
+when they need to observe restoration errors; cancel/release are best effort.
+The response shape and the C table layout are unchanged.
+
+All completion paths share `packages/ai/src/api/stored_sign_in.zig`. A failed
+model-choice write restores the exact previous bytes of `auth.json` and
+`oauth/metask.json`, including when a partial write already truncated the auth
+file. It leaves the previous session unrevoked and completion retryable.
 
 ### Provider configuration
 

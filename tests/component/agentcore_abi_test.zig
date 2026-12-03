@@ -18131,6 +18131,102 @@ test "L2 auth: a Metask token response or key lists its models before anything i
     try expectNoSecret(try fixture.status(), &secrets);
 }
 
+test "L2 auth: a short auth.json write restores both files byte for byte, keeps the old session valid, and permits retry" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    const model = try a.alloc(u8, 3000);
+    @memset(model, 'm');
+    const models = try std.fmt.allocPrint(a, "{{\"data\":[{{\"id\":\"{s}\",\"capabilities\":{{\"endpoints\":{{\"messages\":{{\"supported\":true}}}}}}}}]}}", .{model});
+    var site = try harness.MockServer.startCassette(&.{ models, AUTH_USERINFO, "" }, 0);
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+    try std.testing.expectEqual(wire.STATUS_OK, (try fixture.importToken("{}", try fixture.tokenJson(origin, AUTH_ACCESS))).code);
+    const path = (try metaskStatus(&fixture)).get("session").?.object.get("path").?.string;
+    const before_session = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(65536));
+    const auth_path = try std.fmt.allocPrint(a, "{s}/auth.json", .{fixture.settings.root});
+    const before_auth = "{ \"api_key\": \"old-key\", \"unknown\": true }\n";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = auth_path, .data = before_auth });
+    const path_z = try a.dupeZ(u8, auth_path);
+    try std.testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(path_z, 0o600));
+    const login = try fixture.begin("{\"method\":\"token_response\"}");
+    defer fixture.release(login);
+    try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(login, try fixture.tokenJson(origin, AUTH_NEXT_ACCESS)));
+    _ = try fixture.settle(login);
+    const request = try std.fmt.allocPrint(a, "{{\"model\":\"{s}\"}}", .{model});
+    {
+        var old_limit: std.c.rlimit = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.getrlimit(.FSIZE, &old_limit));
+        var saved: std.posix.Sigaction = undefined;
+        const ignored: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        std.posix.sigaction(std.posix.SIG.XFSZ, &ignored, &saved);
+        defer std.posix.sigaction(std.posix.SIG.XFSZ, &saved, null);
+        const limited: std.c.rlimit = .{ .cur = 2048, .max = old_limit.max };
+        try std.testing.expectEqual(@as(c_int, 0), std.c.setrlimit(.FSIZE, &limited));
+        defer std.testing.expectEqual(@as(c_int, 0), std.c.setrlimit(.FSIZE, &old_limit)) catch @panic("restore file limit");
+        const refused = try fixture.complete(login, request);
+        try std.testing.expectEqual(wire.STATUS_CORE_ERROR, refused.code);
+        try std.testing.expectEqualStrings("auth_file_write", (try fixture.object(refused.json)).get("step").?.string);
+    }
+    try std.testing.expectEqualStrings(before_session, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(65536)));
+    try std.testing.expectEqualStrings(before_auth, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, auth_path, a, .limited(65536)));
+    try std.testing.expectEqual(@as(usize, 2), site.requestCount());
+    try std.testing.expectEqualStrings("awaiting_completion", (try fixture.object(try fixture.poll(login))).get("state").?.string);
+    try std.testing.expectEqual(wire.STATUS_OK, (try fixture.complete(login, request)).code);
+    try std.testing.expectEqual(@as(usize, 3), site.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, site.lastRequest().?.raw, AUTH_ACCESS) != null);
+    try std.testing.expect(std.mem.indexOf(u8, site.lastRequest().?.raw, AUTH_NEXT_ACCESS) == null);
+}
+
+test "L2 auth: deferred Metask completion waits for the host, rejects duplicate stores, and restores files on rollback cancel or release" {
+    const Ending = enum { rollback, cancel, release, finish };
+    for (std.enums.values(Ending)) |ending| {
+        var fixture: AuthFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const a = fixture.arena();
+        var site = try harness.MockServer.startCassette(&.{ AUTH_MODELS, AUTH_USERINFO, "" }, 0);
+        defer site.stop();
+        const origin = try authOrigin(a, site);
+        var site_env = try fixture.guard("METASK_SITE_URL", origin);
+        defer site_env.restore();
+        try std.testing.expectEqual(wire.STATUS_OK, (try fixture.importToken("{}", try fixture.tokenJson(origin, AUTH_ACCESS))).code);
+        const path = (try metaskStatus(&fixture)).get("session").?.object.get("path").?.string;
+        const before_session = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(65536));
+        const login = try fixture.begin("{\"method\":\"token_response\"}");
+        var released = false;
+        defer if (!released) fixture.release(login);
+        try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(login, try fixture.tokenJson(origin, AUTH_NEXT_ACCESS)));
+        _ = try fixture.settle(login);
+        try std.testing.expectEqual(wire.STATUS_INVALID_STATE, (try fixture.complete(login, "{\"action\":\"finish\"}")).code);
+        try std.testing.expectEqual(wire.STATUS_OK, (try fixture.complete(login, "{\"action\":\"store\",\"model\":\"glm-5\",\"effort\":\"low\"}")).code);
+        try std.testing.expectEqualStrings("awaiting_completion", (try fixture.object(try fixture.poll(login))).get("state").?.string);
+        try std.testing.expectEqual(wire.STATUS_INVALID_STATE, (try fixture.complete(login, "{\"model\":\"glm-5\"}")).code);
+        try std.testing.expectEqual(@as(usize, 2), site.requestCount());
+        switch (ending) {
+            .rollback => try std.testing.expectEqual(wire.STATUS_OK, (try fixture.complete(login, "{\"action\":\"rollback\"}")).code),
+            .cancel => try fixture.cancel(login),
+            .release => {
+                fixture.release(login);
+                released = true;
+            },
+            .finish => {
+                try std.testing.expectEqual(wire.STATUS_OK, (try fixture.complete(login, "{\"action\":\"finish\"}")).code);
+                try std.testing.expectEqualStrings("succeeded", (try fixture.object(try fixture.poll(login))).get("state").?.string);
+                try std.testing.expectEqual(@as(usize, 3), site.requestCount());
+                continue;
+            },
+        }
+        try std.testing.expectEqualStrings(before_session, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(65536)));
+        try std.testing.expectEqualStrings("absent", (try metaskStatus(&fixture)).get("auth_file").?.object.get("state").?.string);
+        try std.testing.expectEqual(@as(usize, 2), site.requestCount());
+    }
+}
+
 fn statusProvider(fixture: *AuthFixture, id: []const u8) !std.json.ObjectMap {
     const providers = (try fixture.object(try fixture.status())).get("providers").?.array;
     for (providers.items) |item| {

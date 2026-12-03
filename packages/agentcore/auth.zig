@@ -4,6 +4,7 @@ const platform = @import("platform");
 const state_root = @import("metacodes-base").util.state_root;
 const json_text = @import("metacodes-base").util.json;
 const core_auth = @import("metacodes-ai").core.auth;
+const stored_sign_in = @import("metacodes-ai").api.stored_sign_in;
 const metask_sign_in = @import("metacodes-ai").api.metask_sign_in;
 const login_worker = @import("metacodes-ai").api.login_worker;
 const provider_login = @import("metacodes-ai").api.provider_login;
@@ -24,7 +25,7 @@ const offer_catalog = @import("catalog.zig");
 
 const allocator = std.heap.c_allocator;
 const Slug = provider_ids.Slug;
-const REVOKE_WAIT_MS: u64 = 5_000;
+const REVOKE_WAIT_MS = stored_sign_in.REVOKE_WAIT_MS;
 
 pub const Failure = struct {
     status: u32,
@@ -51,6 +52,7 @@ const BeginRequest = struct {
 };
 
 const CompleteRequest = struct {
+    action: enum { complete, store, finish, rollback } = .complete,
     model: ?[]const u8 = null,
     effort: ?[]const u8 = null,
 };
@@ -360,6 +362,7 @@ pub const Login = struct {
     root: []u8,
     stage: Stage,
     token_json: ?[]u8 = null,
+    pending: ?stored_sign_in.StoredSignIn = null,
     completed: bool = false,
     cancelled: bool = false,
 
@@ -723,12 +726,34 @@ pub fn completeLogin(login: *Login, request_json: []const u8, failure: *Failure)
     if (stateOf(login) != .awaiting_completion)
         return refuse(failure, wire.STATUS_INVALID_STATE, "only a Metask sign-in whose models are listed is completed");
     const worker = login.stage.metask;
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const request = std.json.parseFromSliceLeaky(CompleteRequest, arena_state.allocator(), request_json, .{}) catch |err| switch (err) {
+    var request_buffer: [16 * 1024]u8 = undefined;
+    var request_allocator = std.heap.FixedBufferAllocator.init(&request_buffer);
+    const request = std.json.parseFromSliceLeaky(CompleteRequest, request_allocator.allocator(), request_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return outOfMemory(failure),
         else => return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "request_json must be {\"model\":\"<id>\",\"effort\":\"<level>\"|null}"),
     };
+    if (request.action == .finish or request.action == .rollback) {
+        if (request.model != null or request.effort != null)
+            return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "finish and rollback take no model or effort");
+        const pending = if (login.pending) |*value| value else return refuse(failure, wire.STATUS_INVALID_STATE, "no stored sign-in awaits finish or rollback");
+        if (request.action == .rollback) {
+            const restore_error = pending.rollback();
+            pending.deinit();
+            login.pending = null;
+            if (restore_error) |err| return refuseStep(failure, importMessage(err), err, "session");
+            return finishCompletion(.nothing_replaced, .none, failure);
+        }
+        const completion = pending.finish(login.token_json.?);
+        pending.deinit();
+        login.pending = null;
+        rememberLoginModels(login);
+        login.completed = true;
+        return finishCompletion(completion.replaced, completion.default, failure);
+    }
+    if (login.pending != null)
+        return refuse(failure, wire.STATUS_INVALID_STATE, "the stored sign-in must be finished or rolled back first");
+    if (request.action == .store and (request.model == null or worker.api_key != null))
+        return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "store requires a Metask session and a model");
     const effort: ?types.ReasoningEffort = if (request.effort) |name|
         types.ReasoningEffort.parse(name) orelse return refuse(failure, wire.STATUS_INVALID_ARGUMENT, "unknown reasoning effort")
     else
@@ -746,29 +771,34 @@ pub fn completeLogin(login: *Login, request_json: []const u8, failure: *Failure)
     if (login.token_json == null) login.token_json = worker.takeTokenJson();
     const token_json = login.token_json orelse return refuse(failure, wire.STATUS_INVALID_STATE, "the sign-in holds no token response");
 
-    var choice: ?core_auth.StoredCredentials = null;
-    defer if (choice) |*stored| stored.deinit(allocator);
-    if (request.model) |model| {
-        choice = try loadStored(login.root, failure);
-        choice.?.recordSessionChoice(allocator, model, effort) catch return outOfMemory(failure);
-    }
-    var snapshot = provider_oauth.StoredSnapshot.capture(allocator, login.root, Slug.lit("metask")) catch |err|
-        return refuseStep(failure, importMessage(err), err, "session");
-    defer snapshot.deinit();
-    var replaced = metask_oauth.Replaced.capture(allocator, login.root);
-    defer replaced.deinit();
+    var storage_failure: stored_sign_in.Failure = .{};
+    var transaction = stored_sign_in.StoredSignIn.prepare(allocator, login.root, request.model, effort, &storage_failure) catch |err|
+        return refuseStorage(failure, err, storage_failure);
+    var transferred = false;
+    defer if (!transferred) transaction.deinit();
     var diagnostic: provider_login.ImportDiagnostic = .{};
-    provider_login.importTokenResponse(allocator, login.root, Slug.lit("metask"), token_json, null, &diagnostic) catch |err|
-        return refuseStep(failure, importMessage(diagnostic.cause orelse err), diagnostic.cause orelse err, "session");
-    if (choice) |stored| core_auth.saveDefault(allocator, login.root, stored) catch |err| {
-        snapshot.restore() catch |restore_err| return refuseStep(failure, importMessage(restore_err), restore_err, "session");
-        return refuseStep(failure, auth_file_message, err, "auth_file_write");
-    };
-    const outcome = replaced.revoke(token_json, metask_oauth.siteUrl(), REVOKE_WAIT_MS);
-    const forgotten: DefaultForgotten = if (request.model != null) forgetDefault(login.root) else .none;
-    if (worker.gateway) |gateway| if (worker.models_json) |models| offer_catalog.rememberMetask(login.root, gateway, models);
+    transaction.commit(token_json, &diagnostic, &storage_failure) catch |err|
+        return refuseStorage(failure, diagnostic.cause orelse err, storage_failure);
+    if (request.action == .store) {
+        const response = finishCompletion(.nothing_replaced, .none, failure) catch |err| {
+            if (transaction.rollback()) |restore_err| return refuseStep(failure, importMessage(restore_err), restore_err, "session");
+            return err;
+        };
+        login.pending = transaction;
+        transferred = true;
+        return response;
+    }
+    const completion = transaction.finish(token_json);
+    const outcome = completion.replaced;
+    const forgotten = completion.default;
+    rememberLoginModels(login);
     login.completed = true;
     return finishCompletion(outcome, forgotten, failure);
+}
+
+fn rememberLoginModels(login: *Login) void {
+    const worker = login.stage.metask;
+    if (worker.gateway) |gateway| if (worker.models_json) |models| offer_catalog.rememberMetask(login.root, gateway, models);
 }
 
 fn finishCompletion(outcome: metask_oauth.ReplacedOutcome, forgotten: DefaultForgotten, failure: *Failure) Error![]u8 {
@@ -836,19 +866,12 @@ fn recordKey(root: []const u8, key: []const u8, model: []const u8, effort: ?type
     try saveStored(root, stored, failure);
 }
 
-const DefaultForgotten = union(enum) { none, forgotten, unreadable: anyerror, failed: anyerror };
+const DefaultForgotten = stored_sign_in.DefaultForgotten;
 
-fn forgetDefault(root: []const u8) DefaultForgotten {
-    var store = config_store.Store.initHome(allocator, root) catch |err| switch (err) {
-        error.NoHome => return .none,
-        else => return .{ .failed = err },
-    };
-    defer store.deinit();
-    var document = store.load() catch |err| return .{ .unreadable = err };
-    defer document.deinit();
-    if (document.global_selection == null) return .none;
-    const outcome = config_store.clearGlobalSelection(&store, null) catch |err| return .{ .failed = err };
-    return if (outcome.cleared) .forgotten else .none;
+fn refuseStorage(failure: *Failure, err: anyerror, storage: stored_sign_in.Failure) Error {
+    if (storage.rollback_error) |restore_err|
+        return refuseStep(failure, importMessage(restore_err), restore_err, "session");
+    return refuseStep(failure, if (storage.step == .session) importMessage(err) else auth_file_message, err, @tagName(storage.step));
 }
 
 fn writeCompletion(out: *Writer, outcome: metask_oauth.ReplacedOutcome, forgotten: DefaultForgotten) !void {
@@ -880,6 +903,10 @@ fn importMessage(err: anyerror) []const u8 {
 pub fn cancelLogin(login: *Login) void {
     _ = login.mutex.lock();
     defer _ = login.mutex.unlock();
+    if (login.pending) |*pending| {
+        pending.deinit();
+        login.pending = null;
+    }
     switch (login.stage) {
         .key, .grant_code, .metask_input => login.cancelled = true,
         .metask => |worker| {
@@ -892,6 +919,7 @@ pub fn cancelLogin(login: *Login) void {
 }
 
 pub fn releaseLogin(login: *Login) void {
+    if (login.pending) |*pending| pending.deinit();
     switch (login.stage) {
         .key => |entry| if (entry.key_page) |page| allocator.free(page),
         .grant_code => |*entry| entry.pending.deinit(),

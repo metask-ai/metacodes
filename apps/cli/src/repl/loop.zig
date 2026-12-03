@@ -3649,7 +3649,7 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
     const model = dialog.chosenModel() orelse return;
     const login = dialog.login orelse return;
 
-    var completed = login.complete(app.allocator, .{ .model = model, .effort = dialog.effort }) catch |err| {
+    var completed = login.complete(app.allocator, .{ .action = "store", .model = model, .effort = dialog.effort }) catch |err| {
         cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, @errorName(err), th.reset });
         return;
     };
@@ -3666,15 +3666,36 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
         return;
     }
     const Effort = @typeInfo(@FieldType(app_mod.App.MetaskSession, "effort")).optional.child;
-    app.adoptMetaskSignIn(.{
+    app.bindMetaskSession(.{
         .gateway = dialog.gateway,
         .model = model,
         .effort = if (dialog.effort) |name| Effort.parse(name) else null,
         .models_json = dialog.models_json,
-    }, result.default_forgotten) catch |err| {
-        cmd_output.print("{s}Login failed: {s}; the sign-in is stored, but this session stays on its previous route{s}\n", .{ th.danger, @errorName(err), th.reset });
+    }) catch |err| {
+        var rolled_back = login.completeJson(app.allocator, "{\"action\":\"rollback\"}") catch {
+            login.cancel();
+            cmd_output.print("{s}Login failed: {s}; the previous sign-in could not be restored{s}\n", .{ th.danger, @errorName(err), th.reset });
+            return;
+        };
+        defer rolled_back.deinit();
+        if (!rolled_back.ok()) {
+            cmd_output.print("{s}Login failed: {s}; the previous sign-in could not be restored ({s}){s}\n", .{ th.danger, @errorName(err), rolled_back.diagnostic, th.reset });
+        } else {
+            cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, @errorName(err), th.reset });
+        }
         return;
     };
+    var finished = login.completeJson(app.allocator, "{\"action\":\"finish\"}") catch |err| {
+        cmd_output.print("{s}Login completion failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
+        return;
+    };
+    defer finished.deinit();
+    if (!finished.ok()) {
+        cmd_output.print("{s}Login completion failed: {s}{s}\n", .{ th.danger, finished.diagnostic, th.reset });
+        return;
+    }
+    const committed = finished.decode(Completed) catch Completed{};
+    if (committed.default_forgotten) app.adoptMetaskDefault();
     cmd_output.print("Signed in to Metask", .{});
     // Who signed in, when the server said (a second account is easy to pick
     // up from a browser already signed in).
@@ -3683,16 +3704,16 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
     if (dialog.effort) |effort| cmd_output.print(" · reasoning {s}", .{sign_in.effortLabel(dialog.chosenVocabulary(), effort)});
     cmd_output.print("\n", .{});
     // The session this sign-in replaced, revoked at Metask (#560).
-    if (replacedNote(result.replaced)) |note| {
+    if (replacedNote(committed.replaced)) |note| {
         cmd_output.print("{s}{s}{s}\n", .{ if (note.warn) th.warn else th.dim, note.text, th.reset });
     }
-    if (result.default_error) |why| {
+    if (committed.default_error) |why| {
         cmd_output.print("{s}The stored default model could not be cleared ({s}); the next start may use it{s}\n", .{ th.warn, why, th.reset });
     } else {
         cmd_output.print("{s}New sessions start on Metask{s}{s}.{s}\n", .{
             th.dim,
             " too",
-            if (result.default_forgotten) " (the previous default model is forgotten)" else "",
+            if (committed.default_forgotten) " (the previous default model is forgotten)" else "",
             th.reset,
         });
     }

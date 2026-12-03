@@ -160,6 +160,10 @@ pub const Login = struct {
     pub fn complete(self: Login, gpa: std.mem.Allocator, body: anytype) Error!Answer {
         const bytes = try encode(gpa, body);
         defer gpa.free(bytes);
+        return self.completeJson(gpa, bytes);
+    }
+
+    pub fn completeJson(self: Login, gpa: std.mem.Allocator, bytes: []const u8) Error!Answer {
         var out: Out = .{};
         const code = self.api.auth().completeLogin()(self.handle, sdk.bytesView(bytes), &out.result, &out.diagnostic);
         return finish(gpa, self.api, code, &out);
