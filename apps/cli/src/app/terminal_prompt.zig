@@ -172,27 +172,26 @@ test "a line pasted through a pipe is handed over once it is whole, and half a l
     var writer_open = true;
     defer if (writer_open) pfs.close(fds[1]);
     var paste: StdinPaste = .{ .fd = fds[0] };
-    const source = paste.source();
     var out: [64]u8 = undefined;
 
-    try std.testing.expect(source.take(source.ctx, &out) == null);
+    try std.testing.expect(paste.next(&out) == null);
     try std.testing.expect(pfs.writeAll(fds[1], "http://localhost:1455/cb?code=c"));
-    try std.testing.expect(source.take(source.ctx, &out) == null);
+    try std.testing.expect(paste.next(&out) == null);
     try std.testing.expect(pfs.writeAll(fds[1], "1&state=s\r\n\nnext"));
-    try std.testing.expectEqualStrings("http://localhost:1455/cb?code=c1&state=s", source.take(source.ctx, &out).?);
-    try std.testing.expect(source.take(source.ctx, &out) == null);
+    try std.testing.expectEqualStrings("http://localhost:1455/cb?code=c1&state=s", paste.next(&out).?);
+    try std.testing.expect(paste.next(&out) == null);
     try std.testing.expect(pfs.writeAll(fds[1], "\n"));
-    try std.testing.expectEqualStrings("next", source.take(source.ctx, &out).?);
+    try std.testing.expectEqualStrings("next", paste.next(&out).?);
 
     try std.testing.expect(pfs.writeAll(fds[1], "y" ** 70 ++ "\n"));
-    try std.testing.expectEqualStrings("y" ** 64, source.take(source.ctx, &out).?);
-    try std.testing.expectEqualStrings("y" ** 6, source.take(source.ctx, &out).?);
+    try std.testing.expectEqualStrings("y" ** 64, paste.next(&out).?);
+    try std.testing.expectEqualStrings("y" ** 6, paste.next(&out).?);
     try std.testing.expect(!paste.closed);
 
     try std.testing.expect(pfs.writeAll(fds[1], "tail"));
     pfs.close(fds[1]);
     writer_open = false;
-    try std.testing.expectEqualStrings("tail", source.take(source.ctx, &out).?);
+    try std.testing.expectEqualStrings("tail", paste.next(&out).?);
     try std.testing.expect(paste.closed);
-    try std.testing.expect(source.take(source.ctx, &out) == null);
+    try std.testing.expect(paste.next(&out) == null);
 }

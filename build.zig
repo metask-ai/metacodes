@@ -2744,6 +2744,7 @@ pub fn build(b: *std.Build) void {
     cli_suite_mod.addImport("test_core", cli_test_core_mod);
     cli_suite_mod.addImport("metacodes-internal", test_cc_mod.import_table.get("metacodes-internal").?);
     cli_suite_mod.addImport("agentcore-abi", test_cc_mod.import_table.get("agentcore-abi").?);
+    cli_suite_mod.addImport("metacodes-runner", test_cc_mod.import_table.get("metacodes-runner").?);
     cli_suite_mod.addImport("tinykg_binary", test_tinykg_binary_mod);
     cli_suite_mod.addAnonymousImport("vterm_screen_parity", .{ .root_source_file = b.path("tests/fixtures/vterm/screen_parity.jsonl") });
     addPlatform(b, cli_suite_mod);

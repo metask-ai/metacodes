@@ -746,12 +746,24 @@ pub fn completeLogin(login: *Login, request_json: []const u8, failure: *Failure)
     if (login.token_json == null) login.token_json = worker.takeTokenJson();
     const token_json = login.token_json orelse return refuse(failure, wire.STATUS_INVALID_STATE, "the sign-in holds no token response");
 
+    var choice: ?core_auth.StoredCredentials = null;
+    defer if (choice) |*stored| stored.deinit(allocator);
+    if (request.model) |model| {
+        choice = try loadStored(login.root, failure);
+        choice.?.recordSessionChoice(allocator, model, effort) catch return outOfMemory(failure);
+    }
+    var snapshot = provider_oauth.StoredSnapshot.capture(allocator, login.root, Slug.lit("metask")) catch |err|
+        return refuseStep(failure, importMessage(err), err, "session");
+    defer snapshot.deinit();
     var replaced = metask_oauth.Replaced.capture(allocator, login.root);
     defer replaced.deinit();
     var diagnostic: provider_login.ImportDiagnostic = .{};
     provider_login.importTokenResponse(allocator, login.root, Slug.lit("metask"), token_json, null, &diagnostic) catch |err|
         return refuseStep(failure, importMessage(diagnostic.cause orelse err), diagnostic.cause orelse err, "session");
-    if (request.model) |model| try recordChoice(login.root, model, effort, failure);
+    if (choice) |stored| core_auth.saveDefault(allocator, login.root, stored) catch |err| {
+        snapshot.restore() catch |restore_err| return refuseStep(failure, importMessage(restore_err), restore_err, "session");
+        return refuseStep(failure, auth_file_message, err, "auth_file_write");
+    };
     const outcome = replaced.revoke(token_json, metask_oauth.siteUrl(), REVOKE_WAIT_MS);
     const forgotten: DefaultForgotten = if (request.model != null) forgetDefault(login.root) else .none;
     if (worker.gateway) |gateway| if (worker.models_json) |models| offer_catalog.rememberMetask(login.root, gateway, models);
@@ -809,13 +821,6 @@ fn loadStored(root: []const u8, failure: *Failure) Error!core_auth.StoredCredent
 
 fn saveStored(root: []const u8, stored: core_auth.StoredCredentials, failure: *Failure) Error!void {
     core_auth.saveDefault(allocator, root, stored) catch |err| return refuseStep(failure, auth_file_message, err, "auth_file_write");
-}
-
-fn recordChoice(root: []const u8, model: []const u8, effort: ?types.ReasoningEffort, failure: *Failure) Error!void {
-    var stored = try loadStored(root, failure);
-    defer stored.deinit(allocator);
-    stored.recordSessionChoice(allocator, model, effort) catch return outOfMemory(failure);
-    try saveStored(root, stored, failure);
 }
 
 fn recordKey(root: []const u8, key: []const u8, model: []const u8, effort: ?types.ReasoningEffort, failure: *Failure) Error!void {

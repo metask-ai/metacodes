@@ -3114,10 +3114,10 @@ fn handleAlias(app: *app_mod.App, rest: []const u8) !void {
             cmd_output.print("No aliases. `/alias pin <name>` names the route you are on.\n", .{});
             return;
         }
-        for (listing.entries) |entry| {
+        for (listing.entries) |*entry| {
             cmd_output.print("  {s} [{s}]", .{ entry.name, entry.policy });
             if (entry.selector) |selector| cmd_output.print(" -> {s}", .{selector});
-            if (entry.route) |route| cmd_output.print("  = {s}/{s} {s}", .{ route.provider, route.channel, route.model });
+            if (entry.route) |*route| cmd_output.print("  = {s}/{s} {s}", .{ route.provider(), route.channel(), route.model });
             if (entry.unresolved) |err| cmd_output.print("  \x1b[33m({s})\x1b[0m", .{@errorName(err)});
             cmd_output.print("\n", .{});
         }
@@ -3135,7 +3135,8 @@ fn handleAlias(app: *app_mod.App, rest: []const u8) !void {
             cmd_output.print("usage: /alias pin <name>\n", .{});
             return;
         };
-        switch (store.pin(app, name)) {
+        const pinned = store.pin(app, name);
+        switch (pinned) {
             .control_plane_unavailable => |err| cmd_output.print("\x1b[31mprovider control plane unavailable: {s}\x1b[0m\n", .{@errorName(err)}),
             .no_selected_offer => cmd_output.print(
                 "This session has no selected offer yet. Choose one with Ctrl+O, then pin it.\n",
@@ -3144,7 +3145,7 @@ fn handleAlias(app: *app_mod.App, rest: []const u8) !void {
             .undescribed => {},
             .name_too_long => cmd_output.print("\x1b[31malias name too long\x1b[0m\n", .{}),
             .not_saved => |err| cmd_output.print("\x1b[31mcould not save the alias: {s}\x1b[0m\n", .{@errorName(err)}),
-            .pinned => |route| cmd_output.print("Pinned '{s}' to {s}/{s} {s}\n", .{ name, route.provider, route.channel, route.model }),
+            .pinned => |*route| cmd_output.print("Pinned '{s}' to {s}/{s} {s}\n", .{ name, route.provider(), route.channel(), route.model }),
         }
         return;
     }
@@ -3905,7 +3906,7 @@ fn handleLogin(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
     cmd_output.print("Signing in to {s}…\n", .{provider.label});
     const begun = kernel_auth.Login.begin(allocator, .{
         .provider = provider.id,
-        .method = if (device_code and chosen != .key_grant) "device_code" else "browser",
+        .method = if (provider.isMetask() or (device_code and chosen != .key_grant)) "device_code" else "browser",
         .open_browser = options.open_browser,
         .client_id = if (chosen == .key_grant) null else options.client_id,
         .list_models = !provider.isMetask(),

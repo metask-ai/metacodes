@@ -18006,9 +18006,11 @@ test "L2 auth: a Metask token response or key lists its models before anything i
     try std.testing.expect(metask.get("session").? == .object);
     try std.testing.expectEqualStrings("absent", metask.get("auth_file").?.object.get("state").?.string);
 
+    const session_path = metask.get("session").?.object.get("path").?.string;
+    const session_before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, session_path, a, .limited(64 * 1024));
     const unwritable = try fixture.begin("{\"method\":\"token_response\"}");
     defer fixture.release(unwritable);
-    try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(unwritable, token));
+    try std.testing.expectEqual(wire.STATUS_OK, try fixture.submit(unwritable, try fixture.tokenJson(origin, AUTH_NEXT_ACCESS)));
     const unwritable_list = try fixture.settle(unwritable);
     try std.testing.expectEqualStrings("awaiting_completion", unwritable_list.get("state").?.string);
     try std.testing.expectEqualStrings("Ada", unwritable_list.get("account").?.string);
@@ -18016,6 +18018,7 @@ test "L2 auth: a Metask token response or key lists its models before anything i
     const refused = try fixture.complete(unwritable, "{\"model\":\"glm-5\",\"effort\":\"low\"}");
     try std.testing.expectEqual(wire.STATUS_CORE_ERROR, refused.code);
     try std.testing.expectEqualStrings("auth_file_read", (try fixture.object(refused.json)).get("step").?.string);
+    try std.testing.expectEqualStrings(session_before, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, session_path, a, .limited(64 * 1024)));
     const unreadable = try fixture.begin("{\"method\":\"api_key\"}");
     defer fixture.release(unreadable);
     try std.testing.expectEqualStrings("credentials", (try fixture.object(try fixture.poll(unreadable))).get("failure_step").?.string);

@@ -4,13 +4,22 @@ const config_store = @import("metacodes-internal").provider.config_store;
 const config_doc = @import("metacodes-internal").provider.config_doc;
 const alias_mod = @import("metacodes-internal").provider.alias;
 const selection_mod = @import("metacodes-internal").provider.selection;
+const Slug = @import("metacodes-internal").provider.ids.Slug;
 
 pub const Ambiguity = selection_mod.Ambiguity;
 
 pub const Route = struct {
-    provider: []const u8,
-    channel: []const u8,
+    provider_id: Slug,
+    channel_id: Slug,
     model: []const u8,
+
+    pub fn provider(self: *const Route) []const u8 {
+        return self.provider_id.slice();
+    }
+
+    pub fn channel(self: *const Route) []const u8 {
+        return self.channel_id.slice();
+    }
 };
 
 pub const Listed = struct {
@@ -75,8 +84,8 @@ pub const Store = struct {
             const value = host orelse continue;
             if (alias_mod.resolve(value.kernel.catalogSnapshot(), entry.*)) |resolution| {
                 if (value.kernel.modelDescribe(resolution.offer_id)) |offer| listed.route = .{
-                    .provider = offer.provider_id.slice(),
-                    .channel = offer.channel_id.slice(),
+                    .provider_id = offer.provider_id,
+                    .channel_id = offer.channel_id,
                     .model = offer.request_model_id,
                 };
             } else |err| {
@@ -98,8 +107,8 @@ pub const Store = struct {
             .offer_revision = summary.offer_revision,
         }, null, null) catch |err| return .{ .not_saved = err };
         return .{ .pinned = .{
-            .provider = summary.provider_id.slice(),
-            .channel = summary.channel_id.slice(),
+            .provider_id = summary.provider_id,
+            .channel_id = summary.channel_id,
             .model = summary.request_model_id,
         } };
     }
