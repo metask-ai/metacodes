@@ -40,6 +40,16 @@ def ci_runs(repository: str, head: str):
     return json.loads(out)["workflow_runs"]
 
 
+def repository_url(repository: str) -> str:
+    return "https://github.com/%s.git" % repository
+
+
+def fetch_target(root, source: str, pr: int) -> str:
+    git(root, "fetch", "-q", "--no-tags", source,
+        "+refs/heads/main:refs/premerge-check/main", "+refs/pull/%d/head:refs/premerge-check/head" % pr)
+    return git(root, "rev-parse", "refs/premerge-check/main")
+
+
 def pr_head(repository: str, pr: int) -> str:
     return subprocess.check_output(
         ["gh", "pr", "view", str(pr), "--repo", repository, "--json", "headRefOid", "--jq", ".headRefOid"],
@@ -62,7 +72,7 @@ def main(argv=None):
     parser.add_argument("--pr", type=int, required=True)
     parser.add_argument("--head", required=True, help="the full reviewed head SHA")
     parser.add_argument("--repository", default=REPOSITORY)
-    parser.add_argument("--remote", default="origin")
+    parser.add_argument("--source", help="where to fetch main and the PR head; the repository's GitHub URL by default")
     parser.add_argument("--keep", action="store_true", help="keep the merge worktree")
     args = parser.parse_args(argv)
     root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
@@ -71,9 +81,7 @@ def main(argv=None):
     if current != args.head:
         print("PR #%d head is %s, not the reviewed %s: review and validate the new head first" % (args.pr, current, args.head))
         return 1
-    git(root, "fetch", "-q", "--no-tags", args.remote,
-        "+refs/heads/main:refs/remotes/%s/main" % args.remote, "pull/%d/head" % args.pr)
-    main_ref = git(root, "rev-parse", "refs/remotes/%s/main" % args.remote)
+    main_ref = fetch_target(root, args.source or repository_url(args.repository), args.pr)
 
     run = last_ci_run(ci_runs(args.repository, args.head), args.head)
     if run is None:

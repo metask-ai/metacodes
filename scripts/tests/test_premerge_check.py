@@ -35,7 +35,10 @@ class Repo:
         subprocess.check_call(["git", "init", "-q", "-b", "main", str(self.work)])
         self.git("config", "user.name", "premerge test")
         self.git("config", "user.email", "test@example.invalid")
-        self.git("remote", "add", "origin", str(self.remote))
+        self.git("remote", "add", "upstream", str(self.remote))
+        self.fork = root / "fork.git"
+        subprocess.check_call(["git", "init", "-q", "--bare", "-b", "main", str(self.fork)])
+        self.git("remote", "add", "origin", str(self.fork))
 
     def git(self, *args, date=None):
         env = dict(os.environ)
@@ -81,10 +84,11 @@ class PremergeCheckTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
         r = self.repo
         r.commit({"cases/test_a": "", "README": "base"}, "base", "2026-12-03T14:00:00Z")
-        r.git("push", "-q", "origin", "main")
+        r.git("push", "-q", "upstream", "main")
         r.git("switch", "-qc", "guard")
         self.head = r.commit({"guard": "", "registry": "test_a\n"}, "add the registry guard", "2026-12-03T14:30:00Z")
-        r.git("push", "-q", "origin", "HEAD:refs/pull/1110/head")
+        r.git("push", "-q", "upstream", "HEAD:refs/pull/1110/head")
+        r.git("push", "-q", "origin", "main", "guard")
         r.git("switch", "-q", "main")
 
     def check(self, runs):
@@ -92,7 +96,8 @@ class PremergeCheckTest(unittest.TestCase):
         cwd = os.getcwd()
         os.chdir(self.repo.work)
         try:
-            with patch.object(pm, "pr_head", return_value=self.head), \
+            with patch.object(pm, "repository_url", return_value=str(self.repo.remote)), \
+                 patch.object(pm, "pr_head", return_value=self.head), \
                  patch.object(pm, "ci_runs", return_value=runs), contextlib.redirect_stdout(out):
                 code = pm.main(["--pr", "1110", "--head", self.head])
         finally:
@@ -102,7 +107,7 @@ class PremergeCheckTest(unittest.TestCase):
 
     def land_on_main(self, files, message, date):
         sha = self.repo.commit(files, message, date)
-        self.repo.git("push", "-q", "origin", "main")
+        self.repo.git("push", "-q", "upstream", "main")
         return sha
 
     def test_main_unchanged_since_ci_skips_the_check(self):
@@ -140,6 +145,13 @@ class PremergeCheckTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("no pull_request CI run", out)
         self.assertIn("gate:static passes", out)
+
+    def test_a_fork_origin_without_pull_refs_still_sees_the_target_main(self):
+        self.land_on_main({"cases/test_feedback": ""}, "add a TTY case", "2026-12-03T14:48:00Z")
+        self.assertNotIn("refs/pull/1110/head", self.repo.git("ls-remote", "origin"))
+        code, out = self.check([run_record(self.head, "2026-12-03T14:39:00Z")])
+        self.assertEqual(code, 1)
+        self.assertIn("unregistered cases/test_feedback", out)
 
     def test_a_conflict_with_main_fails_before_the_guards(self):
         self.land_on_main({"registry": "other\n"}, "conflicting registry", "2026-12-03T14:48:00Z")
