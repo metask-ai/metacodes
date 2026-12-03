@@ -4,7 +4,6 @@ const builtin = @import("builtin");
 const platform_term = @import("metacodes-internal").platform.terminal;
 const terminal_prompt = @import("app/terminal_prompt.zig");
 const pfs = @import("metacodes-internal").platform.fs;
-const platform_signal = @import("metacodes-internal").platform.signal;
 const platform_net = @import("metacodes-internal").platform.net;
 const types = @import("metacodes-internal").types;
 const app_mod = @import("metacodes-runner").app_root;
@@ -15,7 +14,6 @@ const presetFacts = startup.presetFacts;
 const providerIsMetask = startup.providerIsMetask;
 const applyAuthPrecedenceEnv = startup.applyAuthPrecedenceEnv;
 const argsIter = startup.argsIter;
-const helpRequestedFirst = startup.helpRequestedFirst;
 const applyStoredSelection = startup.applyStoredSelection;
 pub const fetchMissingOpenRouterListing = startup.fetchMissingOpenRouterListing;
 const localConfigAllowlist = startup.localConfigAllowlist;
@@ -153,27 +151,8 @@ test "compact summary module tests are reachable from root" {
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
-
-    // SIGPIPE 全局忽略:向已关闭的 pipe/socket 写(hook 子进程 stdin、web SSE、子进程管道)默认会
-    // 收 SIGPIPE 直接杀进程;改成 SIG_IGN → write 返 EPIPE(n<0)由各处的 `n<=0` 分支优雅处理。
-    // 必须在任何 spawn/网络之前设一次,覆盖所有模式(TUI/web/headless/subagent)。(Linus H1)
-    // 可移植:Windows 无 SIGPIPE → no-op(socket 写返 WSAECONNRESET,各处 n<=0 分支已处理)。
-    platform_signal.ignoreBrokenPipe();
-
-    // Windows console 代码页切 UTF-8(任何输出前;否则 GBK 等代码页下启动 banner/日志乱码)。
-    // POSIX no-op。正常退出还原;exit()/崩溃路径不还原属可接受残留(Windows Terminal 每 tab 独立)。
-    platform_term.initConsoleUtf8();
-    defer platform_term.restoreConsoleCp();
-
-    // `metacodes --help` (or `-h`) answers before the rest of startup. The
-    // state-dir option, subcommand dispatch and the full Config change nothing
-    // about that answer but map code and data the help never uses, and the
-    // idle red line is measured on this path (doc/PERF_MEMORY_PRINCIPLES.md
-    // §2). `--help` in any later position is still parseArgsInto's.
-    if (helpRequestedFirst(init)) {
-        printHelp();
-        std.process.exit(0);
-    }
+    startup.initializeProcess(init, null, printHelp);
+    defer startup.restoreProcess();
     startup.recordInvocation(init, allocator);
     const leading_state_dir = startup.begin(init, allocator);
 

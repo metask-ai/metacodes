@@ -3409,3 +3409,19 @@ test "the sign-in hints name the command that was run, the default sign-in first
         \\
     , dev);
 }
+
+pub fn initializeProcess(init: std.process.Init, release_layout: ?bool, print_help: *const fn () void) void {
+    @import("metacodes-internal").platform.signal.ignoreBrokenPipe();
+    platform_term.initConsoleUtf8();
+    if (release_layout) |release| {
+        @import("metacodes-internal").util.toolchain.setLayout(if (release) .release else .development);
+    }
+    if (helpRequestedFirst(init)) {
+        print_help();
+        std.process.exit(0);
+    }
+}
+
+pub fn restoreProcess() void {
+    platform_term.restoreConsoleCp();
+}

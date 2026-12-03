@@ -12,6 +12,10 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- Linux symbol archives include both `metacodes.debug` and
+  `metacodes-runner.debug`, validated against their respective executables.
+  Both executables share release build settings and process initialization.
+
 - **Bench tests cover the shipped WorkBuddy trace auditor and overlay.**
   Kernel schema checks cover both auditor copies, and feature-flag alignment
   runs on the kernel side so bench tests no longer read kernel source files.

@@ -3,8 +3,6 @@ const startup = @import("startup.zig");
 const app_mod = @import("app.zig");
 const kernel_commands = @import("kernel_commands.zig");
 const types = @import("metacodes-internal").types;
-const platform_signal = @import("metacodes-internal").platform.signal;
-const platform_term = @import("metacodes-internal").platform.terminal;
 const build_options = @import("build_info");
 
 pub const std_options = startup.std_options;
@@ -40,14 +38,8 @@ const help =
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
-    platform_signal.ignoreBrokenPipe();
-    platform_term.initConsoleUtf8();
-    defer platform_term.restoreConsoleCp();
-    @import("metacodes-internal").util.toolchain.setLayout(if (build_options.release_layout) .release else .development);
-    if (startup.helpRequestedFirst(init)) {
-        printHelp();
-        std.process.exit(0);
-    }
+    startup.initializeProcess(init, build_options.release_layout, printHelp);
+    defer startup.restoreProcess();
     const leading_state_dir = startup.begin(init, allocator);
     if (kernel_commands.run(init, allocator, leading_state_dir.consumed, startKernelForCommand)) |code| {
         std.process.exit(code);

@@ -180,6 +180,41 @@ fn addAgentCorePackages(b: *std.Build, mod: *std.Build.Module, evaluation_shadow
     }
 }
 
+const ReleaseInstall = struct { step: *std.Build.Step, debug_file: ?std.Build.LazyPath };
+const ReleaseExecutable = struct { module: *std.Build.Module, exe: *std.Build.Step.Compile, install: ReleaseInstall };
+
+fn addReleaseExecutable(b: *std.Build, name: []const u8, source: []const u8, target: std.Build.ResolvedTarget, build_info: *std.Build.Step.Options, release_symbols: bool, objcopy_tool: []const u8, cli: bool) ReleaseExecutable {
+    const mod = b.createModule(.{
+        .root_source_file = b.path(source),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .link_libc = true,
+        .unwind_tables = if (target.result.os.tag == .linux) std.builtin.UnwindTables.none else null,
+        .strip = if (release_symbols) false else null,
+    });
+    mod.addOptions("build_info", build_info);
+    if (cli) {
+        addAppInternal(b, mod, false);
+    } else {
+        addHlWithProjectHarnessActuation(b, addInternal(b, mod, false), false);
+    }
+    const exe = b.addExecutable(.{ .name = name, .root_module = mod });
+    const install: ReleaseInstall = if (release_symbols) blk: {
+        if (target.result.os.tag != .linux)
+            break :blk .{ .step = &b.addFail("-Drelease-symbols splits ELF symbols with objcopy: Linux targets only").step, .debug_file = null };
+        exe.build_id = .sha1;
+        const keep_debug = b.addSystemCommand(&.{ objcopy_tool, "--only-keep-debug" });
+        keep_debug.addArtifactArg(exe);
+        const debug_file = keep_debug.addOutputFileArg(b.fmt("{s}.debug", .{name}));
+        const strip_cmd = b.addSystemCommand(&.{ objcopy_tool, "--strip-all" });
+        strip_cmd.addPrefixedFileArg("--add-gnu-debuglink=", debug_file);
+        strip_cmd.addArtifactArg(exe);
+        const stripped = strip_cmd.addOutputFileArg(name);
+        break :blk .{ .step = &b.addInstallBinFile(stripped, exe.out_filename).step, .debug_file = debug_file };
+    } else .{ .step = &b.addInstallArtifact(exe, .{}).step, .debug_file = null };
+    return .{ .module = mod, .exe = exe, .install = install };
+}
+
 /// Every Zig test executable that can run on Windows shares the same legacy
 /// `/tmp` compatibility prerequisite. Keep that policy at test-run creation so
 /// new isolated suites cannot silently forget it.
@@ -1233,7 +1268,7 @@ pub fn build(b: *std.Build) void {
     const release_symbols = b.option(
         bool,
         "release-symbols",
-        "Split the release executable's debug symbols into metacodes.debug with objcopy (Linux, -Drelease-layout=true)",
+        "Split both release executables' debug symbols with objcopy (Linux, -Drelease-layout=true)",
     ) orelse false;
     const objcopy_tool = b.option([]const u8, "objcopy", "objcopy used by -Drelease-symbols (default: objcopy on PATH)") orelse "objcopy";
     // One options module per app module, because each reports its own
@@ -1250,68 +1285,19 @@ pub fn build(b: *std.Build) void {
 
     // 固定产出两个二进制：metacodes (ReleaseSmall) 和 metacodes-debug (Debug)。
     // 不受 -Doptimize 影响，一次 build 同时得到发布版和调试版。
-    const release_mod = b.createModule(.{
-        .root_source_file = b.path("apps/cli/src/main.zig"),
-        .target = target,
-        .optimize = .ReleaseSmall,
-        .link_libc = true,
-        // No .eh_frame on Linux: 300 KB the stripped executable never reads.
-        // std prints no panic stack trace without debug info, and nothing
-        // imports an unwinder. Frame pointers stay, so `perf --call-graph=fp`
-        // still walks the stack. gdb unwinds a core with metacodes.debug from
-        // -Drelease-symbols, whose DWARF keeps .debug_frame
-        // (doc/PERF_MEMORY_PRINCIPLES.md §3f). Windows x64 needs its unwind
-        // data for SEH; macOS is left as is.
-        .unwind_tables = if (target.result.os.tag == .linux) std.builtin.UnwindTables.none else null,
-        // With symbols the link keeps DWARF for the split below. apps/cli/src/main.zig
-        // turns stack tracing off for every ReleaseSmall build, which DWARF
-        // would otherwise switch on (~100 KB), so the code stays within a few
-        // bytes of a stripped link's.
-        .strip = if (release_symbols) false else null,
-    });
-    release_mod.addOptions("build_info", build_info);
-    addAppInternal(b, release_mod, false);
-    const exe = b.addExecutable(.{
-        .name = "metacodes",
-        .root_module = release_mod,
-    });
-    // What installs bin/metacodes: the linked executable, or with
-    // -Drelease-symbols its stripped half; `debug_file` is the other half,
-    // for the symbols archive (release:archive).
-    const cli_install: struct { step: *std.Build.Step, debug_file: ?std.Build.LazyPath } = if (release_symbols) blk: {
-        if (target.result.os.tag != .linux)
-            break :blk .{ .step = &b.addFail("-Drelease-symbols splits ELF symbols with objcopy: Linux targets only").step, .debug_file = null };
-        exe.build_id = .sha1;
-        const keep_debug = b.addSystemCommand(&.{ objcopy_tool, "--only-keep-debug" });
-        keep_debug.addArtifactArg(exe);
-        const debug_file = keep_debug.addOutputFileArg("metacodes.debug");
-        // --add-gnu-debuglink records the symbol file's basename and CRC-32.
-        const strip_cmd = b.addSystemCommand(&.{ objcopy_tool, "--strip-all" });
-        strip_cmd.addPrefixedFileArg("--add-gnu-debuglink=", debug_file);
-        strip_cmd.addArtifactArg(exe);
-        const stripped = strip_cmd.addOutputFileArg("metacodes");
-        break :blk .{ .step = &b.addInstallBinFile(stripped, exe.out_filename).step, .debug_file = debug_file };
-    } else .{ .step = &b.addInstallArtifact(exe, .{}).step, .debug_file = null };
+    const cli_release = addReleaseExecutable(b, "metacodes", "apps/cli/src/main.zig", target, build_info, release_symbols, objcopy_tool, true);
+    const release_mod = cli_release.module;
+    const exe = cli_release.exe;
+    const cli_install = cli_release.install;
     const install_cli = cli_install.step;
     b.getInstallStep().dependOn(install_cli);
 
-    const runner_mod = b.createModule(.{
-        .root_source_file = b.path("packages/runner/src/runner_main.zig"),
-        .target = target,
-        .optimize = .ReleaseSmall,
-        .link_libc = true,
-        .unwind_tables = if (target.result.os.tag == .linux) std.builtin.UnwindTables.none else null,
-    });
-    runner_mod.addOptions("build_info", build_info);
-    addHlWithProjectHarnessActuation(b, addInternal(b, runner_mod, false), false);
-    const runner_exe = b.addExecutable(.{
-        .name = "metacodes-runner",
-        .root_module = runner_mod,
-    });
-    const install_runner = b.addInstallArtifact(runner_exe, .{});
-    b.getInstallStep().dependOn(&install_runner.step);
+    const runner_release = addReleaseExecutable(b, "metacodes-runner", "packages/runner/src/runner_main.zig", target, build_info, release_symbols, objcopy_tool, false);
+    const runner_exe = runner_release.exe;
+    const install_runner = runner_release.install.step;
+    b.getInstallStep().dependOn(install_runner);
     const runner_step = b.step("runner", "Build and install the headless runner, bin/metacodes-runner");
-    runner_step.dependOn(&install_runner.step);
+    runner_step.dependOn(install_runner);
 
     // A small trusted executor opens native tool files inside the platform
     // sandbox and passes the resulting fd back. Library hosts receive the
@@ -1873,6 +1859,7 @@ pub fn build(b: *std.Build) void {
         .tfilter = tfilter,
         .release_mod = release_mod,
         .cli_install_debug_file = cli_install.debug_file,
+        .runner_install_debug_file = runner_release.install.debug_file,
         .release_stage_step = release_stage_step,
         .agentcore_manifest_types_mod = agentcore_manifest_types_mod,
     });
@@ -2560,7 +2547,7 @@ pub fn build(b: *std.Build) void {
     wireTinyKgTestInput(contract_run, staged_tinykg);
     wireTinyKgdTestInput(contract_run, staged_tinykgd);
     contract_run.step.dependOn(install_cli);
-    contract_run.step.dependOn(&install_runner.step);
+    contract_run.step.dependOn(install_runner);
     contract_run.step.dependOn(&install_mock_mcp.step);
     contract_step.dependOn(&contract_run.step);
 

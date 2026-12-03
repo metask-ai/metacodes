@@ -117,8 +117,9 @@ same (it never replaces an archive). `zig build release:sums` joins every
 
 On Linux, `-Drelease-symbols=true` also makes `release:archive` write
 `metacodes-<version>-<target-id>-debug.tar.gz`. That archive holds the
-executable's split debug symbols as `bin/metacodes.debug`, and it is refused
-unless the unit's `bin/metacodes` names that file by build ID and
+executables' split debug symbols as `bin/metacodes.debug` and
+`bin/metacodes-runner.debug`, and it is refused
+unless each executable names its own symbol file by build ID and
 `.gnu_debuglink`. It sits beside the unit's archive and is never part of it;
 `doc/RELEASE_RUNNER.md`, "Debug symbols", covers how it is built and how to
 read a core dump with it.
