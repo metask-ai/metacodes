@@ -188,10 +188,12 @@ TEST_SOURCES = ("tests/", "apps/cli/tests/")
 TEST_MODULES: Dict[str, Optional[str]] = {
     "cc": TTY_BINARY,
     "test_core": "tests/helpers/test_core.zig",
+    "test_runner": "tests/helpers/test_runner.zig",
     "harness": "tests/_harness/mock_sse_server.zig",
     "platform": "packages/base/src/platform/platform.zig",
     "tinykg_binary": "tests/component/tinykg_binary.zig",
     "metacodes-internal": "src/internal.zig",
+    "metacodes-runner": "packages/runner/src/root.zig",
     "metacodes-core": "src/lib.zig",
     "agentcore-sdk": "sdk/zig/root.zig",
     "agentcore-abi": "packages/agentcore/abi_v1.zig",

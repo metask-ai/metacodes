@@ -1620,6 +1620,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     addPlatform(b, addInternal(b, test_core_mod, false));
+    const test_runner_mod = b.createModule(.{
+        .root_source_file = b.path("tests/helpers/test_runner.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    test_runner_mod.addImport("metacodes-runner", runnerModule(b, test_core_mod, test_core_mod.import_table.get("metacodes-internal").?));
     const cli_test_core_mod = b.createModule(.{
         .root_source_file = b.path("tests/helpers/test_core.zig"),
         .target = target,
@@ -2690,6 +2697,7 @@ pub fn build(b: *std.Build) void {
     });
     integration_suite_mod.addImport("harness", test_harness_mod);
     integration_suite_mod.addImport("test_core", test_core_mod);
+    integration_suite_mod.addImport("test_runner", test_runner_mod);
     addPlatform(b, integration_suite_mod);
     const integration_suite_test = addAggregateSuite(b, "integration-suite", integration_suite_mod, tfilter);
     const aggregate_suite_inputs: AggregateSuiteInputs = .{
@@ -2841,7 +2849,7 @@ pub fn build(b: *std.Build) void {
         "tests/component/agent_background_test.zig",
         "tests/component/skill_fileref_test.zig",
         "tests/component/transcript_roundtrip_test.zig",
-        "apps/cli/tests/component/headless_json_test.zig",
+        "tests/component/headless_json_test.zig",
         "tests/component/compound_perm_test.zig",
         "tests/component/protected_skill_inject_test.zig",
         "tests/component/read_state_test.zig",
@@ -2852,7 +2860,7 @@ pub fn build(b: *std.Build) void {
         "tests/component/kg_task_projection_test.zig",
         "apps/cli/tests/component/goal_state_test.zig",
         "tests/component/goal_state_test.zig",
-        "apps/cli/tests/component/usage_report_test.zig",
+        "tests/component/usage_report_test.zig",
         "apps/cli/tests/component/auth_test.zig",
         "tests/component/auth_test.zig",
         "tests/component/schema_validation_test.zig",
@@ -2899,7 +2907,10 @@ pub fn build(b: *std.Build) void {
         if (std.mem.startsWith(u8, f, "apps/cli/")) {
             m.addImport("cc", test_cc_mod);
             m.addImport("test_core", cli_test_core_mod);
-        } else m.addImport("test_core", test_core_mod);
+        } else {
+            m.addImport("test_core", test_core_mod);
+            m.addImport("test_runner", test_runner_mod);
+        }
         addPlatform(b, m); // 测试文件用 platform 的可移植 env/net 封装(setEnv、clientRoundtrip)
         const t = addRecordedTest(b, .{
             .name = "new-l2",
