@@ -19906,9 +19906,9 @@ test "L2 RuntimeSettingsV1.kg_service_executable: a KG Session that finds the in
     defer fixture.deinit();
     const arena = fixture.arena();
     const cleared = [_][*:0]const u8{
-        "METACODES_KG_TRANSPORT",  "METACODES_KG_BIN",               "METACODES_KG_STORE",
-        "METACODES_KG_CONFIG",     "METACODES_KG_URL",               "METACODES_KG_API_KEY",
-        "METACODES_KG_AUTOSTART",  "METACODES_KG_EXPECTED_BUILD_ID", "METACODES_KG_DOMAIN",
+        "METACODES_KG_TRANSPORT", "METACODES_KG_BIN",               "METACODES_KG_STORE",
+        "METACODES_KG_CONFIG",    "METACODES_KG_URL",               "METACODES_KG_API_KEY",
+        "METACODES_KG_AUTOSTART", "METACODES_KG_EXPECTED_BUILD_ID", "METACODES_KG_DOMAIN",
     };
     var env: [cleared.len]EnvOverride = undefined;
     for (cleared, 0..) |name, index| env[index] = try EnvOverride.clear(name);
