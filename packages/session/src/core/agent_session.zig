@@ -3731,7 +3731,6 @@ pub const AgentSession = struct {
     fn finishRunLifecycle(self: *AgentSession) RunCompletion {
         self.callback_mutex.lock();
         self.mutex.lock();
-        self.background_request.store(false, .release);
         const completion = RunCompletion{
             .abort_requested = self.state == .abort_requested,
             .callback_failed = self.callback_failed,
@@ -3815,6 +3814,7 @@ pub const AgentSession = struct {
             return error.StaleRun;
         }
         self.abort_signal = AbortSignal.init();
+        self.background_request.store(false, .release);
         self.state = .running;
         self.active_run_id = run_id;
         self.active_run_started = false;

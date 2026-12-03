@@ -19629,3 +19629,53 @@ test "L2 run_shell: a record that would exceed the durable budget is taken back 
     const small = try expectProviderOk(&fixture, try sessionJson(&fixture, run_shell, host.session, "{\"command\":\"true\"}"));
     try std.testing.expectEqual(@as(i64, 2), small.get("message_position").?.integer);
 }
+
+const BackgroundThenAbortProbe = struct {
+    api: sdk.Api,
+    fired: bool = false,
+    background_status: u32 = wire.STATUS_OK,
+    abort_status: u32 = wire.STATUS_OK,
+
+    fn event(ctx: ?*anyopaque, run: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *BackgroundThenAbortProbe = @ptrCast(@alignCast(ctx.?));
+        if (self.fired) return wire.EVENT_CONTINUE;
+        self.fired = true;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        self.background_status = self.api.session().requestBackground()(run.?.session, run.?.run_id, &diagnostic);
+        self.api.bufferRelease()(&diagnostic);
+        self.abort_status = self.api.session().abort()(run.?.session, run.?.run_id, wire.ABORT_USER_REQUEST, &diagnostic);
+        return wire.EVENT_CONTINUE;
+    }
+};
+
+test "L2 request_background: a request on a Run that ends another way, aborted before its Skill starts, does not carry over to the next Run" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const root = fixture.settings.root;
+    try writeSkillFixture(a, root, "forked", "---\nname: Forked\ndescription: Runs in a fresh child Conversation\ncontext: fork\n---\nFORKED_SKILL_SENTINEL");
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    var probe = BackgroundThenAbortProbe{ .api = fixture.api };
+    const callbacks = eventCallbacks(&probe, BackgroundThenAbortProbe.event);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var ids: ForkSkillIds = undefined;
+    try bindForkSkill(&fixture, &host, root, &ids);
+
+    const aborted = try runForkSkill(&fixture, &host, ids.skill_id, ids.revision);
+    try std.testing.expectEqual(wire.STATUS_OK, probe.background_status);
+    try std.testing.expectEqual(wire.STATUS_OK, probe.abort_status);
+    try std.testing.expectEqual(wire.STOP_ABORTED, aborted.stop_reason_code);
+
+    const next = try host.run("finish");
+    try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
+    try std.testing.expect(server.requestCount() >= 1);
+}
