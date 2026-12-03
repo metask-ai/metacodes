@@ -1,0 +1,26 @@
+name	code	strict	sdk_code	canonical
+default	1	1	1	default
+acceptEdits	2	2	2	acceptEdits
+auto	3	3	3	auto
+dontAsk	4	4	4	dontAsk
+bypassPermissions	5	5	5	bypassPermissions
+accept_edits	2	2	2	acceptEdits
+dont_ask	4	4	4	dontAsk
+bypass_permissions	5	5	5	bypassPermissions
+prompt	1	1	1	default
+bypass	5	5	5	bypassPermissions
+accept-edits	2	0	2	acceptEdits
+dont-ask	4	0	4	dontAsk
+bypass-permissions	5	0	5	bypassPermissions
+full_access	0	0	5	-
+full-access	0	0	5	-
+plan	0	0	0	-
+	0	0	0	-
+-	0	0	0	-
+accept edits	0	0	0	-
+accept-Edits	0	0	0	-
+Default	0	0	0	-
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	0	0	0	-
+__proto__	0	0	0	-
+constructor	0	0	0	-
+toString	0	0	0	-

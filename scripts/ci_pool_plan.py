@@ -20,7 +20,9 @@ Commands, one per ci.yml job:
   (`self-hosted`, `hosted` or `both`) plus the pool's label, build jobs and
   limits. A full pool sends the gates to the hosted legs, unless a whole
   round of hosted jobs already waits: then they queue behind the pool's
-  running job, and the pickup timeout covers what is left of its time limit.
+  running job (one run per waiting round, at most MAX_RUNS_BEHIND_THE_POOL),
+  and the pickup timeout covers what is left of its time limit plus the
+  limits of the runs queued ahead.
   Any doubt is `hosted`; it always exits 0.
 - `watch --platform P` (`<P> pool watch`): follows the run's pool job. A VM
   that takes it within the pickup timeout is followed to the end
@@ -72,6 +74,11 @@ MODES = ("self-hosted", "hosted", "both")
 # made public.
 MEMBER_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 POLL_SECONDS = 20
+# Runs that may queue behind a full pool while hosted runners are backed up:
+# one per whole round of waiting hosted jobs, at most this many. A third run
+# would start after about three pool jobs, no sooner than on a backed-up
+# hosted runner (doc/CI_DESIGN.md §6).
+MAX_RUNS_BEHIND_THE_POOL = 2
 API_ERRORS_BEFORE_FALLBACK = 6
 
 
@@ -217,9 +224,9 @@ def decide(switch: Optional[Switch], *, fast_path: str, suites: str, warm_cache:
     if pool is None:
         return "hosted", f"hosted: the pool's occupancy is unknown ({doubt})"
     if hosted is not None and queues_behind_the_pool(switch, pool, hosted, hosted_slots):
-        return "self-hosted", (f"self-hosted: queued behind the pool ({pool.running} running, {switch.slots} "
-                               f"slots): {hosted.waiting} hosted jobs already wait for the "
-                               f"{hosted_slots} hosted runners")
+        return "self-hosted", (f"self-hosted: queued behind the pool ({pool.running} running, {pool.waiting} "
+                               f"waiting, {switch.slots} slots): {hosted.waiting} hosted jobs already wait "
+                               f"for the {hosted_slots} hosted runners")
     if pool.running + pool.waiting >= switch.slots:
         return "hosted", (f"hosted: the pool is full ({pool.running} running, {pool.waiting} waiting, "
                           f"{switch.slots} slots)")
@@ -230,16 +237,30 @@ def decide(switch: Optional[Switch], *, fast_path: str, suites: str, warm_cache:
     return "self-hosted", f"self-hosted: {free} of {switch.slots} slots free"
 
 
+def runs_allowed_behind_the_pool(hosted: Occupancy, hosted_slots: int) -> int:
+    """One run per whole round of waiting hosted jobs, at most MAX_RUNS_BEHIND_THE_POOL."""
+    if hosted_slots <= 0:
+        return 0
+    return min(MAX_RUNS_BEHIND_THE_POOL, hosted.waiting // hosted_slots)
+
+
 def queues_behind_the_pool(switch: Switch, pool: Occupancy, hosted: Occupancy, hosted_slots: int) -> bool:
-    return (hosted_slots > 0 and hosted.waiting >= hosted_slots
-            and pool.waiting == 0 and pool.running >= switch.slots)
+    if pool.running < switch.slots or pool.waiting >= runs_allowed_behind_the_pool(hosted, hosted_slots):
+        return False
+    # A run already queued is taken within its pickup timeout behind a running
+    # job; one that waited longer means the pool stopped taking jobs.
+    return not pool.waiting or pool.oldest_wait_seconds <= (switch.pickup_timeout_minutes
+                                                            + switch.timeout_minutes) * 60
 
 
 def pickup_minutes(switch: Switch, pool: Optional[Occupancy]) -> int:
+    """The usual pickup timeout; behind a full pool, plus what is left of the
+    running jobs' time limit and the whole limit of each run queued ahead."""
     if pool is None or pool.running < switch.slots:
         return switch.pickup_timeout_minutes
     left = max(0.0, switch.timeout_minutes * 60 - pool.longest_run_seconds)
-    return switch.pickup_timeout_minutes + math.ceil(left / 60)
+    ahead = pool.waiting // switch.slots * switch.timeout_minutes
+    return switch.pickup_timeout_minutes + math.ceil(left / 60) + ahead
 
 
 def watch_step(jobs: Sequence[dict], since: float, now: float, timeout_seconds: float,

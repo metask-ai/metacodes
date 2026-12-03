@@ -82,8 +82,8 @@ default sample. The catalog is `bench/harbor/suites/__init__.py`.
 | 终端工程 | `frontier-harness-eval-1.1` | harbor-registry | `-d frontier-harness-eval/frontier-harness-eval@v1.1.0` | 62 (62) |
 | 通用 Agent | `gaia2-cli` | harbor-local | adapter `gaia2_cli` (Harbor `adapters/gaia2 --cli`) | 800 (100) |
 | 客服对话 | `tau3-airline`, `tau3-retail`, `tau3-telecom`, `tau3-banking-knowledge` | harbor-registry | `-d sierra-research/tau3-bench@1`, one domain each | 50 / 114 / 114 / 97 (all) |
-| 办公 Agent | `workbuddy-code`, `workbuddy-sec` | workbuddy | pinned WorkBuddy-Bench | 80 / 60 (80 / 60) |
-| 办公 Agent | `workbuddy-web`, `workbuddy-office` | workbuddy | pinned WorkBuddy-Bench, in-container LLM judge | 70 / 50 (70 / 50) |
+| 办公 Agent | `workbuddy-code`, `workbuddy-sec` | harbor-local | adapters `workbuddy_code`, `workbuddy_sec` (pinned WorkBuddy-Bench archive) | 80 / 60 (80 / 60) |
+| 办公 Agent | `workbuddy-web`, `workbuddy-office` | harbor-local | adapters `workbuddy_web`, `workbuddy_office`, in-container LLM judge | 70 / 50 (70 / 50) |
 
 Each task runs 1–5 times; concurrency has no upper limit (GAIA2 caps it at
 2 and ALFWorld at 10). The page starts at 4 runs
@@ -233,8 +233,7 @@ inside the build context). Harbor's later build of the same task
 then takes every step from the build cache, without network access. Pulls
 and builds are tried up to 3 times with a backoff. `--dry-run` only
 inspects (a build counts as ready when its tag exists). Without `--task`
-every task of the suite is covered. WorkBuddy suites prepare their own
-environments and are refused. The summary also counts the tasks whose
+every task of the suite is covered. The summary also counts the tasks whose
 images are all present (`tasks: {total, ready}` in `--json`). The exit
 status is 1 when any image could not be pulled or built.
 
@@ -268,8 +267,7 @@ The trial queue hook the metacodes agent installs in Harbor
 Preparation never decides a trial's result: when it fails, or the task has
 no local directory (a `-d` registry run on the local executor), Harbor
 starts the environment itself as before, and the failure is recorded beside
-the trial, not as its outcome. A WorkBuddy run drives its own Harbor and has
-no such stages.
+the trial, not as its outcome.
 
 Each trial's stages are in `<job>/.bench-lifecycle/<trial>.json`, rewritten
 at every transition: `queued_at`, `prepare_started_at`,
@@ -321,29 +319,47 @@ shipped (dot entries such as `.cache/` stay on the workbench machine).
 
 ### WorkBuddy
 
-The `workbuddy` runner drives the pinned integration in `bench/workbuddy/`
-(the overlay, its installer and the artifact stager, a copy of the evaluation
-harness's that installs byte-identical files) under the same durable worker.
-Readiness requires a checkout from `bench/workbuddy/provision_checkout.sh`
-(`metacodes-bench --workbuddy-checkout <dir>` or
-`METACODES_WORKBUDDY_CHECKOUT`) at the pinned commit with the overlay and
-`.venv`, the workbench's Linux bundle (the same one Harbor suites run), the
-subset fetched by WorkBuddy's `scripts/dataset/fetch-dataset.sh`, Docker,
-`uv`, `bash`, and Metask account authentication. A launch stages the run's bundle with
-`stage_artifacts` into a build context of its own, builds the split-mount
-image under the run's tag (removed afterwards), writes a transient
-`configs/models|jobs/metacodes-<run>.yaml` (removed afterwards), runs
-`uv run --frozen bash scripts/run.sh --job metacodes-<run>` in the checkout
-with the account key in a dedicated variable and the judge key removed, and
-sets the job's `jobs_dir` to `<jobs-dir>/<run>/workbuddy`, whose Harbor
-trials the job view reads. These are ordinary WorkBuddy runs, not
-launch-gate receipts or quality evidence. The Web and Office subsets also
-write a judge model config (`configs/models/metacodes-<run>-judge.yaml`, same
-account key as the agent; WorkBuddy calls its judge as OpenAI passthrough, so
-the config's URL variable holds the account gateway's `/v1` rather than the
-agent's `/v1/messages`) and set the job's `llm_judge_override` to
-`{"enabled": true, "mode": "in_container"}` with it. The judge model is
-`judges.<suite id>.model` in `workbench.json`, default `kimi-k3.1-pro`.
+The four WorkBuddy-Bench subsets are `harbor-local` suites like the others:
+our Harbor 0.26 runs them with the run's own agent (`MetacodesAgent` or the
+harness adapter), relay, image pre-pull and results. `bench/workbuddy/`
+pins the WorkBuddy-Bench fork (`WORKBUDDY_REPOSITORY` at
+`WORKBUDDY_PINNED_COMMIT`); `bench/harbor/adapters/_workbuddy.py` holds what
+the four adapters share.
+
+`metacodes-bench prepare --suite workbuddy-<subset>` downloads the subset's
+archive from Hugging Face (`tencent/workbuddy-bench` at a pinned revision,
+SHA-256 checked), applies the fork's
+`scripts/dataset/patches/wb-bench-<subset>-v1.0-*.patch` and lays the
+dataset out flat: the task directories with `dataset.toml` and `shared/`
+beside them, which the fork's `CompositeVerifier` finds as the nearest
+ancestor of a task holding `dataset.toml`. The fork is fetched with git at
+the pinned commit into `<state>/bench/workbuddy/workbuddy-bench-<commit>/`.
+
+The launch settings follow the fork's `configs/bench/wb-bench-<subset>-v1.0.yaml`:
+`--timeout-multiplier 2.0`, `--verifier workbuddy_bench.judge:CompositeVerifier`
+for every subset but Security (whose tasks keep Harbor's own verifier), and
+for Web `--ve WEB_BENCH_LLM_JUDGE_MODE=full --ve WEB_BENCH_LLM_TIMEOUT_SEC=1200`.
+An adapter declares them as `VERIFIER`, `VERIFIER_ENV` and
+`TIMEOUT_MULTIPLIER` (`suites.harbor_options`). The task files are used as
+published: the agent and verifier run as the task's own user (root), and no
+host gateway is added, since the model goes through the run's relay.
+
+The verifier class comes from the `workbuddy_bench` package, which setup
+installs into Harbor's uv tool environment (`uv tool install harbor==0.26.0
+--with <fork>`); the workbench ships the fork's `pyproject.toml`, `LICENSE`
+and `src/` to an SSH executor. A suite whose verifier is in `workbuddy_bench`
+is ready on an executor only when Harbor's `uv-receipt.toml` names the pinned
+commit (an SSH node reports it in `node info`).
+
+The Web judge runs in the task container and the Office judge in Harbor's
+own process on the executor; both read `WORKBUDDY_VERIFIER_LLM_BASE_URL`,
+`_API_KEY` and `_MODEL`. The adapters' `JUDGE` points them at the run's relay
+like GAIA2's judge, with the model `judges.<suite id>.model` in
+`workbench.json` (default `kimi-k3.1-pro`), so they need Metask account
+authentication. For a run with such a judge, Harbor's environment carries
+`SSL_CERT_FILE` naming a run-scoped bundle of the system CAs and the relay's
+CA (`profiling.host_trust_bundle`, beside the relay's `ca.pem`), so a judge
+in Harbor's own process trusts the relay as the container's does.
 
 ## Configure execution
 
@@ -565,9 +581,7 @@ readiness reason) rather than handing the container the key: a third-party
 provider needs `--provider-config` whose `custom_providers` entry uses
 bearer, `api_key_header` or `custom_header` authentication, and whose
 channels all use `anthropic_messages`, `openai_chat` or `openai_responses`
-with one origin and a base path of `/` or `/v1`. WorkBuddy suites keep their
-own design: WorkBuddy's host proxy holds the account key, and its task
-containers receive only that proxy's route token.
+with one origin and a base path of `/` or `/v1`.
 
 A current Metask session login (`oauth/metask.json`) has an access token of
 about an hour and rotating refresh tokens. The refresh token stays on the
@@ -703,7 +717,7 @@ metacodes-bench provider remove --id gw
   relay would read it as the executor itself. The check runs when a
   dataset is queued, at launch on the exact route written to the run, and on the
   executor against its own resolution before the relay connects. Import an
-  address both machines reach for the same gateway instead. WorkBuddy suites refuse them. A suite with an LLM judge (GAIA2)
+  address both machines reach for the same gateway instead. A suite with an LLM judge (GAIA2, WorkBuddy Web and Office)
   refuses them under Metask authentication, where the judge would go
   through the run's relay to the imported upstream; under `--auth provider`
   its judge reads the execution host's variables as for `--provider-config`
@@ -787,9 +801,9 @@ on the executor's PATH. It runs with the entry's `python` (as
 resolve it the same way.
 
 - `node info --json` is the node describing itself: its version, the node
-  protocol, host name, OS and architecture, and the WorkBuddy suites
-  prepared on it (each suite's readiness there and its task ids). The
-  readiness probe asks for it on every check (cached 15 seconds), so the page
+  protocol, host name, OS and architecture, and the WorkBuddy-Bench commit
+  installed in its Harbor environment (`workbuddy`, read from Harbor's
+  `uv-receipt.toml`). The readiness probe asks for it on every check (cached 15 seconds), so the page
   labels the executor with the node's version (`relay-4090（SSH …） ·
   Bench 0.1.0`). A node that is missing, or speaks another protocol, makes
   the executor not ready, naming `metacodes-bench setup --executor NAME`.
@@ -803,11 +817,7 @@ resolve it the same way.
   support recovery of older runs. Setup uses `node egress-probe` to check container networking.
 
 A node keeps its own state root (`~/.metacodes` by default) and
-`workbench.json`. What is prepared on the node itself is read from there:
-a WorkBuddy checkout set with `metacodes-bench --workbuddy-checkout <dir>`
-on the node (or `METACODES_WORKBUDDY_CHECKOUT`) makes the WorkBuddy Code
-and Security suites ready on that executor, with the node's own task list.
-The credential always comes from the workbench driving the run.
+`workbench.json`. The credential always comes from the workbench driving the run.
 
 ### How an SSH run works
 
@@ -878,27 +888,8 @@ judge uses the executor's relay instead: only its placeholder travels on
 stdin (beside the agent's), the remote driver adds the `--ve` arguments once
 its relay listens, and the session login's pushed token serves the judge
 too (a legacy group key for the judge model, when it differs from the run's,
-is sent once on the same line). A WorkBuddy
-suite on an SSH executor runs on the node's own checkout: the workbench
-validates the tasks against the list the node reports and copies the job
-back like a Harbor run. Its readiness there is reaching a compatible node,
-Metask authentication and what the node reports for the suite (an executor
-without the Harbor CLI still runs WorkBuddy, which brings its own, but it
-needs `docker buildx`). The workbench ships the run's bundle to the node
-like a Harbor run's; the node stages its `metacodes`, TinyKG, formal kernel
-and ripgrep with `stage_artifacts` into a build context of its own, never
-the checkout's `docker/artifacts`, and builds the split-mount image under a tag of
-the run's own (`wbm:<first 12 hex of sha256(run name)>`, short because Docker names an image mount's directory after the hex of image id, reference and target, which must fit in 255 bytes) and
-names it in a transient harness version (the pinned `0.1.0.yaml` plus
-`mount.images.local`), which the run's job uses. The shared tag WorkBuddy's
-`run.sh` would otherwise reuse, and another workbench on the same Docker
-daemon could move, never reaches the trials. The run's tag and version
-file are removed (within 60 seconds) under heartbeats before the node
-reports the run's end. The build sends heartbeats like a running Harbor,
-and a cancel (or a closed channel) kills it and ends the run. WorkBuddy's host proxy is given a run-scoped placeholder and a
-loopback relay on the node; the relay forwards with the access token from
-the stdin line and swaps in each refreshed one, as for Harbor runs. The node
-removes its transient WorkBuddy configs afterwards.
+is sent once on the same line). The WorkBuddy Web and Office judges take
+the same path.
 
 Readiness is per suite and executor: `GET /api/workbench` lists, for every
 suite, `executors.<name>.reasons` (service-wide reasons such as sign-in, the
@@ -964,8 +955,7 @@ without interrupting it:
 - A handoff that fails before the old driver let go (another handoff
   version, the new driver dying, a run already ending or being cancelled)
   leaves the run with the old driver. Runs started by a driver from before
-  node protocol 8, and WorkBuddy runs, finish with the driver that started
-  them.
+  node protocol 8 finish with the driver that started them.
 
 ### Network-restricted executors
 
@@ -1660,24 +1650,24 @@ and the preview features `execute_code` (`--preview=execute_code`),
 `ADVANCED_FEATURES` in `bench/harbor/command.py` is the list. The
 profile and each of its runs record the chosen names (`features`), and the
 run passes them to the adapter as `--ak features=<names>`. An unknown name is
-refused. A WorkBuddy suite's overlay launches metacodes itself and takes
-only the run gates: the workbench writes each one as a harness parameter of
-the WorkBuddy job (`FEATURE_PARAMS` in `bench/harbor/suites/workbuddy.py`,
-for example `METACODES_STALL_GATE: true`), and the overlay turns it into the
-same flag. Its datasets run without the profile's preview features: the
-queued dataset and its run record list only the gates, and the profile page
-names the features left out; a direct launch that asks for a preview feature
-on a WorkBuddy suite is refused. Every WorkBuddy launch first reinstalls the
-overlay with `install_overlay` when the checkout's copy differs from this
-package's; a reinstall that fails (an unpinned checkout or unrelated dirty
-files) refuses the run with the installer's reason. The evaluation harness's paid launch gate
-refuses a job carrying `METACODES_TEST_INTEGRITY`, `METACODES_DELIVERY_CADENCE`
-or `METACODES_STALL_GATE`, which its receipt's `evaluation_treatment` does not record. The frozen bundle has to know the flags: a release older
+refused. The WorkBuddy suites run `MetacodesAgent` like every other suite,
+so they take every feature. The frozen bundle has to know the flags: a release older
 than a feature fails its trials with a usage error. An SSH executor's node
 loads the adapter from its own checkout, so the node protocol is 2 since
-features (4 since teamwork, 7 since model prices, 9 since WorkBuddy gates, 10 since worker-owned results, 11 since other harnesses): an older node is refused until
+features (4 since teamwork, 7 since model prices, 9 since WorkBuddy gates, 10 since worker-owned results, 11 since other harnesses, 17 since explicit remote paths): an older node is refused until
 `metacodes-bench setup --executor <name>` updates it, instead of running the
 trials without the chosen flags.
+
+Protocol 17 writes remote run specs with `schema_version: 2`. Each `argv`
+entry is either a literal string or a path object, for example
+`{"path":".metacodes-bench/bundles/unit","prefix":"bundle="}`. The node
+resolves only path objects against its home directory and prepends their
+literal prefix; it never infers paths from option names. Harness `config`
+JSON and `bundle` values remain literal strings. Both older workbenches
+and older nodes reject a protocol mismatch before launching new runs;
+update the workbench and run `metacodes-bench setup --executor <name>`.
+Already running Harbor processes keep their original arguments during
+driver hot upgrades, including runs whose saved specs use schema 1.
 
 #### Other harnesses
 
@@ -1697,7 +1687,7 @@ the latest; 其他版本… takes any version typed in, as does the form when th
 registry cannot be reached.
 
 A harness profile also freezes the harness's agent settings
-(`HARNESS_SETTINGS` in `command.py`; the form shows them under each
+(`HARNESSES[name]["settings"]` in `command.py`; the form shows them under each
 harness as Agent 设置, and the request carries them as
 `"harness": {..., "settings": {...}}`). A setting left out takes its
 default. Claude Code's defaults are the launch configuration WorkBuddy-Bench
@@ -1715,48 +1705,13 @@ profile's id is derived from the name, version and settings, so the same
 version with the same settings is always the same profile, and one request
 can compare one version under several settings. A profile created before
 agent settings has none recorded: its runs keep the behaviour it was
-created with (Harbor's defaults, and WorkBuddy's Claude Code configuration
-on the WorkBuddy suites). A harness profile has no bundle, frozen copy or
+created with (Harbor's defaults). A harness profile has no bundle, frozen copy or
 advanced features, and a request that names a bundle, features or
 `max_tokens` with it is refused.
 
-Every harness also runs the WorkBuddy suites, through WorkBuddy's runner
-rather than Harbor's agent. Claude Code uses WorkBuddy-Bench's own agent
-(`configs/harnesses/claude-code` in the checkout); Codex CLI and Pi use the
-agents the overlay adds (`codex_agent.py` and `pi_agent.py`, thin
-subclasses of the pinned Harbor's own, with `configs/harnesses/codex` and
-`configs/harnesses/pi`). The launch writes a transient harness version file
-`configs/harnesses/<harness>/versions/metacodes-<run>.yaml` from the
-profile's agent settings: `CLAUDE_CODE_VERSION`, `CLAUDE_CODE_MAX_TURNS`,
-`CLAUDE_CODE_EFFORT_LEVEL` and the settings file for Claude Code, written
-beside it as `configs/harnesses/claude-code/presets/settings/metacodes-<run>.json`
-(the Bench's `CLAUDE_CODE_SETTINGS` with the disallowed tools, not
-WorkBuddy's own preset), and the job's `context_window` and
-`context_compact_pct` from its compaction settings; `CODEX_VERSION` and the
-Codex settings for Codex; `PI_VERSION` and `PI_THINKING` for Pi. Pi's
-`max_turns` needs Harbor 0.26, so a WorkBuddy run of a Pi profile that sets
-it is refused (WorkBuddy pins Harbor 0.18). A profile without recorded
-settings runs with the defaults and the run's reasoning effort mapped as
-above (Claude Code takes `max` without one). `run.sh` builds the mount image
-`workbuddy-bench/harness/<harness>:<version>` when it is missing and keeps
-it for later runs of that version, so a task container, which may run under
-an egress allowlist, installs nothing. The Codex image holds the release's
-static musl binary and its `rg`; the Pi image holds Node, the package and
-the C++ runtime of a bullseye build, so it starts on glibc 2.31 or newer.
-No bundle is staged and no run image is built.
-
-The model goes through the WorkBuddy host proxy and the account route as a
-metacodes WorkBuddy run does: Claude Code on the Anthropic route, Codex and
-Pi on an OpenAI route at the gateway's `/v1`. Each agent sends
-`<trial>::<route>` as its key, which selects the route, and names the route
-as its model; the proxy replaces it with the account model id. WorkBuddy's
-proxy does that only on `/chat/completions`, so the overlay patches it to
-replace the model of a `/responses` request too (without the chat
-parameters it injects there): Harbor's Codex sends only the last
-`/`-separated part of its model, which would cut an id such as
-`Qwen/Qwen3-Coder`, while a route name has no `/`. The WorkBuddy child runs without
-the host's agent credentials (`without_host_credentials`), as a Harbor
-harness run does.
+Every harness also runs the WorkBuddy suites, through the same Harbor
+agent as any other suite, so a profile's agent settings, Pi's `max_turns`
+included, apply there unchanged.
 
 Each trial runs `bench/harbor/harnesses.py`, a thin subclass of
 Harbor's agent: the model goes without the Bench provider prefix and
@@ -1784,7 +1739,7 @@ The cost is recomputed from the trial's tokens at the run's OpenRouter price
 (none without one), not the harness's own estimate. Harbor writes the
 trajectory to `agent/trajectory.json` (ATIF), which the trial page reads as
 it does metacodes'; turns and tool calls come from it. On an SSH executor no
-bundle is shipped, and the node needs protocol 15 (12 before any harness ran WorkBuddy suites, 13 when only Claude Code did, 14 before agent settings).
+bundle is shipped, and the node needs protocol 16 (12 before any harness ran WorkBuddy suites, 13 when only Claude Code did, 14 before agent settings, 15 before WorkBuddy ran on our Harbor).
 
 The harness is installed once per executor and version, not in every task
 container (`bench/harbor/harness_install.py`). The trial's preparation step,
@@ -1989,8 +1944,8 @@ starting datasets one at a time, each capped by its suite's
 `max_concurrency` and its own trials (tasks × attempts). So at 10, a
 profile running one dataset of 60 trials holds all 10; when a second
 profile queues a dataset, the first drops to 5 and the second starts at 5.
-A dataset starts only while at least 1 is free; a WorkBuddy run, and a run
-that is stopping, keeps what it holds and the others share the rest. When a
+A dataset starts only while at least 1 is free; a run
+that is stopping keeps what it holds and the others share the rest. When a
 dataset ends, what it held goes round the others (a Harbor run grows within
 about a second). Manual and automatic reruns queue like any other dataset. A
 CLI `bench run` uses its own concurrency for that launch until the setting
@@ -2000,9 +1955,8 @@ to `<jobs>/.bench-runs/<run>.concurrency`; on an SSH executor the worker sends
 it over the run's control channel and the node writes it beside the run's
 spec. Harbor reads that file (named by `METACODES_BENCH_CONCURRENCY_FILE`)
 through `bench/harbor/live_concurrency.py`, which the metacodes agent
-installs in Harbor's trial queue in place of its fixed `-n` semaphore. A
-WorkBuddy run keeps the concurrency it started with. The page confirms
-that the new value was saved and shows the concurrency WorkBuddy is still using.
+installs in Harbor's trial queue in place of its fixed `-n` semaphore. The page confirms
+that the new value was saved.
 If an active run cannot be updated, the page reports the failure and the
 saved value still applies to the queue.
 
@@ -2022,10 +1976,8 @@ the number of trials running, or 1 at the start of a run. A host without
 `/proc` runs at the upper limit. Each change goes to Harbor's log as
 `[并发] 自动并发 a → b`. The current value goes to `<file>.live`, and the
 node's heartbeats carry it (`concurrency`). The run page shows it as
-`并发 自动 n（上限 m，CPU x% 内存 y%）`. WorkBuddy runs keep a fixed
-concurrency. A started item records the `concurrency` and `auto_concurrency`
-its run has, using the same dataset rule as launch, so WorkBuddy rows show
-fixed concurrency even when auto is on; a waiting item shows none. Profiles and their jobs also expose
+`并发 自动 n（上限 m，CPU x% 内存 y%）`. A started item records the `concurrency` and `auto_concurrency`
+its run has; a waiting item shows none. Profiles and their jobs also expose
 `profile_version_label`: `v0.14.0` for metacodes, or a complete harness label
 such as `Claude Code 2.1.187`. The viewer displays this field directly.
 A node from before this change reads the control line as a
@@ -2321,7 +2273,7 @@ The layout on the machine that owns the data is:
       config.json, result.json     # trial score, timings and usage
       agent/                      # NDJSON, transcript, ATIF trajectory, stderr
       verifier/                   # reward, test output, CTRF report
-    workbuddy/<harbor run>/<trial>/  # WorkBuddy launches: trials of its own Harbor runs
+    workbuddy/<harbor run>/<trial>/  # jobs of the former WorkBuddy runner
 ```
 
 `agent/metacodes-session-id` holds the id of the metacodes session the
@@ -2331,7 +2283,8 @@ a button that copies all three, so a conversation about a failed trial can
 name exactly that run. Trials recorded before this file existed, and
 Teamwork trials, show "未记录".
 
-WorkBuddy trials under `workbuddy/<harbor run>/` are ingested as trials of
+Jobs of the former WorkBuddy runner, which drove its own Harbor, keep their
+trials under `workbuddy/<harbor run>/`; they are ingested as trials of
 the workbench job, with the same projection as top-level trials (request
 metrics are read from `.bench-metrics/` beside them).
 
@@ -2482,7 +2435,7 @@ The run endpoint (`POST /api/runs`) accepts `suite`, `tasks`, `model`,
 `attempts`, `concurrency`, `features` (names from the 高级功能 list) and an optional
 `max_tokens` (1024–131072), the output-token cap of each model request; `POST
 /api/profiles/run` takes the same `max_tokens` for every suite it queues. Without it
-metacodes uses the model's own cap (WorkBuddy runs keep 32768). The original `dataset:
+metacodes uses the model's own cap. The original `dataset:
 "terminal-bench/terminal-bench-2-1"` field is still accepted and means
 `suite: "terminal-bench-2.1"`. It takes task/model selections, not shell
 commands, paths, keys, or arbitrary Harbor flags. Full task names are passed as separate argv
@@ -2499,7 +2452,7 @@ exit status, and supports cancellation without making paid requests.
 `metacodes-bench`). It imports nothing from the rest of the repository, and
 nothing outside it imports or embeds its files
 (`scripts/tests/test_bench_boundary_discipline.py`, part of `gate:static`).
-`bench/workbuddy/` is the WorkBuddy integration, `bench/tests/run.py` runs the
+`bench/workbuddy/` pins the WorkBuddy-Bench fork, `bench/tests/run.py` runs the
 unit suites in parallel processes, and `bench/bench_cli_smoke.py` installs the
 package with pip into a temporary directory and drives it against the
 metacodes release pinned in `bench/tests/fixtures/metacodes-release.json`

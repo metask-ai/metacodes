@@ -480,7 +480,6 @@ def main(argv=None):
     parser.add_argument("--task", action="append", default=[], help="运行的任务名，可重复；省略时运行该评测集的推荐样例")
     parser.add_argument("--dataset", action="append", default=[], metavar="SUITE=DIR",
                         help="已生成的本地 Harbor 数据集目录（harbor-local 评测集）")
-    parser.add_argument("--workbuddy-checkout", type=Path, help="WorkBuddy-Bench checkout（provision_checkout.sh 准备）")
     parser.add_argument("--attempts", type=int, default=1)
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--features", help="run：高级功能，逗号分隔；空字符串表示不开；省略时开启页面默认勾选的门控")
@@ -554,7 +553,7 @@ def main(argv=None):
             # service sees the change on its next catalog read.
             return provider_command(args, root)
         previous_bundle = Path(cfg["bundle"]).expanduser().resolve() if cfg.get("bundle") else None
-        for name in ("bundle", "provider_config", "jobs_dir", "account_state_dir", "workbuddy_checkout"):
+        for name in ("bundle", "provider_config", "jobs_dir", "account_state_dir"):
             value = getattr(args, name)
             if value is not None:
                 cfg[name] = str(value.expanduser().resolve())

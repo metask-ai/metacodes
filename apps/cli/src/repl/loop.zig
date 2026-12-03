@@ -39,6 +39,7 @@ const picker_host = @import("picker_host.zig");
 const picker_mod = @import("metacodes-runner").model_picker;
 const aliases = @import("metacodes-runner").app.aliases;
 const kernel_auth = @import("../kernel_auth.zig");
+const auth_sdk = @import("agentcore-sdk");
 const sign_in = @import("sign_in.zig");
 const terminal_prompt = @import("../app/terminal_prompt.zig");
 const sdk = @import("agentcore-sdk");
@@ -3649,13 +3650,13 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
     const model = dialog.chosenModel() orelse return;
     const login = dialog.login orelse return;
 
-    var completed = login.complete(app.allocator, .{ .model = model, .effort = dialog.effort }) catch |err| {
+    var completed = login.complete(app.allocator, .{ .model = model, .effort = if (dialog.effort) |effort| effort.name() else null }) catch |err| {
         cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, @errorName(err), th.reset });
         return;
     };
     defer completed.deinit();
     const Completed = struct {
-        replaced: []const u8 = "nothing_replaced",
+        replaced: auth_sdk.AuthReplaced = .nothing_replaced,
         default_forgotten: bool = false,
         default_error: ?[]const u8 = null,
         @"error": ?[]const u8 = null,
@@ -3665,11 +3666,10 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
         cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, result.@"error" orelse completed.diagnostic, th.reset });
         return;
     }
-    const Effort = @typeInfo(@FieldType(app_mod.App.MetaskSession, "effort")).optional.child;
     app.adoptMetaskSignIn(.{
         .gateway = dialog.gateway,
         .model = model,
-        .effort = if (dialog.effort) |name| Effort.parse(name) else null,
+        .effort = dialog.effort,
         .models_json = dialog.models_json,
     }, result.default_forgotten) catch |err| {
         cmd_output.print("{s}Login failed: {s}; the sign-in is stored, but this session stays on its previous route{s}\n", .{ th.danger, @errorName(err), th.reset });
@@ -3700,28 +3700,15 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
 
 const ReplacedNote = struct { text: []const u8, warn: bool };
 
-fn replacedNote(replaced: []const u8) ?ReplacedNote {
-    const notes = [_]struct { replaced: []const u8, note: ReplacedNote }{
-        .{ .replaced = "revoked", .note = .{ .text = "Metask revoked the previous sign-in.", .warn = false } },
-        .{ .replaced = "failed", .note = .{ .text = "Metask could not revoke the previous sign-in; it stays valid there until it expires.", .warn = true } },
-        .{ .replaced = "timed_out", .note = .{ .text = "Metask did not answer the revocation of the previous sign-in in time; it may stay valid there until it expires.", .warn = true } },
-        .{ .replaced = "other_site", .note = .{ .text = "The previous sign-in is from another Metask site, so it was not revoked; it stays valid there until it expires.", .warn = true } },
+fn replacedNote(replaced: auth_sdk.AuthReplaced) ?ReplacedNote {
+    return switch (replaced) {
+        .nothing_replaced => null,
+        .revoked => .{ .text = "Metask revoked the previous sign-in.", .warn = false },
+        .failed => .{ .text = "Metask could not revoke the previous sign-in; it stays valid there until it expires.", .warn = true },
+        .timed_out => .{ .text = "Metask did not answer the revocation of the previous sign-in in time; it may stay valid there until it expires.", .warn = true },
+        .other_site => .{ .text = "The previous sign-in is from another Metask site, so it was not revoked; it stays valid there until it expires.", .warn = true },
     };
-    for (notes) |entry| if (std.mem.eql(u8, entry.replaced, replaced)) return entry.note;
-    return null;
 }
-
-const LogoutResult = struct {
-    provider: []const u8 = "",
-    known: bool = false,
-    label: ?[]const u8 = null,
-    key_grant: bool = false,
-    accepts: struct { key: bool = false, sign_in: bool = false } = .{},
-    removed: struct { session: bool = false, auth_file: bool = false, key: bool = false, sign_in: bool = false } = .{},
-    revocation: []const u8 = "nothing_stored",
-    default_cleared: bool = false,
-    key_manage_url: ?[]const u8 = null,
-};
 
 /// `/logout` (#485, #499 part 2): out of Metask, both sign-ins, and the
 /// session onto the provider `.env` configures, or none. `/logout
@@ -3753,7 +3740,13 @@ fn handleLogout(app: *app_mod.App, rest: []const u8) void {
         cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, answer.diagnostic, th.reset });
         return;
     }
-    const done = answer.decode(LogoutResult) catch LogoutResult{};
+    const done = switch (answer.result.?.value.outcome) {
+        .metask => |value| value,
+        else => {
+            cmd_output.print("{s}Logout failed: InvalidPayload{s}\n", .{ th.danger, th.reset });
+            return;
+        },
+    };
     const after = app.adoptMetaskSignOut(done.default_cleared) catch |err| {
         cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
         return;
@@ -3767,11 +3760,11 @@ fn handleLogout(app: *app_mod.App, rest: []const u8) void {
     } else if (!done.removed.key) {
         cmd_output.print("No Metask sign-in was stored.\n", .{});
     }
-    if (std.mem.eql(u8, done.revocation, "revoked")) {
+    if (done.revocation == .revoked) {
         cmd_output.print("{s}Metask revoked it too.{s}\n", .{ th.dim, th.reset });
-    } else if (std.mem.eql(u8, done.revocation, "failed")) {
+    } else if (done.revocation == .failed) {
         cmd_output.print("{s}Metask could not revoke it; it stays valid there until it expires.{s}\n", .{ th.warn, th.reset });
-    } else if (std.mem.eql(u8, done.revocation, "timed_out")) {
+    } else if (done.revocation == .timed_out) {
         cmd_output.print("{s}Metask did not answer the revocation in time; it may stay valid there until it expires.{s}\n", .{ th.warn, th.reset });
     }
     if (done.removed.key) cmd_output.print("Removed the stored key for Metask.\n", .{});
@@ -3829,8 +3822,14 @@ fn logoutProvider(app: *app_mod.App, provider_id: []const u8) void {
         cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, answer.diagnostic, th.reset });
         return;
     }
-    const result = answer.decode(LogoutResult) catch LogoutResult{};
-    const label = result.label orelse provider_id;
+    const result = switch (answer.result.?.value.outcome) {
+        .provider => |value| value,
+        else => {
+            cmd_output.print("{s}Logout failed: InvalidPayload{s}\n", .{ th.danger, th.reset });
+            return;
+        },
+    };
+    const label = result.label;
     const id = picker_mod.Slug.parse(provider_id) catch return;
     const after = app.adoptProviderSignOut(id, result.removed.key, result.removed.sign_in) catch |err| {
         cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
@@ -3840,11 +3839,11 @@ fn logoutProvider(app: *app_mod.App, provider_id: []const u8) void {
     // offers that, in the words Metask's uses.
     if (result.removed.sign_in) {
         cmd_output.print("Signed out of {s}: removed the sign-in.\n", .{label});
-        if (std.mem.eql(u8, result.revocation, "revoked")) {
+        if (result.revocation == .revoked) {
             cmd_output.print("{s}{s} revoked it too.{s}\n", .{ th.dim, label, th.reset });
-        } else if (std.mem.eql(u8, result.revocation, "failed")) {
+        } else if (result.revocation == .failed) {
             cmd_output.print("{s}{s} could not revoke it; it stays valid there until it expires.{s}\n", .{ th.warn, label, th.reset });
-        } else if (std.mem.eql(u8, result.revocation, "timed_out")) {
+        } else if (result.revocation == .timed_out) {
             cmd_output.print("{s}{s} did not answer the revocation in time; it may stay valid there until it expires.{s}\n", .{ th.warn, label, th.reset });
         }
     }

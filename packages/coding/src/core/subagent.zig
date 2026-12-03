@@ -115,6 +115,7 @@ pub const SpawnOptions = struct {
     /// with `.budget` once its own usage estimate reaches it. A sealed Skill
     /// passes its pinned cap here as the secondary, estimate-based stop.
     cost_budget_usd: ?f64 = null,
+    background_request: ?*const std.atomic.Value(bool) = null,
     /// Issue #277: the parent Session's goal Meter, for a child that runs as
     /// the Run itself on the Run's thread (an AgentCore Skill invocation in
     /// its own context). Null - the default, and right for any child that may
@@ -316,6 +317,7 @@ pub fn spawnAgentSink(
             .retractable_stream_retries = opts.retractable_stream_retries,
             .model_error_out = opts.model_error_out,
             .cost_budget_usd = opts.cost_budget_usd,
+            .background_request = opts.background_request,
             .goal_meter = opts.goal_meter,
             .system_prompt = opts.system_prompt,
             .session = opts.session,

@@ -52,12 +52,15 @@ const swarm_mailbox = @import("metacodes-coding").swarm.mailbox;
 const system_prompt_mod = @import("metacodes-coding").core.system_prompt;
 const run_input = @import("metacodes-coding").core.run_input;
 const cron_registry = @import("metacodes-coding").core.cron_registry;
+const run_policy_mod = @import("run_policy.zig");
+const hook_files = @import("metacodes-guard").permission.hook_files;
 const CronRegistry = cron_registry.CronRegistry;
 
 /// Why a Host could not read or change a Session's cron jobs.
 pub const CronAccessError = error{ OutOfMemory, SessionBusy, InvalidSessionState };
 
 const tools_root = @import("metacodes-coding").tools_root;
+const result_budget = @import("metacodes-kernel").result_budget;
 const search_tools = tools_root.SEARCH_TOOLS;
 
 pub const DEFAULT_BUILTIN_TOOLS = first_party_plugins.CODING_TOOLS ++ first_party_plugins.ARTIFACT_TOOLS;
@@ -1118,6 +1121,8 @@ pub const InheritPermissionsError = error{
     InvalidPermissionLender,
 };
 
+pub const RunPolicyMutationError = error{ OutOfMemory, InvalidRunPolicy, SessionBusy, InvalidSessionState };
+
 pub const ReasoningEffortMutationError = error{
     SessionBusy,
     InvalidSessionState,
@@ -1292,6 +1297,8 @@ pub const RunExecutionEvidence = struct {
     /// isolated Run (#184): the subagent prompt under the Session's profile.
     /// The executor sends exactly these bytes.
     system_prompt: ?[]const u8 = null,
+    cost_budget_usd: ?f64 = null,
+    background_request: ?*const std.atomic.Value(bool) = null,
 };
 
 /// What an admitted Run puts into the Conversation. `runLoop` appends it
@@ -1654,6 +1661,8 @@ pub const AdmittedRun = struct {
             .tool_observer = if (run_journal) |*journal| journal.sink() else null,
             .execution_boundary = if (run_journal) |*journal| journal.executionBoundary() else null,
             .system_prompt = rendered_prompt.text,
+            .cost_budget_usd = self.session.run_policy.policy.cost_budget_usd,
+            .background_request = &self.session.background_request,
         };
         var native_result = executor.execute(
             self.session.allocator,
@@ -1736,6 +1745,9 @@ pub const AgentSession = struct {
     tools: tool_catalog.Selection,
     read_state: ReadState,
     jobs: ?JobRegistry,
+    run_policy: run_policy_mod.Owned,
+    background_request: std.atomic.Value(bool) = .init(false),
+    hooks: ?hook_files.Loaded = null,
     /// Issue #445: the Session's scheduled prompts, present when it selected
     /// a cron tool. The cron tools change it during a Run and
     /// `takeDueCronPrompts` while idle; never persisted.
@@ -2035,6 +2047,7 @@ pub const AgentSession = struct {
             .tools = selected_tools,
             .read_state = ReadState.init(allocator),
             .jobs = jobs,
+            .run_policy = run_policy_mod.Owned.initEmpty(allocator),
             .cron = cron,
             .session_rules = .{},
             .imported_permission_rules = imported_permission_rules,
@@ -2124,6 +2137,8 @@ pub const AgentSession = struct {
         self.conversation.deinit();
         self.run_inputs.deinit();
         if (self.jobs) |*registry| registry.deinit();
+        self.run_policy.deinit();
+        if (self.hooks) |*loaded| loaded.deinit();
         if (self.cron) |*registry| registry.deinit();
         if (self.imported_permission_rules) |*rules| rules.deinit();
         self.read_state.deinit();
@@ -2635,6 +2650,75 @@ pub const AgentSession = struct {
     /// Replace the Session's reasoning effort at the idle mutation boundary;
     /// null returns the provider to its default. The next provider request
     /// carries it, and `setModel` keeps it.
+    pub fn setRunPolicy(self: *AgentSession, policy: run_policy_mod.RunPolicy) RunPolicyMutationError!void {
+        var next = try run_policy_mod.Owned.initCopy(self.allocator, policy);
+        errdefer next.deinit();
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        switch (self.state) {
+            .idle => {},
+            .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => return error.SessionBusy,
+            .poisoned, .destroying => return error.InvalidSessionState,
+        }
+        self.run_policy.deinit();
+        self.run_policy = next;
+    }
+
+    pub const HookSummary = struct {
+        pre_tool_use: usize,
+        post_tool_use: usize,
+        stop: usize,
+        pre_compact: usize,
+        post_compact: usize,
+    };
+
+    pub fn reloadHooks(self: *AgentSession) (error{ OutOfMemory, SessionBusy, InvalidSessionState })!HookSummary {
+        try self.beginGoalMutation();
+        defer self.endGoalMutation();
+        var next = try hook_files.load(self.allocator, self.workspace.root, self.workspace.home);
+        return self.installHooks(&next);
+    }
+
+    fn installHooks(self: *AgentSession, next: *hook_files.Loaded) HookSummary {
+        self.permission_ctx.hooks = null;
+        if (self.hooks) |*old| old.deinit();
+        self.hooks = next.*;
+        const set = &self.hooks.?.set;
+        if (!set.isEmpty()) self.permission_ctx.hooks = set;
+        return .{
+            .pre_tool_use = set.pre_tool_use.len,
+            .post_tool_use = set.post_tool_use.len,
+            .stop = set.stop.len,
+            .pre_compact = set.pre_compact.len,
+            .post_compact = set.post_compact.len,
+        };
+    }
+
+    pub fn hookDiagnostics(self: *const AgentSession) []const @import("metacodes-guard").permission.hooks.Problem {
+        return if (self.hooks) |*loaded| loaded.diagnostics.items() else &.{};
+    }
+
+    pub fn requestBackground(self: *AgentSession, run_id: u64) error{ StaleRun, AbortTooLate, InvalidSessionState }!void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.active_run_id != 0 and self.active_run_id != run_id) return error.StaleRun;
+        switch (self.state) {
+            .running => self.background_request.store(true, .release),
+            .abort_requested => return error.AbortTooLate,
+            .poisoned, .destroying => return error.InvalidSessionState,
+            .idle, .compacting, .compact_finishing, .mutating, .checkpointing => return if (run_id != 0 and self.last_run_id == run_id) error.AbortTooLate else error.StaleRun,
+        }
+    }
+
+    fn runInputPending(ctx: *anyopaque) bool {
+        const queue: *run_input.Queue = @ptrCast(@alignCast(ctx));
+        return queue.next() != null;
+    }
+
+    pub fn runPolicy(self: *const AgentSession) run_policy_mod.RunPolicy {
+        return self.run_policy.policy;
+    }
+
     pub fn setReasoningEffort(
         self: *AgentSession,
         effort: ?types.ReasoningEffort,
@@ -2779,6 +2863,59 @@ pub const AgentSession = struct {
     }
 
     pub const RewindMutationError = conversation_mod.RewindError || error{ SessionBusy, InvalidSessionState };
+
+    pub const SHELL_RECORD_PREFIX = "[shell] $ ";
+    pub const ShellError = error{ OutOfMemory, SessionBusy, InvalidSessionState, ShellUnavailable, EmptyCommand, ShellFailed };
+
+    pub const ShellRecord = struct {
+        result_json: []u8,
+        message_count_before: usize,
+    };
+
+    pub fn runShell(self: *AgentSession, allocator: std.mem.Allocator, command: []const u8) ShellError!ShellRecord {
+        if (std.mem.trim(u8, command, " \t\r\n").len == 0) return error.EmptyCommand;
+        try self.beginGoalMutation();
+        defer self.endGoalMutation();
+        const registry = if (self.jobs) |*registry| registry else return error.ShellUnavailable;
+        var shell_abort = AbortSignal.init();
+        const provider = self.provider.provider();
+        const ctx: tools_root.ToolContext = .{
+            .allocator = allocator,
+            .abort = &shell_abort,
+            .jobs = registry,
+            .session = self.session_id,
+            .artifact_root = self.artifact_root,
+            .result_budget = result_budget.Budget.fromModel(provider.maxInputTokens()),
+            .tool_result_metrics = &self.tool_result_metrics,
+            .cwd_abs = self.workspace.root,
+            .home_dir = self.workspace.home,
+            .additional_dirs = self.workspace.additional_dirs,
+            .sandbox = self.workspace.sandbox(),
+            .preview = self.runtime.preview,
+        };
+        var args: std.Io.Writer.Allocating = .init(allocator);
+        defer args.deinit();
+        args.writer.writeAll("{\"command\":") catch return error.OutOfMemory;
+        @import("metacodes-base").util.json.writeJsonString(&args.writer, command) catch return error.OutOfMemory;
+        args.writer.writeByte('}') catch return error.OutOfMemory;
+        const result = @import("metacodes-coding").tools.bash.execute(&ctx, args.written()) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ShellFailed,
+        };
+        errdefer allocator.free(result);
+        const record = std.fmt.allocPrint(allocator, SHELL_RECORD_PREFIX ++ "{s}\n{s}", .{ command, result }) catch return error.OutOfMemory;
+        defer allocator.free(record);
+        const before = self.conversation.len();
+        self.conversation.appendText(.user, record) catch return error.OutOfMemory;
+        return .{ .result_json = result, .message_count_before = before };
+    }
+
+    pub fn discardShellRecord(self: *AgentSession, record: ShellRecord) RewindMutationError!void {
+        try self.beginGoalMutation();
+        defer self.endGoalMutation();
+        if (self.conversation.len() != record.message_count_before + 1) return;
+        try self.conversation.rewindTo(conversation_mod.MessagePosition.fromIndex(record.message_count_before));
+    }
 
     /// Edit-and-rerun (issue #432): drop the user message at `position` and
     /// everything after it, so the input of the next Run takes its place
@@ -3418,9 +3555,23 @@ pub const AgentSession = struct {
             return err;
         };
 
+        const policy = self.run_policy.policy;
         const run_options: agent_loop.Options = .{
+            .background_request = &self.background_request,
+            .pending_input = .{ .ctx = @ptrCast(&self.run_inputs), .hasPendingFn = runInputPending },
             .preview = self.runtime.preview,
             .progress_updates = self.runtime.progress_updates,
+            .progress_updates_observe = policy.progress_updates_observe,
+            .cost_budget_usd = policy.cost_budget_usd,
+            .check_gate = policy.check_gate,
+            .isolated_verifier = policy.isolated_verifier,
+            .learning_turn = policy.learning_turn,
+            .test_integrity = if (policy.test_integrity) |mode| .{ .mode = mode } else null,
+            .stall_gate = if (policy.stall_gate) |stall| stall.mode else null,
+            .stall_gate_thresholds = if (policy.stall_gate) |stall| stall.thresholds else .{},
+            .delivery_cadence = policy.delivery_cadence != null,
+            .delivery_cadence_observe = if (policy.delivery_cadence) |cadence| cadence.observe else false,
+            .delivery_cadence_thresholds = if (policy.delivery_cadence) |cadence| cadence.thresholds else .{},
             .max_turns = max_turns,
             .retractable_stream_retries = stream_retry_budget,
             .model_error_out = &self.last_model_error,
@@ -3664,6 +3815,7 @@ pub const AgentSession = struct {
             return error.StaleRun;
         }
         self.abort_signal = AbortSignal.init();
+        self.background_request.store(false, .release);
         self.state = .running;
         self.active_run_id = run_id;
         self.active_run_started = false;
