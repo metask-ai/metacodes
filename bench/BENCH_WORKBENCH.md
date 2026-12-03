@@ -1654,9 +1654,20 @@ refused. The WorkBuddy suites run `MetacodesAgent` like every other suite,
 so they take every feature. The frozen bundle has to know the flags: a release older
 than a feature fails its trials with a usage error. An SSH executor's node
 loads the adapter from its own checkout, so the node protocol is 2 since
-features (4 since teamwork, 7 since model prices, 9 since WorkBuddy gates, 10 since worker-owned results, 11 since other harnesses): an older node is refused until
+features (4 since teamwork, 7 since model prices, 9 since WorkBuddy gates, 10 since worker-owned results, 11 since other harnesses, 17 since explicit remote paths): an older node is refused until
 `metacodes-bench setup --executor <name>` updates it, instead of running the
 trials without the chosen flags.
+
+Protocol 17 writes remote run specs with `schema_version: 2`. Each `argv`
+entry is either a literal string or a path object, for example
+`{"path":".metacodes-bench/bundles/unit","prefix":"bundle="}`. The node
+resolves only path objects against its home directory and prepends their
+literal prefix; it never infers paths from option names. Harness `config`
+JSON and `bundle` values remain literal strings. Both older workbenches
+and older nodes reject a protocol mismatch before launching new runs;
+update the workbench and run `metacodes-bench setup --executor <name>`.
+Already running Harbor processes keep their original arguments during
+driver hot upgrades, including runs whose saved specs use schema 1.
 
 #### Other harnesses
 

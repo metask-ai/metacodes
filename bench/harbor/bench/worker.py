@@ -21,7 +21,11 @@ from bench.harbor.store.ingest import WorkerSync
 from bench.harbor.bench.executors import RemoteRun, signal_group, tunnel_unbound
 
 
-def agent_args(spec):
+def path_argument(value, prefix=""):
+    return prefix + value
+
+
+def agent_args(spec, path_arg=path_argument):
     harness = spec.get("harness")
     if harness:
         argv = ["-a", HARNESSES[harness["name"]]["agent"], "-m", split_model(spec["model"])[1],
@@ -32,9 +36,9 @@ def agent_args(spec):
                 argv += ["--ak", key + "=" + text]
         return argv
     argv = ["-a", "bench.harbor.metacodes_agent:MetacodesAgent", "-m", spec["model"],
-            "--ak", "bundle=" + spec["bundle"]]
+            "--ak", path_arg(spec["bundle"], "bundle=")]
     if spec.get("provider_config"):
-        argv += ["--ak", "config=" + spec["provider_config"]]
+        argv += ["--ak", path_arg(spec["provider_config"], "config=")]
     if spec.get("auth_mode") == "metask" and spec.get("account_gateway"):
         argv += ["--ak", "account_gateway=" + spec["account_gateway"]]
     if spec.get("max_tokens"):
@@ -44,13 +48,17 @@ def agent_args(spec):
     return argv
 
 
-def command(spec):
+def command(spec, path_arg=path_argument):
     # Specs written before suites carried only the Terminal-Bench 2.1 ref.
-    dataset_args = spec.get("dataset_args") or ["-d", spec["dataset"]]
-    argv = [spec["harbor"], "run", *dataset_args, *agent_args(spec),
+    dataset_args = list(spec.get("dataset_args") or ["-d", spec["dataset"]])
+    for index in range(1, len(dataset_args)):
+        if dataset_args[index - 1] == "-p":
+            dataset_args[index] = path_arg(dataset_args[index])
+    harbor = path_arg(spec["harbor"]) if "/" in spec["harbor"] else spec["harbor"]
+    argv = [harbor, "run", *dataset_args, *agent_args(spec, path_arg),
             "--ae", spec["key_env"] + "=${" + spec["key_env"] + "}",
             "-k", str(spec["attempts"]), "-n", str(spec["concurrency"]),
-            "--max-retries", "0", "-o", spec["jobs_dir"], "--job-name", spec["name"], "-y"]
+            "--max-retries", "0", "-o", path_arg(spec["jobs_dir"]), "--job-name", spec["name"], "-y"]
     if spec.get("reasoning_effort") and "reasoning_effort" not in ((spec.get("harness") or {}).get("settings") or {}):
         argv += ["--ak", "reasoning_effort=" + spec["reasoning_effort"]]
     if spec.get("model_price"):
@@ -73,7 +81,7 @@ def command(spec):
         # The verifier's LLM judge: relay route, placeholder *name*, model.
         argv += judge_argv(spec["judge"], spec["metrics_proxy"])
     if spec.get("compose_overlay"):
-        argv += ["--extra-docker-compose", spec["compose_overlay"]]
+        argv += ["--extra-docker-compose", path_arg(spec["compose_overlay"])]
     filters = spec.get("task_filters") or ["terminal-bench/" + task for task in spec["tasks"]]
     for pattern in filters:
         argv += ["-i", pattern]
