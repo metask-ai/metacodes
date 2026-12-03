@@ -123,15 +123,16 @@ status, compatibility boundaries, and entry points are defined by
   Pi settings. Model protocols follow the shared Bench harness registry.
 
 - **A signal no longer cuts short the time a stopped command gets to clean
-  up (#1029).** On POSIX, metacodes stops a command by sending TERM to its
-  process group, waiting a grace period and then sending KILL: 50 ms for a
-  captured command that timed out, was cancelled or hit its output cap, and
-  200 ms for MCP and LSP servers it shuts down, background jobs, tool
-  subprocesses and out-of-process teammates. std.Io's handlers and the REPL's
-  terminal-resize handler do not restart interrupted calls, so a signal that
-  reached the waiting thread ended the wait early and KILL followed within a
-  few milliseconds, before a command that handles TERM could finish. The wait
-  now resumes for what is left of the grace period.
+  up (#1029).** On POSIX, metacodes stops a command by sending TERM, waiting a
+  grace period and then sending KILL: 50 ms for a captured command that timed
+  out, was cancelled or hit its output cap; 200 ms for MCP and LSP servers it
+  shuts down, background jobs and tool subprocesses; 2 s for out-of-process
+  teammates when the lead shuts its team down. std.Io's handlers and the
+  REPL's terminal-resize handler do not restart interrupted calls. A signal
+  that reached the waiting thread ended the wait early, so KILL followed
+  within a few milliseconds, and each signal counted as 50 ms of a teammate's
+  2 s. A command or teammate that handles TERM was killed before it could
+  finish. The wait now lasts the whole grace period.
 
 - **Large subprocess input no longer blocks capture deadlines or output.**
   Hooks and other capture callers feed stdin while collecting stdout and

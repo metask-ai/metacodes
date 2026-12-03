@@ -1,4 +1,4 @@
-//! 测试专用夹具:文件系统链接、目录枚举断言、虚拟时钟与私有控制台。只从 `test` 块 `@import`,生产代码不得引用。
+//! 测试专用夹具:文件系统链接、目录枚举断言、虚拟时钟、私有控制台与信号风暴。只从 `test` 块 `@import`,生产代码不得引用。
 //!
 //! - `symlinkOrSkip`:Windows 上创建 symlink 需要 SeCreateSymbolicLinkPrivilege(或开发者模式);
 //!   runner 拿不到就把用例标成 skip,而不是把"没特权"报成回归。其余平台照常创建。
@@ -11,9 +11,55 @@
 //!   在任何宿主上确定性复现 Windows 早醒,给截止时长的下界做单测。
 //! - `PrivateConsole`:Windows 上测试自己的控制台(伪控制台 + 一个不读输入的子进程)。造出来的键盘
 //!   记录走真实的 `terminal.readInput` / `waitReadable`,不受 ConPTY 管道时序影响。
+//! - `SignalStorm`:另起线程按固定间隔向目标线程发 SIGUSR1,handler 不带 `SA_RESTART`,复现被信号打断的阻塞调用。仅 POSIX。
 
 const std = @import("std");
 const builtin = @import("builtin");
+
+fn ignoreInterruptSignal(_: std.posix.SIG) callconv(.c) void {}
+
+fn monotonicMs() i64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, 1_000_000);
+}
+
+pub const SignalStorm = struct {
+    target: std.c.pthread_t,
+    interval_ms: i64 = 20,
+    stop: std.atomic.Value(bool) = .init(false),
+    sent: usize = 0,
+    previous: std.posix.Sigaction = undefined,
+    thread: ?std.Thread = null,
+
+    pub fn start(self: *SignalStorm) !void {
+        const action: std.posix.Sigaction = .{
+            .handler = .{ .handler = ignoreInterruptSignal },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.USR1, &action, &self.previous);
+        self.thread = @import("thread.zig").spawn(.waiter, run, .{self}) catch |e| {
+            std.posix.sigaction(std.posix.SIG.USR1, &self.previous, null);
+            return e;
+        };
+    }
+
+    pub fn finish(self: *SignalStorm) void {
+        self.stop.store(true, .release);
+        if (self.thread) |thread| thread.join();
+        std.posix.sigaction(std.posix.SIG.USR1, &self.previous, null);
+    }
+
+    fn run(self: *SignalStorm) void {
+        while (!self.stop.load(.acquire)) {
+            const due = monotonicMs() + self.interval_ms;
+            while (monotonicMs() < due and !self.stop.load(.acquire)) std.Thread.yield() catch {};
+            _ = std.c.pthread_kill(self.target, std.posix.SIG.USR1);
+            self.sent += 1;
+        }
+    }
+};
 
 pub fn symlinkOrSkip(
     dir: std.Io.Dir,

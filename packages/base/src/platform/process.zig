@@ -2832,44 +2832,7 @@ test "capture: stdin larger than a pipe buffer reaches the child" {
     try std.testing.expect(!r.timed_out);
 }
 
-fn ignoreInterruptSignal(_: std.posix.SIG) callconv(.c) void {}
-
-const SignalStorm = struct {
-    target: std.c.pthread_t,
-    interval_ms: i64 = 20,
-    stop: std.atomic.Value(bool) = .init(false),
-    sent: usize = 0,
-    previous: std.posix.Sigaction = undefined,
-    thread: ?std.Thread = null,
-
-    fn start(self: *SignalStorm) !void {
-        const action: std.posix.Sigaction = .{
-            .handler = .{ .handler = ignoreInterruptSignal },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        };
-        std.posix.sigaction(std.posix.SIG.USR1, &action, &self.previous);
-        self.thread = @import("thread.zig").spawn(.waiter, run, .{self}) catch |e| {
-            std.posix.sigaction(std.posix.SIG.USR1, &self.previous, null);
-            return e;
-        };
-    }
-
-    fn finish(self: *SignalStorm) void {
-        self.stop.store(true, .release);
-        if (self.thread) |thread| thread.join();
-        std.posix.sigaction(std.posix.SIG.USR1, &self.previous, null);
-    }
-
-    fn run(self: *SignalStorm) void {
-        while (!self.stop.load(.acquire)) {
-            const due = nowMs() + self.interval_ms;
-            while (nowMs() < due and !self.stop.load(.acquire)) std.Thread.yield() catch {};
-            _ = std.c.pthread_kill(self.target, std.posix.SIG.USR1);
-            self.sent += 1;
-        }
-    }
-};
+const SignalStorm = @import("test_support.zig").SignalStorm;
 
 test "capture: a signal without SA_RESTART while waiting on a running child does not fail the capture" {
     if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;

@@ -251,6 +251,97 @@ test "L2 SW6 F7: 进程外 teammate 先等死再收尸——已死收掉,存活�
     try std.testing.expectEqual(@as(std.c.pid_t, -1), std.c.waitpid(live_pid, &st, 1));
 }
 
+const SignalStorm = @import("platform").test_support.SignalStorm;
+const pproc = @import("platform").process;
+
+const teammate_cleanup_script = "trap 'kill $!; sleep 0.1; echo clean > \"$1\"; exit 0' TERM; printf ready; sleep 10 & wait";
+const teammate_ignoring_script = "trap '' TERM; printf ready; exec sleep 10";
+const teammate_grace_ms = 500;
+const teammate_grace_slack_ms = 1000;
+
+const TeammateStop = struct {
+    elapsed_ms: i64,
+    signals: usize,
+};
+
+fn awaitTeammateReady(child: pproc.PipeChild) !void {
+    var ready: [5]u8 = undefined;
+    var total: usize = 0;
+    while (total < ready.len) {
+        try std.testing.expect(child.pollReadable(5000));
+        const n = child.read(ready[total..]);
+        try std.testing.expect(n > 0);
+        total += @intCast(n);
+    }
+    try std.testing.expectEqualStrings("ready", &ready);
+}
+
+fn terminateTeammateUnderSignalStorm(script: [*:0]const u8, marker: [*:0]const u8) !TeammateStop {
+    const a = std.testing.allocator;
+    var sw = swctx.SwarmContext{ .allocator = a, .state_root = "" };
+    defer sw.deinit();
+    const argv = [_]?[*:0]const u8{ "/bin/sh", "-c", script, "sh", marker, null };
+    const child = try pproc.spawnPipes(&argv, true, null);
+    defer child.closeStdout();
+    defer child.closeStdin();
+    {
+        errdefer child.terminate();
+        try awaitTeammateReady(child);
+        const name = try a.dupe(u8, "grace");
+        errdefer a.free(name);
+        const worktree_path = try a.dupe(u8, "");
+        errdefer a.free(worktree_path);
+        const repo = try a.dupe(u8, "");
+        errdefer a.free(repo);
+        try sw.process_teammates.append(a, .{
+            .pid = child.proc,
+            .session = test_session,
+            .name = name,
+            .worktree_path = worktree_path,
+            .repo = repo,
+        });
+    }
+    var storm = SignalStorm{ .target = std.c.pthread_self(), .interval_ms = 1 };
+    try storm.start();
+    const began = core.util_time.nowMs();
+    sw.terminateProcessTeammates(teammate_grace_ms);
+    const elapsed = core.util_time.nowMs() - began;
+    storm.finish();
+    try std.testing.expectEqual(@as(usize, 0), sw.process_teammates.items.len);
+    var st: c_int = 0;
+    try std.testing.expectEqual(@as(std.c.pid_t, -1), std.c.waitpid(child.proc, &st, 1));
+    return .{ .elapsed_ms = elapsed, .signals = storm.sent };
+}
+
+test "L2: under signals without SA_RESTART, a process teammate that cleans up after TERM finishes within the grace" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var root_buf: [256]u8 = undefined;
+    const root = core.util_fs.testing.uniqueDir(&root_buf, "cc-zig-sw-grace");
+    defer core.util_fs.testing.rmrfBestEffort(root);
+    try core.util_fs.mkdirParents(root);
+    var marker_buf: [320]u8 = undefined;
+    const marker = try std.fmt.bufPrintZ(&marker_buf, "{s}/clean", .{root});
+    const stop = try terminateTeammateUnderSignalStorm(teammate_cleanup_script, marker.ptr);
+    var buf: [16]u8 = undefined;
+    var got: []const u8 = "";
+    const fd = pfs.open(marker.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    if (fd >= 0) {
+        defer pfs.close(fd);
+        const n = pfs.read(fd, &buf);
+        if (n > 0) got = buf[0..@intCast(n)];
+    }
+    try std.testing.expectEqualStrings("clean\n", got);
+    try std.testing.expect(stop.signals >= 10);
+}
+
+test "L2: under signals without SA_RESTART, a process teammate that ignores TERM is killed when the grace ends" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const stop = try terminateTeammateUnderSignalStorm(teammate_ignoring_script, "/dev/null");
+    try std.testing.expect(stop.elapsed_ms >= teammate_grace_ms);
+    try std.testing.expect(stop.elapsed_ms < teammate_grace_ms + teammate_grace_slack_ms);
+    try std.testing.expect(stop.signals >= 10);
+}
+
 test "L2: lead LSP and preview settings reach the teammate process" {
     // LSP 默认开之后,不透传就等于"lead 关了、teammate 照样起 language server"——逃生口
     // 在进程边界上漏掉,而进程外 teammate 恰恰是资源开销最该被尊重的地方。

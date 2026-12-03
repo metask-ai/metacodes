@@ -172,9 +172,14 @@ pub const SwarmContext = struct {
             return;
         }
         const time = @import("metacodes-base").util.time;
+        const sync = @import("platform").sync;
         for (self.process_teammates.items) |*pt| _ = std.c.kill(@intCast(pt.pid), std.c.SIG.TERM);
-        var waited: u64 = 0;
-        while (self.reapDeadProcessTeammates() > 0 and waited < grace_ms) : (waited += 50) time.sleepMs(50);
+        const deadline = time.nowMs() +| std.math.lossyCast(time.Millis, grace_ms);
+        while (self.reapDeadProcessTeammates() > 0) {
+            const left = deadline - time.nowMs();
+            if (left <= 0) break;
+            sync.sleepMs(@min(50, @as(u64, @intCast(left))));
+        }
         // 宽限期后仍活着的:SIGKILL + 阻塞收尸(KILL 不可忽略,waitpid 必返)。
         for (self.process_teammates.items) |*pt| {
             _ = std.c.kill(@intCast(pt.pid), std.c.SIG.KILL);
