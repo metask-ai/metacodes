@@ -1,4 +1,4 @@
-agentcore.h sha256 f43e00281cd6d031904e1d6162deb1583e8dade674d2c4c7e1d0d620281b1b31
+agentcore.h sha256 8adbd7a44703397d1cbcc3e2c3afbf00900cd2060e5e95f4e6d8da2c372eeaae
 
 opaque metask_agentcore_runtime
 
@@ -589,6 +589,8 @@ typedef metask_agentcore_json_query_fn_v1 = ?*const fn (?*metask_agentcore_runti
 
 typedef metask_agentcore_json_request_fn_v1 = ?*const fn (?*metask_agentcore_runtime, metask_agentcore_bytes_view_v1, [*c]metask_agentcore_owned_bytes_v1, [*c]metask_agentcore_owned_bytes_v1) u32
 
+typedef metask_agentcore_session_json_request_fn_v1 = ?*const fn (?*metask_agentcore_session, metask_agentcore_bytes_view_v1, [*c]metask_agentcore_owned_bytes_v1, [*c]metask_agentcore_owned_bytes_v1) u32
+
 typedef metask_agentcore_mcp_begin_login_fn_v1 = ?*const fn (?*metask_agentcore_runtime, metask_agentcore_bytes_view_v1, [*c]?*metask_agentcore_mcp_login, [*c]metask_agentcore_owned_bytes_v1) u32
 
 typedef metask_agentcore_mcp_poll_login_fn_v1 = ?*const fn (?*metask_agentcore_mcp_login, [*c]metask_agentcore_owned_bytes_v1, [*c]metask_agentcore_owned_bytes_v1) u32
@@ -667,11 +669,13 @@ struct metask_agentcore_goal_api_v1 size 40 align 8
     24   8 update: metask_agentcore_goal_update_fn_v1
     32   8 clear: metask_agentcore_session_destroy_fn_v1
 
-struct metask_agentcore_team_api_v1 size 24 align 8
+struct metask_agentcore_team_api_v1 size 40 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 describe: metask_agentcore_session_describe_fn_v1
     16   8 poll: metask_agentcore_session_describe_fn_v1
+    24   8 deliver_message: metask_agentcore_session_json_request_fn_v1
+    32   8 read_inbox: metask_agentcore_session_json_request_fn_v1
 
 struct metask_agentcore_auth_api_v1 size 80 align 8
      0   4 struct_size: u32
@@ -709,7 +713,28 @@ struct metask_agentcore_agents_api_v1 size 16 align 8
      4   4 reserved0: u32
      8   8 list: metask_agentcore_auth_logout_fn_v1
 
-struct metask_agentcore_api_v1 size 112 align 8
+struct metask_agentcore_transcript_api_v1 size 32 align 8
+     0   4 struct_size: u32
+     4   4 reserved0: u32
+     8   8 list_sessions: metask_agentcore_auth_logout_fn_v1
+    16   8 read_messages: metask_agentcore_auth_logout_fn_v1
+    24   8 resolve_session_id: metask_agentcore_auth_logout_fn_v1
+
+struct metask_agentcore_jobs_api_v1 size 32 align 8
+     0   4 struct_size: u32
+     4   4 reserved0: u32
+     8   8 list: metask_agentcore_session_json_request_fn_v1
+    16   8 describe: metask_agentcore_session_json_request_fn_v1
+    24   8 cancel: metask_agentcore_session_json_request_fn_v1
+
+struct metask_agentcore_kg_api_v1 size 32 align 8
+     0   4 struct_size: u32
+     4   4 reserved0: u32
+     8   8 status: metask_agentcore_auth_logout_fn_v1
+    16   8 plan_view: metask_agentcore_auth_logout_fn_v1
+    24   8 sync: metask_agentcore_auth_logout_fn_v1
+
+struct metask_agentcore_api_v1 size 136 align 8
      0   4 struct_size: u32
      4   4 abi_version: u32
      8   4 abi_revision: u32
@@ -726,6 +751,9 @@ struct metask_agentcore_api_v1 size 112 align 8
     88   8 provider: [*c]const metask_agentcore_provider_api_v1
     96   8 models: [*c]const metask_agentcore_models_api_v1
    104   8 agents: [*c]const metask_agentcore_agents_api_v1
+   112   8 transcript: [*c]const metask_agentcore_transcript_api_v1
+   120   8 jobs: [*c]const metask_agentcore_jobs_api_v1
+   128   8 kg: [*c]const metask_agentcore_kg_api_v1
 
 fn metask_agentcore_get_api: fn (u32) ?*const anyopaque
 
