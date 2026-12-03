@@ -10,6 +10,10 @@ const prefix = @import("prefix.zig");
 const testing = std.testing;
 const io = testing.io;
 
+test {
+    _ = @import("agentcore_projection.zig");
+}
+
 const Env = struct {
     contract_root: []const u8,
     cli: []const u8,
