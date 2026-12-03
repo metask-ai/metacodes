@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 
 from bench.harbor import live_concurrency, suites
-from bench.harbor.command import (ADVANCED_FEATURES, HARNESS_SETTINGS, HARNESSES, TEAMWORK, TEAMWORK_TIMEOUT_MULTIPLIER,
+from bench.harbor.command import (ADVANCED_FEATURES, HARNESSES, TEAMWORK, TEAMWORK_TIMEOUT_MULTIPLIER,
                                         check_bundle, checked_harness, harness_label)
 from bench.harbor.profiling import harness_problem, route_problem
 from bench.harbor.store import config as store_config
@@ -569,7 +569,7 @@ class RunManager:
                              for name, entry in ADVANCED_FEATURES.items()],
                 "default_features": DEFAULT_FEATURES,
                 "harnesses": [{"id": name, "label": entry["label"], "protocol": entry["protocol"],
-                               "settings": [{"key": key, **spec} for key, spec in HARNESS_SETTINGS[name].items()]}
+                               "settings": [{"key": key, **spec} for key, spec in entry["settings"].items()]}
                               for name, entry in HARNESSES.items()],
                 "bundles": [{k: v for k, v in b.items() if k != "source"} for b in choices]}
 

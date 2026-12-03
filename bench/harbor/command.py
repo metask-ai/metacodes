@@ -83,13 +83,36 @@ ADVANCED_FEATURES = {
 HARNESSES = {
     "claude-code": {"label": "Claude Code", "agent": "bench.harbor.harnesses:ClaudeCodeHarness",
                     "protocol": "anthropic_messages", "api_suffix": "",
-                    "npm_packages": ("@anthropic-ai/claude-code",), "efforts": {"none": "low", "minimal": "low"}},
+                    "npm_packages": ("@anthropic-ai/claude-code",), "efforts": {"none": "low", "minimal": "low"},
+                    "settings": {
+                        "max_turns": {"label": "最多轮数", "kind": "integer", "min": 1, "max": 10000, "default": 256},
+                        "reasoning_effort": {"label": "推理强度", "kind": "choice",
+                                             "choices": ("low", "medium", "high", "xhigh", "max"), "default": "max"},
+                        "disallowed_tools": {"label": "禁用的工具", "kind": "tools", "default": "WebSearch,AskUserQuestion"},
+                        "auto_compact_window": {"label": "自动压缩窗口（token）", "kind": "integer", "min": 10000,
+                                                "max": 2000000, "default": 200000},
+                        "auto_compact_pct": {"label": "自动压缩触发比例（%）", "kind": "integer", "min": 1, "max": 100,
+                                             "default": 92},
+                    }},
     "codex": {"label": "Codex CLI", "agent": "bench.harbor.harnesses:CodexHarness",
               "protocol": "openai_responses", "api_suffix": "/v1",
-              "npm_packages": ("@openai/codex",), "efforts": {}},
+              "npm_packages": ("@openai/codex",), "efforts": {},
+              "settings": {
+                  "reasoning_effort": {"label": "推理强度", "kind": "choice", "optional": True,
+                                       "choices": ("none", "minimal", "low", "medium", "high", "xhigh", "max")},
+                  "reasoning_summary": {"label": "推理摘要", "kind": "choice", "optional": True,
+                                        "choices": ("auto", "concise", "detailed", "none")},
+                  "web_search": {"label": "网页搜索", "kind": "choice", "optional": True,
+                                 "choices": ("disabled", "cached", "live")},
+              }},
     "pi": {"label": "Pi", "agent": "bench.harbor.harnesses:PiHarness",
            "protocol": "openai_chat", "api_suffix": "/v1",
-           "npm_packages": ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"), "efforts": {"none": "off"}},
+           "npm_packages": ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"), "efforts": {"none": "off"},
+           "settings": {
+               "reasoning_effort": {"label": "推理强度", "kind": "choice", "optional": True,
+                                    "choices": ("off", "minimal", "low", "medium", "high", "xhigh", "max")},
+               "max_turns": {"label": "最多轮数", "kind": "integer", "optional": True, "min": 1, "max": 10000},
+           }},
 }
 HARNESS_VERSION = re.compile(r"^[0-9][0-9A-Za-z.+-]{0,63}$")
 
@@ -118,32 +141,6 @@ CLAUDE_CODE_SETTINGS = {
 }
 TOOL_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
 MAX_SETTING_TOOLS = 32
-
-HARNESS_SETTINGS = {
-    "claude-code": {
-        "max_turns": {"label": "最多轮数", "kind": "integer", "min": 1, "max": 10000, "default": 256},
-        "reasoning_effort": {"label": "推理强度", "kind": "choice",
-                             "choices": ("low", "medium", "high", "xhigh", "max"), "default": "max"},
-        "disallowed_tools": {"label": "禁用的工具", "kind": "tools", "default": "WebSearch,AskUserQuestion"},
-        "auto_compact_window": {"label": "自动压缩窗口（token）", "kind": "integer", "min": 10000,
-                                "max": 2000000, "default": 200000},
-        "auto_compact_pct": {"label": "自动压缩触发比例（%）", "kind": "integer", "min": 1, "max": 100,
-                             "default": 92},
-    },
-    "codex": {
-        "reasoning_effort": {"label": "推理强度", "kind": "choice", "optional": True,
-                             "choices": ("none", "minimal", "low", "medium", "high", "xhigh", "max")},
-        "reasoning_summary": {"label": "推理摘要", "kind": "choice", "optional": True,
-                              "choices": ("auto", "concise", "detailed", "none")},
-        "web_search": {"label": "网页搜索", "kind": "choice", "optional": True,
-                       "choices": ("disabled", "cached", "live")},
-    },
-    "pi": {
-        "reasoning_effort": {"label": "推理强度", "kind": "choice", "optional": True,
-                             "choices": ("off", "minimal", "low", "medium", "high", "xhigh", "max")},
-        "max_turns": {"label": "最多轮数", "kind": "integer", "optional": True, "min": 1, "max": 10000},
-    },
-}
 
 TEAMWORK = "teamwork"
 TEAMWORK_EVENTS_FILENAME = "teamwork-events.jsonl"
@@ -422,12 +419,12 @@ def checked_harness(value: Any, *, with_defaults: bool = False) -> Optional[Dict
 
 
 def default_settings(name: str) -> Dict[str, Any]:
-    return {key: spec["default"] for key, spec in HARNESS_SETTINGS[name].items() if "default" in spec}
+    return {key: spec["default"] for key, spec in HARNESSES[name]["settings"].items() if "default" in spec}
 
 
 def checked_settings(name: str, value: Any, with_defaults: bool) -> Dict[str, Any]:
     label = HARNESSES[name]["label"]
-    schema = HARNESS_SETTINGS[name]
+    schema = HARNESSES[name]["settings"]
     if value is None:
         value = {}
     if not isinstance(value, dict):
@@ -507,7 +504,7 @@ def harness_view(harness: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any
         return None
     view = {**harness, "label": harness_label(harness)}
     if "settings" in harness:
-        schema = HARNESS_SETTINGS[harness["name"]]
+        schema = HARNESSES[harness["name"]]["settings"]
         view["settings_view"] = [{"key": key, "label": schema[key]["label"], "value": value}
                                  for key, value in harness["settings"].items() if key in schema]
     return view

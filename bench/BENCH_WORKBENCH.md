@@ -1676,7 +1676,7 @@ the latest; 其他版本… takes any version typed in, as does the form when th
 registry cannot be reached.
 
 A harness profile also freezes the harness's agent settings
-(`HARNESS_SETTINGS` in `command.py`; the form shows them under each
+(`HARNESSES[name]["settings"]` in `command.py`; the form shows them under each
 harness as Agent 设置, and the request carries them as
 `"harness": {..., "settings": {...}}`). A setting left out takes its
 default. Claude Code's defaults are the launch configuration WorkBuddy-Bench
