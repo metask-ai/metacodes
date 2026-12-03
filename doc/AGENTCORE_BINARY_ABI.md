@@ -65,8 +65,14 @@ per preview feature and adds the process-wide Runtime settings (see "Runtime
 settings") and the child-process serial lock (see "Child-process serial
 lock"), which grows the Runtime table from 24 to 40 bytes, and an eighth
 root table, `auth`, through which a Host signs in, reads what is stored and
-signs out (see "Sign-in and stored credentials"), which grows the root from 80
-to 88 bytes. Revision 16 stays
+signs out (see "Sign-in and stored credentials"), a ninth, `provider`,
+through which a Host lists, adds, removes, probes and chooses providers (see
+"Provider configuration"), a tenth, `models`, which lists and resolves model
+offers (see "Model offers"), and an eleventh, `agents`, which lists the custom
+agents (see "MCP, Skill and agent management"), which grow the root from 80
+to 112 bytes; the MCP table grows from 40 to 104 bytes with the configuration
+and login slots and the Skill table from 32 to 40 with `set_overrides`.
+Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
 stays removed. This is not a general v1 stability promise.
@@ -78,20 +84,23 @@ revision cut while v1 remains experimental.
 
 The current experimental bundle is **ABI v1 revision 30**. Revision 30 is a
 hard-cut replacement for every earlier revision. The root is no longer a
-capability-tagged flat table. It is an 88-byte exact layout containing the
-stable 16-byte discovery prefix, `buffer_release`, and eight non-null typed
+capability-tagged flat table. It is a 112-byte exact layout containing the
+stable 16-byte discovery prefix, `buffer_release`, and eleven non-null typed
 table pointers. Every table is mandatory at discovery; consumers simply avoid
 calling domains they do not use. There is no `query_interface`, string ID,
 optional-capability negotiation, or compatibility shim:
 
-- `metask_agentcore_api_v1` is 88 bytes and requires `abi_revision == 30`;
-- Runtime, Session, Session Control, Skill, MCP, Goal, Team, and Auth tables
-  are respectively 40, 56, 88, 32, 40, 40, 24, and 80 bytes;
-- the root plus child tables expose 43 functions: root `buffer_release` and
-  42 domain slots;
+- `metask_agentcore_api_v1` is 112 bytes and requires `abi_revision == 30`;
+- Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
+  Models, and Agents tables are respectively 40, 56, 88, 40, 104, 40, 24, 80,
+  56, 40, and 16 bytes;
+- the root plus child tables expose 63 functions: root `buffer_release` and
+  62 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
+  `MAX_JSON_REQUEST_BYTES_V1` (64 KiB) one request JSON of the `provider`,
+  `models` and `agents` tables and of the MCP and Skill management slots,
   and `MAX_STREAM_RETRY_BUDGET_V1` (8) one Run's stream retry budget;
 - `RuntimeConfigV1`, `SessionHostConfigV1`, `SessionCreateConfigV1`,
   `SessionRestoreConfigV1`, `RunInputV1`, and `RunResultV1` are respectively
@@ -157,7 +166,7 @@ optional-capability negotiation, or compatibility shim:
   while `SKILL_CATALOG_INCOMPLETE` remains 27, `IMAGE_INPUT_UNSUPPORTED`
   is 28, `IMAGE_INPUT_CAPABILITY_UNKNOWN` is 29, `GOAL_CONFLICT` is 30, and
   `MESSAGE_POSITION_OUT_OF_RANGE`, `NOT_USER_MESSAGE` and
-  `MESSAGE_POSITION_COMPACTED` are 31, 32 and 33;
+  `MESSAGE_POSITION_COMPACTED` are 31, 32 and 33, and `CONFIG_CONFLICT` is 34;
 - `SessionHostConfigV1` stays 168 bytes and replaces two of its three reserved
   words with the `model_capabilities` pointer (offset 144) and
   `model_capability_count` (offset 152), and its last reserved word with the
@@ -165,7 +174,7 @@ optional-capability negotiation, or compatibility shim:
 - `GoalSetV1` and `GoalUpdateV1` are respectively 56 and 64 bytes;
 - `TeamConfigV1` is 88 bytes; `TeamApiV1` is 24 bytes;
 - `manifest.json` keeps schema version 1 and records revision 30 and root size
-  80. Child-table validation belongs to ABI discovery and is not duplicated in
+  112. Child-table validation belongs to ABI discovery and is not duplicated in
   bundle metadata.
 
 Revision 30 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
@@ -192,7 +201,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 
 | Offset | Field | Contract |
 |---:|---|---|
-| 0 | `struct_size` | exactly 88 |
+| 0 | `struct_size` | exactly 112 |
 | 4 | `abi_version` | exactly 1 |
 | 8 | `abi_revision` | exactly 30 |
 | 12 | `reserved0` | zero |
@@ -200,11 +209,14 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 24 | `runtime` | non-null 40-byte table |
 | 32 | `session` | non-null 56-byte table |
 | 40 | `session_control` | non-null 88-byte table |
-| 48 | `skill` | non-null 32-byte table |
-| 56 | `mcp` | non-null 40-byte table |
+| 48 | `skill` | non-null 40-byte table |
+| 56 | `mcp` | non-null 104-byte table |
 | 64 | `goal` | non-null 40-byte table |
 | 72 | `team` | non-null 24-byte table |
 | 80 | `auth` | non-null 80-byte table |
+| 88 | `provider` | non-null 56-byte table |
+| 96 | `models` | non-null 40-byte table |
+| 104 | `agents` | non-null 16-byte table |
 
 Each child begins with `{uint32_t struct_size, uint32_t reserved0}` followed by
 these mandatory slots in this order:
@@ -214,15 +226,18 @@ these mandatory slots in this order:
 | Runtime | `create`, `destroy`, `lock_process_spawn`, `unlock_process_spawn` |
 | Session | `create`, `destroy`, `run_input`, `abort`, `submit_input`, `update_credential` |
 | Session Control | `restore`, `describe`, `set_model`, `update_permission_rules`, `compact`, `abort_compact`, `export_checkpoint`, `set_prompt_profile`, `update_permission_mode`, `rewind_to_user_message` |
-| Skill | `resolve_catalog`, `release_catalog`, `bind_policy` |
-| MCP | `apply_configuration`, `refresh`, `describe`, `update_selection` |
+| Skill | `resolve_catalog`, `release_catalog`, `bind_policy`, `set_overrides` |
+| MCP | `apply_configuration`, `refresh`, `describe`, `update_selection`, `list_configuration`, `edit_configuration`, `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`, `release_login`, `logout` |
 | Goal | `get`, `set`, `update`, `clear` |
 | Team | `describe`, `poll` |
 | Auth | `status`, `begin_login`, `poll_login`, `submit_login_input`, `complete_login`, `cancel_login`, `release_login`, `logout`, `import_token_response` |
+| Provider | `list`, `describe`, `add_custom`, `remove_custom`, `set_default`, `probe` |
+| Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota` |
+| Agents | `list` |
 
 A validator first checks non-null root alignment and only the stable
 `struct_size`/`abi_version` prefix. It may read later root fields only after the
-exact 88-byte/version check, and may dereference a child only after that child
+exact 112-byte/version check, and may dereference a child only after that child
 pointer is non-null and aligned. Wrong revision, reserved values, child sizes,
 or any null slot reject the entire discovery. The 280-byte Revision 13 root and
 the 64-byte Revision 14 through 22 roots and the 72-byte Revision 23 root
@@ -242,7 +257,9 @@ nonzero reserved word. A Revision 28 library likewise rejects a nonzero
 `RuntimeConfigV1.settings` or any `preview` other than 0 or 1; a Revision 29
 Runtime table is 16 bytes short of Revision 30's 40, which ends with
 `lock_process_spawn` and `unlock_process_spawn`, and every root before the
-`auth` table is 8 bytes short of Revision 30's 88. Equal sizes never waive the
+`auth`, `provider`, `models` and `agents` tables is 32 bytes short of
+Revision 30's 112, and an MCP or Skill table without the management slots is
+64 or 8 bytes short. Equal sizes never waive the
 exact revision check.
 
 A future stability freeze first requires closure of the open items tracked in
@@ -1958,6 +1975,11 @@ Each valid `skills[]` entry contains this fixed argument-schema shape:
 }
 ```
 
+Each entry also carries `argument_hint`, the Skill's own argument hint ("" when
+it declares none), and `user_invocable`, false for a Skill that declares
+`user-invocable: false`, so a Host builds its `/` completion from the
+descriptor alone.
+
 `names[]` supplies ordered positional labels for consumer UI:
 `arguments_json.values[i]` corresponds to `names[i]`. Names do not declare
 required arity. A caller may submit zero through `max_values` strings, including
@@ -2719,6 +2741,187 @@ Host. `logout` revokes at the server first, then removes the stored files;
 `timed_out`. `import_token_response` stores a token response obtained
 elsewhere for a provider that signs in with OAuth.
 
+### Provider configuration
+
+The `provider` table lets a Host see which providers the state root offers and
+change the ones the user defined, with the code and files `metacodes
+providers` uses: `custom_providers.<id>` and the stored default in
+`<state root>/config.json`, the key in `keys/<id>.json`. As in the `auth`
+table, a Runtime only proves the Runtime settings were applied, a process
+without a state root gets `INVALID_STATE`, and requests and results are UTF-8
+JSON. A request is at most `MAX_JSON_REQUEST_BYTES_V1`, an unknown field is
+`INVALID_ARGUMENT`, and an `api_key` argument is at most
+`MAX_CREDENTIAL_BYTES_V1`; empty means none. No result or diagnostic carries a
+key. `sdk/fixtures/agentcore-json-tables-v1.json` holds one document of every
+result and the fields of every refusal; the contract tests compare the
+library's output with it.
+
+A provider is named on the ABI by its id, the lowercase slug the registry and
+`config.json` use (`deepseek`, `my-relay`). A request that names a provider
+also takes one of its aliases (`google` for `gemini`); every result names it
+by its id. A model is named by its provider's id and its request id, as
+`set_default` takes it.
+
+| Slot | Request | Result |
+|---|---|---|
+| `list(runtime, out_list_json, out_error)` | none | `{"config_warning","shadowed_notice","state_root","config_path","config_revision","custom_providers_error","default","providers":[…],"leftovers":[{"id","key_path","login_path"}]}`; each provider is `{"id","display_name","custom","enabled","subscription_plan","aliases","auth","credential_kinds","channels":[{"id","display_name","base_url","routes":[{"protocol","wire","dialect"}]}],"models":[{"id","display_name","dialect"}],"key":{"env":[{"name","kind","set"}],"stored_path"},"login_path"}` |
+| `describe(runtime, request_json, out_result_json, out_error)` | `{"provider": "<id or alias>"}` | `list`'s head with `"provider"`, one entry of `providers` |
+| `add_custom(runtime, request_json, api_key, out_result_json, out_error)` | `{"id","replace":false,"dry_run":false,"display_name","subscription_plan","auth":"bearer"\|"header:<name>"\|"header:<name>:<prefix>","key_env","dialect","base_url","channels":[{"protocol","base_url"}],"models":[{"id","display_name","context_window","max_output_tokens"}],"expected_revision"}` | `{"dry_run":false,"id","replaced","config_path","config_revision","channels","models","key_stored","key_error","key_path","had_stored_key"}`; a dry run `{"dry_run":true,"id","config_path","existing","stored_key","auth","probe_target","channels","models"}` |
+| `remove_custom(runtime, request_json, out_result_json, out_error)` | `{"provider","expected_revision"}` | `{"provider","config_path","config_revision","definition","settings","default_forgotten","key":{"path","removed","left"},"login":{"path","removed","left"}}` |
+| `set_default(runtime, request_json, out_result_json, out_error)` | `{"provider","model","effort","expected_revision"}`; a null `provider` clears it | `{"config_path","config_revision","cleared","default": null \| {"provider","model","effort","resolved"}}` |
+| `probe(runtime, request_json, api_key, out_result_json, out_error)` | `{"provider","base_url","channels":[{"protocol","base_url"}],"auth"}` | `{"auth","key_from","results":[{"label","protocol","base_url","url","outcome","status","cause","models":[{"id","name","context_window","max_output_tokens"}],"dropped"}]}` |
+
+`list` reports every provider the registry offers: the built-in ones, the
+user's own (`custom`), and those `provider_catalogs` adds. `default` is the
+stored `/model` default, resolved to its provider and model when the catalog
+still has the route. `custom_providers_error` names why `custom_providers`
+does not load; the built-in providers are listed all the same. `key.env`
+names the variables a provider reads its key from and whether the process
+environment sets them: the `<state root>/.env` file stays the Host's
+(`state_env`), so a Host that reads it reports and passes those keys itself.
+`leftovers` are ids with only a stored key or login and no definition.
+
+`add_custom` writes one `custom_providers.<id>` the way `metacodes providers
+add` does, after checking that the whole document still loads. A channel per
+protocol (`openai_chat`, `openai_responses`, `anthropic_messages`,
+`gemini_generate_content`, `bedrock_converse`), each with its own `base_url`
+or the request's; https, or http to this machine only. `replace` changes only
+what the request gives and keeps what was written by hand; the id is
+permanent. A non-empty `api_key` is stored as the provider's key once the
+definition is written. `dry_run` runs every check and writes nothing; its
+`probe_target` is the channel the CLI asks for a model list before it picks
+the models. A definition with a key stored for it does not move to a new
+origin (`key_would_move`): the key would go to an address it was not stored
+for. `remove_custom` removes the definition, its `providers.<id>` settings, a
+default on one of its models, its stored key and its stored login (not
+revoked); a built-in provider is `builtin_id`.
+
+`set_default` stores the `/model` default on one of the provider's models,
+with `effort` as its `reasoning_effort`, after the catalog accepts the choice.
+It changes no running Session: a Session reads the default when it starts,
+and `session_control.set_model` changes a running one.
+
+`probe` asks endpoints which models they serve and stores nothing: the named
+provider's channels, or the given ones. The key is `api_key` when given, else
+the named provider's (an environment variable it reads, then its stored key),
+reported as `key_from`: `given`, `env:<NAME>`, `stored` or null. A provider's
+own key goes only to its own origins. `probe` blocks for the requests, each
+bounded by the listing's timeout. Built-in providers are not probed: their
+models come with them.
+
+The writes are serialized by `config.json`'s lock, so two Hosts or threads
+that write at once both land, and each write keeps what the other wrote and
+what a person edited by hand. `expected_revision` makes a write conditional:
+when another write moved `config_revision` past it, the call returns
+`CONFIG_CONFLICT` and writes nothing, and the Host re-reads with `list`. A
+lock another writer holds too long is `BUSY`. A refusal writes
+`{"error": "<kind>", …}` to the result as well as the diagnostic; the kinds
+and their fields are listed in the fixture.
+
+### Model offers
+
+The `models` table answers what the provider table's providers offer, from the
+same state root and catalog a Session starts with: the built-in models, the
+user's own providers, `provider_catalogs`, OpenRouter's kept listing and,
+when asked, Metask's gateway. Requests and results follow the `provider`
+table's rules; `sdk/fixtures/agentcore-json-tables-v1.json` holds one result of
+each slot.
+
+An offer is one route to a model: a provider, a channel, a protocol and the
+model's request id, named by its `offer_id` (`offer-` and 32 hex digits) and
+by its provider id plus request id. `session_control.set_model` changes a
+running Session's model; this table only reads and checks.
+
+| Slot | Request | Result |
+|---|---|---|
+| `list_offers(runtime, request_json, out_result_json, out_error)` | `{"provider","search","protocol","capability","offset","limit","refresh":false}` | `{"config_warning","shadowed_notice","catalog_revision","refresh": null \| {"provider":"metask","outcome","reason"},"total","truncated","offers":[…]}`; each offer is `{"offer_id","offer_revision","provider","channel","model","display_name","canonical_model","upstream_model","protocol","endpoint","region","plan","availability","health","default","limits":{"context_window","max_input_tokens","max_output_tokens"},"capabilities":{…},"price","controls":[{"id","label","kind","values","min","max","default","confirmation_required","warning"}]}` |
+| `validate_selection(runtime, request_json, out_result_json, out_error)` | `{"provider","model","effort"}` | `{"valid","reason","control","offer","effective_controls","cleared","warnings","requires_confirmation"}` |
+| `resolve_selection(runtime, request_json, out_result_json, out_error)` | `{"input","provider"}` | `{"input","tier","model","effort","resolved","ambiguous","matches"}` |
+| `usage_quota(runtime, request_json, out_result_json, out_error)` | `{"status","body","offset_minutes"}` | `{"refusal","resets_at","wait_ms","kind","detail"}` |
+
+`list_offers` filters by provider (id or alias), a substring of the model's
+names (`search`), protocol and a capability every offer must support
+(`tools`, `vision`, `reasoning`, …), and pages with `offset` and `limit` (0 is
+no limit; `truncated` says more remain). `default` marks the offer of the
+stored `/model` default. The reasoning efforts an offer takes are its
+`reasoning_effort` control's `values`. `refresh: true` asks Metask's gateway
+for its models with the stored sign-in first, renewing it when it is stale;
+`refresh.outcome` is `listed`, `not_signed_in` or `failed`, and a failed
+refresh still lists everything else.
+
+`validate_selection` checks a provider's model and a reasoning effort the way
+a commit would: `valid` false with `reason` `unknown_model`, an unavailable
+route's reason, or `unsupported_by_offer` / `invalid_value` naming the
+`control`. A valid choice reports the controls in effect, the ones the offer
+dropped, its warnings and whether it wants the user's confirmation.
+
+`resolve_selection` turns what a user typed into offers: an `offer_id`, a
+`provider/model` pair, a model's request, canonical or variant id, or a tier
+name (`low`/`haiku`, `mid`/`sonnet`, `high`/`opus`) that the state root's tier
+table maps to a model and effort for the provider named in the request, the
+rule a sub-agent's `model` follows. `resolved` is the only match, `ambiguous`
+says there were several and `matches` lists them all.
+
+`usage_quota` reads a failed request's answer: a Codex usage refusal
+(`limit_reached` with its reset time, or `not_included`) and the text the CLI
+shows for it, in the zone `offset_minutes` east of UTC (the local zone when
+absent). Any other answer has a null `refusal`.
+
+### MCP, Skill and agent management
+
+These slots change the configuration a Runtime starts from; a running
+Runtime's MCP view still changes only through `apply_configuration` and
+`refresh`. Every request may name a `workspace_root` (an absolute path; the
+project whose `.mcp.json`, `.claude/settings*.json` and `.claude/agents` are
+read); without it only the user's files count.
+
+| Slot | Request | Result |
+|---|---|---|
+| `mcp->list_configuration(runtime, request_json, out_result_json, out_error)` | `{"workspace_root"}` | `{"config_path","servers":[{"name","origin","origin_label","origin_path","startup_timeout_ms","tool_timeout_ms","enabled_tools","disabled_tools","transport","url","command","args","auth","login_path"}],"disabled","pending":[{"name","origin_path","reason"}],"problems":[{"origin","origin_path","server","message"}]}` |
+| `mcp->edit_configuration(runtime, request_json, out_result_json, out_error)` | `{"action":"add","name","entry":{…},"replace":false,"workspace_root"}` or `{"action":"remove","name","workspace_root"}` | add: `{"action","name","config_path","replaced","disabled","transport","shadows_legacy","shadows","problems"}`; remove: `{"action","name","config_path","still_configured","login_removed"}` |
+| `mcp->begin_login(runtime, request_json, out_login, out_error)` | `{"name","workspace_root","open_browser":true}` | an MCP login handle |
+| `mcp->poll_login(login, out_state_json, out_error)` | none | `{"name","state","transcript","accepts_pasted_address","paste_refusal","failure","failure_text","result": null \| {"login_path","issuer","scope","expires_at","verification","status"}}` |
+| `mcp->submit_login_input(login, input, out_error)` | the address the browser ended on | none |
+| `mcp->cancel_login(login, out_error)`, `mcp->release_login(login)` | none | none |
+| `mcp->logout(runtime, request_json, out_result_json, out_error)` | `{"name","workspace_root"}` | `{"name","login_path","removed"}` |
+| `skill->set_overrides(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","changes":[{"name","state"}],"names":[…]}` | `{"settings_path","states":[{"name","state","model_invocable","user_invocable"}]}` |
+| `agents->list(runtime, request_json, out_result_json, out_error)` | `{"workspace_root"}` | `{"agents":[{"name","description","origin","source_path","model","effort","permission_mode","tools","disallowed_tools","background","color","missing_description"}],"load_failures":[{"path","reason"}]}` |
+
+`edit_configuration` writes `mcpServers.<name>` of `<state root>/config.json`
+the way `metacodes mcp add` and `remove` do: `entry` is the server's JSON
+object as it is written there (`type` `http` or `sse` with `url`, or
+`command` with `args`), checked as a session would read it first; an entry
+no session could use is `invalid_entry`. A name another source configures
+(`~/.claude.json`, a project's `.mcp.json`, Codex) is
+`configured_elsewhere` unless `replace`, which then defines it here, where it
+takes precedence. Removing a server forgets its stored login unless another
+source still configures the same URL. A server is offered to the model as
+`METASK_AGENTCORE_MCP_TOOL_PREFIX` + server + `METASK_AGENTCORE_MCP_TOOL_SEPARATOR`
++ tool (`mcp__docs__search`).
+
+`begin_login` runs the server's OAuth login on a library thread, as `metacodes
+mcp login` does: discovery, a browser with PKCE on a loopback callback, the
+token exchange, and a check of the token against the server, which is stored
+for every later session. It is refused for a stdio server
+(`stdio_server`) and for one whose configuration already sends an
+Authorization header (`sends_authorization`). The Host polls; `state` is
+`running`, `succeeded`, `failed` (with `failure` and its text) or `cancelled`.
+`transcript` holds the address to open. While `running`, `submit_login_input`
+takes the address a browser on another computer ended on. `cancel_login` ends
+the wait; `release_login` cancels, waits for the thread and frees the handle.
+
+`set_overrides` writes `skillOverrides` of the project's
+`.claude/settings.local.json`, Claude Code's per-Skill visibility: `on`,
+`name-only`, `user-invocable-only` or `off`. A state equal to what the user
+and project layers already give drops the entry. `states` reports the state
+in effect for every changed name and every name in `names`.
+
+`agents->list` reads the built-in agents, the user's (`~/.claude/agents`,
+`<state root>/agents`) and the project's (`.metacodes/agents`,
+`.claude/agents` up to the repository root) as a session does; plugin agents
+come from the Runtime's plugins and are not listed here. `load_failures`
+names the files that did not parse.
+
 ### Callback and concurrency matrix
 
 | Path | Concurrency/ordering | Failure semantics |
@@ -3010,14 +3213,15 @@ Revision 30's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract
 would need separately specified layouts and consumer gates.
 
-Revision 30 has no root capability mask. The eight typed table pointers and
+Revision 30 has no root capability mask. The eleven typed table pointers and
 their exact layouts are the complete ABI surface and are all mandatory.
 Concrete Runtime and Session configuration still determines which tools and
 callbacks are active; that configuration is not ABI capability negotiation.
 
 ABI v1 deliberately does not add a slash/Command ABI, in-place active-Run
 resume, asynchronous UI continuations, ABI-level asynchronous operations other
-than a sign-in's handle (see "Sign-in and stored credentials"),
+than a sign-in's handle (see "Sign-in and stored credentials") and an MCP
+login's (see "MCP, Skill and agent management"),
 strict Workspace security, Workbench `Output`/`FileChange`/plan-progress models, or a
 multi-platform universal bundle. Those are separate contracts, not hidden
 behavior in the library facade. This does not remove Bash's existing
