@@ -3,6 +3,7 @@ const startup = @import("startup.zig");
 const state_env_mod = @import("app/state_env.zig");
 const kg_autostart = @import("app/kg_autostart.zig");
 const sealed_cli = @import("sealed_cli.zig");
+const import_cli = @import("import_cli.zig");
 const doctor = @import("metacodes-internal").core.doctor;
 const kgd_install = @import("metacodes-internal").kg.kgd.install;
 const kgd_runtime = @import("metacodes-internal").kg.kgd.runtime;
@@ -16,7 +17,7 @@ const localConfigAllowlist = startup.localConfigAllowlist;
 
 pub const StartKernel = *const fn (state_dir: []const u8) bool;
 
-const StateCommand = enum { kg, kgd, ledger, sealed };
+const StateCommand = enum { import, kg, kgd, ledger, sealed };
 
 pub fn run(init: std.process.Init, allocator: std.mem.Allocator, leading: u8, start_kernel: StartKernel) ?u8 {
     var args = startup.argsIter(init);
@@ -32,6 +33,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, leading: u8, st
     const state_dir = startup.hostStateRoot() catch return 2;
     if (!start_kernel(state_dir)) return 2;
     return switch (command) {
+        .import => import_cli.run(&args, allocator, state_dir, startup.invokedCommand(allocator)),
         .kgd => runKgd(&args, allocator),
         .kg => runKg(&args, allocator),
         .sealed => sealed_cli.run(&args, allocator, init.io, state_dir),

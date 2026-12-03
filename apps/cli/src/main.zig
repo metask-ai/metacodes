@@ -2034,6 +2034,9 @@ fn printHelp() void {
         \\  terminal-setup [--dry-run | --restore] [--terminal <name>] [--keybindings <file>]
         \\                        Bind Shift+Enter to a newline in Apple Terminal or VS Code (and forks),
         \\                        after a backup; --restore undoes it (terminal-setup --help for more)
+        \\  import <claude-code|codex|workbuddy|dsh> <session-file>
+        \\                        Copy another agent's saved session into this directory's sessions, to
+        \\                        continue with --resume; import --help for where each agent keeps them
         \\  mcp add <name> --url <url> | mcp add <name> -- <command> [<arg>...] | mcp remove <name>
         \\  | mcp list | mcp login <server> [--no-browser] | mcp logout <server>
         \\                        Install an MCP server in config.json (checked on the spot), list each

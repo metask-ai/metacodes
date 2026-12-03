@@ -147,6 +147,7 @@ pub const core = struct {
     pub const suspend_state = @import("metacodes-coding").core.suspend_state;
     pub const system_prompt = @import("metacodes-coding").core.system_prompt;
     pub const task_store = @import("metacodes-coding").core.task_store;
+    pub const session_import = @import("metacodes-coding").core.session_import;
     pub const tee_backend = @import("metacodes-coding").core.tee_backend;
     pub const test_integrity = @import("metacodes-coding").core.test_integrity;
     pub const time_context = @import("metacodes-coding").core.time_context;
