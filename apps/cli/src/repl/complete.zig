@@ -273,9 +273,17 @@ pub fn slashNthMatch(catalog: SlashCatalog, line: []const u8, idx: usize) ?Slash
 /// 构建 `/` 命令源:内建表 + 可由用户调用的 skill(`user-invocable: false` 的不进菜单)。
 /// 与内建命令同名的 skill 不列出——loop 先分派内建命令,那个 skill 无法经 `/` 运行。
 /// 返回的 entries 与名字由 `arena` 持有。
+pub const SlashSkill = struct {
+    name: []const u8,
+    description: []const u8,
+    argument_hint: []const u8 = "",
+    takes_arguments: bool = false,
+    user_invocable: bool = true,
+};
+
 pub fn buildSlashCatalog(
     arena: std.mem.Allocator,
-    skills: []const @import("metacodes-internal").skills.runtime.definition.Skill,
+    skills: []const SlashSkill,
 ) !SlashCatalog {
     var list: std.ArrayList(SlashCmd) = .empty;
     try list.appendSlice(arena, &SLASH_COMMAND_TABLE);
@@ -292,7 +300,7 @@ pub fn buildSlashCatalog(
             .desc = try collapseWhitespace(arena, skill.description),
             .kind = .skill,
             .hint = skill.argument_hint,
-            .takes_args = skill.argument_hint.len != 0 or skill.arguments.len != 0,
+            .takes_args = skill.argument_hint.len != 0 or skill.takes_arguments,
         });
     }
     return .{ .entries = try list.toOwnedSlice(arena) };
@@ -536,25 +544,10 @@ test "@-mention completion finds file" {
 test "slash catalog: skills join the built-ins, collisions and model-only skills stay out" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const definition = @import("metacodes-internal").skills.runtime.definition;
-    const base = definition.Skill{
+    const base = SlashSkill{
         .name = "deploy",
         .description = "Deploy\n  the service",
-        .description_source = .frontmatter,
-        .warnings = .{},
-        .when_to_use = "",
         .argument_hint = "[env]",
-        .body = "",
-        .allowed_tools = &.{},
-        .disallowed_tools = &.{},
-        .arguments = &.{},
-        .disable_model_invocation = false,
-        .user_invocable = true,
-        .context = .inline_ctx,
-        .agent = "",
-        .model = "",
-        .shell = "bash",
-        .source_path = "",
     };
     var hidden = base;
     hidden.name = "model-only";

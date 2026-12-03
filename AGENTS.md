@@ -86,11 +86,12 @@ These rules apply to the entire repository.
 - Preserve the kernel boundaries: plugins cannot replace the AgentLoop or bypass
   permission, sandbox, budget, formal verdicts, TinyKG admission, or artifact CAS.
 - Packages depend downward only. `layers.zon` declares the packages from the
-  lowest (`base`) to the highest (`cli`, then `testing` and `tests`) and
+  lowest (`base`) to the highest (`cli`, then `testing`, `tests` and `cli_tests`) and
   assigns every `.zig` file under `packages/`, `src/`, `apps/` and `tests/` to
-  one of them by path. Each lower package (`base`, `ai`, `kernel`, `guard`,
-  `coding`, `session`, `teamwork`) is the directory `packages/<package>/` and
-  the named module `metacodes-<package>`, rooted at
+  one of them by path. Each lower package (`base`, `lsp`, `ai`, `kernel`,
+  `guard`, `jev`, `telemetry`, `coding`, `session`, `teamwork`) is the
+  directory `packages/<package>/` and the named module
+  `metacodes-<package>`, rooted at
   `packages/<package>/src/root.zig`. A file reaches another package only
   through that module and names the file it uses,
   `@import("metacodes-base").util.log`: the root re-exports its package's
@@ -113,15 +114,22 @@ These rules apply to the entire repository.
   new `raise_reason` in a PR that does not itself grow the kernel past the
   base's budget, and the code that needs the room follows. CI checks the PR
   against its base (`zig build layer:check -Dlayer-base=<ref>`) and fails
-  when the baseline or the budget grows or `allowed_dependencies` widen. An
-  exemption in `layer:check`'s base comparison names the categories it applies
-  to (upward, deep, wiring, wide roots) and never excuses a new upward entry.
+  when the baseline or the budget grows or `allowed_dependencies` widen,
+  unless the layering PR of its own carries the `layer-widening` label
+  (`doc/CI_DESIGN.md` §2). An exemption in `layer:check`'s base comparison
+  names the categories it applies to (upward, deep, wiring, wide roots) and
+  never excuses a new upward entry.
   Add it with a failing self-test for each way the same edge can appear (an
   in-place reassignment in `layers.zon`, a file moved by git, a new package);
   these must reach the same verdict. A change to the layering itself goes in
   its own PR. `src/` holds only the `facade` package, between `teamwork` and
   `agentcore`: `src/lib.zig`, the `metacodes-core` module that re-exports the
-  lower packages, and `src/internal.zig`.
+  lower packages, and `src/internal.zig`. `runner`, between `agentcore` and
+  `cli`, holds the startup and headless run code that `cli` and the headless
+  runner share. It is the directory `packages/runner/` and the named module
+  `metacodes-runner`, rooted at `packages/runner/src/root.zig`; like `cli`, it
+  reaches the lower packages only through `metacodes-internal`, and `cli`
+  reaches it only through `metacodes-runner`, naming the file it uses.
 - `kernel` is the counterpart of pi's `pi-agent-core`: `packages/kernel/src/`
   holds only `conversation`, `message`, `session_id`, `result_budget` and the
   minimal loop (`loop`, `types`, `executor`), and its root is how other
@@ -130,9 +138,10 @@ These rules apply to the entire repository.
   them), the tool interface and the sequential and parallel executor, tested
   only with a fake provider and fake tools. `core/agent_loop`,
   `core/tool_exec` and `core/protocol/` are the loop with every peripheral
-  attached, pi's `AgentSession`, and belong to `coding`, except the three
-  protocol files `PermissionContext` is typed with (`ui_event`, `ui_request`,
-  `permission_choice`), which belong to `guard`. `agent_loop` and `tool_exec`
+  attached, pi's `AgentSession`, and belong to `coding`, except `ui_backend`
+  and the three protocol files `PermissionContext` is typed with (`ui_event`,
+  `ui_request`, `permission_choice`), which belong to `guard`. `agent_loop`
+  and `tool_exec`
   run on `kernel` for provider history projection (`appendHistoryMessage`),
   turn driving (`drive`), assistant message draft assembly (`AssistantDraft`),
   and tool batch dispatch/worker execution (`executor.dispatchBatches`,
@@ -148,10 +157,14 @@ These rules apply to the entire repository.
   have yet is one more such entry. The lower named modules (`platform`, `hl`,
   `code_runtime`) are wired to the packages that use them and to
   `metacodes-internal`, so `cli` uses `platform` as
-  `@import("metacodes-internal").platform`. `subsystem:boundary` reads each
-  use of an entry module, `metacodes-internal` or a package's, as an import
-  of the file or module it names, and counts a use that names no file (an
-  alias) as a violation. A package's tests run in the test binary rooted at
+  `@import("metacodes-internal").platform`. The AgentCore ABI is the
+  exception the repository split moves `cli` onto: `cli` modules import the
+  Zig SDK as `agentcore-sdk` and, until the TUI links a kernel release bundle,
+  the ABI itself as `agentcore-abi` over the same package modules
+  ([doc/REPO_SPLIT_DESIGN.md](doc/REPO_SPLIT_DESIGN.md) §8.2).
+  `subsystem:boundary` reads each use of an entry module, `metacodes-internal`
+  or a package's, as an import of the file or module it names, and counts a
+  use that names no file (an alias) as a violation. A package's tests run in the test binary rooted at
   its own module: `zig build test:<package>` (part of `test:units`) and, for
   the core suite, `zig build test:lib`, which is one sharded binary per
   package and one for `src/lib.zig`.
@@ -198,8 +211,10 @@ all ([doc/API.md](doc/API.md#preview-features)). When you add a preview feature:
   [doc/API.md](doc/API.md#preview-features), the feature list in
   [doc/LOCAL_CONFIG.md](doc/LOCAL_CONFIG.md#preview-features), the `--preview`
   help text in `apps/cli/src/main.zig`, and `CHANGELOG.md`.
-- The AgentCore ABI has no per-feature selection: `RuntimeConfigV1.preview = 1`
-  enables every feature. Adding one there is an ABI revision.
+- The AgentCore ABI selects features one bit each: `RuntimeConfigV1.preview`
+  has a `METASK_AGENTCORE_PREVIEW_<NAME>` bit per `PreviewFeature`, in enum
+  order (`packages/agentcore/abi_v1.zig` fails to compile otherwise). Adding a
+  feature adds its bit to the header and every SDK, which is an ABI revision.
 
 ## Bench workbench
 

@@ -12,12 +12,7 @@ const pfs = @import("metacodes-internal").platform.fs;
 const platform_sync = @import("metacodes-internal").platform.sync;
 const platform_term = @import("metacodes-internal").platform.terminal;
 const posix = std.posix;
-const app_mod = @import("../app.zig");
-const provider_login = @import("metacodes-internal").api.provider_login;
-const oauth_login_mod = @import("metacodes-internal").api.oauth_login;
-const openrouter_login = @import("metacodes-internal").api.openrouter_login;
-const auth_mod = @import("metacodes-internal").core.auth;
-const api_key_store = @import("metacodes-internal").provider.api_key_store;
+const app_mod = @import("metacodes-runner").app_root;
 const Conversation = @import("metacodes-internal").core.conversation.Conversation;
 const tools = @import("metacodes-internal").tools_root;
 const agent_loop = @import("metacodes-internal").core.agent_loop;
@@ -41,6 +36,12 @@ const render_mod = @import("render.zig");
 const transcript_mod = @import("metacodes-internal").core.transcript;
 const transcript_viewer = @import("transcript_viewer.zig");
 const picker_host = @import("picker_host.zig");
+const picker_mod = @import("metacodes-runner").model_picker;
+const aliases = @import("metacodes-runner").app.aliases;
+const kernel_auth = @import("../kernel_auth.zig");
+const sign_in = @import("sign_in.zig");
+const terminal_prompt = @import("../app/terminal_prompt.zig");
+const sdk = @import("agentcore-sdk");
 const progress = @import("progress.zig");
 const render_region_mod = @import("tui/render_region.zig");
 const resize_wake = @import("tui/resize_wake.zig");
@@ -64,8 +65,6 @@ const terminal_title = @import("tui/terminal_title.zig");
 const goal_mod = @import("metacodes-internal").core.goal;
 const usage_mod = @import("metacodes-internal").core.usage;
 const types_mod = @import("metacodes-internal").types;
-const dialect_mod = @import("metacodes-internal").api.dialect;
-const request_overrides = @import("metacodes-internal").api.request_overrides;
 const util_time = @import("metacodes-internal").util.time;
 const model_command = @import("model_command.zig");
 const session_service = @import("../session_service.zig");
@@ -214,6 +213,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // 生成期重画合并窗口(#328):tool progress / spinner / 流式文本 / 打字回显在一个窗口内合成一帧。
     // 在 region 落到最终地址后打开(定时线程持有它)。
     if (tui_region) |*r| r.enableMergeWindow();
+    if (tui_region) |*r| watchCommandOutput(r);
+    defer cmd_output.watch(null);
 
     // `--resume <id>`: the conversation under the banner, as Claude Code shows
     // a resumed session, then what was restored.
@@ -506,13 +507,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         }
         if (std.mem.eql(u8, trimmed, "/skills")) {
             if (shaped) {
-                var dialog = dialogs.SkillsDialog.init(app.allocator, app.skill_runtime.currentSnapshot(), &app.skill_overrides, terminalRows()) catch |err| {
-                    cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
-                    continue;
-                };
-                defer dialog.deinit();
-                runDialog(dialogs.SkillsDialog, &dialog, app);
-                saveSkillOverrides(app, &dialog);
+                runSkillsDialog(app);
             } else {
                 printReport(app, writeSkillsReport);
             }
@@ -643,7 +638,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // floating 在新 catalog 上重解析,并记下落到了哪里。
         if (std.mem.eql(u8, trimmed, "/alias") or std.mem.startsWith(u8, trimmed, "/alias ")) {
             const rest = std.mem.trim(u8, trimmed[6..], " \t");
-            try handleAlias(app, allocator, rest);
+            try handleAlias(app, rest);
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/transcript")) {
@@ -945,7 +940,7 @@ const TurnKind = enum { prompt, skill, macro };
 /// the caller's stack at a fixed address while its watcher runs.
 fn turnBackend(host: *const TurnHost, region: *render_region_mod.RenderRegion) tui_backend_mod.TuiBackend {
     const app = host.app;
-    return .{ .region = region, .theme = &session_theme.theme, .alloc = host.allocator, .edit_hl_cache = &app.edit_hl_cache, .colorize = true, .verbose = app.config.verbose, .show_retry = true, .usage_acc = &app.usage, .queue = host.msg_queue, .history = host.history, .abort_signal = &app.abort, .state_root = app.stateRoot(), .unsent_draft = host.unsent_draft, .input_abort = &app.abort };
+    return .{ .region = region, .theme = &session_theme.theme, .alloc = host.allocator, .colorize = true, .verbose = app.config.verbose, .show_retry = true, .usage_acc = &app.usage, .queue = host.msg_queue, .history = host.history, .abort_signal = &app.abort, .state_root = app.stateRoot(), .unsent_draft = host.unsent_draft, .input_abort = &app.abort };
 }
 
 /// What the spinner says while a request waits on MCP servers.
@@ -1228,18 +1223,18 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     }
     // U11:App 可导出字段统一走 canonical buildRunOptions(五处前端装配漂移的收敛点);
     // 宿主专属字段(eval gate/policy、run_control 三件套、预算、UI requester、心跳)在此补。
-    var run_opts = session_service.buildRunOptions(app, if (kind == .prompt) scoped_recall else synthetic_user_input);
-    run_opts.pending_input = .{ .ctx = @ptrCast(host.msg_queue), .hasPendingFn = &hasPendingRunInput };
+    var run_opts = session_service.buildHostedOptions(app, if (kind == .prompt) scoped_recall else synthetic_user_input);
+    run_opts.signals.pending_input = .{ .ctx = @ptrCast(host.msg_queue), .hasPendingFn = &hasPendingRunInput };
     // 宿主契约:主 REPL 是唯一消化 .backgrounded(下方尾声)并复位 flag 的宿主,
     // 故 background_request 在此接——canonical 不带(见 buildRunOptions 注)。
-    run_opts.background_request = &app.background_request;
-    run_opts.request_gate = eval_request_gate;
-    run_opts.execution_boundary = if (run_control) |control| control.executionBoundary() else null;
-    run_opts.max_turns = maxTurnsFromEnv();
-    run_opts.cost_budget_usd = costBudgetFromEnv();
-    run_opts.execution_policy = if (kind == .prompt) host.eval_execution_policy else null;
-    run_opts.tool_observer = if (run_control) |control| control.observer() else null;
-    run_opts.project_rule_gate = if (run_control) |control| control.formalGate() else null;
+    run_opts.signals.background_request = &app.background_request;
+    run_opts.control.request_gate = eval_request_gate;
+    run_opts.control.execution_boundary = if (run_control) |control| control.executionBoundary() else null;
+    run_opts.control.max_turns = maxTurnsFromEnv();
+    run_opts.control.cost_budget_usd = costBudgetFromEnv();
+    run_opts.control.execution_policy = if (kind == .prompt) host.eval_execution_policy else null;
+    run_opts.control.tool_observer = if (run_control) |control| control.observer() else null;
+    run_opts.control.project_rule_gate = if (run_control) |control| control.formalGate() else null;
     var integrity_report = test_integrity_mod.Report.init(allocator);
     defer integrity_report.deinit();
     if (kind == .prompt) {
@@ -1248,46 +1243,46 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
         // run measures. Primary run only: canonical buildRunOptions excludes
         // the process-obligation fields by contract (see its comment), so
         // injected macro runs (cron / retry / `/commit`) stay ungated.
-        run_opts.delivery_cadence = app.config.delivery_cadence;
-        run_opts.delivery_cadence_observe = app.config.delivery_cadence_observe;
-        run_opts.delivery_cadence_thresholds = .{
+        run_opts.gates.delivery_cadence = app.config.delivery_cadence;
+        run_opts.gates.delivery_cadence_observe = app.config.delivery_cadence_observe;
+        run_opts.gates.delivery_cadence_thresholds = .{
             .first = app.config.delivery_cadence_first orelse delivery_cadence_mod.DEFAULT_FIRST_THRESHOLD,
             .second = app.config.delivery_cadence_second orelse delivery_cadence_mod.DEFAULT_SECOND_THRESHOLD,
         };
         // Progress-update obligation (#114): a person is reading this run, so the
         // model is asked for a progress note after a long silent stretch. Same
         // host-contract shape as the cadence gate: primary run only.
-        run_opts.progress_updates = app.config.progress_updates;
-        run_opts.progress_updates_observe = app.config.progress_updates_observe;
+        run_opts.gates.progress_updates = app.config.progress_updates;
+        run_opts.gates.progress_updates_observe = app.config.progress_updates_observe;
         // Stall gate: a person is here to resume, so a run that keeps getting
         // nothing new back is stopped and handed over. Primary run only, same
         // host-contract shape as the gates above.
-        run_opts.stall_gate = stall_gate_mod.modeFor(app.config.stall_gate, .interactive);
+        run_opts.gates.stall_gate = stall_gate_mod.modeFor(app.config.stall_gate, .interactive);
         // Host check gate: primary run only, same host-contract shape (a macro
         // run must not trigger a check or emit a second terminal record).
-        run_opts.check_gate = check_gate_mod.optionsFromFlags(app.config.host_check_command, app.config.check_gate, app.config.check_gate_observe, app.config.check_gate_max);
+        run_opts.gates.check_gate = check_gate_mod.optionsFromFlags(app.config.host_check_command, app.config.check_gate, app.config.check_gate_observe, app.config.check_gate_max);
         // Isolated verifier: follows the check gate's green verdicts.
-        run_opts.isolated_verifier = if (run_opts.check_gate != null)
+        run_opts.gates.isolated_verifier = if (run_opts.gates.check_gate != null)
             isolated_verifier_mod.optionsFromFlags(app.config.verifier, app.config.verifier_observe, app.config.verifier_model)
         else
             null;
         // Learning turn: primary run only, armed where the check gate gives it
         // a verdict; lesson headers name the run by its journal id.
-        run_opts.learning_turn = learning_turn_mod.inRunOptions(
+        run_opts.gates.learning_turn = learning_turn_mod.inRunOptions(
             learning_turn_mod.modeFromFlags(app.config.learning_turn, app.config.learning_turn_observe),
-            run_opts.check_gate != null,
+            run_opts.gates.check_gate != null,
             learning_turn_mod.taskHintFromEnv(),
         );
-        if (run_opts.learning_turn) |*learning| if (run_control) |control| {
+        if (run_opts.gates.learning_turn) |*learning| if (run_control) |control| {
             learning.run_label = control.journal.runId();
         };
         // Test integrity: primary run only, same host-contract shape. The end
         // state is printed after the run whatever the model did.
-        run_opts.test_integrity = test_integrity_mod.optionsFromFlags(app.config.test_integrity, app.config.test_integrity_observe);
-        if (run_opts.test_integrity) |*integrity| integrity.report = &integrity_report;
+        run_opts.gates.test_integrity = test_integrity_mod.optionsFromFlags(app.config.test_integrity, app.config.test_integrity_observe);
+        if (run_opts.gates.test_integrity) |*integrity| integrity.report = &integrity_report;
     }
     run_opts.ui_requester = if (tui_be) |*tb| .{ .ctx = @as(*anyopaque, @ptrCast(tb)), .requestFn = &tui_backend_mod.TuiBackend.uiRequestTrampoline } else null;
-    run_opts.spawn_tick_fn = host.spawn_tick;
+    run_opts.signals.spawn_tick_fn = host.spawn_tick;
     // issue #16:turn 边界刷新 OAuth access token。commit 时拷的是当时有效的
     // 那个;会话跑过期后继续用它就会开始 401——看起来像密钥坏了。单飞在
     // provider/oauth.zig 里,并发 turn 仍只换一次。
@@ -1313,13 +1308,12 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     // Why the model failed, for the next step the `.api_error` notice below gives.
     var model_failure: ?@import("metacodes-internal").api.model_error.Detail = null;
     run_opts.model_error_out = &model_failure;
-    const result = agent_loop.run(
-        &app.conversation,
-        app.provider(),
-        app.tool_defs,
-        &app.permission_ctx,
+    var bridge = session_service.BackendBridge{ .backend = effective_be };
+    const result = session_service.runHosted(
+        app,
         run_opts,
-        effective_be,
+        bridge.sink(),
+        bridge.input(),
         allocator,
     ) catch |err| {
         if (run_control) |control| try control.finishRun(@errorName(err));
@@ -1407,7 +1401,7 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     // that ran out, says what helps instead of /retry (next_step.zig).
     if (result.stop_reason == .api_error) {
         const last_error = @import("metacodes-internal").api.last_error;
-        const next_step = @import("next_step.zig");
+        const next_step = @import("metacodes-runner").next_step;
         const next_owned: ?[]u8 = if (model_failure) |*failure|
             next_step.forFailure(allocator, app, failure, .interactive) catch null
         else
@@ -1685,6 +1679,15 @@ fn idleLeadReport(allocator: std.mem.Allocator, swarm: *@import("metacodes-inter
     return @import("metacodes-internal").swarm.tools.pollLeadInbox(allocator, swarm) catch null;
 }
 
+pub fn watchCommandOutput(region: *render_region_mod.RenderRegion) void {
+    cmd_output.watch(.{ .ctx = region, .wrote = noteRegionText });
+}
+
+fn noteRegionText(ctx: *anyopaque, bytes: []const u8) void {
+    const region: *render_region_mod.RenderRegion = @ptrCast(@alignCast(ctx));
+    region.noteOutsideText(bytes);
+}
+
 /// Leave the generation phase of the shared region (idempotent). #220: a
 /// picker opened during the reply stays open after it, so the hand-off to the
 /// next input read is recorded before the region leaves generation. Called
@@ -1750,7 +1753,16 @@ fn isSlashCommandLine(line: []const u8) bool {
 /// The `/` catalog for this session: built-ins, then user-invocable Skills
 /// labelled with their tier. Entries live in `arena`.
 fn slashCatalog(arena: std.mem.Allocator, app: *const app_mod.App) complete.SlashCatalog {
-    const base = complete.buildSlashCatalog(arena, app.currentSkills().skills.items) catch return .builtin;
+    const skills = app.currentSkills().skills.items;
+    const slash_skills = arena.alloc(complete.SlashSkill, skills.len) catch return .builtin;
+    for (skills, slash_skills) |skill, *slash_skill| slash_skill.* = .{
+        .name = skill.name,
+        .description = skill.description,
+        .argument_hint = skill.argument_hint,
+        .takes_arguments = skill.arguments.len != 0,
+        .user_invocable = skill.user_invocable,
+    };
+    const base = complete.buildSlashCatalog(arena, slash_skills) catch return .builtin;
     var entries = std.ArrayList(complete.SlashCmd).initCapacity(arena, base.entries.len) catch return base;
     for (base.entries) |cmd| {
         var entry = cmd;
@@ -1772,39 +1784,37 @@ fn slashCatalog(arena: std.mem.Allocator, app: *const app_mod.App) complete.Slas
 /// that sign in on their own site (OpenRouter) come first. Without a provider
 /// host yet there are none: `/login`'s own row still names `<provider>`.
 fn appendProviderRows(arena: std.mem.Allocator, entries: *std.ArrayList(complete.SlashCmd), app: *const app_mod.App) void {
-    const host = app.provider_host orelse return;
+    if (app.provider_host == null) return;
+    var signed = sign_in.read(arena) orelse return;
+    defer signed.deinit();
+    const status = signed.status;
     for ([_]bool{ true, false }) |site_sign_in| {
-        for (host.registry.profiles.items) |*profile| {
-            // Metask is `/login` itself.
-            if (profile.id.eqlText("metask")) continue;
-            if ((profile.key_grant != null) != site_sign_in) continue;
-            const desc = loginRowText(arena, host, profile, app.stateRoot()) orelse continue;
-            const name = std.fmt.allocPrint(arena, "/login {s}", .{profile.id.slice()}) catch return;
+        for (status.providers) |provider| {
+            if (std.mem.eql(u8, provider.id, "metask")) continue;
+            if ((provider.key_grant != null) != site_sign_in) continue;
+            const desc = loginRowText(arena, provider) orelse continue;
+            const name = std.fmt.allocPrint(arena, "/login {s}", .{provider.id}) catch return;
             entries.append(arena, .{ .name = name, .desc = desc, .arg_of = "/login" }) catch return;
         }
     }
-    for (host.registry.profiles.items) |*profile| {
-        if (profile.id.eqlText("metask")) continue;
-        const path = api_key_store.pathFor(arena, app.stateRoot(), profile.id) catch continue;
-        const path_z = arena.dupeZ(u8, path) catch return;
-        if (!pfs.exists(path_z.ptr)) continue;
-        const name = std.fmt.allocPrint(arena, "/logout {s}", .{profile.id.slice()}) catch return;
-        const desc = std.fmt.allocPrint(arena, "Forget the {s} key stored here", .{profile.display_name}) catch return;
+    for (status.providers) |provider| {
+        if (std.mem.eql(u8, provider.id, "metask")) continue;
+        if (provider.key == null) continue;
+        const name = std.fmt.allocPrint(arena, "/logout {s}", .{provider.id}) catch return;
+        const desc = std.fmt.allocPrint(arena, "Forget the {s} key stored here", .{provider.label}) catch return;
         entries.append(arena, .{ .name = name, .desc = desc, .arg_of = "/logout" }) catch return;
     }
 }
 
-/// What `/login <provider>` does for `profile`, or null when it cannot sign
-/// in to it (the same test the `/login` list applies).
-fn loginRowText(arena: std.mem.Allocator, host: *const @import("metacodes-internal").provider.host.Host, profile: *const @import("metacodes-internal").provider.profile.ProviderProfile, state_root: []const u8) ?[]const u8 {
-    if (profile.key_grant != null) {
-        return std.fmt.allocPrint(arena, "Sign in to {s}: in the browser, on another device, or with a key", .{profile.display_name}) catch null;
+fn loginRowText(arena: std.mem.Allocator, provider: sign_in.Provider) ?[]const u8 {
+    if (provider.key_grant != null) {
+        return std.fmt.allocPrint(arena, "Sign in to {s}: in the browser, on another device, or with a key", .{provider.label}) catch null;
     }
-    if (provider_login.prepareFlow(profile, .{ .state_root = state_root }, host.oauthClientIdFor(profile.id))) |_| {
-        return std.fmt.allocPrint(arena, "Sign in to {s}", .{profile.display_name}) catch null;
-    } else |_| {}
-    if (profile.api_key_setup != null) {
-        return std.fmt.allocPrint(arena, "Store a {s} API key", .{profile.display_name}) catch null;
+    if (provider.offers("browser")) {
+        return std.fmt.allocPrint(arena, "Sign in to {s}", .{provider.label}) catch null;
+    }
+    if (provider.offers("api_key")) {
+        return std.fmt.allocPrint(arena, "Store a {s} API key", .{provider.label}) catch null;
     }
     return null;
 }
@@ -2005,7 +2015,7 @@ fn readLineRaw(
     }
 
     // Sign-ins cancelled mid-request have usually settled by now.
-    app.reapLoginWorkers();
+    reapParkedLogins();
     // 第一个输入框:启动期间敲的键、粘贴的文字整段作为一次粘贴放进来(input.collectStartupInput),
     // 换行是文本,用户按 Enter 才提交。
     if (input.takeStartupText()) |taken| {
@@ -2347,8 +2357,8 @@ fn readLineRaw(
                         redraw(region, &editor, app);
                         continue;
                     }
-                    var efforts_buf: @import("metacodes-internal").api.catalog.ReasoningOptions = undefined;
-                    const efforts = @import("metacodes-internal").api.catalog.reasoningOptions(entries[model_idx].reasoning_mask, &efforts_buf);
+                    const levels = entries[model_idx].reasoningLevels();
+                    const efforts = levels.slice();
                     const effort_idx = @min(region.ui.phase.input.slash_sel, efforts.len - 1);
                     try app.setReasoningEffort(efforts[effort_idx]);
                     const line = try std.fmt.allocPrint(allocator, "/model use {s}", .{entries[model_idx].model_id});
@@ -2449,6 +2459,7 @@ fn readLineRaw(
                     region.clear();
                     input.stopSelf();
                     _ = input.reconcileAfterResume(fd);
+                    region.forgetKeptRows();
                     redraw(region, &editor, app);
                     continue;
                 },
@@ -2716,25 +2727,6 @@ const codepointDisplayWidth = tui_term_root.codepointDisplayWidth;
 
 const testing = std.testing;
 
-test "/login: the model choice replaces an older key in auth.json, and a copy that runs out of memory leaves it whole (#485, #527)" {
-    const Run = struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            var stored: @import("metacodes-internal").core.auth.StoredCredentials = .{};
-            defer stored.deinit(allocator);
-            stored.api_key = try allocator.dupe(u8, "sk-previous-key");
-            stored.selected_model = try allocator.dupe(u8, "previous-model");
-            try recordSignInChoice(allocator, &stored, "glm-5", .low);
-            try std.testing.expect(stored.api_key == null);
-            try std.testing.expect(stored.oauth == null);
-            try std.testing.expectEqualStrings("glm-5", stored.selected_model.?);
-            try std.testing.expectEqual(@as(?types_mod.ReasoningEffort, .low), stored.reasoning_effort);
-        }
-    };
-    // Every allocation fails in turn; the testing allocator reports a double
-    // free or a leak in any of them.
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Run.run, .{});
-}
-
 test "a paste at the prompt goes to an open /model picker, and to the draft once it closes (#650)" {
     const a = std.testing.allocator;
     var region = render_region_mod.RenderRegion.init(a, 2, tui_theme.monochrome, .none);
@@ -2978,7 +2970,7 @@ fn handleOverridesCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []c
             return;
         }
     } else if (std.mem.eql(u8, field, "response_format")) {
-        const rf: dialect_mod.ResponseFormatRequest = if (std.mem.eql(u8, value, "json_object"))
+        const rf: @typeInfo(@TypeOf(ov.response_format)).optional.child = if (std.mem.eql(u8, value, "json_object"))
             .{ .kind = .json_object, .schema = null }
         else if (std.mem.eql(u8, value, "json_schema"))
             .{ .kind = .json_schema, .schema = null }
@@ -3045,11 +3037,7 @@ fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
                 cmd_output.print("usage: /model use <model-id>\n", .{});
                 return;
             }
-            const resolved = @import("metacodes-internal").tools.agent.resolveModelSelection(
-                app.activeModelTiers(),
-                target_raw,
-                null,
-            ).model orelse target_raw;
+            const resolved = model_command.resolveTier(app.activeModelTiers(), target_raw);
             // issue #16: the offer catalog answers first. It knows routes the
             // legacy path cannot express — another vendor, another protocol,
             // another region — and it refuses to guess between them.
@@ -3066,7 +3054,7 @@ fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
                         .{ resolved, candidates_found.total },
                     );
                     for (candidates_found.ids[0..candidates_found.len]) |offer_id| {
-                        cmd_output.print("  {s}\n", .{offer_id});
+                        cmd_output.print("  {s}\n", .{&offer_id.render()});
                     }
                     if (candidates_found.total > candidates_found.len) {
                         cmd_output.print("  … and {d} more\n", .{candidates_found.total - candidates_found.len});
@@ -3104,50 +3092,33 @@ fn printAliasHelp() void {
     , .{});
 }
 
-fn handleAlias(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
-    const config_store = @import("metacodes-internal").provider.config_store;
-    const config_doc = @import("metacodes-internal").provider.config_doc;
-    const alias_mod = @import("metacodes-internal").provider.alias;
-
+fn handleAlias(app: *app_mod.App, rest: []const u8) !void {
     if (std.mem.eql(u8, rest, "help") or std.mem.eql(u8, rest, "--help")) {
         printAliasHelp();
         return;
     }
 
-    var store = config_store.Store.initHome(allocator, app.stateRoot()) catch |err| {
+    var store = aliases.Store.open(app) catch |err| {
         cmd_output.print("\x1b[31malias store unavailable: {s}\x1b[0m\n", .{@errorName(err)});
         return;
     };
     defer store.deinit();
 
     if (rest.len == 0) {
-        var document = store.load() catch |err| {
+        var listing = store.list(app) catch |err| {
             cmd_output.print("\x1b[31mcould not read the alias store: {s}\x1b[0m\n", .{@errorName(err)});
             return;
         };
-        defer document.deinit();
-        if (document.aliases.items.len == 0) {
+        defer listing.deinit();
+        if (listing.entries.len == 0) {
             cmd_output.print("No aliases. `/alias pin <name>` names the route you are on.\n", .{});
             return;
         }
-        const host = app.providerHost() catch null;
-        for (document.aliases.items) |entry| {
-            cmd_output.print("  {s} [{s}]", .{ entry.name.slice(), @tagName(entry.policy) });
-            if (entry.selector) |selector| cmd_output.print(" -> {s}", .{selector.slice()});
-            if (host) |value| {
-                if (alias_mod.resolve(value.kernel.catalogSnapshot(), entry)) |resolution| {
-                    const summary = value.kernel.modelDescribe(resolution.offer_id);
-                    if (summary) |offer| {
-                        cmd_output.print("  = {s}/{s} {s}", .{
-                            offer.provider_id.slice(),
-                            offer.channel_id.slice(),
-                            offer.request_model_id,
-                        });
-                    }
-                } else |err| {
-                    cmd_output.print("  \x1b[33m({s})\x1b[0m", .{@errorName(err)});
-                }
-            }
+        for (listing.entries) |*entry| {
+            cmd_output.print("  {s} [{s}]", .{ entry.name, entry.policy });
+            if (entry.selector) |selector| cmd_output.print(" -> {s}", .{selector});
+            if (entry.route) |*route| cmd_output.print("  = {s}/{s} {s}", .{ route.provider(), route.channel(), route.model });
+            if (entry.unresolved) |err| cmd_output.print("  \x1b[33m({s})\x1b[0m", .{@errorName(err)});
             cmd_output.print("\n", .{});
         }
         return;
@@ -3164,37 +3135,18 @@ fn handleAlias(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
             cmd_output.print("usage: /alias pin <name>\n", .{});
             return;
         };
-        const host = app.providerHost() catch |err| {
-            cmd_output.print("\x1b[31mprovider control plane unavailable: {s}\x1b[0m\n", .{@errorName(err)});
-            return;
-        };
-        const current = host.kernel.currentOfferId() orelse {
-            cmd_output.print(
+        const pinned = store.pin(app, name);
+        switch (pinned) {
+            .control_plane_unavailable => |err| cmd_output.print("\x1b[31mprovider control plane unavailable: {s}\x1b[0m\n", .{@errorName(err)}),
+            .no_selected_offer => cmd_output.print(
                 "This session has no selected offer yet. Choose one with Ctrl+O, then pin it.\n",
                 .{},
-            );
-            return;
-        };
-        const summary = host.kernel.modelDescribe(current) orelse return;
-        const pinned_name = config_doc.AliasName.parse(name) catch {
-            cmd_output.print("\x1b[31malias name too long\x1b[0m\n", .{});
-            return;
-        };
-        _ = config_store.setAlias(&store, .{
-            .name = pinned_name,
-            .policy = .pinned,
-            .offer_id = current,
-            .offer_revision = summary.offer_revision,
-        }, null, null) catch |err| {
-            cmd_output.print("\x1b[31mcould not save the alias: {s}\x1b[0m\n", .{@errorName(err)});
-            return;
-        };
-        cmd_output.print("Pinned '{s}' to {s}/{s} {s}\n", .{
-            name,
-            summary.provider_id.slice(),
-            summary.channel_id.slice(),
-            summary.request_model_id,
-        });
+            ),
+            .undescribed => {},
+            .name_too_long => cmd_output.print("\x1b[31malias name too long\x1b[0m\n", .{}),
+            .not_saved => |err| cmd_output.print("\x1b[31mcould not save the alias: {s}\x1b[0m\n", .{@errorName(err)}),
+            .pinned => |*route| cmd_output.print("Pinned '{s}' to {s}/{s} {s}\n", .{ name, route.provider(), route.channel(), route.model }),
+        }
         return;
     }
 
@@ -3207,23 +3159,12 @@ fn handleAlias(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
             cmd_output.print("usage: /alias float <name> <model>\n", .{});
             return;
         };
-        const alias_name = config_doc.AliasName.parse(name) catch {
-            cmd_output.print("\x1b[31malias name too long\x1b[0m\n", .{});
-            return;
-        };
-        const parsed_selector = @import("metacodes-internal").provider.selection.Selector.parse(selector) catch {
-            cmd_output.print("\x1b[31mselector too long\x1b[0m\n", .{});
-            return;
-        };
-        _ = config_store.setAlias(&store, .{
-            .name = alias_name,
-            .policy = .floating,
-            .selector = parsed_selector,
-        }, null, null) catch |err| {
-            cmd_output.print("\x1b[31mcould not save the alias: {s}\x1b[0m\n", .{@errorName(err)});
-            return;
-        };
-        cmd_output.print("'{s}' now floats to '{s}'.\n", .{ name, selector });
+        switch (store.float(name, selector)) {
+            .name_too_long => cmd_output.print("\x1b[31malias name too long\x1b[0m\n", .{}),
+            .selector_too_long => cmd_output.print("\x1b[31mselector too long\x1b[0m\n", .{}),
+            .not_saved => |err| cmd_output.print("\x1b[31mcould not save the alias: {s}\x1b[0m\n", .{@errorName(err)}),
+            .floated => cmd_output.print("'{s}' now floats to '{s}'.\n", .{ name, selector }),
+        }
         return;
     }
 
@@ -3232,7 +3173,7 @@ fn handleAlias(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
             cmd_output.print("usage: /alias remove <name>\n", .{});
             return;
         };
-        _ = config_store.removeAlias(&store, name, null) catch |err| {
+        store.remove(name) catch |err| {
             // A silent return here reads as success: the user believes the
             // alias is gone and it is still there.
             cmd_output.print("\x1b[31mcould not remove '{s}': {s}\x1b[0m\n", .{ name, @errorName(err) });
@@ -3270,13 +3211,8 @@ fn handleAlias(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
 /// A second traversal, on the error path only: a floating alias that matches
 /// several routes cannot pick one, and telling the user *which* ones lets them
 /// pin instead.
-fn reportAliasAmbiguity(app: *app_mod.App, store: *const @import("metacodes-internal").provider.config_store.Store, name: []const u8) void {
-    const alias_mod = @import("metacodes-internal").provider.alias;
-    var document = store.load() catch return;
-    defer document.deinit();
-    const entry = document.alias(name) orelse return;
-    const host = app.providerHost() catch return;
-    const candidates = alias_mod.candidatesFor(host.kernel.catalogSnapshot(), entry);
+fn reportAliasAmbiguity(app: *app_mod.App, store: *const aliases.Store, name: []const u8) void {
+    const candidates = store.ambiguity(app, name) orelse return;
     if (candidates.match_count < 2) return;
 
     cmd_output.print("'{s}' matches {d} routes; pin one instead:\n", .{ name, candidates.match_count });
@@ -3314,15 +3250,15 @@ fn printLoginUsage() void {
     , .{});
 }
 
-const LoginArgs = struct { provider: ?[]const u8, options: provider_login.Options };
+const LoginArgs = struct { provider: ?[]const u8, options: LoginOptions };
 const LoginParse = union(enum) { usage, unknown: []const u8, ok: LoginArgs };
 
 /// `/login` takes the CLI's flags with the CLI's rule: an argument it does not
 /// know refuses the whole command rather than starting a flow the user did not
 /// ask for.
-fn parseLoginArgs(rest: []const u8, state_root: []const u8) LoginParse {
+fn parseLoginArgs(rest: []const u8) LoginParse {
     var provider_name: ?[]const u8 = null;
-    var options: provider_login.Options = .{ .state_root = state_root };
+    var options: LoginOptions = .{};
     var parts = std.mem.tokenizeAny(u8, rest, " \t");
     while (parts.next()) |arg| {
         if (std.mem.eql(u8, arg, "--device-code")) {
@@ -3357,15 +3293,58 @@ fn printDismissed(text: []const u8) void {
     cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.dim, text, session_theme.theme.reset });
 }
 
+fn runSkillsDialog(app: *app_mod.App) void {
+    var arena_state = std.heap.ArenaAllocator.init(app.allocator);
+    defer arena_state.deinit();
+    const th = session_theme.theme;
+    const catalog = skillsDialogCatalog(arena_state.allocator(), app) catch |err| {
+        cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
+        return;
+    };
+    var dialog = dialogs.SkillsDialog.init(app.allocator, catalog, terminalRows()) catch |err| {
+        cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
+        return;
+    };
+    defer dialog.deinit();
+    runDialog(dialogs.SkillsDialog, &dialog, app);
+    saveSkillOverrides(app, arena_state.allocator(), &dialog);
+}
+
+fn skillsDialogCatalog(arena: std.mem.Allocator, app: *app_mod.App) error{OutOfMemory}!?dialogs.SkillsDialog.Catalog {
+    const snapshot = app.skill_runtime.currentSnapshot() orelse return null;
+    const skills = try arena.alloc(dialogs.SkillsDialog.Skill, snapshot.skills.len);
+    const states = try arena.alloc(dialogs.SkillsDialog.State, snapshot.skills.len);
+    for (snapshot.skills, skills, states) |record, *skill, *state| {
+        skill.* = .{
+            .name = record.invocation_name,
+            .description = record.definition.description,
+            .when_to_use = record.definition.when_to_use,
+            .scope = dialogs.scopeName(record.source_scope),
+            .author_locked = record.definition.disable_model_invocation,
+        };
+        state.* = std.meta.stringToEnum(dialogs.SkillsDialog.State, @tagName(app.skill_overrides.stateOf(record.invocation_name))).?;
+    }
+    return .{ .skills = skills, .states = states, .issue_count = snapshot.issues.len };
+}
+
+const SkillOverrideChange = std.meta.Child(@typeInfo(@TypeOf(app_mod.App.applySkillOverrides)).@"fn".params[1].type.?);
+
 /// Save what `/skills` changed, then say so as Claude Code does:
 /// `Updated 2 skill overrides`, or `No changes`.
-fn saveSkillOverrides(app: *app_mod.App, dialog: *const dialogs.SkillsDialog) void {
+fn saveSkillOverrides(app: *app_mod.App, arena: std.mem.Allocator, dialog: *const dialogs.SkillsDialog) void {
     const th = session_theme.theme;
-    const changes = dialog.changes(app.allocator) catch {
+    const chosen = dialog.changes(arena) catch {
         cmd_output.print("{s}Skill overrides not saved: out of memory{s}\n", .{ th.danger, th.reset });
         return;
     };
-    defer app.allocator.free(changes);
+    const changes = arena.alloc(SkillOverrideChange, chosen.len) catch {
+        cmd_output.print("{s}Skill overrides not saved: out of memory{s}\n", .{ th.danger, th.reset });
+        return;
+    };
+    for (chosen, changes) |change, *kernel_change| kernel_change.* = .{
+        .name = change.name,
+        .state = std.meta.stringToEnum(@FieldType(SkillOverrideChange, "state"), @tagName(change.state)).?,
+    };
     if (changes.len == 0) return printDismissed("No changes");
     app.applySkillOverrides(changes) catch |err| {
         const why: []const u8 = switch (err) {
@@ -3386,13 +3365,13 @@ fn saveSkillOverrides(app: *app_mod.App, dialog: *const dialogs.SkillsDialog) vo
     }) catch "Updated skill overrides");
 }
 
-/// `/login` in the TUI: a provider picker, then the sign-in on a worker so
+/// `/login` in the TUI: a provider picker, then the sign-in in the kernel so
 /// Esc can end it (Claude Code's Login dialog). `/login <provider>` starts
 /// that provider's sign-in directly. Flags as in the CLI.
 fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
     const th = session_theme.theme;
     var named: ?[]const u8 = null;
-    const options: provider_login.Options = switch (parseLoginArgs(rest, app.stateRoot())) {
+    const options: LoginOptions = switch (parseLoginArgs(rest)) {
         .usage => return printLoginUsage(),
         .unknown => |arg| {
             cmd_output.print("{s}Unknown /login argument '{s}'{s}\n", .{ th.danger, arg, th.reset });
@@ -3407,60 +3386,45 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
     // `metacodes login` runs (#485); over SSH it asks which way, the device
     // code first (#722); the provider list is `/login <provider>`.
     if (named == null and options.method == .loopback and options.client_id == null) {
-        const over_ssh = options.open_browser and auth_mod.sshSession();
+        const over_ssh = options.open_browser and terminal_prompt.sshSession();
         return handleMetaskSignIn(app, options.open_browser, false, over_ssh);
     }
-    const host = app.providerHost() catch |err| {
-        cmd_output.print("{s}The provider registry is unavailable: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
+    var signed = sign_in.read(app.allocator) orelse {
+        cmd_output.print("{s}The provider registry is unavailable: {s}{s}\n", .{ th.danger, "RuntimeNotStarted", th.reset });
         return;
     };
+    defer signed.deinit();
     // `/login metask` is the device code (#485): the same dialog as `/login`,
     // with the code confirmed on any device, then the model and reasoning
     // level (#527). Without them a start on the sign-in would run the
     // compiled default, which the gateway does not serve.
     if (named) |name| if (options.client_id == null) {
-        for (host.registry.profiles.items) |*profile| {
-            if (profile.id.eqlText("metask") and profile.matchesName(name)) return handleMetaskSignIn(app, options.open_browser, true, false);
-        }
+        if (signed.status.find(name)) |provider| if (provider.isMetask()) return handleMetaskSignIn(app, options.open_browser, true, false);
     };
 
     var dialog: dialogs.LoginDialog = .{
         .allocator = app.allocator,
-        .io = app.io,
-        .key_options = .{ .state_root = app.stateRoot(), .open_browser = options.open_browser },
+        .open_browser = options.open_browser,
+        .client_id = options.client_id,
         // A key grant (OpenRouter) offers the other device first over SSH,
         // and starts there with `--device-code`.
-        .how_ssh = auth_mod.sshSession(),
+        .how_ssh = terminal_prompt.sshSession(),
         .how_start = if (options.method == .device_code) .other_device else .ask,
     };
     defer dialog.deinit();
     // The key a key-grant provider has stored now, as its manage page: a new
     // sign-in leaves it working on the provider's site, and the user is told.
-    var previous_keys: PreviousKeys = .{};
-    defer previous_keys.deinit(app.allocator);
     var start_at: ?usize = null;
-    for (host.registry.profiles.items) |*profile| {
+    for (signed.status.providers) |provider| {
         // Metask signs in by `/login` and `/login metask`, which go on to its
         // model and reasoning level; the list does not offer a third way.
-        if (named == null and profile.id.eqlText("metask")) continue;
-        // `--client-id` names one provider's client; it is not offered to the rest.
-        var profile_options = options;
-        if (named == null or !profile.matchesName(named.?)) profile_options.client_id = null;
-        const flow = provider_login.prepareFlow(profile, profile_options, host.oauthClientIdFor(profile.id)) catch |err| {
-            // No grant to run, but a page to create a key on: the user pastes
-            // the key here (`ProviderProfile.api_key_setup`).
-            if (profile.api_key_setup != null) {
-                offerLogin(&dialog, &start_at, named, .{ .profile = profile, .method = .api_key });
-                continue;
-            }
-            if (named) |name| if (profile.matchesName(name)) {
-                cmd_output.print("{s}Cannot sign in to {s}: {s}{s}\n", .{ th.danger, profile.display_name, provider_login.refusalText(err, profile_options.method), th.reset });
-                return;
-            };
+        if (named == null and provider.isMetask()) continue;
+        const is_named = if (named) |name| provider.named(name) else false;
+        const method = loginMethod(provider, options, is_named) orelse {
+            if (is_named) return printCannotSignIn(app, provider, options);
             continue;
         };
-        if (flow == .key_grant) previous_keys.note(app.allocator, app.stateRoot(), flow.key_grant);
-        offerLogin(&dialog, &start_at, named, .{ .profile = profile, .method = .{ .flow = flow } });
+        offerLogin(&dialog, &start_at, is_named, .{ .provider = provider, .method = method });
     }
     if (named) |name| if (start_at == null) {
         cmd_output.print("{s}Unknown provider '{s}'{s}\n", .{ th.danger, name, th.reset });
@@ -3469,25 +3433,25 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
     if (start_at) |index| dialog.startAt(index);
 
     runDialog(dialogs.LoginDialog, &dialog, app);
-    if (dialog.takeDetached()) |worker| app.parkLoginWorker(worker);
+    if (dialog.takeDetached()) |login| parkLogin(login);
     switch (dialog.outcome) {
         .interrupted => cmd_output.print("Login interrupted\n", .{}),
         .failed => |why| cmd_output.print("{s}Login failed: {s}{s}\n", .{ th.danger, why, th.reset }),
         .signed_in, .key_stored => |label| {
-            if (dialog.outcome == .key_stored and dialog.chosenProfile().key_grant != null) {
+            const chosen = dialog.chosenProvider();
+            const previous = if (chosen.key) |key| key.manage_url else null;
+            if (chosen.key_grant != null) {
                 // A key pasted for a provider whose site describes keys
                 // (OpenRouter): what it said, and what a sign-in's key says.
-                printKeyGrantSignedIn(app, dialog.chosenProfile(), previous_keys.forProvider(dialog.chosenProfile().id), .background);
+                printKeyGrantSignedIn(app, chosen, previous, .background);
             } else if (dialog.outcome == .key_stored) {
                 cmd_output.print("Stored the key for {s} · /model to choose a model\n", .{label});
                 // A key variable in the shell or `.env` is read before the
                 // stored key: say which, by name.
                 var notice_buf: [std.fs.max_path_bytes + 256]u8 = undefined;
-                if (app.storedKeyShadowNotice(dialog.chosenProfile(), &notice_buf)) |notice| {
+                if (app.storedKeyShadowNotice(chosen.id, &notice_buf)) |notice| {
                     cmd_output.print("{s}{s}{s}\n", .{ th.warn, notice, th.reset });
                 }
-            } else if (dialog.chosenProfile().key_grant != null) {
-                printKeyGrantSignedIn(app, dialog.chosenProfile(), previous_keys.forProvider(dialog.chosenProfile().id), .background);
             } else {
                 cmd_output.print("Signed in to {s} · /model to choose a model\n", .{label});
             }
@@ -3497,73 +3461,124 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
                 cmd_output.print("{s}The model list did not refresh ({s}); /providers refresh retries{s}\n", .{ th.warn, @errorName(err), th.reset });
             };
             // A session on this provider sends what was just stored (#566).
-            _ = app.adoptProviderLogin(dialog.chosenProfile().id);
+            if (picker_mod.Slug.parse(chosen.id)) |id| {
+                _ = app.adoptProviderLogin(id);
+            } else |_| {}
         },
     }
 }
 
-/// The manage page of the key each key-grant provider (OpenRouter) has stored
-/// before `/login` runs, so a sign-in that replaces it can say the old one
-/// still works on the provider's site. Owned.
-const PreviousKeys = struct {
-    entries: [4]Entry = undefined,
-    len: usize = 0,
-
-    const Entry = struct { provider_id: @import("metacodes-internal").provider.ids.Slug, manage_url: []u8 };
-
-    fn note(self: *PreviousKeys, allocator: std.mem.Allocator, state_root: []const u8, prepared: provider_login.KeyGrantPrepared) void {
-        if (self.len == self.entries.len) return;
-        const url = openrouter_login.storedKeyManageUrl(allocator, state_root, prepared.provider_id, prepared.origin, prepared.grant) orelse return;
-        self.entries[self.len] = .{ .provider_id = prepared.provider_id, .manage_url = url };
-        self.len += 1;
+/// How `/login` signs in to `provider` with `options`, or null when it
+/// cannot. A provider whose site creates the key (OpenRouter) takes its key
+/// grant; an OAuth sign-in its method; a provider with a key page the pasted
+/// key. A client `--client-id` names is tried for the provider it names.
+fn loginMethod(provider: sign_in.Provider, options: LoginOptions, is_named: bool) ?dialogs.LoginDialog.Method {
+    const client_id = if (is_named) options.client_id else null;
+    const own_client = provider.key_grant != null or provider.isMetask();
+    if (provider.key_grant != null and client_id == null) return .key_grant;
+    if (!own_client or client_id == null) {
+        const method: dialogs.LoginDialog.Method = if (options.method == .device_code) .device_code else .browser;
+        if (provider.offers(@tagName(method))) return method;
+        if (client_id != null and provider.oauth) return method;
     }
+    if (provider.offers("api_key")) return .api_key;
+    return null;
+}
 
-    fn forProvider(self: *const PreviousKeys, id: @import("metacodes-internal").provider.ids.Slug) ?[]const u8 {
-        for (self.entries[0..self.len]) |entry| if (entry.provider_id.eql(id)) return entry.manage_url;
-        return null;
-    }
+/// `/login <provider>` for a provider that sign-in cannot start for: why,
+/// as the kernel names it when the sign-in begins.
+fn printCannotSignIn(app: *app_mod.App, provider: sign_in.Provider, options: LoginOptions) void {
+    const th = session_theme.theme;
+    const device_code = options.method == .device_code;
+    var why: []const u8 = "that provider offers no sign-in here";
+    var answer_holder: ?sign_in.Polled = null;
+    defer if (answer_holder) |*held| held.deinit();
+    if (provider.key_grant != null or provider.isMetask()) {
+        why = sign_in.refusalText("ClientIdFixed", device_code).?;
+    } else if (kernel_auth.Login.begin(app.allocator, .{
+        .provider = provider.id,
+        .method = if (device_code) "device_code" else "browser",
+        .open_browser = false,
+        .client_id = options.client_id,
+    })) |begun| switch (begun) {
+        .started => |login| {
+            defer login.release();
+            if (sign_in.poll(app.allocator, login)) |polled| {
+                answer_holder = polled;
+                if (polled.poll.failure) |failure| why = sign_in.refusalText(failure, device_code) orelse why;
+            } else |_| {}
+        },
+        .refused => |refusal| {
+            var answer = refusal;
+            answer.deinit();
+        },
+    } else |_| {}
+    cmd_output.print("{s}Cannot sign in to {s}: {s}{s}\n", .{ th.danger, provider.label, why, th.reset });
+}
 
-    fn deinit(self: *PreviousKeys, allocator: std.mem.Allocator) void {
-        for (self.entries[0..self.len]) |entry| allocator.free(entry.manage_url);
-        self.len = 0;
-    }
+const LoginOptions = struct {
+    method: enum { loopback, device_code } = .loopback,
+    open_browser: bool = true,
+    client_id: ?[]const u8 = null,
 };
+
+var parked_logins: [4]?kernel_auth.Login = .{null} ** 4;
+
+/// Take a cancelled `/login` whose thread has not finished. With every slot
+/// taken, the oldest is waited for.
+fn parkLogin(login: kernel_auth.Login) void {
+    login.cancel();
+    reapParkedLogins();
+    for (&parked_logins) |*slot| if (slot.* == null) {
+        slot.* = login;
+        return;
+    };
+    parked_logins[0].?.release();
+    std.mem.copyForwards(?kernel_auth.Login, parked_logins[0..3], parked_logins[1..4]);
+    parked_logins[3] = login;
+}
+
+/// Release the parked sign-ins that have settled.
+fn reapParkedLogins() void {
+    for (&parked_logins) |*slot| if (slot.*) |login| if (sign_in.settled(login)) {
+        login.release();
+        slot.* = null;
+    };
+}
 
 const ListingFetch = enum { background, now };
 
 /// After a key grant (OpenRouter) stored a key: what the provider said about
 /// it, an account without credits, the key a previous sign-in left behind,
 /// and a variable that is read before the stored key.
-fn printKeyGrantSignedIn(app: *app_mod.App, profile: *const @import("metacodes-internal").provider.profile.ProviderProfile, previous: ?[]const u8, fetch: ListingFetch) void {
+fn printKeyGrantSignedIn(app: *app_mod.App, provider: sign_in.Provider, previous: ?[]const u8, fetch: ListingFetch) void {
     const th = session_theme.theme;
-    const grant = profile.key_grant orelse return;
-    const grant_origin = openrouter_login.origin(grant);
-    var stored = api_key_store.load(app.allocator, app.stateRoot(), profile.id) catch null;
-    defer if (stored) |*value| value.deinit();
-    const meta: api_key_store.Meta = if (stored) |value| value.meta else .{};
+    const grant = provider.key_grant orelse return;
+    var after = sign_in.read(app.allocator);
+    defer if (after) |*value| value.deinit();
+    const stored: ?sign_in.StoredKey = if (after) |*value| (if (value.status.find(provider.id)) |found| found.key else null) else null;
+    const meta: sign_in.StoredKey = stored orelse .{};
     var line_buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&line_buf);
-    const pasted = meta.obtained != null and meta.obtained.? == .pasted;
-    (if (pasted) openrouter_login.writeStored(&w, profile.display_name, meta) else openrouter_login.writeSignedIn(&w, profile.display_name, meta)) catch {};
+    w.print("{s} {s}", .{ if (meta.pasted()) "Stored the key for" else "Signed in to", provider.label }) catch {};
+    sign_in.writeKeyDescription(&w, meta) catch {};
     w.writeAll("\n") catch {};
     cmd_output.print("{s}", .{w.buffered()});
-    const current = if (stored) |value| openrouter_login.manageUrl(app.allocator, grant_origin, grant, value.secret) catch null else null;
-    defer if (current) |url| app.allocator.free(url);
     var notes_buf: [1024]u8 = undefined;
     var notes: std.Io.Writer = .fixed(&notes_buf);
-    openrouter_login.writeAfterSignIn(&notes, profile.display_name, grant_origin, meta, previous, current) catch {};
+    sign_in.writeAfterSignIn(&notes, provider.label, grant.origin, meta, previous, if (stored != null) meta.manage_url else null) catch {};
     if (notes.buffered().len > 0) cmd_output.print("{s}{s}{s}", .{ th.warn, notes.buffered(), th.reset });
     var notice_buf: [std.fs.max_path_bytes + 256]u8 = undefined;
-    if (app.storedKeyShadowNotice(profile, &notice_buf)) |notice| {
+    if (app.storedKeyShadowNotice(provider.id, &notice_buf)) |notice| {
         cmd_output.print("{s}{s}{s}\n", .{ th.warn, notice, th.reset });
     }
     // The account's own models, so /model lists them.
     switch (fetch) {
         .background => app.startOpenRouterRefresh(true) catch |err| {
             @import("metacodes-internal").util.log.debug("catalog", "OpenRouter listing not fetched in the background ({s}); fetching now", .{@errorName(err)});
-            fetchListingNow(app, profile);
+            fetchListingNow(app, provider.label);
         },
-        .now => fetchListingNow(app, profile),
+        .now => fetchListingNow(app, provider.label),
     }
     // Signed in: on to choosing the model, as `/login` goes on for Metask.
     // The picker opens applying it from now on, so the next start uses it
@@ -3573,33 +3588,33 @@ fn printKeyGrantSignedIn(app: *app_mod.App, profile: *const @import("metacodes-i
     app.pending_picker_preset = app_mod.PickerPreset.withFilter(.global, if (meta.free_tier orelse false) ":free" else "");
 }
 
-fn fetchListingNow(app: *app_mod.App, profile: *const @import("metacodes-internal").provider.profile.ProviderProfile) void {
+fn fetchListingNow(app: *app_mod.App, label: []const u8) void {
     const th = session_theme.theme;
-    cmd_output.print("{s}Downloading the models your {s} account can use…{s}\n", .{ th.dim, profile.display_name, th.reset });
+    cmd_output.print("{s}Downloading the models your {s} account can use…{s}\n", .{ th.dim, label, th.reset });
     _ = app.refreshOpenRouterListing() catch |err| {
-        cmd_output.print("{s}{s}'s model list did not refresh ({s}); /providers refresh retries{s}\n", .{ th.warn, profile.display_name, @errorName(err), th.reset });
+        cmd_output.print("{s}{s}'s model list did not refresh ({s}); /providers refresh retries{s}\n", .{ th.warn, label, @errorName(err), th.reset });
     };
 }
 
 /// Offer one provider in `/login`'s list. The one `/login <id>` named is
 /// held even past the rows the list shows (`LoginDialog.addNamed`), and
 /// `start_at` takes its index.
-fn offerLogin(dialog: *dialogs.LoginDialog, start_at: *?usize, named: ?[]const u8, choice: dialogs.LoginDialog.Choice) void {
-    if (named) |name| if (choice.profile.matchesName(name)) {
+fn offerLogin(dialog: *dialogs.LoginDialog, start_at: *?usize, is_named: bool, choice: dialogs.LoginDialog.Choice) void {
+    if (is_named) {
         start_at.* = dialog.addNamed(choice);
         return;
-    };
+    }
     dialog.add(choice);
 }
 
 /// `/login` (#485, #527): the Metask browser sign-in, or with `device_code`
 /// (`/login metask`) the device code, then the model and reasoning level, in
-/// a dialog (`dialogs.MetaskSignInDialog`). Once both are chosen the sign-in
-/// is stored where `metacodes login` stores it: the token response as the
-/// Metask session (`oauth/metask.json`, the gateway it names included), the
-/// model and reasoning level in `auth.json`. The session moves onto it, and
-/// Metask becomes the default: a stored `/model` default (which would outrank
-/// the sign-in at the next start) is forgotten. Esc at any step stores and
+/// a dialog (`dialogs.MetaskSignInDialog`). Once both are chosen the kernel
+/// stores the sign-in where `metacodes login` stores it: the token response
+/// as the Metask session (`oauth/metask.json`, the gateway it names
+/// included), the model and reasoning level in `auth.json`, and forgets a
+/// stored `/model` default (which would outrank the sign-in at the next
+/// start). The session then moves onto it. Esc at any step stores and
 /// changes nothing.
 fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, over_ssh: bool) !void {
     const th = session_theme.theme;
@@ -3608,22 +3623,23 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
     dialog.term_rows = terminalRows();
     var others: std.ArrayList(u8) = .empty;
     defer others.deinit(app.allocator);
-    if (app.providerHost()) |host| {
+    var signed = sign_in.read(app.allocator);
+    defer if (signed) |*value| value.deinit();
+    if (signed) |value| {
         // The providers `/login <provider>` signs in to: a key page, or a
         // grant it can run.
-        for (host.registry.profiles.items) |*profile| {
-            if (profile.id.eqlText("metask")) continue;
-            const flow_ok = if (provider_login.prepareFlow(profile, .{ .state_root = app.stateRoot() }, host.oauthClientIdFor(profile.id))) |_| true else |_| false;
-            if (!flow_ok and profile.api_key_setup == null) continue;
+        for (value.status.providers) |provider| {
+            if (provider.isMetask()) continue;
+            if (!provider.offers("browser") and !provider.offers("api_key")) continue;
             if (others.items.len > 0) others.appendSlice(app.allocator, ", ") catch break;
-            others.appendSlice(app.allocator, profile.id.slice()) catch break;
+            others.appendSlice(app.allocator, provider.id) catch break;
         }
-    } else |_| {}
+    }
     dialog.others = others.items;
     if (over_ssh) {
-        dialog.offerWays(app.io, .{ .open_browser = open_browser, .device_code = device_code });
+        dialog.offerWays(.{ .open_browser = open_browser, .device_code = device_code });
     } else {
-        dialog.start(app.io, .{ .open_browser = open_browser, .device_code = device_code });
+        dialog.start(.{ .open_browser = open_browser, .device_code = device_code });
     }
     runDialog(dialogs.MetaskSignInDialog, &dialog, app);
     if (dialog.outcome != .chosen) {
@@ -3631,63 +3647,81 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
         return;
     }
     const model = dialog.chosenModel() orelse return;
-    const worker = dialog.takeWorker() orelse return;
-    defer worker.release();
-    const token_json = worker.takeTokenJson() orelse return;
-    defer {
-        std.crypto.secureZero(u8, token_json);
-        app.allocator.free(token_json);
-    }
+    const login = dialog.login orelse return;
 
-    var diagnostic: provider_login.ImportDiagnostic = .{};
-    const applied = app.applyMetaskSession(.{
-        .gateway = worker.gateway.?,
-        .model = model,
-        .effort = dialog.effort,
-        .models_json = worker.models_json.?,
-    }, token_json, &diagnostic);
-    if (applied.storage_error != null or applied.switch_error != null) {
-        const err = if (applied.storage_error) |storage_err| storage_err else applied.switch_error.?;
-        if (applied.rollback_error) |rollback_err| {
-            cmd_output.print("{s}Login failed: {s}; the previous sign-in could not be fully restored ({s}){s}\n", .{ th.danger, @errorName(err), @errorName(rollback_err), th.reset });
-        } else {
-            cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, @errorName(err), th.reset });
-        }
+    var completed = login.complete(app.allocator, .{ .model = model, .effort = dialog.effort }) catch |err| {
+        cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, @errorName(err), th.reset });
+        return;
+    };
+    defer completed.deinit();
+    const Completed = struct {
+        replaced: []const u8 = "nothing_replaced",
+        default_forgotten: bool = false,
+        default_error: ?[]const u8 = null,
+        @"error": ?[]const u8 = null,
+    };
+    const result = completed.decode(Completed) catch Completed{};
+    if (!completed.ok()) {
+        cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, result.@"error" orelse completed.diagnostic, th.reset });
         return;
     }
+    const Effort = @typeInfo(@FieldType(app_mod.App.MetaskSession, "effort")).optional.child;
+    app.adoptMetaskSignIn(.{
+        .gateway = dialog.gateway,
+        .model = model,
+        .effort = if (dialog.effort) |name| Effort.parse(name) else null,
+        .models_json = dialog.models_json,
+    }, result.default_forgotten) catch |err| {
+        cmd_output.print("{s}Login failed: {s}; the sign-in is stored, but this session stays on its previous route{s}\n", .{ th.danger, @errorName(err), th.reset });
+        return;
+    };
     cmd_output.print("Signed in to Metask", .{});
     // Who signed in, when the server said (a second account is easy to pick
     // up from a browser already signed in).
-    if (worker.accountName()) |name| cmd_output.print(" as {s}", .{name});
+    if (dialog.account) |name| cmd_output.print(" as {s}", .{name});
     cmd_output.print(" · {s}", .{app.activeModel()});
-    if (dialog.effort) |effort| cmd_output.print(" · reasoning {s}", .{dialog.models.effortLabelFor(model, effort)});
+    if (dialog.effort) |effort| cmd_output.print(" · reasoning {s}", .{sign_in.effortLabel(dialog.chosenVocabulary(), effort)});
     cmd_output.print("\n", .{});
     // The session this sign-in replaced, revoked at Metask (#560).
-    if (@import("metacodes-internal").api.metask_oauth.replacedNote(applied.replaced)) |note| {
+    if (replacedNote(result.replaced)) |note| {
         cmd_output.print("{s}{s}{s}\n", .{ if (note.warn) th.warn else th.dim, note.text, th.reset });
     }
-    if (applied.default_error) |err| {
-        cmd_output.print("{s}The stored default model could not be cleared ({s}); the next start may use it{s}\n", .{ th.warn, @errorName(err), th.reset });
+    if (result.default_error) |why| {
+        cmd_output.print("{s}The stored default model could not be cleared ({s}); the next start may use it{s}\n", .{ th.warn, why, th.reset });
     } else {
         cmd_output.print("{s}New sessions start on Metask{s}{s}.{s}\n", .{
             th.dim,
             " too",
-            if (applied.default_forgotten) " (the previous default model is forgotten)" else "",
+            if (result.default_forgotten) " (the previous default model is forgotten)" else "",
             th.reset,
         });
     }
 }
 
-/// `auth.json`'s part of a `/login` (#485, #527): the chosen model and
-/// reasoning level (`StoredCredentials.recordSessionChoice`).
-fn recordSignInChoice(
-    allocator: std.mem.Allocator,
-    stored: *@import("metacodes-internal").core.auth.StoredCredentials,
-    model: []const u8,
-    effort: ?types_mod.ReasoningEffort,
-) error{OutOfMemory}!void {
-    try stored.recordSessionChoice(allocator, model, effort);
+const ReplacedNote = struct { text: []const u8, warn: bool };
+
+fn replacedNote(replaced: []const u8) ?ReplacedNote {
+    const notes = [_]struct { replaced: []const u8, note: ReplacedNote }{
+        .{ .replaced = "revoked", .note = .{ .text = "Metask revoked the previous sign-in.", .warn = false } },
+        .{ .replaced = "failed", .note = .{ .text = "Metask could not revoke the previous sign-in; it stays valid there until it expires.", .warn = true } },
+        .{ .replaced = "timed_out", .note = .{ .text = "Metask did not answer the revocation of the previous sign-in in time; it may stay valid there until it expires.", .warn = true } },
+        .{ .replaced = "other_site", .note = .{ .text = "The previous sign-in is from another Metask site, so it was not revoked; it stays valid there until it expires.", .warn = true } },
+    };
+    for (notes) |entry| if (std.mem.eql(u8, entry.replaced, replaced)) return entry.note;
+    return null;
 }
+
+const LogoutResult = struct {
+    provider: []const u8 = "",
+    known: bool = false,
+    label: ?[]const u8 = null,
+    key_grant: bool = false,
+    accepts: struct { key: bool = false, sign_in: bool = false } = .{},
+    removed: struct { session: bool = false, auth_file: bool = false, key: bool = false, sign_in: bool = false } = .{},
+    revocation: []const u8 = "nothing_stored",
+    default_cleared: bool = false,
+    key_manage_url: ?[]const u8 = null,
+};
 
 /// `/logout` (#485, #499 part 2): out of Metask, both sign-ins, and the
 /// session onto the provider `.env` configures, or none. `/logout
@@ -3699,38 +3733,50 @@ fn handleLogout(app: *app_mod.App, rest: []const u8) void {
             cmd_output.print("Usage: /logout [<provider>]\n", .{});
             return;
         }
-        const host = app.providerHost() catch |err| {
-            cmd_output.print("{s}The provider registry is unavailable: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
+        var signed = sign_in.read(app.allocator) orelse {
+            cmd_output.print("{s}The provider registry is unavailable: {s}{s}\n", .{ th.danger, "RuntimeNotStarted", th.reset });
             return;
         };
-        const profile = host.registry.find(rest) orelse {
+        defer signed.deinit();
+        const provider = signed.status.find(rest) orelse {
             cmd_output.print("{s}Unknown provider '{s}'{s}\n", .{ th.danger, rest, th.reset });
             return;
         };
-        if (!profile.id.eqlText("metask")) return logoutProvider(app, profile);
+        if (!provider.isMetask()) return logoutProvider(app, provider.id);
     }
-    const done = app.signOutOfMetask() catch |err| {
+    var answer = kernel_auth.logout(app.allocator, "metask") catch |err| {
+        cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
+        return;
+    };
+    defer answer.deinit();
+    if (!answer.ok()) {
+        cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, answer.diagnostic, th.reset });
+        return;
+    }
+    const done = answer.decode(LogoutResult) catch LogoutResult{};
+    const after = app.adoptMetaskSignOut(done.default_cleared) catch |err| {
         cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
         return;
     };
     // The browser sign-in and the device code both store the Metask
     // session (#527); `auth.json` alone is an older sign-in or a key.
-    if (done.removed.device) {
+    if (done.removed.session) {
         cmd_output.print("Signed out of Metask: removed the sign-in.\n", .{});
-    } else if (done.removed.browser) {
+    } else if (done.removed.auth_file) {
         cmd_output.print("Signed out of Metask: removed the browser sign-in.\n", .{});
-    } else if (!done.key_removed) {
+    } else if (!done.removed.key) {
         cmd_output.print("No Metask sign-in was stored.\n", .{});
     }
-    switch (done.revoke) {
-        .revoked => cmd_output.print("{s}Metask revoked it too.{s}\n", .{ th.dim, th.reset }),
-        .nothing_stored => {},
-        .failed => cmd_output.print("{s}Metask could not revoke it; it stays valid there until it expires.{s}\n", .{ th.warn, th.reset }),
-        .timed_out => cmd_output.print("{s}Metask did not answer the revocation in time; it may stay valid there until it expires.{s}\n", .{ th.warn, th.reset }),
+    if (std.mem.eql(u8, done.revocation, "revoked")) {
+        cmd_output.print("{s}Metask revoked it too.{s}\n", .{ th.dim, th.reset });
+    } else if (std.mem.eql(u8, done.revocation, "failed")) {
+        cmd_output.print("{s}Metask could not revoke it; it stays valid there until it expires.{s}\n", .{ th.warn, th.reset });
+    } else if (std.mem.eql(u8, done.revocation, "timed_out")) {
+        cmd_output.print("{s}Metask did not answer the revocation in time; it may stay valid there until it expires.{s}\n", .{ th.warn, th.reset });
     }
-    if (done.key_removed) cmd_output.print("Removed the stored key for Metask.\n", .{});
+    if (done.removed.key) cmd_output.print("Removed the stored key for Metask.\n", .{});
     if (done.default_cleared) cmd_output.print("Forgot the default model, which was a Metask one.\n", .{});
-    switch (done.session) {
+    switch (after.session) {
         .kept => {},
         .switched => |switched| if (switched.preset) |preset| {
             if (switched.origin.label()) |origin|
@@ -3744,8 +3790,8 @@ fn handleLogout(app: *app_mod.App, rest: []const u8) void {
         .unbound => cmd_output.print("{s}No model is set up now: /login, or configure .env{s}\n", .{ th.warn, th.reset }),
         .missing_key => |missing| printMissingKey(app, missing),
     }
-    if (done.key_in_shell) cmd_output.print("{s}METASK_API_KEY is still set in your shell: the next start signs in with it.{s}\n", .{ th.warn, th.reset });
-    if (done.key_in_local_config) {
+    if (after.key_in_shell) cmd_output.print("{s}METASK_API_KEY is still set in your shell: the next start signs in with it.{s}\n", .{ th.warn, th.reset });
+    if (after.key_in_local_config) {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buf, "{s}{c}.env", .{ app.stateRoot(), std.fs.path.sep }) catch ".env";
         cmd_output.print("{s}METASK_API_KEY is still set in {s}; remove it there to stay signed out.{s}\n", .{ th.warn, path, th.reset });
@@ -3772,44 +3818,57 @@ fn printMissingKey(app: *app_mod.App, missing: app_mod.App.SignOut.MissingKey) v
 /// `/logout <provider>`: the key `/login <provider>` stored. A session that
 /// was using it holds no credential afterwards. A key in `.env` or the shell
 /// is not removed here; the line says where it is.
-fn logoutProvider(app: *app_mod.App, profile: *const @import("metacodes-internal").provider.profile.ProviderProfile) void {
+fn logoutProvider(app: *app_mod.App, provider_id: []const u8) void {
     const th = session_theme.theme;
-    const result = app.forgetProviderKey(profile.id) catch |err| {
+    var answer = kernel_auth.logout(app.allocator, provider_id) catch |err| {
+        cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
+        return;
+    };
+    defer answer.deinit();
+    if (!answer.ok()) {
+        cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, answer.diagnostic, th.reset });
+        return;
+    }
+    const result = answer.decode(LogoutResult) catch LogoutResult{};
+    const label = result.label orelse provider_id;
+    const id = picker_mod.Slug.parse(provider_id) catch return;
+    const after = app.adoptProviderSignOut(id, result.removed.key, result.removed.sign_in) catch |err| {
         cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
         return;
     };
     // The provider's own sign-in, revoked at the provider first where it
-    // offers that (`api/oauth_revoke.zig`), in the words Metask's uses.
-    if (result.sign_in.removed) {
-        cmd_output.print("Signed out of {s}: removed the sign-in.\n", .{profile.display_name});
-        switch (result.sign_in.revoke) {
-            .revoked => cmd_output.print("{s}{s} revoked it too.{s}\n", .{ th.dim, profile.display_name, th.reset }),
-            .nothing_stored, .not_offered => {},
-            .failed => cmd_output.print("{s}{s} could not revoke it; it stays valid there until it expires.{s}\n", .{ th.warn, profile.display_name, th.reset }),
-            .timed_out => cmd_output.print("{s}{s} did not answer the revocation in time; it may stay valid there until it expires.{s}\n", .{ th.warn, profile.display_name, th.reset }),
+    // offers that, in the words Metask's uses.
+    if (result.removed.sign_in) {
+        cmd_output.print("Signed out of {s}: removed the sign-in.\n", .{label});
+        if (std.mem.eql(u8, result.revocation, "revoked")) {
+            cmd_output.print("{s}{s} revoked it too.{s}\n", .{ th.dim, label, th.reset });
+        } else if (std.mem.eql(u8, result.revocation, "failed")) {
+            cmd_output.print("{s}{s} could not revoke it; it stays valid there until it expires.{s}\n", .{ th.warn, label, th.reset });
+        } else if (std.mem.eql(u8, result.revocation, "timed_out")) {
+            cmd_output.print("{s}{s} did not answer the revocation in time; it may stay valid there until it expires.{s}\n", .{ th.warn, label, th.reset });
         }
     }
-    if (result.removed and profile.key_grant != null) {
-        cmd_output.print("Removed the {s} key stored on this machine.\n", .{profile.display_name});
-        if (result.manageUrl()) |url| cmd_output.print("It still works on {s} until you delete it there: {s}\n", .{ profile.display_name, url });
-    } else if (result.removed) {
-        cmd_output.print("Removed the stored key for {s}.\n", .{profile.display_name});
-    } else if (!result.sign_in.removed) {
-        cmd_output.print("{s} is stored for {s}.\n", .{ provider_login.nothingStoredText(profile), profile.display_name });
+    if (result.removed.key and result.key_grant) {
+        cmd_output.print("Removed the {s} key stored on this machine.\n", .{label});
+        if (result.key_manage_url) |url| cmd_output.print("It still works on {s} until you delete it there: {s}\n", .{ label, url });
+    } else if (result.removed.key) {
+        cmd_output.print("Removed the stored key for {s}.\n", .{label});
+    } else if (!result.removed.sign_in) {
+        cmd_output.print("{s} is stored for {s}.\n", .{ sign_in.nothingStoredText(result.accepts.key, result.accepts.sign_in), label });
     }
-    if (result.unbound) cmd_output.print("{s}This session was using it: no model is set up now (/model, or /login {s}).{s}\n", .{ th.warn, profile.id.slice(), th.reset });
-    if (result.local_variable) |name| {
+    if (after.unbound) cmd_output.print("{s}This session was using it: no model is set up now (/model, or /login {s}).{s}\n", .{ th.warn, provider_id, th.reset });
+    if (after.local_variable) |name| {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buf, "{s}{c}.env", .{ app.stateRoot(), std.fs.path.sep }) catch ".env";
         cmd_output.print("{s}{s} is set in {s}; remove it there to stop using that key.{s}\n", .{ th.dim, name, path, th.reset });
     }
-    if (result.shell_variable) |name| cmd_output.print("{s}{s} is set in your shell; unset it to stop using that key.{s}\n", .{ th.dim, name, th.reset });
+    if (after.shell_variable) |name| cmd_output.print("{s}{s} is set in your shell; unset it to stop using that key.{s}\n", .{ th.dim, name, th.reset });
 }
 
 /// `/login` without a terminal to draw a dialog on: the named provider's
 /// sign-in, blocking, with its instructions on stderr.
 fn handleLogin(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
-    const args = switch (parseLoginArgs(rest, app.stateRoot())) {
+    const args = switch (parseLoginArgs(rest)) {
         .usage => return printLoginUsage(),
         .unknown => |arg| {
             cmd_output.print("\x1b[31mUnknown /login argument '{s}'\x1b[0m\n", .{arg});
@@ -3819,54 +3878,89 @@ fn handleLogin(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
     };
     const name = args.provider orelse return printLoginUsage();
     const options = args.options;
-    const host = app.providerHost() catch |err| {
-        cmd_output.print("\x1b[31mThe provider registry is unavailable: {s}\x1b[0m\n", .{@errorName(err)});
+    var signed = sign_in.read(allocator) orelse {
+        cmd_output.print("\x1b[31mThe provider registry is unavailable: {s}\x1b[0m\n", .{"RuntimeNotStarted"});
         return;
     };
-    const built = host.registry.find(name) orelse {
+    defer signed.deinit();
+    const provider = signed.status.find(name) orelse {
         cmd_output.print("\x1b[31mUnknown provider '{s}'\x1b[0m\n", .{name});
         return;
     };
-    const flow = provider_login.prepareFlow(built, options, host.oauthClientIdFor(built.id)) catch |err| {
-        if (built.api_key_setup != null) {
-            // A pasted key needs a hidden prompt; without a dialog there is
-            // no safe place to type one here.
-            cmd_output.print("{s} signs in with an API key: run `metacodes login --provider {s}`.\n", .{ built.display_name, built.id.slice() });
-            return;
-        }
-        cmd_output.print("\x1b[31mCannot sign in to {s}: {s}\x1b[0m\n", .{ built.display_name, provider_login.refusalText(err, options.method) });
-        return;
-    };
-    if (flow == .key_grant and options.method == .device_code) {
-        // The code is pasted back at a prompt; without a dialog there is no
-        // safe place to type it here.
-        cmd_output.print("Run `metacodes login --provider {s} --device-code` to sign in on another device.\n", .{built.id.slice()});
+    const device_code = options.method == .device_code;
+    const method = if (provider.isMetask()) (if (options.client_id == null) dialogs.LoginDialog.Method.browser else null) else loginMethod(provider, options, true);
+    const chosen = method orelse return printCannotSignIn(app, provider, options);
+    if (chosen == .api_key) {
+        // A pasted key needs a hidden prompt; without a dialog there is no
+        // safe place to type one here.
+        cmd_output.print("{s} signs in with an API key: run `metacodes login --provider {s}`.\n", .{ provider.label, provider.id });
         return;
     }
-    var previous_keys: PreviousKeys = .{};
-    defer previous_keys.deinit(allocator);
-    if (flow == .key_grant) previous_keys.note(allocator, app.stateRoot(), flow.key_grant);
-    cmd_output.print("Signing in to {s}…\n", .{built.display_name});
-    var diagnostic: provider_login.ImportDiagnostic = .{};
-    const outcome = flow.run(allocator, app.io, oauth_login_mod.stderrNotify(), &diagnostic) catch |err| {
-        if (flow == .key_grant) {
-            var line_buf: [256]u8 = undefined;
-            var retry_buf: [96]u8 = undefined;
-            const retry = std.fmt.bufPrint(&retry_buf, "/login {s}", .{built.id.slice()}) catch "/login";
-            cmd_output.print("\x1b[31m{s}\x1b[0m\n", .{openrouter_login.failureLine(&line_buf, err, built.display_name, retry)});
-            return;
-        }
-        if (diagnostic.cause) |cause| {
-            cmd_output.print("\x1b[31mLogin failed: {s} ({s})\x1b[0m\n", .{ @errorName(err), @errorName(cause) });
-        } else {
-            cmd_output.print("\x1b[31mLogin failed: {s}\x1b[0m\n", .{@errorName(err)});
-        }
+    if (chosen == .key_grant and device_code) {
+        // The code is pasted back at a prompt; without a dialog there is no
+        // safe place to type it here.
+        cmd_output.print("Run `metacodes login --provider {s} --device-code` to sign in on another device.\n", .{provider.id});
+        return;
+    }
+    const previous = if (chosen == .key_grant) (if (provider.key) |key| key.manage_url else null) else null;
+    cmd_output.print("Signing in to {s}…\n", .{provider.label});
+    const begun = kernel_auth.Login.begin(allocator, .{
+        .provider = provider.id,
+        .method = if (provider.isMetask() or (device_code and chosen != .key_grant)) "device_code" else "browser",
+        .open_browser = options.open_browser,
+        .client_id = if (chosen == .key_grant) null else options.client_id,
+        .list_models = !provider.isMetask(),
+    }) catch |err| {
+        cmd_output.print("\x1b[31mLogin failed: {s}\x1b[0m\n", .{@errorName(err)});
         return;
     };
-    if (flow == .key_grant) {
-        printKeyGrantSignedIn(app, built, previous_keys.forProvider(built.id), .now);
+    const login = switch (begun) {
+        .started => |started| started,
+        .refused => |refusal| {
+            var answer = refusal;
+            defer answer.deinit();
+            cmd_output.print("\x1b[31mLogin failed: {s}\x1b[0m\n", .{answer.diagnostic});
+            return;
+        },
+    };
+    defer login.release();
+    var settled = waitForLogin(allocator, login) catch |err| {
+        cmd_output.print("\x1b[31mLogin failed: {s}\x1b[0m\n", .{@errorName(err)});
+        return;
+    };
+    defer settled.deinit();
+    if (settled.poll.is("awaiting_completion")) {
+        var completed = login.complete(allocator, .{ .model = null }) catch |err| {
+            cmd_output.print("\x1b[31mLogin failed: {s}\x1b[0m\n", .{@errorName(err)});
+            return;
+        };
+        defer completed.deinit();
+        if (!completed.ok()) {
+            cmd_output.print("\x1b[31mLogin failed: {s}\x1b[0m\n", .{completed.diagnostic});
+            return;
+        }
+    } else if (!settled.poll.is("succeeded")) {
+        const failure = settled.poll.failure orelse settled.poll.state;
+        if (chosen == .key_grant) {
+            var line_buf: [256]u8 = undefined;
+            var retry_buf: [96]u8 = undefined;
+            const retry = std.fmt.bufPrint(&retry_buf, "/login {s}", .{provider.id}) catch "/login";
+            cmd_output.print("\x1b[31m{s}\x1b[0m\n", .{sign_in.keyGrantFailureLine(&line_buf, failure, provider.label, retry)});
+            return;
+        }
+        if (sign_in.refusalText(failure, device_code)) |why| {
+            cmd_output.print("\x1b[31mCannot sign in to {s}: {s}\x1b[0m\n", .{ provider.label, why });
+        } else if (settled.poll.failure_cause) |cause| {
+            cmd_output.print("\x1b[31mLogin failed: {s} ({s})\x1b[0m\n", .{ failure, cause });
+        } else {
+            cmd_output.print("\x1b[31mLogin failed: {s}\x1b[0m\n", .{failure});
+        }
+        return;
+    }
+    if (chosen == .key_grant) {
+        printKeyGrantSignedIn(app, provider, previous, .now);
     } else {
-        cmd_output.print("Signed in to {s} · /model to choose a model\n", .{outcome.provider_id.slice()});
+        cmd_output.print("Signed in to {s} · /model to choose a model\n", .{provider.id});
     }
     // A route on this provider may have been unusable for want of a
     // credential; the picker catalog is rebuilt so it reflects the login.
@@ -3874,9 +3968,28 @@ fn handleLogin(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
         cmd_output.print("\x1b[33mThe model list did not refresh ({s}); /providers refresh retries\x1b[0m\n", .{@errorName(err)});
     };
     // A session on this provider sends what was just stored (#566).
-    _ = app.adoptProviderLogin(outcome.provider_id);
-    if (outcome.provider_id.eqlText("metask") and app.adoptMetaskLogin() == .other_gateway) {
+    if (picker_mod.Slug.parse(provider.id)) |id| {
+        _ = app.adoptProviderLogin(id);
+    } else |_| {}
+    if (provider.isMetask() and app.adoptMetaskLogin() == .other_gateway) {
         cmd_output.print("{s}This session runs on another Metask gateway than the new sign-in: /model moves it onto the new one, or restart metacodes.{s}\n", .{ session_theme.theme.warn, session_theme.theme.reset });
+    }
+}
+
+/// Wait for a blocking `/login`: its instructions on stderr as they come,
+/// until it settles or waits for a choice.
+fn waitForLogin(gpa: std.mem.Allocator, login: kernel_auth.Login) !sign_in.Polled {
+    var printed: usize = 0;
+    while (true) {
+        var polled = try sign_in.poll(gpa, login);
+        const transcript = polled.poll.transcript;
+        if (transcript.len > printed) {
+            cmd_output.print("{s}", .{transcript[printed..]});
+            printed = transcript.len;
+        }
+        if (!polled.poll.is("running")) return polled;
+        polled.deinit();
+        util_time.sleepMs(50);
     }
 }
 
@@ -3914,7 +4027,7 @@ fn handleProviders(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
             cmd_output.print("usage: /providers [refresh | enable <id> | disable <id> | remove <id>]\n", .{});
             return;
         };
-        const id = @import("metacodes-internal").provider.ids.Slug.parse(target) catch {
+        const id = picker_mod.Slug.parse(target) catch {
             cmd_output.print("\x1b[31minvalid provider id '{s}'\x1b[0m\n", .{target});
             return;
         };
@@ -3973,7 +4086,7 @@ fn handleProviders(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
         cmd_output.print("\x1b[31mprovider control plane unavailable: {s}\x1b[0m\n", .{@errorName(err)});
         return;
     };
-    var page: std.ArrayList(@import("metacodes-internal").provider.control_plane.OfferSummary) = .empty;
+    var page: std.ArrayList(picker_mod.OfferSummary) = .empty;
     defer page.deinit(allocator);
     const listed = host.kernel.modelList(.{}, .{}, allocator, &page) catch |err| {
         cmd_output.print("\x1b[31mmodel.list failed: {s}\x1b[0m\n", .{@errorName(err)});
@@ -4040,12 +4153,12 @@ fn printModelList(
     var last_group: []const u8 = "";
     for (candidates) |c| {
         if (group_filter) |g| if (!model_command.matchesGroup(c, g)) continue;
-        if (cap_filter) |cap| if (!model_command.supports(c.provider, c.id, cap)) continue;
+        if (cap_filter) |cap| if (!model_command.supports(app, c.id, cap)) continue;
         if (!std.mem.eql(u8, last_group, c.group)) {
             last_group = c.group;
             cmd_output.print("\n{s}:\n", .{c.group});
         }
-        printModelCandidate(c, std.mem.eql(u8, c.id, app.activeModel()));
+        printModelCandidate(app, c, std.mem.eql(u8, c.id, app.activeModel()));
         listed += 1;
     }
 
@@ -4055,7 +4168,7 @@ fn printModelList(
     cmd_output.print("\nusage: /model use <model-id>  |  /model group <name>  |  /model capability <name>\n", .{});
 }
 
-fn printModelCandidate(c: model_command.Candidate, current: bool) void {
+fn printModelCandidate(app: *app_mod.App, c: model_command.Candidate, current: bool) void {
     if (current) {
         cmd_output.print("  \x1b[36m*{s}\x1b[0m", .{c.id});
     } else {
@@ -4065,22 +4178,21 @@ fn printModelCandidate(c: model_command.Candidate, current: bool) void {
     if (c.max_input_tokens) |v| cmd_output.print(" context={d}", .{v});
     if (c.max_tokens) |v| cmd_output.print(" max_output={d}", .{v});
     cmd_output.print(" capabilities=", .{});
-    printCapabilities(c.provider, c.id);
+    printCapabilities(app, c.id);
     cmd_output.print("\n", .{});
 }
 
 fn reasoningOptionCount(app: *const app_mod.App) usize {
     const idx = app.models_picker_model_index orelse return 0;
     if (idx >= app.api_client.catalog.entries.items.len) return 0;
-    var buf: @import("metacodes-internal").api.catalog.ReasoningOptions = undefined;
-    return @import("metacodes-internal").api.catalog.reasoningOptions(app.api_client.catalog.entries.items[idx].reasoning_mask, &buf).len;
+    return app.api_client.catalog.entries.items[idx].reasoningLevels().len;
 }
 
-fn printCapabilities(provider: types_mod.ProviderKind, model: []const u8) void {
+fn printCapabilities(app: *app_mod.App, model: []const u8) void {
     const caps = [_]model_command.Capability{ .web_search, .server_tool, .extended_thinking, .prompt_cache, .structured_output };
     var first = true;
     for (caps) |cap| {
-        if (!model_command.supports(provider, model, cap)) continue;
+        if (!model_command.supports(app, model, cap)) continue;
         if (!first) cmd_output.print(",", .{});
         cmd_output.print("{s}", .{model_command.capabilityLabel(cap)});
         first = false;
@@ -5018,13 +5130,7 @@ fn printReport(app: *const app_mod.App, comptime write: fn (*std.Io.Writer, *con
 /// The official name of a permission mode (`acceptEdits`, …), with the
 /// historic aliases folded in.
 fn modeName(m: types_mod.PermissionMode) []const u8 {
-    return switch (@import("metacodes-internal").permission.mode.canonical(m)) {
-        .default, .prompt => "default",
-        .accept_edits => "acceptEdits",
-        .auto => "auto",
-        .dont_ask => "dontAsk",
-        .bypass_permissions, .bypass => "bypassPermissions",
-    };
+    return @import("../permission_names.zig").canonicalName(m);
 }
 
 /// `/help` as text (non-interactive sessions, and the source the dialog's
@@ -5097,7 +5203,6 @@ fn writeCommandList(w: *std.Io.Writer, catalog: complete.SlashCatalog, kind: com
 /// (以目录名代替)。失败、跳过与缺描述都必须可见——
 /// 静默丢 skill 或静默降级正是兼容问题最难排查的形态。
 pub fn writeSkillsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writer.Error!void {
-    const catalog = @import("metacodes-internal").skills.runtime.catalog;
     const snapshot = app.skill_runtime.currentSnapshot() orelse {
         try w.writeAll("Skills unavailable (catalog not loaded; run with METACODES_LOG=warn for the reason)\n");
         return;
@@ -5184,8 +5289,8 @@ pub fn writeSkillsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
         try w.print("\x1b[33mSkipped skills root\x1b[0m {s} ({s})\n", .{
             skipped.root,
             switch (skipped.reason) {
-                catalog.SkipReason.unreadable => "unreadable",
-                catalog.SkipReason.scan_limit => "too many entries to scan",
+                .unreadable => "unreadable",
+                .scan_limit => "too many entries to scan",
             },
         });
     }
@@ -5428,8 +5533,8 @@ fn handleMcpReconnect(host: *const TurnHost, target: app_mod.McpReconnectTarget)
 /// `/mcp` while the servers are still connecting: each one's state so far.
 /// A connected server's tools are registered when the first message is
 /// sent (or `/mcp` runs again after every server has reported).
-fn printMcpConnecting(app: *const app_mod.App, startup: *const @import("../app/mcp_startup.zig").Startup) void {
-    const failure_detail = @import("../app/mcp_startup.zig").failureDetail;
+fn printMcpConnecting(app: *const app_mod.App, startup: *const @import("metacodes-runner").app.mcp_startup.Startup) void {
+    const failure_detail = @import("metacodes-runner").app.mcp_startup.failureDetail;
     const now = util_time.nowMs();
     cmd_output.print("MCP servers ({d}), connecting:\n", .{startup.jobs.len});
     for (startup.jobs) |*job| {
@@ -5462,7 +5567,6 @@ fn printMcpConnecting(app: *const app_mod.App, startup: *const @import("../app/m
 /// /agents:列出已加载的 subagent 定义(builtin / personal / project / plugin),缺 `description`
 /// 的 agent(Task 工具按描述列出,模型据此决定委托),以及没加载成的 agent 文件。
 pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writer.Error!void {
-    const agent_set = @import("metacodes-internal").agents.set;
     const failures = app.agents.load_failures.items;
     if (app.agents.len() == 0 and failures.len == 0) {
         try w.writeAll("(no subagents loaded)\n");
@@ -5470,20 +5574,19 @@ pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
     }
 
     // 按来源分组打印
-    const Origin = @import("metacodes-internal").agents.def.Origin;
-    const origins = [_]struct { tag: Origin, label: []const u8, color: []const u8 }{
-        .{ .tag = .builtin, .label = "Built-in", .color = "\x1b[33m" },
-        .{ .tag = .personal, .label = "Personal", .color = "\x1b[36m" },
-        .{ .tag = .project, .label = "Project", .color = "\x1b[32m" },
-        .{ .tag = .plugin, .label = "Plugin", .color = "\x1b[35m" },
-        .{ .tag = .cli, .label = "CLI", .color = "\x1b[34m" },
+    const origins = [_]struct { tag: []const u8, label: []const u8, color: []const u8 }{
+        .{ .tag = "builtin", .label = "Built-in", .color = "\x1b[33m" },
+        .{ .tag = "personal", .label = "Personal", .color = "\x1b[36m" },
+        .{ .tag = "project", .label = "Project", .color = "\x1b[32m" },
+        .{ .tag = "plugin", .label = "Plugin", .color = "\x1b[35m" },
+        .{ .tag = "cli", .label = "CLI", .color = "\x1b[34m" },
     };
 
     try w.print("\x1b[1mAvailable subagents ({d})\x1b[0m\n", .{app.agents.len()});
     for (origins) |og| {
         var first = true;
         for (app.agents.agents.items) |*a| {
-            if (a.origin != og.tag) continue;
+            if (!std.mem.eql(u8, @tagName(a.origin), og.tag)) continue;
             if (first) {
                 try w.print("\n{s}{s}\x1b[0m:\n", .{ og.color, og.label });
                 first = false;
@@ -5513,8 +5616,7 @@ pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
                 try w.print("    model: {s}\n", .{a.model});
             }
             if (a.permission_mode) |m| {
-                const agent_tool = @import("metacodes-internal").tools.agent;
-                const refused = !app.permission_ctx.modeAllowed(agent_tool.mapPermissionMode(m));
+                const refused = !app.permission_ctx.modeAllowed(@import("../permission_names.zig").parse(@tagName(m)));
                 try w.print("    permissionMode: {s}{s}\n", .{
                     @tagName(m),
                     if (refused) " \x1b[33m(disabled by settings; runs as default)\x1b[0m" else "",
@@ -5538,7 +5640,7 @@ pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
     if (undescribed != 0) {
         try w.print("\n\x1b[33mNo description ({d}):\x1b[0m\n", .{undescribed});
         for (app.agents.agents.items) |*a| {
-            if (!agent_set.AgentSet.missingDescription(a)) continue;
+            if (!@TypeOf(app.agents).missingDescription(a)) continue;
             try w.print("  {s}: no `description` in {s}; the model cannot tell when to delegate to it\n", .{ a.name, a.source_path });
         }
     }
@@ -5966,7 +6068,7 @@ const StartupSuggestionGit = struct {
 
     fn fetch(self: *StartupSuggestionGit) void {
         const argv = [_]?[*:0]const u8{ "/usr/bin/env", "git", "log", "-1", "--name-only", "--pretty=format:", null };
-        const out = @import("metacodes-internal").tools.common.spawnCaptureStdoutAbortableTimed(argv[0..], std.heap.c_allocator, &self.stop, STARTUP_SUGGESTION_GIT_LIMIT_MS) catch null;
+        const out = @import("metacodes-internal").util.spawn.captureStdout(argv[0..], std.heap.c_allocator, &self.stop, STARTUP_SUGGESTION_GIT_LIMIT_MS, 0) catch null;
         self.mutex.lock();
         defer self.mutex.unlock();
         self.out = out;
@@ -6360,23 +6462,21 @@ test "the exit hint: two dim lines naming the session, the state root only when 
 }
 
 test "/login parses the CLI's flags and fails closed on an argument it does not know" {
-    const parsed = parseLoginArgs("relay --device-code --no-browser --client-id abc", "/state");
+    const parsed = parseLoginArgs("relay --device-code --no-browser --client-id abc");
     try std.testing.expect(parsed == .ok);
     try std.testing.expectEqualStrings("relay", parsed.ok.provider.?);
     try std.testing.expect(parsed.ok.options.method == .device_code);
     try std.testing.expect(!parsed.ok.options.open_browser);
     try std.testing.expectEqualStrings("abc", parsed.ok.options.client_id.?);
-    // The login is stored under the session's state root.
-    try std.testing.expectEqualStrings("/state", parsed.ok.options.state_root);
     // Flags may precede the name; a second bare word is refused, as is a typo.
-    try std.testing.expect(parseLoginArgs("--no-browser relay", "/state") == .ok);
-    try std.testing.expect(parseLoginArgs("relay extra", "/state") == .unknown);
+    try std.testing.expect(parseLoginArgs("--no-browser relay") == .ok);
+    try std.testing.expect(parseLoginArgs("relay extra") == .unknown);
     // No provider: the TUI opens its provider list; flags still apply.
-    const bare = parseLoginArgs("--no-browser", "/state");
+    const bare = parseLoginArgs("--no-browser");
     try std.testing.expect(bare == .ok and bare.ok.provider == null and !bare.ok.options.open_browser);
-    try std.testing.expect(parseLoginArgs("", "/state").ok.provider == null);
-    try std.testing.expect(parseLoginArgs("relay --client-id", "/state") == .usage);
-    const typo = parseLoginArgs("relay --device-cod", "/state");
+    try std.testing.expect(parseLoginArgs("").ok.provider == null);
+    try std.testing.expect(parseLoginArgs("relay --client-id") == .usage);
+    const typo = parseLoginArgs("relay --device-cod");
     try std.testing.expect(typo == .unknown);
     try std.testing.expectEqualStrings("--device-cod", typo.unknown);
 }

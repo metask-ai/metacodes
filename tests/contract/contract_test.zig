@@ -1,6 +1,6 @@
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 const golden = @import("golden.zig");
 const normalize = @import("normalize.zig");
 const abi = @import("abi.zig");
@@ -13,6 +13,7 @@ const io = testing.io;
 const Env = struct {
     contract_root: []const u8,
     cli: []const u8,
+    runner: []const u8,
     mock_mcp: []const u8,
     agentcore_header: []const u8,
     agentcore_shared: []const u8,
@@ -26,6 +27,7 @@ const Env = struct {
         return .{
             .contract_root = try required("METACODES_CONTRACT_ROOT"),
             .cli = try required("METACODES_TEST_CLI_BIN"),
+            .runner = try required("METACODES_TEST_RUNNER_BIN"),
             .mock_mcp = try required("METACODES_CONTRACT_MOCK_MCP"),
             .agentcore_header = try required("METACODES_CONTRACT_AGENTCORE_HEADER"),
             .agentcore_shared = try required("METACODES_CONTRACT_AGENTCORE_SHARED"),
@@ -46,6 +48,12 @@ const Env = struct {
             return error.MissingContractEnvironment;
         };
         return std.mem.span(raw);
+    }
+
+    fn asRunner(env: Env) Env {
+        var runner = env;
+        runner.cli = env.runner;
+        return runner;
     }
 
     fn store(env: Env) golden.Store {
@@ -315,9 +323,143 @@ const cli_cases = [_]CliCase{
 };
 
 test "CLI: help text and the exit codes of the main error paths" {
-    const env = try Env.load();
+    try expectCliCases(try Env.load(), "metacodes", "cli", &cli_cases);
+}
+
+const runner_cases = [_]CliCase{
+    .{ .name = "help", .args = &.{"--help"} },
+    .{ .name = "teamwork-help", .args = &.{ "--preview=teamwork", "teamwork", "--help" } },
+    .{ .name = "error-unknown-flag", .args = &.{"--no-such-flag"} },
+    .{ .name = "error-no-prompt", .args = &.{} },
+    .{ .name = "error-web", .args = &.{ "--web", "0", "-p", "x" } },
+    .{ .name = "error-serve", .args = &.{ "serve", "0" } },
+    .{ .name = "error-no-credentials", .args = &.{ "-p", "x" } },
+    .{ .name = "check-providers-empty", .args = &.{"--check-providers"} },
+};
+
+test "runner: help text and the exit codes of the main error paths" {
+    try expectCliCases((try Env.load()).asRunner(), "metacodes-runner", "runner", &runner_cases);
+}
+
+test "runner: the fixed scenarios send the same provider requests and print the same stream-json events and session files as metacodes" {
+    const env = (try Env.load()).asRunner();
     var checker: Checker = .{ .store = env.store() };
-    for (cli_cases) |case| {
+    for (scenarios) |scenario| {
+        runScenario(env, &checker, scenario) catch |err| {
+            std.debug.print("runner scenario {s} failed: {s}\n", .{ scenario.name, @errorName(err) });
+            return err;
+        };
+    }
+    try checker.finish();
+}
+
+const kernel_command_cases = [_]CliCase{
+    .{ .name = "doctor-help", .args = &.{ "doctor", "--help" } },
+    .{ .name = "doctor-unknown-flag", .args = &.{ "doctor", "--bogus" } },
+    .{ .name = "doctor-plain", .args = &.{ "doctor", "--plain" } },
+    .{ .name = "doctor-json-strict", .args = &.{ "doctor", "--json", "--strict" } },
+    .{ .name = "kg-no-subcommand", .args = &.{"kg"} },
+    .{ .name = "kg-unknown-subcommand", .args = &.{ "kg", "bogus" } },
+    .{ .name = "kg-install-bad-port", .args = &.{ "kg", "install", "--port", "0" } },
+    .{ .name = "kgd-unknown-flag", .args = &.{ "kgd", "--bogus" } },
+    .{ .name = "kgd-not-installed", .args = &.{"kgd"} },
+    .{ .name = "ledger-no-provider", .args = &.{"ledger"} },
+    .{ .name = "ledger-metask-empty", .args = &.{ "ledger", "metask" } },
+    .{ .name = "ledger-other-provider", .args = &.{ "ledger", "other" } },
+    .{ .name = "sealed-no-subcommand", .args = &.{"sealed"} },
+    .{ .name = "sealed-help", .args = &.{ "sealed", "--help" } },
+    .{ .name = "sealed-list-empty", .args = &.{ "sealed", "list" } },
+    .{ .name = "sealed-ledger-empty", .args = &.{ "sealed", "ledger" } },
+    .{ .name = "teamwork-help", .args = &.{ "teamwork", "--help" } },
+    .{ .name = "teamwork-status-unknown", .args = &.{ "--preview=teamwork", "teamwork", "status", "nope" } },
+    .{ .name = "teamwork-run-no-request", .args = &.{ "teamwork", "run" } },
+};
+
+test "runner: doctor, kg, kgd, ledger, sealed and teamwork print what the metacodes subcommands of the same name print, with the same exit code" {
+    const env = try Env.load();
+    var outer = std.heap.ArenaAllocator.init(testing.allocator);
+    defer outer.deinit();
+    var differing: usize = 0;
+    for (kernel_command_cases) |case| {
+        const cli = try kernelCommand(outer.allocator(), env, case.args);
+        const runner = try kernelCommand(outer.allocator(), env.asRunner(), case.args);
+        if (!std.mem.eql(u8, cli, runner)) {
+            std.debug.print("{s}: metacodes and metacodes-runner differ\n--- metacodes\n{s}--- metacodes-runner\n{s}", .{ case.name, cli, runner });
+            differing += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), differing);
+}
+
+fn kernelCommand(out: std.mem.Allocator, env: Env, args: []const []const u8) ![]const u8 {
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    const a = scratch.arena();
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ "--state-dir", scratch.state });
+    try argv.appendSlice(a, args);
+    const run = try runCli(&scratch, env, &.{}, argv.items);
+    const text = try std.fmt.allocPrint(a, "exit: {d}\n--- stdout\n{s}--- stderr\n{s}", .{ run.exit_code, run.stdout, run.stderr });
+    return out.dupe(u8, try normalize.apply(a, text, .{ .literals = try literals(&scratch, env, &.{}) }));
+}
+
+test "runner: the teamwork run bench starts records the same seat and phase changes and exit code as metacodes" {
+    const env = try Env.load();
+    var outer = std.heap.ArenaAllocator.init(testing.allocator);
+    defer outer.deinit();
+    const cli = try teamworkRun(outer.allocator(), env);
+    const runner = try teamworkRun(outer.allocator(), env.asRunner());
+    if (cli == null and runner == null) return error.SkipZigTest;
+    try testing.expectEqual(cli == null, runner == null);
+    try testing.expectEqualStrings(cli.?, runner.?);
+    try testing.expect(std.mem.indexOf(u8, runner.?, "teamwork.event phase approved>implementing") != null);
+}
+
+fn teamworkRun(out: std.mem.Allocator, env: Env) !?[]const u8 {
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    const a = scratch.arena();
+    const git = try cc.tools_common.spawnCaptureWithStderrTimed(&.{ "/bin/sh", "-c", "printf 'fixture\\n' > README && git init -q && git add README && git -c user.name=t -c user.email=t@example.invalid -c commit.gpgSign=false commit -qm init", null }, a, null, 60_000, null, cc.tools_common.MAX_SPAWN_CAPTURE_BYTES, scratch.work);
+    try testing.expectEqual(@as(i32, 0), git.exit_code);
+    const request = try std.fs.path.join(a, &.{ scratch.root, "request.md" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = request, .data = "[skip-interview] Add feature.txt containing feature.\n" });
+    const reply = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"fixture\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"No handoff in this fixture\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+    var server = try harness.MockServer.startCassette(&.{reply}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    const run = try runCli(&scratch, env, &.{}, &.{ "--state-dir", scratch.state, "--preview=teamwork", "teamwork", "run", "--request-file", request, "--approve", "--budget-usd", "2", "--id", "tw1", "--events", "--max-rounds", "1", "--model", "fixture", "--api-key", "fixture-key", "--base-url", url });
+    if (std.mem.indexOf(u8, run.stderr, "SandboxUnavailable") != null) return null;
+    var transcript: std.Io.Writer.Allocating = .init(a);
+    const w = &transcript.writer;
+    try w.print("exit: {d}\n", .{run.exit_code});
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, run.stdout, "\n"), '\n');
+    while (lines.next()) |line| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{});
+        const data = (value.object.get("data") orelse {
+            try w.print("result {s}\n", .{value.object.get("run_id").?.string});
+            continue;
+        }).object;
+        const snapshot = if (data.get("snapshot")) |inner| inner.object else data;
+        try w.print("{s}", .{value.object.get("type").?.string});
+        if (data.get("change")) |change| {
+            const from = change.object.get("from").?;
+            try w.print(" {s} {s}>{s}", .{ if (change.object.get("seat")) |seat| seat.string else "phase", if (from == .string) from.string else "-", change.object.get("to").?.string });
+        }
+        try w.print(" @{s} {d}/{d}\n", .{ snapshot.get("phase").?.string, snapshot.get("done").?.integer, snapshot.get("total").?.integer });
+    }
+    const status = try runCli(&scratch, env, &.{}, &.{ "--state-dir", scratch.state, "teamwork", "status", "tw1" });
+    const recorded = try std.json.parseFromSliceLeaky(std.json.Value, a, status.stdout, .{});
+    try w.print("status exit: {d} state: {s}\n", .{ status.exit_code, recorded.object.get("state").?.string });
+    return try out.dupe(u8, transcript.written());
+}
+
+fn expectCliCases(env: Env, command: []const u8, dir: []const u8, cases: []const CliCase) !void {
+    var checker: Checker = .{ .store = env.store() };
+    for (cases) |case| {
         var scratch: Scratch = undefined;
         try scratch.init();
         defer scratch.deinit();
@@ -327,11 +469,11 @@ test "CLI: help text and the exit codes of the main error paths" {
         try args.appendSlice(a, case.args);
         const run = try runCli(&scratch, env, &.{}, args.items);
         var text: std.ArrayList(u8) = .empty;
-        try text.print(a, "$ metacodes", .{});
+        try text.print(a, "$ {s}", .{command});
         for (args.items) |arg| try text.print(a, " {s}", .{arg});
         try text.print(a, "\nexit: {d}\n--- stdout\n{s}--- stderr\n{s}", .{ run.exit_code, run.stdout, run.stderr });
         const normalized = try normalize.apply(a, text.items, .{ .literals = try literals(&scratch, env, &.{}) });
-        try checker.expect(a, try std.fmt.allocPrint(a, "cli/{s}.txt", .{case.name}), normalized);
+        try checker.expect(a, try std.fmt.allocPrint(a, "{s}/{s}.txt", .{ dir, case.name }), normalized);
     }
     try checker.finish();
 }

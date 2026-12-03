@@ -11,6 +11,7 @@ const platform = @import("platform");
 const pfs = platform.fs;
 const builtin = @import("builtin");
 const is_windows = builtin.os.tag == .windows;
+const toolchain = @import("metacodes-base").util.toolchain;
 const win = std.os.windows;
 
 pub const ShellType = enum { sh, bash, powershell, cmd };
@@ -162,6 +163,58 @@ pub fn wrapCommand(allocator: std.mem.Allocator, shell: Shell, command: []const 
     };
 }
 
+pub fn bashToolEnvironment(arena: std.mem.Allocator) error{OutOfMemory}!?[]const [:0]const u8 {
+    const tools_dir = toolchain.bundledToolsDir() orelse return null;
+    return try withPathAppended(arena, try platform.paths.environment(arena), tools_dir, if (is_windows) .windows else .posix);
+}
+
+pub const PathConvention = enum {
+    posix,
+    windows,
+
+    fn separator(self: PathConvention) u8 {
+        return switch (self) {
+            .posix => ':',
+            .windows => ';',
+        };
+    }
+
+    fn namesPath(self: PathConvention, name: []const u8) bool {
+        return switch (self) {
+            .posix => std.mem.eql(u8, name, "PATH"),
+            .windows => std.ascii.eqlIgnoreCase(name, "PATH"),
+        };
+    }
+};
+
+pub fn withPathAppended(
+    arena: std.mem.Allocator,
+    environment: []const [:0]const u8,
+    dir: []const u8,
+    convention: PathConvention,
+) error{OutOfMemory}![]const [:0]const u8 {
+    var out: std.ArrayList([:0]const u8) = try .initCapacity(arena, environment.len + 1);
+    var appended = false;
+    for (environment) |entry| {
+        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse {
+            out.appendAssumeCapacity(entry);
+            continue;
+        };
+        if (appended or eq == 0 or !convention.namesPath(entry[0..eq])) {
+            out.appendAssumeCapacity(entry);
+            continue;
+        }
+        const value = entry[eq + 1 ..];
+        out.appendAssumeCapacity(if (value.len == 0)
+            try std.fmt.allocPrintSentinel(arena, "{s}{s}", .{ entry, dir }, 0)
+        else
+            try std.fmt.allocPrintSentinel(arena, "{s}{c}{s}", .{ entry, convention.separator(), dir }, 0));
+        appended = true;
+    }
+    if (!appended) out.appendAssumeCapacity(try std.fmt.allocPrintSentinel(arena, "PATH={s}", .{dir}, 0));
+    return out.items;
+}
+
 // 存在性检测走 pfs.exists:Windows GetFileAttributesW(≠ INVALID),不打开文件——open-RDONLY 遇 ACL
 // 读禁但可执行的系统二进制会误报"不存在"→ 错退 cmd(Linus finding 3);POSIX access(F_OK)。
 fn fileExists(path: [:0]const u8) bool {
@@ -284,4 +337,54 @@ test "wrapCommand: powershell 前置 UTF-8 编码;sh 原样" {
     const w2 = try wrapCommand(a, sh, "echo hi");
     defer a.free(w2);
     try testing.expectEqualStrings("echo hi", w2);
+}
+
+test "withPathAppended: the bundled tools directory goes last on PATH" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const env = [_][:0]const u8{ "HOME=/home/u", "PATH=/usr/bin:/bin", "LANG=C" };
+    const out = try withPathAppended(arena, &env, "/opt/metacodes/bin", .posix);
+    try testing.expectEqual(@as(usize, 3), out.len);
+    try testing.expectEqualStrings("HOME=/home/u", out[0]);
+    try testing.expectEqualStrings("PATH=/usr/bin:/bin:/opt/metacodes/bin", out[1]);
+    try testing.expectEqualStrings("LANG=C", out[2]);
+}
+
+test "withPathAppended: Windows matches Path case-insensitively and separates with ;" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const env = [_][:0]const u8{ "=C:=C:\\work", "Path=C:\\Windows\\System32", "PATHEXT=.EXE" };
+    const out = try withPathAppended(arena, &env, "C:\\metacodes\\bin", .windows);
+    try testing.expectEqual(@as(usize, 3), out.len);
+    try testing.expectEqualStrings("=C:=C:\\work", out[0]);
+    try testing.expectEqualStrings("Path=C:\\Windows\\System32;C:\\metacodes\\bin", out[1]);
+    try testing.expectEqualStrings("PATHEXT=.EXE", out[2]);
+}
+
+test "withPathAppended: a missing or empty PATH becomes the tools directory alone" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const missing = try withPathAppended(arena, &.{"HOME=/home/u"}, "/opt/metacodes/bin", .posix);
+    try testing.expectEqualStrings("PATH=/opt/metacodes/bin", missing[1]);
+    const empty = try withPathAppended(arena, &.{"PATH="}, "/opt/metacodes/bin", .posix);
+    try testing.expectEqualStrings("PATH=/opt/metacodes/bin", empty[0]);
+}
+
+test "withPathAppended: POSIX leaves a lowercase path variable alone" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const out = try withPathAppended(arena, &.{ "path=/x", "PATH=/usr/bin" }, "/opt/metacodes/bin", .posix);
+    try testing.expectEqualStrings("path=/x", out[0]);
+    try testing.expectEqualStrings("PATH=/usr/bin:/opt/metacodes/bin", out[1]);
+}
+
+test "bashToolEnvironment: inherits unchanged without a bundled tools directory" {
+    if (toolchain.bundledToolsDir() != null) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expect(try bashToolEnvironment(arena_state.allocator()) == null);
 }

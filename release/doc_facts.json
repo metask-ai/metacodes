@@ -91,7 +91,7 @@
         },
         {
           "file": "doc/AGENTCORE_BINARY_ABI.md",
-          "regex": "It is an (\\d+)-byte exact layout"
+          "regex": "It is an? (\\d+)-byte exact layout"
         },
         {
           "file": "doc/AGENTCORE_BINARY_ABI.md",
@@ -100,6 +100,27 @@
         {
           "file": "doc/LIB_API.md",
           "regex": "(\\d+) 字节根表"
+        }
+      ]
+    },
+    {
+      "id": "runtime_settings_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(RuntimeSettingsV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_runtime_settings_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "`RuntimeSettingsV1` \\((\\d+) bytes\\)"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "`RuntimeSettingsV1` \\((\\d+) bytes\\)"
         }
       ]
     },
@@ -233,6 +254,195 @@
         {
           "file": "doc/SKILLS_AND_MCP.md",
           "regex": "`(metask\\.sealed-skill/v\\d+)`"
+        }
+      ]
+    },
+    {
+      "id": "runtime_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(RuntimeApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_runtime_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 24 \\| `runtime` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Runtime table \\((\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "auth_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(AuthApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_auth_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 80 \\| `auth` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Auth table \\((\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "provider_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(ProviderApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_provider_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 88 \\| `provider` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Provider table \\((\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "models_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(ModelsApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_models_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 96 \\| `models` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Models table \\((\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "mcp_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(McpApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_mcp_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 56 \\| `mcp` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The MCP table \\((\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "team_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(TeamApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_team_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 72 \\| `team` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Team table \\((\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "transcript_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(TranscriptApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_transcript_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 112 \\| `transcript` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Transcript table \\((\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "jobs_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(JobsApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_jobs_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 120 \\| `jobs` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Jobs table \\((\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "kg_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(KgApiV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_kg_api_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 128 \\| `kg` \\| non-null (\\d+)-byte table \\|"
+        },
+        {
+          "file": "sdk/CHANGELOG.md",
+          "regex": "The Kg table \\((\\d+) bytes"
         }
       ]
     }

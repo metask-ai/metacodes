@@ -10,6 +10,7 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
 from bench.harbor import command as cmd
+from bench.harbor import harness_install
 from bench.harbor.bench.prices import compute_cost
 from bench.harbor.metacodes_agent import ensure_ca_bundle, trust_relay
 from bench.harbor.profiling import TRUST_BUNDLE
@@ -43,7 +44,8 @@ class RelayRouted:
         self._metrics_ca = Path(metrics_ca)
         self._model_price = cmd.model_prices_config("model", model_price)
         kwargs.pop("base_url", None)
-        kwargs["extra_env"] = {**(kwargs.get("extra_env") or {}), "NODE_EXTRA_CA_CERTS": TRUST_BUNDLE}
+        kwargs["extra_env"] = {**(kwargs.get("extra_env") or {}), "NODE_EXTRA_CA_CERTS": TRUST_BUNDLE,
+                               "METHOD": "script"}
         base_url = cmd.relay_base_url(metrics_proxy, Path(logs_dir).parent.name, self.harness)
         effort = cmd.harness_effort(self.harness, reasoning_effort)
         super().__init__(logs_dir, *args, base_url=base_url, reasoning_effort=effort, skip_model_parsing=True, **kwargs)
@@ -54,6 +56,11 @@ class RelayRouted:
     async def install(self, environment: BaseEnvironment) -> None:
         await ensure_ca_bundle(self, environment)
         await trust_relay(self, environment, self._metrics_ca)
+        spec = harness_install.harness(self.harness, self._version)
+        if await harness_install.place(self, environment, spec):
+            if not self.mcp_servers and await self.is_requested_version_installed(environment):
+                return
+            await harness_install.withdraw(self, environment)
         await super().install(environment)
 
     def populate_context_post_run(self, context: AgentContext) -> None:
@@ -62,8 +69,25 @@ class RelayRouted:
         context.cost_usd = compute_cost(rate, context.n_input_tokens, context.n_output_tokens, context.n_cache_tokens)
 
 
+COMPACTION_ENV = {"auto_compact_window": "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+                  "auto_compact_pct": "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"}
+
+
 class ClaudeCodeHarness(RelayRouted, ClaudeCode):
     harness = "claude-code"
+
+    @classmethod
+    def parse_options(cls, kwargs: Optional[Mapping[str, Any]] = None, env: Optional[Mapping[str, str]] = None) -> Any:
+        options = {k: v for k, v in (kwargs or {}).items() if k not in COMPACTION_ENV}
+        return super().parse_options(options, env)
+
+    def __init__(self, logs_dir: Path, *args: Any, auto_compact_window: Optional[int] = None,
+                 auto_compact_pct: Optional[int] = None, **kwargs: Any):
+        compaction = {COMPACTION_ENV[name]: str(value) for name, value in
+                      (("auto_compact_window", auto_compact_window), ("auto_compact_pct", auto_compact_pct))
+                      if value is not None}
+        kwargs["extra_env"] = {**(kwargs.get("extra_env") or {}), **compaction}
+        super().__init__(logs_dir, *args, **kwargs)
 
     def _resolve_auth_env(self) -> dict[str, str]:
         env = super()._resolve_auth_env()

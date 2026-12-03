@@ -51,7 +51,7 @@
         .{
             .name = "session",
             .paths = .{"packages/session/"},
-            .allowed_dependencies = .{ "base", "ai", "kernel", "guard", "coding" },
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding" },
             .root = "packages/session/src/root.zig",
         },
         .{
@@ -68,12 +68,18 @@
         .{
             .name = "agentcore",
             .paths = .{"packages/agentcore/"},
-            .allowed_dependencies = .{ "base", "ai", "kernel", "guard", "coding", "session" },
+            .allowed_dependencies = .{ "base", "ai", "kernel", "guard", "coding", "session", "teamwork" },
+        },
+        .{
+            .name = "runner",
+            .paths = .{"packages/runner/"},
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade" },
+            .root = "packages/runner/src/root.zig",
         },
         .{
             .name = "cli",
             .paths = .{"apps/cli/"},
-            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade" },
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner" },
         },
         .{
             .name = "testing",
@@ -81,12 +87,17 @@
                 "tests/_harness/",
                 "tests/helpers/",
             },
-            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "cli" },
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner" },
         },
         .{
             .name = "tests",
-            .paths = .{ "tests/", "apps/cli/tests/" },
-            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "cli", "testing" },
+            .paths = .{"tests/"},
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner", "testing" },
+        },
+        .{
+            .name = "cli_tests",
+            .paths = .{"apps/cli/tests/"},
+            .allowed_dependencies = .{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli", "testing", "tests" },
         },
     },
     .kernel_budget = .{

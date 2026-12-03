@@ -41,14 +41,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
-const net = @import("platform").net;
-
 const testing = std.testing;
-const codex = cc.provider_registry.chatgpt_codex;
-const oauth_login = cc.api_oauth_login;
-const provider_login = cc.api_provider_login;
-
+const codex = core.provider_registry.chatgpt_codex;
 const ACCOUNT = "acc-workspace-1";
 const CLIENT = "app_EMoamEEZ73f0CkXaXp7hrann";
 
@@ -75,111 +71,6 @@ fn accessToken(a: std.mem.Allocator, account: []const u8) ![]u8 {
     defer a.free(payload);
     return jwt(a, payload);
 }
-
-/// What the flow tells the user, collected across threads (as in
-/// provider_oauth_login_test.zig): the callback port and the state are only
-/// discoverable from the URL the user is asked to open.
-const Instructions = struct {
-    buffer: std.ArrayList(u8) = .empty,
-    allocator: std.mem.Allocator,
-    mutex: @import("platform").sync.Mutex = .{},
-    url_seen: std.atomic.Value(bool) = .init(false),
-
-    fn write(raw: *anyopaque, text: []const u8) void {
-        const self: *Instructions = @ptrCast(@alignCast(raw));
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        self.buffer.appendSlice(self.allocator, text) catch {};
-        if (std.mem.indexOf(u8, self.buffer.items, "&state=") != null) self.url_seen.store(true, .release);
-    }
-
-    fn notify(self: *Instructions) oauth_login.Notify {
-        return .{ .ctx = self, .write = write };
-    }
-
-    fn waitForUrl(self: *Instructions) !void {
-        var spins: usize = 0;
-        while (spins < 500) : (spins += 1) {
-            if (self.url_seen.load(.acquire)) return;
-            cc.util_time.sleepMs(10);
-        }
-        return error.FlowNeverPublishedInstructions;
-    }
-
-    /// A copy of everything said so far.
-    fn snapshot(self: *Instructions, a: std.mem.Allocator) ![]u8 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        return a.dupe(u8, self.buffer.items);
-    }
-
-    fn deinit(self: *Instructions) void {
-        self.buffer.deinit(self.allocator);
-    }
-};
-
-/// Aborts after ten seconds unless told it is done first.
-const Watchdog = struct {
-    signal: cc.util_abort.AbortSignal = cc.util_abort.AbortSignal.init(),
-    done: std.atomic.Value(bool) = .init(false),
-
-    fn run(self: *Watchdog) void {
-        var waited_ms: u32 = 0;
-        while (waited_ms < 10_000) : (waited_ms += 10) {
-            if (self.done.load(.acquire)) return;
-            cc.util_time.sleepMs(10);
-        }
-        self.signal.abort(.user_interrupt);
-    }
-};
-
-fn callbackPortIn(text: []const u8) !u16 {
-    const marker = "redirect_uri=http%3A%2F%2Flocalhost%3A";
-    const at = std.mem.indexOf(u8, text, marker) orelse return error.NoRedirectInInstructions;
-    var cursor = at + marker.len;
-    var port: u32 = 0;
-    while (cursor < text.len and std.ascii.isDigit(text[cursor])) : (cursor += 1) port = port * 10 + (text[cursor] - '0');
-    return std.math.cast(u16, port) orelse error.NoRedirectInInstructions;
-}
-
-fn stateIn(text: []const u8) ![]const u8 {
-    const marker = "&state=";
-    const at = std.mem.indexOf(u8, text, marker) orelse return error.NoStateInInstructions;
-    const start = at + marker.len;
-    var end = start;
-    while (end < text.len and text[end] != '&' and text[end] != '\n') : (end += 1) {}
-    return text[start..end];
-}
-
-/// The redirect the authorization server would send the browser on.
-fn deliverCallback(port: u16, query: []const u8) !void {
-    const socket = try net.connectLoopback(port);
-    defer net.closeSocket(socket);
-    var request_buffer: [1024]u8 = undefined;
-    const request = try std.fmt.bufPrint(&request_buffer, "GET /auth/callback?{s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{query});
-    _ = net.send(socket, request);
-    var drain: [1024]u8 = undefined;
-    while (net.recv(socket, &drain) > 0) {}
-}
-
-/// A loopback port nothing listens on right now.
-fn freePort() !u16 {
-    const listener = try net.listenLoopback(0, 1);
-    defer net.closeSocket(listener.sock);
-    return listener.port;
-}
-
-const FlowRun = struct {
-    flow: provider_login.Flow,
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    notify: oauth_login.Notify,
-    result: ?anyerror!provider_login.Outcome = null,
-
-    fn run(self: *FlowRun) void {
-        self.result = self.flow.run(self.allocator, self.io, self.notify, null);
-    }
-};
 
 /// A state root of its own, and the variables that would point the store
 /// elsewhere cleared for the test.
@@ -246,96 +137,6 @@ fn headerValue(captured: harness.CapturedRequest, name: []const u8) ?[]const u8 
 
 // ── the sign-in ──────────────────────────────────────────────────────────────
 
-test "L2 chatgpt-codex: the browser sign-in asks for the Codex client on a registered port and stores the workspace" {
-    const a = testing.allocator;
-    var root: Root = .{ .tmp = undefined };
-    try root.init();
-    defer root.deinit();
-
-    const id_token = try jwt(a, "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"" ++ ACCOUNT ++ "\",\"chatgpt_plan_type\":\"plus\"},\"email\":\"someone@example.com\"}");
-    defer a.free(id_token);
-    const access = try accessToken(a, ACCOUNT);
-    defer a.free(access);
-    const token_body = try std.fmt.allocPrint(a, "{{\"access_token\":\"{s}\",\"refresh_token\":\"rt-codex-1\",\"id_token\":\"{s}\",\"token_type\":\"Bearer\",\"expires_in\":864000}}", .{ access, id_token });
-    defer a.free(token_body);
-    var token_server = try harness.MockServer.start(token_body, 0);
-    defer token_server.stop();
-    const token_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/oauth/token", .{token_server.port});
-    defer a.free(token_url);
-
-    // The first registered port is held by someone else; the second is free.
-    const held = try net.listenLoopback(0, 1);
-    defer net.closeSocket(held.sock);
-    const second = try freePort();
-
-    var profile = codex.PROFILE;
-    profile.oauth_token_url = token_url;
-    profile.oauth_authorize_url = "http://127.0.0.1:1/oauth/authorize";
-    const flow = try provider_login.prepareFlow(&profile, .{
-        .open_browser = false,
-        .state_root = root.path,
-        .callback_ports = &.{ held.port, second },
-    }, null);
-    try testing.expect(flow == .oauth);
-    try testing.expectEqual(provider_login.ClientIdSource.declared, flow.oauth.client_id_source);
-
-    var instructions = Instructions{ .allocator = a };
-    defer instructions.deinit();
-    var io_runtime = @import("platform").signal.threadedIo(a, .{});
-    defer io_runtime.deinit();
-    var run = FlowRun{ .flow = flow, .allocator = a, .io = io_runtime.io(), .notify = instructions.notify() };
-    var thread = try std.Thread.spawn(.{}, FlowRun.run, .{&run});
-    instructions.waitForUrl() catch |err| {
-        thread.detach();
-        return err;
-    };
-    const said = try instructions.snapshot(a);
-    defer a.free(said);
-
-    // Said first, before the URL: the sign-in is unofficial.
-    try testing.expect(std.mem.startsWith(u8, said, "ChatGPT (Codex): This sign-in is unofficial and may stop working at any time.\n"));
-    // The second registered port, since the first was taken.
-    try testing.expectEqual(second, try callbackPortIn(said));
-    for ([_][]const u8{
-        "http://127.0.0.1:1/oauth/authorize?response_type=code",
-        "client_id=" ++ CLIENT,
-        "scope=openid%20profile%20email%20offline_access",
-        "code_challenge_method=S256",
-        "&id_token_add_organizations=true",
-        "&codex_cli_simplified_flow=true",
-        "&originator=metacodes",
-    }) |part| try expectContains(said, part);
-    try expectContains(said, try std.fmt.allocPrint(fmtArena(), "Waiting for the login callback on http://localhost:{d}.", .{second}));
-
-    const query = try std.fmt.allocPrint(a, "code=codex-code-1&state={s}", .{try stateIn(said)});
-    defer a.free(query);
-    try deliverCallback(second, query);
-    thread.join();
-    const outcome = try (run.result orelse return error.FlowDidNotRun);
-    try testing.expectEqualStrings("chatgpt-codex", outcome.provider_id.slice());
-
-    // The grant: the Codex client, the code, the same redirect, PKCE.
-    const exchanged = token_server.lastRequest() orelse return error.NoTokenRequest;
-    const body = exchanged.body();
-    try expectContains(body, "grant_type=authorization_code");
-    try expectContains(body, "client_id=" ++ CLIENT);
-    try expectContains(body, "code=codex-code-1");
-    try expectContains(body, try std.fmt.allocPrint(fmtArena(), "redirect_uri=http%3A%2F%2Flocalhost%3A{d}%2Fauth%2Fcallback", .{second}));
-    try expectContains(body, "code_verifier=");
-    // Whatever held the first port heard nothing.
-    try testing.expect(!net.pollReadable(held.sock, 0));
-
-    // Stored: the tokens, the client the refresh must present, and the
-    // workspace from the ID token. Not the ID token, which names the user.
-    const stored = try root.read(a, "oauth/chatgpt-codex.json");
-    defer a.free(stored);
-    try expectContains(stored, "\"account_id\":\"" ++ ACCOUNT ++ "\"");
-    try expectContains(stored, "\"client_id\":\"" ++ CLIENT ++ "\"");
-    try expectContains(stored, "\"refresh_token\":\"rt-codex-1\"");
-    try expectAbsent(stored, "id_token");
-    try expectAbsent(stored, "someone@example.com");
-}
-
 var fmt_arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
 
 /// Scratch for formatted expectations and mock URLs; released with the
@@ -343,101 +144,6 @@ var fmt_arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
 fn fmtArena() std.mem.Allocator {
     return fmt_arena_state.allocator();
 }
-
-test "L2 chatgpt-codex: with every registered port held the sign-in stops, names them, and sends nothing to their holders" {
-    const a = testing.allocator;
-    var root: Root = .{ .tmp = undefined };
-    try root.init();
-    defer root.deinit();
-    var token_server = try harness.MockServer.start("{}", 0);
-    defer token_server.stop();
-
-    const first = try net.listenLoopback(0, 1);
-    defer net.closeSocket(first.sock);
-    const second = try net.listenLoopback(0, 1);
-    defer net.closeSocket(second.sock);
-
-    // A sign-in that took another port would wait for a browser forever;
-    // the watchdog ends that wait, so a regression fails here, not hangs.
-    var watchdog = Watchdog{};
-    const watchdog_thread = try std.Thread.spawn(.{}, Watchdog.run, .{&watchdog});
-    defer {
-        watchdog.done.store(true, .release);
-        watchdog_thread.join();
-    }
-    var profile = codex.PROFILE;
-    profile.oauth_token_url = try std.fmt.allocPrint(fmtArena(), "http://127.0.0.1:{d}/oauth/token", .{token_server.port});
-    const flow = try provider_login.prepareFlow(&profile, .{
-        .open_browser = false,
-        .state_root = root.path,
-        .callback_ports = &.{ first.port, second.port },
-        .abort_signal = &watchdog.signal,
-    }, null);
-    var instructions = Instructions{ .allocator = a };
-    defer instructions.deinit();
-    var io_runtime = @import("platform").signal.threadedIo(a, .{});
-    defer io_runtime.deinit();
-    try testing.expectError(error.OAuthCallbackPortsInUse, flow.run(a, io_runtime.io(), instructions.notify(), null));
-
-    const said = try instructions.snapshot(a);
-    defer a.free(said);
-    try expectContains(said, try std.fmt.allocPrint(fmtArena(), "can only receive its callback on port {d} and {d}, and every one of them is in use.", .{ first.port, second.port }));
-    try expectContains(said, "Finish or close it, then try again.");
-    // No URL to open, no request, nothing knocked on the holders' doors.
-    try expectAbsent(said, "&state=");
-    try testing.expectEqual(@as(usize, 0), token_server.requestCount());
-    try testing.expect(!net.pollReadable(first.sock, 0));
-    try testing.expect(!net.pollReadable(second.sock, 0));
-    try testing.expect(!root.exists("oauth/chatgpt-codex.json"));
-}
-
-test "L2 chatgpt-codex: a refusal with the right state ends the wait and says why; one with the wrong state does not" {
-    const a = testing.allocator;
-    var root: Root = .{ .tmp = undefined };
-    try root.init();
-    defer root.deinit();
-    var token_server = try harness.MockServer.start("{}", 0);
-    defer token_server.stop();
-    const port = try freePort();
-
-    var profile = codex.PROFILE;
-    profile.oauth_token_url = try std.fmt.allocPrint(fmtArena(), "http://127.0.0.1:{d}/oauth/token", .{token_server.port});
-    const flow = try provider_login.prepareFlow(&profile, .{
-        .open_browser = false,
-        .state_root = root.path,
-        .callback_ports = &.{port},
-    }, null);
-    var instructions = Instructions{ .allocator = a };
-    defer instructions.deinit();
-    var io_runtime = @import("platform").signal.threadedIo(a, .{});
-    defer io_runtime.deinit();
-    var run = FlowRun{ .flow = flow, .allocator = a, .io = io_runtime.io(), .notify = instructions.notify() };
-    var thread = try std.Thread.spawn(.{}, FlowRun.run, .{&run});
-    instructions.waitForUrl() catch |err| {
-        thread.detach();
-        return err;
-    };
-    const said = try instructions.snapshot(a);
-    defer a.free(said);
-
-    // A stale tab's refusal is not this sign-in's answer.
-    try deliverCallback(port, "error=access_denied&error_description=stale&state=not-the-state");
-    try testing.expect(run.result == null);
-    const refusal = try std.fmt.allocPrint(a, "error=access_denied&error_description=missing_codex_entitlement%3A%20workspace&state={s}", .{try stateIn(said)});
-    defer a.free(refusal);
-    try deliverCallback(port, refusal);
-    thread.join();
-    try testing.expectError(error.OAuthAccessDenied, run.result orelse return error.FlowDidNotRun);
-
-    const after = try instructions.snapshot(a);
-    defer a.free(after);
-    try expectContains(after, "The sign-in was refused: access_denied (missing_codex_entitlement: workspace).");
-    try expectAbsent(after, "stale");
-    try testing.expectEqual(@as(usize, 0), token_server.requestCount());
-    try testing.expect(!root.exists("oauth/chatgpt-codex.json"));
-}
-
-// ── the stored sign-in ───────────────────────────────────────────────────────
 
 fn writeStoredSignIn(root: *Root, a: std.mem.Allocator, access: []const u8, expires_at: i64) !void {
     try root.tmp.dir.createDirPath(testing.io, "oauth");
@@ -514,7 +220,7 @@ test "L2 chatgpt-codex: a stored default counts its sign-in by being stored, nea
     defer token_server.stop();
     var profile = codex.PROFILE;
     profile.oauth_token_url = try std.fmt.allocPrint(fmtArena(), "http://127.0.0.1:{d}/oauth/token", .{token_server.port});
-    var registry = cc.provider_registry.ProviderRegistry.init(a);
+    var registry = core.provider_registry.ProviderRegistry.init(a);
     defer registry.deinit();
     try registry.register(profile);
 
@@ -524,13 +230,13 @@ test "L2 chatgpt-codex: a stored default counts its sign-in by being stored, nea
     const offer = for (catalog.items()) |*candidate| {
         if (std.mem.eql(u8, candidate.request_model_id, "gpt-6-luna")) break candidate;
     } else return error.OfferMissing;
-    const selection = cc.provider_selection.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .global);
+    const selection = core.provider_selection.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .global);
     var config = cc.parseArgsForTest(&.{"metacodes"}, arena);
     config.state_root = root.path;
 
     const access = try accessToken(a, ACCOUNT);
     defer a.free(access);
-    const now = cc.util_time.nowUnix();
+    const now = core.util_time.nowUnix();
     // Inside the two-minute refresh margin, then long past expiry: a start
     // refreshes either before it uses it; judging the default refreshes
     // neither, and counts both.
@@ -573,7 +279,7 @@ test "L2 chatgpt-codex: signing out revokes the refresh token at the profile's e
     defer root.deinit();
     const access = try accessToken(a, ACCOUNT);
     defer a.free(access);
-    try writeStoredSignIn(&root, a, access, cc.util_time.nowUnix() + 86_400);
+    try writeStoredSignIn(&root, a, access, core.util_time.nowUnix() + 86_400);
 
     var revoke_server = try harness.MockServer.startCassette(&.{""}, 0);
     defer revoke_server.stop();
@@ -582,7 +288,9 @@ test "L2 chatgpt-codex: signing out revokes the refresh token at the profile's e
         .url = try std.fmt.allocPrint(fmtArena(), "http://127.0.0.1:{d}/oauth/revoke", .{revoke_server.port}),
         .body = codex.PROFILE.oauth_revocation.?.body,
     };
-    try testing.expectEqual(@as(u8, 0), cc.logoutProviderProfile(a, root.path, &profile, 10_000));
+    const signed_out = try core.api_oauth_revoke.forgetStoredLogin(a, root.path, &profile, 10_000);
+    try testing.expect(signed_out.removed);
+    try testing.expect(signed_out.revoke == .revoked);
 
     try testing.expect(!root.exists("oauth/chatgpt-codex.json"));
     try testing.expectEqual(@as(usize, 1), revoke_server.requestCount());
@@ -594,35 +302,10 @@ test "L2 chatgpt-codex: signing out revokes the refresh token at the profile's e
     try expectAbsent(revoke.raw, access);
 
     // Nothing stored any more: nothing is sent.
-    try testing.expectEqual(@as(u8, 0), cc.logoutProviderProfile(a, root.path, &profile, 10_000));
+    const again = try core.api_oauth_revoke.forgetStoredLogin(a, root.path, &profile, 10_000);
+    try testing.expect(!again.removed);
     try testing.expectEqual(@as(usize, 1), revoke_server.requestCount());
 }
-
-test "L2 chatgpt-codex: only this route's requests carry the Codex body fields" {
-    const a = testing.allocator;
-    const messages = [_]cc.types_mod.ApiMessage{.{ .role = .user, .content = &.{.{ .text = "hi" }} }};
-    const dialect = cc.api_dialect.dialectFor(.openai, "gpt-6.1-sol");
-    var report = cc.json_mod.SerializationReport{};
-    defer report.deinit(a);
-    const codex_body = try cc.api_openai.serializeOpenAIResponsesRequestProfiled(a, "gpt-6.1-sol", &messages, null, null, .{}, dialect, .chatgpt_codex, &report);
-    defer a.free(codex_body);
-    try expectContains(codex_body, "\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"]");
-    // No system prompt, yet `instructions` is there.
-    try expectContains(codex_body, "\"instructions\":\"\"");
-    try expectAbsent(codex_body, "max_output_tokens");
-
-    // The same model on an ordinary Responses route gets none of it.
-    const plain_body = try cc.api_openai.serializeOpenAIResponsesRequestProfiled(a, "gpt-6.1-sol", &messages, null, null, .{}, dialect, null, &report);
-    defer a.free(plain_body);
-    try expectAbsent(plain_body, "\"include\"");
-    try expectAbsent(plain_body, "\"instructions\"");
-    // And the built-in OpenAI profile's routes name no request profile.
-    for (cc.provider_registry.openai.PROFILE.channels) |channel| {
-        for (channel.routes) |route| try testing.expect(route.request_profile == null);
-    }
-}
-
-// ── through the real CLI ─────────────────────────────────────────────────────
 
 /// Sets (or unsets, with null) one variable and puts the old value back.
 const EnvGuard = struct {
@@ -702,7 +385,7 @@ const Case = struct {
     }
 
     fn storeSignIn(self: *Case, access: []const u8) !void {
-        const stored = try std.fmt.allocPrint(self.arena(), "{{\"schema_version\":1,\"access_token\":\"{s}\",\"refresh_token\":\"rt-cli\",\"token_type\":\"Bearer\",\"expires_at\":{d},\"account_id\":\"" ++ ACCOUNT ++ "\",\"client_id\":\"" ++ CLIENT ++ "\"}}", .{ access, cc.util_time.nowUnix() + 86_400 });
+        const stored = try std.fmt.allocPrint(self.arena(), "{{\"schema_version\":1,\"access_token\":\"{s}\",\"refresh_token\":\"rt-cli\",\"token_type\":\"Bearer\",\"expires_at\":{d},\"account_id\":\"" ++ ACCOUNT ++ "\",\"client_id\":\"" ++ CLIENT ++ "\"}}", .{ access, core.util_time.nowUnix() + 86_400 });
         try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/oauth/chatgpt-codex.json", .data = stored });
     }
 
@@ -719,9 +402,9 @@ const Case = struct {
         const offer = for (host.kernel.catalogSnapshot().items()) |*candidate| {
             if (candidate.provider_id.eqlText("chatgpt-codex") and std.mem.eql(u8, candidate.request_model_id, model)) break candidate;
         } else return error.OfferMissing;
-        var store = try cc.provider_config_store.Store.initHome(self.arena(), self.state);
+        var store = try core.provider_config_store.Store.initHome(self.arena(), self.state);
         defer store.deinit();
-        _ = try cc.provider_config_store.setGlobalSelection(&store, cc.provider_selection.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .global), null, null);
+        _ = try core.provider_config_store.setGlobalSelection(&store, core.provider_selection.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .global), null, null);
     }
 };
 
@@ -752,7 +435,7 @@ fn runCli(case: *Case, cli: []const u8, env: []const []const u8, args: []const [
     for ([_][]const u8{ cli, "--state-dir", case.state }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     try argv.append(a, null);
-    const out = try cc.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, cc.tools_common.MAX_SPAWN_CAPTURE_BYTES, case.work);
+    const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, case.work);
     return .{ .exit_code = out.exit_code, .stderr = out.stderr };
 }
 
@@ -774,7 +457,7 @@ fn runCliNoStateRoot(case: *Case, cli: []const u8, args: []const []const u8) !Ru
     for (base) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     try argv.append(a, null);
-    const out = try cc.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, cc.tools_common.MAX_SPAWN_CAPTURE_BYTES, case.work);
+    const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, case.work);
     return .{ .exit_code = out.exit_code, .stderr = out.stderr };
 }
 
@@ -808,7 +491,7 @@ fn expectCodexRequest(captured: harness.CapturedRequest, access: []const u8) !vo
     try expectHeader(captured, "originator", "metacodes");
     try expectHeader(captured, "accept", "text/event-stream");
     // The client names itself, as every request does (stage 1).
-    try expectHeader(captured, "user-agent", cc.api_http_connection.user_agent);
+    try expectHeader(captured, "user-agent", core.api_http_connection.user_agent);
     try expectField(captured, "store", "false");
     try expectField(captured, "stream", "true");
     try expectField(captured, "include", "[\"reasoning.encrypted_content\"]");
@@ -863,7 +546,7 @@ test "L2 chatgpt-codex: a /model pick binds the sign-in with the Codex request p
     const offer = for (host.kernel.catalogSnapshot().items()) |*candidate| {
         if (candidate.provider_id.eqlText("chatgpt-codex") and std.mem.eql(u8, candidate.request_model_id, "gpt-6-luna")) break candidate;
     } else return error.OfferMissing;
-    try testing.expectEqual(cc.provider_profile.RequestProfile.chatgpt_codex, offer.dialect.request_profile.?);
+    try testing.expectEqual(core.provider_profile.RequestProfile.chatgpt_codex, offer.dialect.request_profile.?);
     const outcome = try app.commitModelSelection(.{
         .offer_id = offer.offer_id,
         .offer_revision = offer.offer_revision,
@@ -877,16 +560,16 @@ test "L2 chatgpt-codex: a /model pick binds the sign-in with the Codex request p
     try testing.expectEqualStrings(access, app.api_key);
     try testing.expectEqualStrings("https://chatgpt.com/backend-api/codex/responses", app.config.base_url.?);
     // The client that sends the turn carries the route's request profile.
-    try testing.expectEqual(cc.provider_profile.RequestProfile.chatgpt_codex, app.openai_client.?.declared_dialect.request_profile.?);
+    try testing.expectEqual(core.provider_profile.RequestProfile.chatgpt_codex, app.openai_client.?.declared_dialect.request_profile.?);
 
     // The next plain start: the default stored in this state root resolves
     // to it, and its credential is the sign-in.
-    var store = try cc.provider_config_store.Store.initHome(a, case.state);
+    var store = try core.provider_config_store.Store.initHome(a, case.state);
     defer store.deinit();
     var document = try store.load();
     defer document.deinit();
     const stored = document.global_selection orelse return error.NoDefaultStored;
-    const outcome_next = try cc.provider_startup.resolveSelection(a, &host.registry, stored);
+    const outcome_next = try core.provider_startup.resolveSelection(a, &host.registry, stored);
     var route = switch (outcome_next) {
         .route => |value| value,
         .failure => return error.StoredDefaultDoesNotResolve,
@@ -894,7 +577,7 @@ test "L2 chatgpt-codex: a /model pick binds the sign-in with the Codex request p
     defer route.deinit();
     try testing.expectEqualStrings("chatgpt-codex", route.provider_id.slice());
     try testing.expectEqualStrings("gpt-6-luna", route.request_model_id);
-    try testing.expectEqual(cc.provider_profile.RequestProfile.chatgpt_codex, route.dialect.request_profile.?);
+    try testing.expectEqual(core.provider_profile.RequestProfile.chatgpt_codex, route.dialect.request_profile.?);
     var next = cc.parseArgsForTest(&.{"metacodes"}, a);
     next.state_root = case.state;
     const scoped = try cc.resolveProviderScopedCredential(a, next, "chatgpt-codex");
@@ -914,10 +597,10 @@ test "L2 chatgpt-codex: a /model pick binds the sign-in with the Codex request p
             .body = .json,
         };
     }
-    const forgotten = try app.forgetProviderKey(cc.provider_ids.Slug.lit("chatgpt-codex"));
+    const forgotten = try app.forgetProviderKey(core.provider_ids.Slug.lit("chatgpt-codex"));
     try testing.expect(!forgotten.removed);
     try testing.expect(forgotten.sign_in.removed);
-    try testing.expectEqual(cc.api_oauth_revoke.RevokeOutcome.revoked, forgotten.sign_in.revoke);
+    try testing.expectEqual(core.api_oauth_revoke.RevokeOutcome.revoked, forgotten.sign_in.revoke);
     try testing.expect(forgotten.unbound);
     try testing.expect(app.unbound() != null);
     try testing.expectEqual(@as(usize, 1), revoke_server.requestCount());
@@ -934,7 +617,7 @@ test "L2 chatgpt-codex: a used-up plan is asked once and says when it resets" {
     const a = case.arena();
     try case.storeSignIn(try accessToken(a, ACCOUNT));
     // Two and a half hours from now.
-    const body = try std.fmt.allocPrint(a, "{{\"error\":{{\"type\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\",\"plan_type\":\"plus\",\"resets_at\":{d}}}}}", .{cc.util_time.nowUnix() + 9_000});
+    const body = try std.fmt.allocPrint(a, "{{\"error\":{{\"type\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\",\"plan_type\":\"plus\",\"resets_at\":{d}}}}}", .{core.util_time.nowUnix() + 9_000});
     var backend = try harness.MockServer.startRepeatingStatus(body, "HTTP/1.1 429 Too Many Requests", "");
     defer backend.stop();
 

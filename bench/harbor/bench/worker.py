@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from bench.harbor import live_concurrency
-from bench.harbor.command import HARNESSES, split_model, without_host_credentials
+from bench.harbor.command import HARNESSES, harness_agent_kwargs, split_model, without_host_credentials
 from bench.harbor.bench.runner import acquire_worker_lock, atomic_json, now, release_worker_lock, runtime_env
 from bench.harbor.bench.account import Account
 from bench.harbor.profiling import (JUDGE_TOKEN_ENV, TimingRelay, auth_for, judge_argv, placeholder,
@@ -25,8 +25,13 @@ from bench.harbor.bench.executors import RemoteRun, signal_group, tunnel_unbound
 def agent_args(spec):
     harness = spec.get("harness")
     if harness:
-        return ["-a", HARNESSES[harness["name"]]["agent"], "-m", split_model(spec["model"])[1],
+        argv = ["-a", HARNESSES[harness["name"]]["agent"], "-m", split_model(spec["model"])[1],
                 "--ak", "version=" + harness["version"], "--api-key-name", spec["key_env"]]
+        for key, value in harness_agent_kwargs(harness).items():
+            text = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
+            if text:
+                argv += ["--ak", key + "=" + text]
+        return argv
     argv = ["-a", "bench.harbor.metacodes_agent:MetacodesAgent", "-m", spec["model"],
             "--ak", "bundle=" + spec["bundle"]]
     if spec.get("provider_config"):
@@ -47,7 +52,7 @@ def command(spec):
             "--ae", spec["key_env"] + "=${" + spec["key_env"] + "}",
             "-k", str(spec["attempts"]), "-n", str(spec["concurrency"]),
             "--max-retries", "0", "-o", spec["jobs_dir"], "--job-name", spec["name"], "-y"]
-    if spec.get("reasoning_effort"):
+    if spec.get("reasoning_effort") and "reasoning_effort" not in ((spec.get("harness") or {}).get("settings") or {}):
         argv += ["--ak", "reasoning_effort=" + spec["reasoning_effort"]]
     if spec.get("model_price"):
         price = {k: v for k, v in spec["model_price"].items() if k in ("input", "output", "cached_input", "cache_write")}

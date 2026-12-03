@@ -28,6 +28,8 @@ Run `zig build gate:pr` to execute the single AGENTS.md pre-submit checklist.
 - [API overview](API.md) — supported entry points, ownership, and compatibility.
 - [Source-level embedding](LIB_API.md) — Zig Runtime/Session and native delivery.
 - [AgentCore binary ABI](AGENTCORE_BINARY_ABI.md) — normative revisioned C ABI.
+- [Headless runner](HEADLESS_RUNNER.md) — `metacodes-runner`, the kernel's
+  print-mode executable, its command line and output contract.
 - [Wire protocol v1](WIRE_PROTOCOL.md) — versioned JSON lines for cross-process
   frontends, the capability exchange, and the additive/breaking change policy.
 - [Observability](OBSERVABILITY.md) — OpenTelemetry span tree per Run (GenAI
@@ -90,7 +92,7 @@ Run `zig build gate:pr` to execute the single AGENTS.md pre-submit checklist.
 
 ## Benchmarks and evaluation
 
-- [Bench workbench](../bench/BENCH_WORKBENCH.md) — `metacodes bench`: launch the
+- [Bench workbench](../bench/BENCH_WORKBENCH.md) — `metacodes-bench`: launch the
   browser workbench, run selected Harbor tasks, and inspect results.
 - [Benchmarks](BENCHMARKS.md) — performance gates, internal paired evidence,
   and the external WorkBuddy-Bench mainline with current ladder status.

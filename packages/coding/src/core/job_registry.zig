@@ -493,7 +493,10 @@ pub const JobRegistry = struct {
         defer self.allocator.free(cmd_z);
         var argv: [6]?[*:0]const u8 = undefined;
         shell_mod.deriveExecArgs(shell, cmd_z.ptr, &argv);
-        const proc = process.spawnToFilesStopping(argv[0..], out_fd, err_fd, cwd, true, supervision.treeStop()) catch |e| return switch (e) {
+        var env_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer env_arena.deinit();
+        const env = try shell_mod.bashToolEnvironment(env_arena.allocator());
+        const proc = process.spawnToFilesStopping(argv[0..], out_fd, err_fd, cwd, true, env, supervision.treeStop()) catch |e| return switch (e) {
             // 子进程自己交代的失败原样上抛:Bash 据此告诉模型是 cwd 没了还是 shell 起不来,
             // 而不是登记一个 exit 127、双空流的 job 让模型去猜。
             error.ChildChdirFailed, error.ChildExecFailed => e,
@@ -573,6 +576,54 @@ pub const JobRegistry = struct {
             if (j.status == .running and std.mem.eql(u8, j.owner.asSlice(), owner.asSlice())) n += 1;
         }
         return n;
+    }
+
+    pub const BackgroundView = struct {
+        id: [12]u8,
+        monitor: bool,
+        status: JobStatus,
+        exit_code: ?i32,
+        started_ms: util_time.Millis,
+        ended_ms: ?util_time.Millis,
+        command_preview: []const u8,
+        stdout_path: ?[]const u8,
+        stderr_path: ?[]const u8,
+    };
+
+    pub fn backgroundJobsForOwner(self: *JobRegistry, allocator: std.mem.Allocator, owner: SessionId) ![]BackgroundView {
+        self.lock();
+        defer self.unlock();
+        self.reapExitedLocked();
+        var views: std.ArrayList(BackgroundView) = .empty;
+        errdefer views.deinit(allocator);
+        for (self.jobs.items) |*entry| {
+            if (entry.retention != .background or !std.mem.eql(u8, &entry.owner.bytes, &owner.bytes)) continue;
+            try views.append(allocator, backgroundView(entry));
+        }
+        return views.toOwnedSlice(allocator);
+    }
+
+    pub fn backgroundJobForOwner(self: *JobRegistry, id: []const u8, owner: SessionId) ?BackgroundView {
+        self.lock();
+        defer self.unlock();
+        self.reapExitedLocked();
+        const entry = self.getPtrLocked(id) orelse return null;
+        if (entry.retention != .background or !std.mem.eql(u8, &entry.owner.bytes, &owner.bytes)) return null;
+        return backgroundView(entry);
+    }
+
+    fn backgroundView(entry: *const JobEntry) BackgroundView {
+        return .{
+            .id = entry.id,
+            .monitor = entry.kind == .monitor,
+            .status = entry.status,
+            .exit_code = entry.exit_code,
+            .started_ms = entry.started_ms,
+            .ended_ms = entry.ended_ms,
+            .command_preview = entry.command_preview,
+            .stdout_path = if (entry.spool_released) null else entry.stdout_path,
+            .stderr_path = if (entry.spool_released) null else entry.stderr_path,
+        };
     }
 
     /// 非阻塞 reap：对所有 running job waitpid(WNOHANG)，把已退出的状态更新。
@@ -1185,6 +1236,20 @@ fn readSpoolFrom(allocator: std.mem.Allocator, path: []const u8, offset: u64, ma
     return allocator.realloc(out, filled);
 }
 
+pub const SpoolTail = struct {
+    bytes: []u8,
+    total: u64,
+};
+
+pub fn readSpoolTailAlloc(allocator: std.mem.Allocator, path: []const u8, max: usize) !SpoolTail {
+    const total = spoolFileSize(path) catch |err| switch (err) {
+        error.OpenFailed => return .{ .bytes = try allocator.alloc(u8, 0), .total = 0 },
+        else => return err,
+    };
+    const start = total -| max;
+    return .{ .bytes = try readSpoolFrom(allocator, path, start, @intCast(total - start)), .total = total };
+}
+
 fn spoolFileSize(path: []const u8) !u64 {
     var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     if (path.len >= buf.len) return error.PathTooLong;
@@ -1238,6 +1303,45 @@ test "spawn and reap echo" {
     var buf: [64]u8 = undefined;
     const n = try pfs.readZ(fd, &buf);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "hello") != null);
+}
+
+test "a Bash job finds a command in the bundled tools directory after PATH" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "metacodes-bundled-probe", .data = "#!/bin/sh\necho bundled-probe-ran\n" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    var probe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const probe = try std.fmt.bufPrintZ(&probe_buf, "{s}/metacodes-bundled-probe", .{dir});
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(probe.ptr, 0o755));
+
+    const toolchain = @import("metacodes-base").util.toolchain;
+    toolchain.test_bundled_tools_dir_override = dir;
+    defer toolchain.test_bundled_tools_dir_override = null;
+
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+    const j = try r.spawnBackground("metacodes-bundled-probe; printf '%s' \"$PATH\" | tail -c 1000 >&2", null);
+    var attempts: usize = 0;
+    while (attempts < 500) : (attempts += 1) {
+        util_time.sleepMs(10);
+        r.reapExited();
+        if (r.get(j.idSlice()).?.status != .running) break;
+    }
+    const done = r.get(j.idSlice()).?;
+    try std.testing.expectEqual(@as(?i32, 0), done.exit_code);
+
+    const out_fd = try pfs.openZ(done.stdout_path, .{ .ACCMODE = .RDONLY }, 0);
+    defer _ = pfs.close(out_fd);
+    var out: [128]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, out[0..try pfs.readZ(out_fd, &out)], "bundled-probe-ran") != null);
+
+    const err_fd = try pfs.openZ(done.stderr_path, .{ .ACCMODE = .RDONLY }, 0);
+    defer _ = pfs.close(err_fd);
+    var err: [1024]u8 = undefined;
+    try std.testing.expect(std.mem.endsWith(u8, err[0..try pfs.readZ(err_fd, &err)], dir));
 }
 
 test "kill running job" {

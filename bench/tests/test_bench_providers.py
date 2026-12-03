@@ -27,8 +27,8 @@ from bench.harbor.viewer import server
 from bench.harbor.bench.providers import Providers, echoed, normalize_base_url, reply_text
 from bench.harbor.bench.runner import RunManager, atomic_json
 from bench.harbor.bench.workbench import Workbench
-from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
-from scripts.eval.tests.posix_only import POSIX
+from bench.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
+from bench.tests.posix_only import POSIX
 from bench.tests.test_bench_workbench import fixture, offline_hugging_face, stop_profiles_and_workers, wait_run
 
 KEY = 'imported-secret-key-1234'
@@ -429,7 +429,7 @@ class ProviderCliTest(unittest.TestCase):
     def run_cli(self, *argv, stdin=''):
         out = io.StringIO()
         with redirect_stdout(out), patch('sys.stdin', io.StringIO(stdin)):
-            code = cli.main(['--state-root', str(self.state), *argv])
+            code = cli.main(['--state-dir', str(self.state), *argv])
         return code, out.getvalue()
 
     def test_add_reads_the_key_from_an_environment_variable_and_probe_reports(self):

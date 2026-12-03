@@ -49,6 +49,7 @@ SECURITY_HEADERS = (
 # A profile run lists task names for every dataset; other bodies are small.
 POST_LIMITS = {"/api/profiles/run": 512 * 1024}
 POST_LIMIT = 16384
+CHANGE_PING_S = 15.0
 
 
 def _authority(netloc, scheme):
@@ -210,7 +211,9 @@ def make_handler(workbench: Workbench, public_url=None):
                 self.send_json({"error": "internal error"}, 500)
 
         def route(self, path: str, query: dict) -> None:
-            if path in STATIC:
+            if path == "/api/changes":
+                self.stream_changes()
+            elif path in STATIC:
                 name, mime = STATIC[path]
                 self.send_bytes((STATIC_DIR / name).read_bytes(), mime)
             elif path == "/api/workbench":
@@ -286,6 +289,25 @@ def make_handler(workbench: Workbench, public_url=None):
             else:
                 self.send_json({"error": "not found"}, 404)
 
+        def stream_changes(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            for name, value in SECURITY_HEADERS:
+                self.send_header(name, value)
+            self.end_headers()
+            self.close_connection = True
+            seen = workbench.change_version()
+            try:
+                self.wfile.write(b"retry: 5000\n\n")
+                self.wfile.flush()
+                while not self.server.stopping.is_set():
+                    version = workbench.wait_change(seen, CHANGE_PING_S)
+                    self.wfile.write(b"data: changed\n\n" if version != seen else b": ping\n\n")
+                    self.wfile.flush()
+                    seen = version
+            except ConnectionError:
+                pass
+
         def send_found(self, value, missing: str) -> None:
             if value is None:
                 self.send_json({"error": missing}, 404)
@@ -318,7 +340,12 @@ def make_handler(workbench: Workbench, public_url=None):
 class WorkbenchHTTPServer(ThreadingHTTPServer):
     workbench: Optional[Workbench] = None
 
+    def __init__(self, *args, **kwargs):
+        self.stopping = threading.Event()
+        super().__init__(*args, **kwargs)
+
     def server_close(self):
+        self.stopping.set()
         super().server_close()
         if self.workbench is not None:
             self.workbench.close()
@@ -359,6 +386,7 @@ def main(argv=None) -> int:
     workbench = Workbench(data.Library(args.jobs_dir), manager)
     server = make_server(workbench, args.bind, args.port, args.public_url)
     workbench.sync_in_background()
+    workbench.watch_changes()
     address, port = server.server_address[:2]
     listen_url = f"http://{'127.0.0.1' if address == '0.0.0.0' else address}:{port}/"
     url = (args.public_url or listen_url).rstrip("/") + "/"

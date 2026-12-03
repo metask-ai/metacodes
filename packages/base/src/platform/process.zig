@@ -210,20 +210,20 @@ pub fn runInherit(argv: []const ?[*:0]const u8, inherit_env: bool) CaptureError!
         win.CloseHandle(pi.hThread);
         return @bitCast(code);
     }
-    g_fork_serial.lock();
+    serialLock();
     const report = ReportPipe.open() orelse {
-        g_fork_serial.unlock();
+        serialUnlock();
         return error.PipeFailed;
     };
     const pid = std.c.fork();
     if (pid < 0) {
         report.closeBoth();
-        g_fork_serial.unlock();
+        serialUnlock();
         return error.SpawnFailed;
     }
     if (pid == 0) execChild(argv, inherit_env, null, report.wr);
     _ = std.c.close(report.wr);
-    g_fork_serial.unlock();
+    serialUnlock();
     if (awaitChildReport(report, pid)) |failure| return spawnFailureError(failure);
     return posixExitCode(waitpidRetry(pid));
 }
@@ -244,15 +244,15 @@ pub fn spawnDetached(argv: []const ?[*:0]const u8, inherit_env: bool) CaptureErr
         win.CloseHandle(pi.hThread);
         return;
     }
-    g_fork_serial.lock();
+    serialLock();
     const report = ReportPipe.open() orelse {
-        g_fork_serial.unlock();
+        serialUnlock();
         return error.PipeFailed;
     };
     const pid = std.c.fork();
     if (pid < 0) {
         report.closeBoth();
-        g_fork_serial.unlock();
+        serialUnlock();
         return error.SpawnFailed;
     }
     if (pid == 0) {
@@ -265,7 +265,7 @@ pub fn spawnDetached(argv: []const ?[*:0]const u8, inherit_env: bool) CaptureErr
         execChild(argv, inherit_env, null, report.wr);
     }
     _ = std.c.close(report.wr);
-    g_fork_serial.unlock();
+    serialUnlock();
     // 父：fire-and-forget，不 waitpid（对齐原 openBrowser）——除非子进程根本没起来:
     // 那时 awaitChildReport 已把它收尸,这里只把原因交出去。
     if (awaitChildReport(report, pid)) |failure| return spawnFailureError(failure);
@@ -286,15 +286,15 @@ pub fn spawnService(argv: []const ?[*:0]const u8, log_fd: c_int) CaptureError!vo
         releaseExited(handle);
         return;
     }
-    g_fork_serial.lock();
+    serialLock();
     const report = ReportPipe.open() orelse {
-        g_fork_serial.unlock();
+        serialUnlock();
         return error.PipeFailed;
     };
     const pid = std.c.fork();
     if (pid < 0) {
         report.closeBoth();
-        g_fork_serial.unlock();
+        serialUnlock();
         return error.SpawnFailed;
     }
     if (pid == 0) {
@@ -321,7 +321,7 @@ pub fn spawnService(argv: []const ?[*:0]const u8, log_fd: c_int) CaptureError!vo
         std.c._exit(0);
     }
     _ = std.c.close(report.wr);
-    g_fork_serial.unlock();
+    serialUnlock();
     // EOF arrives once the service has exec'd (close-on-exec) and the
     // intermediate has exited; a failure record means it never started.
     if (awaitChildReport(report, pid)) |failure| return spawnFailureError(failure);
@@ -547,9 +547,9 @@ fn spawnPipesPosix(argv: []const ?[*:0]const u8, options: PipeSpawnOptions) Capt
     var in_pipe: [2]std.c.fd_t = undefined; // 父写 → 子读
     var out_pipe: [2]std.c.fd_t = undefined; // 子写 → 父读
     // 从建第一条 pipe 到父端关完子进程侧的端,持 fork 串行锁(见 g_fork_serial)。
-    g_fork_serial.lock();
+    serialLock();
     var fork_locked = true;
-    defer if (fork_locked) g_fork_serial.unlock();
+    defer if (fork_locked) serialUnlock();
     if (!openPipeCloexec(&in_pipe)) return error.PipeFailed;
     if (!openPipeCloexec(&out_pipe)) {
         closePair(in_pipe);
@@ -579,7 +579,7 @@ fn spawnPipesPosix(argv: []const ?[*:0]const u8, options: PipeSpawnOptions) Capt
     _ = std.c.close(out_pipe[1]); // 父不写 stdout pipe
     _ = std.c.close(report.wr);
     _ = std.c.setpgid(pid, pid);
-    g_fork_serial.unlock(); // 子进程侧的端全关,可继承窗口结束
+    serialUnlock(); // 子进程侧的端全关,可继承窗口结束
     fork_locked = false;
     if (awaitChildReport(report, pid)) |failure| {
         _ = std.c.close(in_pipe[1]);
@@ -612,9 +612,9 @@ fn spawnPipesWindows(argv: []const ?[*:0]const u8, options: PipeSpawnOptions) Ca
     const cwd_w: ?[:0]u16 = if (cwd) |c| (std.unicode.utf8ToUtf16LeAllocZ(a, c) catch return error.SpawnFailed) else null;
     defer if (cwd_w) |w| a.free(w);
     // 可继承句柄窗口期串行(见 g_spawn_serial)。
-    g_spawn_serial.lock();
+    serialLock();
     var spawn_locked = true;
-    defer if (spawn_locked) g_spawn_serial.unlock();
+    defer if (spawn_locked) serialUnlock();
     // stdin uses a named pipe because anonymous CreatePipe handles do not
     // support overlapped I/O.  The parent keeps the overlapped server/write
     // endpoint; the child receives only the synchronous client/read endpoint.
@@ -624,8 +624,8 @@ fn spawnPipesWindows(argv: []const ?[*:0]const u8, options: PipeSpawnOptions) Ca
     var stdin_pipe_name_buf: [128]u8 = undefined;
     const stdin_pipe_name = std.fmt.bufPrintZ(
         &stdin_pipe_name_buf,
-        "\\\\.\\pipe\\metacodes-stdin-{d}-{d}",
-        .{ GetCurrentProcessId(), g_stdio_pipe_nonce.fetchAdd(1, .monotonic) },
+        "\\\\.\\pipe\\metacodes-stdin-{d}-{x}-{d}",
+        .{ GetCurrentProcessId(), @intFromPtr(&g_stdio_pipe_nonce), g_stdio_pipe_nonce.fetchAdd(1, .monotonic) },
     ) catch return error.PipeFailed;
     const stdin_pipe_name_w = std.unicode.utf8ToUtf16LeAllocZ(a, stdin_pipe_name) catch return error.PipeFailed;
     defer a.free(stdin_pipe_name_w);
@@ -760,7 +760,7 @@ fn spawnPipesWindows(argv: []const ?[*:0]const u8, options: PipeSpawnOptions) Ca
     const inherit_handles = handle_storage[0..if (stderr_handle != null) 3 else 2];
     const process_result = createProcessWithHandleListEnv(
         cmdline.ptr,
-        .{ .create_unicode_environment = env_block != null },
+        .{ .create_no_window = true, .create_unicode_environment = env_block != null },
         cwd_ptr,
         if (env_block) |block| @ptrCast(block.ptr) else null,
         &si,
@@ -777,7 +777,7 @@ fn spawnPipesWindows(argv: []const ?[*:0]const u8, options: PipeSpawnOptions) Ca
     const create_error = process_result.error_code;
     win.CloseHandle(in_rd); // 父端关子进程侧
     win.CloseHandle(out_wr);
-    g_spawn_serial.unlock(); // 可继承句柄的父端副本已全关
+    serialUnlock(); // 可继承句柄的父端副本已全关
     spawn_locked = false;
     if (created == .FALSE) {
         win.CloseHandle(in_wr);
@@ -836,7 +836,7 @@ pub fn spawnToFilesWithEnv(
     cwd: ?[]const u8,
     inherit_env: bool,
 ) CaptureError!ProcHandle {
-    return spawnToFilesStopping(argv, out_fd, err_fd, cwd, inherit_env, .best_effort);
+    return spawnToFilesStopping(argv, out_fd, err_fd, cwd, inherit_env, null, .best_effort);
 }
 
 /// `.required`: the Windows child runs only inside its own Job Object, so
@@ -850,6 +850,7 @@ pub fn spawnToFilesStopping(
     err_fd: c_int,
     cwd: ?[]const u8,
     inherit_env: bool,
+    env: ?[]const [:0]const u8,
     tree_stop: TreeStop,
 ) CaptureError!ProcHandle {
     last_spawn_failure = null;
@@ -862,19 +863,24 @@ pub fn spawnToFilesStopping(
         const a = std.heap.page_allocator;
         const cmdline = buildWindowsCmdline(a, argv) catch return error.SpawnFailed;
         defer a.free(cmdline);
+        const env_block: ?[]u16 = if (env) |entries|
+            (buildWindowsEnvBlock(a, entries) catch return error.SpawnFailed)
+        else
+            null;
+        defer if (env_block) |block| a.free(block);
         // 缺陷 B 修复:cwd 转 UTF-16。
         const cwd_w: ?[:0]u16 = if (cwd) |c| (std.unicode.utf8ToUtf16LeAllocZ(a, c) catch return error.SpawnFailed) else null;
         defer if (cwd_w) |w| a.free(w);
         // 可继承句柄窗口期串行(见 g_spawn_serial);spawn 后立即撤销落盘 fd 的可继承标记
         // ——fd 生命周期远长于本次 spawn,留着会泄给后续任何 bInheritHandles 子进程。
-        g_spawn_serial.lock();
+        serialLock();
         if (SetHandleInformation(out_h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0) {
-            g_spawn_serial.unlock();
+            serialUnlock();
             return error.SpawnFailed;
         }
         if (SetHandleInformation(err_h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0) {
             _ = SetHandleInformation(out_h, HANDLE_FLAG_INHERIT, 0);
-            g_spawn_serial.unlock();
+            serialUnlock();
             return error.SpawnFailed;
         }
         // Give the child an explicit NUL stdin and include it in the
@@ -884,7 +890,7 @@ pub fn spawnToFilesStopping(
         const nul_r = openNulRead() catch {
             _ = SetHandleInformation(out_h, HANDLE_FLAG_INHERIT, 0);
             _ = SetHandleInformation(err_h, HANDLE_FLAG_INHERIT, 0);
-            g_spawn_serial.unlock();
+            serialUnlock();
             return error.PipeFailed;
         };
         var si = std.mem.zeroes(win.STARTUPINFOW);
@@ -900,11 +906,19 @@ pub fn spawnToFilesStopping(
         appendUniqueHandle(&inherit_handles, &inherit_count, nul_r);
         var pi = std.mem.zeroes(win.PROCESS.INFORMATION);
         const cwd_ptr: ?win.LPCWSTR = if (cwd_w) |w| w.ptr else null;
-        const process_result = createProcessWithHandleList(cmdline.ptr, .{ .create_no_window = true, .create_suspended = true }, cwd_ptr, &si, &pi, inherit_handles[0..inherit_count]) catch {
+        const process_result = createProcessWithHandleListEnv(
+            cmdline.ptr,
+            .{ .create_no_window = true, .create_suspended = true, .create_unicode_environment = env_block != null },
+            cwd_ptr,
+            if (env_block) |block| @ptrCast(block.ptr) else null,
+            &si,
+            &pi,
+            inherit_handles[0..inherit_count],
+        ) catch {
             win.CloseHandle(nul_r);
             _ = SetHandleInformation(out_h, HANDLE_FLAG_INHERIT, 0);
             _ = SetHandleInformation(err_h, HANDLE_FLAG_INHERIT, 0);
-            g_spawn_serial.unlock();
+            serialUnlock();
             return error.SpawnFailed;
         };
         const created = process_result.created;
@@ -912,7 +926,7 @@ pub fn spawnToFilesStopping(
         win.CloseHandle(nul_r);
         _ = SetHandleInformation(out_h, HANDLE_FLAG_INHERIT, 0);
         _ = SetHandleInformation(err_h, HANDLE_FLAG_INHERIT, 0);
-        g_spawn_serial.unlock();
+        serialUnlock();
         if (created == .FALSE) return windowsSpawnFailure(create_error, cwd);
         const job = jobContaining(pi.hProcess);
         if (job == null and tree_stop == .required) {
@@ -932,15 +946,29 @@ pub fn spawnToFilesStopping(
         win.CloseHandle(pi.hThread);
         return proc;
     }
-    g_fork_serial.lock();
+    var envp_storage: ?[]?[*:0]const u8 = null;
+    defer if (envp_storage) |storage| std.heap.page_allocator.free(storage);
+    if (env) |entries| {
+        const storage = std.heap.page_allocator.alloc(?[*:0]const u8, entries.len + 1) catch return error.SpawnFailed;
+        for (entries, 0..) |entry, index| storage[index] = entry.ptr;
+        storage[entries.len] = null;
+        envp_storage = storage;
+    }
+    const envp: [*:null]const ?[*:0]const u8 = if (envp_storage) |storage|
+        @ptrCast(storage.ptr)
+    else if (inherit_env)
+        @ptrCast(std.c.environ)
+    else
+        &.{null};
+    serialLock();
     const report = ReportPipe.open() orelse {
-        g_fork_serial.unlock();
+        serialUnlock();
         return error.PipeFailed;
     };
     const pid = std.c.fork();
     if (pid < 0) {
         report.closeBoth();
-        g_fork_serial.unlock();
+        serialUnlock();
         return error.SpawnFailed;
     }
     if (pid == 0) {
@@ -951,11 +979,11 @@ pub fn spawnToFilesStopping(
         const in_fd = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
         // out_fd/err_fd 是调用方开的落盘文件:父进程关着 stdio 时它们也可能落在 0..2。
         wireStdioOrExit(.{ in_fd, out_fd, err_fd }, report.wr);
-        execChild(argv, inherit_env, cwd, report.wr);
+        execChildEnvp(argv, envp, cwd, report.wr);
     }
     _ = std.c.close(report.wr);
     _ = std.c.setpgid(pid, pid);
-    g_fork_serial.unlock();
+    serialUnlock();
     if (awaitChildReport(report, pid)) |failure| return spawnFailureError(failure);
     return pid;
 }
@@ -1116,11 +1144,52 @@ fn chdirChild(cwd: ?[]const u8) bool {
 var g_fork_serial: psync.Mutex = .{};
 
 pub fn forkSerialLock() void {
-    g_fork_serial.lock();
+    serialLock();
 }
 
 pub fn forkSerialUnlock() void {
-    g_fork_serial.unlock();
+    serialUnlock();
+}
+
+pub const SpawnLock = struct {
+    lock: *const fn () callconv(.c) void,
+    unlock: *const fn () callconv(.c) void,
+};
+
+var g_shared_spawn_lock = std.atomic.Value(?*const SpawnLock).init(null);
+
+pub fn shareSpawnLock(shared: *const SpawnLock) void {
+    if (g_shared_spawn_lock.cmpxchgStrong(null, shared, .acq_rel, .acquire)) |installed| {
+        std.debug.assert(installed.?.lock == shared.lock and installed.?.unlock == shared.unlock);
+    }
+}
+
+pub fn sharedSpawnLock() ?*const SpawnLock {
+    return g_shared_spawn_lock.load(.acquire);
+}
+
+pub fn stopSharingSpawnLockForTest() void {
+    g_shared_spawn_lock.store(null, .release);
+}
+
+fn localSerial() *psync.Mutex {
+    return if (is_windows) &g_spawn_serial else &g_fork_serial;
+}
+
+pub fn localSpawnSerialLock() callconv(.c) void {
+    localSerial().lock();
+}
+
+pub fn localSpawnSerialUnlock() callconv(.c) void {
+    localSerial().unlock();
+}
+
+fn serialLock() void {
+    if (g_shared_spawn_lock.load(.acquire)) |shared| shared.lock() else localSerial().lock();
+}
+
+fn serialUnlock() void {
+    if (g_shared_spawn_lock.load(.acquire)) |shared| shared.unlock() else localSerial().unlock();
 }
 
 fn closePair(p: [2]std.c.fd_t) void {
@@ -1371,9 +1440,9 @@ fn awaitChildReport(report: ReportPipe, pid: std.c.pid_t) ?SpawnFailure {
 fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts: CaptureOpts) CaptureError!Captured {
     // 从建第一条 pipe 到父端关完子进程侧的端,持 fork 串行锁(见 g_fork_serial);
     // 喂 stdin 与抽干在锁外。
-    g_fork_serial.lock();
+    serialLock();
     var fork_locked = true;
-    defer if (fork_locked) g_fork_serial.unlock();
+    defer if (fork_locked) serialUnlock();
 
     var out_pipe: [2]std.c.fd_t = undefined;
     if (!openPipeCloexec(&out_pipe)) return error.PipeFailed;
@@ -1424,7 +1493,7 @@ fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts
     if (opts.stdin_data != null) _ = std.c.close(in_pipe[0]);
     _ = std.c.close(report.wr);
     _ = std.c.setpgid(pid, pid);
-    g_fork_serial.unlock(); // 子进程侧的端全关,可继承窗口结束
+    serialUnlock(); // 子进程侧的端全关,可继承窗口结束
     fork_locked = false;
 
     if (awaitChildReport(report, pid)) |failure| {
@@ -1944,9 +2013,9 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
     const cwd_w: ?[:0]u16 = if (opts.cwd) |c| (std.unicode.utf8ToUtf16LeAllocZ(allocator, c) catch return error.SpawnFailed) else null;
     defer if (cwd_w) |w| allocator.free(w);
     // 可继承句柄窗口期串行(见 g_spawn_serial);锁外做 stdin 写与读取/等待。
-    g_spawn_serial.lock();
+    serialLock();
     var spawn_locked = true;
-    defer if (spawn_locked) g_spawn_serial.unlock();
+    defer if (spawn_locked) serialUnlock();
     var out_rd: win.HANDLE = undefined;
     var out_wr: win.HANDLE = undefined;
     try makeInheritablePipe(&out_rd, &out_wr);
@@ -2018,7 +2087,7 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
 
     var pi = std.mem.zeroes(win.PROCESS.INFORMATION);
     const cwd_ptr: ?win.LPCWSTR = if (cwd_w) |w| w.ptr else null;
-    const process_result = createProcessWithHandleList(cmdline.ptr, .{ .create_suspended = true }, cwd_ptr, &si, &pi, inherit_handles[0..inherit_count]) catch {
+    const process_result = createProcessWithHandleList(cmdline.ptr, .{ .create_no_window = true, .create_suspended = true }, cwd_ptr, &si, &pi, inherit_handles[0..inherit_count]) catch {
         win.CloseHandle(out_rd);
         win.CloseHandle(out_wr);
         if (err_rd) |h| win.CloseHandle(h);
@@ -2036,7 +2105,7 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
     if (in_rd) |h| win.CloseHandle(h); // 父端关 stdin read 端（子已继承副本）
     if (stdin_nul) |h| win.CloseHandle(h);
     win.CloseHandle(err_wr); // err_wr 恒有效(pipe wr 或 NUL),父端副本总要关
-    g_spawn_serial.unlock();
+    serialUnlock();
     spawn_locked = false;
     const tree: WindowsProc = .{ .process = pi.hProcess, .job = if (created != .FALSE) jobContaining(pi.hProcess) else null };
     defer if (tree.job) |job| win.CloseHandle(job);
@@ -2273,6 +2342,31 @@ test "spawned children get the default SIGPIPE back while the parent ignores it"
     defer a.free(r.stderr);
     try std.testing.expect(std.mem.indexOf(u8, r.stdout, "survived") == null);
 }
+
+test "capture and spawnPipes children on Windows do not share the parent's console" {
+    if (!is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const before = ConsoleCodePage.GetConsoleOutputCP();
+    if (before == 0) return error.SkipZigTest;
+    defer _ = ConsoleCodePage.SetConsoleOutputCP(before);
+    const other: [*:0]const u8 = if (before == 437) "chcp 850" else "chcp 437";
+    const a = std.testing.allocator;
+    const r = try capture(&.{ "cmd.exe", "/c", other, null }, a, .{ .timeout_ms = 10_000 });
+    a.free(r.stdout);
+    a.free(r.stderr);
+    try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+    try std.testing.expectEqual(before, ConsoleCodePage.GetConsoleOutputCP());
+
+    const child = try spawnPipes(&.{ "cmd.exe", "/c", other, null }, true, null);
+    defer child.closeStdout();
+    defer child.closeStdin();
+    while (child.tryWait() == .running) Sleep(10);
+    try std.testing.expectEqual(before, ConsoleCodePage.GetConsoleOutputCP());
+}
+
+const ConsoleCodePage = struct {
+    extern "kernel32" fn GetConsoleOutputCP() callconv(.winapi) win.UINT;
+    extern "kernel32" fn SetConsoleOutputCP(code_page: win.UINT) callconv(.winapi) win.BOOL;
+};
 
 test "captureStdout 便捷+非零 exit" {
     if (!procSpawnTestsEnabled()) return error.SkipZigTest;
@@ -2746,6 +2840,91 @@ test "capture: stdin larger than a pipe buffer reaches the child" {
     try std.testing.expect(!r.timed_out);
 }
 
+fn ignoreInterruptSignal(_: std.posix.SIG) callconv(.c) void {}
+
+const SignalStorm = struct {
+    target: std.c.pthread_t,
+    stop: std.atomic.Value(bool) = .init(false),
+    sent: usize = 0,
+    previous: std.posix.Sigaction = undefined,
+    thread: ?std.Thread = null,
+
+    fn start(self: *SignalStorm) !void {
+        const action: std.posix.Sigaction = .{
+            .handler = .{ .handler = ignoreInterruptSignal },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.USR1, &action, &self.previous);
+        self.thread = @import("thread.zig").spawn(.waiter, run, .{self}) catch |e| {
+            std.posix.sigaction(std.posix.SIG.USR1, &self.previous, null);
+            return e;
+        };
+    }
+
+    fn finish(self: *SignalStorm) void {
+        self.stop.store(true, .release);
+        if (self.thread) |thread| thread.join();
+        std.posix.sigaction(std.posix.SIG.USR1, &self.previous, null);
+    }
+
+    fn run(self: *SignalStorm) void {
+        while (!self.stop.load(.acquire)) {
+            const due = nowMs() + 20;
+            while (nowMs() < due and !self.stop.load(.acquire)) std.Thread.yield() catch {};
+            _ = std.c.pthread_kill(self.target, std.posix.SIG.USR1);
+            self.sent += 1;
+        }
+    }
+};
+
+test "capture: a signal without SA_RESTART while waiting on a running child does not fail the capture" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var storm = SignalStorm{ .target = std.c.pthread_self() };
+    try storm.start();
+    const result = capture(&.{ "/bin/sh", "-c", "sleep 0.5; echo done", null }, a, .{ .timeout_ms = 10_000 });
+    storm.finish();
+    const r = try result;
+    defer a.free(r.stdout);
+    defer a.free(r.stderr);
+    try std.testing.expect(storm.sent >= 5);
+    try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+    try std.testing.expectEqualStrings("done\n", r.stdout);
+}
+
+test "capture: a signal without SA_RESTART while feeding stdin does not truncate it" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const input = try a.alloc(u8, 256 * 1024);
+    defer a.free(input);
+    @memset(input, 'x');
+    var storm = SignalStorm{ .target = std.c.pthread_self() };
+    try storm.start();
+    const result = capture(&.{ "/bin/sh", "-c", "sleep 0.5; wc -c", null }, a, .{ .stdin_data = input, .timeout_ms = 10_000 });
+    storm.finish();
+    const r = try result;
+    defer a.free(r.stdout);
+    defer a.free(r.stderr);
+    try std.testing.expect(storm.sent >= 5);
+    try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+    try std.testing.expectEqualStrings("262144", std.mem.trim(u8, r.stdout, " \t\n"));
+}
+
+test "capture: signals without SA_RESTART do not extend the timeout" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var storm = SignalStorm{ .target = std.c.pthread_self() };
+    try storm.start();
+    const began = nowMs();
+    const result = capture(&.{ "/bin/sh", "-c", "sleep 10", null }, a, .{ .timeout_ms = 400 });
+    const elapsed = nowMs() - began;
+    storm.finish();
+    try std.testing.expectError(error.Timeout, result);
+    try std.testing.expect(storm.sent >= 5);
+    try std.testing.expect(elapsed < 3000);
+}
+
 test "Windows capture refuses to run the command when job assignment fails" {
     if (!is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -2829,12 +3008,53 @@ test "PipeChild.terminate kills TERM-ignoring descendants after the leader exits
 
 test "openPipeCloexec marks both ends close-on-exec" {
     if (is_windows) return error.SkipZigTest;
-    g_fork_serial.lock();
-    defer g_fork_serial.unlock();
+    serialLock();
+    defer serialUnlock();
     var fds: [2]std.c.fd_t = undefined;
     try std.testing.expect(openPipeCloexec(&fds));
     defer closePair(fds);
     for (fds) |fd| try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) & std.c.FD_CLOEXEC != 0);
+}
+
+const CountingSpawnLock = struct {
+    var locks = std.atomic.Value(u32).init(0);
+    var unlocks = std.atomic.Value(u32).init(0);
+
+    fn lock() callconv(.c) void {
+        _ = locks.fetchAdd(1, .monotonic);
+        localSpawnSerialLock();
+    }
+
+    fn unlock() callconv(.c) void {
+        _ = unlocks.fetchAdd(1, .monotonic);
+        localSpawnSerialUnlock();
+    }
+
+    const hook: SpawnLock = .{ .lock = lock, .unlock = unlock };
+};
+
+test "a shared spawn lock serializes forkSerialLock and capture instead of the local one" {
+    shareSpawnLock(&CountingSpawnLock.hook);
+    defer stopSharingSpawnLockForTest();
+    shareSpawnLock(&CountingSpawnLock.hook);
+    const locks_before = CountingSpawnLock.locks.load(.monotonic);
+    const unlocks_before = CountingSpawnLock.unlocks.load(.monotonic);
+    forkSerialLock();
+    forkSerialUnlock();
+    try std.testing.expectEqual(locks_before + 1, CountingSpawnLock.locks.load(.monotonic));
+    try std.testing.expectEqual(unlocks_before + 1, CountingSpawnLock.unlocks.load(.monotonic));
+    if (!procSpawnTestsEnabled()) return;
+    const a = std.testing.allocator;
+    const argv: []const ?[*:0]const u8 = if (is_windows)
+        &.{ "cmd.exe", "/c", "echo shared", null }
+    else
+        &.{ "/bin/sh", "-c", "echo shared", null };
+    const r = try capture(argv, a, .{ .timeout_ms = 10_000 });
+    defer a.free(r.stdout);
+    defer a.free(r.stderr);
+    try std.testing.expectEqual(@as(i32, 0), r.exit_code);
+    try std.testing.expectEqual(locks_before + 2, CountingSpawnLock.locks.load(.monotonic));
+    try std.testing.expectEqual(unlocks_before + 2, CountingSpawnLock.unlocks.load(.monotonic));
 }
 
 test "spawnPipes: a later spawn does not inherit the parent's ends" {

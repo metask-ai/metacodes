@@ -1,7 +1,7 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 29:
+C ABI v1 revision 30:
 
 - `metask/agentcore.h` — normative C11/C++17 layout declarations;
 - `zig/` — typed Zig consumer bindings;
@@ -19,9 +19,32 @@ C ABI v1 revision 29:
   see gets an entry here.
 
 Do not copy individual files into a release. Consume the complete generated bundle
-and validate its manifest, hashes, target, ABI version, exact 80-byte root, all
-seven mandatory typed tables, function slots, and reserved fields. Revision 29 is
+and validate its manifest, hashes, target, ABI version, exact 136-byte root, all
+fourteen mandatory typed tables, function slots, and reserved fields. Pin the bundle
+in a lock entry, per platform: a formal release by its version, any commit of
+`main` or of a `release/X.Y` maintenance branch by its commit, whose development
+bundle `.github/workflows/agentcore-dev.yml` publishes for 90 days.
+`python3 scripts/agentcore_release.py lock --commit <commit> --target <target>`
+prints the entry; `fetch-bundle --lock <file> --out <dir>` downloads the bundle,
+accepts it only at the locked SHA-256, ABI revision, target and commit or
+version, and unpacks it. A patch version keeps the ABI revision, a minor may
+move it with migration notes, and while ABI v1 is experimental the match is
+exact ([doc/RELEASE_AUTOMATION_DESIGN.md](../doc/RELEASE_AUTOMATION_DESIGN.md)
+§2b, §4). Revision 30 is
 the Agent Runtime surface; it does not expose an independent Completion client.
+`RuntimeConfigV1.settings` (Revision 30) hands the library the process settings
+a Host resolves at startup: log level, module filter, log file and whether the
+library may write its log to stderr, the state root, the model price table, the
+install layout and the SIGPIPE policy. They are process-wide: the first create
+that passes them applies them, and a later create may only repeat them.
+The Runtime table's `lock_process_spawn` and `unlock_process_spawn` are the
+library's process-wide child-process serial lock: a Host that creates child
+processes itself holds it from creating a child's pipes or inheritable handles
+until it has closed its copies of the child's ends.
+`RuntimeConfigV1.preview` is one `PREVIEW_*` bit per preview feature. The header
+names the spellings of each permission mode, and every SDK parses them the same
+way (Zig `PermissionMode.parseName`, Python `permission_mode_code`, Node
+`permissionModeCode`, Rust `permission_mode_code`).
 `SessionCreateConfigV1.prompt_profile` edits the named system-prompt sections
 (replace the identity, add Host sections; governance sections stay locked) and
 is frozen into the Session and its checkpoints; `session_control->set_prompt_profile`

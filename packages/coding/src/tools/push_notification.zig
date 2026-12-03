@@ -40,7 +40,7 @@ fn sendNotification(a: std.mem.Allocator, message: []const u8, abort: ?*const @i
             const script = try std.fmt.allocPrintSentinel(a, "display notification \"{s}\" with title \"MetaCode\"", .{escaped}, 0);
             defer a.free(script);
             const argv = [_]?[*:0]const u8{ "/usr/bin/osascript", "-e", script.ptr, null };
-            const out = common.spawnCaptureStdoutAbortableTimed(argv[0..], a, abort, 5_000) catch return false;
+            const out = @import("metacodes-base").util.spawn.captureStdout(argv[0..], a, abort, 5_000, 0) catch return false;
             a.free(out);
             return true;
         },
@@ -48,7 +48,7 @@ fn sendNotification(a: std.mem.Allocator, message: []const u8, abort: ?*const @i
             const msg_z = try a.dupeZ(u8, message);
             defer a.free(msg_z);
             const argv = [_]?[*:0]const u8{ "/usr/bin/env", "notify-send", "MetaCode", msg_z.ptr, null };
-            const out = common.spawnCaptureStdoutAbortableTimed(argv[0..], a, abort, 5_000) catch return false;
+            const out = @import("metacodes-base").util.spawn.captureStdout(argv[0..], a, abort, 5_000, 0) catch return false;
             a.free(out);
             return true;
         },

@@ -15,7 +15,7 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const SessionHost = cc.session_host.SessionHost;
 const HostedSession = cc.session_host.HostedSession;
@@ -1952,8 +1952,18 @@ test "L2 #445 SessionHost cron: a CronCreate prompt fires as the Session's next 
     const hosted = try host.open(.{ .config = config });
     defer host.release(hosted);
 
+    server.gateResponseAt(1);
+    errdefer server.releaseGatedResponse();
     try hosted.submit(.{ .text = "remind me" });
+    try server.waitUntilResponseGated();
     try hosted.submit(.{ .text = "second" });
+    {
+        var snapshot = try hosted.snapshot(a);
+        defer snapshot.deinit(a);
+        try std.testing.expectEqual(cc.session_host.Phase.running, snapshot.phase);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.queued);
+    }
+    server.releaseGatedResponse();
     try waitFor(&hosted.journal, "\"type\":\"run_done\"", 3);
 
     // The tool scheduled the job: its result reached the provider.
@@ -2153,8 +2163,12 @@ test "L2 #493 SessionHost cron: prompts due beyond max_queued stay due and fire 
 
     // The command is queued behind Run 1, so no prompt fires before it:
     // from then on the Write asks.
+    server.gateResponseAt(4);
+    errdefer server.releaseGatedResponse();
     try hosted.submit(.{ .text = "schedule" });
+    try server.waitUntilResponseGated();
     try hosted.command(.{ .set_permission_mode = .default });
+    server.releaseGatedResponse();
     try waitFor(&hosted.journal, "\"type\":\"ui_request\"", 1);
 
     {

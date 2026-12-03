@@ -1,7 +1,7 @@
 //! MCP 端到端测试：spawn mock_mcp_server → initialize → tools/list → tools/call。
 
 const std = @import("std");
-const cc = @import("cc");
+const cc = @import("test_core");
 const pfs = @import("platform").fs;
 const sync = @import("platform").sync;
 

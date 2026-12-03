@@ -23,6 +23,7 @@ comptime {
     _ = @import("component/plugin_process_test.zig");
     _ = @import("component/agent_session_permission_scope_test.zig");
     _ = @import("component/frontend_capabilities_test.zig");
+    _ = @import("component/kernel_runtime_test.zig");
     _ = @import("component/prompt_tool_coupling_test.zig");
     _ = @import("component/base_url_flag_test.zig");
     _ = @import("component/unknown_flag_test.zig");
@@ -37,8 +38,6 @@ comptime {
     _ = @import("component/delivery_cadence_test.zig");
     _ = @import("component/isolated_verifier_test.zig");
     _ = @import("component/learning_end_of_run_test.zig");
-    _ = @import("component/headless_json_test.zig");
-    _ = @import("component/output_semantics_test.zig");
     _ = @import("component/message_origin_test.zig");
     _ = @import("component/startup_catalogs_test.zig");
     _ = @import("component/mcp_background_startup_test.zig");
@@ -55,18 +54,15 @@ comptime {
     _ = @import("component/cli_command_prompt_test.zig");
     _ = @import("component/prompt_model_identity_test.zig");
     _ = @import("component/model_switch_compact_test.zig");
-    _ = @import("component/max_tokens_exhaustion_test.zig");
     _ = @import("component/symbol_capability_test.zig");
-    _ = @import("component/kg_integration_test.zig");
-    _ = @import("component/formal_kernel_test.zig");
     _ = @import("component/goal_state_test.zig");
-    _ = @import("component/usage_report_test.zig");
     _ = @import("component/auth_test.zig");
     _ = @import("component/render_region_test.zig");
     _ = @import("component/vterm_test.zig");
     _ = @import("component/render_region_contract_test.zig");
     _ = @import("component/redraw_window_contract_test.zig");
     _ = @import("component/resize_settle_test.zig");
+    _ = @import("component/box_row_test.zig");
     _ = @import("component/kitty_cursor_test.zig");
     _ = @import("component/keyboard_enhancement_env_test.zig");
     _ = @import("component/picker_frame_race_test.zig");
@@ -80,6 +76,7 @@ comptime {
     _ = @import("component/ui_backend_test.zig");
     _ = @import("component/openai_responses_test.zig");
     _ = @import("component/diff_highlight_test.zig");
+    _ = @import("component/tool_card_registry_test.zig");
     _ = @import("component/web_ui_test.zig");
     _ = @import("component/web_message_config_test.zig");
     _ = @import("component/web_auth_test.zig");
@@ -92,5 +89,4 @@ comptime {
     _ = @import("component/kg_state_test.zig");
     _ = @import("component/jev_default_test.zig");
     _ = @import("component/update_test.zig");
-    _ = @import("component/kgd_e2e_test.zig");
 }

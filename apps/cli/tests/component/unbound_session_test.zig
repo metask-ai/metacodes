@@ -22,6 +22,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
 const testing = std.testing;
@@ -209,8 +210,8 @@ test "unbound: init sends nothing, opens no session directory, and the banner sa
 
     // A request that got past the REPL would still not leave: the session
     // holds no key, and the transport refuses an empty one before it sends.
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     try testing.expectError(error.InvalidCredential, app.provider().sendStream(&messages, null, null, null, null, null, ""));
     try testing.expectEqual(@as(usize, 0), server.requestCount());
@@ -317,13 +318,13 @@ fn runCli(case: *Case, cli: []const u8, env: []const []const u8, args: []const [
     for ([_][]const u8{ cli, "--state-dir", case.state }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     try argv.append(a, null);
-    const out = try cc.tools_common.spawnCaptureWithStderrTimed(
+    const out = try core.tools_common.spawnCaptureWithStderrTimed(
         argv.items,
         a,
         null,
         60_000,
         null,
-        cc.tools_common.MAX_SPAWN_CAPTURE_BYTES,
+        core.tools_common.MAX_SPAWN_CAPTURE_BYTES,
         case.work,
     );
     return .{ .exit_code = out.exit_code, .stderr = out.stderr };
@@ -373,7 +374,7 @@ test "unbound: an incomplete Metask sign-in still stops -p (#484)" {
     const base_url = try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}", .{url[0 .. url.len - "/v1/messages".len]});
     const auth = try std.fmt.allocPrint(a,
         \\{{"oauth":{{"access_token":"at-incomplete","refresh_token":"rt-incomplete","token_type":"Bearer","expires_at":{d}}}}}
-    , .{cc.util_time.nowUnix() + 86_400});
+    , .{core.util_time.nowUnix() + 86_400});
     try case.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/auth.json", .data = auth });
     const auth_path = try std.fs.path.joinZ(a, &.{ case.state, "auth.json" });
     _ = @import("platform").fs.chmod(auth_path.ptr, 0o600);

@@ -3,7 +3,7 @@
 A web workbench over Harbor job directories: launch selected tasks/models,
 watch progress, then inspect how each task ended and why.
 
-The supported CLI is [`metacodes bench`](../../BENCH_WORKBENCH.md).
+The supported CLI is [`metacodes-bench`](../../BENCH_WORKBENCH.md).
 The server can still be started directly in read-only mode:
 
 ```sh
@@ -29,7 +29,9 @@ Outcomes follow [doc/BENCHMARKS.md](../../../doc/BENCHMARKS.md): `invalid`
 the pass rate; `agent 超时` counts as a failure. `空回复结束` marks a trial
 metacodes ended on a reply with no text and no tool call.
 
-Pages refresh every 10 s while a job runs. The server syncs the jobs
+A page showing a running job refreshes when the database announces a change,
+and only while its tab is visible ([how](../../BENCH_WORKBENCH.md#evaluation-database)).
+The server syncs the jobs
 directories into the [evaluation database](../../BENCH_WORKBENCH.md#evaluation-database)
 (`../store/`) and serves every view from it; names in requests are looked up
 in the database, never used as paths, and every value reaches the page as

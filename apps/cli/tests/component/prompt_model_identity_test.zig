@@ -16,6 +16,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const pfs = @import("platform").fs;
 
@@ -96,7 +97,7 @@ const Fixture = struct {
         const config = cc.parseArgsForTest(&argv, allocator);
         try std.testing.expect(config.parse_error == null);
 
-        self.previous_cwd = try cc.util_fs.getCwd(a);
+        self.previous_cwd = try core.util_fs.getCwd(a);
         errdefer a.free(self.previous_cwd);
         try chdirTo(repo);
         errdefer chdirTo(self.previous_cwd) catch {};

@@ -1,6 +1,6 @@
 """Shared machinery for the metacodes Harbor dataset adapters.
 
-Python 3.9, standard library only: the `metacodes bench` workbench imports
+Python 3.9, standard library only: the `metacodes-bench` workbench imports
 these modules from its embedded runtime (bench/assets.zig).
 
 What lives here:

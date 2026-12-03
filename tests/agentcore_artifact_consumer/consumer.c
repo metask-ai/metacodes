@@ -9,7 +9,7 @@
 #error "revision 28 must not retain historical callback aliases"
 #endif
 
-#if METASK_AGENTCORE_ABI_REVISION != 29u || \
+#if METASK_AGENTCORE_ABI_REVISION != 30u || \
     METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 != 16384u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1 != 64u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1 != 16777216u || \
@@ -64,8 +64,9 @@
     METASK_AGENTCORE_STATUS_MESSAGE_POSITION_OUT_OF_RANGE != 31u || \
     METASK_AGENTCORE_STATUS_NOT_USER_MESSAGE != 32u || \
     METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED != 33u || \
+    METASK_AGENTCORE_STATUS_CONFIG_CONFLICT != 34u || \
     METASK_AGENTCORE_MAX_STREAM_RETRY_BUDGET_V1 != 8u
-#error "source-free Revision 23-29 codes must match the public contract"
+#error "source-free Revision 23-30 codes must match the public contract"
 #endif
 
 #ifdef _WIN32
@@ -571,6 +572,15 @@ static int release_error(const metask_agentcore_api_v1 *api,
     return code;
 }
 
+static int owned_contains(const metask_agentcore_owned_bytes_v1 *owned, const char *needle) {
+    size_t length = strlen(needle);
+    if (owned->ptr == NULL || owned->len < length) return 0;
+    for (size_t at = 0; at + length <= owned->len; ++at) {
+        if (memcmp(owned->ptr + at, needle, length) == 0) return 1;
+    }
+    return 0;
+}
+
 /* 1 when the Session description contains `needle`. */
 static int description_contains(const metask_agentcore_api_v1 *api,
                                 metask_agentcore_session *session,
@@ -836,6 +846,27 @@ int main(int argc, char **argv) {
     if (raw_api != api || api->buffer_release != raw_api->buffer_release ||
         api->runtime->create != raw_api->runtime->create ||
         api->runtime->destroy != raw_api->runtime->destroy ||
+        api->runtime->lock_process_spawn != raw_api->runtime->lock_process_spawn ||
+        api->runtime->unlock_process_spawn != raw_api->runtime->unlock_process_spawn ||
+        api->auth != raw_api->auth ||
+        api->auth->status != raw_api->auth->status ||
+        api->auth->import_token_response != raw_api->auth->import_token_response ||
+        api->provider != raw_api->provider ||
+        api->provider->list != raw_api->provider->list ||
+        api->provider->probe != raw_api->provider->probe ||
+        api->models != raw_api->models ||
+        api->models->list_offers != raw_api->models->list_offers ||
+        api->agents != raw_api->agents ||
+        api->agents->list != raw_api->agents->list ||
+        api->transcript != raw_api->transcript ||
+        api->transcript->read_messages != raw_api->transcript->read_messages ||
+        api->jobs != raw_api->jobs ||
+        api->jobs->cancel != raw_api->jobs->cancel ||
+        api->kg != raw_api->kg ||
+        api->kg->sync != raw_api->kg->sync ||
+        api->team->read_inbox != raw_api->team->read_inbox ||
+        api->mcp->begin_login != raw_api->mcp->begin_login ||
+        api->skill->set_overrides != raw_api->skill->set_overrides ||
         api->session->create != raw_api->session->create ||
         api->session->destroy != raw_api->session->destroy ||
         api->session->run_input != raw_api->session->run_input ||
@@ -895,6 +926,22 @@ int main(int argc, char **argv) {
     plugin_config.struct_size = sizeof(plugin_config);
     plugin_config.host_stream_tools = &stream_tool;
     plugin_config.host_stream_tool_count = 1;
+    api->runtime->lock_process_spawn();
+    api->runtime->unlock_process_spawn();
+    metask_agentcore_owned_bytes_v1 auth_status = {0};
+    if (api->auth->status(NULL, &auth_status, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
+        auth_status.ptr != NULL) {
+        return release_error(api, &diagnostic, 28);
+    }
+    api->buffer_release(&diagnostic);
+    metask_agentcore_owned_bytes_v1 provider_list = {0};
+    if (api->provider->list(NULL, &provider_list, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
+        provider_list.ptr != NULL) {
+        return release_error(api, &diagnostic, 68);
+    }
+    api->buffer_release(&diagnostic);
     metask_agentcore_runtime *runtime = NULL;
     if (api->runtime->create(
             &runtime_config, &plugin_config, &runtime, &diagnostic) !=
@@ -902,6 +949,57 @@ int main(int argc, char **argv) {
         runtime == NULL) {
         return release_error(api, &diagnostic, 12);
     }
+    static const uint8_t provider_request[] = "{\"provider\":7}";
+    metask_agentcore_bytes_view_v1 provider_view = {
+        provider_request, sizeof(provider_request) - 1};
+    if (api->provider->describe(runtime, provider_view, &provider_list, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
+        provider_list.ptr != NULL) {
+        return release_error(api, &diagnostic, 69);
+    }
+    api->buffer_release(&diagnostic);
+    static const uint8_t quota_request[] =
+        "{\"status\":429,\"body\":\"{\\\"error\\\":{\\\"type\\\":\\\"usage_not_included\\\"}}\"}";
+    metask_agentcore_bytes_view_v1 quota_view = {quota_request, sizeof(quota_request) - 1};
+    if (api->models->usage_quota(runtime, quota_view, &provider_list, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_OK ||
+        provider_list.ptr == NULL ||
+        !owned_contains(&provider_list, "not_included")) {
+        return release_error(api, &diagnostic, 70);
+    }
+    api->buffer_release(&provider_list);
+    metask_agentcore_mcp_login *mcp_login = NULL;
+    if (api->mcp->begin_login(NULL, provider_view, &mcp_login, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
+        mcp_login != NULL) {
+        return release_error(api, &diagnostic, 71);
+    }
+    api->buffer_release(&diagnostic);
+    static const uint8_t relative_cwd[] = "{\"cwd\":\"relative\"}";
+    metask_agentcore_bytes_view_v1 relative_view = {relative_cwd, sizeof(relative_cwd) - 1};
+    if (api->transcript->list_sessions(runtime, relative_view, &provider_list, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
+        provider_list.ptr == NULL ||
+        !owned_contains(&provider_list, "invalid_cwd")) {
+        return release_error(api, &diagnostic, 72);
+    }
+    api->buffer_release(&provider_list);
+    api->buffer_release(&diagnostic);
+    if (api->kg->status(runtime, relative_view, &provider_list, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
+        !owned_contains(&provider_list, "invalid_cwd")) {
+        return release_error(api, &diagnostic, 73);
+    }
+    api->buffer_release(&provider_list);
+    api->buffer_release(&diagnostic);
+    if (api->jobs->list(NULL, relative_view, &provider_list, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
+        provider_list.ptr != NULL ||
+        api->team->read_inbox(NULL, relative_view, &provider_list, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT) {
+        return release_error(api, &diagnostic, 74);
+    }
+    api->buffer_release(&diagnostic);
     metask_agentcore_mcp_configuration_v1 mcp_configuration = {0};
     mcp_configuration.struct_size = sizeof(mcp_configuration);
     mcp_configuration.desired_revision = 1;

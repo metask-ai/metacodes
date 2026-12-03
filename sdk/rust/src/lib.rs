@@ -63,6 +63,13 @@ impl Api {
             || !unsafe { validate_mcp_api(table.mcp) }
             || !unsafe { validate_goal_api(table.goal) }
             || !unsafe { validate_team_api(table.team) }
+            || !unsafe { validate_auth_api(table.auth) }
+            || !unsafe { validate_provider_api(table.provider) }
+            || !unsafe { validate_models_api(table.models) }
+            || !unsafe { validate_agents_api(table.agents) }
+            || !unsafe { validate_transcript_api(table.transcript) }
+            || !unsafe { validate_jobs_api(table.jobs) }
+            || !unsafe { validate_kg_api(table.kg) }
         {
             return Err(AbiError::UnsupportedAbi);
         }
@@ -129,6 +136,49 @@ impl Api {
             raw: NonNull::new(self.table().team.cast_mut()).expect("validated Team API"),
         }
     }
+
+    pub fn auth(self) -> AuthApi {
+        AuthApi {
+            raw: NonNull::new(self.table().auth.cast_mut()).expect("validated Auth API"),
+        }
+    }
+
+    pub fn provider(self) -> ProviderApi {
+        ProviderApi {
+            raw: NonNull::new(self.table().provider.cast_mut()).expect("validated Provider API"),
+        }
+    }
+
+    pub fn models(self) -> ModelsApi {
+        ModelsApi {
+            raw: NonNull::new(self.table().models.cast_mut()).expect("validated Models API"),
+        }
+    }
+
+    pub fn agents(self) -> AgentsApi {
+        AgentsApi {
+            raw: NonNull::new(self.table().agents.cast_mut()).expect("validated Agents API"),
+        }
+    }
+
+    pub fn transcript(self) -> TranscriptApi {
+        TranscriptApi {
+            raw: NonNull::new(self.table().transcript.cast_mut())
+                .expect("validated Transcript API"),
+        }
+    }
+
+    pub fn jobs(self) -> JobsApi {
+        JobsApi {
+            raw: NonNull::new(self.table().jobs.cast_mut()).expect("validated Jobs API"),
+        }
+    }
+
+    pub fn kg(self) -> KgApi {
+        KgApi {
+            raw: NonNull::new(self.table().kg.cast_mut()).expect("validated Kg API"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -147,6 +197,14 @@ impl RuntimeApi {
 
     pub fn destroy(self) -> raw::metask_agentcore_runtime_destroy_fn_v1 {
         self.table().destroy
+    }
+
+    pub fn lock_process_spawn(self) -> raw::metask_agentcore_lock_process_spawn_fn_v1 {
+        self.table().lock_process_spawn
+    }
+
+    pub fn unlock_process_spawn(self) -> raw::metask_agentcore_unlock_process_spawn_fn_v1 {
+        self.table().unlock_process_spawn
     }
 }
 
@@ -255,6 +313,9 @@ impl SkillApi {
     pub fn bind_policy(self) -> raw::metask_agentcore_session_bind_skills_fn_v1 {
         self.table().bind_policy
     }
+    pub fn set_overrides(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().set_overrides
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -280,6 +341,30 @@ impl McpApi {
     }
     pub fn update_selection(self) -> raw::metask_agentcore_session_update_mcp_fn_v1 {
         self.table().update_selection
+    }
+    pub fn list_configuration(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().list_configuration
+    }
+    pub fn edit_configuration(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().edit_configuration
+    }
+    pub fn begin_login(self) -> raw::metask_agentcore_mcp_begin_login_fn_v1 {
+        self.table().begin_login
+    }
+    pub fn poll_login(self) -> raw::metask_agentcore_mcp_poll_login_fn_v1 {
+        self.table().poll_login
+    }
+    pub fn submit_login_input(self) -> raw::metask_agentcore_mcp_submit_login_input_fn_v1 {
+        self.table().submit_login_input
+    }
+    pub fn cancel_login(self) -> raw::metask_agentcore_mcp_cancel_login_fn_v1 {
+        self.table().cancel_login
+    }
+    pub fn release_login(self) -> raw::metask_agentcore_mcp_release_login_fn_v1 {
+        self.table().release_login
+    }
+    pub fn logout(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().logout
     }
 }
 
@@ -338,6 +423,12 @@ impl TeamApi {
     pub fn poll(self) -> raw::metask_agentcore_team_poll_fn_v1 {
         self.table().poll
     }
+    pub fn deliver_message(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().deliver_message
+    }
+    pub fn read_inbox(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().read_inbox
+    }
 }
 
 unsafe fn validate_team_api(ptr: *const raw::metask_agentcore_team_api_v1) -> bool {
@@ -351,6 +442,285 @@ unsafe fn validate_team_api(ptr: *const raw::metask_agentcore_team_api_v1) -> bo
         && table.reserved0 == 0
         && table.describe.is_some()
         && table.poll.is_some()
+        && table.deliver_message.is_some()
+        && table.read_inbox.is_some()
+}
+
+#[derive(Clone, Copy)]
+pub struct AuthApi {
+    raw: NonNull<raw::metask_agentcore_auth_api_v1>,
+}
+
+impl AuthApi {
+    fn table(self) -> &'static raw::metask_agentcore_auth_api_v1 {
+        unsafe { self.raw.as_ref() }
+    }
+
+    pub fn status(self) -> raw::metask_agentcore_auth_status_fn_v1 {
+        self.table().status
+    }
+    pub fn begin_login(self) -> raw::metask_agentcore_auth_begin_login_fn_v1 {
+        self.table().begin_login
+    }
+    pub fn poll_login(self) -> raw::metask_agentcore_auth_poll_login_fn_v1 {
+        self.table().poll_login
+    }
+    pub fn submit_login_input(self) -> raw::metask_agentcore_auth_submit_login_input_fn_v1 {
+        self.table().submit_login_input
+    }
+    pub fn complete_login(self) -> raw::metask_agentcore_auth_complete_login_fn_v1 {
+        self.table().complete_login
+    }
+    pub fn cancel_login(self) -> raw::metask_agentcore_auth_cancel_login_fn_v1 {
+        self.table().cancel_login
+    }
+    pub fn release_login(self) -> raw::metask_agentcore_auth_release_login_fn_v1 {
+        self.table().release_login
+    }
+    pub fn logout(self) -> raw::metask_agentcore_auth_logout_fn_v1 {
+        self.table().logout
+    }
+    pub fn import_token_response(self) -> raw::metask_agentcore_auth_import_token_response_fn_v1 {
+        self.table().import_token_response
+    }
+}
+
+unsafe fn validate_auth_api(ptr: *const raw::metask_agentcore_auth_api_v1) -> bool {
+    if ptr.is_null()
+        || (ptr as usize) % std::mem::align_of::<raw::metask_agentcore_auth_api_v1>() != 0
+    {
+        return false;
+    }
+    let table = unsafe { &*ptr };
+    table.struct_size as usize == size_of::<raw::metask_agentcore_auth_api_v1>()
+        && table.reserved0 == 0
+        && table.status.is_some()
+        && table.begin_login.is_some()
+        && table.poll_login.is_some()
+        && table.submit_login_input.is_some()
+        && table.complete_login.is_some()
+        && table.cancel_login.is_some()
+        && table.release_login.is_some()
+        && table.logout.is_some()
+        && table.import_token_response.is_some()
+}
+
+#[derive(Clone, Copy)]
+pub struct ProviderApi {
+    raw: NonNull<raw::metask_agentcore_provider_api_v1>,
+}
+
+impl ProviderApi {
+    fn table(self) -> &'static raw::metask_agentcore_provider_api_v1 {
+        unsafe { self.raw.as_ref() }
+    }
+
+    pub fn list(self) -> raw::metask_agentcore_json_query_fn_v1 {
+        self.table().list
+    }
+    pub fn describe(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().describe
+    }
+    pub fn add_custom(self) -> raw::metask_agentcore_json_keyed_request_fn_v1 {
+        self.table().add_custom
+    }
+    pub fn remove_custom(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().remove_custom
+    }
+    pub fn set_default(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().set_default
+    }
+    pub fn probe(self) -> raw::metask_agentcore_json_keyed_request_fn_v1 {
+        self.table().probe
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ModelsApi {
+    raw: NonNull<raw::metask_agentcore_models_api_v1>,
+}
+
+impl ModelsApi {
+    fn table(self) -> &'static raw::metask_agentcore_models_api_v1 {
+        unsafe { self.raw.as_ref() }
+    }
+
+    pub fn list_offers(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().list_offers
+    }
+    pub fn validate_selection(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().validate_selection
+    }
+    pub fn resolve_selection(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().resolve_selection
+    }
+    pub fn usage_quota(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().usage_quota
+    }
+}
+
+unsafe fn validate_models_api(ptr: *const raw::metask_agentcore_models_api_v1) -> bool {
+    if ptr.is_null()
+        || (ptr as usize) % std::mem::align_of::<raw::metask_agentcore_models_api_v1>() != 0
+    {
+        return false;
+    }
+    let table = unsafe { &*ptr };
+    table.struct_size as usize == size_of::<raw::metask_agentcore_models_api_v1>()
+        && table.reserved0 == 0
+        && table.list_offers.is_some()
+        && table.validate_selection.is_some()
+        && table.resolve_selection.is_some()
+        && table.usage_quota.is_some()
+}
+
+#[derive(Clone, Copy)]
+pub struct AgentsApi {
+    raw: NonNull<raw::metask_agentcore_agents_api_v1>,
+}
+
+impl AgentsApi {
+    fn table(self) -> &'static raw::metask_agentcore_agents_api_v1 {
+        unsafe { self.raw.as_ref() }
+    }
+
+    pub fn list(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().list
+    }
+}
+
+unsafe fn validate_agents_api(ptr: *const raw::metask_agentcore_agents_api_v1) -> bool {
+    if ptr.is_null()
+        || (ptr as usize) % std::mem::align_of::<raw::metask_agentcore_agents_api_v1>() != 0
+    {
+        return false;
+    }
+    let table = unsafe { &*ptr };
+    table.struct_size as usize == size_of::<raw::metask_agentcore_agents_api_v1>()
+        && table.reserved0 == 0
+        && table.list.is_some()
+}
+
+#[derive(Clone, Copy)]
+pub struct TranscriptApi {
+    raw: NonNull<raw::metask_agentcore_transcript_api_v1>,
+}
+
+impl TranscriptApi {
+    fn table(self) -> &'static raw::metask_agentcore_transcript_api_v1 {
+        unsafe { self.raw.as_ref() }
+    }
+
+    pub fn list_sessions(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().list_sessions
+    }
+    pub fn read_messages(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().read_messages
+    }
+    pub fn resolve_session_id(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().resolve_session_id
+    }
+}
+
+unsafe fn validate_transcript_api(ptr: *const raw::metask_agentcore_transcript_api_v1) -> bool {
+    if ptr.is_null()
+        || (ptr as usize) % std::mem::align_of::<raw::metask_agentcore_transcript_api_v1>() != 0
+    {
+        return false;
+    }
+    let table = unsafe { &*ptr };
+    table.struct_size as usize == size_of::<raw::metask_agentcore_transcript_api_v1>()
+        && table.reserved0 == 0
+        && table.list_sessions.is_some()
+        && table.read_messages.is_some()
+        && table.resolve_session_id.is_some()
+}
+
+#[derive(Clone, Copy)]
+pub struct JobsApi {
+    raw: NonNull<raw::metask_agentcore_jobs_api_v1>,
+}
+
+impl JobsApi {
+    fn table(self) -> &'static raw::metask_agentcore_jobs_api_v1 {
+        unsafe { self.raw.as_ref() }
+    }
+
+    pub fn list(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().list
+    }
+    pub fn describe(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().describe
+    }
+    pub fn cancel(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().cancel
+    }
+}
+
+unsafe fn validate_jobs_api(ptr: *const raw::metask_agentcore_jobs_api_v1) -> bool {
+    if ptr.is_null()
+        || (ptr as usize) % std::mem::align_of::<raw::metask_agentcore_jobs_api_v1>() != 0
+    {
+        return false;
+    }
+    let table = unsafe { &*ptr };
+    table.struct_size as usize == size_of::<raw::metask_agentcore_jobs_api_v1>()
+        && table.reserved0 == 0
+        && table.list.is_some()
+        && table.describe.is_some()
+        && table.cancel.is_some()
+}
+
+#[derive(Clone, Copy)]
+pub struct KgApi {
+    raw: NonNull<raw::metask_agentcore_kg_api_v1>,
+}
+
+impl KgApi {
+    fn table(self) -> &'static raw::metask_agentcore_kg_api_v1 {
+        unsafe { self.raw.as_ref() }
+    }
+
+    pub fn status(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().status
+    }
+    pub fn plan_view(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().plan_view
+    }
+    pub fn sync(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().sync
+    }
+}
+
+unsafe fn validate_kg_api(ptr: *const raw::metask_agentcore_kg_api_v1) -> bool {
+    if ptr.is_null()
+        || (ptr as usize) % std::mem::align_of::<raw::metask_agentcore_kg_api_v1>() != 0
+    {
+        return false;
+    }
+    let table = unsafe { &*ptr };
+    table.struct_size as usize == size_of::<raw::metask_agentcore_kg_api_v1>()
+        && table.reserved0 == 0
+        && table.status.is_some()
+        && table.plan_view.is_some()
+        && table.sync.is_some()
+}
+
+unsafe fn validate_provider_api(ptr: *const raw::metask_agentcore_provider_api_v1) -> bool {
+    if ptr.is_null()
+        || (ptr as usize) % std::mem::align_of::<raw::metask_agentcore_provider_api_v1>() != 0
+    {
+        return false;
+    }
+    let table = unsafe { &*ptr };
+    table.struct_size as usize == size_of::<raw::metask_agentcore_provider_api_v1>()
+        && table.reserved0 == 0
+        && table.list.is_some()
+        && table.describe.is_some()
+        && table.add_custom.is_some()
+        && table.remove_custom.is_some()
+        && table.set_default.is_some()
+        && table.probe.is_some()
 }
 
 unsafe fn validate_runtime_api(ptr: *const raw::metask_agentcore_runtime_api_v1) -> bool {
@@ -364,6 +734,8 @@ unsafe fn validate_runtime_api(ptr: *const raw::metask_agentcore_runtime_api_v1)
         && table.reserved0 == 0
         && table.create.is_some()
         && table.destroy.is_some()
+        && table.lock_process_spawn.is_some()
+        && table.unlock_process_spawn.is_some()
 }
 
 unsafe fn validate_session_api(ptr: *const raw::metask_agentcore_session_api_v1) -> bool {
@@ -419,6 +791,7 @@ unsafe fn validate_skill_api(ptr: *const raw::metask_agentcore_skill_api_v1) -> 
         && table.resolve_catalog.is_some()
         && table.release_catalog.is_some()
         && table.bind_policy.is_some()
+        && table.set_overrides.is_some()
 }
 
 unsafe fn validate_mcp_api(ptr: *const raw::metask_agentcore_mcp_api_v1) -> bool {
@@ -434,6 +807,14 @@ unsafe fn validate_mcp_api(ptr: *const raw::metask_agentcore_mcp_api_v1) -> bool
         && table.refresh.is_some()
         && table.describe.is_some()
         && table.update_selection.is_some()
+        && table.list_configuration.is_some()
+        && table.edit_configuration.is_some()
+        && table.begin_login.is_some()
+        && table.poll_login.is_some()
+        && table.submit_login_input.is_some()
+        && table.cancel_login.is_some()
+        && table.release_login.is_some()
+        && table.logout.is_some()
 }
 
 /// Library-owned output buffer. Use this only for diagnostics, catalog/session
@@ -712,14 +1093,55 @@ impl raw::metask_agentcore_checkpoint_source_v1 {
     }
 }
 
+pub fn permission_mode_code(name: &str) -> Option<u32> {
+    if name.len() > 32 {
+        return None;
+    }
+    let spelled = |candidate: &str| match candidate {
+        "default" | "prompt" => Some(raw::METASK_AGENTCORE_PERMISSION_DEFAULT),
+        "acceptEdits" | "accept_edits" => Some(raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS),
+        "auto" => Some(raw::METASK_AGENTCORE_PERMISSION_AUTO),
+        "dontAsk" | "dont_ask" => Some(raw::METASK_AGENTCORE_PERMISSION_DONT_ASK),
+        "bypassPermissions" | "bypass_permissions" | "bypass" => Some(raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS),
+        _ => None,
+    };
+    spelled(name).or_else(|| spelled(&name.replace('-', "_")))
+}
+
+pub fn permission_mode_name(code: u32) -> Option<&'static str> {
+    match code {
+        raw::METASK_AGENTCORE_PERMISSION_DEFAULT => Some("default"),
+        raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS => Some("acceptEdits"),
+        raw::METASK_AGENTCORE_PERMISSION_AUTO => Some("auto"),
+        raw::METASK_AGENTCORE_PERMISSION_DONT_ASK => Some("dontAsk"),
+        raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS => Some("bypassPermissions"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn permission_mode_names_map_to_their_codes() {
+        assert_eq!(permission_mode_code("accept-edits"), Some(raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS));
+        assert_eq!(permission_mode_code("bypass"), Some(raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS));
+        assert_eq!(permission_mode_code("prompt"), Some(raw::METASK_AGENTCORE_PERMISSION_DEFAULT));
+        assert_eq!(permission_mode_code("plan"), None);
+        for code in 1..=5 {
+            assert_eq!(permission_mode_code(permission_mode_name(code).unwrap()), Some(code));
+        }
+    }
+
+    #[test]
     fn revision_fifteen_layout_codes_and_host_buffer_helpers_are_exact() {
-        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 29);
+        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 30);
+        assert_eq!(raw::METASK_AGENTCORE_PREVIEW_ALL, 31);
+        assert_eq!(std::mem::size_of::<raw::metask_agentcore_runtime_settings_v1>(), 120);
+        assert_eq!(std::mem::size_of::<raw::metask_agentcore_model_price_v1>(), 72);
         assert_eq!(raw::METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1, 16_384);
+        assert_eq!(raw::METASK_AGENTCORE_MAX_AUTH_REQUEST_BYTES_V1, 4_096);
         assert_eq!(raw::METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1, 64);
         assert_eq!(raw::METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1, 16_777_216);
         assert_eq!(size_of::<raw::metask_agentcore_submitted_input_v1>(), 48);
@@ -749,6 +1171,7 @@ mod tests {
         assert_eq!(raw::METASK_AGENTCORE_STATUS_MESSAGE_POSITION_OUT_OF_RANGE, 31);
         assert_eq!(raw::METASK_AGENTCORE_STATUS_NOT_USER_MESSAGE, 32);
         assert_eq!(raw::METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED, 33);
+        assert_eq!(raw::METASK_AGENTCORE_STATUS_CONFIG_CONFLICT, 34);
         assert_eq!(raw::METASK_AGENTCORE_CAPABILITY_SUPPORTED, 1);
         assert_eq!(raw::METASK_AGENTCORE_CAPABILITY_UNSUPPORTED, 2);
         assert_eq!(raw::METASK_AGENTCORE_MAX_MODEL_CAPABILITIES_V1, 256);
@@ -780,24 +1203,31 @@ mod tests {
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_APPLIED, 1);
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_SUPERSEDED, 2);
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_REJECTED, 3);
-        assert_eq!(size_of::<raw::metask_agentcore_runtime_api_v1>(), 24);
+        assert_eq!(size_of::<raw::metask_agentcore_runtime_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_session_api_v1>(), 56);
         assert_eq!(
             size_of::<raw::metask_agentcore_session_control_api_v1>(),
             88
         );
-        assert_eq!(size_of::<raw::metask_agentcore_skill_api_v1>(), 32);
-        assert_eq!(size_of::<raw::metask_agentcore_mcp_api_v1>(), 40);
+        assert_eq!(size_of::<raw::metask_agentcore_skill_api_v1>(), 40);
+        assert_eq!(size_of::<raw::metask_agentcore_mcp_api_v1>(), 104);
         assert_eq!(size_of::<raw::metask_agentcore_goal_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_goal_set_v1>(), 56);
         assert_eq!(size_of::<raw::metask_agentcore_goal_update_v1>(), 64);
-        assert_eq!(size_of::<raw::metask_agentcore_team_api_v1>(), 24);
+        assert_eq!(size_of::<raw::metask_agentcore_team_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_team_config_v1>(), 88);
         assert_eq!(raw::METASK_AGENTCORE_TEAM_ROLE_LEAD, 1);
         assert_eq!(raw::METASK_AGENTCORE_TEAM_ROLE_MEMBER, 2);
         assert_eq!(raw::METASK_AGENTCORE_MAX_TEAM_NAME_BYTES_V1, 64);
         assert_eq!(raw::METASK_AGENTCORE_MAX_TEAM_MEMBER_BYTES_V1, 64);
-        assert_eq!(size_of::<raw::metask_agentcore_api_v1>(), 80);
+        assert_eq!(size_of::<raw::metask_agentcore_auth_api_v1>(), 80);
+        assert_eq!(size_of::<raw::metask_agentcore_provider_api_v1>(), 56);
+        assert_eq!(size_of::<raw::metask_agentcore_models_api_v1>(), 40);
+        assert_eq!(size_of::<raw::metask_agentcore_agents_api_v1>(), 16);
+        assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 32);
+        assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 32);
+        assert_eq!(size_of::<raw::metask_agentcore_kg_api_v1>(), 32);
+        assert_eq!(size_of::<raw::metask_agentcore_api_v1>(), 136);
         assert_eq!(
             size_of::<raw::metask_agentcore_process_plugin_source_v1>(),
             48

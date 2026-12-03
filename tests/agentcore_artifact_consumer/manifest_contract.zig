@@ -117,7 +117,7 @@ pub const fixed_artifact_files = [_][]const u8{
 };
 
 pub const default_system_link_inputs = [_][]const u8{};
-pub const windows_system_link_inputs = [_][]const u8{ "advapi32", "crypt32" };
+pub const windows_system_link_inputs = [_][]const u8{ "advapi32", "crypt32", "ws2_32" };
 
 pub fn validateManifest(manifest: Manifest, expected: Expected) Error!void {
     if (manifest.schema_version != 1) return error.InvalidSchema;
@@ -135,8 +135,8 @@ pub fn validateManifest(manifest: Manifest, expected: Expected) Error!void {
     if (!std.mem.eql(u8, manifest.build.optimize, expected.optimize)) return error.OptimizeMismatch;
     if (manifest.build.strip != expected.strip) return error.StripMismatch;
     if (manifest.contract.binary_abi_version != 1 or
-        manifest.contract.binary_abi_revision != 29 or
-        manifest.contract.binary_abi_table_size != 80)
+        manifest.contract.binary_abi_revision != 30 or
+        manifest.contract.binary_abi_table_size != 136)
         return error.AbiMismatch;
     if (!std.mem.eql(u8, manifest.contract.binary_abi_status, "experimental")) return error.AbiStatusMismatch;
     const expected_link_inputs: []const []const u8 = if (std.mem.eql(u8, expected.os, "windows"))
@@ -321,8 +321,8 @@ fn validManifest() Manifest {
         .contract = .{
             .binary_abi_status = "experimental",
             .binary_abi_version = 1,
-            .binary_abi_revision = 29,
-            .binary_abi_table_size = 80,
+            .binary_abi_revision = 30,
+            .binary_abi_table_size = 136,
         },
         .shared_library = valid_shared_library,
         .runtime_assets = &valid_runtime_assets,
@@ -396,7 +396,7 @@ test "manifest requires target-specific system link inputs" {
 
     windows.link.system_libraries = &default_system_link_inputs;
     try std.testing.expectError(error.LinkInputsMismatch, validateManifest(windows, expected));
-    const extra = [_][]const u8{ "advapi32", "crypt32", "user32" };
+    const extra = [_][]const u8{ "advapi32", "crypt32", "ws2_32", "user32" };
     windows.link.system_libraries = &extra;
     try std.testing.expectError(error.LinkInputsMismatch, validateManifest(windows, expected));
 }

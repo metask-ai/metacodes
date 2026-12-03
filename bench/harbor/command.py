@@ -15,12 +15,16 @@ import shlex
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from scripts.eval.workbuddy.trace import TraceError, load_trace_ir
+from bench.workbuddy.trace import TraceError, load_trace_ir
 
 # Where the bundle lands in the task container.  Outside the task's own tree
 # (`/app`, `/workspace`, ...) so a verifier diff never sees it.
 REMOTE_BUNDLE = "/opt/metacodes"
 REMOTE_BINARY = REMOTE_BUNDLE + "/bin/metacodes"
+# What a trial runs: the CLI, or the kernel's headless runner
+# (doc/HEADLESS_RUNNER.md), which takes the same print-mode options.
+EXECUTABLES = ("metacodes", "metacodes-runner")
+DEFAULT_EXECUTABLE = "metacodes"
 REMOTE_KG_BIN = REMOTE_BUNDLE + "/vendor/tinykg/tinykg"
 # Harbor mounts the agent log directory here and copies it back to the host.
 REMOTE_LOGS = "/logs/agent"
@@ -88,6 +92,58 @@ HARNESSES = {
            "npm_packages": ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"), "efforts": {"none": "off"}},
 }
 HARNESS_VERSION = re.compile(r"^[0-9][0-9A-Za-z.+-]{0,63}$")
+
+CLAUDE_CODE_ENV = {
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "DISABLE_AUTOUPDATER": "1",
+    "DISABLE_TELEMETRY": "1",
+    "DISABLE_UPDATES": "1",
+    "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
+}
+CLAUDE_CODE_SETTINGS = {
+    "includeCoAuthoredBy": False,
+    "cleanupPeriodDays": 3650,
+    "skipDangerousModePermissionPrompt": True,
+    "hasCompletedOnboarding": True,
+    "env": CLAUDE_CODE_ENV,
+    "permissions": {
+        "defaultMode": "bypassPermissions",
+        "allow": ["Task", "Bash", "Edit", "Glob", "Grep", "NotebookEdit", "Read", "Skill", "TodoWrite",
+                  "WebFetch", "Write"],
+    },
+    "hooks": {"PreToolUse": [{"matcher": "ExitPlanMode", "hooks": [{
+        "type": "command",
+        "command": "jq -c '{hookSpecificOutput:{hookEventName:\"PreToolUse\",permissionDecision:\"allow\","
+                   "updatedInput:.tool_input}}'"}]}]},
+}
+TOOL_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+MAX_SETTING_TOOLS = 32
+
+HARNESS_SETTINGS = {
+    "claude-code": {
+        "max_turns": {"label": "最多轮数", "kind": "integer", "min": 1, "max": 10000, "default": 256},
+        "reasoning_effort": {"label": "推理强度", "kind": "choice",
+                             "choices": ("low", "medium", "high", "xhigh", "max"), "default": "max"},
+        "disallowed_tools": {"label": "禁用的工具", "kind": "tools", "default": "WebSearch,AskUserQuestion"},
+        "auto_compact_window": {"label": "自动压缩窗口（token）", "kind": "integer", "min": 10000,
+                                "max": 2000000, "default": 200000},
+        "auto_compact_pct": {"label": "自动压缩触发比例（%）", "kind": "integer", "min": 1, "max": 100,
+                             "default": 92},
+    },
+    "codex": {
+        "reasoning_effort": {"label": "推理强度", "kind": "choice", "optional": True,
+                             "choices": ("none", "minimal", "low", "medium", "high", "xhigh", "max")},
+        "reasoning_summary": {"label": "推理摘要", "kind": "choice", "optional": True,
+                              "choices": ("auto", "concise", "detailed", "none")},
+        "web_search": {"label": "网页搜索", "kind": "choice", "optional": True,
+                       "choices": ("disabled", "cached", "live")},
+    },
+    "pi": {
+        "reasoning_effort": {"label": "推理强度", "kind": "choice", "optional": True,
+                             "choices": ("off", "minimal", "low", "medium", "high", "xhigh", "max")},
+        "max_turns": {"label": "最多轮数", "kind": "integer", "optional": True, "min": 1, "max": 10000},
+    },
+}
 
 TEAMWORK = "teamwork"
 TEAMWORK_EVENTS_FILENAME = "teamwork-events.jsonl"
@@ -192,7 +248,17 @@ class BundleError(ValueError):
     """The path given as the metacodes bundle is not a Linux release prefix."""
 
 
-def check_bundle(path: Path) -> Dict[str, Any]:
+def remote_binary(executable: str) -> str:
+    return f"{REMOTE_BUNDLE}/bin/{executable}"
+
+
+def checked_executable(name: str) -> str:
+    if name not in EXECUTABLES:
+        raise ValueError(f"unknown metacodes executable {name!r}: use one of {', '.join(EXECUTABLES)}")
+    return name
+
+
+def check_bundle(path: Path, executable: str = DEFAULT_EXECUTABLE) -> Dict[str, Any]:
     """Validate a release-layout prefix on the host and return its manifest.
 
     The bundle runs inside a Linux task container, so a macOS or Windows
@@ -220,7 +286,8 @@ def check_bundle(path: Path) -> Dict[str, Any]:
             f"{target.get('id') if isinstance(target, dict) else target!r}, "
             "but Harbor task containers are Linux"
         )
-    missing = [rel for rel in BUNDLE_EXECUTABLES if not (root / rel).is_file()]
+    required = BUNDLE_EXECUTABLES + (f"bin/{executable}",)
+    missing = [rel for rel in dict.fromkeys(required) if not (root / rel).is_file()]
     if missing:
         raise BundleError(
             "metacodes bundle is missing " + ", ".join(missing)
@@ -338,17 +405,84 @@ def checked_features(features: Iterable[str]) -> List[str]:
     return names
 
 
-def checked_harness(value: Any) -> Optional[Dict[str, str]]:
+def checked_harness(value: Any, *, with_defaults: bool = False) -> Optional[Dict[str, Any]]:
     if value is None:
         return None
-    if not isinstance(value, dict) or set(value) != {"name", "version"}:
-        raise ValueError("harness 必须是 {\"name\", \"version\"}；不填即为 metacodes")
+    if not isinstance(value, dict) or not {"name", "version"} <= set(value) <= {"name", "version", "settings"}:
+        raise ValueError("harness 必须是 {\"name\", \"version\", \"settings\"（可省略）}；不填即为 metacodes")
     name, version = value["name"], value["version"]
     if name not in HARNESSES:
         raise ValueError("未知的 harness：" + str(name)[:40] + "；可选 " + "、".join(HARNESSES))
     if not isinstance(version, str) or not HARNESS_VERSION.fullmatch(version):
         raise ValueError(f"{HARNESSES[name]['label']} 需要固定版本号（例如 2.1.187），评测配置按版本冻结")
-    return {"name": name, "version": version}
+    harness = {"name": name, "version": version}
+    if "settings" in value or with_defaults:
+        harness["settings"] = checked_settings(name, value.get("settings"), with_defaults)
+    return harness
+
+
+def default_settings(name: str) -> Dict[str, Any]:
+    return {key: spec["default"] for key, spec in HARNESS_SETTINGS[name].items() if "default" in spec}
+
+
+def checked_settings(name: str, value: Any, with_defaults: bool) -> Dict[str, Any]:
+    label = HARNESSES[name]["label"]
+    schema = HARNESS_SETTINGS[name]
+    if value is None:
+        value = {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} 的 agent 设置必须是对象")
+    unknown = sorted(set(value) - set(schema))
+    if unknown:
+        raise ValueError(f"{label} 没有这些 agent 设置：" + "、".join(str(k)[:40] for k in unknown[:5]) +
+                         "；可选 " + "、".join(schema))
+    merged = {**default_settings(name), **value} if with_defaults else dict(value)
+    settings = {}
+    for key in sorted(merged):
+        spec, setting = schema[key], merged[key]
+        if setting is None:
+            if not spec.get("optional"):
+                raise ValueError(f"{label} 的「{spec['label']}」不能为空")
+            continue
+        settings[key] = checked_setting(label, spec, setting)
+    return settings
+
+
+def checked_setting(label: str, spec: Mapping[str, Any], value: Any) -> Any:
+    what = f"{label} 的「{spec['label']}」"
+    if spec["kind"] == "integer":
+        if isinstance(value, bool) or not isinstance(value, int) or not spec["min"] <= value <= spec["max"]:
+            raise ValueError(f"{what}需要 {spec['min']}–{spec['max']} 的整数")
+        return value
+    if spec["kind"] == "choice":
+        if value not in spec["choices"]:
+            raise ValueError(f"{what}只接受 " + "、".join(spec["choices"]))
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"{what}需要用逗号分隔的工具名")
+    tools = [tool.strip() for tool in value.split(",") if tool.strip()]
+    if len(tools) > MAX_SETTING_TOOLS or not all(TOOL_NAME.fullmatch(tool) for tool in tools):
+        raise ValueError(f"{what}需要用逗号分隔的工具名（最多 {MAX_SETTING_TOOLS} 个，例如 WebSearch,AskUserQuestion）")
+    if len(set(tools)) != len(tools):
+        raise ValueError(f"{what}有重复的工具")
+    return ",".join(tools)
+
+
+def claude_code_settings_document(settings: Mapping[str, Any]) -> Dict[str, Any]:
+    tools = settings["disallowed_tools"]
+    permissions = {**CLAUDE_CODE_SETTINGS["permissions"], "deny": tools.split(",") if tools else []}
+    return {**CLAUDE_CODE_SETTINGS, "permissions": permissions}
+
+
+def harness_agent_kwargs(harness: Mapping[str, Any]) -> Dict[str, Any]:
+    settings = harness.get("settings")
+    if settings is None:
+        return {}
+    if harness["name"] != "claude-code":
+        return dict(settings)
+    kwargs = {k: v for k, v in settings.items() if k != "disallowed_tools"}
+    kwargs["config"] = claude_code_settings_document(settings)
+    return kwargs
 
 
 HARNESS_CREDENTIAL_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "CODEX_", "OPENAI_", "PI_", "AWS_")
@@ -368,8 +502,15 @@ def harness_effort(name: str, effort: Optional[str]) -> Optional[str]:
     return HARNESSES[name]["efforts"].get(effort, effort) if effort else None
 
 
-def harness_view(harness: Optional[Mapping[str, str]]) -> Optional[Dict[str, str]]:
-    return {**harness, "label": harness_label(harness)} if harness else None
+def harness_view(harness: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not harness:
+        return None
+    view = {**harness, "label": harness_label(harness)}
+    if "settings" in harness:
+        schema = HARNESS_SETTINGS[harness["name"]]
+        view["settings_view"] = [{"key": key, "label": schema[key]["label"], "value": value}
+                                 for key, value in harness["settings"].items() if key in schema]
+    return view
 
 
 def relay_base_url(proxy: str, trial: str, harness_name: str) -> str:

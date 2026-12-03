@@ -15,14 +15,14 @@
 //!   写进 **caller 提供的 per-call buf**（非 SessionService 共享），各 UI 自渲染。
 
 const std = @import("std");
-const app_mod = @import("app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const types = @import("metacodes-internal").types;
 const model_command = @import("repl/model_command.zig");
-const model_availability = @import("metacodes-internal").api.model_availability;
 const theme_mod = @import("repl/tui/theme.zig");
 const session_theme = @import("repl/tui/session_theme.zig");
 const session_intent = @import("session_intent.zig");
 const agent_loop = @import("metacodes-internal").core.agent_loop;
+const hosted_session = @import("metacodes-internal").core.hosted_session;
 const conversation_mod = @import("metacodes-internal").core.conversation;
 const permission_mode = @import("metacodes-internal").permission.mode;
 const util_json = @import("metacodes-internal").util.json;
@@ -205,7 +205,7 @@ pub const SessionService = struct {
         // U11:档位/别名解析先于守卫——对齐 loop.zig /model use 路径。档位名
         // (low/mid/high;兼容 haiku/sonnet/opus)查当前 provider 档位表;未配置时
         // 按字面交给 provider 守卫拒绝(明确报错,不静默映射硬编码 ID,不无声 no-op)。
-        const resolved = model_availability.resolveTierName(self.app.activeModelTiers(), model_id);
+        const resolved = model_command.resolveTier(self.app.activeModelTiers(), model_id);
         // provider 守卫(对齐 loop.zig 旧 /model；顺带修 web /model 之前漏守卫)：收集当前
         // provider 的候选，拒绝跨 provider 的 model。候选 slice owned,元素借 catalog/BUILTINS。
         const candidates = model_command.collectCandidates(alloc, self.app.config.provider_kind, self.app.api_client.catalog.entries.items) catch {
@@ -213,7 +213,7 @@ pub const SessionService = struct {
         };
         defer alloc.free(candidates);
         if (!model_command.canUseInCurrentProvider(self.app.config.provider_kind, candidates, resolved)) {
-            return .{ .refused = .{ .kind = .err, .ok = false, .data = .{ .text = model_availability.unavailable_reason } } };
+            return .{ .refused = .{ .kind = .err, .ok = false, .data = .{ .text = model_command.unavailable_reason } } };
         }
         return .{ .model = resolved };
     }
@@ -221,7 +221,7 @@ pub const SessionService = struct {
     /// `/mode <name>`:按名设权限模式(U11 新增;TUI 此前只有 Shift+Tab 轮换,web 只有
     /// cycle——两侧都补齐命名设置)。接受官方驼峰/下划线/历史名及连字符形式(parseName)。
     pub fn setPermModeNamed(self: *SessionService, name: []const u8) CommandOutcome {
-        const mode = permission_mode.parseName(name) orelse {
+        const mode = @import("permission_names.zig").parseName(name) orelse {
             return .{ .kind = .err, .ok = false, .data = .{ .text = "unknown mode (try: default, accept-edits, auto, dont-ask, bypass)" } };
         };
         return self.setPermMode(mode);
@@ -616,7 +616,11 @@ fn shellDispatchImpl(self: *SessionService, alloc: std.mem.Allocator, command: [
 /// 等 7 字段;web 缺 lsp/swarm/background_request)——漂移在此收敛。
 /// 宿主专属字段(ui_requester、run_control 三件套、eval gate/policy、max_turns、
 /// spawn_tick_fn)由宿主在返回值上补;emit_tool_cards 默认开,WriterBackend 宿主可关。
-pub fn buildRunOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) agent_loop.Options {
+pub const RunOptions = hosted_session.RunOptions;
+pub const EventSink = hosted_session.EventSink;
+pub const BackendBridge = hosted_session.BackendBridge;
+
+pub fn buildHostedOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) hosted_session.RunOptions {
     // Nothing provider-visible exists before every MCP server has reported.
     // The REPL joins at its own join points (interruptibly); a path that got
     // here without one still sends the complete tool list, it only blocks.
@@ -630,73 +634,89 @@ pub fn buildRunOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) age
     // 都在这之后读)。REPL 在自己的 run 前也调它以便打印一行;这里的再次调用是 no-op。
     _ = app.refreshWorkspaceRoot();
     return .{
-        .session = app.session_id,
-        .preview = app.config.preview.features(),
-        // Span recording into the session store and the OTLP exporter (observer only).
-        .telemetry = @import("metacodes-internal").telemetry.telemetry.forSession(app.sessionDir()),
-        .verbose = app.config.verbose,
-        .abort = &app.abort,
-        // background_request 是**宿主契约字段**(.backgrounded 停由宿主尾声消化 + 复位,
-        // 目前只有主 REPL 实现,见 loop.zig 主 run 后的 .backgrounded 分支)——由该宿主自补。
-        // 注入/skill/web 路径不接:接了而不消化,残留 flag 会让后续注入 run 在第 1 轮前
-        // 静默 .backgrounded(宏 append 了却永不执行)。
-        // 过程义务门(verification_final_gate / requirement_ledger* / delivery_cadence* / progress_updates*)
-        // 同样是**宿主契约字段**,canonical 有意不带:它们各自在 run 末尾落一条终局
-        // 观测记录,而 trace 契约(scripts/eval/workbuddy/trace.py "duplicate delivery
-        // cadence record")只接受每份 journal 一条——注入宏 run(cron / retry / `/commit`)
-        // 与 web/daemon 多 run 会话若也接上,一次 `/commit` 就让整份 trace 作废。由能
-        // 出评估 trace 的宿主自补:headless 全部接;主 REPL run 只接 delivery_cadence
-        // (脚本化 e2e 走 REPL)。session_api_parity_test 钉住此排除。
-        .read_state = &app.read_state,
-        .edit_hl_cache = &app.edit_hl_cache,
-        .lsp = app.lsp_service,
-        .jobs = if (app.jobs) |*j| j else null,
-        .job_notifications = if (app.jobs) |*j| j else null,
-        .agent_jobs = if (app.agent_jobs) |*aj| aj else null,
-        .swarm = &app.swarm,
-        .tasks = &app.tasks,
-        .kg = if (app.kg) |*k| k else null,
-        .jev = app.jevAdvisor(),
-        .kg_projects_dir = app.kg_projects_dir,
-        .memdir_abs = app.memdir_abs,
-        .api_client = app.anthropicClientOrNull(),
-        .tool_defs = app.tool_defs,
-        .system_prompt = app.system_prompt,
-        .harnessmm = app.config.harnessmm,
-        .rsi = app.config.rsi,
-        .rsi_policy = if (app.rsi_policy) |*policy| &policy.parsed.value else null,
-        .inject_user_context = app.user_context,
-        .time_announcer = if (app.time_announcer) |*announcer| announcer else null,
-        .goal_meter = if (app.goal_meter) |*meter| meter else null,
-        .synthetic_user_input = synthetic_user_input,
-        .dyn_registry = &app.dyn_registry,
-        .host_services = app.hostServices(),
-        .hide_deferred_tools = true,
-        .project_dir = app.project_dir_or_empty(),
-        .agents = &app.agents,
-        .parent_model = app.activeModel(),
-        .model_tiers = app.activeModelTiers(),
-        .model_switch_compact = app.pendingModelSwitchCompact(),
-        .skills_set = app.currentSkills(),
-        .mcp_sessions = &app.mcp_sessions.items,
-        .mcp_unavailable = app.mcp_unavailable,
-        .mcp_late = app.mcpLateProbe(),
-        .tool_changes = app.toolChangesHook(),
-        .cron_registry = &app.cron_registry,
-        .sandbox = app.sandboxPtr(),
-        .cwd_abs = app.cwdAbs(),
-        .additional_dirs = app.additionalDirs(),
-        .home_dir = app.homeDir(),
-        .state_root = app.stateRoot(),
-        .artifact_root = app.sessionDir() orelse "",
-        .metask_ledger_protocol = if (std.ascii.eqlIgnoreCase(app.config.provider_profile orelse "", "metask"))
-            if (app.config.provider_kind == .openai) "openai_chat" else "anthropic_messages"
-        else
-            null,
-        .tool_result_metrics = &app.tool_result_metrics,
-        .file_change_journal = &app.file_change_journal,
-        .emit_tool_cards = true,
+        .workspace = .{
+            .project_dir = app.project_dir_or_empty(),
+            .cwd_abs = app.cwdAbs(),
+            .additional_dirs = app.additionalDirs(),
+            .home_dir = app.homeDir(),
+            .state_root = app.stateRoot(),
+            .artifact_root = app.sessionDir() orelse "",
+            .sandbox = app.sandboxPtr(),
+        },
+        .prompt = .{
+            .preview = app.config.preview.features(),
+            .system_prompt = app.system_prompt,
+            .tool_defs = app.tool_defs,
+            .parent_model = app.activeModel(),
+            .model_tiers = app.activeModelTiers(),
+            .model_switch_compact = app.pendingModelSwitchCompact(),
+            .synthetic_user_input = synthetic_user_input,
+            .inject_user_context = app.user_context,
+            .hide_deferred_tools = true,
+            .harnessmm = app.config.harnessmm,
+            .rsi = app.config.rsi,
+            .rsi_policy = if (app.rsi_policy) |*policy| &policy.parsed.value else null,
+            .metask_ledger_protocol = if (std.ascii.eqlIgnoreCase(app.config.provider_profile orelse "", "metask"))
+                if (app.config.provider_kind == .openai) "openai_chat" else "anthropic_messages"
+            else
+                null,
+            .verbose = app.config.verbose,
+        },
+        .objects = .{
+            .read_state = &app.read_state,
+            .jobs = if (app.jobs) |*j| j else null,
+            .job_notifications = if (app.jobs) |*j| j else null,
+            .agent_jobs = if (app.agent_jobs) |*aj| aj else null,
+            .swarm = &app.swarm,
+            .tasks = &app.tasks,
+            .cron_registry = &app.cron_registry,
+            .goal_meter = if (app.goal_meter) |*meter| meter else null,
+            .lsp = app.lsp_service,
+            .kg = if (app.kg) |*k| k else null,
+            .jev = app.jevAdvisor(),
+            .kg_projects_dir = app.kg_projects_dir,
+            .memdir_abs = app.memdir_abs,
+            .api_client = app.anthropicClientOrNull(),
+            .time_announcer = if (app.time_announcer) |*announcer| announcer else null,
+            .dyn_registry = &app.dyn_registry,
+            .host_services = app.hostServices(),
+            .agents = &app.agents,
+            .skills_set = app.currentSkills(),
+            .mcp_sessions = &app.mcp_sessions.items,
+            .mcp_unavailable = app.mcp_unavailable,
+            .tool_result_metrics = &app.tool_result_metrics,
+            .file_change_journal = &app.file_change_journal,
+            .telemetry = @import("metacodes-internal").telemetry.telemetry.forSession(app.sessionDir()),
+        },
+        .signals = .{
+            .mcp_late = app.mcpLateProbe(),
+            .tool_changes = app.toolChangesHook(),
+        },
     };
+}
+
+pub fn buildRunOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) agent_loop.Options {
+    return hosted_session.loopOptions(app.session_id, &app.abort, buildHostedOptions(app, synthetic_user_input));
+}
+
+pub fn runHosted(
+    app: *app_mod.App,
+    options: hosted_session.RunOptions,
+    events: hosted_session.EventSink,
+    input: ?hosted_session.HostInput,
+    allocator: std.mem.Allocator,
+) anyerror!agent_loop.RunResult {
+    return app.hosted.run(.{
+        .session = app.session_id,
+        .conversation = &app.conversation,
+        .provider = app.provider(),
+        .permission_ctx = &app.permission_ctx,
+        .abort = &app.abort,
+        .allocator = allocator,
+        .events = events,
+        .input = input,
+        .options = options,
+    });
 }
 
 // ============================================================================

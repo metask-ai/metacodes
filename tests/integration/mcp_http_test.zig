@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const cc = @import("cc");
+const cc = @import("test_core");
 const process = @import("platform").process;
 
 const MOCK = "tests/_harness/mock_mcp_http_server.py";

@@ -35,8 +35,7 @@
 //! The last rule is a ratchet for #445: `serve` and `--web` are to become
 //! transports over `packages/session/src/core/session_host.zig`, so no file under `apps/cli/src/daemon/`
 //! or `apps/cli/src/web/` may drive the kernel by importing `packages/coding/src/core/agent_loop.zig`.
-//! `HOST_KERNEL`'s baseline names the files that still do; like the library's,
-//! it may only shrink.
+//! `HOST_KERNEL`'s baseline is empty: both run through `HostedSession` now.
 //!
 //! The application side reaches the lower packages through one named module,
 //! `metacodes-internal`, rooted at `src/internal.zig`. Each use names the file
@@ -97,13 +96,29 @@ const SUBSYSTEMS = [_]Subsystem{
     },
     .{
         // The picker is a *client* of the control plane: the provider kernel
-        // and the terminal theme, and nothing else. Not `App`, not a client.
+        // and, for its view, the terminal theme, and nothing else. Not `App`,
+        // not a client.
         .name = "model picker",
-        .dir = "apps/cli/src/repl",
+        .dir = "packages/runner/src",
         .recursive = false,
-        .only = &.{ "model_picker.zig", "model_picker_view.zig" },
+        .only = &.{"model_picker.zig"},
         .modules = &.{ "std", "platform" },
         .reaches = &.{
+            "packages/ai/src/provider/ids.zig",
+            "packages/ai/src/provider/offer.zig",
+            "packages/ai/src/provider/controls.zig",
+            "packages/ai/src/provider/selection.zig",
+            "packages/ai/src/provider/control_plane.zig",
+        },
+    },
+    .{
+        .name = "model picker view",
+        .dir = "apps/cli/src/repl",
+        .recursive = false,
+        .only = &.{"model_picker_view.zig"},
+        .modules = &.{ "std", "platform" },
+        .reaches = &.{
+            "packages/runner/src/model_picker.zig",
             "apps/cli/src/repl/tui/ansi.zig",
             "apps/cli/src/repl/tui/theme.zig",
             "apps/cli/src/repl/tui/term.zig",
@@ -237,9 +252,9 @@ const LIBRARY = Library{
         "apps/cli/src/daemon/",
         "apps/cli/src/app/",
         "apps/cli/src/main.zig",
-        "apps/cli/src/app.zig",
         "apps/cli/src/session_service.zig",
         "apps/cli/src/session_intent.zig",
+        "packages/runner/",
     },
     .unbaselined = &.{ "packages/kernel/src/", "packages/coding/src/core/", "packages/guard/src/core/", "packages/ai/src/core/", "packages/session/src/core/" },
     .baseline = &.{},
@@ -270,12 +285,7 @@ const HOST_KERNEL = Ratchet{
     .name = "single session host (#445)",
     .dirs = &.{ "apps/cli/src/daemon/", "apps/cli/src/web/" },
     .target = "packages/coding/src/core/agent_loop.zig",
-    .baseline = &.{
-        // The daemon's per-session driver runs an `App` Run itself.
-        "apps/cli/src/daemon/app_driver.zig",
-        // `--web`'s driver loop, which `app_driver.zig` mirrors.
-        "apps/cli/src/web/session.zig",
-    },
+    .baseline = &.{},
 };
 
 /// Why `ratchet` is malformed, or null when it is not.
@@ -399,7 +409,7 @@ const Internal = struct {
 
     const name = "metacodes-internal";
     const root = "src/internal.zig";
-    const package_names = [_][]const u8{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork" };
+    const package_names = [_][]const u8{ "base", "lsp", "ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "runner" };
 
     const Package = struct {
         module: []const u8,
@@ -1185,7 +1195,7 @@ test "the real library's application side is the one #448 names" {
         "apps/cli/src/daemon/main.zig",
         "apps/cli/src/app/config.zig",
         "apps/cli/src/main.zig",
-        "apps/cli/src/app.zig",
+        "packages/runner/src/app.zig",
         "apps/cli/src/session_service.zig",
         "apps/cli/src/session_intent.zig",
     }) |path| try std.testing.expect(isAppSide(LIBRARY, path));
@@ -1255,7 +1265,7 @@ test "a host baseline entry whose import is gone fails the ratchet" {
 
 test "the host ratchet's baseline is under its directories and has no duplicate" {
     try std.testing.expectEqual(@as(?[]const u8, null), ratchetError(HOST_KERNEL));
-    try std.testing.expectEqual(@as(usize, 2), HOST_KERNEL.baseline.len);
+    try std.testing.expectEqual(@as(usize, 0), HOST_KERNEL.baseline.len);
     var ratchet = TEST_RATCHET;
     ratchet.baseline = &.{"src/session_service.zig"};
     try std.testing.expect(ratchetError(ratchet) != null);

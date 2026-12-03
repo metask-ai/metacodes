@@ -21,7 +21,7 @@ fn readGoal(
 }
 
 comptime {
-    if (wire.ABI_REVISION != 29 or
+    if (wire.ABI_REVISION != 30 or
         wire.MAX_STREAM_RETRY_BUDGET_V1 != 8 or
         wire.MAX_CREDENTIAL_BYTES_V1 != 16 * 1024 or
         wire.MAX_SUBMITTED_INPUTS_V1 != 64 or
@@ -77,7 +77,8 @@ comptime {
         wire.MAX_TEAM_MEMBER_BYTES_V1 != 64 or
         @intFromEnum(wire.Status.message_position_out_of_range) != 31 or
         @intFromEnum(wire.Status.not_user_message) != 32 or
-        @intFromEnum(wire.Status.message_position_compacted) != 33)
+        @intFromEnum(wire.Status.message_position_compacted) != 33 or
+        @intFromEnum(wire.Status.config_conflict) != 34)
         @compileError("source-free Revision 23-27 codes must match the public contract");
     if (@hasDecl(wire, "SessionRefreshSkillCatalogFnV1") or
         @hasField(wire.ApiV1, "session_refresh_skill_catalog"))
@@ -564,8 +565,72 @@ fn checkpointLimits() wire.CheckpointLimitsV1 {
     return limits;
 }
 
+const settings_child_flag = "--runtime-settings-child";
+const has_sigpipe = @import("builtin").os.tag != .windows;
+
+fn runtimeSettingsChild(log_path: []const u8) !void {
+    if (has_sigpipe) {
+        const default_action: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        std.posix.sigaction(std.posix.SIG.PIPE, &default_action, null);
+    }
+    const api = try sdk.Api.discover();
+    var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+    settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+    settings.log_level_code = wire.LOG_LEVEL_ERROR;
+    settings.log_stderr_code = wire.LOG_STDERR_SUPPRESSED;
+    settings.log_file = sdk.bytesView(log_path);
+    settings.signal_policy_code = wire.SIGNAL_POLICY_SIGPIPE_IGNORED;
+    var config = std.mem.zeroes(wire.RuntimeConfigV1);
+    config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    config.settings = &settings;
+    var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&diagnostic);
+    var runtime: ?*wire.RuntimeHandle = null;
+    try expectStatus(.ok, api.runtime().create()(&config, null, &runtime, &diagnostic), diagnostic);
+    try expectStatus(.ok, api.runtime().destroy()(runtime.?, &diagnostic), diagnostic);
+    if (!has_sigpipe) return;
+    var current: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.PIPE, null, &current);
+    if (current.handler.handler != std.posix.SIG.IGN) return error.SigpipeNotIgnoredAfterDestroy;
+    var fds: [2]std.c.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.PipeFailed;
+    _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    const byte = [_]u8{'x'};
+    if (std.c.write(fds[1], &byte, 1) != -1) return error.WriteToClosedPipeSucceeded;
+}
+
+fn verifyRuntimeSettingsInFreshProcess(init: std.process.Init, a: std.mem.Allocator, workspace: []const u8) !void {
+    const self_path = try std.process.executablePathAlloc(init.io, a);
+    const log_path = try std.fs.path.join(a, &.{ workspace, "settings-child.log" });
+    var environ = try init.environ_map.clone(a);
+    try environ.put("METACODES_LOG", "info");
+    const result = try std.process.run(a, init.io, .{
+        .argv = &.{ self_path, settings_child_flag, log_path },
+        .environ_map = &environ,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    });
+    switch (result.term) {
+        .exited => |code| if (code != 0) {
+            std.debug.print("runtime settings child exited {d}: {s}\n", .{ code, result.stderr });
+            return error.RuntimeSettingsChildFailed;
+        },
+        else => {
+            std.debug.print("runtime settings child stopped: {any}\n", .{result.term});
+            return error.RuntimeSettingsChildFailed;
+        },
+    }
+    if (result.stderr.len != 0) {
+        std.debug.print("runtime settings child wrote to stderr despite ERROR + SUPPRESSED: {s}\n", .{result.stderr});
+        return error.RuntimeSettingsChildWroteStderr;
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
+    const argv = try init.minimal.args.toSlice(a);
+    if (argv.len == 3 and std.mem.eql(u8, argv[1], settings_child_flag)) return runtimeSettingsChild(argv[2]);
     const api = try sdk.Api.discover();
     if (api.raw.abi_revision != wire.ABI_REVISION) return error.UnexpectedRevision;
     if (sdk.metask_agentcore_get_api(2) != null) return error.UnexpectedAbi;
@@ -577,6 +642,7 @@ pub fn main(init: std.process.Init) !void {
     const workspace = try std.fs.path.join(a, &.{ process_root, workspace_name });
     try std.Io.Dir.cwd().createDirPath(init.io, workspace);
     defer std.Io.Dir.cwd().deleteTree(init.io, workspace) catch {};
+    try verifyRuntimeSettingsInFreshProcess(init, a, workspace);
     const file_name = "artifact-read.txt";
     const file_path = try std.fs.path.join(a, &.{ workspace, file_name });
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = file_path, .data = "artifact-read-ok" });
@@ -668,15 +734,42 @@ pub fn main(init: std.process.Init) !void {
     };
     plugin_config.host_stream_tools = @ptrCast(&host_stream);
     plugin_config.host_stream_tool_count = 1;
+    const state_dir = try std.fs.path.join(a, &.{ workspace, "state" });
+    try std.Io.Dir.cwd().createDirPath(init.io, state_dir);
+    const log_path = try std.fs.path.join(a, &.{ workspace, "agentcore.log" });
+    var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+    settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+    settings.log_level_code = wire.LOG_LEVEL_INFO;
+    settings.log_file = sdk.bytesView(log_path);
+    settings.log_stderr_code = wire.LOG_STDERR_SUPPRESSED;
+    settings.state_dir = sdk.bytesView(state_dir);
+    settings.signal_policy_code = wire.SIGNAL_POLICY_SIGPIPE_IGNORED;
+    runtime_config.settings = &settings;
+    api.runtime().lockProcessSpawn()();
+    api.runtime().unlockProcessSpawn()();
     try expectStatus(.ok, api.runtime().create()(
         &runtime_config,
         &plugin_config,
         &runtime,
         &diagnostic,
     ), diagnostic);
+    const library_log = try std.Io.Dir.cwd().readFileAlloc(init.io, log_path, a, .limited(1024 * 1024));
+    if (std.mem.indexOf(u8, library_log, "runtime settings applied") == null) return error.RuntimeSettingsNotApplied;
+    var changed_settings = settings;
+    changed_settings.log_level_code = wire.LOG_LEVEL_WARN;
+    var changed_config = runtime_config;
+    changed_config.settings = &changed_settings;
+    var refused_runtime: ?*wire.RuntimeHandle = null;
+    try expectStatus(.invalid_argument, api.runtime().create()(&changed_config, null, &refused_runtime, &diagnostic), diagnostic);
+    if (refused_runtime != null) return error.UnexpectedRuntime;
+    api.bufferRelease()(&diagnostic);
     defer if (runtime) |handle| {
         _ = api.runtime().destroy()(handle, &diagnostic);
     };
+    try exerciseAuth(a, api, runtime.?, state_dir);
+    try exerciseProvider(a, api, runtime.?, state_dir);
+    try exerciseManagement(a, api, runtime.?);
+    try exerciseHistory(a, api, runtime.?, workspace);
     var mcp_configuration = std.mem.zeroes(wire.McpConfigurationV1);
     mcp_configuration.struct_size = @sizeOf(wire.McpConfigurationV1);
     mcp_configuration.desired_revision = 1;
@@ -1249,7 +1342,7 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus(.ok, api.runtime().destroy()(runtime, &diagnostic), diagnostic);
     runtime = null;
 
-    std.debug.print("AgentCore source-free consumer: Revision 28 Agent Runtime, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
+    std.debug.print("AgentCore source-free consumer: Revision 30 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions and knowledge graph status, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
 }
 
 /// Revision 25 (#336): one Session's provider credential, rotated twice
@@ -1447,6 +1540,112 @@ fn describePermission(a: std.mem.Allocator, api: sdk.Api, session: ?*wire.Sessio
     }));
     defer decoded.deinit();
     return .{ .mode = decoded.value.permission_mode, .generation = decoded.value.policy_generation };
+}
+
+fn authJson(a: std.mem.Allocator, api: sdk.Api, owned: *wire.OwnedBytesV1) !std.json.Value {
+    defer api.bufferRelease()(owned);
+    const bytes = try sdk.borrowedBytes(.{ .ptr = owned.ptr, .len = owned.len });
+    return std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+}
+
+fn exerciseAuth(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, state_dir: []const u8) !void {
+    const auth = api.auth();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    try expectStatus(.ok, auth.status()(runtime, &out, &diagnostic), diagnostic);
+    const status = try authJson(a, api, &out);
+    if (!std.mem.eql(u8, status.object.get("state_root").?.string, state_dir)) return error.AuthStateRootMismatch;
+    if (status.object.get("metask").?.object.get("session").? != .null) return error.UnexpectedSignIn;
+    if (status.object.get("providers").?.array.items.len == 0) return error.NoProviders;
+
+    var login: ?*wire.LoginHandle = null;
+    try expectStatus(.ok, auth.beginLogin()(runtime, sdk.bytesView("{\"provider\":\"deepseek\",\"method\":\"api_key\"}"), &login, &diagnostic), diagnostic);
+    defer auth.releaseLogin()(login);
+    try expectStatus(.ok, auth.pollLogin()(login, &out, &diagnostic), diagnostic);
+    if (!std.mem.eql(u8, (try authJson(a, api, &out)).object.get("state").?.string, "awaiting_input")) return error.LoginNotAwaitingInput;
+    try expectStatus(.ok, auth.cancelLogin()(login, &diagnostic), diagnostic);
+    try expectStatus(.ok, auth.pollLogin()(login, &out, &diagnostic), diagnostic);
+    if (!std.mem.eql(u8, (try authJson(a, api, &out)).object.get("state").?.string, "cancelled")) return error.LoginNotCancelled;
+    try expectStatus(.invalid_state, auth.submitLoginInput()(login, sdk.bytesView("sk-consumer-key"), &diagnostic), diagnostic);
+    api.bufferRelease()(&diagnostic);
+
+    try expectStatus(.ok, auth.logout()(runtime, sdk.bytesView("{\"provider\":\"metask\"}"), &out, &diagnostic), diagnostic);
+    const logout = try authJson(a, api, &out);
+    if (!std.mem.eql(u8, logout.object.get("revocation").?.string, "nothing_stored")) return error.UnexpectedRevocation;
+}
+
+fn exerciseProvider(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, state_dir: []const u8) !void {
+    const provider = api.provider();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    try expectStatus(.ok, provider.addCustom()(runtime, sdk.bytesView(
+        \\{"id":"consumer-relay","channels":[{"protocol":"openai_chat","base_url":"http://127.0.0.1:9/v1"}],"models":[{"id":"relay-model"}]}
+    ), sdk.bytesView(""), &out, &diagnostic), diagnostic);
+    const added = try authJson(a, api, &out);
+    const revision = added.object.get("config_revision").?.integer;
+    try expectStatus(.ok, provider.list()(runtime, &out, &diagnostic), diagnostic);
+    const listed = try authJson(a, api, &out);
+    if (!std.mem.eql(u8, listed.object.get("state_root").?.string, state_dir)) return error.ProviderStateRootMismatch;
+    const found = for (listed.object.get("providers").?.array.items) |entry| {
+        if (std.mem.eql(u8, entry.object.get("id").?.string, "consumer-relay")) break entry;
+    } else return error.CustomProviderNotListed;
+    if (!found.object.get("custom").?.bool) return error.CustomProviderNotCustom;
+    try expectStatus(.config_conflict, provider.removeCustom()(runtime, sdk.bytesView(
+        try std.fmt.allocPrint(a, "{{\"provider\":\"consumer-relay\",\"expected_revision\":{d}}}", .{revision - 1}),
+    ), &out, &diagnostic), diagnostic);
+    api.bufferRelease()(&diagnostic);
+    api.bufferRelease()(&out);
+    try expectStatus(.ok, provider.removeCustom()(runtime, sdk.bytesView("{\"provider\":\"consumer-relay\"}"), &out, &diagnostic), diagnostic);
+    if (!(try authJson(a, api, &out)).object.get("definition").?.bool) return error.CustomProviderNotRemoved;
+}
+
+fn exerciseHistory(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, workspace: []const u8) !void {
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var request: std.Io.Writer.Allocating = .init(a);
+    try request.writer.writeAll("{\"cwd\":");
+    try std.json.Stringify.value(workspace, .{}, &request.writer);
+    try request.writer.writeAll("}");
+    try expectStatus(.ok, api.transcript().listSessions()(runtime, sdk.bytesView(request.written()), &out, &diagnostic), diagnostic);
+    const sessions = try authJson(a, api, &out);
+    if (sessions.object.get("sessions").? != .array) return error.SessionsNotListed;
+    try expectStatus(.ok, api.kg().status()(runtime, sdk.bytesView(request.written()), &out, &diagnostic), diagnostic);
+    const kg = try authJson(a, api, &out);
+    if (kg.object.get("ready").? != .bool) return error.KgStatusMissing;
+}
+
+fn exerciseManagement(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle) !void {
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    try expectStatus(.ok, api.models().listOffers()(runtime, sdk.bytesView("{\"provider\":\"deepseek\"}"), &out, &diagnostic), diagnostic);
+    const offers = try authJson(a, api, &out);
+    if (offers.object.get("total").?.integer == 0) return error.NoOffers;
+    const first = offers.object.get("offers").?.array.items[0].object;
+    if (!std.mem.eql(u8, first.get("provider").?.string, "deepseek")) return error.OfferProviderMismatch;
+
+    try expectStatus(.ok, api.agents().list()(runtime, sdk.bytesView("{}"), &out, &diagnostic), diagnostic);
+    const agents = try authJson(a, api, &out);
+    const builtin = for (agents.object.get("agents").?.array.items) |agent| {
+        if (std.mem.eql(u8, agent.object.get("origin").?.string, "builtin")) break true;
+    } else false;
+    if (!builtin) return error.NoBuiltinAgent;
+
+    try expectStatus(.ok, api.mcp().editConfiguration()(runtime, sdk.bytesView(
+        \\{"action":"add","name":"consumer-mcp","entry":{"type":"http","url":"https://mcp.example.com/mcp"}}
+    ), &out, &diagnostic), diagnostic);
+    api.bufferRelease()(&out);
+    try expectStatus(.ok, api.mcp().listConfiguration()(runtime, sdk.bytesView("{}"), &out, &diagnostic), diagnostic);
+    const servers = try authJson(a, api, &out);
+    const listed = for (servers.object.get("servers").?.array.items) |server| {
+        if (std.mem.eql(u8, server.object.get("name").?.string, "consumer-mcp")) break true;
+    } else false;
+    if (!listed) return error.McpServerNotListed;
+    try expectStatus(.ok, api.mcp().editConfiguration()(runtime, sdk.bytesView("{\"action\":\"remove\",\"name\":\"consumer-mcp\"}"), &out, &diagnostic), diagnostic);
+    api.bufferRelease()(&out);
 }
 
 fn expectStatus(expected: sdk.Status, actual_code: u32, diagnostic: wire.OwnedBytesV1) !void {

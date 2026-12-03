@@ -24,6 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const pnet = @import("platform").net;
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
@@ -146,14 +147,14 @@ const AppFixture = struct {
     /// Save a login whose selected model is `model`, as `/model` would.
     fn saveLoginModel(self: *AppFixture, model: []const u8) !void {
         const a = std.testing.allocator;
-        var stored: cc.core_auth.StoredCredentials = .{ .selected_model = try a.dupe(u8, model) };
+        var stored: core.core_auth.StoredCredentials = .{ .selected_model = try a.dupe(u8, model) };
         defer stored.deinit(a);
-        try cc.core_auth.saveDefault(a, self.app.stateRoot(), stored);
+        try core.core_auth.saveDefault(a, self.app.stateRoot(), stored);
     }
 
     fn expectLoginModel(self: *AppFixture, model: []const u8) !void {
         const a = std.testing.allocator;
-        var stored = try cc.core_auth.loadDefault(a, self.app.stateRoot());
+        var stored = try core.core_auth.loadDefault(a, self.app.stateRoot());
         defer stored.deinit(a);
         try std.testing.expectEqualStrings(model, stored.selected_model orelse return error.TestExpectedSavedModel);
     }
@@ -182,7 +183,7 @@ fn request(a: std.mem.Allocator, port: u16, method: []const u8, path: []const u8
 /// for at most 10 s: each recv waits 500 ms and a timed-out one is retried, so
 /// a reply that arrives only when the driver gets to the message is still read.
 fn roundtrip(a: std.mem.Allocator, port: u16, raw: []const u8, until: ?[]const u8) ![]u8 {
-    const deadline = cc.util_time.nowMs() + 10_000;
+    const deadline = core.util_time.nowMs() + 10_000;
     const conn = pnet.connectLoopback(port) catch return error.ConnectFailed;
     defer pnet.closeSocket(conn);
     pnet.setRecvTimeoutMs(conn, 500);
@@ -191,14 +192,14 @@ fn roundtrip(a: std.mem.Allocator, port: u16, raw: []const u8, until: ?[]const u
         const n = pnet.send(conn, raw[pos..]);
         if (n > 0) {
             pos += @intCast(n);
-        } else if (n == 0 or !pnet.recvRetriable() or cc.util_time.nowMs() > deadline) {
+        } else if (n == 0 or !pnet.recvRetriable() or core.util_time.nowMs() > deadline) {
             return error.WriteFailed;
         }
     }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     var chunk: [4096]u8 = undefined;
-    while (cc.util_time.nowMs() <= deadline) {
+    while (core.util_time.nowMs() <= deadline) {
         const n = pnet.recv(conn, &chunk);
         if (n == 0) break;
         if (n < 0) {
@@ -312,7 +313,7 @@ const WebRun = struct {
         var waited: usize = 0;
         while (waited < 10_000) : (waited += 20) {
             var st = getState(std.testing.allocator, self.port) catch {
-                cc.util_time.sleepMs(20);
+                core.util_time.sleepMs(20);
                 continue;
             };
             st.deinit();
@@ -693,7 +694,7 @@ test "L2 web: a mode the settings disable is refused on a message and by /mode, 
     try web.stop();
     stopped = true;
     try std.testing.expect(!fx.conversationHas("escalate"));
-    try std.testing.expectEqual(cc.types_mod.PermissionMode.default, fx.app.permMode());
+    try std.testing.expectEqual(core.types_mod.PermissionMode.default, fx.app.permMode());
 }
 
 test "L2 web: without that setting the same message and /mode apply; disableAutoMode refuses auto" {
@@ -843,13 +844,13 @@ const DaemonHost = struct {
 
     /// The journal's lines since `from`, waiting (bounded) for `needle`.
     fn linesUntil(self: *DaemonHost, a: std.mem.Allocator, from: usize, needle: []const u8) ![][]u8 {
-        const deadline = cc.util_time.nowMs() + 10_000;
-        while (cc.util_time.nowMs() <= deadline) {
+        const deadline = core.util_time.nowMs() + 10_000;
+        while (core.util_time.nowMs() <= deadline) {
             // Returns at once while lines exist since `from`, so poll rather than spin.
             if (try self.host.journal.waitSince(a, from, 20)) |lines| {
                 for (lines) |l| if (std.mem.indexOf(u8, l, needle) != null) return lines;
                 freeLines(a, lines);
-                cc.util_time.sleepMs(10);
+                core.util_time.sleepMs(10);
             }
         }
         return error.TestTimedOutWaitingForJournal;
@@ -960,20 +961,20 @@ test "L2 serve: the UDS message op carries the same fields, checks and order" {
     try std.testing.expect(user < try expectLine(lines, "\"run_done\""));
     try std.testing.expectEqual(@as(usize, 0), countLines(lines, "\"bad\""));
     try std.testing.expectEqualStrings("\"" ++ TURN_MODEL ++ "\"", try requestModel(fx.mock, requests_before));
-    try std.testing.expectEqual(cc.types_mod.PermissionMode.dont_ask, fx.app.permMode());
+    try std.testing.expectEqual(core.types_mod.PermissionMode.dont_ask, fx.app.permMode());
     try fx.expectLoginModel(START_MODEL);
 }
 
 /// Send one NDJSON request line and read one reply line (without the newline).
 /// A timed-out recv is retried for up to 10 s (see `roundtrip`).
 fn udsRoundtrip(a: std.mem.Allocator, conn: pnet.Socket, line: []const u8) ![]u8 {
-    const deadline = cc.util_time.nowMs() + 10_000;
+    const deadline = core.util_time.nowMs() + 10_000;
     var off: usize = 0;
     while (off < line.len) {
         const n = pnet.send(conn, line[off..]);
         if (n > 0) {
             off += @intCast(n);
-        } else if (n == 0 or !pnet.recvRetriable() or cc.util_time.nowMs() > deadline) {
+        } else if (n == 0 or !pnet.recvRetriable() or core.util_time.nowMs() > deadline) {
             return error.WriteFailed;
         }
     }
@@ -981,7 +982,7 @@ fn udsRoundtrip(a: std.mem.Allocator, conn: pnet.Socket, line: []const u8) ![]u8
     errdefer out.deinit(a);
     var chunk: [512]u8 = undefined;
     while (std.mem.indexOfScalar(u8, out.items, '\n') == null) {
-        if (cc.util_time.nowMs() > deadline) return error.TestUdsReplyMissing;
+        if (core.util_time.nowMs() > deadline) return error.TestUdsReplyMissing;
         const n = pnet.recv(conn, &chunk);
         if (n == 0) return error.TestUdsReplyMissing;
         if (n < 0) {
@@ -1024,13 +1025,13 @@ fn expectAccepted(a: std.mem.Allocator, port: u16, body: []const u8) !void {
 }
 
 fn waitPendingRequestOtherThan(a: std.mem.Allocator, port: u16, previous: i64) !i64 {
-    const deadline = cc.util_time.nowMs() + 10_000;
-    while (cc.util_time.nowMs() <= deadline) {
+    const deadline = core.util_time.nowMs() + 10_000;
+    while (core.util_time.nowMs() <= deadline) {
         var state = try getState(a, port);
         defer state.deinit();
         const id = state.int("pending_request_id");
         if (id > 0 and id != previous) return id;
-        cc.util_time.sleepMs(20);
+        core.util_time.sleepMs(20);
     }
     return error.TestTimedOutWaitingForRequest;
 }
@@ -1141,7 +1142,7 @@ test "L2 serve #447: HTTP and the UDS message op fill one bound; the next is 429
 }
 
 test "#447 the daemon's queue bound is SessionHost's max_queued" {
-    const host_options: cc.session_host.Options = .{};
+    const host_options: core.session_host.Options = .{};
     try std.testing.expectEqual(host_options.max_queued, cc.web_submission.default_max_queued);
 }
 
@@ -1151,10 +1152,10 @@ test "#447 the daemon's queue bound is SessionHost's max_queued" {
 const LineClass = enum { core, host, other };
 
 fn classOf(type_name: []const u8) LineClass {
-    inline for (std.meta.fields(cc.ui_event.CoreEvent)) |field| {
+    inline for (std.meta.fields(core.ui_event.CoreEvent)) |field| {
         if (std.mem.eql(u8, field.name, type_name)) return .core;
     }
-    inline for (std.meta.fields(cc.wire.HostEvent)) |field| {
+    inline for (std.meta.fields(core.wire.HostEvent)) |field| {
         if (std.mem.eql(u8, field.name, type_name)) return .host;
     }
     return .other;
@@ -1195,9 +1196,9 @@ fn checkWireLine(a: std.mem.Allocator, line: []const u8, open: *?u64, runs: *u64
     if (parsed.value != .object) return error.TestLineNotObject;
     const object = parsed.value.object;
     const version = object.get("v") orelse return error.TestUnversionedLine;
-    if (version != .integer or version.integer != cc.wire.SCHEMA_VERSION) return error.TestWrongVersion;
+    if (version != .integer or version.integer != core.wire.SCHEMA_VERSION) return error.TestWrongVersion;
     const type_value = object.get("type") orelse return error.TestLineWithoutType;
-    if (type_value != .string or !cc.wire.isLineType(type_value.string)) return error.TestUnknownLineType;
+    if (type_value != .string or !core.wire.isLineType(type_value.string)) return error.TestUnknownLineType;
     const type_name = type_value.string;
     if (object.get("trace_id") != null) return error.TestTraceIdWithoutOne;
     switch (classOf(type_name)) {
@@ -1428,9 +1429,9 @@ fn udsAttachLines(a: std.mem.Allocator, sock_path: []const u8, sid: []const u8, 
     var pending: std.ArrayList(u8) = .empty;
     defer pending.deinit(a);
     var chunk: [4096]u8 = undefined;
-    const deadline = cc.util_time.nowMs() + 10_000;
+    const deadline = core.util_time.nowMs() + 10_000;
     while (lines.items.len < want) {
-        if (cc.util_time.nowMs() > deadline) return error.TestUdsAttachShort;
+        if (core.util_time.nowMs() > deadline) return error.TestUdsAttachShort;
         const n = pnet.recv(conn, &chunk);
         if (n == 0) return error.TestUdsAttachShort;
         if (n < 0) {

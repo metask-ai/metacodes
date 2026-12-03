@@ -10,12 +10,156 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Changed
+
+- **Bench tests cover the shipped WorkBuddy trace auditor and overlay.**
+  Kernel schema checks cover both auditor copies, and feature-flag alignment
+  runs on the kernel side so bench tests no longer read kernel source files.
+  The repository boundary guard also rejects those path literals in bench.
+
+- **AgentCore ABI revision 30: a Host sets the library's process settings.**
+  `RuntimeConfigV1.settings` carries the log level, module filter, log file
+  and stderr policy, the state root, model prices, the install layout and the
+  SIGPIPE policy into the library's own process state, and
+  `RuntimeConfigV1.preview` becomes one bit per preview feature. Hosts that
+  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host signs the user in through the library.**
+  The new `auth` table reports what the state root stores, runs the Metask and
+  provider sign-ins (browser with PKCE, device code, pasted key) behind a
+  handle the Host polls, signs out and imports a token response, with the same
+  code and files as `metacodes login` and `metacodes logout`, in the root's
+  eighth table ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host configures providers, models, MCP
+  servers, Skills and agents through the library.** The new `provider` table
+  lists the providers the state root offers, adds, changes and removes the
+  user's own, stores the `/model` default and probes an endpoint for its
+  models, with the same code and files as `metacodes providers`; a
+  conditional write that lost a race returns the new `CONFIG_CONFLICT`
+  status. The new `models` table lists, checks and resolves model offers; the
+  MCP table edits `mcpServers` and runs an MCP server's OAuth login, the
+  Skill table sets per-Skill visibility, and the new `agents` table lists the
+  custom agents. The ABI root grows to 112 bytes
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host reads saved sessions, background jobs,
+  team mail and the knowledge graph through the library.** The new
+  `transcript` table lists the sessions saved for a working directory,
+  resolves an id prefix and reads a session's messages a page at a time,
+  marking the text the Host added; the new `jobs` table lists, reads and stops
+  a Session's background shell commands and cron jobs and tells a Host when
+  they changed; the Team table delivers a message to a teammate and reads a
+  Session's unread mail; the new `kg` table reports the project's knowledge
+  graph, renders its plan and syncs auto-memory into it. The ABI root grows to
+  136 bytes ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **Bench is its own program, `metacodes-bench`.** The workbench no longer
+  ships inside the `metacodes` binary: install the `bench/` Python package
+  (`python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"`)
+  and run `metacodes-bench` with the same actions and options as before, plus
+  `--state-dir` and `--metacodes <path>`. It keeps using `<state root>/bench`,
+  so existing jobs and settings carry over. `metacodes bench` now prints these
+  instructions and exits with status 2. `metacodes-bench setup --executor`
+  ships the bench package to SSH nodes; a node set up earlier keeps working
+  until setup replaces it. Bench depends on metacodes only through a release
+  bundle, published or built from a git revision of `source_repo`.
+### Added
+
+- **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
+  or to a `release/X.Y` maintenance branch publishes that commit's AgentCore
+  development bundle for Linux x86_64, macOS ARM64 and Windows x86_64 as a
+  90-day workflow artifact. `scripts/agentcore_release.py lock` prints a lock
+  entry (commit or version, target, ABI revision, SHA-256) and `fetch-bundle`
+  downloads, verifies and unpacks the bundle it pins. The compatibility and
+  maintenance rules are in `doc/RELEASE_AUTOMATION_DESIGN.md` §2b and §4.
+- **AgentCore Hosts can turn on progress updates (#1046).** ABI revision 30
+  adds `RuntimeConfigV1.progress_updates` (offset 80, taking one reserved
+  word; 0 or 1, default 0). With 1, a Run whose tool rounds stay silent for
+  three rounds and ten seconds gets the same bounded `[progress update]`
+  reminder the streaming CLI sends, so a Host that shows commentary hears from
+  the model during long multi-step work instead of only at the final answer.
+  The Zig, Rust, Python and Node bindings speak revision 30.
+  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`.
+  The Runtime table adds `lock_process_spawn` and `unlock_process_spawn`, the
+  library's child-process serial lock, so a Host that creates its own child
+  processes never leaks a pipe into one of the library's children or the
+  other way round ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **`metacodes-runner`, a headless runner without the terminal UI.** `zig
+  build runner` installs `bin/metacodes-runner`. It takes the
+  print-mode options of `metacodes` (`-p`, `-` for stdin, `--json
+  --stream-json`, `--provider`, `--model`, `--permission`, `--preview`,
+  `teamwork run`, `--version`) and runs the same startup code, now in the
+  `runner` package below `cli`; an interactive session, `--web` and `serve`
+  are refused with exit code 2. The contract tests run every fixed headless
+  scenario through both executables against the same snapshots
+  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md)).
+- **Release units ship `bin/metacodes-runner`, and Bench can run it.** `zig
+  build` and every release unit now carry the runner beside the CLI
+  (release/LAYOUT.md); `release:verify` checks that both executables report
+  the same `--version --json`. The Harbor agent takes
+  `--ak executable=metacodes-runner` (or `METACODES_HARBOR_EXECUTABLE`) to run
+  trials on it; the default stays `metacodes`.
+- **`metacodes-runner` has the kernel's own subcommands.** `doctor`, `kg`,
+  `kgd`, `ledger`, `sealed` and `teamwork run|status|resume` now live in the
+  `runner` package, and `metacodes-runner <subcommand>` takes the same
+  arguments and prints the same output and exit code as
+  `metacodes <subcommand>`, which calls the same entry. Contract tests run
+  every case through both executables, including Bench's
+  `--preview=teamwork teamwork run --request-file … --approve`
+  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md#kernel-subcommands)).
+
+### Changed
+
+- **The kernel no longer keeps display state for the TUI.** The edit card
+  highlights the new side of each hunk in the `gitDiff` it is given, so
+  `agent_loop.Options.edit_hl_cache`, `ToolContext.edit_hl_cache` and the
+  `edit_hl_cache` module are gone. `teamwork_progress.Board` moved into the
+  CLI; `teamwork.command.startInteractive` takes a `teamwork_progress.Display`
+  instead. `writeAtomicPrivate`, `findRepoRoot` and the stdout capture behind
+  `spawnCaptureStdoutAbortableTimed` now live in `base` (`util.fs`,
+  `util.path`, `util.spawn`); the old names still point there.
 ### Fixed
 
 - **Bench trace comparisons share job visibility, status and pricing rules.**
   Legacy trace selections use server-generated lanes, and reply labels agree
   between lanes and the step minimap.
 
+- **MCP Tools from a server that lists them with `ttlMs: 0` can be used
+  (#1086).** `ttlMs` now means what the MCP caching contract says: how long a
+  listing may be reused before it is fetched again. A stale server still shows
+  `fresh: false` and is fetched again by the next refresh, but its Tools stay
+  selectable by `session.create` and `update_selection`, survive restore and
+  reach new Runs. Before, `ttlMs: 0` made every selection fail with
+  `MCP_NOT_REFRESHED` and dropped the Tools from every Run, and an expired
+  positive TTL did the same until the Host refreshed. A negative `ttlMs`
+  counts as `0` instead of rejecting the server's catalog.
+- **A merged release PR is tagged again.** Since 2026-12-02 GitHub blocks
+  `pull_request_target` workflows on public repositories unless an Actions
+  policy allows them, so every `release-tag.yml` run ended in
+  `startup_failure` and the next release PR would have merged without a tag
+  or a `release.yml` run. The tag job now runs on `push` to `main`, finds the
+  release PR merged as the pushed commit through the API and applies the same
+  checks (merged into `main` from this repository, `release` label,
+  `release: X.Y.Z` title matching `build.zig.zon`). Every merge starts the
+  job, since a rebase-merged release PR can end on a review fix's commit;
+  an ordinary merge finds its own PR and ends green in seconds.
+
+- **The input box keeps its row while a reply runs.** It used to jump up
+  whenever the part above it got shorter: when the live thinking folded into
+  one line, when a tool card finished and when the reply ended. The rows that
+  go away above the box now stay as blank rows under the spinner and the tool
+  cards until new output fills them, so the box moves down only when the
+  history needs the room (#1042).
+- **A Host that cancels a permission request no longer poisons the AgentCore
+  Session (#1024).** `UI_CANCELLED` on a permission request now denies only
+  that tool call: the model receives the recoverable "did not run, cancelled
+  before anyone answered" tool error, `permission_provenance` reports
+  `user_cancelled`, the Run ends normally and the Session takes its next Run.
+  Before, the Run failed with `CALLBACK_FAILED` and the Session refused every
+  later Run.
+- **The Bash tool can run the bundled ripgrep.** When `rg` resolves beside the
+  executable or library (the release layout, AgentCore bundle or SDK package),
+  its directory is appended to `PATH` for Bash tool commands, so `rg` works in
+  the shell without a separate install. A tool already on the user's `PATH`
+  still wins.
 - **An image from an earlier Run no longer blocks a text-only model.** After
   `session_control->set_model` switches a Session to a model without image
   input, the user images already in the Conversation reach it as a short text
@@ -37,6 +181,17 @@ status, compatibility boundaries, and entry points are defined by
   and a child that echoes large input cannot deadlock the two pipes. Input
   delivery counts toward the deadline, and capture errors stop and reap the
   child before returning.
+
+- **A signal no longer fails a command metacodes runs and captures.** Hooks,
+  plugin calls, formal kernels, sandbox checks and the CLI's update and
+  install steps run their command through one capture routine on POSIX.
+  std.Io's handlers and the REPL's terminal-resize handler do not restart
+  interrupted calls, so a signal that reached the waiting thread made the
+  capture report a read error while the command was still running, or close
+  the command's input after the first 64 KiB while the command could still
+  exit 0. Capture retries an interrupted wait, read or write within the same
+  time limit. Reading `/dev/urandom` retries an interrupted read the same way
+  instead of reporting the entropy source as unavailable.
 
 - **A token endpoint that stops answering no longer holds the session.**
   Renewing an OAuth access token (before a request, after the gateway's
@@ -60,6 +215,17 @@ status, compatibility boundaries, and entry points are defined by
   already holds, so the answer is immediate and the PID cannot be reused
   before `taskkill`. A command line it cannot read still leaves the process
   running.
+
+- **The SessionHost cron ordering tests no longer depend on thread timing.**
+  The #445 and #493 tests check that a due cron prompt waits for work queued
+  behind the current Run. They queued that work with a second call right
+  after the first submission, assuming the call lands before Run 1's two
+  loopback requests finish. On a loaded macOS runner it did not, so the
+  driver found an empty queue and a due job, the prompt ran as Run 2, and
+  the #445 test failed. SessionHost already runs queued work first: it pops
+  the queue before it checks cron, under the lock `submit` takes. Each test
+  now holds Run 1's last provider response until the queued work is in place,
+  so the ordering it checks no longer depends on scheduling.
 
 ## 0.15.0 — 2026-12-01
 

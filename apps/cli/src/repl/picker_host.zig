@@ -21,12 +21,11 @@
 //! goes.
 
 const std = @import("std");
-const app_mod = @import("../app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const ui_state = @import("tui/ui_state.zig");
-const picker_mod = @import("model_picker.zig");
+const picker_mod = @import("metacodes-runner").model_picker;
 const view_mod = @import("model_picker_view.zig");
-const provider_host_mod = @import("metacodes-internal").provider.host;
-const state_env = @import("../app/state_env.zig");
+const state_env = @import("metacodes-runner").app.state_env;
 const util_time = @import("metacodes-internal").util.time;
 const RenderRegion = @import("tui/render_region.zig").RenderRegion;
 
@@ -301,17 +300,19 @@ fn apply(app: *app_mod.App, ui: *ui_state.UiState, commit: picker_mod.Commit, gu
 
 /// " · reasoning high" for a level a route was committed with or the
 /// session runs at, "" for none.
-fn levelNote(level: ?@import("metacodes-internal").types.ReasoningEffort, buf: []u8) []const u8 {
+const Effort = @typeInfo(@FieldType(@FieldType(app_mod.App, "config"), "reasoning_effort")).optional.child;
+
+fn levelNote(level: ?Effort, buf: []u8) []const u8 {
     const effort = level orelse return "";
     if (!effort.active()) return "";
     return std.fmt.bufPrint(buf, " · reasoning {s}", .{effort.name()}) catch "";
 }
 
 /// The reasoning level a commit carries, if any.
-fn committedLevel(commit: picker_mod.Commit) ?@import("metacodes-internal").types.ReasoningEffort {
+fn committedLevel(commit: picker_mod.Commit) ?Effort {
     const value = commit.controls.get("reasoning_effort") orelse return null;
     if (value != .text) return null;
-    return @import("metacodes-internal").types.ReasoningEffort.parse(value.text.slice());
+    return Effort.parse(value.text.slice());
 }
 
 /// The provider of the route the session is on, as the kernel knows it;
@@ -328,7 +329,7 @@ fn currentProvider(app: *app_mod.App) ?picker_mod.Slug {
 /// the kernel did not know), else "": a switch inside one provider does not
 /// change who bills it. A line of its own, so the transcript line it follows
 /// stays inside an ordinary terminal's width.
-fn billingNote(app: *app_mod.App, before: ?picker_mod.Slug, committed: ids_mod.OfferId, buf: []u8) []const u8 {
+fn billingNote(app: *app_mod.App, before: ?picker_mod.Slug, committed: picker_mod.OfferId, buf: []u8) []const u8 {
     const host = app.providerHost() catch return "";
     const offer = host.kernel.catalogSnapshot().find(committed) orelse return "";
     if (before) |previous| if (previous.eql(offer.provider_id)) return "";
@@ -343,7 +344,7 @@ fn localConfigPath(app: *const app_mod.App, buf: []u8) []const u8 {
     return std.fs.path.join(fixed.allocator(), &.{ app.stateRoot(), state_env.file_name }) catch state_env.file_name;
 }
 
-fn rejectionText(outcome: @import("metacodes-internal").provider.control_plane.ValidationOutcome) []const u8 {
+fn rejectionText(outcome: anytype) []const u8 {
     return switch (outcome) {
         .ok => "accepted",
         .unavailable => |err| switch (err) {
@@ -357,94 +358,76 @@ fn rejectionText(outcome: @import("metacodes-internal").provider.control_plane.V
 
 // ── `/model use <id>` compatibility ──────────────────────────────────────────
 
-const registry_mod = @import("metacodes-internal").provider.registry;
-const ids_mod = @import("metacodes-internal").provider.ids;
-
 pub const MAX_CANDIDATES: usize = 6;
 
-/// Result of resolving a `/model use <id>` selector against the offer catalog.
 pub const UseOutcome = union(enum) {
-    /// Exactly one route matched and the session is now on it.
     switched,
-    /// Several routes carry that name. Reported with their offer ids rather
-    /// than resolved by guessing, because picking one would silently choose a
-    /// protocol, region, price, and credential the user never named.
     ambiguous: struct {
-        ids: [MAX_CANDIDATES][ids_mod.OFFER_ID_TEXT_LEN]u8,
+        ids: [MAX_CANDIDATES]picker_mod.OfferId,
         len: usize,
         total: usize,
     },
-    /// No offer declares that name. The caller falls back to the historical
-    /// path, which still serves proxies and server-catalog models.
     not_in_catalog,
     failed: []const u8,
 };
 
-/// Resolve and commit `selector` through the kernel, session-scoped.
 pub fn useSelector(app: *app_mod.App, selector: []const u8) UseOutcome {
     const host = app.providerHost() catch |err| return .{ .failed = @errorName(err) };
     const catalog = host.kernel.catalogSnapshot();
 
-    // An offer id is the unambiguous form the ambiguity message hands back, so
-    // it has to be accepted verbatim on the way in.
-    if (ids_mod.OfferId.parse(selector)) |parsed| {
+    if (picker_mod.OfferId.parse(selector)) |parsed| {
         if (catalog.find(parsed)) |found| return commitOffer(app, found);
     } else |_| {}
 
-    var only: ?*const registry_mod.ModelOffer = null;
+    const offers = catalog.items();
+    var only: ?usize = null;
     var out = UseOutcome{ .ambiguous = .{ .ids = undefined, .len = 0, .total = 0 } };
-    for (catalog.items()) |*candidate| {
-        if (!registry_mod.matchesSelector(candidate.*, selector)) continue;
+    for (offers, 0..) |*candidate, index| {
+        if (!matchesSelector(candidate, selector)) continue;
         out.ambiguous.total += 1;
         if (out.ambiguous.len < MAX_CANDIDATES) {
-            out.ambiguous.ids[out.ambiguous.len] = candidate.offer_id.render();
+            out.ambiguous.ids[out.ambiguous.len] = candidate.offer_id;
             out.ambiguous.len += 1;
         }
-        if (only == null) only = candidate;
+        if (only == null) only = index;
     }
 
     if (out.ambiguous.total == 0) return .not_in_catalog;
     if (out.ambiguous.total > 1) {
-        // A name several providers serve means the one the session is on:
-        // `/model use glm-5.3-flash` in a Metask session is Metask's route,
-        // not a question about Z.AI's four. Then the current channel. Only
-        // a choice neither settles is reported.
         const current_id = host.kernel.currentOfferId() orelse return out;
         const current = catalog.find(current_id) orelse return out;
-        if (soleMatch(catalog, selector, current, false)) |chosen| return commitOffer(app, chosen);
-        if (soleMatch(catalog, selector, current, true)) |chosen| return commitOffer(app, chosen);
+        if (soleMatch(offers, selector, current, false)) |chosen| return commitOffer(app, &offers[chosen]);
+        if (soleMatch(offers, selector, current, true)) |chosen| return commitOffer(app, &offers[chosen]);
         return out;
     }
 
-    return commitOffer(app, only.?);
+    return commitOffer(app, &offers[only.?]);
 }
 
-/// The one offer matching `selector` on `current`'s provider (and, when
-/// `same_channel`, its channel too); null when there is none or several.
-fn soleMatch(
-    catalog: anytype,
-    selector: []const u8,
-    current: *const registry_mod.ModelOffer,
-    same_channel: bool,
-) ?*const registry_mod.ModelOffer {
-    var found: ?*const registry_mod.ModelOffer = null;
-    for (catalog.items()) |*candidate| {
+fn matchesSelector(offer: anytype, selector: []const u8) bool {
+    if (std.mem.eql(u8, offer.request_model_id, selector)) return true;
+    if (offer.canonical_model_id) |canonical| if (std.mem.eql(u8, canonical, selector)) return true;
+    if (offer.model_variant) |variant| if (std.mem.eql(u8, variant, selector)) return true;
+    return false;
+}
+
+fn soleMatch(offers: anytype, selector: []const u8, current: anytype, same_channel: bool) ?usize {
+    var found: ?usize = null;
+    for (offers, 0..) |*candidate, index| {
         if (!candidate.provider_id.eql(current.provider_id)) continue;
         if (same_channel and !candidate.channel_id.eql(current.channel_id)) continue;
-        if (!registry_mod.matchesSelector(candidate.*, selector)) continue;
+        if (!matchesSelector(candidate, selector)) continue;
         if (found != null) return null;
-        found = candidate;
+        found = index;
     }
     return found;
 }
 
-fn commitOffer(app: *app_mod.App, chosen: *const registry_mod.ModelOffer) UseOutcome {
+fn commitOffer(app: *app_mod.App, chosen: anytype) UseOutcome {
     const outcome = app.commitModelSelection(.{
         .offer_id = chosen.offer_id,
         .offer_revision = chosen.offer_revision,
         .controls = .{},
-        // `/model use` has always been session-scoped; making it durable would
-        // change what an existing script does.
         .scope = .session,
     }) catch |err| return .{ .failed = @errorName(err) };
     return switch (outcome) {

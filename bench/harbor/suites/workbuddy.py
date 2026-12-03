@@ -1,6 +1,6 @@
 """The `workbuddy` runner kind: WorkBuddy-Bench subsets under the workbench worker.
 
-This drives the existing pinned integration (scripts/eval/workbuddy): a
+This drives the pinned integration in bench/workbuddy: a
 checkout provisioned by `provision_checkout.sh` (pinned commit, metacodes
 overlay, locked `.venv`) and an official subset fetched by WorkBuddy's
 `scripts/dataset/fetch-dataset.sh`. Every metacodes run mounts an image of
@@ -21,7 +21,7 @@ run directories (data.trial_dirs).
 
 Scope: these are ordinary (unbudgeted) WorkBuddy runs with the execution
 host's Metask account key, not launch-gate receipts; their results are not
-quality evidence for the paired studies in scripts/eval/workbuddy/README.md.
+quality evidence for the paired studies of the metacodes evaluation harness.
 The Web and Office subsets run WorkBuddy's in-container LLM judge through
 the same account route as the agent, with the model `judges.<suite id>.model`
 from workbench.json (default `DEFAULT_JUDGE_MODEL`).
@@ -40,8 +40,9 @@ try:
 except ImportError:
     fcntl = None
 
-from bench.harbor.command import HARNESSES, harness_effort, split_model, without_host_credentials
-from scripts.eval.workbuddy import WORKBUDDY_JUDGE_KEY_ENV, WORKBUDDY_PINNED_COMMIT
+from bench.harbor.command import (CLAUDE_CODE_ENV, HARNESSES, claude_code_settings_document, default_settings,
+                                  harness_effort, split_model, without_host_credentials)
+from bench.workbuddy import WORKBUDDY_JUDGE_KEY_ENV, WORKBUDDY_PINNED_COMMIT
 
 CHECKOUT_ENV = "METACODES_WORKBUDDY_CHECKOUT"
 TARGET_PLATFORM = "linux/amd64"  # stage_artifacts.TARGET_PLATFORM
@@ -62,15 +63,10 @@ FEATURE_PARAMS = {
 }
 AGENT = Path("src/workbuddy_bench/agents/metacodes_agent.py")
 CLAUDE_CODE = "claude-code"
-CLAUDE_CODE_SETTINGS = "configs/harnesses/claude-code/presets/settings/v2_1.json"
-CLAUDE_CODE_ENV = {
-    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-    "DISABLE_AUTOUPDATER": "1",
-    "DISABLE_TELEMETRY": "1",
-    "DISABLE_UPDATES": "1",
-    "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
-}
-OVERLAY_SOURCE = Path(__file__).resolve().parents[3] / "scripts" / "eval" / "workbuddy" / "overlay"
+CLAUDE_CODE_PRESETS = Path("configs/harnesses/claude-code/presets/settings")
+CONTEXT_WINDOW = 200000
+COMPACT_PCT = 92
+OVERLAY_SOURCE = Path(__file__).resolve().parents[2] / "workbuddy" / "overlay"
 
 
 def dataset_rel(subset: str) -> str:
@@ -107,8 +103,8 @@ def task_ids(suite, ctx) -> List[str]:
     from bench.harbor.suites import TASK, Unavailable, local_tasks
     repo = checkout(ctx)
     if repo is None:
-        raise Unavailable(f"未配置 WorkBuddy checkout：metacodes bench --workbuddy-checkout <目录>，或设置 {CHECKOUT_ENV}"
-                          "（用 scripts/eval/workbuddy/provision_checkout.sh 准备）")
+        raise Unavailable(f"未配置 WorkBuddy checkout：metacodes-bench --workbuddy-checkout <目录>，或设置 {CHECKOUT_ENV}"
+                          "（用 bench/workbuddy/provision_checkout.sh 准备）")
     found = [t for t in local_tasks(repo / dataset_rel(suite.subset)) if TASK.fullmatch(t)]
     if not found:
         raise Unavailable(f"{suite.name} 数据集未下载：在 WorkBuddy checkout 中运行 scripts/dataset/fetch-dataset.sh {suite.subset}")
@@ -129,7 +125,7 @@ def readiness(suite, ctx) -> List[str]:
                 reasons.append(f"WorkBuddy checkout 必须是固定提交 {WORKBUDDY_PINNED_COMMIT[:12]}（当前 {head[:12] or '未知'}）")
             overlay = _json(repo / OVERLAY) or {}
             if overlay.get("workbuddy_commit") != WORKBUDDY_PINNED_COMMIT:
-                reasons.append("WorkBuddy checkout 未安装 metacodes overlay：python3 -m scripts.eval.workbuddy.install_overlay <checkout>")
+                reasons.append("WorkBuddy checkout 未安装 metacodes overlay：python3 -m bench.workbuddy.install_overlay <checkout>")
             if not (repo / ".venv").is_dir():
                 reasons.append("WorkBuddy checkout 缺少 .venv：用 provision_checkout.sh 准备（uv sync --frozen）")
     for tool in ("docker", "uv", "bash"):
@@ -160,10 +156,10 @@ def judge_slug(spec) -> str:
 
 
 def model_document(name: str, spec, protocol: str = "anthropic", url_env: str = BASE_URL_ENV,
-                   max_output_tokens: Optional[int] = None) -> dict:
+                   max_output_tokens: Optional[int] = None, context_window: int = CONTEXT_WINDOW) -> dict:
     return {"model": {"name": name, "protocols": [protocol],
                       "backend_url_env": url_env, "backend_key_env": KEY_ENV,
-                      "context_window": 200000, "max_concurrent": spec["concurrency"],
+                      "context_window": context_window, "max_concurrent": spec["concurrency"],
                       "params": {"max_output_tokens": max_output_tokens or 32768}}}
 
 
@@ -173,11 +169,16 @@ def job_documents(spec) -> Tuple[dict, dict]:
     name = (spec.get("harness") or {}).get("name")
     if spec.get("harness"):
         harness_builder(name)
+    window, compact_pct = CONTEXT_WINDOW, COMPACT_PCT
+    if name == CLAUDE_CODE:
+        settings = agent_settings(spec)
+        window, compact_pct = settings["auto_compact_window"], settings["auto_compact_pct"]
     if name and HARNESSES[name]["protocol"].startswith("openai"):
         model = model_document(split_model(spec["model"])[1], spec, "openai", JUDGE_BASE_URL_ENV,
                                max_output_tokens=spec.get("max_tokens"))
     else:
-        model = model_document(split_model(spec["model"])[1], spec, max_output_tokens=spec.get("max_tokens"))
+        model = model_document(split_model(spec["model"])[1], spec, max_output_tokens=spec.get("max_tokens"),
+                               context_window=window)
     params = {}
     if spec.get("harness"):
         harness = spec["harness"]["name"] + "/" + slug(spec["name"])
@@ -196,7 +197,7 @@ def job_documents(spec) -> Tuple[dict, dict]:
            "extra_allowed_hosts": ["host.docker.internal"],
            "task_selection": {"mode": "name", "names": list(spec["tasks"])},
            "orchestrator_override": {"n_concurrent_trials": spec["concurrency"]},
-           "context_window": 200000, "context_compact_pct": 92}
+           "context_window": window, "context_compact_pct": compact_pct}
     if params:
         job["harness_params_override"] = params
     if spec.get("workbuddy_judge"):
@@ -216,14 +217,14 @@ def overlay_current(repo: Path) -> bool:
 def refresh_overlay(repo: Path) -> None:
     if overlay_current(repo):
         return
-    from scripts.eval.workbuddy.install_overlay import OverlayError, install
+    from bench.workbuddy.install_overlay import OverlayError, install
     try:
         with overlay_lock(repo):
             if not overlay_current(repo):
                 install(repo)
     except (OSError, OverlayError) as exc:
         raise ValueError(f"WorkBuddy checkout 的 metacodes overlay 不是当前版本，自动重装失败（{exc}）："
-                         "python3 -m scripts.eval.workbuddy.install_overlay <checkout> 重新安装") from None
+                         "python3 -m bench.workbuddy.install_overlay <checkout> 重新安装") from None
 
 
 @contextlib.contextmanager
@@ -250,6 +251,8 @@ def config_paths(spec) -> List[Path]:
     paths = [repo / "configs" / "models" / name, repo / "configs" / "jobs" / name]
     if spec.get("harness"):
         paths.append(repo / harness_versions(spec["harness"]["name"]) / name)
+        if spec["harness"]["name"] == CLAUDE_CODE:
+            paths.append(repo / CLAUDE_CODE_PRESETS / (slug(spec["name"]) + ".json"))
     elif spec["workbuddy"].get("harness_image"):
         paths.append(repo / HARNESS_VERSIONS / name)
     if spec.get("workbuddy_judge"):
@@ -277,33 +280,50 @@ def harness_version_file(spec) -> dict:
     return {"harness": {**harness_settings(spec), "mount": {"image_prefix": HARNESS_IMAGE_PREFIX}}}
 
 
+def agent_settings(spec) -> dict:
+    name = spec["harness"]["name"]
+    settings = spec["harness"].get("settings")
+    effort = harness_effort(name, spec.get("reasoning_effort"))
+    account = {"reasoning_effort": effort} if effort else {}
+    if settings is None:
+        return {**default_settings(name), **account}
+    return {**account, **settings}
+
+
 def harness_settings(spec) -> dict:
     name, version = spec["harness"]["name"], spec["harness"]["version"]
-    builder = harness_builder(name)
-    effort = harness_effort(name, spec.get("reasoning_effort"))
-    return builder(version, effort)
+    return harness_builder(name)(version, agent_settings(spec), spec["name"])
 
 
-def claude_code_settings(version: str, effort: Optional[str]) -> dict:
-    return {"params": {"CLAUDE_CODE_VERSION": version},
-            "settings_file": CLAUDE_CODE_SETTINGS,
-            "env": {**CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": effort or "max"}}
+def claude_code_settings(version: str, settings: dict, run: str) -> dict:
+    return {"params": {"CLAUDE_CODE_VERSION": version, "CLAUDE_CODE_MAX_TURNS": settings["max_turns"]},
+            "settings_file": str(CLAUDE_CODE_PRESETS / (slug(run) + ".json")),
+            "env": {**CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": settings["reasoning_effort"]}}
 
 
-def codex_settings(version: str, effort: Optional[str]) -> dict:
-    params = {"CODEX_VERSION": version}
-    return {"params": {**params, "reasoning_effort": effort} if effort else params}
+def codex_settings(version: str, settings: dict, run: str) -> dict:
+    return {"params": {"CODEX_VERSION": version, **settings}}
 
 
-def pi_settings(version: str, effort: Optional[str]) -> dict:
+def pi_settings(version: str, settings: dict, run: str) -> dict:
     params = {"PI_VERSION": version}
-    return {"params": {**params, "PI_THINKING": effort} if effort else params}
+    if "reasoning_effort" in settings:
+        params["PI_THINKING"] = settings["reasoning_effort"]
+    return {"params": params}
+
+
+UNSUPPORTED_SETTINGS = {"pi": ("max_turns",)}
+
+
+def unsupported_settings(harness) -> List[str]:
+    settings = harness.get("settings") or {}
+    return [key for key in UNSUPPORTED_SETTINGS.get(harness["name"], ()) if key in settings]
 
 
 WORKBUDDY_HARNESSES = {CLAUDE_CODE: claude_code_settings, "codex": codex_settings, "pi": pi_settings}
 
 
-def harness_builder(name: str) -> Callable[[str, Optional[str]], dict]:
+def harness_builder(name: str) -> Callable[[str, dict, str], dict]:
     try:
         return WORKBUDDY_HARNESSES[name]
     except KeyError:
@@ -323,6 +343,8 @@ def launch(spec, env) -> Tuple[List[str], str, Dict[str, str]]:
     documents = [json.dumps(model, indent=2), json.dumps(job, indent=2)]
     if spec.get("harness"):
         documents.append(json.dumps(harness_version_file(spec), indent=2))
+        if spec["harness"]["name"] == CLAUDE_CODE:
+            documents.append(json.dumps(claude_code_settings_document(agent_settings(spec)), indent=2))
     elif wb.get("harness_image"):
         documents.append(harness_version_document(Path(wb["checkout"]), wb["harness_image"]).rstrip("\n"))
     if spec.get("workbuddy_judge"):
@@ -374,7 +396,7 @@ def finish(spec):
 
 # environment_preflight.DEFAULT_HARNESS_IMAGE: the shared split-mount image
 # run.sh derives when a run names no image of its own.
-HARNESS_IMAGE = "workbuddy-bench/harness/metacodes:0.1.0"
+HARNESS_IMAGE = "workbuddy-bench/harness/" + HARNESS.replace("/", ":")
 HARNESS_CONTEXT = Path("configs/harnesses/metacodes/docker")
 HARNESS_VERSIONS = Path("configs/harnesses/metacodes/versions")
 # (component, SPDX, file under the bundle's share/licenses)
@@ -385,7 +407,7 @@ BUNDLE_LICENSES = (("metacodes", "MIT", "metacodes-LICENSE"), ("tinykg", "Apache
 def stage_bundle(bundle: Path, output: Path) -> None:
     """Stage a Linux bundle's metacodes, TinyKG, formal kernel and ripgrep
     as split-mount artifacts in `output`."""
-    from scripts.eval.workbuddy.stage_artifacts import StageError, stage
+    from bench.workbuddy.stage_artifacts import StageError, stage
     bundle = Path(bundle)
     source = (_json(bundle / "manifest.json") or {}).get("source") or {}
     tinykg = _json(bundle / "vendor/tinykg/tinykg.provenance.json") or {}

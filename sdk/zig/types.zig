@@ -4,11 +4,11 @@
 /// doc/AGENTCORE_BINARY_ABI.md, Status). No stability promise: layouts and
 /// semantics may change incompatibly between commits. Pin an exact bundle.
 pub const ABI_VERSION_V1: u32 = 1;
-pub const ABI_REVISION: u32 = 29;
+pub const ABI_REVISION: u32 = 30;
 
 comptime {
     if (@sizeOf(usize) != 8)
-        @compileError("AgentCore ABI v1 revision 29 requires a 64-bit pointer ABI");
+        @compileError("AgentCore ABI v1 revision 30 requires a 64-bit pointer ABI");
 }
 
 pub const Status = enum(u32) {
@@ -61,6 +61,9 @@ pub const Status = enum(u32) {
     /// Revision 27: the message lies behind the compact boundary, where only a
     /// summary stands for the context before it. Nothing changed.
     message_position_compacted = 33,
+    /// Revision 30: `config.json` moved past the request's
+    /// `expected_revision`. Nothing was written.
+    config_conflict = 34,
 
     pub fn fromCode(code: u32) error{UnknownStatus}!Status {
         return switch (code) {
@@ -97,6 +100,7 @@ pub const Status = enum(u32) {
             @intFromEnum(Status.message_position_out_of_range) => .message_position_out_of_range,
             @intFromEnum(Status.not_user_message) => .not_user_message,
             @intFromEnum(Status.message_position_compacted) => .message_position_compacted,
+            @intFromEnum(Status.config_conflict) => .config_conflict,
             else => error.UnknownStatus,
         };
     }
@@ -135,6 +139,7 @@ pub const STATUS_GOAL_CONFLICT: u32 = @intFromEnum(Status.goal_conflict);
 pub const STATUS_MESSAGE_POSITION_OUT_OF_RANGE: u32 = @intFromEnum(Status.message_position_out_of_range);
 pub const STATUS_NOT_USER_MESSAGE: u32 = @intFromEnum(Status.not_user_message);
 pub const STATUS_MESSAGE_POSITION_COMPACTED: u32 = @intFromEnum(Status.message_position_compacted);
+pub const STATUS_CONFIG_CONFLICT: u32 = @intFromEnum(Status.config_conflict);
 
 pub const ProviderKind = enum(u32) {
     anthropic = 1,
@@ -164,6 +169,74 @@ pub const PERMISSION_ACCEPT_EDITS: u32 = 2;
 pub const PERMISSION_AUTO: u32 = 3;
 pub const PERMISSION_DONT_ASK: u32 = 4;
 pub const PERMISSION_FULL_ACCESS: u32 = 5;
+
+pub const PermissionMode = enum(u32) {
+    default = PERMISSION_DEFAULT,
+    accept_edits = PERMISSION_ACCEPT_EDITS,
+    auto = PERMISSION_AUTO,
+    dont_ask = PERMISSION_DONT_ASK,
+    full_access = PERMISSION_FULL_ACCESS,
+
+    const std = @import("std");
+    const Spelling = struct { name: []const u8, mode: PermissionMode };
+    const spellings = [_]Spelling{
+        .{ .name = "default", .mode = .default },
+        .{ .name = "acceptEdits", .mode = .accept_edits },
+        .{ .name = "auto", .mode = .auto },
+        .{ .name = "dontAsk", .mode = .dont_ask },
+        .{ .name = "bypassPermissions", .mode = .full_access },
+        .{ .name = "accept_edits", .mode = .accept_edits },
+        .{ .name = "dont_ask", .mode = .dont_ask },
+        .{ .name = "bypass_permissions", .mode = .full_access },
+        .{ .name = "prompt", .mode = .default },
+        .{ .name = "bypass", .mode = .full_access },
+    };
+
+    pub fn parseName(name: []const u8) ?PermissionMode {
+        var buf: [32]u8 = undefined;
+        if (name.len > buf.len) return null;
+        for (name, 0..) |ch, i| buf[i] = if (ch == '-') '_' else ch;
+        const normalized = buf[0..name.len];
+        for (spellings) |spelling| {
+            if (std.mem.eql(u8, spelling.name, name) or std.mem.eql(u8, spelling.name, normalized)) return spelling.mode;
+        }
+        return null;
+    }
+
+    pub fn canonicalName(mode: PermissionMode) []const u8 {
+        return switch (mode) {
+            .default => "default",
+            .accept_edits => "acceptEdits",
+            .auto => "auto",
+            .dont_ask => "dontAsk",
+            .full_access => "bypassPermissions",
+        };
+    }
+
+    pub fn fromCode(code: u32) ?PermissionMode {
+        return std.enums.fromInt(PermissionMode, code);
+    }
+};
+
+pub const LOG_LEVEL_FROM_ENVIRONMENT: u32 = 0;
+pub const LOG_LEVEL_DEBUG: u32 = 1;
+pub const LOG_LEVEL_INFO: u32 = 2;
+pub const LOG_LEVEL_WARN: u32 = 3;
+pub const LOG_LEVEL_ERROR: u32 = 4;
+pub const LOG_STDERR_ALLOWED: u32 = 0;
+pub const LOG_STDERR_SUPPRESSED: u32 = 1;
+pub const INSTALL_LAYOUT_DEVELOPMENT: u32 = 0;
+pub const INSTALL_LAYOUT_RELEASE: u32 = 1;
+pub const SIGNAL_POLICY_DEFAULT: u32 = 0;
+pub const SIGNAL_POLICY_SIGPIPE_IGNORED: u32 = 1;
+
+pub const PREVIEW_EXECUTE_CODE: u64 = 1 << 0;
+pub const PREVIEW_TEAMWORK: u64 = 1 << 1;
+pub const PREVIEW_COMMENT_GUARD: u64 = 1 << 2;
+pub const PREVIEW_BACKGROUND_WATCHDOG: u64 = 1 << 3;
+pub const PREVIEW_MONITOR_EVENTS: u64 = 1 << 4;
+pub const PREVIEW_ALL: u64 = PREVIEW_EXECUTE_CODE | PREVIEW_TEAMWORK | PREVIEW_COMMENT_GUARD |
+    PREVIEW_BACKGROUND_WATCHDOG | PREVIEW_MONITOR_EVENTS;
 
 pub const SHELL_DISABLED: u32 = 1;
 /// Eager platform probe: macOS Seatbelt / Linux bubblewrap + seccomp.
@@ -235,6 +308,10 @@ pub const MAX_SUBMITTED_INPUTS_V1: u64 = 64;
 pub const MAX_SUBMITTED_INPUT_BYTES_V1: u64 = 16 * 1024 * 1024;
 /// Revision 25: the longest credential `session.update_credential` accepts.
 pub const MAX_CREDENTIAL_BYTES_V1: u64 = 16 * 1024;
+pub const MAX_AUTH_REQUEST_BYTES_V1: u64 = 4 * 1024;
+pub const MAX_JSON_REQUEST_BYTES_V1: u64 = 64 * 1024;
+pub const MCP_TOOL_PREFIX = "mcp__";
+pub const MCP_TOOL_SEPARATOR = "__";
 /// Base64 payload cap for one image part. This is exactly the standard base64
 /// encoding of the Read tool's 3.75 MB raw-image limit, so an image that the
 /// built-in Read tool can attach is also submittable through the ABI.
@@ -243,6 +320,9 @@ pub const MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1: u64 = 5_000_000;
 /// and the bytes of one declared model name.
 pub const MAX_MODEL_CAPABILITIES_V1: u64 = 256;
 pub const MAX_MODEL_CAPABILITY_MODEL_BYTES_V1: u64 = 256;
+pub const MAX_MODEL_PRICES_V1: u64 = 256;
+pub const MAX_MODEL_PRICE_MODEL_BYTES_V1: u64 = 256;
+pub const MAX_LOG_MODULES_BYTES_V1: u64 = 4096;
 pub const MAX_SKILL_CATALOG_SKILLS_V1: u64 = 1024;
 pub const MAX_SKILL_CATALOG_DESCRIPTOR_BYTES_V1: u64 = 4 * 1024 * 1024;
 pub const MAX_SKILL_FILE_CONTENT_BYTES_V1: u64 = 16 * 1024 * 1024;
@@ -429,6 +509,8 @@ pub const HOST_SINK_CLOSED: u32 = 4;
 pub const RuntimeHandle = opaque {};
 pub const SessionHandle = opaque {};
 pub const SkillCatalogHandle = opaque {};
+pub const LoginHandle = opaque {};
+pub const McpLoginHandle = opaque {};
 
 pub const BytesViewV1 = extern struct {
     ptr: ?[*]const u8,
@@ -703,9 +785,38 @@ pub const RuntimeConfigV1 = extern struct {
     /// TeamDelete / SendMessage / SpawnTeammate) into the catalog so a team
     /// Session can select them. Teams are opt-in; zero keeps them out.
     enable_teams: u64,
-    /// Revision 29: 0 disables preview features; 1 explicitly opts in.
+    /// Revision 30: a set of PREVIEW_* bits; 0 enables no preview feature.
     preview: u64,
+    /// Revision 30 (#1046): 1 lets a Run whose tool rounds stay silent receive
+    /// the bounded progress-update reminder; 0 (the default) never sends it.
+    progress_updates: u64,
+    settings: ?*const RuntimeSettingsV1,
+};
+
+pub const ModelPriceV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    model: BytesViewV1,
+    input_per_mtok: f64,
+    output_per_mtok: f64,
+    cache_read_per_mtok: f64,
+    cache_write_per_mtok: f64,
     reserved: [2]u64,
+};
+
+pub const RuntimeSettingsV1 = extern struct {
+    struct_size: u32,
+    log_level_code: u32,
+    log_modules: BytesViewV1,
+    log_file: BytesViewV1,
+    state_dir: BytesViewV1,
+    model_prices: ?[*]const ModelPriceV1,
+    model_price_count: u64,
+    log_stderr_code: u32,
+    install_layout_code: u32,
+    signal_policy_code: u32,
+    reserved0: u32,
+    reserved: [4]u64,
 };
 
 /// Explicit executable authority supplied by the embedding Host. `root` is an
@@ -1423,15 +1534,109 @@ pub const TeamPollFnV1 = *const fn (
     out_input_json: ?*OwnedBytesV1,
     out_diagnostic: ?*OwnedBytesV1,
 ) callconv(.c) u32;
+pub const AuthStatusFnV1 = *const fn (
+    runtime: ?*RuntimeHandle,
+    out_status_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const AuthBeginLoginFnV1 = *const fn (
+    runtime: ?*RuntimeHandle,
+    request_json: BytesViewV1,
+    out_login: ?*?*LoginHandle,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const AuthPollLoginFnV1 = *const fn (
+    login: ?*LoginHandle,
+    out_state_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const AuthSubmitLoginInputFnV1 = *const fn (
+    login: ?*LoginHandle,
+    input: BytesViewV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const AuthCompleteLoginFnV1 = *const fn (
+    login: ?*LoginHandle,
+    request_json: BytesViewV1,
+    out_result_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const AuthCancelLoginFnV1 = *const fn (
+    login: ?*LoginHandle,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const AuthReleaseLoginFnV1 = *const fn (login: ?*LoginHandle) callconv(.c) void;
+pub const AuthLogoutFnV1 = *const fn (
+    runtime: ?*RuntimeHandle,
+    request_json: BytesViewV1,
+    out_result_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const AuthImportTokenResponseFnV1 = *const fn (
+    runtime: ?*RuntimeHandle,
+    request_json: BytesViewV1,
+    token_response: BytesViewV1,
+    out_result_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const JsonQueryFnV1 = *const fn (
+    runtime: ?*RuntimeHandle,
+    out_result_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const JsonRequestFnV1 = *const fn (
+    runtime: ?*RuntimeHandle,
+    request_json: BytesViewV1,
+    out_result_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const SessionJsonRequestFnV1 = *const fn (
+    session: ?*SessionHandle,
+    request_json: BytesViewV1,
+    out_result_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const McpBeginLoginFnV1 = *const fn (
+    runtime: ?*RuntimeHandle,
+    request_json: BytesViewV1,
+    out_login: ?*?*McpLoginHandle,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const McpPollLoginFnV1 = *const fn (
+    login: ?*McpLoginHandle,
+    out_state_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const McpSubmitLoginInputFnV1 = *const fn (
+    login: ?*McpLoginHandle,
+    input: BytesViewV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const McpCancelLoginFnV1 = *const fn (
+    login: ?*McpLoginHandle,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
+pub const McpReleaseLoginFnV1 = *const fn (login: ?*McpLoginHandle) callconv(.c) void;
+pub const JsonKeyedRequestFnV1 = *const fn (
+    runtime: ?*RuntimeHandle,
+    request_json: BytesViewV1,
+    api_key: BytesViewV1,
+    out_result_json: ?*OwnedBytesV1,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
 /// Releases only library-owned diagnostics, never Host-owned tool or UI
 /// callback buffers.
 pub const BufferReleaseFnV1 = *const fn (?*OwnedBytesV1) callconv(.c) void;
+pub const LockProcessSpawnFnV1 = *const fn () callconv(.c) void;
+pub const UnlockProcessSpawnFnV1 = *const fn () callconv(.c) void;
 
 pub const RuntimeApiV1 = extern struct {
     struct_size: u32,
     reserved0: u32,
     create: ?RuntimeCreateFnV1,
     destroy: ?RuntimeDestroyFnV1,
+    lock_process_spawn: ?LockProcessSpawnFnV1,
+    unlock_process_spawn: ?UnlockProcessSpawnFnV1,
 };
 
 pub const SessionApiV1 = extern struct {
@@ -1466,6 +1671,7 @@ pub const SkillApiV1 = extern struct {
     resolve_catalog: ?RuntimeQuerySkillCatalogFnV1,
     release_catalog: ?SkillCatalogReleaseFnV1,
     bind_policy: ?SessionBindSkillsFnV1,
+    set_overrides: ?JsonRequestFnV1,
 };
 
 pub const McpApiV1 = extern struct {
@@ -1475,6 +1681,14 @@ pub const McpApiV1 = extern struct {
     refresh: ?RuntimeRefreshMcpFnV1,
     describe: ?RuntimeDescribeMcpFnV1,
     update_selection: ?SessionUpdateMcpFnV1,
+    list_configuration: ?JsonRequestFnV1,
+    edit_configuration: ?JsonRequestFnV1,
+    begin_login: ?McpBeginLoginFnV1,
+    poll_login: ?McpPollLoginFnV1,
+    submit_login_input: ?McpSubmitLoginInputFnV1,
+    cancel_login: ?McpCancelLoginFnV1,
+    release_login: ?McpReleaseLoginFnV1,
+    logout: ?JsonRequestFnV1,
 };
 
 /// Revision 23: the Session's goal (see doc/AGENTCORE_BINARY_ABI.md, "Goals").
@@ -1500,6 +1714,13 @@ pub const ApiV1 = extern struct {
     mcp: ?*const McpApiV1,
     goal: ?*const GoalApiV1,
     team: ?*const TeamApiV1,
+    auth: ?*const AuthApiV1,
+    provider: ?*const ProviderApiV1,
+    models: ?*const ModelsApiV1,
+    agents: ?*const AgentsApiV1,
+    transcript: ?*const TranscriptApiV1,
+    jobs: ?*const JobsApiV1,
+    kg: ?*const KgApiV1,
 };
 
 /// Revision 24 (issue #277): the Session's host-scheduled team.
@@ -1508,6 +1729,72 @@ pub const TeamApiV1 = extern struct {
     reserved0: u32,
     describe: ?TeamDescribeFnV1,
     poll: ?TeamPollFnV1,
+    deliver_message: ?SessionJsonRequestFnV1,
+    read_inbox: ?SessionJsonRequestFnV1,
+};
+
+pub const AuthApiV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    status: ?AuthStatusFnV1,
+    begin_login: ?AuthBeginLoginFnV1,
+    poll_login: ?AuthPollLoginFnV1,
+    submit_login_input: ?AuthSubmitLoginInputFnV1,
+    complete_login: ?AuthCompleteLoginFnV1,
+    cancel_login: ?AuthCancelLoginFnV1,
+    release_login: ?AuthReleaseLoginFnV1,
+    logout: ?AuthLogoutFnV1,
+    import_token_response: ?AuthImportTokenResponseFnV1,
+};
+
+pub const ProviderApiV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    list: ?JsonQueryFnV1,
+    describe: ?JsonRequestFnV1,
+    add_custom: ?JsonKeyedRequestFnV1,
+    remove_custom: ?JsonRequestFnV1,
+    set_default: ?JsonRequestFnV1,
+    probe: ?JsonKeyedRequestFnV1,
+};
+
+pub const ModelsApiV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    list_offers: ?JsonRequestFnV1,
+    validate_selection: ?JsonRequestFnV1,
+    resolve_selection: ?JsonRequestFnV1,
+    usage_quota: ?JsonRequestFnV1,
+};
+
+pub const AgentsApiV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    list: ?JsonRequestFnV1,
+};
+
+pub const TranscriptApiV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    list_sessions: ?JsonRequestFnV1,
+    read_messages: ?JsonRequestFnV1,
+    resolve_session_id: ?JsonRequestFnV1,
+};
+
+pub const JobsApiV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    list: ?SessionJsonRequestFnV1,
+    describe: ?SessionJsonRequestFnV1,
+    cancel: ?SessionJsonRequestFnV1,
+};
+
+pub const KgApiV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    status: ?JsonRequestFnV1,
+    plan_view: ?JsonRequestFnV1,
+    sync: ?JsonRequestFnV1,
 };
 
 test "ABI v1 public layouts are fixed on supported 64-bit targets" {
@@ -1555,13 +1842,16 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(CheckpointExportConfigV1));
     try std.testing.expectEqual(@as(usize, 96), @sizeOf(CheckpointExportResultV1));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(SessionRestoreConfigV1));
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(RuntimeApiV1));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(RuntimeApiV1));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeApiV1, "lock_process_spawn"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(RuntimeApiV1, "unlock_process_spawn"));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(SessionApiV1));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(SessionControlApiV1));
-    try std.testing.expectEqual(@as(usize, 32), @sizeOf(SkillApiV1));
-    try std.testing.expectEqual(@as(usize, 40), @sizeOf(McpApiV1));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(SkillApiV1));
+    try std.testing.expectEqual(@as(usize, 104), @sizeOf(McpApiV1));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(GoalApiV1));
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(TeamApiV1));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(TeamApiV1));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(TeamApiV1, "read_inbox"));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(TeamConfigV1));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(GoalSetV1));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(GoalUpdateV1));
@@ -1570,9 +1860,26 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(GoalUpdateV1, "objective"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(GoalUpdateV1, "token_budget"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(GoalUpdateV1, "action_code"));
-    try std.testing.expectEqual(@as(usize, 80), @sizeOf(ApiV1));
+    try std.testing.expectEqual(@as(usize, 136), @sizeOf(ApiV1));
+    try std.testing.expectEqual(@as(usize, 112), @offsetOf(ApiV1, "transcript"));
+    try std.testing.expectEqual(@as(usize, 120), @offsetOf(ApiV1, "jobs"));
+    try std.testing.expectEqual(@as(usize, 128), @offsetOf(ApiV1, "kg"));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(TranscriptApiV1));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(JobsApiV1));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(KgApiV1));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(ApiV1, "goal"));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(ApiV1, "team"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(ApiV1, "auth"));
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(AuthApiV1));
+    try std.testing.expectEqual(@as(usize, 88), @offsetOf(ApiV1, "provider"));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(ProviderApiV1));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(ProviderApiV1, "probe"));
+    try std.testing.expectEqual(@as(usize, 96), @offsetOf(ApiV1, "models"));
+    try std.testing.expectEqual(@as(usize, 104), @offsetOf(ApiV1, "agents"));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(ModelsApiV1));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(AgentsApiV1));
+    try std.testing.expectEqual(@as(usize, 96), @offsetOf(McpApiV1, "logout"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(SkillApiV1, "set_overrides"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(RunContextV1, "session"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(RunContextV1, "run_id"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RunContextV1, "session_id"));
@@ -1589,7 +1896,26 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 56), @offsetOf(RuntimeConfigV1, "mcp_catalog_limits"));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(RuntimeConfigV1, "enable_teams"));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(RuntimeConfigV1, "preview"));
-    try std.testing.expectEqual(@as(usize, 80), @offsetOf(RuntimeConfigV1, "reserved"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(RuntimeConfigV1, "progress_updates"));
+    try std.testing.expectEqual(@as(usize, 88), @offsetOf(RuntimeConfigV1, "settings"));
+    try std.testing.expectEqual(@as(usize, 120), @sizeOf(RuntimeSettingsV1));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(RuntimeSettingsV1, "log_modules"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeSettingsV1, "log_file"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(RuntimeSettingsV1, "state_dir"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(RuntimeSettingsV1, "model_prices"));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(RuntimeSettingsV1, "model_price_count"));
+    try std.testing.expectEqual(@as(usize, 72), @offsetOf(RuntimeSettingsV1, "log_stderr_code"));
+    try std.testing.expectEqual(@as(usize, 76), @offsetOf(RuntimeSettingsV1, "install_layout_code"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(RuntimeSettingsV1, "signal_policy_code"));
+    try std.testing.expectEqual(@as(usize, 84), @offsetOf(RuntimeSettingsV1, "reserved0"));
+    try std.testing.expectEqual(@as(usize, 88), @offsetOf(RuntimeSettingsV1, "reserved"));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(ModelPriceV1));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(ModelPriceV1, "model"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(ModelPriceV1, "input_per_mtok"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(ModelPriceV1, "output_per_mtok"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(ModelPriceV1, "cache_read_per_mtok"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(ModelPriceV1, "cache_write_per_mtok"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(ModelPriceV1, "reserved"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(ProcessPluginSourceV1, "root"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(RuntimePluginConfigV1, "process_plugins"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimePluginConfigV1, "host_stream_tools"));
@@ -1697,7 +2023,8 @@ test "typed status and stop reason validate every public code" {
     try std.testing.expectEqual(Status.message_position_out_of_range, try Status.fromCode(31));
     try std.testing.expectEqual(Status.not_user_message, try Status.fromCode(32));
     try std.testing.expectEqual(Status.message_position_compacted, try Status.fromCode(33));
-    try std.testing.expectError(error.UnknownStatus, Status.fromCode(34));
+    try std.testing.expectEqual(Status.config_conflict, try Status.fromCode(34));
+    try std.testing.expectError(error.UnknownStatus, Status.fromCode(35));
     try std.testing.expectError(error.UnknownStatus, Status.fromCode(std.math.maxInt(u32)));
     try std.testing.expectError(error.UnknownStopReason, StopReason.fromCode(0));
     try std.testing.expectEqual(StopReason.checkpoint_resource_limit, try StopReason.fromCode(8));
@@ -1719,9 +2046,22 @@ test "typed provider kind validates every public code" {
     );
 }
 
-test "Revision 29 keeps MCP wire codes stable" {
+test "permission mode names parse to their codes" {
     const std = @import("std");
-    try std.testing.expectEqual(@as(u32, 29), ABI_REVISION);
+    try std.testing.expectEqual(PermissionMode.default, PermissionMode.parseName("default").?);
+    try std.testing.expectEqual(PermissionMode.accept_edits, PermissionMode.parseName("accept-edits").?);
+    try std.testing.expectEqual(PermissionMode.full_access, PermissionMode.parseName("bypass").?);
+    try std.testing.expectEqual(PermissionMode.default, PermissionMode.parseName("prompt").?);
+    try std.testing.expect(PermissionMode.parseName("plan") == null);
+    try std.testing.expect(PermissionMode.parseName("") == null);
+    try std.testing.expectEqualStrings("bypassPermissions", PermissionMode.full_access.canonicalName());
+    try std.testing.expectEqual(@as(u32, PERMISSION_DONT_ASK), @intFromEnum(PermissionMode.fromCode(4).?));
+    try std.testing.expect(PermissionMode.fromCode(0) == null);
+}
+
+test "Revision 30 keeps MCP wire codes stable" {
+    const std = @import("std");
+    try std.testing.expectEqual(@as(u32, 30), ABI_REVISION);
     try std.testing.expectEqual(@as(u32, 1), MCP_NEGOTIATION_AUTO);
     try std.testing.expectEqual(@as(u32, 2), MCP_NEGOTIATION_MODERN_ONLY);
     try std.testing.expectEqual(@as(u32, 3), MCP_NEGOTIATION_LEGACY_ONLY);

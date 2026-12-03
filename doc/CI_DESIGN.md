@@ -31,11 +31,11 @@ meaning its decision job failed, runs the step.
 |---|---|---|
 | `FAST_PATH` | `Release fast path` job (`scripts/release_fast_path.py`) | `true` for a generated release or reopen bump over a green base: only the checkout and the version state gate run ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §3). |
 | `SUITES` | `Change scope` job (`scripts/ci_scope.py`) | `false` for a documentation-only or Bench-only change: unrelated build, Lean, unit, integration, product and release steps are skipped. |
-| `BENCH_TESTS` | `Change scope` job | `true` for a Bench-only change (`scope=bench`): runs the 16 Bench/Harbor Python unit suites in parallel on all three platforms' `product` legs plus `scripts/lint.py` on Linux `checks`, without installing Lean or running unrelated suites. |
-| `BENCH_SMOKE` | `Change scope` job | `true` for Bench changes that touch Bench Python runtime, manifests, `bench/assets.zig`, `scripts/workbuddy_assets.zig`, `bench/bench_cli_smoke.py`, or delete Bench files: installs Zig on the POSIX `product` legs, checks the formatting of both asset lists and runs `zig build test:bench-smoke`. Pure Bench viewer static/test/doc edits leave it `false` and skip Zig compilation altogether. |
-| `TTY` | `Change scope` job | `false` for documentation, Bench-only, evaluation-harness, non-TTY script-test, or `packages` changes whose affected set excludes `cli` (such as `packages/agentcore/` and its SDK bindings) or touches only non-TUI CLI entrypoints (`apps/cli/src/web/`, `apps/cli/src/daemon/`, `apps/cli/src/app/bench_cli.zig`): the TTY shards run nothing and end their names with `(skipped: <scope> scope)`, or `(skipped: release fast path)` on the fast path, so the PR's check list shows that they skipped. |
-| `SDK` | `Change scope` job | `false` when the change cannot affect `agentcore` (documentation, Bench-only, evaluation harness, CLI-only or teamwork-only changes, or TTY-only test changes): the `SDK bindings` jobs report success without running. They are not required, but they report under their own names so they can become required without holding unrelated PRs. Those jobs also rehearse a formal AgentCore release on the real build ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2a). |
-| `INTEGRATION` / `RELEASE` | `Change scope` job | `false` when a `packages` change does not affect `cli` (such as `agentcore`-only changes): the CLI integration suite and CLI release-layout/archive steps skip while `test:agentcore`, `test:contract` and `SDK bindings` run. |
+| `BENCH_TESTS` | `Change scope` job | `true` for any change to `bench/**`, in any scope, and for full runs: runs the 16 Bench/Harbor Python unit suites (`bench/tests/run.py`) in parallel on all three platforms' `product` legs (and, for a Bench-only change, `scripts/lint.py` on Linux `checks`), without Zig or Lean. Like the other flags, an empty value runs the step. |
+| `BENCH_SMOKE` | `Change scope` job | `true` for changes that touch the Bench Python runtime, the package definition, manifests, `bench/bench_cli_smoke.py`, or delete Bench files, in any scope, and for full runs: the POSIX `product` legs run `python3 bench/bench_cli_smoke.py`, which pip-installs the package into a temporary directory and drives it against the metacodes release bundle pinned in `bench/tests/fixtures/metacodes-release.json`, without Zig. Pure Bench viewer static/test/doc edits leave it `false`. |
+| `TTY` | `Change scope` job | `false` for documentation, Bench-only, evaluation-harness, non-TTY script-test, or `packages` changes whose affected set excludes `cli` or touches only non-TUI CLI entrypoints (`apps/cli/src/web/`, `apps/cli/src/daemon/`): the TTY shards run nothing and end their names with `(skipped: <scope> scope)`, or `(skipped: release fast path)` on the fast path, so the PR's check list shows that they skipped. |
+| `SDK` | `Change scope` job | `false` when the change cannot affect `agentcore` (documentation, Bench-only, evaluation harness, CLI-only changes, or TTY-only test changes): the `SDK bindings` jobs report success without running. They are not required, but they report under their own names so they can become required without holding unrelated PRs. Those jobs also rehearse a formal AgentCore release on the real build ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2a). |
+| `INTEGRATION` / `RELEASE` | `Change scope` job | `false` when a `packages` change does not affect `cli`: the CLI integration suite and CLI release-layout/archive steps skip while `test:agentcore`, `test:contract` and `SDK bindings` run. |
 | `DOC_REFERENCES` | `Change scope` job | Runs protocol path/pin validation on the Linux checks leg when a protocol-listed path changes, or the protocol's documentation path list changes. |
 | `RELEASE_DOCS` | `Change scope` job | Runs documents-only release staging, byte/inventory verification and notices checks on the Linux checks leg when a source in `release/documents.json` changes. Only this leg installs Zig for a narrow release-document change; it builds no application or Lean kernel. |
 
@@ -59,7 +59,7 @@ inputs; moving into a code/input tree takes the wider scope.
 | Scope | Every changed path is | What runs |
 |---|---|---|
 | `docs` | `doc/**`, top-level `*.md`, release-document sources, plus protocol edits limited to documentation paths; additions, edits and deletions | Documentation links/facts, their tests, gate manifest, version state and whitespace; independently selected protocol references and release-document checks |
-| `bench` | documentation, `bench/**`, `scripts/workbuddy_assets.zig`, and the WorkBuddy overlay the Bench WorkBuddy runner installs: `scripts/eval/workbuddy/overlay/**`, `scripts/eval/workbuddy/install_overlay.py`, `scripts/eval/workbuddy_release_suite.py`, `scripts/eval/tests/test_workbuddy*.py` | Documentation/version/whitespace/gate-manifest checks, `scripts/lint.py`, and the 16 Bench/Harbor Python unit suites in parallel on all three platforms (`BENCH_TESTS=true`). Pure viewer static assets (`bench/harbor/viewer/static/**`), Bench tests (`bench/tests/**`), `bench_ui_smoke.py` and Bench Markdown skip Zig compilation (`BENCH_SMOKE=false`); Bench runtime/manifest edits, the asset lists, `bench_cli_smoke.py` or Bench deletions also run `zig build test:bench-smoke` on POSIX (`BENCH_SMOKE=true`). A WorkBuddy file also sets `WORKBUDDY_TESTS=true` (and `BENCH_SMOKE`): the Linux product leg provisions the pinned WorkBuddy checkout, runs `zig build install` and the `test_workbuddy*.py` suites against the checkout and the installed binary. The rest of `scripts/eval/workbuddy/` (the mock provider, trace, launch gate), which the runtime smokes and other eval suites read, stays `eval`. Unrelated suites, Lean, release, TTY and SDK are skipped. |
+| `bench` | documentation and `bench/**`, the standalone Bench package (its own WorkBuddy overlay included) | Documentation/version/whitespace/gate-manifest checks, `scripts/lint.py`, and the 16 Bench/Harbor Python unit suites (`bench/tests/run.py`) in parallel on all three platforms (`BENCH_TESTS=true`). Pure viewer static assets (`bench/harbor/viewer/static/**`), Bench tests (`bench/tests/**`), `bench_ui_smoke.py` and Bench Markdown leave `BENCH_SMOKE=false`; Bench runtime/manifest edits, `bench/pyproject.toml`, `bench_cli_smoke.py` or Bench deletions also run the CLI smoke on POSIX (`BENCH_SMOKE=true`). Nothing in this scope compiles Zig. A Bench file changed together with files of another scope sets the same two flags there: the evaluation suite no longer runs the Bench suites. `scripts/eval/workbuddy/**` and its suites belong to the evaluation research and are `eval`. Unrelated suites, Lean, release, TTY and SDK are skipped. |
 | `eval` | documentation, Bench, `scripts/eval/**` or `evals/**` | All three gates in full; the TTY jobs report success without running |
 | `tests` | one of the above or a test under `scripts/tests/test_*.py` or in the `tests` package | TTY cases run TTY. Shared TTY helpers and other shared test fixtures run units, integration, product and TTY. Script suites named by `build.zig` keep `test:units` on every platform. Other changed script suites run by name. |
 | `packages` | one of the above, a file of a product package in `layers.zon`, or an AgentCore SDK binding file (`sdk/python/**`, `sdk/node/**`, `sdk/rust/**`, `sdk/metask/agentcore.h`, `sdk/zig/{protocol,root,build}.zig`), when every affected package is trusted (below) | The affected packages' `test:<package>` steps in place of `test:units` (skipping the ReleaseSafe core gate and native platform modules) plus contract snapshots. `SDK bindings` runs only when `agentcore` is affected; `test:integration`, `test:product`, CLI `release` steps and TTY run only when `cli` is affected (or a TTY test case changed). |
@@ -99,6 +99,12 @@ edits no baseline file and does not conflict with others doing the same. An
 urgent fix that needs a new use carries the `cli-internal-growth` label: CI
 then passes `-Dlayer-allow-cli-internal-growth=true`, and the gate still
 prints the added lines. Labelling a PR reruns CI with the new labels.
+A package's `allowed_dependencies` do not widen against the base either. A
+change to the layering itself, in a PR of its own, carries the
+`layer-widening` label: CI then passes `-Dlayer-allow-widening=true`, and the
+gate prints each dependency the PR newly allows instead of failing on it. The
+label waives nothing else; the baseline and the kernel budget still only
+shrink.
 
 The set is narrower than everything only if the declared dependencies are the
 real ones, so a package is **trusted** when no baseline entry involves it: no
@@ -117,12 +123,13 @@ Since migration step 1.3c `cli` was the first package narrowed: it has no
 entries, nothing depends on it, and `test:cli` runs its tests (the inline
 tests of `apps/cli/src`, the picker root, the component suite in
 `apps/cli/tests/` and the termios spike). A change confined to `apps/cli/`
-runs `test:cli` in place of `test:units`. Its tests live in the `tests`
+runs `test:cli` in place of `test:units`. Its tests live in the `cli_tests`
 package (`apps/cli/tests/` is listed there, so they may use the harness),
 but a test inside a product package's directory counts as a change to that
-package. With `layer_baseline.zon` empty and `test:base`, `test:ai`,
-`test:kernel`, `test:guard`, `test:coding`, `test:session`, `test:teamwork`,
-`test:facade`, `test:agentcore` and `test:cli` declared in `build.zig`, every
+package. With `layer_baseline.zon` empty and `test:base`, `test:lsp`,
+`test:ai`, `test:kernel`, `test:guard`, `test:jev`, `test:telemetry`,
+`test:coding`, `test:session`, `test:teamwork`, `test:facade`,
+`test:agentcore`, `test:runner` and `test:cli` declared in `build.zig`, every
 product package above `base` narrows to its affected closure under the
 `packages` scope; a change touching `base` affects every product package and
 stays in `full` scope so the native platform spawn suite (`METACODES_PROC_TEST`)
@@ -151,6 +158,13 @@ scope decision; a CI file whose effect is not known takes the full scope.
   outputs: when the step can run there on a full run but cannot on this
   selection (a step gated on `COMPLETE`, or a step needing two legs on the
   macOS pool's single row), the change takes the full scope.
+  So does a changed `gates-linux` step that can write test IDs: at or after
+  **Record the executed test IDs**, able to run on Linux on the units,
+  product or checks row, with a command that runs tests (`zig build`,
+  `zig test`, `unittest`, `scripts/tests`), and any change to that job's
+  settings. Only a full run attests the recorded sources against
+  `tests/test_ids/linux-sources.tsv`, so a narrowed run would pass a
+  changed source and leave every later full run failing (#1056).
   The TTY jobs and their result jobs run TTY, `sdk-bindings` the SDK
   bindings, `merged-scopes` (nightly only) nothing more. Triggers,
   environment, permissions, an added or removed job, and the release fast
@@ -181,7 +195,7 @@ Within a `tests` or `packages` scope the component and integration suites
 change can reach. `scripts/zig_closure.py` follows every test file's
 `@import` and `@embedFile` closure from the candidate tree. A use of a named
 module goes to the file the module root re-exports under that name
-(`@import("cc").agent_loop`), not the whole module. Only a struct that holds
+(`@import("test_core").agent_loop`), not the whole module. Only a struct that holds
 nothing but re-exports is followed this way. A struct with fields or
 functions brings in its whole file. A test file that runs a
 built binary (`METACODES_TEST_CLI_BIN`, `zig-out/bin/<name>`) depends on that
@@ -370,7 +384,11 @@ Run full primary-platform CI on `pull_request`, then merge the exact reviewed
 head. A label change runs it again (the `labeled` and `unlabeled` events),
 because the test ID comparison and the version state gate judge the
 labels the PR has when they run. Ordinary pushes to `main` do not repeat that run. The four required
-check names and their GitHub Actions source stay unchanged.
+check names and their GitHub Actions source stay unchanged. The one workflow a
+push to `main` (or to a `release/X.Y` maintenance branch) starts is
+`agentcore-dev.yml`: it runs no suite, only builds, publishes and links that
+commit's AgentCore development bundle on the three PR platforms
+([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2b).
 
 Confirm the required checks and independent review cover the same commit.
 Set `REVIEWED_SHA` to the full commit ID recorded in the review and merge:
@@ -546,10 +564,18 @@ What it costs:
   is scarce.
 - **Concurrency.** The organization runs at most 60 hosted jobs and five
   macOS jobs at once. A run uses about thirty jobs, four of them on macOS
-  (three gate legs and `SDK bindings (macOS)`), so macOS groups the flags
+  (three gate legs and `SDK bindings (macOS) / hosted`), so macOS groups the flags
   instead of giving each its own runner. Runs that overlap can still queue
   macOS jobs; the self-hosted pool (§6), when it is on, takes the gates off
-  that limit.
+  that limit. A macOS job that would only check out reports from
+  `ubuntu-latest` under the same name instead of holding one of the five:
+  the `release` leg on the release fast path or a documentation-only or
+  Bench-only change, the `product` leg there too unless `BENCH_TESTS` or
+  `BENCH_SMOKE` is on, and `SDK bindings (macOS) / hosted` when `SDK` is `false`.
+  `units-checks` always runs the version state gate and stays on macOS. An
+  empty switch keeps the job on macOS; `scripts/tests/test_ci_scope.py` checks
+  that a moved leg runs the same steps on Linux that it would on macOS, and
+  only setup ones.
 - **Cache lines.** Each gate leg keeps its own Zig cache line
   (`gates-<leg>`, §5), since each builds a different share of the graph. The
   TTY shards build the same binaries and share one.
@@ -579,7 +605,8 @@ ones that land nowhere:
 |---|---|---|---|
 | A Zig test in an existing root (`src/**`, `apps/cli/src/**`, a file the aggregate inventories `tests/integration_suite.zig` or `apps/cli/tests/suite.zig` import) | Nothing to wire | The part that compiles that root | The roots' own inventories and `scripts/test_coverage_audit.sh` |
 | A new test binary or build step | A test binary is created with `addRecordedTest` (its tests then appear in the test IDs); `test:units` if it needs no installed product, `test:integration` if it runs the installed CLI, `test:product` if it drives the built product end to end | Every platform's legs for that part | `test_gate_manifest.py`: `test` is exactly the three parts |
-| A module under `scripts/eval/tests/` | Nothing to wire, unless it shares state outside its own temporary directories with another module (the live checkout, a fixed path): then both declare one `EVAL_SHARD_GROUP`, and the group runs in one shard, in order. A long module whose classes share nothing (only temporary directories and ephemeral ports) may declare `EVAL_SHARD_BY_CLASS = True`, and `run_shard.py --jobs` runs each class as its own unit | An evaluation suite shard of `test:product` | `test_run_shard.py`: the shards partition the modules, the `--jobs` units run every test once, and the plugin-v1 group stays in one shard |
+| A module under `scripts/eval/tests/` | Nothing to wire, unless it shares state outside its own temporary directories with another module (the live checkout, a fixed path): then both declare one `EVAL_SHARD_GROUP`, and the group runs in one shard, in order | An evaluation suite shard of `test:product` | `test_run_shard.py`: the shards partition the modules and the plugin-v1 group stays in one shard |
+| A module under `bench/tests/` | Nothing to wire. A long module whose classes share nothing (only temporary directories and ephemeral ports) may declare `SPLIT_BY_CLASS = True`, and `bench/tests/run.py` runs each class as its own process | The Bench unit suites step (`BENCH_TESTS`) | `bench/tests/run.py` discovers every module |
 | A case under `tests/tty/cases/` | Nothing to wire, unless it holds a fixed host resource (a fixed port or path) that another case also uses: then mark it `tty_driver.runs_alone`, and local `--jobs` runs it by itself | A TTY shard | The TTY case `test_runner_shards` |
 | A suite under `scripts/tests/` | A command in a `test:*` part of `build.zig`, or a step with a leg flag in `ci.yml` | That part or leg | `test_gate_manifest.py`: every module runs on pull requests, or is listed with where it runs instead |
 | A guard that only reads the source (a `test_*_discipline.py` scan, a boundary gate) | `test:units`, and also `gate:static` in `build.zig` | First on every gate leg, and in `test:units` | `test_gate_manifest.py`: every discipline scan is in `gate:static`; `test_ci_scope.py`: every gate leg runs it before anything else that builds |
@@ -734,8 +761,22 @@ memory a hosted runner lacks, so `gates-macos-vm` and `windows-gates-vm` run
 every flag of their hosted legs in one job (`Gates (macOS) / all`, `Gates
 (Windows) / all`, the platform's shared step list, its own cache line
 `gates-all`), without the legs' repeated checkout, setup and compilation.
-Hosted runners keep the split legs of §4. TTY (Windows), the SDK jobs and
+Hosted runners keep the split legs of §4. TTY (Windows), the Linux SDK job and
 AgentCore Windows stay on hosted runners.
+
+**The macOS SDK bindings follow the gates.** `Full PR evidence` needs the
+macOS SDK bindings too, and on a hosted runner they waited for one like the
+gates did: on 2026-12-02 `SDK bindings (macOS)` queued 30 minutes to 1 hour
+40 minutes after the pool had finished the gates (#1047, #1050, #1049). So
+when the plan sends the macOS gates to the pool (`self-hosted`), the pool job
+also runs `scripts/ci_sdk_bindings.sh aarch64-macos` after them (step `SDK
+bindings on the pool host`, `SDK_ON_POOL`), on the host's own Zig cache; the
+hosted `SDK bindings (macOS) / hosted` job runs when the mode is `hosted` or
+`both`, or the watch fell back. `SDK bindings (macOS)` is a result job like
+`Gates (macOS)` (`ci_pool_plan.py verdict --platform macos --hosted-job
+sdk-bindings-macos`) and never waits for the pool job. On the pool an SDK
+failure also fails `Gates (macOS) / all`, and so `Gates (macOS)`; either
+way `Full PR evidence` needed both.
 
 **The pool host keeps its own caches.** The hosted runners start empty
 and restore `main`'s caches (§5); the macOS pool job runs on a persistent
@@ -766,7 +807,8 @@ already obeys it.
 
 **Where a run goes** (`runner-plan`, `scripts/ci_pool_plan.py plan`). With the
 run's read-only token it lists this repository's other CI jobs once, counts
-per platform those that hold or wait for one of its pool's VMs, and decides
+per platform those that hold or wait for one of its pool's VMs and those that
+hold or wait for a hosted runner of its kind (`macos-latest`), and decides
 each platform, first match wins:
 
 | Situation | Mode |
@@ -775,10 +817,28 @@ each platform, first match wins:
 | Release fast path, or a documentation-only change | `hosted` (the gates only check out) |
 | `main`'s warm run (§5) | `both`, so both cache lines stay warm |
 | Not a pull request, or its author is not an organization `MEMBER`, `OWNER` or `COLLABORATOR` | `hosted` |
+| Running pool jobs fill the slots, none waits for the pool, and at least as many hosted jobs wait as the organization runs at once (macOS: 5) | `self-hosted`, queued behind the running job |
 | Running plus waiting pool jobs fill the slots | `hosted` |
 | A pool job has waited longer than the pickup timeout | `hosted`: the pool may be down |
 | Otherwise | `self-hosted` |
 | Any error reading GitHub | `hosted` |
+
+**Queuing behind a busy pool.** A plan that finds the pool full would send
+the gates to the hosted legs, and that choice is final: GitHub cannot move a
+queued job to another runner or cancel one job of a run, and the required
+check waits for every hosted leg. On 2026-12-02 a batch of pull requests
+filled the organization's five hosted macOS runners: each pull request's
+three legs waited 26 to 120 minutes for a runner, while the pool, which runs
+the gates in about 27 minutes, sat idle between its jobs. So when a whole round of
+hosted macOS jobs already waits (as many as the organization runs at once)
+and nobody waits for the pool yet, the plan queues the gates behind the
+pool's running job instead, and sets the pickup timeout to the usual one plus
+what is left of that job's `timeout_minutes`: the running job ends by then
+whatever happens, so a pool that keeps working takes the gates before the
+watch gives up, and a pool that died mid-job costs at most that time before
+the hosted legs take over. At most one run queues behind the pool: the next
+plan sees it waiting and goes `hosted`. Windows' hosted runners do not queue,
+so its gates never queue behind its pool.
 
 **Falling back after dispatch.** Two runs can see the same free slot, and a
 pool can fail after a run chose it. `gates-macos-watch` and
@@ -805,7 +865,8 @@ reruns the pool job, the watch and the jobs that need it, and the gate decides
 on the new pool job instead of the old `vm_result`; a watch that falls back
 succeeds. Costs: the plan adds a few seconds before
 the macOS and Windows gates; a run on a pool keeps an ubuntu watch job beside
-it; a fallback after dispatch costs the pickup timeout; on the nightly `both`
+it; a fallback after dispatch costs the pickup timeout, behind a busy pool up
+to what is left of its running job's time limit as well; on the nightly `both`
 run the hosted legs start after the pool job ends, since they wait for the
 watch; a pool job no VM ever takes stays queued in its run until a VM takes
 it (and stands down) or GitHub's 24 hours pass, without affecting the

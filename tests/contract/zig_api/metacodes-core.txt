@@ -15,6 +15,7 @@ metacodes-core.util_fs.testing.isFixturePath: fn isFixturePath(path: []const u8,
 metacodes-core.util_fs.testing.tmpRoot: fn tmpRoot(buf: []u8) []const u8
 metacodes-core.util_fs.testing.perPidDir: fn perPidDir(buf: []u8, tag: []const u8) [:0]const u8
 metacodes-core.util_fs.testing.uniqueDir: fn uniqueDir(buf: []u8, tag: []const u8) [:0]const u8
+metacodes-core.util_fs.writeAtomicPrivate: fn writeAtomicPrivate(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) !void
 metacodes-core.plugin: file
 metacodes-core.plugin.contract: file
 metacodes-core.plugin.contract.SCHEMA_VERSION: const u32 = 1
@@ -330,7 +331,6 @@ metacodes-core.agent_loop.Options.verbose: bool = false
 metacodes-core.agent_loop.Options.abort: ?*const AbortSignal = null
 metacodes-core.agent_loop.Options.background_request: ?*const std.atomic.Value(bool) = null
 metacodes-core.agent_loop.Options.read_state: ?*ReadState = null
-metacodes-core.agent_loop.Options.edit_hl_cache: ?*@import("edit_hl_cache.zig").EditHlCache = null
 metacodes-core.agent_loop.Options.lsp: ?*@import("service.zig").Service = null
 metacodes-core.agent_loop.Options.auto_compact_threshold: ?usize = null
 metacodes-core.agent_loop.Options.image_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST
@@ -529,6 +529,7 @@ metacodes-core.agent_session.RuntimeConfig.static_plugins: []const plugin_runtim
 metacodes-core.agent_session.RuntimeConfig.process_plugins: []const plugin_runtime.PackageSource = &.{}
 metacodes-core.agent_session.RuntimeConfig.enable_teams: bool = false
 metacodes-core.agent_session.RuntimeConfig.enable_cron: bool = false
+metacodes-core.agent_session.RuntimeConfig.progress_updates: bool = false
 metacodes-core.agent_session.HostSyncTool: struct
 metacodes-core.agent_session.HostSyncTool.definition: json.ToolDefinition
 metacodes-core.agent_session.HostSyncTool.ctx: *anyopaque
@@ -593,6 +594,7 @@ metacodes-core.agent_session.RuntimeError: const = error{ RuntimeBusy, RuntimeUn
 metacodes-core.agent_session.AgentRuntime: struct
 metacodes-core.agent_session.AgentRuntime.allocator: std.mem.Allocator
 metacodes-core.agent_session.AgentRuntime.preview: @import("preview.zig").Features
+metacodes-core.agent_session.AgentRuntime.progress_updates: bool
 metacodes-core.agent_session.AgentRuntime.plugin_snapshot: *plugin_runtime.Snapshot
 metacodes-core.agent_session.AgentRuntime.catalog: tool_catalog.Catalog
 metacodes-core.agent_session.AgentRuntime.mutex: sync.Mutex = .{}
@@ -832,6 +834,9 @@ metacodes-core.agent_session.AgentSession.cronDueCount: fn cronDueCount(self: *c
 metacodes-core.agent_session.AgentSession.cronJobs: fn cronJobs(self: *AgentSession, allocator: std.mem.Allocator) CronAccessError![]cron_registry.JobView
 metacodes-core.agent_session.AgentSession.cancelCronJob: fn cancelCronJob(self: *AgentSession, id: cron_registry.JobId) CronAccessError!bool
 metacodes-core.agent_session.AgentSession.cancelAllCronJobs: fn cancelAllCronJobs(self: *AgentSession) CronAccessError!usize
+metacodes-core.agent_session.AgentSession.backgroundJobs: fn backgroundJobs(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}![]JobRegistry.BackgroundView
+metacodes-core.agent_session.AgentSession.backgroundJob: fn backgroundJob(self: *AgentSession, id: []const u8) ?JobRegistry.BackgroundView
+metacodes-core.agent_session.AgentSession.stopBackgroundJob: fn stopBackgroundJob(self: *AgentSession, id: []const u8) error{JobNotFound}!JobRegistry.BackgroundView
 metacodes-core.agent_session.AgentSession.setReasoningEffort: fn setReasoningEffort( self: *AgentSession, effort: ?types.ReasoningEffort, ) ReasoningEffortMutationError!void
 metacodes-core.agent_session.AgentSession.importedPermissionRuleInput: fn importedPermissionRuleInput( self: *const AgentSession, allocator: std.mem.Allocator, ) error{OutOfMemory}!permission_settings.RuleSetInput
 metacodes-core.agent_session.AgentSession.setPromptProfile: fn setPromptProfile( self: *AgentSession, profile: prompt_sections.Profile, ) PromptProfileMutationError!void
@@ -3768,22 +3773,6 @@ metacodes-core.read_state.StatInfo.mtime_ns: i128
 metacodes-core.read_state.StatInfo.size: u64
 metacodes-core.read_state.statFd: fn statFd(fd: pfs.Fd) !StatInfo
 metacodes-core.read_state.statPath: fn statPath(path: []const u8) !StatInfo
-metacodes-core.edit_hl_cache: file
-metacodes-core.edit_hl_cache.Entry: struct
-metacodes-core.edit_hl_cache.Entry.old: []u8
-metacodes-core.edit_hl_cache.Entry.new: []u8
-metacodes-core.edit_hl_cache.Entry.seq: u64
-metacodes-core.edit_hl_cache.CAP_BYTES: const usize = 1 << 20
-metacodes-core.edit_hl_cache.MAX_ENTRIES: const usize = 16
-metacodes-core.edit_hl_cache.EditHlCache: struct
-metacodes-core.edit_hl_cache.EditHlCache.allocator: std.mem.Allocator
-metacodes-core.edit_hl_cache.EditHlCache.map: std.StringHashMap(Entry)
-metacodes-core.edit_hl_cache.EditHlCache.mutex: sync.Mutex = .{}
-metacodes-core.edit_hl_cache.EditHlCache.next_seq: u64 = 0
-metacodes-core.edit_hl_cache.EditHlCache.init: fn init(allocator: std.mem.Allocator) EditHlCache
-metacodes-core.edit_hl_cache.EditHlCache.deinit: fn deinit(self: *EditHlCache) void
-metacodes-core.edit_hl_cache.EditHlCache.put: fn put(self: *EditHlCache, tool_id: []const u8, old: []const u8, new: []const u8) void
-metacodes-core.edit_hl_cache.EditHlCache.get: fn get(self: *EditHlCache, tool_id: []const u8) ?Entry
 metacodes-core.task_store: file
 metacodes-core.task_store.LedgerCounts: struct
 metacodes-core.task_store.LedgerCounts.open: usize
@@ -3942,6 +3931,18 @@ metacodes-core.job_registry.JobRegistry.spawnSynchronousOwned: fn spawnSynchrono
 metacodes-core.job_registry.JobRegistry.spawnSynchronousSupervised: fn spawnSynchronousSupervised(self: *JobRegistry, command: []const u8, cwd: ?[]const u8, owner: SessionId, supervision: Supervision) !JobEntry
 metacodes-core.job_registry.JobRegistry.runningCount: fn runningCount(self: *JobRegistry) usize
 metacodes-core.job_registry.JobRegistry.runningCountForOwner: fn runningCountForOwner(self: *JobRegistry, owner: SessionId) usize
+metacodes-core.job_registry.JobRegistry.BackgroundView: struct
+metacodes-core.job_registry.JobRegistry.BackgroundView.id: [12]u8
+metacodes-core.job_registry.JobRegistry.BackgroundView.monitor: bool
+metacodes-core.job_registry.JobRegistry.BackgroundView.status: JobStatus
+metacodes-core.job_registry.JobRegistry.BackgroundView.exit_code: ?i32
+metacodes-core.job_registry.JobRegistry.BackgroundView.started_ms: util_time.Millis
+metacodes-core.job_registry.JobRegistry.BackgroundView.ended_ms: ?util_time.Millis
+metacodes-core.job_registry.JobRegistry.BackgroundView.command_preview: []const u8
+metacodes-core.job_registry.JobRegistry.BackgroundView.stdout_path: ?[]const u8
+metacodes-core.job_registry.JobRegistry.BackgroundView.stderr_path: ?[]const u8
+metacodes-core.job_registry.JobRegistry.backgroundJobsForOwner: fn backgroundJobsForOwner(self: *JobRegistry, allocator: std.mem.Allocator, owner: SessionId) ![]BackgroundView
+metacodes-core.job_registry.JobRegistry.backgroundJobForOwner: fn backgroundJobForOwner(self: *JobRegistry, id: []const u8, owner: SessionId) ?BackgroundView
 metacodes-core.job_registry.JobRegistry.reapExited: fn reapExited(self: *JobRegistry) void
 metacodes-core.job_registry.JobRegistry.get: fn get(self: *JobRegistry, id: []const u8) ?JobEntry
 metacodes-core.job_registry.JobRegistry.getForOwner: fn getForOwner(self: *JobRegistry, id: []const u8, owner: SessionId) ?JobEntry
@@ -3966,6 +3967,10 @@ metacodes-core.job_registry.JobRegistry.takeMonitorEvents: fn takeMonitorEvents(
 metacodes-core.job_registry.JobRegistry.kill: fn kill(self: *JobRegistry, id: []const u8) !void
 metacodes-core.job_registry.JobRegistry.activeCount: fn activeCount(self: *JobRegistry) usize
 metacodes-core.job_registry.looksLikeInteractivePrompt: fn looksLikeInteractivePrompt(tail: []const u8) bool
+metacodes-core.job_registry.SpoolTail: struct
+metacodes-core.job_registry.SpoolTail.bytes: []u8
+metacodes-core.job_registry.SpoolTail.total: u64
+metacodes-core.job_registry.readSpoolTailAlloc: fn readSpoolTailAlloc(allocator: std.mem.Allocator, path: []const u8, max: usize) !SpoolTail
 metacodes-core.job_notification: file
 metacodes-core.job_notification.TASK_NOTIFICATION_TAG: const = "task-notification"
 metacodes-core.job_notification.render: fn render(allocator: std.mem.Allocator, events: []const JobExitEvent) ![]u8
@@ -5103,6 +5108,7 @@ metacodes-core.swarm_tools.SWARM_ADDENDUM: const = <1085 bytes, sha256 24dc5f402
 metacodes-core.swarm_tools.executeTeamCreate: fn executeTeamCreate(ctx: *const ToolContext, args: []const u8) anyerror![]u8
 metacodes-core.swarm_tools.executeTeamDelete: fn executeTeamDelete(ctx: *const ToolContext, args: []const u8) anyerror![]u8
 metacodes-core.swarm_tools.executeSendMessage: fn executeSendMessage(ctx: *const ToolContext, args: []const u8) anyerror![]u8
+metacodes-core.swarm_tools.sendMessage: fn sendMessage(allocator: std.mem.Allocator, sw: *SwarmContext, to: []const u8, message: []const u8, summary: ?[]const u8) ![]u8
 metacodes-core.swarm_tools.writeTeamDescription: fn writeTeamDescription(allocator: std.mem.Allocator, sw: *const SwarmContext) ![]u8
 metacodes-core.swarm_tools.executeSpawnTeammate: fn executeSpawnTeammate(ctx: *const ToolContext, args: []const u8) anyerror![]u8
 metacodes-core.swarm_tools.pollLeadInbox: fn pollLeadInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8
@@ -5921,27 +5927,15 @@ metacodes-core.teamwork_progress.Observer: struct
 metacodes-core.teamwork_progress.Observer.ctx: *anyopaque
 metacodes-core.teamwork_progress.Observer.notifyFn: *const fn (ctx: *anyopaque, event: *const Event) void
 metacodes-core.teamwork_progress.Observer.notify: fn notify(self: Observer, event: *const Event) void
+metacodes-core.teamwork_progress.Display: struct
+metacodes-core.teamwork_progress.Display.observer: Observer
+metacodes-core.teamwork_progress.Display.ctx: *anyopaque
+metacodes-core.teamwork_progress.Display.showFn: *const fn (ctx: *anyopaque, snapshot: Snapshot) error{OutOfMemory}!void
+metacodes-core.teamwork_progress.Display.show: fn show(self: Display, snapshot: Snapshot) error{OutOfMemory}!void
 metacodes-core.teamwork_progress.snapshot_line_type: const = "teamwork.snapshot"
 metacodes-core.teamwork_progress.event_line_type: const = "teamwork.event"
 metacodes-core.teamwork_progress.writeSnapshotLine: fn writeSnapshotLine(w: *std.Io.Writer, snapshot: Snapshot) std.Io.Writer.Error!void
 metacodes-core.teamwork_progress.writeEventLine: fn writeEventLine(w: *std.Io.Writer, event: *const Event) std.Io.Writer.Error!void
-metacodes-core.teamwork_progress.Board: struct
-metacodes-core.teamwork_progress.Board.gpa: std.mem.Allocator
-metacodes-core.teamwork_progress.Board.mutex: sync.Mutex = .{}
-metacodes-core.teamwork_progress.Board.revision: std.atomic.Value(u64) = .init(0)
-metacodes-core.teamwork_progress.Board.held: ?Held = null
-metacodes-core.teamwork_progress.Board.Copy: struct
-metacodes-core.teamwork_progress.Board.Copy.gpa: std.mem.Allocator
-metacodes-core.teamwork_progress.Board.Copy.held: Held
-metacodes-core.teamwork_progress.Board.Copy.snapshot: fn snapshot(self: *const Copy) Snapshot
-metacodes-core.teamwork_progress.Board.Copy.deinit: fn deinit(self: *Copy) void
-metacodes-core.teamwork_progress.Board.init: fn init(gpa: std.mem.Allocator) Board
-metacodes-core.teamwork_progress.Board.deinit: fn deinit(self: *Board) void
-metacodes-core.teamwork_progress.Board.observer: fn observer(self: *Board) Observer
-metacodes-core.teamwork_progress.Board.publish: fn publish(self: *Board, snapshot: Snapshot) error{OutOfMemory}!void
-metacodes-core.teamwork_progress.Board.clear: fn clear(self: *Board) void
-metacodes-core.teamwork_progress.Board.currentRevision: fn currentRevision(self: *const Board) u64
-metacodes-core.teamwork_progress.Board.read: fn read(self: *Board, gpa: std.mem.Allocator) error{OutOfMemory}!?Copy
 metacodes-core.teamwork_interview: file
 metacodes-core.teamwork_interview.RequestSource = metacodes-core.teamwork_runtime.RequestSource
 metacodes-core.teamwork_interview.Segments: struct
@@ -6066,6 +6060,7 @@ metacodes-core.context_caps.lookup: fn lookup(endpoint: []const u8, model: []con
 metacodes-core.context_caps.learnInputCap: fn learnInputCap(endpoint: []const u8, model: []const u8, cap: u64, source: Source) LearnOutcome
 metacodes-core.context_caps.noteAccepted: fn noteAccepted(endpoint: []const u8, model: []const u8, prompt_tokens: u64) AcceptOutcome
 metacodes-core.context_caps.configureStateRoot: fn configureStateRoot(root: []const u8) void
+metacodes-core.context_caps.configuredStateRoot: fn configuredStateRoot(buf: []u8) []const u8
 metacodes-core.context_caps.resetForTest: fn resetForTest() void
 metacodes-core.context_caps.setPersistPathForTest: fn setPersistPathForTest(path: ?[]const u8) void
 metacodes-core.kg_task_projection: file
@@ -8315,6 +8310,7 @@ metacodes-core.api_cache.parseAnthropicCacheUsage: fn parseAnthropicCacheUsage(u
 metacodes-core.api_cache.parseOpenAICacheUsage: fn parseOpenAICacheUsage(usage_obj: []const u8) CacheUsage
 metacodes-core.api_cache.parseGeminiCacheUsage: fn parseGeminiCacheUsage(usage_obj: []const u8) CacheUsage
 metacodes-core.auth: file
+metacodes-core.auth.openBrowser: const = @import("platform").browser.open
 metacodes-core.auth.METASK_API_KEY_ENV: const = "METASK_API_KEY"
 metacodes-core.auth.RUNTIME_API_KEY_FD_ENV: const = "METACODES_API_KEY_FD"
 metacodes-core.auth.AUTH_FILE_ENV: const = "METACODES_AUTH_FILE"
@@ -8354,6 +8350,7 @@ metacodes-core.auth.PasteBox.text: [4096]u8 = undefined
 metacodes-core.auth.PasteBox.len: usize = 0
 metacodes-core.auth.PasteBox.pending: bool = false
 metacodes-core.auth.PasteBox.last_refusal: std.atomic.Value(u8) = std.atomic.Value(u8).init(0)
+metacodes-core.auth.PasteBox.prompt: ?[]const u8 = null
 metacodes-core.auth.PasteBox.submit: fn submit(self: *PasteBox, text: []const u8) void
 metacodes-core.auth.PasteBox.refusal: fn refusal(self: *const PasteBox) ?PasteRefusal
 metacodes-core.auth.PasteBox.source: fn source(self: *PasteBox) PasteSource
@@ -8447,7 +8444,6 @@ metacodes-core.auth.CallbackServer.bindFirstFree: fn bindFirstFree(ports: []cons
 metacodes-core.auth.CallbackServer.close: fn close(self: *CallbackServer) void
 metacodes-core.auth.CallbackServer.waitForAuthorizationCode: fn waitForAuthorizationCode(self: *CallbackServer, allocator: std.mem.Allocator, expected_state: []const u8, abort_signal: ?*const AbortSignal) ![]u8
 metacodes-core.auth.parseCallbackRequestForTest: fn parseCallbackRequestForTest(allocator: std.mem.Allocator, req: []const u8, expected_state: []const u8) ![]u8
-metacodes-core.auth.openBrowser: fn openBrowser(allocator: std.mem.Allocator, url: []const u8) !void
 metacodes-core.auth.appendFormField: fn appendFormField(writer: *std.Io.Writer, name: []const u8, value: []const u8, first: bool) !void
 metacodes-core.auth.classifyOAuthEndpointError: fn classifyOAuthEndpointError(status_code: u16, body: []const u8) anyerror
 metacodes-core.auth.secureFree: fn secureFree(allocator: std.mem.Allocator, bytes: []u8) void
@@ -9378,7 +9374,6 @@ metacodes-core.tools.ToolContext.memdir_abs: []const u8 = ""
 metacodes-core.tools.ToolContext.error_detail: ?*?[]const u8 = null
 metacodes-core.tools.ToolContext.pending_request: ?*?PendingRequest = null
 metacodes-core.tools.ToolContext.read_state: ?*ReadState = null
-metacodes-core.tools.ToolContext.edit_hl_cache: ?*@import("edit_hl_cache.zig").EditHlCache = null
 metacodes-core.tools.ToolContext.lsp: ?*@import("service.zig").Service = null
 metacodes-core.tools.ToolContext.swarm: ?*@import("context.zig").SwarmContext = null
 metacodes-core.tools.ToolContext.jobs: ?*JobRegistry = null
@@ -10116,6 +10111,13 @@ metacodes-core.permission.ConfirmGate: struct
 metacodes-core.permission.ConfirmGate.ctx: *anyopaque
 metacodes-core.permission.ConfirmGate.requiresFn: *const fn (ctx: *anyopaque, tool_use_id: []const u8, tool_name: []const u8) bool
 metacodes-core.permission.ConfirmGate.requires: fn requires(self: ConfirmGate, tool_use_id: []const u8, tool_name: []const u8) bool
+metacodes-core.permission_mode: file
+metacodes-core.permission_mode.Mode = metacodes-core.types.PermissionMode
+metacodes-core.permission_mode.parseStrict: fn parseStrict(s: []const u8) ?Mode
+metacodes-core.permission_mode.parseName: fn parseName(s: []const u8) ?Mode
+metacodes-core.permission_mode.disabledReason: fn disabledReason(m: Mode) []const u8
+metacodes-core.permission_mode.parse: fn parse(s: []const u8) Mode
+metacodes-core.permission_mode.canonical: fn canonical(m: Mode) Mode
 metacodes-core.permission_decision: file
 metacodes-core.permission_decision.Decision = metacodes-core.permission.PermissionResult
 metacodes-core.permission_decision.ImportedSource = metacodes-core.permission.ImportedPermissionSource
@@ -11653,7 +11655,7 @@ metacodes-core.mcp_protocol.wire.classifyFrame: fn classifyFrame(arena: std.mem.
 metacodes-core.mcp_protocol.wire.validateCompleteResult: fn validateCompleteResult( result: std.json.Value, era: canonical.Era, phase: canonical.Phase, limits: canonical.Limits, ) ?canonical.Diagnostic
 metacodes-core.mcp_protocol.wire.validateInputRequired: fn validateInputRequired(result: std.json.Value, limits: canonical.Limits) canonical.Error!void
 metacodes-core.mcp_protocol.wire.parseArguments: fn parseArguments( allocator: std.mem.Allocator, encoded: []const u8, limits: canonical.Limits, ) canonical.Error!std.json.Value
-metacodes-core.mcp_protocol.wire.numberAsNonNegativeFloat: fn numberAsNonNegativeFloat(value: std.json.Value) ?f64
+metacodes-core.mcp_protocol.wire.numberAsFiniteFloat: fn numberAsFiniteFloat(value: std.json.Value) ?f64
 metacodes-core.mcp_protocol.modern: file
 metacodes-core.mcp_protocol.modern.encodeDiscoverRequest: fn encodeDiscoverRequest( allocator: std.mem.Allocator, id: u64, client: wire.ClientInfo, capabilities: wire.ClientCapabilities, limits: canonical.Limits, ) canonical.Error![]u8
 metacodes-core.mcp_protocol.modern.parseDiscoverResponse: fn parseDiscoverResponse( backing: std.mem.Allocator, encoded: []const u8, expected_id: u64, limits: canonical.Limits, ) error{OutOfMemory}!canonical.Outcome(canonical.OwnedHandshake)
@@ -13220,6 +13222,14 @@ metacodes-core.util_log.TestState.request_id_sequence: u32
 metacodes-core.util_log.snapshotForTest: fn snapshotForTest() TestState
 metacodes-core.util_log.setLogFileFdForTest: fn setLogFileFdForTest(fd: pfs.Fd) TestState
 metacodes-core.util_log.restoreForTest: fn restoreForTest(previous: TestState) void
+metacodes-core.util_log.ModuleFiltersError: const = error{ InvalidLogModules, OutOfMemory }
+metacodes-core.util_log.parseModuleFilters: fn parseModuleFilters(gpa: std.mem.Allocator, spec: []const u8) ModuleFiltersError![]const ModuleFilter
+metacodes-core.util_log.Configuration: struct
+metacodes-core.util_log.Configuration.levels: ?struct { default: Level, modules: []const ModuleFilter } = null
+metacodes-core.util_log.Configuration.file_fd: ?pfs.Fd = null
+metacodes-core.util_log.Configuration.stderr_enabled: bool = true
+metacodes-core.util_log.configure: fn configure(configuration: Configuration) void
+metacodes-core.util_log.stderrEnabled: fn stderrEnabled() bool
 metacodes-core.util_log.setStderrEnabled: fn setStderrEnabled(enabled: bool) void
 metacodes-core.util_log.debug: fn debug(module: []const u8, comptime fmt: []const u8, args: anytype) void
 metacodes-core.util_log.info: fn info(module: []const u8, comptime fmt: []const u8, args: anytype) void
@@ -13262,6 +13272,30 @@ metacodes-core.util_json.topLevelObjectField: fn topLevelObjectField(data: []con
 metacodes-core.util_json.topLevelStringField: fn topLevelStringField(data: []const u8, key: []const u8) ?[]const u8
 metacodes-core.util_json.topLevelBoolField: fn topLevelBoolField(data: []const u8, key: []const u8) ?bool
 metacodes-core.util_json.topLevelStringOrNumberField: fn topLevelStringOrNumberField(data: []const u8, key: []const u8) ?[]const u8
+metacodes-core.util_pricing: file
+metacodes-core.util_pricing.Rates: struct
+metacodes-core.util_pricing.Rates.input_per_mtok: f64
+metacodes-core.util_pricing.Rates.output_per_mtok: f64
+metacodes-core.util_pricing.Rates.cache_read_per_mtok: f64
+metacodes-core.util_pricing.Rates.cache_write_per_mtok: f64
+metacodes-core.util_pricing.DEFAULT_RATES: const Rates = .{ .input_per_mtok = 3.0, .output_per_mtok = 15.0, .cache_read_per_mtok = 0.30, .cache_write_per_mtok = 3.75, }
+metacodes-core.util_pricing.GLM_52_GUARDRAIL_RATES: const Rates = .{ .input_per_mtok = 3.0, .output_per_mtok = 15.0, .cache_read_per_mtok = 0.30, .cache_write_per_mtok = 3.75, }
+metacodes-core.util_pricing.GLM_52_GUARDRAIL_PROVENANCE: const = "metacodes_glm-5.2_conservative_sonnet4_usd_guardrail_2026-08-07_not_provider_bill"
+metacodes-core.util_pricing.rateFor: fn rateFor(model: []const u8) Rates
+metacodes-core.util_pricing.provenanceFor: fn provenanceFor(model: []const u8) []const u8
+metacodes-core.util_pricing.ModelPrice: struct
+metacodes-core.util_pricing.ModelPrice.model: []const u8
+metacodes-core.util_pricing.ModelPrice.rates: Rates
+metacodes-core.util_pricing.CONFIGURED_PROVENANCE: const = "user_config_model_prices"
+metacodes-core.util_pricing.installConfigured: fn installConfigured(prices: []const ModelPrice) void
+metacodes-core.util_pricing.installedConfigured: fn installedConfigured() []const ModelPrice
+metacodes-core.util_pricing.effectiveRates: fn effectiveRates(model: []const u8) Rates
+metacodes-core.util_pricing.effectiveProvenance: fn effectiveProvenance(model: []const u8) []const u8
+metacodes-core.util_pricing.ParseError: const = error{ InvalidModelPrices, OutOfMemory }
+metacodes-core.util_pricing.parseConfigured: fn parseConfigured(allocator: std.mem.Allocator, config_json: []const u8) ParseError!?[]ModelPrice
+metacodes-core.util_pricing.freeConfigured: fn freeConfigured(allocator: std.mem.Allocator, prices: []const ModelPrice) void
+metacodes-core.util_pricing.loadConfiguredFromHome: fn loadConfiguredFromHome(allocator: std.mem.Allocator, state_root: []const u8) ParseError!?[]ModelPrice
+metacodes-core.util_pricing.computeCost: fn computeCost(rates: Rates, input_tokens: u64, output_tokens: u64, cache_read: u64, cache_write: u64) f64
 metacodes-core.util_toolchain: file
 metacodes-core.util_toolchain.KernelName: enum
 metacodes-core.util_toolchain.KernelName.formal
@@ -13270,9 +13304,13 @@ metacodes-core.util_toolchain.Layout: enum
 metacodes-core.util_toolchain.Layout.development
 metacodes-core.util_toolchain.Layout.release
 metacodes-core.util_toolchain.setLayout: fn setLayout(layout: Layout) void
+metacodes-core.util_toolchain.adoptLayout: fn adoptLayout(layout: Layout) error{AlreadyResolved}!void
+metacodes-core.util_toolchain.resetLayoutForTest: fn resetLayoutForTest() void
 metacodes-core.util_toolchain.currentLayout: fn currentLayout() Layout
 metacodes-core.util_toolchain.test_ripgrep_override: var if (builtin.is_test) ?bool else void = if (builtin.is_test) null else {}
 metacodes-core.util_toolchain.test_ripgrep_path_override: var if (builtin.is_test) ?[:0]const u8 else void = if (builtin.is_test) null else {}
+metacodes-core.util_toolchain.test_bundled_tools_dir_override: var if (builtin.is_test) ?[]const u8 else void = if (builtin.is_test) null else {}
+metacodes-core.util_toolchain.bundledToolsDir: fn bundledToolsDir() ?[]const u8
 metacodes-core.util_toolchain.RipgrepSource: enum
 metacodes-core.util_toolchain.RipgrepSource.env
 metacodes-core.util_toolchain.RipgrepSource.path
@@ -13310,5 +13348,7 @@ metacodes-core.util_state_root.Inputs.home: ?[]const u8 = null
 metacodes-core.util_state_root.resolveFrom: fn resolveFrom(inputs: Inputs, buf: []u8) Error!Resolved
 metacodes-core.util_state_root.prefixOf: fn prefixOf(exe_path: []const u8) ?[]const u8
 metacodes-core.util_state_root.setFlagOverride: fn setFlagOverride(dir: []const u8) Error!void
+metacodes-core.util_state_root.adoptFlagOverride: fn adoptFlagOverride(dir: []const u8) (Error || error{AlreadyResolved})!void
+metacodes-core.util_state_root.resetForTest: fn resetForTest() void
 metacodes-core.util_state_root.resolve: fn resolve() Error!Resolved
 metacodes-core.util_state_root.legacyDefault: fn legacyDefault(allocator: std.mem.Allocator, home: []const u8) error{OutOfMemory}![]u8
