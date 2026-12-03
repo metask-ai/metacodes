@@ -157,13 +157,14 @@ status, compatibility boundaries, and entry points are defined by
   before `taskkill`. A command line it cannot read still leaves the process
   running.
 - **The model picker no longer leaves an old input box behind in a narrow
-  terminal (#1078).** At 48 columns the picker's key hints, its next-turn line, the
-  "no level to choose" line and long route rows were wider than the
-  terminal; the terminal wrapped them while the picker counted one row each,
-  so closing the picker left the top of the previous frame above the input
-  box. Every row now fits: the key hints and the two sentences wrap, and a
-  route row, the "All models" row and the title row's filter are cut at the
-  edge.
+  terminal (#1078).** At 48 columns the picker's key hints, its next-turn
+  line, the "no level to choose" line, a reasoning level's cost note and long
+  route rows were wider than the terminal; the terminal wrapped them while
+  the picker counted one row each, so closing the picker left the top of the
+  previous frame above the input box. Every row now fits: the key hints, the
+  two sentences and a level's note wrap; a route row drops its region and
+  plan before its account; the "All models" row and the title row, where a
+  long filter shows its end, are cut at the edge.
 - **A version skipped in one terminal stays skipped (#1079).** The background update
   check wrote back the skipped version it had read at start, so with two
   terminals open, "Skip until the next version" answered in one could be
@@ -171,7 +172,9 @@ status, compatibility boundaries, and entry points are defined by
   now keeps the skipped version on disk.
 - **`/login`'s provider list says which `/login <id>` each row is (#1027).**
   Each row shows the provider's id, its name and how it signs in, in aligned
-  columns, matching the `/login <id>` rows of the `/` menu.
+  columns, matching the `/login <id>` rows of the `/` menu. A pane too narrow
+  for the three drops the id column first, then lists each provider as
+  `Name · way`, so the way of signing in stays on screen.
 
 ## 0.15.0 — 2026-12-01
 
