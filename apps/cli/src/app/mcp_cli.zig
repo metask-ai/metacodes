@@ -7,19 +7,18 @@
 //! - `list` shows every configured server, its transport and, for URL
 //!   servers, how it authenticates.
 //!
-//! Servers are resolved exactly as a session resolves them (mcp/config.zig,
-//! from the current directory), so `login` names what `/mcp` lists.
+//! Servers are resolved exactly as a session resolves them, by the agent
+//! kernel's `mcp` table from the current directory, so `login` names what
+//! `/mcp` lists.
 
 const std = @import("std");
+const sdk = @import("agentcore-sdk");
 const pfs = @import("metacodes-internal").platform.fs;
 const paths = @import("metacodes-internal").platform.paths;
-const mcp_config = @import("metacodes-internal").mcp.config;
-const mcp_oauth = @import("metacodes-internal").mcp.oauth;
 const mcp_startup = @import("metacodes-runner").app.mcp_startup;
-const mcp_config_edit = @import("mcp_config_edit.zig");
 const util_time = @import("metacodes-internal").util.time;
-const core_auth = @import("metacodes-internal").core.auth;
 const terminal_prompt = @import("terminal_prompt.zig");
+const kernel_auth = @import("../kernel_auth.zig");
 
 const USAGE =
     \\usage: metacodes mcp add <name> <url> [--type http|sse] [--header <name>=<value>]... [--force] [--no-check]
@@ -68,13 +67,13 @@ pub fn run(args: *std.process.Args.Iterator, gpa: std.mem.Allocator, io: std.Io,
         stdoutWrite(HELP);
         return 0;
     }
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     const is_add = std.mem.eql(u8, sub, "add");
     const is_add_json = std.mem.eql(u8, sub, "add-json");
     const is_remove = std.mem.eql(u8, sub, "remove");
     if (is_add or is_add_json or is_remove) {
-        var arena_state = std.heap.ArenaAllocator.init(gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |arg| rest.append(arena, arg) catch return 1;
         const parsed = (if (is_remove)
@@ -98,8 +97,9 @@ pub fn run(args: *std.process.Args.Iterator, gpa: std.mem.Allocator, io: std.Io,
             std.debug.print("error: no state root; pass --state-dir or set METACODES_HOME\n", .{});
             return 1;
         }
-        if (is_remove) return remove(gpa, arena, state_root, request.name, command);
-        return add(gpa, io, arena, state_root, request, command);
+        const here = Here.current(arena) catch return 1;
+        if (is_remove) return remove(arena, here, state_root, request.name, command);
+        return add(io, arena, here, state_root, request, command);
     }
     if (std.mem.eql(u8, sub, "list")) {
         var check_servers = true;
@@ -111,7 +111,8 @@ pub fn run(args: *std.process.Args.Iterator, gpa: std.mem.Allocator, io: std.Io,
                 return 0;
             } else return unknownArgument(arg);
         }
-        return list(gpa, io, state_root, check_servers, command);
+        const here = Here.current(arena) catch return 1;
+        return list(io, arena, here, state_root, check_servers, command);
     }
     const is_login = std.mem.eql(u8, sub, "login");
     if (!is_login and !std.mem.eql(u8, sub, "logout")) {
@@ -132,28 +133,9 @@ pub fn run(args: *std.process.Args.Iterator, gpa: std.mem.Allocator, io: std.Io,
         std.debug.print("error: no state root; pass --state-dir or set METACODES_HOME\n", .{});
         return 1;
     }
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const resolved = resolveServers(arena, state_root) catch |err| {
-        std.debug.print("error: could not read the MCP configuration ({s})\n", .{@errorName(err)});
-        return 1;
-    };
-    const server = for (resolved.servers) |server| {
-        if (std.mem.eql(u8, server.name, name)) break server;
-    } else {
-        std.debug.print("error: no MCP server named '{s}' is configured here (see `{s} mcp list`)\n", .{ name, command });
-        return 1;
-    };
-    const http = switch (server.transport) {
-        .http => |http| http,
-        .stdio => {
-            std.debug.print("error: '{s}' is a stdio server; OAuth applies to HTTP and SSE servers\n", .{name});
-            return 1;
-        },
-    };
-    if (is_login) return login(gpa, io, arena, state_root, server.name, http, open_browser);
-    return logout(gpa, state_root, server.name, http.url);
+    const here = Here.current(arena) catch return 1;
+    if (is_login) return login(arena, here, name, open_browser, command);
+    return logout(arena, here, name, command);
 }
 
 fn isHelp(arg: []const u8) bool {
@@ -165,72 +147,218 @@ fn unknownArgument(arg: []const u8) u8 {
     return 2;
 }
 
-fn resolveServers(arena: std.mem.Allocator, state_root: []const u8) !mcp_config.Resolved {
-    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd = try arena.dupe(u8, pfs.getCwd(&cwd_buffer) orelse "");
-    const workspace_root = @import("metacodes-internal").util.path.findRepoRoot(arena, cwd) catch cwd;
-    return mcp_config.load(arena, .{
-        .state_root = state_root,
-        .home = paths.homeDir() orelse "",
-        .cwd = cwd,
-        .workspace_root = workspace_root,
-        .codex_home = paths.codexHomeEnv() orelse "",
-        .env = try mcp_config.Environment.fromProcess(arena),
-    });
-}
+const Here = struct {
+    cwd: []const u8,
+    workspace_root: []const u8,
 
-fn stderrSay(_: *anyopaque, text: []const u8) void {
-    std.debug.print("{s}", .{text});
-}
+    fn current(arena: std.mem.Allocator) error{OutOfMemory}!Here {
+        var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd = try arena.dupe(u8, pfs.getCwd(&cwd_buffer) orelse "");
+        return .{ .cwd = cwd, .workspace_root = @import("metacodes-internal").util.path.findRepoRoot(arena, cwd) catch cwd };
+    }
+};
 
-var notify_ctx: u8 = 0;
+// ── what the kernel's mcp table takes and answers ───────────────────────────
 
-fn login(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    arena: std.mem.Allocator,
-    state_root: []const u8,
+const StoredLogin = struct { issuer: []const u8, expires_at: ?i64 = null, refreshable: bool };
+
+const Server = struct {
     name: []const u8,
-    http: mcp_config.Http,
-    open_browser: bool,
-) u8 {
-    const environment = mcp_config.Environment.fromProcess(arena) catch return 1;
-    const headers = mcp_startup.httpHeaders(arena, http, environment) catch |err| {
-        std.debug.print("error: the server's configured headers are unusable ({s})\n", .{@errorName(err)});
-        return 1;
+    origin_label: []const u8,
+    origin_path: []const u8,
+    transport: []const u8,
+    url: ?[]const u8 = null,
+    command: ?[]const u8 = null,
+    auth: []const u8,
+    credentials: []const u8,
+    login: ?StoredLogin = null,
+
+    fn isStdio(self: Server) bool {
+        return std.mem.eql(u8, self.transport, "stdio");
+    }
+};
+
+const Pending = struct { name: []const u8, origin_path: []const u8, reason: []const u8 };
+const Problem = struct { origin_path: []const u8, server: ?[]const u8 = null, message: []const u8 };
+
+const Configuration = struct {
+    servers: []const Server,
+    disabled: []const []const u8,
+    pending: []const Pending,
+    problems: []const Problem,
+
+    fn find(self: Configuration, name: []const u8) ?Server {
+        for (self.servers) |server| if (std.mem.eql(u8, server.name, name)) return server;
+        return null;
+    }
+};
+
+const Place = struct { path: []const u8, label: []const u8 };
+
+const Added = struct {
+    replaced: bool,
+    disabled: bool,
+    shadows_legacy: bool,
+    shadows: ?Place = null,
+    problems: []const []const u8,
+};
+
+const Removed = struct { still_configured: ?Place = null, login_removed: bool };
+
+const LoggedOut = struct { removed: bool };
+
+const LoginResult = struct {
+    login_path: []const u8,
+    issuer: []const u8,
+    scope: ?[]const u8 = null,
+    verification: []const u8,
+    status: ?u16 = null,
+};
+
+const LoginState = struct {
+    state: []const u8,
+    transcript: []const u8,
+    accepts_pasted_address: bool,
+    failure_text: ?[]const u8 = null,
+    result: ?LoginResult = null,
+};
+
+const Refusal = struct {
+    @"error": []const u8,
+    path: ?[]const u8 = null,
+    label: ?[]const u8 = null,
+    legacy: ?[]const u8 = null,
+    problem: ?[]const u8 = null,
+    cause: ?[]const u8 = null,
+
+    fn is(self: Refusal, kind: []const u8) bool {
+        return std.mem.eql(u8, self.@"error", kind);
+    }
+};
+
+fn Reply(comptime T: type) type {
+    return union(enum) {
+        ok: T,
+        refused: Refusal,
+        failed: []const u8,
     };
-    if (mcp_startup.hasAuthorization(headers)) {
-        std.debug.print("error: '{s}' already sends an Authorization header from its configuration; remove it (or bearerTokenEnvVar) to use an OAuth login\n", .{name});
+}
+
+fn answered(comptime T: type, sent: kernel_auth.Error!kernel_auth.Answer) Reply(T) {
+    var answer = sent catch |err| return .{ .failed = @errorName(err) };
+    if (answer.ok()) return if (answer.decode(T)) |value| .{ .ok = value } else |err| .{ .failed = @errorName(err) };
+    if (answer.decode(Refusal)) |refusal| return .{ .refused = refusal } else |_| {}
+    return .{ .failed = answer.diagnostic };
+}
+
+const slots = struct {
+    fn listConfiguration(api: sdk.Api) sdk.types.JsonRequestFnV1 {
+        return api.mcp().listConfiguration();
+    }
+    fn editConfiguration(api: sdk.Api) sdk.types.JsonRequestFnV1 {
+        return api.mcp().editConfiguration();
+    }
+    fn logout(api: sdk.Api) sdk.types.JsonRequestFnV1 {
+        return api.mcp().logout();
+    }
+};
+
+fn configuration(arena: std.mem.Allocator, here: Here) Reply(Configuration) {
+    return answered(Configuration, kernel_auth.call(arena, slots.listConfiguration, .{ .workspace_root = here.workspace_root, .cwd = here.cwd }));
+}
+
+fn readFailure(why: []const u8) u8 {
+    std.debug.print("error: could not read the MCP configuration ({s})\n", .{why});
+    return 1;
+}
+
+// ── login and logout ─────────────────────────────────────────────────────────
+
+fn login(arena: std.mem.Allocator, here: Here, name: []const u8, open_browser: bool, command: []const u8) u8 {
+    const servers = switch (configuration(arena, here)) {
+        .ok => |value| value,
+        .refused => |refusal| return readFailure(refusal.@"error"),
+        .failed => |why| return readFailure(why),
+    };
+    const server = servers.find(name) orelse return noServer(name, command);
+    if (server.isStdio()) return stdioServer(name);
+    if (std.mem.eql(u8, server.credentials, "unusable")) {
+        std.debug.print("error: the server's configured headers are unusable (McpBearerTokenUnset)\n", .{});
         return 1;
     }
-    var std_headers: std.ArrayList(std.http.Header) = .empty;
-    for (headers) |header| std_headers.append(arena, .{ .name = header.name, .value = header.value }) catch return 1;
-    const timeout_ms = core_auth.loginCallbackTimeoutMs();
-    var stdin_paste: terminal_prompt.StdinPaste = .{};
-    var result = mcp_oauth.login(gpa, io, state_root, .{
-        .name = name,
-        .target = .{ .url = http.url, .wire = http.wire, .headers = std_headers.items },
-        .settings = http.oauth,
-    }, .{
-        .open_browser = open_browser,
-        .notify = .{ .ctx = &notify_ctx, .write = stderrSay },
-        .timeout_ms = timeout_ms,
-        .paste = stdin_paste.source(),
-    }) catch |err| {
-        if (err == error.CallbackTimedOut) {
-            var wait_buf: [48]u8 = undefined;
-            std.debug.print("error: login to '{s}' failed: no answer from the browser in {s}; nothing was stored\n", .{ name, terminal_prompt.waitText(&wait_buf, timeout_ms.?) });
+    if (std.mem.eql(u8, server.credentials, "configured")) return sendsAuthorizationAlready(name);
+
+    const kernel = kernel_auth.started() catch |err| return readFailure(@errorName(err));
+    const body = kernel_auth.encode(arena, .{ .name = name, .workspace_root = here.workspace_root, .cwd = here.cwd, .open_browser = open_browser }) catch return 1;
+    var handle: ?*sdk.types.McpLoginHandle = null;
+    var out: kernel_auth.Out = .{};
+    const code = kernel.api.mcp().beginLogin()(kernel.runtime, sdk.bytesView(body), &handle, &out.diagnostic);
+    var begun = kernel_auth.finish(arena, kernel.api, code, &out) catch return 1;
+    if (!begun.ok()) {
+        const refusal = begun.decode(Refusal) catch {
+            std.debug.print("error: login to '{s}' failed: {s}\n", .{ name, begun.diagnostic });
+            return 1;
+        };
+        if (refusal.is("unknown_server")) return noServer(name, command);
+        if (refusal.is("stdio_server")) return stdioServer(name);
+        if (refusal.is("sends_authorization")) return sendsAuthorizationAlready(name);
+        std.debug.print("error: login to '{s}' failed: {s}\n", .{ name, begun.diagnostic });
+        return 1;
+    }
+    defer kernel.api.mcp().releaseLogin()(handle);
+
+    var paste: terminal_prompt.StdinPaste = .{};
+    var shown: usize = 0;
+    while (true) {
+        var polled: kernel_auth.Out = .{};
+        const poll_code = kernel.api.mcp().pollLogin()(handle, &polled.result, &polled.diagnostic);
+        var answer = kernel_auth.finish(arena, kernel.api, poll_code, &polled) catch return 1;
+        const state = answer.decode(LoginState) catch {
+            std.debug.print("error: login to '{s}' failed: {s}\n", .{ name, answer.diagnostic });
+            return 1;
+        };
+        if (state.transcript.len > shown) {
+            std.debug.print("{s}", .{state.transcript[shown..]});
+            shown = state.transcript.len;
+        }
+        if (std.mem.eql(u8, state.state, "succeeded")) {
+            const result = state.result orelse return 1;
+            stdoutWrite(loginReport(arena, name, result) catch return 1);
+            return 0;
+        }
+        if (std.mem.eql(u8, state.state, "failed") or std.mem.eql(u8, state.state, "cancelled")) {
+            std.debug.print("error: login to '{s}' failed: {s}\n", .{ name, state.failure_text orelse "login canceled" });
             return 1;
         }
-        std.debug.print("error: login to '{s}' failed: {s}\n", .{ name, mcp_oauth.describe(err) });
-        return 1;
-    };
-    defer result.deinit(gpa);
-    stdoutWrite(loginReport(arena, name, result) catch return 1);
-    return 0;
+        if (state.accepts_pasted_address) {
+            var line: [4096]u8 = undefined;
+            if (paste.next(&line)) |pasted| {
+                var ignored: sdk.types.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
+                _ = kernel.api.mcp().submitLoginInput()(handle, sdk.bytesView(pasted), &ignored);
+                kernel.api.bufferRelease()(&ignored);
+                continue;
+            }
+        }
+        util_time.sleepMs(50);
+    }
 }
 
-fn loginReport(arena: std.mem.Allocator, name: []const u8, result: mcp_oauth.LoginResult) ![]const u8 {
+fn noServer(name: []const u8, command: []const u8) u8 {
+    std.debug.print("error: no MCP server named '{s}' is configured here (see `{s} mcp list`)\n", .{ name, command });
+    return 1;
+}
+
+fn stdioServer(name: []const u8) u8 {
+    std.debug.print("error: '{s}' is a stdio server; OAuth applies to HTTP and SSE servers\n", .{name});
+    return 1;
+}
+
+fn sendsAuthorizationAlready(name: []const u8) u8 {
+    std.debug.print("error: '{s}' already sends an Authorization header from its configuration; remove it (or bearerTokenEnvVar) to use an OAuth login\n", .{name});
+    return 1;
+}
+
+fn loginReport(arena: std.mem.Allocator, name: []const u8, result: LoginResult) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     try w.print("Logged in to MCP server '{s}' through {s}", .{ name, result.issuer });
@@ -241,61 +369,60 @@ fn loginReport(arena: std.mem.Allocator, name: []const u8, result: mcp_oauth.Log
             try w.print(" (scope: {s})", .{scope});
     }
     try w.writeAll(".\n");
-    switch (result.verification) {
-        .accepted => try w.writeAll("The server accepted the token.\n"),
-        .unreachable_server => try w.writeAll("Warning: the server could not be reached to check the token; it was stored anyway.\n"),
-        .unexpected_status => |status| try w.print("Warning: the server answered HTTP {d} when the token was tried; it was stored anyway.\n", .{status}),
+    if (std.mem.eql(u8, result.verification, "accepted")) {
+        try w.writeAll("The server accepted the token.\n");
+    } else if (std.mem.eql(u8, result.verification, "unreachable_server")) {
+        try w.writeAll("Warning: the server could not be reached to check the token; it was stored anyway.\n");
+    } else {
+        try w.print("Warning: the server answered HTTP {d} when the token was tried; it was stored anyway.\n", .{result.status orelse 0});
     }
-    try w.print("Token stored in {s}; sessions started from now on use it, and a running session does after `/mcp reconnect {s}`.\n", .{ result.path, name });
+    try w.print("Token stored in {s}; sessions started from now on use it, and a running session does after `/mcp reconnect {s}`.\n", .{ result.login_path, name });
     return out.written();
 }
 
-fn logout(gpa: std.mem.Allocator, state_root: []const u8, name: []const u8, url: []const u8) u8 {
-    const path = mcp_oauth.storePath(gpa, state_root, name, url) catch return 1;
-    defer gpa.free(path);
-    const removed = mcp_oauth.removeRecord(gpa, path) catch |err| {
-        std.debug.print("error: could not remove {s}: {s}\n", .{ path, mcp_oauth.describe(err) });
-        return 1;
+fn logout(arena: std.mem.Allocator, here: Here, name: []const u8, command: []const u8) u8 {
+    const logged_out = switch (answered(LoggedOut, kernel_auth.call(arena, slots.logout, .{ .name = name, .workspace_root = here.workspace_root, .cwd = here.cwd }))) {
+        .ok => |value| value,
+        .refused => |refusal| {
+            if (refusal.is("unknown_server")) return noServer(name, command);
+            if (refusal.is("stdio_server")) return stdioServer(name);
+            const cause = refusal.cause orelse "";
+            std.debug.print("error: could not remove {s}: {s}\n", .{ refusal.path orelse "", if (std.mem.eql(u8, cause, "McpOAuthPersistFailed")) "the token could not be stored" else cause });
+            return 1;
+        },
+        .failed => |why| return readFailure(why),
     };
-    if (removed) {
-        var buffer: [512]u8 = undefined;
+    var buffer: [512]u8 = undefined;
+    if (logged_out.removed) {
         stdoutWrite(std.fmt.bufPrint(&buffer, "Logged out of MCP server '{s}'.\n", .{name}) catch "Logged out.\n");
     } else {
-        var buffer: [512]u8 = undefined;
         stdoutWrite(std.fmt.bufPrint(&buffer, "No stored login for MCP server '{s}'.\n", .{name}) catch "No stored login.\n");
     }
     return 0;
 }
 
-fn list(gpa: std.mem.Allocator, io: std.Io, state_root: []const u8, check_servers: bool, command: []const u8) u8 {
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const resolved = resolveServers(arena, state_root) catch |err| {
-        std.debug.print("error: could not read the MCP configuration ({s})\n", .{@errorName(err)});
-        return 1;
+// ── list ─────────────────────────────────────────────────────────────────────
+
+fn list(io: std.Io, arena: std.mem.Allocator, here: Here, state_root: []const u8, check_servers: bool, command: []const u8) u8 {
+    const servers = switch (configuration(arena, here)) {
+        .ok => |value| value,
+        .refused => |refusal| return readFailure(refusal.@"error"),
+        .failed => |why| return readFailure(why),
     };
-    const environment = mcp_config.Environment.fromProcess(arena) catch return 1;
-    const checked: ?*mcp_startup.Startup = if (check_servers and resolved.servers.len != 0) blk: {
-        std.debug.print("Checking {d} MCP {s}…\n", .{ resolved.servers.len, if (resolved.servers.len == 1) "server" else "servers" });
-        break :blk checkServers(arena, io, state_root, .all);
+    const checked: ?*mcp_startup.Startup = if (check_servers and servers.servers.len != 0) blk: {
+        std.debug.print("Checking {d} MCP {s}…\n", .{ servers.servers.len, if (servers.servers.len == 1) "server" else "servers" });
+        break :blk checkServers(arena, io, here, state_root, .all);
     } else null;
     defer if (checked) |startup| startup.cancelAndJoin();
 
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    if (resolved.servers.len == 0) w.print("No MCP servers configured (`{s} mcp add` adds one).\n", .{command}) catch return 1;
-    for (resolved.servers) |server| {
-        switch (server.transport) {
-            .stdio => |stdio| w.print("{s}  stdio  {s}  ({s})\n", .{ server.name, stdio.command, server.origin.label() }) catch return 1,
-            .http => |http| {
-                const kind = switch (http.wire) {
-                    .streamable => "http",
-                    .legacy_sse => "sse",
-                };
-                const auth = authState(gpa, arena, state_root, server.name, http, environment, command);
-                w.print("{s}  {s}  {s}  {s}  ({s})\n", .{ server.name, kind, http.url, auth, server.origin.label() }) catch return 1;
-            },
+    if (servers.servers.len == 0) w.print("No MCP servers configured (`{s} mcp add` adds one).\n", .{command}) catch return 1;
+    for (servers.servers) |server| {
+        if (server.isStdio()) {
+            w.print("{s}  stdio  {s}  ({s})\n", .{ server.name, server.command orelse "", server.origin_label }) catch return 1;
+        } else {
+            w.print("{s}  {s}  {s}  {s}  ({s})\n", .{ server.name, server.transport, server.url orelse "", authState(arena, server, command), server.origin_label }) catch return 1;
         }
         w.print("    configured in {s}\n", .{server.origin_path}) catch return 1;
         if (checked) |startup| for (startup.jobs) |*job| {
@@ -305,16 +432,20 @@ fn list(gpa: std.mem.Allocator, io: std.Io, state_root: []const u8, check_server
             w.writeAll("\n") catch return 1;
         };
     }
-    for (resolved.pending) |pending| switch (pending.reason) {
-        .needs_approval => w.print("{s}  awaiting approval: add \"{s}\" to \"enabledMcpjsonServers\" in {s}/config.json  ({s})\n", .{ pending.name, pending.name, state_root, pending.origin_path }) catch return 1,
-        .rejected => w.print("{s}  rejected by disabledMcpjsonServers  ({s})\n", .{ pending.name, pending.origin_path }) catch return 1,
-    };
-    for (resolved.disabled) |name| w.print("{s}  disabled\n", .{name}) catch return 1;
-    for (resolved.problems) |problem| {
+    for (servers.pending) |pending| {
+        if (std.mem.eql(u8, pending.reason, "needs_approval")) {
+            w.print("{s}  awaiting approval: add \"{s}\" to \"enabledMcpjsonServers\" in {s}/config.json  ({s})\n", .{ pending.name, pending.name, state_root, pending.origin_path }) catch return 1;
+        } else {
+            w.print("{s}  rejected by disabledMcpjsonServers  ({s})\n", .{ pending.name, pending.origin_path }) catch return 1;
+        }
+    }
+    for (servers.disabled) |name| w.print("{s}  disabled\n", .{name}) catch return 1;
+    for (servers.problems) |problem| {
+        const server = problem.server orelse "";
         w.print("problem: {s}{s}{s}: {s}\n", .{
             problem.origin_path,
-            if (problem.server.len != 0) " / " else "",
-            problem.server,
+            if (server.len != 0) " / " else "",
+            server,
             problem.message,
         }) catch return 1;
     }
@@ -322,18 +453,15 @@ fn list(gpa: std.mem.Allocator, io: std.Io, state_root: []const u8, check_server
     return 0;
 }
 
-fn checkServers(arena: std.mem.Allocator, io: std.Io, state_root: []const u8, select: mcp_startup.Select) ?*mcp_startup.Startup {
+fn checkServers(arena: std.mem.Allocator, io: std.Io, here: Here, state_root: []const u8, select: mcp_startup.Select) ?*mcp_startup.Startup {
     const status = arena.create(mcp_startup.Status) catch return null;
     status.* = .{};
-    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd = arena.dupe(u8, pfs.getCwd(&cwd_buffer) orelse "") catch return null;
-    const workspace_root = @import("metacodes-internal").util.path.findRepoRoot(arena, cwd) catch cwd;
     const startup = mcp_startup.Startup.begin(arena, status, .{
         .io = io,
         .state_root = state_root,
         .home = paths.homeDir() orelse "",
-        .cwd = cwd,
-        .workspace_root = workspace_root,
+        .cwd = here.cwd,
+        .workspace_root = here.workspace_root,
         .codex_home = paths.codexHomeEnv() orelse "",
         .select = select,
         .server_logs = false,
@@ -351,7 +479,7 @@ fn writeOutcome(w: *std.Io.Writer, arena: std.mem.Allocator, job: *const mcp_sta
         .failed => |err| {
             if (err == error.McpAuthRequired) {
                 const configured = switch (job.server.transport) {
-                    .http => |http| http.bearer_token_env_var != null or sendsAuthorization(http.headers) or sendsAuthorization(http.env_headers),
+                    .http => |http| http.bearer_token_env_var != null or namesAuthorization(http.headers) or namesAuthorization(http.env_headers),
                     .stdio => false,
                 };
                 if (configured)
@@ -363,6 +491,13 @@ fn writeOutcome(w: *std.Io.Writer, arena: std.mem.Allocator, job: *const mcp_sta
     }
 }
 
+fn namesAuthorization(headers: anytype) bool {
+    for (headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "authorization")) return true;
+    }
+    return false;
+}
+
 fn countTools(arena: std.mem.Allocator, tools_json: []const u8) usize {
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, tools_json, .{}) catch return 0;
     if (root != .object) return 0;
@@ -370,28 +505,269 @@ fn countTools(arena: std.mem.Allocator, tools_json: []const u8) usize {
     return if (tools == .array) tools.array.items.len else 0;
 }
 
-fn authState(gpa: std.mem.Allocator, arena: std.mem.Allocator, state_root: []const u8, name: []const u8, http: mcp_config.Http, environment: mcp_config.Environment, command: []const u8) []const u8 {
-    const headers = mcp_startup.httpHeaders(arena, http, environment) catch return "headers: unusable";
-    if (mcp_startup.hasAuthorization(headers)) return "auth: configured";
-    const not_logged_in = std.fmt.allocPrint(arena, "auth: not logged in (if the server requires it: {s} mcp login {s})", .{ command, name }) catch "auth: not logged in";
-    const path = mcp_oauth.storePath(gpa, state_root, name, http.url) catch return not_logged_in;
-    defer gpa.free(path);
-    var record = (mcp_oauth.loadRecord(gpa, path, http.url) catch null) orelse return not_logged_in;
-    defer record.deinit(gpa);
-    const now = util_time.nowUnix();
-    if (record.expires_at) |expires_at| {
-        if (expires_at <= now and record.refresh_token == null)
-            return std.fmt.allocPrint(arena, "auth: OAuth login expired (run `{s} mcp login {s}`)", .{ command, name }) catch "auth: OAuth login expired";
+fn authState(arena: std.mem.Allocator, server: Server, command: []const u8) []const u8 {
+    if (std.mem.eql(u8, server.credentials, "unusable")) return "headers: unusable";
+    if (std.mem.eql(u8, server.credentials, "configured")) return "auth: configured";
+    const not_logged_in = std.fmt.allocPrint(arena, "auth: not logged in (if the server requires it: {s} mcp login {s})", .{ command, server.name }) catch "auth: not logged in";
+    const stored = server.login orelse return not_logged_in;
+    if (stored.expires_at) |expires_at| {
+        if (expires_at <= util_time.nowUnix() and !stored.refreshable)
+            return std.fmt.allocPrint(arena, "auth: OAuth login expired (run `{s} mcp login {s}`)", .{ command, server.name }) catch "auth: OAuth login expired";
     }
-    return std.fmt.allocPrint(arena, "auth: OAuth ({s})", .{record.issuer}) catch "auth: OAuth";
+    return std.fmt.allocPrint(arena, "auth: OAuth ({s})", .{stored.issuer}) catch "auth: OAuth";
 }
 
 fn stdoutWrite(bytes: []const u8) void {
     _ = pfs.writeAll(1, bytes);
 }
 
+// ── add and remove ───────────────────────────────────────────────────────────
+
+fn configPath(arena: std.mem.Allocator, state_root: []const u8) ![]const u8 {
+    return std.fs.path.join(arena, &.{ state_root, "config.json" });
+}
+
+fn editFailure(refusal: Refusal) []const u8 {
+    if (refusal.is("lock_busy")) return "another process is writing it; try again";
+    if (refusal.is("config_invalid")) {
+        if (std.mem.eql(u8, refusal.cause orelse "", "InvalidJson")) return "it is not valid JSON; fix it first";
+        return "it (or its \"mcpServers\") is not a JSON object; fix it first";
+    }
+    const cause = refusal.cause orelse "";
+    if (std.mem.eql(u8, cause, "PathTooLong")) return "its path is too long";
+    if (std.mem.eql(u8, cause, "ReadFailed")) return "it could not be read";
+    if (std.mem.eql(u8, cause, "OutOfMemory")) return "out of memory";
+    return "it could not be written";
+}
+
+fn add(io: std.Io, arena: std.mem.Allocator, here: Here, state_root: []const u8, request: AddRequest, command: []const u8) u8 {
+    const name = request.name;
+    const path = configPath(arena, state_root) catch return 1;
+    const entry_json = switch (request.spec) {
+        .entry => |entry| entry.toJson(arena) catch return 1,
+        .json => |json| json,
+    };
+    const entry = std.json.parseFromSliceLeaky(std.json.Value, arena, entry_json, .{}) catch return 1;
+    const sent = kernel_auth.call(arena, slots.editConfiguration, .{
+        .action = "add",
+        .name = name,
+        .entry = entry,
+        .replace = request.force,
+        .workspace_root = here.workspace_root,
+        .cwd = here.cwd,
+    });
+    const added = switch (answered(Added, sent)) {
+        .ok => |value| value,
+        .refused => |refusal| {
+            if (refusal.is("invalid_entry")) {
+                std.debug.print("error: no session could use this entry for '{s}'", .{name});
+                if (refusal.problem) |problem| std.debug.print("; {s}", .{problem});
+                std.debug.print("\n", .{});
+                return 2;
+            }
+            if (refusal.is("configured_elsewhere")) {
+                std.debug.print("error: an MCP server named '{s}' is already configured in {s} ({s}); pass --force to define it in {s} instead, which takes precedence\n", .{ name, refusal.path orelse "", refusal.label orelse "", path });
+                return 1;
+            }
+            if (refusal.is("server_exists")) {
+                std.debug.print("error: an MCP server named '{s}' is already configured in {s}{s}; pass --force to replace it\n", .{
+                    name,
+                    path,
+                    if (refusal.legacy == null) "" else " (legacy \"mcp_servers\" array)",
+                });
+                return 1;
+            }
+            std.debug.print("error: could not update {s}: {s}\n", .{ path, editFailure(refusal) });
+            return 1;
+        },
+        .failed => |why| {
+            std.debug.print("error: could not update {s}: {s}\n", .{ path, why });
+            return 1;
+        },
+    };
+    const server: ?Server = if (added.disabled) null else switch (configuration(arena, here)) {
+        .ok => |servers| servers.find(name),
+        else => null,
+    };
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    addReport(w, io, arena, here, state_root, path, request, added, server, command) catch return 1;
+    stdoutWrite(out.written());
+    return 0;
+}
+
+fn addReport(
+    w: *std.Io.Writer,
+    io: std.Io,
+    arena: std.mem.Allocator,
+    here: Here,
+    state_root: []const u8,
+    path: []const u8,
+    request: AddRequest,
+    added: Added,
+    found: ?Server,
+    command: []const u8,
+) std.Io.Writer.Error!void {
+    const name = request.name;
+    try w.print("{s} MCP server '{s}' ", .{ if (added.replaced) "Replaced" else "Added", name });
+    if (found) |server| {
+        if (server.isStdio())
+            try w.print("(stdio: {s})", .{server.command orelse ""})
+        else
+            try w.print("({s} {s})", .{ server.transport, server.url orelse "" });
+    } else try w.writeAll("(disabled)");
+    try w.print(" in {s}.\n", .{path});
+    for (added.problems) |problem| try w.print("Note: {s}.\n", .{problem});
+    if (added.shadows_legacy) try w.print("It takes precedence over the '{s}' entry of the legacy \"mcp_servers\" array there.\n", .{name});
+    if (added.shadows) |other| try w.print("It takes precedence over '{s}' in {s} ({s}).\n", .{ name, other.path, other.label });
+    const server = found orelse return;
+    if (request.check) {
+        std.debug.print("Checking '{s}'…\n", .{name});
+        if (checkServers(arena, io, here, state_root, .{ .one = name })) |startup| {
+            defer startup.cancelAndJoin();
+            for (startup.jobs) |*job| {
+                if (job.result == .kept) continue;
+                try w.writeAll("Checked: ");
+                try writeOutcome(w, arena, job, command);
+                try w.writeAll(".\n");
+            }
+        }
+    } else if (!server.isStdio() and !std.mem.eql(u8, server.auth, "bearer_env") and !std.mem.eql(u8, server.auth, "header")) {
+        try w.print("If the server requires authorization, log in next: {s} mcp login {s}\n", .{ command, name });
+    }
+    try w.print("New sessions connect it; in a running session, run /mcp reconnect {s}\n", .{name});
+}
+
+fn remove(arena: std.mem.Allocator, here: Here, state_root: []const u8, name: []const u8, command: []const u8) u8 {
+    const path = configPath(arena, state_root) catch return 1;
+    const sent = kernel_auth.call(arena, slots.editConfiguration, .{ .action = "remove", .name = name, .workspace_root = here.workspace_root, .cwd = here.cwd });
+    const removed = switch (answered(Removed, sent)) {
+        .ok => |value| value,
+        .refused => |refusal| {
+            if (refusal.is("legacy_entry")) {
+                std.debug.print("error: '{s}' is an entry of the legacy \"mcp_servers\" array in {s}; `mcp remove` edits only \"mcpServers\", so delete that entry by hand\n", .{ name, path });
+            } else if (refusal.is("configured_elsewhere")) {
+                std.debug.print("error: '{s}' is configured in {s} ({s}), which metacodes does not edit; to turn it off for metacodes, add \"{s}\": {{\"enabled\": false}} to \"mcpServers\" in {s}\n", .{ name, refusal.path orelse "", refusal.label orelse "", name, path });
+            } else if (refusal.is("server_not_found")) {
+                std.debug.print("error: no MCP server named '{s}' in {s} (see `{s} mcp list`)\n", .{ name, path, command });
+            } else {
+                std.debug.print("error: could not update {s}: {s}\n", .{ path, editFailure(refusal) });
+            }
+            return 1;
+        },
+        .failed => |why| {
+            std.debug.print("error: could not update {s}: {s}\n", .{ path, why });
+            return 1;
+        },
+    };
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.print("Removed MCP server '{s}' from {s}.\n", .{ name, path }) catch return 1;
+    if (removed.still_configured) |other| w.print("'{s}' is still configured in {s} ({s}), which applies from now on.\n", .{ name, other.path, other.label }) catch return 1;
+    if (removed.login_removed) w.print("Its stored OAuth login is removed too.\n", .{}) catch return 1;
+    w.writeAll("New sessions no longer connect it; a running session keeps it until it ends.\n") catch return 1;
+    stdoutWrite(out.written());
+    return 0;
+}
+
+// ── the entry `add` writes ───────────────────────────────────────────────────
+
+const KeyValue = struct { name: []const u8, value: []const u8 };
+
+const HttpWire = enum { streamable, legacy_sse };
+
+pub const Entry = union(enum) {
+    url: struct {
+        url: []const u8,
+        wire: HttpWire,
+        headers: []const KeyValue = &.{},
+        bearer_token_env_var: ?[]const u8 = null,
+        oauth_client_id: ?[]const u8 = null,
+        oauth_callback_port: ?u16 = null,
+    },
+    command: struct {
+        command: []const u8,
+        args: []const []const u8,
+        env: []const KeyValue = &.{},
+    },
+
+    pub fn toJson(self: Entry, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        errdefer out.deinit();
+        self.write(&out.writer) catch return error.OutOfMemory;
+        return out.toOwnedSlice();
+    }
+
+    fn write(self: Entry, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var js: std.json.Stringify = .{ .writer = w };
+        try js.beginObject();
+        switch (self) {
+            .url => |url| {
+                try js.objectField("type");
+                try js.write(switch (url.wire) {
+                    .streamable => "http",
+                    .legacy_sse => "sse",
+                });
+                try js.objectField("url");
+                try js.write(url.url);
+                try writePairs(&js, "headers", url.headers);
+                if (url.bearer_token_env_var) |variable| {
+                    try js.objectField("bearerTokenEnvVar");
+                    try js.write(variable);
+                }
+                if (url.oauth_client_id != null or url.oauth_callback_port != null) {
+                    try js.objectField("oauth");
+                    try js.beginObject();
+                    if (url.oauth_client_id) |client_id| {
+                        try js.objectField("clientId");
+                        try js.write(client_id);
+                    }
+                    if (url.oauth_callback_port) |port| {
+                        try js.objectField("callbackPort");
+                        try js.write(port);
+                    }
+                    try js.endObject();
+                }
+            },
+            .command => |command| {
+                try js.objectField("type");
+                try js.write("stdio");
+                try js.objectField("command");
+                try js.write(command.command);
+                if (command.args.len != 0) {
+                    try js.objectField("args");
+                    try js.write(command.args);
+                }
+                try writePairs(&js, "env", command.env);
+            },
+        }
+        try js.endObject();
+    }
+
+    fn writePairs(js: *std.json.Stringify, key: []const u8, pairs: []const KeyValue) std.Io.Writer.Error!void {
+        if (pairs.len == 0) return;
+        try js.objectField(key);
+        try js.beginObject();
+        for (pairs) |pair| {
+            try js.objectField(pair.name);
+            try js.write(pair.value);
+        }
+        try js.endObject();
+    }
+};
+
+fn validServerName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    for (name) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "_:@/.-", byte) == null) return false;
+    }
+    return true;
+}
+
 pub const Spec = union(enum) {
-    entry: mcp_config_edit.Entry,
+    entry: Entry,
     json: []const u8,
 };
 
@@ -417,8 +793,8 @@ pub fn parseAdd(arena: std.mem.Allocator, args: []const []const u8) error{OutOfM
     var bearer: ?[]const u8 = null;
     var client_id: ?[]const u8 = null;
     var callback_port: ?u16 = null;
-    var headers: std.ArrayList(mcp_config.KeyValue) = .empty;
-    var env: std.ArrayList(mcp_config.KeyValue) = .empty;
+    var headers: std.ArrayList(KeyValue) = .empty;
+    var env: std.ArrayList(KeyValue) = .empty;
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
         const arg = args[index];
@@ -458,7 +834,7 @@ pub fn parseAdd(arena: std.mem.Allocator, args: []const []const u8) error{OutOfM
                     .env => {
                         const eq = std.mem.indexOfScalar(u8, m.value, '=') orelse
                             return .{ .usage = try std.fmt.allocPrint(arena, "--env '{s}' is not <name>=<value>", .{m.value}) };
-                        const pair: mcp_config.KeyValue = .{ .name = m.value[0..eq], .value = m.value[eq + 1 ..] };
+                        const pair: KeyValue = .{ .name = m.value[0..eq], .value = m.value[eq + 1 ..] };
                         if (pair.name.len == 0) return .{ .usage = "--env needs a variable name before =" };
                         for (env.items) |other| if (std.mem.eql(u8, other.name, pair.name))
                             return .{ .usage = try std.fmt.allocPrint(arena, "variable '{s}' given twice", .{pair.name}) };
@@ -490,11 +866,11 @@ pub fn parseAdd(arena: std.mem.Allocator, args: []const []const u8) error{OutOfM
     }
 
     request.name = name orelse return .{ .usage = "missing the server name" };
-    if (!mcp_config.validServerName(request.name))
+    if (!validServerName(request.name))
         return .{ .usage = try std.fmt.allocPrint(arena, "'{s}' is not a valid server name (letters, digits and _ - . : @ /)", .{request.name}) };
     if (url != null and command != null) return .{ .usage = "give either a URL or a command, not both" };
     if (url) |server_url| {
-        const wire: mcp_config.HttpWire = if (type_name) |t|
+        const wire: HttpWire = if (type_name) |t|
             if (std.ascii.eqlIgnoreCase(t, "http") or std.ascii.eqlIgnoreCase(t, "streamable-http") or std.ascii.eqlIgnoreCase(t, "streamable_http"))
                 .streamable
             else if (std.ascii.eqlIgnoreCase(t, "sse"))
@@ -574,7 +950,7 @@ pub fn parseAddJson(arena: std.mem.Allocator, args: []const []const u8) error{Ou
     }
     if (positional.items.len != 2) return .{ .usage = "add-json takes a server name and its entry as one JSON object" };
     request.name = positional.items[0];
-    if (!mcp_config.validServerName(request.name))
+    if (!validServerName(request.name))
         return .{ .usage = try std.fmt.allocPrint(arena, "'{s}' is not a valid server name (letters, digits and _ - . : @ /)", .{request.name}) };
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, positional.items[1], .{}) catch
         return .{ .usage = "the entry is not valid JSON" };
@@ -623,7 +999,7 @@ fn scopeProblem(arena: std.mem.Allocator, scope: []const u8) error{OutOfMemory}!
     return try std.fmt.allocPrint(arena, "unknown scope '{s}' (user, local or project)", .{scope});
 }
 
-fn splitPair(text: []const u8) ?mcp_config.KeyValue {
+fn splitPair(text: []const u8) ?KeyValue {
     const at = std.mem.indexOfAny(u8, text, "=:") orelse return null;
     return .{
         .name = std.mem.trim(u8, text[0..at], " "),
@@ -650,215 +1026,6 @@ fn validServerUrl(url: []const u8) bool {
     return !host.isEmpty();
 }
 
-const Elsewhere = struct { path: []const u8, label: []const u8 };
-
-fn configuredElsewhere(resolved: mcp_config.Resolved, name: []const u8) ?Elsewhere {
-    for (resolved.servers) |server| {
-        if (!std.mem.eql(u8, server.name, name)) continue;
-        return switch (server.origin) {
-            .metacodes, .metacodes_legacy => null,
-            else => .{ .path = server.origin_path, .label = server.origin.label() },
-        };
-    }
-    for (resolved.pending) |pending| {
-        if (std.mem.eql(u8, pending.name, name)) return .{ .path = pending.origin_path, .label = "Claude Code project, awaiting approval" };
-    }
-    return null;
-}
-
-fn configPath(arena: std.mem.Allocator, state_root: []const u8) ![]const u8 {
-    return std.fs.path.join(arena, &.{ state_root, "config.json" });
-}
-
-fn describeEditError(err: mcp_config_edit.EditError) []const u8 {
-    return switch (err) {
-        error.InvalidJson => "it is not valid JSON; fix it first",
-        error.NotAnObject => "it (or its \"mcpServers\") is not a JSON object; fix it first",
-        error.LockBusy => "another process is writing it; try again",
-        error.PathTooLong => "its path is too long",
-        error.ReadFailed => "it could not be read",
-        error.WriteFailed => "it could not be written",
-        error.OutOfMemory => "out of memory",
-    };
-}
-
-const Reading = struct {
-    server: ?mcp_config.Server = null,
-    disabled: bool = false,
-    problems: []const []const u8 = &.{},
-};
-
-fn readEntry(arena: std.mem.Allocator, path: []const u8, name: []const u8, entry_json: []const u8) error{OutOfMemory}!Reading {
-    var document: std.Io.Writer.Allocating = .init(arena);
-    var js: std.json.Stringify = .{ .writer = &document.writer };
-    js.beginObject() catch return error.OutOfMemory;
-    js.objectField(mcp_config_edit.SERVERS_KEY) catch return error.OutOfMemory;
-    js.beginObject() catch return error.OutOfMemory;
-    js.objectField(name) catch return error.OutOfMemory;
-    js.print("{s}", .{entry_json}) catch return error.OutOfMemory;
-    js.endObject() catch return error.OutOfMemory;
-    js.endObject() catch return error.OutOfMemory;
-    const resolved = try mcp_config.resolve(arena, .{
-        .metacodes_config = .{ .path = path, .bytes = document.written() },
-    }, .{ .cwd = "", .workspace_root = "", .env = try mcp_config.Environment.fromProcess(arena) });
-    var reading: Reading = .{};
-    for (resolved.servers) |server| {
-        if (std.mem.eql(u8, server.name, name)) reading.server = server;
-    }
-    for (resolved.disabled) |disabled| {
-        if (std.mem.eql(u8, disabled, name)) reading.disabled = true;
-    }
-    var problems: std.ArrayList([]const u8) = .empty;
-    for (resolved.problems) |problem| {
-        if (problem.server.len == 0 or std.mem.eql(u8, problem.server, name)) try problems.append(arena, problem.message);
-    }
-    reading.problems = problems.items;
-    return reading;
-}
-
-fn add(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, state_root: []const u8, request: AddRequest, command: []const u8) u8 {
-    const name = request.name;
-    const path = configPath(arena, state_root) catch return 1;
-    const entry_json = switch (request.spec) {
-        .entry => |entry| entry.toJson(arena) catch return 1,
-        .json => |json| json,
-    };
-    const reading = readEntry(arena, path, name, entry_json) catch return 1;
-    if (reading.server == null and !reading.disabled) {
-        std.debug.print("error: no session could use this entry for '{s}'", .{name});
-        for (reading.problems) |problem| std.debug.print("; {s}", .{problem});
-        std.debug.print("\n", .{});
-        return 2;
-    }
-    const resolved = resolveServers(arena, state_root) catch null;
-    const elsewhere = if (resolved) |r| configuredElsewhere(r, name) else null;
-    if (elsewhere) |other| if (!request.force) {
-        std.debug.print("error: an MCP server named '{s}' is already configured in {s} ({s}); pass --force to define it in {s} instead, which takes precedence\n", .{ name, other.path, other.label, path });
-        return 1;
-    };
-    const outcome = mcp_config_edit.change(gpa, path, name, .{ .put = .{ .entry_json = entry_json, .replace = request.force } }) catch |err| {
-        std.debug.print("error: could not update {s}: {s}\n", .{ path, describeEditError(err) });
-        return 1;
-    };
-    if (!outcome.written) {
-        std.debug.print("error: an MCP server named '{s}' is already configured in {s}{s}; pass --force to replace it\n", .{
-            name,
-            path,
-            if (outcome.before.servers) "" else " (legacy \"mcp_servers\" array)",
-        });
-        return 1;
-    }
-
-    var out: std.Io.Writer.Allocating = .init(arena);
-    const w = &out.writer;
-    addReport(w, io, arena, state_root, path, request, reading, outcome, elsewhere, command) catch return 1;
-    stdoutWrite(out.written());
-    return 0;
-}
-
-fn addReport(
-    w: *std.Io.Writer,
-    io: std.Io,
-    arena: std.mem.Allocator,
-    state_root: []const u8,
-    path: []const u8,
-    request: AddRequest,
-    reading: Reading,
-    outcome: mcp_config_edit.Outcome,
-    elsewhere: ?Elsewhere,
-    command: []const u8,
-) std.Io.Writer.Error!void {
-    const name = request.name;
-    try w.print("{s} MCP server '{s}' ", .{ if (outcome.before.servers) "Replaced" else "Added", name });
-    if (reading.server) |server| switch (server.transport) {
-        .http => |http| try w.print("({s} {s})", .{ switch (http.wire) {
-            .streamable => "http",
-            .legacy_sse => "sse",
-        }, http.url }),
-        .stdio => |stdio| try w.print("(stdio: {s})", .{stdio.command}),
-    } else try w.writeAll("(disabled)");
-    try w.print(" in {s}.\n", .{path});
-    for (reading.problems) |problem| try w.print("Note: {s}.\n", .{problem});
-    if (outcome.before.legacy) try w.print("It takes precedence over the '{s}' entry of the legacy \"mcp_servers\" array there.\n", .{name});
-    if (elsewhere) |other| try w.print("It takes precedence over '{s}' in {s} ({s}).\n", .{ name, other.path, other.label });
-    const server = reading.server orelse return;
-    if (request.check) {
-        std.debug.print("Checking '{s}'…\n", .{name});
-        if (checkServers(arena, io, state_root, .{ .one = name })) |startup| {
-            defer startup.cancelAndJoin();
-            for (startup.jobs) |*job| {
-                if (job.result == .kept) continue;
-                try w.writeAll("Checked: ");
-                try writeOutcome(w, arena, job, command);
-                try w.writeAll(".\n");
-            }
-        }
-    } else switch (server.transport) {
-        .http => |http| if (http.bearer_token_env_var == null and !sendsAuthorization(http.headers) and !sendsAuthorization(http.env_headers))
-            try w.print("If the server requires authorization, log in next: {s} mcp login {s}\n", .{ command, name }),
-        .stdio => {},
-    }
-    try w.print("New sessions connect it; in a running session, run /mcp reconnect {s}\n", .{name});
-}
-
-fn sendsAuthorization(headers: []const mcp_config.KeyValue) bool {
-    for (headers) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, "authorization")) return true;
-    }
-    return false;
-}
-
-fn remove(gpa: std.mem.Allocator, arena: std.mem.Allocator, state_root: []const u8, name: []const u8, command: []const u8) u8 {
-    const path = configPath(arena, state_root) catch return 1;
-    const before = resolveServers(arena, state_root) catch null;
-    const removed_url: ?[]const u8 = if (before) |r| for (r.servers) |server| {
-        if (!std.mem.eql(u8, server.name, name) or server.origin != .metacodes) continue;
-        break switch (server.transport) {
-            .http => |http| http.url,
-            .stdio => null,
-        };
-    } else null else null;
-
-    const outcome = mcp_config_edit.change(gpa, path, name, .remove) catch |err| {
-        std.debug.print("error: could not update {s}: {s}\n", .{ path, describeEditError(err) });
-        return 1;
-    };
-    if (!outcome.written) {
-        if (outcome.before.legacy) {
-            std.debug.print("error: '{s}' is an entry of the legacy \"mcp_servers\" array in {s}; `mcp remove` edits only \"mcpServers\", so delete that entry by hand\n", .{ name, path });
-        } else if (if (before) |r| configuredElsewhere(r, name) else null) |other| {
-            std.debug.print("error: '{s}' is configured in {s} ({s}), which metacodes does not edit; to turn it off for metacodes, add \"{s}\": {{\"enabled\": false}} to \"mcpServers\" in {s}\n", .{ name, other.path, other.label, name, path });
-        } else {
-            std.debug.print("error: no MCP server named '{s}' in {s} (see `{s} mcp list`)\n", .{ name, path, command });
-        }
-        return 1;
-    }
-
-    var out: std.Io.Writer.Allocating = .init(arena);
-    const w = &out.writer;
-    w.print("Removed MCP server '{s}' from {s}.\n", .{ name, path }) catch return 1;
-    const after = resolveServers(arena, state_root) catch null;
-    const still: ?mcp_config.Server = if (after) |r| for (r.servers) |server| {
-        if (std.mem.eql(u8, server.name, name)) break server;
-    } else null else null;
-    if (still) |server| w.print("'{s}' is still configured in {s} ({s}), which applies from now on.\n", .{ name, server.origin_path, server.origin.label() }) catch return 1;
-    if (removed_url) |url| {
-        const kept = if (still) |server| switch (server.transport) {
-            .http => |http| std.mem.eql(u8, http.url, url),
-            .stdio => false,
-        } else false;
-        if (!kept) {
-            const login_path = mcp_oauth.storePath(gpa, state_root, name, url) catch return 1;
-            defer gpa.free(login_path);
-            if (mcp_oauth.removeRecord(gpa, login_path) catch false)
-                w.print("Its stored OAuth login is removed too.\n", .{}) catch return 1;
-        }
-    }
-    w.writeAll("New sessions no longer connect it; a running session keeps it until it ends.\n") catch return 1;
-    stdoutWrite(out.written());
-    return 0;
-}
-
 const testing = std.testing;
 
 fn expectUsage(args: []const []const u8, needle: []const u8) !void {
@@ -882,7 +1049,7 @@ test "parseAdd: an HTTP server with headers in either form, sse, --force and --n
     try testing.expect(!http.force and http.check);
     const url = http.spec.entry.url;
     try testing.expectEqualStrings("https://mcp.suno.example/mcp", url.url);
-    try testing.expectEqual(mcp_config.HttpWire.streamable, url.wire);
+    try testing.expectEqual(HttpWire.streamable, url.wire);
     try testing.expectEqual(@as(usize, 2), url.headers.len);
     try testing.expectEqualStrings("Bearer ${SUNO_TOKEN}", url.headers[0].value);
     try testing.expectEqualStrings("X-Org", url.headers[1].name);
@@ -890,7 +1057,7 @@ test "parseAdd: an HTTP server with headers in either form, sse, --force and --n
     const sse = (try parseAdd(a, &.{ "--force", "--no-check", "--type=sse", "--url=http://127.0.0.1:8080/sse", "linear" })).ok;
     try testing.expect(sse.force and !sse.check);
     try testing.expectEqualStrings("linear", sse.name);
-    try testing.expectEqual(mcp_config.HttpWire.legacy_sse, sse.spec.entry.url.wire);
+    try testing.expectEqual(HttpWire.legacy_sse, sse.spec.entry.url.wire);
 }
 
 test "parseAdd: Claude Code's and Codex's spellings mean the same server" {
@@ -900,7 +1067,7 @@ test "parseAdd: Claude Code's and Codex's spellings mean the same server" {
     const claude_http = (try parseAdd(a, &.{ "--transport", "http", "-s", "user", "suno", "https://mcp.suno.example/mcp", "--header", "X-Key: k" })).ok;
     try testing.expectEqualStrings("https://mcp.suno.example/mcp", claude_http.spec.entry.url.url);
     try testing.expectEqualStrings("k", claude_http.spec.entry.url.headers[0].value);
-    try testing.expectEqual(mcp_config.HttpWire.legacy_sse, (try parseAdd(a, &.{ "-t", "SSE", "linear", "https://mcp.linear.example/sse" })).ok.spec.entry.url.wire);
+    try testing.expectEqual(HttpWire.legacy_sse, (try parseAdd(a, &.{ "-t", "SSE", "linear", "https://mcp.linear.example/sse" })).ok.spec.entry.url.wire);
     const claude_stdio = (try parseAdd(a, &.{ "fs", "-e", "ROOT=/srv", "npx", "-y", "@scope/server", "--force" })).ok;
     try testing.expectEqualStrings("npx", claude_stdio.spec.entry.command.command);
     try testing.expectEqual(@as(usize, 3), claude_stdio.spec.entry.command.args.len);
@@ -970,15 +1137,44 @@ test "a URL with ${VAR} placeholders is checked for its scheme only" {
     try testing.expect(!validServerUrl("mcp.example.com/mcp"));
 }
 
-test "an entry is read as sessions read it: unset variables are notes, a bad entry is refused" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const http = try readEntry(a, "/state/config.json", "x", "{\"type\":\"http\",\"url\":\"https://${METACODES_TEST_SURELY_UNSET_HOST}/mcp\",\"futureKey\":true}");
-    try testing.expect(http.server != null);
-    try testing.expect(std.mem.indexOf(u8, http.problems[0], "METACODES_TEST_SURELY_UNSET_HOST") != null);
-    const bad = try readEntry(a, "/state/config.json", "x", "{\"type\":\"http\"}");
-    try testing.expect(bad.server == null and !bad.disabled);
-    try testing.expect(std.mem.indexOf(u8, bad.problems[0], "no url") != null);
-    try testing.expect((try readEntry(a, "/state/config.json", "x", "{\"enabled\":false}")).disabled);
+test "an http entry is Claude Code's shape, headers kept in order" {
+    const json = try (Entry{ .url = .{
+        .url = "https://mcp.example.com/mcp",
+        .wire = .streamable,
+        .headers = &.{ .{ .name = "Authorization", .value = "Bearer ${TOKEN}" }, .{ .name = "X-Org", .value = "a\"b" } },
+    } }).toJson(testing.allocator);
+    defer testing.allocator.free(json);
+    try testing.expectEqualStrings(
+        \\{"type":"http","url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer ${TOKEN}","X-Org":"a\"b"}}
+    , json);
+}
+
+test "Codex's bearer variable and Claude Code's OAuth client settings use the keys the loader reads" {
+    const json = try (Entry{ .url = .{
+        .url = "https://x.example/mcp",
+        .wire = .streamable,
+        .bearer_token_env_var = "X_TOKEN",
+        .oauth_client_id = "cli",
+        .oauth_callback_port = 8765,
+    } }).toJson(testing.allocator);
+    defer testing.allocator.free(json);
+    try testing.expectEqualStrings(
+        \\{"type":"http","url":"https://x.example/mcp","bearerTokenEnvVar":"X_TOKEN","oauth":{"clientId":"cli","callbackPort":8765}}
+    , json);
+}
+
+test "an sse entry without headers and a stdio entry without args or env leave the empty keys out" {
+    const sse = try (Entry{ .url = .{ .url = "http://127.0.0.1:9/sse", .wire = .legacy_sse, .headers = &.{} } }).toJson(testing.allocator);
+    defer testing.allocator.free(sse);
+    try testing.expectEqualStrings("{\"type\":\"sse\",\"url\":\"http://127.0.0.1:9/sse\"}", sse);
+    const bare = try (Entry{ .command = .{ .command = "npx", .args = &.{}, .env = &.{} } }).toJson(testing.allocator);
+    defer testing.allocator.free(bare);
+    try testing.expectEqualStrings("{\"type\":\"stdio\",\"command\":\"npx\"}", bare);
+    const full = try (Entry{ .command = .{
+        .command = "npx",
+        .args = &.{ "-y", "@scope/server" },
+        .env = &.{.{ .name = "API_KEY", .value = "k" }},
+    } }).toJson(testing.allocator);
+    defer testing.allocator.free(full);
+    try testing.expectEqualStrings("{\"type\":\"stdio\",\"command\":\"npx\",\"args\":[\"-y\",\"@scope/server\"],\"env\":{\"API_KEY\":\"k\"}}", full);
 }

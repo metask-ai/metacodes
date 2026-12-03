@@ -128,6 +128,15 @@ status, compatibility boundaries, and entry points are defined by
   `util.path`, `util.spawn`); the old names still point there.
 ### Fixed
 
+- **MCP Tools from a server that lists them with `ttlMs: 0` can be used
+  (#1086).** `ttlMs` now means what the MCP caching contract says: how long a
+  listing may be reused before it is fetched again. A stale server still shows
+  `fresh: false` and is fetched again by the next refresh, but its Tools stay
+  selectable by `session.create` and `update_selection`, survive restore and
+  reach new Runs. Before, `ttlMs: 0` made every selection fail with
+  `MCP_NOT_REFRESHED` and dropped the Tools from every Run, and an expired
+  positive TTL did the same until the Host refreshed. A negative `ttlMs`
+  counts as `0` instead of rejecting the server's catalog.
 - **A merged release PR is tagged again.** Since 2026-12-02 GitHub blocks
   `pull_request_target` workflows on public repositories unless an Actions
   policy allows them, so every `release-tag.yml` run ended in

@@ -16,6 +16,8 @@ const selection_mod = ai.provider.selection;
 const registry_mod = ai.provider.registry;
 const controls_mod = ai.provider.controls;
 const model_probe = ai.api.model_probe;
+const dialect_registry = ai.api.dialects.registry;
+const ProviderKind = ai.api.model_adapter.ProviderKind;
 
 const allocator = std.heap.c_allocator;
 const Failure = auth.Failure;
@@ -63,6 +65,8 @@ const AddRequest = struct {
 const RemoveRequest = struct {
     provider: []const u8,
     expected_revision: ?u64 = null,
+    credentials_only: bool = false,
+    require_definition: bool = false,
 };
 
 const DefaultRequest = struct {
@@ -489,7 +493,7 @@ fn rejectedWrite(failure: *Failure, path: []const u8, check: admin.Check) Error 
 
 fn prepare(arena: std.mem.Allocator, root: []const u8, file: *const config_store.Store, text: []const u8, id: Slug, request: AddRequest, failure: *Failure) Error!Prepared {
     const section = admin.customSection(arena, text) catch
-        return reject(failure, wire.STATUS_INVALID_STATE, "config.json is not a JSON object with a custom_providers object", "config_invalid", &.{.{ .key = "path", .value = file.path }});
+        return reject(failure, wire.STATUS_INVALID_STATE, "config.json is not a JSON object with a custom_providers object", "config_invalid", &.{ .{ .key = "path", .value = file.path }, .{ .key = "cause", .value = "InvalidDocument" } });
     const existing: ?[]const u8 = if (section) |object| admin.entryText(arena, object, request.id) else null;
     if (existing != null and !request.replace) return invalid(failure, "exists", &.{ .{ .key = "id", .value = request.id }, .{ .key = "path", .value = file.path } });
     if (existing == null and request.replace) return invalid(failure, "not_found", &.{ .{ .key = "id", .value = request.id }, .{ .key = "path", .value = file.path } });
@@ -627,7 +631,29 @@ fn writeDryRun(out: *Writer, file: *const config_store.Store, request: AddReques
     try writeChannels(out, prepared.channels);
     try out.raw(",\"models\":");
     try out.number(prepared.models.len);
-    try out.raw("}");
+    try out.raw(",\"max_models\":");
+    try out.number(custom_provider.MAX_MODELS);
+    try out.raw(",\"inferred_dialects\":[");
+    const kind: ?ProviderKind = if (prepared.channels.len > 0) providerKindOf(prepared.channels[0].wire) else null;
+    for (prepared.models, 0..) |model, index| {
+        if (index > 0) try out.raw(",");
+        try out.raw("{\"model\":");
+        try out.string(model.request_model_id);
+        try out.raw(",\"dialect\":");
+        const vendor = if (kind) |found| dialect_registry.infer(found, model.request_model_id) else null;
+        try out.optionalString(if (vendor) |found| found.name() else null);
+        try out.raw("}");
+    }
+    try out.raw("]}");
+}
+
+fn providerKindOf(channel_wire: Wire) ProviderKind {
+    return switch (channel_wire) {
+        .anthropic_messages => .anthropic,
+        .openai_chat, .openai_responses => .openai,
+        .gemini_generate_content => .gemini,
+        .bedrock_converse => .bedrock,
+    };
 }
 
 fn writeChannels(out: *Writer, channels: []const custom_provider.DraftChannel) !void {
@@ -689,16 +715,36 @@ pub fn removeCustom(request_json: []const u8, failure: *Failure) Error![]u8 {
     const root = try auth.resolvedRoot(failure);
     var file = try openStore(failure, root);
     defer file.deinit();
-    const removed = admin.removeProvider(allocator, root, id, revisionOf(request.expected_revision)) catch |err| return switch (err) {
-        error.NotConfigured => invalid(failure, "not_configured", &.{.{ .key = "id", .value = request.provider }}),
-        error.Rejected => reject(failure, wire.STATUS_INVALID_ARGUMENT, "without it part of config.json would not load", "rejected", &.{ .{ .key = "path", .value = file.path }, .{ .key = "stage", .value = null }, .{ .key = "cause", .value = null } }),
-        error.ConfigUnavailable => reject(failure, wire.STATUS_CORE_ERROR, "config.json cannot be read or written", "config_unavailable", &.{.{ .key = "path", .value = file.path }}),
-        else => storeFailure(failure, err, file.path),
-    };
+    if (request.require_definition and !definedInFile(arena, &file, request.provider))
+        return invalid(failure, "not_defined", &.{.{ .key = "id", .value = request.provider }});
+    const removed = if (request.credentials_only)
+        try forgetCredentialsOnly(arena, root, id, request.provider, failure)
+    else
+        admin.removeProvider(allocator, root, id, revisionOf(request.expected_revision)) catch |err| return switch (err) {
+            error.NotConfigured => invalid(failure, "not_configured", &.{.{ .key = "id", .value = request.provider }}),
+            error.Rejected => reject(failure, wire.STATUS_INVALID_ARGUMENT, "without it part of config.json would not load", "rejected", &.{ .{ .key = "path", .value = file.path }, .{ .key = "stage", .value = null }, .{ .key = "cause", .value = null } }),
+            error.ConfigUnavailable => reject(failure, wire.STATUS_CORE_ERROR, "config.json cannot be read or written", "config_unavailable", &.{.{ .key = "path", .value = file.path }}),
+            else => storeFailure(failure, err, file.path),
+        };
     var out = Writer.init();
     defer out.deinit();
     writeRemoval(&out, arena, root, file.path, id, removed) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
+}
+
+fn definedInFile(arena: std.mem.Allocator, file: *const config_store.Store, id: []const u8) bool {
+    const text = file.readText() catch return false;
+    defer allocator.free(text);
+    const section = (admin.customSection(arena, text) catch return false) orelse return false;
+    return section.get(id) != null;
+}
+
+fn forgetCredentialsOnly(arena: std.mem.Allocator, root: []const u8, id: Slug, name: []const u8, failure: *Failure) Error!admin.Removal {
+    const stored_key = admin.fileExists(arena, admin.keyPath(arena, root, id) catch return auth.outOfMemory(failure)) catch return auth.outOfMemory(failure);
+    const stored_login = admin.fileExists(arena, admin.loginPath(arena, root, id) catch return auth.outOfMemory(failure)) catch return auth.outOfMemory(failure);
+    if (!stored_key and !stored_login) return invalid(failure, "not_configured", &.{.{ .key = "id", .value = name }});
+    const forgotten = admin.forgetCredentials(allocator, root, id, stored_key);
+    return .{ .key = forgotten.key, .key_left = forgotten.key_left, .login = forgotten.login, .login_left = forgotten.login_left };
 }
 
 fn writeRemoval(out: *Writer, arena: std.mem.Allocator, root: []const u8, path: []const u8, id: Slug, removed: admin.Removal) !void {
