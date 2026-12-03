@@ -2734,11 +2734,11 @@ key, a device code or a PKCE verifier.
 
 | Slot | Request | Result |
 |---|---|---|
-| `status(runtime, out_status_json, out_error)` | none | `{"state_root", "metask": {"session": null \| {"path","gateway","expires_at"}, "auth_file": {"path","state": "absent"\|"stored"\|"unreadable", "model","effort","api_key","browser_sign_in"}, "api_key_env"}, "providers": [{"id","label","sign_in": null \| {"path","expires_at"}, "key": null \| {"state","path","obtained","label","expires_at","stored_at"}, "methods": ["browser","device_code","api_key"]}]}` |
-| `begin_login(runtime, request_json, out_login, out_error)` | `{"provider": "metask", "method": "browser"\|"device_code"\|"api_key", "open_browser": true, "client_id": null, "key_page": null, "port": null}` | a login handle |
-| `poll_login(login, out_state_json, out_error)` | none | `{"provider","method","state","transcript","accepts_pasted_address","paste_refusal","failure","failure_cause","account","gateway","models_json"}` |
-| `submit_login_input(login, input, out_error)` | the pasted callback address, or the API key | none |
-| `complete_login(login, request_json, out_result_json, out_error)` | `{"model": "<id>", "effort": "<level>"\|null}` | `{"provider":"metask","replaced","default_forgotten","default_error"}` |
+| `status(runtime, out_status_json, out_error)` | none | `{"config_warning","shadowed_notice","state_root", "metask": {"session": null \| {"path","gateway","expires_at"}, "auth_file": {"path","state": "absent"\|"stored"\|"unreadable", "model","effort","api_key","browser_sign_in"}, "api_key_env"}, "providers": [{"id","label","aliases","sign_in": null \| {"path","expires_at"}, "key": null \| {"state","path","obtained","label","expires_at","stored_at","described","limit_usd","free_tier","manage_url"}, "oauth", "oauth_support", "key_grant": null \| {"origin"}, "key_setup": null \| {"note","default_page","pages": [{"id","label","url"}]}, "methods": ["browser","device_code","api_key"]}]}` |
+| `begin_login(runtime, request_json, out_login, out_error)` | `{"provider": "metask", "method": "browser"\|"device_code"\|"api_key"\|"token_response", "open_browser": true, "client_id": null, "key_page": null, "port": null, "paste_prompt": false, "check": true, "timeout_ms": null, "progress": true, "list_models": true}` | a login handle |
+| `poll_login(login, out_state_json, out_error)` | none | `{"provider","method","state","transcript","accepts_pasted_address","paste_refusal","failure","failure_cause","failure_step","account","gateway","models_json","verification_uri","user_code","models": null \| [{"id","max_input_tokens","max_output_tokens","efforts","effort_vocabulary"}]}` |
+| `submit_login_input(login, input, out_error)` | the pasted callback address, the API key, a key grant's code, or a Metask token response | none |
+| `complete_login(login, request_json, out_result_json, out_error)` | `{"model": "<id>"\|null, "effort": "<level>"\|null}` | `{"provider":"metask","replaced","default_forgotten","default_error","default_unreadable"}`; a refusal after the checks also writes `{"error","step": "session"\|"auth_file_read"\|"auth_file_write"}` |
 | `cancel_login(login, out_error)` | none | none |
 | `release_login(login)` | none | none |
 | `logout(runtime, request_json, out_result_json, out_error)` | `{"provider": "metask"}` | Metask: `{"provider","known": true,"session_path","auth_file_path","removed": {"session","auth_file","key"}, "revocation", "default_cleared", "default_error", "api_key_env"}`; another provider: `{"provider","known": true,"label","key_grant","accepts": {"key","sign_in"},"removed": {"key","sign_in"}, "revocation", "key_manage_url"}`; a provider no profile defines: `{"provider","known": false}`, nothing removed. Every logout result also carries `config_warning` (why part of `config.json` did not apply, or null) and `shadowed_notice` (a configured provider a built-in one now replaces, or null), which the CLI prints as warnings |
@@ -2748,12 +2748,28 @@ key, a device code or a PKCE verifier.
 browser sign-in with PKCE on a loopback port (`port` replaces the registered
 one; 0 lets the system choose), the device code, or, for `api_key`, a handle
 that waits for the key. Metask takes `browser` and `device_code`; `api_key`
-is for a provider whose `status` lists it among its `methods`. Nothing in the table blocks on the user. The Host
+is for a provider whose `status` lists it among its `methods`, and `check`
+false stores its key without asking the provider. A provider whose site
+creates the key (`key_grant`) takes `browser`, and `device_code` for another
+device: the sign-in waits in `awaiting_input` with the page to open in
+`verification_uri`, and `submit_login_input` takes the code that page shows.
+A sign-in the provider's declaration cannot start (no token endpoint, no
+OAuth credential kind, no authorization endpoint for the method, no client
+id) begins anyway and is `failed` at once, `failure` naming why
+(`ProviderHasNoTokenEndpoint`, `ProviderAcceptsNoOAuthKind`,
+`FlowUnavailable`, `ClientIdMissing`, `ClientIdFixed`). `status` says which
+way a provider signs in before anything starts: `oauth` (it stores an OAuth
+sign-in), `oauth_support` (`documented`, or `unofficial` for a sign-in that
+reuses another client's and may stop working), `key_grant`, `key_setup` (the pages a key is created on, and the
+one the provider's default channel uses) and `methods`; a stored key's
+`manage_url` is the page where a key the provider's site created is deleted.
+Nothing in the table blocks on the user. The Host
 polls: `state` is `running`, `awaiting_input` (an `api_key` sign-in without
 its key), `awaiting_completion` (a Metask sign-in that has its token and its
 gateway's model list), `succeeded`, `failed` (with `failure` and, for a
 failed store, `failure_cause`) or `cancelled`. `transcript` holds the lines to
-show the user: the address to open or the code to enter. While
+show the user: the address to open or the code to enter; `paste_prompt` adds
+the line that asks a line-based Host's user to paste the address. While
 `accepts_pasted_address` is true, `submit_login_input` takes the address the
 browser on another computer ended on; a refused one is named in
 `paste_refusal`. In `awaiting_input` it takes the key, which is checked with
@@ -2764,7 +2780,8 @@ until `complete_login` names the model and reasoning level: a model
 `models_json` lists as served on `/v1/messages` and a level that model offers,
 anything else being `INVALID_ARGUMENT` with the sign-in still waiting. A
 sign-in cancelled while it waits is `cancelled` and stores nothing. It stores the session and the choice, forgets a stored `/model`
-default, and revokes the Metask session it replaced, reporting the outcome as
+default (`default_unreadable` says the stored default could not be read,
+rather than cleared), and revokes the Metask session it replaced, reporting the outcome as
 `replaced` (`nothing_replaced`, `revoked`, `failed`, `timed_out`,
 `other_site`). `cancel_login` may be called from any thread and ends the wait
 at its next check; `release_login` cancels and frees the handle, after which
@@ -2773,6 +2790,27 @@ Host. `logout` revokes at the server first, then removes the stored files;
 `revocation` is `revoked`, `nothing_stored`, `not_offered`, `failed` or
 `timed_out`. `import_token_response` stores a token response obtained
 elsewhere for a provider that signs in with OAuth.
+
+A Metask sign-in also lists the models the Host chooses from: once it is
+`awaiting_completion`, `models` holds each model `complete_login` takes, in
+the gateway's order, with its limits, the reasoning levels it offers
+(`efforts`) and how the route names them (`effort_vocabulary`: `neutral`,
+`max` when its top level is called max, `on_off` when it only switches
+reasoning). `timeout_ms` bounds the browser wait (`failure`
+`CallbackTimedOut`); `progress` false leaves the progress line out of the
+transcript; `list_models` false keeps the token response without asking the
+gateway for models or the account (`models` is null, so only a null `model`
+completes it); `verification_uri` and `user_code` carry the device code's page
+and code once they are shown. A failed Metask sign-in names its
+`failure_step`: `sign_in` (getting the token), `token_response` (a token
+response the session cannot keep), `models` (listing the models) or
+`credentials` (an `auth.json` that cannot be read). `token_response` starts
+from a token response obtained elsewhere, taken by `submit_login_input`.
+`api_key` takes a Metask key, lists the models its endpoint
+(`METACODES_BASE_URL`, else Metask's) answers, and `complete_login` stores
+the key with the choice in `auth.json`, without a session. `complete_login`
+with a null `model` stores only the session: no choice, and a stored `/model`
+default stays.
 
 ### Provider configuration
 

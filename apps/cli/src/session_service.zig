@@ -18,7 +18,6 @@ const std = @import("std");
 const app_mod = @import("metacodes-runner").app_root;
 const types = @import("metacodes-internal").types;
 const model_command = @import("repl/model_command.zig");
-const model_availability = @import("metacodes-internal").api.model_availability;
 const theme_mod = @import("repl/tui/theme.zig");
 const session_theme = @import("repl/tui/session_theme.zig");
 const session_intent = @import("session_intent.zig");
@@ -206,7 +205,7 @@ pub const SessionService = struct {
         // U11:档位/别名解析先于守卫——对齐 loop.zig /model use 路径。档位名
         // (low/mid/high;兼容 haiku/sonnet/opus)查当前 provider 档位表;未配置时
         // 按字面交给 provider 守卫拒绝(明确报错,不静默映射硬编码 ID,不无声 no-op)。
-        const resolved = model_availability.resolveTierName(self.app.activeModelTiers(), model_id);
+        const resolved = model_command.resolveTier(self.app.activeModelTiers(), model_id);
         // provider 守卫(对齐 loop.zig 旧 /model；顺带修 web /model 之前漏守卫)：收集当前
         // provider 的候选，拒绝跨 provider 的 model。候选 slice owned,元素借 catalog/BUILTINS。
         const candidates = model_command.collectCandidates(alloc, self.app.config.provider_kind, self.app.api_client.catalog.entries.items) catch {
@@ -214,7 +213,7 @@ pub const SessionService = struct {
         };
         defer alloc.free(candidates);
         if (!model_command.canUseInCurrentProvider(self.app.config.provider_kind, candidates, resolved)) {
-            return .{ .refused = .{ .kind = .err, .ok = false, .data = .{ .text = model_availability.unavailable_reason } } };
+            return .{ .refused = .{ .kind = .err, .ok = false, .data = .{ .text = model_command.unavailable_reason } } };
         }
         return .{ .model = resolved };
     }
