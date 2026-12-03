@@ -504,7 +504,7 @@ pub const TuiBackend = struct {
 
     // ── 生成期输入子系统 ────────────────────────────────────────────────────
 
-    /// 启动生成期键盘监听线程(loop.zig 在 agent_loop.run 前调)。
+    /// 启动生成期键盘监听线程(loop.zig 在 HostedSession 运行前调)。
     /// fd=stdin;app 供 spinner 重画;queue/input_abort 须已在 backend 上设好。
     /// 非 tty / 无 region 时不应调用(loop.zig 已门控)。
     pub fn startInput(self: *TuiBackend, fd: c_int, app: *app_mod.App, allocator: std.mem.Allocator) !void {
@@ -528,7 +528,7 @@ pub const TuiBackend = struct {
         self.cancel_sent = true;
     }
 
-    /// 停止并 join 输入线程(loop.zig 在 agent_loop.run 返回后调,成功/错误路径都要)。
+    /// 停止并 join 输入线程(loop.zig 在 HostedSession 运行返回后调,成功/错误路径都要)。
     pub fn stopInput(self: *TuiBackend) void {
         if (self.input_thread) |t| {
             self.input_stop.store(true, .release);

@@ -343,6 +343,55 @@ EOF
 
 `apps/cli/tests/component/session_api_parity_test.zig` 已经锁住了两条路径的一部分等价关系（[API overview](API.md)），第 3 步换路径时以它为起点扩充。
 
+### 7.1 换路径之后（任务 3.2）
+
+TUI、web 和 daemon 不再直接调 `agent_loop.run`，而是经 `App.hosted`（`HostedSession`，
+`packages/session/src/core/hosted_session.zig`）运行。宿主交给它的是一份分组的运行参数
+`hosted_session.RunOptions`，由 `session_service.buildHostedOptions` 统一装配，web 和 daemon 用
+`web/session.zig` 的 `webHostedOptions`，REPL 在主 run 前补本节表里“过程门”“运行控制”“信号”三组。
+`hosted_session.loopOptions` 是把这份参数映射成 `agent_loop.Options` 的唯一位置；事件经
+`EventSink`（带 run id）交给宿主，生成期的输入经 `HostInput` 取。
+
+`HostedSession` 与 `AgentSession` 并列，而不是给 `AgentSession` 加一种模式：`AgentSession` 自己持有
+对话、provider、权限上下文和工具集，ABI 宿主经它创建和修改这些状态；TUI 的 `App` 也各持有一份，
+`apps/cli/src` 里引用 `.conversation` 110 处、`permission_ctx` 96 处。`HostedSession` 每次运行借用宿主
+的这几样对象，Session 一侧负责参数装配、运行身份和事件路由。下表的分组就是任务 3.6 到 3.10 补 ABI
+时的单位：值类的组（提示和设置、过程门、运行控制）可以原样成为 ABI 的运行策略，对象类的组要先改成
+由 Session 自己持有。
+
+TUI 设置而 `HostedSession` 不设置的字段数为 0（106 是 `Options` 当前的字段数，69 是 TUI 设置的字段数）：
+
+```sh
+python3 - <<'EOF2'
+import re
+def body(path, start, end):
+    t = open(path).read(); a = t.index(start); return t[a:t.index(end, a)]
+opts = body('packages/coding/src/core/agent_loop.zig', 'pub const Options = struct', '\n};')
+fields = re.findall(r'^    (\w+): ', opts, re.M)
+def sets(text): return {f for f in fields if re.search(r'(?<!\w)\.' + f + r'\s*=(?!=)', text)}
+hosted = sets(body('packages/session/src/core/hosted_session.zig', 'pub fn loopOptions', '\n}\n'))
+repl = body('apps/cli/src/repl/loop.zig', 'var run_opts = session_service.buildHostedOptions', 'session_service.runHosted(')
+for group in ('signals', 'control', 'gates'): repl = repl.replace('run_opts.' + group + '.', '.')
+tui = sets(body('apps/cli/src/session_service.zig', 'pub fn buildHostedOptions', '\n}\n')) | sets(repl.replace('run_opts.', '.'))
+print(len(fields), len(tui), len(tui - hosted))   # 106 69 0
+EOF2
+```
+
+§7 的 46 个字段在 main `2347c8cf` 上还剩 44 个（`edit_hl_cache` 已不在 `Options` 里，`progress_updates`
+已由 Session 路径设置）的去向：
+
+| 组（`hosted_session.RunOptions` 的字段） | 字段 | 现在 | 之后进 ABI |
+|---|---|---|---|
+| `objects`：宿主持有的对象（18） | `agent_jobs`、`agents`、`api_client`、`dyn_registry`、`file_change_journal`、`host_services`、`jev`、`job_notifications`、`kg`、`kg_projects_dir`、`lsp`、`mcp_sessions`、`mcp_unavailable`、`memdir_abs`、`skills_set`、`tasks`、`telemetry`、`time_announcer` | 宿主经 Session 的运行参数借给它 | 改由 Session 自己持有：后台任务和团队 3.8，MCP、Skill、自定义 agent 3.9，知识图谱 3.10，遥测随 §6.6 的运行时配置 |
+| `prompt`：提示和设置（10） | `harnessmm`、`hide_deferred_tools`、`inject_user_context`、`metask_ledger_protocol`、`model_switch_compact`、`model_tiers`、`rsi`、`rsi_policy`、`synthetic_user_input`、`verbose` | 宿主传值 | 值随 Session 配置或运行选项传入（3.6），模型分级和换模型压缩随模型列表（3.5） |
+| `gates`：过程门和评估门（9） | `check_gate`、`delivery_cadence`、`delivery_cadence_observe`、`delivery_cadence_thresholds`、`isolated_verifier`、`learning_turn`、`progress_updates_observe`、`stall_gate`、`test_integrity` | 宿主传值，默认关；REPL 主 run 和 web、daemon 自己打开 | `session_control.set_run_policy`（3.6） |
+| `control`：运行控制（2） | `cost_budget_usd`、`request_gate` | 宿主传值 | 成本上限进 `set_run_policy`；评估请求闸门留在评估宿主（3.6） |
+| `signals`：回调和信号（5） | `background_request`、`mcp_late`、`pending_input`、`spawn_tick_fn`、`tool_changes` | 宿主传回调 | “有待处理输入”和“转后台”进 `session.run_input` 的选项，工具进度心跳进 `on_event`（3.6）；MCP 迟到探测和工具集变化随 MCP 管理（3.9） |
+
+没有字段需要留在 TUI。Session 设置而 `HostedSession` 不设置的 11 个字段（§7 末尾）保持 TUI 原来的
+取值：它们是 ABI 宿主的约定（Run 身份、宿主工具、Skill 目录、候选回复观察、流式重试次数、按工作区
+解析相对路径、不着色），TUI 设了会改变发给 provider 的字节或终端显示。
+
 ## 8. 第 2、3 步的任务分解
 
 规模按改动量估：S 是一个 PR、几百行以内；M 是两三个 PR 或一两千行；L 是五个以上 PR 或跨多个大文件的移动。估计基于上面的归类，没有试做。

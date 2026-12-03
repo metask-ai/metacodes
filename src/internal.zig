@@ -136,6 +136,7 @@ pub const core = struct {
     pub const run_recovery = @import("metacodes-guard").core.run_recovery;
     pub const self_evolution = @import("metacodes-coding").core.self_evolution;
     pub const host_queue = @import("metacodes-session").core.host_queue;
+    pub const hosted_session = @import("metacodes-session").core.hosted_session;
     pub const session_host = @import("metacodes-session").core.session_host;
     pub const session_id = @import("metacodes-kernel").session_id;
     pub const shell = @import("metacodes-guard").core.shell;

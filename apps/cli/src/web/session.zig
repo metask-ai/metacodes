@@ -3,7 +3,7 @@
 //! 角色对照:repl/loop.zig 的 web 等价物,但**只做编排不做表达**:
 //!   等 inbox 消息(POST /message 入队)→ startSubmission(应用该消息的 model/
 //!   permission_mode → append conversation → beginRun + journal 回显 user_message)→
-//!   agent_loop.run(WebBackend 做 emit,WebBackend.requester 做 UiRequest)→
+//!   经 App 的 HostedSession 运行(WebBackend.sink 收事件,WebBackend.requester 做 UiRequest)→
 //!   persistTranscript → journal 通告 run_done(endRun)→ 回到等待。
 //!
 //! journal 的每一行都经 core/protocol/wire.zig 写成 v1 行(doc/WIRE_PROTOCOL.md):host 行
@@ -23,7 +23,7 @@
 const std = @import("std");
 const time = @import("metacodes-internal").util.time;
 const app_mod = @import("metacodes-runner").app_root;
-const agent_loop = @import("metacodes-internal").core.agent_loop;
+const hosted_session = @import("metacodes-internal").core.hosted_session;
 const project_activation = @import("metacodes-internal").core.project_rule_activation;
 const run_journal = @import("metacodes-internal").core.tool_observation_journal;
 const journal_mod = @import("metacodes-internal").core.event_journal;
@@ -207,7 +207,7 @@ pub const StateSource = struct {
     /// 命令 push 进 inbox,driver 在空闲点(它独占 conversation/allocator 时)执行 execCommand,
     /// 结果经 journal command_result 事件异步回浏览器。返回 202 ack。
     ///
-    /// **为什么不在 HTTP 线程执行**:generating flag 只保护 agent_loop.run,不保护 driver
+    /// **为什么不在 HTTP 线程执行**:generating flag 只保护一轮运行(HostedSession.run),不保护 driver
     /// 空闲循环里的 appendText/allocator——那些在 flag 窗口外照样改 App。HTTP 线程直接
     /// 改 conversation 会与 driver 的 appendText 并发 mutate 同一 ArrayList(堆损坏)。
     pub fn command(ctx: *anyopaque, allocator: std.mem.Allocator, cmd: []const u8) anyerror![]u8 {
@@ -448,19 +448,18 @@ fn shellCommandResult(svc: *session_service_mod.SessionService, wb: *WebBackend,
     wb.journalHost(.{ .command_result = .{ .command = "shell", .ok = true, .message = msg_buf.items } });
 }
 
-/// **U10-D → U11**:构造 web/daemon session 的 agent_loop.Options(web run() 与 daemon
-/// app_driver 共用)。字段装配走 canonical session_service.buildRunOptions——此前本函数
-/// 手抄一份且缺 lsp/swarm/background_request(web run 里模型能力被静默削弱的漂移),
-/// 收敛后只补 web 宿主专属的 ui_requester(WebBackend 对话框)。
-pub fn buildWebOptions(app: *app_mod.App, wb: *WebBackend, scoped_recall: ?[]const u8) agent_loop.Options {
-    var options = session_service_mod.buildRunOptions(app, scoped_recall);
+/// **U10-D → U11**:构造 web/daemon session 的运行参数(web run() 与 daemon
+/// app_driver 共用)。字段装配走 canonical session_service.buildHostedOptions,只补 web
+/// 宿主专属的 ui_requester(WebBackend 对话框)和有人在看时才接的过程门。
+pub fn webHostedOptions(app: *app_mod.App, wb: *WebBackend, scoped_recall: ?[]const u8) hosted_session.RunOptions {
+    var options = session_service_mod.buildHostedOptions(app, scoped_recall);
     options.ui_requester = wb.requester();
     // 进度更新义务(#114):web 会话有人在看,与 REPL 主 run 同样接上(宿主契约字段,canonical 不带)。
-    options.progress_updates = app.config.progress_updates;
-    options.progress_updates_observe = app.config.progress_updates_observe;
+    options.gates.progress_updates = app.config.progress_updates;
+    options.gates.progress_updates_observe = app.config.progress_updates_observe;
     // Stall gate: a person resumes the web session with one message, so a run
     // that keeps getting nothing new back is stopped like in the REPL.
-    options.stall_gate = @import("metacodes-internal").core.stall_gate.modeFor(app.config.stall_gate, .interactive);
+    options.gates.stall_gate = @import("metacodes-internal").core.stall_gate.modeFor(app.config.stall_gate, .interactive);
     return options;
 }
 
@@ -521,7 +520,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
     app.permission_ctx.ui_requester = wb.requester();
     defer app.permission_ctx.ui_requester = null;
 
-    const be = wb.backend();
     var exit_code: u8 = 0;
     var lead_mail = session_service_mod.LeadMail{};
 
@@ -615,21 +613,13 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
         const scoped_recall = if (app.kg) |*k| (@import("metacodes-internal").kg.scoped_recall.build(allocator, k, &app.conversation, &app.abort, .{ .advisor = app.jevAdvisor() }) catch null) else null;
         defer if (scoped_recall) |s| allocator.free(s);
 
-        var options = buildWebOptions(app, &wb, scoped_recall);
-        options.tool_observer = if (run_control) |control| control.observer() else null;
-        options.execution_boundary = if (run_control) |control| control.executionBoundary() else null;
-        options.project_rule_gate = if (run_control) |control| control.formalGate() else null;
+        var options = webHostedOptions(app, &wb, scoped_recall);
+        options.control.tool_observer = if (run_control) |control| control.observer() else null;
+        options.control.execution_boundary = if (run_control) |control| control.executionBoundary() else null;
+        options.control.project_rule_gate = if (run_control) |control| control.formalGate() else null;
         var model_failure: ?model_error.Detail = null;
         options.model_error_out = &model_failure;
-        const result = agent_loop.run(
-            &app.conversation,
-            app.provider(),
-            app.tool_defs,
-            &app.permission_ctx,
-            options,
-            &be,
-            allocator,
-        ) catch |err| {
+        const result = session_service_mod.runHosted(app, options, wb.sink(), null, allocator) catch |err| {
             if (run_control) |control| control.finishRun(@errorName(err)) catch |finish_err| {
                 log.err("web", "run control finish failed: {s}", .{@errorName(finish_err)});
             };

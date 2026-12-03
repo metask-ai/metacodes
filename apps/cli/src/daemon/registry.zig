@@ -24,7 +24,7 @@
 //!   附着的 HTTP/UDS 线程跨线程引用,绝不可随 map grow 搬)。
 //! - registry.mutex 只护 map 短临界区,**绝不**跨 join/destroy 持有(防关停死锁)。
 //! - **优雅关停能中断 in-flight**:requestStop 先 abort_fn(中断 driver 阻塞的网络 IO)再 stop_flag +
-//!   journal.close;否则 destroy 的 join 会挂到当前一整轮 agent_loop.run 自然结束。
+//!   journal.close;否则 destroy 的 join 会挂到当前一整轮运行(HostedSession.run)自然结束。
 
 const std = @import("std");
 const sync = @import("metacodes-internal").platform.sync;
@@ -42,7 +42,7 @@ pub const SessionHost = struct {
     inbox: SubmissionQueue, // 客户端消息(text + 可选 model/permission_mode);driver 线程消费
 
     stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// **生成期标志**(driver 维护:一轮 agent_loop.run 期间 true,空闲 false)。transport 的
+    /// **生成期标志**(driver 维护:一轮运行(HostedSession.run)期间 true,空闲 false)。transport 的
     /// SessionView.generating 指它:`/interrupt` 只在生成期打 abort(空闲期误打会让下一条消息被
     /// already-aborted 信号即刻吞掉——PM review S1)。单/多 session daemon 共用此门。
     generating: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),

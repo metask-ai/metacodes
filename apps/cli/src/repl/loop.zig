@@ -1228,18 +1228,18 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     }
     // U11:App 可导出字段统一走 canonical buildRunOptions(五处前端装配漂移的收敛点);
     // 宿主专属字段(eval gate/policy、run_control 三件套、预算、UI requester、心跳)在此补。
-    var run_opts = session_service.buildRunOptions(app, if (kind == .prompt) scoped_recall else synthetic_user_input);
-    run_opts.pending_input = .{ .ctx = @ptrCast(host.msg_queue), .hasPendingFn = &hasPendingRunInput };
+    var run_opts = session_service.buildHostedOptions(app, if (kind == .prompt) scoped_recall else synthetic_user_input);
+    run_opts.signals.pending_input = .{ .ctx = @ptrCast(host.msg_queue), .hasPendingFn = &hasPendingRunInput };
     // 宿主契约:主 REPL 是唯一消化 .backgrounded(下方尾声)并复位 flag 的宿主,
     // 故 background_request 在此接——canonical 不带(见 buildRunOptions 注)。
-    run_opts.background_request = &app.background_request;
-    run_opts.request_gate = eval_request_gate;
-    run_opts.execution_boundary = if (run_control) |control| control.executionBoundary() else null;
-    run_opts.max_turns = maxTurnsFromEnv();
-    run_opts.cost_budget_usd = costBudgetFromEnv();
-    run_opts.execution_policy = if (kind == .prompt) host.eval_execution_policy else null;
-    run_opts.tool_observer = if (run_control) |control| control.observer() else null;
-    run_opts.project_rule_gate = if (run_control) |control| control.formalGate() else null;
+    run_opts.signals.background_request = &app.background_request;
+    run_opts.control.request_gate = eval_request_gate;
+    run_opts.control.execution_boundary = if (run_control) |control| control.executionBoundary() else null;
+    run_opts.control.max_turns = maxTurnsFromEnv();
+    run_opts.control.cost_budget_usd = costBudgetFromEnv();
+    run_opts.control.execution_policy = if (kind == .prompt) host.eval_execution_policy else null;
+    run_opts.control.tool_observer = if (run_control) |control| control.observer() else null;
+    run_opts.control.project_rule_gate = if (run_control) |control| control.formalGate() else null;
     var integrity_report = test_integrity_mod.Report.init(allocator);
     defer integrity_report.deinit();
     if (kind == .prompt) {
@@ -1248,46 +1248,46 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
         // run measures. Primary run only: canonical buildRunOptions excludes
         // the process-obligation fields by contract (see its comment), so
         // injected macro runs (cron / retry / `/commit`) stay ungated.
-        run_opts.delivery_cadence = app.config.delivery_cadence;
-        run_opts.delivery_cadence_observe = app.config.delivery_cadence_observe;
-        run_opts.delivery_cadence_thresholds = .{
+        run_opts.gates.delivery_cadence = app.config.delivery_cadence;
+        run_opts.gates.delivery_cadence_observe = app.config.delivery_cadence_observe;
+        run_opts.gates.delivery_cadence_thresholds = .{
             .first = app.config.delivery_cadence_first orelse delivery_cadence_mod.DEFAULT_FIRST_THRESHOLD,
             .second = app.config.delivery_cadence_second orelse delivery_cadence_mod.DEFAULT_SECOND_THRESHOLD,
         };
         // Progress-update obligation (#114): a person is reading this run, so the
         // model is asked for a progress note after a long silent stretch. Same
         // host-contract shape as the cadence gate: primary run only.
-        run_opts.progress_updates = app.config.progress_updates;
-        run_opts.progress_updates_observe = app.config.progress_updates_observe;
+        run_opts.gates.progress_updates = app.config.progress_updates;
+        run_opts.gates.progress_updates_observe = app.config.progress_updates_observe;
         // Stall gate: a person is here to resume, so a run that keeps getting
         // nothing new back is stopped and handed over. Primary run only, same
         // host-contract shape as the gates above.
-        run_opts.stall_gate = stall_gate_mod.modeFor(app.config.stall_gate, .interactive);
+        run_opts.gates.stall_gate = stall_gate_mod.modeFor(app.config.stall_gate, .interactive);
         // Host check gate: primary run only, same host-contract shape (a macro
         // run must not trigger a check or emit a second terminal record).
-        run_opts.check_gate = check_gate_mod.optionsFromFlags(app.config.host_check_command, app.config.check_gate, app.config.check_gate_observe, app.config.check_gate_max);
+        run_opts.gates.check_gate = check_gate_mod.optionsFromFlags(app.config.host_check_command, app.config.check_gate, app.config.check_gate_observe, app.config.check_gate_max);
         // Isolated verifier: follows the check gate's green verdicts.
-        run_opts.isolated_verifier = if (run_opts.check_gate != null)
+        run_opts.gates.isolated_verifier = if (run_opts.gates.check_gate != null)
             isolated_verifier_mod.optionsFromFlags(app.config.verifier, app.config.verifier_observe, app.config.verifier_model)
         else
             null;
         // Learning turn: primary run only, armed where the check gate gives it
         // a verdict; lesson headers name the run by its journal id.
-        run_opts.learning_turn = learning_turn_mod.inRunOptions(
+        run_opts.gates.learning_turn = learning_turn_mod.inRunOptions(
             learning_turn_mod.modeFromFlags(app.config.learning_turn, app.config.learning_turn_observe),
-            run_opts.check_gate != null,
+            run_opts.gates.check_gate != null,
             learning_turn_mod.taskHintFromEnv(),
         );
-        if (run_opts.learning_turn) |*learning| if (run_control) |control| {
+        if (run_opts.gates.learning_turn) |*learning| if (run_control) |control| {
             learning.run_label = control.journal.runId();
         };
         // Test integrity: primary run only, same host-contract shape. The end
         // state is printed after the run whatever the model did.
-        run_opts.test_integrity = test_integrity_mod.optionsFromFlags(app.config.test_integrity, app.config.test_integrity_observe);
-        if (run_opts.test_integrity) |*integrity| integrity.report = &integrity_report;
+        run_opts.gates.test_integrity = test_integrity_mod.optionsFromFlags(app.config.test_integrity, app.config.test_integrity_observe);
+        if (run_opts.gates.test_integrity) |*integrity| integrity.report = &integrity_report;
     }
     run_opts.ui_requester = if (tui_be) |*tb| .{ .ctx = @as(*anyopaque, @ptrCast(tb)), .requestFn = &tui_backend_mod.TuiBackend.uiRequestTrampoline } else null;
-    run_opts.spawn_tick_fn = host.spawn_tick;
+    run_opts.signals.spawn_tick_fn = host.spawn_tick;
     // issue #16:turn 边界刷新 OAuth access token。commit 时拷的是当时有效的
     // 那个;会话跑过期后继续用它就会开始 401——看起来像密钥坏了。单飞在
     // provider/oauth.zig 里,并发 turn 仍只换一次。
@@ -1313,13 +1313,12 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     // Why the model failed, for the next step the `.api_error` notice below gives.
     var model_failure: ?@import("metacodes-internal").api.model_error.Detail = null;
     run_opts.model_error_out = &model_failure;
-    const result = agent_loop.run(
-        &app.conversation,
-        app.provider(),
-        app.tool_defs,
-        &app.permission_ctx,
+    var bridge = session_service.BackendBridge{ .backend = effective_be };
+    const result = session_service.runHosted(
+        app,
         run_opts,
-        effective_be,
+        bridge.sink(),
+        bridge.input(),
         allocator,
     ) catch |err| {
         if (run_control) |control| try control.finishRun(@errorName(err));
