@@ -1881,6 +1881,19 @@ pub const AgentSession = struct {
         );
     }
 
+    pub fn makeDetachedProvider(self: *AgentSession) !provider_factory.OwnedProvider {
+        return provider_factory.makeProviderOwningRouteFor(
+            std.heap.c_allocator,
+            self.provider.kind(),
+            .{ .replaceable = self.credential },
+            self.model,
+            self.base_url,
+            self.openai_protocol,
+            self.runtime.plugin_snapshot.dialectResolver(),
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = null, .capability_declarations = self.model_capabilities },
+        );
+    }
+
     fn toolProviderFactory(self: *AgentSession) provider_factory.Factory {
         return .{ .ctx = @ptrCast(self), .makeFn = &makeToolProvider };
     }

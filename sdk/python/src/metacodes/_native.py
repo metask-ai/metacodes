@@ -492,7 +492,7 @@ AgentsApi = _slot_table("AgentsApi", 1)
 TranscriptApi = _slot_table("TranscriptApi", 4)
 JobsApi = _slot_table("JobsApi", 3)
 KgApi = _slot_table("KgApi", 3)
-TeamworkApi = _slot_table("TeamworkApi", 1)
+TeamworkApi = _slot_table("TeamworkApi", 4)
 
 
 class ApiV1(ctypes.Structure):

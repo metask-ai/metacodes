@@ -742,6 +742,18 @@ impl TeamworkApi {
     pub fn snapshot(self) -> raw::metask_agentcore_json_request_fn_v1 {
         self.table().snapshot
     }
+
+    pub fn prepare(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().prepare
+    }
+
+    pub fn interview(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().interview
+    }
+
+    pub fn start(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().start
+    }
 }
 
 unsafe fn validate_teamwork_api(ptr: *const raw::metask_agentcore_teamwork_api_v1) -> bool {
@@ -754,6 +766,9 @@ unsafe fn validate_teamwork_api(ptr: *const raw::metask_agentcore_teamwork_api_v
     table.struct_size as usize == size_of::<raw::metask_agentcore_teamwork_api_v1>()
         && table.reserved0 == 0
         && table.snapshot.is_some()
+        && table.prepare.is_some()
+        && table.interview.is_some()
+        && table.start.is_some()
 }
 
 unsafe fn validate_provider_api(ptr: *const raw::metask_agentcore_provider_api_v1) -> bool {
@@ -1294,7 +1309,7 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 32);
         assert_eq!(size_of::<raw::metask_agentcore_kg_api_v1>(), 32);
-        assert_eq!(size_of::<raw::metask_agentcore_teamwork_api_v1>(), 16);
+        assert_eq!(size_of::<raw::metask_agentcore_teamwork_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_api_v1>(), 144);
         assert_eq!(
             size_of::<raw::metask_agentcore_process_plugin_source_v1>(),

@@ -137,9 +137,11 @@ empty `### Migration`.
   AskUserQuestion limit and chat answer (`MAX_ASK_QUESTIONS_V1`,
   `ASK_CHAT_SENTINEL`, `ASK_CHAT_SENTINEL_BYTES`). `describe` reports
   `run_control` (`project_rules`, `abandoned_run`).
-- The Teamwork table (16 bytes, Revision 30), the root's fifteenth:
+- The Teamwork table (40 bytes, Revision 30), the root's fifteenth:
   `snapshot` reads a Teamwork run's state as `metacodes teamwork status`
-  prints it. The Zig SDK exposes it as `Api.teamwork()`, Rust as
+  prints it; `prepare`, `interview` and `start` take a Session through the
+  CLI's `/teamwork` steps (draft, approve or reject, start in the
+  background), and the Session owns the started run. The Zig SDK exposes it as `Api.teamwork()`, Rust as
   `Api::teamwork()`.
 - `sdk/fixtures/agentcore-json-tables-v1.json` holds one result of every slot
   of these tables and the fields of every refusal.

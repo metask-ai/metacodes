@@ -70,7 +70,7 @@ _Static_assert(offsetof(metask_agentcore_api_v1, transcript) == 112 &&
                    offsetof(metask_agentcore_api_v1, kg) == 128,
                "AgentCore root transcript, jobs and kg tables moved");
 _Static_assert(offsetof(metask_agentcore_api_v1, teamwork) == 136 &&
-                   sizeof(metask_agentcore_teamwork_api_v1) == 16,
+                   sizeof(metask_agentcore_teamwork_api_v1) == 40,
                "AgentCore root teamwork table moved");
 _Static_assert(sizeof(metask_agentcore_transcript_api_v1) == 40 &&
                    sizeof(metask_agentcore_jobs_api_v1) == 32 &&

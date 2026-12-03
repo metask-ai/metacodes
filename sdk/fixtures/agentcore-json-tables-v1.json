@@ -686,6 +686,21 @@
       "tail": "found 3 uses"
     }
   },
+  "teamwork_prepare": {
+    "run_id": "01jf0000000000000000000000",
+    "request": "Add feature.txt",
+    "skip_interview": false,
+    "terms": "Approving also authorizes spend up to $2 (at most 1 seats per role), these seats: interviewer=claude_code implementer=claude_code reviewer=metacodes verifier=metacodes, no pinned check, and merging the result into /work/repo as uncommitted changes."
+  },
+  "teamwork_interview": {
+    "run_id": "01jf0000000000000000000000",
+    "outcome": "drafted",
+    "proposal": "Create feature.txt.\n\n## Acceptance checks\n\ntest -f feature.txt\n"
+  },
+  "teamwork_start": {
+    "run_id": "01jf0000000000000000000000",
+    "outcome": "started"
+  },
   "refusals": {
     "invalid_id": [
       "id"
@@ -943,6 +958,20 @@
     ],
     "run_unreadable": [
       "run_id",
+      "cause"
+    ],
+    "no_proposal": [],
+    "run_id_mismatch": [
+      "run_id"
+    ],
+    "not_interviewed": [],
+    "empty_request": [],
+    "empty_text": [],
+    "preview_disabled": [],
+    "teamwork_unavailable": [
+      "cause"
+    ],
+    "teamwork_refused": [
       "cause"
     ]
   }

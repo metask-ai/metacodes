@@ -825,6 +825,7 @@ metacodes-core.agent_session.AgentSession.permission_lender: ?*AgentSession = nu
 metacodes-core.agent_session.AgentSession.last_admitted_compact_id: u64 = 0
 metacodes-core.agent_session.AgentSession.last_terminal_compact_id: u64 = 0
 metacodes-core.agent_session.AgentSession.callback_failed: bool = false
+metacodes-core.agent_session.AgentSession.makeDetachedProvider: fn makeDetachedProvider(self: *AgentSession) !provider_factory.OwnedProvider
 metacodes-core.agent_session.AgentSession.create: fn create(runtime: *AgentRuntime, config: SessionConfig) !*AgentSession
 metacodes-core.agent_session.AgentSession.createRestored: fn createRestored( runtime: *AgentRuntime, config: SessionConfig, restored: RestoredSessionState, ) !*AgentSession
 metacodes-core.agent_session.AgentSession.destroy: fn destroy(self: *AgentSession) LifecycleError!void

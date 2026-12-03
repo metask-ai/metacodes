@@ -74,7 +74,7 @@ which lists and reads the saved sessions (see "Saved sessions"), a
 thirteenth, `jobs`, which lists, reads and stops a Session's background jobs
 (see "Background jobs"), a fourteenth, `kg`, which reads and syncs the
 project's knowledge graph (see "Knowledge graph"), and a fifteenth,
-`teamwork`, which reads a Teamwork run's state (see "Teamwork snapshot"),
+`teamwork`, which reads a Teamwork run's state and starts one (see "Teamwork"),
 which grow the root from 80 to 144 bytes; the MCP table grows from 40 to 104
 bytes with the configuration and login slots, the Skill table from 32 to 40
 with `set_overrides`, the Team table from 24 to 40 with `deliver_message` and
@@ -234,7 +234,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 112 | `transcript` | non-null 40-byte table |
 | 120 | `jobs` | non-null 32-byte table |
 | 128 | `kg` | non-null 32-byte table |
-| 136 | `teamwork` | non-null 16-byte table |
+| 136 | `teamwork` | non-null 40-byte table |
 
 Each child begins with `{uint32_t struct_size, uint32_t reserved0}` followed by
 these mandatory slots in this order:
@@ -255,7 +255,7 @@ these mandatory slots in this order:
 | Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session` |
 | Jobs | `list`, `describe`, `cancel` |
 | Kg | `status`, `plan_view`, `sync` |
-| Teamwork | `snapshot` |
+| Teamwork | `snapshot`, `prepare`, `interview`, `start` |
 
 A validator first checks non-null root alignment and only the stable
 `struct_size`/`abi_version` prefix. It may read later root fields only after the
@@ -3252,7 +3252,7 @@ through `AdmittedRun` results), the goal continuation prompt (the
 process's progress tick. Model-attempt boundaries are the
 `output_segment_begin`/`output_segment_end` events and retries `retry_notice`.
 
-### Teamwork snapshot
+### Teamwork
 
 `teamwork->snapshot(runtime, request_json, out_result_json, out_error)` takes
 `{"run_id"}` and writes the Teamwork run's durable state as
@@ -3261,8 +3261,43 @@ process's progress tick. Model-attempt boundaries are the
 `budget` (`cap_usd`, `spent_usd`, `remaining_usd`, `charges`, `torn_tail`,
 `pending`, `manager_hold`) and `seats`. It reads `<state root>/teamwork/<run_id>`
 and repairs nothing. A run id that is not one is `invalid_run_id`, an unknown
-run `run_not_found`, unreadable state `run_unreadable`. Starting a run and its
-interview are not in this revision.
+run `run_not_found`, unreadable state `run_unreadable`.
+
+A Session starts a Teamwork run in the three steps the CLI's `/teamwork` takes
+in one: the interviewer drafts the task, the user approves, edits or rejects it,
+and an approved run continues in the background. Each step is a Session-scoped
+JSON slot that needs the Runtime's `PREVIEW_TEAMWORK` bit (`preview_disabled`
+otherwise) and runs only while the Session is idle (`BUSY` otherwise).
+
+| Slot | Request | Result |
+|---|---|---|
+| `teamwork->prepare(session, request_json, out_result_json, out_error)` | `{"request"}` | `{"run_id","request","skip_interview","terms"}` |
+| `teamwork->interview(session, request_json, out_result_json, out_error)` | `{"run_id"}` | `{"run_id","outcome","proposal"}` |
+| `teamwork->start(session, request_json, out_result_json, out_error)` | `{"run_id","decision","text"}` | `{"run_id","outcome"}` |
+
+`prepare` reads the request's `[skip-interview]` and `[seats=...]` segments,
+merges the seats into the Teamwork configuration under the state root and the
+workspace's repository, and returns the run id and the spending `terms` the
+user approves; it spends nothing. The Session keeps this one pending proposal: a
+second `prepare` discards the first. `interview` runs the interviewer seat on a
+snapshot of the repository and returns `outcome` `drafted` with the
+`proposal`, or `interview_failed`, `budget_exhausted` or `aborted` with
+`proposal` null, which also discards the proposal; for a `[skip-interview]`
+request it returns the request as the proposal and spends nothing. `start`
+with `decision` `reject` records the decision and starts nothing (`outcome`
+`rejected`); with `approve` it starts the run on the proposal, or on `text`
+when the user edited it, and returns `outcome` `started`. A `run_id` that is
+not the pending proposal's is `run_id_mismatch`, no pending proposal
+`no_proposal`, `start` before `interview` `not_interviewed`.
+
+The seats run on the Session's model, route and credential, its permission
+rules, hooks and sandbox, and are offered their role's tools among the
+Session's built-ins. The Session owns the started run: `snapshot` reads its
+progress, and destroying the Session stops it, as leaving the CLI does
+(`metacodes --preview teamwork resume <run id> --approve` continues it). While a
+proposal is pending or a run is going, `update_permission_rules` and
+`reload_hooks` are BUSY. The interviewer cannot be cancelled through the ABI
+yet; its budget bounds it.
 
 ### Callback and concurrency matrix
 

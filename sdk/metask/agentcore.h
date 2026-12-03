@@ -1448,6 +1448,9 @@ typedef struct metask_agentcore_teamwork_api_v1 {
     uint32_t struct_size;
     uint32_t reserved0;
     metask_agentcore_json_request_fn_v1 snapshot;
+    metask_agentcore_session_json_request_fn_v1 prepare;
+    metask_agentcore_session_json_request_fn_v1 interview;
+    metask_agentcore_session_json_request_fn_v1 start;
 } metask_agentcore_teamwork_api_v1;
 
 typedef struct metask_agentcore_api_v1 {
@@ -1665,7 +1668,10 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            ((uintptr_t)api->teamwork % sizeof(void *)) == 0 &&
            api->teamwork->struct_size == sizeof(*api->teamwork) &&
            api->teamwork->reserved0 == 0 &&
-           api->teamwork->snapshot != (metask_agentcore_json_request_fn_v1)0;
+           api->teamwork->snapshot != (metask_agentcore_json_request_fn_v1)0 &&
+           api->teamwork->prepare != (metask_agentcore_session_json_request_fn_v1)0 &&
+           api->teamwork->interview != (metask_agentcore_session_json_request_fn_v1)0 &&
+           api->teamwork->start != (metask_agentcore_session_json_request_fn_v1)0;
 }
 
 static inline const metask_agentcore_api_v1 *
@@ -1788,7 +1794,7 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_agents_api_v1, 16);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_transcript_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_jobs_api_v1, 32);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_kg_api_v1, 32);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_teamwork_api_v1, 16);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_teamwork_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_api_v1, 144);
 
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_context_v1, session, 8);

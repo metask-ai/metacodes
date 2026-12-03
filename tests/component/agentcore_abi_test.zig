@@ -19795,6 +19795,196 @@ test "L2 teamwork.snapshot: reads a run's durable state, budget and seats under 
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, teamwork.snapshot(), "{\"run_id\":\"approved1\"}"), wire.STATUS_CORE_ERROR, "run_unreadable");
 }
 
+const teamwork_fake_claude =
+    \\#!/bin/sh
+    \\case "$1" in
+    \\--version) echo '2.1.323 (Claude Code)'; exit 0 ;;
+    \\--help) echo '--print --output-format stream-json --verbose --add-dir --permission-mode acceptEdits dontAsk --permission-prompts host none --no-session-persistence --model --effort --max-budget-usd --append-system-prompt --strict-mcp-config --mcp-config'; exit 0 ;;
+    \\esac
+    \\seat=''; prev=''
+    \\for arg in "$@"; do
+    \\  if [ "$prev" = '--add-dir' ]; then seat="$arg"; fi
+    \\  prev="$arg"
+    \\done
+    \\case "$seat" in
+    \\*interviewer-*)
+    \\  cat > "$seat/handoff.md" <<'HANDOFF'
+    \\## Observation
+    \\o
+    \\## Reasoning
+    \\r
+    \\## Caveats
+    \\c
+    \\## Conclusion
+    \\Create feature.txt.
+    \\## Verification
+    \\test -f feature.txt
+    \\HANDOFF
+    \\  ;;
+    \\esac
+    \\echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.1}'
+    \\
+;
+
+const TeamworkHost = struct {
+    fixture: *AuthFixture,
+    runtime: ?*wire.RuntimeHandle = null,
+    session: ?*wire.SessionHandle = null,
+    repo: []const u8,
+
+    fn init(self: *TeamworkHost, fixture: *AuthFixture, home_tmp: *std.testing.TmpDir) !void {
+        const arena = fixture.arena();
+        const state = fixture.settings.root;
+        var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const home = try arena.dupe(u8, home_buf[0..try home_tmp.dir.realPath(std.testing.io, &home_buf)]);
+        const repo = try std.fs.path.join(arena, &.{ home, "repo" });
+        self.* = .{ .fixture = fixture, .repo = repo };
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, repo);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ repo, "README" }), .data = "fixture\n" });
+        const init_repo = try std.fmt.allocPrintSentinel(arena, "cd '{s}' && git init -q && git add README && git -c user.name=t -c user.email=t@example.invalid -c commit.gpgSign=false commit -qm init", .{repo}, 0);
+        const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", init_repo };
+        const out = try @import("platform").process.capture(&argv, arena, .{ .timeout_ms = 60_000, .max_bytes = 1 << 16 });
+        try std.testing.expectEqual(@as(i32, 0), out.exit_code);
+        const claude = try std.fs.path.join(arena, &.{ home, "claude-fixture" });
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = claude, .data = teamwork_fake_claude });
+        try std.testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(try arena.dupeZ(u8, claude), 0o755));
+        const config = try std.fmt.allocPrint(arena,
+            \\{{"teamwork":{{"budget_usd":2,"max_rounds":1,"seats":{{"interviewer":{{"harness":"claude_code","command":"{s}"}},"implementer":{{"harness":"claude_code","command":"{s}"}}}}}}}}
+        , .{ claude, claude });
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ state, "config.json" }), .data = config });
+
+        var settings = runtimeSettings();
+        settings.state_dir = sdk.bytesView(state);
+        var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+        runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        runtime_config.settings = &settings;
+        runtime_config.preview = wire.PREVIEW_TEAMWORK;
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&runtime_config, null, &self.runtime, &diagnostic));
+        var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+        host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+        host_config.shell_policy_code = wire.SHELL_DISABLED;
+        host_config.api_key = sdk.bytesView("test-key");
+        host_config.base_url = sdk.bytesView("http://127.0.0.1:9/v1/messages");
+        host_config.workspace_root = sdk.bytesView(repo);
+        host_config.workspace_home = sdk.bytesView(home);
+        var config_view = sessionCreateConfig(&host_config, "test-model");
+        const callbacks = eventCallbacks(null, acceptEvent);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(self.runtime, &config_view, &callbacks, &self.session, &diagnostic));
+    }
+
+    fn deinit(self: *TeamworkHost) void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        if (self.session) |handle| _ = self.fixture.api.session().destroy()(handle, &diagnostic);
+        if (self.runtime) |handle| _ = self.fixture.api.runtime().destroy()(handle, &diagnostic);
+        self.fixture.api.bufferRelease()(&diagnostic);
+    }
+
+    fn call(self: *TeamworkHost, slot: wire.SessionJsonRequestFnV1, request: []const u8) !ProviderAnswer {
+        return sessionJson(self.fixture, slot, self.session, request);
+    }
+
+    fn runPath(self: *TeamworkHost, run_id: []const u8, rel: []const u8) ![]const u8 {
+        return std.fs.path.join(self.fixture.arena(), &.{ self.fixture.settings.root, "teamwork", run_id, rel });
+    }
+};
+
+fn pathExists(path: []const u8) bool {
+    std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return false;
+    return true;
+}
+
+test "L2 teamwork prepare, interview and start: the interviewer drafts, a rejection starts nothing, an edited approval starts a background run the Session owns" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var home_tmp = std.testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    var host: TeamworkHost = undefined;
+    try host.init(&fixture, &home_tmp);
+    defer host.deinit();
+    const teamwork = fixture.api.teamwork();
+    const arena = fixture.arena();
+
+    _ = try expectProviderRefusal(&fixture, try host.call(teamwork.start(), "{\"run_id\":\"none\",\"decision\":\"approve\"}"), wire.STATUS_INVALID_STATE, "no_proposal");
+    const first = try host.call(teamwork.prepare(), "{\"request\":\"Add feature.txt\"}");
+    if (first.code != wire.STATUS_OK and std.mem.indexOf(u8, first.json, "teamwork_unavailable") != null) return error.SkipZigTest;
+    const prepared = try expectProviderOk(&fixture, first);
+    try expectFixtureShape(&fixture, prepared, "teamwork_prepare");
+    try std.testing.expect(!prepared.get("skip_interview").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, prepared.get("terms").?.string, "Approving also authorizes spend up to $2") != null);
+    const rejected_id = try arena.dupe(u8, prepared.get("run_id").?.string);
+
+    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_BUSY, fixture.api.sessionControl().updatePermissionRules()(host.session, &rules, &diagnostic));
+    try std.testing.expectEqual(wire.STATUS_BUSY, (try host.call(fixture.api.sessionControl().reloadHooks(), "{}")).code);
+    _ = try expectProviderRefusal(&fixture, try host.call(teamwork.interview(), "{\"run_id\":\"other\"}"), wire.STATUS_INVALID_ARGUMENT, "run_id_mismatch");
+    _ = try expectProviderRefusal(&fixture, try host.call(teamwork.start(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\",\"decision\":\"approve\"}}", .{rejected_id})), wire.STATUS_INVALID_STATE, "not_interviewed");
+
+    const drafted = try expectProviderOk(&fixture, try host.call(teamwork.interview(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\"}}", .{rejected_id})));
+    try expectFixtureShape(&fixture, drafted, "teamwork_interview");
+    try std.testing.expectEqualStrings("drafted", drafted.get("outcome").?.string);
+    try std.testing.expect(std.mem.startsWith(u8, drafted.get("proposal").?.string, "Create feature.txt.\n\n## Acceptance checks\n\ntest -f feature.txt"));
+    const rejected = try expectProviderOk(&fixture, try host.call(teamwork.start(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\",\"decision\":\"reject\"}}", .{rejected_id})));
+    try expectFixtureShape(&fixture, rejected, "teamwork_start");
+    try std.testing.expectEqualStrings("rejected", rejected.get("outcome").?.string);
+    try std.testing.expect(!pathExists(try host.runPath(rejected_id, "ORIGINAL_REQUEST.md")));
+    try std.testing.expect(pathExists(try host.runPath(rejected_id, "seats/interviewer-1/handoff.md")));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionRules()(host.session, &rules, &diagnostic));
+
+    const again = try expectProviderOk(&fixture, try host.call(teamwork.prepare(), "{\"request\":\"Add feature.txt\"}"));
+    const run_id = try arena.dupe(u8, again.get("run_id").?.string);
+    _ = try expectProviderOk(&fixture, try host.call(teamwork.interview(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\"}}", .{run_id})));
+    const edited = "Ship feature.txt holding the word feature.";
+    const started = try expectProviderOk(&fixture, try host.call(teamwork.start(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\",\"decision\":\"approve\",\"text\":\"{s}\"}}", .{ run_id, edited })));
+    try std.testing.expectEqualStrings("started", started.get("outcome").?.string);
+    try std.testing.expectEqualStrings(edited, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try host.runPath(run_id, "ORIGINAL_REQUEST.md"), arena, .limited(4096)));
+    const saved = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try host.runPath(run_id, "run.json"), arena, .limited(1 << 20)), .{});
+    try std.testing.expectEqualStrings("user_edited", saved.object.get("request_source").?.string);
+    const snapshot = try expectProviderOk(&fixture, try runtimeJson(&fixture, teamwork.snapshot(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\"}}", .{run_id})));
+    try std.testing.expectEqualStrings(run_id, snapshot.get("run_id").?.string);
+}
+
+test "L2 teamwork prepare: a skip-interview request needs no interviewer, and a Runtime without the teamwork preview refuses it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var home_tmp = std.testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    var host: TeamworkHost = undefined;
+    try host.init(&fixture, &home_tmp);
+    defer host.deinit();
+    const teamwork = fixture.api.teamwork();
+    const arena = fixture.arena();
+
+    const first = try host.call(teamwork.prepare(), "{\"request\":\"[skip-interview] Add feature.txt\"}");
+    if (first.code != wire.STATUS_OK and std.mem.indexOf(u8, first.json, "teamwork_unavailable") != null) return error.SkipZigTest;
+    const prepared = try expectProviderOk(&fixture, first);
+    try std.testing.expect(prepared.get("skip_interview").?.bool);
+    const run_id = try arena.dupe(u8, prepared.get("run_id").?.string);
+    const drafted = try expectProviderOk(&fixture, try host.call(teamwork.interview(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\"}}", .{run_id})));
+    try std.testing.expectEqualStrings("Add feature.txt", drafted.get("proposal").?.string);
+    try std.testing.expect(!pathExists(try host.runPath(run_id, "seats/interviewer-1")));
+    const started = try expectProviderOk(&fixture, try host.call(teamwork.start(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\",\"decision\":\"approve\"}}", .{run_id})));
+    try std.testing.expectEqualStrings("started", started.get("outcome").?.string);
+    const saved = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try host.runPath(run_id, "run.json"), arena, .limited(1 << 20)), .{});
+    try std.testing.expectEqualStrings("skip_interview", saved.object.get("request_source").?.string);
+
+    var plain: SessionHost = undefined;
+    const callbacks = eventCallbacks(null, acceptEvent);
+    try plain.init(&fixture, "http://127.0.0.1:9/v1/messages", host.repo, &.{}, null, &callbacks, null);
+    defer plain.deinit();
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, teamwork.prepare(), plain.session, "{\"request\":\"Add feature.txt\"}"), wire.STATUS_INVALID_STATE, "preview_disabled");
+}
+
 const ForkSkillIds = struct { skill_id: []const u8, revision: []const u8 };
 
 fn bindForkSkill(fixture: *AuthFixture, host: *SessionHost, root: []const u8, ids_out: *ForkSkillIds) !void {

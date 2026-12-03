@@ -1,4 +1,4 @@
-agentcore.h sha256 109abcd9912dea009eccdae6c7750935f44c9217eb7d820e7c69035d6363bdfe
+agentcore.h sha256 d31f533aa3d3a53afc03ca3c4bfc1390a221788daaeea078a3050bf42000a20f
 
 opaque metask_agentcore_runtime
 
@@ -743,10 +743,13 @@ struct metask_agentcore_kg_api_v1 size 32 align 8
     16   8 plan_view: metask_agentcore_auth_logout_fn_v1
     24   8 sync: metask_agentcore_auth_logout_fn_v1
 
-struct metask_agentcore_teamwork_api_v1 size 16 align 8
+struct metask_agentcore_teamwork_api_v1 size 40 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 snapshot: metask_agentcore_auth_logout_fn_v1
+    16   8 prepare: metask_agentcore_session_json_request_fn_v1
+    24   8 interview: metask_agentcore_session_json_request_fn_v1
+    32   8 start: metask_agentcore_session_json_request_fn_v1
 
 struct metask_agentcore_api_v1 size 144 align 8
      0   4 struct_size: u32
