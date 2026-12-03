@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const core = @import("core_imports.zig");
+const hard_to_undo = @import("metacodes-guard").permission.hard_to_undo;
 
 pub const ARGUMENT_DIGEST_BYTES: usize = 32;
 pub const REQUEST_ID_BYTES: usize = 32;
@@ -1051,6 +1052,7 @@ const CallbackRequestDto = struct {
     canonical_arguments_digest: []const u8,
     policy_generation: u64,
     arguments_json: []const u8,
+    hard_to_undo: bool,
     responses: []const []const u8,
     candidate: ?CallbackCandidateDto,
 };
@@ -1447,6 +1449,7 @@ pub fn encodeCallbackRequest(
         .canonical_arguments_digest = &arguments_hex,
         .policy_generation = request.policy_generation,
         .arguments_json = arguments_json,
+        .hard_to_undo = request.tool.namespace == .builtin and hard_to_undo.isHardToUndo(allocator, request.tool.name, arguments_json),
         .responses = responses_buffer[0..response_count],
         .candidate = candidate_dto,
     };
@@ -1844,6 +1847,10 @@ test "Revision 6 Permission callback binds response to request and candidate" {
         encoded,
         "tool-call-bound",
     ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"hard_to_undo\":false") != null);
+    const destructive = try encodeCallbackRequest(allocator, request, "{\"command\":\"rm -rf build\"}", .{});
+    defer allocator.free(destructive);
+    try std.testing.expect(std.mem.indexOf(u8, destructive, "\"hard_to_undo\":true") != null);
 
     const request_hex = std.fmt.bytesToHex(request_id, .lower);
     const rule_hex = std.fmt.bytesToHex(candidate.rule_id, .lower);
