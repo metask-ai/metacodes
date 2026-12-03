@@ -74,7 +74,7 @@ provenance sidecar 各按自己的 artifact schema 校验（formal v4 manifest +
 | `facade` | `src/` | `lib.zig`(`metacodes-core` 的对外门面,汇总导出除 lsp 外的以上各包) · `internal.zig`(cli 和 runner 访问下层的唯一入口,不对外) | 以上各包 |
 | `agentcore` | `packages/agentcore/` | C ABI v1 | base、ai、kernel、guard、coding、session、teamwork |
 | `runner` | `packages/runner/src/` · `metacodes-runner` | cli 和 headless 运行器共用的启动、headless 运行与内核自有子命令,主要是 `startup` · `app` · `app/` · `headless` · `stream_json_backend` · `kernel_commands`,入口 `runner_main`(可执行文件 `metacodes-runner`);哪些命令已从 cli 迁入、主要文件各做什么,见[运行器文档](HEADLESS_RUNNER.md#where-it-lives);和 cli 一样只经 `metacodes-internal` 访问下层 | 除 `agentcore` 外的以上各包 |
-| `cli`(前端,不在 core 里) | `apps/cli/` | `repl/` · `web/` · `daemon/` · `app/` · `main` · `session_service` · `session_intent`;经 `agentcore-sdk`、`agentcore-abi` 用 AgentCore 的 C ABI(见[拆仓库方案](REPO_SPLIT_DESIGN.md) §8.2) | 以上各包 |
+| `cli`(前端,不在 core 里) | `apps/cli/` | `repl/` · `web/` · `daemon/` · `app/` · `main` · `session_service` · `session_intent`;经 `agentcore-sdk`、`agentcore-abi` 用 AgentCore 的 C ABI(见[拆仓库方案](REPO_SPLIT_DESIGN.md) §8.2) | base、facade、agentcore、runner |
 | `testing` | `tests/_harness/`、`tests/helpers/` | 测试工具 | 除 `cli` 外的以上各包 |
 | `tests` | 其余 `tests/` | 测试 | 除 `cli` 外的以上各包 |
 | `cli_tests` | `apps/cli/tests/` | 用到 cli 的测试和只给 CLI 用的 harness | 以上各包 |
