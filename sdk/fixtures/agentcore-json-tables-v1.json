@@ -489,6 +489,20 @@
         "next_fire_unix": 1767229200,
         "recurring": "0 * * * *"
       }
+    ],
+    "agent": [
+      {
+        "kind": "agent",
+        "id": "agent_1a2b3c4d",
+        "status": "running",
+        "description": "survey the parser",
+        "agent_type": "general-purpose",
+        "foreground": false,
+        "turns": 3,
+        "tool_calls": 5,
+        "tokens": 1200,
+        "started_ms": 1767225600000
+      }
     ]
   },
   "jobs_list_unchanged": {
@@ -604,7 +618,8 @@
       "first": 40,
       "second": 80
     },
-    "progress_updates_observe": false
+    "progress_updates_observe": false,
+    "background_job_notifications": false
   },
   "session_run_shell": {
     "result": "<tool result JSON>",
@@ -645,6 +660,24 @@
       "manager_hold": null
     },
     "seats": []
+  },
+  "jobs_describe_agent": {
+    "job": {
+      "kind": "agent",
+      "id": "agent_1a2b3c4d",
+      "status": "running",
+      "description": "survey the parser",
+      "agent_type": "general-purpose",
+      "foreground": false,
+      "turns": 3,
+      "tool_calls": 5,
+      "tokens": 1200,
+      "started_ms": 1767225600000
+    },
+    "output": {
+      "total_bytes": 12,
+      "tail": "found 3 uses"
+    }
   },
   "refusals": {
     "invalid_id": [

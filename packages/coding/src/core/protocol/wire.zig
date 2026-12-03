@@ -812,19 +812,49 @@ fn finish(allocator: std.mem.Allocator, out: *std.Io.Writer.Allocating) error{Ou
 
 pub const CancelError = error{InputAborted} || ui_request.Unanswered;
 
+pub const NoAnswerError = CancelError || error{UiCancelled};
+
+const NoAnswerOutcome = struct {
+    err: NoAnswerError,
+    recoverable: bool,
+};
+
+fn noAnswerOutcome(request: *const UiRequest, why: NoAnswer) NoAnswerOutcome {
+    return switch (request.*) {
+        .permission => .{
+            .err = switch (why) {
+                .timed_out => error.UiRequestTimedOut,
+                .cancelled => error.UiRequestCancelled,
+                .unreadable => error.UiAnswerUnreadable,
+            },
+            .recoverable = true,
+        },
+        .ask_question => .{ .err = error.UiCancelled, .recoverable = true },
+        .custom => .{ .err = error.InputAborted, .recoverable = false },
+    };
+}
+
+pub fn noAnswerError(request: *const UiRequest, why: NoAnswer) NoAnswerError {
+    return noAnswerOutcome(request, why).err;
+}
+
+pub fn isNoAnswerError(request: *const UiRequest, err: anyerror) bool {
+    inline for (std.meta.tags(NoAnswer)) |why| {
+        const outcome = noAnswerOutcome(request, why);
+        if (outcome.recoverable and outcome.err == err) return true;
+    }
+    return false;
+}
+
 /// How a requester fails a request that ended with nobody's answer. Nothing
 /// is ever granted. A permission prompt fails with the `ui_request.Unanswered`
 /// error naming `why`, so the gate denies it and tells the model the user did
 /// not decline it; a question or a custom UI reports `error.InputAborted`, as
 /// Esc does in the terminal.
 pub fn cancelResponse(request: *const UiRequest, why: NoAnswer) CancelError {
-    return switch (request.*) {
-        .permission => switch (why) {
-            .timed_out => error.UiRequestTimedOut,
-            .cancelled => error.UiRequestCancelled,
-            .unreadable => error.UiAnswerUnreadable,
-        },
-        .ask_question, .custom => error.InputAborted,
+    return switch (noAnswerError(request, why)) {
+        error.UiCancelled => error.InputAborted,
+        else => |err| err,
     };
 }
 
@@ -963,6 +993,42 @@ test "parseResponse: a malformed or wrong-version answer never grants a permissi
     var out: UiResponse = undefined;
     try parseResponse(&request, "{\"v\":1,\"choice\":\"allow_always\"}", testing.allocator, &out);
     try testing.expectEqual(PermissionChoice.allow_always, out.permission);
+}
+
+test "noAnswerError covers every request and reason without admitting Host failures" {
+    const cases = [_]struct {
+        request: UiRequest,
+        errors: [3]NoAnswerError,
+        recoverable: bool,
+    }{
+        .{
+            .request = .{ .permission = .{ .tool = "Bash", .args = "{}" } },
+            .errors = .{ error.UiRequestTimedOut, error.UiRequestCancelled, error.UiAnswerUnreadable },
+            .recoverable = true,
+        },
+        .{
+            .request = .{ .ask_question = &.{} },
+            .errors = .{ error.UiCancelled, error.UiCancelled, error.UiCancelled },
+            .recoverable = true,
+        },
+        .{
+            .request = .{ .custom = .{ .kind = "test@1", .payload_json = "{}" } },
+            .errors = .{ error.InputAborted, error.InputAborted, error.InputAborted },
+            .recoverable = false,
+        },
+    };
+    for (cases) |case| {
+        inline for (std.meta.tags(NoAnswer), 0..) |why, index| {
+            try testing.expectEqual(case.errors[index], noAnswerError(&case.request, why));
+            try testing.expectEqual(case.recoverable, isNoAnswerError(&case.request, case.errors[index]));
+        }
+        inline for (.{ error.HostUiFailed, error.InvalidResponse, error.OutOfMemory }) |err| {
+            try testing.expect(!isNoAnswerError(&case.request, err));
+        }
+    }
+    try testing.expect(!isNoAnswerError(&cases[0].request, error.UiCancelled));
+    try testing.expect(!isNoAnswerError(&cases[1].request, error.UiRequestCancelled));
+    try testing.expect(!isNoAnswerError(&cases[1].request, error.InputAborted));
 }
 
 test "cancelResponse: a permission prompt nobody answered names why; the journal agrees" {
