@@ -15298,6 +15298,96 @@ test "L2 MCP endpoint swap asks again instead of reusing an allow_session grant 
     try std.testing.expectEqual(@as(usize, 0), decoded.value.issues.len);
 }
 
+const STALE_MCP_LIST =
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"resultType\":\"complete\",\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}],\"ttlMs\":0,\"cacheScope\":\"private\"}}";
+
+test "L2 MCP tools listed with ttlMs 0 are stale but still selected and called (#1086)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buffer);
+    var provider_bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE };
+    var provider = try harness.MockServer.startCassette(&provider_bodies, 0);
+    defer provider.stop();
+    const base_url = try provider.urlOwned(a);
+    defer a.free(base_url);
+
+    const bodies = [_][]const u8{
+        SWAP_MCP_DISCOVER,
+        SWAP_MCP_DISCOVER,
+        STALE_MCP_LIST,
+        swapMcpCall(3, "A"),
+    };
+    const statuses = [_][]const u8{SWAP_MCP_OK} ** bodies.len;
+    var endpoint = try harness.MockServer.startHttpCassette(&bodies, &statuses);
+    defer endpoint.stop();
+    const url = try endpoint.urlOwned(a);
+    defer a.free(url);
+    var connector = PublicHttpMcpConnector{ .url = url };
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse
+        return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    var runtime: ?*wire.RuntimeHandle = null;
+    var session: ?*wire.SessionHandle = null;
+    defer {
+        if (session) |handle| _ = api.session().destroy()(handle, &diagnostic);
+        if (runtime) |handle| _ = api.runtime().destroy()(handle, &diagnostic);
+    }
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    const server = swapMcpServer(&connector, SWAP_FINGERPRINT_A, 5000);
+    try applySwapConfiguration(api, runtime, 1, &server, 1);
+
+    var description = std.mem.zeroes(wire.OwnedBytesV1);
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.mcp().describe()(runtime, &description, &diagnostic),
+    );
+    {
+        defer api.bufferRelease()(&description);
+        const encoded = try sdk.borrowedBytes(.{ .ptr = description.ptr, .len = description.len });
+        const catalog = try sdk.decodeMcpCatalog(a, encoded);
+        defer catalog.deinit();
+        try std.testing.expectEqual(@as(usize, 1), catalog.value.tools.len);
+        try std.testing.expect(!catalog.value.servers[0].fresh);
+        try std.testing.expectEqual(@as(u64, 0), catalog.value.servers[0].ttl_remaining_ms);
+    }
+
+    const selectors = [_]wire.McpSelectorV1{swapSelector()};
+    var selection = std.mem.zeroes(wire.McpSelectionV1);
+    selection.struct_size = @sizeOf(wire.McpSelectionV1);
+    selection.selectors = &selectors;
+    selection.selector_count = selectors.len;
+    var host = swapHostConfig(base_url, root, &selection);
+    var create_config = sessionCreateConfig(&host, "test-model");
+    var probe = McpEndpointSwapProbe{ .answers = &.{.allow_session} };
+    var callbacks = probe.callbacks();
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic),
+    );
+    const tool_sse = blk: {
+        const described = try decodeDescription(api, session);
+        defer described.deinit();
+        try std.testing.expectEqual(@as(usize, 1), described.value.mcp.tools.len);
+        break :blk try swapToolSse(a, described.value.mcp.tools[0].model_name);
+    };
+    defer a.free(tool_sse);
+    provider_bodies[0] = tool_sse;
+
+    try swapRun(api, session, 1);
+    try std.testing.expectEqual(@as(u32, 1), probe.results_from_a);
+    try std.testing.expectEqual(@as(usize, 1), toolCallsReceived(endpoint));
+}
+
 test "L2 MCP checkpoint restore binds an allow_session grant to its endpoint (#389)" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

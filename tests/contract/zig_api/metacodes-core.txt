@@ -11634,7 +11634,7 @@ metacodes-core.mcp_protocol.wire.classifyFrame: fn classifyFrame(arena: std.mem.
 metacodes-core.mcp_protocol.wire.validateCompleteResult: fn validateCompleteResult( result: std.json.Value, era: canonical.Era, phase: canonical.Phase, limits: canonical.Limits, ) ?canonical.Diagnostic
 metacodes-core.mcp_protocol.wire.validateInputRequired: fn validateInputRequired(result: std.json.Value, limits: canonical.Limits) canonical.Error!void
 metacodes-core.mcp_protocol.wire.parseArguments: fn parseArguments( allocator: std.mem.Allocator, encoded: []const u8, limits: canonical.Limits, ) canonical.Error!std.json.Value
-metacodes-core.mcp_protocol.wire.numberAsNonNegativeFloat: fn numberAsNonNegativeFloat(value: std.json.Value) ?f64
+metacodes-core.mcp_protocol.wire.numberAsFiniteFloat: fn numberAsFiniteFloat(value: std.json.Value) ?f64
 metacodes-core.mcp_protocol.modern: file
 metacodes-core.mcp_protocol.modern.encodeDiscoverRequest: fn encodeDiscoverRequest( allocator: std.mem.Allocator, id: u64, client: wire.ClientInfo, capabilities: wire.ClientCapabilities, limits: canonical.Limits, ) canonical.Error![]u8
 metacodes-core.mcp_protocol.modern.parseDiscoverResponse: fn parseDiscoverResponse( backing: std.mem.Allocator, encoded: []const u8, expected_id: u64, limits: canonical.Limits, ) error{OutOfMemory}!canonical.Outcome(canonical.OwnedHandshake)
