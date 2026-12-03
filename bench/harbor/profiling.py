@@ -227,6 +227,18 @@ JUDGE_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
 JUDGE_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 
 
+HOST_TRUST_BUNDLE = "host-ca-bundle.pem"
+
+
+def host_trust_bundle(relay_ca: Path) -> Path:
+    paths = ssl.get_default_verify_paths()
+    system = next((Path(c) for c in (paths.cafile, paths.openssl_cafile) if c and Path(c).is_file()), None)
+    bundle = Path(relay_ca).with_name(HOST_TRUST_BUNDLE)
+    bundle.write_text((system.read_text(encoding="utf-8") if system else "") + "\n"
+                      + Path(relay_ca).read_text(encoding="utf-8"), encoding="utf-8")
+    return bundle
+
+
 def judge_argv(judge, relay_url):
     """Harbor `--ve` arguments pointing a suite's LLM judge at the relay.
 

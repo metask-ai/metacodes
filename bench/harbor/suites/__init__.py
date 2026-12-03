@@ -13,8 +13,6 @@ runner kind:
 - ``harbor-local``: a Harbor dataset directory generated on the execution
   machine by an adapter's ``prepare()`` (``harbor run -p DIR``). Its task ids
   are the task directory names found there, read at runtime.
-- ``workbuddy``: the pinned WorkBuddy-Bench integration
-  (bench/workbuddy, launched by ``suites.workbuddy``).
 
 The launch API accepts a suite id plus explicit task ids. Every id must belong
 to that suite, so nothing a browser sends can widen what Harbor runs.
@@ -53,6 +51,10 @@ carries it. The module exposes::
         "env": {"api_key": "OPENAI_API_KEY", "base_url": "OPENAI_BASE_URL",
                 "model": "JUDGE_MODEL", "ca_file": "SSL_CERT_FILE"},
     }                              # routed through the run's relay (judge())
+    VERIFIER = "pkg.module:Class"  # Harbor `--verifier`: a verifier class from
+                                   # a package setup installs beside Harbor
+    VERIFIER_ENV = {"NAME": "value"}   # fixed `--ve` settings of that verifier
+    TIMEOUT_MULTIPLIER = 2.0       # Harbor `--timeout-multiplier`
 
 Task ids must match ``TASK`` (no glob characters: Harbor's ``-i`` is an
 fnmatch pattern). ``metacodes-bench prepare --suite <id>`` runs ``prepare``
@@ -73,8 +75,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 HARBOR_REGISTRY = "harbor-registry"
 HARBOR_LOCAL = "harbor-local"
-WORKBUDDY = "workbuddy"
-RUNNERS = (HARBOR_REGISTRY, HARBOR_LOCAL, WORKBUDDY)
+RUNNERS = (HARBOR_REGISTRY, HARBOR_LOCAL)
 
 TASK = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$")
 ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -213,8 +214,6 @@ class Suite:
     max_concurrency: Optional[int] = None      # None: no cap
     # harbor-local: adapter module under bench.harbor.adapters.
     adapter: str = ""
-    # workbuddy: dataset subset (code/web/office/sec).
-    subset: str = ""
     notes: Tuple[str, ...] = field(default_factory=tuple)
     # harbor-local: container architectures the adapter's tasks support
     # (SUITE["arch"]), shown on the page; ALFWorld's sidecar is amd64 only.
@@ -299,16 +298,16 @@ ADAPTER_SUITES: Tuple[Suite, ...] = (
 WORKBUDDY_SUITES: Tuple[Suite, ...] = (
     Suite("workbuddy-code", "work-agent", "WorkBuddy Code",
           "腾讯 WorkBuddy-Bench 代码子集 80 题：日常开发工作（写功能、修 bug、改脚本），由任务自带的 verifier 程序判分",
-          WORKBUDDY, subset="code", max_tasks=80),
+          HARBOR_LOCAL, adapter="workbuddy_code", max_tasks=80),
     Suite("workbuddy-sec", "work-agent", "WorkBuddy Security",
           "腾讯 WorkBuddy-Bench 安全子集 60 题：漏洞分析、加固、日志排查等安全工作，由 verifier 程序判分",
-          WORKBUDDY, subset="sec", max_tasks=60),
+          HARBOR_LOCAL, adapter="workbuddy_sec", max_tasks=60),
     Suite("workbuddy-web", "work-agent", "WorkBuddy Web",
           "腾讯 WorkBuddy-Bench 网页子集 70 题：按需求做网页和前端页面，由 LLM judge 对照评分标准打分",
-          WORKBUDDY, subset="web", max_tasks=70),
+          HARBOR_LOCAL, adapter="workbuddy_web", max_tasks=70),
     Suite("workbuddy-office", "work-agent", "WorkBuddy Office",
           "腾讯 WorkBuddy-Bench 办公文档子集 50 题：生成或修改 Word、Excel、PPT 等文档，由 LLM judge 对照评分标准打分",
-          WORKBUDDY, subset="office", max_tasks=50),
+          HARBOR_LOCAL, adapter="workbuddy_office", max_tasks=50),
 )
 
 ALL: Tuple[Suite, ...] = SUITES + ADAPTER_SUITES + WORKBUDDY_SUITES
@@ -326,7 +325,6 @@ def _validate():
             assert set(suite.default_tasks) <= set(suite.tasks), suite.id
         assert (suite.runner == HARBOR_REGISTRY) == bool(suite.dataset), suite.id
         assert (suite.runner == HARBOR_LOCAL) == bool(suite.adapter), suite.id
-        assert (suite.runner == WORKBUDDY) == bool(suite.subset), suite.id
         assert suite.runner == HARBOR_REGISTRY or not (suite.required_env or suite.host_env), suite.id
         assert all(ENV_NAME.fullmatch(n) for n in suite.required_env + suite.host_env), suite.id
 
@@ -425,8 +423,7 @@ def task_ids(suite: Suite, ctx: Context) -> List[str]:
             raise Unavailable(f"{suite.name} 数据集尚未准备：运行 metacodes-bench prepare --suite {suite.id}"
                               f"，或用 --dataset {suite.id}=<目录> 指定已生成的数据集")
         return found
-    from bench.harbor.suites import workbuddy
-    return workbuddy.task_ids(suite, ctx)
+    raise Unavailable(suite.name + " 没有任务列表")
 
 
 def readiness(suite: Suite, ctx: Context) -> List[str]:
@@ -440,9 +437,6 @@ def readiness(suite: Suite, ctx: Context) -> List[str]:
             judge(suite, ctx.cfg)
         except ValueError as exc:
             reasons.append(str(exc))
-    elif suite.runner == WORKBUDDY:
-        from bench.harbor.suites import workbuddy
-        reasons += workbuddy.readiness(suite, ctx)
     missing = [n for n in suite.required_env if not ctx.env.get(n)]
     if missing:
         reasons.append(f"{suite.name} 需要在工作台的环境变量里设置 {'、'.join(missing)}"
@@ -454,9 +448,8 @@ def readiness(suite: Suite, ctx: Context) -> List[str]:
     return reasons
 
 
-def validate_tasks(suite: Suite, ctx: Context, tasks, known=None) -> List[str]:
-    """The requested ids, refused unless each is one of this suite's tasks
-    (`known`: the executor's own list, when another machine reports it)."""
+def validate_tasks(suite: Suite, ctx: Context, tasks) -> List[str]:
+    """The requested ids, refused unless each is one of this suite's tasks."""
     if not isinstance(tasks, list) or not 1 <= len(tasks) <= suite.max_tasks:
         raise ValueError(f"请选择 1–{suite.max_tasks} 道任务")
     if suite.filter_prefix:
@@ -464,7 +457,7 @@ def validate_tasks(suite: Suite, ctx: Context, tasks, known=None) -> List[str]:
                  for t in tasks]
     if any(not isinstance(t, str) or not TASK.fullmatch(t) for t in tasks) or len(set(tasks)) != len(tasks):
         raise ValueError("任务名无效或重复")
-    known = set(task_ids(suite, ctx) if known is None else known)
+    known = set(task_ids(suite, ctx))
     unknown = [t for t in tasks if t not in known]
     if unknown:
         raise ValueError(f"{suite.name} 中没有这些任务：" + "、".join(unknown[:5]))
@@ -489,6 +482,37 @@ def host_env(suite: Suite) -> Tuple[str, ...]:
         return ()
     names = getattr(adapter_module(suite), "HOST_ENV", ()) or ()
     return tuple(n for n in names if isinstance(n, str) and ENV_NAME.fullmatch(n))
+
+
+IMPORT_PATH = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def harbor_options(suite: Suite) -> Dict:
+    if suite.runner != HARBOR_LOCAL:
+        return {}
+    module = adapter_module(suite)
+    options: Dict = {}
+    verifier = getattr(module, "VERIFIER", None)
+    if verifier is not None:
+        if not isinstance(verifier, str) or not IMPORT_PATH.fullmatch(verifier):
+            raise ValueError(suite.id + " 适配器的 VERIFIER 无效")
+        options["verifier"] = verifier
+    env = getattr(module, "VERIFIER_ENV", None) or {}
+    if not isinstance(env, dict) or not all(isinstance(k, str) and ENV_NAME.fullmatch(k) and isinstance(v, str)
+                                            for k, v in env.items()):
+        raise ValueError(suite.id + " 适配器的 VERIFIER_ENV 无效")
+    if env:
+        options["verifier_env"] = dict(env)
+    multiplier = getattr(module, "TIMEOUT_MULTIPLIER", None)
+    if multiplier is not None:
+        if type(multiplier) not in (int, float) or not 0 < multiplier <= 10:
+            raise ValueError(suite.id + " 适配器的 TIMEOUT_MULTIPLIER 无效")
+        options["timeout_multiplier"] = float(multiplier)
+    return options
+
+
+def needs_workbuddy(suite: Suite) -> bool:
+    return harbor_options(suite).get("verifier", "").split(".", 1)[0].split(":", 1)[0] == "workbuddy_bench"
 
 
 def judge(suite: Suite, cfg) -> Optional[Dict]:
