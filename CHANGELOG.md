@@ -12,6 +12,10 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **Bench trace comparisons share job visibility, status and pricing rules.**
+  Legacy trace selections use server-generated lanes, and reply labels agree
+  between lanes and the step minimap.
+
 - **An image from an earlier Run no longer blocks a text-only model.** After
   `session_control->set_model` switches a Session to a model without image
   input, the user images already in the Conversation reach it as a short text

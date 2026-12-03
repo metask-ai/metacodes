@@ -269,6 +269,7 @@ def make_handler(workbench: Workbench, public_url=None):
                 self.send_found(
                     workbench.task_traces(
                         query.get("task", ""),
+                        picks=query.get("picks", "[]"),
                         suite=query.get("suite") or None,
                         model=query.get("model") or None,
                         price=query.get("price"),

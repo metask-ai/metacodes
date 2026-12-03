@@ -136,31 +136,9 @@ class StoreLibrary:
             rows = tx.query("SELECT DISTINCT job, task FROM trials")
         return sorted({task for job, task in rows if job not in excluded})
 
-    def task_trials(self, task: Any) -> Dict[str, Tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any], Dict[str, Any]]]]]:
-        if not isinstance(task, str) or not 1 <= len(task) <= 255 or "\x00" in task or ".." in task:
-            return {}
-        moment = dt.datetime.now(dt.timezone.utc)
+    def task_jobs(self, task: str) -> List[str]:
         with self.store.read() as tx:
-            found = tx.query(
-                "SELECT t.job, t.name, t.row_json, t.detail_json, j.header_json "
-                "FROM trials t JOIN jobs j ON j.name = t.job WHERE t.task = ?",
-                (task,),
-            )
-        grouped: Dict[str, Tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any], Dict[str, Any]]]]] = {}
-        for job, key, row_json, detail_json, header_json in found:
-            row = _refresh(json.loads(row_json), moment)
-            detail = json.loads(detail_json)
-            if job not in grouped:
-                grouped[job] = (json.loads(header_json), [])
-            grouped[job][1].append((key, row, detail))
-        for job, (header, items) in grouped.items():
-            items.sort(key=lambda item: (item[1]["trial"], item[0]))
-            ordered = sorted(items, key=lambda item: data.trial_order(item[1]))
-            for attempt, (_, row, _) in enumerate(ordered, 1):
-                row["attempt_number"] = attempt
-                row["first_attempt"] = attempt == 1
-            grouped[job] = (header, ordered)
-        return grouped
+            return [row[0] for row in tx.query("SELECT DISTINCT job FROM trials WHERE task = ?", (task,))]
 
     def trial_record(self, job: Any, trial: Any) -> Optional[Tuple[str, str, str]]:
         if not all(isinstance(v, str) and data.NAME.match(v) for v in (job, trial)):

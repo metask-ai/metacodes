@@ -7,6 +7,7 @@ and refuses launches. Names are looked up in the store, never used as paths.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from pathlib import Path
@@ -908,17 +909,23 @@ class Workbench:
             }
         return detail
 
-    def task_traces(self, task, *, suite=None, model=None, price=None) -> Optional[Dict[str, Any]]:
+    def task_traces(self, task, *, suite=None, model=None, price=None, picks="[]") -> Optional[Dict[str, Any]]:
         if not isinstance(task, str) or not 1 <= len(task) <= 255 or "\x00" in task or ".." in task:
+            return None
+        try:
+            picks = json.loads(picks)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(picks, list) or len(picks) > 64:
             return None
         schedule = prices.parse_schedule(price)
         self.library.maybe_sync()
-        raw = self.library.task_trials(task)
+        candidates = set(self.library.task_jobs(task))
+        candidates.update(p["job"] for p in picks if isinstance(p, dict) and isinstance(p.get("job"), str))
         receipts = self.result_records()
         hidden = self.library.worker_only()
         by_id, by_job = _profile_lookup(self.profile_records())
         openrouter_models = self._openrouter_models()
-        store_id = self.library.store.identity()
         buckets: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
         suites_seen: Dict[str, str] = {}
         models_seen = set()
@@ -989,13 +996,7 @@ class Workbench:
                 group["authoritative"] = True
             if job_name not in group["jobs"]:
                 group["jobs"].append(job_name)
-            recorded_price = (run or {}).get("model_price")
-            rate = prices.rate_for(job_model, schedule, openrouter_models, recorded_price)
-            run_stopped = bool(run and run.get("status") in {"failed", "cancelled", "interrupted"})
-            for _, base_row, detail in items:
-                row = _reprice_row(base_row, rate, schedule)
-                if run_stopped and row["status"] == "running":
-                    row = {**row, "status": "invalid", "cause": "execution: " + run["status"]}
+            for _, row, detail in items:
                 group["trials"].append({
                     "job": job_name,
                     "trial": row["trial"],
@@ -1028,68 +1029,37 @@ class Workbench:
                     "spans": _lane_spans(detail),
                 })
 
-        covered_jobs = set()
-        for job_name, (header, items) in raw.items():
-            run = receipts.get(job_name)
-            if not run and job_name in hidden:
-                continue
-            if run and run.get("result_owner"):
-                snapshot = run.get("worker_summary") or {}
-                if not snapshot or snapshot.get("store_id") != store_id:
-                    continue
-                with self.library.store.read() as tx:
-                    source = tx.one("SELECT source_dir FROM jobs WHERE name = ?", (job_name,))
-                if not source or source[0] != snapshot.get("source"):
-                    continue
-            covered_jobs.add(job_name)
-            add_job_items(job_name, header, items, run)
-
         for job_name, run in receipts.items():
-            if not run.get("result_owner"):
-                continue
-            snapshot = run.get("worker_summary") or {}
-            snapshot_view = snapshot.get("view") or {}
-            snapshot_tasks = snapshot.get("tasks") or {}
-            remote_tasks.update(snapshot_tasks.keys())
-            declared_tasks = [bare_task(t) for t in (run.get("tasks") or [])]
-            known_tasks = set(snapshot_tasks.keys()) | {t for t in declared_tasks if t}
-            if job_name in covered_jobs or task not in known_tasks:
-                continue
-            suite_info = suites.label(run.get("suite")) or suites.label(suites.infer(snapshot_view.get("dataset")))
-            job_suite = suite_info.get("suite")
-            job_suite_name = suite_info.get("suite_name") or snapshot_view.get("dataset")
-            job_model = run.get("model") or snapshot_view.get("model")
-            if job_suite:
-                suites_seen[job_suite] = job_suite_name or job_suite
-            if job_model:
-                models_seen.add(job_model)
-            if (suite and job_suite != suite) or (model and job_model != model):
-                if task in snapshot_tasks:
-                    seen_visible = True
-                continue
+            snapshot_tasks = (run.get("worker_summary") or {}).get("tasks") or {}
+            remote_tasks.update(snapshot_tasks)
+            declared = {bare_task(t) for t in run.get("tasks") or []}
+            if task in snapshot_tasks or task in declared:
+                candidates.add(job_name)
+
+        for job_name in sorted(candidates):
+            run = receipts.get(job_name)
             try:
-                worker_view = self.worker_read(run, "job")
+                view = self.job_view(job_name, runs=receipts, price=schedule, openrouter_models=openrouter_models)
             except results.WorkerUnavailable as exc:
                 unavailable_error = unavailable_error or exc
                 continue
-            if not worker_view:
+            if not view:
                 continue
-            matching_rows = [r for r in (worker_view.get("rows") or []) if r.get("task") == task]
-            if not matching_rows:
+            matching = [row for row in view.get("rows") or [] if row.get("task") == task]
+            if not matching:
                 continue
-            remote_tasks.add(task)
-            matching_rows.sort(key=lambda r: r.get("trial") or "")
-            matching_rows.sort(key=data.trial_order)
-            remote_items = []
-            for idx, row in enumerate(matching_rows, 1):
-                if row.get("attempt_number") is None:
-                    row = {**row, "attempt_number": idx, "first_attempt": idx == 1}
+            if run and run.get("result_owner"):
+                remote_tasks.add(task)
+            items = []
+            for row in matching:
                 try:
-                    detail = self.worker_read(run, "trial", row["trial"]) or {}
+                    detail = (self.worker_read(run, "trial", row["trial"])
+                              if run and run.get("result_owner")
+                              else self.library.trial_detail(job_name, row["trial"])) or {}
                 except results.WorkerUnavailable:
                     detail = {}
-                remote_items.append((row["trial"], row, detail))
-            add_job_items(job_name, worker_view, remote_items, run)
+                items.append((row["trial"], row, detail))
+            add_job_items(job_name, view, items, run)
 
         if not seen_visible:
             if unavailable_error is not None:

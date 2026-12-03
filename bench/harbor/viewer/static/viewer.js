@@ -2391,20 +2391,6 @@ function stepSignature(step) {
   const tools = (step.tool_calls || []).map((c) => canonicalToolName(c.name)).join(',');
   return tools || (step.source || '');
 }
-function laneSpansFromDetail(detail) {
-  return (detail?.steps || []).map((step) => {
-    const calls = step.tool_calls || [];
-    const obs = step.observations || [];
-    const tools = calls.map((c) => c.name || '?');
-    const errors = obs.filter((o) => o.is_error).length;
-    const timed = calls.map((c) => c.elapsed_ms).filter((v) => typeof v === 'number');
-    const elapsed_ms = timed.length ? timed.reduce((a, b) => a + b, 0) : null;
-    const kind = errors ? 'error' : tools.length ? 'tool' : step.source === 'user' ? 'user' : 'think';
-    const label = tools.length ? (tools.length === 1 ? tools[0] : `${tools[0]} ×${tools.length}`)
-      : step.source === 'user' ? '任务' : step.reasoning ? '思考' : '回复';
-    return { id: step.id, source: step.source, kind, label, tools, tool_count: calls.length, errors, elapsed_ms };
-  });
-}
 function pickContrastTrials(trials, limit = 3, preferredKey = null) {
   const chosen = [];
   const add = (t) => {
@@ -2562,57 +2548,15 @@ async function renderTraceCompare(routeReq) {
   const queryParts = ['task=' + encodeURIComponent(taskName)];
   if (effectiveSuite) queryParts.push('suite=' + encodeURIComponent(effectiveSuite));
   if (routeReq.model) queryParts.push('model=' + encodeURIComponent(routeReq.model));
+  const picks = [...(routeReq.picks || [])];
+  if (routeReq.job && routeReq.trial) picks.push({ job: routeReq.job, trial: routeReq.trial });
+  if (picks.length) queryParts.push('picks=' + encodeURIComponent(JSON.stringify(picks)));
   let indexError = null;
   let indexData = await api(withPrice('/api/task-traces?' + queryParts.join('&'))).catch((err) => {
     indexError = err;
     return null;
   });
   const groups = (indexData?.groups || []).map((g) => ({ ...g, trials: [...g.trials] }));
-
-  const fallbackPicks = [...(routeReq.picks || [])];
-  if (routeReq.job && routeReq.trial && !fallbackPicks.some((p) => p.job === routeReq.job && p.trial === routeReq.trial)) {
-    fallbackPicks.push({ job: routeReq.job, trial: routeReq.trial });
-  }
-  for (const p of fallbackPicks) {
-    const k = traceKey(p.job, p.trial);
-    const exists = groups.some((g) => g.trials.some((t) => traceKey(t.job, t.trial) === k));
-    if (!exists) {
-      const detail = preloaded.get(k) || await loadTrial(p.job, p.trial, null).catch(() => null);
-      if (!detail) continue;
-      const jobMeta = await api('/api/job?name=' + encodeURIComponent(p.job)).catch(() => ({ name: p.job }));
-      const r = detail.row;
-      const suiteId = jobMeta.suite || detail.suite || null;
-      const suiteName = jobMeta.suite_name || detail.suite_name || jobMeta.dataset || null;
-      groups.push({
-        id: `job::${p.job}::${suiteId || ''}`,
-        label: jobTitle(jobMeta),
-        version_label: jobMeta.profile_version_label || detail.agent?.name || null,
-        harness_name: jobMeta.profile_harness || detail.agent?.name || null,
-        profile: jobMeta.profile || null,
-        features: jobMeta.profile_features || [],
-        model: jobMeta.model || r.model || null,
-        suite: suiteId,
-        suite_name: suiteName,
-        started_at: jobMeta.started_at || r.started_at || null,
-        authoritative: Boolean(jobMeta.authoritative),
-        jobs: [p.job],
-        passed: r.status === 'pass' ? 1 : 0,
-        valid: VALID_STATUSES.includes(r.status) ? 1 : 0,
-        total: 1,
-        trials: [{
-          ...r,
-          job: p.job,
-          trial: r.trial,
-          attempt_number: r.attempt_number || 1,
-          first_attempt: r.first_attempt ?? true,
-          submission_label: jobMeta.submission_label || null,
-          authoritative: Boolean(jobMeta.authoritative),
-          step_count: (detail.steps || []).length,
-          spans: laneSpansFromDetail(detail),
-        }],
-      });
-    }
-  }
 
   for (const g of groups) {
     for (const t of g.trials) {
@@ -3027,13 +2971,13 @@ async function renderTraceCompare(routeReq) {
           });
 
           const minimap = steps.length ? h('div', { class: 'tc-minimap' }, stepMeta.map(({ s, hasErr, isDiv }) => {
-            const firstTool = s.tool_calls?.[0]?.name || (s.source === 'user' ? '任务' : '思考');
+            const label = (t.spans || []).find((span) => span.id === s.id)?.label || '';
             const isAct = viewState.syncStep && viewState.activeStepId === s.id;
             return h('button', {
               type: 'button',
               class: 'tc-mini-pill' + (hasErr ? ' err' : isDiv ? ' div' : '') + (isAct ? ' act' : ''),
               'data-step-id': String(s.id),
-              text: `#${s.id} ${firstTool}`,
+              text: `#${s.id} ${label}`,
               onclick: () => jumpToStepInPlace(s.id, entry.key),
             });
           })) : null;
