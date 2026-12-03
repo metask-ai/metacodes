@@ -657,12 +657,26 @@ test "L2 liveness ⑨: 短文本后零字节沉默超过收头上限,正文上�
     try std.testing.expect(takeLastError(&buf) == null);
 }
 
-/// 模拟 REPL 的 Ctrl+C 链路:SIGINT handler 置标志,watcher 的下一个 tick 代它 provider.cancel。
-/// 取消时刻是 util_time 时钟上的绝对时刻 `at_ms`,不是一次 Sleep 的名义时长:Windows 的 Sleep
-/// 在时钟中断 tick 上服务,可能早醒最多一个 tick(默认 15.625ms),醒早了就补睡剩余。
-fn cancelAt(signal: *cc.util_abort.AbortSignal, client: *cc.client_mod.Client, at_ms: i64) void {
-    var now = cc.util_time.nowMs();
-    while (now < at_ms) : (now = cc.util_time.nowMs()) cc.util_time.sleepMs(@intCast(at_ms - now));
+const CancelAfterText = struct {
+    received: std.atomic.Value(bool) = .init(false),
+    timed_out: bool = false,
+
+    fn sink(ctx: *anyopaque, bytes: []const u8) void {
+        const self: *CancelAfterText = @ptrCast(@alignCast(ctx));
+        if (std.mem.eql(u8, bytes, "alive")) self.received.store(true, .release);
+    }
+};
+
+fn cancelAt(signal: *cc.util_abort.AbortSignal, client: *cc.client_mod.Client, text: *CancelAfterText, at_ms: i64, deadline_ms: i64) void {
+    while (true) {
+        const now = cc.util_time.nowMs();
+        if (now >= at_ms and text.received.load(.acquire)) break;
+        if (now >= deadline_ms) {
+            text.timed_out = true;
+            break;
+        }
+        cc.util_time.sleepMs(@intCast(@min(5, deadline_ms - now)));
+    }
     signal.abort(.user_ctrl_c);
     client.provider().cancel(signal);
 }
@@ -686,24 +700,25 @@ fn livenessUserCancel(transport: harness.Transport) !void {
     clearLastError();
 
     var signal = cc.util_abort.AbortSignal.init();
-    // t0 取在起取消线程之前,取消时刻 t0 + 400 与 elapsed 同一时钟:下界 elapsed >= 400 由构造成立。
-    const t0 = cc.util_time.nowMs();
-    const canceller = try std.Thread.spawn(.{}, cancelAt, .{ &signal, &client, t0 + 400 });
-    defer canceller.join();
-
     var conv = cc.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "hi");
     var perm = cc.permission.createContext(.bypass_permissions, a);
     perm.no_interactive_prompt = true;
     const defs: []const cc.json_mod.ToolDefinition = &.{};
-    var render = cc.writer_backend.WriterBackend.initNull();
+    var text = CancelAfterText{};
+    var render = cc.writer_backend.WriterBackend{ .sink_ctx = &text, .sink = CancelAfterText.sink };
     const be = render.backend();
-    const result = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+    const t0 = cc.util_time.nowMs();
+    const canceller = try std.Thread.spawn(.{}, cancelAt, .{ &signal, &client, &text, t0 + 400, t0 + BOUND_MS });
+    const pending_result = cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
         .max_turns = 1,
         .abort = &signal,
         .auto_compact_threshold = std.math.maxInt(usize),
     }, &be, a);
+    canceller.join();
+    if (text.timed_out) return error.TextNotReceivedBeforeCancel;
+    const result = try pending_result;
     const elapsed = cc.util_time.nowMs() - t0;
     try std.testing.expectEqual(cc.agent_loop.StopReason.aborted, result.stop_reason);
     try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
