@@ -18580,6 +18580,10 @@ test "L2 provider: set_default, list and describe read OpenRouter's kept listing
     try std.testing.expectEqualStrings("openrouter", unscoped.get("resolved").?.object.get("provider").?.string);
 }
 
+fn quoted(fixture: *AuthFixture, text: []const u8) ![]const u8 {
+    return std.json.Stringify.valueAlloc(fixture.arena(), text, .{});
+}
+
 fn runtimeJson(fixture: *AuthFixture, call: wire.JsonRequestFnV1, request: []const u8) !ProviderAnswer {
     var out = std.mem.zeroes(wire.OwnedBytesV1);
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
@@ -18600,7 +18604,8 @@ test "L2 transcript: list_sessions, resolve_session_id and read_messages read a 
     defer fixture.deinit();
     const arena = fixture.arena();
     const cwd = try std.fs.path.join(arena, &.{ fixture.settings.root, "work" });
-    const cwd_request = try std.fmt.allocPrint(arena, "{{\"cwd\":\"{s}\"}}", .{cwd});
+    const cwd_json = try quoted(&fixture, cwd);
+    const cwd_request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json});
     const transcript = fixture.api.transcript();
 
     const empty = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), cwd_request));
@@ -18625,14 +18630,14 @@ test "L2 transcript: list_sessions, resolve_session_id and read_messages read a 
     try std.testing.expectEqualStrings("test-model", sessions[0].object.get("model").?.string);
     try std.testing.expectEqual(@as(i64, 4), sessions[0].object.get("message_count").?.integer);
 
-    const prefix = try std.fmt.allocPrint(arena, "{{\"cwd\":\"{s}\",\"query\":\"{s}\"}}", .{ cwd, sid.asSlice()[0..10] });
+    const prefix = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"{s}\"}}", .{ cwd_json, sid.asSlice()[0..10] });
     const resolved = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.resolveSessionId(), prefix));
     try expectFixtureShape(&fixture, resolved, "transcript_resolve_session_id");
     try std.testing.expectEqualStrings(sid.asSlice(), resolved.get("session_id").?.string);
-    const missing = try std.fmt.allocPrint(arena, "{{\"cwd\":\"{s}\",\"query\":\"zz\"}}", .{cwd});
+    const missing = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"zz\"}}", .{cwd_json});
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.resolveSessionId(), missing), wire.STATUS_INVALID_ARGUMENT, "no_matching_session");
 
-    const first_page = try std.fmt.allocPrint(arena, "{{\"cwd\":\"{s}\",\"session_id\":\"{s}\",\"limit\":2}}", .{ cwd, sid.asSlice() });
+    const first_page = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"limit\":2}}", .{ cwd_json, sid.asSlice() });
     const page = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.readMessages(), first_page));
     try expectFixtureShape(&fixture, page, "transcript_read_messages");
     try std.testing.expectEqual(@as(i64, 4), page.get("total").?.integer);
@@ -18642,7 +18647,7 @@ test "L2 transcript: list_sessions, resolve_session_id and read_messages read a 
     try std.testing.expectEqualStrings("fix the flaky test", first.get("blocks").?.array.items[0].object.get("text").?.string);
     try std.testing.expect(!first.get("blocks").?.array.items[0].object.get("host_injected").?.bool);
 
-    const second_page = try std.fmt.allocPrint(arena, "{{\"cwd\":\"{s}\",\"session_id\":\"{s}\",\"offset\":2,\"limit\":2}}", .{ cwd, sid.asSlice() });
+    const second_page = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"offset\":2,\"limit\":2}}", .{ cwd_json, sid.asSlice() });
     const rest = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.readMessages(), second_page));
     try std.testing.expect(rest.get("next_offset").? == .null);
     const host = rest.get("messages").?.array.items[0].object;
@@ -18652,11 +18657,11 @@ test "L2 transcript: list_sessions, resolve_session_id and read_messages read a 
     try std.testing.expectEqualStrings("participant", legacy.get("origin").?.string);
     try std.testing.expect(legacy.get("blocks").?.array.items[0].object.get("host_injected").?.bool);
 
-    const unknown = try std.fmt.allocPrint(arena, "{{\"cwd\":\"{s}\",\"session_id\":\"{s}\"}}", .{ cwd, core.session_id.gen().asSlice() });
+    const unknown = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\"}}", .{ cwd_json, core.session_id.gen().asSlice() });
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.readMessages(), unknown), wire.STATUS_INVALID_ARGUMENT, "session_not_found");
-    const traversal = try std.fmt.allocPrint(arena, "{{\"cwd\":\"{s}\",\"session_id\":\"../../etc\"}}", .{cwd});
+    const traversal = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"../../etc\"}}", .{cwd_json});
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.readMessages(), traversal), wire.STATUS_INVALID_ARGUMENT, "session_not_found");
-    const zero = try std.fmt.allocPrint(arena, "{{\"cwd\":\"{s}\",\"session_id\":\"{s}\",\"limit\":0}}", .{ cwd, sid.asSlice() });
+    const zero = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"limit\":0}}", .{ cwd_json, sid.asSlice() });
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.readMessages(), zero), wire.STATUS_INVALID_ARGUMENT, "invalid_limit");
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.listSessions(), "{\"cwd\":\"relative/dir\"}"), wire.STATUS_INVALID_ARGUMENT, "invalid_cwd");
 }
@@ -18898,7 +18903,8 @@ test "L2 kg: status reports an unconfigured knowledge graph as degraded, plan_vi
     for (names, 0..) |name, index| env[index] = try EnvOverride.clear(name);
     defer for (&env) |*entry| entry.restore();
     const arena = fixture.arena();
-    const cwd_request = try std.fmt.allocPrint(arena, "{{\"cwd\":\"{s}\"}}", .{fixture.settings.root});
+    const root_json = try quoted(&fixture, fixture.settings.root);
+    const cwd_request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{root_json});
     const kg = fixture.api.kg();
 
     const state = try expectProviderOk(&fixture, try runtimeJson(&fixture, kg.status(), cwd_request));
@@ -18909,7 +18915,7 @@ test "L2 kg: status reports an unconfigured knowledge graph as degraded, plan_vi
     try std.testing.expect(state.get("plan_root_id").? == .null);
 
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, kg.planView(), cwd_request), wire.STATUS_INVALID_STATE, "no_plan");
-    const with_root = try std.fmt.allocPrint(arena, "{{\"cwd\":\"{s}\",\"root_id\":7}}", .{fixture.settings.root});
+    const with_root = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"root_id\":7}}", .{root_json});
     const unavailable = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, kg.planView(), with_root), wire.STATUS_INVALID_STATE, "kg_unavailable");
     try std.testing.expectEqualStrings("unconfigured", unavailable.get("kind").?.string);
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, kg.sync(), cwd_request), wire.STATUS_INVALID_STATE, "kg_unavailable");

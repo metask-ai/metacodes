@@ -1214,7 +1214,7 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_goal_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_goal_set_v1>(), 56);
         assert_eq!(size_of::<raw::metask_agentcore_goal_update_v1>(), 64);
-        assert_eq!(size_of::<raw::metask_agentcore_team_api_v1>(), 24);
+        assert_eq!(size_of::<raw::metask_agentcore_team_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_team_config_v1>(), 88);
         assert_eq!(raw::METASK_AGENTCORE_TEAM_ROLE_LEAD, 1);
         assert_eq!(raw::METASK_AGENTCORE_TEAM_ROLE_MEMBER, 2);
@@ -1224,7 +1224,10 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_provider_api_v1>(), 56);
         assert_eq!(size_of::<raw::metask_agentcore_models_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_agents_api_v1>(), 16);
-        assert_eq!(size_of::<raw::metask_agentcore_api_v1>(), 112);
+        assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 32);
+        assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 32);
+        assert_eq!(size_of::<raw::metask_agentcore_kg_api_v1>(), 32);
+        assert_eq!(size_of::<raw::metask_agentcore_api_v1>(), 136);
         assert_eq!(
             size_of::<raw::metask_agentcore_process_plugin_source_v1>(),
             48
