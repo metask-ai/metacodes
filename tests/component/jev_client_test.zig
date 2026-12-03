@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const jev = cc.jev_client;
 const question = cc.jev_question;

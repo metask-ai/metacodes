@@ -12,7 +12,7 @@ const pfs = @import("metacodes-internal").platform.fs;
 const platform_sync = @import("metacodes-internal").platform.sync;
 const platform_term = @import("metacodes-internal").platform.terminal;
 const posix = std.posix;
-const app_mod = @import("../app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const provider_login = @import("metacodes-internal").api.provider_login;
 const oauth_login_mod = @import("metacodes-internal").api.oauth_login;
 const openrouter_login = @import("metacodes-internal").api.openrouter_login;
@@ -945,7 +945,7 @@ const TurnKind = enum { prompt, skill, macro };
 /// the caller's stack at a fixed address while its watcher runs.
 fn turnBackend(host: *const TurnHost, region: *render_region_mod.RenderRegion) tui_backend_mod.TuiBackend {
     const app = host.app;
-    return .{ .region = region, .theme = &session_theme.theme, .alloc = host.allocator, .edit_hl_cache = &app.edit_hl_cache, .colorize = true, .verbose = app.config.verbose, .show_retry = true, .usage_acc = &app.usage, .queue = host.msg_queue, .history = host.history, .abort_signal = &app.abort, .state_root = app.stateRoot(), .unsent_draft = host.unsent_draft, .input_abort = &app.abort };
+    return .{ .region = region, .theme = &session_theme.theme, .alloc = host.allocator, .colorize = true, .verbose = app.config.verbose, .show_retry = true, .usage_acc = &app.usage, .queue = host.msg_queue, .history = host.history, .abort_signal = &app.abort, .state_root = app.stateRoot(), .unsent_draft = host.unsent_draft, .input_abort = &app.abort };
 }
 
 /// What the spinner says while a request waits on MCP servers.
@@ -1407,7 +1407,7 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     // that ran out, says what helps instead of /retry (next_step.zig).
     if (result.stop_reason == .api_error) {
         const last_error = @import("metacodes-internal").api.last_error;
-        const next_step = @import("next_step.zig");
+        const next_step = @import("metacodes-runner").next_step;
         const next_owned: ?[]u8 = if (model_failure) |*failure|
             next_step.forFailure(allocator, app, failure, .interactive) catch null
         else
@@ -5018,13 +5018,7 @@ fn printReport(app: *const app_mod.App, comptime write: fn (*std.Io.Writer, *con
 /// The official name of a permission mode (`acceptEdits`, …), with the
 /// historic aliases folded in.
 fn modeName(m: types_mod.PermissionMode) []const u8 {
-    return switch (@import("metacodes-internal").permission.mode.canonical(m)) {
-        .default, .prompt => "default",
-        .accept_edits => "acceptEdits",
-        .auto => "auto",
-        .dont_ask => "dontAsk",
-        .bypass_permissions, .bypass => "bypassPermissions",
-    };
+    return @import("../permission_names.zig").canonicalName(m);
 }
 
 /// `/help` as text (non-interactive sessions, and the source the dialog's
@@ -5428,8 +5422,8 @@ fn handleMcpReconnect(host: *const TurnHost, target: app_mod.McpReconnectTarget)
 /// `/mcp` while the servers are still connecting: each one's state so far.
 /// A connected server's tools are registered when the first message is
 /// sent (or `/mcp` runs again after every server has reported).
-fn printMcpConnecting(app: *const app_mod.App, startup: *const @import("../app/mcp_startup.zig").Startup) void {
-    const failure_detail = @import("../app/mcp_startup.zig").failureDetail;
+fn printMcpConnecting(app: *const app_mod.App, startup: *const @import("metacodes-runner").app.mcp_startup.Startup) void {
+    const failure_detail = @import("metacodes-runner").app.mcp_startup.failureDetail;
     const now = util_time.nowMs();
     cmd_output.print("MCP servers ({d}), connecting:\n", .{startup.jobs.len});
     for (startup.jobs) |*job| {
@@ -5966,7 +5960,7 @@ const StartupSuggestionGit = struct {
 
     fn fetch(self: *StartupSuggestionGit) void {
         const argv = [_]?[*:0]const u8{ "/usr/bin/env", "git", "log", "-1", "--name-only", "--pretty=format:", null };
-        const out = @import("metacodes-internal").tools.common.spawnCaptureStdoutAbortableTimed(argv[0..], std.heap.c_allocator, &self.stop, STARTUP_SUGGESTION_GIT_LIMIT_MS) catch null;
+        const out = @import("metacodes-internal").util.spawn.captureStdout(argv[0..], std.heap.c_allocator, &self.stop, STARTUP_SUGGESTION_GIT_LIMIT_MS, 0) catch null;
         self.mutex.lock();
         defer self.mutex.unlock();
         self.out = out;

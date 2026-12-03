@@ -15,6 +15,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
 const App = cc.app_module.App;
@@ -126,7 +127,7 @@ const Case = struct {
         self.arena.deinit();
     }
 
-    fn config(self: *Case, argv: []const [*:0]const u8) !cc.types_mod.Config {
+    fn config(self: *Case, argv: []const [*:0]const u8) !core.types_mod.Config {
         var parsed = cc.parseArgsForTest(argv, self.arena.allocator());
         try std.testing.expect(parsed.parse_error == null);
         parsed.state_root = self.root;
@@ -175,8 +176,8 @@ fn expectNeverSent(server: *harness.MockServer, secret: []const u8) !void {
 /// Send one turn on whatever route the session is on now, through the
 /// transport it selects.
 fn sendOneTurn(app: *App) !void {
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = try app.provider().sendStream(&messages, null, null, null, null, null, "");
     defer handle.deinit();
@@ -187,7 +188,7 @@ fn sendOneTurn(app: *App) !void {
 }
 
 /// The rendered offer id of `provider`'s offer for `model` on `protocol`.
-fn offerIdText(app: *App, provider: []const u8, model: []const u8, protocol: []const u8) ![cc.provider_ids.OFFER_ID_TEXT_LEN]u8 {
+fn offerIdText(app: *App, provider: []const u8, model: []const u8, protocol: []const u8) ![core.provider_ids.OFFER_ID_TEXT_LEN]u8 {
     const host = try app.providerHost();
     for (host.kernel.catalogSnapshot().items()) |offer| {
         if (!offer.provider_id.eqlText(provider)) continue;

@@ -1,6 +1,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const region_harness = @import("region_harness.zig");
 
@@ -130,9 +131,9 @@ const Fixture = struct {
         try app.conversation.appendText(.user, "go");
         var options = cc.session_service.buildRunOptions(app, null);
         options.max_turns = 3;
-        const result = try cc.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
+        const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
         t.region.leaveGenerating(app);
-        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+        try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
         try std.testing.expectEqual(requests, self.server.requestCount());
         return t.transcriptAlloc(.{});
     }
@@ -290,10 +291,10 @@ test "a resumed session replays its thinking as one summary line without seconds
     defer fx.destroy();
     const t = try region_harness.Term.create(gpa, .{ .rows = 24, .cols = 60 });
     defer t.destroy();
-    var conv = cc.conversation.Conversation.init(gpa);
+    var conv = core.conversation.Conversation.init(gpa);
     defer conv.deinit();
     try conv.appendText(.user, "fix it");
-    const blocks = try gpa.alloc(cc.message.Block, 2);
+    const blocks = try gpa.alloc(core.message.Block, 2);
     blocks[0] = .{ .thinking = try gpa.dupe(u8, "the private reasoning") };
     blocks[1] = .{ .text = try gpa.dupe(u8, "Fixed it.") };
     try conv.append(.{ .role = .assistant, .blocks = blocks });
@@ -348,10 +349,10 @@ test "a resumed reply whose thinking follows a text block without a newline repl
     defer fx.destroy();
     const t = try region_harness.Term.create(gpa, .{ .rows = 24, .cols = 60 });
     defer t.destroy();
-    var conv = cc.conversation.Conversation.init(gpa);
+    var conv = core.conversation.Conversation.init(gpa);
     defer conv.deinit();
     try conv.appendText(.user, "fix it");
-    const blocks = try gpa.alloc(cc.message.Block, 3);
+    const blocks = try gpa.alloc(core.message.Block, 3);
     blocks[0] = .{ .text = try gpa.dupe(u8, "Reading it.") };
     blocks[1] = .{ .thinking = try gpa.dupe(u8, "the private reasoning") };
     blocks[2] = .{ .text = try gpa.dupe(u8, "Done.") };

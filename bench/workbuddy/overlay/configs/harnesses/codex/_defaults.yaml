@@ -1,0 +1,12 @@
+harness:
+  name: codex
+  import_path: "workbuddy_bench.agents.codex_agent:CodexAgent"
+  protocol: openai
+  mount:
+    name: codex
+    path: /opt/codex
+    dockerfile: configs/harnesses/codex/docker/Dockerfile
+    context: configs/harnesses/codex/docker
+    build:
+      args:
+        MOUNT_PATH: /opt/codex

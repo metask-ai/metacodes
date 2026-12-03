@@ -354,7 +354,7 @@ class Runtime:
             )
         builtin, builtin_count = self._arena.views(self.tools)
         config = n.RuntimeConfig(struct_size=ctypes.sizeof(n.RuntimeConfig))
-        config.preview = int(preview)
+        config.preview = n.PREVIEW_ALL if preview else 0
         if builtin_count:
             config.builtin_tools = builtin
             config.builtin_tool_count = builtin_count

@@ -23,6 +23,7 @@ comptime {
     _ = @import("component/plugin_process_test.zig");
     _ = @import("component/agent_session_permission_scope_test.zig");
     _ = @import("component/frontend_capabilities_test.zig");
+    _ = @import("component/kernel_runtime_test.zig");
     _ = @import("component/prompt_tool_coupling_test.zig");
     _ = @import("component/base_url_flag_test.zig");
     _ = @import("component/unknown_flag_test.zig");
@@ -42,6 +43,7 @@ comptime {
     _ = @import("component/message_origin_test.zig");
     _ = @import("component/startup_catalogs_test.zig");
     _ = @import("component/mcp_background_startup_test.zig");
+    _ = @import("component/mcp_startup_oauth_test.zig");
     _ = @import("component/bounded_exit_test.zig");
     _ = @import("component/mcp_permission_test.zig");
     _ = @import("component/builtin_tool_permission_test.zig");
@@ -80,6 +82,7 @@ comptime {
     _ = @import("component/ui_backend_test.zig");
     _ = @import("component/openai_responses_test.zig");
     _ = @import("component/diff_highlight_test.zig");
+    _ = @import("component/tool_card_registry_test.zig");
     _ = @import("component/web_ui_test.zig");
     _ = @import("component/web_message_config_test.zig");
     _ = @import("component/web_auth_test.zig");

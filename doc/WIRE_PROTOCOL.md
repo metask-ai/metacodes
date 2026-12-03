@@ -8,7 +8,7 @@ encoder and parser are `packages/coding/src/core/protocol/wire.zig`; routing by 
 capabilities is `packages/coding/src/core/protocol/frontend_capabilities.zig`. Conformance
 vectors: `tests/fixtures/wire/v1`. Evidence that a declaration changes what a
 frontend is asked: `apps/cli/tests/component/frontend_capabilities_test.zig` (HTTP
-surface and `SessionHost`) and `tests/e2e/frontend_capabilities_e2e.py` (the
+surface), `tests/component/frontend_capabilities_test.zig` (`SessionHost`) and `tests/e2e/frontend_capabilities_e2e.py` (the
 installed `serve` with a second-process frontend).
 [API.md](API.md#wire-lines-for-out-of-process-hosts) summarizes the same
 contract for embedders.

@@ -22,10 +22,11 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
-const agent_loop = cc.agent_loop;
+const agent_loop = core.agent_loop;
 const headless = cc.repl_headless;
-const Disposition = cc.output_semantics.Disposition;
+const Disposition = core.output_semantics.Disposition;
 
 const Wire = enum { anthropic, openai_chat, openai_responses, gemini };
 
@@ -215,7 +216,7 @@ fn runWireTurns(a: std.mem.Allocator, wire: Wire, bodies: []const []const u8, ma
     defer io_rt.deinit();
     const io = io_rt.io();
 
-    var conv = cc.conversation.Conversation.init(a);
+    var conv = core.conversation.Conversation.init(a);
     defer conv.deinit();
     try conv.appendText(.user, "write the report");
 
@@ -223,23 +224,23 @@ fn runWireTurns(a: std.mem.Allocator, wire: Wire, bodies: []const []const u8, ma
     defer lines.bytes.deinit(a);
     var stream = cc.repl_stream_json.StreamJsonBackend.init(a, .{ .ctx = @ptrCast(&lines), .writeFn = Lines.write });
     const be = stream.backend();
-    var ledger = cc.output_semantics.Ledger.init(a);
+    var ledger = core.output_semantics.Ledger.init(a);
     defer ledger.deinit();
 
     const result = switch (wire) {
         .anthropic => blk: {
-            var client = cc.client_mod.Client.initWithBaseUrl(a, io, "key", "model", url);
+            var client = core.client_mod.Client.initWithBaseUrl(a, io, "key", "model", url);
             defer client.deinit();
             break :blk try runLoop(a, &conv, client.provider(), &be, &ledger, max_turns);
         },
         .openai_chat, .openai_responses => blk: {
-            var client = cc.api_openai.OpenAIClient.init(a, io, "key", "model", url);
+            var client = core.api_openai.OpenAIClient.init(a, io, "key", "model", url);
             defer client.deinit();
             if (wire == .openai_responses) client.protocol = .responses;
             break :blk try runLoop(a, &conv, client.provider(), &be, &ledger, max_turns);
         },
         .gemini => blk: {
-            var client = cc.api_gemini.GeminiClient.init(a, io, "key", "gemini-2.5-flash", url);
+            var client = core.api_gemini.GeminiClient.init(a, io, "key", "gemini-2.5-flash", url);
             defer client.deinit();
             break :blk try runLoop(a, &conv, client.provider(), &be, &ledger, max_turns);
         },
@@ -281,15 +282,15 @@ fn runWireTurns(a: std.mem.Allocator, wire: Wire, bodies: []const []const u8, ma
 
 fn runLoop(
     a: std.mem.Allocator,
-    conv: *cc.conversation.Conversation,
-    provider: cc.api_provider.Provider,
-    be: *const cc.ui_backend.UiBackend,
-    ledger: *cc.output_semantics.Ledger,
+    conv: *core.conversation.Conversation,
+    provider: core.api_provider.Provider,
+    be: *const core.ui_backend.UiBackend,
+    ledger: *core.output_semantics.Ledger,
     max_turns: u32,
 ) !agent_loop.RunResult {
-    var perm = cc.permission.createContext(.bypass_permissions, a);
+    var perm = core.permission.createContext(.bypass_permissions, a);
     perm.no_interactive_prompt = true;
-    const no_tools: []const cc.json_mod.ToolDefinition = &.{};
+    const no_tools: []const core.json_mod.ToolDefinition = &.{};
     return agent_loop.run(conv, provider, no_tools, &perm, .{
         .max_turns = max_turns,
         .max_stream_turn_retries = 0,

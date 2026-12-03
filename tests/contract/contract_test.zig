@@ -1,6 +1,6 @@
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 const golden = @import("golden.zig");
 const normalize = @import("normalize.zig");
 const abi = @import("abi.zig");
@@ -13,6 +13,7 @@ const io = testing.io;
 const Env = struct {
     contract_root: []const u8,
     cli: []const u8,
+    runner: []const u8,
     mock_mcp: []const u8,
     agentcore_header: []const u8,
     agentcore_shared: []const u8,
@@ -26,6 +27,7 @@ const Env = struct {
         return .{
             .contract_root = try required("METACODES_CONTRACT_ROOT"),
             .cli = try required("METACODES_TEST_CLI_BIN"),
+            .runner = try required("METACODES_TEST_RUNNER_BIN"),
             .mock_mcp = try required("METACODES_CONTRACT_MOCK_MCP"),
             .agentcore_header = try required("METACODES_CONTRACT_AGENTCORE_HEADER"),
             .agentcore_shared = try required("METACODES_CONTRACT_AGENTCORE_SHARED"),
@@ -46,6 +48,12 @@ const Env = struct {
             return error.MissingContractEnvironment;
         };
         return std.mem.span(raw);
+    }
+
+    fn asRunner(env: Env) Env {
+        var runner = env;
+        runner.cli = env.runner;
+        return runner;
     }
 
     fn store(env: Env) golden.Store {
@@ -315,9 +323,39 @@ const cli_cases = [_]CliCase{
 };
 
 test "CLI: help text and the exit codes of the main error paths" {
-    const env = try Env.load();
+    try expectCliCases(try Env.load(), "metacodes", "cli", &cli_cases);
+}
+
+const runner_cases = [_]CliCase{
+    .{ .name = "help", .args = &.{"--help"} },
+    .{ .name = "teamwork-help", .args = &.{ "--preview=teamwork", "teamwork", "--help" } },
+    .{ .name = "error-unknown-flag", .args = &.{"--no-such-flag"} },
+    .{ .name = "error-no-prompt", .args = &.{} },
+    .{ .name = "error-web", .args = &.{ "--web", "0", "-p", "x" } },
+    .{ .name = "error-serve", .args = &.{ "serve", "0" } },
+    .{ .name = "error-no-credentials", .args = &.{ "-p", "x" } },
+    .{ .name = "check-providers-empty", .args = &.{"--check-providers"} },
+};
+
+test "runner: help text and the exit codes of the main error paths" {
+    try expectCliCases((try Env.load()).asRunner(), "metacodes-runner", "runner", &runner_cases);
+}
+
+test "runner: the fixed scenarios send the same provider requests and print the same stream-json events and session files as metacodes" {
+    const env = (try Env.load()).asRunner();
     var checker: Checker = .{ .store = env.store() };
-    for (cli_cases) |case| {
+    for (scenarios) |scenario| {
+        runScenario(env, &checker, scenario) catch |err| {
+            std.debug.print("runner scenario {s} failed: {s}\n", .{ scenario.name, @errorName(err) });
+            return err;
+        };
+    }
+    try checker.finish();
+}
+
+fn expectCliCases(env: Env, command: []const u8, dir: []const u8, cases: []const CliCase) !void {
+    var checker: Checker = .{ .store = env.store() };
+    for (cases) |case| {
         var scratch: Scratch = undefined;
         try scratch.init();
         defer scratch.deinit();
@@ -327,11 +365,11 @@ test "CLI: help text and the exit codes of the main error paths" {
         try args.appendSlice(a, case.args);
         const run = try runCli(&scratch, env, &.{}, args.items);
         var text: std.ArrayList(u8) = .empty;
-        try text.print(a, "$ metacodes", .{});
+        try text.print(a, "$ {s}", .{command});
         for (args.items) |arg| try text.print(a, " {s}", .{arg});
         try text.print(a, "\nexit: {d}\n--- stdout\n{s}--- stderr\n{s}", .{ run.exit_code, run.stdout, run.stderr });
         const normalized = try normalize.apply(a, text.items, .{ .literals = try literals(&scratch, env, &.{}) });
-        try checker.expect(a, try std.fmt.allocPrint(a, "cli/{s}.txt", .{case.name}), normalized);
+        try checker.expect(a, try std.fmt.allocPrint(a, "{s}/{s}.txt", .{ dir, case.name }), normalized);
     }
     try checker.finish();
 }

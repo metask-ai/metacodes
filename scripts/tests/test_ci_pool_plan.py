@@ -24,6 +24,7 @@ ON = plan.Switch(self_hosted=True, label="metacodes-macos-vm", slots=2, pickup_t
                  zig_build_jobs=8, timeout_minutes=60)
 LABEL = ON.label
 # ci.yml's job ids per platform.
+SDK_HOSTED = "sdk-bindings-macos"
 JOBS = {"macos": ("gates-macos", "gates-macos-vm", "gates-macos-watch", "gates-macos-result", "Gates (macOS)"),
         "windows": ("windows-gates", "windows-gates-vm", "windows-gates-watch", "gates-windows-result",
                     "Gates (Windows)")}
@@ -34,9 +35,9 @@ def iso(when: float) -> str:
 
 
 def job(status: str, created: float = NOW - 30, labels=(LABEL,), name: str = MACOS.pool_job,
-        conclusion: str = "") -> dict:
+        conclusion: str = "", started: float = NOW - 20) -> dict:
     return {"name": name, "status": status, "labels": list(labels), "created_at": iso(created),
-            "conclusion": conclusion or None}
+            "started_at": iso(started), "conclusion": conclusion or None}
 
 
 def decide(pool=plan.Occupancy(0, 0, 0.0), switch=ON, **kwargs):
@@ -84,8 +85,8 @@ class OccupancyTest(unittest.TestCase):
         jobs = [job("in_progress"), job("queued", created=NOW - 400), job("queued", created=NOW - 100),
                 job("completed"), job("in_progress", labels=("macos-latest",)), job("waiting"),
                 job("in_progress", labels=("metacodes-windows-vm",))]
-        self.assertEqual(plan.occupancy(jobs, LABEL, NOW), plan.Occupancy(1, 2, 400.0))
-        self.assertEqual(plan.occupancy(jobs, "metacodes-windows-vm", NOW), plan.Occupancy(1, 0, 0.0))
+        self.assertEqual(plan.occupancy(jobs, LABEL, NOW), plan.Occupancy(1, 2, 400.0, 20.0))
+        self.assertEqual(plan.occupancy(jobs, "metacodes-windows-vm", NOW), plan.Occupancy(1, 0, 0.0, 20.0))
         self.assertEqual(plan.occupancy([], LABEL, NOW), plan.Occupancy(0, 0, 0.0))
 
 
@@ -116,6 +117,35 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(mode, "hosted")
         self.assertIn("may be down", reason)
         self.assertEqual(decide(plan.Occupancy(0, 1, 60.0))[0], "self-hosted")
+
+    def test_a_full_pool_takes_the_gates_when_a_round_of_hosted_jobs_already_waits(self) -> None:
+        full = plan.Occupancy(2, 0, 0.0, 20 * 60.0)
+        backlog = plan.Occupancy(MACOS.hosted_slots, MACOS.hosted_slots, 600.0)
+        mode, reason = decide(full, hosted=backlog, hosted_slots=MACOS.hosted_slots)
+        self.assertEqual(mode, "self-hosted")
+        self.assertIn("queued behind the pool", reason)
+        cases = {
+            "hosted runners still have room": decide(full, hosted=plan.Occupancy(5, 4, 60.0),
+                                                     hosted_slots=MACOS.hosted_slots),
+            "hosted runners that never queue": decide(full, hosted=backlog, hosted_slots=WINDOWS.hosted_slots),
+            "someone already queued for the pool": decide(plan.Occupancy(2, 1, 60.0), hosted=backlog,
+                                                          hosted_slots=MACOS.hosted_slots),
+            "no pool job running": decide(plan.Occupancy(0, 2, 60.0), hosted=backlog,
+                                          hosted_slots=MACOS.hosted_slots),
+            "unknown hosted occupancy": decide(full, hosted=None, hosted_slots=MACOS.hosted_slots),
+        }
+        for case, (mode, reason) in cases.items():
+            with self.subTest(case=case):
+                self.assertEqual(mode, "hosted", reason)
+        self.assertEqual(decide(full, hosted=backlog, hosted_slots=MACOS.hosted_slots, member_pr=False)[0],
+                         "hosted")
+
+    def test_behind_a_full_pool_the_pickup_timeout_covers_the_running_jobs_time_limit(self) -> None:
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(1, 0, 0.0, 50 * 60.0)), 5)
+        self.assertEqual(plan.pickup_minutes(ON, None), 5)
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 0, 0.0, 20 * 60.0 + 1)), 5 + 40)
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 0, 0.0, 0.0)), 5 + 60)
+        self.assertEqual(plan.pickup_minutes(ON, plan.Occupancy(2, 0, 0.0, 90 * 60.0)), 5)
 
     def test_mains_warm_run_fills_both_cache_lines(self) -> None:
         self.assertEqual(decide(warm_cache="true", pool=None)[0], "both")
@@ -214,6 +244,25 @@ class VerdictTest(unittest.TestCase):
         # One platform's outputs never decide the other's check.
         self.assertFalse(plan.verdict(needs(MACOS, "self-hosted", hosted="skipped", watch="success",
                                             fallback="false", vm="success"), WINDOWS)[0])
+
+    def test_the_sdk_bindings_pass_where_they_ran(self) -> None:
+        def n(mode, sdk, gates="skipped", **watch):
+            value = needs(MACOS, mode, hosted=gates, **watch)
+            value[SDK_HOSTED] = {"result": sdk, "outputs": {}}
+            return value
+
+        cases = [
+            (n("hosted", "success", gates="failure", watch="skipped"), True),
+            (n("hosted", "failure", gates="success", watch="skipped"), False),
+            (n("self-hosted", "skipped", watch="success", fallback="false", vm="success"), True),
+            (n("self-hosted", "skipped", watch="success", fallback="false", vm="failure"), False),
+            (n("self-hosted", "success", gates="failure", watch="success", fallback="true"), True),
+            (n("self-hosted", "failure", gates="success", watch="success", fallback="true"), False),
+            (n("self-hosted", "skipped", gates="success", watch="success", fallback="true"), False),
+        ]
+        for value, passes in cases:
+            with self.subTest(needs=value):
+                self.assertEqual(plan.verdict(value, MACOS, hosted_id=SDK_HOSTED)[0], passes)
 
 
 class FakeAPI:
@@ -324,6 +373,20 @@ class CommandTest(unittest.TestCase):
         self.assertEqual((got["macos_mode"], got["windows_mode"]), ("hosted", "hosted"))
         self.assertEqual(got["windows_label"], plan.FALLBACK_LIMITS["windows"].label)  # every output stays defined
 
+    def test_plan_queues_behind_a_full_pool_while_hosted_runners_are_backed_up(self) -> None:
+        hosted = [job("queued", labels=("macos-latest",), name="Gates (macOS) / product")
+                  for _ in range(MACOS.hosted_slots)]
+        busy = [job("in_progress", started=NOW - 25 * 60), job("in_progress", started=NOW - 10 * 60)]
+        self.plan(FakeAPI(self.plan_routes(busy + hosted)))
+        got = self.outputs()
+        self.assertEqual(got["macos_mode"], "self-hosted")
+        self.assertIn("queued behind the pool", got["macos_reason"])
+        self.assertEqual(got["macos_pickup_timeout_minutes"], str(5 + 35))
+        self.output.unlink()
+        self.plan(FakeAPI(self.plan_routes(busy + hosted[1:])))
+        got = self.outputs()
+        self.assertEqual((got["macos_mode"], got["macos_pickup_timeout_minutes"]), ("hosted", "5"))
+
     def test_watch_follows_a_taken_job_to_its_end(self) -> None:
         api = FakeAPI({ATTEMPT_JOBS: [{"jobs": [job("queued", name=WINDOWS.pool_job)]},
                                       {"jobs": [job("in_progress", name=WINDOWS.pool_job)]},
@@ -377,6 +440,10 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(self.run_main(["verdict", "--platform", "windows"], env={"NEEDS": json.dumps(passing)}), 0)
         self.assertEqual(self.run_main(["verdict", "--platform", "macos"], env={"NEEDS": json.dumps(passing)}), 1)
         self.assertEqual(self.run_main(["verdict", "--platform", "windows"], env={"NEEDS": "{}"}), 1)
+        sdk = {**needs(MACOS, "hosted", hosted="failure", watch="skipped"), SDK_HOSTED: {"result": "success"}}
+        self.assertEqual(self.run_main(["verdict", "--platform", "macos", "--hosted-job", SDK_HOSTED],
+                                       env={"NEEDS": json.dumps(sdk)}), 0)
+        self.assertEqual(self.run_main(["verdict", "--platform", "macos"], env={"NEEDS": json.dumps(sdk)}), 1)
 
     def test_verdict_recovers_pool_conclusion_when_watch_crashes_without_outputs(self) -> None:
         watch_lost = needs(MACOS, "self-hosted", hosted="skipped", watch="failure")
@@ -493,9 +560,11 @@ class WorkflowTest(unittest.TestCase):
                 self.assertIn(f"watch --platform {name} ", step["run"])
                 self.assertEqual(spec["outputs"], {"fallback": "${{ steps.watch.outputs.fallback }}",
                                                    "vm_result": "${{ steps.watch.outputs.vm_result }}"})
-                # The watch outlives the pool job's own limit.
+                # The watch outlives the pool job's own limit, behind a running pool job too.
                 limit = plan.load_switches(ROOT / plan.SWITCH)[name]
-                self.assertGreater(spec["timeout-minutes"], limit.timeout_minutes + limit.pickup_timeout_minutes)
+                queued = limit.timeout_minutes if plan.PLATFORMS[name].hosted_slots else 0
+                self.assertGreater(spec["timeout-minutes"],
+                                   queued + limit.timeout_minutes + limit.pickup_timeout_minutes)
 
     def test_the_hosted_legs_run_unless_a_vm_took_the_gates(self) -> None:
         for name, (hosted_id, _, watch_id, _, _) in JOBS.items():
@@ -518,6 +587,31 @@ class WorkflowTest(unittest.TestCase):
                 evidence = self.jobs["full-pr-evidence"]["needs"]
                 self.assertIn(result_id, evidence)
                 self.assertNotIn(hosted_id, evidence)
+
+    def test_the_macos_sdk_bindings_run_in_the_pool_job_when_it_took_the_gates(self) -> None:
+        pool = self.jobs["gates-macos-vm"]
+        self.assertEqual(pool["env"]["SDK_ON_POOL"], "${{ needs.runner-plan.outputs.macos_mode == 'self-hosted' "
+                                                     "&& needs.scope.outputs.sdk != 'false' }}")
+        step = next(s for s in pool["steps"] if s.get("name") == "SDK bindings on the pool host")
+        self.assertEqual(step["if"], "matrix.release && env.SDK_ON_POOL == 'true' && env.FAST_PATH != 'true'")
+        self.assertEqual(step["run"], "scripts/ci_sdk_bindings.sh aarch64-macos")
+        for job_id in ("gates-linux", "gates-macos", "windows-gates", "windows-gates-vm"):
+            self.assertNotIn("SDK_ON_POOL", self.jobs[job_id].get("env", {}))
+        hosted = self.jobs[SDK_HOSTED]
+        self.assertEqual(sorted(hosted["needs"]), ["gates-macos-watch", "runner-plan", "scope"])
+        self.assertEqual(hosted["if"], "${{ !cancelled() && (needs.runner-plan.outputs.macos_mode != 'self-hosted' "
+                                       "|| needs.gates-macos-watch.outputs.fallback == 'true') }}")
+        self.assertEqual(hosted["steps"], self.jobs["sdk-bindings"]["steps"])
+        self.assertNotIn("macOS", {row["os"] for row in self.jobs["sdk-bindings"]["strategy"]["matrix"]["include"]})
+        result = self.jobs["sdk-bindings-macos-result"]
+        self.assertEqual(result["name"], "SDK bindings (macOS)")
+        self.assertEqual(result["needs"], ["runner-plan", "gates-macos-watch", SDK_HOSTED])
+        self.assertEqual(result["if"], "${{ always() }}")
+        self.assertEqual(result["steps"][-1]["run"],
+                         f"python3 scripts/ci_pool_plan.py verdict --platform macos --hosted-job {SDK_HOSTED}")
+        evidence = self.jobs["full-pr-evidence"]["needs"]
+        self.assertIn("sdk-bindings-macos-result", evidence)
+        self.assertNotIn(SDK_HOSTED, evidence)
 
     def test_only_the_pool_jobs_run_on_a_self_hosted_runner(self) -> None:
         labels = {switch.label for switch in plan.load_switches(ROOT / plan.SWITCH).values()}

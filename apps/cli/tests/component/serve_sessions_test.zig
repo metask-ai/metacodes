@@ -23,13 +23,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const pnet = @import("platform").net;
 const psync = @import("platform").sync;
 const ppaths = @import("platform").paths;
 const pfs = @import("platform").fs;
 
 const MultiDaemon = cc.daemon_serve_multi.MultiDaemon;
-const SessionId = cc.session_id.SessionId;
+const SessionId = core.session_id.SessionId;
 
 const TOKEN = "lifecycle-t0ken";
 const VERSION = "serve-sessions-test";
@@ -93,7 +94,7 @@ const Fixture = struct {
     uds_path: ?[]const u8,
     token: ?[]const u8,
     /// What `md` was started with, for `restartDaemon`.
-    config: cc.types_mod.Config,
+    config: core.types_mod.Config,
     daemon_options: cc.daemon_serve_multi.Options,
 
     const Setup = struct {
@@ -244,10 +245,10 @@ const Fixture = struct {
     /// Wait (≤ 5 s) for every lease on a destroyed session to come back, then
     /// reap it, as the daemon's main loop would.
     fn settle(self: *Fixture, id: SessionId) !void {
-        const deadline = cc.util_time.nowMs() + 5000;
+        const deadline = core.util_time.nowMs() + 5000;
         while ((self.md.leasesOf(id) orelse 0) != 0) {
-            if (cc.util_time.nowMs() >= deadline) return error.LeaseNeverReturned;
-            cc.util_time.sleepMs(10);
+            if (core.util_time.nowMs() >= deadline) return error.LeaseNeverReturned;
+            core.util_time.sleepMs(10);
         }
         self.md.reap();
         if (self.md.leasesOf(id) != null) return error.NotReaped;
@@ -302,9 +303,9 @@ const Stream = struct {
     }
 
     fn run(self: *Stream) void {
-        const deadline = cc.util_time.nowMs() + 30_000;
+        const deadline = core.util_time.nowMs() + 30_000;
         var chunk: [4096]u8 = undefined;
-        while (cc.util_time.nowMs() < deadline) {
+        while (core.util_time.nowMs() < deadline) {
             const n = pnet.recv(self.conn, &chunk);
             if (n == 0) break; // the peer closed
             if (n < 0) {
@@ -326,22 +327,22 @@ const Stream = struct {
 
     /// Wait (≤ 10 s) for `needle` to arrive.
     fn waitFor(self: *Stream, needle: []const u8) !void {
-        const deadline = cc.util_time.nowMs() + 10_000;
+        const deadline = core.util_time.nowMs() + 10_000;
         while (!self.contains(needle)) {
-            if (cc.util_time.nowMs() >= deadline) {
+            if (core.util_time.nowMs() >= deadline) {
                 std.debug.print("stream never showed {s}; got:\n{s}\n", .{ needle, self.bytes.items });
                 return error.StreamTimeout;
             }
-            cc.util_time.sleepMs(10);
+            core.util_time.sleepMs(10);
         }
     }
 
     /// Wait (≤ 10 s) for the peer to close.
     fn waitClosed(self: *Stream) !void {
-        const deadline = cc.util_time.nowMs() + 10_000;
+        const deadline = core.util_time.nowMs() + 10_000;
         while (!self.done.load(.acquire)) {
-            if (cc.util_time.nowMs() >= deadline) return error.StreamStillOpen;
-            cc.util_time.sleepMs(10);
+            if (core.util_time.nowMs() >= deadline) return error.StreamStillOpen;
+            core.util_time.sleepMs(10);
         }
     }
 
@@ -419,7 +420,7 @@ fn bodyOf(response: []const u8) []const u8 {
 }
 
 fn elapsedSince(start_ms: anytype) u64 {
-    return @intCast(cc.util_time.nowMs() - start_ms);
+    return @intCast(core.util_time.nowMs() - start_ms);
 }
 
 // ── the round trip ──────────────────────────────────────────────────────────
@@ -461,13 +462,13 @@ test "#254 create → message → the turn on SSE → listed → destroy ends th
     }
     // `generating` is live: it settles to false once the run is over.
     {
-        const deadline = cc.util_time.nowMs() + 5000;
+        const deadline = core.util_time.nowMs() + 5000;
         while (true) {
             const response = try fx.call("GET", "/sessions", "");
             defer a.free(response);
             if (std.mem.indexOf(u8, response, "\"generating\":false") != null) break;
-            if (cc.util_time.nowMs() >= deadline) return error.GeneratingNeverCleared;
-            cc.util_time.sleepMs(20);
+            if (core.util_time.nowMs() >= deadline) return error.GeneratingNeverCleared;
+            core.util_time.sleepMs(20);
         }
     }
 
@@ -524,19 +525,19 @@ test "#254 destroy while a turn is generating: bounded, the driver joined, the r
     // In flight: the provider holds the request and the session is generating.
     var path_buffer: [96]u8 = undefined;
     {
-        const deadline = cc.util_time.nowMs() + 10_000;
+        const deadline = core.util_time.nowMs() + 10_000;
         while (true) {
             if (fx.provider.requestCount() >= 1) {
                 const response = try fx.call("GET", Fixture.sessionPath(&path_buffer, id, "/state"), "");
                 defer a.free(response);
                 if (std.mem.indexOf(u8, response, "\"generating\":true") != null) break;
             }
-            if (cc.util_time.nowMs() >= deadline) return error.NeverGenerating;
-            cc.util_time.sleepMs(20);
+            if (core.util_time.nowMs() >= deadline) return error.NeverGenerating;
+            core.util_time.sleepMs(20);
         }
     }
 
-    const started = cc.util_time.nowMs();
+    const started = core.util_time.nowMs();
     {
         // The client gives up after 5 s without a byte: past that the status is moot.
         const response = try fx.call("POST", Fixture.lifecyclePath(&path_buffer, id, "destroy"), "");
@@ -591,7 +592,7 @@ test "#254 destroy never waits for leases: SSE and UDS attach end and give their
     const held = fx.md.resolve(id.asSlice()) orelse return error.NotResolvable;
     try std.testing.expectEqual(@as(?usize, 3), fx.md.leasesOf(id));
 
-    const started = cc.util_time.nowMs();
+    const started = core.util_time.nowMs();
     var path_buffer: [96]u8 = undefined;
     {
         const response = try fx.call("POST", Fixture.lifecyclePath(&path_buffer, id, "destroy"), "");
@@ -666,7 +667,7 @@ fn expectDestroyStopsBackgroundAgent(fx: *Fixture) !void {
     // (turn 1, the session's turn 2, the job's turn 1).
     var path_buffer: [96]u8 = undefined;
     {
-        const deadline = cc.util_time.nowMs() + 15_000;
+        const deadline = core.util_time.nowMs() + 15_000;
         while (true) {
             if (fx.provider.requestCount() >= 3) {
                 const response = try fx.call("GET", Fixture.sessionPath(&path_buffer, id, "/state"), "");
@@ -674,16 +675,16 @@ fn expectDestroyStopsBackgroundAgent(fx: *Fixture) !void {
                 if (std.mem.indexOf(u8, response, "\"state\":\"running\"") != null and
                     std.mem.indexOf(u8, response, "\"generating\":true") != null) break;
             }
-            if (cc.util_time.nowMs() >= deadline) return error.BackgroundJobNeverRan;
-            cc.util_time.sleepMs(20);
+            if (core.util_time.nowMs() >= deadline) return error.BackgroundJobNeverRan;
+            core.util_time.sleepMs(20);
         }
     }
-    cc.util_time.sleepMs(300); // both shells are spawned
+    core.util_time.sleepMs(300); // both shells are spawned
 
     // A lease keeps the closed session readable after the destroy.
     const held = fx.md.resolve(id.asSlice()) orelse return error.NotResolvable;
     defer held.release();
-    const started = cc.util_time.nowMs();
+    const started = core.util_time.nowMs();
     {
         const response = try fx.call("POST", Fixture.lifecyclePath(&path_buffer, id, "destroy"), "");
         defer a.free(response);
@@ -771,7 +772,7 @@ test "#254 the destroy's provider cancel is serialized with a route switch (App.
     // A route switch holds the lock while it builds a client and moves the kind.
     app.route_mutex.lock();
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{ &canceller, app });
-    cc.util_time.sleepMs(200);
+    core.util_time.sleepMs(200);
     const returned_during_switch = canceller.returned.load(.acquire);
     app.route_mutex.unlock();
     thread.join();
@@ -939,9 +940,9 @@ test "#254 create {resume:true} restores the persisted conversation; /sessions/<
     try std.testing.expect(std.mem.indexOf(u8, fx.provider.requestAt(0).?.body(), "first answer") == null);
 
     // The transcript continues: four records, none written twice.
-    const cwd = try cc.util_fs.getCwd(a);
+    const cwd = try core.util_fs.getCwd(a);
     defer a.free(cwd);
-    const dir = try cc.transcript.sessionDir(a, .{ .path = fx.state_root }, cwd, id);
+    const dir = try core.transcript.sessionDir(a, .{ .path = fx.state_root }, cwd, id);
     defer a.free(dir);
     var file_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const file = try std.fmt.bufPrint(&file_buffer, "{s}/transcript.jsonl", .{dir});
@@ -986,13 +987,13 @@ test "#254 with a token the /sessions routes need it; a refused create builds no
 
 test "#254 without the multi-session daemon the /sessions routes are 404 (--web, single-session serve)" {
     const a = std.testing.allocator;
-    var journal = cc.event_journal.EventJournal.init(a);
+    var journal = core.event_journal.EventJournal.init(a);
     defer journal.deinit();
     var wb = cc.web_backend.WebBackend.init(a, &journal);
     defer wb.deinit();
     var inbox = cc.web_submission.SubmissionQueue.init(a);
     defer inbox.deinit();
-    var abort = cc.util_abort.AbortSignal.init();
+    var abort = core.util_abort.AbortSignal.init();
     const State = struct {
         fn snapshot(_: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
             return allocator.dupe(u8, "{}");
@@ -1063,8 +1064,8 @@ test "#254 flags: --sessions N ≥ 0 and --max-sessions M ≥ 1 for serve only; 
     try std.testing.expectEqual(@as(?usize, null), plain.serve_sessions);
 }
 
-const swarm_team = cc.swarm_team;
-const swarm_mailbox = cc.swarm_mailbox;
+const swarm_team = core.swarm_team;
+const swarm_mailbox = core.swarm_mailbox;
 
 const AddMemberCtx = struct { name: []const u8, agent_id: []const u8, session: []const u8, lease: []const u8 };
 fn addMember(c: AddMemberCtx, tf: *swarm_team.TeamFile) anyerror!void {
@@ -1103,7 +1104,7 @@ test "#277 an idle daemon lead takes a teammate's reply as its next turn, withou
     // its SendMessage does), with the identity the roster records.
     var config_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const config_path = swarm_team.configPath(fx.state_root, "crew", &config_buffer);
-    const lease = cc.session_id.gen();
+    const lease = core.session_id.gen();
     try swarm_team.updateTeam(a, config_path, AddMemberCtx{
         .name = "solver",
         .agent_id = "solver@crew",
@@ -1116,16 +1117,16 @@ test "#277 an idle daemon lead takes a teammate's reply as its next turn, withou
 
     // No message from the client: the idle driver delivers the mail itself.
     try sse.waitFor("thanks solver");
-    const deadline = cc.util_time.nowMs() + 5000;
+    const deadline = core.util_time.nowMs() + 5000;
     while (fx.provider.requestCount() < 3) {
-        if (cc.util_time.nowMs() >= deadline) return error.NoTurnForTheMail;
-        cc.util_time.sleepMs(20);
+        if (core.util_time.nowMs() >= deadline) return error.NoTurnForTheMail;
+        core.util_time.sleepMs(20);
     }
     const third = (fx.provider.requestAt(2) orelse return error.MissingRequest).body();
     try std.testing.expect(std.mem.indexOf(u8, third, "teammate_id=\\\"solver\\\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, third, "the answer is 42") != null);
     // Read once: the next idle poll finds nothing, so no fourth request.
-    cc.util_time.sleepMs(3 * swarm_lead_poll_ms);
+    core.util_time.sleepMs(3 * swarm_lead_poll_ms);
     try std.testing.expectEqual(@as(usize, 3), fx.provider.requestCount());
 }
 
@@ -1331,13 +1332,13 @@ fn expectSessionQueued(fx: *Fixture, id: SessionId, queued: i64) !void {
 }
 
 fn waitSessionRequestOtherThan(fx: *Fixture, id: SessionId, previous: i64) !i64 {
-    const deadline = cc.util_time.nowMs() + 10_000;
-    while (cc.util_time.nowMs() <= deadline) {
+    const deadline = core.util_time.nowMs() + 10_000;
+    while (core.util_time.nowMs() <= deadline) {
         const state = try sessionState(fx, id);
         defer state.deinit();
         const pending = state.value.object.get("pending_request_id").?.integer;
         if (pending > 0 and pending != previous) return pending;
-        cc.util_time.sleepMs(20);
+        core.util_time.sleepMs(20);
     }
     return error.RequestNeverPending;
 }

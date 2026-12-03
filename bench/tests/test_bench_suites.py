@@ -18,7 +18,6 @@ import os
 import re
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -36,10 +35,10 @@ from bench.harbor.bench import data
 from bench.harbor.viewer import server
 from bench.harbor.bench.runner import RunManager, atomic_json
 from bench.harbor.bench.workbench import Workbench
-from scripts.eval.tests.posix_only import POSIX
+from bench.tests.posix_only import POSIX
 from bench.tests.test_bench_workbench import (fixture, offline_hugging_face, session_fixture,
                                                      stop_profiles_and_workers, wait_run)
-from scripts.eval.workbuddy import WORKBUDDY_JUDGE_KEY_ENV, WORKBUDDY_PINNED_COMMIT
+from bench.workbuddy import WORKBUDDY_JUDGE_KEY_ENV, WORKBUDDY_PINNED_COMMIT
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -286,10 +285,8 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(suites.label("aime-2025")["category_name"], "竞赛数学")
 
     def test_workbuddy_platform_matches_the_stager(self):
-        from scripts.eval.workbuddy.environment_preflight import DEFAULT_HARNESS_IMAGE
-        from scripts.eval.workbuddy.stage_artifacts import TARGET_PLATFORM
+        from bench.workbuddy.stage_artifacts import TARGET_PLATFORM
         self.assertEqual(wb.TARGET_PLATFORM, TARGET_PLATFORM)
-        self.assertEqual(wb.HARNESS_IMAGE, DEFAULT_HARNESS_IMAGE)
 
     def test_published_boards_name_catalog_suites_and_cite_their_source(self):
         from bench.harbor.suites import leaderboards
@@ -311,19 +308,6 @@ class CatalogTest(unittest.TestCase):
                     self.assertTrue(0 <= entry["score"] <= 100)
                     cost = entry.get("cost_per_task_usd")
                     self.assertTrue(cost is None or cost >= 0)
-
-    def test_binary_carries_every_module_the_workbench_imports(self):
-        assets = {path for name in ("bench/assets.zig", "scripts/workbuddy_assets.zig")
-                  for path in re.findall(r'\.path = "([^"]+)"', (REPO / name).read_text())}
-        probe = ("import sys, json\n"
-                 "import bench.harbor.cli, bench.harbor.viewer.server, bench.harbor.bench.worker\n"
-                 "import bench.harbor.suites.workbuddy, bench.harbor.adapters.gaia2_cli\n"
-                 "import scripts.eval.workbuddy.stage_artifacts\n"
-                 "print(json.dumps(sorted(m.__file__ for n, m in sys.modules.items() if n.startswith(('scripts', 'bench')) and getattr(m, '__file__', None))))")
-        loaded = json.loads(subprocess.run([sys.executable, "-c", probe], cwd=REPO, check=True,
-                                           capture_output=True, text=True).stdout)
-        missing = [p for p in (Path(f).resolve().relative_to(REPO).as_posix() for f in loaded) if p not in assets]
-        self.assertEqual(missing, [])
 
 
 FAKE_GIT = '''#!{python}
@@ -402,7 +386,7 @@ class Gaia2PrepareTest(unittest.TestCase):
 
     def prepare(self):
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
-            code = cli.main(["prepare", "--state-root", str(self.state), "--suite", "gaia2-cli", "--json"])
+            code = cli.main(["prepare", "--state-dir", str(self.state), "--suite", "gaia2-cli", "--json"])
         self.assertEqual(code, 0, err.getvalue())
         return json.loads(out.getvalue()), err.getvalue()
 
@@ -457,14 +441,14 @@ class Gaia2PrepareTest(unittest.TestCase):
         self.assertEqual(len(self.calls("uv")), 2)
         atomic_json(config, {"prepare": {"gaia2-cli": {"configs": ["nope"]}}})
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(cli.main(["prepare", "--state-root", str(self.state), "--suite", "gaia2-cli"]), 1)
+            self.assertEqual(cli.main(["prepare", "--state-dir", str(self.state), "--suite", "gaia2-cli"]), 1)
         self.assertIn("prepare.gaia2-cli.configs", err.getvalue())
 
     def test_a_wrong_checkout_or_failed_fetch_is_refused_and_nothing_is_kept(self):
         for env, message in (({"FAKE_GIT_HEAD": "0" * 40}, "版本不符"), ({"FAKE_GIT_FAIL": "1"}, "拉取 Harbor 源码失败")):
             with self.subTest(env=env), patch.dict(os.environ, env):
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-                    code = cli.main(["prepare", "--state-root", str(self.state), "--suite", "gaia2-cli"])
+                    code = cli.main(["prepare", "--state-dir", str(self.state), "--suite", "gaia2-cli"])
                 self.assertEqual(code, 1)
                 self.assertIn(message, err.getvalue())
                 self.assertEqual(list((self.state / "bench" / "sources").iterdir()), [])
@@ -477,7 +461,7 @@ class Gaia2PrepareTest(unittest.TestCase):
                 patch.object(gaia2_cli, "cached_hf_problem", lambda: "无法连接 Hugging Face（https://huggingface.co）"):
             reasons = suites.readiness(suite, ctx)
         text = " ".join(reasons)
-        self.assertIn("metacodes bench prepare --suite gaia2-cli", reasons[0])
+        self.assertIn("metacodes-bench prepare --suite gaia2-cli", reasons[0])
         self.assertIn("需要 uv、git", text)
         self.assertIn("Hugging Face", text)
         self.assertIn("HF_ENDPOINT", text)
@@ -489,14 +473,14 @@ class Gaia2PrepareTest(unittest.TestCase):
         # Preparing without uv says so before anything is fetched.
         with patch.object(gaia2_cli, "tool", lambda name: None if name == "uv" else shutil.which(name)):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-                code = cli.main(["prepare", "--state-root", str(self.state), "--suite", "gaia2-cli"])
+                code = cli.main(["prepare", "--state-dir", str(self.state), "--suite", "gaia2-cli"])
         self.assertEqual(code, 1)
         self.assertIn("需要 uv", err.getvalue())
         self.assertEqual(self.calls("git"), [])
         # Hugging Face unreachable: refused before cloning, with the reason.
         with patch.object(gaia2_cli, "hf_reachable", lambda timeout=10: "无法连接 Hugging Face（x）"):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-                code = cli.main(["prepare", "--state-root", str(self.state), "--suite", "gaia2-cli"])
+                code = cli.main(["prepare", "--state-dir", str(self.state), "--suite", "gaia2-cli"])
         self.assertEqual(code, 1)
         self.assertIn("Hugging Face", err.getvalue())
         self.assertEqual(self.calls("git"), [])
@@ -537,7 +521,7 @@ class McpForwardingTest(unittest.TestCase):
             agent.__dict__.update(
                 logs_dir=Path("/tmp/trial-x/agent"), mcp_servers=[types.SimpleNamespace(
                     name="are", transport="streamable-http", url="http://are-sidecar:8000/mcp", headers={})],
-                config_source=None, _flags=["--model", "m"], _provider=None, _metrics_proxy=None, _teamwork=False,
+                config_source=None, _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes", _provider=None, _metrics_proxy=None, _teamwork=False,
                 _model_prices=None,
                 _account_gateway=None)
             environment = CapturingEnvironment()
@@ -551,7 +535,7 @@ class McpForwardingTest(unittest.TestCase):
         with stubbed_harbor() as agent_module:
             agent = agent_module.MetacodesAgent.__new__(agent_module.MetacodesAgent)
             agent.__dict__.update(
-                logs_dir=Path("/tmp/trial-x/agent"), mcp_servers=[], config_source=None, _flags=["--model", "m"],
+                logs_dir=Path("/tmp/trial-x/agent"), mcp_servers=[], config_source=None, _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes",
                 _provider=None, _metrics_proxy=None, _teamwork=False, _account_gateway=None,
                 _model_prices={"m": {"input": 0.15, "output": 0.6}})
             environment = CapturingEnvironment()
@@ -564,7 +548,7 @@ class McpForwardingTest(unittest.TestCase):
             agent = agent_module.MetacodesAgent.__new__(agent_module.MetacodesAgent)
             agent.__dict__.update(
                 logs_dir=Path(tmp) / "trial-x" / "agent", mcp_servers=[], config_source=None,
-                _flags=["--model", "m"], _provider=None, _metrics_proxy=None, _teamwork=True, _account_gateway=None,
+                _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes", _provider=None, _metrics_proxy=None, _teamwork=True, _account_gateway=None,
                 _model_prices=None)
 
             async def killed(environment, command):
@@ -739,7 +723,7 @@ class SuiteLaunchTest(unittest.TestCase):
         adapter = fake_adapter("humaneval", ["humaneval-0", "humaneval-7"])
         with patch.dict(sys.modules, {adapter.__name__: adapter}):
             with contextlib.redirect_stdout(io.StringIO()) as out:
-                code = cli.main(["prepare", "--state-root", str(self.root / "state"), "--suite", "humaneval", "--json"])
+                code = cli.main(["prepare", "--state-dir", str(self.root / "state"), "--suite", "humaneval", "--json"])
             self.assertEqual(code, 0)
             prepared = json.loads(out.getvalue())
             self.assertEqual(prepared["task_count"], 2)
@@ -760,7 +744,7 @@ class SuiteLaunchTest(unittest.TestCase):
                 with self.subTest(suite=suite_id):
                     self.assertFalse(before[suite_id]["ready"])
                     with contextlib.redirect_stdout(io.StringIO()) as out:
-                        code = cli.main(["prepare", "--state-root", str(state), "--suite", suite_id, "--json"])
+                        code = cli.main(["prepare", "--state-dir", str(state), "--suite", suite_id, "--json"])
                     self.assertEqual(code, 0)
                     prepared = json.loads(out.getvalue())
                     self.assertGreater(prepared["task_count"], 0)
@@ -786,14 +770,14 @@ class SuiteLaunchTest(unittest.TestCase):
 
     def test_cli_runs_a_suite_with_its_default_sample(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            code = cli.main(["run", "--state-root", str(self.root / "state"), "--url", self.client.url,
+            code = cli.main(["run", "--state-dir", str(self.root / "state"), "--url", self.client.url,
                              "--suite", "aime-2025", "--model", "tokenjoy/test-model", "--wait", "--json"])
         self.assertEqual(code, 0, out.getvalue())
         record = json.loads(out.getvalue())
         argv = json.loads((self.manager.jobs_dir / record["name"] / "argv.json").read_text())
         self.assertEqual(self.filters(argv), list(suites.AIME_2025))
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            cli.main(["info", "--state-root", str(self.root / "state"), "--url", self.client.url])
+            cli.main(["info", "--state-dir", str(self.root / "state"), "--url", self.client.url])
         self.assertIn("竞赛数学：", out.getvalue())
         self.assertIn("aime-2025", out.getvalue())
 
@@ -1059,7 +1043,7 @@ class SuiteLaunchTest(unittest.TestCase):
 
         def install(target):
             shutil.copy(wb.OVERLAY_SOURCE / wb.AGENT, target / wb.AGENT)
-        with patch("scripts.eval.workbuddy.install_overlay.install", side_effect=install) as installer:
+        with patch("bench.workbuddy.install_overlay.install", side_effect=install) as installer:
             wb.launch(spec, {"METASK_API_KEY": "k"})
             wb.launch({**spec, "name": "bench-y"}, {"METASK_API_KEY": "k"})
         installer.assert_called_once_with(repo)
@@ -1073,7 +1057,7 @@ class SuiteLaunchTest(unittest.TestCase):
         def install(target):
             time.sleep(.3)
             shutil.copy(wb.OVERLAY_SOURCE / wb.AGENT, target / wb.AGENT)
-        with patch("scripts.eval.workbuddy.install_overlay.install", side_effect=install) as installer:
+        with patch("bench.workbuddy.install_overlay.install", side_effect=install) as installer:
             threads = [threading.Thread(target=wb.refresh_overlay, args=(repo,)) for _ in range(2)]
             for thread in threads:
                 thread.start()

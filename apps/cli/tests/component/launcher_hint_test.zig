@@ -14,6 +14,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const core = @import("test_core");
 
 const testing = std.testing;
 
@@ -33,13 +34,13 @@ const Cli = struct {
             try argv.append(self.arena, (try self.arena.dupeZ(u8, arg)).ptr);
         for (args) |arg| try argv.append(self.arena, (try self.arena.dupeZ(u8, arg)).ptr);
         try argv.append(self.arena, null);
-        const out = try cc.tools_common.spawnCaptureWithStderrTimed(
+        const out = try core.tools_common.spawnCaptureWithStderrTimed(
             argv.items,
             self.arena,
             null,
             30_000,
             null,
-            cc.tools_common.MAX_SPAWN_CAPTURE_BYTES,
+            core.tools_common.MAX_SPAWN_CAPTURE_BYTES,
             null,
         );
         if (out.exit_code == 0) {

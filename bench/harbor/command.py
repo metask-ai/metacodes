@@ -15,12 +15,16 @@ import shlex
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from scripts.eval.workbuddy.trace import TraceError, load_trace_ir
+from bench.workbuddy.trace import TraceError, load_trace_ir
 
 # Where the bundle lands in the task container.  Outside the task's own tree
 # (`/app`, `/workspace`, ...) so a verifier diff never sees it.
 REMOTE_BUNDLE = "/opt/metacodes"
 REMOTE_BINARY = REMOTE_BUNDLE + "/bin/metacodes"
+# What a trial runs: the CLI, or the kernel's headless runner
+# (doc/HEADLESS_RUNNER.md), which takes the same print-mode options.
+EXECUTABLES = ("metacodes", "metacodes-runner")
+DEFAULT_EXECUTABLE = "metacodes"
 REMOTE_KG_BIN = REMOTE_BUNDLE + "/vendor/tinykg/tinykg"
 # Harbor mounts the agent log directory here and copies it back to the host.
 REMOTE_LOGS = "/logs/agent"
@@ -192,7 +196,17 @@ class BundleError(ValueError):
     """The path given as the metacodes bundle is not a Linux release prefix."""
 
 
-def check_bundle(path: Path) -> Dict[str, Any]:
+def remote_binary(executable: str) -> str:
+    return f"{REMOTE_BUNDLE}/bin/{executable}"
+
+
+def checked_executable(name: str) -> str:
+    if name not in EXECUTABLES:
+        raise ValueError(f"unknown metacodes executable {name!r}: use one of {', '.join(EXECUTABLES)}")
+    return name
+
+
+def check_bundle(path: Path, executable: str = DEFAULT_EXECUTABLE) -> Dict[str, Any]:
     """Validate a release-layout prefix on the host and return its manifest.
 
     The bundle runs inside a Linux task container, so a macOS or Windows
@@ -220,7 +234,8 @@ def check_bundle(path: Path) -> Dict[str, Any]:
             f"{target.get('id') if isinstance(target, dict) else target!r}, "
             "but Harbor task containers are Linux"
         )
-    missing = [rel for rel in BUNDLE_EXECUTABLES if not (root / rel).is_file()]
+    required = BUNDLE_EXECUTABLES + (f"bin/{executable}",)
+    missing = [rel for rel in dict.fromkeys(required) if not (root / rel).is_file()]
     if missing:
         raise BundleError(
             "metacodes bundle is missing " + ", ".join(missing)

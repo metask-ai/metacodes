@@ -10,7 +10,7 @@
 //! 颜色走 theme.*,monochrome 自动无 ANSI。
 
 const std = @import("std");
-const app_mod = @import("../../../app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const types = @import("metacodes-internal").types;
 const verbs = @import("../verbs.zig");
 const Theme = @import("../theme.zig").Theme;

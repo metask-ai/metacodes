@@ -40,9 +40,9 @@ const registry_mod = @import("metacodes-internal").provider.registry;
 const Vendor = @import("metacodes-internal").provider.vendor.Vendor;
 const model_probe = @import("metacodes-internal").api.model_probe;
 const dialect_registry = @import("metacodes-internal").api.dialects.registry;
-const state_env = @import("state_env.zig");
+const state_env = @import("metacodes-runner").app.state_env;
 const prompt = @import("terminal_prompt.zig");
-const App = @import("../app.zig").App;
+const App = @import("metacodes-runner").app_root.App;
 const time = @import("metacodes-internal").util.time;
 
 const Slug = ids.Slug;
@@ -178,11 +178,7 @@ const AddArgs = struct {
     key_answered: bool = false,
 };
 
-/// What a provider whose server needs no key (Ollama, vLLM started without
-/// `--api-key`) stores as its key. A request is bound only with a credential,
-/// so a provider without one does not start and `/model` does not list it;
-/// such a server ignores the `Authorization` header this is sent in.
-pub const no_key_placeholder = "none";
+pub const no_key_placeholder = @import("metacodes-runner").startup.no_key_placeholder;
 
 /// The channel id of the channel speaking `wire`. One per wire, named by it,
 /// so adding a second protocol later never renames the first channel (offer

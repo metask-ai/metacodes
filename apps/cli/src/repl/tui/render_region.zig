@@ -15,7 +15,7 @@
 const std = @import("std");
 const sync = @import("metacodes-internal").platform.sync;
 const screen_mirror = @import("screen_mirror.zig");
-const app_mod = @import("../../app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const types = @import("metacodes-internal").types;
 const ansi = @import("ansi.zig");
 const term = @import("term.zig");
@@ -33,7 +33,7 @@ const SLASH_MENU_MAX_ROWS: usize = 10;
 const model_command = @import("../model_command.zig");
 const msg_queue = @import("../msg_queue.zig");
 const agent_tree = @import("widget/agent_tree.zig");
-const teamwork_progress = @import("metacodes-internal").teamwork.progress;
+const teamwork_board = @import("../teamwork_board.zig");
 const agent_job_registry = @import("metacodes-internal").core.agent_job_registry;
 const task_store = @import("metacodes-internal").core.task_store;
 const ui_mod = @import("ui.zig");
@@ -203,7 +203,7 @@ pub const RenderRegion = struct {
     size_override: ?term.TermSize = null,
     resize_settles_at: ?i64 = null,
     clock_ms: *const fn () i64 = util_time.nowMs,
-    teamwork_board: ?*teamwork_progress.Board = null,
+    teamwork_board: ?*teamwork_board.Board = null,
     teamwork_revision: u64 = 0,
     input_marks: bool = false,
 
@@ -1680,7 +1680,7 @@ pub const RenderRegion = struct {
         // key hint, so a draft keeps it; it is dropped when it does not fit
         // on the line, which must never wrap.
         var notice_buf: [96]u8 = undefined;
-        const mcp_startup = @import("../../app/mcp_startup.zig");
+        const mcp_startup = @import("metacodes-runner").app.mcp_startup;
         if (mcp_startup.notice(app.mcp_status.snapshot(), &notice_buf)) |n| {
             const lead: []const u8 = if (mode_plain.len == 0 and hint.len == 0) " " else " · ";
             const used = term.displayWidth(mode_plain) + term.displayWidth(hint);

@@ -14,6 +14,72 @@ empty `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- `RuntimeConfigV1.progress_updates` (offset 80, Revision 30, #1046): 1 sends
+  a Run whose tool rounds stay silent the bounded progress-update reminder;
+  0, the default, never does. Other values are `INVALID_ARGUMENT`.
+- `RuntimeConfigV1.settings` (offset 88, Revision 30) points at a nullable
+  `RuntimeSettingsV1` (120 bytes): log level, module filter, log file and
+  stderr policy, state root, model prices (`ModelPriceV1`, 72 bytes), install
+  layout and SIGPIPE policy. The library applies them to its own process state
+  on the first `runtime->create` that passes them and writes one
+  `runtime settings applied` info line; a later create may pass equal settings,
+  different ones are `INVALID_ARGUMENT`.
+- The Runtime table (40 bytes, Revision 30) ends with `lock_process_spawn` and
+  `unlock_process_spawn`: the library's process-wide child-process serial
+  lock, which a Host takes while it creates its own children's pipes or
+  inheritable handles so neither side forks into the other's window. The Zig
+  SDK exposes them as `RuntimeApi.lockProcessSpawn`/`unlockProcessSpawn`,
+  Rust as `RuntimeApi::lock_process_spawn`/`unlock_process_spawn`. The
+  library's Windows stdin pipe names now include the address of their
+  counter, so two copies of `base` in one process never collide.
+- The Auth table (80 bytes, Revision 30), the root's eighth: `status`,
+  `begin_login`, `poll_login`, `submit_login_input`, `complete_login`,
+  `cancel_login`, `release_login`, `logout` and `import_token_response` sign
+  the user in to Metask or another provider (browser with PKCE, device code,
+  or a pasted key), report what the state root stores and sign out, with JSON
+  requests and results that never carry a secret. A sign-in runs on a library
+  thread behind a `metask_agentcore_login` handle the Host polls.
+  `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) bounds a request. The Zig SDK exposes it
+  as `Api.auth()`, Rust as `Api::auth()`.
+- The header names each permission mode's spellings; the Zig SDK's
+  `PermissionMode` (`parseName`, `canonicalName`, `fromCode`), Python's
+  `permission_mode_code`, Node's `permissionModeCode` and Rust's
+  `permission_mode_code` parse them.
+
+### Changed
+
+- ABI revision 30. `RuntimeConfigV1.preview` is a set of `PREVIEW_*` bits,
+  one per preview feature (`EXECUTE_CODE` 1, `TEAMWORK` 2, `COMMENT_GUARD` 4,
+  `BACKGROUND_WATCHDOG` 8, `MONITOR_EVENTS` 16, `PREVIEW_ALL` 31), instead of
+  0 or 1 for every feature. A bit outside `PREVIEW_ALL` is
+  `INVALID_ARGUMENT`. Python `Runtime(preview=True)` and Node.js
+  `new Runtime({preview: true})` still enable every feature.
+
+### Migration
+
+- Pin the revision-30 library, manifest, header and SDK together; a
+  revision-29 consumer is refused at discovery.
+- Initialize `RuntimeConfigV1.progress_updates` to 0 and `settings` to null
+  (or zero the struct) unless you use them; `RuntimeConfigV1` keeps its 96
+  bytes and has no reserved word left.
+- A Windows consumer of the static library links `ws2_32` too: the sign-in's
+  loopback callback server uses Winsock. The manifest's
+  `link.system_libraries` lists it, so a build that reads them (the Zig SDK's
+  `build.zig`, the Rust crate) needs no change.
+- A hand-written root validator expects 88 bytes and a non-null 80-byte
+  `auth` table at offset 80 with all nine slots; the header's
+  `metask_agentcore_api_v1_is_compatible` and every SDK do so already.
+- A hand-written Runtime table or validator expects 40 bytes and the two
+  lock slots; the header's `metask_agentcore_api_v1_is_compatible` and every
+  SDK do so already.
+- A Host that set `preview = 1` to enable every preview feature sets
+  `METASK_AGENTCORE_PREVIEW_ALL`; `1` now enables only `ExecuteCode`.
+- A Host that set the library's state root, log or prices through the
+  environment keeps working; one that links the library beside its own copy
+  of `packages/base` passes them in `RuntimeSettingsV1` instead.
+
 ## 0.18.0 — 2026-12-01
 
 ### Fixed

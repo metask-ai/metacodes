@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const core = @import("test_core");
 const harness = @import("harness");
 const ppaths = @import("platform").paths;
 
@@ -114,13 +115,13 @@ test "U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/com
     const d_mode = session_service.execLine(&svc, alloc, "/mode auto");
     try std.testing.expect(d_mode.run == null);
     try std.testing.expectEqual(session_service.CommandOutcome.Kind.mode_changed, d_mode.outcome.kind);
-    try std.testing.expectEqual(cc.types_mod.PermissionMode.auto, app.permMode());
+    try std.testing.expectEqual(core.types_mod.PermissionMode.auto, app.permMode());
     // 连字符归一(web 客户端习惯)与非法名 fail-closed。
     try std.testing.expectEqual(session_service.CommandOutcome.Kind.mode_changed, session_service.execLine(&svc, alloc, "/mode accept-edits").outcome.kind);
-    try std.testing.expectEqual(cc.types_mod.PermissionMode.accept_edits, app.permMode());
+    try std.testing.expectEqual(core.types_mod.PermissionMode.accept_edits, app.permMode());
     const bad = session_service.execLine(&svc, alloc, "/mode not-a-mode");
     try std.testing.expectEqual(session_service.CommandOutcome.Kind.err, bad.outcome.kind);
-    try std.testing.expectEqual(cc.types_mod.PermissionMode.accept_edits, app.permMode()); // 未变
+    try std.testing.expectEqual(core.types_mod.PermissionMode.accept_edits, app.permMode()); // 未变
 
     // /vim 翻转(TUI 渲染留终端,状态变更单源)。
     const vim_before = app.config.vim_mode;
@@ -192,7 +193,7 @@ test "U11 parity: run Options 装配单源(web 只比 canonical 多 ui_requester
     defer fx.deinit();
     const app = fx.app;
 
-    var journal = cc.event_journal.EventJournal.init(std.testing.allocator);
+    var journal = core.event_journal.EventJournal.init(std.testing.allocator);
     defer journal.deinit();
     var wb = cc.web_backend.WebBackend.init(std.testing.allocator, &journal);
     defer wb.deinit();
@@ -208,7 +209,7 @@ test "U11 parity: run Options 装配单源(web 只比 canonical 多 ui_requester
     web_opts.progress_updates = canonical.progress_updates;
     web_opts.progress_updates_observe = canonical.progress_updates_observe;
     // 停滞闸门(stall gate)同属宿主契约字段:web 有人能一句话续接,默认 enforce;canonical 不带。
-    try std.testing.expectEqual(@as(?cc.stall_gate.Mode, .enforce), web_opts.stall_gate);
+    try std.testing.expectEqual(@as(?core.stall_gate.Mode, .enforce), web_opts.stall_gate);
     web_opts.stall_gate = canonical.stall_gate;
     try std.testing.expect(std.meta.eql(canonical, web_opts));
 }
@@ -217,7 +218,7 @@ test "U11 parity: 过程义务门是宿主契约字段,canonical 不带(delivery
     // Codex round 6 (2026-09-21):注入宏 run / web 会话走 canonical 装配,若 canonical 带
     // cadence,一次 `/commit` 就多落一条终局记录,trace 契约(每份 journal 一条)作废。
     // 排除是设计决定,本测试让"顺手接上"变成显式改动。正向面见
-    // apps/cli/tests/component/delivery_cadence_test.zig(REPL 主 run 与 headless 都接)。
+    // tests/component/delivery_cadence_test.zig(REPL 主 run 与 headless 都接)。
     var fx: AppFixture = undefined;
     try fx.setup();
     defer fx.deinit();
@@ -227,7 +228,7 @@ test "U11 parity: 过程义务门是宿主契约字段,canonical 不带(delivery
     app.config.delivery_cadence_first = 1;
     app.config.delivery_cadence_second = 2;
     const canonical = session_service.buildRunOptions(app, null);
-    const defaults = cc.agent_loop.Options{ .session = canonical.session, .abort = canonical.abort };
+    const defaults = core.agent_loop.Options{ .session = canonical.session, .abort = canonical.abort };
     try std.testing.expect(!canonical.delivery_cadence);
     try std.testing.expect(!canonical.delivery_cadence_observe);
     try std.testing.expect(std.meta.eql(defaults.delivery_cadence_thresholds, canonical.delivery_cadence_thresholds));
@@ -243,7 +244,7 @@ test "U11 parity: 过程义务门是宿主契约字段,canonical 不带(delivery
     app.config.learning_turn = true;
     try std.testing.expect(session_service.buildRunOptions(app, null).learning_turn == null);
     const headless_learning = cc.repl_headless.buildOptions(app, null, null, null, false, null, null, null).learning_turn.?;
-    try std.testing.expectEqual(cc.learning_turn.Mode.enforce, headless_learning.mode);
+    try std.testing.expectEqual(core.learning_turn.Mode.enforce, headless_learning.mode);
     app.config.check_gate = false;
     app.config.check_gate_observe = false;
     try std.testing.expect(cc.repl_headless.buildOptions(app, null, null, null, false, null, null, null).learning_turn == null);
@@ -363,27 +364,27 @@ test "L2 goal (issue #277): every CLI Run charges the App's goal and goal.json f
     defer a.free(url);
     // The App's allocator throughout, as the REPL uses it: the Run's records
     // join the App's Conversation.
-    var client = cc.client_mod.Client.initWithBaseUrl(app.allocator, fx.io_rt.io(), "key", "model", url);
+    var client = core.client_mod.Client.initWithBaseUrl(app.allocator, fx.io_rt.io(), "key", "model", url);
     defer client.deinit();
     try app.conversation.appendText(.user, "work on the goal");
-    var render = cc.writer_backend.WriterBackend.initNull();
+    var render = core.writer_backend.WriterBackend.initNull();
     const be = render.backend();
     var options = canonical;
     options.max_turns = 1;
-    const result = try cc.agent_loop.run(&app.conversation, client.provider(), &.{}, &app.permission_ctx, options, &be, app.allocator);
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    const result = try core.agent_loop.run(&app.conversation, client.provider(), &.{}, &app.permission_ctx, options, &be, app.allocator);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     const charged = app.goal_state.current.?.tokens_used;
     try std.testing.expect(charged > 0);
 
     // The Meter's observer wrote goal.json when the Run settled.
-    var loaded = cc.core_goal.State.init(a);
+    var loaded = core.core_goal.State.init(a);
     defer loaded.deinit();
     try loaded.loadFromDir(app.sessionDir() orelse return error.NoSessionDir);
     try std.testing.expectEqual(charged, loaded.current.?.tokens_used);
 }
 
 /// The text of the message at 0-based `index` of `conversation`.
-fn messageText(conversation: *const cc.conversation.Conversation, index: usize) []const u8 {
+fn messageText(conversation: *const core.conversation.Conversation, index: usize) []const u8 {
     return conversation.messages.items[index].blocks[0].text;
 }
 
@@ -393,7 +394,7 @@ test "L2 /edit (issue #432): web/daemon/TUI edit user message n, rerun from it, 
     try fx.setup();
     defer fx.deinit();
     const app = fx.app;
-    var journal = cc.event_journal.EventJournal.init(a);
+    var journal = core.event_journal.EventJournal.init(a);
     defer journal.deinit();
     var wb = cc.web_backend.WebBackend.init(a, &journal);
     defer wb.deinit();
@@ -473,9 +474,9 @@ test "L2 /edit (issue #432): web/daemon/TUI edit user message n, rerun from it, 
     // The transcript on disk follows the edit (a full rewrite), so a restart
     // restores messages 1-2 + the edited message, never the dropped turns.
     app.persistTranscript();
-    var restored = cc.conversation.Conversation.init(a);
+    var restored = core.conversation.Conversation.init(a);
     defer restored.deinit();
-    try cc.transcript.loadTranscript(&restored, app.sessionDir() orelse return error.NoSessionDir, a);
+    try core.transcript.loadTranscript(&restored, app.sessionDir() orelse return error.NoSessionDir, a);
     try std.testing.expectEqual(@as(usize, 3), restored.len());
     try std.testing.expectEqualStrings("q1", messageText(&restored, 0));
     try std.testing.expectEqualStrings("q2, edited", messageText(&restored, 2));

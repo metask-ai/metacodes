@@ -93,6 +93,22 @@ pub fn setLayout(layout: Layout) void {
     current_layout = layout;
 }
 
+pub fn adoptLayout(layout: Layout) error{AlreadyResolved}!void {
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    if (current_layout == layout) return;
+    if (cache_done.load(.acquire)) return error.AlreadyResolved;
+    current_layout = layout;
+}
+
+pub fn resetLayoutForTest() void {
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    current_layout = .development;
+    cached_resolution = null;
+    cache_done.store(false, .release);
+}
+
 pub fn currentLayout() Layout {
     _ = init_mutex.lock();
     defer _ = init_mutex.unlock();
@@ -110,6 +126,18 @@ pub var test_ripgrep_override: if (builtin.is_test) ?bool else void =
 /// 不受 PATH 上的 rg 版本影响(#460)。设置后必须 defer 复位为 null。
 pub var test_ripgrep_path_override: if (builtin.is_test) ?[:0]const u8 else void =
     if (builtin.is_test) null else {};
+
+pub var test_bundled_tools_dir_override: if (builtin.is_test) ?[]const u8 else void =
+    if (builtin.is_test) null else {};
+
+pub fn bundledToolsDir() ?[]const u8 {
+    if (comptime builtin.is_test) {
+        if (test_bundled_tools_dir_override) |forced| return forced;
+    }
+    const resolution = ripgrepResolution() catch return null;
+    if (resolution.source != .adjacent) return null;
+    return std.fs.path.dirname(resolution.path);
+}
 
 pub const RipgrepSource = enum { env, path, adjacent, fallback };
 const Step = enum { env, path, adjacent, library, fallbacks };

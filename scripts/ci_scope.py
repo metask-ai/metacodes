@@ -18,19 +18,14 @@ Scopes, narrowest first:
   manifest run; suites and TTY do not. Independent doc_references and
   release_docs outputs select protocol path/pin validation and the real
   documents-only release copy/verification steps, respectively.
-- `bench`: every changed path is documentation or a Bench platform file
-  (`bench/**`, `scripts/workbuddy_assets.zig`, and the WorkBuddy overlay the
-  Bench WorkBuddy runner installs: `scripts/eval/workbuddy/overlay/**`,
-  `install_overlay.py`, `scripts/eval/workbuddy_release_suite.py` and the
-  `scripts/eval/tests/test_workbuddy*.py` suites). Only the
-  Bench/Harbor Python unit suites, lint and basic doc/version checks run;
-  when Bench runtime code, embedded asset wiring or the CLI smoke changes,
-  `bench_smoke=true` also builds `metacodes` and runs `bench_cli_smoke.py`
-  on POSIX. A WorkBuddy file sets `workbuddy_tests=true` (and
-  `bench_smoke`): the Linux product leg provisions the pinned WorkBuddy
-  checkout and runs the `test_workbuddy*.py` suites against it and the
-  installed binary. Unrelated unit, integration, product, release, Lean, TTY
-  and SDK suites are skipped.
+- `bench`: every changed path is documentation or a file of the standalone
+  Bench package (`bench/**`). Only the Bench/Harbor Python unit suites, lint
+  and basic doc/version checks run; when Bench runtime code or the CLI smoke
+  changes, `bench_smoke=true` also runs `bench_cli_smoke.py` on POSIX: the
+  pip-installed package against the pinned metacodes release bundle, with no
+  Zig build. Unrelated unit, integration, product, release, Lean, TTY and SDK
+  suites are skipped. In every other scope a changed Bench file sets the same
+  two flags, since the evaluation suites no longer run the Bench suites.
 - `eval`: every changed path is documentation, Bench or the Python evaluation
   harness (`scripts/eval/**`, `evals/**`). The gates run in full, since
   `zig build test` runs the harness's suites and smokes against the built
@@ -50,7 +45,7 @@ Scopes, narrowest first:
   then is the declared dependency graph the real one, so the unit step runs
   `package_tests` (those steps) instead of `test:units`; integration,
   product, TTY and the contract snapshots still run. A test kept inside a
-  product package's directory (`apps/cli/tests/`, in the `tests` package of
+  product package's directory (`apps/cli/tests/`, in the `cli_tests` package of
   layers.zon) is that package's change: its `test:<package>` runs it.
   Within those steps each package's inline test binary runs only the tests
   of the files whose import closure (scripts/zig_closure.py) reaches a
@@ -64,7 +59,9 @@ Scopes, narrowest first:
   domain in BUILD_DOMAINS. The rest of the change selects as above, and
   what the CI files affect runs as well.
 - `full`: anything else, every manual run, an empty diff, a `migration`
-  pull request (its test IDs are compared on a complete run), a package with
+  pull request (its test IDs are compared on a complete run), a changed
+  gates-linux step that runs with the test IDs recorded (only a full run
+  attests their sources against tests/test_ids/linux-sources.tsv), a package with
   a baseline entry or without its test step anywhere in the affected set,
   and any error: `suites=true`, `tty=true`.
 
@@ -111,14 +108,9 @@ DIFF_EVENTS = ("pull_request", "merge_group", "local")
 RELEASE_DOCS = ("README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md")
 PROTOCOL = "evals/plugin-v1/protocol.json"
 BENCH_PREFIXES = ("bench/",)
-BENCH_FILES = ("scripts/workbuddy_assets.zig",)
 BENCH_TEST_PREFIX = "bench/tests/"
 BENCH_NO_SMOKE_PREFIXES = ("bench/harbor/viewer/static/",)
 BENCH_NO_SMOKE_FILES = ("bench/bench_ui_smoke.py",)
-WORKBUDDY_PREFIXES = ("scripts/eval/workbuddy/overlay/", "scripts/eval/tests/test_workbuddy")
-WORKBUDDY_FILES = ("scripts/eval/workbuddy/install_overlay.py", "scripts/eval/workbuddy_release_suite.py")
-WORKBUDDY_SUITES = (sys.executable, "-m", "unittest", "discover", "-s", "scripts/eval/tests", "-t", ".",
-                    "-p", "test_workbuddy*.py", "-v")
 EVAL_PREFIXES = ("scripts/eval/", "evals/")
 LAYERS = "layers.zon"
 LAYER_BASELINE = "layer_baseline.zon"
@@ -136,6 +128,11 @@ BUILD_DOMAINS = {
     "build/release.zig": ("checks", "units", "release"),
 }
 GATE_JOBS = ("gates-linux", "gates-macos", "gates-macos-vm", "windows-gates", "windows-gates-vm")
+TEST_ID_JOB = "gates-linux"
+TEST_ID_LEGS = ("units", "product", "checks")
+TEST_ID_RECORD = "METACODES_TEST_IDS_DIR="
+TEST_ID_WRITERS = ("zig build", "zig test", "unittest", "scripts.tests", "scripts/tests", TEST_ID_RECORD)
+TEST_ID_SOURCES = "tests/test_ids/linux-sources.tsv"
 JOB_LEGS = {
     "gates-macos-watch": GATE_LEGS,
     "windows-gates-watch": GATE_LEGS,
@@ -147,6 +144,8 @@ JOB_LEGS = {
     "tty-linux-result": ("tty",),
     "tty-windows-result": ("tty",),
     "sdk-bindings": ("sdk",),
+    "sdk-bindings-macos": ("sdk",),
+    "sdk-bindings-macos-result": ("sdk",),
     "merged-scopes": (),
     "tty-coverage": (),
 }
@@ -166,12 +165,12 @@ TTY_COVERAGE = "tests/tty/coverage.json"
 TTY_COVERAGE_MAX_AGE_DAYS = 14
 TTY_UNRELATED_TESTS = ("tests/component/", "tests/contract/", "tests/integration/", "tests/test_ids/")
 TESTS_PACKAGE = "tests"
-TEST_PACKAGES = ("testing", TESTS_PACKAGE)
-CLI_NO_TTY_PREFIXES = ("apps/cli/src/web/", "apps/cli/src/daemon/", "apps/cli/src/app/bench_cli.zig")
-CLI_PROVIDER_TTY_FILES = (
-    "apps/cli/src/repl/model_picker.zig",
+TEST_PACKAGES = ("testing", TESTS_PACKAGE, "cli_tests")
+CLI_NO_TTY_PREFIXES = ("apps/cli/src/web/", "apps/cli/src/daemon/")
+PROVIDER_TTY_FILES = (
+    "packages/runner/src/model_picker.zig",
     "apps/cli/src/repl/model_picker_view.zig",
-    "apps/cli/src/repl/next_step.zig",
+    "packages/runner/src/next_step.zig",
 )
 AGENTCORE_SDK_PREFIXES = ("sdk/python/", "sdk/node/", "sdk/rust/")
 AGENTCORE_SDK_FILES = (
@@ -185,18 +184,22 @@ BUILD_SCRIPT_SUITE = re.compile(r'"(scripts\.tests\.test_\w+)"')
 MIGRATION_LABEL = "migration"
 SUITE_ROOTS = ("tests/integration_suite.zig", "apps/cli/tests/suite.zig")
 TTY_BINARY = "apps/cli/src/main.zig"
+RUNNER_BINARY = "packages/runner/src/runner_main.zig"
 TEST_SOURCES = ("tests/", "apps/cli/tests/")
 TEST_MODULES: Dict[str, Optional[str]] = {
     "cc": TTY_BINARY,
+    "test_core": "tests/helpers/test_core.zig",
     "harness": "tests/_harness/mock_sse_server.zig",
     "platform": "packages/base/src/platform/platform.zig",
     "tinykg_binary": "tests/component/tinykg_binary.zig",
     "metacodes-internal": "src/internal.zig",
     "metacodes-core": "src/lib.zig",
+    "agentcore-sdk": "sdk/zig/root.zig",
+    "agentcore-abi": "packages/agentcore/abi_v1.zig",
+    "metask_agentcore_types": "sdk/zig/types.zig",
+    "metask_agentcore_protocol": "sdk/zig/protocol.zig",
     "hl": "lib/highlight-zig/src/lib.zig",
     "code_runtime": "packages/base/src/code/runtime.zig",
-    "bench_assets": "bench/assets.zig",
-    "workbuddy_assets": "scripts/workbuddy_assets.zig",
     "toolchain": "packages/base/src/util/toolchain.zig",
     "install_root": "apps/cli/src/install_root.zig",
     "vterm_screen_parity": "tests/fixtures/vterm/screen_parity.jsonl",
@@ -206,11 +209,12 @@ TEST_MODULES: Dict[str, Optional[str]] = {
 TEST_BINARIES = {
     "metacodes": TTY_BINARY,
     "metacodes-debug": TTY_BINARY,
+    "metacodes-runner": RUNNER_BINARY,
     "mock_mcp_server": "tests/_harness/mock_mcp_server.zig",
     "selfexe_probe": "tests/_harness/selfexe_probe.zig",
-    "update_unit_probe": "tests/_harness/update_unit_probe.zig",
+    "update_unit_probe": "apps/cli/tests/_harness/update_unit_probe.zig",
 }
-TEST_ENVIRONMENT = {"METACODES_TEST_CLI_BIN": TTY_BINARY}
+TEST_ENVIRONMENT = {"METACODES_TEST_CLI_BIN": TTY_BINARY, "METACODES_TEST_RUNNER_BIN": RUNNER_BINARY}
 SKIP_FILES_ENV = "METACODES_TEST_SKIP_FILES"
 TEST_SELECTION_ENV = "METACODES_TEST_SELECTION"
 UNRELATED_TO_SUITES = ("docs", "script-test", "tty-test")
@@ -232,11 +236,7 @@ def is_bench_test(path: str) -> bool:
 
 
 def is_bench(path: str) -> bool:
-    return path.startswith(BENCH_PREFIXES) or path in BENCH_FILES or is_bench_test(path) or is_workbuddy(path)
-
-
-def is_workbuddy(path: str) -> bool:
-    return path.startswith(WORKBUDDY_PREFIXES) or path in WORKBUDDY_FILES
+    return path.startswith(BENCH_PREFIXES)
 
 
 def bench_needs_smoke(status: str, path: str) -> bool:
@@ -317,7 +317,8 @@ def condition_tokens(condition: str) -> Optional[Tuple[str, ...]]:
 Value = Optional[object]
 
 
-def condition_value(tokens: Sequence[str], matrix: Callable[[str], Value], env: Callable[[str], Value]) -> Optional[bool]:
+def condition_value(tokens: Sequence[str], matrix: Callable[[str], Value], env: Callable[[str], Value],
+                    runner: Callable[[str], Value] = lambda name: None) -> Optional[bool]:
     position = 0
 
     def peek() -> Optional[str]:
@@ -363,6 +364,8 @@ def condition_value(tokens: Sequence[str], matrix: Callable[[str], Value], env: 
             return matrix(token[len("matrix."):])
         if token.startswith("env."):
             return env(token[len("env."):])
+        if token.startswith("runner."):
+            return runner(token[len("runner."):])
         return None
 
     def primary() -> Optional[bool]:
@@ -377,6 +380,8 @@ def condition_value(tokens: Sequence[str], matrix: Callable[[str], Value], env: 
             relation, right = take(), operand(take())
             if relation not in ("==", "!=") or left is None or right is None or type(left) is not type(right):
                 return None
+            if isinstance(left, str):
+                left, right = left.casefold(), right.casefold()
             return (left == right) == (relation == "==")
         return truth(left)
 
@@ -439,6 +444,7 @@ class StepRun:
 class Requirement:
     legs: FrozenSet[str]
     steps: Tuple[StepRun, ...] = ()
+    test_id_steps: Tuple[str, ...] = ()
 
 
 def changed_steps(before: Sequence[str], after: Sequence[str]) -> Optional[Tuple[FrozenSet[str], List[Tuple[str, ...]]]]:
@@ -456,6 +462,43 @@ def changed_steps(before: Sequence[str], after: Sequence[str]) -> Optional[Tuple
     return frozenset(legs), added
 
 
+def records_test_ids(step: Sequence[str], rows: Sequence[MatrixRow]) -> bool:
+    if not any(writer in line for line in step for writer in TEST_ID_WRITERS):
+        return False
+    tokens = step_condition(step)
+    if tokens is None:
+        return True
+    for row in rows:
+        values = dict(row)
+        if any(values.get(leg) is True for leg in TEST_ID_LEGS) and condition_value(
+                tokens, lambda key: values.get(key, False if key in GATE_LEGS else None), lambda name: None,
+                lambda name: "Linux" if name == "os" else None) is not False:
+            return True
+    return False
+
+
+def test_id_steps(before: Sequence[str], after: Sequence[str]) -> Tuple[str, ...]:
+    old, new = job_steps(before), job_steps(after)
+    if old is None or new is None or old[0] != new[0]:
+        return (f"the {TEST_ID_JOB} job settings",)
+
+    def recorded_from(steps: Sequence[Tuple[str, ...]]) -> int:
+        return next((index for index, step in enumerate(steps) if any(TEST_ID_RECORD in line for line in step)),
+                    len(steps))
+
+    rows = matrix_rows(old[0])
+    start = (recorded_from(old[1]), recorded_from(new[1]))
+    found: List[str] = []
+    matcher = difflib.SequenceMatcher(a=old[1], b=new[1], autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        changed = [step for index, step in enumerate(old[1][i1:i2], i1) if index >= start[0]]
+        changed += [step for index, step in enumerate(new[1][j1:j2], j1) if index >= start[1]]
+        found.extend(step_name(step) for step in changed if records_test_ids(step, rows))
+    return tuple(dict.fromkeys(found))
+
+
 def gate_job_legs(before: Sequence[str], after: Sequence[str]) -> FrozenSet[str]:
     found = changed_steps(before, after)
     return frozenset(GATE_LEGS) if found is None else found[0]
@@ -470,6 +513,7 @@ def workflow_requirement(before: str, after: str) -> Optional[Requirement]:
     aliasing = {job for job in old for anchor in anchors if any(f"*{anchor}" in line for line in old[job])} - changed
     legs: set = set()
     steps: List[StepRun] = []
+    recording = test_id_steps(old[TEST_ID_JOB], new[TEST_ID_JOB]) if TEST_ID_JOB in changed else ()
     for job in sorted(changed | aliasing):
         if job in GATE_JOBS and job in changed:
             found = changed_steps(old[job], new[job])
@@ -492,7 +536,7 @@ def workflow_requirement(before: str, after: str) -> Optional[Requirement]:
             legs |= set(JOB_LEGS[job])
         else:
             return None
-    return Requirement(frozenset(legs), tuple(steps))
+    return Requirement(frozenset(legs), tuple(steps), recording)
 
 
 def workflow_legs(before: str, after: str) -> Optional[FrozenSet[str]]:
@@ -517,6 +561,7 @@ def ci_requirement(changes: Sequence["Change"], before: Callable[[str], str],
                    after: Callable[[str], str]) -> Optional[Requirement]:
     legs = set()
     steps: List[StepRun] = []
+    recording: List[str] = []
     for status, path in changes:
         if not is_ci(path):
             continue
@@ -533,7 +578,8 @@ def ci_requirement(changes: Sequence["Change"], before: Callable[[str], str],
                 return None
             legs.update(found.legs)
             steps.extend(found.steps)
-    return Requirement(frozenset(legs), tuple(steps))
+            recording.extend(found.test_id_steps)
+    return Requirement(frozenset(legs), tuple(steps), tuple(recording))
 
 
 def skipped_step(requirement: Requirement, chosen: Dict[str, str], full: Dict[str, str]) -> Optional[str]:
@@ -1033,7 +1079,6 @@ class Selection:
     offline_eval: bool = True
     bench_tests: bool = False
     bench_smoke: bool = False
-    workbuddy_tests: bool = False
     inline_tests: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
     inline_note: str = ""
 
@@ -1089,7 +1134,7 @@ def path_tty_domains(
             return ("mcp", "smoke")
         if package == "coding" and path.startswith("packages/coding/src/kg/"):
             return ("kg", "smoke")
-        if package == "cli" and path in CLI_PROVIDER_TTY_FILES:
+        if path in PROVIDER_TTY_FILES:
             return ("provider", "smoke")
         return None
     return None
@@ -1152,12 +1197,30 @@ def with_requirement(chosen: Selection, requirement: FrozenSet[str]) -> Selectio
     return replace(merged, script_tests=()) if merged.complete else merged
 
 
+def bench_selection(changes: Sequence["Change"]) -> Tuple[bool, bool]:
+    if not changes:
+        return True, True
+    bench = [(status, path) for status, path in changes if is_bench(path)]
+    return bool(bench), any(bench_needs_smoke(status, path) for status, path in bench)
+
+
 def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout] = None,
            release_sources: Sequence[str] = RELEASE_DOCS,
            tty_domains: Optional[TtyDomains] = None,
            requirement: Optional[Requirement] = None,
            graph: Optional[SuiteGraph] = None,
            tty_coverage: Optional[TtyCoverage] = None) -> Selection:
+    chosen = suite_selection(scope, changes, layout, release_sources, tty_domains, requirement, graph, tty_coverage)
+    if scope == "docs":
+        return chosen
+    tests, smoke = bench_selection(changes)
+    return replace(chosen, bench_tests=chosen.bench_tests or tests, bench_smoke=chosen.bench_smoke or smoke)
+
+
+def suite_selection(scope: str, changes: Sequence["Change"], layout: Optional[Layout],
+                    release_sources: Sequence[str], tty_domains: Optional[TtyDomains],
+                    requirement: Optional[Requirement], graph: Optional[SuiteGraph],
+                    tty_coverage: Optional[TtyCoverage]) -> Selection:
     if scope == "ci" and requirement is not None:
         rest = [(status, path) for status, path in changes if not is_ci(path)]
         if not rest:
@@ -1172,28 +1235,22 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
         return Selection(suites=False, tty=False, sdk=False, units=False,
                          integration=False, product=False, release=False, offline_eval=False)
     if scope == "bench":
-        workbuddy = any(is_workbuddy(path) for _, path in changes) if changes else True
-        smoke = workbuddy or (
-            any(bench_needs_smoke(status, path) for status, path in changes if is_bench(path))
-            if changes else True
-        )
         return Selection(suites=False, tty=False, sdk=False, units=False,
-                         integration=False, product=False, release=False,
-                         offline_eval=False, bench_tests=True, bench_smoke=smoke, workbuddy_tests=workbuddy)
+                         integration=False, product=False, release=False, offline_eval=False)
     if scope == "eval":
         return Selection(suites=True, tty=False, sdk=False, units=True,
                          integration=True, product=True, release=True)
     if scope not in ("tests", "packages") or layout is None:
         return Selection(suites=True, tty=True, sdk=True, units=True,
                          integration=True, product=True, release=True,
-                         packages=layout.products if layout else ())
+                         packages=layout.products if layout else (), bench_tests=True, bench_smoke=True)
     kinds = {path: path_kind(path, layout, release_sources) for _, path in changes}
     modules = {"scripts.tests." + PurePosixPath(path).stem
                for status, path in changes if status != "D" and kinds[path] == "script-test"}
     # A shared fixture under tests/ can feed the TTY cases as well as the Zig
     # suites; a script suite build.zig names runs in test:units on every
     # platform, Windows included, so it keeps test:units.
-    suites = any(kind in ("suite-test", "eval", "bench") for kind in kinds.values())
+    suites = any(kind in ("suite-test", "eval") for kind in kinds.values())
     units = suites or bool(modules & layout.build_suites)
     if scope == "tests":
         tty_changes = [(status, path) for status, path in changes if kinds[path] in ("tty-test", "suite-test")]
@@ -1240,7 +1297,7 @@ def scope_outputs(scope: str, selection: Selection, doc_references: bool = True,
         "units": flag(selection.units), "integration": flag(selection.integration),
         "product": flag(selection.product), "release": flag(selection.release),
         "offline_eval": flag(selection.offline_eval), "bench_tests": flag(selection.bench_tests),
-        "bench_smoke": flag(selection.bench_smoke), "workbuddy_tests": flag(selection.workbuddy_tests),
+        "bench_smoke": flag(selection.bench_smoke),
         "replay": flag(selection.replay),
         "packages": ",".join(selection.packages), "package_tests": " ".join(selection.package_tests),
         "test_selection": selection.test_selection,
@@ -1367,6 +1424,9 @@ def decide(
         scope, reason = classify(paths, [path for status, path in found if status == "D"],
                                  document_protocol=document_protocol, release_sources=release_sources,
                                  layout=loaded, requirement=needed)
+        if scope == "ci" and needed is not None and needed.test_id_steps:
+            return "full", (f"full scope: the changed step {needed.test_id_steps[0]!r} runs with the test IDs recorded, "
+                            f"and only a full run attests their sources against {TEST_ID_SOURCES}")
         if scope == "ci" and needed is not None:
             chosen = select(scope, found, loaded, release_sources, requirement=needed)
             skipped = skipped_step(needed, scope_outputs(scope, chosen), scope_outputs("full", select("full")))
@@ -1415,7 +1475,6 @@ def write_summary(destination: str, event: str, base: str, candidate: str,
              f"| Release layout | {run(chosen.suites and chosen.release)} |",
              f"| Offline evaluation | {run(chosen.offline_eval)} |",
              f"| Bench unit suites | {run(chosen.bench_tests)} |",
-             f"| WorkBuddy suites | {run(chosen.workbuddy_tests)} |",
              f"| Bench CLI smoke | {run(chosen.bench_smoke)} |",
              f"| Changed script suites | {cell(' '.join(chosen.script_tests)) or 'None'} |",
              f"| Component and integration test files the change cannot reach (skipped) | {len(chosen.skip_tests)} |",
@@ -1447,19 +1506,18 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
     every changed script suite, which CI runs on a checks-leg step of its own
     when build.zig does not. The rest of the AGENTS.md checklist runs on its
     own."""
-    if selection.bench_tests:
-        commands = [[sys.executable, "scripts/eval/tests/run_shard.py", "--bench-only", "--jobs", "4", "-v"]]
-        if selection.bench_smoke and not windows:
-            commands.append([zig, "build", "test:bench-smoke"])
-        if selection.workbuddy_tests:
-            commands.append(list(WORKBUDDY_SUITES))
-        return commands
+    bench = [
+        [sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract"],
+        [sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"],
+    ] if selection.bench_tests else []
+    if selection.bench_smoke and not windows:
+        bench.append([sys.executable, "bench/bench_cli_smoke.py"])
     if not selection.suites:
-        return []
+        return bench
     scripts = tuple(scripts) + ((CI_SCOPE_TESTS,) if selection.replay and CI_SCOPE_TESTS not in scripts else ())
     unittest = [[sys.executable, "-m", "unittest", *scripts]] if scripts else []
     if scope in ("full", "eval"):
-        return [[zig, "build", "test"], *unittest]
+        return [[zig, "build", "test"], *unittest, *bench]
     steps = []
     if selection.units:
         steps.extend(list(selection.package_tests) or ["test:units"])
@@ -1479,7 +1537,7 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
         if selection.tty_cases:
             tty_cmd.extend(["--cases", ",".join(selection.tty_cases)])
         commands.append(tty_cmd)
-    return commands
+    return commands + bench
 
 
 def run_local(root: Path, scope: str, selection: Selection, zig: str, scripts: Sequence[str] = ()) -> int:

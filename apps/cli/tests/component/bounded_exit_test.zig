@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const core = @import("test_core");
 const platform = @import("platform");
 
 const net = platform.net;
@@ -14,11 +15,11 @@ const Stopwatch = struct {
     begun: i64,
 
     fn start() Stopwatch {
-        return .{ .begun = cc.util_time.nowMs() };
+        return .{ .begun = core.util_time.nowMs() };
     }
 
     fn ms(self: Stopwatch) i64 {
-        return cc.util_time.nowMs() - self.begun;
+        return core.util_time.nowMs() - self.begun;
     }
 };
 
@@ -100,7 +101,7 @@ const Session = struct {
     io_rt: std.Io.Threaded,
     app: *cc.app_module.App,
 
-    fn init(self: *Session, mode: cc.types_mod.McpConnect) !void {
+    fn init(self: *Session, mode: core.types_mod.McpConnect) !void {
         self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         errdefer self.arena.deinit();
         const a = self.arena.allocator();
@@ -159,7 +160,7 @@ const SilentListener = struct {
     fn serve(self: *SilentListener) void {
         var first_ms: ?i64 = null;
         while (!self.stopping.load(.acquire)) {
-            if (first_ms) |first| if (cc.util_time.nowMs() - first >= HOLD_MS) self.release();
+            if (first_ms) |first| if (core.util_time.nowMs() - first >= HOLD_MS) self.release();
             if (!net.pollReadable(self.listener.sock, 20)) continue;
             const sock = net.acceptConn(self.listener.sock) orelse continue;
             if (self.held_count == MAX_HELD) {
@@ -168,7 +169,7 @@ const SilentListener = struct {
             }
             self.held[self.held_count] = sock;
             self.held_count += 1;
-            if (first_ms == null) first_ms = cc.util_time.nowMs();
+            if (first_ms == null) first_ms = core.util_time.nowMs();
             _ = self.accepted.fetchAdd(1, .acq_rel);
         }
     }
@@ -365,9 +366,9 @@ test "L2 #672 /exit: an OTLP collector that never answers costs the exit the shu
     try session.init(.app_init);
     {
         errdefer session.deinit();
-        const exporter = cc.telemetry.processExporter() orelse return error.ExportNotConfigured;
-        try std.testing.expectEqual(cc.telemetry.config.DEFAULT_TIMEOUT_MS, exporter.config.timeout_ms);
-        const span: cc.telemetry.span.Span = .{
+        const exporter = core.telemetry.processExporter() orelse return error.ExportNotConfigured;
+        try std.testing.expectEqual(core.telemetry.config.DEFAULT_TIMEOUT_MS, exporter.config.timeout_ms);
+        const span: core.telemetry.span.Span = .{
             .trace_id = .random(),
             .span_id = .random(),
             .name = "probe-672",
