@@ -85,6 +85,7 @@ pub const provider = struct {
     pub const control_plane = @import("provider/control_plane.zig");
     pub const controls = @import("provider/controls.zig");
     pub const credential = @import("provider/credential.zig");
+    pub const custom_admin = @import("provider/custom_admin.zig");
     pub const custom_provider = @import("provider/custom_provider.zig");
     pub const host = @import("provider/host.zig");
     pub const ids = @import("provider/ids.zig");
