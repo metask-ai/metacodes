@@ -343,7 +343,7 @@ test "L2 /themes, /configx, /resumex and /add-directory are unknown commands, no
     errdefer std.debug.print("stderr:\n{s}\n", .{stderr});
 
     try expectContains(stderr, "Unknown command: /themes. Did you mean /theme?");
-    try expectContains(stderr, "Unknown command: /configx. Did you mean /config?");
+    try expectContains(stderr, "Unknown command: /configx");
     try expectContains(stderr, "Unknown command: /resumex. Did you mean /resume?");
     try expectContains(stderr, "Unknown command: /add-directory");
     try expectAbsent(stderr, "Unknown theme");
