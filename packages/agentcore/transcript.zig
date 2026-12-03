@@ -3,6 +3,7 @@ const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
 const provider = @import("provider.zig");
 const pfs = @import("platform").fs;
+const pdir = @import("platform").dir;
 const transcript = @import("metacodes-coding").core.transcript;
 const session_import = @import("metacodes-coding").core.session_import;
 const skill_catalog_handles = @import("skill_catalog_handles.zig");
@@ -144,6 +145,10 @@ fn canonicalCwd(arena: std.mem.Allocator, cwd: []const u8, failure: *Failure) Er
         error.OutOfMemory => auth.outOfMemory(failure),
         else => provider.invalid(failure, "invalid_cwd", &.{.{ .key = "cwd", .value = cwd }}),
     };
+    const root_z = arena.dupeZ(u8, workspace.root) catch return auth.outOfMemory(failure);
+    var listing = pdir.open(root_z.ptr) orelse
+        return provider.invalid(failure, "invalid_cwd", &.{.{ .key = "cwd", .value = cwd }});
+    pdir.close(&listing);
     return workspace.root;
 }
 
