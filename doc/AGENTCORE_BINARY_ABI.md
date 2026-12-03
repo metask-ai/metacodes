@@ -3058,19 +3058,23 @@ item stays opaque). Messages before `compact_boundary` were summarized into
 ### Background jobs
 
 The `jobs` table lists, reads and stops one Session's background work: the
-shell commands its `Bash` tool started with `run_in_background` (`shell`) and
-its cron jobs (`scheduled`). A Session sees only its own jobs.
+shell commands its `Bash` tool started with `run_in_background` (`shell`), its
+cron jobs (`scheduled`) and its sub-agents (`agent`, see "Sub-agents and
+tasks"). A Session sees only its own jobs.
 
 | Slot | Request | Result |
 |---|---|---|
-| `jobs->list(session, request_json, out_result_json, out_error)` | `{"if_changed_from"}` (optional) | `{"revision","changed":true,"shell":[…],"scheduled":[…]}`, or `{"revision","changed":false}` when `revision` equals `if_changed_from` |
-| `jobs->describe(session, request_json, out_result_json, out_error)` | `{"kind","id","max_output_bytes":16384}` | `{"job":{…},"stdout":{"total_bytes","tail"},"stderr":{…}}` for `shell`, `{"job":{…}}` for `scheduled` |
+| `jobs->list(session, request_json, out_result_json, out_error)` | `{"if_changed_from"}` (optional) | `{"revision","changed":true,"shell":[…],"scheduled":[…],"agent":[…]}`, or `{"revision","changed":false}` when `revision` equals `if_changed_from` |
+| `jobs->describe(session, request_json, out_result_json, out_error)` | `{"kind","id","max_output_bytes":16384}` | `{"job":{…},"stdout":{"total_bytes","tail"},"stderr":{…}}` for `shell`, `{"job":{…}}` for `scheduled`, `{"job":{…},"output":{"total_bytes","tail"}}` for `agent` |
 | `jobs->cancel(session, request_json, out_result_json, out_error)` | `{"kind","id"}` | `{"job":{…}}` after it stopped |
 
 A `shell` job is `{"kind":"shell","id","monitor","status","exit_code","started_ms","ended_ms","command"}`
 with `status` `running`, `exited`, `killed` or `failed`; a `scheduled` job is
 `{"kind":"scheduled","id","next_fire_unix","recurring"}`, `recurring` being
-its cron expression or null for a one-shot job. `revision` is a digest of the
+its cron expression or null for a one-shot job; an `agent` job is
+`{"kind":"agent","id","status","description","agent_type","foreground","turns","tool_calls","tokens","started_ms"}`
+with `status` `running`, `done`, `failed` or `killed`, and its `output` is
+what the sub-agent wrote so far. `revision` is a digest of the
 listed jobs below 2^53: a Host polls `list` with the last `revision` and
 redraws only when `changed`. Shell jobs are listed and stopped while a Run is
 in progress; cron jobs belong to the Session's Run, so while one runs
@@ -3079,6 +3083,24 @@ in progress; cron jobs belong to the Session's Run, so while one runs
 stream, null once its spool is gone. Stopping a shell job uses the same
 process-group stop as `KillShell`; a job that already ended is `job_finished`
 and an unknown one `job_not_found`.
+
+### Sub-agents and tasks
+
+A Runtime that names them in `builtin_tools` offers a Session's model the
+CLI's sub-agent and task tools: `Task` (a sub-agent, in the foreground or with
+`run_in_background`), `TaskOutput` and `TaskStop` for background sub-agents,
+and the task ledger `TaskCreate`, `TaskGet`, `TaskList` and `TaskUpdate`. A
+Runtime that does not name them is unchanged, its requests carry the same
+bytes; `TaskBatch` and the `Agent` alias are not offered. A sub-agent runs on
+the Session's route: its model, endpoint and credential, including a
+credential replaced with `update_credential`, and its sandbox and workspace.
+A Session's task ledger lives as
+long as the Session and is not part of its checkpoint.
+
+A background sub-agent is a `jobs` entry of kind `agent`. While one runs,
+`set_model` and changing the route are BUSY, since the sub-agent runs on that
+model and route; stop it with `jobs->cancel` or wait for it. Destroying the
+Session stops every sub-agent it started.
 
 ### Knowledge graph
 
@@ -3113,7 +3135,7 @@ except `request_background`, writes a JSON result; a refusal writes
 
 | Slot | Request | Result |
 |---|---|---|
-| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe"}` | the policy in effect, every field present |
+| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications"}` | the policy in effect, every field present |
 | `session_control->reload_hooks(session, request_json, out_result_json, out_error)` | `{}` | `{"pre_tool_use","post_tool_use","stop","pre_compact","post_compact","problems":[{"kind","source","location","message"}]}` |
 | `session->run_shell(session, request_json, out_result_json, out_error)` | `{"command"}` | `{"result","message_position"}` |
 | `session->request_background(session, run_id, out_error)` | none | none |
@@ -3129,7 +3151,11 @@ thresholds that do not rise is `invalid_run_policy` with the field in
 `RuntimeSettingsV1.model_prices`; a Run that reaches it ends with `budget` at
 the next turn. The cost budget holds for every Run, a Skill invocation that
 runs in its own context included; the gates hold for text Runs, as the CLI
-arms them only for a prompt. The call is a mutation: BUSY while a Run,
+arms them only for a prompt. `background_job_notifications` (off by default)
+makes a Run, as the CLI's does, wait at its end for the background shell
+commands it started and tell the model when each ends, so a Run that starts
+one may last until it finishes; off, the Run ends as soon as the model does
+and the jobs keep running. The call is a mutation: BUSY while a Run,
 compact, checkpoint or other mutation is in progress.
 
 `request_background` names the active Run by `run_id`, a Skill invocation
