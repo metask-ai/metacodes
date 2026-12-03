@@ -542,6 +542,8 @@ pub const SkillDescriptor = struct {
     content_revision: []const u8,
     display_name: []const u8,
     description: []const u8,
+    argument_hint: []const u8,
+    user_invocable: bool,
     argument_schema: SkillArgumentSchema,
 };
 
@@ -1994,7 +1996,7 @@ test "Skill catalog decoder owns and validates the public descriptor" {
     const skill_id = "c97ace4c8fef2cee8fa0f3c9f52aab18dbd4f42438afe362ffb8f75ce4c04b84";
     const encoded = try std.fmt.allocPrint(
         a,
-        "{{\"schema\":\"metask.skill-catalog/v1\",\"catalog_scope_id\":\"{s}\",\"catalog_revision\":\"{s}\",\"health\":\"healthy\",\"skills\":[{{\"skill_id\":\"{s}\",\"skill_policy_key\":\"review\",\"invocation_name\":\"review\",\"source\":{{\"provider_id\":\"agents.directory\",\"source_scope\":\"workspace\",\"source_instance_id\":\"agents.workspace.default\",\"contribution_id\":\"{s}\"}},\"content_revision\":\"{s}\",\"display_name\":\"Review\",\"description\":\"Review a target\",\"argument_schema\":{{\"schema\":\"metask.skill-arguments/v1\",\"max_values\":64,\"names\":[\"target\"]}}}}],\"issues\":[]}}",
+        "{{\"schema\":\"metask.skill-catalog/v1\",\"catalog_scope_id\":\"{s}\",\"catalog_revision\":\"{s}\",\"health\":\"healthy\",\"skills\":[{{\"skill_id\":\"{s}\",\"skill_policy_key\":\"review\",\"invocation_name\":\"review\",\"source\":{{\"provider_id\":\"agents.directory\",\"source_scope\":\"workspace\",\"source_instance_id\":\"agents.workspace.default\",\"contribution_id\":\"{s}\"}},\"content_revision\":\"{s}\",\"display_name\":\"Review\",\"description\":\"Review a target\",\"argument_hint\":\"\",\"user_invocable\":true,\"argument_schema\":{{\"schema\":\"metask.skill-arguments/v1\",\"max_values\":64,\"names\":[\"target\"]}}}}],\"issues\":[]}}",
         .{ scope_id, revision, skill_id, scope_id, revision },
     );
     var parsed = try decodeSkillCatalog(a, encoded);
@@ -2043,7 +2045,7 @@ test "Skill catalog decoder preserves identity semantics for the consumer" {
     const review_id = "c97ace4c8fef2cee8fa0f3c9f52aab18dbd4f42438afe362ffb8f75ce4c04b84";
     const mismatched = try std.fmt.allocPrint(
         a,
-        "{{\"schema\":\"metask.skill-catalog/v1\",\"catalog_scope_id\":\"{s}\",\"catalog_revision\":\"{s}\",\"health\":\"healthy\",\"skills\":[{{\"skill_id\":\"{s}\",\"skill_policy_key\":\"workctl\",\"invocation_name\":\"workctl\",\"source\":{{\"provider_id\":\"agents.directory\",\"source_scope\":\"workspace\",\"source_instance_id\":\"workspace.extra\",\"contribution_id\":\"{s}\"}},\"content_revision\":\"{s}\",\"display_name\":\"Workctl\",\"description\":\"Operate Work Agent\",\"argument_schema\":{{\"schema\":\"metask.skill-arguments/v1\",\"max_values\":64,\"names\":[]}}}}],\"issues\":[]}}",
+        "{{\"schema\":\"metask.skill-catalog/v1\",\"catalog_scope_id\":\"{s}\",\"catalog_revision\":\"{s}\",\"health\":\"healthy\",\"skills\":[{{\"skill_id\":\"{s}\",\"skill_policy_key\":\"workctl\",\"invocation_name\":\"workctl\",\"source\":{{\"provider_id\":\"agents.directory\",\"source_scope\":\"workspace\",\"source_instance_id\":\"workspace.extra\",\"contribution_id\":\"{s}\"}},\"content_revision\":\"{s}\",\"display_name\":\"Workctl\",\"description\":\"Operate Work Agent\",\"argument_hint\":\"\",\"user_invocable\":true,\"argument_schema\":{{\"schema\":\"metask.skill-arguments/v1\",\"max_values\":64,\"names\":[]}}}}],\"issues\":[]}}",
         .{ hash, hash, review_id, hash, hash },
     );
     defer a.free(mismatched);
@@ -2067,6 +2069,8 @@ test "Skill catalog decoder preserves identity semantics for the consumer" {
         .content_revision = hash,
         .display_name = "Review",
         .description = "Review code",
+        .argument_hint = "",
+        .user_invocable = true,
         .argument_schema = .{
             .schema = "metask.skill-arguments/v1",
             .max_values = MAX_SKILL_ARGUMENT_VALUES_V1,
@@ -2102,6 +2106,8 @@ test "Skill catalog decoder enforces the public Skill slot limit" {
         .content_revision = hash,
         .display_name = "Review",
         .description = "Review code",
+        .argument_hint = "",
+        .user_invocable = true,
         .argument_schema = .{
             .schema = "metask.skill-arguments/v1",
             .max_values = MAX_SKILL_ARGUMENT_VALUES_V1,
