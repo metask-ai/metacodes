@@ -52,9 +52,7 @@ const Polled = sign_in.Polled;
 const version_info = @import("metacodes-base").version_info;
 const invocation = @import("metacodes-runner").app.invocation;
 const teammate_route_mod = @import("metacodes-runner").app.teammate_route;
-const kernel_commands = @import("metacodes-runner").kernel_commands;
 const login_status = @import("metacodes-runner").login_status;
-pub const kgDiagnosis = kernel_commands.kgDiagnosis;
 pub const app_state_env = @import("metacodes-runner").app.state_env; // pub: component tests read the template and the parser
 const state_env_mod = app_state_env;
 pub const app_route_state = @import("metacodes-runner").app.route_state; // pub: component tests read the banner and the reminder
@@ -66,6 +64,7 @@ pub const app_providers_cli = @import("app/providers_cli.zig");
 const presets_mod = app_presets;
 const build_options = @import("build_info");
 pub const kernel_runtime = @import("kernel_runtime.zig");
+const runner_forward = @import("runner_forward.zig");
 pub const permission_names = @import("permission_names.zig");
 const kernel_auth = @import("kernel_auth.zig");
 const key_sign_in = @import("metacodes-runner").key_sign_in;
@@ -161,6 +160,7 @@ test "compact summary module tests are reachable from root" {
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
+    forwardKernelCommand(init, allocator);
 
     // SIGPIPE 全局忽略:向已关闭的 pipe/socket 写(hook 子进程 stdin、web SSE、子进程管道)默认会
     // 收 SIGPIPE 直接杀进程;改成 SIG_IGN → write 返 EPIPE(n<0)由各处的 `n<=0` 分支优雅处理。
@@ -186,9 +186,6 @@ pub fn main(init: std.process.Init) !void {
     startup.recordInvocation(init, allocator);
     const leading_state_dir = startup.begin(init, allocator);
 
-    if (kernel_commands.run(init, allocator, leading_state_dir.consumed, startKernelForCommand)) |code| {
-        std.process.exit(code);
-    }
     if (try maybeRunAuthCommand(init, allocator, leading_state_dir.consumed)) |code| {
         std.process.exit(code);
     }
@@ -197,9 +194,14 @@ pub fn main(init: std.process.Init) !void {
     try startup.start(init, leading_state_dir, terminal.frontend());
 }
 
-fn startKernelForCommand(state_dir: []const u8) bool {
-    kernel_runtime.start(.{ .state_dir = state_dir, .release_layout = build_options.release_layout }) catch return false;
-    return true;
+fn forwardKernelCommand(init: std.process.Init, allocator: std.mem.Allocator) void {
+    var argv: std.ArrayList([:0]const u8) = .empty;
+    var args = startup.argsIter(init);
+    defer args.deinit();
+    while (args.next()) |arg| argv.append(allocator, allocator.dupeZ(u8, arg) catch return) catch return;
+    const subcommand = runner_forward.forwardedCommand(argv.items, startup.leadingStateDir(init, allocator).consumed) orelse return;
+    startup.recordInvocation(init, allocator);
+    runner_forward.run(allocator, argv.items, subcommand, startup.invokedCommand(allocator));
 }
 
 const Terminal = struct {
@@ -2259,6 +2261,7 @@ test {
     _ = &@import("app/terminal_setup/cli.zig");
     _ = &@import("session_service.zig");
     _ = &@import("kernel_runtime.zig");
+    _ = &@import("runner_forward.zig");
     _ = &@import("permission_names.zig");
     _ = &@import("repl/loop.zig");
     _ = &@import("repl/replay.zig");

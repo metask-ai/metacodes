@@ -6,12 +6,12 @@
 //! daemon readiness probe, the tool envelope and the doctor report.
 
 const std = @import("std");
-const cc = @import("cc");
 const core = @import("test_core");
 const platform = @import("platform");
 const pfs = platform.fs;
 const paths = platform.paths;
 const KgClient = core.kg_client.KgClient;
+const kgDiagnosis = @import("metacodes-runner").kernel_commands.kgDiagnosis;
 const BUILD_ID = "sha256:" ++ ("a" ** 64);
 /// None of these may leak from the developer's shell into a classification test.
 fn clearKgEnv() void {
@@ -70,7 +70,7 @@ test "KgState: doctor names the configuration source and shares the repair hint"
     defer home.deinit();
 
     // No client at all (App could not build one): still a hint, never "-".
-    const none = (try cc.kgDiagnosis(a, null, home.root())).?;
+    const none = (try kgDiagnosis(a, null, home.root())).?;
     defer none.deinit(a);
     try std.testing.expectEqualStrings("unconfigured", none.state);
     try std.testing.expectEqualStrings(KgClient.hintFor(.unconfigured), none.hint);
@@ -78,7 +78,7 @@ test "KgState: doctor names the configuration source and shares the repair hint"
     // Default path: reported even though the file does not exist yet.
     var plain = try initClient(a, home.root());
     defer plain.deinit();
-    const plain_diag = (try cc.kgDiagnosis(a, &plain, home.root())).?;
+    const plain_diag = (try kgDiagnosis(a, &plain, home.root())).?;
     defer plain_diag.deinit(a);
     const default_path = try std.fmt.allocPrint(a, "{s}/kg/daemon.json", .{home.root()});
     defer a.free(default_path);
@@ -95,7 +95,7 @@ test "KgState: doctor names the configuration source and shares the repair hint"
     defer paths.unsetEnv("METACODES_KG_CONFIG");
     var explicit = try initClient(a, home.root());
     defer explicit.deinit();
-    const explicit_diag = (try cc.kgDiagnosis(a, &explicit, home.root())).?;
+    const explicit_diag = (try kgDiagnosis(a, &explicit, home.root())).?;
     defer explicit_diag.deinit(a);
     try std.testing.expectEqualStrings("config_invalid", explicit_diag.state);
     try std.testing.expectEqualStrings(missing_path, explicit_diag.config);
@@ -110,7 +110,7 @@ test "KgState: doctor names the configuration source and shares the repair hint"
     defer paths.unsetEnv("METACODES_KG_EXPECTED_BUILD_ID");
     var env_client = try initClient(a, home.root());
     defer env_client.deinit();
-    const env_diag = (try cc.kgDiagnosis(a, &env_client, home.root())).?;
+    const env_diag = (try kgDiagnosis(a, &env_client, home.root())).?;
     defer env_diag.deinit(a);
     try std.testing.expectEqualStrings("daemon_unreachable", env_diag.state);
     try std.testing.expectEqualStrings("daemon", env_diag.transport);

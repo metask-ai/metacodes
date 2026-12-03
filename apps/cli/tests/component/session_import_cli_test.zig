@@ -43,6 +43,10 @@ const Case = struct {
     }
 
     fn run(self: *Case, args: []const []const u8) !core.tools_common.SpawnOut {
+        return self.runAs(self.cli, args);
+    }
+
+    fn runAs(self: *Case, program: []const u8, args: []const []const u8) !core.tools_common.SpawnOut {
         const a = self.arena_state.allocator();
         var argv: std.ArrayList(?[*:0]const u8) = .empty;
         const base = [_][]const u8{
@@ -53,7 +57,7 @@ const Case = struct {
             "METACODES_KG_AUTOSTART=0",
             "METACODES_JEV_URL=off",
             "METACODES_NO_PROBE=1",
-            self.cli,
+            program,
             "--state-dir",
             self.state,
         };
@@ -113,4 +117,46 @@ test "metacodes import refuses an unknown source and a file that is not a sessio
 
     const list = try core.transcript.listSessions(case.work, .{ .path = case.state }, a);
     try testing.expectEqual(@as(usize, 0), list.len);
+}
+
+test "metacodes import run under another command name names that command in the resume hint" {
+    var case: Case = undefined;
+    if (!try case.init()) return error.SkipZigTest;
+    defer case.deinit();
+    const a = case.arena_state.allocator();
+    try case.tmp.dir.writeFile(testing.io, .{ .sub_path = "rollout.jsonl", .data = CODEX_ROLLOUT });
+    const rollout = try std.fs.path.join(a, &.{ case.root, "rollout.jsonl" });
+    try case.tmp.dir.symLink(testing.io, case.cli, "mc", .{});
+    const renamed = try std.fs.path.join(a, &.{ case.root, "mc" });
+
+    const out = try case.runAs(renamed, &.{ "import", "codex", rollout });
+    testing.expectEqual(@as(i32, 0), out.exit_code) catch |err| {
+        std.debug.print("stdout:\n{s}\nstderr:\n{s}\n", .{ out.stdout, out.stderr });
+        return err;
+    };
+    const list = try core.transcript.listSessions(case.work, .{ .path = case.state }, a);
+    try testing.expectEqual(@as(usize, 1), list.len);
+    const hint = try std.fmt.allocPrint(a, "resume it here with: mc --resume {s}\n", .{list[0].id});
+    try testing.expect(std.mem.indexOf(u8, out.stdout, hint) != null);
+}
+
+test "metacodes doctor without metacodes-runner beside it names the missing file and the fix, and does nothing else" {
+    var case: Case = undefined;
+    if (!try case.init()) return error.SkipZigTest;
+    defer case.deinit();
+    const a = case.arena_state.allocator();
+    try case.tmp.dir.createDirPath(testing.io, "lonely");
+    try std.Io.Dir.cwd().copyFile(case.cli, case.tmp.dir, "lonely/metacodes", testing.io, .{});
+    const lonely = try std.fs.path.join(a, &.{ case.root, "lonely", "metacodes" });
+    const missing = try std.fs.path.join(a, &.{ case.root, "lonely", "metacodes-runner" });
+
+    const out = try case.runAs(lonely, &.{"doctor"});
+    try testing.expectEqual(@as(i32, 2), out.exit_code);
+    try testing.expectEqual(@as(usize, 0), out.stdout.len);
+    const message = try std.fmt.allocPrint(a, "error: metacodes doctor runs in {s}, which is missing\nFix: reinstall so that metacodes-runner from the same release sits next to {s}\n", .{ missing, lonely });
+    testing.expectEqualStrings(message, out.stderr) catch |err| return err;
+    var state = try case.tmp.dir.openDir(testing.io, "state", .{ .iterate = true });
+    defer state.close(testing.io);
+    var entries = state.iterate();
+    try testing.expect((try entries.next(testing.io)) == null);
 }
