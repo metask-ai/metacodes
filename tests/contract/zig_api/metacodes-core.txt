@@ -834,6 +834,9 @@ metacodes-core.agent_session.AgentSession.cronDueCount: fn cronDueCount(self: *c
 metacodes-core.agent_session.AgentSession.cronJobs: fn cronJobs(self: *AgentSession, allocator: std.mem.Allocator) CronAccessError![]cron_registry.JobView
 metacodes-core.agent_session.AgentSession.cancelCronJob: fn cancelCronJob(self: *AgentSession, id: cron_registry.JobId) CronAccessError!bool
 metacodes-core.agent_session.AgentSession.cancelAllCronJobs: fn cancelAllCronJobs(self: *AgentSession) CronAccessError!usize
+metacodes-core.agent_session.AgentSession.backgroundJobs: fn backgroundJobs(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}![]JobRegistry.BackgroundView
+metacodes-core.agent_session.AgentSession.backgroundJob: fn backgroundJob(self: *AgentSession, id: []const u8) ?JobRegistry.BackgroundView
+metacodes-core.agent_session.AgentSession.stopBackgroundJob: fn stopBackgroundJob(self: *AgentSession, id: []const u8) error{JobNotFound}!JobRegistry.BackgroundView
 metacodes-core.agent_session.AgentSession.setReasoningEffort: fn setReasoningEffort( self: *AgentSession, effort: ?types.ReasoningEffort, ) ReasoningEffortMutationError!void
 metacodes-core.agent_session.AgentSession.importedPermissionRuleInput: fn importedPermissionRuleInput( self: *const AgentSession, allocator: std.mem.Allocator, ) error{OutOfMemory}!permission_settings.RuleSetInput
 metacodes-core.agent_session.AgentSession.setPromptProfile: fn setPromptProfile( self: *AgentSession, profile: prompt_sections.Profile, ) PromptProfileMutationError!void
@@ -3928,6 +3931,18 @@ metacodes-core.job_registry.JobRegistry.spawnSynchronousOwned: fn spawnSynchrono
 metacodes-core.job_registry.JobRegistry.spawnSynchronousSupervised: fn spawnSynchronousSupervised(self: *JobRegistry, command: []const u8, cwd: ?[]const u8, owner: SessionId, supervision: Supervision) !JobEntry
 metacodes-core.job_registry.JobRegistry.runningCount: fn runningCount(self: *JobRegistry) usize
 metacodes-core.job_registry.JobRegistry.runningCountForOwner: fn runningCountForOwner(self: *JobRegistry, owner: SessionId) usize
+metacodes-core.job_registry.JobRegistry.BackgroundView: struct
+metacodes-core.job_registry.JobRegistry.BackgroundView.id: [12]u8
+metacodes-core.job_registry.JobRegistry.BackgroundView.monitor: bool
+metacodes-core.job_registry.JobRegistry.BackgroundView.status: JobStatus
+metacodes-core.job_registry.JobRegistry.BackgroundView.exit_code: ?i32
+metacodes-core.job_registry.JobRegistry.BackgroundView.started_ms: util_time.Millis
+metacodes-core.job_registry.JobRegistry.BackgroundView.ended_ms: ?util_time.Millis
+metacodes-core.job_registry.JobRegistry.BackgroundView.command_preview: []const u8
+metacodes-core.job_registry.JobRegistry.BackgroundView.stdout_path: ?[]const u8
+metacodes-core.job_registry.JobRegistry.BackgroundView.stderr_path: ?[]const u8
+metacodes-core.job_registry.JobRegistry.backgroundJobsForOwner: fn backgroundJobsForOwner(self: *JobRegistry, allocator: std.mem.Allocator, owner: SessionId) ![]BackgroundView
+metacodes-core.job_registry.JobRegistry.backgroundJobForOwner: fn backgroundJobForOwner(self: *JobRegistry, id: []const u8, owner: SessionId) ?BackgroundView
 metacodes-core.job_registry.JobRegistry.reapExited: fn reapExited(self: *JobRegistry) void
 metacodes-core.job_registry.JobRegistry.get: fn get(self: *JobRegistry, id: []const u8) ?JobEntry
 metacodes-core.job_registry.JobRegistry.getForOwner: fn getForOwner(self: *JobRegistry, id: []const u8, owner: SessionId) ?JobEntry
@@ -3952,6 +3967,10 @@ metacodes-core.job_registry.JobRegistry.takeMonitorEvents: fn takeMonitorEvents(
 metacodes-core.job_registry.JobRegistry.kill: fn kill(self: *JobRegistry, id: []const u8) !void
 metacodes-core.job_registry.JobRegistry.activeCount: fn activeCount(self: *JobRegistry) usize
 metacodes-core.job_registry.looksLikeInteractivePrompt: fn looksLikeInteractivePrompt(tail: []const u8) bool
+metacodes-core.job_registry.SpoolTail: struct
+metacodes-core.job_registry.SpoolTail.bytes: []u8
+metacodes-core.job_registry.SpoolTail.total: u64
+metacodes-core.job_registry.readSpoolTailAlloc: fn readSpoolTailAlloc(allocator: std.mem.Allocator, path: []const u8, max: usize) !SpoolTail
 metacodes-core.job_notification: file
 metacodes-core.job_notification.TASK_NOTIFICATION_TAG: const = "task-notification"
 metacodes-core.job_notification.render: fn render(allocator: std.mem.Allocator, events: []const JobExitEvent) ![]u8
@@ -5089,6 +5108,7 @@ metacodes-core.swarm_tools.SWARM_ADDENDUM: const = <1085 bytes, sha256 24dc5f402
 metacodes-core.swarm_tools.executeTeamCreate: fn executeTeamCreate(ctx: *const ToolContext, args: []const u8) anyerror![]u8
 metacodes-core.swarm_tools.executeTeamDelete: fn executeTeamDelete(ctx: *const ToolContext, args: []const u8) anyerror![]u8
 metacodes-core.swarm_tools.executeSendMessage: fn executeSendMessage(ctx: *const ToolContext, args: []const u8) anyerror![]u8
+metacodes-core.swarm_tools.sendMessage: fn sendMessage(allocator: std.mem.Allocator, sw: *SwarmContext, to: []const u8, message: []const u8, summary: ?[]const u8) ![]u8
 metacodes-core.swarm_tools.writeTeamDescription: fn writeTeamDescription(allocator: std.mem.Allocator, sw: *const SwarmContext) ![]u8
 metacodes-core.swarm_tools.executeSpawnTeammate: fn executeSpawnTeammate(ctx: *const ToolContext, args: []const u8) anyerror![]u8
 metacodes-core.swarm_tools.pollLeadInbox: fn pollLeadInbox(allocator: std.mem.Allocator, sw: *SwarmContext) !?[]u8

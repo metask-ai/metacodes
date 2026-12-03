@@ -426,6 +426,154 @@
       }
     ]
   },
+  "transcript_list_sessions": {
+    "project_dir": "/home/me/.metacodes/projects/9f2c4e1a0b3d5c7e",
+    "sessions": [
+      {
+        "session_id": "0196b2c0a1f2000000000001",
+        "title": "fix the flaky test",
+        "model": "claude-sonnet-4-5",
+        "last_modified_ns": 1767225600000000000,
+        "message_count": 4
+      }
+    ]
+  },
+  "transcript_resolve_session_id": {
+    "session_id": "0196b2c0a1f2000000000001",
+    "title": "fix the flaky test",
+    "model": "claude-sonnet-4-5",
+    "last_modified_ns": 1767225600000000000,
+    "message_count": 4
+  },
+  "transcript_read_messages": {
+    "session_id": "0196b2c0a1f2000000000001",
+    "total": 4,
+    "offset": 0,
+    "next_offset": 2,
+    "compact_boundary": 0,
+    "compact_summary": null,
+    "messages": [
+      {
+        "index": 0,
+        "role": "user",
+        "origin": "participant",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "fix the flaky test",
+            "host_injected": false
+          }
+        ]
+      }
+    ]
+  },
+  "jobs_list": {
+    "revision": 5566794201230093,
+    "changed": true,
+    "shell": [
+      {
+        "kind": "shell",
+        "id": "a1b2c3d4e5f6",
+        "monitor": false,
+        "status": "running",
+        "exit_code": null,
+        "started_ms": 1767225600000,
+        "ended_ms": null,
+        "command": "npm run watch"
+      }
+    ],
+    "scheduled": [
+      {
+        "kind": "scheduled",
+        "id": "0f1e2d3c4b5a",
+        "next_fire_unix": 1767229200,
+        "recurring": "0 * * * *"
+      }
+    ]
+  },
+  "jobs_list_unchanged": {
+    "revision": 5566794201230093,
+    "changed": false
+  },
+  "jobs_describe_shell": {
+    "job": {
+      "kind": "shell",
+      "id": "a1b2c3d4e5f6",
+      "monitor": false,
+      "status": "running",
+      "exit_code": null,
+      "started_ms": 1767225600000,
+      "ended_ms": null,
+      "command": "npm run watch"
+    },
+    "stdout": {
+      "total_bytes": 12,
+      "tail": "compiled ok\n"
+    },
+    "stderr": {
+      "total_bytes": 0,
+      "tail": ""
+    }
+  },
+  "jobs_describe_scheduled": {
+    "job": {
+      "kind": "scheduled",
+      "id": "0f1e2d3c4b5a",
+      "next_fire_unix": 1767229200,
+      "recurring": "0 * * * *"
+    }
+  },
+  "jobs_cancel": {
+    "job": {
+      "kind": "shell",
+      "id": "a1b2c3d4e5f6",
+      "monitor": false,
+      "status": "running",
+      "exit_code": null,
+      "started_ms": 1767225600000,
+      "ended_ms": null,
+      "command": "npm run watch"
+    }
+  },
+  "team_deliver_message": {
+    "to": "reviewer",
+    "delivered": 1
+  },
+  "team_read_inbox": {
+    "owner": "team-lead",
+    "messages": [
+      {
+        "from": "reviewer",
+        "text": "done",
+        "summary": null,
+        "timestamp": "2026-12-03T05:00:00.000Z",
+        "session_id": "0196b2c0a1f2000000000001",
+        "lease_id": "0196b2c0a1f2000000000002"
+      }
+    ]
+  },
+  "kg_status": {
+    "domain": "repo-9f2c4e1a",
+    "project_root": "/work/repo",
+    "transport": "daemon",
+    "ready": false,
+    "plan_root_id": null,
+    "degraded": {
+      "kind": "unconfigured",
+      "message": "<degraded reason>",
+      "hint": "<fixed hint>"
+    }
+  },
+  "kg_plan_view": {
+    "root_id": 42,
+    "markdown": "# Plan\n"
+  },
+  "kg_sync": {
+    "memory_dir": "/home/me/.metacodes/projects/9f2c4e1a0b3d5c7e/memory",
+    "synced": 3,
+    "failed": 0,
+    "skipped": 1
+  },
   "refusals": {
     "invalid_id": [
       "id"
@@ -584,6 +732,61 @@
     ],
     "agents_unreadable": [
       "cause"
-    ]
+    ],
+    "invalid_cwd": [
+      "cwd"
+    ],
+    "invalid_limit": [],
+    "session_not_found": [
+      "session_id"
+    ],
+    "no_matching_session": [
+      "query"
+    ],
+    "transcript_unreadable": [
+      "session_id",
+      "cause"
+    ],
+    "job_not_found": [
+      "kind",
+      "id"
+    ],
+    "job_finished": [
+      "kind",
+      "id",
+      "status"
+    ],
+    "invalid_max_output_bytes": [],
+    "no_team": [],
+    "invalid_recipient": [
+      "to"
+    ],
+    "empty_message": [],
+    "unknown_recipient": [
+      "to"
+    ],
+    "delivery_failed": [
+      "cause"
+    ],
+    "inbox_unreadable": [
+      "cause"
+    ],
+    "invalid_domain_override": [],
+    "kg_setup_failed": [
+      "cause"
+    ],
+    "kg_unavailable": [
+      "kind",
+      "message",
+      "hint"
+    ],
+    "no_plan": [
+      "domain"
+    ],
+    "plan_unreadable": [
+      "domain",
+      "cause"
+    ],
+    "memory_disabled": []
   }
 }

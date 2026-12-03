@@ -125,6 +125,7 @@ pub const kg = struct {
     pub const ontology_rule_snapshot_adapter = @import("kg/ontology_rule_snapshot_adapter.zig");
     pub const plan_commit = @import("kg/plan_commit.zig");
     pub const plan_view = @import("kg/plan_view.zig");
+    pub const project = @import("kg/project.zig");
     pub const provider_audit = @import("kg/provider_audit.zig");
     pub const reserved_types = @import("kg/reserved_types.zig");
     pub const retrieval_protocol = @import("kg/retrieval_protocol.zig");

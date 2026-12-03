@@ -123,12 +123,13 @@ Since migration step 1.3c `cli` was the first package narrowed: it has no
 entries, nothing depends on it, and `test:cli` runs its tests (the inline
 tests of `apps/cli/src`, the picker root, the component suite in
 `apps/cli/tests/` and the termios spike). A change confined to `apps/cli/`
-runs `test:cli` in place of `test:units`. Its tests live in the `tests`
+runs `test:cli` in place of `test:units`. Its tests live in the `cli_tests`
 package (`apps/cli/tests/` is listed there, so they may use the harness),
 but a test inside a product package's directory counts as a change to that
-package. With `layer_baseline.zon` empty and `test:base`, `test:ai`,
-`test:kernel`, `test:guard`, `test:coding`, `test:session`, `test:teamwork`,
-`test:facade`, `test:agentcore`, `test:runner` and `test:cli` declared in `build.zig`, every
+package. With `layer_baseline.zon` empty and `test:base`, `test:lsp`,
+`test:ai`, `test:kernel`, `test:guard`, `test:jev`, `test:telemetry`,
+`test:coding`, `test:session`, `test:teamwork`, `test:facade`,
+`test:agentcore`, `test:runner` and `test:cli` declared in `build.zig`, every
 product package above `base` narrows to its affected closure under the
 `packages` scope; a change touching `base` affects every product package and
 stays in `full` scope so the native platform spawn suite (`METACODES_PROC_TEST`)
