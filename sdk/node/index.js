@@ -20,19 +20,18 @@ const MAX_TURNS = 1000;
 // Revision 28: RunOptionsV1.stream_retry_budget runs from 0 to this.
 const MAX_STREAM_RETRY_BUDGET = 8;
 const PROVIDERS = { anthropic: 1, openai: 2, gemini: 3 };
-const PERMISSION_MODES = { default: 1, accept_edits: 2, auto: 3, dont_ask: 4, full_access: 5 };
 const PERMISSION_MODE_NAMES = { 1: 'default', 2: 'acceptEdits', 3: 'auto', 4: 'dontAsk', 5: 'bypassPermissions' };
-const PERMISSION_MODE_SPELLINGS = {
+const PERMISSION_MODES = {
   default: 1, acceptEdits: 2, auto: 3, dontAsk: 4, bypassPermissions: 5,
-  accept_edits: 2, dont_ask: 4, bypass_permissions: 5, prompt: 1, bypass: 5,
+  accept_edits: 2, dont_ask: 4, bypass_permissions: 5, prompt: 1, bypass: 5, full_access: 5,
 };
 
 function permissionModeCode(name) {
   if (typeof name !== 'string' || name.length > 32) return null;
-  const exact = Object.hasOwn(PERMISSION_MODE_SPELLINGS, name) ? PERMISSION_MODE_SPELLINGS[name] : null;
+  const exact = Object.hasOwn(PERMISSION_MODES, name) ? PERMISSION_MODES[name] : null;
   if (exact !== null) return exact;
   const snake = name.replaceAll('-', '_');
-  return Object.hasOwn(PERMISSION_MODE_SPELLINGS, snake) ? PERMISSION_MODE_SPELLINGS[snake] : null;
+  return Object.hasOwn(PERMISSION_MODES, snake) ? PERMISSION_MODES[snake] : null;
 }
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
 const OPENAI_PROTOCOL_RESPONSES = 1;
@@ -299,7 +298,8 @@ class Session {
       onUiRequest,
     } = options;
     if (!(provider in PROVIDERS)) throw new Error(`provider must be one of ${Object.keys(PROVIDERS).join(', ')}`);
-    if (!(permissionMode in PERMISSION_MODES)) throw new Error(`permissionMode must be one of ${Object.keys(PERMISSION_MODES).join(', ')}`);
+    const permissionCode = permissionModeCode(permissionMode);
+    if (permissionCode === null) throw new Error(`permissionMode must be one of ${Object.keys(PERMISSION_MODES).join(', ')}`);
     if (!(shell in SHELL_POLICIES)) throw new Error(`shell must be one of ${Object.keys(SHELL_POLICIES).join(', ')}`);
     let protocol = 0;
     if (openaiProtocol === 'responses') {
@@ -332,7 +332,7 @@ class Session {
       {
         provider: PROVIDERS[provider],
         protocol,
-        permissionMode: PERMISSION_MODES[permissionMode],
+        permissionMode: permissionCode,
         shell: SHELL_POLICIES[shell],
         apiKey: key || '',
         baseUrl,
@@ -521,8 +521,9 @@ class Session {
   }
 
   setPermissionMode(mode) {
-    if (!(mode in PERMISSION_MODES)) throw new Error(`permissionMode must be one of ${Object.keys(PERMISSION_MODES).join(', ')}`);
-    this._native.sessionSetPermissionMode(this._handle, PERMISSION_MODES[mode]);
+    const permissionCode = permissionModeCode(mode);
+    if (permissionCode === null) throw new Error(`permissionMode must be one of ${Object.keys(PERMISSION_MODES).join(', ')}`);
+    this._native.sessionSetPermissionMode(this._handle, permissionCode);
   }
 
   /**

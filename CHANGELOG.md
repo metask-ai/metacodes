@@ -12,6 +12,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Python and Node accept the same permission names at every Session entry.**
+  Construction, mode updates and the public lookup helper now share one parser,
+  retaining `full_access`. Shared cases check the SDKs and CLI against the
+  kernel, and Python checks its ABI mirrors against the header snapshot.
+
 - **Bench tests cover the shipped WorkBuddy trace auditor and overlay.**
   Kernel schema checks cover both auditor copies, and feature-flag alignment
   runs on the kernel side so bench tests no longer read kernel source files.

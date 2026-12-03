@@ -62,6 +62,12 @@ user has another on `PATH`; `RG_BIN` selects a different one.
 | TinyKG executable distribution | `vendor/tinykg/manifest.json` | bundle v1 | exact target, format, source commit, and SHA-256 pinning |
 | Web/daemon HTTP surface | `metacodes --web`, `metacodes serve` | pre-1.0 | endpoints, authentication and bind rules as in [Web and daemon HTTP surface](#web-and-daemon-http-surface); changes with changelog notice |
 
+Python and Node accept the same permission-mode names in Session creation,
+mode updates and their public lookup helper, including canonical camelCase,
+underscore and hyphenated spellings, historical aliases and `full_access`.
+Their SDK aliases do not extend the CLI vocabulary; see
+[AgentCore permission names](AGENTCORE_BINARY_ABI.md#runtime-settings).
+
 Beyond the endpoints and access rules of
 [Web and daemon HTTP surface](#web-and-daemon-http-surface), there is no
 general HTTP service API promise yet. The Web and daemon hosts are product
