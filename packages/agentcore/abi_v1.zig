@@ -1639,11 +1639,10 @@ const AbiSession = struct {
     fn requestUi(raw: *anyopaque, identity: core.agent_session.RunIdentity, response_allocator: std.mem.Allocator, req: *const ui_request.UiRequest, out: *ui_request.UiResponse) anyerror!ui_request.RequestOutcome {
         const self: *AbiSession = @ptrCast(@alignCast(raw));
         return switch (req.*) {
-            .permission => |permission| self.requestPermissionUi(
+            .permission => self.requestPermissionUi(
                 identity,
                 response_allocator,
-                permission.tool,
-                permission.args,
+                req,
                 out,
             ),
             else => self.requestOtherUi(
@@ -1672,10 +1671,11 @@ const AbiSession = struct {
         self: *AbiSession,
         identity: core.agent_session.RunIdentity,
         response_allocator: std.mem.Allocator,
-        tool_name: []const u8,
-        arguments_json: []const u8,
+        req: *const ui_request.UiRequest,
         out: *ui_request.UiResponse,
     ) anyerror!ui_request.RequestOutcome {
+        const tool_name = req.permission.tool;
+        const arguments_json = req.permission.args;
         const tool = self.permissionToolIdentity(tool_name) catch |err| {
             self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
             return err;
@@ -1845,7 +1845,7 @@ const AbiSession = struct {
                     .user_cancelled,
                     null,
                 );
-                return error.UiRequestCancelled;
+                return core.protocol.wire.noAnswerError(req, .cancelled);
             },
             wire.UI_ANSWERED => blk: {
                 if (response.len > wire.MAX_UI_RESPONSE_BYTES_V1) {
@@ -2007,7 +2007,7 @@ const AbiSession = struct {
         }
         return switch (status) {
             wire.UI_UNAVAILABLE => .unavailable,
-            wire.UI_CANCELLED => error.UiCancelled,
+            wire.UI_CANCELLED => core.protocol.wire.noAnswerError(req, .cancelled),
             wire.UI_ANSWERED => blk: {
                 if (response.len > wire.MAX_UI_RESPONSE_BYTES_V1) {
                     self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
@@ -9825,6 +9825,118 @@ test "Host failure raw detail is not capped by the encoded error payload limit" 
     try std.testing.expectEqual(bytes.len, outcome.failed.?.bytes.len);
     outcome.failed.?.release();
     try std.testing.expectEqual(@as(usize, 1), Probe.releases);
+}
+
+test "AgentCore noAnswerError cancellation matrix reaches AgentSession and preserves contract failures" {
+    const Probe = struct {
+        var status: u32 = wire.UI_CANCELLED;
+        var calls: usize = 0;
+
+        fn appendToolCall(session: *core.agent_session.AgentSession) !void {
+            const a = session.allocator;
+            const id = try a.dupe(u8, "no-answer-call");
+            errdefer a.free(id);
+            const name = try a.dupe(u8, "Write");
+            errdefer a.free(name);
+            const input = try a.dupe(u8, "{}");
+            errdefer a.free(input);
+            const blocks = try a.alloc(core.message.Block, 1);
+            errdefer a.free(blocks);
+            blocks[0] = .{ .tool_use = .{ .id = id, .name = name, .input = input } };
+            try session.conversation.append(.{ .role = .assistant, .blocks = blocks });
+        }
+
+        fn request(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+            calls += 1;
+            (out orelse return wire.UI_FATAL).* = .{ .ptr = null, .len = 0 };
+            return status;
+        }
+
+        fn release(_: ?*anyopaque, _: ?*wire.OwnedBytesV1) callconv(.c) void {}
+
+        fn emit(_: *anyopaque, _: core.session_id.SessionId, _: u64, _: core.protocol.ui_backend.CoreEvent) bool {
+            return true;
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const runtime = try core.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{"Write"} });
+    defer runtime.destroy() catch unreachable;
+    const cases = [_]struct {
+        request: ui_request.UiRequest,
+        err: anyerror,
+        recoverable: bool,
+    }{
+        .{
+            .request = .{ .permission = .{ .tool = "Write", .args = "{}" } },
+            .err = error.UiRequestCancelled,
+            .recoverable = true,
+        },
+        .{ .request = .{ .ask_question = &.{} }, .err = error.UiCancelled, .recoverable = true },
+        .{
+            .request = .{ .custom = .{ .kind = "test@1", .payload_json = "{}" } },
+            .err = error.InputAborted,
+            .recoverable = false,
+        },
+    };
+    for (cases) |case| {
+        inline for (.{ wire.UI_CANCELLED, wire.UI_FATAL }) |status| {
+            Probe.status = status;
+            Probe.calls = 0;
+            var fake = AbiSession{
+                .callbacks = std.mem.zeroes(wire.SessionCallbacksV1),
+                .callback_status = .init(wire.STATUS_OK),
+                .facade_poisoned = .init(false),
+                .core_session = undefined,
+            };
+            fake.callbacks.on_ui_request = Probe.request;
+            fake.callbacks.release_response = Probe.release;
+            const session = try runtime.createSession(.{
+                .provider_kind = .anthropic,
+                .api_key = "test-key",
+                .model = "test-model",
+                .workspace = .{ .root = root },
+                .allowed_tools = &.{"Write"},
+                .run_ui_requester = .{ .ctx = &fake, .requestFn = AbiSession.requestUi },
+            });
+            defer session.destroy() catch unreachable;
+            fake.core_session = session;
+            defer fake.permission_state.deinit();
+            if (case.request == .permission) try Probe.appendToolCall(session);
+            const sink = core.agent_session.EventSink{ .ctx = &fake, .emit = Probe.emit };
+            var run = try session.admitRun(1, sink);
+            defer if (!run.completed) {
+                _ = run.finishWithoutConversation() catch {};
+            };
+            var response: ui_request.UiResponse = undefined;
+            const expected = if (case.request == .custom)
+                error.UnsupportedUiRequest
+            else if (status == wire.UI_CANCELLED)
+                case.err
+            else
+                error.HostUiFailed;
+            try std.testing.expectError(expected, session.permission_ctx.ui_requester.?.request(
+                session.session_id,
+                a,
+                &case.request,
+                &response,
+            ));
+            try std.testing.expectEqual(@as(usize, if (case.request == .custom) 0 else 1), Probe.calls);
+            const recoverable = status == wire.UI_CANCELLED and case.recoverable;
+            try std.testing.expectEqual(!recoverable, session.abort_signal.isAborted());
+            if (recoverable) {
+                _ = try run.finishWithoutConversation();
+                var next = try session.admitRun(2, sink);
+                _ = try next.finishWithoutConversation();
+            } else {
+                try std.testing.expectError(error.CallbackFailed, run.finishWithoutConversation());
+                try std.testing.expectError(error.InvalidSessionState, session.admitRun(2, sink));
+            }
+        }
+    }
 }
 
 test "Host UI descriptor ownership is independent of callback status" {

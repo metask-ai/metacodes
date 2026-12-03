@@ -1494,7 +1494,18 @@ holder a Host keeps.
 malformed or of another version fails as a cancellation, never as a
 grant, and closes as `malformed` (`wire.closedOnParseError`). An answer that
 races an interrupt or close loses: it is refused or discarded and the request
-closes as `cancelled`. A request nobody answered fails through
+closes as `cancelled`. Native Session adapters use
+`mc.protocol.wire.noAnswerError(request, why)` and AgentSession uses
+`isNoAnswerError(request, err)` from the same policy. Permissions return the
+reason-specific `Unanswered` error; questions return `UiCancelled` and fail
+only the tool; custom requests return `InputAborted` and poison the Session.
+AgentCore maps `UI_CANCELLED` through this policy, preserving permission
+provenance `user_cancelled`. Its ABI has no timeout or unreadable status and
+rejects custom requests before invoking the Host callback; invalid callback
+answers still follow the Host failure path. The lower-level
+wire/terminal interface keeps `cancelResponse`, which translates a question's
+`UiCancelled` to `InputAborted`.
+A request nobody answered fails through
 `wire.cancelResponse(request, why)`: a permission prompt with the
 `ui_request.Unanswered` error naming the timeout, cancellation or unreadable
 answer, so the model reads that nobody answered instead of that the user

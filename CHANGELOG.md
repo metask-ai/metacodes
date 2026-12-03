@@ -12,6 +12,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Unanswered Host UI requests share one error and Session recovery policy.**
+  SessionHost and AgentCore use the same mapping: unanswered permissions deny
+  the call, cancelled questions fail the tool, and both keep the Session
+  usable. Cancelled custom requests and broken Host callbacks still poison it.
+
 - **Bench tests cover the shipped WorkBuddy trace auditor and overlay.**
   Kernel schema checks cover both auditor copies, and feature-flag alignment
   runs on the kernel side so bench tests no longer read kernel source files.

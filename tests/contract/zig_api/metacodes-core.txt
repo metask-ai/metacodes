@@ -12647,6 +12647,9 @@ metacodes-core.protocol.wire.Accepted.declaration: frontend_capabilities.Declara
 metacodes-core.protocol.wire.Accepted.line: []u8
 metacodes-core.protocol.wire.acceptCapabilities: fn acceptCapabilities(gpa: std.mem.Allocator, json: []const u8) DeclareError!Accepted
 metacodes-core.protocol.wire.CancelError: const = error{InputAborted} || ui_request.Unanswered
+metacodes-core.protocol.wire.NoAnswerError: const = CancelError || error{UiCancelled}
+metacodes-core.protocol.wire.noAnswerError: fn noAnswerError(request: *const UiRequest, why: NoAnswer) NoAnswerError
+metacodes-core.protocol.wire.isNoAnswerError: fn isNoAnswerError(request: *const UiRequest, err: anyerror) bool
 metacodes-core.protocol.wire.cancelResponse: fn cancelResponse(request: *const UiRequest, why: NoAnswer) CancelError
 metacodes-core.protocol.wire.ParseError: const = error{ InputAborted, UiAnswerUnreadable, OutOfMemory }
 metacodes-core.protocol.wire.closedOnParseError: fn closedOnParseError(err: ParseError) RequestClosed
