@@ -1287,14 +1287,16 @@ pub const App = struct {
             .max_tokens_override = config.max_tokens,
         };
         app.agent_jobs = @import("metacodes-internal").core.agent_job_registry.AgentJobRegistry.initForRoute(.{
-            .credential = .{ .fixed = app.api_key },
-            .base_url = config.base_url,
-            .model = app.config.model,
-            .provider_kind = app.config.provider_kind,
-            .openai_protocol = app.config.openai_protocol,
+            .endpoint = .{
+                .credential = .{ .fixed = app.api_key },
+                .base_url = config.base_url,
+                .model = app.config.model,
+                .provider_kind = app.config.provider_kind,
+                .openai_protocol = app.config.openai_protocol,
+                .auth_scheme = config.auth_scheme,
+                .dialect = config.dialect,
+            },
             .dialect_resolver = app_dialect_resolver,
-            .auth_scheme = config.auth_scheme,
-            .dialect = config.dialect,
             .limits = model_limits,
             .token_renewal = app.childTokenRenewal(),
         }) catch |err| blk: {
@@ -4255,17 +4257,26 @@ pub const App = struct {
         // a block-scoped errdefer would have already gone out of scope by then,
         // leaving the registry on the new route while the session is on the old.
         errdefer if (jobs_rerouted) {
-            if (app.agent_jobs) |*jobs| jobs.setRoute(
-                previous_key,
-                previous_url,
-                previous_kind,
-                previous_protocol,
-                previous_scheme,
-                previous_dialect,
-            ) catch {};
+            if (app.agent_jobs) |*jobs| jobs.setRoute(.{
+                .credential = .{ .fixed = previous_key },
+                .base_url = previous_url,
+                .model = app.activeModel(),
+                .provider_kind = previous_kind,
+                .openai_protocol = previous_protocol,
+                .auth_scheme = previous_scheme,
+                .dialect = previous_dialect,
+            }) catch {};
         };
         if (app.agent_jobs) |*jobs| {
-            try jobs.setRoute(secret, endpoint, binding.transport, binding.openai_protocol, binding.auth_scheme, binding.dialect);
+            try jobs.setRoute(.{
+                .credential = .{ .fixed = secret },
+                .base_url = endpoint,
+                .model = binding.request_model_id,
+                .provider_kind = binding.transport,
+                .openai_protocol = binding.openai_protocol,
+                .auth_scheme = binding.auth_scheme,
+                .dialect = binding.dialect,
+            });
             jobs_rerouted = true;
         }
 
@@ -5089,14 +5100,15 @@ pub const App = struct {
         // call the route switch uses; a failure here leaves everything on the
         // previous token rather than splitting the session across two.
         if (app.agent_jobs) |*jobs| {
-            try jobs.setRoute(
-                token,
-                app.config.base_url,
-                app.config.provider_kind,
-                app.config.openai_protocol,
-                app.config.auth_scheme,
-                app.config.dialect,
-            );
+            try jobs.setRoute(.{
+                .credential = .{ .fixed = token },
+                .base_url = app.config.base_url,
+                .model = app.activeModel(),
+                .provider_kind = app.config.provider_kind,
+                .openai_protocol = app.config.openai_protocol,
+                .auth_scheme = app.config.auth_scheme,
+                .dialect = app.config.dialect,
+            });
         }
 
         if (app.swarm.teammates) |*teammates| _ = teammates.replaceKeyIfHeld(app.swarm.api_key, token) catch |err| blk: {

@@ -342,9 +342,7 @@ pub fn run(
     run_options.obligations = obligation_runtime;
     run_options.model_error_out = model_error_out;
     // Lesson headers name the run by its journal id (stable for the Run).
-    if (run_options.learning_turn) |*learning| if (run_control) |control| {
-        learning.run_label = control.journal.runId();
-    };
+    run_options.learning_turn = learning_turn_mod.labelled(run_options.learning_turn, run_control);
     // 输出语义账本:最终结果由 core 定性并组装。取代旧的 lastAssistantText 猜测——那个只看
     // conversation 最后一条 assistant message,分不清 commentary/final,也拼不回 max_tokens
     // 续写被拆成多条 message 的完整答案。

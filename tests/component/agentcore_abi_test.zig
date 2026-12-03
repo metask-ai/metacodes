@@ -20106,6 +20106,55 @@ test "L2 task tools: a background Task is listed, read and refused cancellation 
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, jobs.describe(), host.session, "{\"kind\":\"agent\",\"id\":\"agent_missing\"}"), wire.STATUS_INVALID_ARGUMENT, "job_not_found");
 }
 
+test "L2 task tools: a finished background sub-agent stays in jobs.list across set_model, and the next Task runs on the new model" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("t1", "Task", "{\\\"description\\\":\\\"before\\\",\\\"prompt\\\":\\\"look around\\\",\\\"run_in_background\\\":true}"),
+        FINAL_SSE,
+        FINAL_SSE,
+        teamToolSse("t2", "Task", "{\\\"description\\\":\\\"after\\\",\\\"prompt\\\":\\\"AFTER_SWITCH\\\"}"),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("Task"), sdk.bytesView("TaskOutput") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    const jobs = fixture.api.jobs();
+
+    _ = try host.run("delegate in the background");
+    var listed = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), host.session, "{}"));
+    var waited: u32 = 0;
+    while (std.mem.eql(u8, listed.get("agent").?.array.items[0].object.get("status").?.string, "running") and waited < 500) : (waited += 1) {
+        core.util_time.sleepMs(10);
+        listed = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), host.session, "{}"));
+    }
+    const before_id = try fixture.arena().dupe(u8, listed.get("agent").?.array.items[0].object.get("id").?.string);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setModel()(host.session, sdk.bytesView("next-model"), &diagnostic));
+
+    const after = try host.run("delegate again");
+    try std.testing.expectEqual(wire.STOP_END_TURN, after.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 6), server.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "AFTER_SWITCH") != null);
+    try std.testing.expectEqualStrings("\"next-model\"", (server.requestAt(4) orelse return error.NoRequestCaptured).jsonField("model").?);
+    listed = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), host.session, "{}"));
+    const kept = for (listed.get("agent").?.array.items) |agent| {
+        if (std.mem.eql(u8, agent.object.get("id").?.string, before_id)) break true;
+    } else false;
+    try std.testing.expect(kept);
+}
+
 const BackgroundAskProbe = struct {
     server: *harness.MockServer,
     ui_calls: std.atomic.Value(u32) = .init(0),

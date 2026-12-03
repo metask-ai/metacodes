@@ -26,6 +26,7 @@
 const std = @import("std");
 const check_gate = @import("check_gate.zig");
 const lesson = @import("../kg/lesson.zig");
+const project_rule_activation = @import("project_rule_activation.zig");
 
 pub const MARKER = "[learning turn]";
 /// Model turns per pass. A pass is a few reads and up to four writes.
@@ -56,12 +57,18 @@ pub fn modeFromFlags(enforce: bool, observe: bool) ?Mode {
 
 /// The in-run learning turn for a host's primary run. It is armed only where
 /// the check gate gives it a verdict at the terminal boundary: without one
-/// every run would record `none_unchecked` and teach nothing. `run_label` is
-/// filled by the host once its journal exists.
+/// every run would record `none_unchecked` and teach nothing. `labelled`
+/// names the run once the host's journal exists.
 pub fn inRunOptions(mode: ?Mode, check_gate_armed: bool, task_hint: []const u8) ?Options {
     const armed = mode orelse return null;
     if (!check_gate_armed) return null;
     return .{ .mode = armed, .task_hint = task_hint };
+}
+
+pub fn labelled(options: ?Options, run_control: ?*const project_rule_activation.RunControl) ?Options {
+    var armed = options orelse return null;
+    armed.run_label = if (run_control) |control| control.journal.runId() else "";
+    return armed;
 }
 
 /// METACODES_TASK_HINT, or empty (project-wide lessons). Process lifetime.
@@ -443,4 +450,29 @@ test "renderVerdict lists failing names and the output tail, not for a pass" {
     defer a.free(ok);
     try testing.expect(std.mem.indexOf(u8, ok, "PASSED, 2/2 passed") != null);
     try testing.expect(std.mem.indexOf(u8, ok, "all good") == null);
+}
+
+test "labelled names the run by its journal's run id, and by nothing without a journal so the trace id stands in" {
+    try testing.expect(labelled(null, null) == null);
+    const unjournaled = labelled(.{ .mode = .enforce, .run_label = "run-1" }, null).?;
+    try testing.expectEqualStrings("", unjournaled.run_label);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const session_dir = try std.fmt.allocPrint(testing.allocator, "{s}/session", .{root});
+    defer testing.allocator.free(session_dir);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+    const session = @import("metacodes-kernel").session_id.SessionId.fromSlice("0123456789abcdef01234567").?;
+    const control = try project_rule_activation.RunControl.init(testing.allocator, session_dir, session, root, null, null);
+    defer control.deinit();
+    const journaled = labelled(.{ .mode = .enforce }, control).?;
+    try testing.expectEqualStrings(control.journal.runId(), journaled.run_label);
+    try testing.expect(lesson.validRun(journaled.run_label));
+
+    var state = State{};
+    state.bind(.passed, journaled, .{0} ** 12);
+    try testing.expectEqualStrings(control.journal.runId(), state.binding.run);
 }
