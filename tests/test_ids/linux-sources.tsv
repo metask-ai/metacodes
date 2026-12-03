@@ -1,6 +1,7 @@
 checks	py-scripts-tests	.	23
 checks	zig-contract-Debug	tests/contract	1
 checks	zig-http-status-boundary-gate-unit-ReleaseSafe	scripts	1
+checks	zig-layer-gate-unit-ReleaseSafe	scripts	1
 checks	zig-metacodes-ai-test-ReleaseSafe-0of1	packages/ai/src	1
 checks	zig-metacodes-base-test-ReleaseSafe-0of1	packages/base/src	1
 checks	zig-metacodes-coding-test-ReleaseSafe-0of4	packages/coding/src	1
@@ -15,7 +16,6 @@ checks	zig-metacodes-lsp-test-ReleaseSafe-0of1	packages/lsp/src	1
 checks	zig-metacodes-session-test-ReleaseSafe-0of1	packages/session/src	1
 checks	zig-metacodes-teamwork-test-ReleaseSafe-0of1	packages/teamwork/src	1
 checks	zig-metacodes-telemetry-test-ReleaseSafe-0of1	packages/telemetry/src	1
-pr-checks	zig-layer-gate-unit-ReleaseSafe	scripts	1
 product	py-eval	.	3
 product	py-scripts-tests	.	1
 units	py-scripts-tests	.	19
