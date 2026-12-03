@@ -87,7 +87,8 @@ imports to it, except for what `layer_baseline.zon` still lists. A change to
 a product package affects that package and every package that depends on it,
 directly or not. The scope job writes that set as `packages=`.
 
-`apps/cli/src` reaches the lower packages through `metacodes-internal`, and
+`apps/cli/src` uses `base` directly and reaches the other lower packages
+through `metacodes-internal`, and
 the repository split counts those uses as its progress
 ([REPO_SPLIT_DESIGN.md](REPO_SPLIT_DESIGN.md) §5.1). `layer:check` counts the
 occurrences of `metacodes-internal` in the `.zig` files under

@@ -11,10 +11,10 @@
 //! ESC / Ctrl+C → error.InputAborted(取消整个 AskUserQuestion,对齐 cc)。
 
 const std = @import("std");
-const pfs = @import("metacodes-internal").platform.fs;
+const pfs = @import("platform").fs;
 const ansi = @import("../ansi.zig");
 const input_mod = @import("../../input.zig");
-const util_time = @import("metacodes-internal").util.time;
+const util_time = @import("metacodes-base").util.time;
 const answer_gate = @import("answer_gate.zig");
 const theme_mod = @import("../theme.zig");
 const layout = @import("../layout.zig");
@@ -1321,7 +1321,7 @@ test "run with no answer delay reads whole keys: Esc and Ctrl+C sent as CSI u ca
     defer _ = pfs.close(sink);
     const Later = struct {
         fn send(fd: c_int, bytes: []const u8) void {
-            @import("metacodes-internal").platform.sync.sleepMs(300);
+            @import("platform").sync.sleepMs(300);
             _ = pfs.writeAll(fd, bytes);
             _ = std.c.close(fd);
         }
@@ -1384,10 +1384,10 @@ test "run answers only a key that follows a quiet spell: Enter typed as the box 
     const Script = struct {
         fn play(fd: c_int, steps: []const Step) void {
             for (steps) |step| {
-                @import("metacodes-internal").platform.sync.sleepMs(step.after_ms);
+                @import("platform").sync.sleepMs(step.after_ms);
                 _ = pfs.writeAll(fd, step.bytes);
             }
-            @import("metacodes-internal").platform.sync.sleepMs(300);
+            @import("platform").sync.sleepMs(300);
             _ = std.c.close(fd);
         }
     };
@@ -1433,7 +1433,7 @@ test "run answers only a key that follows a quiet spell: Enter typed as the box 
 test "run counts the quiet spell from when the box is on screen: a key typed while a slow terminal takes the first frame does not pick an option" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const sync = @import("metacodes-internal").platform.sync;
+    const sync = @import("platform").sync;
     var screen: [2]std.c.fd_t = undefined;
     try testing.expectEqual(@as(c_int, 0), std.c.pipe(&screen));
     defer _ = std.c.close(screen[0]);

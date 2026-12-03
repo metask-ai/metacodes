@@ -27,9 +27,9 @@
 //!   journal.close;否则 destroy 的 join 会挂到当前一整轮运行(HostedSession.run)自然结束。
 
 const std = @import("std");
-const sync = @import("metacodes-internal").platform.sync;
-const time = @import("metacodes-internal").util.time;
-const abort = @import("metacodes-internal").util.abort;
+const sync = @import("platform").sync;
+const time = @import("metacodes-base").util.time;
+const abort = @import("metacodes-base").util.abort;
 const SessionId = @import("metacodes-internal").core.session_id.SessionId;
 const EventJournal = @import("metacodes-internal").core.event_journal.EventJournal;
 const SubmissionQueue = @import("../web/submission.zig").SubmissionQueue;
@@ -77,7 +77,7 @@ pub const SessionHost = struct {
     }
 
     pub fn start(self: *SessionHost) !void {
-        self.thread = try @import("metacodes-internal").platform.thread.spawn(.full, driverTrampoline, .{self});
+        self.thread = try @import("platform").thread.spawn(.full, driverTrampoline, .{self});
     }
 
     fn driverTrampoline(self: *SessionHost) void {

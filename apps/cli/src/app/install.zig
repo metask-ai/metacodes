@@ -29,8 +29,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const is_windows = builtin.os.tag == .windows;
-const state_root = @import("metacodes-internal").util.state_root;
-const util_fs = @import("metacodes-internal").util.fs;
+const state_root = @import("metacodes-base").util.state_root;
+const util_fs = @import("metacodes-base").util.fs;
 const release_source = @import("release_source.zig");
 const launcher_script = @import("metacodes-runner").app.launcher;
 pub const launcherTarget = launcher_script.launcherTarget;
@@ -577,7 +577,7 @@ fn planLauncher(arena: std.mem.Allocator, io: std.Io, dir: []const u8, name: []c
     const file_name = if (is_windows) try std.fmt.allocPrint(arena, "{s}.cmd", .{name}) else name;
     const path = try std.fs.path.join(arena, &.{ dir, file_name });
     const body = try launcherBody(arena, executable);
-    const pfs = @import("metacodes-internal").platform.fs;
+    const pfs = @import("platform").fs;
     const path_z = try arena.dupeZ(u8, path);
     // Never write through a symlink: `~/.local/bin/metacodes -> <a build>` is
     // common, and following it would overwrite that binary with this script.
@@ -612,7 +612,7 @@ fn planLauncher(arena: std.mem.Allocator, io: std.Io, dir: []const u8, name: []c
 
 fn writeLauncher(arena: std.mem.Allocator, io: std.Io, plan: Launcher, log: *std.Io.Writer) ![]const u8 {
     const cwd = std.Io.Dir.cwd();
-    const pfs = @import("metacodes-internal").platform.fs;
+    const pfs = @import("platform").fs;
     const path_z = try arena.dupeZ(u8, plan.path);
     if (plan.replace_symlink) pfs.unlinkPath(path_z.ptr) catch return error.LinkOccupied;
     try cwd.createDirPath(io, plan.dir);
@@ -625,7 +625,7 @@ fn writeLauncher(arena: std.mem.Allocator, io: std.Io, plan: Launcher, log: *std
 /// The installed executable vouches for itself: every runtime asset resolves
 /// adjacent and matches, and the state root comes from this install's record.
 fn selfCheck(arena: std.mem.Allocator, outcome: Outcome, log: *std.Io.Writer) !void {
-    const process = @import("metacodes-internal").platform.process;
+    const process = @import("platform").process;
     const exe_z = try arena.dupeZ(u8, outcome.executable);
     const argv = [_]?[*:0]const u8{ exe_z.ptr, "doctor", "--strict", null };
     // An empty environment on POSIX: no HOME, no METACODES_HOME, no override
