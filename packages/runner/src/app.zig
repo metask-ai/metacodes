@@ -6060,12 +6060,21 @@ pub const App = struct {
     }
 
     /// 运行时追加一个 additionalDirectory(/add-dir 命令),重建 settings 使其立即生效。
-    /// dir 复制进 config.add_dirs(\x00 分隔累加),旧 settings deinit 后重 load。
+    /// dir 按工作目录解析成绝对路径,须是已存在的目录,再复制进 config.add_dirs(\x00 分隔累加),旧 settings deinit 后重 load。
     pub fn addDirectory(app: *App, dir: []const u8) !void {
+        const cwd = app.cwdAbs();
+        const absolute = std.fs.path.isAbsolute(dir);
+        if (!absolute and cwd.len == 0) return error.NoWorkingDirectory;
+        const resolved = try std.fs.path.resolve(app.allocator, if (absolute) &.{dir} else &.{ cwd, dir });
+        defer app.allocator.free(resolved);
+        const resolved_z = try app.allocator.dupeZ(u8, resolved);
+        defer app.allocator.free(resolved_z);
+        if (!pfs.exists(resolved_z.ptr)) return error.FileNotFound;
+        if (pfs.isExistingNonDir(resolved_z.ptr)) return error.NotDir;
         const new_list = if (app.config.add_dirs) |p|
-            try std.fmt.allocPrint(app.allocator, "{s}\x00{s}", .{ p, dir })
+            try std.fmt.allocPrint(app.allocator, "{s}\x00{s}", .{ p, resolved })
         else
-            try app.allocator.dupe(u8, dir);
+            try app.allocator.dupe(u8, resolved);
         // 旧 add_dirs 若是 arena 分配则不 free(parseArgs 用 arena);这里统一不 free 旧值,
         // 改为只更新指针。new_list 用 app.allocator,deinit 时不单独释放(随 arena/进程结束)。
         app.config.add_dirs = new_list;
@@ -6075,8 +6084,8 @@ pub const App = struct {
         app.settings = null;
         app.permission_ctx.settings = null;
         try app.loadSettings();
-        // U4:dirs 单写侧 emit(dir 借调用方瞬态 arg,sink 跨线程留存须 dup——见 ConfigEventSink 契约)。
-        app.emitConfig(.{ .dirs = dir });
+        // U4:dirs 单写侧 emit(resolved 是本函数的瞬态值,sink 跨线程留存须 dup——见 ConfigEventSink 契约)。
+        app.emitConfig(.{ .dirs = resolved });
     }
 
     /// 从 <state root>/config.json 读 permission_rules 数组。失败仅 log，不影响启动。

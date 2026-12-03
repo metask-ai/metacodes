@@ -116,6 +116,12 @@ status, compatibility boundaries, and entry points are defined by
   directory named `ectory` and `/themes` answered `Unknown theme 's'`. They
   now match their name alone or followed by a space, like the other
   commands.
+- **`/add-dir` adds only an existing directory (#1073).** A relative path is
+  read from the session's working directory and the directory is recorded
+  by its absolute path, which is also what `config_changed` reports. A
+  missing path or a file is refused (`FileNotFound`, `NotDir`) and the
+  settings stay as they were. This holds in the TUI and in web and daemon,
+  where such an `/add-dir` used to succeed and now answers an error.
 - **A Host that cancels a permission request no longer poisons the AgentCore
   Session (#1024).** `UI_CANCELLED` on a permission request now denies only
   that tool call: the model receives the recoverable "did not run, cancelled

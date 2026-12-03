@@ -362,3 +362,15 @@ test "L2 /add-directory adds no working directory, even when one named like its 
     try testing.expect(fx.app.config.add_dirs == null);
     try testing.expectEqual(@as(usize, 0), fx.server.requestCount());
 }
+
+test "L2 /add-dir resolves a relative directory against the working directory and refuses a missing one (#1073)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fx: Repl = undefined;
+    try fx.init(.{ .files = &.{.{ .path = "repo/sub/.keep", .data = "" }} }, &.{REPLY_SSE});
+    defer fx.deinit();
+    try fx.feed("/add-dir sub\n/add-dir missing\n");
+
+    const sub = try std.fs.path.join(testing.allocator, &.{ fx.repo, "sub" });
+    defer testing.allocator.free(sub);
+    try testing.expectEqualStrings(sub, fx.app.config.add_dirs.?);
+}

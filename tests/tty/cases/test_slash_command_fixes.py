@@ -107,3 +107,14 @@ def test_commands_match_whole_words_not_prefixes(bin_path):
         if a.final.find_row(leaked) is not None:
             a._fail(f"a longer name must not run the shorter command ({leaked!r} is on screen)")
     a.assert_box_present()
+
+
+def test_add_dir_refuses_a_missing_path(bin_path):
+    raw = run(bin_path, submit("/add-dir no-such-dir", "FileNotFound") + ["strictsleep:0.5"],
+              cwd=case_tmpdir("cc-tty-add-dir-"))
+    a = TTYAssert(raw)
+    if a.final.find_row("Could not add no-such-dir: FileNotFound") is None:
+        a._fail("/add-dir should refuse a path that does not exist")
+    if a.final.find_row("Added working directory") is not None:
+        a._fail("/add-dir must not add a path that does not exist")
+    a.assert_box_present()

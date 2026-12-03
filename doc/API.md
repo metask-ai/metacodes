@@ -403,6 +403,9 @@ share one input pipeline (`apps/cli/src/session_intent.zig` + `apps/cli/src/sess
   (queued to the driver thread; result arrives as a `command_result` journal
   event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`,
   `/tools`, …) are terminal-rendered; web/daemon report them as unsupported.
+  `/add-dir` takes an existing directory (a relative path is read from the
+  session's working directory) and records its absolute path; a missing path
+  or a file is refused with `FileNotFound` or `NotDir`.
 - **Run assembly.** `session_service.buildRunOptions` is the only place App
   state is projected into `agent_loop.Options`; hosts add only host-specific
   fields (UI requester, run-control observers, budgets).

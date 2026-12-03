@@ -141,6 +141,42 @@ test "U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/com
     try std.testing.expectEqual(before_len, app.conversation.messages.items.len);
 }
 
+test "parity: /add-dir refuses a missing path and a file and keeps the settings; a directory is added by its absolute path (#1073)" {
+    var fx: AppFixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    const app = fx.app;
+    var svc = session_service.SessionService.init(app);
+    const alloc = fx.arena.allocator();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try fx.tmp.dir.realPath(std.testing.io, &root_buffer)];
+    try fx.tmp.dir.createDirPath(std.testing.io, "extra");
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "plain.txt", .data = "" });
+    const dirs_before = app.additionalDirs().len;
+    try std.testing.expect(app.config.add_dirs == null);
+
+    const refused = [_]struct { path: []const u8, err_name: []const u8 }{
+        .{ .path = "missing", .err_name = "FileNotFound" },
+        .{ .path = "plain.txt", .err_name = "NotDir" },
+    };
+    for (refused) |case| {
+        const line = try std.fmt.allocPrint(alloc, "/add-dir {s}/{s}", .{ root, case.path });
+        const d = session_service.execLine(&svc, alloc, line);
+        try std.testing.expectEqual(session_service.CommandOutcome.Kind.err, d.outcome.kind);
+        try std.testing.expect(!d.outcome.ok);
+        try std.testing.expectEqualStrings(case.err_name, d.outcome.data.err_name);
+        try std.testing.expect(app.config.add_dirs == null);
+        try std.testing.expectEqual(dirs_before, app.additionalDirs().len);
+    }
+
+    const extra = try std.fs.path.join(alloc, &.{ root, "extra" });
+    const line = try std.fmt.allocPrint(alloc, "/add-dir {s}/./extra", .{root});
+    const d = session_service.execLine(&svc, alloc, line);
+    try std.testing.expectEqual(session_service.CommandOutcome.Kind.dirs_changed, d.outcome.kind);
+    try std.testing.expectEqualStrings(extra, app.config.add_dirs.?);
+    try std.testing.expectEqual(dirs_before + 1, app.additionalDirs().len);
+}
+
 test "U11 parity: prompt/宏/retry/shell 的对话 mutation 全在 service 层" {
     var fx: AppFixture = undefined;
     try fx.setup();
