@@ -70,6 +70,7 @@ impl Api {
             || !unsafe { validate_transcript_api(table.transcript) }
             || !unsafe { validate_jobs_api(table.jobs) }
             || !unsafe { validate_kg_api(table.kg) }
+            || !unsafe { validate_teamwork_api(table.teamwork) }
         {
             return Err(AbiError::UnsupportedAbi);
         }
@@ -179,6 +180,12 @@ impl Api {
             raw: NonNull::new(self.table().kg.cast_mut()).expect("validated Kg API"),
         }
     }
+
+    pub fn teamwork(self) -> TeamworkApi {
+        TeamworkApi {
+            raw: NonNull::new(self.table().teamwork.cast_mut()).expect("validated Teamwork API"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -239,6 +246,12 @@ impl SessionApi {
     pub fn update_credential(self) -> raw::metask_agentcore_session_update_credential_fn_v1 {
         self.table().update_credential
     }
+    pub fn run_shell(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().run_shell
+    }
+    pub fn request_background(self) -> raw::metask_agentcore_session_request_background_fn_v1 {
+        self.table().request_background
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -291,6 +304,12 @@ impl SessionControlApi {
         self,
     ) -> raw::metask_agentcore_session_rewind_to_user_message_fn_v1 {
         self.table().rewind_to_user_message
+    }
+    pub fn set_run_policy(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().set_run_policy
+    }
+    pub fn reload_hooks(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().reload_hooks
     }
 }
 
@@ -706,6 +725,33 @@ unsafe fn validate_kg_api(ptr: *const raw::metask_agentcore_kg_api_v1) -> bool {
         && table.sync.is_some()
 }
 
+#[derive(Clone, Copy)]
+pub struct TeamworkApi {
+    raw: NonNull<raw::metask_agentcore_teamwork_api_v1>,
+}
+
+impl TeamworkApi {
+    fn table(self) -> &'static raw::metask_agentcore_teamwork_api_v1 {
+        unsafe { self.raw.as_ref() }
+    }
+
+    pub fn snapshot(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().snapshot
+    }
+}
+
+unsafe fn validate_teamwork_api(ptr: *const raw::metask_agentcore_teamwork_api_v1) -> bool {
+    if ptr.is_null()
+        || (ptr as usize) % std::mem::align_of::<raw::metask_agentcore_teamwork_api_v1>() != 0
+    {
+        return false;
+    }
+    let table = unsafe { &*ptr };
+    table.struct_size as usize == size_of::<raw::metask_agentcore_teamwork_api_v1>()
+        && table.reserved0 == 0
+        && table.snapshot.is_some()
+}
+
 unsafe fn validate_provider_api(ptr: *const raw::metask_agentcore_provider_api_v1) -> bool {
     if ptr.is_null()
         || (ptr as usize) % std::mem::align_of::<raw::metask_agentcore_provider_api_v1>() != 0
@@ -753,6 +799,8 @@ unsafe fn validate_session_api(ptr: *const raw::metask_agentcore_session_api_v1)
         && table.abort.is_some()
         && table.submit_input.is_some()
         && table.update_credential.is_some()
+        && table.run_shell.is_some()
+        && table.request_background.is_some()
 }
 
 unsafe fn validate_session_control_api(
@@ -777,6 +825,8 @@ unsafe fn validate_session_control_api(
         && table.set_prompt_profile.is_some()
         && table.update_permission_mode.is_some()
         && table.rewind_to_user_message.is_some()
+        && table.set_run_policy.is_some()
+        && table.reload_hooks.is_some()
 }
 
 unsafe fn validate_skill_api(ptr: *const raw::metask_agentcore_skill_api_v1) -> bool {
@@ -1217,10 +1267,10 @@ mod tests {
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_SUPERSEDED, 2);
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_REJECTED, 3);
         assert_eq!(size_of::<raw::metask_agentcore_runtime_api_v1>(), 40);
-        assert_eq!(size_of::<raw::metask_agentcore_session_api_v1>(), 56);
+        assert_eq!(size_of::<raw::metask_agentcore_session_api_v1>(), 72);
         assert_eq!(
             size_of::<raw::metask_agentcore_session_control_api_v1>(),
-            88
+            104
         );
         assert_eq!(size_of::<raw::metask_agentcore_skill_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_mcp_api_v1>(), 104);
@@ -1240,7 +1290,8 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 32);
         assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 32);
         assert_eq!(size_of::<raw::metask_agentcore_kg_api_v1>(), 32);
-        assert_eq!(size_of::<raw::metask_agentcore_api_v1>(), 136);
+        assert_eq!(size_of::<raw::metask_agentcore_teamwork_api_v1>(), 16);
+        assert_eq!(size_of::<raw::metask_agentcore_api_v1>(), 144);
         assert_eq!(
             size_of::<raw::metask_agentcore_process_plugin_source_v1>(),
             48

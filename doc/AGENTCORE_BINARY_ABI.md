@@ -72,12 +72,17 @@ offers (see "Model offers"), an eleventh, `agents`, which lists the custom
 agents (see "MCP, Skill and agent management"), a twelfth, `transcript`,
 which lists and reads the saved sessions (see "Saved sessions"), a
 thirteenth, `jobs`, which lists, reads and stops a Session's background jobs
-(see "Background jobs"), and a fourteenth, `kg`, which reads and syncs the
-project's knowledge graph (see "Knowledge graph"), which grow the root from
-80 to 136 bytes; the MCP table grows from 40 to 104 bytes with the
-configuration and login slots, the Skill table from 32 to 40 with
-`set_overrides` and the Team table from 24 to 40 with `deliver_message` and
-`read_inbox`.
+(see "Background jobs"), a fourteenth, `kg`, which reads and syncs the
+project's knowledge graph (see "Knowledge graph"), and a fifteenth,
+`teamwork`, which reads a Teamwork run's state (see "Teamwork snapshot"),
+which grow the root from 80 to 144 bytes; the MCP table grows from 40 to 104
+bytes with the configuration and login slots, the Skill table from 32 to 40
+with `set_overrides`, the Team table from 24 to 40 with `deliver_message` and
+`read_inbox`, the Session table from 56 to 72 with `run_shell` and
+`request_background`, and the Session Control table from 88 to 104 with
+`set_run_policy` and `reload_hooks` (see "Run policy, shell commands and
+hooks"). A Run that reaches its cost budget or a Host's background request
+ends with the new stop reasons `budget` (9) and `backgrounded` (10).
 Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
@@ -90,18 +95,18 @@ revision cut while v1 remains experimental.
 
 The current experimental bundle is **ABI v1 revision 30**. Revision 30 is a
 hard-cut replacement for every earlier revision. The root is no longer a
-capability-tagged flat table. It is a 136-byte exact layout containing the
-stable 16-byte discovery prefix, `buffer_release`, and fourteen non-null typed
+capability-tagged flat table. It is a 144-byte exact layout containing the
+stable 16-byte discovery prefix, `buffer_release`, and fifteen non-null typed
 table pointers. Every table is mandatory at discovery; consumers simply avoid
 calling domains they do not use. There is no `query_interface`, string ID,
 optional-capability negotiation, or compatibility shim:
 
-- `metask_agentcore_api_v1` is 136 bytes and requires `abi_revision == 30`;
+- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 30`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
-  Models, Agents, Transcript, Jobs, and Kg tables are respectively 40, 56, 88,
-  40, 104, 40, 40, 80, 56, 40, 16, 32, 32, and 32 bytes;
-- the root plus child tables expose 74 functions: root `buffer_release` and
-  73 domain slots;
+  Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
+  40, 72, 104, 40, 104, 40, 40, 80, 56, 40, 16, 32, 32, 32, and 16 bytes;
+- the root plus child tables expose 79 functions: root `buffer_release` and
+  78 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
@@ -180,7 +185,7 @@ optional-capability negotiation, or compatibility shim:
 - `GoalSetV1` and `GoalUpdateV1` are respectively 56 and 64 bytes;
 - `TeamConfigV1` is 88 bytes; `TeamApiV1` is 40 bytes;
 - `manifest.json` keeps schema version 1 and records revision 30 and root size
-  136. Child-table validation belongs to ABI discovery and is not duplicated in
+  144. Child-table validation belongs to ABI discovery and is not duplicated in
   bundle metadata.
 
 Revision 30 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
@@ -207,14 +212,14 @@ The root layout is exact on the required 64-bit pointer ABI:
 
 | Offset | Field | Contract |
 |---:|---|---|
-| 0 | `struct_size` | exactly 136 |
+| 0 | `struct_size` | exactly 144 |
 | 4 | `abi_version` | exactly 1 |
 | 8 | `abi_revision` | exactly 30 |
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
-| 32 | `session` | non-null 56-byte table |
-| 40 | `session_control` | non-null 88-byte table |
+| 32 | `session` | non-null 72-byte table |
+| 40 | `session_control` | non-null 104-byte table |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 104-byte table |
 | 64 | `goal` | non-null 40-byte table |
@@ -226,6 +231,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 112 | `transcript` | non-null 32-byte table |
 | 120 | `jobs` | non-null 32-byte table |
 | 128 | `kg` | non-null 32-byte table |
+| 136 | `teamwork` | non-null 16-byte table |
 
 Each child begins with `{uint32_t struct_size, uint32_t reserved0}` followed by
 these mandatory slots in this order:
@@ -233,8 +239,8 @@ these mandatory slots in this order:
 | Table | Ordered function slots |
 |---|---|
 | Runtime | `create`, `destroy`, `lock_process_spawn`, `unlock_process_spawn` |
-| Session | `create`, `destroy`, `run_input`, `abort`, `submit_input`, `update_credential` |
-| Session Control | `restore`, `describe`, `set_model`, `update_permission_rules`, `compact`, `abort_compact`, `export_checkpoint`, `set_prompt_profile`, `update_permission_mode`, `rewind_to_user_message` |
+| Session | `create`, `destroy`, `run_input`, `abort`, `submit_input`, `update_credential`, `run_shell`, `request_background` |
+| Session Control | `restore`, `describe`, `set_model`, `update_permission_rules`, `compact`, `abort_compact`, `export_checkpoint`, `set_prompt_profile`, `update_permission_mode`, `rewind_to_user_message`, `set_run_policy`, `reload_hooks` |
 | Skill | `resolve_catalog`, `release_catalog`, `bind_policy`, `set_overrides` |
 | MCP | `apply_configuration`, `refresh`, `describe`, `update_selection`, `list_configuration`, `edit_configuration`, `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`, `release_login`, `logout` |
 | Goal | `get`, `set`, `update`, `clear` |
@@ -246,20 +252,22 @@ these mandatory slots in this order:
 | Transcript | `list_sessions`, `read_messages`, `resolve_session_id` |
 | Jobs | `list`, `describe`, `cancel` |
 | Kg | `status`, `plan_view`, `sync` |
+| Teamwork | `snapshot` |
 
 A validator first checks non-null root alignment and only the stable
 `struct_size`/`abi_version` prefix. It may read later root fields only after the
-exact 136-byte/version check, and may dereference a child only after that child
+exact 144-byte/version check, and may dereference a child only after that child
 pointer is non-null and aligned. Wrong revision, reserved values, child sizes,
 or any null slot reject the entire discovery. The 280-byte Revision 13 root and
 the 64-byte Revision 14 through 22 roots and the 72-byte Revision 23 root
 therefore fail at root size without an out-of-bounds read. The 80-byte
 Revision 24 through 28 roots and a reference layout of the same size fail at
 the revision check, since none carries 30; a Revision 24 Session table is also
-8 bytes short of the 56 of Revisions 25 through 30, as a Revision 19 Session
+8 bytes short of the 56 of Revisions 25 through 29, as a Revision 19 Session
 table was of the 48 of Revisions 20 through 24, and a Revision 26 Session
-Control table is 8 bytes short of the 88 of Revisions 27 through 30, which ends
-with the `rewind_to_user_message` slot. A Revision 25 root has Revision 26's
+Control table is 8 bytes short of the 88 of Revisions 27 through 29, which ends
+with the `rewind_to_user_message` slot; Revision 30's Session and Session
+Control tables are 16 bytes longer still. A Revision 25 root has Revision 26's
 table and struct sizes and is told apart only by its revision; a Revision 25
 library would reject the Revision 26 source priorities as nonzero reserved
 words. Likewise a Revision 27 root has Revision 28's sizes, and a Revision 27
@@ -269,9 +277,10 @@ nonzero reserved word. A Revision 28 library likewise rejects a nonzero
 `RuntimeConfigV1.settings` or any `preview` other than 0 or 1; a Revision 29
 Runtime table is 16 bytes short of Revision 30's 40, which ends with
 `lock_process_spawn` and `unlock_process_spawn`, and every root before the
-`auth`, `provider`, `models`, `agents`, `transcript`, `jobs` and `kg` tables
-is 56 bytes short of Revision 30's 136, and an MCP, Skill or Team table
-without the management slots is 64, 8 or 16 bytes short. Equal sizes never waive the
+`auth`, `provider`, `models`, `agents`, `transcript`, `jobs`, `kg` and
+`teamwork` tables is 64 bytes short of Revision 30's 144, and an MCP, Skill,
+Team, Session or Session Control table without the slots Revision 30 added is
+64, 8, 16, 16 or 16 bytes short. Equal sizes never waive the
 exact revision check.
 
 A future stability freeze first requires closure of the open items tracked in
@@ -836,7 +845,12 @@ and the Host may start another Run on the same stateful Conversation. `Status`
 describes whether the ABI call itself succeeded. `StopReason` is meaningful
 only when `session_run_input` returns `METASK_AGENTCORE_STATUS_OK` and is one of `end_turn`,
 `max_turns`, `aborted`, `tool_error`, `api_error`, `tool_loop`,
-`checkpoint_budget_exhausted`, or `checkpoint_resource_limit`. The last two are
+`checkpoint_budget_exhausted`, `checkpoint_resource_limit`, `budget`, or
+`backgrounded`. `budget` (9) is a Run that reached the cost budget of the
+Session's run policy and `backgrounded` (10) a Run the Host asked to stop
+through `request_background` (see "Run policy, shell commands and hooks");
+both leave the Session usable for the next Run. `checkpoint_budget_exhausted`
+and `checkpoint_resource_limit` are
 the public durable-budget terminals
 `METASK_AGENTCORE_STOP_CHECKPOINT_BUDGET_EXHAUSTED` and
 `METASK_AGENTCORE_STOP_CHECKPOINT_RESOURCE_LIMIT`; their detailed outcome is
@@ -2756,6 +2770,17 @@ key, a device code or a PKCE verifier.
 | `logout(runtime, request_json, out_result_json, out_error)` | `{"provider": "metask"}` | Metask: `{"provider","known": true,"session_path","auth_file_path","removed": {"session","auth_file","key"}, "revocation", "default_cleared", "default_error", "api_key_env"}`; another provider: `{"provider","known": true,"label","key_grant","accepts": {"key","sign_in"},"removed": {"key","sign_in"}, "revocation", "key_manage_url"}`; a provider no profile defines: `{"provider","known": false}`, nothing removed. Every logout result also carries `config_warning` (why part of `config.json` did not apply, or null) and `shadowed_notice` (a configured provider a built-in one now replaces, or null), which the CLI prints as warnings |
 | `import_token_response(runtime, request_json, token_response, out_result_json, out_error)` | `{"provider": "metask", "client_id": null}` plus the token endpoint's answer | `{"config_warning","shadowed_notice","provider","replaced"}`; a refusal also writes `{"config_warning","shadowed_notice","provider","error","cause"}`, where `error` is `UnknownProvider`, `ProviderHasNoTokenEndpoint`, `ProviderAcceptsNoOAuthKind`, `InvalidTokenResponse`, `MissingRefreshToken`, `MetaskGatewayMissing`, `MetaskGatewayNotOrigin`, `StoreOpenFailed`, `ClientRecordFailed` or `TokenStoreFailed` and `cause` names the failing step's own error or is null; Metask ignores `client_id` |
 
+The Zig SDK exposes `decodeAuthLogoutResult` and `decodeAuthImportResult`,
+each returning an owned `std.json.Parsed` value that the caller releases with
+`deinit`. Logout distinguishes `.metask`, `.provider` and `.unknown` outcomes;
+import distinguishes `.stored` (`AuthReplaced`) and `.refused`
+(`AuthImportRefusal`, with `AuthImportErrorKind` and a nullable cause).
+Both carry `AuthHostNotices`. Required fields, including nullable fields,
+must be present; unknown enum values and duplicate fields fail decoding.
+Additive fields are ignored. `AuthRevocation` includes `not_offered` for a
+provider that has no revocation endpoint, as well as `revoked`,
+`nothing_stored`, `failed` and `timed_out`.
+
 `begin_login` starts the sign-in on a library thread and returns at once: the
 browser sign-in with PKCE on a loopback port (`port` replaces the registered
 one; 0 lets the system choose), the device code, or, for `api_key`, a handle
@@ -3091,6 +3116,88 @@ does. Both are refused `kg_unavailable` with the same `kind`, `message` and
 `hint` when the graph is not ready. The table has no recall slot: what a Run
 recalls is the Session's concern, not the Host's.
 
+### Run policy, shell commands and hooks
+
+These slots give an embedding Host the run controls the CLI gives its own
+Session. Each takes a JSON request (at most `MAX_JSON_REQUEST_BYTES_V1`) and,
+except `request_background`, writes a JSON result; a refusal writes
+`{"error":"<kind>",…}` as the other JSON tables do.
+
+| Slot | Request | Result |
+|---|---|---|
+| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe"}` | the policy in effect, every field present |
+| `session_control->reload_hooks(session, request_json, out_result_json, out_error)` | `{}` | `{"pre_tool_use","post_tool_use","stop","pre_compact","post_compact","problems":[{"kind","source","location","message"}]}` |
+| `session->run_shell(session, request_json, out_result_json, out_error)` | `{"command"}` | `{"result","message_position"}` |
+| `session->request_background(session, run_id, out_error)` | none | none |
+
+`set_run_policy` replaces the whole policy (`{}` clears it) and holds for every
+later Run until the next call. Each gate is off when its field is absent or
+null and on in the given `mode` (`enforce` or `observe`) otherwise; omitted
+members take the CLI's defaults. A check gate needs a non-blank `command`, and
+the isolated verifier and the learning turn need the check gate; a missing
+gate, a non-positive or non-finite cost budget, or delivery-cadence
+thresholds that do not rise is `invalid_run_policy` with the field in
+`problem`. The cost budget is the Run's charge at the rates of
+`RuntimeSettingsV1.model_prices`; a Run that reaches it ends with `budget` at
+the next turn. The cost budget holds for every Run, a Skill invocation that
+runs in its own context included; the gates hold for text Runs, as the CLI
+arms them only for a prompt. The call is a mutation: BUSY while a Run,
+compact, checkpoint or other mutation is in progress.
+
+`request_background` names the active Run by `run_id`, a Skill invocation
+Run included. The Run ends with `backgrounded` at its next turn start, before
+any further provider request; a request never carries over to a later Run;
+what it did so far stays in the Conversation. Like `abort` it may be called
+from another thread or from inside the Run's own callbacks. A different run id
+is `STALE_RUN`, the Run that just finished `TOO_LATE`, and zero
+`INVALID_ARGUMENT`. Input submitted to a Run through `submit_input` ends a
+background-job wait early; no Host action is needed for that.
+
+`run_shell` is the CLI's `!command`: while the Session is idle it runs the
+command through the Session's `Bash` tool, in the workspace root and under the
+Session's sandbox, and appends `[shell] $ <command>` and the tool result to the
+Conversation as a user message at `message_position`. `result` is the tool's
+result JSON as a string. The explicit request is the user's authorization, so
+no permission request is raised. A Session without a shell tool is
+`shell_unavailable`, a blank command `empty_command`. When the record would
+exceed the Session's durable budget it is taken back and the call fails with
+`CHECKPOINT_BUDGET_REQUIRED`.
+
+A Session runs no Claude Code hooks until the Host calls `reload_hooks`, so a
+Host that does not use them sees no change. Each call reads the `hooks` of
+`<workspace root>/.claude/settings.json` and `<workspace home>/.claude/settings.json`
+again and replaces the Session's set; the counts are the entries now in
+effect. `problems` reports what was skipped, such as hooks declared in
+`.claude/settings.local.json`, which are never run. The hooks run as they do in
+the CLI: `PreToolUse` before a tool call, `PostToolUse` after it, `Stop` at the
+end of a Run's final turn and `PreCompact`/`PostCompact` around a compaction
+inside a Run; a Host's own `session_control->compact` runs none.
+
+`describe` reports `run_control`: `project_rules` is `ignored` or `enforced`
+(whether a project's active rule bundle gates the Session's Runs) and
+`abandoned_run` is `fail_closed` or `record_abandoned`. AgentCore Sessions
+currently report `ignored` and `fail_closed`.
+
+The CLI reads a few more things through internal modules that have no slot
+here: the process shutdown flag (a Host stops its own Sessions with `abort`),
+the `suspend.json` file of a suspended CLI Run (AgentCore suspends and resumes
+through `AdmittedRun` results), the goal continuation prompt (the
+`RUN_INPUT_GOAL_CONTINUATION` input kind already renders it), and a spawned
+process's progress tick. Model-attempt boundaries are the
+`output_segment_begin`/`output_segment_end` events and retries `retry_notice`.
+
+### Teamwork snapshot
+
+`teamwork->snapshot(runtime, request_json, out_result_json, out_error)` takes
+`{"run_id"}` and writes the Teamwork run's durable state as
+`metacodes teamwork status` prints it: `run_id`, `state`, `detail`, `repo`,
+`dispatched`, `audits`, `last_audit`, `merge_conflicts`, `request_source`,
+`budget` (`cap_usd`, `spent_usd`, `remaining_usd`, `charges`, `torn_tail`,
+`pending`, `manager_hold`) and `seats`. It reads `<state root>/teamwork/<run_id>`
+and repairs nothing. A run id that is not one is `invalid_run_id`, an unknown
+run `run_not_found`, unreadable state `run_unreadable`. Starting a run and its
+interview are not in this revision.
+
 ### Callback and concurrency matrix
 
 | Path | Concurrency/ordering | Failure semantics |
@@ -3138,7 +3245,16 @@ ABI v1 UI response JSON is one of:
 ```
 
 Permission also accepts `allow_session`, `deny_once`, and
-`deny_session`. The kernel has no plan mode and no plan-approval request, so
+`deny_session`. An AskUserQuestion request carries at most
+`METASK_AGENTCORE_MAX_ASK_QUESTIONS_V1` (9) questions. An answer value equal to
+`METASK_AGENTCORE_ASK_CHAT_SENTINEL` (its first byte is NUL, so a C Host uses
+`METASK_AGENTCORE_ASK_CHAT_SENTINEL_BYTES`, and JSON spells it
+`"\u0000__cc_chat_about_this__"`) tells the model the user chose to talk the
+question over instead of picking an option. A permission request carries
+`hard_to_undo`: true for a `Bash` command that deletes, publishes, escalates,
+formats a disk or reaches the network, through any wrapper or substitution. A
+Host should not offer an "always allow" answer for it and should default to
+deny. The kernel has no plan mode and no plan-approval request, so
 ABI v1 has neither. KG counts and Workbench plan-progress state are likewise not part
 of this protocol. There is no unversioned `custom` escape hatch. Host tool
 input schemas use the AgentCore object-schema subset: `type`, `properties`,
@@ -3382,7 +3498,7 @@ Revision 30's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract
 would need separately specified layouts and consumer gates.
 
-Revision 30 has no root capability mask. The fourteen typed table pointers and
+Revision 30 has no root capability mask. The fifteen typed table pointers and
 their exact layouts are the complete ABI surface and are all mandatory.
 Concrete Runtime and Session configuration still determines which tools and
 callbacks are active; that configuration is not ABI capability negotiation.

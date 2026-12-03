@@ -90,7 +90,7 @@ class PythonSdkTest(unittest.TestCase):
     def test_discovery_validates_the_exact_revision(self) -> None:
         library = _native.load()
         self.assertEqual(library.api.abi_revision, metacodes.ABI_REVISION)
-        self.assertEqual(library.api.struct_size, 136)
+        self.assertEqual(library.api.struct_size, 144)
 
     def test_revision_30_layouts_and_permission_mode_names(self) -> None:
         self.assertEqual(ctypes.sizeof(_native.RuntimeConfig), 96)

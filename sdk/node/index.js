@@ -38,6 +38,7 @@ const OPENAI_PROTOCOL_RESPONSES = 1;
 const STOP_REASONS = {
   1: 'end_turn', 2: 'max_turns', 3: 'aborted', 4: 'tool_error', 5: 'api_error',
   6: 'tool_loop', 7: 'checkpoint_budget_exhausted', 8: 'checkpoint_resource_limit',
+  9: 'budget', 10: 'backgrounded',
 };
 const API_KEY_ENV = {
   anthropic: ['ANTHROPIC_API_KEY'],
