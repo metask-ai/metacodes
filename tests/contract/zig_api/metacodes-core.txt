@@ -703,6 +703,7 @@ metacodes-core.agent_session.PermissionRuleMutationError: const = error{ Session
 metacodes-core.agent_session.PermissionModeMutationError: const = error{ SessionBusy, InvalidSessionState, PermissionModeDisabled, }
 metacodes-core.agent_session.AdditionalDirectoriesMutationError: const = error{ SessionBusy, InvalidSessionState, InvalidAdditionalDirectory, OutOfMemory, PermissionsInherited, }
 metacodes-core.agent_session.InheritPermissionsError: const = error{ SessionBusy, InvalidSessionState, PermissionsInherited, InvalidPermissionLender, }
+metacodes-core.agent_session.RunPolicyMutationError: const = error{ OutOfMemory, InvalidRunPolicy, SessionBusy, InvalidSessionState }
 metacodes-core.agent_session.ReasoningEffortMutationError: const = error{ SessionBusy, InvalidSessionState, AgentEffortUnsupportedProvider, }
 metacodes-core.agent_session.PromptProfileMutationError: const = error{ SessionBusy, InvalidSessionState, InvalidPromptProfile, OutOfMemory, }
 metacodes-core.agent_session.CompactError: const = error{ InvalidOperationId, StaleCompact, SessionBusy, InvalidSessionState, OutOfMemory, ConcurrentMutation, }
@@ -778,6 +779,9 @@ metacodes-core.agent_session.AgentSession.tool_result_metrics: @import("tool_res
 metacodes-core.agent_session.AgentSession.tools: tool_catalog.Selection
 metacodes-core.agent_session.AgentSession.read_state: ReadState
 metacodes-core.agent_session.AgentSession.jobs: ?JobRegistry
+metacodes-core.agent_session.AgentSession.run_policy: run_policy_mod.Owned
+metacodes-core.agent_session.AgentSession.background_request: std.atomic.Value(bool) = .init(false)
+metacodes-core.agent_session.AgentSession.hooks: ?hook_files.Loaded = null
 metacodes-core.agent_session.AgentSession.cron: ?CronRegistry = null
 metacodes-core.agent_session.AgentSession.session_rules: SessionRules
 metacodes-core.agent_session.AgentSession.imported_permission_rules: ?permission_settings.MergedSettings
@@ -837,6 +841,17 @@ metacodes-core.agent_session.AgentSession.cancelAllCronJobs: fn cancelAllCronJob
 metacodes-core.agent_session.AgentSession.backgroundJobs: fn backgroundJobs(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}![]JobRegistry.BackgroundView
 metacodes-core.agent_session.AgentSession.backgroundJob: fn backgroundJob(self: *AgentSession, id: []const u8) ?JobRegistry.BackgroundView
 metacodes-core.agent_session.AgentSession.stopBackgroundJob: fn stopBackgroundJob(self: *AgentSession, id: []const u8) error{JobNotFound}!JobRegistry.BackgroundView
+metacodes-core.agent_session.AgentSession.setRunPolicy: fn setRunPolicy(self: *AgentSession, policy: run_policy_mod.RunPolicy) RunPolicyMutationError!void
+metacodes-core.agent_session.AgentSession.HookSummary: struct
+metacodes-core.agent_session.AgentSession.HookSummary.pre_tool_use: usize
+metacodes-core.agent_session.AgentSession.HookSummary.post_tool_use: usize
+metacodes-core.agent_session.AgentSession.HookSummary.stop: usize
+metacodes-core.agent_session.AgentSession.HookSummary.pre_compact: usize
+metacodes-core.agent_session.AgentSession.HookSummary.post_compact: usize
+metacodes-core.agent_session.AgentSession.reloadHooks: fn reloadHooks(self: *AgentSession) (error{ OutOfMemory, SessionBusy, InvalidSessionState })!HookSummary
+metacodes-core.agent_session.AgentSession.hookDiagnostics: fn hookDiagnostics(self: *const AgentSession) []const @import("hooks.zig").Problem
+metacodes-core.agent_session.AgentSession.requestBackground: fn requestBackground(self: *AgentSession, run_id: u64) error{ StaleRun, AbortTooLate, InvalidSessionState }!void
+metacodes-core.agent_session.AgentSession.runPolicy: fn runPolicy(self: *const AgentSession) run_policy_mod.RunPolicy
 metacodes-core.agent_session.AgentSession.setReasoningEffort: fn setReasoningEffort( self: *AgentSession, effort: ?types.ReasoningEffort, ) ReasoningEffortMutationError!void
 metacodes-core.agent_session.AgentSession.importedPermissionRuleInput: fn importedPermissionRuleInput( self: *const AgentSession, allocator: std.mem.Allocator, ) error{OutOfMemory}!permission_settings.RuleSetInput
 metacodes-core.agent_session.AgentSession.setPromptProfile: fn setPromptProfile( self: *AgentSession, profile: prompt_sections.Profile, ) PromptProfileMutationError!void
@@ -847,6 +862,13 @@ metacodes-core.agent_session.AgentSession.setGoal: fn setGoal(self: *AgentSessio
 metacodes-core.agent_session.AgentSession.updateGoal: fn updateGoal(self: *AgentSession, changes: goal_mod.State.Update) GoalMutationError!void
 metacodes-core.agent_session.AgentSession.clearGoal: fn clearGoal(self: *AgentSession) error{ SessionBusy, InvalidSessionState }!void
 metacodes-core.agent_session.AgentSession.RewindMutationError: const = conversation_mod.RewindError || error{ SessionBusy, InvalidSessionState }
+metacodes-core.agent_session.AgentSession.SHELL_RECORD_PREFIX: const = "[shell] $ "
+metacodes-core.agent_session.AgentSession.ShellError: const = error{ OutOfMemory, SessionBusy, InvalidSessionState, ShellUnavailable, EmptyCommand, ShellFailed }
+metacodes-core.agent_session.AgentSession.ShellRecord: struct
+metacodes-core.agent_session.AgentSession.ShellRecord.result_json: []u8
+metacodes-core.agent_session.AgentSession.ShellRecord.message_count_before: usize
+metacodes-core.agent_session.AgentSession.runShell: fn runShell(self: *AgentSession, allocator: std.mem.Allocator, command: []const u8) ShellError!ShellRecord
+metacodes-core.agent_session.AgentSession.discardShellRecord: fn discardShellRecord(self: *AgentSession, record: ShellRecord) RewindMutationError!void
 metacodes-core.agent_session.AgentSession.rewindToUserMessage: fn rewindToUserMessage(self: *AgentSession, position: conversation_mod.MessagePosition) RewindMutationError!void
 metacodes-core.agent_session.AgentSession.lastPromptManifest: fn lastPromptManifest(self: *const AgentSession) ?prompt_sections.Manifest
 metacodes-core.agent_session.AgentSession.renderSubagentPrompt: fn renderSubagentPrompt(self: *const AgentSession, allocator: std.mem.Allocator) !prompt_sections.Rendered
