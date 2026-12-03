@@ -104,7 +104,7 @@ pub const SLASH_COMMAND_TABLE = [_]SlashCmd{
     .{ .name = "/loop", .desc = "Same as /goal run and /goal stop: on [n], off, status", .hidden = true },
     .{ .name = "/mcp", .desc = "List MCP servers, or connect new and failed ones: /mcp reconnect [server]" },
     .{ .name = "/memory", .desc = "List or edit memory files" },
-    .{ .name = "/mode", .desc = "Cycle or set the permission mode" },
+    .{ .name = "/mode", .desc = "Show or set the permission mode: /mode [name]" },
     .{ .name = "/model", .desc = "Choose a provider, model, and channel (Ctrl+O)" },
     .{ .name = "/models", .desc = "Choose the account API key for this session" },
     .{ .name = "/permissions", .desc = "Show permission rules and mode" },
