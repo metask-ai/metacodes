@@ -78,6 +78,13 @@ empty `### Migration`.
   Host's `/` completion needs.
 - `sdk/fixtures/agentcore-json-tables-v1.json` holds one result of every slot
   of these tables and the fields of every refusal.
+- The Provider table's `add_custom` dry run reports `max_models` and the
+  dialect each requested model's name implies (`inferred_dialects`); the MCP
+  table's requests take a `cwd` beside `workspace_root`, `list_configuration`
+  reports each server's `credentials` and stored `login`, an MCP login's
+  `transcript` carries the paste prompt and a refused paste's reason, and
+  `config_invalid` names its `cause`. `metacodes providers` and `metacodes
+  mcp` go through these tables.
 - The header names each permission mode's spellings; the Zig SDK's
   `PermissionMode` (`parseName`, `canonicalName`, `fromCode`), Python's
   `permission_mode_code`, Node's `permissionModeCode` and Rust's
