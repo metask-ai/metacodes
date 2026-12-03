@@ -68,7 +68,6 @@ const build_options = @import("build_info");
 pub const kernel_runtime = @import("kernel_runtime.zig");
 const kernel_auth = @import("kernel_auth.zig");
 const key_sign_in = @import("metacodes-runner").key_sign_in;
-const platform_browser = @import("metacodes-internal").platform.browser;
 
 const VERSION = @import("metacodes-internal").version.semver;
 
@@ -1539,7 +1538,7 @@ fn runProviderKeyLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
         var prompt_buf: [256]u8 = undefined;
         const prompt = if (page.url) |url| prompt: {
             std.debug.print("\nOpen this page and create a key:\n{s}\n\n", .{url});
-            if (request.open_browser) platform_browser.open(allocator, url) catch {};
+            if (request.open_browser) sign_in.openKeyPage(allocator, url) catch {};
             break :prompt "Paste the key (it is not shown) and press Enter: ";
         } else
             // A provider the user configured: the key comes from whoever

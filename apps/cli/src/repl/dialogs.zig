@@ -15,7 +15,6 @@ const ui = @import("tui/ui.zig");
 const term = @import("tui/term.zig");
 const ansi = @import("tui/ansi.zig");
 const Theme = @import("tui/theme.zig").Theme;
-const browser = @import("metacodes-internal").platform.browser;
 const kernel_auth = @import("../kernel_auth.zig");
 const sign_in = @import("sign_in.zig");
 const terminal_prompt = @import("../app/terminal_prompt.zig");
@@ -1313,7 +1312,7 @@ pub const LoginDialog = struct {
                     if (self.keyPages().len == 0) return .none;
                     if (self.open_browser) if (self.keyPages()[self.key_page].url) |url| {
                         // Best effort: the page is also printed whole to copy.
-                        browser.open(self.allocator, url) catch {};
+                        sign_in.openKeyPage(self.allocator, url) catch {};
                     };
                     self.stage = .key_entry;
                     return .redraw;

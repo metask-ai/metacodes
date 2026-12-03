@@ -1,9 +1,11 @@
 const std = @import("std");
 const kernel_auth = @import("../kernel_auth.zig");
 const sdk = @import("agentcore-sdk");
-pub const Effort = @import("metacodes-internal").types.ReasoningEffort;
-pub const Vocabulary = @import("metacodes-internal").api.catalog.EffortVocabulary;
-pub const effortLabel = @import("effort_label.zig").label;
+const effort_label = @import("effort_label.zig");
+pub const Effort = effort_label.Effort;
+pub const Vocabulary = effort_label.Vocabulary;
+pub const effortLabel = effort_label.label;
+pub const openKeyPage = @import("metacodes-internal").platform.browser.open;
 
 pub const Status = struct {
     providers: []const Provider = &.{},
