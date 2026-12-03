@@ -327,7 +327,6 @@ metacodes-core.agent_loop.Options.inject_user_context: ?[]const u8 = null
 metacodes-core.agent_loop.Options.time_announcer: ?*@import("time_context.zig").Announcer = null
 metacodes-core.agent_loop.Options.goal_meter: ?*@import("goal.zig").Meter = null
 metacodes-core.agent_loop.Options.synthetic_user_input: ?[]const u8 = null
-metacodes-core.agent_loop.Options.verbose: bool = false
 metacodes-core.agent_loop.Options.abort: ?*const AbortSignal = null
 metacodes-core.agent_loop.Options.background_request: ?*const std.atomic.Value(bool) = null
 metacodes-core.agent_loop.Options.read_state: ?*ReadState = null

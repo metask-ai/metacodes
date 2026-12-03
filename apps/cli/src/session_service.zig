@@ -660,7 +660,6 @@ pub fn buildHostedOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) 
                 @import("metacodes-internal").provider.metask_ledger.protocolFor(app.config.provider_kind)
             else
                 null,
-            .verbose = app.config.verbose,
         },
         .objects = .{
             .read_state = &app.read_state,

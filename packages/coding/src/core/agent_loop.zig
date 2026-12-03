@@ -457,7 +457,6 @@ pub const Options = struct {
     /// This is intentionally not written to Conversation/transcript; extensions such
     /// as /loop use it to continue work without fabricating a persisted user turn.
     synthetic_user_input: ?[]const u8 = null,
-    verbose: bool = false,
     abort: ?*const AbortSignal = null,
     /// 转后台请求信号(Ctrl+B 生成期置位)。run() 每轮**开头**(turn 边界,conversation 干净时)
     /// load 一次,命中则返回 stop_reason=.backgrounded(不中断当前未完成的 turn)。调用方据此把

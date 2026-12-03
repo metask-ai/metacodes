@@ -580,7 +580,6 @@ pub fn buildOptions(
             .{ .ctx = @ptrCast(&pending_requester_dummy), .requestFn = &pendingRequestFn }
         else
             null,
-        .verbose = app.config.verbose,
         .abort = &app.abort,
         .request_gate = request_gate,
         .execution_policy = execution_policy,

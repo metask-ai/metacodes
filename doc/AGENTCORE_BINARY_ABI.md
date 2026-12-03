@@ -3394,7 +3394,8 @@ model gateway (the one the stored Metask sign-in or `METASK_GATEWAY_URL`
 names) appends each request to the Metask ledger as a Metask CLI session does;
 the date is each Run's `currentDate` block ("Time context"); file changes are
 the `file_changes` observation; the CLI's `/loop` steering is the Host's next
-Run.
+Run; and `WebSearch` uses the same backend on both paths, the server-side
+`web_search` tool of the Session's own route.
 
 The CLI's Run takes ten prompt options. This is what each is on an ABI
 Session:
@@ -3406,15 +3407,12 @@ Session:
 | `model_tiers` | `set_run_policy` `model_tiers` |
 | `metask_ledger_protocol` | computed by the kernel from `base_url` and the provider |
 | `model_switch_compact` | `session_control->compact` before `set_model` |
-| `hide_deferred_tools` | not needed: an ABI Session sends every admitted tool's definition and has no deferred tools |
+| `hide_deferred_tools` | a Host switch for the CLI's deferred MCP tools, not offered yet: today an ABI Session sends every MCP tool's definition, where the CLI keeps at most 30 resident and lists the rest by name for `ToolSearch` |
 | `harnessmm`, `rsi`, `rsi_policy` | not offered: research switches of `metacodes -p`; the interactive CLI leaves them off, as an ABI Session does |
-| `verbose` | not offered: the Run reads it nowhere |
+| `verbose` | removed from the Run's options: nothing read it |
 
 The CLI also does a few things an ABI Session does not:
 
-- `EnterWorktree` and `ExitWorktree` change the whole process's working
-  directory, which every Session in the process shares; a Host opens a new
-  Session rooted at the worktree instead.
 - A background or `TaskBatch` sub-agent cannot reach `on_ui_request`, so a
   tool call it would have to ask about is denied ("Sub-agents and tasks").
 - A Teamwork interview cannot be cancelled through the ABI once it started.
