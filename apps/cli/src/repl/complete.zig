@@ -192,28 +192,18 @@ pub fn slashMenuOpen(catalog: SlashCatalog, line: []const u8) bool {
     return slashFilterCount(catalog, line) > 0;
 }
 
-/// `/model` 的服务端 catalog 菜单。它和普通 slash 菜单同占下边框与 footer 之间的区域,
-/// 但导航/Enter 语义是选择模型,不是选择 slash command。
-pub fn modelMenuOpen(line: []const u8) bool {
-    _ = line;
-    return false;
-}
-
 /// `/models` 的账号 API key 菜单(**凭证**选择,不是路由选择)。
 ///
 /// issue #16 起 `/model` 不再进这个菜单:路由选择归跨 UI model picker
 /// (`/model` 提交或 Ctrl+O),凭证选择仍留在这里——picker 的 credential 阶段
 /// 还没落地(见 doc/PROVIDER_OFFER_ARCHITECTURE.md 的未实现清单)。
-pub fn modelsMenuOpen(line: []const u8) bool {
+pub fn modelsMenuOpen(catalog: SlashCatalog, line: []const u8) bool {
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
-    return std.mem.eql(u8, trimmed, "/models");
-}
-
-/// A draft the `/models` picker menu is drawn under: `/models`, or `/model`
-/// before it is submitted (`RenderRegion.drawModelsPickerMenu`).
-pub fn modelsPickerLine(line: []const u8) bool {
-    const trimmed = std.mem.trim(u8, line, " \t\r\n");
-    return std.mem.eql(u8, trimmed, "/models") or std.mem.eql(u8, trimmed, "/model");
+    if (!std.mem.eql(u8, trimmed, "/models")) return false;
+    for (catalog.entries) |cmd| {
+        if (std.mem.eql(u8, cmd.name, "/models")) return true;
+    }
+    return false;
 }
 
 /// 菜单处于命令态时的查询串(含 `/`);非命令态 null。

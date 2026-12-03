@@ -79,6 +79,15 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **`/model list`, `/model group` and `/model capability` are gone (#1074).**
+  The group and capability selectors listed a built-in table of 13 old model
+  ids that the picker does not offer, and `/model list` already answered
+  "unknown /model selector"; a bare group or capability name such as
+  `/model sonnet` no longer lists models either. Choose a model in the picker
+  (`/model` or Ctrl+O), or switch by name with `/model <id>` or
+  `/model use <id|offer-id>` as before. When the server's model list is
+  unavailable, the model level of `/models` no longer suggests local model
+  groups.
 - **The kernel no longer keeps display state for the TUI.** The edit card
   highlights the new side of each hunk in the `gitDiff` it is given, so
   `agent_loop.Options.edit_hl_cache`, `ToolContext.edit_hl_cache` and the
@@ -121,6 +130,25 @@ status, compatibility boundaries, and entry points are defined by
 - **WorkBuddy rejects unregistered harnesses before launch.** Each supported
   harness has an explicit settings builder; unknown names no longer receive
   Pi settings. Model protocols follow the shared Bench harness registry.
+- **Typing `/model` shows the command menu, and `/models` is offered only
+  with an account key list (#1074).** With the prompt reading `/model`, the
+  space under it showed the `/models` key menu while ↑/↓/Enter moved the
+  command menu hidden behind it, so ↓ then Enter ran `/models`, and typing
+  `/model` asked the account endpoint for its key list. The command menu
+  shows there now. `/models` is listed only on the Metask API-key route with
+  an account key list (a stored sign-in token, or `METACODE_API_KEYS_URL`).
+  Elsewhere the `/` menu leaves it out, and a submitted `/models` says what
+  it is for and points to `/model` (Ctrl+O) instead of a key menu that could
+  not be used.
+- **`/effort` takes only the levels the current route declares (#1074).** It
+  accepted any of its words and sent it, so `/effort high` on a model the
+  picker shows with no level to choose went out as adaptive thinking at high
+  effort. It now takes the levels the route's catalog entry declares (the
+  ones `/model` offers), refuses with a sentence on a model that takes none,
+  and lists the route's levels in its usage, `max` included. With no catalog
+  entry for the route, as with `--base-url` and no gateway answer, it takes
+  any level as before. An unset level reads "not set (the route's default)".
+  The web and daemon `effort` verb applies the same check.
 
 - **Large subprocess input no longer blocks capture deadlines or output.**
   Hooks and other capture callers feed stdin while collecting stdout and

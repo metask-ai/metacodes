@@ -321,15 +321,15 @@ def test_tty_models_selects_api_key_then_model_and_answers_with_selected_key(bin
         raise AssertionError(f"reasoning=none 时 /v1/messages 不应带 thinking/output_config: {body!r}")
 
 
-def test_tty_models_with_a_plain_api_key_lists_only_the_key_in_use(bin_path):
+def test_tty_models_with_a_plain_api_key_is_not_offered(bin_path):
     """No login token and no named key endpoint: the account endpoint cannot
-    take the API key, so neither startup nor `/models` asks it; the menu
-    lists the key in use."""
+    take the API key, so neither startup nor `/models` asks it, and the
+    session has no key list for `/models` to offer."""
     server, base_url = _start_two_step_mock()
     try:
         raw = run(
             bin_path,
-            [READY, "type:/models", wait_for("Current API key")],
+            [READY, "type:/models", "sleep:1", "key:enter", wait_for("/models chooses one of")],
             base_url=base_url,
             env={"METACODES_NO_PROBE": None},
             startup_drain=1.2,
@@ -338,9 +338,11 @@ def test_tty_models_with_a_plain_api_key_lists_only_the_key_in_use(bin_path):
     finally:
         server.shutdown()
 
-    a, menu = _menu_between_box_and_footer(raw)
-    if "API keys for this account (1)" not in menu or "Current API key" not in menu:
-        a._fail(f"`/models` 应只列当前 key:\n{menu}")
+    a = TTYAssert(raw)
+    if any(sc.find_row("API keys for this account") is not None for sc in a.frame_screens):
+        a._fail("`/models` drew the key menu without an account key list")
+    if a.final.find_row("/models chooses one of") is None:
+        a._fail("a submitted `/models` should say what it is for")
     if _ModelsTwoStepMock.key_auths:
         raise AssertionError(f"account key endpoint was asked with an API key: {_ModelsTwoStepMock.key_auths!r}")
     if not _ModelsTwoStepMock.model_auths:

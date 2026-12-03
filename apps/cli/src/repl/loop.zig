@@ -604,7 +604,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // `/model` / Ctrl+O 的跨 UI picker;两者是不同的问题,合并会让"换账号"和
         // "换模型"互相顶掉。picker 的 credential 阶段尚未落地(见架构文档未实现清单)。
         if (std.mem.eql(u8, trimmed, "/models")) {
-            cmd_output.print("/models is an interactive account-key picker: type it and use the menu. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
+            if (app.hasAccountKeyList()) {
+                cmd_output.print("/models is an interactive account-key picker: type it and use the menu. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
+            } else {
+                cmd_output.print("/models chooses one of the Metask account's API keys, and this session has no account key list. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
+            }
             continue;
         }
         // /model [name] —— 无参开 picker;有参走文本选择器(向后兼容)
@@ -652,7 +656,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             app.pending_overlay = .transcript;
             continue;
         }
-        // /effort [level] —— 无参显示当前 reasoning_effort;有参切换(none|minimal|low|medium|high|xhigh)
+        // /effort [level] —— 无参显示当前 reasoning_effort 与当前路由可选的档位;有参切换(只收路由声明的档位)
         if (std.mem.eql(u8, trimmed, "/effort") or std.mem.startsWith(u8, trimmed, "/effort ")) {
             const rest = std.mem.trim(u8, trimmed[7..], " \t");
             try handleEffort(app, allocator, rest);
@@ -1763,6 +1767,7 @@ fn slashCatalog(arena: std.mem.Allocator, app: *const app_mod.App) complete.Slas
     const base = complete.buildSlashCatalog(arena, app.currentSkills().skills.items) catch return .builtin;
     var entries = std.ArrayList(complete.SlashCmd).initCapacity(arena, base.entries.len) catch return base;
     for (base.entries) |cmd| {
+        if (std.mem.eql(u8, cmd.name, "/models") and !app.hasAccountKeyList()) continue;
         var entry = cmd;
         if (entry.kind == .skill) {
             const name = entry.name[1..];
@@ -2030,9 +2035,10 @@ fn readLineRaw(
     // 重画当前输入框(替代旧 redrawLine):同步 editor 状态 → 重画固定区。
     const redraw = struct {
         fn call(r: *render_region_mod.RenderRegion, ed: *input.LineEditor, a: *app_mod.App) void {
-            if (!complete.modelsMenuOpen(ed.view())) a.models_picker_key_index = null;
+            const key_menu = r.modelsMenuOpen(ed.view());
+            if (!key_menu) a.models_picker_key_index = null;
             // The key menu draws the account's key list, loaded on first sight.
-            if (complete.modelsPickerLine(ed.view())) a.ensureApiKeyCatalog();
+            if (key_menu) a.ensureApiKeyCatalog();
             r.setInput(ed.view(), ed.cursor);
             r.render(a);
         }
@@ -2265,42 +2271,6 @@ fn readLineRaw(
                         try editor.setLine(cmd.name);
                     }
                     region.ui.phase.input.slash_sel = 0;
-                    region.setInput("", 0);
-                    region.clear();
-                    echoUserSubmission(editor.view(), region);
-                    return try allocator.dupe(u8, editor.view());
-                },
-                .model_nav => {
-                    // /model 服务端 catalog 菜单 ↑↓:只在已 probe 到服务端模型时移动选择。
-                    const n = @min(app.api_client.catalog.entries.items.len, complete.MODEL_MENU_MAX_ROWS);
-                    if (n > 0) {
-                        if (region.ui.phase.input.slash_sel >= n) region.ui.phase.input.slash_sel = n - 1;
-                        if (eff.at_nav_dir) {
-                            region.ui.phase.input.slash_sel = (region.ui.phase.input.slash_sel + 1) % n;
-                        } else {
-                            region.ui.phase.input.slash_sel = if (region.ui.phase.input.slash_sel == 0) n - 1 else region.ui.phase.input.slash_sel - 1;
-                        }
-                    }
-                    redraw(region, &editor, app);
-                    continue;
-                },
-                .model_complete, .model_select => {
-                    // Tab 填入 `/model use <id>` 继续编辑;Enter 直接提交同一条命令。
-                    const entries = app.api_client.catalog.entries.items;
-                    if (entries.len == 0) {
-                        redraw(region, &editor, app);
-                        continue;
-                    }
-                    const visible_n = @min(entries.len, complete.MODEL_MENU_MAX_ROWS);
-                    const idx = @min(region.ui.phase.input.slash_sel, visible_n - 1);
-                    const line = try std.fmt.allocPrint(allocator, "/model use {s}", .{entries[idx].model_id});
-                    defer allocator.free(line);
-                    try editor.setLine(line);
-                    region.ui.phase.input.slash_sel = 0;
-                    if (eff.action == .model_complete) {
-                        redraw(region, &editor, app);
-                        continue;
-                    }
                     region.setInput("", 0);
                     region.clear();
                     echoUserSubmission(editor.view(), region);
@@ -2909,29 +2879,51 @@ fn historyPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
 
 // COMMIT/REVIEW/INIT 宏 prompt 常量已归 session_service(U11:web/daemon 同源注入)。
 
-/// /model：按分组/能力浏览模型，或切换当前 provider 内的模型。
 fn handleEffort(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
     _ = allocator;
+    const levels = app.routeReasoningLevels();
     if (rest.len == 0) {
         // 无参:显示当前
         const cur = app.provider().reasoningEffort();
-        const cur_str = if (cur) |e| @tagName(e) else "default (none)";
+        const cur_str = if (cur) |e| @tagName(e) else "not set (the route's default)";
         cmd_output.print("Current reasoning effort: {s}\n", .{cur_str});
-        cmd_output.print("Usage: /effort <none|minimal|low|medium|high|xhigh>\n", .{});
+        printEffortChoices(levels orelse .initFull());
         return;
     }
     const effort = types_mod.ReasoningEffort.parse(rest) orelse {
-        cmd_output.print("\x1b[31minvalid effort '{s}'. Valid: none|minimal|low|medium|high|xhigh\x1b[0m\n", .{rest});
+        cmd_output.print("\x1b[31minvalid effort '{s}'\x1b[0m\n", .{rest});
+        printEffortChoices(levels orelse .initFull());
         return;
     };
     // U11:设置经 service,渲染留此。
     var svc = session_service.SessionService.init(app);
     const o = svc.setReasoningEffort(effort);
     if (!o.ok) {
-        cmd_output.print("\x1b[31m/effort failed: {s}\x1b[0m\n", .{o.data.err_name});
+        const why = switch (o.data) {
+            .err_name => |name| name,
+            .text => |text| text,
+            else => "",
+        };
+        cmd_output.print("\x1b[31m/effort failed: {s}\x1b[0m\n", .{why});
+        if (levels) |set| if (set.count() > 0) printEffortChoices(set);
         return;
     }
     cmd_output.print("reasoning effort set to {s}\n", .{@tagName(effort)});
+}
+
+fn printEffortChoices(levels: std.EnumSet(types_mod.ReasoningEffort)) void {
+    if (levels.count() == 0) {
+        cmd_output.print("The current model takes no reasoning level to choose.\n", .{});
+        return;
+    }
+    var buf: [96]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var it = levels.iterator();
+    while (it.next()) |level| {
+        if (w.end > 0) w.writeByte('|') catch {};
+        w.writeAll(level.name()) catch {};
+    }
+    cmd_output.print("Usage: /effort <{s}>\n", .{w.buffered()});
 }
 
 fn handleOverridesCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
@@ -3026,24 +3018,8 @@ fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
     defer allocator.free(candidates);
 
     switch (model_command.parseQuery(rest)) {
-        .list => {
-            printModelList(app, candidates, null, null);
-            return;
-        },
         .help => {
             printModelHelp();
-            return;
-        },
-        .group => |group| {
-            if (group.len == 0) {
-                cmd_output.print("usage: /model group <anthropic|opus|sonnet|haiku|openai|gemini>\n", .{});
-                return;
-            }
-            printModelList(app, candidates, group, null);
-            return;
-        },
-        .capability => |cap| {
-            printModelList(app, candidates, null, cap);
             return;
         },
         .unknown => |value| {
@@ -4023,8 +3999,6 @@ fn printModelHelp() void {
     cmd_output.print(
         \\usage:
         \\  /model                      open the picker (same as Ctrl+O)
-        \\  /model group <anthropic|opus|sonnet|haiku|openai|gemini>
-        \\  /model capability <web_search|thinking|prompt_cache|structured_output|server_tool>
         \\  /model use <model-id|offer-id>
         \\  /model <model-id>
         \\
@@ -4037,66 +4011,11 @@ fn printModelHelp() void {
     , .{});
 }
 
-fn printModelList(
-    app: *app_mod.App,
-    candidates: []const model_command.Candidate,
-    group_filter: ?[]const u8,
-    cap_filter: ?model_command.Capability,
-) void {
-    cmd_output.print("current model: \x1b[36m{s}\x1b[0m  provider={s}\n", .{ app.displayModel(), @tagName(app.config.provider_kind) });
-    if (group_filter) |g| cmd_output.print("filter group: {s}\n", .{g});
-    if (cap_filter) |cap| cmd_output.print("filter capability: {s}\n", .{model_command.capabilityLabel(cap)});
-
-    var listed: usize = 0;
-    var last_group: []const u8 = "";
-    for (candidates) |c| {
-        if (group_filter) |g| if (!model_command.matchesGroup(c, g)) continue;
-        if (cap_filter) |cap| if (!model_command.supports(c.provider, c.id, cap)) continue;
-        if (!std.mem.eql(u8, last_group, c.group)) {
-            last_group = c.group;
-            cmd_output.print("\n{s}:\n", .{c.group});
-        }
-        printModelCandidate(c, std.mem.eql(u8, c.id, app.activeModel()));
-        listed += 1;
-    }
-
-    if (listed == 0) {
-        cmd_output.print("  no models match this selector for provider {s}\n", .{@tagName(app.config.provider_kind)});
-    }
-    cmd_output.print("\nusage: /model use <model-id>  |  /model group <name>  |  /model capability <name>\n", .{});
-}
-
-fn printModelCandidate(c: model_command.Candidate, current: bool) void {
-    if (current) {
-        cmd_output.print("  \x1b[36m*{s}\x1b[0m", .{c.id});
-    } else {
-        cmd_output.print("   {s}", .{c.id});
-    }
-    cmd_output.print("  [{s}/{s} {s}]", .{ @tagName(c.provider), c.group, @tagName(c.source) });
-    if (c.max_input_tokens) |v| cmd_output.print(" context={d}", .{v});
-    if (c.max_tokens) |v| cmd_output.print(" max_output={d}", .{v});
-    cmd_output.print(" capabilities=", .{});
-    printCapabilities(c.provider, c.id);
-    cmd_output.print("\n", .{});
-}
-
 fn reasoningOptionCount(app: *const app_mod.App) usize {
     const idx = app.models_picker_model_index orelse return 0;
     if (idx >= app.api_client.catalog.entries.items.len) return 0;
     var buf: @import("metacodes-internal").api.catalog.ReasoningOptions = undefined;
     return @import("metacodes-internal").api.catalog.reasoningOptions(app.api_client.catalog.entries.items[idx].reasoning_mask, &buf).len;
-}
-
-fn printCapabilities(provider: types_mod.ProviderKind, model: []const u8) void {
-    const caps = [_]model_command.Capability{ .web_search, .server_tool, .extended_thinking, .prompt_cache, .structured_output };
-    var first = true;
-    for (caps) |cap| {
-        if (!model_command.supports(provider, model, cap)) continue;
-        if (!first) cmd_output.print(",", .{});
-        cmd_output.print("{s}", .{model_command.capabilityLabel(cap)});
-        first = false;
-    }
-    if (first) cmd_output.print("none", .{});
 }
 
 fn switchModel(

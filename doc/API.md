@@ -397,7 +397,8 @@ share one input pipeline (`apps/cli/src/session_intent.zig` + `apps/cli/src/sess
   a prompt. The verb table is the single registry — hosts do not parse slash
   commands themselves.
 - **Service verbs** (equivalent across hosts): `/model use <id>`, `/mode
-  [name]`, `/effort <level>`, `/compact`, `/add-dir <path>`, `/theme <v>`,
+  [name]`, `/effort <level>` (a level the current route declares, or any
+  level when the route has no catalog entry), `/compact`, `/add-dir <path>`, `/theme <v>`,
   `/vim`, `/retry`, `/edit <n> <text>`, `/commit`, `/review`, `/init`, plus
   prompt and `!cmd` submission. Web/daemon reach them via `POST /command`
   (queued to the driver thread; result arrives as a `command_result` journal

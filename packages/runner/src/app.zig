@@ -2952,6 +2952,15 @@ pub const App = struct {
         return std.mem.eql(u8, origin, route.gateway_origin);
     }
 
+    pub fn hasAccountKeyList(app: *const App) bool {
+        if (app.api_key_catalog_load == .off or !app.onMetaskKeyRoute()) return false;
+        if (api_keys_mod.endpointNamed()) return true;
+        const auth = @import("metacodes-internal").core.auth;
+        var stored = auth.loadDefault(app.allocator, app.stateRoot()) catch return false;
+        defer stored.deinit(app.allocator);
+        return stored.oauth != null;
+    }
+
     /// Drop a loaded `/models` key list: it is the Metask account's, and the
     /// session has left the Metask route. The menu loads it again when the
     /// session is back (`ensureApiKeyCatalog`).
@@ -4571,6 +4580,20 @@ pub const App = struct {
         try app.provider().setReasoningEffort(effort);
         app.config.reasoning_effort = effort;
         app.emitConfig(.{ .reasoning = effort }); // U4:reasoning 单写侧 emit
+    }
+
+    pub fn routeReasoningLevels(app: *App) ?std.EnumSet(types.ReasoningEffort) {
+        const host = app.providerHost() catch return null;
+        const offer_id = host.kernel.currentOfferId() orelse return null;
+        const offer = host.kernel.catalogSnapshot().find(offer_id) orelse return null;
+        const spec = @import("metacodes-internal").provider.controls.findSpec(offer.controls, "reasoning_effort") orelse return .initEmpty();
+        if (spec.kind != .enumeration or spec.allowed_values.len == 0) return null;
+        var levels: std.EnumSet(types.ReasoningEffort) = .initEmpty();
+        for (spec.allowed_values) |value| {
+            if (types.ReasoningEffort.parse(value)) |level| levels.insert(level);
+        }
+        if (levels.count() == 0) return null;
+        return levels;
     }
 
     /// 覆盖方言字段(temperature/top_p/prompt_cache_key/parallel_tool_calls/response_format)。
