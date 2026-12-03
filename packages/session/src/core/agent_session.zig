@@ -43,6 +43,7 @@ const ToolDispatcher = @import("metacodes-coding").tools_root.ToolDispatcher;
 const ToolDefinition = @import("metacodes-ai").json.ToolDefinition;
 const tool_observation_journal = @import("metacodes-guard").core.tool_observation_journal;
 const project_rule_activation = @import("metacodes-coding").core.project_rule_activation;
+const learning_turn = @import("metacodes-coding").core.learning_turn;
 const log = @import("metacodes-base").util.log;
 const util_fs = @import("metacodes-base").util.fs;
 const prompt_sections = @import("metacodes-guard").core.prompt_sections;
@@ -2119,16 +2120,38 @@ pub const AgentSession = struct {
 
     fn agentJobRoute(self: *const AgentSession) AgentJobRegistry.Route {
         return .{
-            .credential = .{ .replaceable = self.credential },
-            .base_url = self.base_url,
-            .model = self.model,
-            .provider_kind = self.provider.kind(),
-            .openai_protocol = self.openai_protocol,
+            .endpoint = self.agentJobEndpoint(self.model, self.base_url, self.provider.kind(), self.openai_protocol, self.auth_scheme, self.dialect),
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
-            .auth_scheme = self.auth_scheme,
-            .dialect = self.dialect,
             .capability_declarations = self.model_capabilities,
             .background_jobs_ask_host = false,
+        };
+    }
+
+    fn agentJobEndpoint(
+        self: *const AgentSession,
+        model: []const u8,
+        base_url: ?[]const u8,
+        provider_kind: types.ProviderKind,
+        openai_protocol: types.OpenAIProtocol,
+        auth_scheme: ?AuthScheme,
+        dialect: @import("metacodes-ai").provider.vendor.Declaration,
+    ) AgentJobRegistry.Endpoint {
+        return .{
+            .credential = .{ .replaceable = self.credential },
+            .base_url = base_url,
+            .model = model,
+            .provider_kind = provider_kind,
+            .openai_protocol = openai_protocol,
+            .auth_scheme = auth_scheme,
+            .dialect = dialect,
+        };
+    }
+
+    fn rerouteAgentJobs(self: *AgentSession, endpoint: AgentJobRegistry.Endpoint) error{ OutOfMemory, InvalidSessionState }!void {
+        const registry = if (self.agent_jobs) |*registry| registry else return;
+        registry.setRoute(endpoint) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.RegistryClosed => error.InvalidSessionState,
         };
     }
 
@@ -2342,9 +2365,9 @@ pub const AgentSession = struct {
         // client accepted this effort when it was set, so it has the setter.
         if (self.reasoning_effort) |effort|
             replacement_provider.provider().setReasoningEffort(effort) catch unreachable;
-        if (self.agent_jobs) |*registry| registry.setModel(replacement_model) catch {
+        self.rerouteAgentJobs(self.agentJobEndpoint(replacement_model, self.base_url, provider_kind, self.openai_protocol, self.auth_scheme, replacement_dialect)) catch |err| {
             self.cancelMutation();
-            return error.OutOfMemory;
+            return err;
         };
 
         self.mutex.lock();
@@ -2354,7 +2377,6 @@ pub const AgentSession = struct {
         self.model = replacement_model;
         self.dialect = replacement_dialect;
         self.provider = replacement_provider;
-        if (self.agent_jobs) |*registry| registry.dialect = replacement_dialect;
         self.mutex.unlock();
 
         // Concrete clients borrow their model bytes, so destroy the previous
@@ -3298,25 +3320,10 @@ pub const AgentSession = struct {
         limitSingleAddressWorkers(&provider, base_url);
         if (effort) |value| provider.provider().setReasoningEffort(value) catch
             return error.AgentEffortUnsupportedProvider;
-        var agent_jobs: ?AgentJobRegistry = if (self.agent_jobs != null) try AgentJobRegistry.initForRoute(.{
-            .credential = .{ .replaceable = self.credential },
-            .base_url = base_url,
-            .model = model,
-            .provider_kind = route.provider_kind,
-            .openai_protocol = route.openai_protocol,
-            .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
-            .auth_scheme = auth_scheme,
-            .dialect = route.dialect,
-            .capability_declarations = self.model_capabilities,
-            .background_jobs_ask_host = false,
-        }) else null;
-        errdefer if (agent_jobs) |*registry| registry.deinit();
+        try self.rerouteAgentJobs(self.agentJobEndpoint(model, base_url, route.provider_kind, route.openai_protocol, auth_scheme, route.dialect));
 
         self.mutex.lock();
         std.debug.assert(self.state == .mutating);
-        const previous_agent_jobs = self.agent_jobs;
-        self.agent_jobs = agent_jobs;
-        agent_jobs = null;
         const previous_provider = self.provider;
         const previous_model = self.model;
         const previous_base_url = self.base_url;
@@ -3334,10 +3341,6 @@ pub const AgentSession = struct {
         // Concrete clients borrow their model, endpoint and scheme bytes: the
         // previous provider goes first. The mutation gate stays held until
         // cleanup finishes, as in `setModel`.
-        if (previous_agent_jobs) |registry| {
-            var retired = registry;
-            retired.deinit();
-        }
         previous_provider.deinit();
         self.allocator.free(previous_model);
         if (previous_base_url) |url| self.allocator.free(url);
@@ -3643,7 +3646,6 @@ pub const AgentSession = struct {
         };
 
         const policy = self.run_policy.policy;
-        var run_label_buf: [24]u8 = undefined;
         const run_options: agent_loop.Options = .{
             .background_request = &self.background_request,
             .pending_input = .{ .ctx = @ptrCast(&self.run_inputs), .hasPendingFn = runInputPending },
@@ -3653,11 +3655,7 @@ pub const AgentSession = struct {
             .cost_budget_usd = policy.cost_budget_usd,
             .check_gate = policy.check_gate,
             .isolated_verifier = policy.isolated_verifier,
-            .learning_turn = if (policy.learning_turn) |turn| learning: {
-                var labelled = turn;
-                labelled.run_label = std.fmt.bufPrint(&run_label_buf, "run-{d}", .{identity.run_id}) catch unreachable;
-                break :learning labelled;
-            } else null,
+            .learning_turn = learning_turn.labelled(policy.learning_turn, run_control),
             .test_integrity = if (policy.test_integrity) |mode| .{ .mode = mode } else null,
             .stall_gate = if (policy.stall_gate) |stall| stall.mode else null,
             .stall_gate_thresholds = if (policy.stall_gate) |stall| stall.thresholds else .{},
@@ -4677,6 +4675,35 @@ test "AgentSession route mutation moves provider, endpoint, scheme, credential a
     try std.testing.expectError(error.InvalidSessionState, self.setRoute(.{ .provider_kind = .anthropic, .api_key = "k", .model = "m" }));
     self.state = .idle;
     try std.testing.expectEqualStrings("gpt-route", self.model);
+}
+
+test "AgentSession route and model changes keep the sub-agent jobs a Host can still read and point the next ones at the new endpoint" {
+    const runtime = try AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{"Task"} });
+    defer runtime.destroy() catch unreachable;
+    const cwd = try testCwd();
+    defer std.testing.allocator.free(cwd);
+    const self = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{ .root = cwd },
+        .allowed_tools = &.{"Task"},
+    });
+    defer self.destroy() catch unreachable;
+    const registry = &self.agent_jobs.?;
+    try registry.pushTestEntryFull(self.session_id, "general-purpose", "finished before the switch", 1, 1, "", "", .done);
+
+    try self.setRoute(.{ .provider_kind = .openai, .api_key = "route-key", .model = "gpt-route", .base_url = "http://127.0.0.1:9/v1" });
+    try std.testing.expectEqualStrings("gpt-route", registry.model);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", registry.base_url.?);
+    try std.testing.expectEqual(types.ProviderKind.openai, registry.provider_kind);
+    try self.setModel("gpt-next");
+    try std.testing.expectEqualStrings("gpt-next", registry.model);
+
+    const jobs = try self.agentJobs(std.testing.allocator);
+    defer AgentJobRegistry.freeSnapshots(std.testing.allocator, jobs);
+    try std.testing.expectEqual(@as(usize, 1), jobs.len);
+    try std.testing.expectEqualStrings("finished before the switch", jobs[0].desc);
 }
 
 test "AgentSession owns initial imported permission rules" {

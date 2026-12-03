@@ -80,7 +80,15 @@ test "L2 dialect: on the Metask gateway a child or teammate on glm-5.2 keeps GLM
     // per call.
     var jobs = try core.agent_job_registry.AgentJobRegistry.init(a, "metask-key", route.endpoint_url, route.request_model_id, route.transport);
     defer jobs.deinit();
-    try jobs.setRoute("metask-key", route.endpoint_url, route.transport, route.openai_protocol, route.auth_scheme, route.dialect);
+    try jobs.setRoute(.{
+        .credential = .{ .fixed = "metask-key" },
+        .base_url = route.endpoint_url,
+        .model = route.request_model_id,
+        .provider_kind = route.transport,
+        .openai_protocol = route.openai_protocol,
+        .auth_scheme = route.auth_scheme,
+        .dialect = route.dialect,
+    });
     var child = try jobs.makeProvider();
     defer child.deinit();
     try drainAs(std.heap.c_allocator, child.provider(), &HI, SKILLS_SYSTEM, null);

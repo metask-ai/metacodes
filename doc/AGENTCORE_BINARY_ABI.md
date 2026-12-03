@@ -3115,8 +3115,10 @@ and a background sub-agent outlives the Run that started it, so a tool call
 it would have to ask about is denied. While one runs, `set_model`, changing
 the route, `update_permission_rules` and `reload_hooks` are BUSY, since the
 sub-agent runs on that model and route and decides with those rules and
-hooks; stop it with `jobs->cancel` or wait for it. Destroying the Session
-stops every sub-agent it started.
+hooks; stop it with `jobs->cancel` or wait for it. A finished sub-agent stays
+in `jobs->list` across `set_model` and a route change, and the next one runs on
+the new model and route. Destroying the Session stops every sub-agent it
+started.
 
 ### Knowledge graph
 

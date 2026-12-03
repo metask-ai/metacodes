@@ -1269,14 +1269,11 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
             null;
         // Learning turn: primary run only, armed where the check gate gives it
         // a verdict; lesson headers name the run by its journal id.
-        run_opts.gates.learning_turn = learning_turn_mod.inRunOptions(
+        run_opts.gates.learning_turn = learning_turn_mod.labelled(learning_turn_mod.inRunOptions(
             learning_turn_mod.modeFromFlags(app.config.learning_turn, app.config.learning_turn_observe),
             run_opts.gates.check_gate != null,
             learning_turn_mod.taskHintFromEnv(),
-        );
-        if (run_opts.gates.learning_turn) |*learning| if (run_control) |control| {
-            learning.run_label = control.journal.runId();
-        };
+        ), run_control);
         // Test integrity: primary run only, same host-contract shape. The end
         // state is printed after the run whatever the model did.
         run_opts.gates.test_integrity = test_integrity_mod.optionsFromFlags(app.config.test_integrity, app.config.test_integrity_observe);
