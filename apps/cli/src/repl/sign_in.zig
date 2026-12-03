@@ -1,5 +1,6 @@
 const std = @import("std");
 const kernel_auth = @import("../kernel_auth.zig");
+const sdk = @import("agentcore-sdk");
 
 pub const Status = struct {
     providers: []const Provider = &.{},
@@ -206,8 +207,11 @@ pub fn writeAfterSignIn(w: *std.Io.Writer, provider_label: []const u8, origin: [
 }
 
 pub fn refusalText(failure: []const u8, device_code: bool) ?[]const u8 {
-    if (std.mem.eql(u8, failure, "ProviderHasNoTokenEndpoint")) return "that provider declares no OAuth token endpoint";
-    if (std.mem.eql(u8, failure, "ProviderAcceptsNoOAuthKind")) return "that provider accepts no OAuth credential kind; a stored login would never be consulted";
+    if (std.meta.stringToEnum(sdk.AuthImportErrorKind, failure)) |kind| switch (kind) {
+        .ProviderHasNoTokenEndpoint => return "that provider declares no OAuth token endpoint",
+        .ProviderAcceptsNoOAuthKind => return "that provider accepts no OAuth credential kind; a stored login would never be consulted",
+        else => {},
+    };
     if (std.mem.eql(u8, failure, "FlowUnavailable")) return if (device_code)
         "that provider declares no device authorization endpoint"
     else

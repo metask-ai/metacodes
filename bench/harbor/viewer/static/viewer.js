@@ -1314,7 +1314,7 @@ function concurrencyControl(setting, canRun, onChange = render) {
   const result = state.concurrencyResult;
   const warning = result?.concurrency === setting.concurrency && result.warning;
   const hint = '所有 Profile 同时运行的 trial 总数：运行中和等待的评测集轮流各分到 1 个，余下的平均分给它们';
-  const autoHint = '勾选后这个数是上限：执行机器 CPU 或内存超过 80% 时少开 trial，空闲时逐步加到上限（WorkBuddy 不支持）';
+  const autoHint = '勾选后这个数是上限：执行机器 CPU 或内存超过 80% 时少开 trial，空闲时逐步加到上限';
   const feedback = h('span', { class: 'muted', role: 'status', text: warning || hint });
   const form = h('form', { class: 'rename' }, input,
     h('label', { class: 'check', title: autoHint }, auto, h('span', { text: '按负载自动调整' })),
@@ -1447,7 +1447,7 @@ const SETUP_RESULT = { running: '进行中', ready: '已就绪', planned: '预�
 const RUN_STATUS = { queued: '等待启动', starting: '准备环境', running: '运行中',
   cancelling: '正在停止', cancelled: '已停止', finished: '运行完成', failed: '执行失败', interrupted: '执行中断' };
 
-const RUNNERS = { 'harbor-registry': 'Harbor 注册表', 'harbor-local': '本地生成数据集', workbuddy: 'WorkBuddy' };
+const RUNNERS = { 'harbor-registry': 'Harbor 注册表', 'harbor-local': '本地生成数据集' };
 // The LLM judge that scores a suite/run: model id and how it is reached.
 const judgeText = (j) => '评委 ' + j.model + (j.via === 'metask' ? '（Metask 网关）' : j.via === 'host_env' ? '（执行机器环境变量）' : '');
 
@@ -1680,9 +1680,7 @@ function runForm(c, refreshForm, dialog, close) {
   const facts = h('span', { class: 'form-facts' });
 
   function setupReasons() {
-    const harbor = [...state.suitePick.keys()].some((id) => (byId.get(id) || {}).runner !== 'workbuddy');
-    return [...(c.global_reasons || []), ...(harbor ? (c.harbor_reasons || []) : []),
-      ...(harbor ? (selectedExecutor().reasons || []) : [])];
+    return [...(c.global_reasons || []), ...(c.harbor_reasons || []), ...(selectedExecutor().reasons || [])];
   }
   function syncSubmit() {
     const picked = [...state.suitePick.entries()];
@@ -2434,20 +2432,6 @@ function stepSignature(step) {
   const tools = (step.tool_calls || []).map((c) => canonicalToolName(c.name)).join(',');
   return tools || (step.source || '');
 }
-function laneSpansFromDetail(detail) {
-  return (detail?.steps || []).map((step) => {
-    const calls = step.tool_calls || [];
-    const obs = step.observations || [];
-    const tools = calls.map((c) => c.name || '?');
-    const errors = obs.filter((o) => o.is_error).length;
-    const timed = calls.map((c) => c.elapsed_ms).filter((v) => typeof v === 'number');
-    const elapsed_ms = timed.length ? timed.reduce((a, b) => a + b, 0) : null;
-    const kind = errors ? 'error' : tools.length ? 'tool' : step.source === 'user' ? 'user' : 'think';
-    const label = tools.length ? (tools.length === 1 ? tools[0] : `${tools[0]} ×${tools.length}`)
-      : step.source === 'user' ? '任务' : step.reasoning ? '思考' : '回复';
-    return { id: step.id, source: step.source, kind, label, tools, tool_count: calls.length, errors, elapsed_ms };
-  });
-}
 function pickContrastTrials(trials, limit = 3, preferredKey = null) {
   const chosen = [];
   const add = (t) => {
@@ -2605,57 +2589,15 @@ async function renderTraceCompare(routeReq) {
   const queryParts = ['task=' + encodeURIComponent(taskName)];
   if (effectiveSuite) queryParts.push('suite=' + encodeURIComponent(effectiveSuite));
   if (routeReq.model) queryParts.push('model=' + encodeURIComponent(routeReq.model));
+  const picks = [...(routeReq.picks || [])];
+  if (routeReq.job && routeReq.trial) picks.push({ job: routeReq.job, trial: routeReq.trial });
+  if (picks.length) queryParts.push('picks=' + encodeURIComponent(JSON.stringify(picks)));
   let indexError = null;
   let indexData = await api(withPrice('/api/task-traces?' + queryParts.join('&'))).catch((err) => {
     indexError = err;
     return null;
   });
   const groups = (indexData?.groups || []).map((g) => ({ ...g, trials: [...g.trials] }));
-
-  const fallbackPicks = [...(routeReq.picks || [])];
-  if (routeReq.job && routeReq.trial && !fallbackPicks.some((p) => p.job === routeReq.job && p.trial === routeReq.trial)) {
-    fallbackPicks.push({ job: routeReq.job, trial: routeReq.trial });
-  }
-  for (const p of fallbackPicks) {
-    const k = traceKey(p.job, p.trial);
-    const exists = groups.some((g) => g.trials.some((t) => traceKey(t.job, t.trial) === k));
-    if (!exists) {
-      const detail = preloaded.get(k) || await loadTrial(p.job, p.trial, null).catch(() => null);
-      if (!detail) continue;
-      const jobMeta = await api('/api/job?name=' + encodeURIComponent(p.job)).catch(() => ({ name: p.job }));
-      const r = detail.row;
-      const suiteId = jobMeta.suite || detail.suite || null;
-      const suiteName = jobMeta.suite_name || detail.suite_name || jobMeta.dataset || null;
-      groups.push({
-        id: `job::${p.job}::${suiteId || ''}`,
-        label: jobTitle(jobMeta),
-        version_label: jobMeta.profile_version_label || detail.agent?.name || null,
-        harness_name: jobMeta.profile_harness || detail.agent?.name || null,
-        profile: jobMeta.profile || null,
-        features: jobMeta.profile_features || [],
-        model: jobMeta.model || r.model || null,
-        suite: suiteId,
-        suite_name: suiteName,
-        started_at: jobMeta.started_at || r.started_at || null,
-        authoritative: Boolean(jobMeta.authoritative),
-        jobs: [p.job],
-        passed: r.status === 'pass' ? 1 : 0,
-        valid: VALID_STATUSES.includes(r.status) ? 1 : 0,
-        total: 1,
-        trials: [{
-          ...r,
-          job: p.job,
-          trial: r.trial,
-          attempt_number: r.attempt_number || 1,
-          first_attempt: r.first_attempt ?? true,
-          submission_label: jobMeta.submission_label || null,
-          authoritative: Boolean(jobMeta.authoritative),
-          step_count: (detail.steps || []).length,
-          spans: laneSpansFromDetail(detail),
-        }],
-      });
-    }
-  }
 
   for (const g of groups) {
     for (const t of g.trials) {
@@ -3070,13 +3012,13 @@ async function renderTraceCompare(routeReq) {
           });
 
           const minimap = steps.length ? h('div', { class: 'tc-minimap' }, stepMeta.map(({ s, hasErr, isDiv }) => {
-            const firstTool = s.tool_calls?.[0]?.name || (s.source === 'user' ? '任务' : '思考');
+            const label = (t.spans || []).find((span) => span.id === s.id)?.label || '';
             const isAct = viewState.syncStep && viewState.activeStepId === s.id;
             return h('button', {
               type: 'button',
               class: 'tc-mini-pill' + (hasErr ? ' err' : isDiv ? ' div' : '') + (isAct ? ' act' : ''),
               'data-step-id': String(s.id),
-              text: `#${s.id} ${firstTool}`,
+              text: `#${s.id} ${label}`,
               onclick: () => jumpToStepInPlace(s.id, entry.key),
             });
           })) : null;

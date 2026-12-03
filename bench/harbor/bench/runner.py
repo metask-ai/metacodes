@@ -20,13 +20,14 @@ import uuid
 from pathlib import Path
 
 from bench.harbor import live_concurrency, suites
-from bench.harbor.command import (ADVANCED_FEATURES, HARNESS_SETTINGS, HARNESSES, TEAMWORK, TEAMWORK_TIMEOUT_MULTIPLIER,
+from bench.harbor.command import (ADVANCED_FEATURES, HARNESSES, TEAMWORK, TEAMWORK_TIMEOUT_MULTIPLIER,
                                         check_bundle, checked_harness, harness_label)
 from bench.harbor.profiling import harness_problem, route_problem
 from bench.harbor.store import config as store_config
 from bench.harbor.bench import builds, data, executors
 from bench.harbor.bench.account import Account
 from bench.harbor.bench.providers import KEY_ENV as PROVIDER_KEY_ENV, Providers, loopback, write_config
+from bench.workbuddy import WORKBUDDY_PINNED_COMMIT, harbor_receipt, installed_commit
 
 # The launch API's original fixed dataset, still accepted as `dataset`.
 DATASET = suites.BY_ID[suites.DEFAULT_SUITE].dataset
@@ -408,9 +409,8 @@ class RunManager:
                            "unreachable": executors.unreachable(facts),
                            "default": executor.name == default, "harbor": facts.get("harbor") or None,
                            "node": {k: node.get(k) for k in ("version", "host")} if node else None,
-                           "node_reach": executors.reach_reasons(executor, facts)
-                           if isinstance(executor, executors.SshExecutor) else [],
-                           "node_workbuddy": (node or {}).get("workbuddy") or {}})
+                           "workbuddy": (node or {}).get("workbuddy") if executor.kind == "ssh"
+                           else installed_commit(harbor_receipt(facts.get("harbor")))})
         # A malformed entry is shown, not ready, without hiding the others.
         for name, problem in invalid:
             states.append({"name": name, "kind": "invalid", "label": name + "（配置无效）", "ready": False,
@@ -434,30 +434,10 @@ class RunManager:
     def suite_context(self, cfg=None):
         return suites.Context(settings(self.config_path) if cfg is None else cfg, self.config_path.parent)
 
-    def node_tasks(self, suite, executor_name):
-        """A WorkBuddy suite's task ids on an SSH executor, as its node
-        reports them; None for this machine (or a Harbor suite)."""
-        if suite.runner != suites.WORKBUDDY:
-            return None
-        try:
-            executor = executors.find(settings(self.config_path), executor_name)
-        except ValueError:
-            return None
-        if executor.kind != "ssh":
-            return None
-        facts = self.executor_facts(executor)
-        entry = ((facts.get("node") or {}).get("workbuddy") or {}).get(suite.id) or {}
-        if not entry.get("tasks"):
-            reasons = entry.get("reasons") or [executors.node_problem(executor, facts) or "执行机器未报告任务"]
-            raise suites.Unavailable(f"{executor.name}：" + "；".join(reasons))
-        return list(entry["tasks"])
-
     def suite_tasks(self, suite_id, executor=None):
         suite = suites.resolved(suites.get(suite_id))
         try:
-            tasks = self.node_tasks(suite, executor)
-            if tasks is None:
-                tasks = suites.task_ids(suite, self.suite_context())
+            tasks = suites.task_ids(suite, self.suite_context())
         except suites.Unavailable as exc:
             return {"id": suite.id, "tasks": [], "default_tasks": [], "error": str(exc)}
         known = set(tasks)
@@ -476,21 +456,16 @@ class RunManager:
         own = entry["reasons"]
         by_executor = {}
         for state in states:
-            here = own
-            if suite.runner == suites.WORKBUDDY:
-                combo = list(harbor_reasons)
-                if state["kind"] == "ssh":
-                    # Prepared on the node itself: its own checkout, Docker
-                    # and task list; this machine adds only its sign-in mode.
-                    combo += state["node_reach"] + (state["node_workbuddy"].get(suite.id) or {}).get("reasons", [])
-                    here = [] if ctx.auth_mode() == "metask" else ["WorkBuddy 评测目前只支持 Metask 账号模式（--auth metask）"]
-            else:
-                combo = harbor_reasons + state["reasons"]
-                if suite.runner == suites.HARBOR_REGISTRY and state["kind"] == "ssh" and not workbench_harbor:
-                    combo = combo + [f"工作台本机缺少 Harbor：SSH 执行机器的注册表评测集（{suite.dataset}）"
-                                     "先在工作台用 harbor download 下载再发送到执行机器；请在工作台运行 "
-                                     "metacodes-bench setup，或 uv tool install harbor==0.26.0"]
-            problems = global_reasons + combo + here
+            combo = harbor_reasons + state["reasons"]
+            if suite.runner == suites.HARBOR_REGISTRY and state["kind"] == "ssh" and not workbench_harbor:
+                combo = combo + [f"工作台本机缺少 Harbor：SSH 执行机器的注册表评测集（{suite.dataset}）"
+                                 "先在工作台用 harbor download 下载再发送到执行机器；请在工作台运行 "
+                                 "metacodes-bench setup，或 uv tool install harbor==0.26.0"]
+            if suites.needs_workbuddy(suite) and state.get("workbuddy") != WORKBUDDY_PINNED_COMMIT:
+                combo = combo + [f"{state['name']} 的 Harbor 环境没有装 WorkBuddy-Bench {WORKBUDDY_PINNED_COMMIT[:12]}"
+                                 f"（{suite.name} 的评分器）；请运行 metacodes-bench setup"
+                                 + (f" --executor {state['name']}" if state["kind"] == "ssh" else "")]
+            problems = global_reasons + combo + own
             by_executor[state["name"]] = {"ready": not problems, "reasons": problems}
         default = by_executor.get(default_executor) or {"reasons": global_reasons + own}
         entry.update(suite_reasons=own, executors=by_executor,
@@ -559,8 +534,7 @@ class RunManager:
         states, default_executor, problems = self.executor_states(cfg)
         reasons += problems
         global_reasons = list(reasons)
-        # Every suite runs the Linux bundle; WorkBuddy brings its own Harbor
-        # and checks its own prerequisites.
+        # Every suite runs the Linux bundle.
         choices = bundle_choices(cfg, self.config_path)
         default_problem = None if choices or bundle_supplied else self.run_bundle(cfg, None, None)[1]
         harbor_reasons = [default_problem] if default_problem else []
@@ -574,7 +548,7 @@ class RunManager:
         default_entry = next(e for e in catalog_suites if e["id"] == suites.DEFAULT_SUITE)
         reasons = list(default_entry["reasons"])
         return {"service": "metacodes-bench", "schema_version": 1,
-                "executors": [{k: v for k, v in s.items() if k not in ("harbor", "node_reach", "node_workbuddy")} for s in states],
+                "executors": [{k: v for k, v in s.items() if k not in ("harbor", "workbuddy")} for s in states],
                 "default_executor": default_executor, "global_reasons": global_reasons,
                 "harbor_reasons": harbor_reasons,
                 "login": {"available": mode == "metask" and bool((cfg.get("metacodes") or {}).get("binary")),
@@ -595,7 +569,7 @@ class RunManager:
                              for name, entry in ADVANCED_FEATURES.items()],
                 "default_features": DEFAULT_FEATURES,
                 "harnesses": [{"id": name, "label": entry["label"], "protocol": entry["protocol"],
-                               "settings": [{"key": key, **spec} for key, spec in HARNESS_SETTINGS[name].items()]}
+                               "settings": [{"key": key, **spec} for key, spec in entry["settings"].items()]}
                               for name, entry in HARNESSES.items()],
                 "bundles": [{k: v for k, v in b.items() if k != "source"} for b in choices]}
 
@@ -784,15 +758,6 @@ class RunManager:
                 raise ValueError(f"{harness_label(harness)} 不接受 metacodes 的高级功能")
             if request.get("max_tokens") is not None:
                 raise ValueError(f"{harness_label(harness)} 不接受 max_tokens")
-        if suite.runner == suites.WORKBUDDY:
-            from bench.harbor.suites import workbuddy
-            unsupported = [name for name in features if name not in workbuddy.FEATURE_PARAMS]
-            if unsupported:
-                raise ValueError("WorkBuddy 评测暂不支持这些高级功能：" + "、".join(unsupported))
-            unsupported = workbuddy.unsupported_settings(harness) if harness else []
-            if unsupported:
-                raise ValueError(f"WorkBuddy 评测里的 {harness_label(harness)} 不支持这些 agent 设置："
-                                 + "、".join(unsupported))
         if self.setup_running():  # checked again under the lock below
             raise ValueError("一键配置正在进行（可能重启 Docker），请等配置结束再启动评测")
         catalog = self.catalog(bundle_supplied=frozen is not None or bundle is not None or harness is not None)
@@ -819,8 +784,6 @@ class RunManager:
             raise ValueError(f"模型 {model} 的来源在排队后已变化（导入的 Provider 被修改、删除或与配置重名），"
                              "本项不再运行；请重新运行")
         if imported:
-            if suite.runner == suites.WORKBUDDY:
-                raise ValueError("导入的 Provider 暂不支持 WorkBuddy 评测，请选择 Harbor 评测集")
             # In Metask authentication the judge goes through the run's relay,
             # which forwards to the imported upstream instead; in provider
             # authentication it reads the execution host's variables, which
@@ -840,7 +803,7 @@ class RunManager:
                                            self.providers.find(imported)["base_url"])
             if problem:
                 raise ValueError(problem)
-        elif catalog["authentication"]["kind"] == "provider" and suite.runner != suites.WORKBUDDY:
+        elif catalog["authentication"]["kind"] == "provider":
             cfg = settings(self.config_path)
             config = provider_config(cfg)
             problems = key_env_problems(provider_key_env(cfg, config, model), model)
@@ -850,7 +813,7 @@ class RunManager:
                 problem = harness_problem(harness["name"], data.read_json(Path(config)), model.split("/", 1)[0])
             if problem:
                 raise ValueError(problem)
-        if suite.runner != suites.WORKBUDDY and not suites.judge(suite, settings(self.config_path)):
+        if not suites.judge(suite, settings(self.config_path)):
             # The worker replaces the agent's key variable with the run's
             # relay placeholder, so a task reading the same name would get it.
             cfg = settings(self.config_path)
@@ -861,7 +824,7 @@ class RunManager:
                 raise ValueError(f"{suite.name} 的任务要在执行机器上读取 {agent_key_env}，模型 {model} 的密钥也用这个变量，"
                                  "运行时它会被换成本次评测的 relay 占位令牌；请给模型的 provider 改用另一个密钥变量（key_env）")
         ctx = self.suite_context()
-        tasks = suites.validate_tasks(suite, ctx, request.get("tasks"), known=self.node_tasks(suite, state["name"]))
+        tasks = suites.validate_tasks(suite, ctx, request.get("tasks"))
         attempts, concurrency = request.get("attempts", 1), request.get("concurrency", 1)
         for name, value, limit in (("attempts", attempts, 5), ("concurrency", concurrency, suite.max_concurrency)):
             if type(value) is not int or value < 1 or (limit is not None and value > limit):
@@ -869,8 +832,6 @@ class RunManager:
         auto_concurrency = request.get("auto_concurrency", False)
         if type(auto_concurrency) is not bool:
             raise ValueError("auto_concurrency 必须是 true 或 false")
-        from bench.harbor.bench.profiles import dataset_auto
-        auto_concurrency = dataset_auto(suite.id, auto_concurrency)
         max_tokens = request.get("max_tokens")
         if max_tokens is not None and (type(max_tokens) is not int or not 1024 <= max_tokens <= MAX_OUTPUT_TOKENS):
             raise ValueError(f"max_tokens 必须是 1024–{MAX_OUTPUT_TOKENS} 的整数")
@@ -882,9 +843,8 @@ class RunManager:
                     "auto_concurrency": auto_concurrency, "route": route,
                     "executor": state["name"], "features": features, "max_tokens": max_tokens}
         from bench.harbor.bench import prices
-        model_price = None if suite.runner == suites.WORKBUDDY or \
-            settings(self.config_path).get("model_prices", prices.OPENROUTER) != prices.OPENROUTER else \
-            prices.price_for(model, prices.catalog(self.config_path.parent))
+        model_price = None if settings(self.config_path).get("model_prices", prices.OPENROUTER) != prices.OPENROUTER \
+            else prices.price_for(model, prices.catalog(self.config_path.parent))
         with self.lock:
             if any(run.get("status") in ACTIVE and (profile is None or not run.get("profile")) for run in self.runs()):
                 raise ValueError("已有评测正在运行，请等待完成或先停止")
@@ -964,39 +924,35 @@ class RunManager:
                     "reasoning_effort": catalog.get("reasoning_effort"),
                     "provider_config": config,
                     "key_env": provider_key_env(cfg, config, model) if config else catalog["key_env"],
-                    "metrics_enabled": cfg.get("metrics_enabled", True) and suite.runner != suites.WORKBUDDY,
+                    "metrics_enabled": cfg.get("metrics_enabled", True),
                     "metrics_bind": cfg.get("metrics_bind", "172.17.0.1"),
                     "metrics_host": cfg.get("metrics_host"),
                     "executor": executor.spec(),
                     "store": store_config.for_workbench(cfg, self.config_path).to_json()}
-            if suite.runner == suites.WORKBUDDY:
-                from bench.harbor.suites import workbuddy
-                # On an SSH executor the node resolves its own checkout and tools.
-                spec["workbuddy"] = (workbuddy.spec_fields(suite, ctx) if executor.kind == "local"
-                                     else {"subset": suite.subset})
-                spec["workbuddy_judge"] = workbuddy.judge_model(suite, cfg)
-            else:
-                spec.update(harbor=facts.get("harbor") if executor.kind == "local" else None,
-                            remote_harbor=facts.get("harbor") if executor.kind == "ssh" else None,
-                            dataset_args=suites.harbor_dataset_args(suite, ctx),
-                            task_filters=suites.task_filters(suite, tasks),
-                            # Names only: an SSH executor receives these
-                            # values over the run's stdin channel. A judge
-                            # routed through the relay needs none of them.
-                            forward_env=[] if judge else list(suites.host_env(suite)))
-                if judge:
-                    spec["judge"] = judge
-                if suite.runner == suites.HARBOR_LOCAL and executor.kind == "ssh":
-                    # Shipped to the executor, addressed by content digest.
-                    spec["local_dataset"] = str(ctx.dataset_dir(suite).resolve())
-                if suite.runner == suites.HARBOR_REGISTRY and executor.kind == "ssh":
-                    # Downloaded on this machine (cached per reference), then
-                    # shipped and run with `-p`, whose task names are bare.
-                    spec["registry_download"] = {
-                        "ref": suite.dataset, "cache": str(self.config_path.parent / "registry-cache"),
-                        "harbor": executors.workbench_harbor(cfg),
-                        "tasks": list(suite.tasks) if suite.tasks is not None else None,
-                        "filters": list(tasks)}
+            spec.update(harbor=facts.get("harbor") if executor.kind == "local" else None,
+                        remote_harbor=facts.get("harbor") if executor.kind == "ssh" else None,
+                        dataset_args=suites.harbor_dataset_args(suite, ctx),
+                        task_filters=suites.task_filters(suite, tasks),
+                        # Names only: an SSH executor receives these
+                        # values over the run's stdin channel. A judge
+                        # routed through the relay needs none of them.
+                        forward_env=[] if judge else list(suites.host_env(suite)))
+            options = suites.harbor_options(suite)
+            if options:
+                spec["harbor_options"] = options
+            if judge:
+                spec["judge"] = judge
+            if suite.runner == suites.HARBOR_LOCAL and executor.kind == "ssh":
+                # Shipped to the executor, addressed by content digest.
+                spec["local_dataset"] = str(ctx.dataset_dir(suite).resolve())
+            if suite.runner == suites.HARBOR_REGISTRY and executor.kind == "ssh":
+                # Downloaded on this machine (cached per reference), then
+                # shipped and run with `-p`, whose task names are bare.
+                spec["registry_download"] = {
+                    "ref": suite.dataset, "cache": str(self.config_path.parent / "registry-cache"),
+                    "harbor": executors.workbench_harbor(cfg),
+                    "tasks": list(suite.tasks) if suite.tasks is not None else None,
+                    "filters": list(tasks)}
             if route:
                 spec.update(provider_config=write_config(self.records / (name + ".provider"), route["config"]),
                             model=route["model"], key_env=PROVIDER_KEY_ENV, imported_provider=imported,
@@ -1031,8 +987,6 @@ class RunManager:
             raise ValueError("运行不存在或已结束")
         if record["status"] == "cancelling" or record.get("stop_pending"):
             raise ValueError("运行正在停止，不能调整并发")
-        if record.get("runner") == suites.WORKBUDDY:
-            raise ValueError("WorkBuddy 评测运行中不能调整并发")
         live_concurrency.write(self.records / (name + ".concurrency"), concurrency, auto)
         return {"name": name, "concurrency": concurrency, "auto_concurrency": auto}
 

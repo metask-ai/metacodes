@@ -78,6 +78,8 @@ pub const METASK_AGENTCORE_STOP_API_ERROR: u32 = 5;
 pub const METASK_AGENTCORE_STOP_TOOL_LOOP: u32 = 6;
 pub const METASK_AGENTCORE_STOP_CHECKPOINT_BUDGET_EXHAUSTED: u32 = 7;
 pub const METASK_AGENTCORE_STOP_CHECKPOINT_RESOURCE_LIMIT: u32 = 8;
+pub const METASK_AGENTCORE_STOP_BUDGET: u32 = 9;
+pub const METASK_AGENTCORE_STOP_BACKGROUNDED: u32 = 10;
 pub const METASK_AGENTCORE_MAX_TOOL_COUNT_V1: u32 = 1024;
 pub const METASK_AGENTCORE_MAX_TOOL_SCHEMA_BYTES_V1: u32 = 1048576;
 pub const METASK_AGENTCORE_MAX_TOOL_SCHEMA_DEPTH_V1: u32 = 32;
@@ -100,6 +102,9 @@ pub const METASK_AGENTCORE_MAX_AUTH_REQUEST_BYTES_V1: u32 = 4096;
 pub const METASK_AGENTCORE_MAX_JSON_REQUEST_BYTES_V1: u32 = 65536;
 pub const METASK_AGENTCORE_MCP_TOOL_PREFIX: &[u8; 6] = b"mcp__\0";
 pub const METASK_AGENTCORE_MCP_TOOL_SEPARATOR: &[u8; 3] = b"__\0";
+pub const METASK_AGENTCORE_MAX_ASK_QUESTIONS_V1: u32 = 9;
+pub const METASK_AGENTCORE_ASK_CHAT_SENTINEL: &[u8; 24] = b"\0__cc_chat_about_this__\0";
+pub const METASK_AGENTCORE_ASK_CHAT_SENTINEL_BYTES: u32 = 23;
 pub const METASK_AGENTCORE_MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1: u32 = 5000000;
 pub const METASK_AGENTCORE_MAX_MODEL_CAPABILITIES_V1: u32 = 256;
 pub const METASK_AGENTCORE_MAX_MODEL_CAPABILITY_MODEL_BYTES_V1: u32 = 256;
@@ -2422,6 +2427,13 @@ pub type metask_agentcore_session_json_request_fn_v1 = ::std::option::Option<
         arg4: *mut metask_agentcore_owned_bytes_v1,
     ) -> u32,
 >;
+pub type metask_agentcore_session_request_background_fn_v1 = ::std::option::Option<
+    unsafe extern "C" fn(
+        arg1: *mut metask_agentcore_session,
+        arg2: u64,
+        arg3: *mut metask_agentcore_owned_bytes_v1,
+    ) -> u32,
+>;
 pub type metask_agentcore_mcp_begin_login_fn_v1 = ::std::option::Option<
     unsafe extern "C" fn(
         arg1: *mut metask_agentcore_runtime,
@@ -2507,11 +2519,13 @@ pub struct metask_agentcore_session_api_v1 {
     pub abort: metask_agentcore_session_abort_fn_v1,
     pub submit_input: metask_agentcore_session_submit_input_fn_v1,
     pub update_credential: metask_agentcore_session_update_credential_fn_v1,
+    pub run_shell: metask_agentcore_session_json_request_fn_v1,
+    pub request_background: metask_agentcore_session_request_background_fn_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_session_api_v1"]
-        [::std::mem::size_of::<metask_agentcore_session_api_v1>() - 56usize];
+        [::std::mem::size_of::<metask_agentcore_session_api_v1>() - 72usize];
     ["Alignment of metask_agentcore_session_api_v1"]
         [::std::mem::align_of::<metask_agentcore_session_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_session_api_v1::struct_size"]
@@ -2530,6 +2544,10 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_session_api_v1, submit_input) - 40usize];
     ["Offset of field: metask_agentcore_session_api_v1::update_credential"]
         [::std::mem::offset_of!(metask_agentcore_session_api_v1, update_credential) - 48usize];
+    ["Offset of field: metask_agentcore_session_api_v1::run_shell"]
+        [::std::mem::offset_of!(metask_agentcore_session_api_v1, run_shell) - 56usize];
+    ["Offset of field: metask_agentcore_session_api_v1::request_background"]
+        [::std::mem::offset_of!(metask_agentcore_session_api_v1, request_background) - 64usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -2546,11 +2564,13 @@ pub struct metask_agentcore_session_control_api_v1 {
     pub set_prompt_profile: metask_agentcore_session_set_prompt_profile_fn_v1,
     pub update_permission_mode: metask_agentcore_session_update_permission_mode_fn_v1,
     pub rewind_to_user_message: metask_agentcore_session_rewind_to_user_message_fn_v1,
+    pub set_run_policy: metask_agentcore_session_json_request_fn_v1,
+    pub reload_hooks: metask_agentcore_session_json_request_fn_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_session_control_api_v1"]
-        [::std::mem::size_of::<metask_agentcore_session_control_api_v1>() - 88usize];
+        [::std::mem::size_of::<metask_agentcore_session_control_api_v1>() - 104usize];
     ["Alignment of metask_agentcore_session_control_api_v1"]
         [::std::mem::align_of::<metask_agentcore_session_control_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_session_control_api_v1::struct_size"]
@@ -2590,6 +2610,14 @@ const _: () = {
         rewind_to_user_message
     )
         - 80usize];
+    ["Offset of field: metask_agentcore_session_control_api_v1::set_run_policy"][::std::mem::offset_of!(
+        metask_agentcore_session_control_api_v1,
+        set_run_policy
+    ) - 88usize];
+    ["Offset of field: metask_agentcore_session_control_api_v1::reload_hooks"][::std::mem::offset_of!(
+        metask_agentcore_session_control_api_v1,
+        reload_hooks
+    ) - 96usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -2939,6 +2967,26 @@ const _: () = {
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct metask_agentcore_teamwork_api_v1 {
+    pub struct_size: u32,
+    pub reserved0: u32,
+    pub snapshot: metask_agentcore_json_request_fn_v1,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of metask_agentcore_teamwork_api_v1"]
+        [::std::mem::size_of::<metask_agentcore_teamwork_api_v1>() - 16usize];
+    ["Alignment of metask_agentcore_teamwork_api_v1"]
+        [::std::mem::align_of::<metask_agentcore_teamwork_api_v1>() - 8usize];
+    ["Offset of field: metask_agentcore_teamwork_api_v1::struct_size"]
+        [::std::mem::offset_of!(metask_agentcore_teamwork_api_v1, struct_size) - 0usize];
+    ["Offset of field: metask_agentcore_teamwork_api_v1::reserved0"]
+        [::std::mem::offset_of!(metask_agentcore_teamwork_api_v1, reserved0) - 4usize];
+    ["Offset of field: metask_agentcore_teamwork_api_v1::snapshot"]
+        [::std::mem::offset_of!(metask_agentcore_teamwork_api_v1, snapshot) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct metask_agentcore_api_v1 {
     pub struct_size: u32,
     pub abi_version: u32,
@@ -2959,10 +3007,11 @@ pub struct metask_agentcore_api_v1 {
     pub transcript: *const metask_agentcore_transcript_api_v1,
     pub jobs: *const metask_agentcore_jobs_api_v1,
     pub kg: *const metask_agentcore_kg_api_v1,
+    pub teamwork: *const metask_agentcore_teamwork_api_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of metask_agentcore_api_v1"][::std::mem::size_of::<metask_agentcore_api_v1>() - 136usize];
+    ["Size of metask_agentcore_api_v1"][::std::mem::size_of::<metask_agentcore_api_v1>() - 144usize];
     ["Alignment of metask_agentcore_api_v1"]
         [::std::mem::align_of::<metask_agentcore_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_api_v1::struct_size"]
@@ -3003,6 +3052,8 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_api_v1, jobs) - 120usize];
     ["Offset of field: metask_agentcore_api_v1::kg"]
         [::std::mem::offset_of!(metask_agentcore_api_v1, kg) - 128usize];
+    ["Offset of field: metask_agentcore_api_v1::teamwork"]
+        [::std::mem::offset_of!(metask_agentcore_api_v1, teamwork) - 136usize];
 };
 unsafe extern "C" {
     pub fn metask_agentcore_get_api(requested_abi: u32) -> *const ::std::os::raw::c_void;
