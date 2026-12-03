@@ -21,6 +21,9 @@ pub const Attachment = struct {
     startup: ?*kg_startup.Startup,
     client: ?KgClient = null,
     summary: []u8 = &.{},
+    ready: bool = false,
+    user_context: ?[]u8 = null,
+    user_context_built: bool = false,
     memdir_abs: []u8 = &.{},
     jev: ?*jev_runtime.Runtime,
 
@@ -64,6 +67,7 @@ pub const Attachment = struct {
         if (self.startup) |startup| startup.cancelAndDestroy();
         if (self.client) |*client| client.deinit();
         if (self.summary.len > 0) gpa.free(self.summary);
+        if (self.user_context) |text| gpa.free(text);
         if (self.memdir_abs.len > 0) gpa.free(self.memdir_abs);
         if (self.jev) |runtime| runtime.destroy(gpa);
         gpa.free(self.projects_dir);
@@ -78,10 +82,24 @@ pub const Attachment = struct {
         self.startup = null;
         const result = startup.finish();
         self.client = result.client;
+        self.ready = self.client.?.ready;
         var outcome = result.outcome;
         self.summary = outcome.summary;
         outcome.summary = &.{};
         outcome.deinit(self.gpa, &self.client.?);
+    }
+
+    pub fn firstUserContext(self: *Attachment, workspace_root: []const u8) ?[]const u8 {
+        if (self.user_context_built) return self.user_context;
+        self.user_context_built = true;
+        const memory_index: []u8 = if (self.memdir_abs.len == 0) &.{} else (memdir.readIndexTruncated(self.gpa, self.state_root, workspace_root) catch null) orelse &.{};
+        defer if (memory_index.len > 0) self.gpa.free(memory_index);
+        if (self.summary.len == 0 and memory_index.len == 0) return null;
+        self.user_context = @import("metacodes-coding").core.memory.user_context.build(self.gpa, .{
+            .auto_mem = memory_index,
+            .kg_summary = self.summary,
+        }) catch null;
+        return self.user_context;
     }
 
     pub fn readyClient(self: *Attachment) ?*KgClient {

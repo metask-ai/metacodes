@@ -2163,6 +2163,7 @@ pub const AgentSession = struct {
         projects_dir: []const u8 = "",
         memdir_abs: []const u8 = "",
         jev: ?*@import("metacodes-jev").advisor.Advisor = null,
+        ready: bool = false,
     };
 
     pub fn kgRunInputs(self: *AgentSession) KgRunInputs {
@@ -2173,16 +2174,16 @@ pub const AgentSession = struct {
             .projects_dir = kg.projects_dir,
             .memdir_abs = kg.memdir_abs,
             .jev = kg.advisor(),
+            .ready = kg.ready,
         };
     }
 
     pub const KgFirstRequest = struct {
         allocator: std.mem.Allocator,
-        user_context: ?[]u8 = null,
+        user_context: ?[]const u8 = null,
         recall: ?[]u8 = null,
 
         pub fn deinit(self: *KgFirstRequest) void {
-            if (self.user_context) |text| self.allocator.free(text);
             if (self.recall) |text| self.allocator.free(text);
             self.* = undefined;
         }
@@ -2210,18 +2211,10 @@ pub const AgentSession = struct {
         };
     }
 
-    fn kgUserContext(self: *AgentSession) ?[]u8 {
+    fn kgUserContext(self: *AgentSession) ?[]const u8 {
         const kg = self.kg orelse return null;
-        const memory_index: []u8 = if (kg.memdir_abs.len == 0) &.{} else (@import("metacodes-guard").core.memory.memdir.readIndexTruncated(self.allocator, kg.state_root, self.workspace.root) catch null) orelse &.{};
-        defer if (memory_index.len > 0) self.allocator.free(memory_index);
-        if (kg.summary.len == 0 and memory_index.len == 0) return null;
-        return @import("metacodes-coding").core.memory.user_context.build(self.allocator, .{
-            .auto_mem = memory_index,
-            .kg_summary = kg.summary,
-        }) catch |err| {
-            log.warn("kg", "knowledge graph context skipped: {s}", .{@errorName(err)});
-            return null;
-        };
+        kg.settle();
+        return kg.firstUserContext(self.workspace.root);
     }
 
     fn agentJobRoute(self: *const AgentSession) AgentJobRegistry.Route {
@@ -3702,6 +3695,7 @@ pub const AgentSession = struct {
         };
         defer self.allocator.free(sp_names);
         for (tool_definitions, 0..) |d, i| sp_names[i] = d.name;
+        const kg_inputs = self.kgRunInputs();
         var rendered_prompt = system_prompt_mod.renderSessionPrompt(self.allocator, .{
             .preview = self.runtime.preview,
             .model = self.model,
@@ -3709,6 +3703,8 @@ pub const AgentSession = struct {
             .enabled_tool_names = sp_names,
             .tool_defs = tool_definitions,
             .profile = self.promptProfile(),
+            .memdir_abs = kg_inputs.memdir_abs,
+            .kg_ready = kg_inputs.ready,
         }) catch |err| {
             _ = self.poisonRun();
             return err;
@@ -3753,14 +3749,12 @@ pub const AgentSession = struct {
         };
 
         const policy = self.run_policy.policy;
-        const kg_inputs = self.kgRunInputs();
         const kg_recall: ?[]u8 = switch (input) {
             .prompts, .led_prompts, .record => self.kgRecall(),
             .resumption => null,
         };
         defer if (kg_recall) |text| self.allocator.free(text);
         const kg_context = self.kgUserContext();
-        defer if (kg_context) |text| self.allocator.free(text);
         const run_options: agent_loop.Options = .{
             .background_request = &self.background_request,
             .pending_input = .{ .ctx = @ptrCast(&self.run_inputs), .hasPendingFn = runInputPending },

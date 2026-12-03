@@ -19992,6 +19992,72 @@ test "L2 knowledge graph: an explicit fork Skill's first request carries the gra
     try std.testing.expect(fork_recalled and fork_summary);
 }
 
+fn firstReminder(body: []const u8) ![]const u8 {
+    const start = std.mem.indexOf(u8, body, "<system-reminder>") orelse return error.NoFirstMessageContext;
+    const end = std.mem.indexOfPos(u8, body, start, "</system-reminder>") orelse return error.NoFirstMessageContext;
+    return body[start..end];
+}
+
+test "L2 knowledge graph: a Session's first message and system prompt stay byte-identical across Runs after a memory is written, and the prompt carries the graph and memory sections only for KG tools" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var kg_env: KgEnv = undefined;
+    if (!try kg_env.init(&fixture)) return error.SkipZigTest;
+    defer kg_env.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("r1", "KgRemember", "{\\\"text\\\":\\\"The zebrafish parser rejects tabs in headers.\\\",\\\"kind\\\":\\\"decision\\\"}"),
+        FINAL_SSE,
+        teamToolSse("r2", "KgRemember", "{\\\"text\\\":\\\"Release builds are signed on the build farm only.\\\",\\\"kind\\\":\\\"decision\\\"}"),
+        FINAL_SSE,
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("KgRemember")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    {
+        var writer: SessionHost = undefined;
+        try writer.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+        defer writer.deinit();
+        _ = try writer.run("note how the zebrafish parser handles tabs");
+    }
+    var reader: SessionHost = undefined;
+    try reader.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer reader.deinit();
+    _ = try reader.run("note how release builds are signed");
+    const anchor_hash = ppaths.hashCwd(fixture.settings.root);
+    const memory_dir = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "projects", &anchor_hash, "memory" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, memory_dir);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(fixture.arena(), &.{ memory_dir, "MEMORY.md" }), .data = "- [Signing](signing.md) — MEMORY_INDEX_WRITTEN_MID_SESSION\n" });
+    _ = try reader.run("what changed since then?");
+    try std.testing.expectEqual(@as(usize, 5), server.requestCount());
+    const first = try requestBody(server, 2);
+    const later = try requestBody(server, 4);
+    try std.testing.expect(std.mem.indexOf(u8, try firstReminder(first), "# Knowledge Graph") != null);
+    try std.testing.expectEqualStrings(try firstReminder(first), try firstReminder(later));
+    try std.testing.expect(std.mem.indexOf(u8, later, "MEMORY_INDEX_WRITTEN_MID_SESSION") == null);
+    const first_system = (server.requestAt(2) orelse return error.NoRequestCaptured).jsonField("system").?;
+    const later_system = (server.requestAt(4) orelse return error.NoRequestCaptured).jsonField("system").?;
+    try std.testing.expectEqualStrings(first_system, later_system);
+    try std.testing.expect(std.mem.indexOf(u8, first_system, "# Knowledge Graph") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_system, "# Memory") != null);
+
+    var plain: SessionHost = undefined;
+    const no_tools = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    try plain.init(&fixture, url, fixture.settings.root, &no_tools, null, &callbacks, null);
+    defer plain.deinit();
+    _ = try plain.run("what changed since then?");
+    const plain_system = (server.requestAt(5) orelse return error.NoRequestCaptured).jsonField("system").?;
+    try std.testing.expect(std.mem.indexOf(u8, plain_system, "# Knowledge Graph") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_system, "# Memory") == null);
+}
+
 const SessionHost = struct {
     fixture: *AuthFixture,
     runtime: ?*wire.RuntimeHandle = null,

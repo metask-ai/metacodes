@@ -836,10 +836,11 @@ metacodes-core.agent_session.AgentSession.KgRunInputs.kg: ?*@import("client.zig"
 metacodes-core.agent_session.AgentSession.KgRunInputs.projects_dir: []const u8 = ""
 metacodes-core.agent_session.AgentSession.KgRunInputs.memdir_abs: []const u8 = ""
 metacodes-core.agent_session.AgentSession.KgRunInputs.jev: ?*@import("advisor.zig").Advisor = null
+metacodes-core.agent_session.AgentSession.KgRunInputs.ready: bool = false
 metacodes-core.agent_session.AgentSession.kgRunInputs: fn kgRunInputs(self: *AgentSession) KgRunInputs
 metacodes-core.agent_session.AgentSession.KgFirstRequest: struct
 metacodes-core.agent_session.AgentSession.KgFirstRequest.allocator: std.mem.Allocator
-metacodes-core.agent_session.AgentSession.KgFirstRequest.user_context: ?[]u8 = null
+metacodes-core.agent_session.AgentSession.KgFirstRequest.user_context: ?[]const u8 = null
 metacodes-core.agent_session.AgentSession.KgFirstRequest.recall: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.KgFirstRequest.deinit: fn deinit(self: *KgFirstRequest) void
 metacodes-core.agent_session.AgentSession.kgFirstRequest: fn kgFirstRequest(self: *AgentSession, prompt: []const u8) KgFirstRequest
@@ -4695,6 +4696,8 @@ metacodes-core.system_prompt.SessionPromptInput.cwd: []const u8
 metacodes-core.system_prompt.SessionPromptInput.enabled_tool_names: []const []const u8
 metacodes-core.system_prompt.SessionPromptInput.tool_defs: []const @import("json.zig").ToolDefinition
 metacodes-core.system_prompt.SessionPromptInput.profile: prompt_sections.Profile = .{}
+metacodes-core.system_prompt.SessionPromptInput.memdir_abs: []const u8 = ""
+metacodes-core.system_prompt.SessionPromptInput.kg_ready: bool = false
 metacodes-core.system_prompt.renderSessionPrompt: fn renderSessionPrompt(allocator: std.mem.Allocator, input: SessionPromptInput) !prompt_sections.Rendered
 metacodes-core.system_prompt.kernel_infos: const = blk: { const fields = std.meta.fields(KernelSection); var infos: [fields.len]prompt_sections.KernelInfo = undefined; for (fields, &infos) |field, *info| { const s = @as(KernelSection, @enumFromInt(field.value)).spec(); info.* = .{ .id = s.id, .class = s.class }; } const result = infos; break :blk result; }
 metacodes-core.system_prompt.validateProfile: fn validateProfile(profile: prompt_sections.Profile) ?prompt_sections.Diagnostic
