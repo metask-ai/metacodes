@@ -64,6 +64,13 @@ status, compatibility boundaries, and entry points are defined by
   the call written for the model. `/kg`'s usage line lists `mem`, `plan` and
   `sync`; the maintenance subcommands still work. The reason `/kg` gives when
   the local TinyKG daemon is not configured is now in English.
+- **`/compact` acts past half of the model's window and says what it did
+  (#1075).** It used to act only above a fixed 100K estimated tokens, so on a
+  model with a smaller window it never could. It now acts once the context,
+  counted as `/status` counts it, passes half of the model's input window.
+  Below that it says how full the context is and that metacodes compacts on
+  its own, with a summary, nearer the limit; when it acts, it says it dropped
+  the older half of the conversation without a summary.
 
 ### Added
 

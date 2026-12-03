@@ -111,3 +111,13 @@ def test_agents_ends_with_a_line_for_people(bin_path):
         a._fail(f"/agents does not end by saying the model calls them through Task:\n{screen}")
     if "subagent_type=" in screen:
         a._fail(f"/agents still prints the call written for the model:\n{screen}")
+
+
+def test_compact_below_its_threshold_says_how_full_the_context_is(bin_path):
+    raw = run(bin_path, submit("/compact-stress-test", "[compact-stress-test] injected")
+              + submit("/compact", "keeps a summary"), env={"METACODES_TEST_HOOKS": "1"}, term_size=(40, 180))
+    a, screen = _screen(raw)
+    if "Nothing to compact: 12 messages use about 36.0K of" not in screen:
+        a._fail(f"/compact does not say how full the context is:\n{screen}")
+    if "and /compact acts past" not in screen:
+        a._fail(f"/compact does not say where it starts to act:\n{screen}")

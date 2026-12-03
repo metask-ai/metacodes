@@ -523,12 +523,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         if (std.mem.eql(u8, trimmed, "/compact")) {
             // U11:经 SessionService.compact(canonical 命令面),渲染留此。
             // 投影:len() 不变(原始不删),真正收缩的是活跃窗口 → 显示活跃计数,否则 N→N 误导用户。
-            const r = svc.compact().data.compact;
-            if (r.dropped == 0) {
-                cmd_output.print("Nothing to compact: {d} messages, under the threshold.\n", .{r.after});
-            } else {
-                cmd_output.print("Compacted {d} old messages; {d} remain in context.\n", .{ r.dropped, r.after });
-            }
+            printCompactReport(app, svc.compact().data.compact);
             continue;
         }
         if (std.mem.eql(u8, trimmed, "/goal") or std.mem.startsWith(u8, trimmed, "/goal ")) {
@@ -1830,6 +1825,62 @@ fn printStatus(app: *app_mod.App) void {
         return;
     };
     cmd_output.print("{s}", .{out.written()});
+}
+
+fn printCompactReport(app: *app_mod.App, result: app_mod.App.CompactResult) void {
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    writeCompactReport(&w, result, app.api_client.resolveMaxInputTokens()) catch {};
+    cmd_output.print("{s}", .{w.buffered()});
+}
+
+fn writeCompactReport(w: *std.Io.Writer, r: app_mod.App.CompactResult, window: usize) std.Io.Writer.Error!void {
+    if (r.dropped != 0) return w.print("Dropped the older half of the conversation, {d} messages, without a summary; {d} remain in context.\n", .{ r.dropped, r.after });
+    if (r.before == 0) return w.writeAll("Nothing to compact: 0 messages.\n");
+    if (r.context_tokens > r.threshold) return w.print("Nothing to compact: {d} messages, too few to drop the older half.\n", .{r.before});
+    var used_buf: [16]u8 = undefined;
+    var window_buf: [16]u8 = undefined;
+    var threshold_buf: [16]u8 = undefined;
+    try w.print("Nothing to compact: {d} messages use about {s} of {s} tokens, and /compact acts past {s}. Nearer the limit, metacodes compacts on its own and keeps a summary.\n", .{
+        r.before,
+        approxTokens(&used_buf, r.context_tokens),
+        approxTokens(&window_buf, window),
+        approxTokens(&threshold_buf, r.threshold),
+    });
+}
+
+fn approxTokens(buf: []u8, tokens: usize) []const u8 {
+    if (tokens >= 1_000_000) return std.fmt.bufPrint(buf, "{d:.1}M", .{@as(f64, @floatFromInt(tokens)) / 1_000_000.0}) catch "?";
+    if (tokens >= 1_000) return std.fmt.bufPrint(buf, "{d:.1}K", .{@as(f64, @floatFromInt(tokens)) / 1_000.0}) catch "?";
+    return std.fmt.bufPrint(buf, "{d}", .{tokens}) catch "?";
+}
+
+test "/compact says how full the context is, and that dropping skips the summary" {
+    var buf: [512]u8 = undefined;
+    const Case = struct { result: app_mod.App.CompactResult, text: []const u8 };
+    const cases = [_]Case{
+        .{
+            .result = .{ .dropped = 6, .before = 12, .after = 6, .context_tokens = 120_000, .threshold = 100_000 },
+            .text = "Dropped the older half of the conversation, 6 messages, without a summary; 6 remain in context.\n",
+        },
+        .{
+            .result = .{ .dropped = 0, .before = 12, .after = 12, .context_tokens = 36_200, .threshold = 100_000 },
+            .text = "Nothing to compact: 12 messages use about 36.2K of 200.0K tokens, and /compact acts past 100.0K. Nearer the limit, metacodes compacts on its own and keeps a summary.\n",
+        },
+        .{
+            .result = .{ .dropped = 0, .before = 2, .after = 2, .context_tokens = 150_000, .threshold = 100_000 },
+            .text = "Nothing to compact: 2 messages, too few to drop the older half.\n",
+        },
+        .{
+            .result = .{ .dropped = 0, .before = 0, .after = 0, .context_tokens = 0, .threshold = 100_000 },
+            .text = "Nothing to compact: 0 messages.\n",
+        },
+    };
+    for (cases) |case| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeCompactReport(&w, case.result, 200_000);
+        try std.testing.expectEqualStrings(case.text, w.buffered());
+    }
 }
 
 fn writeSessionStatus(app: *app_mod.App, w: *std.Io.Writer) !void {
