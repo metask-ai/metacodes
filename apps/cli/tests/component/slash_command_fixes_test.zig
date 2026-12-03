@@ -332,3 +332,33 @@ test "L2 a built-in given an argument it does not take says so and suggests noth
     try expectAbsent(stderr, "Did you mean");
     try testing.expectEqual(@as(usize, 0), piped.server.requestCount());
 }
+
+test "L2 /themes, /configx, /resumex and /add-directory are unknown commands, not prefixes of /theme, /config, /resume and /add-dir (#1073)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var piped: Piped = undefined;
+    try piped.init();
+    defer piped.deinit();
+    const stderr = try piped.run("/themes\n/configx\n/resumex\n/add-directory\n");
+    errdefer std.debug.print("stderr:\n{s}\n", .{stderr});
+
+    try expectContains(stderr, "Unknown command: /themes. Did you mean /theme?");
+    try expectContains(stderr, "Unknown command: /configx. Did you mean /config?");
+    try expectContains(stderr, "Unknown command: /resumex. Did you mean /resume?");
+    try expectContains(stderr, "Unknown command: /add-directory");
+    try expectAbsent(stderr, "Unknown theme");
+    try expectAbsent(stderr, "Usage: /config");
+    try expectAbsent(stderr, "No session matching");
+    try expectAbsent(stderr, "Added working directory");
+    try testing.expectEqual(@as(usize, 0), piped.server.requestCount());
+}
+
+test "L2 /add-directory adds no working directory, even when one named like its tail exists (#1073)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fx: Repl = undefined;
+    try fx.init(.{ .files = &.{.{ .path = "repo/ectory/.keep", .data = "" }} }, &.{REPLY_SSE});
+    defer fx.deinit();
+    try fx.feed("/add-directory\n");
+
+    try testing.expect(fx.app.config.add_dirs == null);
+    try testing.expectEqual(@as(usize, 0), fx.server.requestCount());
+}

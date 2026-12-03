@@ -90,3 +90,20 @@ def test_a_builtin_given_an_argument_says_it_takes_none(bin_path):
     if a.final.find_row("Unknown command") is not None or a.final.find_row("Did you mean") is not None:
         a._fail("a built-in given an argument is not an unknown command and gets no suggestion")
     a.assert_box_present()
+
+
+def test_commands_match_whole_words_not_prefixes(bin_path):
+    keys = []
+    for command in ("/themes", "/configx", "/resumex", "/add-directory"):
+        keys += submit(command, "Unknown command: " + command)
+    raw = run(bin_path, keys + ["strictsleep:0.5"])
+    a = TTYAssert(raw)
+    if a.final.find_row("Unknown command: /themes. Did you mean /theme?") is None:
+        a._fail("/themes should be an unknown command that suggests /theme")
+    for command in ("/configx", "/resumex", "/add-directory"):
+        if a.final.find_row("Unknown command: " + command) is None:
+            a._fail(f"{command} should be an unknown command")
+    for leaked in ("Unknown theme", "Usage: /config", "No session matching", "Added working directory"):
+        if a.final.find_row(leaked) is not None:
+            a._fail(f"a longer name must not run the shorter command ({leaked!r} is on screen)")
+    a.assert_box_present()

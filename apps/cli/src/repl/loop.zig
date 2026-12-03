@@ -579,7 +579,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             continue;
         }
         // /resume [id] —— 无参列最近 10 个 session；有参加载
-        if (std.mem.startsWith(u8, trimmed, "/resume")) {
+        if (std.mem.eql(u8, trimmed, "/resume") or std.mem.startsWith(u8, trimmed, "/resume ")) {
             const rest = std.mem.trim(u8, trimmed[7..], " \t");
             if (try handleResume(app, allocator, rest)) |resumed| {
                 if (shaped) {
@@ -601,7 +601,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             try handleDoctor(app, allocator);
             continue;
         }
-        if (std.mem.startsWith(u8, trimmed, "/config")) {
+        if (std.mem.eql(u8, trimmed, "/config") or std.mem.startsWith(u8, trimmed, "/config ")) {
             const rest = std.mem.trim(u8, trimmed[7..], " \t");
             try handleConfigCmd(app, allocator, rest);
             continue;
@@ -656,7 +656,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             handlePermissions(app);
             continue;
         }
-        if (std.mem.startsWith(u8, trimmed, "/theme")) {
+        if (std.mem.eql(u8, trimmed, "/theme") or std.mem.startsWith(u8, trimmed, "/theme ")) {
             const rest = std.mem.trim(u8, trimmed[6..], " \t");
             handleTheme(app, rest);
             continue;
@@ -665,7 +665,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             handleTerminalSetup(app, allocator, std.mem.trim(u8, trimmed["/terminal-setup".len..], " \t"));
             continue;
         }
-        if (std.mem.startsWith(u8, trimmed, "/add-dir")) {
+        if (std.mem.eql(u8, trimmed, "/add-dir") or std.mem.startsWith(u8, trimmed, "/add-dir ")) {
             const rest = std.mem.trim(u8, trimmed[8..], " \t");
             if (rest.len == 0) {
                 cmd_output.print("Usage: /add-dir <path>\n", .{});

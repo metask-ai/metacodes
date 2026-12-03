@@ -110,6 +110,12 @@ status, compatibility boundaries, and entry points are defined by
   already answer for commands without arguments. Before, the TUI reported
   such a line as an unknown command, and `/tools all` even suggested
   `/hooks`.
+- **`/themes`, `/configx`, `/resumex` and `/add-directory` are unknown
+  commands (#1073).** `/resume`, `/config`, `/theme` and `/add-dir` matched
+  any line that started with their name, so `/add-directory` added a working
+  directory named `ectory` and `/themes` answered `Unknown theme 's'`. They
+  now match their name alone or followed by a space, like the other
+  commands.
 - **A Host that cancels a permission request no longer poisons the AgentCore
   Session (#1024).** `UI_CANCELLED` on a permission request now denies only
   that tool call: the model receives the recoverable "did not run, cancelled
