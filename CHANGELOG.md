@@ -95,6 +95,13 @@ status, compatibility boundaries, and entry points are defined by
   permissions. Before, a side question could run `Bash`: silently under
   bypassPermissions, behind a plain-text `Allow? [y/N]` prompt otherwise, and
   the answer then stayed empty.
+- **Test-only slash commands no longer run in user sessions (#1073).**
+  `/task-test`, `/task-test-done`, `/agent-test`, `/agent-test-multi`,
+  `/agent-churn-test` and `/md-test` now run only when `METACODES_TEST_HOOKS`
+  is set, as `/compact-stress-test` already did. Otherwise they are unknown
+  commands, and a user Skill with one of these names runs. Before, `/md-test`
+  added a made-up exchange that the next request sent to the model, and the
+  others left tasks and agents on screen that never finished.
 - **A Host that cancels a permission request no longer poisons the AgentCore
   Session (#1024).** `UI_CANCELLED` on a permission request now denies only
   that tool call: the model receives the recoverable "did not run, cancelled

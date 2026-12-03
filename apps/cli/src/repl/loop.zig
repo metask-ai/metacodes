@@ -46,6 +46,7 @@ const render_region_mod = @import("tui/render_region.zig");
 const resize_wake = @import("tui/resize_wake.zig");
 const agent_job_registry_mod = @import("metacodes-internal").core.agent_job_registry;
 const msg_queue_mod = @import("msg_queue.zig");
+const test_hooks = @import("test_hooks.zig");
 const tui_term_root = @import("tui/term.zig");
 const tui_theme = @import("tui/theme.zig");
 const session_theme = @import("tui/session_theme.zig");
@@ -409,101 +410,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             }
             continue;
         }
-        // /task-test[:label] —— 测试专用:造一个 in_progress 任务驱动 TaskTab 渲染。
-        // 无网/离线即可验证 TaskTab(任务通常靠模型 TaskCreate 产生,离线无从触发)。
-        if (std.mem.eql(u8, trimmed, "/task-test") or std.mem.startsWith(u8, trimmed, "/task-test:")) {
-            const label = if (trimmed.len > 11) trimmed[11..] else "test task running";
-            const t = app.tasks.create(label, "test", label) catch {
-                cmd_output.print("[task-test] create failed\n", .{});
-                continue;
-            };
-            app.tasks.updateStatus(t.id, .in_progress) catch {};
-            continue;
-        }
-        // /task-test-done[:label] —— 测试专用:造一个 completed 任务,离线驱动完成态图标(✓)渲染。
-        if (std.mem.eql(u8, trimmed, "/task-test-done") or std.mem.startsWith(u8, trimmed, "/task-test-done:")) {
-            const label = if (trimmed.len > 16) trimmed[16..] else "test task done";
-            const t = app.tasks.create(label, "test", label) catch {
-                cmd_output.print("[task-test-done] create failed\n", .{});
-                continue;
-            };
-            app.tasks.updateStatus(t.id, .completed) catch {};
-            continue;
-        }
-        // /agent-test[:desc] —— 测试专用:注册一个假 running subagent(无线程/无网络),
-        // 离线驱动 agent 进度树渲染。
-        if (std.mem.eql(u8, trimmed, "/agent-test") or std.mem.startsWith(u8, trimmed, "/agent-test:")) {
-            const desc = if (trimmed.len > 12) trimmed[12..] else "inspect repo";
-            if (app.agent_jobs) |*aj| {
-                aj.pushTestEntryFull(app.session_id, "Explore", desc, 1, 17300, "Read", "{\"file_path\":\"/Users/x/mod0.py\"}", .running) catch {
-                    cmd_output.print("[agent-test] push failed\n", .{});
-                };
-            }
-            continue;
-        }
-        // /agent-test-multi —— 测试专用:造 3 个不同状态 Explore agent(驱动完整进度树
-        // 三态 + 标题分组 + switcher)。① mid-tool(有 tokens) ② Initializing(0 tool) ③ Done。
-        if (std.mem.eql(u8, trimmed, "/agent-test-multi")) {
-            if (app.agent_jobs) |*aj| {
-                aj.pushTestEntryFull(app.session_id, "Explore", "Summarize mod0.py", 1, 17300, "Read", "{\"file_path\":\"/Users/x/mod0.py\"}", .running) catch {};
-                aj.pushTestEntryFull(app.session_id, "Explore", "Summarize mod1.py", 0, 0, "", "", .running) catch {};
-                aj.pushTestEntryFull(app.session_id, "Explore", "Summarize mod2.py", 3, 17700, "", "", .done) catch {};
-                // 给首个 agent 填假 output_buf,使 viewing 它时能看到对话视口(离线 tty 测试用)。
-                if (aj.entries.items.len > 0) {
-                    const e0 = aj.entries.items[0];
-                    e0.output_buf.appendSlice(aj.allocator,
-                        \\⏺ 我来分析 mod0.py 的结构。
-                        \\  ⎿ Read: /Users/x/mod0.py
-                        \\⏺ 这是一个数据处理模块,核心是 transform 函数。
-                        \\  ⎿ Bash: rg -n transform src
-                        \\⏺ transform 在第 42 行,负责把原始记录归一化。
-                        \\
-                    ) catch {};
-                }
-            }
-            continue;
-        }
-        // /agent-churn-test —— 测试专用:**离线确定性复现 bug#2**(生成期 spinner 遗留进 scrollback)。
-        // 真模型才触发的条件 = subagent 树在生成期**动态变行数** + spinner tick + emit 交替。这里用
-        // 临时 RenderRegion 离线驱动:enterGenerating → 循环{tickSpinner + 增 agent(树长高)+ 偶尔
-        // writeGenText emit} → leaveGenerating。无网络/无真模型。若固定区 erase 几何在树长高时失准,
-        // spinner 行会漏擦遗留进 scrollback(tty 测试数最终屏 spinner 行数 >1 = bug)。
-        if (std.mem.eql(u8, trimmed, "/agent-churn-test") and tty) {
-            if (app.agent_jobs) |*aj| {
-                var creg = render_region_mod.RenderRegion.init(allocator, 2, session_theme.theme, tui_term_root.detectFromEnv(1));
-                defer creg.deinit();
-                creg.enterGenerating(app, &msg_queue);
-                var i: usize = 0;
-                while (i < 12) : (i += 1) {
-                    // 每 3 轮加一个 running agent → 进度树行数递增(模拟 subagent 陆续 spawn)。
-                    if (i % 3 == 0 and aj.entries.items.len < 4) {
-                        var nbuf: [32]u8 = undefined;
-                        const desc = std.fmt.bufPrint(&nbuf, "subagent task {d}", .{aj.entries.items.len}) catch "task";
-                        aj.pushTestEntryFull(app.session_id, "Explore", desc, @intCast(i), @intCast(i * 100), "Bash", "{\"command\":\"x\"}", .running) catch {};
-                    }
-                    creg.tickSpinner(app); // 重画固定区(spinner + 当前高度的进度树)
-                    // 偶尔 emit 一行进 scrollback(模拟主 agent 产文本/工具卡)。
-                    if (i % 2 == 1) creg.writeGenText("⏺ main agent step\n");
-                }
-                creg.leaveGenerating(app);
-                // 清掉测试 agent(不污染后续)。
-                aj.clearTestEntries();
-            }
-            cmd_output.print("\x1b[2m[agent-churn-test] done\x1b[0m\n", .{});
-            continue;
-        }
-        // 供离线 tty 验证 Ctrl+O transcript 渲染等效(markdown 渲染、无 ▶/◀ 角色头、进出无源码残留)。
-        if (std.mem.eql(u8, trimmed, "/md-test")) {
-            app.conversation.appendText(.user, "你是谁") catch {};
-            app.conversation.appendText(.assistant, "我是 **MetaCode**,一个本地 `CLI` 编程助手。\n- 阅读代码\n- 调试 bug") catch {};
-            cmd_output.print("\x1b[2m[md-test] injected 1 user + 1 assistant message (markdown)\x1b[0m\n", .{});
-            continue;
-        }
-        if (std.c.getenv("METACODES_TEST_HOOKS") != null and std.mem.eql(u8, trimmed, "/compact-stress-test")) {
-            try injectCompactStressHistory(app, allocator);
-            cmd_output.print("\x1b[2m[compact-stress-test] injected large history\x1b[0m\n", .{});
-            continue;
-        }
+        if (test_hooks.handle(app, allocator, &msg_queue, tty, trimmed)) continue;
         if (std.mem.eql(u8, trimmed, "/skills")) {
             if (shaped) {
                 var dialog = dialogs.SkillsDialog.init(app.allocator, app.skill_runtime.currentSnapshot(), &app.skill_overrides, terminalRows()) catch |err| {
@@ -4155,16 +4062,6 @@ fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
         cmd_output.print("Working dir:      unreadable\n", .{});
     }
     cmd_output.print("{s}Run `metacodes doctor` in a shell for the full installation check.{s}\n", .{ th.dim, th.reset });
-}
-
-fn injectCompactStressHistory(app: *app_mod.App, allocator: std.mem.Allocator) !void {
-    var i: usize = 0;
-    while (i < 12) : (i += 1) {
-        const text = try allocator.alloc(u8, 12_000);
-        defer allocator.free(text);
-        @memset(text, 'x');
-        try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, text);
-    }
 }
 
 fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {

@@ -442,6 +442,7 @@ def _build_env(base_url, env):
     # window on the machine running the suite. A case that checks which page
     # was opened passes its own recorder through env.
     full_env["BROWSER"] = "true"
+    full_env["METACODES_TEST_HOOKS"] = "1"
     if env:
         for k, v in env.items():
             if v is None:

@@ -1,7 +1,7 @@
 import json
 import os
 
-from tty_driver import READY, case_tmpdir, run, wait_for
+from tty_driver import READY, case_tmpdir, run, submit, wait_for
 from asserts import TTYAssert
 from slow_mock_server import SlowMockServer, simple_text, text_then_tool
 
@@ -38,3 +38,30 @@ def test_btw_and_recap_offer_no_tools_under_bypass_permissions(bin_path):
 
 def test_btw_and_recap_offer_no_tools_under_default_permissions(bin_path):
     _btw_and_recap(bin_path, "default")
+
+
+def test_test_commands_are_unknown_without_the_test_hooks(bin_path):
+    raw = run(bin_path, submit("/md-test", "Unknown command"), env={"METACODES_TEST_HOOKS": None})
+    a = TTYAssert(raw)
+    if a.final.find_row("Unknown command: /md-test") is None:
+        a._fail("without METACODES_TEST_HOOKS, /md-test should be reported as an unknown command")
+    if a.final.find_row("[md-test]") is not None:
+        a._fail("without METACODES_TEST_HOOKS, /md-test must not inject a conversation")
+    a.assert_box_present()
+
+
+def test_a_skill_named_like_a_test_command_runs_without_the_test_hooks(bin_path):
+    home = case_tmpdir("cc-tty-md-test-skill-")
+    skill = os.path.join(home, ".claude", "skills", "md-test")
+    os.makedirs(skill)
+    with open(os.path.join(skill, "SKILL.md"), "w") as f:
+        f.write("---\nname: md-test\ndescription: A Skill named like a test command\n---\nRun the md-test skill steps.\n")
+    with SlowMockServer([simple_text("SKILL_REPLY")]) as srv:
+        raw = run(bin_path, submit("/md-test", "SKILL_REPLY"), base_url=srv.url,
+                  env={"HOME": home, "METACODES_TEST_HOOKS": None})
+        requests = list(srv.requests)
+    a = TTYAssert(raw)
+    if len(requests) != 1 or b"Run the md-test skill steps." not in requests[0]:
+        a._fail("/md-test should run the user Skill of that name")
+    if a.final.find_row("[md-test]") is not None:
+        a._fail("the test command must not run without METACODES_TEST_HOOKS")

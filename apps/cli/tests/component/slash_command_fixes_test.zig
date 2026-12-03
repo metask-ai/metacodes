@@ -205,3 +205,41 @@ test "L2 /btw and /recap send one request without tools: a Bash call in the answ
     try testing.expect(!pfs.exists(marker.ptr));
     try testing.expectEqual(@as(usize, 2), fx.app.conversation.len());
 }
+
+test "L2 without METACODES_TEST_HOOKS the test commands are unknown: nothing reaches the conversation, the task list or the model (#1073)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fx: Repl = undefined;
+    try fx.init(.{}, &.{REPLY_SSE});
+    defer fx.deinit();
+    try fx.feed("/md-test\n/task-test:x\n/task-test-done:y\n");
+
+    try testing.expectEqual(@as(usize, 0), fx.app.conversation.len());
+    try testing.expectEqual(@as(usize, 0), fx.app.tasks.tasks.items.len);
+    try testing.expectEqual(@as(usize, 0), fx.server.requestCount());
+}
+
+test "L2 with METACODES_TEST_HOOKS set the test commands still drive the session (#1073)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fx: Repl = undefined;
+    try fx.init(.{ .test_hooks = true }, &.{REPLY_SSE});
+    defer fx.deinit();
+    try fx.feed("/md-test\n/task-test:x\n");
+
+    try testing.expectEqual(@as(usize, 2), fx.app.conversation.len());
+    try testing.expectEqual(@as(usize, 1), fx.app.tasks.tasks.items.len);
+    try testing.expectEqual(@as(usize, 0), fx.server.requestCount());
+}
+
+test "L2 a user Skill named like a test command runs when the test hooks are off (#1073)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fx: Repl = undefined;
+    try fx.init(.{ .files = &.{.{
+        .path = "home/.claude/skills/md-test/SKILL.md",
+        .data = "---\nname: md-test\ndescription: A Skill named like a test command\n---\nRun the md-test skill steps.\n",
+    }} }, &.{REPLY_SSE});
+    defer fx.deinit();
+    try fx.feed("/md-test\n");
+
+    try testing.expectEqual(@as(usize, 1), fx.server.requestCount());
+    try expectContains(try fx.request(0), "Run the md-test skill steps.");
+}
