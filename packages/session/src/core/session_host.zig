@@ -2313,7 +2313,7 @@ pub const HostedSession = struct {
         // to the kernel lets the prompt be announced and wait for it.
         if (self.ui_released) {
             self.mutex.unlock();
-            return cancelAnswer(req, .cancelled);
+            return wire.noAnswerError(req, .cancelled);
         }
         // The kernel suspends a turn on its first pending request, and the
         // resumption must answer the call this request belongs to: so one
@@ -2420,7 +2420,7 @@ pub const HostedSession = struct {
                 // of memory reading it closes on nobody's answer.
                 const closed = wire.closedOnParseError(err);
                 self.appendLine(wire.writeRequestClosedBy(self.gpa, request_id, closed, if (closed == .malformed) by else null));
-                return if (err == error.OutOfMemory) err else cancelAnswer(req, .unreadable);
+                return if (err == error.OutOfMemory) err else wire.noAnswerError(req, .unreadable);
             };
             self.appendLine(wire.writeRequestClosedBy(self.gpa, request_id, .answered, by));
             return .answered;
@@ -2428,20 +2428,7 @@ pub const HostedSession = struct {
         // The journal and the requester's error come from the same `why`, so
         // what the Host records and what the model reads agree.
         self.appendLine(wire.writeRequestClosed(self.gpa, request_id, why.closed()));
-        return cancelAnswer(req, why);
-    }
-
-    /// `wire.cancelResponse` as the AgentSession needs it (#446): a question
-    /// that was cancelled or answered unreadably is the user's outcome,
-    /// `error.UiCancelled`, which the AgentSession hands to the tool (the
-    /// call fails with InputAborted, as the model sees). A permission
-    /// prompt's `ui_request.Unanswered` error goes on as it is: the gate
-    /// denies the call and tells the model why (#463). Any other error from a
-    /// requester is a broken Host to the AgentSession, and poisons the
-    /// Session: a cancelled question used to end its Session that way.
-    fn cancelAnswer(req: *const ui_request.UiRequest, why: wire.NoAnswer) anyerror!ui_request.RequestOutcome {
-        const err = wire.cancelResponse(req, why);
-        return if (err == error.InputAborted and req.* == .ask_question) error.UiCancelled else err;
+        return wire.noAnswerError(req, why);
     }
 
     /// The stored answer to the pending request, unless cancellation won: an
@@ -3394,6 +3381,82 @@ test "SessionHost: cancellation wins over a racing answer; an interrupt after th
     hosted.phase = .idle;
     hosted.run_returned = false;
     hosted.mutex.unlock();
+}
+
+test "SessionHost noAnswerError matrix reaches AgentSession and preserves recovery" {
+    const Sink = struct {
+        fn emit(_: *anyopaque, _: SessionId, _: u64, _: ui_event.CoreEvent) bool {
+            return true;
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const runtime = try AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+    const cases = [_]struct {
+        request: ui_request.UiRequest,
+        errors: [3]anyerror,
+        recoverable: bool,
+    }{
+        .{
+            .request = .{ .permission = .{ .tool = "Write", .args = "{}" } },
+            .errors = .{ error.UiRequestTimedOut, error.UiRequestCancelled, error.UiAnswerUnreadable },
+            .recoverable = true,
+        },
+        .{
+            .request = .{ .ask_question = &.{} },
+            .errors = .{ error.UiCancelled, error.UiCancelled, error.UiCancelled },
+            .recoverable = true,
+        },
+        .{
+            .request = .{ .custom = .{ .kind = "test@1", .payload_json = "{}" } },
+            .errors = .{ error.InputAborted, error.InputAborted, error.InputAborted },
+            .recoverable = false,
+        },
+    };
+    for (cases) |case| {
+        inline for (std.meta.tags(wire.NoAnswer), 0..) |why, index| {
+            var host = SessionHost.init(a, runtime, .{ .transcripts = false, .ui_request_timeout_ms = 1 });
+            defer host.deinit();
+            const hosted = try host.open(.{ .config = .{
+                .provider_kind = .anthropic,
+                .api_key = "test-key",
+                .model = "test-model",
+                .workspace = .{ .root = root },
+                .allowed_tools = &.{},
+            } });
+            defer hosted.release();
+            switch (why) {
+                .timed_out => {},
+                .cancelled => hosted.ui_released = true,
+                .unreadable => hosted.response = try a.dupe(u8, "["),
+            }
+            const sink = agent_session.EventSink{ .ctx = hosted, .emit = Sink.emit };
+            var run = try hosted.session.admitRun(1, sink);
+            defer if (!run.completed) {
+                _ = run.finishWithoutConversation() catch {};
+            };
+            var response: ui_request.UiResponse = undefined;
+            try std.testing.expectError(case.errors[index], hosted.session.permission_ctx.ui_requester.?.request(
+                hosted.id,
+                a,
+                &case.request,
+                &response,
+            ));
+            try std.testing.expectEqual(!case.recoverable, hosted.session.abort_signal.isAborted());
+            if (case.recoverable) {
+                _ = try run.finishWithoutConversation();
+                var next = try hosted.session.admitRun(2, sink);
+                _ = try next.finishWithoutConversation();
+            } else {
+                try std.testing.expectError(error.CallbackFailed, run.finishWithoutConversation());
+                try std.testing.expectError(error.InvalidSessionState, hosted.session.admitRun(2, sink));
+            }
+        }
+    }
 }
 
 test "SessionHost: a pending prompt answered and interrupted at once is cancelled through requestUi" {

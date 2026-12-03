@@ -22,6 +22,7 @@ const abort_mod = @import("metacodes-base").util.abort;
 const AbortSignal = abort_mod.AbortSignal;
 const ui_backend = @import("metacodes-guard").core.protocol.ui_backend;
 const ui_request = @import("metacodes-guard").core.protocol.ui_request;
+const wire = @import("metacodes-coding").core.protocol.wire;
 const CoreEvent = ui_backend.CoreEvent;
 const UiEvent = ui_backend.UiEvent;
 const SessionId = ui_backend.SessionId;
@@ -4067,14 +4068,7 @@ pub const AgentSession = struct {
         else
             return .unavailable;
         return result catch |err| {
-            // A user cancelling AskQuestion is a model-visible tool outcome,
-            // not a broken Host transport. AgentCore is the only current
-            // producer; every other callback error retains poison semantics.
-            if (err == error.UiCancelled and req.* == .ask_question) return err;
-            // Likewise a permission prompt nobody answered (a Host timeout,
-            // an interrupt or close, an unreadable answer): the gate denies
-            // the call and tells the model why (#463).
-            if (req.* == .permission and ui_request.isUnanswered(err)) return err;
+            if (wire.isNoAnswerError(req, err)) return err;
             // A Host UI transport/decoding error is infrastructure failure,
             // not a model-visible tool error. Abort the current Run and let
             // finishRunLifecycle poison the Session consistently with event

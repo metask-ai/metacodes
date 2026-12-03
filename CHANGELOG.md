@@ -12,6 +12,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Unanswered Host UI requests share one error and Session recovery policy.**
+  SessionHost and AgentCore use the same mapping: unanswered permissions deny
+  the call, cancelled questions fail the tool, and both keep the Session
+  usable. Cancelled custom requests and broken Host callbacks still poison it.
+
 - **Python and Node accept the same permission names at every Session entry.**
   Construction, mode updates and the public lookup helper now share one parser,
   retaining `full_access`. Shared cases check the SDKs and CLI against the
