@@ -46,10 +46,11 @@ const Settings = struct {
     stderr_enabled: bool,
     layout: toolchain.Layout,
     sigpipe_ignored: bool,
+    telemetry: bool,
 
     fn eql(a: Settings, b: Settings) bool {
         if (a.level != b.level or a.stderr_enabled != b.stderr_enabled or a.layout != b.layout or
-            a.sigpipe_ignored != b.sigpipe_ignored) return false;
+            a.sigpipe_ignored != b.sigpipe_ignored or a.telemetry != b.telemetry) return false;
         if (!std.mem.eql(u8, a.log_file, b.log_file) or !std.mem.eql(u8, a.state_dir, b.state_dir)) return false;
         if (a.modules.len != b.modules.len or a.prices.len != b.prices.len) return false;
         for (a.modules, b.modules) |x, y| {
@@ -98,6 +99,13 @@ pub fn apply(raw: *const wire.RuntimeSettingsV1) Error!void {
     log.info("agentcore", "runtime settings applied", .{});
 }
 
+pub fn telemetryEnabled() bool {
+    _ = g_mutex.lock();
+    defer _ = g_mutex.unlock();
+    const applied = g_applied orelse return false;
+    return applied.telemetry;
+}
+
 pub fn resetForTest() void {
     _ = g_mutex.lock();
     defer _ = g_mutex.unlock();
@@ -115,7 +123,7 @@ fn openLogFile(path: []const u8) Error!pfs.Fd {
 }
 
 fn decode(arena: std.mem.Allocator, raw: *const wire.RuntimeSettingsV1) Error!Settings {
-    if (raw.struct_size != @sizeOf(wire.RuntimeSettingsV1) or raw.reserved0 != 0) return error.InvalidSettings;
+    if (raw.struct_size != @sizeOf(wire.RuntimeSettingsV1)) return error.InvalidSettings;
     for (raw.reserved) |word| if (word != 0) return error.InvalidSettings;
     const level: ?log.Level = switch (raw.log_level_code) {
         wire.LOG_LEVEL_FROM_ENVIRONMENT => null,
@@ -149,6 +157,11 @@ fn decode(arena: std.mem.Allocator, raw: *const wire.RuntimeSettingsV1) Error!Se
         wire.SIGNAL_POLICY_SIGPIPE_IGNORED => true,
         else => return error.InvalidSettings,
     };
+    const telemetry_enabled = switch (raw.telemetry_code) {
+        wire.TELEMETRY_OFF => false,
+        wire.TELEMETRY_ON => true,
+        else => return error.InvalidSettings,
+    };
     return .{
         .level = level,
         .modules = modules,
@@ -158,6 +171,7 @@ fn decode(arena: std.mem.Allocator, raw: *const wire.RuntimeSettingsV1) Error!Se
         .stderr_enabled = stderr_enabled,
         .layout = layout,
         .sigpipe_ignored = sigpipe_ignored,
+        .telemetry = telemetry_enabled,
     };
 }
 

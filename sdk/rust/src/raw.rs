@@ -57,6 +57,8 @@ pub const METASK_AGENTCORE_INSTALL_LAYOUT_DEVELOPMENT: u32 = 0;
 pub const METASK_AGENTCORE_INSTALL_LAYOUT_RELEASE: u32 = 1;
 pub const METASK_AGENTCORE_SIGNAL_POLICY_DEFAULT: u32 = 0;
 pub const METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED: u32 = 1;
+pub const METASK_AGENTCORE_TELEMETRY_OFF: u32 = 0;
+pub const METASK_AGENTCORE_TELEMETRY_ON: u32 = 1;
 pub const METASK_AGENTCORE_PREVIEW_EXECUTE_CODE: u32 = 1;
 pub const METASK_AGENTCORE_PREVIEW_TEAMWORK: u32 = 2;
 pub const METASK_AGENTCORE_PREVIEW_COMMENT_GUARD: u32 = 4;
@@ -869,7 +871,7 @@ pub struct metask_agentcore_runtime_settings_v1 {
     pub log_stderr_code: u32,
     pub install_layout_code: u32,
     pub signal_policy_code: u32,
-    pub reserved0: u32,
+    pub telemetry_code: u32,
     pub reserved: [u64; 4usize],
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
@@ -898,8 +900,8 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_runtime_settings_v1, install_layout_code) - 76usize];
     ["Offset of field: metask_agentcore_runtime_settings_v1::signal_policy_code"]
         [::std::mem::offset_of!(metask_agentcore_runtime_settings_v1, signal_policy_code) - 80usize];
-    ["Offset of field: metask_agentcore_runtime_settings_v1::reserved0"]
-        [::std::mem::offset_of!(metask_agentcore_runtime_settings_v1, reserved0) - 84usize];
+    ["Offset of field: metask_agentcore_runtime_settings_v1::telemetry_code"]
+        [::std::mem::offset_of!(metask_agentcore_runtime_settings_v1, telemetry_code) - 84usize];
     ["Offset of field: metask_agentcore_runtime_settings_v1::reserved"]
         [::std::mem::offset_of!(metask_agentcore_runtime_settings_v1, reserved) - 88usize];
 };

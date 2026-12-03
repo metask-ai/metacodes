@@ -100,6 +100,8 @@ INSTALL_LAYOUT_DEVELOPMENT = 0
 INSTALL_LAYOUT_RELEASE = 1
 SIGNAL_POLICY_DEFAULT = 0
 SIGNAL_POLICY_SIGPIPE_IGNORED = 1
+TELEMETRY_OFF = 0
+TELEMETRY_ON = 1
 PREVIEW_EXECUTE_CODE = 1 << 0
 PREVIEW_TEAMWORK = 1 << 1
 PREVIEW_COMMENT_GUARD = 1 << 2
@@ -217,7 +219,7 @@ class RuntimeSettings(ctypes.Structure):
         ("log_stderr_code", ctypes.c_uint32),
         ("install_layout_code", ctypes.c_uint32),
         ("signal_policy_code", ctypes.c_uint32),
-        ("reserved0", ctypes.c_uint32),
+        ("telemetry_code", ctypes.c_uint32),
         ("reserved", ctypes.c_uint64 * 4),
     ]
 

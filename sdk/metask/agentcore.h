@@ -103,6 +103,8 @@ extern "C" {
 #define METASK_AGENTCORE_INSTALL_LAYOUT_RELEASE 1u
 #define METASK_AGENTCORE_SIGNAL_POLICY_DEFAULT 0u
 #define METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED 1u
+#define METASK_AGENTCORE_TELEMETRY_OFF 0u
+#define METASK_AGENTCORE_TELEMETRY_ON 1u
 
 /* Revision 30: RuntimeConfigV1.preview bits, one per preview feature. */
 #define METASK_AGENTCORE_PREVIEW_EXECUTE_CODE 0x1ULL
@@ -598,7 +600,10 @@ typedef struct {
  *   ignored for the process; every I/O the library creates keeps it ignored,
  *   and destroying it leaves SIGPIPE ignored. It must come with the first
  *   create: once the library has created I/O without it, the declaration is
- *   INVALID_ARGUMENT. It cannot be withdrawn. */
+ *   INVALID_ARGUMENT. It cannot be withdrawn.
+ * - telemetry_code: TELEMETRY_ON records each Run's spans in the Session's
+ *   transcript directory and starts the OTLP exporter the OTEL_* environment
+ *   configures, as the CLI does; TELEMETRY_OFF records nothing. */
 typedef struct {
     uint32_t struct_size;
     uint32_t log_level_code;
@@ -610,7 +615,7 @@ typedef struct {
     uint32_t log_stderr_code;
     uint32_t install_layout_code;
     uint32_t signal_policy_code;
-    uint32_t reserved0;
+    uint32_t telemetry_code;
     uint64_t reserved[4];
 } metask_agentcore_runtime_settings_v1;
 
@@ -1825,6 +1830,7 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, model_price
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, log_stderr_code, 72);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, install_layout_code, 76);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, signal_policy_code, 80);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, telemetry_code, 84);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, reserved, 88);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_price_v1, model, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_price_v1, input_per_mtok, 24);

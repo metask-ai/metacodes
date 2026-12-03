@@ -743,7 +743,7 @@ nothing. A create that fails on its settings applies none of them.
 | 72 | `log_stderr_code` | `LOG_STDERR_ALLOWED` (0) or `LOG_STDERR_SUPPRESSED` (1), which keeps the library's log off stderr while a Host draws on the terminal |
 | 76 | `install_layout_code` | `INSTALL_LAYOUT_DEVELOPMENT` (0) or `INSTALL_LAYOUT_RELEASE` (1), which looks for bundled executables (ripgrep) beside the executable before `PATH`; a layout the process already resolved differently is `INVALID_ARGUMENT` |
 | 80 | `signal_policy_code` | `SIGNAL_POLICY_DEFAULT` (0) or `SIGNAL_POLICY_SIGPIPE_IGNORED` (1): the Host declares SIGPIPE ignored for the process, and every `std.Io.Threaded` the library creates keeps it ignored instead of installing std's handler, and destroying a Runtime leaves it ignored. It must come with the first create: once the library has created I/O without it, the declaration is `INVALID_ARGUMENT`. It cannot be withdrawn |
-| 84 | `reserved0` | zero |
+| 84 | `telemetry_code` | `TELEMETRY_OFF` (0) records nothing. `TELEMETRY_ON` (1) does what the CLI does: each Run records its spans in the Session's transcript directory (`METACODES_SPANS=off` turns that off), and the process starts the OTLP exporter that the `OTEL_*` environment variables configure (no exporter when none is set) |
 | 88 | `reserved[4]` | zero |
 
 `ModelPriceV1` (72 bytes) is `{struct_size, reserved0, model, input_per_mtok,
@@ -756,8 +756,11 @@ also against a model named with a leading `provider/` segment, as
 
 After applying settings the library writes one `info` line for module
 `agentcore`, `runtime settings applied`, so a Host can see its log
-configuration take effect. The settings carry no telemetry switch: the
-library does not link the telemetry exporter.
+configuration take effect. `telemetry_code` is process-wide like the rest:
+a Runtime created while it is `TELEMETRY_ON` holds the process exporter until
+it is destroyed, as the CLI's App does, and its Sessions record spans only
+when they persist a transcript (`persist_transcript = 1`); an ephemeral
+Session has no directory to record into.
 
 `SessionHostConfigV1.permission_mode_code` is the Session's default
 permission mode. The header lists each code's canonical name (`default`,

@@ -229,6 +229,8 @@ pub const INSTALL_LAYOUT_DEVELOPMENT: u32 = 0;
 pub const INSTALL_LAYOUT_RELEASE: u32 = 1;
 pub const SIGNAL_POLICY_DEFAULT: u32 = 0;
 pub const SIGNAL_POLICY_SIGPIPE_IGNORED: u32 = 1;
+pub const TELEMETRY_OFF: u32 = 0;
+pub const TELEMETRY_ON: u32 = 1;
 
 pub const PREVIEW_EXECUTE_CODE: u64 = 1 << 0;
 pub const PREVIEW_TEAMWORK: u64 = 1 << 1;
@@ -823,7 +825,7 @@ pub const RuntimeSettingsV1 = extern struct {
     log_stderr_code: u32,
     install_layout_code: u32,
     signal_policy_code: u32,
-    reserved0: u32,
+    telemetry_code: u32,
     reserved: [4]u64,
 };
 
@@ -1940,7 +1942,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(RuntimeSettingsV1, "log_stderr_code"));
     try std.testing.expectEqual(@as(usize, 76), @offsetOf(RuntimeSettingsV1, "install_layout_code"));
     try std.testing.expectEqual(@as(usize, 80), @offsetOf(RuntimeSettingsV1, "signal_policy_code"));
-    try std.testing.expectEqual(@as(usize, 84), @offsetOf(RuntimeSettingsV1, "reserved0"));
+    try std.testing.expectEqual(@as(usize, 84), @offsetOf(RuntimeSettingsV1, "telemetry_code"));
     try std.testing.expectEqual(@as(usize, 88), @offsetOf(RuntimeSettingsV1, "reserved"));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(ModelPriceV1));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(ModelPriceV1, "model"));

@@ -42,7 +42,7 @@ pub fn start(input: Input) StartError!void {
         .log_stderr_code = if (input.quiet_stderr) sdk.types.LOG_STDERR_SUPPRESSED else sdk.types.LOG_STDERR_ALLOWED,
         .install_layout_code = if (input.release_layout) sdk.types.INSTALL_LAYOUT_RELEASE else sdk.types.INSTALL_LAYOUT_DEVELOPMENT,
         .signal_policy_code = sdk.types.SIGNAL_POLICY_SIGPIPE_IGNORED,
-        .reserved0 = 0,
+        .telemetry_code = sdk.types.TELEMETRY_OFF,
         .reserved = .{ 0, 0, 0, 0 },
     };
     const config: sdk.types.RuntimeConfigV1 = .{

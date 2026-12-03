@@ -6096,6 +6096,7 @@ fn runtimeCreateImpl(
         .enable_cron = named_cron,
         .preview = preview,
         .progress_updates = config.progress_updates == 1,
+        .telemetry = runtime_settings.telemetryEnabled(),
     }) catch |err| {
         if (err == error.ToolDependencyUnavailable)
             return fail(
@@ -6862,6 +6863,7 @@ fn buildAbiSession(
         allocator.free(self.transcript_model);
         self.transcript_model = &.{};
     }
+    self.core_session.recordSpansIn(if (self.transcript_writer) |*writer| writer.dir else null);
     // AgentCore owns its Session rules. Disconnect the product-level
     // name-only memory and install the optional, otherwise inert shared seam.
     self.core_session.permission_ctx.session_rules = null;

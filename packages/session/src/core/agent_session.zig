@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const sync = @import("platform").sync;
+const telemetry_mod = @import("metacodes-telemetry").telemetry;
 const types = @import("metacodes-ai").types;
 const provider_factory = @import("metacodes-ai").api.provider_factory;
 const model_error = @import("metacodes-ai").api.model_error;
@@ -346,6 +347,7 @@ pub const RuntimeConfig = struct {
     /// (`AgentSession.takeDueCronPrompts`), which `SessionHost` does.
     enable_cron: bool = false,
     progress_updates: bool = false,
+    telemetry: bool = false,
 };
 
 pub const HostSyncTool = tool_catalog.HostSyncTool;
@@ -417,6 +419,7 @@ pub const AgentRuntime = struct {
     allocator: std.mem.Allocator,
     preview: @import("metacodes-ai").preview.Features,
     progress_updates: bool,
+    telemetry: bool,
     plugin_snapshot: *plugin_runtime.Snapshot,
     catalog: tool_catalog.Catalog,
     mutex: sync.Mutex = .{},
@@ -504,7 +507,8 @@ pub const AgentRuntime = struct {
             plugin_snapshot.host_stream_tools,
             plugin_snapshot.process_tools,
         );
-        self.* = .{ .allocator = allocator, .preview = config.preview, .progress_updates = config.progress_updates, .plugin_snapshot = plugin_snapshot, .catalog = catalog };
+        self.* = .{ .allocator = allocator, .preview = config.preview, .progress_updates = config.progress_updates, .telemetry = config.telemetry, .plugin_snapshot = plugin_snapshot, .catalog = catalog };
+        if (config.telemetry) telemetry_mod.acquire(@import("metacodes-base").version.semver);
         return self;
     }
 
@@ -535,6 +539,7 @@ pub const AgentRuntime = struct {
         self.session_ids.deinit(allocator);
         self.catalog.deinit();
         self.plugin_snapshot.destroy();
+        if (self.telemetry) telemetry_mod.release();
         self.* = undefined;
         allocator.destroy(self);
     }
@@ -1783,6 +1788,7 @@ pub const AgentSession = struct {
     first_context: ?[]u8 = null,
     first_context_built: bool = false,
     lsp: ?*@import("metacodes-lsp").service.Service = null,
+    telemetry: ?telemetry_mod.RunTelemetry = null,
     run_policy: run_policy_mod.Owned,
     background_request: std.atomic.Value(bool) = .init(false),
     hooks: ?hook_files.Loaded = null,
@@ -2961,6 +2967,10 @@ pub const AgentSession = struct {
         return queue.next() != null;
     }
 
+    pub fn recordSpansIn(self: *AgentSession, session_dir: ?[]const u8) void {
+        self.telemetry = if (self.runtime.telemetry) telemetry_mod.forSession(session_dir) else null;
+    }
+
     pub fn runPolicy(self: *const AgentSession) run_policy_mod.RunPolicy {
         return self.run_policy.policy;
     }
@@ -3880,6 +3890,7 @@ pub const AgentSession = struct {
             // addendum rides the system prompt while a team is active.
             .swarm = if (self.swarm) |*s| s else null,
             .lsp = self.lsp,
+            .telemetry = self.telemetry,
             .kg = kg_inputs.kg,
             .kg_projects_dir = kg_inputs.projects_dir,
             .memdir_abs = kg_inputs.memdir_abs,

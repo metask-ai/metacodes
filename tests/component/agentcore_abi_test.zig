@@ -19367,6 +19367,65 @@ test "L2 transcript: a Session created with persist_transcript is saved where li
     try std.testing.expect(second == null);
 }
 
+fn transcriptSpansPath(fixture: *AuthFixture, session: ?*wire.SessionHandle, root: []const u8) ![]const u8 {
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().describe()(session, &out, &diagnostic));
+    const described = try fixture.object(try fixture.take(&out));
+    const sid = core.session_id.SessionId.fromSlice(described.get("session_id").?.string).?;
+    const dir = try core.transcript.sessionDir(fixture.arena(), .{ .path = fixture.settings.root }, root, sid);
+    return std.fs.path.join(fixture.arena(), &.{ dir, "spans.jsonl" });
+}
+
+test "L2 RuntimeSettingsV1.telemetry_code: on, a Run records its spans in the Session's transcript directory as the CLI does; off, it records none" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var spans_override = try EnvOverride.clear("METACODES_SPANS");
+    defer spans_override.restore();
+    const bodies = [_][]const u8{ teamTextSse("quiet"), teamTextSse("traced") };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const root = try transcriptWorkspace(&fixture);
+
+    var quiet: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &quiet);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, "", &quiet));
+    try runTranscriptText(&fixture, quiet, 1, "say quiet");
+    const quiet_spans = try transcriptSpansPath(&fixture, quiet, root);
+    destroyTranscriptSession(&fixture, &quiet);
+    try std.testing.expect(!pathExists(quiet_spans));
+
+    abi.runtime_settings.resetForTest();
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.settings.root);
+    settings.telemetry_code = wire.TELEMETRY_ON;
+    var config = std.mem.zeroes(wire.RuntimeConfigV1);
+    config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    config.settings = &settings;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&config, null, &runtime, &diagnostic));
+    defer _ = fixture.api.runtime().destroy()(runtime, &diagnostic);
+    var traced: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &traced);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithTools(&fixture, runtime.?, url, root, 1, "", &.{}, &traced));
+    try runTranscriptText(&fixture, traced, 1, "say traced");
+    const traced_spans = try transcriptSpansPath(&fixture, traced, root);
+    destroyTranscriptSession(&fixture, &traced);
+    const recorded = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, traced_spans, fixture.arena(), .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, recorded, "test-model") != null);
+
+    settings.telemetry_code = 2;
+    abi.runtime_settings.resetForTest();
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(&settings, 0, &.{}));
+}
+
 test "L2 transcript: import_session turns another agent's session file into a saved session a Host opens and continues, and refuses what it cannot import" {
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
