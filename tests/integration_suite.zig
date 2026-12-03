@@ -180,4 +180,7 @@ test {
     _ = @import("component/mcp_startup_oauth_test.zig");
     _ = @import("component/output_semantics_runner_test.zig");
     _ = @import("component/usage_report_test.zig");
+    _ = @import("component/runner_metask_key_catalog_test.zig");
+    _ = @import("component/runner_metask_session_route_test.zig");
+    _ = @import("component/runner_startup_route_test.zig");
 }
