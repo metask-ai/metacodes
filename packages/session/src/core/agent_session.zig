@@ -95,9 +95,9 @@ pub const TEAM_BUILTIN_TOOLS = [_][]const u8{ "TeamCreate", "TeamDelete", "SendM
 /// idle, as `SessionHost` does, so the C ABI does not offer them.
 pub const CRON_BUILTIN_TOOLS = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" };
 
-pub const TASK_BUILTIN_TOOLS = [_][]const u8{ "Task", "TaskOutput", "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate" };
+pub const TASK_BUILTIN_TOOLS = [_][]const u8{ "Task", "Agent", "TaskBatch", "TaskOutput", "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate" };
 
-const AGENT_JOB_TOOLS = [_][]const u8{ "Task", "TaskOutput", "TaskStop" };
+const AGENT_JOB_TOOLS = [_][]const u8{ "Task", "Agent", "TaskBatch", "TaskOutput", "TaskStop" };
 
 pub fn isCronBuiltin(name: []const u8) bool {
     return containsToolName(&CRON_BUILTIN_TOOLS, name);
@@ -2137,7 +2137,7 @@ pub const AgentSession = struct {
             .endpoint = self.agentJobEndpoint(self.model, self.base_url, self.provider.kind(), self.openai_protocol, self.auth_scheme, self.dialect),
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
             .capability_declarations = self.model_capabilities,
-            .background_jobs_ask_host = false,
+            .ask_host_off_run_thread = false,
         };
     }
 
@@ -6190,7 +6190,7 @@ test "restored AgentSession preserves logical identity and operation continuity"
 
 test "AgentRuntime rejects process-only built-ins that AgentSession cannot wire" {
     try std.testing.expectError(error.UnsupportedBuiltinTool, AgentRuntime.create(std.testing.allocator, .{
-        .builtin_tools = &.{"TaskBatch"},
+        .builtin_tools = &.{"Monitor"},
     }));
 }
 

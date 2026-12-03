@@ -517,7 +517,7 @@ pub const AgentJobRegistry = struct {
     token_renewal: client_mod.TokenRenewal = .{},
     credential_cell: ?*credential_mod.Cell = null,
     capability_declarations: image_capability.Declarations = .{},
-    background_jobs_ask_host: bool = true,
+    ask_host_off_run_thread: bool = true,
     seq: u32 = 0,
 
     pub const Endpoint = struct {
@@ -536,7 +536,7 @@ pub const AgentJobRegistry = struct {
         limits: ?@import("metacodes-ai").api.model_limits.ModelLimitsSource = null,
         token_renewal: client_mod.TokenRenewal = .{},
         capability_declarations: image_capability.Declarations = .{},
-        background_jobs_ask_host: bool = true,
+        ask_host_off_run_thread: bool = true,
     };
 
     pub fn initForRoute(route: Route) error{OutOfMemory}!AgentJobRegistry {
@@ -549,7 +549,7 @@ pub const AgentJobRegistry = struct {
         registry.credential_cell = credentialCell(endpoint.credential);
         registry.token_renewal = route.token_renewal;
         registry.capability_declarations = route.capability_declarations;
-        registry.background_jobs_ask_host = route.background_jobs_ask_host;
+        registry.ask_host_off_run_thread = route.ask_host_off_run_thread;
         return registry;
     }
 
@@ -954,7 +954,7 @@ pub const AgentJobRegistry = struct {
         permission_owned.match_ctx.home = home_owned;
         permission_owned.match_ctx.additional_dirs = adirs_owned;
         permission_owned.match_ctx.alloc = a;
-        if (!self.background_jobs_ask_host) permission_owned.ui_requester = null;
+        if (!self.ask_host_off_run_thread) permission_owned.ui_requester = null;
 
         var active_skill_owned: ?ActiveSkillState = if (p.permission_ctx.active_skill) |skill|
             try ActiveSkillState.initFromPolicyFrame(a, skill.skill_name, skill.policy_frame)

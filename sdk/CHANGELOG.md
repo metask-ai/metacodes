@@ -115,13 +115,14 @@ empty `### Migration`.
   Session's unread mail without taking it.
 - `metask_agentcore_session_json_request_fn_v1` is the slot type of the Jobs
   table and the new Team slots: a JSON request on a Session handle.
-- A Runtime may name `Task`, `TaskOutput`, `TaskStop`, `TaskCreate`, `TaskGet`,
-  `TaskList` and `TaskUpdate` in `builtin_tools`; the Session runs sub-agents on
-  its own route and credential and keeps a task ledger. The `jobs` table lists,
-  describes and cancels background sub-agents as kind `agent`. The run policy
-  adds `background_job_notifications` (off by default). A background
-  sub-agent never calls `on_ui_request`; a tool call it would have to ask
-  about is denied. While one runs, `set_model`, changing the route,
+- A Runtime may name `Task`, `Agent`, `TaskBatch`, `TaskOutput`, `TaskStop`,
+  `TaskCreate`, `TaskGet`, `TaskList` and `TaskUpdate` in `builtin_tools`; the
+  Session runs sub-agents on its own route and credential and keeps a task
+  ledger. The `jobs` table lists, describes and cancels background sub-agents
+  as kind `agent`. The run policy adds `background_job_notifications` (off by
+  default). A background or `TaskBatch` sub-agent never calls
+  `on_ui_request`; a tool call it would have to ask about is denied. While a
+  background sub-agent runs, `set_model`, changing the route,
   `update_permission_rules` and `reload_hooks` are BUSY.
 - The Session Control table (104 bytes, Revision 30) adds `set_run_policy`
   (the check gate, isolated verifier, learning turn, test-integrity, stall and

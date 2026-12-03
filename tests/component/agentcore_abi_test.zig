@@ -20237,12 +20237,97 @@ test "L2 task tools: a foreground Task runs a sub-agent on the Session's route a
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "CHILD_ANSWER") != null);
 }
 
-test "L2 task tools: Task stays out of a Runtime that does not name it, and TaskBatch is still refused" {
+fn childAnswerSse(comptime text: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"child\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" ++ text ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+}
+
+test "L2 task tools: the Agent alias runs a sub-agent as Task does, and TaskBatch fans one prompt over its items and returns every answer" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("a1", "Agent", "{\\\"description\\\":\\\"probe\\\",\\\"prompt\\\":\\\"ALIAS_PROMPT\\\"}"),
+        childAnswerSse("ALIAS_ANSWER"),
+        teamToolSse("b1", "TaskBatch", "{\\\"prompt_template\\\":\\\"Inspect {name}\\\",\\\"items\\\":[{\\\"name\\\":\\\"ITEM_ONE\\\"},{\\\"name\\\":\\\"ITEM_TWO\\\"}]}"),
+        childAnswerSse("BATCH_ANSWER"),
+        childAnswerSse("BATCH_ANSWER"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("Agent"), sdk.bytesView("TaskBatch") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    const result = try host.run("delegate");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 6), server.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "ALIAS_PROMPT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "ALIAS_ANSWER") != null);
+    const children = [_][]const u8{ try requestBody(server, 3), try requestBody(server, 4) };
+    for ([_][]const u8{ "Inspect ITEM_ONE", "Inspect ITEM_TWO" }) |prompt| {
+        const found = for (children) |body| {
+            if (std.mem.indexOf(u8, body, prompt) != null) break true;
+        } else false;
+        try std.testing.expect(found);
+    }
+    const last = try requestBody(server, 5);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, last, "BATCH_ANSWER"));
+}
+
+test "L2 task tools: a TaskBatch child's tool call that needs approval is denied on its worker thread without reaching the Host" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("b1", "TaskBatch", "{\\\"prompt_template\\\":\\\"Write {name}\\\",\\\"items\\\":[{\\\"name\\\":\\\"batch.txt\\\"}]}"),
+        teamToolSse("w1", "Write", "{\\\"file_path\\\":\\\"batch.txt\\\",\\\"content\\\":\\\"x\\\"}"),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("TaskBatch"), sdk.bytesView("Write") };
+    var probe = Issue494WriteProbe{};
+    var callbacks = eventCallbacks(&probe, acceptEvent);
+    callbacks.on_ui_request = Issue494WriteProbe.ui;
+    callbacks.release_response = Issue494WriteProbe.releaseUi;
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionMode()(host.session, wire.PERMISSION_DEFAULT, &diagnostic));
+
+    const result = try host.run("fan out");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    try std.testing.expectEqual(@as(u32, 0), probe.ui_calls);
+    const written = try std.fs.path.join(a, &.{ fixture.settings.root, "batch.txt" });
+    defer a.free(written);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, written, .{}));
+}
+
+test "L2 task tools: a process-only tool such as Monitor is still refused" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&diagnostic);
-    const batch = [_]wire.BytesViewV1{sdk.bytesView("TaskBatch")};
+    const batch = [_]wire.BytesViewV1{sdk.bytesView("Monitor")};
     var config = std.mem.zeroes(wire.RuntimeConfigV1);
     config.struct_size = @sizeOf(wire.RuntimeConfigV1);
     config.builtin_tools = &batch;

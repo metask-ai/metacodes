@@ -3134,19 +3134,21 @@ and an unknown one `job_not_found`.
 
 A Runtime that names them in `builtin_tools` offers a Session's model the
 CLI's sub-agent and task tools: `Task` (a sub-agent, in the foreground or with
-`run_in_background`), `TaskOutput` and `TaskStop` for background sub-agents,
-and the task ledger `TaskCreate`, `TaskGet`, `TaskList` and `TaskUpdate`. A
-Runtime that does not name them is unchanged, its requests carry the same
-bytes; `TaskBatch` and the `Agent` alias are not offered. A sub-agent runs on
+`run_in_background`) and its alias `Agent`, `TaskBatch` (one prompt template
+fanned out over a list of items, up to eight sub-agents at once), `TaskOutput`
+and `TaskStop` for background sub-agents, and the task ledger `TaskCreate`,
+`TaskGet`, `TaskList` and `TaskUpdate`. A Runtime that does not name them is
+unchanged, its requests carry the same bytes. A sub-agent runs on
 the Session's route: its model, endpoint and credential, including a
 credential replaced with `update_credential`, and its sandbox and workspace.
 A Session's task ledger lives as
 long as the Session and is not part of its checkpoint.
 
-A background sub-agent is a `jobs` entry of kind `agent`. It never reaches
-the Host's `on_ui_request`: that callback belongs to the Run that is active,
-and a background sub-agent outlives the Run that started it, so a tool call
-it would have to ask about is denied. While one runs, `set_model`, changing
+A background sub-agent is a `jobs` entry of kind `agent`. Neither it nor a
+`TaskBatch` sub-agent reaches the Host's `on_ui_request`: that callback belongs
+to the Run's own path, and these sub-agents run on threads of their own (a
+background one outlives the Run that started it), so a tool call they would
+have to ask about is denied. While one runs, `set_model`, changing
 the route, `update_permission_rules` and `reload_hooks` are BUSY, since the
 sub-agent runs on that model and route and decides with those rules and
 hooks; stop it with `jobs->cancel` or wait for it. A finished sub-agent stays

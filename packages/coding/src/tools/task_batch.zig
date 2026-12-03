@@ -302,6 +302,11 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     if (ctx.agent_jobs) |reg| {
         // **主线程串行**造好每个 item 的独立 provider(makeProvider 用 reg.allocator 非线程安全,
         // 绝不能在 worker 线程里造)。造好后交给线程只读使用;join 后统一 deinit。
+        var detached = perm.scopedDerive(null);
+        if (!reg.ask_host_off_run_thread) {
+            detached.ui_requester = null;
+            for (jobs) |*j| j.perm = &detached;
+        }
         for (jobs) |*j| {
             j.owned = reg.makeProvider() catch null; // 失败 → runBatchJob 记 ProviderUnavailable
         }

@@ -84,9 +84,9 @@ status, compatibility boundaries, and entry points are defined by
   background, owned by the Session. The CLI and the library share one
   implementation of these steps ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore ABI revision 30: a Host's Session can run sub-agents and keep a
-  task ledger.** A Runtime that names `Task`, `TaskOutput`, `TaskStop`,
-  `TaskCreate`, `TaskGet`, `TaskList` or `TaskUpdate` in `builtin_tools` offers
-  them to the model; sub-agents run on the Session's route and credential, and
+  task ledger.** A Runtime that names `Task`, `Agent`, `TaskBatch`,
+  `TaskOutput`, `TaskStop`, `TaskCreate`, `TaskGet`, `TaskList` or `TaskUpdate`
+  in `builtin_tools` offers them to the model; sub-agents run on the Session's route and credential, and
   a background one is listed, read and stopped through the `jobs` table as
   kind `agent`. The run policy's `background_job_notifications` makes a Run
   wait for its background shell commands and tell the model when they end, as
