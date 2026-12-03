@@ -12,6 +12,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **A bare `/mode` reports the permission mode instead of changing it
+  (#1073).** In the TUI and through `POST /command` on `--web` and `serve`,
+  `/mode` alone answers `permission mode: <mode>` and changes nothing;
+  `/mode <name>` still sets the mode, and Shift+Tab still cycles it in the
+  TUI. Before, each bare `/mode` switched between `default` and
+  `acceptEdits`, and from any other mode dropped to `default`. The TUI's
+  answers and its unknown-mode hint spell modes as `/status` and
+  `/permissions` do (`acceptEdits`, `dontAsk`, `bypassPermissions`); the
+  `command_result` of `--web` and `serve` keeps `accept_edits`. The web UI's
+  mode chip still cycles, by sending the next mode by name.
 - **Bench tests cover the shipped WorkBuddy trace auditor and overlay.**
   Kernel schema checks cover both auditor copies, and feature-flag alignment
   runs on the kernel side so bench tests no longer read kernel source files.
@@ -146,6 +156,43 @@ status, compatibility boundaries, and entry points are defined by
   go away above the box now stay as blank rows under the spinner and the tool
   cards until new output fills them, so the box moves down only when the
   history needs the room (#1042).
+- **`/btw` and `/recap` no longer offer the model any tool (#1073).** Each
+  sends one request without tools, whose system prompt says none are
+  available, instead of starting a one-turn agent with the session's tools and
+  permissions. Before, a side question could run `Bash`: silently under
+  bypassPermissions, behind a plain-text `Allow? [y/N]` prompt otherwise, and
+  the answer then stayed empty.
+- **Test-only slash commands no longer run in user sessions (#1073).**
+  `/task-test`, `/task-test-done`, `/agent-test`, `/agent-test-multi`,
+  `/agent-churn-test` and `/md-test` now run only when `METACODES_TEST_HOOKS`
+  is set, as `/compact-stress-test` already did. Otherwise they are unknown
+  commands, and a user Skill with one of these names runs. Before, `/md-test`
+  added a made-up exchange that the next request sent to the model, and the
+  others left tasks and agents on screen that never finished.
+- **`/btw` without a question prints its usage (#1073).** Typing `/btw` alone,
+  or choosing it in the menu and pressing Enter twice, reported
+  `Unknown command: /btw`.
+- **A built-in command given an argument it does not take says so (#1073).**
+  `/status now` prints `/status takes no arguments`, as web and daemon
+  already answer for commands without arguments. Before, the TUI reported
+  such a line as an unknown command, and `/tools all` even suggested
+  `/hooks`.
+- **`/themes`, `/configx`, `/resumex` and `/add-directory` are unknown
+  commands (#1073).** `/resume`, `/config`, `/theme` and `/add-dir` matched
+  any line that started with their name, so `/add-directory` added a working
+  directory named `ectory` and `/themes` answered `Unknown theme 's'`. They
+  now match their name alone or followed by a space, like the other
+  commands.
+- **`/add-dir` adds only an existing directory (#1073).** A relative path is
+  read from the session's working directory and the directory is recorded
+  by its absolute path, which is also what `config_changed` reports. A
+  missing path or a file is refused (`FileNotFound`, `NotDir`) and the
+  settings stay as they were. This holds in the TUI and in web and daemon,
+  where such an `/add-dir` used to succeed and now answers an error.
+- **`/memory edit` creates no file when no editor is set (#1073).** With
+  `$VISUAL` and `$EDITOR` unset it prints the file's path and stops. Before,
+  it first created the file, so `/memory edit project` left an empty
+  `CLAUDE.md` in the repository.
 - **A Host that cancels a permission request no longer poisons the AgentCore
   Session (#1024).** `UI_CANCELLED` on a permission request now denies only
   that tool call: the model receives the recoverable "did not run, cancelled

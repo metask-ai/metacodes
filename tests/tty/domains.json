@@ -69,6 +69,7 @@
       "test_run_lease",
       "test_shell_mode",
       "test_shrink_jitter",
+      "test_slash_command_fixes",
       "test_slash_menu",
       "test_slash_menu_trim",
       "test_startup_splash",

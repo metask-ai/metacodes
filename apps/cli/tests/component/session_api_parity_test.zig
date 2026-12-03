@@ -142,6 +142,76 @@ test "U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/com
     try std.testing.expectEqual(before_len, app.conversation.messages.items.len);
 }
 
+test "parity: /add-dir refuses a missing path and a file and keeps the settings; a directory is added by its absolute path (#1073)" {
+    var fx: AppFixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    const app = fx.app;
+    var svc = session_service.SessionService.init(app);
+    const alloc = fx.arena.allocator();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try fx.tmp.dir.realPath(std.testing.io, &root_buffer)];
+    try fx.tmp.dir.createDirPath(std.testing.io, "extra");
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "plain.txt", .data = "" });
+    const dirs_before = app.additionalDirs().len;
+    try std.testing.expect(app.config.add_dirs == null);
+
+    const refused = [_]struct { path: []const u8, err_name: []const u8 }{
+        .{ .path = "missing", .err_name = "FileNotFound" },
+        .{ .path = "plain.txt", .err_name = "NotDir" },
+    };
+    for (refused) |case| {
+        const line = try std.fmt.allocPrint(alloc, "/add-dir {s}/{s}", .{ root, case.path });
+        const d = session_service.execLine(&svc, alloc, line);
+        try std.testing.expectEqual(session_service.CommandOutcome.Kind.err, d.outcome.kind);
+        try std.testing.expect(!d.outcome.ok);
+        try std.testing.expectEqualStrings(case.err_name, d.outcome.data.err_name);
+        try std.testing.expect(app.config.add_dirs == null);
+        try std.testing.expectEqual(dirs_before, app.additionalDirs().len);
+    }
+
+    const extra = try std.fs.path.join(alloc, &.{ root, "extra" });
+    const line = try std.fmt.allocPrint(alloc, "/add-dir {s}/./extra", .{root});
+    const d = session_service.execLine(&svc, alloc, line);
+    try std.testing.expectEqual(session_service.CommandOutcome.Kind.dirs_changed, d.outcome.kind);
+    try std.testing.expectEqualStrings(extra, app.config.add_dirs.?);
+    try std.testing.expectEqual(dirs_before + 1, app.additionalDirs().len);
+}
+
+test "parity: a bare /mode reports the mode in force, changes nothing and is worded apart from a change (#1073)" {
+    var fx: AppFixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    const app = fx.app;
+    var svc = session_service.SessionService.init(app);
+    const alloc = fx.arena.allocator();
+    var buf: [128]u8 = undefined;
+    const Mode = core.types_mod.PermissionMode;
+
+    const starts = [_]struct { set: ?[]const u8, mode: Mode, shown: []const u8 }{
+        .{ .set = null, .mode = .bypass_permissions, .shown = "permission mode: bypass_permissions" },
+        .{ .set = "/mode default", .mode = .default, .shown = "permission mode: default" },
+        .{ .set = "/mode accept-edits", .mode = .accept_edits, .shown = "permission mode: accept_edits" },
+        .{ .set = "/mode dontAsk", .mode = .dont_ask, .shown = "permission mode: dont_ask" },
+    };
+    for (starts) |start| {
+        if (start.set) |line| {
+            const set = session_service.execLine(&svc, alloc, line);
+            try std.testing.expectEqual(session_service.CommandOutcome.Kind.mode_changed, set.outcome.kind);
+            try std.testing.expect(!std.mem.eql(u8, start.shown, set.outcome.render(&buf)));
+        }
+        for (0..2) |_| {
+            const shown = session_service.execLine(&svc, alloc, "/mode");
+            try std.testing.expect(shown.run == null);
+            try std.testing.expectEqual(session_service.CommandOutcome.Kind.noop, shown.outcome.kind);
+            try std.testing.expect(shown.outcome.ok);
+            try std.testing.expectEqual(start.mode, shown.outcome.data.mode);
+            try std.testing.expectEqualStrings(start.shown, shown.outcome.render(&buf));
+            try std.testing.expectEqual(start.mode, app.permMode());
+        }
+    }
+}
+
 test "U11 parity: prompt/宏/retry/shell 的对话 mutation 全在 service 层" {
     var fx: AppFixture = undefined;
     try fx.setup();

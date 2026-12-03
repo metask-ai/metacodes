@@ -46,6 +46,7 @@ const render_region_mod = @import("tui/render_region.zig");
 const resize_wake = @import("tui/resize_wake.zig");
 const agent_job_registry_mod = @import("metacodes-internal").core.agent_job_registry;
 const msg_queue_mod = @import("msg_queue.zig");
+const test_hooks = @import("test_hooks.zig");
 const tui_term_root = @import("tui/term.zig");
 const tui_theme = @import("tui/theme.zig");
 const session_theme = @import("tui/session_theme.zig");
@@ -409,101 +410,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             }
             continue;
         }
-        // /task-test[:label] —— 测试专用:造一个 in_progress 任务驱动 TaskTab 渲染。
-        // 无网/离线即可验证 TaskTab(任务通常靠模型 TaskCreate 产生,离线无从触发)。
-        if (std.mem.eql(u8, trimmed, "/task-test") or std.mem.startsWith(u8, trimmed, "/task-test:")) {
-            const label = if (trimmed.len > 11) trimmed[11..] else "test task running";
-            const t = app.tasks.create(label, "test", label) catch {
-                cmd_output.print("[task-test] create failed\n", .{});
-                continue;
-            };
-            app.tasks.updateStatus(t.id, .in_progress) catch {};
-            continue;
-        }
-        // /task-test-done[:label] —— 测试专用:造一个 completed 任务,离线驱动完成态图标(✓)渲染。
-        if (std.mem.eql(u8, trimmed, "/task-test-done") or std.mem.startsWith(u8, trimmed, "/task-test-done:")) {
-            const label = if (trimmed.len > 16) trimmed[16..] else "test task done";
-            const t = app.tasks.create(label, "test", label) catch {
-                cmd_output.print("[task-test-done] create failed\n", .{});
-                continue;
-            };
-            app.tasks.updateStatus(t.id, .completed) catch {};
-            continue;
-        }
-        // /agent-test[:desc] —— 测试专用:注册一个假 running subagent(无线程/无网络),
-        // 离线驱动 agent 进度树渲染。
-        if (std.mem.eql(u8, trimmed, "/agent-test") or std.mem.startsWith(u8, trimmed, "/agent-test:")) {
-            const desc = if (trimmed.len > 12) trimmed[12..] else "inspect repo";
-            if (app.agent_jobs) |*aj| {
-                aj.pushTestEntryFull(app.session_id, "Explore", desc, 1, 17300, "Read", "{\"file_path\":\"/Users/x/mod0.py\"}", .running) catch {
-                    cmd_output.print("[agent-test] push failed\n", .{});
-                };
-            }
-            continue;
-        }
-        // /agent-test-multi —— 测试专用:造 3 个不同状态 Explore agent(驱动完整进度树
-        // 三态 + 标题分组 + switcher)。① mid-tool(有 tokens) ② Initializing(0 tool) ③ Done。
-        if (std.mem.eql(u8, trimmed, "/agent-test-multi")) {
-            if (app.agent_jobs) |*aj| {
-                aj.pushTestEntryFull(app.session_id, "Explore", "Summarize mod0.py", 1, 17300, "Read", "{\"file_path\":\"/Users/x/mod0.py\"}", .running) catch {};
-                aj.pushTestEntryFull(app.session_id, "Explore", "Summarize mod1.py", 0, 0, "", "", .running) catch {};
-                aj.pushTestEntryFull(app.session_id, "Explore", "Summarize mod2.py", 3, 17700, "", "", .done) catch {};
-                // 给首个 agent 填假 output_buf,使 viewing 它时能看到对话视口(离线 tty 测试用)。
-                if (aj.entries.items.len > 0) {
-                    const e0 = aj.entries.items[0];
-                    e0.output_buf.appendSlice(aj.allocator,
-                        \\⏺ 我来分析 mod0.py 的结构。
-                        \\  ⎿ Read: /Users/x/mod0.py
-                        \\⏺ 这是一个数据处理模块,核心是 transform 函数。
-                        \\  ⎿ Bash: rg -n transform src
-                        \\⏺ transform 在第 42 行,负责把原始记录归一化。
-                        \\
-                    ) catch {};
-                }
-            }
-            continue;
-        }
-        // /agent-churn-test —— 测试专用:**离线确定性复现 bug#2**(生成期 spinner 遗留进 scrollback)。
-        // 真模型才触发的条件 = subagent 树在生成期**动态变行数** + spinner tick + emit 交替。这里用
-        // 临时 RenderRegion 离线驱动:enterGenerating → 循环{tickSpinner + 增 agent(树长高)+ 偶尔
-        // writeGenText emit} → leaveGenerating。无网络/无真模型。若固定区 erase 几何在树长高时失准,
-        // spinner 行会漏擦遗留进 scrollback(tty 测试数最终屏 spinner 行数 >1 = bug)。
-        if (std.mem.eql(u8, trimmed, "/agent-churn-test") and tty) {
-            if (app.agent_jobs) |*aj| {
-                var creg = render_region_mod.RenderRegion.init(allocator, 2, session_theme.theme, tui_term_root.detectFromEnv(1));
-                defer creg.deinit();
-                creg.enterGenerating(app, &msg_queue);
-                var i: usize = 0;
-                while (i < 12) : (i += 1) {
-                    // 每 3 轮加一个 running agent → 进度树行数递增(模拟 subagent 陆续 spawn)。
-                    if (i % 3 == 0 and aj.entries.items.len < 4) {
-                        var nbuf: [32]u8 = undefined;
-                        const desc = std.fmt.bufPrint(&nbuf, "subagent task {d}", .{aj.entries.items.len}) catch "task";
-                        aj.pushTestEntryFull(app.session_id, "Explore", desc, @intCast(i), @intCast(i * 100), "Bash", "{\"command\":\"x\"}", .running) catch {};
-                    }
-                    creg.tickSpinner(app); // 重画固定区(spinner + 当前高度的进度树)
-                    // 偶尔 emit 一行进 scrollback(模拟主 agent 产文本/工具卡)。
-                    if (i % 2 == 1) creg.writeGenText("⏺ main agent step\n");
-                }
-                creg.leaveGenerating(app);
-                // 清掉测试 agent(不污染后续)。
-                aj.clearTestEntries();
-            }
-            cmd_output.print("\x1b[2m[agent-churn-test] done\x1b[0m\n", .{});
-            continue;
-        }
-        // 供离线 tty 验证 Ctrl+O transcript 渲染等效(markdown 渲染、无 ▶/◀ 角色头、进出无源码残留)。
-        if (std.mem.eql(u8, trimmed, "/md-test")) {
-            app.conversation.appendText(.user, "你是谁") catch {};
-            app.conversation.appendText(.assistant, "我是 **MetaCode**,一个本地 `CLI` 编程助手。\n- 阅读代码\n- 调试 bug") catch {};
-            cmd_output.print("\x1b[2m[md-test] injected 1 user + 1 assistant message (markdown)\x1b[0m\n", .{});
-            continue;
-        }
-        if (std.c.getenv("METACODES_TEST_HOOKS") != null and std.mem.eql(u8, trimmed, "/compact-stress-test")) {
-            try injectCompactStressHistory(app, allocator);
-            cmd_output.print("\x1b[2m[compact-stress-test] injected large history\x1b[0m\n", .{});
-            continue;
-        }
+        if (test_hooks.handle(app, allocator, &msg_queue, tty, trimmed)) continue;
         if (std.mem.eql(u8, trimmed, "/skills")) {
             if (shaped) {
                 var dialog = dialogs.SkillsDialog.init(app.allocator, app.skill_runtime.currentSnapshot(), &app.skill_overrides, terminalRows()) catch |err| {
@@ -651,17 +558,12 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             try handleEffort(app, allocator, rest);
             continue;
         }
-        // /mode [name] —— 无参轮换权限模式(同 Shift+Tab);有参命名设置
-        // (default|accept-edits|auto|dont-ask|bypass)。U11 新增:与 web/daemon 同一命令面。
         if (std.mem.eql(u8, trimmed, "/mode") or std.mem.startsWith(u8, trimmed, "/mode ")) {
-            const rest = std.mem.trim(u8, trimmed[5..], " \t");
-            const o = if (rest.len == 0) svc.cyclePermMode() else svc.setPermModeNamed(rest);
-            var obuf: [128]u8 = undefined;
-            cmd_output.print("{s}\n", .{o.render(&obuf)});
+            handleModeCmd(&svc, std.mem.trim(u8, trimmed["/mode".len..], " \t"));
             continue;
         }
         // /resume [id] —— 无参列最近 10 个 session；有参加载
-        if (std.mem.startsWith(u8, trimmed, "/resume")) {
+        if (std.mem.eql(u8, trimmed, "/resume") or std.mem.startsWith(u8, trimmed, "/resume ")) {
             const rest = std.mem.trim(u8, trimmed[7..], " \t");
             if (try handleResume(app, allocator, rest)) |resumed| {
                 if (shaped) {
@@ -683,7 +585,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             try handleDoctor(app, allocator);
             continue;
         }
-        if (std.mem.startsWith(u8, trimmed, "/config")) {
+        if (std.mem.eql(u8, trimmed, "/config") or std.mem.startsWith(u8, trimmed, "/config ")) {
             const rest = std.mem.trim(u8, trimmed[7..], " \t");
             try handleConfigCmd(app, allocator, rest);
             continue;
@@ -716,10 +618,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             continue;
         }
         // /btw <question>:侧问,不进对话历史(用临时 conversation 跑一次)
-        if (std.mem.startsWith(u8, trimmed, "/btw ")) {
+        if (std.mem.eql(u8, trimmed, "/btw") or std.mem.startsWith(u8, trimmed, "/btw ")) {
+            const question = std.mem.trim(u8, trimmed["/btw".len..], " \t");
             if (refusedUnbound(app)) continue;
-            if (!try awaitMcpServers(&turn_host)) continue;
-            try handleBtw(app, allocator, std.mem.trim(u8, trimmed[5..], " \t"));
+            if (question.len > 0 and !try awaitMcpServers(&turn_host)) continue;
+            try handleBtw(app, allocator, question);
             continue;
         }
         // /recap:生成会话一行总结(不进历史)
@@ -737,7 +640,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             handlePermissions(app);
             continue;
         }
-        if (std.mem.startsWith(u8, trimmed, "/theme")) {
+        if (std.mem.eql(u8, trimmed, "/theme") or std.mem.startsWith(u8, trimmed, "/theme ")) {
             const rest = std.mem.trim(u8, trimmed[6..], " \t");
             handleTheme(app, rest);
             continue;
@@ -746,7 +649,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             handleTerminalSetup(app, allocator, std.mem.trim(u8, trimmed["/terminal-setup".len..], " \t"));
             continue;
         }
-        if (std.mem.startsWith(u8, trimmed, "/add-dir")) {
+        if (std.mem.eql(u8, trimmed, "/add-dir") or std.mem.startsWith(u8, trimmed, "/add-dir ")) {
             const rest = std.mem.trim(u8, trimmed[8..], " \t");
             if (rest.len == 0) {
                 cmd_output.print("Usage: /add-dir <path>\n", .{});
@@ -802,6 +705,12 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // 用户显式 /<skill-name> [args] 触发。所有内建 Command 已先消费，
         // 因而同名 Skill 不会劫持 /review、/commit 等产品路由。
         if (trimmed.len > 0 and trimmed[0] == '/') {
+            if (std.mem.indexOfScalar(u8, trimmed, ' ')) |head_end| {
+                if (complete.isBuiltinCommand(trimmed[0..head_end])) {
+                    cmd_output.print("{s} takes no arguments\n", .{trimmed[0..head_end]});
+                    continue;
+                }
+            }
             // A Skill run streams the model's reply straight to the terminal:
             // the echo goes first and the block closes. An unknown name gets
             // the unknown-command report in place of the echo.
@@ -4040,16 +3949,6 @@ fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
     cmd_output.print("{s}Run `metacodes doctor` in a shell for the full installation check.{s}\n", .{ th.dim, th.reset });
 }
 
-fn injectCompactStressHistory(app: *app_mod.App, allocator: std.mem.Allocator) !void {
-    var i: usize = 0;
-    while (i < 12) : (i += 1) {
-        const text = try allocator.alloc(u8, 12_000);
-        defer allocator.free(text);
-        @memset(text, 'x');
-        try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, text);
-    }
-}
-
 fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
     if (rest.len == 0 or std.mem.eql(u8, rest, "show")) {
         printStatus(app);
@@ -4843,21 +4742,58 @@ fn flattenConversation(app: *app_mod.App, allocator: std.mem.Allocator) ![]u8 {
     return try out.toOwnedSlice(allocator);
 }
 
-/// 用临时 subagent 跑一个不进主历史的查询(/btw /recap 共用)。
+const EPHEMERAL_SYSTEM = "You answer one request about a conversation that the user quotes. " ++
+    "No tools are available in this request: answer from the quoted conversation alone, in plain text.";
+
 fn runEphemeral(app: *app_mod.App, allocator: std.mem.Allocator, prompt: []const u8) ![]u8 {
-    const subagent = @import("metacodes-internal").core.subagent;
-    const result = try subagent.spawnAgent(
-        allocator,
-        app.provider(),
-        app.anthropicClientOrNull(),
-        app.tool_defs,
-        &app.permission_ctx,
-        &app.abort,
-        prompt,
-        .{ .max_turns = 1, .agent_depth = 1, .session = app.session_id, .preview = app.config.preview.features() }, // 单轮,无工具(纯回答)
-    );
-    defer result.deinit();
-    return try allocator.dupe(u8, result.final_text);
+    if (app.abort.isAborted()) return error.Aborted;
+    const messages = [_]types_mod.ApiMessage{.{
+        .role = .user,
+        .content = &[_]types_mod.ApiContent{.{ .text = prompt }},
+    }};
+    const stream = app.provider().sendStream(&messages, EPHEMERAL_SYSTEM, null, &app.abort, null, null, "") catch |err| {
+        if (app.abort.isAborted()) return error.Aborted;
+        return err;
+    };
+    defer stream.deinit();
+    const stream_owner = app.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(allocator);
+    while (true) {
+        if (app.abort.isAborted()) return error.Aborted;
+        const event = stream.next() catch |err| {
+            if (app.abort.isAborted()) return error.Aborted;
+            return err;
+        } orelse break;
+        switch (event) {
+            .text => |bytes| {
+                defer stream_owner.free(bytes);
+                try text.appendSlice(allocator, bytes);
+            },
+            .thinking, .reasoning_item, .web_search_query => |bytes| stream_owner.free(bytes),
+            .tool_use_start => |tool| {
+                stream_owner.free(tool.id);
+                stream_owner.free(tool.name);
+                stream_owner.free(tool.input_json);
+            },
+            .web_search_result => |result| {
+                stream_owner.free(result.ui_text);
+                stream_owner.free(result.content_json);
+            },
+            .usage, .done => {},
+        }
+    }
+    if (app.abort.isAborted()) return error.Aborted;
+    return try text.toOwnedSlice(allocator);
+}
+
+fn reportEphemeralFailure(app: *app_mod.App, command: []const u8, err: anyerror) void {
+    if (err == error.Aborted) {
+        app.abort.reset();
+        printInterrupted();
+        return;
+    }
+    cmd_output.print("\x1b[31m{s} failed: {s}\x1b[0m\n", .{ command, @errorName(err) });
 }
 
 /// /btw <question>:侧问。看当前对话上下文,但不进主历史。
@@ -4872,7 +4808,7 @@ fn handleBtw(app: *app_mod.App, allocator: std.mem.Allocator, question: []const 
     defer allocator.free(prompt);
 
     const answer = runEphemeral(app, allocator, prompt) catch |err| {
-        cmd_output.print("\x1b[31m/btw failed: {s}\x1b[0m\n", .{@errorName(err)});
+        reportEphemeralFailure(app, "/btw", err);
         return;
     };
     defer allocator.free(answer);
@@ -4891,7 +4827,7 @@ fn handleRecap(app: *app_mod.App, allocator: std.mem.Allocator) !void {
     defer allocator.free(prompt);
 
     const recap = runEphemeral(app, allocator, prompt) catch |err| {
-        cmd_output.print("\x1b[31m/recap failed: {s}\x1b[0m\n", .{@errorName(err)});
+        reportEphemeralFailure(app, "/recap", err);
         return;
     };
     defer allocator.free(recap);
@@ -4914,6 +4850,27 @@ fn printReport(app: *const app_mod.App, comptime write: fn (*std.Io.Writer, *con
 /// historic aliases folded in.
 fn modeName(m: types_mod.PermissionMode) []const u8 {
     return @import("../permission_names.zig").canonicalName(m);
+}
+
+fn handleModeCmd(svc: *session_service.SessionService, name: []const u8) void {
+    const outcome = if (name.len == 0)
+        svc.showPermMode()
+    else if (@import("../permission_names.zig").parseName(name)) |mode|
+        svc.setPermMode(mode)
+    else {
+        cmd_output.print("unknown mode (try: default, acceptEdits, auto, dontAsk, bypassPermissions)\n", .{});
+        return;
+    };
+    switch (outcome.data) {
+        .mode => |mode| if (outcome.kind == .noop)
+            cmd_output.print("permission mode: {s}\n", .{modeName(mode)})
+        else
+            cmd_output.print("permission mode → {s}\n", .{modeName(mode)}),
+        else => {
+            var buf: [128]u8 = undefined;
+            cmd_output.print("{s}\n", .{outcome.render(&buf)});
+        },
+    }
 }
 
 /// `/help` as text (non-interactive sessions, and the source the dialog's
@@ -5635,6 +5592,11 @@ fn editMemorySlot(app: *app_mod.App, allocator: std.mem.Allocator, home: []const
         }
     };
 
+    const editor = std.c.getenv("VISUAL") orelse std.c.getenv("EDITOR") orelse {
+        cmd_output.print("$VISUAL/$EDITOR not set. File is at:\n  {s}\n", .{path});
+        return;
+    };
+
     // mkdir 父目录(~/.claude 等可能不存在);创建空文件(保留已存在,wx 语义)。
     if (std.fs.path.dirname(path)) |d| @import("metacodes-internal").util.fs.mkdirParents(d) catch {};
     {
@@ -5648,10 +5610,6 @@ fn editMemorySlot(app: *app_mod.App, allocator: std.mem.Allocator, home: []const
         }
     }
 
-    const editor = std.c.getenv("VISUAL") orelse std.c.getenv("EDITOR") orelse {
-        cmd_output.print("$VISUAL/$EDITOR not set. File is at:\n  {s}\n", .{path});
-        return;
-    };
     const ed = std.mem.span(editor);
     // 安全(Linus #1):path 含 cwd/home,目录名可合法含 shell 元字符(空格/;/$/`/&&/$(...))。
     // 未引用直接进 system() 的 /bin/sh -c 就是命令注入(`/tmp/a;rm -rf ~` 这种目录名触发)。
