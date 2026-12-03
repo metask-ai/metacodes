@@ -1,7 +1,5 @@
-pub fn label(vocabulary: anytype, effort: anytype) []const u8 {
-    return switch (vocabulary) {
-        .on_off => if (effort.active()) "on" else "off",
-        .max => if (effort == .xhigh) "max" else effort.name(),
-        .neutral => effort.name(),
-    };
-}
+const catalog = @import("metacodes-internal").api.catalog;
+
+pub const Effort = @TypeOf(catalog.switched_on_level);
+pub const Vocabulary = catalog.EffortVocabulary;
+pub const label = catalog.effortLabel;
