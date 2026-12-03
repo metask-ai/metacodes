@@ -803,6 +803,21 @@ class SuiteLaunchTest(unittest.TestCase):
         self.assertEqual(self.option(argv, "--verifier"), ["workbuddy_bench.judge:CompositeVerifier"])
         self.assertEqual(final["judge"], {"model": "session-model", "via": "metask"})
 
+    def test_a_profile_without_its_own_effort_takes_the_accounts(self):
+        from bench.harbor.bench.worker import command
+        base = {"name": "run", "model": "metask/m", "harbor": "harbor", "dataset": "d", "key_env": "K",
+                "attempts": 1, "concurrency": 1, "jobs_dir": "/j", "tasks": ["t"]}
+        for name, account in (("codex", "max"), ("pi", "none"), ("pi", "high")):
+            harness = cmd.checked_harness({"name": name, "version": "1.0.0"}, with_defaults=True)
+            self.assertEqual(harness["settings"], {})
+            with self.subTest(harness=name, account=account):
+                argv = command({**base, "harness": harness, "reasoning_effort": account})
+                self.assertEqual([a for a in argv if a.startswith("reasoning_effort=")], ["reasoning_effort=" + account])
+            own = {**harness, "settings": {"reasoning_effort": "low"}}
+            with self.subTest(harness=name, own="low"):
+                argv = command({**base, "harness": own, "reasoning_effort": account})
+                self.assertEqual([a for a in argv if a.startswith("reasoning_effort=")], ["reasoning_effort=low"])
+
     def test_a_pi_profile_with_max_turns_runs_a_workbuddy_suite(self):
         from bench.harbor.bench.worker import command
         pi = cmd.checked_harness({"name": "pi", "version": "1.0.0", "settings": {"max_turns": 10}})
