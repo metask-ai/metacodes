@@ -8,6 +8,10 @@ const core = @import("metacodes-core");
 const sync = @import("platform").sync;
 const wire = sdk.types;
 
+test {
+    _ = @import("agentcore_abi_login_cases.zig");
+}
+
 const FINAL_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
