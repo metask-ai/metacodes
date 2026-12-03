@@ -660,16 +660,8 @@ def run(spec_path):
         emit("error", message="missing credential line")
         return 2
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
-    argv = list(spec["argv"])
-    # Paths in the spec are relative to the executor's home directory.
-    if "/" in argv[0]:
-        argv[0] = absolute(argv[0])
-    for index, value in enumerate(argv):
-        if index and argv[index - 1] == "--ak" and not spec.get("harness") and value.split("=", 1)[0] in ("bundle", "config"):
-            key, path = value.split("=", 1)
-            argv[index] = key + "=" + absolute(path)
-        elif index and argv[index - 1] in ("-o", "-p", "--extra-docker-compose"):
-            argv[index] = absolute(value)
+    argv = [value["prefix"] + absolute(value["path"]) if isinstance(value, dict) else value
+            for value in spec["argv"]]
     env = without_host_credentials(os.environ, ()) if spec.get("harness") else dict(os.environ)
     env.update(secret_env)
     # Harbor imports the agent from this node's own runtime.

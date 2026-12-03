@@ -51,7 +51,7 @@ from bench.workbuddy import harbor_receipt, installed_commit
 
 # Raised whenever the workbench and a node stop understanding each other's
 # `info` or `run`; the workbench refuses a node with another protocol.
-PROTOCOL = 16
+PROTOCOL = 17
 PEERS = "peers.json"
 
 

@@ -908,7 +908,54 @@ class ExecutorConfigTest(unittest.TestCase):
         self.assertEqual(remote_spec["harness"], spec["harness"])
         argv = remote_spec["argv"]
         self.assertEqual(argv[argv.index("-a") + 1], "bench.harbor.harnesses:ClaudeCodeHarness")
-        self.assertFalse([a for a in argv if a.startswith("bundle=")])
+        self.assertFalse([a for a in argv if (isinstance(a, str) and a.startswith("bundle="))
+                          or (isinstance(a, dict) and a["prefix"] == "bundle=")])
+
+
+class RemotePathArgumentsTest(unittest.TestCase):
+    def execute(self, harness=None, kwargs=None):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        home = Path(temporary.name).resolve()
+        executor = executors.parse({"name": "relay", "kind": "ssh", "host": "h", "state_dir": "bench-root"})
+        spec = {"name": "r", "executor": executor.spec(), "model": "metask/test", "key_env": "TEST_KEY",
+                "harbor": "harbor", "remote_harbor": "~/.local/bin/harbor", "bundle": "local bundle",
+                "provider_config": "local.json", "attempts": 1, "concurrency": 1,
+                "tasks": ["t"], "dataset_args": ["-p", "local tasks", "-i", "t*"], "harness": harness}
+        run = executors.RemoteRun(spec, log=lambda _text: None)
+        run.bundle, run.dataset, run.overlay = "bench root/bundle", "bench root/tasks", {"services": {}}
+        with patch.object(worker, "harness_agent_kwargs", return_value=kwargs or {}):
+            shipped = json.loads(json.dumps(run.remote_spec()))
+        spec_path = home / "spec.json"
+        atomic_json(spec_path, shipped)
+        previous = Path.cwd()
+        try:
+            with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}), \
+                    patch.object(remote.sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(b'{"env":{}}\n'))), \
+                    patch.object(remote, "claim"), patch.object(remote, "Handoff"), \
+                    patch.object(remote, "supervise", return_value=0) as supervise:
+                self.assertEqual(remote.run(str(spec_path)), 0)
+        finally:
+            os.chdir(previous)
+        argv = supervise.call_args.args[1]
+        self.assertEqual(argv[0], str(home / ".local/bin/harbor"))
+        self.assertEqual(argv[argv.index("-o") + 1], str(home / "bench-root/jobs"))
+        self.assertEqual(argv[argv.index("--extra-docker-compose") + 1],
+                         str(home / "bench-root/runs/r" / executors.COMPOSE_OVERLAY))
+        self.assertEqual(remote.dataset_selection(argv), (str(home / "bench root/tasks"), ["t*", "terminal-bench/t"]))
+        self.assertEqual(shipped["schema_version"], 2)
+        return home, argv
+
+    def test_metacodes_paths_reach_harbor_as_absolute_paths(self):
+        home, argv = self.execute()
+        self.assertIn("bundle=" + str(home / "bench root/bundle"), argv)
+        self.assertIn("config=" + str(home / "bench-root/runs/r/provider.json"), argv)
+
+    def test_harness_bundle_and_config_are_opaque(self):
+        kwargs = {"bundle": "{not a path}", "config": '{"includeCoAuthoredBy":false,"value":"~/literal"}'}
+        _, argv = self.execute({"name": "claude-code", "version": "2.1.187"}, kwargs)
+        for key, value in kwargs.items():
+            self.assertIn(key + "=" + value, argv)
 
 class ExecutorEntryTest(SetupFixture):
     def test_rejected_executor_changes_leave_config_and_backups_untouched(self):
@@ -1052,7 +1099,8 @@ class SshExecutorTest(SetupFixture):
         self.assertEqual(setup.run_setup(self.config, "relay-4090")["status"], "ready")
         node = self.remote_home / ".metacodes-bench/bin/metacodes-bench"
         installed = node.resolve()
-        other_protocol = b'#!/bin/sh\necho \'{"protocol": 17, "version": "x", "host": "h"}\'\n'
+        incompatible = {"protocol": node_protocol.PROTOCOL + 1, "version": "x", "host": "h"}
+        other_protocol = ("#!/bin/sh\necho '" + json.dumps(incompatible) + "'\n").encode()
         with patch.object(executors, "NODE_LAUNCHER", other_protocol):
             progress = setup.run_setup(self.config, "relay-4090")
         step = self.step(progress, "node")
