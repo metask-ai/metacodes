@@ -105,6 +105,11 @@ status, compatibility boundaries, and entry points are defined by
 - **`/btw` without a question prints its usage (#1073).** Typing `/btw` alone,
   or choosing it in the menu and pressing Enter twice, reported
   `Unknown command: /btw`.
+- **A built-in command given an argument it does not take says so (#1073).**
+  `/status now` prints `/status takes no arguments`, as web and daemon
+  already answer for commands without arguments. Before, the TUI reported
+  such a line as an unknown command, and `/tools all` even suggested
+  `/hooks`.
 - **A Host that cancels a permission request no longer poisons the AgentCore
   Session (#1024).** `UI_CANCELLED` on a permission request now denies only
   that tool call: the model receives the recoverable "did not run, cancelled

@@ -316,3 +316,19 @@ test "L2 /btw without a question prints its usage, not an unknown command (#1073
     try expectAbsent(stderr, "Unknown command");
     try testing.expectEqual(@as(usize, 0), piped.server.requestCount());
 }
+
+test "L2 a built-in given an argument it does not take says so and suggests nothing (#1073)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var piped: Piped = undefined;
+    try piped.init();
+    defer piped.deinit();
+    const stderr = try piped.run("/status now\n/cost please\n/tools all\n");
+    errdefer std.debug.print("stderr:\n{s}\n", .{stderr});
+
+    try expectContains(stderr, "/status takes no arguments");
+    try expectContains(stderr, "/cost takes no arguments");
+    try expectContains(stderr, "/tools takes no arguments");
+    try expectAbsent(stderr, "Unknown command");
+    try expectAbsent(stderr, "Did you mean");
+    try testing.expectEqual(@as(usize, 0), piped.server.requestCount());
+}

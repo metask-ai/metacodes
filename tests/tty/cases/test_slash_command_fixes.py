@@ -76,3 +76,17 @@ def test_btw_without_a_question_prints_its_usage(bin_path):
     if a.final.find_row("Unknown command") is not None:
         a._fail("/btw without a question is not an unknown command")
     a.assert_box_present()
+
+
+def test_a_builtin_given_an_argument_says_it_takes_none(bin_path):
+    raw = run(bin_path, submit("/status now", "/status takes no arguments")
+              + submit("/tools all", "/tools takes no arguments") + ["strictsleep:0.5"])
+    a = TTYAssert(raw)
+    for command, head in (("/status now", "/status"), ("/tools all", "/tools")):
+        echo = a.final.find_row("❯ " + command)
+        if echo is None:
+            a._fail(f"the {command} echo is missing")
+        a.assert_line_contains(echo + 1, f"⎿  {head} takes no arguments")
+    if a.final.find_row("Unknown command") is not None or a.final.find_row("Did you mean") is not None:
+        a._fail("a built-in given an argument is not an unknown command and gets no suggestion")
+    a.assert_box_present()

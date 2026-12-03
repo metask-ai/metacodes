@@ -721,6 +721,12 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // 用户显式 /<skill-name> [args] 触发。所有内建 Command 已先消费，
         // 因而同名 Skill 不会劫持 /review、/commit 等产品路由。
         if (trimmed.len > 0 and trimmed[0] == '/') {
+            if (std.mem.indexOfScalar(u8, trimmed, ' ')) |head_end| {
+                if (complete.isBuiltinCommand(trimmed[0..head_end])) {
+                    cmd_output.print("{s} takes no arguments\n", .{trimmed[0..head_end]});
+                    continue;
+                }
+            }
             // A Skill run streams the model's reply straight to the terminal:
             // the echo goes first and the block closes. An unknown name gets
             // the unknown-command report in place of the echo.
