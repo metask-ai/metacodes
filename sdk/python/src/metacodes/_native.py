@@ -60,13 +60,6 @@ STATUS_OK = 0
 PROVIDERS = {"anthropic": 1, "openai": 2, "gemini": 3}
 PROTOCOL_DEFAULT = 0
 OPENAI_PROTOCOL_RESPONSES = 1
-PERMISSION_MODES = {
-    "default": 1,
-    "accept_edits": 2,
-    "auto": 3,
-    "dont_ask": 4,
-    "full_access": 5,
-}
 PERMISSION_MODE_NAMES = {
     1: "default",
     2: "acceptEdits",
@@ -74,7 +67,7 @@ PERMISSION_MODE_NAMES = {
     4: "dontAsk",
     5: "bypassPermissions",
 }
-_PERMISSION_MODE_SPELLINGS = {
+PERMISSION_MODES = {
     "default": 1,
     "acceptEdits": 2,
     "auto": 3,
@@ -85,13 +78,14 @@ _PERMISSION_MODE_SPELLINGS = {
     "bypass_permissions": 5,
     "prompt": 1,
     "bypass": 5,
+    "full_access": 5,
 }
 
 
 def permission_mode_code(name: str) -> Optional[int]:
     if len(name) > 32:
         return None
-    return _PERMISSION_MODE_SPELLINGS.get(name, _PERMISSION_MODE_SPELLINGS.get(name.replace("-", "_")))
+    return PERMISSION_MODES.get(name, PERMISSION_MODES.get(name.replace("-", "_")))
 
 
 SHELL_POLICIES = {"disabled": 1, "sandboxed": 2, "unrestricted": 3}
@@ -125,6 +119,8 @@ STOP_REASONS = {
     6: "tool_loop",
     7: "checkpoint_budget_exhausted",
     8: "checkpoint_resource_limit",
+    9: "budget",
+    10: "backgrounded",
 }
 RUN_INPUT_TEXT = 1
 EVENT_CONTINUE = 0
@@ -453,6 +449,8 @@ class SessionApi(ctypes.Structure):
         ("abort", SessionAbortFn),
         ("submit_input", SessionSubmitInputFn),
         ("update_credential", SessionUpdateCredentialFn),
+        ("run_shell", ctypes.c_void_p),
+        ("request_background", ctypes.c_void_p),
     ]
 
 
@@ -470,6 +468,8 @@ class SessionControlApi(ctypes.Structure):
         ("set_prompt_profile", ctypes.c_void_p),
         ("update_permission_mode", SessionUpdateModeFn),
         ("rewind_to_user_message", SessionRewindFn),
+        ("set_run_policy", ctypes.c_void_p),
+        ("reload_hooks", ctypes.c_void_p),
     ]
 
 
@@ -492,6 +492,7 @@ AgentsApi = _slot_table("AgentsApi", 1)
 TranscriptApi = _slot_table("TranscriptApi", 4)
 JobsApi = _slot_table("JobsApi", 3)
 KgApi = _slot_table("KgApi", 3)
+TeamworkApi = _slot_table("TeamworkApi", 1)
 
 
 class ApiV1(ctypes.Structure):
@@ -515,13 +516,14 @@ class ApiV1(ctypes.Structure):
         ("transcript", ctypes.POINTER(TranscriptApi)),
         ("jobs", ctypes.POINTER(JobsApi)),
         ("kg", ctypes.POINTER(KgApi)),
+        ("teamwork", ctypes.POINTER(TeamworkApi)),
     ]
 
 
-assert ctypes.sizeof(ApiV1) == 136, "AgentCore Revision 30 root is 136 bytes"
-assert ctypes.sizeof(SessionApi) == 56, "AgentCore Revision 28 Session table is 56 bytes"
-assert ctypes.sizeof(SessionControlApi) == 88, "AgentCore Revision 28 Session Control table is 88 bytes"
-assert ctypes.sizeof(RunOptions) == 40, "AgentCore Revision 28 RunOptionsV1 is 40 bytes"
+assert ctypes.sizeof(ApiV1) == 144, "AgentCore root is 144 bytes"
+assert ctypes.sizeof(SessionApi) == 72, "AgentCore Session table is 72 bytes"
+assert ctypes.sizeof(SessionControlApi) == 104, "AgentCore Session Control table is 104 bytes"
+assert ctypes.sizeof(RunOptions) == 40, "AgentCore RunOptionsV1 is 40 bytes"
 
 
 class AgentCoreError(RuntimeError):
@@ -607,6 +609,7 @@ class Library:
             ("transcript", TranscriptApi),
             ("jobs", JobsApi),
             ("kg", KgApi),
+            ("teamwork", TeamworkApi),
         )
         for name, layout in tables:
             pointer = getattr(api, name)

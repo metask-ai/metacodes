@@ -581,6 +581,78 @@
     "failed": 0,
     "skipped": 1
   },
+  "session_set_run_policy": {
+    "cost_budget_usd": 1.5,
+    "check_gate": {
+      "command": "zig build test",
+      "mode": "enforce",
+      "max_continuations": 3,
+      "timeout_ms": 180000
+    },
+    "isolated_verifier": {
+      "mode": "observe",
+      "model": null
+    },
+    "learning_turn": {
+      "mode": "enforce",
+      "task_hint": ""
+    },
+    "test_integrity": {
+      "mode": "enforce"
+    },
+    "stall_gate": {
+      "mode": "enforce",
+      "repeat_rounds": 4,
+      "repeat_calls": 4,
+      "stale_rounds": 8
+    },
+    "delivery_cadence": {
+      "observe": false,
+      "first": 40,
+      "second": 80
+    },
+    "progress_updates_observe": false
+  },
+  "session_run_shell": {
+    "result": "<tool result JSON>",
+    "message_position": 1
+  },
+  "session_reload_hooks": {
+    "pre_tool_use": 1,
+    "post_tool_use": 0,
+    "stop": 0,
+    "pre_compact": 0,
+    "post_compact": 0,
+    "problems": [
+      {
+        "kind": "unread_settings_file",
+        "source": "/work/repo/.claude/settings.local.json",
+        "location": "hooks",
+        "message": "<what is wrong>"
+      }
+    ]
+  },
+  "teamwork_snapshot": {
+    "run_id": "approved1",
+    "state": "approved",
+    "detail": null,
+    "repo": "fixture",
+    "dispatched": {},
+    "audits": 0,
+    "last_audit": null,
+    "merge_conflicts": 0,
+    "request_source": "request_file",
+    "budget": {
+      "cap_usd": 2.5,
+      "spent_usd": 0.5,
+      "remaining_usd": 2.0,
+      "charges": 0,
+      "torn_tail": false,
+      "pending": null,
+      "manager_hold": null
+    },
+    "seats": []
+  },
   "refusals": {
     "invalid_id": [
       "id"
@@ -823,6 +895,22 @@
       "domain",
       "cause"
     ],
-    "memory_disabled": []
+    "memory_disabled": [],
+    "invalid_run_policy": [
+      "problem"
+    ],
+    "empty_command": [],
+    "shell_unavailable": [],
+    "shell_failed": [],
+    "invalid_run_id": [
+      "run_id"
+    ],
+    "run_not_found": [
+      "run_id"
+    ],
+    "run_unreadable": [
+      "run_id",
+      "cause"
+    ]
   }
 }

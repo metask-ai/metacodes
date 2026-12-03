@@ -87,7 +87,7 @@ export interface SessionOptions {
   workspace?: string;
   workspaceHome?: string;
   tools?: string[];
-  permissionMode?: 'default' | 'accept_edits' | 'auto' | 'dont_ask' | 'full_access';
+  permissionMode?: 'default' | 'acceptEdits' | 'accept_edits' | 'accept-edits' | 'auto' | 'dontAsk' | 'dont_ask' | 'dont-ask' | 'bypassPermissions' | 'bypass_permissions' | 'bypass-permissions' | 'prompt' | 'bypass' | 'full_access' | 'full-access';
   shell?: 'disabled' | 'sandboxed' | 'unrestricted';
   openaiProtocol?: 'chat_completions' | 'responses';
   allow?: string[];

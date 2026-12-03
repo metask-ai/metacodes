@@ -866,6 +866,12 @@ int main(int argc, char **argv) {
         api->kg != raw_api->kg ||
         api->kg->sync != raw_api->kg->sync ||
         api->team->read_inbox != raw_api->team->read_inbox ||
+        api->teamwork != raw_api->teamwork ||
+        api->teamwork->snapshot != raw_api->teamwork->snapshot ||
+        api->session->run_shell != raw_api->session->run_shell ||
+        api->session->request_background != raw_api->session->request_background ||
+        api->session_control->set_run_policy != raw_api->session_control->set_run_policy ||
+        api->session_control->reload_hooks != raw_api->session_control->reload_hooks ||
         api->mcp->begin_login != raw_api->mcp->begin_login ||
         api->skill->set_overrides != raw_api->skill->set_overrides ||
         api->session->create != raw_api->session->create ||
@@ -999,6 +1005,19 @@ int main(int argc, char **argv) {
         api->team->read_inbox(NULL, relative_view, &provider_list, &diagnostic) !=
             METASK_AGENTCORE_STATUS_INVALID_ARGUMENT) {
         return release_error(api, &diagnostic, 74);
+    }
+    api->buffer_release(&diagnostic);
+    if (api->session->request_background(NULL, 1, &diagnostic) !=
+        METASK_AGENTCORE_STATUS_INVALID_ARGUMENT) {
+        return release_error(api, &diagnostic, 75);
+    }
+    api->buffer_release(&diagnostic);
+    if (api->session_control->set_run_policy(NULL, relative_view, &provider_list, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_INVALID_ARGUMENT ||
+        provider_list.ptr != NULL ||
+        METASK_AGENTCORE_STOP_BUDGET != 9u || METASK_AGENTCORE_STOP_BACKGROUNDED != 10u ||
+        METASK_AGENTCORE_ASK_CHAT_SENTINEL_BYTES != sizeof(METASK_AGENTCORE_ASK_CHAT_SENTINEL) - 1u) {
+        return release_error(api, &diagnostic, 76);
     }
     api->buffer_release(&diagnostic);
     metask_agentcore_mcp_configuration_v1 mcp_configuration = {0};

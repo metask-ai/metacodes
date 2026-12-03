@@ -130,6 +130,10 @@ extern "C" {
 #define METASK_AGENTCORE_STOP_TOOL_LOOP 6u
 #define METASK_AGENTCORE_STOP_CHECKPOINT_BUDGET_EXHAUSTED 7u
 #define METASK_AGENTCORE_STOP_CHECKPOINT_RESOURCE_LIMIT 8u
+/* The Run reached the cost budget set by session_control->set_run_policy. */
+#define METASK_AGENTCORE_STOP_BUDGET 9u
+/* The Host asked session->request_background; the Run ended at a turn start. */
+#define METASK_AGENTCORE_STOP_BACKGROUNDED 10u
 
 #define METASK_AGENTCORE_MAX_TOOL_COUNT_V1 1024ULL
 #define METASK_AGENTCORE_MAX_TOOL_SCHEMA_BYTES_V1 1048576ULL
@@ -157,6 +161,13 @@ extern "C" {
 /* An MCP tool is offered to the model as mcp__<server>__<tool>. */
 #define METASK_AGENTCORE_MCP_TOOL_PREFIX "mcp__"
 #define METASK_AGENTCORE_MCP_TOOL_SEPARATOR "__"
+/* An AskUserQuestion request carries at most this many questions. */
+#define METASK_AGENTCORE_MAX_ASK_QUESTIONS_V1 9ULL
+/* An answer value equal to these bytes (a NUL byte first, so use
+ * METASK_AGENTCORE_ASK_CHAT_SENTINEL_BYTES, not strlen) tells the model the
+ * user chose to chat about the question instead of picking an option. */
+#define METASK_AGENTCORE_ASK_CHAT_SENTINEL "\0__cc_chat_about_this__"
+#define METASK_AGENTCORE_ASK_CHAT_SENTINEL_BYTES 23u
 /* Base64 payload cap for one image part: exactly the standard base64 encoding
  * of the built-in Read tool's 3.75 MB raw-image limit. */
 #define METASK_AGENTCORE_MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1 5000000ULL
@@ -1260,6 +1271,8 @@ typedef uint32_t (*metask_agentcore_json_request_fn_v1)(
 typedef uint32_t (*metask_agentcore_session_json_request_fn_v1)(
     metask_agentcore_session *, metask_agentcore_bytes_view_v1,
     metask_agentcore_owned_bytes_v1 *, metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_session_request_background_fn_v1)(
+    metask_agentcore_session *, uint64_t, metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_mcp_begin_login_fn_v1)(
     metask_agentcore_runtime *, metask_agentcore_bytes_view_v1,
     metask_agentcore_mcp_login **, metask_agentcore_owned_bytes_v1 *);
@@ -1299,6 +1312,8 @@ typedef struct metask_agentcore_session_api_v1 {
     metask_agentcore_session_abort_fn_v1 abort;
     metask_agentcore_session_submit_input_fn_v1 submit_input;
     metask_agentcore_session_update_credential_fn_v1 update_credential;
+    metask_agentcore_session_json_request_fn_v1 run_shell;
+    metask_agentcore_session_request_background_fn_v1 request_background;
 } metask_agentcore_session_api_v1;
 
 typedef struct metask_agentcore_session_control_api_v1 {
@@ -1314,6 +1329,8 @@ typedef struct metask_agentcore_session_control_api_v1 {
     metask_agentcore_session_set_prompt_profile_fn_v1 set_prompt_profile;
     metask_agentcore_session_update_permission_mode_fn_v1 update_permission_mode;
     metask_agentcore_session_rewind_to_user_message_fn_v1 rewind_to_user_message;
+    metask_agentcore_session_json_request_fn_v1 set_run_policy;
+    metask_agentcore_session_json_request_fn_v1 reload_hooks;
 } metask_agentcore_session_control_api_v1;
 
 typedef struct metask_agentcore_skill_api_v1 {
@@ -1427,6 +1444,12 @@ typedef struct metask_agentcore_kg_api_v1 {
     metask_agentcore_json_request_fn_v1 sync;
 } metask_agentcore_kg_api_v1;
 
+typedef struct metask_agentcore_teamwork_api_v1 {
+    uint32_t struct_size;
+    uint32_t reserved0;
+    metask_agentcore_json_request_fn_v1 snapshot;
+} metask_agentcore_teamwork_api_v1;
+
 typedef struct metask_agentcore_api_v1 {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -1447,6 +1470,7 @@ typedef struct metask_agentcore_api_v1 {
     const metask_agentcore_transcript_api_v1 *transcript;
     const metask_agentcore_jobs_api_v1 *jobs;
     const metask_agentcore_kg_api_v1 *kg;
+    const metask_agentcore_teamwork_api_v1 *teamwork;
 } metask_agentcore_api_v1;
 
 /* The final owned-bytes output of AgentCore calls is optional and write-only.
@@ -1499,6 +1523,9 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
                (metask_agentcore_session_submit_input_fn_v1)0 &&
            api->session->update_credential !=
                (metask_agentcore_session_update_credential_fn_v1)0 &&
+           api->session->run_shell != (metask_agentcore_session_json_request_fn_v1)0 &&
+           api->session->request_background !=
+               (metask_agentcore_session_request_background_fn_v1)0 &&
            api->session_control !=
                (const metask_agentcore_session_control_api_v1 *)0 &&
            ((uintptr_t)api->session_control % sizeof(void *)) == 0 &&
@@ -1524,6 +1551,10 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
                (metask_agentcore_session_update_permission_mode_fn_v1)0 &&
            api->session_control->rewind_to_user_message !=
                (metask_agentcore_session_rewind_to_user_message_fn_v1)0 &&
+           api->session_control->set_run_policy !=
+               (metask_agentcore_session_json_request_fn_v1)0 &&
+           api->session_control->reload_hooks !=
+               (metask_agentcore_session_json_request_fn_v1)0 &&
            api->skill != (const metask_agentcore_skill_api_v1 *)0 &&
            ((uintptr_t)api->skill % sizeof(void *)) == 0 &&
            api->skill->struct_size == sizeof(*api->skill) &&
@@ -1629,7 +1660,12 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->kg->reserved0 == 0 &&
            api->kg->status != (metask_agentcore_json_request_fn_v1)0 &&
            api->kg->plan_view != (metask_agentcore_json_request_fn_v1)0 &&
-           api->kg->sync != (metask_agentcore_json_request_fn_v1)0;
+           api->kg->sync != (metask_agentcore_json_request_fn_v1)0 &&
+           api->teamwork != (const metask_agentcore_teamwork_api_v1 *)0 &&
+           ((uintptr_t)api->teamwork % sizeof(void *)) == 0 &&
+           api->teamwork->struct_size == sizeof(*api->teamwork) &&
+           api->teamwork->reserved0 == 0 &&
+           api->teamwork->snapshot != (metask_agentcore_json_request_fn_v1)0;
 }
 
 static inline const metask_agentcore_api_v1 *
@@ -1736,8 +1772,8 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_export_config_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_export_result_v1, 96);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_restore_config_v1, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_api_v1, 40);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_api_v1, 56);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 88);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_api_v1, 72);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 104);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_api_v1, 104);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_api_v1, 40);
@@ -1752,7 +1788,8 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_agents_api_v1, 16);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_transcript_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_jobs_api_v1, 32);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_kg_api_v1, 32);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_api_v1, 136);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_teamwork_api_v1, 16);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_api_v1, 144);
 
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_context_v1, session, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_context_v1, run_id, 16);
@@ -1855,12 +1892,15 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, agents, 104);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, transcript, 112);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, jobs, 120);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, kg, 128);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, teamwork, 136);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_team_api_v1, read_inbox, 32);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_mcp_api_v1, logout, 96);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_skill_api_v1, set_overrides, 32);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, set_prompt_profile, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, update_permission_mode, 72);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, rewind_to_user_message, 80);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, reload_hooks, 96);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_api_v1, request_background, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_result_v1, durable_usage_bytes, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_result_v1, required_checkpoint_bytes, 32);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_result_v1, input_accepted_count, 40);

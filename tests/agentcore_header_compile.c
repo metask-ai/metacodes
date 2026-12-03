@@ -12,7 +12,7 @@ _Static_assert(sizeof(metask_agentcore_model_price_v1) == 72,
                "ModelPriceV1 layout changed");
 _Static_assert(METASK_AGENTCORE_PREVIEW_ALL == 0x1fULL,
                "preview bits changed");
-_Static_assert(sizeof(metask_agentcore_api_v1) == 136,
+_Static_assert(sizeof(metask_agentcore_api_v1) == 144,
                "AgentCore root layout changed");
 _Static_assert(offsetof(metask_agentcore_api_v1, provider) == 88,
                "AgentCore root provider table moved");
@@ -53,11 +53,11 @@ _Static_assert(offsetof(metask_agentcore_runtime_api_v1, lock_process_spawn) == 
                "Runtime table lock_process_spawn moved");
 _Static_assert(offsetof(metask_agentcore_runtime_api_v1, unlock_process_spawn) == 32,
                "Runtime table unlock_process_spawn moved");
-_Static_assert(sizeof(metask_agentcore_session_api_v1) == 56,
+_Static_assert(sizeof(metask_agentcore_session_api_v1) == 72,
                "Session table layout changed");
 _Static_assert(METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 == 16384ULL,
                "credential byte limit changed");
-_Static_assert(sizeof(metask_agentcore_session_control_api_v1) == 88,
+_Static_assert(sizeof(metask_agentcore_session_control_api_v1) == 104,
                "Session Control table layout changed");
 _Static_assert(sizeof(metask_agentcore_skill_api_v1) == 40,
                "Skill table layout changed");
@@ -69,6 +69,9 @@ _Static_assert(offsetof(metask_agentcore_api_v1, transcript) == 112 &&
                    offsetof(metask_agentcore_api_v1, jobs) == 120 &&
                    offsetof(metask_agentcore_api_v1, kg) == 128,
                "AgentCore root transcript, jobs and kg tables moved");
+_Static_assert(offsetof(metask_agentcore_api_v1, teamwork) == 136 &&
+                   sizeof(metask_agentcore_teamwork_api_v1) == 16,
+               "AgentCore root teamwork table moved");
 _Static_assert(sizeof(metask_agentcore_transcript_api_v1) == 40 &&
                    sizeof(metask_agentcore_jobs_api_v1) == 32 &&
                    sizeof(metask_agentcore_kg_api_v1) == 32,
