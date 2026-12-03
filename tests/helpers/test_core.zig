@@ -144,6 +144,7 @@ pub const permission = @import("metacodes-internal").permission_root;
 pub const permission_session_rules = @import("metacodes-internal").permission.session_rules;
 pub const permission_rule_spec = @import("metacodes-internal").permission.rule_spec;
 pub const permission_settings = @import("metacodes-internal").permission.settings;
+pub const permission_loader = @import("metacodes-internal").permission.loader;
 pub const permission_decision = @import("metacodes-internal").permission.decision;
 pub const permission_bash_readonly = @import("metacodes-internal").permission.bash_readonly;
 pub const permission_hooks = @import("metacodes-internal").permission.hooks;

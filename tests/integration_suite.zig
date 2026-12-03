@@ -116,6 +116,9 @@ test {
     _ = @import("component/harnessmm_test.zig");
     _ = @import("component/suspend_resume_test.zig");
     _ = @import("component/permission_unanswered_test.zig");
+    _ = @import("component/permission_settings_file_test.zig");
+    _ = @import("component/runner_process_test.zig");
+    _ = @import("component/ask_question_cancel_test.zig");
     _ = @import("component/prompt_override_test.zig");
     _ = @import("component/weak_model_test.zig");
     _ = @import("component/task_batch_test.zig");
