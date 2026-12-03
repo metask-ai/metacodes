@@ -2019,6 +2019,14 @@ fn storedSelection(case: *Case) !bool {
     return document.global_selection != null;
 }
 
+fn storeStaleSession(case: *Case, origin: []const u8, access: []const u8) !void {
+    try case.write("state/oauth/metask.json", try std.fmt.allocPrint(case.arena(),
+        \\{{"schema_version":1,"access_token":"{s}","refresh_token":"mrt-{s}","token_type":"bearer","expires_at":{d},"scope":"read model:invoke","gateway_url":"{s}","models_url":"{s}/v1/models"}}
+    , .{ access, access, core.util_time.nowUnix() - 600, origin, origin }));
+    const path = try std.fs.path.joinZ(case.arena(), &.{ case.state, "oauth", "metask.json" });
+    _ = @import("platform").fs.chmod(path.ptr, 0o600);
+}
+
 test "a stored default on a model only the Metask gateway lists is found in the list the start fetches with the session, and runs there" {
     var case: Case = undefined;
     try case.init();
@@ -2342,6 +2350,34 @@ test "metacodes logout with no list kept fetches Metask's list before it revokes
     try testing.expect(std.mem.startsWith(u8, requestLine(listing), "GET /v1/models"));
     try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(listing, "authorization").?);
     try testing.expect(std.mem.startsWith(u8, requestLine(site.requestAt(1).?), "POST /api/oauth/revoke "));
+}
+
+test "-p on a Metask sign-in that cannot be renewed, for want of a connection or an answer, stops and says what to do" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{GATEWAY_MODELS}, 0);
+    defer gateway.stop();
+    try storeStaleSession(&case, try originOf(a, gateway), SESSION_TOKEN);
+    const stops = "error: the Metask sign-in could not be renewed: Metask cannot be reached or did not answer. Check the connection and start again, or pass --provider/--model to use another provider.\n";
+
+    var out = try runCli(&case, cli, &.{}, &.{ "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 2), out.exit_code);
+    try expectContains(out.stderr, stops);
+    try expectAbsent(out.stderr, "RefreshFailed");
+
+    var issuer = try harness.MockServer.startRepeatingStatus("{\"error\":\"server_error\"}", "HTTP/1.1 503 Service Unavailable", "");
+    defer issuer.stop();
+    out = try runCli(&case, cli, &.{try std.fmt.allocPrint(a, "METASK_SITE_URL={s}", .{try originOf(a, issuer)})}, &.{ "-p", "hi" });
+    try testing.expectEqual(@as(i32, 2), out.exit_code);
+    try expectContains(out.stderr, stops);
+    try testing.expect(issuer.requestCount() >= 1);
+    try testing.expect(std.mem.startsWith(u8, requestLine(issuer.requestAt(0).?), "POST /api/oauth/token "));
+    try testing.expectEqual(@as(usize, 0), gateway.requestCount());
 }
 
 test "--provider naming a provider without a key stops -p with its help, sending nothing (#485)" {

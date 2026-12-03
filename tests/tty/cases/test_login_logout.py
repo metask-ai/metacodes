@@ -331,6 +331,27 @@ def test_a_preset_on_a_model_metask_no_longer_lists_opens_the_tui_without_a_mode
         assert mock.messages == [], mock.messages
 
 
+def test_an_offline_start_whose_metask_sign_in_cannot_be_renewed_opens_on_it_and_says_so_in_red(bin_path):
+    with MetaskMock() as mock:
+        home, state, env = _case(mock)
+        path = mock.write_session(state)
+        work = case_tmpdir("cc-tty-stale-offline-work-")
+        run(bin_path, [READY, "sleep:1"], env=env, base_url=None, cwd=work, term_size=(30, 220))
+    with open(path) as f:
+        stored = json.load(f)
+    stored["expires_at"] = int(time.time()) - 600
+    with open(path, "w") as f:
+        json.dump(stored, f)
+    os.chmod(path, 0o600)
+    raw = run(bin_path, [READY, "sleep:1"], env=env, base_url=None, cwd=work, term_size=(30, 220))
+    a = TTYAssert(raw, rows=30, cols=220)
+    alert = "The Metask sign-in could not be renewed: Metask cannot be reached or did not answer. Requests fail until it can be renewed."
+    a.assert_prose_contains(alert)
+    assert b"\x1b[31m" + alert.encode() in raw or b"\x1b[91m" + alert.encode() in raw, _screen(a)
+    a.assert_prose_contains("glm-5 · Metask")
+    assert b"RefreshFailed" not in raw, _screen(a)
+
+
 def test_cli_login_in_the_browser_forgets_a_stored_default(bin_path):
     # `metacodes login` is the most recent explicit choice, as /login is: a
     # stored /model default, which would outrank the sign-in at the next

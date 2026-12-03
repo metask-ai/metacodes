@@ -137,6 +137,14 @@ status, compatibility boundaries, and entry points are defined by
   default on a gateway model, as `/logout` does, so later starts no longer
   stop on it, and `metacodes login status` says which of these a start will
   do.
+- **An offline start on a Metask sign-in whose access token has expired no
+  longer exits (#1089).** The token lasts about an hour, so this was the usual
+  offline case: the terminal UI printed `error: RefreshFailed`, and `-p`
+  stopped with `Metask OAuth refresh failed: RefreshFailed`. When Metask
+  cannot be reached or does not answer, the terminal UI now opens on the
+  stored sign-in and says so in one red line, and the session renews the token
+  before its first request, as it does at every turn. `-p` and the other modes
+  that stop say what to do.
 - **The Bash tool can run the bundled ripgrep.** When `rg` resolves beside the
   executable or library (the release layout, AgentCore bundle or SDK package),
   its directory is appended to `PATH` for Bash tool commands, so `rg` works in

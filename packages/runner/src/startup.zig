@@ -588,6 +588,7 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
         .why = preset_unavailable.?.why,
         .sign_in_again = preset_unavailable.?.sign_in_again,
     } } else null;
+    var renewal_failed = false;
     const resolves_credential = !introspection_only and unbound == null;
     const runtime_key_named = startup_decision == .named and std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null;
     if (resolves_credential and metask_scope and config.provider_profile != null and
@@ -617,8 +618,15 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
                 unbound = .{ .missing_credential = provider_ids_mod.Slug.lit("metask") };
                 break :blk null;
             }
+            if (err == error.RefreshFailed and may_open_unbound) if (session.tokens) |tokens| {
+                renewal_failed = true;
+                break :blk try init.gpa.dupe(u8, tokens.access_token);
+            };
             if (no_sign_in) {
                 std.debug.print(metask_session_hint, .{ .command = invokedCommand(allocator) });
+            } else if (err == error.RefreshFailed) {
+                std.debug.print("error: the Metask sign-in could not be renewed: Metask cannot be reached or did not answer. Check the connection and start again, or pass --provider/--model to use another provider.\n", .{});
+                std.process.exit(2);
             } else {
                 std.debug.print("Metask OAuth refresh failed: {s}\n", .{@errorName(err)});
             }
@@ -738,6 +746,7 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
             }),
             else => null,
         },
+        if (renewal_failed) renewal_failed_alert else null,
     });
     if (startup_alert) |alert| if (!interactive_tui) std.debug.print("warning: {s}\n", .{alert});
     // A subscription plan is licensed for a person in a coding tool
@@ -1283,6 +1292,8 @@ fn unavailableDefaultAlert(arena: std.mem.Allocator, unavailable: StoredDefault.
     const line = route_state_mod.modelLine(&buf, .{ .bound = route.origin }, route.model);
     return std.fmt.allocPrint(arena, "The default model stored with /model ({s}) cannot be used: {s}. This session uses {s}; {s}.", .{ unavailable.pin, unavailable.why, line, next }) catch null;
 }
+
+const renewal_failed_alert = "The Metask sign-in could not be renewed: Metask cannot be reached or did not answer. Requests fail until it can be renewed.";
 
 fn resolveStoredSelection(
     allocator: std.mem.Allocator,

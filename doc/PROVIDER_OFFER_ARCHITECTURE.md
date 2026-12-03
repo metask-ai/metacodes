@@ -602,8 +602,12 @@ provider's own token and disarmed when a commit moves them elsewhere: the
 Metask sign-in from the start or the commit that binds it, a provider's
 `login --provider` sign-in from the commit that binds it or the interactive session's
 first turn boundary. A failed renewal sends the current token and leaves the
-gateway's answer to decide; for the Metask sign-in the 401 replay remains
-the fallback for clock skew, for a token another process rotated and for a
+gateway's answer to decide. A start does the same when the Metask sign-in
+cannot be renewed because Metask cannot be reached or answers with a server
+error: the terminal UI opens on the stored token and says so in one red line,
+while `-p` and the rest stop with that reason. For the Metask sign-in the 401
+replay remains the fallback for clock skew, for a token another process
+rotated and for a
 sign-in another process replaced (a provider's own sign-in has no replay). Gemini and Bedrock built-in
 profiles accept only keys; a custom provider that sends its OAuth sign-in over
 those wires is renewed at the turn boundary only.
