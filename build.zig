@@ -1317,7 +1317,7 @@ pub fn build(b: *std.Build) void {
     runner_mod.addOptions("build_info", build_info);
     addHlWithProjectHarnessActuation(b, addInternal(b, runner_mod, false), false);
     const runner_exe = b.addExecutable(.{
-        .name = runner_executable_name,
+        .name = "metacodes-runner",
         .root_module = runner_mod,
     });
     const install_runner = b.addInstallArtifact(runner_exe, .{});

@@ -408,11 +408,13 @@ has them open.
   `ps` command lines instead. The update process itself is excluded.
   Processes of other users may be invisible; the scan is best effort.
 - **Classes.** A process is this install's **TinyKG service** if it is
-  `vendor/tinykg/tinykgd` from the prefix, or a `bin/metacodes` or
-  `bin/metacodes-runner` from the prefix that is the parent of one or of
-  another such process. `metacodes kgd` hands itself to the runner: on POSIX
-  the runner replaces it, so the runner is the parent of tinykgd; on Windows
-  `metacodes`, its runner child and tinykgd form a chain. Everything else from the prefix is a
+  `vendor/tinykg/tinykgd` from the prefix, a `bin/metacodes` or
+  `bin/metacodes-runner` from the prefix that is the parent of one, or, on
+  Windows, a `bin/metacodes` from the prefix that is the parent of such a
+  runner. `metacodes kgd` hands itself to the runner: on POSIX the runner
+  replaces it and is the parent of tinykgd; on Windows `metacodes kgd` waits
+  on its runner child. Only these two levels count, so the REPL whose TinyKG
+  autostart started the service stays a session. Everything else from the prefix is a
   **session**: the REPLs and headless runs, and the kernels, rg and tinykg
   CLI they spawn. Classifying by parentage needs no access to another
   process's argv. A kgd that has not spawned its tinykgd yet counts as a
