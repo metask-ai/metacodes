@@ -2056,7 +2056,7 @@ test "typed status and stop reason validate every public code" {
     try std.testing.expectEqual(StopReason.checkpoint_resource_limit, try StopReason.fromCode(8));
     try std.testing.expectEqual(StopReason.budget, try StopReason.fromCode(9));
     try std.testing.expectEqual(StopReason.backgrounded, try StopReason.fromCode(10));
-    try std.testing.expectError(error.UnknownStopReason, StopReason.fromCode(9));
+    try std.testing.expectError(error.UnknownStopReason, StopReason.fromCode(11));
     try std.testing.expectError(error.UnknownStopReason, StopReason.fromCode(std.math.maxInt(u32)));
 }
 

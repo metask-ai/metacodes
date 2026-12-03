@@ -4460,6 +4460,14 @@ const ForkExecutorContext = struct {
                 .execution_policy = execution_policy,
                 .tool_observer = evidence.tool_observer,
                 .execution_boundary = evidence.execution_boundary,
+                .cost_budget_usd = switch (mode) {
+                    .external_run_root => evidence.cost_budget_usd,
+                    .model_tool => null,
+                },
+                .background_request = switch (mode) {
+                    .external_run_root => evidence.background_request,
+                    .model_tool => null,
+                },
                 .host_run = host_run,
                 // SubagentResult has no resumable suspend payload. Allowing a
                 // child UI request here would lose that payload at this
@@ -8940,16 +8948,24 @@ fn sessionRunShell(self: *AbiSession, request: []const u8, failure: *auth_login.
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     var record = try run_controls.runShell(self.core_session, request, failure);
     defer record.deinit();
-    const usage = self.measureDurableUsage() catch {
+    const usage = self.measureDurableUsage() catch |err| {
         self.core_session.discardShellRecord(record.record) catch {};
-        return auth_login.refuse(failure, wire.STATUS_INTERNAL_ERROR, "the session's durable size cannot be measured");
+        return switch (err) {
+            error.ResourceLimit => shellOverBudget(failure),
+            error.OutOfMemory => auth_login.outOfMemory(failure),
+            else => auth_login.refuse(failure, wire.STATUS_INTERNAL_ERROR, "the session's durable size cannot be measured"),
+        };
     };
     if (usage.total_bytes > self.budget_state.profile.hard_bytes) {
         self.core_session.discardShellRecord(record.record) catch {};
-        return auth_login.refuse(failure, wire.STATUS_CHECKPOINT_BUDGET_REQUIRED, "the shell output would exceed the session's durable budget; nothing was recorded");
+        return shellOverBudget(failure);
     }
     self.commitDurableReplacement(usage.total_bytes);
     return record.takeResult();
+}
+
+fn shellOverBudget(failure: *auth_login.Failure) auth_login.Error {
+    return auth_login.refuse(failure, wire.STATUS_CHECKPOINT_BUDGET_REQUIRED, "the shell output would exceed the session's durable budget; nothing was recorded");
 }
 
 fn sessionRequestBackground(handle: ?*wire.SessionHandle, run_id: u64, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {

@@ -1296,6 +1296,8 @@ pub const RunExecutionEvidence = struct {
     /// isolated Run (#184): the subagent prompt under the Session's profile.
     /// The executor sends exactly these bytes.
     system_prompt: ?[]const u8 = null,
+    cost_budget_usd: ?f64 = null,
+    background_request: ?*const std.atomic.Value(bool) = null,
 };
 
 /// What an admitted Run puts into the Conversation. `runLoop` appends it
@@ -1658,6 +1660,8 @@ pub const AdmittedRun = struct {
             .tool_observer = if (run_journal) |*journal| journal.sink() else null,
             .execution_boundary = if (run_journal) |*journal| journal.executionBoundary() else null,
             .system_prompt = rendered_prompt.text,
+            .cost_budget_usd = self.session.run_policy.policy.cost_budget_usd,
+            .background_request = &self.session.background_request,
         };
         var native_result = executor.execute(
             self.session.allocator,
@@ -3551,7 +3555,6 @@ pub const AgentSession = struct {
         };
 
         const policy = self.run_policy.policy;
-        defer self.background_request.store(false, .release);
         const run_options: agent_loop.Options = .{
             .background_request = &self.background_request,
             .pending_input = .{ .ctx = @ptrCast(&self.run_inputs), .hasPendingFn = runInputPending },
@@ -3728,6 +3731,7 @@ pub const AgentSession = struct {
     fn finishRunLifecycle(self: *AgentSession) RunCompletion {
         self.callback_mutex.lock();
         self.mutex.lock();
+        self.background_request.store(false, .release);
         const completion = RunCompletion{
             .abort_requested = self.state == .abort_requested,
             .callback_failed = self.callback_failed,

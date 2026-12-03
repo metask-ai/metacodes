@@ -18934,7 +18934,7 @@ const SessionHost = struct {
     session: ?*wire.SessionHandle = null,
     next_run_id: u64 = 1,
 
-    fn init(self: *SessionHost, fixture: *AuthFixture, url: []const u8, root: []const u8, tools: []const wire.BytesViewV1, settings: ?*const wire.RuntimeSettingsV1, callbacks: *const wire.SessionCallbacksV1) !void {
+    fn init(self: *SessionHost, fixture: *AuthFixture, url: []const u8, root: []const u8, tools: []const wire.BytesViewV1, settings: ?*const wire.RuntimeSettingsV1, callbacks: *const wire.SessionCallbacksV1, budget: ?*const wire.DurableBudgetProfileV1) !void {
         self.* = .{ .fixture = fixture };
         var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
         runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
@@ -18955,6 +18955,7 @@ const SessionHost = struct {
         host_config.workspace_home = sdk.bytesView(root);
         host_config.allowed_tools = if (tools.len == 0) null else tools.ptr;
         host_config.allowed_tool_count = tools.len;
+        host_config.durable_budget = budget;
         var config = sessionCreateConfig(&host_config, "test-model");
         try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(self.runtime, &config, callbacks, &self.session, &diagnostic));
     }
@@ -19024,7 +19025,7 @@ test "L2 run policy: set_run_policy validates and echoes the policy, a Run that 
     const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
     const callbacks = eventCallbacks(null, acceptEvent);
     var host: SessionHost = undefined;
-    try host.init(&fixture, url, fixture.settings.root, &tools, &settings, &callbacks);
+    try host.init(&fixture, url, fixture.settings.root, &tools, &settings, &callbacks, null);
     defer host.deinit();
     const control = fixture.api.sessionControl();
 
@@ -19083,7 +19084,7 @@ test "L2 request_background: a Host that asks from inside the Run ends it with S
     var probe = BackgroundProbe{ .api = fixture.api };
     const callbacks = eventCallbacks(&probe, BackgroundProbe.event);
     var host: SessionHost = undefined;
-    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks);
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
     defer host.deinit();
 
     const backgrounded = try host.run("start a long task");
@@ -19118,7 +19119,7 @@ test "L2 run_shell: an idle Session runs the command in its workspace, records i
     const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
     const callbacks = eventCallbacks(null, acceptEvent);
     var host: SessionHost = undefined;
-    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks);
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
     defer host.deinit();
     const session_api = fixture.api.session();
 
@@ -19137,7 +19138,7 @@ test "L2 run_shell: an idle Session runs the command in its workspace, records i
     try std.testing.expectEqual(wire.STOP_END_TURN, done.stop_reason_code);
 
     var bare: SessionHost = undefined;
-    try bare.init(&fixture, url, fixture.settings.root, &.{}, null, &callbacks);
+    try bare.init(&fixture, url, fixture.settings.root, &.{}, null, &callbacks, null);
     defer bare.deinit();
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, session_api.runShell(), bare.session, "{\"command\":\"true\"}"), wire.STATUS_INVALID_STATE, "shell_unavailable");
 }
@@ -19164,7 +19165,7 @@ test "L2 reload_hooks: a Session runs no hooks until the Host reloads them, then
     const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
     const callbacks = eventCallbacks(null, acceptEvent);
     var host: SessionHost = undefined;
-    try host.init(&fixture, url, root, &tools, null, &callbacks);
+    try host.init(&fixture, url, root, &tools, null, &callbacks, null);
     defer host.deinit();
 
     _ = try host.run("before hooks");
@@ -19208,4 +19209,141 @@ test "L2 teamwork.snapshot: reads a run's durable state, budget and seats under 
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, teamwork.snapshot(), "{\"run_id\":\"missing1\"}"), wire.STATUS_INVALID_ARGUMENT, "run_not_found");
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ run_dir, "run.json" }), .data = "[]" });
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, teamwork.snapshot(), "{\"run_id\":\"approved1\"}"), wire.STATUS_CORE_ERROR, "run_unreadable");
+}
+
+const ForkSkillIds = struct { skill_id: []const u8, revision: []const u8 };
+
+fn bindForkSkill(fixture: *AuthFixture, host: *SessionHost, root: []const u8, ids_out: *ForkSkillIds) !void {
+    const a = std.testing.allocator;
+    var query = wire.SkillCatalogQueryV1{
+        .struct_size = @sizeOf(wire.SkillCatalogQueryV1),
+        .reserved0 = 0,
+        .workspace_root = sdk.bytesView(root),
+        .workspace_home = sdk.bytesView(root),
+        .workspace_epoch = sdk.bytesView("run-controls-fork-epoch"),
+        .additional_sources = null,
+        .additional_source_count = 0,
+        .default_user_source_priority = 0,
+        .default_workspace_source_priority = 0,
+    };
+    var catalog: ?*wire.SkillCatalogHandle = null;
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&descriptor);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().resolveCatalog()(host.runtime, &query, &catalog, &descriptor, &diagnostic));
+    defer if (catalog) |handle| {
+        _ = fixture.api.skill().releaseCatalog()(handle, &diagnostic);
+    };
+    const descriptor_bytes = try sdk.borrowedBytes(.{ .ptr = descriptor.ptr, .len = descriptor.len });
+    var policy = try DecodedSkillPolicy.init(a, descriptor_bytes);
+    defer policy.deinit();
+    const ids = try extractCatalogIdentities(a, descriptor_bytes, "forked");
+    defer a.free(ids.revision);
+    defer a.free(ids.skill_id);
+    ids_out.* = .{ .skill_id = try fixture.arena().dupe(u8, ids.skill_id), .revision = try fixture.arena().dupe(u8, ids.revision) };
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().bindPolicy()(host.session, catalog, &policy.policy, &diagnostic));
+}
+
+fn runForkSkill(fixture: *AuthFixture, host: *SessionHost, skill_id: []const u8, revision: []const u8) !wire.RunResultV1 {
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    const run_id = host.next_run_id;
+    host.next_run_id += 1;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runSkill(host.session, run_id, sdk.bytesView(skill_id), sdk.bytesView(revision), sdk.bytesView(""), &options, &result, &diagnostic));
+    return result;
+}
+
+test "L2 run controls reach a forked Skill Run: the cost budget stops it with STOP_BUDGET and a background request ends that Run, not the next one" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const root = fixture.settings.root;
+    try writeSkillFixture(a, root, "forked", "---\nname: Forked\ndescription: Runs in a fresh child Conversation\ncontext: fork\n---\nFORKED_SKILL_SENTINEL");
+    const bodies = [_][]const u8{ teamToolSse("f1", "Bash", "{\\\"command\\\":\\\"true\\\"}"), FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var price = std.mem.zeroes(wire.ModelPriceV1);
+    price.struct_size = @sizeOf(wire.ModelPriceV1);
+    price.model = sdk.bytesView("test-model");
+    price.input_per_mtok = 10_000_000;
+    price.output_per_mtok = 10_000_000;
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(root);
+    settings.model_prices = @ptrCast(&price);
+    settings.model_price_count = 1;
+    abi.runtime_settings.resetForTest();
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    var probe = BackgroundProbe{ .api = fixture.api, .requested = 1 };
+    const callbacks = eventCallbacks(&probe, BackgroundProbe.event);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, root, &tools, &settings, &callbacks, null);
+    defer host.deinit();
+    var ids: ForkSkillIds = undefined;
+    try bindForkSkill(&fixture, &host, root, &ids);
+
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"cost_budget_usd\":1}"));
+    const budgeted = try runForkSkill(&fixture, &host, ids.skill_id, ids.revision);
+    try std.testing.expectEqual(wire.STOP_BUDGET, budgeted.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{}"));
+
+    probe.requested = 0;
+    const backgrounded = try runForkSkill(&fixture, &host, ids.skill_id, ids.revision);
+    try std.testing.expectEqual(wire.STATUS_OK, probe.status);
+    try std.testing.expectEqual(wire.STOP_BACKGROUNDED, backgrounded.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+
+    const next = try host.run("finish");
+    try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+}
+
+test "L2 run_shell: a record that would exceed the durable budget is taken back and refused with CHECKPOINT_BUDGET_REQUIRED, and the Session keeps working" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const budget = wire.DurableBudgetProfileV1{
+        .struct_size = @sizeOf(wire.DurableBudgetProfileV1),
+        .reserved0 = 0,
+        .hard_bytes = 8 * 1024,
+        .soft_bytes = 6 * 1024,
+        .input_cap_bytes = 512,
+        .provider_request_cap_bytes = 4 * 1024,
+        .provider_result_cap_bytes = 1024,
+        .tool_result_cap_bytes = 1024,
+        .mcp_result_cap_bytes = 1024,
+        .audit_reserve_bytes = 256,
+        .terminal_reserve_bytes = 256,
+        .reserved = [_]u64{0} ** 4,
+    };
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, &budget);
+    defer host.deinit();
+    const run_shell = fixture.api.session().runShell();
+    const big = "{\"command\":\"head -c 4000 /dev/zero | tr '\\\\0' x\"}";
+
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, run_shell, host.session, big));
+    const refused = try sessionJson(&fixture, run_shell, host.session, big);
+    try std.testing.expectEqual(wire.STATUS_CHECKPOINT_BUDGET_REQUIRED, refused.code);
+    try std.testing.expect(refused.diagnostic.len > 0);
+    try std.testing.expectEqual(@as(i64, 1), (try host.describe()).get("conversation").?.object.get("message_count").?.integer);
+    const small = try expectProviderOk(&fixture, try sessionJson(&fixture, run_shell, host.session, "{\"command\":\"true\"}"));
+    try std.testing.expectEqual(@as(i64, 2), small.get("message_position").?.integer);
 }
