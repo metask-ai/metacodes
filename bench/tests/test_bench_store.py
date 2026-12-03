@@ -1289,6 +1289,60 @@ class WorkerEndToEndTest(StoreCase):
         self.assertIn("argv.json", stored)
 
 
+class ChangeFeedTest(StoreCase):
+    def test_a_write_from_another_process_reaches_the_page_stream(self):
+        frozen_time(self)
+        build_fixture(self.root)
+        node = self.sqlite()
+        ingest.ingest_root(node, self.root)
+        viewer = StoreLibrary(Store(node.config), owns_store=True)
+        http = server.make_server(Workbench(viewer), "127.0.0.1", 0)
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+        self.addCleanup(http.server_close)
+        self.addCleanup(http.shutdown)
+        viewer.watch()
+        self.assertTrue(wait_for(lambda: viewer.caches["jobs"].live))
+        self.assertEqual(normal(viewer.overview()), normal(file_outputs(self.root)["overview"]))
+        stream = urllib.request.urlopen(f"http://127.0.0.1:{http.server_address[1]}/api/changes", timeout=10)
+        self.addCleanup(stream.close)
+        self.assertEqual(stream.headers.get_content_type(), "text/event-stream")
+        self.assertEqual(stream.readline(), b"retry: 5000\n")
+        _trial(self.root / "glm-pilot", "late__zzz", reward=1.0)
+        ingest.ingest_job(node, self.root / "glm-pilot")
+        self.assertEqual(stream.readline(), b"\n")
+        self.assertEqual(stream.readline(), b"data: changed\n")
+        self.assertTrue(wait_for(lambda: normal(viewer.overview()) == normal(file_outputs(self.root)["overview"])))
+
+    def test_after_a_database_switch_changes_come_from_the_new_database(self):
+        build_fixture(self.root)
+        old, new = self.sqlite("old.sqlite3"), self.sqlite("new.sqlite3")
+        ingest.ingest_root(old, self.root)
+        library = StoreLibrary(Store(old.config), owns_store=True)
+        self.addCleanup(library.close)
+        library.watch()
+        self.assertTrue(wait_for(lambda: library.caches["jobs"].live))
+        library.replace_store(Store(new.config)).close()
+        self.assertTrue(wait_for(lambda: library.caches["jobs"].live))
+        self.assertEqual(library.job_names(), [])
+        seen = library.change_version()
+        ingest.ingest_job(new, self.root / "glm-pilot")
+        self.assertTrue(wait_for(lambda: library.change_version() != seen))
+        self.assertEqual(library.job_names(), ["glm-pilot"])
+
+    def test_sync_compares_receipts_and_profiles_with_what_it_read_before(self):
+        build_fixture(self.root)
+        store = self.sqlite()
+        library = StoreLibrary(store, [self.root])
+        library.sync()
+        loads = []
+        for cache in library.caches.values():
+            cache.reset(True)
+            cache.load = (lambda load: lambda tx, keys: loads.append(keys) or load(tx, keys))(cache.load)
+        library.sync()
+        library.sync()
+        self.assertEqual(loads, [None, None])
+
+
 def wait_for(predicate, timeout=10.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -1406,6 +1460,33 @@ class PostgresTest(StoreCase):
             self.assertEqual(actual[key], expected[key])
         with pg.transaction() as tx, self.assertRaises(Exception):
             tx.execute("UPDATE trials SET status = 'bogus'")
+
+    def test_a_change_from_another_node_is_read_again_alone(self):
+        frozen_time(self)
+        build_fixture(self.root)
+        pg = self.pg()
+        node = Store(pg.config)
+        self.addCleanup(node.close)
+        ingest.ingest_root(node, self.root)
+        viewer = StoreLibrary(pg)
+        self.addCleanup(viewer.close)
+        jobs = viewer.caches["jobs"]
+        loads = []
+        load = jobs.load
+        jobs.load = lambda tx, keys: loads.append(keys) or load(tx, keys)
+        viewer.watch()
+        self.assertTrue(wait_for(lambda: jobs.live))
+        expected = normal(file_outputs(self.root)["overview"])
+        self.assertEqual(normal(viewer.overview()), expected)
+        self.assertEqual(normal(viewer.overview()), expected)
+        self.assertEqual(loads, [None])
+        seen = viewer.change_version()
+        _trial(self.root / "glm-pilot", "late__zzz", reward=1.0)
+        ingest.ingest_job(node, self.root / "glm-pilot")
+        self.assertTrue(wait_for(lambda: viewer.change_version() != seen))
+        expected = normal(file_outputs(self.root)["overview"])
+        self.assertTrue(wait_for(lambda: normal(viewer.overview()) == expected))
+        self.assertEqual({tuple(keys) for keys in loads[1:]}, {("glm-pilot",)})
 
 
 if __name__ == "__main__":

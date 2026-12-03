@@ -16,7 +16,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Sequence, Tuple
 
 from bench.harbor.store import schema
 from bench.harbor.store.config import PostgresConfig, SqliteConfig, StoreConfig
@@ -25,6 +25,7 @@ PSYCOPG_HINT = "PostgreSQL store needs psycopg 3 in the Python that runs bench: 
 MAX_IDLE = 4
 # Arbitrary constant: serializes concurrent schema migrations in PostgreSQL.
 PG_MIGRATION_LOCK = 0x62656E6368
+PG_WATCH_PROBE_S = 60.0
 
 
 class StoreError(ValueError):
@@ -147,7 +148,7 @@ class Store:
 
     # ------------------------------------------------------------ connections
 
-    def _connect(self) -> Any:
+    def _connect(self, **options: Any) -> Any:
         if isinstance(self.config, SqliteConfig):
             connection = sqlite3.connect(str(self.config.path), timeout=60, isolation_level=None,
                                          check_same_thread=False)
@@ -155,7 +156,7 @@ class Store:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.execute("PRAGMA synchronous = NORMAL")
             return connection
-        kwargs: Dict[str, Any] = {"autocommit": True}
+        kwargs: Dict[str, Any] = {"autocommit": True, **options}
         password = self.config.password()
         if password is not None:
             kwargs["password"] = password
@@ -211,6 +212,44 @@ class Store:
     def read(self) -> Any:
         return self.transaction(write=False, snapshot=True)
 
+    def watch(self, stop: threading.Event, interval: float = 1.0) -> Iterator[Optional[FrozenSet[str]]]:
+        if self.dialect == "sqlite":
+            yield from self._watch_sqlite(stop, interval)
+        else:
+            yield from self._watch_postgres(stop, interval)
+
+    def _watch_sqlite(self, stop: threading.Event, interval: float) -> Iterator[Optional[FrozenSet[str]]]:
+        connection = self._connect()
+        try:
+            version = connection.execute("PRAGMA data_version").fetchone()[0]
+            yield None
+            while not stop.wait(interval):
+                current = connection.execute("PRAGMA data_version").fetchone()[0]
+                if current != version:
+                    version = current
+                    yield None
+        finally:
+            connection.close()
+
+    def _watch_postgres(self, stop: threading.Event, interval: float) -> Iterator[Optional[FrozenSet[str]]]:
+        connection = self._connect(keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3)
+        try:
+            connection.execute("LISTEN " + schema.CHANGE_CHANNEL)
+            yield None
+            quiet = 0.0
+            while not stop.is_set():
+                topics = frozenset(n.payload for n in connection.notifies(timeout=interval))
+                if topics:
+                    quiet = 0.0
+                    yield topics
+                    continue
+                quiet += interval
+                if quiet >= PG_WATCH_PROBE_S:
+                    connection.execute("SELECT 1")
+                    quiet = 0.0
+        finally:
+            connection.close()
+
     def close(self) -> None:
         with self._lock:
             idle, self._idle = self._idle, []
@@ -239,7 +278,9 @@ class Store:
                 if version <= current:
                     continue
                 for statement in statements:
-                    tx.execute(schema.render(statement, self.dialect))
+                    rendered = schema.render(statement, self.dialect)
+                    if rendered is not None:
+                        tx.execute(rendered)
                 tx.execute("INSERT INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
                            (version, description, now()))
                 if version == 1:

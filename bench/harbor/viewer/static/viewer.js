@@ -19,7 +19,7 @@ function timeTitle(r) {
   const queue = r.lifecycle ? `排队 ${dur(r.lifecycle.queue_s)}（不计入） · ` : '';
   return queue + timeParts(r).filter(([, v]) => v !== null && v !== undefined).map(([, v, l]) => `${l} ${dur(v)}`).join(' · ');
 }
-const REFRESH_S = 10;
+const POLL_S = 10;
 
 const PROFILE_COLORS = ['#6a9dd9', '#71b69e', '#d8af65', '#a99be0', '#eb7c8e', '#5cb8c8', '#c76f5e'];
 const profileColor = (index) => PROFILE_COLORS[index % PROFILE_COLORS.length];
@@ -34,7 +34,8 @@ const PRICE_LABELS = Object.fromEntries(BOARD_PRICE_SCHEDULES);
 const MAX_TARGETS = 8;
 const COST_VIEWS = new Set(['overview', 'profile', 'task', 'job', 'trial', 'leaderboard', 'compare', 'trace']);
 
-const state = { auto: true, countdown: REFRESH_S, timer: null, busy: false, overviewDirty: false, live: false,
+const state = { auto: true, countdown: POLL_S, timer: null, busy: false, overviewDirty: false, live: false, poll: false,
+  changes: null, stale: false,
 
   jobFilter: 'all', jobSearch: '', suite: null, comparisons: new Map(), sort: { key: 'task', dir: 1 }, selected: new Set(),
   suitePick: null, profileSuite: 'all', profileModel: 'all', taskFilter: 'all', taskSearch: '', taskSort: 'default',
@@ -336,6 +337,7 @@ async function render() {
   if (state.busy) return;
   state.busy = true;
   state.editing = false;
+  state.poll = false;
   if (location.hash === '#/new') history.replaceState(null, '', '#/');
   const hash = location.hash;
   const r = route();
@@ -4002,6 +4004,7 @@ async function renderLogin() {
     catalog.can_run ? '当前工作台未启用 Metask 账号登录。' : '只读模式'));
   const login = await api('/api/login');
   state.live = login.running;
+  state.poll = login.running;
   const signedIn = catalog.login.signed_in || login.signed_in;
   const button = h('button', { class: 'button', disabled: login.running, onclick: async () => {
     button.disabled = true;
@@ -4458,6 +4461,7 @@ function cachesPanel(m) {
 }
 async function renderMonitor(name) {
   state.live = true;
+  state.poll = true;
   navCurrent('monitor');
   $('#title').textContent = '监控';
   crumbs([{ text: 'Profiles', href: '#/' }, { text: '执行机器的负载、网络、镜像源、Docker 和缓存' }]);
@@ -4476,13 +4480,33 @@ async function renderMonitor(name) {
 }
 
 // ------------------------------------------------------------ refresh loop
+function editing() { return Boolean(document.querySelector('.run-dialog[open]') || state.editing); }
 function tick() {
   const label = $('#countdown');
-  if (document.querySelector('.run-dialog[open]') || state.editing) { label.textContent = '编辑中'; return; }
+  if (document.hidden) return;
+  if (editing()) { label.textContent = '编辑中'; return; }
   if (!state.auto || !state.live) { label.textContent = state.live ? '已暂停' : '无运行中'; return; }
+  if (!state.poll) {
+    label.textContent = state.changes?.readyState === EventSource.OPEN ? '实时' : '连接中';
+    if (state.stale && !state.busy) { state.stale = false; render(); }
+    return;
+  }
   state.countdown -= 1;
   label.textContent = state.countdown + 's';
-  if (state.countdown <= 0) { state.countdown = REFRESH_S; render(); }
+  if (state.countdown <= 0) { state.countdown = POLL_S; render(); }
+}
+function watchChanges() {
+  if (document.hidden) {
+    state.changes?.close();
+    state.changes = null;
+    return;
+  }
+  if (state.changes) return;
+  const source = new EventSource('/api/changes');
+  let opened = false;
+  source.onopen = () => { if (opened) state.stale = true; opened = true; };
+  source.onmessage = () => { state.stale = true; };
+  state.changes = source;
 }
 document.addEventListener('DOMContentLoaded', () => {
   $('#create-run').addEventListener('click', openRunDialog);
@@ -4494,7 +4518,7 @@ document.addEventListener('DOMContentLoaded', () => {
       render();
     });
   }
-  $('#refresh').addEventListener('click', () => { state.countdown = REFRESH_S; render(); });
+  $('#refresh').addEventListener('click', () => { state.countdown = POLL_S; render(); });
   $('#auto').addEventListener('click', (e) => { state.auto = !state.auto; e.currentTarget.setAttribute('aria-pressed', String(state.auto)); tick(); });
   window.addEventListener('hashchange', (event) => {
     const dialog = document.querySelector('.run-dialog[open]');
@@ -4512,10 +4536,15 @@ document.addEventListener('DOMContentLoaded', () => {
       Object.assign(state, draft);
       openRunDialog();
     }
-    state.countdown = REFRESH_S;
+    state.countdown = POLL_S;
     window.scrollTo(0, 0);
     render();
   });
+  document.addEventListener('visibilitychange', () => {
+    watchChanges();
+    if (!document.hidden) { state.stale = false; state.countdown = POLL_S; render(); }
+  });
+  watchChanges();
   render();
   state.timer = setInterval(tick, 1000);
 });

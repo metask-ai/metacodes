@@ -494,6 +494,15 @@ class Workbench:
         """Historical imports can take a while; a service serves meanwhile."""
         self.library.start_background()
 
+    def watch_changes(self) -> None:
+        self.library.watch()
+
+    def change_version(self) -> int:
+        return self.library.change_version()
+
+    def wait_change(self, seen: int, timeout: float) -> int:
+        return self.library.wait_change(seen, timeout)
+
     def close(self) -> None:
         if self.profiles is not None:
             self.profiles.stop()
