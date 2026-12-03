@@ -4450,6 +4450,11 @@ const ForkExecutorContext = struct {
         } else null;
 
         const kg_inputs = self.session.kgRunInputs();
+        var kg_first_request: core.agent_session.AgentSession.KgFirstRequest = switch (mode) {
+            .external_run_root => self.session.kgFirstRequest(self.activation.rendered_body),
+            .model_tool => .{ .allocator = allocator },
+        };
+        defer kg_first_request.deinit();
         const child = core.subagent.spawnAgentSink(
             output_allocator,
             child_provider.provider(),
@@ -4517,6 +4522,8 @@ const ForkExecutorContext = struct {
                 .state_root = self.session.workspace.state_root,
                 .additional_dirs = self.session.permission_ctx.match_ctx.additional_dirs,
                 .prebuilt_conversation = child_conversation,
+                .inject_user_context = kg_first_request.user_context,
+                .synthetic_user_input = kg_first_request.recall,
                 .kg = kg_inputs.kg,
                 .kg_projects_dir = kg_inputs.projects_dir,
             },

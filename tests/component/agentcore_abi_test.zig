@@ -19944,6 +19944,54 @@ test "L2 knowledge graph: an explicit fork Skill reaches the Session's graph" {
     try std.testing.expect(!unavailable);
 }
 
+test "L2 knowledge graph: an explicit fork Skill's first request carries the graph summary and the recalled memory, as a text Run's does" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var kg_env: KgEnv = undefined;
+    if (!try kg_env.init(&fixture)) return error.SkipZigTest;
+    defer kg_env.deinit();
+    const a = fixture.arena();
+    try writeSkillFixture(a, fixture.settings.root, "forked", "---\nname: Forked\ndescription: Explains the parser\ncontext: fork\n---\nWhy does the zebrafish parser reject tabs in headers?");
+    const bodies = [_][]const u8{
+        teamToolSse("r1", "KgRemember", "{\\\"text\\\":\\\"The zebrafish parser rejects tabs in headers.\\\",\\\"kind\\\":\\\"decision\\\"}"),
+        teamToolSse("r2", "KgRemember", "{\\\"text\\\":\\\"Release builds are signed on the build farm only.\\\",\\\"kind\\\":\\\"decision\\\"}"),
+        teamToolSse("r3", "KgRemember", "{\\\"text\\\":\\\"The billing service retries webhooks three times.\\\",\\\"kind\\\":\\\"decision\\\"}"),
+        FINAL_SSE,
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("KgRemember")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    {
+        var writer: SessionHost = undefined;
+        try writer.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+        defer writer.deinit();
+        _ = try writer.run("note how the zebrafish parser handles tabs");
+    }
+    var reader: SessionHost = undefined;
+    try reader.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer reader.deinit();
+    var ids: ForkSkillIds = undefined;
+    try bindForkSkill(&fixture, &reader, fixture.settings.root, &ids);
+    _ = try reader.run("why the zebrafish parser rejects tabs in headers");
+    const result = try runForkSkill(&fixture, &reader, ids.skill_id, ids.revision);
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 6), server.requestCount());
+    const text_body = try requestBody(server, 4);
+    const fork_body = try requestBody(server, 5);
+    const text_recalled = std.mem.indexOf(u8, text_body, "The zebrafish parser rejects tabs in headers.") != null;
+    const fork_recalled = std.mem.indexOf(u8, fork_body, "The zebrafish parser rejects tabs in headers.") != null;
+    const text_summary = std.mem.indexOf(u8, text_body, "# Knowledge Graph") != null;
+    const fork_summary = std.mem.indexOf(u8, fork_body, "# Knowledge Graph") != null;
+    try std.testing.expect(text_recalled and text_summary);
+    try std.testing.expect(fork_recalled and fork_summary);
+}
+
 const SessionHost = struct {
     fixture: *AuthFixture,
     runtime: ?*wire.RuntimeHandle = null,

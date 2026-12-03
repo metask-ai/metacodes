@@ -2176,10 +2176,35 @@ pub const AgentSession = struct {
         };
     }
 
+    pub const KgFirstRequest = struct {
+        allocator: std.mem.Allocator,
+        user_context: ?[]u8 = null,
+        recall: ?[]u8 = null,
+
+        pub fn deinit(self: *KgFirstRequest) void {
+            if (self.user_context) |text| self.allocator.free(text);
+            if (self.recall) |text| self.allocator.free(text);
+            self.* = undefined;
+        }
+    };
+
+    pub fn kgFirstRequest(self: *AgentSession, prompt: []const u8) KgFirstRequest {
+        var result: KgFirstRequest = .{ .allocator = self.allocator, .user_context = self.kgUserContext() };
+        var conversation = Conversation.init(self.allocator);
+        defer conversation.deinit();
+        conversation.appendText(.user, prompt) catch return result;
+        result.recall = self.kgRecallFrom(&conversation);
+        return result;
+    }
+
     fn kgRecall(self: *AgentSession) ?[]u8 {
+        return self.kgRecallFrom(&self.conversation);
+    }
+
+    fn kgRecallFrom(self: *AgentSession, conversation: *const Conversation) ?[]u8 {
         const kg = self.kg orelse return null;
         const client = kg.readyClient() orelse return null;
-        return @import("metacodes-coding").kg.scoped_recall.build(self.allocator, client, &self.conversation, &self.abort_signal, .{ .advisor = kg.advisor() }) catch |err| {
+        return @import("metacodes-coding").kg.scoped_recall.build(self.allocator, client, conversation, &self.abort_signal, .{ .advisor = kg.advisor() }) catch |err| {
             log.warn("kg", "recall skipped: {s}", .{@errorName(err)});
             return null;
         };

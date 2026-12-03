@@ -837,6 +837,12 @@ metacodes-core.agent_session.AgentSession.KgRunInputs.projects_dir: []const u8 =
 metacodes-core.agent_session.AgentSession.KgRunInputs.memdir_abs: []const u8 = ""
 metacodes-core.agent_session.AgentSession.KgRunInputs.jev: ?*@import("advisor.zig").Advisor = null
 metacodes-core.agent_session.AgentSession.kgRunInputs: fn kgRunInputs(self: *AgentSession) KgRunInputs
+metacodes-core.agent_session.AgentSession.KgFirstRequest: struct
+metacodes-core.agent_session.AgentSession.KgFirstRequest.allocator: std.mem.Allocator
+metacodes-core.agent_session.AgentSession.KgFirstRequest.user_context: ?[]u8 = null
+metacodes-core.agent_session.AgentSession.KgFirstRequest.recall: ?[]u8 = null
+metacodes-core.agent_session.AgentSession.KgFirstRequest.deinit: fn deinit(self: *KgFirstRequest) void
+metacodes-core.agent_session.AgentSession.kgFirstRequest: fn kgFirstRequest(self: *AgentSession, prompt: []const u8) KgFirstRequest
 metacodes-core.agent_session.AgentSession.destroy: fn destroy(self: *AgentSession) LifecycleError!void
 metacodes-core.agent_session.AgentSession.isPoisoned: fn isPoisoned(self: *AgentSession) bool
 metacodes-core.agent_session.AgentSession.pluginGeneration: fn pluginGeneration(self: *const AgentSession) plugin_contract.GenerationId
@@ -1258,6 +1264,8 @@ metacodes-core.subagent.SpawnOptions.max_turns: u32 = 20
 metacodes-core.subagent.SpawnOptions.retractable_stream_retries: u8 = 0
 metacodes-core.subagent.SpawnOptions.model_error_out: ?*?@import("model_error.zig").Detail = null
 metacodes-core.subagent.SpawnOptions.system_prompt: ?[]const u8 = null
+metacodes-core.subagent.SpawnOptions.inject_user_context: ?[]const u8 = null
+metacodes-core.subagent.SpawnOptions.synthetic_user_input: ?[]const u8 = null
 metacodes-core.subagent.SpawnOptions.cost_budget_usd: ?f64 = null
 metacodes-core.subagent.SpawnOptions.background_request: ?*const std.atomic.Value(bool) = null
 metacodes-core.subagent.SpawnOptions.goal_meter: ?*@import("goal.zig").Meter = null
