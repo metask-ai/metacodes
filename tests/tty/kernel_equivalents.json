@@ -123,6 +123,20 @@
     "test_editing": {
       "kind": "tui"
     },
+    "test_feedback": {
+      "kind": "mixed",
+      "kernel_tests": [
+        "packages/runner/src/feedback.zig: a report carries the environment labels and drops what it does not have",
+        "packages/runner/src/feedback.zig: the diagnostics of a model failure keep its structure and never its message",
+        "packages/runner/src/feedback.zig: a report with attachments is multipart with the report first",
+        "packages/runner/src/feedback.zig: the Metask token goes only to the built-in feedback origin",
+        "packages/runner/src/feedback.zig: the server's answer becomes an id, a size refusal or a refusal with its reason",
+        "packages/runner/src/feedback_bundle.zig: the preview lists each file, its size and the lines that had secrets",
+        "packages/runner/src/feedback_bundle.zig: a stored zip reads back through std.zip with every entry intact",
+        "packages/runner/src/feedback_reproduce.zig: the restored meta keeps the reported model and summary, and names the report",
+        "packages/runner/src/feedback_reproduce.zig: the summary shows the version, model and diagnostics of the report"
+      ]
+    },
     "test_generating": {
       "kind": "mixed",
       "kernel_tests": [
