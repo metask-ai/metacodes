@@ -662,6 +662,7 @@ metacodes-core.agent_session.SessionConfig.model_capabilities: []const image_cap
 metacodes-core.agent_session.SessionConfig.permission_mode: types.PermissionMode = .default
 metacodes-core.agent_session.SessionConfig.permission_rules: ?permission_settings.RuleSetInput = null
 metacodes-core.agent_session.SessionConfig.workspace: WorkspaceConfig
+metacodes-core.agent_session.SessionConfig.kg_state_root: []const u8 = ""
 metacodes-core.agent_session.SessionConfig.artifact_store: ArtifactStoreConfig = .disabled
 metacodes-core.agent_session.SessionConfig.run_journal: RunJournalConfig = .ephemeral
 metacodes-core.agent_session.SessionConfig.run_control: RunControlConfig = .{}
@@ -830,6 +831,12 @@ metacodes-core.agent_session.AgentSession.callback_failed: bool = false
 metacodes-core.agent_session.AgentSession.makeDetachedProvider: fn makeDetachedProvider(self: *AgentSession) !provider_factory.OwnedProvider
 metacodes-core.agent_session.AgentSession.create: fn create(runtime: *AgentRuntime, config: SessionConfig) !*AgentSession
 metacodes-core.agent_session.AgentSession.createRestored: fn createRestored( runtime: *AgentRuntime, config: SessionConfig, restored: RestoredSessionState, ) !*AgentSession
+metacodes-core.agent_session.AgentSession.KgRunInputs: struct
+metacodes-core.agent_session.AgentSession.KgRunInputs.kg: ?*@import("client.zig").KgClient = null
+metacodes-core.agent_session.AgentSession.KgRunInputs.projects_dir: []const u8 = ""
+metacodes-core.agent_session.AgentSession.KgRunInputs.memdir_abs: []const u8 = ""
+metacodes-core.agent_session.AgentSession.KgRunInputs.jev: ?*@import("advisor.zig").Advisor = null
+metacodes-core.agent_session.AgentSession.kgRunInputs: fn kgRunInputs(self: *AgentSession) KgRunInputs
 metacodes-core.agent_session.AgentSession.destroy: fn destroy(self: *AgentSession) LifecycleError!void
 metacodes-core.agent_session.AgentSession.isPoisoned: fn isPoisoned(self: *AgentSession) bool
 metacodes-core.agent_session.AgentSession.pluginGeneration: fn pluginGeneration(self: *const AgentSession) plugin_contract.GenerationId

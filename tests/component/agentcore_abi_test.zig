@@ -19877,6 +19877,73 @@ test "L2 knowledge graph: a learning turn on a Session with a durable run journa
     try std.testing.expect(std.mem.indexOf(u8, records, field) != null);
 }
 
+test "L2 knowledge graph: a Session's graph lives under the Runtime's state directory, as the kg table's does" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var kg_env: KgEnv = undefined;
+    if (!try kg_env.init(&fixture)) return error.SkipZigTest;
+    defer kg_env.deinit();
+    var store_override = try EnvOverride.set("METACODES_KG_STORE", "kg-store.kg");
+    defer store_override.restore();
+    const a = fixture.arena();
+    const bodies = [_][]const u8{
+        teamToolSse("r1", "KgRemember", "{\\\"text\\\":\\\"Runtime root marker.\\\",\\\"kind\\\":\\\"decision\\\"}"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("KgRemember")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.settings.root);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, &settings, &callbacks, null);
+    defer host.deinit();
+    _ = try host.run("remember this marker");
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "kg_unavailable") == null);
+    const expected = try std.fs.path.join(a, &.{ fixture.settings.root, "kg-store.kg" });
+    const other = try std.fs.path.join(a, &.{ fixture.settings.root, ".metacodes", "kg-store.kg" });
+    try std.testing.expect(pathExists(expected));
+    try std.testing.expect(!pathExists(other));
+}
+
+test "L2 knowledge graph: an explicit fork Skill reaches the Session's graph" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var kg_env: KgEnv = undefined;
+    if (!try kg_env.init(&fixture)) return error.SkipZigTest;
+    defer kg_env.deinit();
+    const a = fixture.arena();
+    try writeSkillFixture(a, fixture.settings.root, "forked", "---\nname: Forked\ndescription: Remembers a decision\ncontext: fork\n---\nRemember the decision with KgRemember.");
+    const bodies = [_][]const u8{
+        FINAL_SSE,
+        teamToolSse("r1", "KgRemember", "{\\\"text\\\":\\\"Fork root marker.\\\",\\\"kind\\\":\\\"decision\\\"}"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("KgRemember")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var ids: ForkSkillIds = undefined;
+    try bindForkSkill(&fixture, &host, fixture.settings.root, &ids);
+    _ = try host.run("warm up the Session graph");
+    const result = try runForkSkill(&fixture, &host, ids.skill_id, ids.revision);
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    const body = try requestBody(server, 2);
+    const unavailable = std.mem.indexOf(u8, body, "kg_unavailable") != null;
+    try std.testing.expect(!unavailable);
+}
+
 const SessionHost = struct {
     fixture: *AuthFixture,
     runtime: ?*wire.RuntimeHandle = null,

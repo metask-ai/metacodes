@@ -3234,9 +3234,9 @@ recalls is the Session's concern, not the Host's.
 A Runtime that names any of `KgRemember`, `KgRecall`, `KgContext` and
 `FormalAuditTask` in `builtin_tools` gives each Session that selects one the
 project's graph, opened as `kg` opens it: the workspace root's git root is the
-project, the state root is the Session's workspace state root or else the
-Runtime's. The Session probes the graph in the background from its creation
-and waits for that probe at its first Run; it starts no TinyKG service either,
+project and the Runtime's state root holds the graph. The Session probes the
+graph in the background from its creation and waits for that probe before its
+first Run or Skill invocation, and a forked Skill's child uses the same graph; it starts no TinyKG service either,
 so a graph that is not reachable leaves the tools reporting it unavailable.
 With a ready graph every Run's first request carries what the CLI's carries:
 the graph's startup summary and the auto-memory index as user context, and the

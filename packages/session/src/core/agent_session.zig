@@ -899,6 +899,7 @@ pub const SessionConfig = struct {
     permission_mode: types.PermissionMode = .default,
     permission_rules: ?permission_settings.RuleSetInput = null,
     workspace: WorkspaceConfig,
+    kg_state_root: []const u8 = "",
     /// Session-stable recoverable Tool Result storage. AgentCore uses
     /// `session_under_workspace_home`; CLI callers that already own a
     /// transcript directory use `exact_root` at the lower agent-loop seam.
@@ -2136,20 +2137,16 @@ pub const AgentSession = struct {
         }
         for (KG_BUILTIN_TOOLS) |name| {
             if (selected_tools.contains(name)) {
-                self.attachKg();
+                self.attachKg(config.kg_state_root);
                 break;
             }
         }
         return self;
     }
 
-    fn attachKg(self: *AgentSession) void {
-        const resolved = if (self.workspace.state_root.len == 0) @import("metacodes-base").util.state_root.resolve() catch |err| {
-            log.warn("kg", "no state root for the knowledge graph: {s}", .{@errorName(err)});
-            return;
-        } else null;
+    fn attachKg(self: *AgentSession, state_root: []const u8) void {
         const kg = kg_attachment.Attachment.attach(self.allocator, .{
-            .state_root = if (resolved) |root| root.path else self.workspace.state_root,
+            .state_root = if (state_root.len > 0) state_root else self.workspace.state_root,
             .workspace_root = self.workspace.root,
             .home = self.workspace.home,
             .identity = self.session_id.asSlice(),
@@ -2159,6 +2156,24 @@ pub const AgentSession = struct {
         };
         self.kg = kg;
         if (kg.memdir_abs.len > 0) self.permission_ctx.memdir_abs = kg.memdir_abs;
+    }
+
+    pub const KgRunInputs = struct {
+        kg: ?*@import("metacodes-coding").kg.client.KgClient = null,
+        projects_dir: []const u8 = "",
+        memdir_abs: []const u8 = "",
+        jev: ?*@import("metacodes-jev").advisor.Advisor = null,
+    };
+
+    pub fn kgRunInputs(self: *AgentSession) KgRunInputs {
+        const kg = self.kg orelse return .{};
+        kg.settle();
+        return .{
+            .kg = if (kg.client) |*client| client else null,
+            .projects_dir = kg.projects_dir,
+            .memdir_abs = kg.memdir_abs,
+            .jev = kg.advisor(),
+        };
     }
 
     fn kgRecall(self: *AgentSession) ?[]u8 {
@@ -3713,7 +3728,7 @@ pub const AgentSession = struct {
         };
 
         const policy = self.run_policy.policy;
-        if (self.kg) |kg| kg.settle();
+        const kg_inputs = self.kgRunInputs();
         const kg_recall: ?[]u8 = switch (input) {
             .prompts, .led_prompts, .record => self.kgRecall(),
             .resumption => null,
@@ -3783,10 +3798,10 @@ pub const AgentSession = struct {
             // Issue #277: the team tools execute against this; the SWARM
             // addendum rides the system prompt while a team is active.
             .swarm = if (self.swarm) |*s| s else null,
-            .kg = if (self.kg) |kg| (if (kg.client) |*client| client else null) else null,
-            .kg_projects_dir = if (self.kg) |kg| kg.projects_dir else "",
-            .memdir_abs = if (self.kg) |kg| kg.memdir_abs else "",
-            .jev = if (self.kg) |kg| kg.advisor() else null,
+            .kg = kg_inputs.kg,
+            .kg_projects_dir = kg_inputs.projects_dir,
+            .memdir_abs = kg_inputs.memdir_abs,
+            .jev = kg_inputs.jev,
             .inject_user_context = kg_context,
             .synthetic_user_input = kg_recall,
         };
