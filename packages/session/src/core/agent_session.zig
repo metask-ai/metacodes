@@ -7,6 +7,7 @@
 const std = @import("std");
 const sync = @import("platform").sync;
 const telemetry_mod = @import("metacodes-telemetry").telemetry;
+const model_tiers_mod = @import("metacodes-ai").api.model_tiers;
 const types = @import("metacodes-ai").types;
 const provider_factory = @import("metacodes-ai").api.provider_factory;
 const model_error = @import("metacodes-ai").api.model_error;
@@ -1793,6 +1794,8 @@ pub const AgentSession = struct {
     telemetry: ?telemetry_mod.RunTelemetry = null,
     metask_ledger: bool = false,
     run_policy: run_policy_mod.Owned,
+    tier_tables: std.heap.ArenaAllocator,
+    model_tiers: ?*const model_tiers_mod.ProviderTiers = null,
     background_request: std.atomic.Value(bool) = .init(false),
     hooks: ?hook_files.Loaded = null,
     /// Issue #445: the Session's scheduled prompts, present when it selected
@@ -2110,6 +2113,7 @@ pub const AgentSession = struct {
             .jobs = jobs,
             .tasks = TaskStore.init(allocator),
             .run_policy = run_policy_mod.Owned.initEmpty(allocator),
+            .tier_tables = std.heap.ArenaAllocator.init(allocator),
             .cron = cron,
             .session_rules = .{},
             .imported_permission_rules = imported_permission_rules,
@@ -2369,6 +2373,7 @@ pub const AgentSession = struct {
         self.run_inputs.deinit();
         if (self.jobs) |*registry| registry.deinit();
         self.run_policy.deinit();
+        self.tier_tables.deinit();
         if (self.hooks) |*loaded| loaded.deinit();
         if (self.cron) |*registry| registry.deinit();
         if (self.imported_permission_rules) |*rules| rules.deinit();
@@ -2914,10 +2919,22 @@ pub const AgentSession = struct {
             .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => return error.SessionBusy,
             .poisoned, .destroying => return error.InvalidSessionState,
         }
+        const tiers = if (next.policy.model_tiers) |table| try self.keepTiers(table) else null;
         const instructions_changed = self.run_policy.policy.project_instructions != policy.project_instructions;
         self.run_policy.deinit();
         self.run_policy = next;
+        self.model_tiers = tiers;
         if (instructions_changed) self.resetFirstUserContext();
+    }
+
+    fn keepTiers(self: *AgentSession, table: model_tiers_mod.ProviderTiers) error{OutOfMemory}!*const model_tiers_mod.ProviderTiers {
+        const arena = self.tier_tables.allocator();
+        const kept = try arena.create(model_tiers_mod.ProviderTiers);
+        kept.* = table;
+        inline for (.{ &kept.low, &kept.mid, &kept.high }) |spec| {
+            if (spec.model) |model| spec.model = try arena.dupe(u8, model);
+        }
+        return kept;
     }
 
     pub const HookSummary = struct {
@@ -3889,7 +3906,7 @@ pub const AgentSession = struct {
             .tool_result_metrics = &self.tool_result_metrics,
             .sandbox = self.workspace.sandbox(),
             .parent_model = self.model,
-            .model_tiers = if (self.run_policy.policy.model_tiers != null) &self.run_policy.policy.model_tiers.? else null,
+            .model_tiers = self.model_tiers,
             .colorize = false,
             .system_prompt = system_prompt,
             .goal_meter = &self.goal_meter,
@@ -4429,6 +4446,26 @@ fn createTestSession(runtime: *AgentRuntime, mode: types.PermissionMode, root: [
         .workspace = .{ .root = root },
         .allowed_tools = &.{"Read"},
     });
+}
+
+test "a Run's tier table outlives the run policy that named it, so a background sub-agent keeps reading it after set_run_policy" {
+    const a = std.testing.allocator;
+    const runtime = try createTestRuntime(a);
+    defer runtime.destroy() catch unreachable;
+    const cwd = try testCwd();
+    defer a.free(cwd);
+    const session = try createTestSession(runtime, .default, cwd);
+    defer session.destroy() catch unreachable;
+    var model = "tier-low-model".*;
+    try session.setRunPolicy(.{ .model_tiers = .{ .low = .{ .model = &model } } });
+    @memset(&model, 'x');
+    const borrowed = session.model_tiers.?;
+    try session.setRunPolicy(.{});
+    try std.testing.expect(session.model_tiers == null);
+    var other = "tier-other-model".*;
+    try session.setRunPolicy(.{ .model_tiers = .{ .low = .{ .model = &other } } });
+    try std.testing.expectEqualStrings("tier-low-model", borrowed.low.model.?);
+    try std.testing.expectEqualStrings("tier-other-model", session.model_tiers.?.low.model.?);
 }
 
 test "a session's named endpoint can connect to IPv4 while IPv6 is still pending" {

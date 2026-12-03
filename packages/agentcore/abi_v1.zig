@@ -6659,8 +6659,6 @@ fn restoreHealth(
         .complete;
 }
 
-/// Construct a facade only from canonical, already-bounded inputs. The caller
-/// retains `skill_binding` on failure and transfers it on success.
 fn usesMetaskGateway(base_url: ?[]const u8) bool {
     const base = base_url orelse return false;
     const root = core.state_root.resolve() catch return false;
@@ -6670,6 +6668,8 @@ fn usesMetaskGateway(base_url: ?[]const u8) bool {
     return auth_login.underGateway(base, gateway);
 }
 
+/// Construct a facade only from canonical, already-bounded inputs. The caller
+/// retains `skill_binding` on failure and transfers it on success.
 fn buildAbiSession(
     runtime: *AbiRuntime,
     config: SessionBuildConfig,

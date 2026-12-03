@@ -802,6 +802,8 @@ metacodes-core.agent_session.AgentSession.lsp: ?*@import("service.zig").Service 
 metacodes-core.agent_session.AgentSession.telemetry: ?telemetry_mod.RunTelemetry = null
 metacodes-core.agent_session.AgentSession.metask_ledger: bool = false
 metacodes-core.agent_session.AgentSession.run_policy: run_policy_mod.Owned
+metacodes-core.agent_session.AgentSession.tier_tables: std.heap.ArenaAllocator
+metacodes-core.agent_session.AgentSession.model_tiers: ?*const model_tiers_mod.ProviderTiers = null
 metacodes-core.agent_session.AgentSession.background_request: std.atomic.Value(bool) = .init(false)
 metacodes-core.agent_session.AgentSession.hooks: ?hook_files.Loaded = null
 metacodes-core.agent_session.AgentSession.cron: ?CronRegistry = null
