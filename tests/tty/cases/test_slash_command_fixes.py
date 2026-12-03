@@ -118,3 +118,15 @@ def test_add_dir_refuses_a_missing_path(bin_path):
     if a.final.find_row("Added working directory") is not None:
         a._fail("/add-dir must not add a path that does not exist")
     a.assert_box_present()
+
+
+def test_memory_edit_without_an_editor_creates_no_file(bin_path):
+    cwd = case_tmpdir("cc-tty-memory-edit-")
+    raw = run(bin_path, submit("/memory edit project", "not set") + ["strictsleep:0.5"],
+              cwd=cwd, env={"VISUAL": None, "EDITOR": None})
+    a = TTYAssert(raw)
+    if a.final.find_row("$VISUAL/$EDITOR not set") is None:
+        a._fail("/memory edit without an editor should say that none is set")
+    if os.path.exists(os.path.join(cwd, "CLAUDE.md")):
+        a._fail("/memory edit without an editor must not create CLAUDE.md")
+    a.assert_box_present()

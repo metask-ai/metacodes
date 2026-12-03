@@ -5666,6 +5666,11 @@ fn editMemorySlot(app: *app_mod.App, allocator: std.mem.Allocator, home: []const
         }
     };
 
+    const editor = std.c.getenv("VISUAL") orelse std.c.getenv("EDITOR") orelse {
+        cmd_output.print("$VISUAL/$EDITOR not set. File is at:\n  {s}\n", .{path});
+        return;
+    };
+
     // mkdir 父目录(~/.claude 等可能不存在);创建空文件(保留已存在,wx 语义)。
     if (std.fs.path.dirname(path)) |d| @import("metacodes-internal").util.fs.mkdirParents(d) catch {};
     {
@@ -5679,10 +5684,6 @@ fn editMemorySlot(app: *app_mod.App, allocator: std.mem.Allocator, home: []const
         }
     }
 
-    const editor = std.c.getenv("VISUAL") orelse std.c.getenv("EDITOR") orelse {
-        cmd_output.print("$VISUAL/$EDITOR not set. File is at:\n  {s}\n", .{path});
-        return;
-    };
     const ed = std.mem.span(editor);
     // 安全(Linus #1):path 含 cwd/home,目录名可合法含 shell 元字符(空格/;/$/`/&&/$(...))。
     // 未引用直接进 system() 的 /bin/sh -c 就是命令注入(`/tmp/a;rm -rf ~` 这种目录名触发)。

@@ -122,6 +122,10 @@ status, compatibility boundaries, and entry points are defined by
   missing path or a file is refused (`FileNotFound`, `NotDir`) and the
   settings stay as they were. This holds in the TUI and in web and daemon,
   where such an `/add-dir` used to succeed and now answers an error.
+- **`/memory edit` creates no file when no editor is set (#1073).** With
+  `$VISUAL` and `$EDITOR` unset it prints the file's path and stops. Before,
+  it first created the file, so `/memory edit project` left an empty
+  `CLAUDE.md` in the repository.
 - **A Host that cancels a permission request no longer poisons the AgentCore
   Session (#1024).** `UI_CANCELLED` on a permission request now denies only
   that tool call: the model receives the recoverable "did not run, cancelled

@@ -58,6 +58,7 @@ const File = struct { path: []const u8, data: []const u8 };
 const Options = struct {
     permission: [:0]const u8 = "bypassPermissions",
     test_hooks: bool = false,
+    editor: ?[*:0]const u8 = null,
     files: []const File = &.{},
 };
 
@@ -96,7 +97,7 @@ const Repl = struct {
             try EnvGuard.set("METACODES_KG_AUTOSTART", "0"),
             try EnvGuard.set("METACODES_TEST_HOOKS", if (options.test_hooks) "1" else null),
             try EnvGuard.set("VISUAL", null),
-            try EnvGuard.set("EDITOR", null),
+            try EnvGuard.set("EDITOR", options.editor),
         };
         errdefer self.restoreEnv();
 
@@ -373,4 +374,28 @@ test "L2 /add-dir resolves a relative directory against the working directory an
     const sub = try std.fs.path.join(testing.allocator, &.{ fx.repo, "sub" });
     defer testing.allocator.free(sub);
     try testing.expectEqualStrings(sub, fx.app.config.add_dirs.?);
+}
+
+test "L2 /memory edit without $VISUAL or $EDITOR creates no file; with an editor it still creates the file it opens (#1073)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    {
+        var fx: Repl = undefined;
+        try fx.init(.{}, &.{REPLY_SSE});
+        defer fx.deinit();
+        try fx.feed("/memory edit project\n/memory edit local\n/memory edit user\n");
+
+        for ([_][]const u8{ "repo/CLAUDE.md", "repo/CLAUDE.local.md", "home/.claude/CLAUDE.md" }) |sub_path| {
+            const path = try fx.path(sub_path);
+            errdefer std.debug.print("created without an editor: {s}\n", .{path});
+            try testing.expect(!pfs.exists(path.ptr));
+        }
+    }
+    {
+        var fx: Repl = undefined;
+        try fx.init(.{ .editor = "true" }, &.{REPLY_SSE});
+        defer fx.deinit();
+        try fx.feed("/memory edit project\n");
+
+        try testing.expect(pfs.exists((try fx.path("repo/CLAUDE.md")).ptr));
+    }
 }
