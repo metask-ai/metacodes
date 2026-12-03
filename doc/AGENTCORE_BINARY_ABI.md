@@ -68,10 +68,16 @@ root table, `auth`, through which a Host signs in, reads what is stored and
 signs out (see "Sign-in and stored credentials"), a ninth, `provider`,
 through which a Host lists, adds, removes, probes and chooses providers (see
 "Provider configuration"), a tenth, `models`, which lists and resolves model
-offers (see "Model offers"), and an eleventh, `agents`, which lists the custom
-agents (see "MCP, Skill and agent management"), which grow the root from 80
-to 112 bytes; the MCP table grows from 40 to 104 bytes with the configuration
-and login slots and the Skill table from 32 to 40 with `set_overrides`.
+offers (see "Model offers"), an eleventh, `agents`, which lists the custom
+agents (see "MCP, Skill and agent management"), a twelfth, `transcript`,
+which lists and reads the saved sessions (see "Saved sessions"), a
+thirteenth, `jobs`, which lists, reads and stops a Session's background jobs
+(see "Background jobs"), and a fourteenth, `kg`, which reads and syncs the
+project's knowledge graph (see "Knowledge graph"), which grow the root from
+80 to 136 bytes; the MCP table grows from 40 to 104 bytes with the
+configuration and login slots, the Skill table from 32 to 40 with
+`set_overrides` and the Team table from 24 to 40 with `deliver_message` and
+`read_inbox`.
 Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
 revision keeps a single meaning. The independent public Completion facade
@@ -84,18 +90,18 @@ revision cut while v1 remains experimental.
 
 The current experimental bundle is **ABI v1 revision 30**. Revision 30 is a
 hard-cut replacement for every earlier revision. The root is no longer a
-capability-tagged flat table. It is a 112-byte exact layout containing the
-stable 16-byte discovery prefix, `buffer_release`, and eleven non-null typed
+capability-tagged flat table. It is a 136-byte exact layout containing the
+stable 16-byte discovery prefix, `buffer_release`, and fourteen non-null typed
 table pointers. Every table is mandatory at discovery; consumers simply avoid
 calling domains they do not use. There is no `query_interface`, string ID,
 optional-capability negotiation, or compatibility shim:
 
-- `metask_agentcore_api_v1` is 112 bytes and requires `abi_revision == 30`;
+- `metask_agentcore_api_v1` is 136 bytes and requires `abi_revision == 30`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
-  Models, and Agents tables are respectively 40, 56, 88, 40, 104, 40, 24, 80,
-  56, 40, and 16 bytes;
-- the root plus child tables expose 63 functions: root `buffer_release` and
-  62 domain slots;
+  Models, Agents, Transcript, Jobs, and Kg tables are respectively 40, 56, 88,
+  40, 104, 40, 40, 80, 56, 40, 16, 32, 32, and 32 bytes;
+- the root plus child tables expose 74 functions: root `buffer_release` and
+  73 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
@@ -172,9 +178,9 @@ optional-capability negotiation, or compatibility shim:
   `model_capability_count` (offset 152), and its last reserved word with the
   nullable `team` pointer (offset 160); `ModelCapabilityV1` is 40 bytes;
 - `GoalSetV1` and `GoalUpdateV1` are respectively 56 and 64 bytes;
-- `TeamConfigV1` is 88 bytes; `TeamApiV1` is 24 bytes;
+- `TeamConfigV1` is 88 bytes; `TeamApiV1` is 40 bytes;
 - `manifest.json` keeps schema version 1 and records revision 30 and root size
-  112. Child-table validation belongs to ABI discovery and is not duplicated in
+  136. Child-table validation belongs to ABI discovery and is not duplicated in
   bundle metadata.
 
 Revision 30 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
@@ -201,7 +207,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 
 | Offset | Field | Contract |
 |---:|---|---|
-| 0 | `struct_size` | exactly 112 |
+| 0 | `struct_size` | exactly 136 |
 | 4 | `abi_version` | exactly 1 |
 | 8 | `abi_revision` | exactly 30 |
 | 12 | `reserved0` | zero |
@@ -212,11 +218,14 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 104-byte table |
 | 64 | `goal` | non-null 40-byte table |
-| 72 | `team` | non-null 24-byte table |
+| 72 | `team` | non-null 40-byte table |
 | 80 | `auth` | non-null 80-byte table |
 | 88 | `provider` | non-null 56-byte table |
 | 96 | `models` | non-null 40-byte table |
 | 104 | `agents` | non-null 16-byte table |
+| 112 | `transcript` | non-null 32-byte table |
+| 120 | `jobs` | non-null 32-byte table |
+| 128 | `kg` | non-null 32-byte table |
 
 Each child begins with `{uint32_t struct_size, uint32_t reserved0}` followed by
 these mandatory slots in this order:
@@ -229,15 +238,18 @@ these mandatory slots in this order:
 | Skill | `resolve_catalog`, `release_catalog`, `bind_policy`, `set_overrides` |
 | MCP | `apply_configuration`, `refresh`, `describe`, `update_selection`, `list_configuration`, `edit_configuration`, `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`, `release_login`, `logout` |
 | Goal | `get`, `set`, `update`, `clear` |
-| Team | `describe`, `poll` |
+| Team | `describe`, `poll`, `deliver_message`, `read_inbox` |
 | Auth | `status`, `begin_login`, `poll_login`, `submit_login_input`, `complete_login`, `cancel_login`, `release_login`, `logout`, `import_token_response` |
 | Provider | `list`, `describe`, `add_custom`, `remove_custom`, `set_default`, `probe` |
 | Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota` |
 | Agents | `list` |
+| Transcript | `list_sessions`, `read_messages`, `resolve_session_id` |
+| Jobs | `list`, `describe`, `cancel` |
+| Kg | `status`, `plan_view`, `sync` |
 
 A validator first checks non-null root alignment and only the stable
 `struct_size`/`abi_version` prefix. It may read later root fields only after the
-exact 112-byte/version check, and may dereference a child only after that child
+exact 136-byte/version check, and may dereference a child only after that child
 pointer is non-null and aligned. Wrong revision, reserved values, child sizes,
 or any null slot reject the entire discovery. The 280-byte Revision 13 root and
 the 64-byte Revision 14 through 22 roots and the 72-byte Revision 23 root
@@ -257,9 +269,9 @@ nonzero reserved word. A Revision 28 library likewise rejects a nonzero
 `RuntimeConfigV1.settings` or any `preview` other than 0 or 1; a Revision 29
 Runtime table is 16 bytes short of Revision 30's 40, which ends with
 `lock_process_spawn` and `unlock_process_spawn`, and every root before the
-`auth`, `provider`, `models` and `agents` tables is 32 bytes short of
-Revision 30's 112, and an MCP or Skill table without the management slots is
-64 or 8 bytes short. Equal sizes never waive the
+`auth`, `provider`, `models`, `agents`, `transcript`, `jobs` and `kg` tables
+is 56 bytes short of Revision 30's 136, and an MCP, Skill or Team table
+without the management slots is 64, 8 or 16 bytes short. Equal sizes never waive the
 exact revision check.
 
 A future stability freeze first requires closure of the open items tracked in
@@ -1446,6 +1458,22 @@ idle-only; a non-lead or team-less Session always writes `{"input":null}`. The
 Host drives a team by creating the member Sessions `describe` lists as pending,
 running them, and feeding each lead Run the `poll` input until the inbox is
 empty.
+
+`team->deliver_message(session, request_json, out_result_json, out_error)`
+sends `{"to","text","summary"}` from this Session to a teammate's inbox,
+checked and written as the `SendMessage` tool does: `to` is a member of the
+Session's own team, `team-lead`, or `*` for every member. It writes
+`{"to","delivered"}`. `team->read_inbox(session, request_json,
+out_result_json, out_error)` writes this Session's unread mail,
+`{"owner","messages":[{"from","text","summary","timestamp","session_id","lease_id"}]}`,
+without marking it read: the lead's `poll` and a member's next Run still take
+it. `session_id` and `lease_id` are the sender's team session and per-spawn
+lease (null in mail older than them): mail from an earlier spawn of a member
+with the same name carries an older lease.
+`deliver_message` waits for no Run and is refused BUSY like a mutation;
+`read_inbox` is refused BUSY like `describe`. A Session without a team, or a
+lead before its `TeamCreate`, is refused `no_team`; an unknown teammate is
+`unknown_recipient`.
 
 ### Active-Run input
 
@@ -2938,6 +2966,81 @@ in effect for every changed name and every name in `names`.
 come from the Runtime's plugins and are not listed here. `load_failures`
 names the files that did not parse.
 
+### Saved sessions
+
+The `transcript` table reads the sessions the CLI and AgentCore Hosts save
+under `<state root>/projects/<cwd hash>/<session id>/` (`transcript.jsonl` and
+`meta.json`). A Session is named by its 24-hex logical id, a byte string on
+the ABI; anything else is `session_not_found`, so an id never becomes a path.
+Every request names the working directory `cwd` (absolute) the sessions were
+saved for. Restoring a Session still goes through `session_control->restore`
+and its own checkpoint bytes.
+
+| Slot | Request | Result |
+|---|---|---|
+| `transcript->list_sessions(runtime, request_json, out_result_json, out_error)` | `{"cwd"}` | `{"project_dir","sessions":[{"session_id","title","model","last_modified_ns","message_count"}]}`, newest first |
+| `transcript->resolve_session_id(runtime, request_json, out_result_json, out_error)` | `{"cwd","query"}` | the newest session whose id starts with `query`, as one `sessions` entry; none is `no_matching_session` |
+| `transcript->read_messages(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","offset":0,"limit":100}` | `{"session_id","total","offset","next_offset","compact_boundary","compact_summary","messages":[{"index","role","origin","blocks":[…]}]}` |
+
+`limit` is 1 to 1000. `next_offset` is null on the last page. `origin` is
+`participant` or `host`; a `text` block's `host_injected` is true for text the
+Host or the harness added (a `host` message, or the progress, delivery and
+test-integrity notes older records carry without `origin`), which a viewer
+hides. Blocks are `text`, `tool_use` (`id`, `name`, `input` as a JSON
+string), `tool_result` (`tool_use_id`, `content`, `is_error`), `thinking`,
+`image` (`media_type`, base64 `data`) and `reasoning_item` (`model` only; the
+item stays opaque). Messages before `compact_boundary` were summarized into
+`compact_summary` for the model and are still listed.
+
+### Background jobs
+
+The `jobs` table lists, reads and stops one Session's background work: the
+shell commands its `Bash` tool started with `run_in_background` (`shell`) and
+its cron jobs (`scheduled`). A Session sees only its own jobs.
+
+| Slot | Request | Result |
+|---|---|---|
+| `jobs->list(session, request_json, out_result_json, out_error)` | `{"if_changed_from"}` (optional) | `{"revision","changed":true,"shell":[…],"scheduled":[…]}`, or `{"revision","changed":false}` when `revision` equals `if_changed_from` |
+| `jobs->describe(session, request_json, out_result_json, out_error)` | `{"kind","id","max_output_bytes":16384}` | `{"job":{…},"stdout":{"total_bytes","tail"},"stderr":{…}}` for `shell`, `{"job":{…}}` for `scheduled` |
+| `jobs->cancel(session, request_json, out_result_json, out_error)` | `{"kind","id"}` | `{"job":{…}}` after it stopped |
+
+A `shell` job is `{"kind":"shell","id","monitor","status","exit_code","started_ms","ended_ms","command"}`
+with `status` `running`, `exited`, `killed` or `failed`; a `scheduled` job is
+`{"kind":"scheduled","id","next_fire_unix","recurring"}`, `recurring` being
+its cron expression or null for a one-shot job. `revision` is a digest of the
+listed jobs below 2^53: a Host polls `list` with the last `revision` and
+redraws only when `changed`. Shell jobs are listed and stopped while a Run is
+in progress; cron jobs belong to the Session's Run, so while one runs
+`scheduled` is null and `describe` or `cancel` of a scheduled job is BUSY.
+`describe` returns the last `max_output_bytes` (at most 1 MiB) of each output
+stream, null once its spool is gone. Stopping a shell job uses the same
+process-group stop as `KillShell`; a job that already ended is `job_finished`
+and an unknown one `job_not_found`.
+
+### Knowledge graph
+
+The `kg` table reads the project's TinyKG through the same client the CLI
+uses. Every request names an absolute `cwd`; the project is its git root (or
+`cwd` outside a repository) and the graph domain is the project's, or
+`METACODES_KG_DOMAIN`. The library starts no TinyKG service: it reaches one
+already configured under `<state root>/kg` or through the `METACODES_KG_*`
+variables.
+
+| Slot | Request | Result |
+|---|---|---|
+| `kg->status(runtime, request_json, out_result_json, out_error)` | `{"cwd"}` | `{"domain","project_root","transport","ready","plan_root_id","degraded": null \| {"kind","message","hint"}}` |
+| `kg->plan_view(runtime, request_json, out_result_json, out_error)` | `{"cwd","root_id"}` | `{"root_id","markdown"}` |
+| `kg->sync(runtime, request_json, out_result_json, out_error)` | `{"cwd"}` | `{"memory_dir","synced","failed","skipped"}` |
+
+`status` probes once and reports a graph that cannot be reached as
+`ready:false` with the reason and the fix (`kind` as in `metacodes doctor`).
+`plan_view` renders the plan rooted at `root_id`, or at the project's saved
+plan root when it is omitted (`no_plan` without one), as `/kg plan` does.
+`sync` re-imports the project's auto-memory files into the graph, as `/kg sync`
+does. Both are refused `kg_unavailable` with the same `kind`, `message` and
+`hint` when the graph is not ready. The table has no recall slot: what a Run
+recalls is the Session's concern, not the Host's.
+
 ### Callback and concurrency matrix
 
 | Path | Concurrency/ordering | Failure semantics |
@@ -3229,7 +3332,7 @@ Revision 30's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract
 would need separately specified layouts and consumer gates.
 
-Revision 30 has no root capability mask. The eleven typed table pointers and
+Revision 30 has no root capability mask. The fourteen typed table pointers and
 their exact layouts are the complete ABI surface and are all mandatory.
 Concrete Runtime and Session configuration still determines which tools and
 callbacks are active; that configuration is not ABI capability negotiation.

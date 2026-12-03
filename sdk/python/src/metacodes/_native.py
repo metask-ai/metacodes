@@ -482,11 +482,14 @@ def _slot_table(name: str, slots: int) -> type:
 SkillApi = _slot_table("SkillApi", 4)
 McpApi = _slot_table("McpApi", 12)
 GoalApi = _slot_table("GoalApi", 4)
-TeamApi = _slot_table("TeamApi", 2)
+TeamApi = _slot_table("TeamApi", 4)
 AuthApi = _slot_table("AuthApi", 9)
 ProviderApi = _slot_table("ProviderApi", 6)
 ModelsApi = _slot_table("ModelsApi", 4)
 AgentsApi = _slot_table("AgentsApi", 1)
+TranscriptApi = _slot_table("TranscriptApi", 3)
+JobsApi = _slot_table("JobsApi", 3)
+KgApi = _slot_table("KgApi", 3)
 
 
 class ApiV1(ctypes.Structure):
@@ -507,10 +510,13 @@ class ApiV1(ctypes.Structure):
         ("provider", ctypes.POINTER(ProviderApi)),
         ("models", ctypes.POINTER(ModelsApi)),
         ("agents", ctypes.POINTER(AgentsApi)),
+        ("transcript", ctypes.POINTER(TranscriptApi)),
+        ("jobs", ctypes.POINTER(JobsApi)),
+        ("kg", ctypes.POINTER(KgApi)),
     ]
 
 
-assert ctypes.sizeof(ApiV1) == 112, "AgentCore Revision 30 root is 112 bytes"
+assert ctypes.sizeof(ApiV1) == 136, "AgentCore Revision 30 root is 136 bytes"
 assert ctypes.sizeof(SessionApi) == 56, "AgentCore Revision 28 Session table is 56 bytes"
 assert ctypes.sizeof(SessionControlApi) == 88, "AgentCore Revision 28 Session Control table is 88 bytes"
 assert ctypes.sizeof(RunOptions) == 40, "AgentCore Revision 28 RunOptionsV1 is 40 bytes"
@@ -596,6 +602,9 @@ class Library:
             ("provider", ProviderApi),
             ("models", ModelsApi),
             ("agents", AgentsApi),
+            ("transcript", TranscriptApi),
+            ("jobs", JobsApi),
+            ("kg", KgApi),
         )
         for name, layout in tables:
             pointer = getattr(api, name)

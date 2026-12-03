@@ -212,6 +212,7 @@ pub const kg = struct {
     pub const ontology_rule_snapshot_adapter = @import("metacodes-coding").kg.ontology_rule_snapshot_adapter;
     pub const plan_commit = @import("metacodes-coding").kg.plan_commit;
     pub const plan_view = @import("metacodes-coding").kg.plan_view;
+    pub const project = @import("metacodes-coding").kg.project;
     pub const provider_audit = @import("metacodes-coding").kg.provider_audit;
     pub const reserved_types = @import("metacodes-coding").kg.reserved_types;
     pub const scoped_recall = @import("metacodes-coding").kg.scoped_recall;
