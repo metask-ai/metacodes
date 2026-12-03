@@ -62,6 +62,7 @@ pub const api = struct {
     pub const request = @import("metacodes-ai").api.request;
     pub const request_overrides = @import("metacodes-ai").api.request_overrides;
     pub const sign_out = @import("metacodes-ai").api.sign_out;
+    pub const stored_sign_in = @import("metacodes-ai").api.stored_sign_in;
     pub const stream = @import("metacodes-ai").api.stream;
     pub const dialects = struct {
         pub const registry = @import("metacodes-ai").api.dialects.registry;
