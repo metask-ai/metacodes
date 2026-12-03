@@ -182,6 +182,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
 
     printStartupBanner(app, allocator, splash);
     splash = .off; // ended (and freed) by the banner
+    if (app.startup_alert) |alert| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.danger, alert, session_theme.theme.reset });
     // A stored default passed over for want of a credential (#485): once.
     if (app.startup_notice) |notice| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.warn, notice, session_theme.theme.reset });
     if (app.startsUnconfigured()) printFirstStartNotice(app);

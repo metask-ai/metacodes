@@ -201,7 +201,12 @@ At start, metacodes takes the first of these that applies:
    `config.json`).
 4. **The default you chose in `/model`** (Tab, "use from now on"), kept in
    `config.json`. When its provider has no key (anymore), it is passed over
-   for the steps below, and the start says so once.
+   for the steps below, and the start says so once. A default on a model only
+   a model list names (one the Metask gateway serves, or OpenRouter's) is
+   looked up there: in the list the gateway serves, or in the copy kept on
+   this machine when that cannot be fetched, then in OpenRouter's. When no
+   list has it, the terminal UI passes it over too and says why in red under
+   its banner; `-p`, `serve` and `--web` stop and say what to do.
 5. **A Metask sign-in**: `--api-key`, `METASK_API_KEY` in the shell, a key in
    `auth.json`, or the Metask session `metacodes login` (or `/login`) stored
    in `oauth/metask.json`; a key comes before the session. `METASK_API_KEY` in this
@@ -335,8 +340,12 @@ never edits the preset: `--model`, `--channel` and `--reasoning-effort`
 replace the preset's model, channel and reasoning effort; `--provider` and
 `--offer` name a route of their own (step 1), and the preset is not used. A
 preset names its route as `--provider` would: when that provider has no key,
-no other provider is used in its place. A resumed session (`--resume`) that
-chose a route for itself in `/model` continues on that route, as before.
+no other provider is used in its place. A `pinned_offer` on a model only a
+model list names is looked up as the `/model` default is (step 4); when no
+list has it, the terminal UI opens without a model and says why in red, and
+`-p`, `serve` and `--web` stop with exit code 2. A resumed session
+(`--resume`) that chose a route for itself in `/model` continues on that
+route, as before.
 
 **Remembering one for a directory.** `directory_presets` maps a directory to a
 preset by name, so editing the preset changes what every directory that names

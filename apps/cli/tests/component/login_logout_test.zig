@@ -1638,7 +1638,13 @@ test "metacodes login --provider metask --oauth-token-json revokes the session i
     try testing.expectEqualStrings("mrt-" ++ NEW_SESSION_TOKEN, try storedRefreshToken(&case));
 }
 
+const Probes = enum { barred, allowed };
+
 fn runCli(case: *Case, cli: []const u8, env: []const []const u8, args: []const []const u8) !Run {
+    return runCliWith(case, cli, .barred, env, args);
+}
+
+fn runCliWith(case: *Case, cli: []const u8, probes: Probes, env: []const []const u8, args: []const []const u8) !Run {
     const a = case.arena();
     var argv: std.ArrayList(?[*:0]const u8) = .empty;
     const base = [_][]const u8{
@@ -1647,10 +1653,13 @@ fn runCli(case: *Case, cli: []const u8, env: []const []const u8, args: []const [
         "PATH=/usr/bin:/bin",
         "METACODES_KG_AUTOSTART=0",
         "METACODES_JEV_URL=off",
-        "METACODES_NO_PROBE=1",
         // Sign-out revokes a stored session at the server (#527): a dead
         // port, never Metask's, unless a case points it at its own mock.
         "METASK_SITE_URL=http://127.0.0.1:9",
+        switch (probes) {
+            .barred => "METACODES_NO_PROBE=1",
+            .allowed => "METACODES_NO_UPDATE_CHECK=1",
+        },
     };
     for (base) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     for (env) |assignment| try argv.append(a, (try a.dupeZ(u8, assignment)).ptr);
@@ -1983,19 +1992,31 @@ test "a stored default without a credential is passed over with one warning, and
     try testing.expectEqual(@as(usize, 1), gateway.requestCount());
 }
 
-fn pinGatewayModel(case: *Case, origin: []const u8, model: []const u8) ![]const u8 {
-    const a = case.arena();
-    const pinned = core.provider_ids.OfferId.derive(.{
+fn gatewayOffer(a: std.mem.Allocator, origin: []const u8, model: []const u8) !core.provider_ids.OfferId {
+    return core.provider_ids.OfferId.derive(.{
         .provider_id = core.provider_ids.Slug.lit("metask"),
         .channel_id = core.provider_ids.Slug.lit("default"),
         .protocol = "anthropic_messages",
         .endpoint_url = try std.fmt.allocPrint(a, "{s}/v1/messages", .{origin}),
         .request_model_id = model,
     });
+}
+
+fn pinGatewayModel(case: *Case, origin: []const u8, model: []const u8) ![]const u8 {
+    const a = case.arena();
+    const pinned = try gatewayOffer(a, origin, model);
     var store = try core.provider_config_store.Store.initHome(a, case.state);
     defer store.deinit();
     _ = try core.provider_config_store.setGlobalSelection(&store, core.provider_selection.RuntimeSelection.pinned(pinned, 1, .global), null, null);
     return std.fmt.allocPrint(a, "offer {s}", .{&pinned.render()});
+}
+
+fn storedSelection(case: *Case) !bool {
+    var store = try core.provider_config_store.Store.initHome(case.arena(), case.state);
+    defer store.deinit();
+    var document = try store.load();
+    defer document.deinit();
+    return document.global_selection != null;
 }
 
 test "a stored default on a model only the Metask gateway lists is found in the list the start fetches with the session, and runs there" {
@@ -2014,8 +2035,8 @@ test "a stored default on a model only the Metask gateway lists is found in the 
     var out = try runCli(&case, cli, &.{}, &.{ "login", "status" });
     errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
     try testing.expectEqual(@as(i32, 0), out.exit_code);
-    try expectContains(out.stderr, try std.fmt.allocPrint(a, "This start looks for the default stored with /model ({s}) in Metask's model list, which it fetches first, and stops if it is not there.\n", .{pin}));
-    try expectContains(out.stderr, try std.fmt.allocPrint(a, "> 4 stored default: {s}, which no model list on this machine has: a start fetches Metask's model list and looks for it there, and stops if it is not there\n", .{pin}));
+    try expectContains(out.stderr, try std.fmt.allocPrint(a, "This start looks for the default stored with /model ({s}) in Metask's model list; if it is not there, the TUI passes it over and says why in red, and -p and the rest stop.\n", .{pin}));
+    try expectContains(out.stderr, try std.fmt.allocPrint(a, "> 4 stored default: {s}, which no model list on this machine has: a start looks for it in Metask's model list; the TUI passes it over if it is not there, -p and the rest stop\n", .{pin}));
     try expectAbsent(out.stderr, "stored default: set");
     try testing.expectEqual(@as(usize, 0), gateway.requestCount());
 
@@ -2032,9 +2053,50 @@ test "a stored default on a model only the Metask gateway lists is found in the 
     try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(turn, "authorization").?);
     try testing.expectEqualStrings("\"glm-5-air\"", turn.jsonField("model").?);
     try expectContains(try case.tmp.dir.readFileAlloc(testing.io, "state/config.json", a, .limited(1 << 20)), "global_selection");
+
+    out = try runCli(&case, cli, &.{}, &.{ "login", "status" });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try expectContains(out.stderr, "This start uses the default stored with /model: Metask · glm-5-air, from the copy of Metask's model list kept on this machine; a start checks the current list first.\n");
+    try expectContains(out.stderr, "> 4 stored default: Metask · glm-5-air, in the copy of Metask's model list kept on this machine; a start checks the current list first\n");
+    try testing.expectEqual(@as(usize, 3), gateway.requestCount());
 }
 
-test "a stored default Metask's list does not have, or that no list can be fetched for, stops with the ways out, as without a session" {
+test "a stored default on a gateway model runs on the copy of Metask's list kept on this machine when the current list cannot be fetched" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    const ok = "HTTP/1.1 200 OK";
+    const unavailable = "HTTP/1.1 503 Service Unavailable";
+    const busy = "{\"error\":\"unavailable\"}";
+    var gateway = try harness.MockServer.startHttpCassette(
+        &.{ GATEWAY_MODELS, GATEWAY_MODELS, ANTHROPIC_SSE, busy, busy, ANTHROPIC_SSE },
+        &.{ ok, ok, ok, unavailable, unavailable, ok },
+    );
+    defer gateway.stop();
+    const origin = try originOf(a, gateway);
+    _ = try pinGatewayModel(&case, origin, "glm-5-air");
+    try case.storeSession(origin, SESSION_TOKEN);
+
+    var out = try runCli(&case, cli, &.{}, &.{ "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqual(@as(usize, 3), gateway.requestCount());
+
+    out = try runCli(&case, cli, &.{}, &.{ "-p", "hi" });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try expectAbsent(out.stderr, "cannot be used");
+    try testing.expectEqual(@as(usize, 6), gateway.requestCount());
+    for (3..5) |index| try testing.expect(std.mem.startsWith(u8, requestLine(gateway.requestAt(index).?), "GET /v1/models"));
+    const turn = gateway.requestAt(5).?;
+    try testing.expect(std.mem.startsWith(u8, requestLine(turn), "POST /v1/messages "));
+    try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(turn, "authorization").?);
+    try testing.expectEqualStrings("\"glm-5-air\"", turn.jsonField("model").?);
+}
+
+test "a stored default Metask's list does not have, or that no list on this machine has, stops -p and says what to do" {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
@@ -2051,8 +2113,9 @@ test "a stored default Metask's list does not have, or that no list can be fetch
     var out = try runCli(&case, cli, &.{}, &.{ "-p", "hi" });
     errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
     try testing.expectEqual(@as(i32, 2), out.exit_code);
-    const ways_out = try std.fmt.allocPrint(a, " --provider metask` starts on your Metask sign-in without it), or remove \"global_selection\" from {s}\n", .{config_path});
-    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) is in neither the built-in models nor Metask's model list.\nPass --provider/--model to choose another route (`", .{pin}));
+    const ways_out = try std.fmt.allocPrint(a, "`, or remove \"global_selection\" from {s}\n", .{config_path});
+    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: Metask's model list does not have it.\nPass --provider/--model to choose another route (`", .{pin}));
+    try expectContains(out.stderr, " --provider metask` starts on your Metask sign-in without it), choose another default with /model in `");
     try expectContains(out.stderr, ways_out);
     try testing.expectEqual(@as(usize, 1), gateway.requestCount());
     try testing.expect(std.mem.startsWith(u8, requestLine(gateway.requestAt(0).?), "GET /v1/models"));
@@ -2060,16 +2123,19 @@ test "a stored default Metask's list does not have, or that no list can be fetch
     try case.storeSession("http://127.0.0.1:9", NEW_SESSION_TOKEN);
     out = try runCli(&case, cli, &.{}, &.{ "-p", "hi" });
     try testing.expectEqual(@as(i32, 2), out.exit_code);
-    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) is not among the built-in models, and Metask's model list could not be fetched: no connection.\nPass --provider/--model to choose another route (`", .{pin}));
+    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: Metask's model list could not be fetched (no connection), and none is kept on this machine.\nPass --provider/--model to choose another route (`", .{pin}));
     try expectContains(out.stderr, ways_out);
 
     try case.tmp.dir.deleteFile(testing.io, "state/oauth/metask.json");
     out = try runCli(&case, cli, &.{}, &.{ "login", "status" });
-    try expectContains(out.stderr, try std.fmt.allocPrint(a, "This start stops: the default stored with /model ({s}) is in no model list on this machine.\n", .{pin}));
-    try expectContains(out.stderr, try std.fmt.allocPrint(a, "> 4 stored default: {s}, which no model list on this machine has: a start stops and says why\n", .{pin}));
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try expectContains(out.stderr, try std.fmt.allocPrint(a, "The default stored with /model ({s}) is in no model list on this machine: the TUI passes it over and says why in red; -p and the rest stop.\n", .{pin}));
+    try expectContains(out.stderr, try std.fmt.allocPrint(a, "  4 stored default: {s}: no model list on this machine has it; the TUI passes it over and says why in red, -p and the rest stop\n", .{pin}));
     out = try runCli(&case, cli, &.{}, &.{ "-p", "hi" });
     try testing.expectEqual(@as(i32, 2), out.exit_code);
-    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the stored selection pins {s}, which the current catalog does not offer;", .{pin}));
+    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: no model list on this machine has it.\nPass --provider/--model to choose another route, choose another default with /model in `", .{pin}));
+    try expectContains(out.stderr, ways_out);
+    try expectAbsent(out.stderr, "which the current catalog does not offer");
 }
 
 test "a gateway that refuses the session for its list gets the session renewed once, as a request would, and the start goes on" {
@@ -2123,7 +2189,7 @@ test "a refused list whose sign-in cannot be renewed stops and says to sign in a
     const out = try runCli(&case, cli, &.{site}, &.{ "-p", "hi" });
     errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
     try testing.expectEqual(@as(i32, 2), out.exit_code);
-    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) is not among the built-in models, and Metask's model list could not be fetched: the Metask sign-in has expired.\nSign in again with `", .{pin}));
+    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: Metask's model list could not be fetched (the Metask sign-in has expired), and none is kept on this machine.\nSign in again with `", .{pin}));
     try expectContains(out.stderr, try std.fmt.allocPrint(a, " login`, pass --provider/--model to choose another route, or remove \"global_selection\" from {s}\n", .{config_path}));
     try testing.expectEqual(@as(usize, 1), gateway.requestCount());
     try testing.expectEqual(@as(usize, 1), issuer.requestCount());
@@ -2141,7 +2207,7 @@ test "a start asked for the Metask key path does not fetch Metask's list with th
     const origin = try originOf(a, gateway);
     const pin = try pinGatewayModel(&case, origin, "glm-5-air");
     try case.storeSession(origin, SESSION_TOKEN);
-    const stops = try std.fmt.allocPrint(a, "error: the stored selection pins {s}, which the current catalog does not offer;", .{pin});
+    const stops = try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: no model list on this machine has it.\nPass --provider/--model to choose another route, choose another default with /model in `", .{pin});
 
     const starts = [_]struct { env: []const []const u8, args: []const []const u8 }{
         .{ .env = &.{"METASK_API_KEY=" ++ METASK_KEY}, .args = &.{ "-p", "hi" } },
@@ -2154,6 +2220,128 @@ test "a start asked for the Metask key path does not fetch Metask's list with th
         try expectContains(out.stderr, stops);
     }
     try testing.expectEqual(@as(usize, 0), gateway.requestCount());
+}
+
+test "a preset that pins a gateway model runs on it, and one Metask's list does not have stops -p and says what to do" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, GATEWAY_MODELS, ANTHROPIC_SSE, GATEWAY_MODELS }, 0);
+    defer gateway.stop();
+    const origin = try originOf(a, gateway);
+    const air = try gatewayOffer(a, origin, "glm-5-air");
+    const gone = try gatewayOffer(a, origin, "glm-6-gone");
+    try case.write("state/config.json", try std.fmt.allocPrint(a,
+        \\{{"presets": {{"work": {{"target": {{"kind": "pinned_offer", "offer_id": "{s}", "offer_revision": 1}}}},
+        \\ "gone": {{"target": {{"kind": "pinned_offer", "offer_id": "{s}", "offer_revision": 1}}}}}}}}
+    , .{ &air.render(), &gone.render() }));
+    const config_path = try std.fs.path.join(a, &.{ case.state, "config.json" });
+    try case.storeSession(origin, SESSION_TOKEN);
+
+    var out = try runCli(&case, cli, &.{"METACODES_PRESET=work"}, &.{ "login", "status" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try expectContains(out.stderr, "This start uses the preset work (METACODES_PRESET in the shell), whose route is not among the built-in models: a start looks for it in the model lists it can fetch; the TUI opens without a model if it is not there, -p and the rest stop.\n");
+    try testing.expectEqual(@as(usize, 0), gateway.requestCount());
+
+    out = try runCli(&case, cli, &.{}, &.{ "--preset", "work", "-p", "hi" });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqual(@as(usize, 3), gateway.requestCount());
+    const turn = gateway.requestAt(2).?;
+    try testing.expect(std.mem.startsWith(u8, requestLine(turn), "POST /v1/messages "));
+    try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(turn, "authorization").?);
+    try testing.expectEqualStrings("\"glm-5-air\"", turn.jsonField("model").?);
+
+    out = try runCli(&case, cli, &.{}, &.{ "--preset", "gone", "-p", "hi" });
+    try testing.expectEqual(@as(i32, 2), out.exit_code);
+    try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the preset gone in {s} names offer {s}, which cannot be used: Metask's model list does not have it.\nEdit or remove the preset there, or pass --provider/--model\n", .{ config_path, &gone.render() }));
+    try testing.expectEqual(@as(usize, 4), gateway.requestCount());
+}
+
+test "a gateway default Metask's list has starts at once with an OpenRouter key and no OpenRouter list kept, downloading nothing" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, GATEWAY_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    var openrouter = try harness.MockServer.startCassetteSilentFrom(&.{""}, 0);
+    defer openrouter.stop();
+    const origin = try originOf(a, gateway);
+    _ = try pinGatewayModel(&case, origin, "glm-5-air");
+    try case.storeSession(origin, SESSION_TOKEN);
+    const env = [_][]const u8{ "OPENROUTER_API_KEY=sk-or-never-sent", try std.fmt.allocPrint(a, "METACODES_OPENROUTER_URL={s}", .{try originOf(a, openrouter)}) };
+
+    const out = try runCliWith(&case, cli, .allowed, &env, &.{ "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try expectAbsent(out.stderr, "Downloading OpenRouter's model list");
+    try testing.expectEqual(@as(usize, 0), openrouter.requestCount());
+    try testing.expectEqual(@as(usize, 3), gateway.requestCount());
+    try testing.expectEqualStrings("\"glm-5-air\"", gateway.requestAt(2).?.jsonField("model").?);
+}
+
+test "metacodes logout forgets a default on a gateway model by the list kept on this machine, and the next start falls back" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, GATEWAY_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    var relay = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    defer relay.stop();
+    try case.write("state/config.json", try relayConfig(a, try originOf(a, relay)));
+    const origin = try originOf(a, gateway);
+    _ = try pinGatewayModel(&case, origin, "glm-5-air");
+    try case.storeSession(origin, SESSION_TOKEN);
+    var out = try runCli(&case, cli, &.{}, &.{ "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqual(@as(usize, 3), gateway.requestCount());
+
+    out = try runCli(&case, cli, &.{}, &.{"logout"});
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try expectContains(out.stderr, "Forgot the default model, which was a Metask one.\n");
+    try testing.expect(!try storedSelection(&case));
+    try testing.expectEqual(@as(usize, 3), gateway.requestCount());
+
+    try case.write("state/.env", RELAY_ENV ++ "=" ++ RELAY_KEY ++ "\n");
+    out = try runCli(&case, cli, &.{}, &.{ "-p", "hi" });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqualStrings("Bearer " ++ RELAY_KEY, headerValue(relay.lastRequest() orelse return error.NoRequestCaptured, "authorization").?);
+    try testing.expectEqual(@as(usize, 3), gateway.requestCount());
+}
+
+test "metacodes logout with no list kept fetches Metask's list before it revokes the sign-in, to forget a default on a gateway model" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var site = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, "" }, 0);
+    defer site.stop();
+    const origin = try originOf(a, site);
+    _ = try pinGatewayModel(&case, origin, "glm-5-air");
+    try case.storeSession(origin, SESSION_TOKEN);
+
+    const out = try runCli(&case, cli, &.{try std.fmt.allocPrint(a, "METASK_SITE_URL={s}", .{origin})}, &.{"logout"});
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try expectContains(out.stderr, "Forgot the default model, which was a Metask one.\n");
+    try testing.expect(!try storedSelection(&case));
+    try testing.expectEqual(@as(usize, 2), site.requestCount());
+    const listing = site.requestAt(0).?;
+    try testing.expect(std.mem.startsWith(u8, requestLine(listing), "GET /v1/models"));
+    try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(listing, "authorization").?);
+    try testing.expect(std.mem.startsWith(u8, requestLine(site.requestAt(1).?), "POST /api/oauth/revoke "));
 }
 
 test "--provider naming a provider without a key stops -p with its help, sending nothing (#485)" {

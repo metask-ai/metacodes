@@ -468,13 +468,21 @@ that names no route, in a directory that remembers no preset, opens unbound
 
 Session scope is narrower, so on resume it wins: a resumed session continues on
 the route it was using, not on whatever became global in the meantime. A stored
-selection that no longer resolves is reported — as a startup error for global,
-as a warning that leaves the current route alone for session — and never
-silently replaced with a different vendor. Before a global selection is
-reported, a start looks for it in the model lists it does not hold yet:
-OpenRouter's, downloaded when it is not on the machine (#622), and, with a
-Metask session, the list the session's gateway serves, whose routes `/model`
-offers once the terminal UI has fetched it. Found there, it is used as stored.
+selection that no longer resolves is reported and never silently replaced with
+a different vendor: for session scope as a warning that leaves the current
+route alone; for global scope, and for a preset, once the start has looked for
+it in the model lists it does not hold yet. With a Metask session that is the
+list the session's gateway serves, fetched with the session, or the copy kept
+on this machine (`<state root>/cache/models/`, #995) when it cannot be fetched;
+a list the gateway serves without the route is final. Then OpenRouter's,
+downloaded when it is not on the machine (#622). Found there, it is used as
+stored. Not found, the terminal UI still opens: it passes a global selection
+over for the levels below, as it does one whose provider has no credential,
+opens unbound on a preset, and says why in one red line under the banner that
+points to `/model`. `-p`, `serve`, `--web` and a piped REPL stop with that
+reason and what to do. `metacodes logout` finds a global selection on a gateway
+route the same way, in the kept copy and then in the list the gateway serves,
+before it revokes the sign-in, so it forgets it as `/logout` does.
 
 ## Credentials
 

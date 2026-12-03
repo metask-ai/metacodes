@@ -504,6 +504,7 @@ pub const App = struct {
     /// below Metask, `.env` keys of several providers and none chosen (#486).
     /// Borrowed from the host.
     startup_notice: ?[]const u8 = null,
+    startup_alert: ?[]const u8 = null,
     command_name: []const u8 = "",
     command_line_base_url: ?[]u8 = null,
     handed_key: ?HandedKey = null,
@@ -830,6 +831,7 @@ pub const App = struct {
         local_route: ?LocalRoute = null,
         /// `App.startup_notice`; borrowed for the App's life.
         startup_notice: ?[]const u8 = null,
+        startup_alert: ?[]const u8 = null,
         command_name: []const u8 = "",
         command_line_base_url: ?[]const u8 = null,
         handed_key: ?[]const u8 = null,
@@ -905,6 +907,7 @@ pub const App = struct {
             .unchosen_local_providers = options.unchosen_local_providers,
             .local_route = options.local_route,
             .startup_notice = options.startup_notice,
+            .startup_alert = options.startup_alert,
             .command_name = options.command_name,
             .openrouter_background = options.models_cache and std.c.getenv("METACODES_NO_PROBE") == null,
             .metask_session_list = .{ .background = options.models_cache and std.c.getenv("METACODES_NO_PROBE") == null },
@@ -1784,7 +1787,7 @@ pub const App = struct {
             .missing = missing,
             .env_path = env_path,
             .template = template,
-            .guide_url = if (reason == .directory_unchosen) presets_mod.guide_url else state_env.guide_url,
+            .guide_url = if (reason == .directory_unchosen or reason == .preset_unavailable) presets_mod.guide_url else state_env.guide_url,
             .environment_keys = keys,
             .unchosen_local = if (host) |found| try displayNames(arena, found, app.unchosen_local_providers) else app.unchosen_local_providers,
             .command = app.commandName(),
