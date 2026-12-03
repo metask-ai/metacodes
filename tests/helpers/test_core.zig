@@ -242,3 +242,4 @@ pub const symbol_provider = @import("metacodes-internal").tools.symbol_provider;
 pub const api_capability_activation = @import("metacodes-internal").api.capability_activation;
 pub const api_model_probe = @import("metacodes-internal").api.model_probe;
 pub const provider_model_listing = @import("metacodes-internal").provider.model_listing;
+pub const memdir = @import("metacodes-internal").core.memory.memdir;
