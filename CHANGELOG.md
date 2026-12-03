@@ -40,6 +40,11 @@ status, compatibility boundaries, and entry points are defined by
   ships the bench package to SSH nodes; a node set up earlier keeps working
   until setup replaces it. Bench depends on metacodes only through a release
   bundle, published or built from a git revision of `source_repo`.
+- **The `/` menu leaves out three developer commands (#1075).** `/tools`,
+  `/providers` and `/alias` are no longer listed in the menu, in `/help` or
+  as a "Did you mean" suggestion. Typed in full, each is listed and runs as
+  before.
+
 ### Added
 
 - **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`

@@ -112,9 +112,10 @@ pub const HelpDialog = struct {
     }
 
     /// A command of `kind` as help lists it: once, by its own name, not again
-    /// for each argument the `/` menu spells out (`/login openrouter`).
+    /// for each argument the `/` menu spells out (`/login openrouter`), and
+    /// not at all when the menu hides it.
     fn listed(cmd: complete.SlashCmd, kind: complete.SlashKind) bool {
-        return cmd.kind == kind and cmd.arg_of.len == 0;
+        return cmd.kind == kind and cmd.arg_of.len == 0 and !cmd.hidden;
     }
 
     /// Each entry takes two rows (name, description).
@@ -1913,14 +1914,26 @@ test "help: the general tab shows the shortcuts, the commands tab the table" {
     try testing.expect(std.mem.indexOf(u8, custom, "No custom commands") != null);
 }
 
-test "help: the command list scrolls inside its window" {
+test "help: the command list scrolls inside its window and leaves out the hidden commands" {
     var help = HelpDialog{ .catalog = .builtin, .term_rows = 20, .tab = .commands };
+    var hidden: usize = 0;
+    for (complete.SLASH_COMMAND_TABLE) |cmd| hidden += @intFromBool(cmd.hidden);
+    try testing.expect(hidden > 0);
+    try testing.expectEqual(complete.SLASH_COMMAND_TABLE.len - hidden, help.count(.builtin));
     const visible = help.visibleEntries();
-    try testing.expect(visible < complete.SLASH_COMMAND_TABLE.len);
+    try testing.expect(visible < help.count(.builtin));
     try testing.expectEqual(Step.none, help.key(.up));
     var moved: usize = 0;
-    while (help.key(.down) == .redraw) moved += 1;
-    try testing.expectEqual(complete.SLASH_COMMAND_TABLE.len - visible, moved);
+    while (true) {
+        const page = try renderPlain(&help, 100);
+        defer testing.allocator.free(page);
+        for (complete.SLASH_COMMAND_TABLE) |cmd| {
+            if (cmd.hidden) try testing.expect(std.mem.indexOf(u8, page, cmd.name) == null);
+        }
+        if (help.key(.down) != .redraw) break;
+        moved += 1;
+    }
+    try testing.expectEqual(help.count(.builtin) - visible, moved);
     const tail = try renderPlain(&help, 100);
     defer testing.allocator.free(tail);
     try testing.expect(std.mem.indexOf(u8, tail, "/transcript") != null);

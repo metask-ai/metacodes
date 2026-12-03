@@ -5066,14 +5066,14 @@ fn writeCommandList(w: *std.Io.Writer, catalog: complete.SlashCatalog, kind: com
     var width: usize = 0;
     var any = false;
     for (catalog.entries) |cmd| {
-        if (cmd.kind != kind) continue;
+        if (cmd.kind != kind or cmd.hidden) continue;
         any = true;
         width = @max(width, tui_term_root.displayWidth(cmd.name) + (if (cmd.hint.len != 0) 1 + tui_term_root.displayWidth(cmd.hint) else 0));
     }
     if (!any) return;
     try w.print("{s}\n", .{title});
     for (catalog.entries) |cmd| {
-        if (cmd.kind != kind) continue;
+        if (cmd.kind != kind or cmd.hidden) continue;
         try w.print("  {s}", .{cmd.name});
         var used = tui_term_root.displayWidth(cmd.name);
         if (cmd.hint.len != 0) {
@@ -5084,6 +5084,21 @@ fn writeCommandList(w: *std.Io.Writer, catalog: complete.SlashCatalog, kind: com
         try w.print("{s}\n", .{cmd.desc});
     }
     try w.writeAll("\n");
+}
+
+test "/help as text leaves out the hidden commands" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeCommandList(&out.writer, .builtin, .builtin, "Commands");
+    const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, "/add-dir <path>") != null);
+    var hidden: usize = 0;
+    for (complete.SLASH_COMMAND_TABLE) |cmd| {
+        if (!cmd.hidden) continue;
+        hidden += 1;
+        try std.testing.expect(std.mem.indexOf(u8, text, cmd.name) == null);
+    }
+    try std.testing.expect(hidden > 0);
 }
 
 /// /skills:列出已加载 skill(来源 scope + 根目录)、加载失败的 skill(issue)、被跳过的根目录,
