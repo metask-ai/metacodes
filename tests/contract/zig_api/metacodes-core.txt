@@ -738,6 +738,8 @@ metacodes-core.agent_session.RunExecutionEvidence: struct
 metacodes-core.agent_session.RunExecutionEvidence.tool_observer: ?@import("context.zig").ToolObservationSink = null
 metacodes-core.agent_session.RunExecutionEvidence.execution_boundary: ?@import("execution_effect.zig").Boundary = null
 metacodes-core.agent_session.RunExecutionEvidence.system_prompt: ?[]const u8 = null
+metacodes-core.agent_session.RunExecutionEvidence.cost_budget_usd: ?f64 = null
+metacodes-core.agent_session.RunExecutionEvidence.background_request: ?*const std.atomic.Value(bool) = null
 metacodes-core.agent_session.AdmittedRun: struct
 metacodes-core.agent_session.AdmittedRun.session: *AgentSession
 metacodes-core.agent_session.AdmittedRun.identity_value: RunIdentity
@@ -1241,6 +1243,7 @@ metacodes-core.subagent.SpawnOptions.retractable_stream_retries: u8 = 0
 metacodes-core.subagent.SpawnOptions.model_error_out: ?*?@import("model_error.zig").Detail = null
 metacodes-core.subagent.SpawnOptions.system_prompt: ?[]const u8 = null
 metacodes-core.subagent.SpawnOptions.cost_budget_usd: ?f64 = null
+metacodes-core.subagent.SpawnOptions.background_request: ?*const std.atomic.Value(bool) = null
 metacodes-core.subagent.SpawnOptions.goal_meter: ?*@import("goal.zig").Meter = null
 metacodes-core.subagent.SpawnOptions.session: @import("session_id.zig").SessionId = .single
 metacodes-core.subagent.SpawnOptions.agent_depth: u8 = 1
