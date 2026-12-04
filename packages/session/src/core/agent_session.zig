@@ -6,6 +6,8 @@
 
 const std = @import("std");
 const sync = @import("platform").sync;
+const telemetry_mod = @import("metacodes-telemetry").telemetry;
+const model_tiers_mod = @import("metacodes-ai").api.model_tiers;
 const types = @import("metacodes-ai").types;
 const provider_factory = @import("metacodes-ai").api.provider_factory;
 const model_error = @import("metacodes-ai").api.model_error;
@@ -96,6 +98,21 @@ pub const TEAM_BUILTIN_TOOLS = [_][]const u8{ "TeamCreate", "TeamDelete", "SendM
 /// idle, as `SessionHost` and the C ABI's `jobs->take_due` do.
 pub const CRON_BUILTIN_TOOLS = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" };
 
+pub const WORKSPACE_BUILTIN_TOOLS = [_][]const u8{ "ApplyPatch", "NotebookEdit", "Monitor" };
+
+pub const LSP_BUILTIN_TOOLS = [_][]const u8{ "CodeMap", "FindSymbol" };
+
+pub const ImpliedPermissionTool = struct { name: []const u8, by: []const u8 };
+
+const IMPLIED_PERMISSION_TOOLS = [_]ImpliedPermissionTool{.{ .name = "Write", .by = "ApplyPatch" }};
+
+pub fn impliedPermissionTool(name: []const u8) ?ImpliedPermissionTool {
+    for (IMPLIED_PERMISSION_TOOLS) |implied| {
+        if (std.mem.eql(u8, implied.name, name)) return implied;
+    }
+    return null;
+}
+
 pub const KG_BUILTIN_TOOLS = [_][]const u8{ "KgRemember", "KgRecall", "KgContext", "FormalAuditTask" };
 
 pub const TASK_BUILTIN_TOOLS = [_][]const u8{ "Task", "Agent", "TaskBatch", "TaskOutput", "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate" };
@@ -117,6 +134,8 @@ pub fn isSessionBuiltin(name: []const u8) bool {
     if (isTeamBuiltin(name)) return true;
     if (containsToolName(&TASK_BUILTIN_TOOLS, name)) return true;
     if (containsToolName(&KG_BUILTIN_TOOLS, name)) return true;
+    if (containsToolName(&WORKSPACE_BUILTIN_TOOLS, name)) return true;
+    if (containsToolName(&LSP_BUILTIN_TOOLS, name)) return true;
     for (SESSION_BUILTIN_TOOLS) |supported| {
         if (std.mem.eql(u8, supported, name)) return true;
     }
@@ -232,7 +251,7 @@ test "default AgentRuntime preserves the coding tool surface through first-party
     try std.testing.expect(std.mem.indexOf(u8, inventory, "\"contribution_count\":8") != null);
 }
 
-test "standalone navigation tools and search tools are outside the default embedded catalog with a POSIX Bash tool" {
+test "standalone navigation tools and search tools are outside the default embedded catalog with a POSIX Bash tool, and a Runtime that names the navigation tools admits them" {
     const shell = @import("metacodes-guard").core.shell;
     shell.test_bash_tool_override = .{ .kind = .bash, .path = "bash" };
     defer shell.test_bash_tool_override = null;
@@ -240,7 +259,9 @@ test "standalone navigation tools and search tools are outside the default embed
     defer runtime.destroy() catch unreachable;
     for ([_][]const u8{ "Glob", "Grep", "CodeMap", "FindSymbol" }) |name| try std.testing.expect(runtime.catalog.find(name) == null);
     for ([_][]const u8{ "CodeMap", "FindSymbol" }) |name| {
-        try std.testing.expectError(error.UnsupportedBuiltinTool, AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{name} }));
+        const named = try AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{name} });
+        defer named.destroy() catch unreachable;
+        try std.testing.expect(named.catalog.find(name) != null);
     }
 }
 
@@ -327,6 +348,7 @@ pub const RuntimeConfig = struct {
     /// (`AgentSession.takeDueCronPrompts`), which `SessionHost` does.
     enable_cron: bool = false,
     progress_updates: bool = false,
+    telemetry: bool = false,
 };
 
 pub const HostSyncTool = tool_catalog.HostSyncTool;
@@ -398,6 +420,7 @@ pub const AgentRuntime = struct {
     allocator: std.mem.Allocator,
     preview: @import("metacodes-ai").preview.Features,
     progress_updates: bool,
+    telemetry: bool,
     plugin_snapshot: *plugin_runtime.Snapshot,
     catalog: tool_catalog.Catalog,
     mutex: sync.Mutex = .{},
@@ -485,7 +508,8 @@ pub const AgentRuntime = struct {
             plugin_snapshot.host_stream_tools,
             plugin_snapshot.process_tools,
         );
-        self.* = .{ .allocator = allocator, .preview = config.preview, .progress_updates = config.progress_updates, .plugin_snapshot = plugin_snapshot, .catalog = catalog };
+        self.* = .{ .allocator = allocator, .preview = config.preview, .progress_updates = config.progress_updates, .telemetry = config.telemetry, .plugin_snapshot = plugin_snapshot, .catalog = catalog };
+        if (config.telemetry) telemetry_mod.acquire(@import("metacodes-base").version.semver);
         return self;
     }
 
@@ -516,6 +540,7 @@ pub const AgentRuntime = struct {
         self.session_ids.deinit(allocator);
         self.catalog.deinit();
         self.plugin_snapshot.destroy();
+        if (self.telemetry) telemetry_mod.release();
         self.* = undefined;
         allocator.destroy(self);
     }
@@ -900,6 +925,8 @@ pub const SessionConfig = struct {
     permission_rules: ?permission_settings.RuleSetInput = null,
     workspace: WorkspaceConfig,
     kg_state_root: []const u8 = "",
+    kg_service_executable: []const u8 = "",
+    metask_ledger: bool = false,
     /// Session-stable recoverable Tool Result storage. AgentCore uses
     /// `session_under_workspace_home`; CLI callers that already own a
     /// transcript directory use `exact_root` at the lower agent-loop seam.
@@ -1761,7 +1788,14 @@ pub const AgentSession = struct {
     agent_jobs: ?AgentJobRegistry = null,
     tasks: TaskStore,
     kg: ?*kg_attachment.Attachment = null,
+    first_context: ?[]u8 = null,
+    first_context_built: bool = false,
+    lsp: ?*@import("metacodes-lsp").service.Service = null,
+    telemetry: ?telemetry_mod.RunTelemetry = null,
+    metask_ledger: bool = false,
     run_policy: run_policy_mod.Owned,
+    tier_tables: std.heap.ArenaAllocator,
+    model_tiers: ?*const model_tiers_mod.ProviderTiers = null,
     background_request: std.atomic.Value(bool) = .init(false),
     hooks: ?hook_files.Loaded = null,
     /// Issue #445: the Session's scheduled prompts, present when it selected
@@ -2071,6 +2105,7 @@ pub const AgentSession = struct {
             .conversation = conversation,
             .workspace = workspace,
             .artifact_root = artifact_root,
+            .metask_ledger = config.metask_ledger,
             .run_journal_root = run_journal_root,
             .run_control = config.run_control,
             .tools = selected_tools,
@@ -2078,6 +2113,7 @@ pub const AgentSession = struct {
             .jobs = jobs,
             .tasks = TaskStore.init(allocator),
             .run_policy = run_policy_mod.Owned.initEmpty(allocator),
+            .tier_tables = std.heap.ArenaAllocator.init(allocator),
             .cron = cron,
             .session_rules = .{},
             .imported_permission_rules = imported_permission_rules,
@@ -2137,19 +2173,29 @@ pub const AgentSession = struct {
         }
         for (KG_BUILTIN_TOOLS) |name| {
             if (selected_tools.contains(name)) {
-                self.attachKg(config.kg_state_root);
+                self.attachKg(config.kg_state_root, config.kg_service_executable);
+                break;
+            }
+        }
+        for (LSP_BUILTIN_TOOLS) |name| {
+            if (selected_tools.contains(name)) {
+                self.lsp = @import("metacodes-lsp").service.Service.create(self.allocator, self.workspace.root, @import("metacodes-lsp").transport.AbortCheck.fromSignal(&self.abort_signal)) catch |err| blk: {
+                    log.warn("lsp", "language servers unavailable: {s}", .{@errorName(err)});
+                    break :blk null;
+                };
                 break;
             }
         }
         return self;
     }
 
-    fn attachKg(self: *AgentSession, state_root: []const u8) void {
+    fn attachKg(self: *AgentSession, state_root: []const u8, service_executable: []const u8) void {
         const kg = kg_attachment.Attachment.attach(self.allocator, .{
             .state_root = if (state_root.len > 0) state_root else self.workspace.state_root,
             .workspace_root = self.workspace.root,
             .home = self.workspace.home,
             .identity = self.session_id.asSlice(),
+            .service_executable = service_executable,
         }) catch |err| {
             log.warn("kg", "knowledge graph unavailable: {s}", .{@errorName(err)});
             return;
@@ -2190,7 +2236,7 @@ pub const AgentSession = struct {
     };
 
     pub fn kgFirstRequest(self: *AgentSession, prompt: []const u8) KgFirstRequest {
-        var result: KgFirstRequest = .{ .allocator = self.allocator, .user_context = self.kgUserContext() };
+        var result: KgFirstRequest = .{ .allocator = self.allocator, .user_context = self.firstUserContext() };
         var conversation = Conversation.init(self.allocator);
         defer conversation.deinit();
         conversation.appendText(.user, prompt) catch return result;
@@ -2211,10 +2257,37 @@ pub const AgentSession = struct {
         };
     }
 
-    fn kgUserContext(self: *AgentSession) ?[]const u8 {
-        const kg = self.kg orelse return null;
-        kg.settle();
-        return kg.firstUserContext(self.workspace.root);
+    fn firstUserContext(self: *AgentSession) ?[]const u8 {
+        if (self.first_context_built) return self.first_context;
+        self.first_context_built = true;
+        const project = self.run_policy.policy.project_instructions;
+        if (self.kg) |kg| kg.settle();
+        if (!project and self.kg == null) return null;
+        const memory_index: []u8 = if (self.kg) |kg| kg.memoryIndex(self.workspace.root) else &.{};
+        defer if (memory_index.len > 0) self.allocator.free(memory_index);
+        const built = @import("metacodes-coding").core.memory.user_context.build(self.allocator, .{
+            .cwd = if (project) self.workspace.root else "",
+            .home = if (project) self.workspace.home else "",
+            .state_root = if (project) self.workspace.state_root else "",
+            .auto_mem = memory_index,
+            .kg_summary = if (self.kg) |kg| kg.summary else "",
+            .date = false,
+        }) catch |err| {
+            log.warn("session", "first message context skipped: {s}", .{@errorName(err)});
+            return null;
+        };
+        if (built.len == 0) {
+            self.allocator.free(built);
+            return null;
+        }
+        self.first_context = built;
+        return built;
+    }
+
+    fn resetFirstUserContext(self: *AgentSession) void {
+        if (self.first_context) |text| self.allocator.free(text);
+        self.first_context = null;
+        self.first_context_built = false;
     }
 
     fn agentJobRoute(self: *const AgentSession) AgentJobRegistry.Route {
@@ -2292,6 +2365,8 @@ pub const AgentSession = struct {
         const lender = self.permission_lender;
         if (self.agent_jobs) |*registry| registry.deinit();
         if (self.kg) |kg| kg.destroy();
+        if (self.first_context) |text| self.allocator.free(text);
+        if (self.lsp) |service| service.shutdown();
         self.tasks.deinit();
         self.provider.deinit();
         self.conversation.deinit();
@@ -2307,6 +2382,7 @@ pub const AgentSession = struct {
         self.prompt_profile.deinit();
         self.goal_state.deinit();
         if (self.swarm) |*s| s.deinit();
+        self.tier_tables.deinit();
         if (self.swarm_self_name) |n| allocator.free(n);
         self.model_capabilities.deinit();
         if (self.last_prompt_manifest) |*manifest| manifest.deinit();
@@ -2843,8 +2919,22 @@ pub const AgentSession = struct {
             .running, .abort_requested, .compacting, .compact_finishing, .mutating, .checkpointing => return error.SessionBusy,
             .poisoned, .destroying => return error.InvalidSessionState,
         }
+        const tiers = if (next.policy.model_tiers) |table| try self.keepTiers(table) else null;
+        const instructions_changed = self.run_policy.policy.project_instructions != policy.project_instructions;
         self.run_policy.deinit();
         self.run_policy = next;
+        self.model_tiers = tiers;
+        if (instructions_changed) self.resetFirstUserContext();
+    }
+
+    fn keepTiers(self: *AgentSession, table: model_tiers_mod.ProviderTiers) error{OutOfMemory}!*const model_tiers_mod.ProviderTiers {
+        const arena = self.tier_tables.allocator();
+        const kept = try arena.create(model_tiers_mod.ProviderTiers);
+        kept.* = table;
+        inline for (.{ &kept.low, &kept.mid, &kept.high }) |spec| {
+            if (spec.model) |model| spec.model = try arena.dupe(u8, model);
+        }
+        return kept;
     }
 
     pub const HookSummary = struct {
@@ -2897,6 +2987,10 @@ pub const AgentSession = struct {
     fn runInputPending(ctx: *anyopaque) bool {
         const queue: *run_input.Queue = @ptrCast(@alignCast(ctx));
         return queue.next() != null;
+    }
+
+    pub fn recordSpansIn(self: *AgentSession, session_dir: ?[]const u8) void {
+        self.telemetry = if (self.runtime.telemetry) telemetry_mod.forSession(session_dir) else null;
     }
 
     pub fn runPolicy(self: *const AgentSession) run_policy_mod.RunPolicy {
@@ -3754,7 +3848,7 @@ pub const AgentSession = struct {
             .resumption => null,
         };
         defer if (kg_recall) |text| self.allocator.free(text);
-        const kg_context = self.kgUserContext();
+        const kg_context = self.firstUserContext();
         const run_options: agent_loop.Options = .{
             .background_request = &self.background_request,
             .pending_input = .{ .ctx = @ptrCast(&self.run_inputs), .hasPendingFn = runInputPending },
@@ -3798,6 +3892,7 @@ pub const AgentSession = struct {
             } else null,
             .ui_requester = self.permission_ctx.ui_requester,
             .response_observer = self.response_observer,
+            .metask_ledger_protocol = if (self.metask_ledger) @import("metacodes-ai").provider.metask_ledger.protocolFor(self.provider.kind()) else null,
             .compaction_control = self.compaction_control,
             .run_inputs = &self.run_inputs,
             .emit_tool_cards = true,
@@ -3811,12 +3906,15 @@ pub const AgentSession = struct {
             .tool_result_metrics = &self.tool_result_metrics,
             .sandbox = self.workspace.sandbox(),
             .parent_model = self.model,
+            .model_tiers = self.model_tiers,
             .colorize = false,
             .system_prompt = system_prompt,
             .goal_meter = &self.goal_meter,
             // Issue #277: the team tools execute against this; the SWARM
             // addendum rides the system prompt while a team is active.
             .swarm = if (self.swarm) |*s| s else null,
+            .lsp = self.lsp,
+            .telemetry = self.telemetry,
             .kg = kg_inputs.kg,
             .kg_projects_dir = kg_inputs.projects_dir,
             .memdir_abs = kg_inputs.memdir_abs,
@@ -4348,6 +4446,26 @@ fn createTestSession(runtime: *AgentRuntime, mode: types.PermissionMode, root: [
         .workspace = .{ .root = root },
         .allowed_tools = &.{"Read"},
     });
+}
+
+test "a Run's tier table outlives the run policy that named it, so a background sub-agent keeps reading it after set_run_policy" {
+    const a = std.testing.allocator;
+    const runtime = try createTestRuntime(a);
+    defer runtime.destroy() catch unreachable;
+    const cwd = try testCwd();
+    defer a.free(cwd);
+    const session = try createTestSession(runtime, .default, cwd);
+    defer session.destroy() catch unreachable;
+    var model = "tier-low-model".*;
+    try session.setRunPolicy(.{ .model_tiers = .{ .low = .{ .model = &model } } });
+    @memset(&model, 'x');
+    const borrowed = session.model_tiers.?;
+    try session.setRunPolicy(.{});
+    try std.testing.expect(session.model_tiers == null);
+    var other = "tier-other-model".*;
+    try session.setRunPolicy(.{ .model_tiers = .{ .low = .{ .model = &other } } });
+    try std.testing.expectEqualStrings("tier-low-model", borrowed.low.model.?);
+    try std.testing.expectEqualStrings("tier-other-model", session.model_tiers.?.low.model.?);
 }
 
 test "a session's named endpoint can connect to IPv4 while IPv6 is still pending" {
@@ -6291,7 +6409,7 @@ test "restored AgentSession preserves logical identity and operation continuity"
 
 test "AgentRuntime rejects process-only built-ins that AgentSession cannot wire" {
     try std.testing.expectError(error.UnsupportedBuiltinTool, AgentRuntime.create(std.testing.allocator, .{
-        .builtin_tools = &.{"Monitor"},
+        .builtin_tools = &.{"PushNotification"},
     }));
 }
 

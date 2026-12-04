@@ -48,7 +48,6 @@ pub const Prompt = struct {
     rsi: bool,
     rsi_policy: Field("rsi_policy"),
     metask_ledger_protocol: ?[]const u8,
-    verbose: bool,
 };
 
 pub const HostObjects = struct {
@@ -253,7 +252,6 @@ pub fn loopOptions(session: SessionId, abort: *const AbortSignal, o: RunOptions)
         .rsi = o.prompt.rsi,
         .rsi_policy = o.prompt.rsi_policy,
         .metask_ledger_protocol = o.prompt.metask_ledger_protocol,
-        .verbose = o.prompt.verbose,
 
         .read_state = o.objects.read_state,
         .jobs = o.objects.jobs,

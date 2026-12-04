@@ -1113,8 +1113,11 @@ const AbiSession = struct {
         // candidate during the Permission checkpoint child.
         if (std.mem.eql(u8, tool_name, model_skill_tool.TOOL_NAME))
             return .{ .namespace = .builtin, .name = model_skill_tool.TOOL_NAME };
-        const entry = self.core_session.tools.find(tool_name) orelse
-            return error.InvalidIdentity;
+        const entry = self.core_session.tools.find(tool_name) orelse {
+            const implied = core.agent_session.impliedPermissionTool(tool_name) orelse return error.InvalidIdentity;
+            if (self.core_session.tools.find(implied.by) == null) return error.InvalidIdentity;
+            return .{ .namespace = .builtin, .name = implied.name };
+        };
         return switch (entry.executor) {
             .builtin => if (session_permission.isKnownBuiltin(tool_name))
                 .{ .namespace = .builtin, .name = entry.definition.name }
@@ -6093,6 +6096,7 @@ fn runtimeCreateImpl(
         .enable_cron = named_cron,
         .preview = preview,
         .progress_updates = config.progress_updates == 1,
+        .telemetry = runtime_settings.telemetryEnabled(),
     }) catch |err| {
         if (err == error.ToolDependencyUnavailable)
             return fail(
@@ -6655,6 +6659,15 @@ fn restoreHealth(
         .complete;
 }
 
+fn usesMetaskGateway(base_url: ?[]const u8) bool {
+    const base = base_url orelse return false;
+    const root = core.state_root.resolve() catch return false;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const gateway = auth_login.metaskGateway(arena.allocator(), root.path) orelse return false;
+    return auth_login.underGateway(base, gateway);
+}
+
 /// Construct a facade only from canonical, already-bounded inputs. The caller
 /// retains `skill_binding` on failure and transfers it on success.
 fn buildAbiSession(
@@ -6805,6 +6818,8 @@ fn buildAbiSession(
         .permission_rules = config.permission_rules,
         .workspace = config.workspace,
         .kg_state_root = if (core.state_root.resolve()) |resolved| resolved.path else |_| "",
+        .kg_service_executable = runtime_settings.kgServiceExecutable(),
+        .metask_ledger = usesMetaskGateway(config.base_url),
         .artifact_store = .session_under_workspace_home,
         .run_journal = config.run_journal,
         .allowed_tools = config.allowed_tools,
@@ -6859,6 +6874,7 @@ fn buildAbiSession(
         allocator.free(self.transcript_model);
         self.transcript_model = &.{};
     }
+    self.core_session.recordSpansIn(if (self.transcript_writer) |*writer| writer.dir else null);
     // AgentCore owns its Session rules. Disconnect the product-level
     // name-only memory and install the optional, otherwise inert shared seam.
     self.core_session.permission_ctx.session_rules = null;
@@ -14068,7 +14084,7 @@ test "Revision 6 restore preserves Conversation and invalidates unavailable MCP 
 }
 
 test "ABI Runtime rejects process-only built-ins as invalid input" {
-    const names = [_]wire.BytesViewV1{view("Monitor")};
+    const names = [_]wire.BytesViewV1{view("PushNotification")};
     var config = std.mem.zeroes(wire.RuntimeConfigV1);
     config.struct_size = @sizeOf(wire.RuntimeConfigV1);
     config.builtin_tools = &names;
@@ -14081,7 +14097,7 @@ test "ABI Runtime rejects process-only built-ins as invalid input" {
 }
 
 test "ABI Runtime rejects unsupported workspace tools before publishing a handle" {
-    for ([_][]const u8{ "CodeMap", "FindSymbol" }) |name| {
+    for ([_][]const u8{ "EnterWorktree", "ExitWorktree" }) |name| {
         const names = [_]wire.BytesViewV1{view(name)};
         var config = std.mem.zeroes(wire.RuntimeConfigV1);
         config.struct_size = @sizeOf(wire.RuntimeConfigV1);

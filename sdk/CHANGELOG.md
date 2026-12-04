@@ -133,6 +133,23 @@ empty `### Migration`.
   `FormalAuditTask` in `builtin_tools`; a Session that selects one opens the
   project's knowledge graph (it starts no TinyKG service) and its Runs carry
   the graph's summary, the auto-memory index and recalled memories.
+- A Runtime may name `ApplyPatch`, `NotebookEdit`, `Monitor`, `CodeMap` and
+  `FindSymbol` in `builtin_tools`. `ApplyPatch` asks for each file it writes as
+  `Write`; a Session that selects `CodeMap` or `FindSymbol` runs its own
+  language-server service.
+- `RuntimeSettingsV1.telemetry_code` (offset 84, the former `reserved0`):
+  `TELEMETRY_ON` records each Run's spans in a persisted Session's transcript
+  directory and starts the `OTEL_*` exporter, as the CLI does; `TELEMETRY_OFF`
+  (0) records nothing. `RuntimeSettingsV1.kg_service_executable` (offset 88,
+  taking the first 16 bytes of `reserved`, which is now `reserved[2]` at 104):
+  an absolute executable a Session starts the TinyKG service with
+  (`<exe> --state-dir <root> kgd`); empty starts none. The struct stays 120
+  bytes.
+- The run policy adds `project_instructions` (the `CLAUDE.md` chain in the
+  first message, off by default) and `model_tiers` (what `low`, `mid` and
+  `high` name for a sub-agent; null keeps the parent's model).
+- A Session whose `base_url` is under the Metask model gateway appends each
+  request to the Metask ledger, as a Metask CLI session does.
 - A Runtime may name `Task`, `Agent`, `TaskBatch`, `TaskOutput`, `TaskStop`,
   `TaskCreate`, `TaskGet`, `TaskList` and `TaskUpdate` in `builtin_tools`; the
   Session runs sub-agents on its own route and credential and keeps a task

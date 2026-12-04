@@ -19367,6 +19367,65 @@ test "L2 transcript: a Session created with persist_transcript is saved where li
     try std.testing.expect(second == null);
 }
 
+fn transcriptSpansPath(fixture: *AuthFixture, session: ?*wire.SessionHandle, root: []const u8) ![]const u8 {
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().describe()(session, &out, &diagnostic));
+    const described = try fixture.object(try fixture.take(&out));
+    const sid = core.session_id.SessionId.fromSlice(described.get("session_id").?.string).?;
+    const dir = try core.transcript.sessionDir(fixture.arena(), .{ .path = fixture.settings.root }, root, sid);
+    return std.fs.path.join(fixture.arena(), &.{ dir, "spans.jsonl" });
+}
+
+test "L2 RuntimeSettingsV1.telemetry_code: on, a Run records its spans in the Session's transcript directory as the CLI does; off, it records none" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var spans_override = try EnvOverride.clear("METACODES_SPANS");
+    defer spans_override.restore();
+    const bodies = [_][]const u8{ teamTextSse("quiet"), teamTextSse("traced") };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const root = try transcriptWorkspace(&fixture);
+
+    var quiet: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &quiet);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, "", &quiet));
+    try runTranscriptText(&fixture, quiet, 1, "say quiet");
+    const quiet_spans = try transcriptSpansPath(&fixture, quiet, root);
+    destroyTranscriptSession(&fixture, &quiet);
+    try std.testing.expect(!pathExists(quiet_spans));
+
+    abi.runtime_settings.resetForTest();
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.settings.root);
+    settings.telemetry_code = wire.TELEMETRY_ON;
+    var config = std.mem.zeroes(wire.RuntimeConfigV1);
+    config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    config.settings = &settings;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&config, null, &runtime, &diagnostic));
+    defer _ = fixture.api.runtime().destroy()(runtime, &diagnostic);
+    var traced: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &traced);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithTools(&fixture, runtime.?, url, root, 1, "", &.{}, &traced));
+    try runTranscriptText(&fixture, traced, 1, "say traced");
+    const traced_spans = try transcriptSpansPath(&fixture, traced, root);
+    destroyTranscriptSession(&fixture, &traced);
+    const recorded = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, traced_spans, fixture.arena(), .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, recorded, "test-model") != null);
+
+    settings.telemetry_code = 2;
+    abi.runtime_settings.resetForTest();
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(&settings, 0, &.{}));
+}
+
 test "L2 transcript: import_session turns another agent's session file into a saved session a Host opens and continues, and refuses what it cannot import" {
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
@@ -19782,6 +19841,126 @@ const KgEnv = struct {
         for (&self.env) |*entry| entry.restore();
     }
 };
+
+test "L2 Metask ledger: a Session whose base_url is the Metask model gateway appends each request to the Session's ledger as the CLI does; another base_url appends nothing" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var ledger_dir = try EnvOverride.clear("METACODES_LEDGER_DIR");
+    defer ledger_dir.restore();
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const ledger = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, ".metacodes", "ledger", "metask.ndjson" });
+    const callbacks = eventCallbacks(null, acceptEvent);
+    {
+        var plain: SessionHost = undefined;
+        try plain.init(&fixture, url, fixture.settings.root, &.{}, null, &callbacks, null);
+        defer plain.deinit();
+        _ = try plain.run("hello");
+    }
+    try std.testing.expect(!pathExists(ledger));
+
+    const origin = url[0 .. std.mem.indexOf(u8, url, "/v1/") orelse url.len];
+    var gateway = try EnvOverride.set("METASK_GATEWAY_URL", try fixture.arena().dupeZ(u8, origin));
+    defer gateway.restore();
+    var metask: SessionHost = undefined;
+    try metask.init(&fixture, url, fixture.settings.root, &.{}, null, &callbacks, null);
+    defer metask.deinit();
+    _ = try metask.run("hello");
+    const records = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, ledger, fixture.arena(), .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, records, "\"protocol\":\"anthropic_messages\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, records, "\"model\":\"test-model\"") != null);
+}
+
+const KgServiceStandIn = struct {
+    marker: []const u8,
+    port: u16,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn serve(self: *KgServiceStandIn) void {
+        const net = @import("platform").net;
+        var waited: u32 = 0;
+        while (!pathExists(self.marker)) : (waited += 50) {
+            if (waited > 15_000 or self.stop.load(.acquire)) return;
+            std.Io.sleep(std.testing.io, .fromMilliseconds(50), .awake) catch {};
+        }
+        const listener = net.listenLoopback(self.port, 4) catch return;
+        defer net.closeSocket(listener.sock);
+        while (!self.stop.load(.acquire)) {
+            if (!net.pollReadable(listener.sock, 100)) continue;
+            if (net.acceptConn(listener.sock)) |conn| net.closeSocket(conn);
+        }
+    }
+};
+
+test "L2 RuntimeSettingsV1.kg_service_executable: a KG Session that finds the install's service down starts it with the Host's executable; a relative path is refused" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const net = @import("platform").net;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cleared = [_][*:0]const u8{
+        "METACODES_KG_TRANSPORT", "METACODES_KG_BIN",               "METACODES_KG_STORE",
+        "METACODES_KG_CONFIG",    "METACODES_KG_URL",               "METACODES_KG_API_KEY",
+        "METACODES_KG_AUTOSTART", "METACODES_KG_EXPECTED_BUILD_ID", "METACODES_KG_DOMAIN",
+    };
+    var env: [cleared.len]EnvOverride = undefined;
+    for (cleared, 0..) |name, index| env[index] = try EnvOverride.clear(name);
+    defer for (&env) |*entry| entry.restore();
+
+    const probe = try net.listenLoopback(0, 1);
+    const port = probe.port;
+    net.closeSocket(probe.sock);
+    const kg_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "kg" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, kg_dir);
+    const config_path = try std.fs.path.joinZ(arena, &.{ kg_dir, "daemon.json" });
+    const config = try std.fmt.allocPrint(arena, "{{\"url\":\"http://127.0.0.1:{d}\",\"api_key\":\"stand-in\",\"expected_build_id\":\"sha256:{s}\"}}", .{ port, "0" ** 64 });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = config_path, .data = config });
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(config_path.ptr, 0o600));
+    const marker = try std.fs.path.join(arena, &.{ fixture.settings.root, "kgd-argv" });
+    const executable = try std.fs.path.joinZ(arena, &.{ fixture.settings.root, "host-kgd" });
+    const script = try std.fmt.allocPrint(arena, "#!/bin/sh\nprintf '%s ' \"$@\" > '{s}'\n", .{marker});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = executable, .data = script });
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(executable.ptr, 0o755));
+
+    var stand_in: KgServiceStandIn = .{ .marker = marker, .port = port };
+    const thread = try std.Thread.spawn(.{}, KgServiceStandIn.serve, .{&stand_in});
+    defer {
+        stand_in.stop.store(true, .release);
+        thread.join();
+    }
+
+    const bodies = [_][]const u8{FINAL_SSE};
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    abi.runtime_settings.resetForTest();
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.settings.root);
+    settings.kg_service_executable = sdk.bytesView(executable);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("KgRemember")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    {
+        var host: SessionHost = undefined;
+        try host.init(&fixture, url, fixture.settings.root, &tools, &settings, &callbacks, null);
+        defer host.deinit();
+        _ = try host.run("note the parser rule");
+    }
+    const argv = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, marker, arena, .limited(4096));
+    const expected = try std.fmt.allocPrint(arena, "--state-dir {s} kgd ", .{fixture.settings.root});
+    try std.testing.expectEqualStrings(expected, argv);
+
+    abi.runtime_settings.resetForTest();
+    settings.kg_service_executable = sdk.bytesView("relative/kgd");
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(&settings, 0, &.{}));
+}
 
 test "L2 knowledge graph: a Session that names KgRemember remembers through TinyKG, and a later Session's prompt carries the recalled memory" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
@@ -20849,6 +21028,43 @@ test "L2 task tools: a foreground Task runs a sub-agent on the Session's route a
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 2), "CHILD_ANSWER") != null);
 }
 
+test "L2 run policy: model_tiers resolves a Task's tier name to the Host's model and effort, and a policy without it keeps the sub-agent on the parent's model" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("t1", "Task", "{\\\"description\\\":\\\"probe\\\",\\\"prompt\\\":\\\"TIERED\\\",\\\"model\\\":\\\"haiku\\\"}"),
+        childAnswerSse("TIER_ANSWER"),
+        FINAL_SSE,
+        teamToolSse("t2", "Task", "{\\\"description\\\":\\\"probe\\\",\\\"prompt\\\":\\\"UNTIERED\\\",\\\"model\\\":\\\"low\\\"}"),
+        childAnswerSse("PLAIN_ANSWER"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("Task"), sdk.bytesView("TaskOutput") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    const echoed = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"model_tiers\":{\"low\":{\"model\":\"tier-low-model\",\"effort\":\"low\"}}}"));
+    const low = echoed.get("model_tiers").?.object.get("low").?.object;
+    try std.testing.expectEqualStrings("tier-low-model", low.get("model").?.string);
+    try std.testing.expectEqualStrings("low", low.get("effort").?.string);
+    _ = try host.run("delegate");
+    try std.testing.expectEqualStrings("\"tier-low-model\"", (server.requestAt(1) orelse return error.NoRequestCaptured).jsonField("model").?);
+
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{}"));
+    _ = try host.run("delegate again");
+    try std.testing.expectEqualStrings("\"test-model\"", (server.requestAt(4) orelse return error.NoRequestCaptured).jsonField("model").?);
+
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"model_tiers\":{\"mid\":{\"model\":\" \"}}}"), wire.STATUS_INVALID_ARGUMENT, "invalid_run_policy");
+}
+
 fn childAnswerSse(comptime text: []const u8) []const u8 {
     return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"child\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
@@ -21075,12 +21291,113 @@ test "L2 task tools: a sub-agent's relative Write lands in the Session's workspa
     try expectRelativeChildWriteInWorkspace("Task", "{\\\"description\\\":\\\"probe\\\",\\\"prompt\\\":\\\"write it\\\",\\\"run_in_background\\\":true}", "relative-background-child.txt", 1);
 }
 
-test "L2 task tools: a process-only tool such as Monitor is still refused" {
+test "L2 workspace tools: ApplyPatch adds a file in the workspace, NotebookEdit replaces a cell and Monitor starts a background command the jobs table lists" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const notebook = "{\"cells\":[{\"cell_type\":\"code\",\"id\":\"c1\",\"metadata\":{},\"source\":[\"OLD_SOURCE\"],\"outputs\":[],\"execution_count\":null}],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":5}";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "nb.ipynb" }), .data = notebook });
+    const bodies = [_][]const u8{
+        teamToolSse("p1", "ApplyPatch", "{\\\"patch\\\":\\\"*** Begin Patch\\\\n*** Add File: patched.txt\\\\n+PATCHED\\\\n*** End Patch\\\"}"),
+        teamToolSse("n1", "NotebookEdit", "{\\\"notebook_path\\\":\\\"nb.ipynb\\\",\\\"cell_id\\\":\\\"c1\\\",\\\"new_source\\\":\\\"NEW_SOURCE\\\"}"),
+        teamToolSse("m1", "Monitor", "{\\\"command\\\":\\\"printf MONITORED\\\",\\\"description\\\":\\\"watch\\\"}"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("ApplyPatch"), sdk.bytesView("NotebookEdit"), sdk.bytesView("Monitor") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    const result = try host.run("edit the workspace");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    for (1..4) |index| try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, index), "\"is_error\":true") == null);
+    const patched = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "patched.txt" }), fixture.arena(), .limited(4096));
+    try std.testing.expectEqualStrings("PATCHED\n", patched);
+    const edited = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "nb.ipynb" }), fixture.arena(), .limited(1 << 16));
+    try std.testing.expect(std.mem.indexOf(u8, edited, "NEW_SOURCE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, edited, "OLD_SOURCE") == null);
+    const listed = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+    const shell = listed.get("shell").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), shell.len);
+    try std.testing.expectEqualStrings("printf MONITORED", shell[0].object.get("command").?.string);
+}
+
+test "L2 symbol tools: CodeMap and FindSymbol reach the Session's language-server service instead of reporting it disabled" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "notes.qqq" }), .data = "alpha\n" });
+    const bodies = [_][]const u8{
+        teamToolSse("c1", "CodeMap", "{\\\"path\\\":\\\"notes.qqq\\\"}"),
+        teamToolSse("f1", "FindSymbol", "{\\\"name\\\":\\\"alpha\\\"}"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("CodeMap"), sdk.bytesView("FindSymbol") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    const result = try host.run("map the notes");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    const first = try requestBody(server, 0);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"CodeMap\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"FindSymbol\"") != null);
+    for (1..3) |index| try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, index), "language server integration is not available") == null);
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "no language server is registered for this file type") != null);
+}
+
+test "L2 run policy: project_instructions puts the workspace's CLAUDE.md chain in the first message; off, the request carries none" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var claude_mds = try EnvOverride.clear("CLAUDE_CODE_DISABLE_CLAUDE_MDS");
+    defer claude_mds.restore();
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "CLAUDE.md" }), .data = "PROJECT_RULE_MARKER: run the parser tests before committing.\n" });
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    _ = try host.run("what are the rules?");
+    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 0), "PROJECT_RULE_MARKER") == null);
+    const policy = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"project_instructions\":true}"));
+    try std.testing.expect(policy.get("project_instructions").?.bool);
+    _ = try host.run("what are the rules now?");
+    const body = try requestBody(server, 1);
+    try std.testing.expect(std.mem.indexOf(u8, body, "PROJECT_RULE_MARKER") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try firstReminder(body), "PROJECT_RULE_MARKER") != null);
+}
+
+test "L2 task tools: a process-only tool such as PushNotification is still refused" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&diagnostic);
-    const batch = [_]wire.BytesViewV1{sdk.bytesView("Monitor")};
+    const batch = [_]wire.BytesViewV1{sdk.bytesView("PushNotification")};
     var config = std.mem.zeroes(wire.RuntimeConfigV1);
     config.struct_size = @sizeOf(wire.RuntimeConfigV1);
     config.builtin_tools = &batch;

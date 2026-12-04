@@ -90,6 +90,15 @@ status, compatibility boundaries, and entry points are defined by
   auto-memory index and the recalled memories, as the CLI's does. The CLI and
   the library open the graph with one function
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host's Session gets the CLI's workspace
+  tools, project instructions and telemetry.** A Runtime may name
+  `ApplyPatch`, `NotebookEdit`, `Monitor`, `CodeMap` and `FindSymbol`; the run
+  policy's `project_instructions` puts the `CLAUDE.md` chain in the first
+  message and `model_tiers` resolves a sub-agent's tier; `RuntimeSettingsV1`
+  turns on span recording and names the executable that starts the TinyKG
+  service. The ABI document lists every default that differs from the CLI and
+  the switch that gives the CLI's behavior
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore ABI revision 30: a Host's Session starts Teamwork runs.** The
   `teamwork` table's `prepare`, `interview` and `start` take a Session through
   the steps `/teamwork` takes: the interviewer drafts the task, the user

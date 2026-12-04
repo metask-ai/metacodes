@@ -265,6 +265,7 @@ pub const permission = struct {
     pub const bash_readonly = @import("metacodes-guard").permission.bash_readonly;
     pub const credential_store = @import("metacodes-guard").permission.credential_store;
     pub const decision = @import("metacodes-guard").permission.decision;
+    pub const hook_files = @import("metacodes-guard").permission.hook_files;
     pub const hooks = @import("metacodes-guard").permission.hooks;
     pub const loader = @import("metacodes-guard").permission.loader;
     pub const mode = @import("metacodes-guard").permission.mode;

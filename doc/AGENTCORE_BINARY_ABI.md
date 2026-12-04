@@ -743,8 +743,9 @@ nothing. A create that fails on its settings applies none of them.
 | 72 | `log_stderr_code` | `LOG_STDERR_ALLOWED` (0) or `LOG_STDERR_SUPPRESSED` (1), which keeps the library's log off stderr while a Host draws on the terminal |
 | 76 | `install_layout_code` | `INSTALL_LAYOUT_DEVELOPMENT` (0) or `INSTALL_LAYOUT_RELEASE` (1), which looks for bundled executables (ripgrep) beside the executable before `PATH`; a layout the process already resolved differently is `INVALID_ARGUMENT` |
 | 80 | `signal_policy_code` | `SIGNAL_POLICY_DEFAULT` (0) or `SIGNAL_POLICY_SIGPIPE_IGNORED` (1): the Host declares SIGPIPE ignored for the process, and every `std.Io.Threaded` the library creates keeps it ignored instead of installing std's handler, and destroying a Runtime leaves it ignored. It must come with the first create: once the library has created I/O without it, the declaration is `INVALID_ARGUMENT`. It cannot be withdrawn |
-| 84 | `reserved0` | zero |
-| 88 | `reserved[4]` | zero |
+| 84 | `telemetry_code` | `TELEMETRY_OFF` (0) records nothing. `TELEMETRY_ON` (1) does what the CLI does: each Run records its spans in the Session's transcript directory (`METACODES_SPANS=off` turns that off), and the process starts the OTLP exporter that the `OTEL_*` environment variables configure (no exporter when none is set) |
+| 88 | `kg_service_executable` | empty never starts a knowledge-graph service. Otherwise the absolute path of an executable that serves `<exe> --state-dir <root> kgd`, as the `metacodes` CLI does: a Session that selected a KG tool and finds the install's TinyKG service down provisions and starts it with this executable, as the CLI starts it with its own. `METACODES_KG_AUTOSTART=0` and an explicit `METACODES_KG_URL` still turn it off. A relative path is `INVALID_ARGUMENT` |
+| 104 | `reserved[2]` | zero |
 
 `ModelPriceV1` (72 bytes) is `{struct_size, reserved0, model, input_per_mtok,
 output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, reserved[2]}`
@@ -756,8 +757,11 @@ also against a model named with a leading `provider/` segment, as
 
 After applying settings the library writes one `info` line for module
 `agentcore`, `runtime settings applied`, so a Host can see its log
-configuration take effect. The settings carry no telemetry switch: the
-library does not link the telemetry exporter.
+configuration take effect. `telemetry_code` is process-wide like the rest:
+a Runtime created while it is `TELEMETRY_ON` holds the process exporter until
+it is destroyed, as the CLI's App does, and its Sessions record spans only
+when they persist a transcript (`persist_transcript = 1`); an ephemeral
+Session has no directory to record into.
 
 `SessionHostConfigV1.permission_mode_code` is the Session's default
 permission mode. The header lists each code's canonical name (`default`,
@@ -3212,7 +3216,7 @@ started.
 The `kg` table reads the project's TinyKG through the same client the CLI
 uses. Every request names an absolute `cwd`; the project is its git root (or
 `cwd` outside a repository) and the graph domain is the project's, or
-`METACODES_KG_DOMAIN`. The library starts no TinyKG service: it reaches one
+`METACODES_KG_DOMAIN`. The table starts no TinyKG service: it reaches one
 already configured under `<state root>/kg` or through the `METACODES_KG_*`
 variables.
 
@@ -3236,8 +3240,13 @@ A Runtime that names any of `KgRemember`, `KgRecall`, `KgContext` and
 project's graph, opened as `kg` opens it: the workspace root's git root is the
 project and the Runtime's state root holds the graph. The Session probes the
 graph in the background from its creation and waits for that probe before its
-first Run or Skill invocation, and a forked Skill's child uses the same graph; it starts no TinyKG service either,
-so a graph that is not reachable leaves the tools reporting it unavailable.
+first Run or Skill invocation, and a forked Skill's child uses the same graph.
+It starts the install's TinyKG service only when the Host named an executable
+in `RuntimeSettingsV1.kg_service_executable`: a Session that finds the
+service down, or not yet provisioned, then provisions and starts it as
+`<executable> --state-dir <root> kgd`, through the same autostart the CLI
+uses with its own executable. Without one, a graph that is not reachable
+leaves the tools reporting it unavailable.
 With a ready graph every Run's first request carries what the CLI's carries:
 the graph's startup summary and the auto-memory index as user context, and the
 memories the BM25 recall gate finds for the prompt; the learning turn
@@ -3254,7 +3263,7 @@ except `request_background`, writes a JSON result; a refusal writes
 
 | Slot | Request | Result |
 |---|---|---|
-| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications"}` | the policy in effect, every field present |
+| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications","project_instructions","model_tiers":{"low","mid","high"}}` | the policy in effect, every field present |
 | `session_control->reload_hooks(session, request_json, out_result_json, out_error)` | `{}` | `{"pre_tool_use","post_tool_use","stop","pre_compact","post_compact","problems":[{"kind","source","location","message"}]}` |
 | `session->run_shell(session, request_json, out_result_json, out_error)` | `{"command"}` | `{"result","message_position"}` |
 | `session->request_background(session, run_id, out_error)` | none | none |
@@ -3276,6 +3285,25 @@ commands it started and tell the model when each ends, so a Run that starts
 one may last until it finishes; off, the Run ends as soon as the model does
 and the jobs keep running. The call is a mutation: BUSY while a Run,
 compact, checkpoint or other mutation is in progress.
+
+`project_instructions` (off by default) puts the workspace's project
+instructions in the first user-context message, as the CLI does: every
+`CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md` from the workspace root
+up to the filesystem root, the workspace home's `.claude/CLAUDE.md` and the
+Session state directory's `AGENTS.md`, with their `@` imports, joined with the
+knowledge graph's summary and memory index when the Session has a graph.
+`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` leaves them out, as in the CLI. The Session builds that message once and keeps it for
+every later Run, so the provider's prompt cache stays valid; changing
+`project_instructions` builds it again for the next Run. Off, the request
+carries no project instructions.
+
+`model_tiers` (null by default) names what a sub-agent's tier stands for:
+each of `low`, `mid` and `high` is `{"model","effort"}`, both optional, and
+`Task`, `Agent` and `TaskBatch` resolve a `model` of `low`, `mid` or `high`
+(or `haiku`, `sonnet`, `opus`) through it, as the CLI resolves them through
+its provider's tiers. A tier the policy does not name, and every tier without
+`model_tiers`, keeps the sub-agent on the parent's model. A blank `model` is
+`invalid_run_policy` with `problem` `model_tiers`.
 
 `request_background` names the active Run by `run_id`, a Skill invocation
 Run included. The Run ends with `backgrounded` at its next turn start, before
@@ -3318,6 +3346,76 @@ through `AdmittedRun` results), the goal continuation prompt (the
 `RUN_INPUT_GOAL_CONTINUATION` input kind already renders it), and a spawned
 process's progress tick. Model-attempt boundaries are the
 `output_segment_begin`/`output_segment_end` events and retries `retry_notice`.
+
+### Workspace and code-navigation tools
+
+A Runtime that names them in `builtin_tools` offers a Session's model the
+CLI's workspace tools: `ApplyPatch` (adds, updates and deletes files with one
+patch), `NotebookEdit` (replaces, inserts or deletes a Jupyter cell) and
+`Monitor` (starts a command in the background; it is a `shell` entry of the
+`jobs` table, and with `PREVIEW_MONITOR_EVENTS` its output lines reach the
+model as they arrive). Their relative paths resolve against the workspace
+root and they write under the Session's sandbox, as `Write` and `Edit` do.
+`ApplyPatch` asks for each file it writes as a `Write` would: the Session's
+rules and the Host's `on_ui_request` see `Write` with the file's path, even
+when the Session does not offer `Write` itself.
+
+`CodeMap` and `FindSymbol` give the model the CLI's code navigation. A
+Session that selects either starts its own language-server service in the
+workspace root, as the CLI starts one for its process, and stops it when the
+Session is destroyed. For a file type with no language server installed the
+tools say that no server is registered for it.
+A Runtime that names none of these five tools is unchanged, its requests
+carry the same bytes.
+
+### Defaults compared with the CLI
+
+An ABI Session starts with the conservative choice wherever the CLI does more
+on its own. Each such difference has one switch, so a Host that wants the
+CLI's behavior asks for it:
+
+| Behavior | ABI default | CLI | How a Host gets the CLI's behavior |
+|---|---|---|---|
+| Project instructions (`CLAUDE.md` chain) in the first message | off | on | `set_run_policy` `project_instructions` |
+| Span recording and OTLP export | off | on | `RuntimeSettingsV1.telemetry_code` = `TELEMETRY_ON` |
+| Starting the TinyKG service a graph needs | never | with its own executable | `RuntimeSettingsV1.kg_service_executable` |
+| Claude Code hooks | none | loaded at start | `session_control->reload_hooks` |
+| Telling the model when background commands end | off | on | `set_run_policy` `background_job_notifications` |
+| Progress-update reminder during silent tool rounds | off | on | `RuntimeConfigV1.progress_updates` |
+| Sub-agent tier names (`low`/`mid`/`high`) | the parent's model | the provider's configured tiers | `set_run_policy` `model_tiers` |
+| Preview features | none | per `--preview` | `RuntimeConfigV1.preview` |
+| Team tools | not admitted | with `--agent-teams` | `RuntimeConfigV1.enable_teams` |
+| Cron tools | not admitted | offered | naming them in `builtin_tools` |
+| Compaction after switching to a smaller context window | none | with the previous model before the next request | `session_control->compact` before `set_model` |
+
+Some CLI behaviors need no switch, because the kernel decides them or an ABI
+mechanism already covers them: a Session whose `base_url` is under the Metask
+model gateway (the one the stored Metask sign-in or `METASK_GATEWAY_URL`
+names) appends each request to the Metask ledger as a Metask CLI session does;
+the date is each Run's `currentDate` block ("Time context"); file changes are
+the `file_changes` observation; the CLI's `/loop` steering is the Host's next
+Run; and `WebSearch` uses the same backend on both paths, the server-side
+`web_search` tool of the Session's own route.
+
+The CLI's Run takes ten prompt options. This is what each is on an ABI
+Session:
+
+| Run option | On an ABI Session |
+|---|---|
+| `inject_user_context` | the Session's first user-context message: `project_instructions` and the knowledge graph |
+| `synthetic_user_input` | the knowledge graph's recall for the prompt; the CLI's `/loop` steering is a Host Run |
+| `model_tiers` | `set_run_policy` `model_tiers` |
+| `metask_ledger_protocol` | computed by the kernel from `base_url` and the provider |
+| `model_switch_compact` | `session_control->compact` before `set_model` |
+| `hide_deferred_tools` | a Host switch for the CLI's deferred MCP tools, not offered yet: today an ABI Session sends every MCP tool's definition, where the CLI keeps at most 30 resident and lists the rest by name for `ToolSearch` |
+| `harnessmm`, `rsi`, `rsi_policy` | not offered: research switches of `metacodes -p`; the interactive CLI leaves them off, as an ABI Session does |
+| `verbose` | removed from the Run's options: nothing read it |
+
+The CLI also does a few things an ABI Session does not:
+
+- A background or `TaskBatch` sub-agent cannot reach `on_ui_request`, so a
+  tool call it would have to ask about is denied ("Sub-agents and tasks").
+- A Teamwork interview cannot be cancelled through the ABI once it started.
 
 ### Teamwork
 
@@ -3497,7 +3595,9 @@ and `ShellPolicy.disabled` keeps them available.
 The CLI and the Zig `AgentRuntime`'s default profiles add `Glob` and `Grep`
 only on Windows when the Bash tool runs PowerShell or cmd and ripgrep
 resolves; an ABI Runtime always names its tools, so it gets them only by
-naming them. The CLI provides `CodeMap` and `FindSymbol` with its language-server integration. The minimal profile uses `Read`. Hosts that need workspace search can select `Bash` and enable shell access.
+naming them. The minimal profile uses `Read`. Hosts that need workspace
+search can select `Bash` and enable shell access, or name `CodeMap` and
+`FindSymbol` (see "Workspace and code-navigation tools").
 
 ### Resource limits
 

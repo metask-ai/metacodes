@@ -16,11 +16,15 @@ pub const Loaded = struct {
 };
 
 pub fn load(allocator: std.mem.Allocator, project_dir: []const u8, home: ?[]const u8) !Loaded {
+    return loadWith(allocator, project_dir, home, &.{});
+}
+
+pub fn loadWith(allocator: std.mem.Allocator, project_dir: ?[]const u8, home: ?[]const u8, unread_settings: []const []const u8) !Loaded {
     var diagnostics = hooks.Diagnostics.init(allocator);
     errdefer diagnostics.deinit();
 
-    const project_settings = try std.fmt.allocPrint(allocator, "{s}/.claude/settings.json", .{project_dir});
-    defer allocator.free(project_settings);
+    const project_settings: ?[]u8 = if (project_dir) |dir| try std.fmt.allocPrint(allocator, "{s}/.claude/settings.json", .{dir}) else null;
+    defer if (project_settings) |path| allocator.free(path);
     const home_settings: ?[]u8 = if (home) |h| try std.fmt.allocPrint(allocator, "{s}/.claude/settings.json", .{h}) else null;
     defer if (home_settings) |path| allocator.free(path);
 
@@ -42,15 +46,22 @@ pub fn load(allocator: std.mem.Allocator, project_dir: []const u8, home: ?[]cons
         };
     }
 
-    const project_local = try std.fmt.allocPrint(allocator, "{s}/.claude/settings.local.json", .{project_dir});
-    defer allocator.free(project_local);
-    if (readFile(allocator, project_local)) |content| {
-        defer allocator.free(content);
-        try hooks.reportUnreadFile(allocator, &diagnostics, project_local, content);
-    } else |_| {}
+    const project_local: ?[]u8 = if (project_dir) |dir| try std.fmt.allocPrint(allocator, "{s}/.claude/settings.local.json", .{dir}) else null;
+    defer if (project_local) |path| allocator.free(path);
+    if (project_local) |path| try reportUnread(allocator, &diagnostics, layers.items, path);
+    for (unread_settings) |path| try reportUnread(allocator, &diagnostics, layers.items, path);
 
     const set = try hooks.parseAndMerge(allocator, layers.items, &diagnostics);
     return .{ .set = set, .diagnostics = diagnostics };
+}
+
+fn reportUnread(allocator: std.mem.Allocator, diagnostics: *hooks.Diagnostics, layers: []const hooks.Layer, path: []const u8) !void {
+    for (layers) |layer| {
+        if (std.mem.eql(u8, layer.path, path)) return;
+    }
+    const content = readFile(allocator, path) catch return;
+    defer allocator.free(content);
+    try hooks.reportUnreadFile(allocator, diagnostics, path, content);
 }
 
 fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {

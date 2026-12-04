@@ -10,6 +10,8 @@ const learning_turn = @import("metacodes-coding").core.learning_turn;
 const test_integrity = @import("metacodes-coding").core.test_integrity;
 const stall_gate = @import("metacodes-coding").core.stall_gate;
 const delivery_cadence = @import("metacodes-coding").core.delivery_cadence;
+const model_tiers = @import("metacodes-ai").api.model_tiers;
+const ReasoningEffort = @import("metacodes-ai").types.ReasoningEffort;
 
 const allocator = std.heap.c_allocator;
 const Failure = auth.Failure;
@@ -50,6 +52,22 @@ const CadenceRequest = struct {
     second: u32 = delivery_cadence.DEFAULT_SECOND_THRESHOLD,
 };
 
+const TierRequest = struct {
+    model: ?[]const u8 = null,
+    effort: ?ReasoningEffort = null,
+
+    fn spec(self: ?TierRequest) model_tiers.TierSpec {
+        const tier = self orelse return .{};
+        return .{ .model = if (tier.model) |model| @constCast(model) else null, .effort = tier.effort };
+    }
+};
+
+const TiersRequest = struct {
+    low: ?TierRequest = null,
+    mid: ?TierRequest = null,
+    high: ?TierRequest = null,
+};
+
 const PolicyRequest = struct {
     cost_budget_usd: ?f64 = null,
     check_gate: ?CheckGateRequest = null,
@@ -60,6 +78,8 @@ const PolicyRequest = struct {
     delivery_cadence: ?CadenceRequest = null,
     progress_updates_observe: bool = false,
     background_job_notifications: bool = false,
+    project_instructions: bool = false,
+    model_tiers: ?TiersRequest = null,
 };
 
 pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: *Failure) Error!run_policy.RunPolicy {
@@ -86,6 +106,12 @@ pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: 
         } } else null,
         .progress_updates_observe = request.progress_updates_observe,
         .background_job_notifications = request.background_job_notifications,
+        .project_instructions = request.project_instructions,
+        .model_tiers = if (request.model_tiers) |tiers| .{
+            .low = TierRequest.spec(tiers.low),
+            .mid = TierRequest.spec(tiers.mid),
+            .high = TierRequest.spec(tiers.high),
+        } else null,
     };
     if (run_policy.firstProblem(policy)) |problem|
         return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the run policy is not valid", "invalid_run_policy", &.{.{ .key = "problem", .value = problem.field() }});
@@ -171,6 +197,26 @@ pub fn writePolicy(out: *Writer, policy: run_policy.RunPolicy) !void {
     try out.boolean(policy.progress_updates_observe);
     try out.raw(",\"background_job_notifications\":");
     try out.boolean(policy.background_job_notifications);
+    try out.raw(",\"project_instructions\":");
+    try out.boolean(policy.project_instructions);
+    try out.raw(",\"model_tiers\":");
+    if (policy.model_tiers) |tiers| {
+        try out.raw("{\"low\":");
+        try writeTier(out, tiers.low);
+        try out.raw(",\"mid\":");
+        try writeTier(out, tiers.mid);
+        try out.raw(",\"high\":");
+        try writeTier(out, tiers.high);
+        try out.raw("}");
+    } else try out.raw("null");
+    try out.raw("}");
+}
+
+fn writeTier(out: *Writer, spec: model_tiers.TierSpec) !void {
+    try out.raw("{\"model\":");
+    try out.optionalString(spec.model);
+    try out.raw(",\"effort\":");
+    if (spec.effort) |effort| try out.string(@tagName(effort)) else try out.raw("null");
     try out.raw("}");
 }
 

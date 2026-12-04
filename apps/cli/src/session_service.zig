@@ -660,7 +660,6 @@ pub fn buildHostedOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) 
                 if (app.config.provider_kind == .openai) "openai_chat" else "anthropic_messages"
             else
                 null,
-            .verbose = app.config.verbose,
         },
         .objects = .{
             .read_state = &app.read_state,

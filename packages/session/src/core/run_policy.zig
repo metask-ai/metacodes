@@ -5,6 +5,7 @@ const learning_turn = @import("metacodes-coding").core.learning_turn;
 const test_integrity = @import("metacodes-coding").core.test_integrity;
 const stall_gate = @import("metacodes-coding").core.stall_gate;
 const delivery_cadence = @import("metacodes-coding").core.delivery_cadence;
+const model_tiers = @import("metacodes-ai").api.model_tiers;
 
 pub const Cadence = struct {
     observe: bool = false,
@@ -26,6 +27,8 @@ pub const RunPolicy = struct {
     delivery_cadence: ?Cadence = null,
     progress_updates_observe: bool = false,
     background_job_notifications: bool = false,
+    project_instructions: bool = false,
+    model_tiers: ?model_tiers.ProviderTiers = null,
 };
 
 pub const Error = error{ OutOfMemory, InvalidRunPolicy };
@@ -51,6 +54,11 @@ pub const Owned = struct {
             turn.task_hint = try arena.dupe(u8, turn.task_hint);
             turn.run_label = try arena.dupe(u8, turn.run_label);
         }
+        if (owned.policy.model_tiers) |*tiers| {
+            inline for (.{ &tiers.low, &tiers.mid, &tiers.high }) |spec| {
+                if (spec.model) |model| spec.model = try arena.dupe(u8, model);
+            }
+        }
         return owned;
     }
 
@@ -66,6 +74,7 @@ pub const Problem = enum {
     isolated_verifier_without_check_gate,
     learning_turn_without_check_gate,
     delivery_cadence_thresholds,
+    model_tiers,
 
     pub fn field(self: Problem) []const u8 {
         return switch (self) {
@@ -74,6 +83,7 @@ pub const Problem = enum {
             .isolated_verifier_without_check_gate => "isolated_verifier",
             .learning_turn_without_check_gate => "learning_turn",
             .delivery_cadence_thresholds => "delivery_cadence",
+            .model_tiers => "model_tiers",
         };
     }
 };
@@ -89,6 +99,11 @@ pub fn firstProblem(policy: RunPolicy) ?Problem {
     if (policy.check_gate == null and policy.learning_turn != null) return .learning_turn_without_check_gate;
     if (policy.delivery_cadence) |cadence| {
         if (cadence.thresholds.first == 0 or cadence.thresholds.second <= cadence.thresholds.first) return .delivery_cadence_thresholds;
+    }
+    if (policy.model_tiers) |tiers| {
+        for ([_]model_tiers.TierSpec{ tiers.low, tiers.mid, tiers.high }) |spec| {
+            if (spec.model) |model| if (std.mem.trim(u8, model, " \t\r\n").len == 0) return .model_tiers;
+        }
     }
     return null;
 }

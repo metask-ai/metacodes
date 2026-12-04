@@ -87,6 +87,10 @@ pub const Autostart = struct {
     pub fn create(allocator: std.mem.Allocator, state_root: []const u8) ?*Autostart {
         var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
         const exe = platform.paths.selfExeRealPath(&exe_buf) orelse return null;
+        return createWithExecutable(allocator, state_root, exe);
+    }
+
+    pub fn createWithExecutable(allocator: std.mem.Allocator, state_root: []const u8, exe: []const u8) ?*Autostart {
         const self = allocator.create(Autostart) catch return null;
         const root_copy = allocator.dupe(u8, state_root) catch {
             allocator.destroy(self);
