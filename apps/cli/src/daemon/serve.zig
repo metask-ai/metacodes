@@ -20,6 +20,7 @@ const web_session = @import("../web/session.zig");
 const WebBackend = @import("../web/backend.zig").WebBackend;
 const server_mod = @import("../web/server.zig");
 const WebServer = server_mod.WebServer;
+const kernel_runtime = @import("../kernel_runtime.zig");
 
 const SessionRegistry = registry.SessionRegistry;
 const SessionHost = registry.SessionHost;
@@ -40,32 +41,40 @@ pub fn serve(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mo
 
     // ── 单 session 建立(serve owns per-session 资源) ──────────────────────────
     var dctx: app_driver.DriverCtx = undefined; // wb 定址后填(driver 在 start 后才读,happens-before)
-    const host = try SessionHost.create(web_alloc, app.session_id, @ptrCast(&dctx), app_driver.driverFn, null, app_driver.abortFn);
+    const host = try SessionHost.create(web_alloc, app.session_id, @ptrCast(&dctx), app_driver.driverFn, null, null);
+    var registered = false;
+    defer if (!registered) host.destroy();
     // host 建后 journal 就位 → 建 wb 绑 host.journal。
     var wb = WebBackend.init(web_alloc, &host.journal);
     defer wb.deinit(); // driver 已 join(下方显式 shutdownAll)后才跑,安全
     wb.abort = &app.abort;
     wb.usage_totals = &app.usage;
-    dctx = .{ .app = app, .wb = &wb };
+    const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
+    const session = try web_session.openAbiSession(app, web_alloc, kernel, &wb);
+    defer session.close();
+    var abi = web_session.WebAbi{ .gpa = web_alloc, .session = session };
+    defer abi.deinit();
+    try abi.publish();
+    dctx = .{ .app = app, .wb = &wb, .abi = &abi };
 
     // config 变更 → host.journal(SSE);setConfigEventSink 也 seed snapshot_cache(须在 server.start 前,
     // 对齐 web run() 的 U5 MINOR#3)。
     var config_sink = web_session.WebConfigSink{ .wb = &wb };
     app.setConfigEventSink(config_sink.sink());
     defer app.setConfigEventSink(null);
-    app.permission_ctx.ui_requester = wb.requester();
-    defer app.permission_ctx.ui_requester = null;
 
     // session_lifecycle.created 作 journal 首帧(serve owns lifecycle;closed 在关停显式发)。
     web_session.journalSessionLifecycle(&host.journal, web_alloc, .{ .created = app.session_id.asSlice() });
 
+    defer {
+        if (registered) host.stopDriver();
+        abi.stop();
+        reg.shutdownAll();
+    }
     try reg.put(host);
+    registered = true;
     try host.start(); // driver 线程起,读 dctx(已填)
-    // **Linus NIT 修**:driver 已起后,若下方 WebServer.start 失败(如端口占用)→ error 返回,defer LIFO
-    // 会先跑 wb.deinit(defer#2)再 reg.deinit(defer#1 join driver)——顺序倒置(happy-path 的显式顺序
-    // 只覆盖成功路径)。errdefer 在此(注册于 wb defer 之后)→ 错误路径**先** join driver 再 wb.deinit,
-    // 消除潜在 UAF(今天靠 wb 栈分配侥幸无害,不赌运气)。成功路径不触发(走末尾显式 shutdownAll)。
-    errdefer reg.shutdownAll();
+    host.abort_fn = app_driver.abortFn;
 
     // ── transport(复用 WebServer,绑本 session)──────────────────────────────
     // U11(原 U10-C 待补项/task#22):rich /state + /command 都经 web_session.StateSource
@@ -77,6 +86,7 @@ pub fn serve(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mo
         .inbox = &host.inbox,
         .journal = &host.journal,
         .generating = &host.generating,
+        .abi = &abi,
     };
     const srv = try WebServer.start(web_alloc, surface, .{
         .journal = &host.journal,
@@ -101,9 +111,6 @@ pub fn serve(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mo
     srv.stop();
     // ② lifecycle.closed(journal 已 close,append 仍记入 seq 供已连 SSE 收尾)。
     web_session.journalSessionLifecycle(&host.journal, web_alloc, .{ .closed = app.session_id.asSlice() });
-    // ③ driver join + host destroy(释放 journal/inbox)——**必在 wb.deinit(defer)之前**。
-    reg.shutdownAll();
-    // 返回 → defer:ui_requester=null → setConfigEventSink(null) → wb.deinit → reg.deinit(空 map)。
     std.debug.print("\ndaemon closed.\n", .{});
     return 0;
 }

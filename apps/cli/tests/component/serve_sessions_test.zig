@@ -35,6 +35,19 @@ const SessionId = core.session_id.SessionId;
 const TOKEN = "lifecycle-t0ken";
 const VERSION = "serve-sessions-test";
 
+fn resetKernelProcess() void {
+    @import("agentcore-abi").runtime_settings.resetForTest();
+    @import("metacodes-base").util.state_root.resetForTest();
+    @import("metacodes-base").util.toolchain.resetLayoutForTest();
+    @import("metacodes-internal").core.context_caps.configureStateRoot("");
+}
+
+fn stopKernel() void {
+    cc.kernel_runtime.stop();
+    @import("platform").process.stopSharingSpawnLockForTest();
+    resetKernelProcess();
+}
+
 fn textSse(comptime text: []const u8) []const u8 {
     return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n" ++
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
@@ -163,6 +176,15 @@ const Fixture = struct {
             .surface = .{ .version = VERSION, .token = options.token },
             .uds_path = self.uds_path,
         };
+        resetKernelProcess();
+        try cc.kernel_runtime.start(.{
+            .state_dir = self.state_root,
+            .release_layout = false,
+            .quiet_stderr = true,
+            .builtin_tools = &cc.host_tools.builtin,
+            .enable_teams = options.agent_teams,
+        });
+        errdefer stopKernel();
         self.md = try MultiDaemon.start(std.heap.c_allocator, null, self.config, "test-key", self.daemon_options);
     }
 
@@ -180,6 +202,7 @@ const Fixture = struct {
     fn deinit(self: *Fixture) void {
         self.md.stop();
         self.md.destroy();
+        stopKernel();
         self.provider.stop();
         var i = self.guards.len;
         while (i > 0) {
@@ -1077,6 +1100,29 @@ fn addMember(c: AddMemberCtx, tf: *swarm_team.TeamFile) anyerror!void {
         .lease_id = c.lease,
         .backend_type = "process",
     });
+}
+
+test "ABI daemon: the configured state root holds the team's configuration" {
+    var fx: Fixture = undefined;
+    try fx.setup(.{
+        .agent_teams = true,
+        .responses = &.{
+            toolUseSse("tu_team", "TeamCreate", "{\\\"name\\\":\\\"crew\\\"}"),
+            textSse("team ready"),
+        },
+    });
+    defer fx.deinit();
+    const id = try fx.create("");
+    const stream = try Stream.openSse(&fx, id);
+    defer stream.destroy();
+    try fx.message(id, "form a team");
+    try stream.waitFor("team ready");
+    try stream.waitFor("\"run_done\"");
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = swarm_team.configPath(fx.state_root, "crew", &path_buffer);
+    const path_z = try std.testing.allocator.dupeZ(u8, path);
+    defer std.testing.allocator.free(path_z);
+    try std.testing.expect(pfs.exists(path_z.ptr));
 }
 
 test "#277 an idle daemon lead takes a teammate's reply as its next turn, without a new message" {

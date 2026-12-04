@@ -225,7 +225,17 @@ empty `### Migration`.
   `INVALID_ARGUMENT`. Python `Runtime(preview=True)` and Node.js
   `new Runtime({preview: true})` still enable every feature.
 
+### Fixed
+
+- An explicit `RuntimeSettingsV1.state_dir` now also selects the Session
+  workspace's state root. Team files and workspace-scoped durable stores no
+  longer fall back to `workspace_home/.metacodes` when that override is set.
+  New and restored Sessions share the fix; C layouts and revision are unchanged.
+
 ### Migration
+
+- A Host using `RuntimeSettingsV1.state_dir` needs no new field; its Session
+  workspace now writes state below that directory too.
 
 - Existing `complete_login` callers need no change. A Host that needs live-session
   rollback may use `action: "store"`, bind its session, then explicitly finish or

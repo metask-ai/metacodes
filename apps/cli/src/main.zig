@@ -38,8 +38,9 @@ pub const resolveProviderScopedCredential = startup.resolveProviderScopedCredent
 pub const providerSignInToken = startup.providerSignInToken;
 pub const resolveLearningTurn = startup.resolveLearningTurn;
 pub const resolveVerifier = startup.resolveVerifier;
-pub const WebEnv = startup.WebEnv;
-pub const resolveWebSurface = startup.resolveWebSurface;
+const http_surface = @import("metacodes-base").util.http_surface;
+pub const WebEnv = http_surface.Env;
+pub const resolveWebSurface = http_surface.resolve;
 const repl = @import("repl/loop.zig");
 const auth_sdk = @import("agentcore-sdk");
 const sign_in = @import("repl/sign_in.zig");
@@ -243,12 +244,19 @@ const Terminal = struct {
 
     fn startKernel(allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void {
         const preview_setting = @import("metacodes-internal").core.file_config.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
+        const web = config.web_port != null or config.serve_port != null;
+        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
         kernel_runtime.start(.{
             .state_dir = config.state_root,
             .release_layout = build_options.release_layout,
             .verbose = config.verbose,
             .quiet_stderr = quiet_stderr,
             .preview_bits = kernel_runtime.previewBits(preview_setting.features()),
+            .builtin_tools = if (web) &host_tools.builtin else &.{},
+            .enable_teams = web and config.agent_teams,
+            .progress_updates = web and config.progress_updates,
+            .telemetry_on = web,
+            .kg_service_executable = if (web) (@import("platform").paths.selfExeRealPath(&exe_buf) orelse "") else "",
         }) catch std.process.exit(2);
     }
 
@@ -285,10 +293,10 @@ const Terminal = struct {
         // --sessions N(N ≥ 0)或 --uds → serveMulti(sessions under /s/<id>/*, created and
         // destroyed over HTTP, U10-C/#254)。
         if (config.serve_port) |port| {
-            const surface = startup.webSurface(config, port, running_version);
+            const surface = http_surface.fromConfig(config, port, running_version);
             if (config.serve_sessions != null or config.uds_path != null) {
                 // serveMulti owns `app` from here: a session adopts it, or (N = 0) it is released at once.
-                const code = daemon_serve_multi.serveMulti(app, config.*, api_key, surface, config.serve_sessions orelse 1, startup.multiSessionCap(config.*), config.uds_path) catch |err| blk: {
+                const code = daemon_serve_multi.serveMulti(app, config.*, api_key, surface, config.serve_sessions orelse 1, http_surface.sessionCap(config.*), config.uds_path) catch |err| blk: {
                     log.err("daemon", "serve-multi failed: {s}", .{@errorName(err)});
                     break :blk @as(u8, 1);
                 };
@@ -306,7 +314,7 @@ const Terminal = struct {
 
         // Web 模式:`--web [port]` → 起 HTTP+SSE 服务器驱动 agent loop,不进 TUI REPL。
         if (config.web_port) |port| {
-            const code = @import("web/session.zig").run(app, gpa, startup.webSurface(config, port, running_version)) catch |err| blk: {
+            const code = @import("web/session.zig").run(app, gpa, http_surface.fromConfig(config, port, running_version)) catch |err| blk: {
                 log.err("web", "web session failed: {s}", .{@errorName(err)});
                 break :blk 1;
             };

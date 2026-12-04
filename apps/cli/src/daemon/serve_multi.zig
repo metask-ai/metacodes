@@ -69,6 +69,7 @@ const WebBackend = @import("../web/backend.zig").WebBackend;
 const WebServer = server_mod.WebServer;
 const SessionView = server_mod.SessionView;
 const UdsServer = @import("uds.zig").UdsServer;
+const kernel_runtime = @import("../kernel_runtime.zig");
 
 const SessionHost = registry.SessionHost;
 const SessionId = session_id_mod.SessionId;
@@ -104,6 +105,7 @@ const SessionSlot = struct {
     dctx: app_driver.DriverCtx = undefined,
     /// U11:per-session rich /state + /command 数据源。
     state_src: web_session.StateSource = undefined,
+    abi: web_session.WebAbi = undefined,
     /// Leases out. Taken only from the table under `MultiDaemon.mutex`, so a
     /// slot that has left the table never gains one; `reap` frees it at 0.
     refs: std.atomic.Value(usize) = .init(0),
@@ -442,24 +444,16 @@ pub const MultiDaemon = struct {
         // persisted one: restoring it is the caller's explicit choice.
         if (!restore and persisted) return error.TranscriptExists;
 
-        const slot = md.buildSlot(id) catch |err| {
+        const slot = md.buildSlot(id, restore) catch |err| {
             log.err("daemon", "session {s}: App construction failed: {s}", .{ id.asSlice(), @errorName(err) });
             return error.CreateFailed;
         };
-        var messages: usize = 0;
-        if (restore) {
-            const resumed = slot.app.resumePersistedConversation() catch |err| {
-                log.err("daemon", "session {s}: restoring the transcript failed: {s}", .{ id.asSlice(), @errorName(err) });
-                md.freeSlot(slot);
-                return if (err == error.TranscriptNotFound) error.TranscriptNotFound else error.RestoreFailed;
-            };
-            messages = resumed.messages;
-        }
         md.wire(slot) catch |err| {
             log.err("daemon", "session {s}: driver start failed: {s}", .{ id.asSlice(), @errorName(err) });
             md.freeSlot(slot);
-            return error.CreateFailed;
+            return if (restore) error.RestoreFailed else error.CreateFailed;
         };
+        const messages: usize = if (restore) @intCast(slot.abi.session.message_count) else 0;
         md.publish(slot) catch |err| {
             md.freeSlot(slot);
             return err;
@@ -530,6 +524,7 @@ pub const MultiDaemon = struct {
     /// the run end and then the session close), and hand it to the reaper.
     fn retire(md: *MultiDaemon, slot: *SessionSlot) void {
         slot.host.stopDriver();
+        slot.abi.stop();
         // Then the work the driver started beside itself: background agent
         // jobs, teammates, background shells. They write into the session
         // directory, and a destroy stops the session's work at once; only its
@@ -611,7 +606,7 @@ pub const MultiDaemon = struct {
     // ── slots ────────────────────────────────────────────────────────────────
 
     /// A new App (c_allocator, own io runtime) under `id`.
-    fn buildSlot(md: *MultiDaemon, id: SessionId) !*SessionSlot {
+    fn buildSlot(md: *MultiDaemon, id: SessionId, restore: bool) !*SessionSlot {
         const slot = try md.gpa.create(SessionSlot);
         errdefer md.gpa.destroy(slot);
         const io_rt = try md.gpa.create(std.Io.Threaded);
@@ -621,6 +616,7 @@ pub const MultiDaemon = struct {
         slot.* = .{ .id = id, .id_text = id.bytes, .io_rt = io_rt, .app = undefined };
         var config = md.config;
         config.session_id = &slot.id_text;
+        config.resume_session = if (restore) &slot.id_text else null;
         slot.app = try app_mod.App.init(md.gpa, io_rt.io(), config, md.api_key);
         std.debug.assert(std.mem.eql(u8, slot.app.session_id.asSlice(), id.asSlice()));
         return slot;
@@ -629,19 +625,28 @@ pub const MultiDaemon = struct {
     /// Host, backend, hooks and driver for a slot whose App is set. On error
     /// `freeSlot` undoes whatever was done.
     fn wire(md: *MultiDaemon, slot: *SessionSlot) !void {
-        const host = try SessionHost.create(md.gpa, slot.id, @ptrCast(&slot.dctx), app_driver.driverFn, null, app_driver.abortFn);
+        const host = try SessionHost.create(md.gpa, slot.id, @ptrCast(&slot.dctx), app_driver.driverFn, null, null);
+        errdefer host.destroy();
         slot.host = host;
         slot.wb = WebBackend.init(md.gpa, &host.journal);
+        errdefer slot.wb.deinit();
         slot.wb.abort = &slot.app.abort;
         slot.wb.usage_totals = &slot.app.usage;
-        slot.dctx = .{ .app = slot.app, .wb = &slot.wb };
+        const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
+        const session = try web_session.openAbiSession(slot.app, md.gpa, kernel, &slot.wb);
+        errdefer session.close();
+        slot.abi = .{ .gpa = md.gpa, .session = session };
+        errdefer slot.abi.deinit();
+        try slot.abi.publish();
+        slot.dctx = .{ .app = slot.app, .wb = &slot.wb, .abi = &slot.abi };
         slot.config_sink = .{ .wb = &slot.wb };
-        slot.state_src = .{ .app = slot.app, .wb = &slot.wb, .inbox = &host.inbox, .journal = &host.journal, .generating = &host.generating };
+        slot.state_src = .{ .app = slot.app, .wb = &slot.wb, .inbox = &host.inbox, .journal = &host.journal, .generating = &host.generating, .abi = &slot.abi };
         slot.app.setConfigEventSink(slot.config_sink.sink());
-        slot.app.permission_ctx.ui_requester = slot.wb.requester();
-        slot.wired = true;
+        errdefer slot.app.setConfigEventSink(null);
         web_session.journalSessionLifecycle(&host.journal, md.gpa, .{ .created = slot.id.asSlice() });
         try host.start();
+        host.abort_fn = app_driver.abortFn;
+        slot.wired = true;
     }
 
     /// Free a slot no lease can reach: an unpublished one, or a retired one
@@ -651,8 +656,11 @@ pub const MultiDaemon = struct {
     fn freeSlot(md: *MultiDaemon, slot: *SessionSlot) void {
         std.debug.assert(slot.refs.load(.acquire) == 0);
         if (slot.wired) {
+            slot.host.stopDriver();
+            slot.abi.stop();
             slot.host.destroy(); // join (if still running) + journal/inbox
-            slot.app.permission_ctx.ui_requester = null;
+            slot.abi.session.close();
+            slot.abi.deinit();
             slot.app.setConfigEventSink(null);
             slot.wb.deinit();
         }

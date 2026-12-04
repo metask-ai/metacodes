@@ -757,6 +757,11 @@ with the prices as IEEE doubles in USD per million tokens at offsets 24, 32,
 also against a model named with a leading `provider/` segment, as
 `config.json`'s `model_prices` is. Every price is finite and non-negative.
 
+An explicit `state_dir` also supplies the Session workspace's state root,
+including team files and workspace-scoped durable stores. New and restored
+Sessions use the same override. Without it, a Session workspace keeps its
+`workspace_home/.metacodes` default.
+
 After applying settings the library writes one `info` line for module
 `agentcore`, `runtime settings applied`, so a Host can see its log
 configuration take effect. `telemetry_code` is process-wide like the rest:
@@ -1761,8 +1766,9 @@ wire contract and accepts only:
 - `METASK_AGENTCORE_RUN_JOURNAL_EPHEMERAL` (`0`): the default, zero-journal-I/O
   embedded profile;
 - `METASK_AGENTCORE_RUN_JOURNAL_DURABLE_WORKSPACE` (`1`): append and fsync the
-  unified journal under
-  `<workspace_home>/.metacodes/agentcore/sessions/<session_id>/`.
+  unified journal under `<workspace state root>/agentcore/sessions/<session_id>/`.
+  The root is an explicit `RuntimeSettingsV1.state_dir`, or
+  `<workspace_home>/.metacodes` without that override.
 
 The durable profile writes the Run start before provider/tool execution, one
 intent/result pair for every physical provider attempt and actual tool
