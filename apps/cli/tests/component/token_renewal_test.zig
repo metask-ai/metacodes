@@ -690,6 +690,9 @@ test "L2 token renewal: switching the process's sign-in while a renewal is in fl
         sender.join();
     };
     try server.waitUntilResponseGated();
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try expectCatalogFetch(server, 0);
+    try expectTokenRequest(server, 1, "/api/oauth/token", REFRESH_1);
 
     var change = ProviderSwitch{ .app = app, .profile = house };
     const switcher = try std.Thread.spawn(.{}, ProviderSwitch.run, .{&change});
