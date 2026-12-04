@@ -639,6 +639,20 @@
     "result": "<tool result JSON>",
     "message_position": 1
   },
+  "session_set_reasoning_effort": {
+    "reasoning_effort": "high"
+  },
+  "session_set_route": {
+    "provider_kind_code": 1,
+    "protocol_kind_code": 0,
+    "base_url": "https://api.example.com",
+    "model": "next-model"
+  },
+  "session_set_additional_directories": {
+    "directories": [
+      "/work/shared"
+    ]
+  },
   "session_reload_hooks": {
     "pre_tool_use": 1,
     "post_tool_use": 0,
@@ -959,6 +973,14 @@
     "invalid_run_policy": [
       "problem"
     ],
+    "effort_unsupported": [],
+    "missing_route_field": [],
+    "invalid_model": [],
+    "invalid_credential": [
+      "cause"
+    ],
+    "invalid_directory": [],
+    "permissions_inherited": [],
     "empty_command": [],
     "shell_unavailable": [],
     "shell_failed": [],
