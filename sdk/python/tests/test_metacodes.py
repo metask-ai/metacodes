@@ -455,6 +455,54 @@ class PythonSdkTest(unittest.TestCase):
                 self.assertEqual(session.describe()["permission_mode"], "default")
                 self.assertEqual(session.run("two").text, "again")
 
+    def test_idle_inputs_continue_existing_history_without_an_extra_user_message(self) -> None:
+        with MockProvider([("text", "answer")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                with self.assertRaisesRegex(metacodes.AgentCoreError, "NothingToContinue"):
+                    session.continue_history()
+                session.append_input("input-alpha")
+                session.append_input([{"kind": "text", "text": "input-beta"}, {"kind": "text", "text": "input-gamma"}])
+                self.assertEqual(len(provider.requests), 0)
+                result = session.continue_history()
+                self.assertEqual(result.text, "answer")
+                self.assertEqual(session.describe()["conversation"]["message_count"], 3)
+                self.assertEqual((result.input_accepted, result.input_adopted), (0, 0))
+                self.assertEqual(len(provider.requests), 1)
+                message = str(provider.requests[0]["messages"])
+                self.assertLess(message.index("input-alpha"), message.index("input-beta"))
+                self.assertLess(message.index("input-beta"), message.index("input-gamma"))
+
+    def test_pending_input_probes_end_job_wait_and_validate_their_result(self) -> None:
+        for invalid in (False, True):
+            calls = []
+
+            def pending(run):
+                calls.append(run)
+                self.assertEqual(run["run_id"], 1)
+                self.assertRegex(run["session_id"], r"^[0-9a-f]{24}$")
+                return "not a bool" if invalid else True
+
+            with self.subTest(invalid=invalid), MockProvider([
+                ("tool", "Bash", {"command": "sleep 30", "run_in_background": True}), ("text", "waiting")
+            ]) as provider:
+                with metacodes.Runtime(tools=["Bash"]) as runtime:
+                    session = self.session(runtime, provider, tools=["Bash"], shell="unrestricted",
+                                           permission_mode="full_access", has_pending_input=pending)
+                    session.set_run_policy({"background_job_notifications": True})
+                    if invalid:
+                        with self.assertRaisesRegex(TypeError, "has_pending_input must return a bool"):
+                            session.run("start a background command")
+                        with self.assertRaises(metacodes.AgentCoreError) as raised:
+                            session.run("poisoned")
+                        self.assertEqual(raised.exception.status_name, "INVALID_STATE")
+                    else:
+                        result = session.run("start a background command")
+                        self.assertEqual(result.stop_reason, "end_turn")
+                        self.assertEqual((result.input_accepted, result.input_adopted), (0, 0))
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(len(provider.requests), 2)
+
     def test_shell_tool_requires_a_shell_policy(self) -> None:
         with MockProvider([]) as provider:
             with metacodes.Runtime(tools=["Bash"]) as runtime:

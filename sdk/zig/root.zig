@@ -466,6 +466,9 @@ pub const SessionControlApi = struct {
     pub fn pollEvents(self: SessionControlApi) types.SessionPollEventsFnV1 {
         return self.raw.poll_events.?;
     }
+    pub fn appendInput(self: SessionControlApi) types.SessionAppendInputFnV1 {
+        return self.raw.append_input.?;
+    }
 };
 
 pub const SkillApi = struct {
@@ -678,7 +681,7 @@ fn validateSessionControlApi(raw: ?*const types.SessionControlApiV1) bool {
         api.abort_compact != null and api.export_checkpoint != null and
         api.set_prompt_profile != null and api.update_permission_mode != null and
         api.rewind_to_user_message != null and api.set_run_policy != null and api.reload_hooks != null and
-        api.set_reasoning_effort != null and api.set_route != null and api.set_additional_directories != null and api.poll_events != null;
+        api.set_reasoning_effort != null and api.set_route != null and api.set_additional_directories != null and api.poll_events != null and api.append_input != null;
 }
 
 fn validateSkillApi(raw: ?*const types.SkillApiV1) bool {

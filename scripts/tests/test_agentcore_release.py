@@ -239,6 +239,19 @@ class InputDigestTest(Tree):
         for version_record in (contract.SDK_VERSION, contract.LEDGER, contract.SDK_CHANGELOG, common.VERSION_ZIG):
             self.assertNotIn(version_record, paths)
 
+    def test_runner_runtime_bytes_and_staging_change_the_release_input_digest(self) -> None:
+        for rel in ("vendor/tinykg/manifest.json", "vendor/tinykg/bin/tinykg", "vendor/tinykg/LICENSE",
+                    "vendor/busybox/manifest.json", "vendor/busybox/bin/busybox", "vendor/busybox/LICENSE",
+                    "scripts/stage_tinykg_binary.py", "scripts/stage_busybox_binary.py"):
+            with self.subTest(path=rel):
+                path = self.root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"initial\0payload")
+                git(self.root, "add", rel)
+                before = release.input_digest(self.root)
+                path.write_bytes(b"changed\0payload")
+                self.assertNotEqual(release.input_digest(self.root), before)
+
 
 class PlanTest(Tree):
     def test_the_first_release_is_the_floor(self) -> None:
