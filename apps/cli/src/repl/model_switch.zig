@@ -11,6 +11,42 @@ pub const Offer = struct {
     model: []const u8,
     protocol: []const u8,
     endpoint: []const u8,
+
+    fn sameRoute(self: Offer, other: Route) bool {
+        return std.mem.eql(u8, self.provider, other.provider) and
+            std.mem.eql(u8, self.protocol, other.protocol) and
+            std.mem.eql(u8, self.endpoint, other.endpoint);
+    }
+};
+
+pub const Route = struct {
+    provider: []const u8,
+    protocol: []const u8,
+    endpoint: []const u8,
+};
+
+const OwnedRoute = struct {
+    provider: []u8,
+    protocol: []u8,
+    endpoint: []u8,
+
+    fn init(gpa: std.mem.Allocator, route: Route) error{OutOfMemory}!OwnedRoute {
+        const provider = try gpa.dupe(u8, route.provider);
+        errdefer gpa.free(provider);
+        const protocol = try gpa.dupe(u8, route.protocol);
+        errdefer gpa.free(protocol);
+        return .{ .provider = provider, .protocol = protocol, .endpoint = try gpa.dupe(u8, route.endpoint) };
+    }
+
+    fn deinit(self: OwnedRoute, gpa: std.mem.Allocator) void {
+        gpa.free(self.provider);
+        gpa.free(self.protocol);
+        gpa.free(self.endpoint);
+    }
+
+    fn view(self: OwnedRoute) Route {
+        return .{ .provider = self.provider, .protocol = self.protocol, .endpoint = self.endpoint };
+    }
 };
 
 pub const Selection = struct {
@@ -50,18 +86,22 @@ pub const RouteSource = struct {
 pub const Client = struct {
     gpa: std.mem.Allocator,
     session: *Session,
-    provider: []u8,
+    current: OwnedRoute,
     last_status: u32 = wire.STATUS_OK,
     diagnostic: [512]u8 = undefined,
     diagnostic_len: usize = 0,
 
-    pub fn init(gpa: std.mem.Allocator, session: *Session, provider: []const u8) error{OutOfMemory}!Client {
-        return .{ .gpa = gpa, .session = session, .provider = try gpa.dupe(u8, provider) };
+    pub fn init(gpa: std.mem.Allocator, session: *Session, current: Route) error{OutOfMemory}!Client {
+        return .{ .gpa = gpa, .session = session, .current = try OwnedRoute.init(gpa, current) };
     }
 
     pub fn deinit(self: *Client) void {
-        self.gpa.free(self.provider);
+        self.current.deinit(self.gpa);
         self.* = undefined;
+    }
+
+    pub fn route(self: *const Client) Route {
+        return self.current.view();
     }
 
     pub fn lastRefusal(self: *const Client) []const u8 {
@@ -111,19 +151,19 @@ pub const Client = struct {
     }
 
     pub fn commit(self: *Client, selection: Selection, routes: RouteSource) Error!void {
-        if (std.mem.eql(u8, selection.offer.provider, self.provider)) {
+        if (selection.offer.sameRoute(self.current.view())) {
             self.session.setModel(selection.offer.model) catch |err| return self.sessionRefusal(err);
         } else {
-            const route = routes.route(routes.ctx, selection.offer) orelse return error.NoRoute;
-            const provider = try self.gpa.dupe(u8, selection.offer.provider);
-            errdefer self.gpa.free(provider);
-            self.session.setRoute(route) catch |err| {
+            const connection = routes.route(routes.ctx, selection.offer) orelse return error.NoRoute;
+            const next = try OwnedRoute.init(self.gpa, .{ .provider = selection.offer.provider, .protocol = selection.offer.protocol, .endpoint = selection.offer.endpoint });
+            errdefer next.deinit(self.gpa);
+            self.session.setRoute(connection) catch |err| {
                 const refused = self.sessionRefusal(err);
                 if (std.mem.indexOf(u8, self.lastRefusal(), "effort_unsupported") != null) return error.EffortUnsupported;
                 return refused;
             };
-            self.gpa.free(self.provider);
-            self.provider = provider;
+            self.current.deinit(self.gpa);
+            self.current = next;
         }
         if (selection.effort) |effort| try self.setEffort(effort);
     }

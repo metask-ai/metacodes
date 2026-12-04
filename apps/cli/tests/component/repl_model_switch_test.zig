@@ -118,6 +118,13 @@ const Routes = struct {
     }
 };
 
+const first_route: model_switch.Route = .{ .provider = "first-provider", .protocol = "anthropic_messages", .endpoint = "first-endpoint" };
+
+const chat_reply =
+    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chat answer\"},\"finish_reason\":null}]}\n\n" ++
+    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n" ++
+    "data: [DONE]\n\n";
+
 fn options() wire.RunOptionsV1 {
     var value = std.mem.zeroes(wire.RunOptionsV1);
     value.struct_size = @sizeOf(wire.RunOptionsV1);
@@ -154,13 +161,13 @@ test "L2 REPL /model across providers moves the same Session to the new route: s
     defer frontend.close() catch unreachable;
     try std.testing.expectEqual(wire.STOP_END_TURN, (try runText(&frontend, "before the switch")).stop_reason_code);
 
-    var client = try model_switch.Client.init(a, frontend.session(), "first-provider");
+    var client = try model_switch.Client.init(a, frontend.session(), first_route);
     defer client.deinit();
     var routes: Routes = .{ .route = null };
     const offer: model_switch.Offer = .{ .provider = "second-provider", .model = "model-second", .protocol = "", .endpoint = "" };
     try std.testing.expectError(error.NoRoute, client.commit(.{ .offer = offer }, routes.source()));
     try std.testing.expectEqualStrings("model-first", frontend.session().model);
-    try std.testing.expectEqualStrings("first-provider", client.provider);
+    try std.testing.expectEqualStrings("first-provider", client.route().provider);
 
     routes.route = .{
         .provider_kind_code = wire.PROVIDER_ANTHROPIC,
@@ -171,7 +178,7 @@ test "L2 REPL /model across providers moves the same Session to the new route: s
     try client.commit(.{ .offer = offer }, routes.source());
     try std.testing.expectEqual(@as(usize, 2), routes.asked);
     try std.testing.expectEqualStrings("second-provider", routes.asked_provider[0..routes.asked_len]);
-    try std.testing.expectEqualStrings("second-provider", client.provider);
+    try std.testing.expectEqualStrings("second-provider", client.route().provider);
     try std.testing.expectEqualStrings("model-second", frontend.session().model);
     try std.testing.expectEqualStrings("00112233445566778899aabb", frontend.session().session_id);
 
@@ -199,10 +206,10 @@ test "L2 REPL /model within the current provider changes only the model and neve
     defer server.stop();
     var frontend = try fixture.open(server, "model-first");
     defer frontend.close() catch unreachable;
-    var client = try model_switch.Client.init(a, frontend.session(), "first-provider");
+    var client = try model_switch.Client.init(a, frontend.session(), first_route);
     defer client.deinit();
     var routes: Routes = .{ .route = null };
-    try client.commit(.{ .offer = .{ .provider = "first-provider", .model = "model-other", .protocol = "", .endpoint = "" } }, routes.source());
+    try client.commit(.{ .offer = .{ .provider = first_route.provider, .model = "model-other", .protocol = first_route.protocol, .endpoint = first_route.endpoint } }, routes.source());
     try std.testing.expectEqual(@as(usize, 0), routes.asked);
     try std.testing.expectEqualStrings("model-other", frontend.session().model);
     _ = try runText(&frontend, "hello");
@@ -220,7 +227,7 @@ test "L2 REPL /effort sets the effort later requests carry and refuses an unknow
     defer server.stop();
     var frontend = try fixture.open(server, "claude-opus-4-6");
     defer frontend.close() catch unreachable;
-    var client = try model_switch.Client.init(a, frontend.session(), "anthropic");
+    var client = try model_switch.Client.init(a, frontend.session(), first_route);
     defer client.deinit();
     _ = try runText(&frontend, "first");
     try std.testing.expectError(error.Refused, client.setEffort("loudest"));
@@ -242,7 +249,7 @@ test "L2 REPL /model resolves what the user typed through the offer catalog and 
     defer server.stop();
     var frontend = try fixture.open(server, "claude-opus-4-6");
     defer frontend.close() catch unreachable;
-    var client = try model_switch.Client.init(a, frontend.session(), "anthropic");
+    var client = try model_switch.Client.init(a, frontend.session(), first_route);
     defer client.deinit();
 
     var found = try client.resolve(a, "claude-opus-4-6", null);
@@ -268,4 +275,42 @@ test "L2 REPL /model resolves what the user typed through the offer catalog and 
     const reason = refused.reason orelse return error.MissingReason;
     try std.testing.expect(std.mem.eql(u8, reason, "unsupported_by_offer") or std.mem.eql(u8, reason, "invalid_value"));
     try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+}
+
+test "L2 REPL /model within one provider onto an offer with another protocol moves the route: the next request goes to the Chat endpoint in Chat format" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var messages = try harness.MockServer.startCassette(&.{reply("messages answer")}, 0);
+    defer messages.stop();
+    var chat = try harness.MockServer.startCassette(&.{chat_reply}, 0);
+    defer chat.stop();
+    var frontend = try fixture.open(messages, "model-messages");
+    defer frontend.close() catch unreachable;
+    _ = try runText(&frontend, "on messages");
+
+    var client = try model_switch.Client.init(a, frontend.session(), first_route);
+    defer client.deinit();
+    var routes: Routes = .{ .route = .{
+        .provider_kind_code = wire.PROVIDER_OPENAI,
+        .protocol_kind_code = wire.PROTOCOL_DEFAULT,
+        .base_url = try chat.urlOwned(fixture.arena.allocator()),
+        .api_key = "key-first",
+        .model = "model-chat",
+    } };
+    const chat_offer: model_switch.Offer = .{ .provider = first_route.provider, .model = "model-chat", .protocol = "openai_chat", .endpoint = "chat-endpoint" };
+    try client.commit(.{ .offer = chat_offer }, routes.source());
+    try std.testing.expectEqual(@as(usize, 1), routes.asked);
+    try std.testing.expectEqualStrings("openai_chat", client.route().protocol);
+    try std.testing.expectEqualStrings("chat-endpoint", client.route().endpoint);
+
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try runText(&frontend, "on chat")).stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 1), messages.requestCount());
+    try std.testing.expectEqual(@as(usize, 1), chat.requestCount());
+    const sent = chat.requestAt(0) orelse return error.MissingRequest;
+    try std.testing.expect(std.mem.indexOf(u8, sent.body(), "\"stream_options\":{\"include_usage\":true}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent.body(), "\"messages\":[{\"role\":\"system\"") != null);
+    try std.testing.expectEqualStrings("\"model-chat\"", sent.jsonField("model") orelse return error.MissingModel);
+    try std.testing.expect(std.mem.indexOf(u8, sent.body(), "on messages") != null);
 }
