@@ -462,6 +462,8 @@ class Session:
         workspace: str = ".",
         workspace_home: Optional[str] = None,
         new_session_id: str = "",
+        diagnostic_events: bool = False,
+        extended_events: bool = False,
         tools: Optional[Sequence[str]] = None,
         permission_mode: str = "default",
         shell: str = "disabled",
@@ -472,6 +474,8 @@ class Session:
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_ui_request: Optional[Callable[[UiRequest], Optional[Dict[str, Any]]]] = None,
     ) -> None:
+        if not isinstance(diagnostic_events, bool) or not isinstance(extended_events, bool):
+            raise TypeError("diagnostic_events and extended_events must be booleans")
         if provider not in n.PROVIDERS:
             raise ValueError("provider must be one of %s" % ", ".join(n.PROVIDERS))
         permission_code = n.permission_mode_code(permission_mode)
@@ -510,6 +514,7 @@ class Session:
         self._state: Optional[_RunState] = None
         self._run_on_event: Optional[Callable[[Dict[str, Any]], None]] = None
         self._callback_error: Optional[BaseException] = None
+        self._idle_callback_error: Optional[BaseException] = None
         self._responses: Dict[int, Any] = {}
         self._responses_lock = threading.Lock()
 
@@ -545,6 +550,10 @@ class Session:
         callbacks.on_event = self._event_fn
         callbacks.on_ui_request = self._ui_fn
         callbacks.release_response = self._release_fn
+        callbacks.flags = (
+            (n.CALLBACK_FLAG_DIAGNOSTIC_EVENTS if diagnostic_events else 0)
+            | (n.CALLBACK_FLAG_EXTENDED_EVENTS if extended_events else 0)
+        )
         handle = ctypes.c_void_p()
         diagnostic = n.OwnedBytes()
         status = self._lib.api.session.contents.create(
@@ -561,25 +570,33 @@ class Session:
 
     def _event(self, _ctx: Any, _run: Any, view: n.BytesView) -> int:
         with _InCallback(self._handle.value):
-            return self._dispatch_event(view)
+            return self._dispatch_event(view, bool(_run))
 
-    def _dispatch_event(self, view: n.BytesView) -> int:
+    def _dispatch_event(self, view: n.BytesView, is_run_event: bool = True) -> int:
         try:
             event = json.loads(n.view_bytes(view).decode("utf-8"))
             if isinstance(event, dict) and len(event) == 1:
                 tag, payload = next(iter(event.items()))
-                if self._state is not None:
+                if is_run_event and self._state is not None:
                     self._state.observe(tag, payload)
-            for listener in (self._on_event, self._run_on_event):
+            for listener in (self._on_event, self._run_on_event if is_run_event else None):
                 if listener is not None:
                     listener(event)
         except BaseException as error:
             # A broken listener must not poison the Session: stop the Run and
             # re-raise from run() once AgentCore has returned.
-            if self._callback_error is None:
-                self._callback_error = error
-            self._abort_active()
+            if is_run_event:
+                if self._callback_error is None:
+                    self._callback_error = error
+                self._abort_active()
+            elif self._idle_callback_error is None:
+                self._idle_callback_error = error
         return n.EVENT_CONTINUE
+
+    def _raise_idle_callback_error(self) -> None:
+        error, self._idle_callback_error = self._idle_callback_error, None
+        if error is not None:
+            raise error
 
     def _ui_request(self, _ctx: Any, _run: Any, view: n.BytesView, out: Any) -> int:
         with _InCallback(self._handle.value):
@@ -812,6 +829,12 @@ class Session:
         self._lib.check("session.set_model", status, diagnostic)
         self.model = model
 
+    def poll_events(self) -> None:
+        diagnostic = n.OwnedBytes()
+        status = self._lib.api.session_control.contents.poll_events(self._handle, ctypes.byref(diagnostic))
+        self._lib.check("session.poll_events", status, diagnostic)
+        self._raise_idle_callback_error()
+
     def stop_background_work(self) -> None:
         diagnostic = n.OwnedBytes()
         with self._handle_lock:
@@ -843,6 +866,7 @@ class Session:
             self._handle, permission_code, ctypes.byref(diagnostic)
         )
         self._lib.check("session.update_permission_mode", status, diagnostic)
+        self._raise_idle_callback_error()
 
     def rewind_to_user_message(self, position: int) -> None:
         """Drop the user message at ``position`` and everything after it.

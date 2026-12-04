@@ -694,6 +694,9 @@ metacodes-core.agent_session.Config = metacodes-core.agent_session.SessionConfig
 metacodes-core.agent_session.EventSink: struct
 metacodes-core.agent_session.EventSink.ctx: *anyopaque
 metacodes-core.agent_session.EventSink.emit: *const fn (ctx: *anyopaque, session_id: SessionId, run_id: u64, event: CoreEvent) bool
+metacodes-core.agent_session.SessionEventSink: struct
+metacodes-core.agent_session.SessionEventSink.ctx: *anyopaque
+metacodes-core.agent_session.SessionEventSink.emit: *const fn (ctx: *anyopaque, session_id: SessionId, event: CoreEvent) void
 metacodes-core.agent_session.RunToolSurface: struct
 metacodes-core.agent_session.RunToolSurface.definitions: []const ToolDefinition
 metacodes-core.agent_session.RunToolSurface.dispatcher: ToolDispatcher
@@ -832,6 +835,7 @@ metacodes-core.agent_session.AgentSession.swarm_self_name: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.abort_signal: AbortSignal
 metacodes-core.agent_session.AgentSession.compact_abort_signal: AbortSignal
 metacodes-core.agent_session.AgentSession.active_sink: ?EventSink = null
+metacodes-core.agent_session.AgentSession.session_event_sink: ?SessionEventSink = null
 metacodes-core.agent_session.AgentSession.response_observer: ?@import("response_candidate.zig").Observer = null
 metacodes-core.agent_session.AgentSession.compaction_control: ?@import("compaction_control.zig").Control = null
 metacodes-core.agent_session.AgentSession.run_inputs: run_input.Queue

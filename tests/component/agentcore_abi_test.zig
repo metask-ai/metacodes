@@ -22458,7 +22458,7 @@ test "L2 task tools: a background sub-agent's tool call that needs approval is d
     try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
 }
 
-test "L2 task tools: while a background sub-agent runs, permission rules, hooks and the model stay put, and stop_all joins it while retaining the Session" {
+test "L2 task tools: while a background sub-agent runs, permission rules, hooks and the model stay put; stop_all retains the Session and event projection drains the idle completion" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
@@ -22477,19 +22477,23 @@ test "L2 task tools: while a background sub-agent runs, permission rules, hooks 
         api: sdk.Api,
         session: ?*wire.SessionHandle = null,
         saw_busy: bool = false,
+        idle_done: usize = 0,
 
-        fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+        fn event(raw: ?*anyopaque, run: ?*const wire.RunContextV1, data: wire.BytesViewV1) callconv(.c) u32 {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
             defer self.api.bufferRelease()(&diagnostic);
             if (self.api.jobs().stopAll()(self.session, &diagnostic) != wire.STATUS_BUSY)
                 return wire.EVENT_FATAL;
             self.saw_busy = true;
+            const json = sdk.borrowedBytes(data) catch return wire.EVENT_FATAL;
+            if (run == null and std.mem.startsWith(u8, json, "{\"agent_lifecycle\":{\"done\":")) self.idle_done += 1;
             return wire.EVENT_CONTINUE;
         }
     };
     var probe = StopProbe{ .api = fixture.api };
-    const callbacks = eventCallbacks(&probe, StopProbe.event);
+    var callbacks = eventCallbacks(&probe, StopProbe.event);
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
     var host: SessionHost = undefined;
     try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
     defer host.deinit();
@@ -22532,6 +22536,10 @@ test "L2 task tools: while a background sub-agent runs, permission rules, hooks 
     const after = try host.describe();
     try std.testing.expectEqualStrings(id, after.get("session_id").?.string);
     try std.testing.expectEqual(count, after.get("conversation").?.object.get("message_count").?.integer);
+    try std.testing.expectEqual(wire.STATUS_OK, control.pollEvents()(host.session, &diagnostic));
+    try std.testing.expectEqual(@as(usize, 1), probe.idle_done);
+    try std.testing.expectEqual(wire.STATUS_OK, control.pollEvents()(host.session, &diagnostic));
+    try std.testing.expectEqual(@as(usize, 1), probe.idle_done);
 }
 
 test "L2 run policy: background_job_notifications makes the Run wait for a background shell job and tells the model it ended; off, the Run ends at once" {
@@ -22609,4 +22617,98 @@ test "L2 jobs: stop_all keeps a stopped Session readable and registered while an
     try std.testing.expect(duplicate == null);
     try std.testing.expectEqual(wire.STATUS_OK, jobs.stopAll()(second, &diagnostic));
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, jobs.stopAll()(null, &diagnostic));
+}
+
+test "L2 event projection: independent flags preserve provider requests, idle mode changes and polled task changes" {
+    const ProjectionProbe = struct {
+        diagnostics: usize = 0,
+        extended: usize = 0,
+        idle_modes: usize = 0,
+        idle_tasks: usize = 0,
+        reject_idle: bool = false,
+
+        fn event(raw: ?*anyopaque, run: ?*const wire.RunContextV1, data: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const json = sdk.borrowedBytes(data) catch return wire.EVENT_FATAL;
+            if (run == null and self.reject_idle) return wire.EVENT_FATAL;
+            if (std.mem.startsWith(u8, json, "{\"diag_")) self.diagnostics += 1;
+            if (std.mem.startsWith(u8, json, "{\"stream_begin\":")) self.extended += 1;
+            if (run == null and std.mem.startsWith(u8, json, "{\"config_changed\":{\"mode\":")) self.idle_modes += 1;
+            if (run == null and std.mem.startsWith(u8, json, "{\"tasks_changed\":")) self.idle_tasks += 1;
+            return wire.EVENT_CONTINUE;
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const task = teamToolSse("t1", "TaskCreate", "{\\\"subject\\\":\\\"one task\\\",\\\"description\\\":\\\"sample\\\"}");
+    const bodies = [_][]const u8{ task, FINAL_SSE, task, FINAL_SSE, task, FINAL_SSE, task, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("TaskCreate")};
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &tools;
+    runtime_config.builtin_tool_count = tools.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer if (runtime) |handle| {
+        _ = fixture.api.runtime().destroy()(handle, &diagnostic);
+    };
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(fixture.settings.root);
+    host_config.workspace_home = sdk.bytesView(fixture.settings.root);
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    var config = sessionCreateConfig(&host_config, "test-model");
+    const id = core.session_id.gen();
+    config.new_session_id = sdk.bytesView(id.asSlice());
+    const flags = [_]u64{ 0, wire.CALLBACK_FLAG_DIAGNOSTIC_EVENTS, wire.CALLBACK_FLAG_EXTENDED_EVENTS, wire.CALLBACK_FLAGS_ALL };
+    const control = fixture.api.sessionControl();
+    for (flags, 0..) |selected, index| {
+        var probe = ProjectionProbe{};
+        var callbacks = eventCallbacks(&probe, ProjectionProbe.event);
+        callbacks.flags = selected;
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(runtime, &config, &callbacks, &session, &diagnostic));
+        try runTranscriptText(&fixture, session, 1, "make the task");
+        try std.testing.expectEqual(selected & wire.CALLBACK_FLAG_DIAGNOSTIC_EVENTS != 0, probe.diagnostics > 0);
+        try std.testing.expectEqual(selected & wire.CALLBACK_FLAG_EXTENDED_EVENTS != 0, probe.extended > 0);
+        if (index != 0) try std.testing.expectEqualStrings(try requestBody(server, 0), try requestBody(server, index * 2));
+        try std.testing.expectEqual(wire.STATUS_OK, control.updatePermissionMode()(session, wire.PERMISSION_ACCEPT_EDITS, &diagnostic));
+        try std.testing.expectEqual(wire.STATUS_OK, control.updatePermissionMode()(session, wire.PERMISSION_ACCEPT_EDITS, &diagnostic));
+        try std.testing.expectEqual(wire.STATUS_OK, control.setModel()(session, sdk.bytesView("another-model"), &diagnostic));
+        const wanted: usize = if ((selected & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) 1 else 0;
+        try std.testing.expectEqual(wanted, probe.idle_modes);
+        try std.testing.expectEqual(wire.STATUS_OK, control.pollEvents()(session, &diagnostic));
+        try std.testing.expectEqual(wanted, probe.idle_tasks);
+        try std.testing.expectEqual(wire.STATUS_OK, control.pollEvents()(session, &diagnostic));
+        try std.testing.expectEqual(wanted, probe.idle_tasks);
+        if (selected == wire.CALLBACK_FLAGS_ALL) {
+            probe.reject_idle = true;
+            try std.testing.expectEqual(wire.STATUS_CALLBACK_FAILED, control.updatePermissionMode()(session, wire.PERMISSION_DEFAULT, &diagnostic));
+            fixture.api.bufferRelease()(&diagnostic);
+            try std.testing.expectEqual(wire.STATUS_INVALID_STATE, control.pollEvents()(session, &diagnostic));
+            fixture.api.bufferRelease()(&diagnostic);
+            try std.testing.expectEqual(wire.STATUS_OK, fixture.api.jobs().stopAll()(session, &diagnostic));
+        }
+    }
+    var probe = ProjectionProbe{};
+    var callbacks = eventCallbacks(&probe, ProjectionProbe.event);
+    callbacks.flags = wire.CALLBACK_FLAGS_ALL + 1;
+    var refused: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.session().create()(runtime, &config, &callbacks, &refused, &diagnostic));
+    try std.testing.expect(refused == null);
 }

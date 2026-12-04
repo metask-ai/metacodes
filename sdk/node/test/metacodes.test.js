@@ -333,6 +333,26 @@ test('a throwing listener rejects the Run and the session survives', { skip }, a
   assert.equal(result.text, 'answer');
 });
 
+test('idle observations stay on the Session when the next Run starts', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'answer']]);
+  const allEvents = [];
+  const runEvents = [];
+  const { session } = open(t, { tools: [] }, provider, workspace(t), {
+    diagnosticEvents: true, extendedEvents: true, onEvent: (event) => allEvents.push(event),
+  });
+  session.setPermissionMode('accept_edits');
+  const result = await session.run('one', { onEvent: (event) => runEvents.push(event) });
+  assert.equal(result.text, 'answer');
+  assert.equal(allEvents.filter((event) => event.config_changed).length, 1);
+  assert.equal(runEvents.filter((event) => event.config_changed).length, 0);
+  assert.ok(runEvents.some((event) => event.diag_turn_begin));
+  assert.ok(runEvents.some((event) => Object.hasOwn(event, 'stream_begin')));
+  session.setPermissionMode('accept_edits');
+  session.pollEvents();
+  await new Promise(setImmediate);
+  assert.equal(allEvents.filter((event) => event.config_changed).length, 1);
+});
+
 test('a second concurrent run on one session is refused', { skip }, async (t) => {
   const provider = await withProvider(t, [['text', 'first'], ['text', 'second']]);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
