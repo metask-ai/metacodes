@@ -2166,6 +2166,11 @@ table tails with fallback to the original profile. Both require ABI revision 30,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
+Agent job list/describe/cancel include the existing bounded `current_tool` and
+`current_tool_input` snapshots. New libraries supply strings, including known
+empty values; missing fields from older libraries remain unknown. Finished jobs
+retain the last action, so Hosts consider status before rendering activity.
+
 The extension profile's optional `session_control.initialize` accepts an independent
 state descriptor over the existing create/restore configs, imports canonical Goal
 identity and usage, and can bind restored committed history to transcript recording.

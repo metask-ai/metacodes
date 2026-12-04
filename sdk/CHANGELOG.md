@@ -16,6 +16,11 @@ empty `### Migration`.
 
 ### Added
 
+- Agent job list, describe and cancel project the registry's bounded
+  `current_tool` and `current_tool_input` snapshots. New libraries distinguish
+  known empty strings from fields missing in old libraries; SDK consumers
+  preserve missing fields as unknown. Finished jobs retain their last action.
+
 - The Session Control table (160 bytes in the negotiated extension profile)
   adds optional `initialize` and `export_state` slots. A strict, independent
   48-byte initialization descriptor reuses creation/restoration and accepts a

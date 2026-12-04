@@ -3501,9 +3501,23 @@ An older library can omit the field: preserve that as unknown, never false or
 proof that no wakeup exists. The Zig `protocol.ScheduledJob` codec uses `?bool`
 with null for unknown; raw Rust, Python and Node JSON consumers must likewise
 preserve absence (`Option<bool>`, `None`, or `undefined`). An `agent` job is
-`{"kind":"agent","id","status","description","agent_type","foreground","turns","tool_calls","tokens","started_ms"}`
+`{"kind":"agent","id","status","description","agent_type","foreground","turns","tool_calls","tokens","started_ms","current_tool","current_tool_input"}`
 with `status` `running`, `done`, `failed` or `killed`, and its `output` is
-what the sub-agent wrote so far. `revision` is a digest of the
+what the sub-agent wrote so far. `current_tool` and `current_tool_input` are
+the registry's bounded, UTF-8-safe snapshots (32 and 96 bytes). This library
+always supplies strings, including empty strings before a known first action.
+The input is a preview and can be truncated JSON. A finished job retains its
+last action; renderers must use status before showing a running action. List,
+describe and cancel share this projection, and action changes affect revision.
+Older libraries omit these fields; preserve absence as unknown rather than an
+empty action or proof that initialization is underway. Zig's
+`protocol.decodeAgentJob` uses optional strings; raw Rust, Python and Node
+consumers likewise preserve absence. Session-scoped snapshots retain their
+existing locking and ownership, with no new prompt or event correlation.
+Cancelling an agent requests its existing nonblocking abort; the worker publishes
+`killed` at its next checkpoint. The returned snapshot can still be `running`;
+poll status or use the existing `stop_all` operation when joining is required.
+`revision` is a digest of the
 listed jobs below 2^53: a Host polls `list` with the last `revision` and
 redraws only when `changed`. Shell jobs are listed and stopped while a Run is
 in progress; cron jobs belong to the Session's Run, so while one runs

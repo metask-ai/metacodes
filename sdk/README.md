@@ -25,6 +25,14 @@ retain unknown rather than defaulting to false. Zig provides
 `Option<bool>`; Python `row.get("dynamic_wakeup")` retains `None`, and Node
 `row.dynamic_wakeup` retains `undefined`. No ABI layout or table slot changes.
 
+Agent job JSON likewise includes `current_tool` and `current_tool_input`, the
+existing bounded UTF-8 snapshots. Empty strings mean a known empty action;
+missing fields from an old library remain unknown. Zig's `decodeAgentJob`
+uses optional strings; Rust raw JSON uses `Option<String>`, Python uses
+`row.get(...)`, and Node preserves `undefined`. Finished jobs keep their last
+action, so renderers check status before displaying activity. The input is a
+96-byte preview and may be truncated JSON.
+
 The Session task ledger is available through `jobs.list_tasks` (Zig
 `api.jobs().listTasks()`, Rust `api.jobs().list_tasks()`, Python
 `session.list_tasks()`, Node `session.listTasks()`). It returns an owned

@@ -7,6 +7,46 @@
 
 const std = @import("std");
 
+pub const AgentJob = struct {
+    kind: []const u8,
+    id: []const u8,
+    status: enum { running, done, failed, killed },
+    description: []const u8,
+    agent_type: []const u8,
+    foreground: bool,
+    turns: u32,
+    tool_calls: u32,
+    tokens: u64,
+    started_ms: i64,
+    current_tool: ?[]const u8 = null,
+    current_tool_input: ?[]const u8 = null,
+};
+
+pub fn decodeAgentJob(allocator: std.mem.Allocator, encoded: []const u8) DecodeError!std.json.Parsed(AgentJob) {
+    const parsed = std.json.parseFromSlice(AgentJob, allocator, encoded, .{
+        .allocate = .alloc_always,
+        .ignore_unknown_fields = true,
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| return normalizeDecodeError(err);
+    errdefer parsed.deinit();
+    if (!std.mem.eql(u8, parsed.value.kind, "agent") or parsed.value.id.len == 0) return error.InvalidPayload;
+    return parsed;
+}
+
+test "agent action projection preserves unknown old fields and known empty actions" {
+    const a = std.testing.allocator;
+    const prefix = "{\"kind\":\"agent\",\"id\":\"agent_1\",\"status\":\"running\",\"description\":\"probe\",\"agent_type\":\"Explore\",\"foreground\":false,\"turns\":0,\"tool_calls\":0,\"tokens\":0,\"started_ms\":1";
+    var legacy = try decodeAgentJob(a, prefix ++ "}");
+    defer legacy.deinit();
+    try std.testing.expect(legacy.value.current_tool == null);
+    try std.testing.expect(legacy.value.current_tool_input == null);
+    var empty = try decodeAgentJob(a, prefix ++ ",\"current_tool\":\"\",\"current_tool_input\":\"\"}");
+    defer empty.deinit();
+    try std.testing.expectEqualStrings("", empty.value.current_tool.?);
+    try std.testing.expectEqualStrings("", empty.value.current_tool_input.?);
+    try std.testing.expectError(error.InvalidPayload, decodeAgentJob(a, prefix ++ ",\"current_tool\":false}"));
+}
+
 pub const ScheduledJob = struct {
     kind: []const u8,
     id: []const u8,

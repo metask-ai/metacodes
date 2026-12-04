@@ -255,6 +255,10 @@ fn writeAgent(out: *Writer, job: AgentSnapshot) !void {
     try out.number(job.tokens);
     try out.raw(",\"started_ms\":");
     try out.number(job.started_ms);
+    try out.raw(",\"current_tool\":");
+    try out.string(job.current_tool);
+    try out.raw(",\"current_tool_input\":");
+    try out.string(job.current_tool_input);
     try out.raw("}");
 }
 

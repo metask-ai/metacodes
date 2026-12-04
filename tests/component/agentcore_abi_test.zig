@@ -23915,6 +23915,102 @@ test "L2 task tools: an unknown built-in is refused before publishing a Runtime"
     try std.testing.expect(runtime == null);
 }
 
+fn waitAgentAction(fixture: *AuthFixture, session: ?*wire.SessionHandle, status: []const u8, tool: []const u8) !std.json.ObjectMap {
+    const deadline = core.util_time.nowMs() + 5000;
+    while (core.util_time.nowMs() < deadline) {
+        const listed = try expectProviderOk(fixture, try sessionJson(fixture, fixture.api.jobs().list(), session, "{}"));
+        const agents = listed.get("agent").?.array.items;
+        if (agents.len == 1 and std.mem.eql(u8, agents[0].object.get("status").?.string, status) and
+            std.mem.eql(u8, agents[0].object.get("current_tool").?.string, tool)) return listed;
+        core.util_time.sleepMs(10);
+    }
+    return error.AgentActionNotObserved;
+}
+
+test "L2 agent action projection: concurrent real tools retain actions on completion and cancellation with Session isolation" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    const task = teamToolSse("t1", "Task", "{\\\"description\\\":\\\"act\\\",\\\"prompt\\\":\\\"run a tool\\\",\\\"run_in_background\\\":true}");
+    const tool_a = teamToolSse("b1", "Bash", "{\\\"command\\\":\\\": > action-a-started; while [ ! -f action-a-release ]; do sleep 0.02; done\\\"}");
+    const tool_b = teamToolSse("b1", "Bash", "{\\\"command\\\":\\\": > action-b-started; while [ ! -f action-b-release ]; do sleep 0.02; done\\\"}");
+    var first = try harness.MockServer.startCassette(&.{ task, tool_a, FINAL_SSE }, 0);
+    defer first.stop();
+    var second = try harness.MockServer.startCassette(&.{ task, tool_b, FINAL_SSE }, 0);
+    defer second.stop();
+    first.gateResponseAt(1);
+    second.gateResponseAt(1);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("Task"), sdk.bytesView("Bash") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var owner: SessionHost = undefined;
+    try owner.init(&fixture, try first.urlOwned(a), fixture.settings.root, &tools, null, &callbacks, null);
+    defer owner.deinit();
+    var other = SessionHost{ .fixture = &fixture };
+    defer other.deinit();
+    var other_host = initializationHost(try second.urlOwned(a), fixture.settings.root);
+    other_host.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    other_host.allowed_tools = &tools;
+    other_host.allowed_tool_count = tools.len;
+    var create = sessionCreateConfig(&other_host, "test-model");
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(owner.runtime, &create, &callbacks, &other.session, &diagnostic));
+    defer {
+        first.releaseGatedResponse();
+        second.releaseGatedResponse();
+        _ = fixture.api.jobs().stopAll()(owner.session, &diagnostic);
+        fixture.api.bufferRelease()(&diagnostic);
+        _ = fixture.api.jobs().stopAll()(other.session, &diagnostic);
+        fixture.api.bufferRelease()(&diagnostic);
+    }
+    _ = try runConstrained(&owner, 1, "delegate", null, 1);
+    _ = try runConstrained(&other, 1, "delegate", null, 1);
+    const idle_a = try waitAgentAction(&fixture, owner.session, "running", "");
+    _ = try waitAgentAction(&fixture, other.session, "running", "");
+    const initial = idle_a.get("agent").?.array.items[0].object;
+    try std.testing.expectEqualStrings("", initial.get("current_tool_input").?.string);
+    const id_a = initial.get("id").?.string;
+    first.releaseGatedResponse();
+    second.releaseGatedResponse();
+    const active_a = try waitAgentAction(&fixture, owner.session, "running", "Bash");
+    const active_b = try waitAgentAction(&fixture, other.session, "running", "Bash");
+    const agent_a = active_a.get("agent").?.array.items[0].object;
+    const agent_b = active_b.get("agent").?.array.items[0].object;
+    try std.testing.expectEqualStrings(id_a, agent_a.get("id").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, agent_a.get("current_tool_input").?.string, "action-a-release") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agent_b.get("current_tool_input").?.string, "action-b-release") != null);
+    const prior = try std.json.Stringify.valueAlloc(a, .{ .if_changed_from = idle_a.get("revision").?.integer }, .{});
+    const changed = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), owner.session, prior));
+    try std.testing.expect(changed.get("changed").?.bool);
+    const request_a = try std.json.Stringify.valueAlloc(a, .{ .kind = "agent", .id = id_a }, .{});
+    const detail = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().describe(), owner.session, request_a));
+    try std.testing.expectEqualStrings(agent_a.get("current_tool_input").?.string, detail.get("job").?.object.get("current_tool_input").?.string);
+    var decoded = try sdk.protocol.decodeAgentJob(std.testing.allocator, try std.json.Stringify.valueAlloc(a, detail.get("job").?, .{}));
+    defer decoded.deinit();
+    try std.testing.expectEqualStrings("Bash", decoded.value.current_tool.?);
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.jobs().describe(), other.session, request_a), wire.STATUS_INVALID_ARGUMENT, "job_not_found");
+    const started_a = try a.dupeZ(u8, try std.fs.path.join(a, &.{ fixture.settings.root, "action-a-started" }));
+    const started_b = try a.dupeZ(u8, try std.fs.path.join(a, &.{ fixture.settings.root, "action-b-started" }));
+    const deadline = core.util_time.nowMs() + 5000;
+    while ((!pfs.exists(started_a.ptr) or !pfs.exists(started_b.ptr)) and core.util_time.nowMs() < deadline)
+        core.util_time.sleepMs(10);
+    try std.testing.expect(pfs.exists(started_a.ptr));
+    try std.testing.expect(pfs.exists(started_b.ptr));
+    const request_b = try std.json.Stringify.valueAlloc(a, .{ .kind = "agent", .id = agent_b.get("id").?.string }, .{});
+    const cancelled = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().cancel(), other.session, request_b));
+    try std.testing.expectEqualStrings("Bash", cancelled.get("job").?.object.get("current_tool").?.string);
+    try std.testing.expectEqualStrings(agent_b.get("current_tool_input").?.string, cancelled.get("job").?.object.get("current_tool_input").?.string);
+    const killed = try waitAgentAction(&fixture, other.session, "killed", "Bash");
+    try std.testing.expectEqualStrings(agent_b.get("current_tool_input").?.string, killed.get("agent").?.array.items[0].object.get("current_tool_input").?.string);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ fixture.settings.root, "action-a-release" }), .data = "" });
+    const finished = try waitAgentAction(&fixture, owner.session, "done", "Bash");
+    try std.testing.expectEqualStrings(agent_a.get("current_tool_input").?.string, finished.get("agent").?.array.items[0].object.get("current_tool_input").?.string);
+    try std.testing.expectEqual(@as(usize, 3), first.requestCount());
+    try std.testing.expectEqual(@as(usize, 2), second.requestCount());
+}
+
 test "L2 task tools: a background Task is listed, read and refused cancellation once done through the jobs table" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

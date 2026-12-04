@@ -540,7 +540,9 @@
         "turns": 3,
         "tool_calls": 5,
         "tokens": 1200,
-        "started_ms": 1767225600000
+        "started_ms": 1767225600000,
+        "current_tool": "Read",
+        "current_tool_input": "{\"file_path\":\"parser.zig\"}"
       }
     ]
   },
@@ -741,7 +743,9 @@
       "turns": 3,
       "tool_calls": 5,
       "tokens": 1200,
-      "started_ms": 1767225600000
+      "started_ms": 1767225600000,
+      "current_tool": "Read",
+      "current_tool_input": "{\"file_path\":\"parser.zig\"}"
     },
     "output": {
       "total_bytes": 12,
