@@ -7,6 +7,7 @@ const runner = @import("metacodes-runner");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
 const wire = sdk.types;
+const cc = @import("cc");
 
 const REPLY_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -271,4 +272,28 @@ test "L2 parity: the CLI App and an ABI Session with every switch of the default
         if (reportDifference(.{ .name = name, .cli = c, .abi = b })) differs = true;
     }
     try std.testing.expect(!differs);
+}
+
+test "L2 parity: the TUI's built-in tool list names exactly the built-in tools the CLI App offers" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    const offered = try toolNames(arena, try cliRequest(arena));
+    var missing: usize = 0;
+    for (offered) |name| {
+        const listed = for (cc.host_tools.builtin) |entry| {
+            if (std.mem.eql(u8, entry, name)) break true;
+        } else false;
+        if (!listed) {
+            std.debug.print("host_tools.builtin lacks {s}\n", .{name});
+            missing += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), missing);
+    try std.testing.expectEqual(offered.len, cc.host_tools.builtin.len);
 }

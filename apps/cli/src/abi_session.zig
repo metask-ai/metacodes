@@ -43,6 +43,7 @@ pub const Session = struct {
     usage: [4]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0) },
     refusal: [512]u8 = undefined,
     refusal_len: usize = 0,
+    model_error_json: []u8 = &.{},
 
     pub fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, config: Config, host: Host) Error!*Session {
         const self = try gpa.create(Session);
@@ -95,6 +96,7 @@ pub const Session = struct {
         self.destroyHandle();
         self.gpa.free(self.model);
         self.gpa.free(self.session_id);
+        self.gpa.free(self.model_error_json);
         self.gpa.destroy(self);
     }
 
@@ -108,6 +110,15 @@ pub const Session = struct {
         return self.refusal[0..self.refusal_len];
     }
 
+    pub fn lastModelError(self: *const Session, arena: std.mem.Allocator) ?sdk.protocol.ModelError {
+        if (self.model_error_json.len == 0) return null;
+        const parsed = sdk.protocol.decodeCoreEvent(arena, self.model_error_json) catch return null;
+        return switch (parsed.value) {
+            .known => |event| if (event == .model_error) event.model_error else null,
+            .unknown => null,
+        };
+    }
+
     pub fn usageTotals(self: *const Session) Usage {
         return .{
             .input_tokens = self.usage[0].load(.monotonic),
@@ -118,6 +129,8 @@ pub const Session = struct {
     }
 
     pub fn runText(self: *Session, run_id: u64, text: []const u8, options: wire.RunOptionsV1) Error!wire.RunResultV1 {
+        self.gpa.free(self.model_error_json);
+        self.model_error_json = &.{};
         var result = std.mem.zeroes(wire.RunResultV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         const status = self.api.session().runText(self.handle, run_id, sdk.bytesView(text), &options, &result, &diagnostic);
@@ -209,6 +222,10 @@ pub const Session = struct {
                     _ = self.usage[2].fetchAdd(delta.cache_read_input_tokens, .monotonic);
                     _ = self.usage[3].fetchAdd(delta.cache_creation_input_tokens, .monotonic);
                 }
+                if (event.* == .model_error) if (self.gpa.dupe(u8, bytes)) |copy| {
+                    self.gpa.free(self.model_error_json);
+                    self.model_error_json = copy;
+                } else |_| {};
                 self.host.on_event(self.host.ctx, runId(run), event, bytes);
             },
             .unknown => {},
