@@ -342,7 +342,7 @@ async function render() {
   const hash = location.hash;
   const r = route();
   try {
-    $('#create-run').hidden = true;
+    if (r.view !== 'overview') $('#create-run').hidden = true;
     syncPriceControl(r.view);
     let node;
     if (r.view === 'settings') node = await renderSettings(r.tab);

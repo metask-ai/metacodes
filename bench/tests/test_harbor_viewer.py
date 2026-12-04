@@ -797,6 +797,41 @@ vm.runInContext(fs.readFileSync({json.dumps(str(self.VIEWER_JS))}, 'utf8'), ctx)
         proc = subprocess.run([node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=True)
         return json.loads(proc.stdout)
 
+    def test_create_run_stays_visible_during_overview_refresh(self):
+        result = self._run_js("""
+FakeNode.prototype.querySelector = () => null;
+for (const id of ['#app', '#connection', '#error', '#updated']) nodes[id] = new FakeNode('div');
+nodes['#connection'].lastChild = new FakeNode('span');
+nodes['#create-run'].hidden = true;
+let respond, fail;
+ctx.fetch = () => new Promise((resolve, reject) => {
+  respond = (can_run) => resolve({ ok: true, json: async () => ({ profiles: [], jobs: [], runs: [], can_run }) });
+  fail = () => reject(new Error('offline'));
+});
+(async () => {
+  const render = vm.runInContext('render', ctx);
+  const hidden = [];
+  const record = () => hidden.push(nodes['#create-run'].hidden);
+  let pending = render(); record(); respond(true); await pending; record();
+  pending = render(); record(); respond(true); await pending; record();
+  const content = nodes['#app'].children[0];
+  pending = render(); record(); fail(); await pending; record();
+  const keptContent = nodes['#app'].children[0] === content;
+  const failed = nodes['#error'].hidden === false;
+  pending = render(); respond(false); await pending; record();
+  pending = render(); respond(true); await pending; record();
+  ctx.location.hash = '#/monitor';
+  pending = render(); record(); fail(); await pending; record();
+  ctx.location.hash = '#/';
+  pending = render(); record(); respond(true); await pending; record();
+  console.log(JSON.stringify({ hidden, keptContent, failed }));
+})();
+""")
+        self.assertEqual(result['hidden'], [True, False, False, False, False, False,
+                                            True, False, True, True, True, False])
+        self.assertTrue(result['keptContent'])
+        self.assertTrue(result['failed'])
+
     def test_run_form_folds_builds_that_are_neither_current_nor_chosen(self):
         result = self._run_js("""
 Object.defineProperty(FakeNode.prototype, 'dataset', { get() { return this._dataset || (this._dataset = {}); } });
