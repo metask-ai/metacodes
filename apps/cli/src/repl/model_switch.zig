@@ -78,6 +78,11 @@ pub const Validation = struct {
     }
 };
 
+pub const StoredDefault = struct {
+    config_revision: u64,
+    resolved: bool,
+};
+
 pub const RouteSource = struct {
     ctx: *anyopaque,
     route: *const fn (ctx: *anyopaque, offer: Offer) ?abi_session.Route,
@@ -168,6 +173,24 @@ pub const Client = struct {
         if (selection.effort) |effort| try self.setEffort(effort);
     }
 
+    pub fn setDefault(self: *Client, gpa: std.mem.Allocator, selection: Selection, expected_revision: ?u64) Error!StoredDefault {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const request = try std.json.Stringify.valueAlloc(scratch, .{
+            .provider = selection.offer.provider,
+            .model = selection.offer.model,
+            .effort = selection.effort,
+            .expected_revision = expected_revision,
+        }, .{ .emit_null_optional_fields = false });
+        const root = try self.call(scratch, self.session.api.provider().setDefault(), request);
+        const revision = field(root, "config_revision") orelse return error.InvalidResult;
+        const stored = field(root, "default") orelse return error.InvalidResult;
+        const resolved = field(stored, "resolved") orelse return error.InvalidResult;
+        if (revision != .integer or revision.integer < 0 or resolved != .bool) return error.InvalidResult;
+        return .{ .config_revision = @intCast(revision.integer), .resolved = resolved.bool };
+    }
+
     pub fn setEffort(self: *Client, effort: ?[]const u8) Error!void {
         self.session.setReasoningEffort(effort) catch |err| return self.sessionRefusal(err);
     }
@@ -225,7 +248,7 @@ fn offerOf(value: std.json.Value) Error!Offer {
     return .{
         .provider = optionalString(value, "provider") orelse return error.InvalidResult,
         .model = optionalString(value, "model") orelse return error.InvalidResult,
-        .protocol = optionalString(value, "protocol") orelse "",
-        .endpoint = optionalString(value, "endpoint") orelse "",
+        .protocol = optionalString(value, "protocol") orelse return error.InvalidResult,
+        .endpoint = optionalString(value, "endpoint") orelse return error.InvalidResult,
     };
 }

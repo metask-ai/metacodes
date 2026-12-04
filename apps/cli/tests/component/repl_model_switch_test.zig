@@ -314,3 +314,35 @@ test "L2 REPL /model within one provider onto an offer with another protocol mov
     try std.testing.expectEqualStrings("\"model-chat\"", sent.jsonField("model") orelse return error.MissingModel);
     try std.testing.expect(std.mem.indexOf(u8, sent.body(), "on messages") != null);
 }
+
+test "L2 REPL /model global scope stores the default the provider table then reports, and a stale revision is refused" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{reply("unused")}, 0);
+    defer server.stop();
+    var frontend = try fixture.open(server, "claude-opus-4-6");
+    defer frontend.close() catch unreachable;
+    var client = try model_switch.Client.init(a, frontend.session(), first_route);
+    defer client.deinit();
+    var found = try client.resolve(a, "claude-opus-4-6", null);
+    defer found.deinit();
+    const selection = found.resolved orelse return error.NotResolved;
+
+    const stored = try client.setDefault(a, selection, null);
+    try std.testing.expect(stored.resolved);
+    try std.testing.expectError(error.Refused, client.setDefault(a, selection, stored.config_revision -| 1));
+
+    var listed = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&listed);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.provider().list()(fixture.runtime, &listed, &diagnostic));
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, listed.ptr.?[0..@intCast(listed.len)], .{});
+    defer parsed.deinit();
+    const default = parsed.value.object.get("default") orelse return error.MissingDefault;
+    try std.testing.expectEqualStrings(selection.offer.provider, default.object.get("provider").?.string);
+    try std.testing.expectEqualStrings("claude-opus-4-6", default.object.get("model").?.string);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+}
