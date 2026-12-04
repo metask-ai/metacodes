@@ -75,13 +75,14 @@ thirteenth, `jobs`, which lists, reads and stops a Session's background jobs
 (see "Background jobs"), a fourteenth, `kg`, which reads and syncs the
 project's knowledge graph (see "Knowledge graph"), and a fifteenth,
 `teamwork`, which reads a Teamwork run's state and starts one (see "Teamwork"),
-which grow the root from 80 to 144 bytes; the MCP table grows from 40 to 104
-bytes with the configuration and login slots, the Skill table from 32 to 40
+which grow the root from 80 to 144 bytes; the MCP table grows from 40 to 112
+bytes with the configuration, login and `connect_configured` slots, the Skill table from 32 to 40
 with `set_overrides`, the Team table from 24 to 40 with `deliver_message` and
 `read_inbox`, the Session table from 56 to 72 with `run_shell` and
-`request_background`, and the Session Control table from 88 to 104 with
-`set_run_policy` and `reload_hooks` (see "Run policy, shell commands and
-hooks"). A Run that reaches its cost budget or a Host's background request
+`request_background`, and the Session Control table from 88 to 144 with
+`poll_events`, `append_input`, `set_run_policy`, `reload_hooks` (see "Run policy, shell commands and
+hooks"), `set_reasoning_effort`, `set_route` and `set_additional_directories`
+(see "Route, reasoning effort and additional directories"). A Run that reaches its cost budget or a Host's background request
 ends with the new stop reasons `budget` (9) and `backgrounded` (10).
 Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
@@ -104,9 +105,9 @@ optional-capability negotiation, or compatibility shim:
 - `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 30`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
-  40, 72, 104, 40, 104, 40, 40, 80, 56, 40, 16, 40, 32, 32, and 16 bytes;
-- the root plus child tables expose 80 functions: root `buffer_release` and
-  79 domain slots;
+  40, 72, 144, 40, 104, 40, 40, 80, 56, 40, 16, 40, 56, 32, and 40 bytes;
+- the root plus child tables expose 91 functions: root `buffer_release` and
+  90 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
@@ -150,9 +151,10 @@ optional-capability negotiation, or compatibility shim:
 - `PromptSectionV1`, `PromptProfileV1`, and `ContextBlockV1` are respectively
   72, 56, and 56 bytes; `SessionCreateConfigV1` replaces one reserved word with
   the nullable `prompt_profile` pointer (offset 32) and, in Revision 30, its
-  last three with `persist_transcript` (offset 40), `reserved1` (offset 44,
-  zero) and the `saved_session_id` view (offset 48) described in "Saved
-  sessions", and the 40-byte
+  last three with `persist_transcript` (offset 40), `run_control_flags`
+  (offset 44) and the `saved_session_id` view (offset 48) described in "Saved
+  sessions", and appends the `new_session_id` view (offset 64; 80 bytes in
+  all), and the 40-byte
   `RunOptionsV1` replaces two with the `context_blocks` pointer (offset 8) and
   `context_block_count` (offset 16), its next with `time_context_code`
   (offset 24) and `utc_offset_minutes` (offset 28), and its last with the
@@ -222,9 +224,9 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
 | 32 | `session` | non-null 72-byte table |
-| 40 | `session_control` | non-null 104-byte table |
+| 40 | `session_control` | non-null 144-byte table |
 | 48 | `skill` | non-null 40-byte table |
-| 56 | `mcp` | non-null 104-byte table |
+| 56 | `mcp` | non-null 112-byte table |
 | 64 | `goal` | non-null 40-byte table |
 | 72 | `team` | non-null 40-byte table |
 | 80 | `auth` | non-null 80-byte table |
@@ -232,7 +234,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 96 | `models` | non-null 40-byte table |
 | 104 | `agents` | non-null 16-byte table |
 | 112 | `transcript` | non-null 40-byte table |
-| 120 | `jobs` | non-null 40-byte table |
+| 120 | `jobs` | non-null 56-byte table |
 | 128 | `kg` | non-null 32-byte table |
 | 136 | `teamwork` | non-null 40-byte table |
 
@@ -243,9 +245,9 @@ these mandatory slots in this order:
 |---|---|
 | Runtime | `create`, `destroy`, `lock_process_spawn`, `unlock_process_spawn` |
 | Session | `create`, `destroy`, `run_input`, `abort`, `submit_input`, `update_credential`, `run_shell`, `request_background` |
-| Session Control | `restore`, `describe`, `set_model`, `update_permission_rules`, `compact`, `abort_compact`, `export_checkpoint`, `set_prompt_profile`, `update_permission_mode`, `rewind_to_user_message`, `set_run_policy`, `reload_hooks` |
+| Session Control | `restore`, `describe`, `set_model`, `update_permission_rules`, `compact`, `abort_compact`, `export_checkpoint`, `set_prompt_profile`, `update_permission_mode`, `rewind_to_user_message`, `set_run_policy`, `reload_hooks`, `set_reasoning_effort`, `set_route`, `set_additional_directories`, `poll_events`, `append_input` |
 | Skill | `resolve_catalog`, `release_catalog`, `bind_policy`, `set_overrides` |
-| MCP | `apply_configuration`, `refresh`, `describe`, `update_selection`, `list_configuration`, `edit_configuration`, `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`, `release_login`, `logout` |
+| MCP | `apply_configuration`, `refresh`, `describe`, `update_selection`, `list_configuration`, `edit_configuration`, `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`, `release_login`, `logout`, `connect_configured` |
 | Goal | `get`, `set`, `update`, `clear` |
 | Team | `describe`, `poll`, `deliver_message`, `read_inbox` |
 | Auth | `status`, `begin_login`, `poll_login`, `submit_login_input`, `complete_login`, `cancel_login`, `release_login`, `logout`, `import_token_response` |
@@ -253,7 +255,7 @@ these mandatory slots in this order:
 | Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota` |
 | Agents | `list` |
 | Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session` |
-| Jobs | `list`, `describe`, `cancel`, `take_due` |
+| Jobs | `list`, `describe`, `cancel`, `take_due`, `list_tasks`, `stop_all` |
 | Kg | `status`, `plan_view`, `sync` |
 | Teamwork | `snapshot`, `prepare`, `interview`, `start` |
 
@@ -580,13 +582,112 @@ Events describe observations, not commands. A Host may render, aggregate,
 persist, or ignore them; consuming an event never drives the core execution
 loop.
 
-`on_event` is a non-durable Run observation stream delivered serially per
+`on_event` is a non-durable observation stream delivered serially per
 Session. A Host processes one Session's events in callback-arrival order, and
 the callback is not concurrently re-entered for that Session even when events
 originate from concurrent Tool workers. Different Sessions have no global
 ordering and may invoke their callbacks concurrently. The stream has no common
 event sequence number, cursor, replay, or exactly-once contract; only
 `run_state.transition_seq` orders RunState snapshots.
+
+`SessionCallbacksV1` is 88 bytes. Its appended `flags` word at offset 72
+defaults to zero. `CALLBACK_FLAG_DIAGNOSTIC_EVENTS` (1) enables `diag_*`;
+`CALLBACK_FLAG_EXTENDED_EVENTS` (2) enables the other kernel observations.
+The bits are independent; unknown bits are `INVALID_ARGUMENT` at create and
+restore. With zero flags the existing event kinds and encoded bytes stay the
+same. Python exposes `diagnostic_events` and `extended_events`, Node
+`diagnosticEvents` and `extendedEvents`; Zig and Rust set the callback flags.
+
+Both flags provide a projection for every CoreEvent kind. Each new tagged
+payload matches the `data` bytes from `core/protocol/wire.zig`; the ABI wraps
+that data as `{"tag":data}`. Existing fork projection and child-event boundaries
+still apply. These are the wire comparison exceptions:
+
+| Observation | ABI behavior | Reason |
+|---|---|---|
+| `stream_done` | Keeps the existing `{}` payload; wire uses `null` | Preserves the default Host's bytes |
+| Strings with invalid UTF-8 | Repairs invalid bytes to U+FFFD | The ABI guarantees valid UTF-8 JSON |
+| `file_changes` with an invalid or truncated UTF-8 diff | Keeps only a valid prefix and clears `diff_complete` | Preserves the existing file-change completeness contract |
+| `config_changed` axes other than `mode` | The Host records model, route, reasoning and directory changes after its API call | The kernel's source is `PermissionContext.setMode` |
+| `session_lifecycle` | The Host records creation and closure; the typed wire projection supports both values | Session creation and destruction own that stream boundary |
+| ABI `run_state`, `model_error` and `permission_provenance` | Retain their existing ABI schemas | They have no corresponding CoreEvent variant |
+
+With extended events, a successful mode change emits `config_changed` once
+from the permission context. Setting the current mode again emits nothing.
+Idle events use `on_event(ctx, null, event_json)`: there is no Run identity,
+and the callback's Session context identifies the owner. Events during a Run
+keep their existing RunContext.
+
+The Host calls `session_control->poll_events(session, out_error)` from its
+idle loop to deliver newly completed background agents and a coalesced
+`tasks_changed.invalidated` when the local ledger changed since the previous
+poll. It reuses the registry's completion drain; that marker is independent
+of notices delivered to the model. A second unchanged poll emits nothing.
+Mode changes arrive during the mutation itself. Polling starts no worker or
+provider request and consumes no run id; it is a status-only call. A Run,
+compact, checkpoint or other facade call in progress returns `BUSY`, including
+re-entry from these callbacks. `jobs.list_tasks` remains callable in them.
+Without extended events, polling succeeds without delivering events.
+
+A rejected idle observation or an admitted poll that cannot construct its
+observations returns the callback failure status and poisons the Session,
+as a Run observation failure does. A mode change is already committed when
+its observation is delivered. The Host may still stop background work and
+destroy the poisoned Session. The Session Control table appends `poll_events`
+at offset 128; Zig exposes `pollEvents`, Rust `poll_events`, Python
+`Session.poll_events()` and Node `Session.pollEvents()`.
+
+`SessionCallbacksV1.on_pending_input` is an optional function pointer appended
+at offset 80. During the current synchronous Run's background-shell completion
+wait, it receives the borrowed current RunContext and returns 0 for no pending
+input, 1 for pending input. Any other result is a fatal callback failure and
+poisons the Session. The default null preserves the existing wait behavior.
+The Session checks its accepted text-input queue first, then this Host probe,
+without holding the Session lifecycle lock while calling the Host. Background
+workers never call it. The probe must be synchronous and only peek: it must
+not consume or execute commands. Returning 1 ends the existing wait normally
+with `end_turn`, leaving the pending command, later text and job notifications
+for their ordinary FIFO handling. It adds no adoption or accepted-input count,
+and does not request abort or backgrounding. Python `has_pending_input` and
+Node `hasPendingInput` receive the Session and Run IDs and must return a bool;
+their Run APIs propagate a probe exception after the kernel finishes.
+
+`session_control.append_input(session, input, out_error)` is appended at offset
+136. It accepts only `RUN_INPUT_TEXT` and `RUN_INPUT_MULTIMODAL`, using the same
+validation, image capability checks and exact durable input budget as a Run.
+It copies one user record while idle, updates durable accounting and, when
+enabled, saves the transcript before returning. It creates no Run, provider
+request or event. Validation, capability and budget refusal leave history
+unchanged. Allocation failure while building the record is also atomic and
+leaves the Session usable; a concurrent facade operation returns `BUSY`.
+
+`RUN_INPUT_CONTINUE_HISTORY` (5) enters the existing `run_input` pipeline without
+appending a user record. All input fields must be canonical empty and context
+blocks must be absent; the per-Run date context is not appended. It preserves
+ordinary admission, project rules, journal/lease, permissions, MCP/Skill
+snapshots, hooks, budgets and events. Empty active history, an empty final
+record, or a final assistant record still containing tool calls returns
+`INVALID_STATE: NothingToContinue` before admission, without consuming the Run
+ID or poisoning the Session. Tool-result resumption remains the separate core
+`resumeWithResults` path. Stale Run IDs retain `STALE_RUN`; failures after
+admission retain the existing Run poison boundary.
+
+Python exposes `append_input` and `continue_history`, Node `appendInput` and
+`continueHistory`; both expose the existing `set_run_policy`/`setRunPolicy` to
+enable `background_job_notifications` for the probe. Zig and Rust expose the
+typed append slot and the new Run input kind. A Host can append text A, execute
+`run_shell`, append text B and continue once: the provider sees that order and
+there is no fabricated empty user record or extra model request. Rewind and
+saved-session restore preserve this history.
+
+Successful `run_shell` history is saved only after result encoding, budget
+measurement and acceptance; rejected records are removed before any save.
+`persist_transcript = 0` still writes nothing. Transcript I/O retains the shared
+Writer's warning plus `needs_repair` behavior: a failed save may leave disk
+behind memory until a later repair, without poisoning or automatically
+re-executing the shell. `transcript.read_messages` reads saved history, not a
+live in-memory snapshot; this is not a disk transaction or rollback of shell
+side effects.
 
 `on_event` is mandatory in Revision 30. `run_state` is emitted for admitted-run
 start, phase/tool-set/turn/tool-call changes, and terminal closure; it is not a
@@ -754,6 +855,11 @@ with the prices as IEEE doubles in USD per million tokens at offsets 24, 32,
 `MAX_MODEL_PRICE_MODEL_BYTES_V1` (256) bytes, matched case-insensitively and
 also against a model named with a leading `provider/` segment, as
 `config.json`'s `model_prices` is. Every price is finite and non-negative.
+
+An explicit `state_dir` also supplies the Session workspace's state root,
+including team files and workspace-scoped durable stores. New and restored
+Sessions use the same override. Without it, a Session workspace keeps its
+`workspace_home/.metacodes` default.
 
 After applying settings the library writes one `info` line for module
 `agentcore`, `runtime settings applied`, so a Host can see its log
@@ -961,6 +1067,13 @@ When facade poison occurs after Core has returned to an inspectable idle state,
 `idle`. An active ordinary Session activity makes `session_describe` return
 `METASK_AGENTCORE_STATUS_BUSY`, so a successful Revision 30 description does not
 emit lifecycle `busy`.
+
+An active background shell job alone does not block `session_describe`,
+`goal->get` or `team->describe`. These reads retain the idle facade and
+committed-state lease, so an overlapping Run, compact, mutation or checkpoint
+still returns `BUSY`. They leave the jobs running and do not consume their
+notifications. Explicit checkpoint export still refuses active shell jobs.
+In-flight provider cancellation also retains its existing busy boundary.
 
 A checkpoint is resumable model state, not a raw transcript archive. Before
 compact it contains the complete Conversation. After compact it contains the
@@ -1299,7 +1412,7 @@ from `base_url` or the model name. For OpenAI, an empty `base_url` lets the
 selected protocol choose its official endpoint; a non-empty `base_url` is the
 complete endpoint override and does not alter the selected protocol.
 
-The selection is Session-stable. It is retained when `set_model` rebuilds the
+The selection holds until `session_control->set_route` replaces it. It is retained when `set_model` rebuilds the
 Provider and inherited by Skill child Providers. Restore uses the current Host
 protocol selection just as it uses the current Host provider, credential, and
 endpoint; the checkpoint does not persist or override connection authority.
@@ -1759,8 +1872,9 @@ wire contract and accepts only:
 - `METASK_AGENTCORE_RUN_JOURNAL_EPHEMERAL` (`0`): the default, zero-journal-I/O
   embedded profile;
 - `METASK_AGENTCORE_RUN_JOURNAL_DURABLE_WORKSPACE` (`1`): append and fsync the
-  unified journal under
-  `<workspace_home>/.metacodes/agentcore/sessions/<session_id>/`.
+  unified journal under `<workspace state root>/agentcore/sessions/<session_id>/`.
+  The root is an explicit `RuntimeSettingsV1.state_dir`, or
+  `<workspace_home>/.metacodes` without that override.
 
 The durable profile writes the Run start before provider/tool execution, one
 intent/result pair for every physical provider attempt and actual tool
@@ -2087,6 +2201,9 @@ only its own fields; every other view stays canonical empty, and the
   bound catalog. `skill_id`, `catalog_revision`, and `arguments_json` identify
   an explicit Host invocation. Arguments are canonical empty or
   `{"values":["..."]}`, with at most 64 values and 1 MiB encoded JSON.
+- `RUN_INPUT_CONTINUE_HISTORY`: all payloads are canonical empty, and context
+  blocks are absent. It runs the current history without adding a user record;
+  empty history or unanswered tool calls are refused before admission.
 - `RUN_INPUT_MULTIMODAL`: `text` and the Skill fields are canonical empty;
   `parts` points at 1..64 (`MAX_RUN_INPUT_PARTS_V1`) ordered `RunInputPartV1`
   elements borrowed for the synchronous call. The parts become one user record
@@ -2412,7 +2529,9 @@ a successful result must still carry `structuredContent`, but its schema
 semantics are server-owned. An `isError=true` Tool business error may omit
 `structuredContent` without losing its typed content.
 
-Catalog is the sole executable admission authority. A Snapshot stores only a
+For Host-supplied MCP connectors, Catalog is the sole executable admission
+authority. Configuration-file connections use the separately enabled
+`connect_configured` path below. A Snapshot stores only a
 canonical Tool and stable model alias for each admitted entry. Structurally
 invalid, over-budget, or projection-incomplete schemas and tools requiring MCP
 Tasks are visible only as catalog issues and cannot be found or selected;
@@ -3050,6 +3169,7 @@ read); without it only the user's files count.
 | `mcp->submit_login_input(login, input, out_error)` | the address the browser ended on | none |
 | `mcp->cancel_login(login, out_error)`, `mcp->release_login(login)` | none | none |
 | `mcp->logout(runtime, request_json, out_result_json, out_error)` | `{"name","workspace_root"}` | `{"name","login_path","removed"}` |
+| `mcp->connect_configured(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","cwd","server"}` | the `configured` object below |
 | `skill->set_overrides(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","changes":[{"name","state"}],"names":[…]}` | `{"settings_path","states":[{"name","state","model_invocable","user_invocable"}]}` |
 | `agents->list(runtime, request_json, out_result_json, out_error)` | `{"workspace_root"}` | `{"agents":[{"name","description","origin","source_path","model","effort","permission_mode","tools","disallowed_tools","background","color","missing_description"}],"load_failures":[{"path","reason"}]}` |
 
@@ -3075,6 +3195,65 @@ Authorization header (`sends_authorization`). The Host polls; `state` is
 `transcript` holds the address to open. While `running`, `submit_login_input`
 takes the address a browser on another computer ended on. `cancel_login` ends
 the wait; `release_login` cancels, waits for the thread and frees the handle.
+
+`connect_configured` connects the servers the configuration declares, as
+the CLI does at start: the same sources (`<state root>/config.json`,
+`~/.claude.json`, the project's `.mcp.json`, Codex), each server on a
+library thread under its startup timeout, a stdio server's stderr in
+`<state root>/logs/mcp/<server>.log`, an HTTP server with its configured
+headers or its stored login. The call returns at once. `workspace_root` is
+required and absolute; `cwd` (absolute, default `workspace_root`) is where a
+stdio server starts. While connection work is pending, another call is
+`BUSY`. After it settles, another call rereads configuration and retries
+unconnected or changed servers; optional `server` forces one named server
+to reconnect. An unknown, disabled or unapproved target is `INVALID_ARGUMENT`.
+The project root cannot change within a Runtime. Unchanged connected servers
+are reused, including their state. A Run retains its entire connection and
+tool snapshot: changes become available only to subsequent Runs, and old
+connections close after their last Run or background user releases them.
+Destroying the Runtime closes its remaining connections. Configuration watching
+and automatic `tools/list_changed` relisting are not enabled by this operation.
+These servers do not enter the catalog of `apply_configuration`:
+their tools carry the CLI's names (`mcp__<server>__<tool>`), schemas and
+`enabled_tools`/`disabled_tools`, and a permission rule names them as it
+does on the CLI. They are admitted through the Run's composed tool surface,
+including Skill restrictions. A tool colliding with a Runtime builtin or Host
+tool is not installed; the server reports `ConfiguredToolNameConflict`.
+Session grants bind to a canonical schema and a kernel-computed connection
+fingerprint: stdio command, arguments and launch directory, or HTTP URL.
+Environment values, header values and credentials and their digests are not
+part of this permission fingerprint. A replacement endpoint cannot reuse an
+old grant. Restoring a checkpoint conservatively invalidates configuration
+MCP grants; the Host reconnects and enables this path explicitly again.
+
+`mcp->describe` then carries a `configured` object, also when the Runtime
+has no refreshed catalog (the catalog fields are then empty, generation 0):
+`{"state","total","settled","failed","needs_auth","servers":[{"name","origin","state","detail","tool_count"}],"pending":[{"name","reason"}],"disabled","problems":[{"server","message"}]}`.
+`state` is `connecting` until every server has reported and `ready` after;
+a server is `connecting`, `connected`, `failed`, `needs_auth` or `not_loaded`, with the
+reason in `detail` as the CLI's `/mcp` gives it.
+Counters describe the current connection attempt; reused connections remain
+listed while other servers connect. A server outside a targeted first attempt
+is `not_loaded` until it is explicitly connected.
+
+A Session uses them with the run policy `configured_mcp`
+("Run policy, shell commands and hooks"). Its first Run with it on waits
+until every server has reported, as the CLI's first request does. Waiting can
+be aborted without sending a model request or publishing a partial tool set.
+The Run's
+tools are the Session's own, then the connected servers' tools sorted by
+name. With `defer_mcp_tools` on, the CLI's 30-tool rule applies to these
+tools, decided once for the Runtime; reconnection preserves the original
+resident names and newly added names stay deferred. Off, they are all in the request. A
+server that did not connect is told to the model where the CLI tells it,
+in `ToolSearch` results and tool errors. Explicit reconnection uses the CLI's
+`tool_changes` notices for connected, removed, failed and unauthenticated
+servers. The initial deferred listing remains the prompt baseline, with the
+CLI's shared execution projection hiding removed or no longer deferred entries.
+Newly available tools are announced in subsequent messages.
+
+Configuration MCP is Runtime-owned: Sessions in the same Runtime share a
+server's state. Hosts requiring separate server state create separate Runtimes.
 
 `set_overrides` writes `skillOverrides` of the project's
 `.claude/settings.local.json`, Claude Code's per-Skill visibility: `on`,
@@ -3115,7 +3294,21 @@ the transcript, and later Runs append to it. An id that is not a session id,
 or names no saved session for that `workspace_root`, is `INVALID_ARGUMENT`;
 one a live Session already holds is `LOGICAL_SESSION_CONFLICT`. Other values
 of `persist_transcript` are `INVALID_ARGUMENT`. `persist_transcript = 0`
-(the default) saves nothing, as before. A checkpoint `session_control->restore`
+(the default) saves nothing, as before.
+
+A non-empty `new_session_id` creates a fresh Session under that id instead of
+a generated one, with or without `persist_transcript`; it is checked like
+`saved_session_id`, and giving both is `INVALID_ARGUMENT`. An id a live
+Session of this Runtime already holds is `LOGICAL_SESSION_CONFLICT`, and the
+Host picks the id again rather than the Runtime. With
+`persist_transcript = 1` the id is registered first and the transcript
+directory read after, in the order `saved_session_id` uses: an id that already
+has a `transcript.jsonl` for that `workspace_root` is `INVALID_ARGUMENT`, and
+a refused create leaves no registration and no directory behind. For one id
+with a transcript and no live holder, exactly one of `new_session_id` and
+`saved_session_id` succeeds. Registration serializes creates within one
+Runtime; checking a shared state root is not atomic across processes.
+A checkpoint `session_control->restore`
 does not save a transcript; it restores the checkpoint's own state.
 
 | Slot | Request | Result |
@@ -3147,10 +3340,48 @@ item stays opaque). Messages before `compact_boundary` were summarized into
 
 ### Background jobs
 
+`jobs->stop_all(session, out_error)` stops and joins this Session's background
+agents, detaches its team, stops its background shell processes and closes its
+teamwork work. It reuses the core's existing shutdown operations. It does not
+destroy the Session, unregister its id or free its conversation, task ledger,
+job records or output files. On a usable Session these remain readable until `session->destroy`.
+Other Sessions are unaffected. Repeating the call is allowed; background agent
+admission stays closed after stopping, as in the CLI shutdown operation.
+
+Call it after the Session's synchronous work and abort calls have returned.
+A Run, compact, checkpoint or other mutation in progress returns `BUSY`,
+including a call made from that Run's callbacks. Cleanup remains available
+after a poisoned Run. A successful call does not clear poison. The call returns
+a status and optional diagnostic, without allocating a JSON result. The Jobs
+table appends this slot at offset 48 and is 56 bytes in Revision 30. Zig exposes
+`jobs().stopAll()`, Rust `jobs().stop_all()`, Python
+`Session.stop_background_work()` and Node `Session.stopBackgroundWork()`.
+
 The `jobs` table lists, reads and stops one Session's background work: the
 shell commands its `Bash` tool started with `run_in_background` (`shell`), its
 cron jobs (`scheduled`) and its sub-agents (`agent`, see "Sub-agents and
 tasks"). A Session sees only its own jobs.
+
+Revision 30 also appends `list_tasks(session, request_json, out_result_json,
+out_error)` to this table. The request is `{}` and the response is
+`{"tasks":[...]}`. These are the Session's task ledger rows, distinct from its
+background jobs. Rows appear in creation order and include `id`, `subject`,
+`description`, nullable `active_form` and `owner`, `status`, `completed_ms`,
+`claim_seq`, nullable `claimed_by`, `claimed_at_ms`, and the `blocks` and
+`blocked_by` ID arrays. Status is `pending`, `in_progress` or `completed`;
+deleted tasks are absent. `completed_ms` uses the kernel's monotonic millisecond
+clock, and `claimed_at_ms` uses Unix milliseconds. A completed task has zero
+`claim_seq`; among tasks in progress a larger sequence means a more recent claim.
+
+This read is available while a Run executes and from that Session's callbacks.
+It copies the entire local ledger under its own lock, then releases the lock
+before encoding. The caller owns the returned JSON until `buffer_release`,
+regardless of later task changes. It does not start a Run, call a provider,
+change permissions or refresh KG or file mirrors. It reads the same local
+projection the CLI renders. Each call reads only that Session's local
+projection; configured KG or file mirroring retains its existing sharing
+semantics. A host may refresh after `tasks_changed` when it enables the extended
+event projection.
 
 | Slot | Request | Result |
 |---|---|---|
@@ -3271,7 +3502,7 @@ except `request_background`, writes a JSON result; a refusal writes
 
 | Slot | Request | Result |
 |---|---|---|
-| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications","project_instructions","session_start_date","defer_mcp_tools","harnessmm","rsi","rsi_policy","model_tiers":{"low","mid","high"}}` | the policy in effect, every field present |
+| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications","project_instructions","session_start_date","defer_mcp_tools","harnessmm","rsi","rsi_policy","model_tiers":{"low","mid","high"},"configured_mcp"}` | the policy in effect, every field present |
 | `session_control->reload_hooks(session, request_json, out_result_json, out_error)` | `{}` | `{"pre_tool_use","post_tool_use","stop","pre_compact","post_compact","problems":[{"kind","source","location","message"}]}` |
 | `session->run_shell(session, request_json, out_result_json, out_error)` | `{"command"}` | `{"result","message_position"}` |
 | `session->request_background(session, run_id, out_error)` | none | none |
@@ -3322,6 +3553,14 @@ prompt; the model fetches its schema with `ToolSearch` and calls it through
 `CallTool`. It needs the Session to offer both, else it is
 `invalid_run_policy` with `problem` `defer_mcp_tools`.
 
+`configured_mcp` (off by default) offers the servers
+`mcp->connect_configured` connected ("MCP, Skill and agent management");
+before that call it is `invalid_run_policy` with `problem`
+`configured_mcp`.
+Enabling it for a Session with a different workspace root is
+`invalid_run_policy`. It is mutually exclusive with a nonempty catalog MCP
+selection, whichever is set first; neither path can extend the other's authority.
+
 `harnessmm`, `rsi` and `rsi_policy` are the CLI's `--harnessmm`, `--rsi` and
 `--rsi-policy`: `rsi_policy` is the absolute path of a frozen procedural-skill
 policy, read when the policy is set; `rsi` needs it, and a missing, relative,
@@ -3366,9 +3605,46 @@ end of a Run's final turn and `PreCompact`/`PostCompact` around a compaction
 inside a Run; a Host's own `session_control->compact` runs none.
 
 `describe` reports `run_control`: `project_rules` is `ignored` or `enforced`
-(whether a project's active rule bundle gates the Session's Runs) and
-`abandoned_run` is `fail_closed` or `record_abandoned`. AgentCore Sessions
-currently report `ignored` and `fail_closed`.
+(whether a project's active rule bundle gates the Session's Runs),
+`abandoned_run` is `fail_closed` or `record_abandoned`, and
+`abandoned_notice` is null or the description of the last Run that was
+closed as abandoned. `SessionCreateConfigV1.run_control_flags` chooses them
+at creation: 0 is `ignored` and `fail_closed`; `RUN_CONTROL_RECORD_ABANDONED`
+(1) makes a Run whose process died, found when the next Run opens the durable
+journal, be closed as abandoned and the next Run proceed, as the CLI does,
+and keeps its description for `abandoned_notice`; `RUN_CONTROL_ENFORCE_PROJECT_RULES`
+(2) gates each Run by the project's rule bundle. Any bit needs a durable Run
+journal, and an unknown bit is `INVALID_ARGUMENT`. `session_control->restore`
+uses the defaults.
+
+### Route, reasoning effort and additional directories
+
+| Slot | Request | Result |
+|---|---|---|
+| `session_control->set_reasoning_effort(session, request_json, out_result_json, out_error)` | `{"reasoning_effort"}`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or null | `{"reasoning_effort"}` |
+| `session_control->set_route(session, request_json, out_result_json, out_error)` | `{"provider_kind_code","protocol_kind_code","base_url","api_key","model"}` | `{"provider_kind_code","protocol_kind_code","base_url","model"}` |
+| `session_control->set_additional_directories(session, request_json, out_result_json, out_error)` | `{"directories":[…]}` | `{"directories":[…]}` |
+
+Each is a mutation: BUSY while a Run, compact, checkpoint or other mutation is
+in progress, and a refusal changes nothing. `set_reasoning_effort` sets the
+effort every later provider request carries, null returns the provider to
+its default; a provider that takes none is `effort_unsupported`.
+
+`set_route` moves the Session to another provider connection, the TUI's
+provider switch: the provider, protocol, endpoint, credential and model change
+together, with the codes and rules of `SessionHostConfigV1` (an empty or
+missing `base_url` lets the protocol choose its official endpoint). The
+conversation, task ledger, permission grants, background work and the
+reasoning effort stay; an effort the new provider cannot take is
+`effort_unsupported`, so a Host clears it with `set_reasoning_effort` first.
+The previous credential is erased; the result never contains a credential.
+An unknown provider or protocol is `unknown_provider` or `unknown_protocol`.
+
+`set_additional_directories` replaces the directories beside the workspace
+root that the Session may edit without asking (the CLI's `--add-dir` and
+`/add-dir`), at any idle point, before the first Run included. Each must be an
+absolute directory (`invalid_directory`); a Session that decides with another
+Session's permissions is `permissions_inherited`.
 
 The CLI reads a few more things through internal modules that have no slot
 here: the process shutdown flag (a Host stops its own Sessions with `abort`),
@@ -3399,6 +3675,20 @@ tools say that no server is registered for it.
 A Runtime that names none of these five tools is unchanged, its requests
 carry the same bytes.
 
+`EnterWorktree` and `ExitWorktree` are also available by name. They change the
+Session's working root, permission cwd and subsequent environment prompts,
+without changing the process cwd or another Session. Relative file operations
+and Bash use the current working root, including calls later in the same batch.
+The stack persists across Runs; `keep` and `remove` both restore the previous
+root, and `remove` reports whether Git removed the worktree. The CLI keeps its
+process-cwd behavior.
+
+The registry coverage test in `abi_cli_parity_test.zig` enumerates every
+registered CLI builtin and selects it through a real ABI Session. There are
+no builtin exclusions. Team tools are admitted by `enable_teams`, cron tools
+by naming them, and preview tools additionally require their preview bits.
+Compile-time disabled registry entries are not offered by the CLI either.
+
 ### Defaults compared with the CLI
 
 An ABI Session starts with the conservative choice wherever the CLI does more
@@ -3411,7 +3701,10 @@ CLI's behavior asks for it:
 | Span recording and OTLP export | off | on | `RuntimeSettingsV1.telemetry_code` = `TELEMETRY_ON` |
 | Starting the TinyKG service a graph needs | never | with its own executable | `RuntimeSettingsV1.kg_service_executable` |
 | Claude Code hooks | none | loaded at start | `session_control->reload_hooks` |
+| Diagnostic observations | off | handled by CLI diagnostics | `SessionCallbacksV1.flags` `CALLBACK_FLAG_DIAGNOSTIC_EVENTS` |
+| Extended kernel observations | off | available to the CLI backend | `SessionCallbacksV1.flags` `CALLBACK_FLAG_EXTENDED_EVENTS`; call `poll_events` while idle |
 | Telling the model when background commands end | off | on | `set_run_policy` `background_job_notifications` |
+| Ending the background wait for pending Host commands | no Host probe | peeks at the input queue | optional synchronous `SessionCallbacksV1.on_pending_input`; the accepted text queue is still checked first |
 | Progress-update reminder during silent tool rounds | off | on | `RuntimeConfigV1.progress_updates` |
 | Sub-agent tier names (`low`/`mid`/`high`) | the parent's model | the provider's configured tiers | `set_run_policy` `model_tiers` |
 | Preview features | none | per `--preview` | `RuntimeConfigV1.preview` |
@@ -3420,6 +3713,7 @@ CLI's behavior asks for it:
 | Compaction after switching to a smaller context window | none | with the previous model before the next request | `session_control->compact` before `set_model` |
 | The date | each Run's `currentDate` block | the session's start date in the first message, a notice on a later day | `set_run_policy` `session_start_date` |
 | MCP tools beyond 30 | all in the request | deferred behind `ToolSearch` and `CallTool` | `set_run_policy` `defer_mcp_tools`, offering both tools |
+| MCP servers in the configuration files | not connected | connected at start | `mcp->connect_configured`, then `set_run_policy` `configured_mcp` |
 | HarnessMM and procedural-skill RSI | off | per `--harnessmm`, `--rsi`, `--rsi-policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |
 
 Some CLI behaviors need no switch, because the kernel decides them or an ABI
@@ -3446,11 +3740,13 @@ Session:
 | `harnessmm`, `rsi`, `rsi_policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |
 | `verbose` | removed from the Run's options: nothing read it |
 
-The CLI also does a few things an ABI Session does not:
+These user-visible differences are retained for this migration:
 
-- A background or `TaskBatch` sub-agent cannot reach `on_ui_request`, so a
-  tool call it would have to ask about is denied ("Sub-agents and tasks").
-- A Teamwork interview cannot be cancelled through the ABI once it started.
+| Behavior | ABI behavior | Reason and Host action |
+|---|---|---|
+| Approval in a background or `TaskBatch` sub-agent | a call requiring approval is denied; already allowed calls still run | `on_ui_request` belongs to the synchronous Run stack; there is no asynchronous approval protocol. The Host can stop background jobs with `jobs->cancel`. |
+| Cancelling a Teamwork interview | wait for the interview to return; `session->abort` cannot cancel it | an interview has no Session Run identity. The Host must keep the Session alive until the call returns. |
+| Stateful configuration MCP servers | Sessions in one Runtime share connections | connection ownership belongs to the Runtime. A Host needing isolation uses one Runtime per isolated state boundary. |
 
 ### Teamwork
 
@@ -3503,16 +3799,19 @@ yet; its budget bounds it.
 
 | Path | Concurrency/ordering | Failure semantics |
 |---|---|---|
-| `on_event` | Serialized within one Session; different Sessions may call shared Host state concurrently | Any value other than `METASK_AGENTCORE_EVENT_CONTINUE` aborts the Run and poisons the Session |
+| `on_event` | Serialized within one Session; different Sessions may call shared Host state concurrently; an idle observation has a null RunContext | Any value other than `METASK_AGENTCORE_EVENT_CONTINUE` poisons the Session and fails the driving Run, mutation or poll |
 | Host tool `execute` | Different Sessions and parallel tool calls in one Session may invoke it concurrently | `METASK_AGENTCORE_HOST_FAILED`/`METASK_AGENTCORE_HOST_REJECTED` becomes a normal tool result; `METASK_AGENTCORE_HOST_FATAL` aborts and poisons without a model-visible tool result |
 | `on_ui_request` | Synchronous in the Run path | `METASK_AGENTCORE_UI_UNAVAILABLE` is an ordinary reusable outcome; fatal/unknown status or invalid, mismatched, or oversized response aborts and poisons |
 | release callbacks | Exactly once for every accepted Host-owned buffer; no thread affinity | Must not re-enter Run or destroy |
 | `session_abort` | May run concurrently with the matching synchronous Run, including from a callback | Cooperative; callback or provider code that blocks can delay completion |
 | `session_submit_input` | May run concurrently with the matching synchronous Run, with abort, and with other `submit_input` calls, including from a callback | Never blocks on the Run; a refusal changes nothing and never ends, aborts, or poisons the Run |
 | `session_update_credential` | May run concurrently with any call on the same handle except `destroy`: a Run (also from inside its callbacks), compact, checkpoint export, mutations, `abort`, `submit_input`, and other updates, which are linearized | Never blocks and never returns `STATUS_BUSY`; a refusal keeps the previous credential and never ends, aborts, or poisons a Run |
+| `jobs->list_tasks` | May overlap any call on the same handle except `destroy`, including a Run and its callbacks; copies the local task ledger under the task-store lock | A refusal changes no Session state; the returned JSON owns its bytes |
 | `session_abort_compact` | May run concurrently only with the matching synchronous compact | Cancellation propagates to in-flight provider I/O |
 | `set_prompt_profile` | An idle-Session mutation like `set_model`; never concurrent with a Run, compact, checkpoint, or another mutation | Busy Session returns `STATUS_BUSY`; refusal leaves the profile unchanged |
-| `update_permission_mode` | An idle-Session mutation like `update_permission_rules`; never concurrent with a Run (including from its callbacks), compact, checkpoint, or another mutation | Busy Session returns `STATUS_BUSY`; any refusal leaves mode, policy generation and grants unchanged |
+| `update_permission_mode` | An idle-Session mutation like `update_permission_rules`; never concurrent with a Run (including from its callbacks), compact, checkpoint, or another mutation | Validation or busy refusal leaves mode, policy generation and grants unchanged; an enabled observation failure occurs after publication and poisons the Session |
+| `poll_events` | Idle-only; callbacks are serialized with other observations | An admitted observation failure poisons the Session; busy refusal changes nothing |
+| `append_input` | Idle-only; never overlaps a Run, compact, checkpoint or mutation | Validation, image-capability, allocation or budget refusal leaves history unchanged; accepted records follow ordinary transcript warning/repair semantics |
 | `goal->get` | Like `describe`: never concurrent with a Run, compact, checkpoint, or mutation | Busy Session returns `STATUS_BUSY`; a Run reports goal changes as `goal_updated` events instead |
 | `goal->set`, `update`, `clear` | Idle-Session mutations like `set_prompt_profile` | Busy Session returns `STATUS_BUSY`; every refusal leaves the goal unchanged |
 | `lock_process_spawn`, `unlock_process_spawn` | Any thread, any time, independent of Runtimes and Sessions; each lock is paired with one unlock on the same thread | Cannot fail; holding the lock across a library call or from a callback can deadlock the library's own spawns |
@@ -3524,16 +3823,18 @@ aborts and resubmits. The untyped in-process steering seam —
 `UiBackend.poll` returning `UiEvent.queue_message` — remains a source-level
 `metacodes-core` facility; the facade's backend poll always returns null.
 
-Callbacks may request abort, submit input, and update the credential. A
+Callbacks may request abort, submit input, update the credential, and read the
+task ledger through `jobs->list_tasks`. A
 callback attempt to re-enter Run or destroy on the same handle returns
 `METASK_AGENTCORE_STATUS_BUSY`; callers must not spin or wait for that
 operation from inside the callback. Matching abort, matching `submit_input`,
-and `update_credential` are the only concurrency exceptions to ordinary
+`update_credential`, and `jobs->list_tasks` are the concurrency exceptions to ordinary
 Session operations. The Host must wait for every `session_abort`,
 `session_submit_input`, and `session_abort_compact` call to return before
 issuing any subsequent call on the same handle, including a new Run, compact,
 mutation, or destroy; a `session_update_credential` call may overlap any of
-them and must only return before destroy. A successful destroy invalidates the handle; calling any API with that
+them and must only return before destroy. Every `jobs->list_tasks` call must
+also return before destroy. A successful destroy invalidates the handle; calling any API with that
 pointer afterward is invalid Host behavior. C++ exceptions,
 `longjmp`, and other non-local control transfers must never cross an AgentCore
 callback or release-callback boundary.
@@ -3580,7 +3881,9 @@ catalog can offer further tools. No permission mode, `full_access` included,
 adds a tool: a Session whose `allowed_tools` does not name `Read` has no
 `Read`. A model call to a tool the Session does not offer never runs: its tool
 result is an `unknown_tool` error, "tool 'Read' is not offered in this
-session". `WebSearch` uses the Session's configured internal web
+session", without a permission request. `ApplyPatch` still checks its targets
+against `Write` rules internally; that does not offer `Write` for direct calls.
+`WebSearch` uses the Session's configured internal web
 service/provider; it is an ordinary function tool rather than a
 provider-specific server-tool descriptor. The Host may select `WebSearch` in
 `builtin_tools`, but does not provide or register an executor callback for it.
@@ -3596,10 +3899,18 @@ and redirect policy remains the owning tool's contract. Existing WebFetch
 permission-rule and streaming-prefetch behavior also remains in force; Hosts
 that need domain restriction must provide the corresponding `WebFetch(domain:…)`
 rule. Runtime creation
-rejects process-level tools whose dependencies are not owned by AgentSession,
-including Task, Cron, KG, MCP, worktree, and notification tools. Adding those
-requires a future explicit Host capability contract; they are not silently
-advertised with missing state.
+rejects tools whose dependencies are not available through its Session or an
+explicit Host capability. `ListMcpResourcesTool` and `ReadMcpResourceTool` are
+available when named in `builtin_tools` and the Session's `allowed_tools`.
+They use the same resource implementation as the CLI. For a Host-connector
+catalog, they reach only servers represented by the Run's selected MCP tools,
+after its Skill restrictions and execution policy, never other Runtime servers.
+Each call retains the selected connections until its result is complete;
+results use the tool call's allocator and artifact budget. With no connected
+servers, listing reports `NoMcpSessions`; a read naming an unselected server
+returns `server_not_found`. Remote read errors retain the connection's protocol
+profile: a Host-connector catalog reports typed diagnostics such as
+`remote_error`; configured connections preserve existing CLI error handling.
 
 `Glob` and `Grep` execute through an external ripgrep executable (`rg`).
 Selecting either tool makes its resolution part of Runtime creation: the

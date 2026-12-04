@@ -24,7 +24,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 PROXY_PORT = 3128
 STATS_PORT = 3144
@@ -40,6 +40,10 @@ FORWARD_PORT = 3133
 FORWARD_BUMP_PORT = 3134
 FORWARD_HTTP_PORT = 3135
 FORWARD_TOKEN = "forward/authorization"
+SANDBOX_POLICIES = "forward/sandbox-policies.json"
+SANDBOX_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+SANDBOX_HEADER = "X-Metacodes-Sandbox"
+POLICIES_PATH = "/sandbox-policies/"
 PRIVATE_RANGES = ("0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 "
                   "224.0.0.0/3 ::/128 ::1 fc00::/7 fe80::/10")
 PEER_NAME = "metacodes-gateway-peer"
@@ -84,6 +88,7 @@ http_port {port} ssl-bump generate-host-certificates=on dynamic_cert_mem_cache_s
 sslcrtd_program {certgen} -s {state}/ssl_db -M 64MB
 sslcrtd_children 16 startup=4 idle=2
 tls_outgoing_options cafile={trust}
+{resolver}\
 http_port {http_port} accel vhost allow-direct
 {listen}acl cached_host dstdomain "{conf_dir}/cached-domains"
 acl step1 at_step SslBump1
@@ -388,6 +393,103 @@ def serve_dns(port: int, address: str) -> None:
             sock.sendto(answer, peer)
 
 
+def sandbox_policy(value: Dict) -> Dict:
+    if not isinstance(value, dict) or value.get("mode") not in ("open", "deny", "allow"):
+        raise ValueError("policy mode must be open, deny or allow")
+    mode = value["mode"]
+    if set(value) != ({"mode", "domains"} if mode == "allow" else {"mode"}):
+        raise ValueError("only allow policies take domains")
+    if mode != "allow":
+        return {"mode": mode}
+    domains = value["domains"]
+    if not isinstance(domains, list) or len(domains) > 256:
+        raise ValueError("domains must be a list of at most 256 names")
+    normalized = []
+    for name in domains:
+        if not isinstance(name, str) or len(name) > 253 or not DOMAIN.fullmatch(name.lower()) \
+                or is_address(name.lstrip(".")) or any(len(label) > 63 for label in name.lstrip(".").split(".")):
+            raise ValueError("invalid policy domain")
+        normalized.append(name.lower())
+    return {"mode": mode, "domains": list(dict.fromkeys(normalized))}
+
+
+class SandboxPolicies:
+    def __init__(self, path: Path):
+        self.path = path
+        self.lock = threading.Lock()
+
+    def initialize(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with self.path.open("x", encoding="ascii") as out:
+                out.write("{}\n")
+            self.path.chmod(0o644)
+        except FileExistsError:
+            pass
+
+    def load(self) -> Dict:
+        data = json.loads(self.path.read_text(encoding="ascii"))
+        if not isinstance(data, dict) or any(not SANDBOX_ID.fullmatch(key) for key in data):
+            raise ValueError("invalid sandbox policy registry")
+        return {key: sandbox_policy(value) for key, value in data.items()}
+
+    def update(self, sandbox: str, value: Optional[Dict]) -> None:
+        if not SANDBOX_ID.fullmatch(sandbox):
+            raise ValueError("invalid sandbox id")
+        policy = sandbox_policy(value) if value is not None else None
+        with self.lock:
+            data = self.load()
+            if policy is None:
+                data.pop(sandbox, None)
+            else:
+                data[sandbox] = policy
+            handle, temporary = tempfile.mkstemp(dir=self.path.parent, prefix=".sandbox-policies-")
+            try:
+                with os.fdopen(handle, "w", encoding="ascii") as out:
+                    json.dump(data, out, sort_keys=True)
+                    out.write("\n")
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.chmod(temporary, 0o644)
+                os.replace(temporary, self.path)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+
+    def policy(self, identity: str) -> Dict:
+        if identity != "client" and not (identity.startswith("sb:") and SANDBOX_ID.fullmatch(identity[3:])):
+            raise ValueError("invalid sandbox identity")
+        data = self.load()
+        return data.get(identity[3:], {"mode": "open"}) if identity != "client" else {"mode": "open"}
+
+    def accepts(self, identity: str) -> bool:
+        try:
+            return self.policy(identity)["mode"] != "deny"
+        except (OSError, ValueError, TypeError, UnicodeError):
+            return False
+
+    def allows(self, identity: str, host: Optional[str] = None) -> bool:
+        try:
+            policy = self.policy(identity)
+        except (OSError, ValueError, TypeError, UnicodeError):
+            return False
+        if policy["mode"] == "open":
+            return True
+        if policy["mode"] == "deny" or host is None:
+            return False
+        host = host.lower().rstrip(".")
+        return any(host == name or name.startswith(".") and (host == name[1:] or host.endswith(name))
+                   for name in policy["domains"])
+
+
+def serve_sandbox_policies(policies: SandboxPolicies, lines: Iterable[str], out) -> None:
+    for line in lines:
+        fields = [unquote(value) for value in line.split()]
+        allowed = len(fields) >= 2 and policies.allows(fields[0], fields[1])
+        out.write("OK\n" if allowed else "ERR\n")
+        out.flush()
+
+
 def forward_reply(writer: asyncio.StreamWriter, status: str) -> None:
     writer.write(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n".encode()
                  + (b'Proxy-Authenticate: Bearer\r\nProxy-Authenticate: Basic realm="metacodes-gateway"\r\n'
@@ -403,27 +505,55 @@ def forward_authorized(authorization: bytes, token: bytes) -> bool:
     return hmac.compare_digest(authorization, basic)
 
 
-async def forward_target(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, token: bytes) -> Optional[str]:
+async def forward_target(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, token: bytes,
+                         policies: SandboxPolicies) -> Optional[Tuple[str, str]]:
     lines = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
     headers = {name.strip().lower(): value.strip() for name, _, value in (line.partition(":") for line in lines[1:])}
     if not forward_authorized(headers.get("proxy-authorization", "").encode("latin-1"), token):
         forward_reply(writer, "407 Proxy Authentication Required")
+        return None
+    names = [line.partition(":")[0].lower() for line in lines[1:] if line]
+    if any(not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\r\n]*", line) for line in lines[1:] if line) \
+            or any(names.count(name) > 1 for name in ("proxy-authorization", "opensandbox-sandbox-id")):
+        forward_reply(writer, "400 Bad Request")
+        return None
+    sandbox = headers.get("opensandbox-sandbox-id")
+    if sandbox is not None and not SANDBOX_ID.fullmatch(sandbox):
+        forward_reply(writer, "400 Bad Request")
+        return None
+    identity = "sb:" + sandbox if sandbox else "client"
+    if not policies.accepts(identity):
+        forward_reply(writer, "403 Forbidden")
         return None
     request = lines[0].split(" ")
     if len(request) != 3 or request[0] != "CONNECT" or not re.fullmatch(r"[^\s/]+:[0-9]{1,5}", request[1]):
         forward_reply(writer, "400 Bad Request")
         return None
     writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
-    return request[1]
+    return request[1], identity
 
 
-async def forward_upstream(reader: asyncio.StreamReader, target: str, allowed: Iterable[str]):
+async def forward_upstream(reader: asyncio.StreamReader, target: str, allowed: Iterable[str], identity: str,
+                           policies: SandboxPolicies):
     host, _, port = target.rpartition(":")
     if target in allowed:
-        return await asyncio.open_connection(host.strip("[]"), int(port)), b""
+        return (await asyncio.open_connection(host.strip("[]"), int(port)), b"") if policies.allows(identity) else None
     first = await reader.read(CHUNK)
     if first[:1] != b"\x16":
-        return (await asyncio.open_connection("127.0.0.1", FORWARD_HTTP_PORT), first) if first else None
+        while b"\r\n\r\n" not in first:
+            if not first or len(first) >= CHUNK:
+                return None
+            chunk = await reader.read(CHUNK - len(first))
+            if not chunk:
+                return None
+            first += chunk
+        head, _, body = first.partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        if any(not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\r\n]*", line) for line in lines[1:]):
+            return None
+        lines = [lines[0]] + [line for line in lines[1:] if line.partition(b":")[0].lower() != SANDBOX_HEADER.lower().encode()]
+        lines.append(f"{SANDBOX_HEADER}: {identity}".encode())
+        return await asyncio.open_connection("127.0.0.1", FORWARD_HTTP_PORT), b"\r\n".join(lines) + b"\r\n\r\n" + body
     while True:
         size = hello_size(first)
         if size is None or len(first) >= min(size, RECORD_LIMIT):
@@ -436,7 +566,7 @@ async def forward_upstream(reader: asyncio.StreamReader, target: str, allowed: I
     if name is None:
         return None
     upstream = await asyncio.open_connection("127.0.0.1", FORWARD_BUMP_PORT)
-    upstream[1].write(f"CONNECT {name}:{port} HTTP/1.1\r\nHost: {name}:{port}\r\n\r\n".encode())
+    upstream[1].write(f"CONNECT {name}:{port} HTTP/1.1\r\nHost: {name}:{port}\r\n{SANDBOX_HEADER}: {identity}\r\n\r\n".encode())
     if (await upstream[0].readuntil(b"\r\n\r\n")).split(b" ", 2)[1:2] != [b"200"]:
         upstream[1].close()
         return None
@@ -460,11 +590,11 @@ async def forward_copy(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
 
 
 async def forward_session(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, token: bytes,
-                          allowed: Iterable[str]) -> None:
+                          allowed: Iterable[str], policies: SandboxPolicies) -> None:
     upstream = None
     try:
-        target = await asyncio.wait_for(forward_target(reader, writer, token), 30)
-        opened = target and await asyncio.wait_for(forward_upstream(reader, target, allowed), 30)
+        target = await asyncio.wait_for(forward_target(reader, writer, token, policies), 30)
+        opened = target and await asyncio.wait_for(forward_upstream(reader, target[0], allowed, target[1], policies), 30)
         if opened:
             (upstream_reader, upstream), first = opened
             upstream.write(first)
@@ -500,11 +630,17 @@ def is_address(name: str) -> bool:
     return True
 
 
-async def forward_server(port: int, directory: Path, token: bytes, allowed: List[str]) -> None:
+async def create_forward_server(port: int, directory: Path, token: bytes, allowed: List[str]) -> asyncio.AbstractServer:
     context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     context.load_cert_chain(directory / "cert.pem", directory / "key.pem")
-    server = await asyncio.start_server(lambda reader, writer: forward_session(reader, writer, token, allowed),
-                                        "0.0.0.0", port, ssl=context, ssl_handshake_timeout=30, backlog=256)
+    policies = SandboxPolicies(directory / "sandbox-policies.json")
+    policies.initialize()
+    return await asyncio.start_server(lambda reader, writer: forward_session(reader, writer, token, allowed, policies),
+                                      "0.0.0.0", port, ssl=context, ssl_handshake_timeout=30, backlog=256)
+
+
+async def forward_server(port: int, directory: Path, token: bytes, allowed: List[str]) -> None:
+    server = await create_forward_server(port, directory, token, allowed)
     async with server:
         await server.serve_forever()
 
@@ -627,6 +763,44 @@ class StatsHandler(BaseHTTPRequestHandler):
 
     def log_message(self, *_args):
         pass
+
+    def do_PUT(self):
+        self.change_policy(False)
+
+    def do_DELETE(self):
+        self.change_policy(True)
+
+    def change_policy(self, delete: bool) -> None:
+        policies = getattr(self.server, "policies", None)
+        if policies is None or not self.path.startswith(POLICIES_PATH):
+            self.answer(404, "text/plain", b"not found\n")
+            return
+        try:
+            token = (policies.path.parent / "authorization").read_text(encoding="ascii").strip()
+            permitted = ipaddress.ip_address(self.client_address[0]).is_loopback \
+                and len(self.headers.get_all("Authorization", [])) == 1 \
+                and hmac.compare_digest(self.headers.get("Authorization", "").encode("latin-1"), token.encode("ascii"))
+        except (OSError, UnicodeError, ValueError):
+            permitted = False
+        if not permitted:
+            self.answer(403, "text/plain", b"forbidden\n")
+            return
+        sandbox = self.path[len(POLICIES_PATH):]
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not SANDBOX_ID.fullmatch(sandbox) or not 0 <= length <= 65536 or self.headers.get("Transfer-Encoding"):
+                raise ValueError("invalid request")
+            self.connection.settimeout(10)
+            value = None if delete else sandbox_policy(json.loads(self.rfile.read(length)))
+        except (OSError, ValueError, TypeError):
+            self.answer(400, "text/plain", b"invalid sandbox policy\n")
+            return
+        try:
+            policies.update(sandbox, value)
+        except (OSError, ValueError, TypeError, UnicodeError):
+            self.answer(503, "text/plain", b"policy registry unavailable\n")
+            return
+        self.answer(204, "application/json", b"")
 
     def do_GET(self):
         path = urlsplit(self.path).path
@@ -756,16 +930,26 @@ def forward_sections(state: Path) -> Dict[str, str]:
                        f"dynamic_cert_mem_cache_size=64MB tls-cert={root}/ca/ca.pem tls-key={root}/ca/ca.key\n"
                        f"http_port 127.0.0.1:{FORWARD_HTTP_PORT} name=forward_http accel vhost allow-direct\n"),
             "access": ("acl forward_in myportname forward forward_http\n"
+                       "acl sandbox_bound note sandbox\n"
+                       f'acl sandbox_bind annotate_client sandbox="%{{{SANDBOX_HEADER}}}>h"\n'
+                       "http_access deny forward_in !sandbox_bound !sandbox_bind\n"
+                       f"external_acl_type sandbox_policy ttl=0 negative_ttl=0 children-max=8 children-startup=2 "
+                       f"%{{sandbox}}note %>rd {sys.executable} -I {Path(__file__).resolve().as_posix()} "
+                       f"sandbox-policy {state.as_posix()}/{SANDBOX_POLICIES}\n"
+                       "acl sandbox_allowed external sandbox_policy\n"
+                       f"request_header_access {SANDBOX_HEADER} deny all\n"
                        f"acl private_dst dst {PRIVATE_RANGES}\n"
                        "acl address_host dstdom_regex -n -i ^[0-9.]+$ ^\\[?[0-9a-f.]*:[0-9a-f:.]*\\]?$\n"
                        "http_access deny forward_in manager\nhttp_access deny forward_in address_host\n"
                        "http_access deny forward_in private_dst\n"
-                       "http_access allow forward_in\n")}
+                       "http_access allow forward_in sandbox_allowed\n"
+                       "http_access deny forward_in\n")}
 
 
 def squid_conf(state: Path, conf_dir: Path, cache_mb: int, port: int, log_port: int, http_port: int = HTTP_PORT,
                serve_peers: Optional[int] = None, parent: Optional[str] = None, siblings: Iterable[str] = (),
-               download_hosts: Iterable[str] = (), apt_cache: Optional[str] = None, forward: bool = False) -> str:
+               download_hosts: Iterable[str] = (), apt_cache: Optional[str] = None, forward: bool = False,
+               resolver: str = "") -> str:
     siblings = list(siblings)
     trust = (state / "peers/trust.pem").as_posix() if siblings else SYSTEM_BUNDLE.as_posix()
     peers = peer_sections(state, serve_peers, parent, siblings, local_links(state, download_hosts, apt_cache))
@@ -774,7 +958,7 @@ def squid_conf(state: Path, conf_dir: Path, cache_mb: int, port: int, log_port: 
         peers = {**peers, "listen": peers["listen"] + sections["listen"], "access": sections["access"] + peers["access"]}
     return SQUID_CONF.format(port=port, http_port=http_port, state=state.as_posix(), conf_dir=conf_dir.as_posix(),
                              certgen=CERTGEN, cache_mb=cache_mb, signed=SIGNED_HOSTS.pattern, blobs=BLOB_HOSTS.pattern,
-                             python=sys.executable,
+                             python=sys.executable, resolver=resolver,
                              script=Path(__file__).resolve().as_posix(), log_port=log_port, trust=trust, **peers)
 
 
@@ -813,6 +997,19 @@ def resolve(addresses: Iterable[str]) -> List[str]:
     return [socket.gethostbyname(address) for address in addresses]
 
 
+def system_resolver(path: Path = Path("/etc/resolv.conf")) -> str:
+    try:
+        lines = path.read_text(encoding="ascii").splitlines()
+    except (OSError, UnicodeError):
+        return ""
+    servers = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) >= 2 and fields[0] == "nameserver" and is_address(fields[1]):
+            servers.append(fields[1])
+    return "dns_nameservers " + " ".join(dict.fromkeys(servers)) + "\n" if servers else ""
+
+
 def prepare(state: Path, conf_dir: Path, domains: List[str], cache_mb: int, port: int, log_port: int,
             serve_peers: Optional[int] = None, parent: Optional[str] = None, siblings: Iterable[str] = (),
             download_hosts: Iterable[str] = (), apt_cache: Optional[str] = None, forward: bool = False) -> Path:
@@ -826,7 +1023,7 @@ def prepare(state: Path, conf_dir: Path, domains: List[str], cache_mb: int, port
     conf = conf_dir / "squid.conf"
     conf.write_text(squid_conf(state, conf_dir, cache_mb, port, log_port, serve_peers=serve_peers, parent=parent,
                                download_hosts=download_hosts, apt_cache=apt_cache, forward=forward,
-                               siblings=siblings), encoding="ascii")
+                               siblings=siblings, resolver=system_resolver()), encoding="ascii")
     database = state / "ssl_db"
     if not database.is_dir():
         subprocess.run([CERTGEN, "-c", "-s", str(database), "-M", "64MB"], check=True, stdout=subprocess.DEVNULL)
@@ -859,6 +1056,9 @@ def run(args) -> int:
     LogReceiver(stats, args.log_port).start()
     server = ThreadingHTTPServer(("0.0.0.0", args.stats_port), StatsHandler)
     server.daemon_threads = True
+    server.policies = SandboxPolicies(state / SANDBOX_POLICIES) if args.forward_port else None
+    if server.policies is not None:
+        server.policies.initialize()
     server.stats, server.ca, server.proxy_port, server.cached = stats, ca, args.port, domains
     server.address = args.address
     server.peers = {"spec": args.spec_json,
@@ -902,6 +1102,9 @@ def run(args) -> int:
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["sandbox-policy"] and len(argv) == 2:
+        serve_sandbox_policies(SandboxPolicies(Path(argv[1])), sys.stdin, sys.stdout)
+        return 0
     if argv[:1] == ["store-id"]:
         serve_store_id(sys.stdin, sys.stdout)
         return 0

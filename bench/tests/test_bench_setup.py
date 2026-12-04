@@ -32,7 +32,7 @@ import urllib.request
 from functools import partial
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import bench
 from bench.harbor import cli, live_concurrency
@@ -944,6 +944,7 @@ class RemotePathArgumentsTest(unittest.TestCase):
                          str(home / "bench-root/runs/r" / executors.COMPOSE_OVERLAY))
         self.assertEqual(remote.dataset_selection(argv), (str(home / "bench root/tasks"), ["t*", "terminal-bench/t"]))
         self.assertEqual(shipped["schema_version"], 2)
+        self.assertNotIn("--allow-agent-host", argv)
         return home, argv
 
     def test_metacodes_paths_reach_harbor_as_absolute_paths(self):
@@ -956,6 +957,54 @@ class RemotePathArgumentsTest(unittest.TestCase):
         _, argv = self.execute({"name": "claude-code", "version": "2.1.187"}, kwargs)
         for key, value in kwargs.items():
             self.assertIn(key + "=" + value, argv)
+
+    def test_relay_host_reaches_harbor_allowlist_for_every_harness(self):
+        for harness in (None, {"name": "claude-code"}, {"name": "codex"}, {"name": "pi"}):
+            for url, host in (("https://172.17.0.1:42667", "172.17.0.1"),
+                              ("https://relay.example:443", "relay.example"),
+                              ("https://[::1]:42667", "::1")):
+                with self.subTest(harness=harness, url=url), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    spec = {"argv": ["harbor", "run", "--allow-agent-host", "existing.example"],
+                            "key_env": "TEST_KEY", "harness": harness,
+                            "relay": {"upstream": "https://provider.example"}}
+                    path = root / "spec.json"
+                    atomic_json(path, spec)
+                    line = json.dumps({"env": {"TEST_KEY": "test-placeholder"}}).encode() + b"\n"
+                    relay = MagicMock(url=url, ca_path=root / "ca.pem")
+                    with patch.object(remote.os, "chdir"), patch.object(remote, "start_relay", return_value=relay), \
+                            patch.object(remote.sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(line))), \
+                            patch.object(remote, "supervise", return_value=0) as supervise:
+                        self.assertEqual(remote.run(str(path)), 0)
+                    argv = supervise.call_args.args[1]
+                    allowed = [argv[i + 1] for i, value in enumerate(argv[:-1]) if value == "--allow-agent-host"]
+                    self.assertEqual(allowed, ["existing.example", host])
+                    self.assertIn("metrics_proxy=" + url, argv)
+
+    def test_remote_judge_cleanup_preserves_the_agents_shared_key_environment_variable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ca = root / 'ca.pem'
+            ca.write_text('test-ca')
+            judge = {'model': 'echo', 'env': {'api_key': 'OPENAI_API_KEY', 'base_url': 'OPENAI_BASE_URL',
+                                            'model': 'JUDGE_MODEL'}}
+            spec = {'argv': ['harbor', 'run'], 'key_env': 'OPENAI_API_KEY',
+                    'relay': {'upstream': 'https://agent.example', 'judge': judge}}
+            path = root / 'spec.json'
+            atomic_json(path, spec)
+            secret_env = {'OPENAI_API_KEY': 'mcb-agent', 'METACODES_BENCH_JUDGE_TOKEN': 'mcb-judge'}
+            line = json.dumps({'env': secret_env, 'credential': 'agent-real', 'judge_credential': 'judge-real'})
+            relay = MagicMock(url='https://relay.example', ca_path=ca)
+            with patch.object(remote.os, 'chdir'), patch.object(remote, 'start_relay', return_value=relay), \
+                    patch.object(remote.sys, 'stdin', types.SimpleNamespace(buffer=io.BytesIO(line.encode() + b'\n'))), \
+                    patch.object(remote, 'supervise', return_value=0) as supervise:
+                self.assertEqual(remote.run(str(path)), 0)
+            argv, env = supervise.call_args.args[1:3]
+            self.assertEqual(env['OPENAI_API_KEY'], 'mcb-agent')
+            self.assertIn('OPENAI_API_KEY=${METACODES_BENCH_JUDGE_TOKEN}', argv)
+            self.assertEqual(env['METACODES_BENCH_JUDGE_TOKEN'], 'mcb-judge')
+            self.assertNotIn('agent-real', json.dumps(env))
+            self.assertNotIn('judge-real', json.dumps(env))
 
 class ExecutorEntryTest(SetupFixture):
     def test_rejected_executor_changes_leave_config_and_backups_untouched(self):
@@ -1253,6 +1302,7 @@ class SshRunTest(SetupFixture):
         bundle_arg = next(a for a in argv if a.startswith("bundle="))
         self.assertTrue(bundle_arg.startswith("bundle=" + remote_root + "/bundles/"), bundle_arg)
         self.assertTrue(any(a.startswith("metrics_proxy=https://127.0.0.1:") for a in argv))
+        self.assertEqual(argv[argv.index("--allow-agent-host") + 1], "127.0.0.1")
         # The remote Harbor process holds only the placeholder; the remote
         # relay sent the real token, which is in no argv or file.
         check = json.loads((local / "credential-check.json").read_text())

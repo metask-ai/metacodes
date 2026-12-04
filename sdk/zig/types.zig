@@ -229,6 +229,9 @@ pub const INSTALL_LAYOUT_DEVELOPMENT: u32 = 0;
 pub const INSTALL_LAYOUT_RELEASE: u32 = 1;
 pub const SIGNAL_POLICY_DEFAULT: u32 = 0;
 pub const SIGNAL_POLICY_SIGPIPE_IGNORED: u32 = 1;
+pub const RUN_CONTROL_RECORD_ABANDONED: u32 = 1 << 0;
+pub const RUN_CONTROL_ENFORCE_PROJECT_RULES: u32 = 1 << 1;
+pub const RUN_CONTROL_ALL: u32 = RUN_CONTROL_RECORD_ABANDONED | RUN_CONTROL_ENFORCE_PROJECT_RULES;
 pub const TELEMETRY_OFF: u32 = 0;
 pub const TELEMETRY_ON: u32 = 1;
 
@@ -399,6 +402,7 @@ pub const RUN_INPUT_MULTIMODAL: u32 = 3;
 /// Revision 23: continue toward the Session's active goal. Every input field
 /// is empty; the runtime writes the Run's input from the goal.
 pub const RUN_INPUT_GOAL_CONTINUATION: u32 = 4;
+pub const RUN_INPUT_CONTINUE_HISTORY: u32 = 5;
 
 pub const RUN_INPUT_PART_TEXT: u32 = 1;
 pub const RUN_INPUT_PART_IMAGE: u32 = 2;
@@ -492,6 +496,10 @@ pub const MCP_NOTIFY_FAILED: u32 = 1;
 pub const CHECKPOINT_IO_OK: u32 = 0;
 pub const CHECKPOINT_IO_FAILED: u32 = 1;
 pub const CHECKPOINT_IO_FATAL: u32 = 2;
+
+pub const CALLBACK_FLAG_DIAGNOSTIC_EVENTS: u64 = 1;
+pub const CALLBACK_FLAG_EXTENDED_EVENTS: u64 = 2;
+pub const CALLBACK_FLAGS_ALL: u64 = CALLBACK_FLAG_DIAGNOSTIC_EVENTS | CALLBACK_FLAG_EXTENDED_EVENTS;
 
 pub const EVENT_CONTINUE: u32 = 0;
 pub const EVENT_FATAL: u32 = 1;
@@ -873,6 +881,11 @@ pub const ReleaseResponseFnV1 = *const fn (
     response: ?*OwnedBytesV1,
 ) callconv(.c) void;
 
+pub const OnPendingInputFnV1 = *const fn (
+    session_ctx: ?*anyopaque,
+    run: ?*const RunContextV1,
+) callconv(.c) u32;
+
 /// Host owns `ctx` through successful Session destroy. AgentCore copies this
 /// descriptor during Session creation but never frees `ctx`.
 pub const SessionCallbacksV1 = extern struct {
@@ -883,6 +896,8 @@ pub const SessionCallbacksV1 = extern struct {
     on_ui_request: ?OnUiRequestFnV1,
     release_response: ?ReleaseResponseFnV1,
     reserved: [4]u64,
+    flags: u64 = 0,
+    on_pending_input: ?OnPendingInputFnV1 = null,
 };
 
 /// Complete default-deny authorization policy for one exact Catalog. Every
@@ -1089,8 +1104,9 @@ pub const SessionCreateConfigV1 = extern struct {
     /// replaced only through `set_prompt_profile` while idle.
     prompt_profile: ?*const PromptProfileV1,
     persist_transcript: u32,
-    reserved1: u32,
+    run_control_flags: u32,
     saved_session_id: BytesViewV1,
+    new_session_id: BytesViewV1,
 };
 
 /// One additional directory using the canonical Agent Skill format. Registering
@@ -1364,6 +1380,9 @@ pub const SessionRestoreFnV1 = *const fn (
 /// the same handle, including destroy. STATUS_OK invalidates the handle; any
 /// later call with that pointer is invalid.
 pub const SessionDestroyFnV1 = *const fn (?*SessionHandle, ?*OwnedBytesV1) callconv(.c) u32;
+pub const SessionPollEventsFnV1 = *const fn (?*SessionHandle, ?*OwnedBytesV1) callconv(.c) u32;
+pub const SessionAppendInputFnV1 = *const fn (?*SessionHandle, ?*const RunInputV1, ?*OwnedBytesV1) callconv(.c) u32;
+pub const SessionStopBackgroundFnV1 = *const fn (?*SessionHandle, ?*OwnedBytesV1) callconv(.c) u32;
 pub const SessionDescribeFnV1 = *const fn (
     session: ?*SessionHandle,
     out_description_json: ?*OwnedBytesV1,
@@ -1685,6 +1704,11 @@ pub const SessionControlApiV1 = extern struct {
     rewind_to_user_message: ?SessionRewindToUserMessageFnV1,
     set_run_policy: ?SessionJsonRequestFnV1,
     reload_hooks: ?SessionJsonRequestFnV1,
+    set_reasoning_effort: ?SessionJsonRequestFnV1,
+    set_route: ?SessionJsonRequestFnV1,
+    set_additional_directories: ?SessionJsonRequestFnV1,
+    poll_events: ?SessionPollEventsFnV1,
+    append_input: ?SessionAppendInputFnV1,
 };
 
 pub const SkillApiV1 = extern struct {
@@ -1711,6 +1735,7 @@ pub const McpApiV1 = extern struct {
     cancel_login: ?McpCancelLoginFnV1,
     release_login: ?McpReleaseLoginFnV1,
     logout: ?JsonRequestFnV1,
+    connect_configured: ?JsonRequestFnV1,
 };
 
 /// Revision 23: the Session's goal (see doc/AGENTCORE_BINARY_ABI.md, "Goals").
@@ -1812,6 +1837,8 @@ pub const JobsApiV1 = extern struct {
     describe: ?SessionJsonRequestFnV1,
     cancel: ?SessionJsonRequestFnV1,
     take_due: ?SessionJsonRequestFnV1,
+    list_tasks: ?SessionJsonRequestFnV1,
+    stop_all: ?SessionStopBackgroundFnV1,
 };
 
 pub const TeamworkApiV1 = extern struct {
@@ -1850,7 +1877,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 96), @sizeOf(RuntimeConfigV1));
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(ProcessPluginSourceV1));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(RuntimePluginConfigV1));
-    try std.testing.expectEqual(@as(usize, 72), @sizeOf(SessionCallbacksV1));
+    try std.testing.expectEqual(@as(usize, 88), @sizeOf(SessionCallbacksV1));
+    try std.testing.expectEqual(@as(usize, 72), @offsetOf(SessionCallbacksV1, "flags"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(SessionCallbacksV1, "on_pending_input"));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(SkillPolicyV1));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(PermissionRuleSetV1));
     try std.testing.expectEqual(@as(usize, 80), @sizeOf(McpSelectorV1));
@@ -1860,7 +1889,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(PromptSectionV1));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(PromptProfileV1));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(ContextBlockV1));
-    try std.testing.expectEqual(@as(usize, 64), @sizeOf(SessionCreateConfigV1));
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(SessionCreateConfigV1));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(SkillSourceV1));
     try std.testing.expectEqual(@as(usize, 80), @sizeOf(SkillCatalogQueryV1));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(RunInputPartV1));
@@ -1880,9 +1909,11 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeApiV1, "lock_process_spawn"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RuntimeApiV1, "unlock_process_spawn"));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(SessionApiV1));
-    try std.testing.expectEqual(@as(usize, 104), @sizeOf(SessionControlApiV1));
+    try std.testing.expectEqual(@as(usize, 144), @sizeOf(SessionControlApiV1));
+    try std.testing.expectEqual(@as(usize, 128), @offsetOf(SessionControlApiV1, "poll_events"));
+    try std.testing.expectEqual(@as(usize, 136), @offsetOf(SessionControlApiV1, "append_input"));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(SkillApiV1));
-    try std.testing.expectEqual(@as(usize, 104), @sizeOf(McpApiV1));
+    try std.testing.expectEqual(@as(usize, 112), @sizeOf(McpApiV1));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(GoalApiV1));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(TeamApiV1));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(TeamApiV1, "read_inbox"));
@@ -1901,7 +1932,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 120), @offsetOf(ApiV1, "jobs"));
     try std.testing.expectEqual(@as(usize, 128), @offsetOf(ApiV1, "kg"));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(TranscriptApiV1));
-    try std.testing.expectEqual(@as(usize, 40), @sizeOf(JobsApiV1));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(JobsApiV1));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(JobsApiV1, "list_tasks"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(JobsApiV1, "stop_all"));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(KgApiV1));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(ApiV1, "goal"));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(ApiV1, "team"));
@@ -1915,6 +1948,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(ModelsApiV1));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(AgentsApiV1));
     try std.testing.expectEqual(@as(usize, 96), @offsetOf(McpApiV1, "logout"));
+    try std.testing.expectEqual(@as(usize, 104), @offsetOf(McpApiV1, "connect_configured"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(SkillApiV1, "set_overrides"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(RunContextV1, "session"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(RunContextV1, "run_id"));
@@ -1976,7 +2010,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(SessionCreateConfigV1, "model"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(SessionCreateConfigV1, "prompt_profile"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(SessionCreateConfigV1, "persist_transcript"));
+    try std.testing.expectEqual(@as(usize, 44), @offsetOf(SessionCreateConfigV1, "run_control_flags"));
     try std.testing.expectEqual(@as(usize, 48), @offsetOf(SessionCreateConfigV1, "saved_session_id"));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(SessionCreateConfigV1, "new_session_id"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(PromptSectionV1, "id"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(PromptSectionV1, "order"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(PromptSectionV1, "text"));
@@ -1995,6 +2031,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(SessionControlApiV1, "set_prompt_profile"));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(SessionControlApiV1, "update_permission_mode"));
     try std.testing.expectEqual(@as(usize, 80), @offsetOf(SessionControlApiV1, "rewind_to_user_message"));
+    try std.testing.expectEqual(@as(usize, 104), @offsetOf(SessionControlApiV1, "set_reasoning_effort"));
+    try std.testing.expectEqual(@as(usize, 112), @offsetOf(SessionControlApiV1, "set_route"));
+    try std.testing.expectEqual(@as(usize, 120), @offsetOf(SessionControlApiV1, "set_additional_directories"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(SkillPolicyV1, "granted_skill_ids"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(PermissionRuleSetV1, "allow"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(PermissionRuleSetV1, "ask"));

@@ -28,14 +28,40 @@ accepts `outline=true` for one file. For captured output, page with ReadArtifact
 using the returned artifact ID and next offset. Embedded hosts can opt in to
 Bash for workspace searches. The minimal profile provides Read.
 
+Embedded Sessions can select `ListMcpResourcesTool` and `ReadMcpResourceTool`
+in their existing tool lists. They share the CLI resource implementation; a
+Host-connector Session reaches resources only on its selected MCP servers.
+An unoffered tool returns `unknown_tool` before asking for permission, including
+`Write` when the Host offers only `ApplyPatch`.
+A sealed Skill gateway forwards remote tool calls to the client, whose tool
+directory and permission rules remain authoritative.
+
 The CLI's `/tools` listing uses the session's teams, TinyKG and preview
 switches. Zig callers can use `tools.ToolEntry.offeredIn(tools.ToolOffer)`
 to apply these built-in offer gates, including platform registration.
 ToolSearch additionally applies the request, policy and provider capability
 filters; name resolution keeps teams and TinyKG names available.
 
-On Windows, when the Bash tool runs PowerShell or cmd because Git Bash is not
-installed, the CLI and the Zig `AgentRuntime`'s default `coding` and
+Zig source callers share the CLI's `/btw` and `/recap` construction from an
+idle Conversation through `ephemeral_query.buildPrompt`: a
+`Query.side_question` carries its question,
+and `Query.recap` requires at least two Conversation records. The returned
+prompt labels injected user-role text as `Host` and preserves the CLI's bytes.
+`ephemeral_query.run` executes that prompt in one child turn using the supplied
+provider, tools, permission context and abort signal, without adding a system
+prompt or initial context. Free both returned byte slices with their allocator.
+
+ABI interactive hosts append idle text/image input through
+`session_control.append_input` and continue existing history with
+`RUN_INPUT_CONTINUE_HISTORY`, preserving the shared Run pipeline without a
+placeholder message. Optional `on_pending_input` peeks at pending Host commands
+inside the synchronous Run's background completion wait. A positive result
+ends the wait normally and leaves both input and completion notifications
+unconsumed. Successful shell history is saved after budget acceptance when
+transcript persistence is enabled.
+
+On Windows, when the Bash tool runs PowerShell or cmd because neither Git
+Bash nor the BusyBox shipped beside the executable is available, the CLI and the Zig `AgentRuntime`'s default `coding` and
 `offline-coding` profiles add `Grep` and `Glob`, provided ripgrep resolves.
 They run the bundled ripgrep, are read tools like Read (no approval inside the
 workspace), return `No matches found` for an empty search and report a ripgrep
@@ -2103,6 +2129,15 @@ See [LIB_API.md](LIB_API.md) for the dependency/build wiring and
 
 ## AgentCore binary embedding
 
+Hosts explicitly connect configuration MCP with `mcp->connect_configured` and
+enable the Session's `configured_mcp` policy. Repeated calls retry connections,
+optionally forcing one `server`; Runs retain immutable connection snapshots.
+Sessions of one Runtime share server state. `EnterWorktree` and `ExitWorktree`
+switch only the calling Session's working root, including relative file and
+Bash operations. The [ABI behavior table](AGENTCORE_BINARY_ABI.md#defaults-compared-with-the-cli)
+also records the retained differences: background approval requests are denied,
+and a Teamwork interview cannot yet be cancelled through the ABI.
+
 Zig hosts decode auth logout and token-import JSON with
 `decodeAuthLogoutResult` and `decodeAuthImportResult`. Their owned results
 expose typed outcomes, notices and enums; missing required fields and unknown
@@ -2121,8 +2156,11 @@ allow-list and SHA-256 values are mandatory. Consumers call only
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
-What the fifteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, saved sessions through the `transcript` table, background jobs through the `jobs` table, team mail, the knowledge graph through the `kg` table, Teamwork runs, the run policy, shell commands, background requests and hooks, provider protocol selection, the `on_event`
-observation stream and its visible-output tags, input submitted to an active
+What the fifteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, fresh sessions under a Host-chosen `new_session_id`, saved sessions through the `transcript` table, background jobs and the Session task ledger (`list_tasks`) through the `jobs` table, team mail, the knowledge graph through the `kg` table, Teamwork runs, the run policy, shell commands, background requests and hooks, provider protocol selection, the `on_event`
+observation stream and its visible-output tags, stopping and joining background
+work while retaining the readable Session (`jobs->stop_all`), independent
+diagnostic/extended observation flags and idle event pumping
+(`session_control->poll_events`), input submitted to an active
 Run (`session->submit_input`, the `input_adopted` event and the `RunResultV1`
 input counts), automatic compaction inside a Run (the model window, a
 provider's context-window refusal and checkpoint capacity each compact the

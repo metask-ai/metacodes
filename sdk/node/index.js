@@ -11,6 +11,10 @@ const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
   'WebSearch', 'WebFetch', 'AskUserQuestion',
+  'ListMcpResourcesTool', 'ReadMcpResourceTool',
+  'EnterWorktree', 'ExitWorktree',
+  'ToolSearch', 'CallTool',
+  'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TaskStop',
 ];
 const DEFAULT_TOOLS = ['Read'];
 const SHELL_TOOLS = ['Bash', 'BashOutput', 'KillShell'];
@@ -277,6 +281,14 @@ class Runtime {
     this._native.runtimeDestroy(this._handle);
     this._handle = null;
   }
+
+  connectConfigured(request) {
+    return JSON.parse(this._native.runtimeConnectConfigured(this._handle, toJson(request, 'configured MCP request')));
+  }
+
+  describeMcp() {
+    return JSON.parse(this._native.runtimeDescribeMcp(this._handle));
+  }
 }
 
 class Session {
@@ -287,6 +299,10 @@ class Session {
       baseUrl = '',
       workspace = '.',
       workspaceHome = '',
+      newSessionId = '',
+      diagnosticEvents = false,
+      extendedEvents = false,
+      hasPendingInput,
       tools,
       permissionMode = 'default',
       shell = 'disabled',
@@ -297,6 +313,13 @@ class Session {
       onEvent,
       onUiRequest,
     } = options;
+    if (typeof diagnosticEvents !== 'boolean' || typeof extendedEvents !== 'boolean') {
+      throw new TypeError('diagnosticEvents and extendedEvents must be booleans');
+    }
+    if (hasPendingInput !== undefined && typeof hasPendingInput !== 'function') {
+      throw new TypeError('hasPendingInput must be a function');
+    }
+    this._hasPendingInput = hasPendingInput;
     if (!(provider in PROVIDERS)) throw new Error(`provider must be one of ${Object.keys(PROVIDERS).join(', ')}`);
     const permissionCode = permissionModeCode(permissionMode);
     if (permissionCode === null) throw new Error(`permissionMode must be one of ${Object.keys(PERMISSION_MODES).join(', ')}`);
@@ -338,6 +361,9 @@ class Session {
         baseUrl,
         workspaceRoot: path.resolve(workspace),
         workspaceHome: workspaceHome ? path.resolve(workspaceHome) : '',
+        newSessionId,
+        callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0),
+        pendingInputEnabled: hasPendingInput ? 1 : 0,
         model,
         tools: selected,
         allow,
@@ -350,16 +376,26 @@ class Session {
 
   _dispatch(kind, a, b) {
     if (kind === 'event') {
-      this._event(a);
+      this._event(a, b);
     } else if (kind === 'ui') {
       this._uiRequest(a, b);
     } else if (kind === 'done') {
       this._done(a);
+    } else if (kind === 'pending_input') {
+      const finish = once(a, 2);
+      try {
+        const pending = this._hasPendingInput(b);
+        if (typeof pending !== 'boolean') throw new TypeError('hasPendingInput must return a boolean');
+        finish(pending ? 1 : 0, '');
+      } catch (error) {
+        if (this._active && !this._active.error) this._active.error = error;
+        finish(2, '');
+      }
     }
   }
 
-  _event(json) {
-    const active = this._active;
+  _event(json, isRunEvent = true) {
+    const active = isRunEvent ? this._active : null;
     let event;
     try {
       event = JSON.parse(json);
@@ -375,8 +411,10 @@ class Session {
       } catch (error) {
         // A broken listener must not poison the Session: stop the Run and
         // reject its Promise once AgentCore has returned.
-        if (active && !active.error) active.error = error;
-        this.abort();
+        if (active) {
+          if (!active.error) active.error = error;
+          this.abort();
+        }
       }
     }
   }
@@ -437,6 +475,14 @@ class Session {
    * @returns {Promise<{text: string, stopReason: string, turns: number, toolCalls: number, usage: object, segments: object[]}>}
    */
   run(prompt, { maxTurns, streamRetryBudget = 0, onEvent } = {}) {
+    return this._runInput(prompt, 1, { maxTurns, streamRetryBudget, onEvent });
+  }
+
+  continueHistory(options = {}) {
+    return this._runInput('', 5, options);
+  }
+
+  _runInput(prompt, kindCode, { maxTurns, streamRetryBudget = 0, onEvent } = {}) {
     if (!this._handle) return Promise.reject(new Error('session is closed'));
     if (this._active) return Promise.reject(new Error('a Run is already active on this session'));
     const turns = maxTurns === undefined ? DEFAULT_MAX_TURNS : Number(maxTurns);
@@ -451,7 +497,7 @@ class Session {
       const runId = this._nextRunId++;
       this._active = { runId, state: new RunState(), onEvent, resolve, reject, error: null };
       try {
-        this._native.sessionRun(this._handle, runId, String(prompt), turns, budget);
+        this._native.sessionRun(this._handle, runId, String(prompt), turns, budget, kindCode);
       } catch (error) {
         this._active = null;
         reject(error);
@@ -513,6 +559,31 @@ class Session {
 
   describe() {
     return JSON.parse(this._native.sessionDescribe(this._handle));
+  }
+
+  setRunPolicy(policy) {
+    return JSON.parse(this._native.sessionSetRunPolicy(this._handle, toJson(policy, 'Run policy')));
+  }
+
+  pollEvents() {
+    this._native.sessionPollEvents(this._handle);
+  }
+
+  appendInput(input) {
+    const value = typeof input === 'string' ? input : input.map((part) => {
+      if (part.kind === 'text') return { kindCode: 1, text: part.text, mediaType: '', data: '' };
+      if (part.kind === 'image') return { kindCode: 2, text: '', mediaType: part.mediaType, data: part.data };
+      throw new TypeError('input part kind must be text or image');
+    });
+    this._native.sessionAppendInput(this._handle, value);
+  }
+
+  stopBackgroundWork() {
+    this._native.sessionStopBackground(this._handle);
+  }
+
+  listTasks() {
+    return JSON.parse(this._native.sessionListTasks(this._handle));
   }
 
   setModel(model) {

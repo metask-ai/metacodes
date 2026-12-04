@@ -29,6 +29,7 @@ test {
     _ = @import("component/kg_transport_abort_test.zig");
     _ = @import("component/stream_read_failure_log_test.zig");
     _ = @import("component/subagent_model_test.zig");
+    _ = @import("component/ephemeral_query_test.zig");
     _ = @import("component/subagent_agentdef_fields_test.zig");
     _ = @import("component/web_search_test.zig");
     _ = @import("component/allowed_tools_test.zig");
@@ -71,6 +72,7 @@ test {
     _ = @import("component/compound_perm_test.zig");
     _ = @import("component/bash_auto_allow_test.zig");
     _ = @import("component/grep_option_injection_test.zig");
+    _ = @import("component/busybox_shell_test.zig");
     _ = @import("component/tool_args_admission_test.zig");
     _ = @import("component/protected_skill_inject_test.zig");
     _ = @import("component/read_state_test.zig");

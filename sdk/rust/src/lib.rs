@@ -311,6 +311,21 @@ impl SessionControlApi {
     pub fn reload_hooks(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
         self.table().reload_hooks
     }
+    pub fn set_reasoning_effort(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().set_reasoning_effort
+    }
+    pub fn set_route(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().set_route
+    }
+    pub fn set_additional_directories(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().set_additional_directories
+    }
+    pub fn poll_events(self) -> raw::metask_agentcore_session_poll_events_fn_v1 {
+        self.table().poll_events
+    }
+    pub fn append_input(self) -> raw::metask_agentcore_session_append_input_fn_v1 {
+        self.table().append_input
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -384,6 +399,9 @@ impl McpApi {
     }
     pub fn logout(self) -> raw::metask_agentcore_json_request_fn_v1 {
         self.table().logout
+    }
+    pub fn connect_configured(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().connect_configured
     }
 }
 
@@ -681,6 +699,14 @@ impl JobsApi {
     pub fn take_due(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
         self.table().take_due
     }
+
+    pub fn list_tasks(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().list_tasks
+    }
+
+    pub fn stop_all(self) -> raw::metask_agentcore_session_stop_background_fn_v1 {
+        self.table().stop_all
+    }
 }
 
 unsafe fn validate_jobs_api(ptr: *const raw::metask_agentcore_jobs_api_v1) -> bool {
@@ -696,6 +722,8 @@ unsafe fn validate_jobs_api(ptr: *const raw::metask_agentcore_jobs_api_v1) -> bo
         && table.describe.is_some()
         && table.cancel.is_some()
         && table.take_due.is_some()
+        && table.list_tasks.is_some()
+        && table.stop_all.is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -850,6 +878,11 @@ unsafe fn validate_session_control_api(
         && table.rewind_to_user_message.is_some()
         && table.set_run_policy.is_some()
         && table.reload_hooks.is_some()
+        && table.set_reasoning_effort.is_some()
+        && table.set_route.is_some()
+        && table.set_additional_directories.is_some()
+        && table.poll_events.is_some()
+        && table.append_input.is_some()
 }
 
 unsafe fn validate_skill_api(ptr: *const raw::metask_agentcore_skill_api_v1) -> bool {
@@ -888,6 +921,7 @@ unsafe fn validate_mcp_api(ptr: *const raw::metask_agentcore_mcp_api_v1) -> bool
         && table.cancel_login.is_some()
         && table.release_login.is_some()
         && table.logout.is_some()
+        && table.connect_configured.is_some()
 }
 
 /// Library-owned output buffer. Use this only for diagnostics, catalog/session
@@ -1119,6 +1153,8 @@ impl raw::metask_agentcore_session_callbacks_v1 {
             on_ui_request: None,
             release_response: None,
             reserved: [0; 4],
+            flags: 0,
+            on_pending_input: None,
         }
     }
 }
@@ -1249,7 +1285,7 @@ mod tests {
         );
         assert_eq!(
             size_of::<raw::metask_agentcore_session_create_config_v1>(),
-            64
+            80
         );
         assert_eq!(raw::METASK_AGENTCORE_STATUS_SKILL_CATALOG_INCOMPLETE, 27);
         assert_eq!(raw::METASK_AGENTCORE_STATUS_IMAGE_INPUT_UNSUPPORTED, 28);
@@ -1291,12 +1327,29 @@ mod tests {
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_REJECTED, 3);
         assert_eq!(size_of::<raw::metask_agentcore_runtime_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_session_api_v1>(), 72);
+        assert_eq!(size_of::<raw::metask_agentcore_session_callbacks_v1>(), 88);
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_session_callbacks_v1, flags),
+            72
+        );
         assert_eq!(
             size_of::<raw::metask_agentcore_session_control_api_v1>(),
-            104
+            144
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, append_input),
+            136
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_session_callbacks_v1, on_pending_input),
+            80
         );
         assert_eq!(size_of::<raw::metask_agentcore_skill_api_v1>(), 40);
-        assert_eq!(size_of::<raw::metask_agentcore_mcp_api_v1>(), 104);
+        assert_eq!(size_of::<raw::metask_agentcore_mcp_api_v1>(), 112);
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_mcp_api_v1, connect_configured),
+            104
+        );
         assert_eq!(size_of::<raw::metask_agentcore_goal_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_goal_set_v1>(), 56);
         assert_eq!(size_of::<raw::metask_agentcore_goal_update_v1>(), 64);
@@ -1311,7 +1364,11 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_models_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_agents_api_v1>(), 16);
         assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 40);
-        assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 40);
+        assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 56);
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_jobs_api_v1, stop_all),
+            48
+        );
         assert_eq!(size_of::<raw::metask_agentcore_kg_api_v1>(), 32);
         assert_eq!(size_of::<raw::metask_agentcore_teamwork_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_api_v1>(), 144);

@@ -341,6 +341,7 @@ pub const SpawnParams = struct {
     /// App 生命周期稳定,借用不拷贝。
     agents: ?*const AgentSet = null,
     dyn_registry: ?*const DynRegistry = null,
+    resource_lease: ?@import("../tools/context.zig").ResourceLease = null,
     skills: ?*const SkillSet = null,
     agent_depth: u8 = 1,
     max_turns: u32 = 0, // 0 = 用 SpawnOptions 默认
@@ -413,6 +414,7 @@ const JobInput = struct {
     // 借用(App 生命周期):
     agents: ?*const AgentSet,
     dyn_registry: ?*const DynRegistry,
+    resource_lease: ?@import("../tools/context.zig").ResourceLease,
     skills: ?*const SkillSet,
     host_services: ?@import("../tools/context.zig").HostServices,
     kg: ?*@import("../kg/client.zig").KgClient,
@@ -456,6 +458,8 @@ const JobInput = struct {
 
     fn cleanup(self: *JobInput) void {
         const a = self.allocator;
+        defer a.destroy(self);
+        defer if (self.resource_lease) |lease| lease.release();
         a.free(self.prompt);
         a.free(self.system_prompt);
         for (self.desc_copies) |d| a.free(d);
@@ -479,7 +483,6 @@ const JobInput = struct {
         if (self.prebuilt_conversation) |*c| c.deinit(); // 仅 spawn 失败回滚命中(jobThreadMain 成功路径已 move 置 null)
         if (self.active_skill_owned) |*skill| skill.deinit();
         self.owned.deinit();
-        a.destroy(self);
     }
 };
 
@@ -957,6 +960,8 @@ pub const AgentJobRegistry = struct {
         permission_owned.match_ctx.additional_dirs = adirs_owned;
         permission_owned.match_ctx.alloc = a;
         if (!self.ask_host_off_run_thread) permission_owned.ui_requester = null;
+        const resource_lease = if (p.resource_lease) |lease| try lease.fork(&permission_owned) else null;
+        errdefer if (!committed) if (resource_lease) |lease| lease.release();
 
         var active_skill_owned: ?ActiveSkillState = if (p.permission_ctx.active_skill) |skill|
             try ActiveSkillState.initFromPolicyFrame(a, skill.skill_name, skill.policy_frame)
@@ -987,6 +992,7 @@ pub const AgentJobRegistry = struct {
             .max_turns = p.max_turns,
             .agents = p.agents,
             .dyn_registry = p.dyn_registry,
+            .resource_lease = resource_lease,
             .skills = p.skills,
             .host_services = p.host_services,
             .kg = p.kg,
@@ -1790,6 +1796,8 @@ fn jobThreadMain(input: *JobInput) void {
         .rsi = input.rsi,
         .rsi_policy = input.rsi_policy,
         .dyn_registry = input.dyn_registry,
+        .resource_lease = input.resource_lease,
+        .skills_set = input.skills,
         .tool_defs_override = input.tool_defs_owned,
         .execution_policy = child_tool_policy.executionPolicy(),
         .permission_mode_override = input.perm_override,

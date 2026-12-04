@@ -100,6 +100,8 @@ INSTALL_LAYOUT_DEVELOPMENT = 0
 INSTALL_LAYOUT_RELEASE = 1
 SIGNAL_POLICY_DEFAULT = 0
 SIGNAL_POLICY_SIGPIPE_IGNORED = 1
+RUN_CONTROL_RECORD_ABANDONED = 1
+RUN_CONTROL_ENFORCE_PROJECT_RULES = 2
 TELEMETRY_OFF = 0
 TELEMETRY_ON = 1
 PREVIEW_EXECUTE_CODE = 1 << 0
@@ -125,6 +127,10 @@ STOP_REASONS = {
     10: "backgrounded",
 }
 RUN_INPUT_TEXT = 1
+CALLBACK_FLAG_DIAGNOSTIC_EVENTS = 1
+CALLBACK_FLAG_EXTENDED_EVENTS = 2
+CALLBACK_FLAGS_ALL = 3
+
 EVENT_CONTINUE = 0
 EVENT_FATAL = 1
 UI_ANSWERED = 0
@@ -148,6 +154,17 @@ BUILTIN_TOOLS = (
     "WebSearch",
     "WebFetch",
     "AskUserQuestion",
+    "ListMcpResourcesTool",
+    "EnterWorktree",
+    "ExitWorktree",
+    "ToolSearch",
+    "CallTool",
+    "ReadMcpResourceTool",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskGet",
+    "TaskStop",
 )
 
 
@@ -254,6 +271,8 @@ OnUiRequestFn = ctypes.CFUNCTYPE(
     ctypes.POINTER(OwnedBytes),
 )
 ReleaseResponseFn = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(OwnedBytes))
+OnPendingInputFn = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(RunContext))
+RUN_INPUT_CONTINUE_HISTORY = 5
 
 
 class SessionCallbacks(ctypes.Structure):
@@ -265,6 +284,8 @@ class SessionCallbacks(ctypes.Structure):
         ("on_ui_request", OnUiRequestFn),
         ("release_response", ReleaseResponseFn),
         ("reserved", ctypes.c_uint64 * 4),
+        ("flags", ctypes.c_uint64),
+        ("on_pending_input", OnPendingInputFn),
     ]
 
 
@@ -315,8 +336,20 @@ class SessionCreateConfig(ctypes.Structure):
         ("model", BytesView),
         ("prompt_profile", ctypes.c_void_p),
         ("persist_transcript", ctypes.c_uint32),
-        ("reserved1", ctypes.c_uint32),
+        ("run_control_flags", ctypes.c_uint32),
         ("saved_session_id", BytesView),
+        ("new_session_id", BytesView),
+    ]
+
+
+class RunInputPart(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("kind_code", ctypes.c_uint32),
+        ("text", BytesView),
+        ("media_type", BytesView),
+        ("data", BytesView),
+        ("reserved", ctypes.c_uint64 * 2),
     ]
 
 
@@ -401,6 +434,10 @@ SessionCreateFn = ctypes.CFUNCTYPE(
     _DIAG,
 )
 SessionDestroyFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
+SessionStopBackgroundFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
+SessionPollEventsFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
+SessionAppendInputFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.POINTER(RunInput), _DIAG)
+SessionJsonRequestFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, _DIAG, _DIAG)
 SessionRunInputFn = ctypes.CFUNCTYPE(
     ctypes.c_uint32,
     _P,
@@ -421,6 +458,8 @@ SessionSubmitInputFn = ctypes.CFUNCTYPE(
 )
 SessionUpdateCredentialFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, _DIAG)
 SessionDescribeFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.POINTER(OwnedBytes), _DIAG)
+JsonRequestFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, ctypes.POINTER(OwnedBytes), _DIAG)
+SessionJsonRequestFn = JsonRequestFn
 SessionSetModelFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, _DIAG)
 SessionUpdateRulesFn = ctypes.CFUNCTYPE(
     ctypes.c_uint32, _P, ctypes.POINTER(PermissionRuleSet), _DIAG
@@ -471,8 +510,13 @@ class SessionControlApi(ctypes.Structure):
         ("set_prompt_profile", ctypes.c_void_p),
         ("update_permission_mode", SessionUpdateModeFn),
         ("rewind_to_user_message", SessionRewindFn),
-        ("set_run_policy", ctypes.c_void_p),
+        ("set_run_policy", SessionJsonRequestFn),
         ("reload_hooks", ctypes.c_void_p),
+        ("set_reasoning_effort", ctypes.c_void_p),
+        ("set_route", ctypes.c_void_p),
+        ("set_additional_directories", ctypes.c_void_p),
+        ("poll_events", SessionPollEventsFn),
+        ("append_input", SessionAppendInputFn),
     ]
 
 
@@ -482,10 +526,40 @@ def _slot_table(name: str, slots: int) -> type:
     return type(name, (ctypes.Structure,), {"_fields_": fields})
 
 
+class JobsApi(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("list", ctypes.c_void_p),
+        ("describe", ctypes.c_void_p),
+        ("cancel", ctypes.c_void_p),
+        ("take_due", ctypes.c_void_p),
+        ("list_tasks", SessionJsonRequestFn),
+        ("stop_all", SessionStopBackgroundFn),
+    ]
+
+
 # Tables this module does not call; they are validated for size and non-null
 # slots exactly like the header's metask_agentcore_api_v1_is_compatible.
 SkillApi = _slot_table("SkillApi", 4)
-McpApi = _slot_table("McpApi", 12)
+class McpApi(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("apply_configuration", ctypes.c_void_p),
+        ("refresh", ctypes.c_void_p),
+        ("describe", SessionDescribeFn),
+        ("update_selection", ctypes.c_void_p),
+        ("list_configuration", ctypes.c_void_p),
+        ("edit_configuration", ctypes.c_void_p),
+        ("begin_login", ctypes.c_void_p),
+        ("poll_login", ctypes.c_void_p),
+        ("submit_login_input", ctypes.c_void_p),
+        ("cancel_login", ctypes.c_void_p),
+        ("release_login", ctypes.c_void_p),
+        ("logout", ctypes.c_void_p),
+        ("connect_configured", JsonRequestFn),
+    ]
 GoalApi = _slot_table("GoalApi", 4)
 TeamApi = _slot_table("TeamApi", 4)
 AuthApi = _slot_table("AuthApi", 9)
@@ -493,7 +567,6 @@ ProviderApi = _slot_table("ProviderApi", 6)
 ModelsApi = _slot_table("ModelsApi", 4)
 AgentsApi = _slot_table("AgentsApi", 1)
 TranscriptApi = _slot_table("TranscriptApi", 4)
-JobsApi = _slot_table("JobsApi", 4)
 KgApi = _slot_table("KgApi", 3)
 TeamworkApi = _slot_table("TeamworkApi", 4)
 
@@ -525,7 +598,12 @@ class ApiV1(ctypes.Structure):
 
 assert ctypes.sizeof(ApiV1) == 144, "AgentCore root is 144 bytes"
 assert ctypes.sizeof(SessionApi) == 72, "AgentCore Session table is 72 bytes"
-assert ctypes.sizeof(SessionControlApi) == 104, "AgentCore Session Control table is 104 bytes"
+assert ctypes.sizeof(SessionControlApi) == 144, "AgentCore Session Control table is 144 bytes"
+assert SessionControlApi.poll_events.offset == 128
+assert ctypes.sizeof(SessionCallbacks) == 88
+assert SessionCallbacks.on_pending_input.offset == 80
+assert SessionControlApi.append_input.offset == 136
+assert SessionCallbacks.flags.offset == 72
 assert ctypes.sizeof(RunOptions) == 40, "AgentCore RunOptionsV1 is 40 bytes"
 
 

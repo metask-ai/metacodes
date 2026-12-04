@@ -180,12 +180,11 @@ def for_run(spec, env):
 
 
 def for_judge(spec, source):
-    """The upstream credential of the run's LLM judge (Metask only).
-
-    None means the run's own source serves it (a session login covers every
-    model, and so does a group key whose directory lists the judge); else
-    the fixed key of the account group that lists the judge model. Raises
-    a user-facing ValueError when no group of the account lists it."""
+    judge = spec["judge"]
+    if judge.get("provider"):
+        from bench.harbor.bench.providers import Providers
+        store = Providers(spec["providers_root"])
+        return StaticCredential(store.secret(judge["provider"], judge["revision"])), judge["upstream"]
     model = spec["judge"]["model"]
     account = (source.account if isinstance(source, SessionCredential)
                else Account(spec.get("account_state_dir"), spec.get("account_gateway")))
@@ -194,6 +193,44 @@ def for_judge(spec, source):
     except ValueError as exc:
         raise ValueError(f"评委模型 {model} 不在当前 Metask 账号的模型目录中（{exc}）；"
                          f"请在 workbench.json 的 judges.{spec.get('suite') or '<评测集>'}.model 换成可用模型") from None
-    if account.session or secret == source.current():
-        return None
-    return secret
+    if isinstance(source, SessionCredential) or (not account.session and secret == source.current()):
+        return source, account.gateway
+    return (SessionCredential(account) if account.session else StaticCredential(secret)), account.gateway
+
+
+class RunCredentials:
+    def __init__(self, agent, judge):
+        self.agent, self.judge = agent, judge
+        self.sources = [agent] if judge is agent else [agent, judge]
+        self.refreshing = any(getattr(source, "refreshing", False) for source in self.sources)
+
+    def current(self):
+        return self.agent.current()
+
+    def refresh(self, stale):
+        return self.agent.refresh(stale)
+
+    def subscribe(self, listener):
+        if getattr(self.agent, "refreshing", False):
+            self.agent.subscribe(listener)
+
+    def keep(self):
+        for source in self.sources:
+            if getattr(source, "refreshing", False):
+                source.keep()
+
+    def stop(self):
+        for source in self.sources:
+            if hasattr(source, "stop"):
+                source.stop()
+
+    @property
+    def failed(self):
+        return any(getattr(source, "failed", False) for source in self.sources)
+
+    @property
+    def error(self):
+        return next((source.error for source in self.sources if getattr(source, "failed", False)), None)
+
+    def status(self):
+        return {**self.agent.status(), "judge": self.judge.status()}

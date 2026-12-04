@@ -12,6 +12,23 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- Zig source callers can use `ephemeral_query` for the CLI's side-question
+  and recap prompts and one-turn child execution. Host-injected text keeps
+  its `Host` label, and the CLI's provider request bytes are preserved.
+- **AgentCore bundles include the headless runner.** The bundle stages
+  `metacodes-runner` from the same commit with the release layout, its
+  validated TinyKG client and daemon, provenance receipts and licenses,
+  plus the existing BusyBox runtime on Linux and Windows. Manifest checks
+  and source-free consumer checks cover the added payloads.
+
+- **Bench's forward gateway supports per-sandbox network policies.**
+  A local authenticated registration API stores `open`, `deny` or domain
+  allowlists before sandbox creation. Squid checks persistent and decrypted
+  HTTP requests using the connection's authenticated sandbox identity;
+  existing clients retain their default access. Gateway setup also preserves
+  the container's system DNS resolver
+  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#sandbox-policies)).
+
 - **Bench's TLS cache gateway accepts standard proxy authentication.**
   containerd and other Go proxy clients can use Basic authentication with
   the existing gateway token, while OpenSandbox keeps using Bearer.
@@ -33,6 +50,11 @@ status, compatibility boundaries, and entry points are defined by
   ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#saved-sessions)).
 
 ### Changed
+
+- **TUI, Web and daemon retain their current App integration for this candidate.**
+  They build from this repository and keep their existing product entry points.
+  Bundle-pinned Host builds, the complete ABI migration and independent build
+  boundaries remain follow-up work.
 
 - **`metacodes doctor`, `import`, `kg`, `kgd`, `ledger` and `sealed` run in
   `metacodes-runner`.** The CLI hands them, argv unchanged, to the runner that
@@ -105,6 +127,15 @@ status, compatibility boundaries, and entry points are defined by
   service. The ABI document lists every default that differs from the CLI and
   the switch that gives the CLI's behavior
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host switches a live Session's route,
+  reasoning effort and directories.** `session_control` gains
+  `set_route` (provider, endpoint, credential and model at once, without
+  losing the conversation, task ledger, grants or background work),
+  `set_reasoning_effort` and `set_additional_directories`, and
+  `SessionCreateConfigV1.run_control_flags` lets a Session record an
+  abandoned Run, as the CLI does, and hand its description to the Host.
+  `SessionCreateConfigV1.new_session_id` creates a Session under an id the
+  Host chose ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore ABI revision 30: a Host's Session can send what the CLI sends.**
   New run-policy switches give a Session the CLI's dated first message
   (`session_start_date`), its deferred MCP tools behind `ToolSearch` and
@@ -219,6 +250,31 @@ status, compatibility boundaries, and entry points are defined by
   `util.path`, `util.spawn`); the old names still point there.
 ### Fixed
 
+- Unix CLI and AgentCore archives assign executable modes from the payload
+  paths, so packaging on Windows preserves executable programs and shared
+  libraries. Static libraries, receipts and licenses keep data-file modes,
+  independent of the build host's permissions.
+
+- Permission and sandbox settings release partially parsed rules and paths
+  when allocation or layer publication fails; malformed rules do not leak.
+
+- AgentCore bundle creation resolves relative installation prefixes before
+  invoking native archive tools and consumer builds.
+
+- **An idle AgentCore Session remains readable while its background shell runs.**
+  Reading its description no longer returns `BUSY` solely because of that job.
+  Exporting a checkpoint still requires the job to finish or be stopped.
+
+- **The Bash tool has a shell on Windows without Git Bash and on Linux
+  without `/bin/sh`.** Linux and Windows release units ship a pinned BusyBox
+  as `bin/busybox[.exe]` (Debian `busybox-static` 1.37.0 for Linux,
+  busybox-w32 FRP-6354 for Windows; GPL-2.0-only, licence under
+  `share/licenses/busybox-LICENSE`). On Windows the Bash tool now tries Git
+  Bash, then this BusyBox `sh`, then PowerShell and cmd; on Linux it runs
+  Bash, hooks and checks when `/bin/sh` is missing. BusyBox's own `grep`,
+  `find`, `sort` and other applets take precedence over programs of the same
+  name, so read-only classification describes the program that runs, and the
+  release manifest lists BusyBox as a component on those targets.
 - **Bench trace comparisons share job visibility, status and pricing rules.**
   Legacy trace selections use server-generated lanes, and reply labels agree
   between lanes and the step minimap.

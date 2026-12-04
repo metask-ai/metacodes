@@ -68,6 +68,7 @@ fn freeList(a: std.mem.Allocator, list: []const []const u8) void {
 /// 从一个 settings JSON root 解析 sandbox 段。无 sandbox 段返回 disabled 默认。
 pub fn parse(alloc: std.mem.Allocator, root: std.json.Value) !SandboxSettings {
     var s = SandboxSettings{ .allocator = alloc };
+    errdefer s.deinit();
     if (root != .object) return s;
     const sb_v = root.object.get("sandbox") orelse return s;
     if (sb_v != .object) return s;
@@ -116,7 +117,9 @@ fn getStrArrayTop(alloc: std.mem.Allocator, obj: std.json.ObjectMap, key: []cons
     }
     for (v.array.items) |item| {
         if (item != .string) continue;
-        try list.append(alloc, try alloc.dupe(u8, item.string));
+        const owned = try alloc.dupe(u8, item.string);
+        errdefer alloc.free(owned);
+        try list.append(alloc, owned);
     }
     return try list.toOwnedSlice(alloc);
 }
@@ -126,6 +129,20 @@ fn getStrArrayTop(alloc: std.mem.Allocator, obj: std.json.ObjectMap, key: []cons
 // ============================================================================
 
 const testing = std.testing;
+
+test "sandbox settings allocation failures release partially parsed lists" {
+    const Build = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+                \\{"sandbox":{"enabled":true,"filesystem":{"allowWrite":["one","two"],"denyWrite":["private"],"allowRead":["public"],"denyRead":["secret"]},"network":{"allowedDomains":["example.com"],"deniedDomains":["blocked.example"]},"excludedCommands":["docker","direnv"]}}
+            , .{});
+            defer parsed.deinit();
+            var settings = try parse(allocator, parsed.value);
+            defer settings.deinit();
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Build.run, .{});
+}
 
 test "parse: full sandbox config" {
     const src =
