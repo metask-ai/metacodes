@@ -49,6 +49,7 @@ pub const jobs_admin = @import("jobs.zig");
 pub const team_mail = @import("team_mail.zig");
 pub const kg_admin = @import("kg.zig");
 pub const run_controls = @import("run_controls.zig");
+pub const session_route = @import("session_route.zig");
 pub const teamwork_admin = @import("teamwork_admin.zig");
 pub const teamwork_session = @import("teamwork_session.zig");
 
@@ -2856,6 +2857,7 @@ const AbiSession = struct {
             .prompt_profile = prompt_profile,
             .prompt_manifest = prompt_manifest,
             .run_control = self.core_session.run_control,
+            .abandoned_run_notice = if (self.core_session.abandoned_run_notice) |notice| try a.dupe(u8, notice) else null,
         };
     }
 
@@ -5198,21 +5200,40 @@ fn sessionTranscript(config: *const wire.SessionCreateConfigV1, out_error: ?*wir
     }
     var saved_id: ?core.session_id.SessionId = null;
     if (saved_text.len != 0) {
-        const id = core.session_id.SessionId.fromSlice(saved_text) orelse
+        saved_id = hostSessionId(saved_text) orelse
             return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "saved_session_id is not a session id", out_error) };
-        if (std.mem.eql(u8, &id.bytes, &core.session_id.SessionId.single.bytes))
-            return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "saved_session_id is not a session id", out_error) };
-        saved_id = id;
     }
     const root = core.state_root.resolve() catch
         return .{ .refused = fail(wire.STATUS_INVALID_STATE, "persist_transcript needs a state root: pass RuntimeSettingsV1.state_dir or set METACODES_HOME", out_error) };
     return .{ .chosen = .{ .state_root = .{ .path = root.path }, .saved_id = saved_id } };
 }
 
+fn hostSessionId(id_text: []const u8) ?core.session_id.SessionId {
+    const id = core.session_id.SessionId.fromSlice(id_text) orelse return null;
+    if (std.mem.eql(u8, &id.bytes, &core.session_id.SessionId.single.bytes)) return null;
+    return id;
+}
+
+const NewSessionIdChoice = union(enum) {
+    refused: u32,
+    chosen: ?core.session_id.SessionId,
+};
+
+fn sessionNewId(config: *const wire.SessionCreateConfigV1, out_error: ?*wire.OwnedBytesV1) NewSessionIdChoice {
+    const new_text = text(config.new_session_id) catch |err|
+        return .{ .refused = failError(wire.STATUS_INVALID_ARGUMENT, err, out_error) };
+    if (new_text.len == 0) return .{ .chosen = null };
+    if (config.saved_session_id.len != 0)
+        return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "new_session_id and saved_session_id are exclusive", out_error) };
+    const id = hostSessionId(new_text) orelse
+        return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "new_session_id is not a session id", out_error) };
+    return .{ .chosen = id };
+}
+
 fn sessionCreateErrorStatus(err: anyerror) u32 {
     return switch (err) {
         error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
-        error.TranscriptNotFound => wire.STATUS_INVALID_ARGUMENT,
+        error.TranscriptNotFound, error.TranscriptExists => wire.STATUS_INVALID_ARGUMENT,
         error.SessionAlreadyOpen => wire.STATUS_LOGICAL_SESSION_CONFLICT,
         error.NotRefreshed => wire.STATUS_MCP_NOT_REFRESHED,
         error.InvalidMcpBinding, error.InvalidSelection => wire.STATUS_INVALID_MCP_SELECTION,
@@ -5225,6 +5246,7 @@ fn sessionCreateErrorStatus(err: anyerror) u32 {
         error.ShellToolDisabled,
         error.EmptyCredential,
         error.InvalidCredentialByte,
+        error.RunControlRequiresRunJournal,
         => wire.STATUS_INVALID_ARGUMENT,
         error.CredentialTooLong => wire.STATUS_RESOURCE_LIMIT,
         error.RuntimeUnavailable => wire.STATUS_INVALID_STATE,
@@ -6494,6 +6516,7 @@ const SessionBuildConfig = struct {
     authority_issue_seeds: []const session_authority.AuthorityIssueSeed = &.{},
     budget_profile: session_budget.Profile = .{},
     run_journal: core.agent_session.RunJournalConfig = .ephemeral,
+    run_control: core.agent_session.RunControlConfig = .{},
     /// Validated; borrowed for the call.
     prompt_profile: core.prompt_sections.Profile = .{},
     /// Revision 21 Host declarations; validated, borrowed for the call.
@@ -6501,6 +6524,7 @@ const SessionBuildConfig = struct {
     /// Revision 24: team membership, borrowed for the call (issue #277).
     team: ?core.agent_session.TeamConfig = null,
     transcript: ?TranscriptPersistence = null,
+    new_session_id: ?core.session_id.SessionId = null,
 };
 
 const TranscriptPersistence = struct {
@@ -6517,6 +6541,17 @@ const SavedTranscriptRead = struct {
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.TranscriptNotFound;
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
         try core.transcript.loadTranscript(conversation, self.dir, allocator);
+    }
+};
+
+const AbsentTranscript = struct {
+    dir: []const u8,
+
+    fn read(ctx: *anyopaque, _: *core.conversation.Conversation) core.agent_session.RestoredSessionState.ReadError!void {
+        const self: *AbsentTranscript = @ptrCast(@alignCast(ctx));
+        var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.PathTooLong;
+        if (pfs.exists(file.ptr)) return error.TranscriptExists;
     }
 };
 
@@ -6838,6 +6873,7 @@ fn buildAbiSession(
         .metask_ledger = usesMetaskGateway(config.base_url),
         .artifact_store = .session_under_workspace_home,
         .run_journal = config.run_journal,
+        .run_control = config.run_control,
         .allowed_tools = config.allowed_tools,
         // Always attach the AgentCore requester. A missing Host callback is a
         // typed `unavailable` outcome with provenance, never an implicit
@@ -6857,6 +6893,12 @@ fn buildAbiSession(
     var saved_conversation = core.conversation.Conversation.init(allocator);
     defer saved_conversation.deinit();
     var saved_read: SavedTranscriptRead = .{ .dir = saved_dir orelse "" };
+    const new_dir: ?[]u8 = if (config.new_session_id) |id| if (config.transcript) |persistence|
+        try core.transcript.sessionDir(allocator, persistence.state_root, config.workspace.root, id)
+    else
+        null else null;
+    defer if (new_dir) |dir| allocator.free(dir);
+    var absent_read: AbsentTranscript = .{ .dir = new_dir orelse "" };
     self.core_session = if (config.restored) |decoded|
         try runtime.core_runtime.createRestoredSession(core_config, .{
             .session_id = decoded.descriptor.session_id,
@@ -6872,6 +6914,14 @@ fn buildAbiSession(
             .last_compact_id = 0,
             .conversation = &saved_conversation,
             .read_after_register = .{ .ctx = &saved_read, .read = SavedTranscriptRead.read },
+        })
+    else if (config.new_session_id) |id|
+        try runtime.core_runtime.createRestoredSession(core_config, .{
+            .session_id = id,
+            .last_run_id = 0,
+            .last_compact_id = 0,
+            .conversation = &saved_conversation,
+            .read_after_register = if (new_dir != null) .{ .ctx = &absent_read, .read = AbsentTranscript.read } else null,
         })
     else
         try runtime.core_runtime.createSession(core_config);
@@ -7269,6 +7319,7 @@ const SessionDescriptionJson = struct {
     run_control: struct {
         project_rules: []const u8,
         abandoned_run: []const u8,
+        abandoned_notice: ?[]const u8,
     },
     session_id: []const u8,
     origin: []const u8,
@@ -7406,6 +7457,7 @@ fn encodeSessionDescription(
         .run_control = .{
             .project_rules = @tagName(description.run_control.project_rules),
             .abandoned_run = @tagName(description.run_control.abandoned_run),
+            .abandoned_notice = description.abandoned_run_notice,
         },
         .session_id = description.session_id.asSlice(),
         .origin = @tagName(description.origin),
@@ -7533,7 +7585,7 @@ fn sessionCreate(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.
     const host = config.host orelse return fail(wire.STATUS_INVALID_ARGUMENT, "Session Host config is required", out_error);
     const callbacks = callbacks_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session callbacks are required", out_error);
     const out = out_session orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_session is required", out_error);
-    if (config.struct_size != @sizeOf(wire.SessionCreateConfigV1) or config.reserved0 != 0 or config.reserved1 != 0 or
+    if (config.struct_size != @sizeOf(wire.SessionCreateConfigV1) or config.reserved0 != 0 or (config.run_control_flags & ~wire.RUN_CONTROL_ALL) != 0 or
         host.struct_size != @sizeOf(wire.SessionHostConfigV1) or
         callbacks.struct_size != @sizeOf(wire.SessionCallbacksV1) or callbacks.reserved0 != 0 or
         !allZero(callbacks.reserved) or callbacks.on_event == null or
@@ -7566,6 +7618,10 @@ fn sessionCreate(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.
     if (api_key.len == 0 or model.len == 0 or root.len == 0) return fail(wire.STATUS_INVALID_ARGUMENT, "api_key, model and workspace_root are required", out_error);
     if (refuseInvalidCredential(api_key, out_error)) |status| return status;
     const transcript_persistence = switch (sessionTranscript(config, out_error)) {
+        .refused => |status| return status,
+        .chosen => |chosen| chosen,
+    };
+    const new_session_id = switch (sessionNewId(config, out_error)) {
         .refused => |status| return status,
         .chosen => |chosen| chosen,
     };
@@ -7659,10 +7715,15 @@ fn sessionCreate(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.
         .mcp_selectors = initial_mcp_selection,
         .budget_profile = budget_profile,
         .run_journal = run_journal,
+        .run_control = .{
+            .abandoned_run = if (config.run_control_flags & wire.RUN_CONTROL_RECORD_ABANDONED != 0) .record_abandoned else .fail_closed,
+            .project_rules = if (config.run_control_flags & wire.RUN_CONTROL_ENFORCE_PROJECT_RULES != 0) .enforced else .ignored,
+        },
         .prompt_profile = prompt_profile,
         .model_capabilities = model_capabilities,
         .team = team_config,
         .transcript = transcript_persistence,
+        .new_session_id = new_session_id,
     }) catch |err| {
         return failError(
             if (err == error.OutOfMemory)
@@ -8985,6 +9046,9 @@ const session_control_api_v1 = wire.SessionControlApiV1{
     .rewind_to_user_message = sessionRewindToUserMessage,
     .set_run_policy = SessionJsonCall(sessionSetRunPolicy).run,
     .reload_hooks = SessionJsonCall(sessionReloadHooks).run,
+    .set_reasoning_effort = SessionJsonCall(sessionSetReasoningEffort).run,
+    .set_route = SessionJsonCall(sessionSetRoute).run,
+    .set_additional_directories = SessionJsonCall(sessionSetAdditionalDirectories).run,
 };
 
 const skill_api_v1 = wire.SkillApiV1{
@@ -9103,6 +9167,51 @@ fn sessionSetRunPolicy(self: *AbiSession, request: []const u8, failure: *auth_lo
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return run_controls.setRunPolicy(self.core_session, request, failure);
+}
+
+fn sessionSetReasoningEffort(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return session_route.setReasoningEffort(self.core_session, request, failure);
+}
+
+fn sessionSetAdditionalDirectories(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return session_route.setAdditionalDirectories(self.core_session, request, failure);
+}
+
+fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const route = try session_route.parseRoute(arena_state.allocator(), request, failure);
+    var code_text: [16]u8 = undefined;
+    const kind = provider(route.provider_kind_code) orelse
+        return provider_config.invalid(failure, "unknown_provider", &.{.{ .key = "provider", .value = std.fmt.bufPrint(&code_text, "{d}", .{route.provider_kind_code}) catch "" }});
+    const protocol = coreOpenAiProtocol(kind, route.protocol_kind_code) orelse
+        return provider_config.invalid(failure, "unknown_protocol", &.{.{ .key = "protocol", .value = std.fmt.bufPrint(&code_text, "{d}", .{route.protocol_kind_code}) catch "" }});
+    if (route.model.len == 0 or route.api_key.len == 0)
+        return provider_config.invalid(failure, "missing_route_field", &.{});
+    if (route.model.len > wire.MAX_METADATA_STRING_BYTES_V1 or route.api_key.len > wire.MAX_CREDENTIAL_BYTES_V1)
+        return auth_login.refuse(failure, wire.STATUS_RESOURCE_LIMIT, "the route exceeds an AgentCore ABI v1 limit");
+    const projected = self.admitDurableReplacement(self.core_session.model.len, route.model.len) catch |err|
+        return auth_login.refuse(failure, sessionMutationStatus(err), @errorName(err));
+    const base_url = if (route.base_url) |url| (if (url.len == 0) null else url) else null;
+    try session_route.applyRoute(self.core_session, .{
+        .provider_kind = kind,
+        .openai_protocol = protocol,
+        .api_key = route.api_key,
+        .model = route.model,
+        .base_url = base_url,
+    }, failure);
+    self.commitDurableReplacement(projected);
+    self.setTranscriptModel(route.model);
+    return session_route.writeRoute(failure, route);
 }
 
 fn sessionReloadHooks(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
@@ -9804,8 +9913,9 @@ test "ABI discovery is versioned" {
     try std.testing.expect(api.runtime != null);
     try std.testing.expect(api.session != null);
     try std.testing.expect(api.session_control != null);
-    try std.testing.expectEqual(@as(u32, 104), api.session_control.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 128), api.session_control.?.struct_size);
     try std.testing.expect(api.session_control.?.rewind_to_user_message != null);
+    try std.testing.expect(api.session_control.?.set_additional_directories != null);
     try std.testing.expect(api.skill != null);
     try std.testing.expect(api.mcp != null);
     try std.testing.expect(api.goal != null);

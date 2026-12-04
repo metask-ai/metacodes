@@ -1214,6 +1214,7 @@ pub const RestoredSessionState = struct {
     pub const ReadError = error{
         OutOfMemory,
         TranscriptNotFound,
+        TranscriptExists,
         SuspendedPermissionModeMismatch,
         SuspendedModelMismatch,
         WriteFailed,
@@ -1799,6 +1800,7 @@ pub const AgentSession = struct {
     lsp: ?*@import("metacodes-lsp").service.Service = null,
     agents: ?AgentSet = null,
     session_start: i64 = 0,
+    abandoned_run_notice: ?[]u8 = null,
     session_zone: time_context.Zone = time_context.Zone.utc_unknown,
     announcer: ?time_context.Announcer = null,
     telemetry: ?telemetry_mod.RunTelemetry = null,
@@ -2396,6 +2398,7 @@ pub const AgentSession = struct {
         if (self.first_context) |text| self.allocator.free(text);
         if (self.lsp) |service| service.shutdown();
         if (self.agents) |*set| set.deinit();
+        if (self.abandoned_run_notice) |notice| self.allocator.free(notice);
         self.tasks.deinit();
         self.provider.deinit();
         self.conversation.deinit();
@@ -4037,7 +4040,12 @@ pub const AgentSession = struct {
         );
         if (report.unfinished) |abandoned| {
             var text: [512]u8 = undefined;
-            log.warn("agent_session", "{s}", .{tool_observation_journal.describeAbandoned(&text, &abandoned)});
+            const notice = tool_observation_journal.describeAbandoned(&text, &abandoned);
+            log.warn("agent_session", "{s}", .{notice});
+            if (self.allocator.dupe(u8, notice)) |kept| {
+                if (self.abandoned_run_notice) |previous| self.allocator.free(previous);
+                self.abandoned_run_notice = kept;
+            } else |_| {}
         }
         switch (self.run_control.project_rules) {
             .ignored => {},
