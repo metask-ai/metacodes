@@ -18,7 +18,7 @@ const REPLY_SSE =
     "data: {\"type\":\"message_stop\"}\n\n";
 
 const PROMPT = "hello";
-const MOCK_MCP = "zig-out/bin/mock_mcp_server";
+const MOCK_MCP = "zig-out/bin/mock_mcp_abi_server";
 const MODEL = "test-model";
 const FIXED_NOW: i64 = 1_796_385_600;
 

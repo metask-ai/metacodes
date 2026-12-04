@@ -458,6 +458,7 @@ const JobInput = struct {
 
     fn cleanup(self: *JobInput) void {
         const a = self.allocator;
+        defer a.destroy(self);
         defer if (self.resource_lease) |lease| lease.release();
         a.free(self.prompt);
         a.free(self.system_prompt);
@@ -482,7 +483,6 @@ const JobInput = struct {
         if (self.prebuilt_conversation) |*c| c.deinit(); // 仅 spawn 失败回滚命中(jobThreadMain 成功路径已 move 置 null)
         if (self.active_skill_owned) |*skill| skill.deinit();
         self.owned.deinit();
-        a.destroy(self);
     }
 };
 

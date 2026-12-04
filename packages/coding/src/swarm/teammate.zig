@@ -330,6 +330,7 @@ const TeammateInput = struct {
 
     fn cleanup(self: *TeammateInput) void {
         const a = self.allocator;
+        defer a.destroy(self);
         defer if (self.resource_lease) |lease| lease.release();
         a.free(self.prompt);
         a.free(self.system_prompt);
@@ -351,7 +352,6 @@ const TeammateInput = struct {
         }
         if (self.model_override) |m| a.free(m);
         self.owned.deinit();
-        a.destroy(self);
     }
 };
 

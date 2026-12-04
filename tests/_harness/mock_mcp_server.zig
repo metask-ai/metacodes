@@ -26,11 +26,9 @@ var ping_before_list = false;
 var die_on_discover = false;
 var silent_discover = false;
 var classic_version: []const u8 = "2024-11-05";
-var extra_tools: usize = 0;
 var pending_list_id: ?u64 = null;
 var hang_id: ?u64 = null;
 var last_cancelled: ?u64 = null;
-var call_marker: ?[]const u8 = null;
 
 pub fn main(init: std.process.Init) !void {
     const alloc = std.heap.page_allocator;
@@ -44,8 +42,6 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--die-on-discover")) die_on_discover = true;
         if (std.mem.eql(u8, arg, "--silent-discover")) silent_discover = true;
         if (std.mem.eql(u8, arg, "--version")) classic_version = try alloc.dupe(u8, args.next() orelse "2024-11-05");
-        if (std.mem.eql(u8, arg, "--extra-tools")) extra_tools = std.fmt.parseInt(usize, args.next() orelse "0", 10) catch 0;
-        if (std.mem.eql(u8, arg, "--call-marker")) call_marker = args.next();
     }
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(alloc);
@@ -192,14 +188,6 @@ fn handleLine(alloc: std.mem.Allocator, line: []const u8) !void {
         return;
     } else if (std.mem.eql(u8, method, "tools/call")) {
         const tool = toolName(line);
-        if (call_marker) |path| {
-            const path_z = try alloc.dupeZ(u8, path);
-            defer alloc.free(path_z);
-            const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o600);
-            if (fd < 0) return error.MarkerOpenFailed;
-            defer _ = pfs.close(fd);
-            if (!pfs.writeAll(fd, tool) or !pfs.writeAll(fd, "\n")) return error.MarkerWriteFailed;
-        }
         if (std.mem.eql(u8, tool, "hang")) {
             hang_id = id;
             return;
@@ -318,18 +306,10 @@ fn writeToolsList(alloc: std.mem.Allocator, id: u64, cursor: ?[]const u8) !void 
         return;
     }
     const full = try std.fmt.allocPrint(alloc,
-        \\{{{s}"tools":[{{"name":"echo","description":"echo back input","inputSchema":{{"type":"object","properties":{{"message":{{"type":"string"}}}},"required":["message"]}}}},{{"name":"slow_echo","description":"delayed echo for concurrency tests","inputSchema":{{"type":"object","properties":{{"message":{{"type":"string"}}}},"required":["message"]}}}},{{"name":"elicit","description":"asks user via elicitation","inputSchema":{{"type":"object"}}}},{{"name":"large","description":"stream a 17MiB result","inputSchema":{{"type":"object"}}}},{{"name":"env","description":"report an environment variable","inputSchema":{{"type":"object","properties":{{"name":{{"type":"string"}}}}}}}},{{"name":"cwd","description":"report the working directory","inputSchema":{{"type":"object"}}}},{{"name":"hang","description":"never answers","inputSchema":{{"type":"object"}}}},{{"name":"cancelled","description":"last cancelled request id","inputSchema":{{"type":"object"}}}},{{"name":"mrtr","description":"needs input (2026-07-28)","inputSchema":{{"type":"object"}}}}{s}]}}
-    , .{ result_type, try extraTools(alloc) });
+        \\{{{s}"tools":[{{"name":"echo","description":"echo back input","inputSchema":{{"type":"object","properties":{{"message":{{"type":"string"}}}},"required":["message"]}}}},{{"name":"slow_echo","description":"delayed echo for concurrency tests","inputSchema":{{"type":"object","properties":{{"message":{{"type":"string"}}}},"required":["message"]}}}},{{"name":"elicit","description":"asks user via elicitation","inputSchema":{{"type":"object"}}}},{{"name":"large","description":"stream a 17MiB result","inputSchema":{{"type":"object"}}}},{{"name":"env","description":"report an environment variable","inputSchema":{{"type":"object","properties":{{"name":{{"type":"string"}}}}}}}},{{"name":"cwd","description":"report the working directory","inputSchema":{{"type":"object"}}}},{{"name":"hang","description":"never answers","inputSchema":{{"type":"object"}}}},{{"name":"cancelled","description":"last cancelled request id","inputSchema":{{"type":"object"}}}},{{"name":"mrtr","description":"needs input (2026-07-28)","inputSchema":{{"type":"object"}}}}]}}
+    , .{result_type});
     defer alloc.free(full);
     try writeResponse(alloc, id, full);
-}
-
-fn extraTools(alloc: std.mem.Allocator) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    for (0..extra_tools) |index| try out.print(alloc,
-        \\,{{"name":"extra_{d:0>2}","description":"extra tool {d}","inputSchema":{{"type":"object","properties":{{"value":{{"type":"string"}}}}}}}}
-    , .{ index, index });
-    return out.items;
 }
 
 /// `params.name` of a tools/call: the last `"name"` before `"arguments"`

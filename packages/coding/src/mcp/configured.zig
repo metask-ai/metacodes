@@ -432,9 +432,9 @@ fn hashPart(hash: *std.crypto.hash.sha2.Sha256, value: []const u8) void {
 }
 
 test "configured MCP connection fingerprint binds the endpoint without headers" {
-    var transport: mcp_config.Transport = .{ .http = .{ .url = "https://mcp.example/one", .headers = &.{}, .bearer_token_env_var = null, .env_headers = &.{} } };
+    var transport: mcp_config.Transport = .{ .http = .{ .url = "https://mcp.example/one", .headers = &.{}, .bearer_token_env_var = null, .env_headers = &.{}, .wire = .streamable } };
     const first = configurationFingerprint(transport, "/workspace");
-    transport.http.headers = &.{.{ .key = "Authorization", .value = "replacement" }};
+    transport.http.headers = &.{.{ .name = "Authorization", .value = "replacement" }};
     try std.testing.expectEqualSlices(u8, &first, &configurationFingerprint(transport, "/other"));
     transport.http.url = "https://mcp.example/two";
     try std.testing.expect(!std.mem.eql(u8, &first, &configurationFingerprint(transport, "/workspace")));
