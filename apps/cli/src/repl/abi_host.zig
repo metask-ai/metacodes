@@ -25,9 +25,9 @@ fn onEvent(ctx: *anyopaque, _: u64, event: *const sdk.CoreEvent, _: []const u8) 
     backend.emitAbi(event);
 }
 
-fn onUiRequest(ctx: *anyopaque, _: u64, request: *const sdk.UiRequest, gpa: std.mem.Allocator) ?[]u8 {
+fn onUiRequest(ctx: *anyopaque, _: u64, request: *const sdk.UiRequest, gpa: std.mem.Allocator) abi_session.UiResult {
     const adapter: *Adapter = @ptrCast(@alignCast(ctx));
-    const backend = adapter.backend orelse return null;
+    const backend = adapter.backend orelse return .unavailable;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const response: sdk.UiResponse = switch (request.*) {
@@ -36,10 +36,18 @@ fn onUiRequest(ctx: *anyopaque, _: u64, request: *const sdk.UiRequest, gpa: std.
             permission.arguments_json,
             permission.hard_to_undo,
             false,
-        )) catch return null },
-        .ask_question => |questions| .{ .answers = backend.askQuestionsAbi(arena_state.allocator(), questions) catch return null },
+        )) catch return .unavailable },
+        .ask_question => |questions| return questionResponse(gpa, questions, backend.askQuestionsAbi(arena_state.allocator(), questions)),
     };
-    return sdk.protocol.encodeUiResponse(gpa, request.*, response) catch null;
+    return .{ .answered = sdk.protocol.encodeUiResponse(gpa, request.*, response) catch return .unavailable };
+}
+
+pub fn questionResponse(gpa: std.mem.Allocator, questions: []const sdk.protocol.AskQuestion, result: anyerror![]const sdk.protocol.Answer) abi_session.UiResult {
+    const answers = result catch |err| return switch (err) {
+        error.InputAborted => .cancelled,
+        else => .unavailable,
+    };
+    return .{ .answered = sdk.protocol.encodeUiResponse(gpa, .{ .ask_question = questions }, .{ .answers = answers }) catch return .unavailable };
 }
 
 pub fn permissionResponse(request: sdk.protocol.PermissionRequest, choice: PermissionChoice) !sdk.protocol.PermissionResponse {

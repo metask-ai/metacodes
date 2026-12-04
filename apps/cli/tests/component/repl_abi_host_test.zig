@@ -72,7 +72,10 @@ test "L2 REPL over ABI: an unavailable terminal denies with canonical request id
     var decoded = try sdk.protocol.decodeUiRequest(a, request_bytes);
     defer decoded.deinit();
     try std.testing.expect(decoded.value.permission.hard_to_undo);
-    const bytes = host.on_ui_request(host.ctx, 7, &decoded.value, a) orelse return error.NoAnswer;
+    const bytes = switch (host.on_ui_request(host.ctx, 7, &decoded.value, a)) {
+        .answered => |bytes| bytes,
+        else => return error.NoAnswer,
+    };
     defer a.free(bytes);
     var parsed = try sdk.protocol.decodeUiResponse(a, bytes);
     defer parsed.deinit();
@@ -80,7 +83,7 @@ test "L2 REPL over ABI: an unavailable terminal denies with canonical request id
     try std.testing.expectEqualStrings(request.permission.request_id, parsed.value.permission.request_id);
     try std.testing.expectEqual(request.permission.policy_generation, parsed.value.permission.policy_generation);
     adapter.backend = null;
-    try std.testing.expect(host.on_ui_request(host.ctx, 7, &request, a) == null);
+    try std.testing.expect(host.on_ui_request(host.ctx, 7, &request, a) == .unavailable);
 }
 
 test "L2 REPL over ABI: a notification reaches the host without an active rendering phase" {
@@ -104,4 +107,17 @@ test "L2 REPL over ABI: whole-tool choices never become candidate-scoped grants 
     try std.testing.expect(parsed.value.permission.rule_id == null);
     try std.testing.expectError(error.PersistentPermissionUnavailable, cc.repl_abi_host.permissionResponse(request, .allow_always));
     try std.testing.expectError(error.WholeToolDenialUnavailable, cc.repl_abi_host.permissionResponse(request, .deny_tool_session));
+}
+
+test "L2 REPL over ABI: a cancelled question remains distinct from an unavailable terminal" {
+    const a = std.testing.allocator;
+    const questions: []const sdk.protocol.AskQuestion = &.{.{
+        .question = "Choose",
+        .header = "Choice",
+        .multi = false,
+        .options = &.{ .{ .label = "A", .description = "" }, .{ .label = "B", .description = "" } },
+    }};
+    try std.testing.expect(cc.repl_abi_host.questionResponse(a, questions, error.InputAborted) == .cancelled);
+    try std.testing.expect(cc.repl_abi_host.questionResponse(a, questions, error.NotATty) == .unavailable);
+    try std.testing.expect(cc.repl_abi_host.questionResponse(a, questions, error.OutOfMemory) == .unavailable);
 }
