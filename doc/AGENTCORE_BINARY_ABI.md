@@ -79,8 +79,8 @@ which grow the root from 80 to 144 bytes; the MCP table grows from 40 to 104
 bytes with the configuration and login slots, the Skill table from 32 to 40
 with `set_overrides`, the Team table from 24 to 40 with `deliver_message` and
 `read_inbox`, the Session table from 56 to 72 with `run_shell` and
-`request_background`, and the Session Control table from 88 to 136 with
-`poll_events`, `set_run_policy`, `reload_hooks` (see "Run policy, shell commands and
+`request_background`, and the Session Control table from 88 to 144 with
+`poll_events`, `append_input`, `set_run_policy`, `reload_hooks` (see "Run policy, shell commands and
 hooks"), `set_reasoning_effort`, `set_route` and `set_additional_directories`
 (see "Route, reasoning effort and additional directories"). A Run that reaches its cost budget or a Host's background request
 ends with the new stop reasons `budget` (9) and `backgrounded` (10).
@@ -105,9 +105,9 @@ optional-capability negotiation, or compatibility shim:
 - `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 30`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
-  40, 72, 136, 40, 104, 40, 40, 80, 56, 40, 16, 40, 56, 32, and 40 bytes;
-- the root plus child tables expose 90 functions: root `buffer_release` and
-  89 domain slots;
+  40, 72, 144, 40, 104, 40, 40, 80, 56, 40, 16, 40, 56, 32, and 40 bytes;
+- the root plus child tables expose 91 functions: root `buffer_release` and
+  90 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
@@ -224,7 +224,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
 | 32 | `session` | non-null 72-byte table |
-| 40 | `session_control` | non-null 136-byte table |
+| 40 | `session_control` | non-null 144-byte table |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 104-byte table |
 | 64 | `goal` | non-null 40-byte table |
@@ -245,7 +245,7 @@ these mandatory slots in this order:
 |---|---|
 | Runtime | `create`, `destroy`, `lock_process_spawn`, `unlock_process_spawn` |
 | Session | `create`, `destroy`, `run_input`, `abort`, `submit_input`, `update_credential`, `run_shell`, `request_background` |
-| Session Control | `restore`, `describe`, `set_model`, `update_permission_rules`, `compact`, `abort_compact`, `export_checkpoint`, `set_prompt_profile`, `update_permission_mode`, `rewind_to_user_message`, `set_run_policy`, `reload_hooks` |
+| Session Control | `restore`, `describe`, `set_model`, `update_permission_rules`, `compact`, `abort_compact`, `export_checkpoint`, `set_prompt_profile`, `update_permission_mode`, `rewind_to_user_message`, `set_run_policy`, `reload_hooks`, `set_reasoning_effort`, `set_route`, `set_additional_directories`, `poll_events`, `append_input` |
 | Skill | `resolve_catalog`, `release_catalog`, `bind_policy`, `set_overrides` |
 | MCP | `apply_configuration`, `refresh`, `describe`, `update_selection`, `list_configuration`, `edit_configuration`, `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`, `release_login`, `logout` |
 | Goal | `get`, `set`, `update`, `clear` |
@@ -590,7 +590,7 @@ ordering and may invoke their callbacks concurrently. The stream has no common
 event sequence number, cursor, replay, or exactly-once contract; only
 `run_state.transition_seq` orders RunState snapshots.
 
-`SessionCallbacksV1` is 80 bytes. Its appended `flags` word at offset 72
+`SessionCallbacksV1` is 88 bytes. Its appended `flags` word at offset 72
 defaults to zero. `CALLBACK_FLAG_DIAGNOSTIC_EVENTS` (1) enables `diag_*`;
 `CALLBACK_FLAG_EXTENDED_EVENTS` (2) enables the other kernel observations.
 The bits are independent; unknown bits are `INVALID_ARGUMENT` at create and
@@ -636,6 +636,58 @@ its observation is delivered. The Host may still stop background work and
 destroy the poisoned Session. The Session Control table appends `poll_events`
 at offset 128; Zig exposes `pollEvents`, Rust `poll_events`, Python
 `Session.poll_events()` and Node `Session.pollEvents()`.
+
+`SessionCallbacksV1.on_pending_input` is an optional function pointer appended
+at offset 80. During the current synchronous Run's background-shell completion
+wait, it receives the borrowed current RunContext and returns 0 for no pending
+input, 1 for pending input. Any other result is a fatal callback failure and
+poisons the Session. The default null preserves the existing wait behavior.
+The Session checks its accepted text-input queue first, then this Host probe,
+without holding the Session lifecycle lock while calling the Host. Background
+workers never call it. The probe must be synchronous and only peek: it must
+not consume or execute commands. Returning 1 ends the existing wait normally
+with `end_turn`, leaving the pending command, later text and job notifications
+for their ordinary FIFO handling. It adds no adoption or accepted-input count,
+and does not request abort or backgrounding. Python `has_pending_input` and
+Node `hasPendingInput` receive the Session and Run IDs and must return a bool;
+their Run APIs propagate a probe exception after the kernel finishes.
+
+`session_control.append_input(session, input, out_error)` is appended at offset
+136. It accepts only `RUN_INPUT_TEXT` and `RUN_INPUT_MULTIMODAL`, using the same
+validation, image capability checks and exact durable input budget as a Run.
+It copies one user record while idle, updates durable accounting and, when
+enabled, saves the transcript before returning. It creates no Run, provider
+request or event. Validation, capability and budget refusal leave history
+unchanged. Allocation failure while building the record is also atomic and
+leaves the Session usable; a concurrent facade operation returns `BUSY`.
+
+`RUN_INPUT_CONTINUE_HISTORY` (5) enters the existing `run_input` pipeline without
+appending a user record. All input fields must be canonical empty and context
+blocks must be absent; the per-Run date context is not appended. It preserves
+ordinary admission, project rules, journal/lease, permissions, MCP/Skill
+snapshots, hooks, budgets and events. Empty active history, an empty final
+record, or a final assistant record still containing tool calls returns
+`INVALID_STATE: NothingToContinue` before admission, without consuming the Run
+ID or poisoning the Session. Tool-result resumption remains the separate core
+`resumeWithResults` path. Stale Run IDs retain `STALE_RUN`; failures after
+admission retain the existing Run poison boundary.
+
+Python exposes `append_input` and `continue_history`, Node `appendInput` and
+`continueHistory`; both expose the existing `set_run_policy`/`setRunPolicy` to
+enable `background_job_notifications` for the probe. Zig and Rust expose the
+typed append slot and the new Run input kind. A Host can append text A, execute
+`run_shell`, append text B and continue once: the provider sees that order and
+there is no fabricated empty user record or extra model request. Rewind and
+saved-session restore preserve this history.
+
+Successful `run_shell` history is saved only after result encoding, budget
+measurement and acceptance; rejected records are removed before any save.
+`persist_transcript = 0` still writes nothing. Transcript I/O retains the shared
+Writer's warning plus `needs_repair` behavior: a failed save may leave disk
+behind memory until a later repair, without poisoning or automatically
+re-executing the shell. `transcript.read_messages` reads saved history, not a
+live in-memory snapshot; this is not a disk transaction or rollback of shell
+side effects.
 
 `on_event` is mandatory in Revision 30. `run_state` is emitted for admitted-run
 start, phase/tool-set/turn/tool-call changes, and terminal closure; it is not a
@@ -2142,6 +2194,9 @@ only its own fields; every other view stays canonical empty, and the
   bound catalog. `skill_id`, `catalog_revision`, and `arguments_json` identify
   an explicit Host invocation. Arguments are canonical empty or
   `{"values":["..."]}`, with at most 64 values and 1 MiB encoded JSON.
+- `RUN_INPUT_CONTINUE_HISTORY`: all payloads are canonical empty, and context
+  blocks are absent. It runs the current history without adding a user record;
+  empty history or unanswered tool calls are refused before admission.
 - `RUN_INPUT_MULTIMODAL`: `text` and the Skill fields are canonical empty;
   `parts` points at 1..64 (`MAX_RUN_INPUT_PARTS_V1`) ordered `RunInputPartV1`
   elements borrowed for the synchronous call. The parts become one user record
@@ -3558,6 +3613,7 @@ CLI's behavior asks for it:
 | Diagnostic observations | off | handled by CLI diagnostics | `SessionCallbacksV1.flags` `CALLBACK_FLAG_DIAGNOSTIC_EVENTS` |
 | Extended kernel observations | off | available to the CLI backend | `SessionCallbacksV1.flags` `CALLBACK_FLAG_EXTENDED_EVENTS`; call `poll_events` while idle |
 | Telling the model when background commands end | off | on | `set_run_policy` `background_job_notifications` |
+| Ending the background wait for pending Host commands | no Host probe | peeks at the input queue | optional synchronous `SessionCallbacksV1.on_pending_input`; the accepted text queue is still checked first |
 | Progress-update reminder during silent tool rounds | off | on | `RuntimeConfigV1.progress_updates` |
 | Sub-agent tier names (`low`/`mid`/`high`) | the parent's model | the provider's configured tiers | `set_run_policy` `model_tiers` |
 | Preview features | none | per `--preview` | `RuntimeConfigV1.preview` |
@@ -3661,6 +3717,7 @@ yet; its budget bounds it.
 | `set_prompt_profile` | An idle-Session mutation like `set_model`; never concurrent with a Run, compact, checkpoint, or another mutation | Busy Session returns `STATUS_BUSY`; refusal leaves the profile unchanged |
 | `update_permission_mode` | An idle-Session mutation like `update_permission_rules`; never concurrent with a Run (including from its callbacks), compact, checkpoint, or another mutation | Validation or busy refusal leaves mode, policy generation and grants unchanged; an enabled observation failure occurs after publication and poisons the Session |
 | `poll_events` | Idle-only; callbacks are serialized with other observations | An admitted observation failure poisons the Session; busy refusal changes nothing |
+| `append_input` | Idle-only; never overlaps a Run, compact, checkpoint or mutation | Validation, image-capability, allocation or budget refusal leaves history unchanged; accepted records follow ordinary transcript warning/repair semantics |
 | `goal->get` | Like `describe`: never concurrent with a Run, compact, checkpoint, or mutation | Busy Session returns `STATUS_BUSY`; a Run reports goal changes as `goal_updated` events instead |
 | `goal->set`, `update`, `clear` | Idle-Session mutations like `set_prompt_profile` | Busy Session returns `STATUS_BUSY`; every refusal leaves the goal unchanged |
 | `lock_process_spawn`, `unlock_process_spawn` | Any thread, any time, independent of Runtimes and Sessions; each lock is paired with one unlock on the same thread | Cannot fail; holding the lock across a library call or from a callback can deadlock the library's own spawns |

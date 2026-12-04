@@ -1,4 +1,4 @@
-agentcore.h sha256 19258946c19bc55c54523464b76e66becbe517b4d16ab845ffc440bd602e119a
+agentcore.h sha256 1d3c4563c19b5a172127b7da8574f35d5968d2091c5976192a8b155053defecc
 
 opaque metask_agentcore_runtime
 
@@ -223,7 +223,9 @@ typedef metask_agentcore_on_ui_request_fn_v1 = ?*const fn (?*anyopaque, [*c]cons
 
 typedef metask_agentcore_release_response_fn_v1 = ?*const fn (?*anyopaque, [*c]metask_agentcore_owned_bytes_v1) void
 
-struct metask_agentcore_session_callbacks_v1 size 80 align 8
+typedef metask_agentcore_on_pending_input_fn_v1 = ?*const fn (?*anyopaque, [*c]const metask_agentcore_run_context_v1) u32
+
+struct metask_agentcore_session_callbacks_v1 size 88 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 ctx: ?*anyopaque
@@ -232,6 +234,7 @@ struct metask_agentcore_session_callbacks_v1 size 80 align 8
     32   8 release_response: metask_agentcore_host_release_fn_v1
     40  32 reserved: [4]u64
     72   8 flags: u64
+    80   8 on_pending_input: metask_agentcore_on_pending_input_fn_v1
 
 struct metask_agentcore_skill_policy_v1 size 56 align 8
      0   4 struct_size: u32
@@ -532,6 +535,8 @@ typedef metask_agentcore_session_destroy_fn_v1 = ?*const fn (?*metask_agentcore_
 
 typedef metask_agentcore_session_poll_events_fn_v1 = ?*const fn (?*metask_agentcore_session, [*c]metask_agentcore_owned_bytes_v1) u32
 
+typedef metask_agentcore_session_append_input_fn_v1 = ?*const fn (?*metask_agentcore_session, [*c]const metask_agentcore_run_input_v1, [*c]metask_agentcore_owned_bytes_v1) u32
+
 typedef metask_agentcore_session_stop_background_fn_v1 = ?*const fn (?*metask_agentcore_session, [*c]metask_agentcore_owned_bytes_v1) u32
 
 typedef metask_agentcore_session_describe_fn_v1 = ?*const fn (?*metask_agentcore_session, [*c]metask_agentcore_owned_bytes_v1, [*c]metask_agentcore_owned_bytes_v1) u32
@@ -636,7 +641,7 @@ struct metask_agentcore_session_api_v1 size 72 align 8
     56   8 run_shell: metask_agentcore_session_json_request_fn_v1
     64   8 request_background: metask_agentcore_session_abort_compact_fn_v1
 
-struct metask_agentcore_session_control_api_v1 size 136 align 8
+struct metask_agentcore_session_control_api_v1 size 144 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 restore: metask_agentcore_session_restore_fn_v1
@@ -655,6 +660,7 @@ struct metask_agentcore_session_control_api_v1 size 136 align 8
    112   8 set_route: metask_agentcore_session_json_request_fn_v1
    120   8 set_additional_directories: metask_agentcore_session_json_request_fn_v1
    128   8 poll_events: metask_agentcore_session_destroy_fn_v1
+   136   8 append_input: metask_agentcore_session_append_input_fn_v1
 
 struct metask_agentcore_skill_api_v1 size 40 align 8
      0   4 struct_size: u32
@@ -967,6 +973,7 @@ const METASK_AGENTCORE_RUN_INPUT_TEXT = 1
 const METASK_AGENTCORE_RUN_INPUT_SKILL = 2
 const METASK_AGENTCORE_RUN_INPUT_MULTIMODAL = 3
 const METASK_AGENTCORE_RUN_INPUT_GOAL_CONTINUATION = 4
+const METASK_AGENTCORE_RUN_INPUT_CONTINUE_HISTORY = 5
 const METASK_AGENTCORE_RUN_INPUT_PART_TEXT = 1
 const METASK_AGENTCORE_RUN_INPUT_PART_IMAGE = 2
 const METASK_AGENTCORE_CAPABILITY_SUPPORTED = 1
