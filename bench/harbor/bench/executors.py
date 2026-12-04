@@ -1554,6 +1554,7 @@ class RemoteRun:
         self.credential_pushes = 0
         self.pending_credential = None
         self.judge_credential = None
+        self.pending_judge_credential = None
         self.events: List[Dict] = []
         self.last_event = time.monotonic()
         self.summary = None
@@ -1741,7 +1742,8 @@ class RemoteRun:
                      "refuse_local_upstream": bool(self.spec.get("imported_provider"))}
         if relay and self.spec.get("judge"):
             # The driver appends the judge's `--ve` once its relay listens.
-            relay["judge"] = self.spec["judge"]
+            relay["judge"] = {**self.spec["judge"],
+                              "refuse_local_upstream": bool(self.spec["judge"].get("provider"))}
         return {"schema_version": 2, "name": self.spec["name"],
                 "argv": command(remote, path_arg=lambda path, prefix="": {"path": path, "prefix": prefix}),
                 "concurrency": self.spec["concurrency"], "auto_concurrency": self.spec.get("auto_concurrency") is True,
@@ -1852,13 +1854,10 @@ class RemoteRun:
         # The secrets are the first line on the encrypted channel: `env` goes
         # to Harbor (the placeholder, a judge key), `credential` to the relay.
         first = {"env": secret_env}
-        if self.judge_credential:
-            # A fixed account key for the judge model (legacy group keys); a
-            # session login's pushed token serves both.
-            first["judge_credential"] = self.judge_credential
         self.open_session("run", first, credential)
 
     def open_session(self, action: str, first: Dict, credential: Optional[str]) -> None:
+        judge_credential = self.judge_credential.current() if self.judge_credential else None
         self.action = action
         self.concurrency = None
         argv = node_argv(self.executor, action, self.remote_spec_path, reverse=self.start_egress(), binary=self.node)
@@ -1873,6 +1872,8 @@ class RemoteRun:
             credential = self.pending_credential or credential
             if credential:
                 first = {**first, "credential": credential}
+            if judge_credential:
+                first = {**first, "judge_credential": self.pending_judge_credential or judge_credential}
             self.process.stdin.write((json.dumps(first) + "\n").encode())
             self.process.stdin.flush()
         threading.Thread(target=self.read_events, args=(self.process,), daemon=True).start()
@@ -1994,6 +1995,19 @@ class RemoteRun:
             return True
         except (AttributeError, BrokenPipeError, OSError, ValueError):
             self.log("向远程凭据代理推送新令牌失败；它继续使用旧令牌直到过期")
+            return False
+
+    def push_judge_credential(self, credential: str) -> bool:
+        try:
+            with self.stdin_lock:
+                self.pending_judge_credential = credential
+                if self.process is None:
+                    return True
+                self.process.stdin.write((json.dumps({"judge_credential": credential}) + "\n").encode())
+                self.process.stdin.flush()
+            return True
+        except (AttributeError, BrokenPipeError, OSError, ValueError):
+            self.log("向远程评委代理推送新令牌失败；它继续使用旧令牌直到过期")
             return False
 
     def hang_up(self) -> None:

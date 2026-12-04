@@ -176,7 +176,21 @@ The model is `"judges": {"gaia2-cli": {"model": "<id>"}}` in
 `workbench.json`, default `glm-5.3-flash` (the gateway's bare model id; a
 `metask/` prefix is dropped); a launch is refused when the account's model
 directory does not list it. The run record and the job view show the judge
-(`judge: {"model", "via": "metask"}`). Scores judged this way are not
+(`judge: {"model", "via": "metask"}`). An imported agent model defaults to
+using that same imported model as judge. To choose a separate imported judge,
+set `judges.<suite id>.model` to `<provider>/<model>`; for example:
+
+```json
+{"judges": {"workbuddy-web": {"model": "my-provider/my-model"}}}
+```
+
+This works for GAIA2, WorkBuddy Web and Office, in either authentication mode.
+The imported judge must offer `openai_chat`. Its upstream URL, authentication
+and key are independent of the agent's; the verifier still sees only its own
+placeholder. A judge using Metask is selected explicitly as `metask/<model>`
+(including `metask/<vendor>/<model>` for gateway model ids containing `/`).
+Imported judges are shown as `judge: {"model": "<provider>/<model>", "via": "provider"}`.
+Scores judged this way are not
 directly comparable with Harbor's published GAIA2 CLI numbers, which use
 `openai/gpt-4o-mini`. With provider authentication the judge keeps the
 external route: `OPENAI_API_KEY` (and optionally `OPENAI_BASE_URL`, default
@@ -732,11 +746,14 @@ metacodes-bench provider remove --id gw
   relay would read it as the executor itself. The check runs when a
   dataset is queued, at launch on the exact route written to the run, and on the
   executor against its own resolution before the relay connects. Import an
-  address both machines reach for the same gateway instead. A suite with an LLM judge (GAIA2, WorkBuddy Web and Office)
-  refuses them under Metask authentication, where the judge would go
-  through the run's relay to the imported upstream; under `--auth provider`
-  its judge reads the execution host's variables as for `--provider-config`
-  and the run is allowed.
+  address both machines reach for the same gateway instead. The same checks
+  apply to imported LLM judges. GAIA2, WorkBuddy Web and Office can use an
+  imported model as judge through `judges.<suite id>.model`; in Metask mode
+  an imported agent model also defaults to judging itself. Both routes are
+  pinned when queued, and changing either imported Provider before launch
+  refuses the queued item. The worker reads each key only at its pinned
+  revision. Without an explicit judge, GAIA2 under `--auth provider` keeps
+  using the execution host's judge environment variables.
 - HTTP: `GET /api/providers`,
   `POST /api/providers` (`id`, `base_url`, `api_key`, optional `name`,
   `protocol`, `auth`, `models`, `replace`, `probe`),

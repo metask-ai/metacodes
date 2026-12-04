@@ -236,7 +236,7 @@ JUDGE_TOKEN_ENV = "METACODES_BENCH_JUDGE_TOKEN"
 TRUST_BUNDLE = "/usr/local/share/metacodes-bench/ca-bundle.pem"
 GATEWAY_CA = "/usr/local/share/ca-certificates/metacodes-bench-gateway.crt"
 JUDGE_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
-JUDGE_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+JUDGE_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
 
 
 HOST_TRUST_BUNDLE = "host-ca-bundle.pem"
@@ -388,7 +388,8 @@ class TimingRelay:
     def __init__(self, target, credential, metrics_dir, *, bind="172.17.0.1", port=0,
                  auth_header="Authorization", auth_prefix="Bearer ", tls=False, public_host=None,
                  token=None, record=True, judge_token=None, judge_credential=None, connect=None,
-                 cert_dir=None, listener=None, sequence=0, model_gateway=False, server_context=None):
+                 cert_dir=None, listener=None, sequence=0, model_gateway=False, server_context=None,
+                 judge_route=None):
         # `credential` is the real upstream credential (a string or a source
         # with current()/refresh(stale)); `token` is the placeholder the
         # containers present (a fresh one when omitted). `record=False`
@@ -414,6 +415,16 @@ class TimingRelay:
         if isinstance(judge_credential, str):
             judge_credential = StaticCredential(judge_credential)
         self.judge_credential = judge_credential or self.credential
+        judge_route = judge_route or {}
+        judge_target = judge_route.get("upstream") or target
+        judge_origin = urlsplit(judge_target)
+        judge_prefix = upstream_prefix(judge_target)
+        judge_header = judge_route.get("auth_header", auth_header)
+        judge_auth_prefix = judge_route.get("auth_prefix", auth_prefix)
+        judge_connect = None
+        if judge_route.get("provider"):
+            from bench.harbor.bench.egress import connect_not_local
+            judge_connect = connect_not_local if judge_route.get("refuse_local_upstream") else None
         self.recording = record
         self.metrics_dir = Path(metrics_dir)
         self.lock = threading.Lock()
@@ -499,12 +510,16 @@ class TimingRelay:
                     return
                 presented = self.headers.get(auth_header, "")
                 credential = owner.credential
-                if owner.judge_token and same_secret(presented, auth_prefix + owner.judge_token):
+                route_origin, route_prefix = origin, prefix
+                route_header, route_auth_prefix, route_connect = auth_header, auth_prefix, connect
+                if owner.judge_token and same_secret(self.headers.get("Authorization", ""), "Bearer " + owner.judge_token):
                     # The verifier's judge: one route, one endpoint, no metrics.
                     if trial != JUDGE_ROUTE or suffix != "/v1/chat/completions" or not measured:
                         self.refuse(403)
                         return
                     credential, measured = owner.judge_credential, False
+                    route_origin, route_prefix = judge_origin, judge_prefix
+                    route_header, route_auth_prefix, route_connect = judge_header, judge_auth_prefix, judge_connect
                 elif not same_secret(presented, auth_prefix + owner.token):
                     self.refuse(401)
                     return
@@ -535,20 +550,22 @@ class TimingRelay:
                 shape = request_composition(body) if measured and suffix != "/v1/models" else None
                 try:
                     headers = {k: v for k, v in self.headers.items()
-                               if k.lower() not in HOP and k.lower() != auth_header.lower()}
+                               if k.lower() not in HOP and k.lower() not in
+                               ("authorization", "x-api-key", auth_header.lower(), route_header.lower())}
                     if model_gateway:
                         headers = {k: v for k, v in headers.items() if k.lower() in
                                    ("content-type", "accept", "anthropic-version", "anthropic-beta")}
                     headers["Accept-Encoding"] = "identity"
-                    upstream_path = prefix + suffix + ("?" + path.query if path.query else "")
-                    response = self.exchange(upstream_path, body, headers, secret)
+                    upstream_path = route_prefix + suffix + ("?" + path.query if path.query else "")
+                    route = (route_origin, route_header, route_auth_prefix, route_connect)
+                    response = self.exchange(upstream_path, body, headers, secret, route)
                     if response.status == 401:
                         # Nothing has reached the container yet: refresh the
                         # credential once and repeat the request.
                         fresh = credential.refresh(secret)
                         if fresh and fresh != secret:
                             response.read()
-                            response = self.exchange(upstream_path, body, headers, fresh)
+                            response = self.exchange(upstream_path, body, headers, fresh, route)
                     status = response.status
                     if model_gateway and 300 <= status < 400:
                         self.close_connection = True
@@ -587,23 +604,25 @@ class TimingRelay:
                         owner.record(trial, {"request": sequence, "started_at": started_at, **metric.finish(status, complete),
                                                 **({"composition": shape} if shape else {})})
 
-            def exchange(self, upstream_path, body, headers, secret):
+            def exchange(self, upstream_path, body, headers, secret, route):
+                route_origin, route_header, route_auth_prefix, route_connect = route
                 peer = secret if secret.startswith("mcpeer-") else None
-                if self.upstream and peer != self.upstream_peer:
+                identity = (route_origin, route_header, route_auth_prefix, peer)
+                if self.upstream and identity != self.upstream_peer:
                     self.upstream.close()
                     self.upstream = None
-                self.upstream_peer = peer
+                self.upstream_peer = identity
                 while True:
                     reused = self.upstream is not None
                     if not reused:
-                        cls = http.client.HTTPSConnection if origin.scheme == "https" else http.client.HTTPConnection
-                        options = {"context": manager_tls(origin, peer)} if peer else {}
-                        self.upstream = cls(origin.hostname, origin.port, timeout=1800, **options)
-                        if connect:
-                            self.upstream._create_connection = connect
+                        cls = http.client.HTTPSConnection if route_origin.scheme == "https" else http.client.HTTPConnection
+                        options = {"context": manager_tls(route_origin, peer)} if peer else {}
+                        self.upstream = cls(route_origin.hostname, route_origin.port, timeout=1800, **options)
+                        if route_connect:
+                            self.upstream._create_connection = route_connect
                     try:
                         self.upstream.request(self.command, upstream_path, body=body,
-                                              headers={**headers, auth_header: auth_prefix + secret})
+                                              headers={**headers, route_header: route_auth_prefix + secret})
                         return self.upstream.getresponse()
                     except (OSError, http.client.HTTPException):
                         # Only a kept-alive connection the upstream closed

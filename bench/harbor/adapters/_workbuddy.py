@@ -55,8 +55,9 @@ def judge(subset: str) -> Optional[Dict]:
 
 
 def check(subset: str, ctx) -> List[str]:
-    if subset in JUDGED and ctx.auth_mode() != "metask":
-        return [f"WorkBuddy {subset} 的 LLM 评委经 Metask 账号转发，目前只支持 Metask 账号模式（--auth metask）"]
+    if subset in JUDGED and ctx.auth_mode() != "metask" and not (ctx.cfg.get("judges") or {}).get(suite_id(subset)):
+        return [f"WorkBuddy {subset} 请在 judges.{suite_id(subset)}.model 配置导入的 <provider>/<model>，"
+                "或使用 Metask 账号模式（--auth metask）"]
     return []
 
 

@@ -1449,7 +1449,7 @@ const RUN_STATUS = { queued: '等待启动', starting: '准备环境', running: 
 
 const RUNNERS = { 'harbor-registry': 'Harbor 注册表', 'harbor-local': '本地生成数据集' };
 // The LLM judge that scores a suite/run: model id and how it is reached.
-const judgeText = (j) => '评委 ' + j.model + (j.via === 'metask' ? '（Metask 网关）' : j.via === 'host_env' ? '（执行机器环境变量）' : '');
+const judgeText = (j) => '评委 ' + j.model + (j.via === 'metask' ? '（Metask 网关）' : j.via === 'provider' ? '（导入的 Provider）' : j.via === 'host_env' ? '（执行机器环境变量）' : '');
 
 function openRunDialog() {
   if (document.querySelector('.run-dialog[open]')) return;

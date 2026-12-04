@@ -314,7 +314,7 @@ def check(ctx):
         problem = cached_hf_problem()
         if problem:
             reasons.append("准备 GAIA2 数据集需要访问 Hugging Face：" + problem + "（可设置 HF_ENDPOINT 指向镜像）")
-    if ctx.auth_mode() == "provider" and not ctx.env.get(JUDGE_KEY_ENV):
+    if ctx.auth_mode() == "provider" and not (ctx.cfg.get("judges") or {}).get(SUITE_ID) and not ctx.env.get(JUDGE_KEY_ENV):
         reasons.append(f"第三方 Provider 模式下 GAIA2 判分使用执行服务环境变量 {JUDGE_KEY_ENV}"
                        "（OPENAI_BASE_URL 默认 OpenRouter，JUDGE_MODEL 默认 openai/gpt-4o-mini），设置后重启服务")
     return reasons
