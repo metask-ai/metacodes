@@ -14,6 +14,7 @@ pub const file_change = @import("metacodes-guard").core.file_change;
 pub const file_reference = @import("metacodes-coding").core.file_reference;
 pub const goal = @import("metacodes-guard").core.goal;
 pub const image_capability = @import("metacodes-ai").api.image_capability;
+pub const agent_job_registry = @import("metacodes-coding").core.agent_job_registry;
 pub const job_registry = @import("metacodes-coding").core.job_registry;
 pub const json = @import("metacodes-ai").json;
 pub const mcp_canonical = @import("metacodes-coding").mcp.canonical;

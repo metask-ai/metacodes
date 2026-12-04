@@ -15,6 +15,12 @@ status, compatibility boundaries, and entry points are defined by
 - Zig source callers can use `ephemeral_query` for the CLI's side-question
   and recap prompts and one-turn child execution. Host-injected text keeps
   its `Host` label, and the CLI's provider request bytes are preserved.
+- **AgentCore bundles include the headless runner.** The bundle stages
+  `metacodes-runner` from the same commit with the release layout, its
+  validated TinyKG client and daemon, provenance receipts and licenses,
+  plus the existing BusyBox runtime on Linux and Windows. Manifest checks
+  and source-free consumer checks cover the added payloads.
+
 - **Bench's forward gateway supports per-sandbox network policies.**
   A local authenticated registration API stores `open`, `deny` or domain
   allowlists before sandbox creation. Squid checks persistent and decrypted

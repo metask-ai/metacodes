@@ -79,8 +79,8 @@ which grow the root from 80 to 144 bytes; the MCP table grows from 40 to 104
 bytes with the configuration and login slots, the Skill table from 32 to 40
 with `set_overrides`, the Team table from 24 to 40 with `deliver_message` and
 `read_inbox`, the Session table from 56 to 72 with `run_shell` and
-`request_background`, and the Session Control table from 88 to 128 with
-`set_run_policy`, `reload_hooks` (see "Run policy, shell commands and
+`request_background`, and the Session Control table from 88 to 136 with
+`poll_events`, `set_run_policy`, `reload_hooks` (see "Run policy, shell commands and
 hooks"), `set_reasoning_effort`, `set_route` and `set_additional_directories`
 (see "Route, reasoning effort and additional directories"). A Run that reaches its cost budget or a Host's background request
 ends with the new stop reasons `budget` (9) and `backgrounded` (10).
@@ -105,9 +105,9 @@ optional-capability negotiation, or compatibility shim:
 - `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 30`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
-  40, 72, 128, 40, 104, 40, 40, 80, 56, 40, 16, 40, 56, 32, and 40 bytes;
-- the root plus child tables expose 89 functions: root `buffer_release` and
-  88 domain slots;
+  40, 72, 136, 40, 104, 40, 40, 80, 56, 40, 16, 40, 56, 32, and 40 bytes;
+- the root plus child tables expose 90 functions: root `buffer_release` and
+  89 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
@@ -224,7 +224,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
 | 32 | `session` | non-null 72-byte table |
-| 40 | `session_control` | non-null 128-byte table |
+| 40 | `session_control` | non-null 136-byte table |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 112-byte table |
 | 64 | `goal` | non-null 40-byte table |
@@ -582,13 +582,60 @@ Events describe observations, not commands. A Host may render, aggregate,
 persist, or ignore them; consuming an event never drives the core execution
 loop.
 
-`on_event` is a non-durable Run observation stream delivered serially per
+`on_event` is a non-durable observation stream delivered serially per
 Session. A Host processes one Session's events in callback-arrival order, and
 the callback is not concurrently re-entered for that Session even when events
 originate from concurrent Tool workers. Different Sessions have no global
 ordering and may invoke their callbacks concurrently. The stream has no common
 event sequence number, cursor, replay, or exactly-once contract; only
 `run_state.transition_seq` orders RunState snapshots.
+
+`SessionCallbacksV1` is 80 bytes. Its appended `flags` word at offset 72
+defaults to zero. `CALLBACK_FLAG_DIAGNOSTIC_EVENTS` (1) enables `diag_*`;
+`CALLBACK_FLAG_EXTENDED_EVENTS` (2) enables the other kernel observations.
+The bits are independent; unknown bits are `INVALID_ARGUMENT` at create and
+restore. With zero flags the existing event kinds and encoded bytes stay the
+same. Python exposes `diagnostic_events` and `extended_events`, Node
+`diagnosticEvents` and `extendedEvents`; Zig and Rust set the callback flags.
+
+Both flags provide a projection for every CoreEvent kind. Each new tagged
+payload matches the `data` bytes from `core/protocol/wire.zig`; the ABI wraps
+that data as `{"tag":data}`. Existing fork projection and child-event boundaries
+still apply. These are the wire comparison exceptions:
+
+| Observation | ABI behavior | Reason |
+|---|---|---|
+| `stream_done` | Keeps the existing `{}` payload; wire uses `null` | Preserves the default Host's bytes |
+| Strings with invalid UTF-8 | Repairs invalid bytes to U+FFFD | The ABI guarantees valid UTF-8 JSON |
+| `file_changes` with an invalid or truncated UTF-8 diff | Keeps only a valid prefix and clears `diff_complete` | Preserves the existing file-change completeness contract |
+| `config_changed` axes other than `mode` | The Host records model, route, reasoning and directory changes after its API call | The kernel's source is `PermissionContext.setMode` |
+| `session_lifecycle` | The Host records creation and closure; the typed wire projection supports both values | Session creation and destruction own that stream boundary |
+| ABI `run_state`, `model_error` and `permission_provenance` | Retain their existing ABI schemas | They have no corresponding CoreEvent variant |
+
+With extended events, a successful mode change emits `config_changed` once
+from the permission context. Setting the current mode again emits nothing.
+Idle events use `on_event(ctx, null, event_json)`: there is no Run identity,
+and the callback's Session context identifies the owner. Events during a Run
+keep their existing RunContext.
+
+The Host calls `session_control->poll_events(session, out_error)` from its
+idle loop to deliver newly completed background agents and a coalesced
+`tasks_changed.invalidated` when the local ledger changed since the previous
+poll. It reuses the registry's completion drain; that marker is independent
+of notices delivered to the model. A second unchanged poll emits nothing.
+Mode changes arrive during the mutation itself. Polling starts no worker or
+provider request and consumes no run id; it is a status-only call. A Run,
+compact, checkpoint or other facade call in progress returns `BUSY`, including
+re-entry from these callbacks. `jobs.list_tasks` remains callable in them.
+Without extended events, polling succeeds without delivering events.
+
+A rejected idle observation or an admitted poll that cannot construct its
+observations returns the callback failure status and poisons the Session,
+as a Run observation failure does. A mode change is already committed when
+its observation is delivered. The Host may still stop background work and
+destroy the poisoned Session. The Session Control table appends `poll_events`
+at offset 128; Zig exposes `pollEvents`, Rust `poll_events`, Python
+`Session.poll_events()` and Node `Session.pollEvents()`.
 
 `on_event` is mandatory in Revision 30. `run_state` is emitted for admitted-run
 start, phase/tool-set/turn/tool-call changes, and terminal closure; it is not a
@@ -3591,6 +3638,8 @@ CLI's behavior asks for it:
 | Span recording and OTLP export | off | on | `RuntimeSettingsV1.telemetry_code` = `TELEMETRY_ON` |
 | Starting the TinyKG service a graph needs | never | with its own executable | `RuntimeSettingsV1.kg_service_executable` |
 | Claude Code hooks | none | loaded at start | `session_control->reload_hooks` |
+| Diagnostic observations | off | handled by CLI diagnostics | `SessionCallbacksV1.flags` `CALLBACK_FLAG_DIAGNOSTIC_EVENTS` |
+| Extended kernel observations | off | available to the CLI backend | `SessionCallbacksV1.flags` `CALLBACK_FLAG_EXTENDED_EVENTS`; call `poll_events` while idle |
 | Telling the model when background commands end | off | on | `set_run_policy` `background_job_notifications` |
 | Progress-update reminder during silent tool rounds | off | on | `RuntimeConfigV1.progress_updates` |
 | Sub-agent tier names (`low`/`mid`/`high`) | the parent's model | the provider's configured tiers | `set_run_policy` `model_tiers` |
@@ -3686,7 +3735,7 @@ yet; its budget bounds it.
 
 | Path | Concurrency/ordering | Failure semantics |
 |---|---|---|
-| `on_event` | Serialized within one Session; different Sessions may call shared Host state concurrently | Any value other than `METASK_AGENTCORE_EVENT_CONTINUE` aborts the Run and poisons the Session |
+| `on_event` | Serialized within one Session; different Sessions may call shared Host state concurrently; an idle observation has a null RunContext | Any value other than `METASK_AGENTCORE_EVENT_CONTINUE` poisons the Session and fails the driving Run, mutation or poll |
 | Host tool `execute` | Different Sessions and parallel tool calls in one Session may invoke it concurrently | `METASK_AGENTCORE_HOST_FAILED`/`METASK_AGENTCORE_HOST_REJECTED` becomes a normal tool result; `METASK_AGENTCORE_HOST_FATAL` aborts and poisons without a model-visible tool result |
 | `on_ui_request` | Synchronous in the Run path | `METASK_AGENTCORE_UI_UNAVAILABLE` is an ordinary reusable outcome; fatal/unknown status or invalid, mismatched, or oversized response aborts and poisons |
 | release callbacks | Exactly once for every accepted Host-owned buffer; no thread affinity | Must not re-enter Run or destroy |
@@ -3696,7 +3745,8 @@ yet; its budget bounds it.
 | `jobs->list_tasks` | May overlap any call on the same handle except `destroy`, including a Run and its callbacks; copies the local task ledger under the task-store lock | A refusal changes no Session state; the returned JSON owns its bytes |
 | `session_abort_compact` | May run concurrently only with the matching synchronous compact | Cancellation propagates to in-flight provider I/O |
 | `set_prompt_profile` | An idle-Session mutation like `set_model`; never concurrent with a Run, compact, checkpoint, or another mutation | Busy Session returns `STATUS_BUSY`; refusal leaves the profile unchanged |
-| `update_permission_mode` | An idle-Session mutation like `update_permission_rules`; never concurrent with a Run (including from its callbacks), compact, checkpoint, or another mutation | Busy Session returns `STATUS_BUSY`; any refusal leaves mode, policy generation and grants unchanged |
+| `update_permission_mode` | An idle-Session mutation like `update_permission_rules`; never concurrent with a Run (including from its callbacks), compact, checkpoint, or another mutation | Validation or busy refusal leaves mode, policy generation and grants unchanged; an enabled observation failure occurs after publication and poisons the Session |
+| `poll_events` | Idle-only; callbacks are serialized with other observations | An admitted observation failure poisons the Session; busy refusal changes nothing |
 | `goal->get` | Like `describe`: never concurrent with a Run, compact, checkpoint, or mutation | Busy Session returns `STATUS_BUSY`; a Run reports goal changes as `goal_updated` events instead |
 | `goal->set`, `update`, `clear` | Idle-Session mutations like `set_prompt_profile` | Busy Session returns `STATUS_BUSY`; every refusal leaves the goal unchanged |
 | `lock_process_spawn`, `unlock_process_spawn` | Any thread, any time, independent of Runtimes and Sessions; each lock is paired with one unlock on the same thread | Cannot fail; holding the lock across a library call or from a callback can deadlock the library's own spawns |

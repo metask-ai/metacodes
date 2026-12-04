@@ -446,6 +446,30 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(result.text, "answer")
         self.assertEqual(result.stop_reason, "end_turn")
 
+    def test_idle_observations_keep_their_scope_and_report_listener_errors(self) -> None:
+        events = []
+        run_events = []
+
+        def observe(event):
+            events.append(event)
+            if event.get("config_changed", {}).get("mode") == "default":
+                raise KeyError("idle listener bug")
+
+        with MockProvider([("text", "answer"), ("text", "again")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider, diagnostic_events=True, extended_events=True, on_event=observe)
+                session.set_permission_mode("accept_edits")
+                self.assertEqual(session.run("one", on_event=run_events.append).text, "answer")
+                self.assertEqual(sum("config_changed" in event for event in events), 1)
+                self.assertFalse(any("config_changed" in event for event in run_events))
+                self.assertTrue(any("diag_turn_begin" in event for event in run_events))
+                self.assertTrue(any("stream_begin" in event for event in run_events))
+                session.poll_events()
+                with self.assertRaisesRegex(KeyError, "idle listener bug"):
+                    session.set_permission_mode("default")
+                self.assertEqual(session.describe()["permission_mode"], "default")
+                self.assertEqual(session.run("two").text, "again")
+
     def test_shell_tool_requires_a_shell_policy(self) -> None:
         with MockProvider([]) as provider:
             with metacodes.Runtime(tools=["Bash"]) as runtime:

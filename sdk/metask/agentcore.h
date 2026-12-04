@@ -327,6 +327,10 @@ extern "C" {
 #define METASK_AGENTCORE_CHECKPOINT_IO_FAILED 1u
 #define METASK_AGENTCORE_CHECKPOINT_IO_FATAL 2u
 
+#define METASK_AGENTCORE_CALLBACK_FLAG_DIAGNOSTIC_EVENTS UINT64_C(1)
+#define METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS UINT64_C(2)
+#define METASK_AGENTCORE_CALLBACK_FLAGS_ALL UINT64_C(3)
+
 #define METASK_AGENTCORE_EVENT_CONTINUE 0u
 #define METASK_AGENTCORE_EVENT_FATAL 1u
 #define METASK_AGENTCORE_UI_ANSWERED 0u
@@ -695,6 +699,7 @@ typedef struct {
     metask_agentcore_on_ui_request_fn_v1 on_ui_request;
     metask_agentcore_release_response_fn_v1 release_response;
     uint64_t reserved[4];
+    uint64_t flags;
 } metask_agentcore_session_callbacks_v1;
 
 /* Default-deny authorization over concrete skill_id values from exactly one
@@ -1153,6 +1158,8 @@ typedef uint32_t (*metask_agentcore_session_restore_fn_v1)(
     metask_agentcore_owned_bytes_v1 *, metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_session_destroy_fn_v1)(
     metask_agentcore_session *, metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_session_poll_events_fn_v1)(
+    metask_agentcore_session *, metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_session_stop_background_fn_v1)(
     metask_agentcore_session *, metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_session_describe_fn_v1)(
@@ -1355,6 +1362,7 @@ typedef struct metask_agentcore_session_control_api_v1 {
     metask_agentcore_session_json_request_fn_v1 set_reasoning_effort;
     metask_agentcore_session_json_request_fn_v1 set_route;
     metask_agentcore_session_json_request_fn_v1 set_additional_directories;
+    metask_agentcore_session_poll_events_fn_v1 poll_events;
 } metask_agentcore_session_control_api_v1;
 
 typedef struct metask_agentcore_skill_api_v1 {
@@ -1592,6 +1600,7 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
                (metask_agentcore_session_json_request_fn_v1)0 &&
            api->session_control->set_additional_directories !=
                (metask_agentcore_session_json_request_fn_v1)0 &&
+           api->session_control->poll_events != (metask_agentcore_session_poll_events_fn_v1)0 &&
            api->skill != (const metask_agentcore_skill_api_v1 *)0 &&
            ((uintptr_t)api->skill % sizeof(void *)) == 0 &&
            api->skill->struct_size == sizeof(*api->skill) &&
@@ -1788,7 +1797,7 @@ METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_PREVIEW_ALL ==
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_model_price_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_process_plugin_source_v1, 48);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_plugin_config_v1, 72);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_callbacks_v1, 72);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_callbacks_v1, 80);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_policy_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_permission_rule_set_v1, 88);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_selector_v1, 80);
@@ -1817,7 +1826,7 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_export_result_v1, 96);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_restore_config_v1, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_api_v1, 72);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 128);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 136);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_api_v1, 112);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_api_v1, 40);
@@ -1971,6 +1980,10 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, skill, 48);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, mcp, 56);
 
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_jobs_api_v1, stop_all, 48);
+
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_callbacks_v1, flags, 72);
+
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, poll_events, 128);
 
 #undef METASK_AGENTCORE_ASSERT_OFFSET
 #undef METASK_AGENTCORE_ASSERT_SIZE

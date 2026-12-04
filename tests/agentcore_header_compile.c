@@ -57,7 +57,8 @@ _Static_assert(sizeof(metask_agentcore_session_api_v1) == 72,
                "Session table layout changed");
 _Static_assert(METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 == 16384ULL,
                "credential byte limit changed");
-_Static_assert(sizeof(metask_agentcore_session_control_api_v1) == 128,
+_Static_assert(sizeof(metask_agentcore_session_control_api_v1) == 136 &&
+                   offsetof(metask_agentcore_session_control_api_v1, poll_events) == 128,
                "Session Control table layout changed");
 _Static_assert(sizeof(metask_agentcore_skill_api_v1) == 40,
                "Skill table layout changed");
