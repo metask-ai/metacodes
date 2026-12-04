@@ -163,7 +163,7 @@ pub const SEARCH_TOOLS = [_][]const u8{ "Glob", "Grep" };
 
 pub fn searchToolsRegistered() bool {
     const bash_is_posix = switch (shell.detectBashTool().kind) {
-        .sh, .bash => true,
+        .sh, .bash, .busybox => true,
         .powershell, .cmd => false,
     };
     return !bash_is_posix and @import("metacodes-base").util.toolchain.ripgrepAvailable();

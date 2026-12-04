@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agentcore_contract as contract  # noqa: E402  (same directory, stdlib only)
+from release_common import CutError  # noqa: E402  (same directory, stdlib only)
+
+SCOPE = "@metask-labs"
+REPOSITORY = {"type": "git", "url": "git+https://github.com/metask-ai/metacodes.git"}
+HOMEPAGE = "https://github.com/metask-ai/metacodes"
+AUTHOR = "Metask Lab"
+LICENSE = "MIT"
+PLACEHOLDER_VERSION = "0.0.0-placeholder"
+MINIMUM_NPM = (11, 5, 1)
+STABLE_VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+NPM_PLATFORMS: Dict[str, Tuple[str, str]] = {
+    "aarch64-macos": ("darwin", "arm64"),
+    "x86_64-macos": ("darwin", "x64"),
+    "x86_64-linux-gnu": ("linux", "x64"),
+    "aarch64-linux-gnu": ("linux", "arm64"),
+    "x86_64-windows-gnu": ("win32", "x64"),
+}
+POSIX_TARGETS = ("aarch64-macos", "x86_64-macos", "x86_64-linux-gnu", "aarch64-linux-gnu")
+PLAN_FILE = "packages.json"
+
+AGENTCORE_LOADER = """'use strict';
+
+const name = `@metask-labs/agentcore-${process.platform}-${process.arch}`;
+let platformPackage;
+try {
+  platformPackage = require.resolve(name);
+} catch {
+  throw new Error(`@metask-labs/agentcore: no build for ${process.platform}-${process.arch} (${name} is not installed; it is an optional dependency, so check that optional dependencies were not omitted)`);
+}
+module.exports = require(platformPackage);
+"""
+
+METACODES_LAUNCHER = """#!/usr/bin/env node
+'use strict';
+
+const { spawn } = require('node:child_process');
+const path = require('node:path');
+
+const name = `@metask-labs/metacodes-${process.platform}-${process.arch}`;
+let root;
+try {
+  root = path.dirname(require.resolve(`${name}/package.json`));
+} catch {
+  console.error(`metacodes: no build for ${process.platform}-${process.arch} (${name} is not installed; it is an optional dependency, so check that optional dependencies were not omitted)`);
+  process.exit(1);
+}
+const executable = path.join(root, 'unit', 'bin', process.platform === 'win32' ? 'metacodes.exe' : 'metacodes');
+const child = spawn(executable, process.argv.slice(2), { stdio: 'inherit' });
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  process.on(signal, () => child.kill(signal));
+}
+child.on('error', (error) => {
+  console.error(`metacodes: cannot start ${executable}: ${error.message}`);
+  process.exit(1);
+});
+child.on('exit', (code, signal) => {
+  if (signal) {
+    process.removeAllListeners(signal);
+    process.kill(process.pid, signal);
+    return;
+  }
+  process.exit(code === null ? 1 : code);
+});
+"""
+
+
+class NpmError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Product:
+    name: str
+    description: str
+    targets: Tuple[str, ...]
+
+
+AGENTCORE = Product("agentcore", "Embed the metacodes agent runtime (AgentCore C ABI) in Node.js", POSIX_TARGETS)
+METACODES = Product("metacodes", "metacodes, the coding agent CLI", POSIX_TARGETS + ("x86_64-windows-gnu",))
+PRODUCTS = (AGENTCORE, METACODES)
+
+
+@dataclass(frozen=True)
+class Package:
+    name: str
+    version: str
+    directory: Path
+
+
+def platform_suffix(target: str) -> str:
+    os_name, cpu = NPM_PLATFORMS[target]
+    return f"{os_name}-{cpu}"
+
+
+def package_name(product: Product, target: Optional[str] = None) -> str:
+    base = f"{SCOPE}/{product.name}"
+    return base if target is None else f"{base}-{platform_suffix(target)}"
+
+
+def all_package_names() -> List[str]:
+    names = []
+    for product in PRODUCTS:
+        names.extend(package_name(product, target) for target in product.targets)
+        names.append(package_name(product))
+    return names
+
+
+def safe_member(name: str, strip: str) -> Optional[PurePosixPath]:
+    path = PurePosixPath(name)
+    if path.is_absolute() or ".." in path.parts or "\\" in name:
+        raise NpmError(f"unsafe archive member: {name!r}")
+    if not path.parts or path.parts[0] != strip:
+        raise NpmError(f"archive member {name!r} is outside {strip}/")
+    inner = path.parts[1:]
+    return PurePosixPath(*inner) if inner else None
+
+
+def write_member(destination: Path, relative: PurePosixPath, data: bytes, executable: bool) -> None:
+    target = destination.joinpath(*relative.parts)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    target.chmod(0o755 if executable else 0o644)
+
+
+def extract_tar(archive: Path, strip: str, destination: Path) -> None:
+    with tarfile.open(archive, "r:gz") as tar:
+        for member in tar.getmembers():
+            relative = safe_member(member.name, strip)
+            if relative is None or member.isdir():
+                continue
+            if not member.isfile():
+                raise NpmError(f"{archive.name}: {member.name} is not a regular file")
+            data = tar.extractfile(member).read()
+            write_member(destination, relative, data, bool(member.mode & stat.S_IXUSR))
+
+
+def extract_zip(archive: Path, strip: str, destination: Path) -> None:
+    with zipfile.ZipFile(archive) as bundle:
+        for info in bundle.infolist():
+            relative = safe_member(info.filename, strip)
+            if relative is None or info.is_dir():
+                continue
+            write_member(destination, relative, bundle.read(info), info.filename.endswith(".exe"))
+
+
+def write_json(path: Path, value: dict) -> None:
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+
+def common_fields(name: str, version: str, description: str) -> dict:
+    return {
+        "name": name,
+        "version": version,
+        "description": description,
+        "license": LICENSE,
+        "author": AUTHOR,
+        "homepage": HOMEPAGE,
+        "repository": REPOSITORY,
+    }
+
+
+def one_version(found: Dict[str, Tuple[str, Path]], kind: str) -> str:
+    versions = sorted({version for version, _ in found.values()})
+    if len(versions) != 1:
+        raise NpmError(f"expected one {kind} version in the release assets, found {versions}")
+    return versions[0]
+
+
+def npm_package_version(coordinate: str) -> str:
+    try:
+        base, development = contract.base_of_built(coordinate)
+    except CutError as error:
+        raise NpmError(str(error)) from error
+    return contract.node_version(f"{base}-dev" if development else base)
+
+
+def find_assets(dist: Path, prefix: str, suffixes: Sequence[str], product: Product) -> Dict[str, Tuple[str, Path]]:
+    found: Dict[str, Tuple[str, Path]] = {}
+    for target in product.targets:
+        pattern = re.compile(rf"^{re.escape(prefix)}(?P<version>[0-9][0-9A-Za-z.+-]*)-{re.escape(target)}(?:{'|'.join(map(re.escape, suffixes))})$")
+        matches = [(m.group("version"), path) for path in sorted(dist.iterdir()) for m in [pattern.match(path.name)] if m]
+        if not matches:
+            raise NpmError(f"no {product.name} asset for {target} in {dist}")
+        if len(matches) > 1:
+            raise NpmError(f"two {product.name} assets for {target}: {', '.join(path.name for _, path in matches)}")
+        found[target] = matches[0]
+    return found
+
+
+def stage_agentcore(dist: Path, out: Path) -> List[Package]:
+    found = find_assets(dist, "metacodes-node-", [".tgz"], AGENTCORE)
+    version = npm_package_version(one_version(found, "AgentCore"))
+    packages = []
+    for target in AGENTCORE.targets:
+        os_name, cpu = NPM_PLATFORMS[target]
+        name = package_name(AGENTCORE, target)
+        directory = out / name.split("/")[1]
+        extract_tar(found[target][1], "package", directory)
+        original = json.loads((directory / "package.json").read_text(encoding="utf-8"))
+        if original.get("version") != version:
+            raise NpmError(f"{found[target][1].name} declares version {original.get('version')}, not {version}")
+        manifest = common_fields(name, version, f"{AGENTCORE.description} ({os_name}-{cpu} build)")
+        manifest.update({
+            "main": original["main"],
+            "types": original["types"],
+            "engines": original["engines"],
+            "os": [os_name],
+            "cpu": [cpu],
+            "files": original["files"],
+            "keywords": original.get("keywords", []),
+        })
+        write_json(directory / "package.json", manifest)
+        packages.append(Package(name, version, directory))
+    main = out / AGENTCORE.name
+    main.mkdir(parents=True)
+    first = packages[0].directory
+    shutil.copyfile(first / "index.d.ts", main / "index.d.ts")
+    shutil.copyfile(first / "README.md", main / "README.md")
+    (main / "index.js").write_text(AGENTCORE_LOADER, encoding="utf-8")
+    manifest = common_fields(package_name(AGENTCORE), version, AGENTCORE.description)
+    manifest.update({
+        "main": "index.js",
+        "types": "index.d.ts",
+        "engines": json.loads((first / "package.json").read_text(encoding="utf-8"))["engines"],
+        "os": sorted({NPM_PLATFORMS[target][0] for target in AGENTCORE.targets}),
+        "files": ["index.js", "index.d.ts", "README.md"],
+        "optionalDependencies": {package.name: version for package in packages},
+    })
+    write_json(main / "package.json", manifest)
+    packages.append(Package(package_name(AGENTCORE), version, main))
+    return packages
+
+
+def stage_metacodes(dist: Path, out: Path, root: Path) -> List[Package]:
+    found = find_assets(dist, "metacodes-", [".tar.gz", ".zip"], METACODES)
+    coordinate = one_version(found, "metacodes")
+    version = npm_package_version(coordinate)
+    packages = []
+    for target in METACODES.targets:
+        os_name, cpu = NPM_PLATFORMS[target]
+        name = package_name(METACODES, target)
+        directory = out / name.split("/")[1]
+        archive = found[target][1]
+        strip = f"metacodes-{coordinate}-{target}"
+        if archive.name.endswith(".zip"):
+            extract_zip(archive, strip, directory / "unit")
+        else:
+            extract_tar(archive, strip, directory / "unit")
+        executable = "metacodes.exe" if os_name == "win32" else "metacodes"
+        if not (directory / "unit" / "bin" / executable).is_file():
+            raise NpmError(f"{archive.name} has no bin/{executable}")
+        (directory / "README.md").write_text(f"The {os_name}-{cpu} build of `{package_name(METACODES)}`. Install that package instead.\n", encoding="utf-8")
+        manifest = common_fields(name, version, f"{METACODES.description} ({os_name}-{cpu} build)")
+        manifest.update({"os": [os_name], "cpu": [cpu], "files": ["unit/", "README.md"], "preferUnplugged": True})
+        write_json(directory / "package.json", manifest)
+        packages.append(Package(name, version, directory))
+    main = out / METACODES.name
+    (main / "bin").mkdir(parents=True)
+    (main / "bin" / "metacodes.js").write_text(METACODES_LAUNCHER, encoding="utf-8")
+    (main / "bin" / "metacodes.js").chmod(0o755)
+    shutil.copyfile(root / "README.md", main / "README.md")
+    manifest = common_fields(package_name(METACODES), version, METACODES.description)
+    manifest.update({
+        "bin": {"metacodes": "bin/metacodes.js"},
+        "engines": {"node": ">=18"},
+        "os": sorted({NPM_PLATFORMS[target][0] for target in METACODES.targets}),
+        "files": ["bin/", "README.md"],
+        "optionalDependencies": {package.name: version for package in packages},
+    })
+    write_json(main / "package.json", manifest)
+    packages.append(Package(package_name(METACODES), version, main))
+    return packages
+
+
+def stage(dist: Path, out: Path, root: Path) -> List[Package]:
+    if out.exists() and any(out.iterdir()):
+        raise NpmError(f"{out} is not empty")
+    out.mkdir(parents=True, exist_ok=True)
+    return stage_agentcore(dist, out) + stage_metacodes(dist, out, root)
+
+
+Runner = Callable[[Sequence[str], Optional[Path]], subprocess.CompletedProcess]
+
+
+def run(argv: Sequence[str], cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
+    return subprocess.run(list(argv), cwd=None if cwd is None else str(cwd), capture_output=True, text=True)
+
+
+def run_attached(argv: Sequence[str], cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
+    return subprocess.run(list(argv), cwd=None if cwd is None else str(cwd))
+
+
+def npm() -> str:
+    return shutil.which("npm") or "npm"
+
+
+def pack(packages: Sequence[Package], out: Path, runner: Runner = run) -> List[dict]:
+    out.mkdir(parents=True, exist_ok=True)
+    plan = []
+    for package in packages:
+        result = runner([npm(), "pack", "--json", "--pack-destination", str(out.resolve())], package.directory)
+        if result.returncode != 0:
+            raise NpmError(f"npm pack {package.name} failed: {result.stderr.strip()}")
+        report = json.loads(result.stdout)
+        entries = report if isinstance(report, list) else list(report.values())
+        filename = entries[0]["filename"]
+        plan.append({"name": package.name, "version": package.version, "file": Path(filename).name})
+    write_json(out / PLAN_FILE, {"packages": plan})
+    return plan
+
+
+def read_plan(directory: Path) -> List[dict]:
+    plan = json.loads((directory / PLAN_FILE).read_text(encoding="utf-8"))["packages"]
+    if [entry["name"] for entry in plan] != all_package_names():
+        raise NpmError(f"{PLAN_FILE} does not list the npm packages in publishing order")
+    return plan
+
+
+def npm_version(runner: Runner = run) -> Tuple[int, ...]:
+    result = runner([npm(), "--version"], None)
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)", result.stdout.strip())
+    if result.returncode != 0 or match is None:
+        raise NpmError(f"cannot read the npm version: {result.stderr.strip() or result.stdout.strip()}")
+    return tuple(int(part) for part in match.groups())
+
+
+def published(name: str, version: str, runner: Runner = run) -> bool:
+    result = runner([npm(), "view", f"{name}@{version}", "version", "--json"], None)
+    if result.returncode == 0:
+        return bool(result.stdout.strip())
+    if "E404" in result.stderr:
+        return False
+    raise NpmError(f"npm view {name}@{version} failed: {result.stderr.strip()}")
+
+
+def dist_tag(version: str) -> str:
+    return "latest" if STABLE_VERSION.match(version) else "next"
+
+
+def publish(directory: Path, dry_run: bool, runner: Runner = run) -> List[str]:
+    plan = read_plan(directory)
+    if not dry_run:
+        if npm_version(runner) < MINIMUM_NPM:
+            raise NpmError(f"trusted publishing needs npm {'.'.join(map(str, MINIMUM_NPM))} or newer")
+        unstable = [f"{entry['name']}@{entry['version']}" for entry in plan if not STABLE_VERSION.match(entry["version"])]
+        if unstable:
+            raise NpmError(f"only X.Y.Z versions are published: {', '.join(unstable)}")
+    done = []
+    for entry in plan:
+        spec = f"{entry['name']}@{entry['version']}"
+        if not dry_run and published(entry["name"], entry["version"], runner):
+            done.append(f"{spec} already published")
+            continue
+        argv = [npm(), "publish", str((directory / entry["file"]).resolve()), "--access", "public", "--tag", dist_tag(entry["version"])]
+        argv.append("--dry-run" if dry_run else "--provenance")
+        result = runner(argv, None)
+        if result.returncode != 0:
+            raise NpmError(f"npm publish {spec} failed: {result.stderr.strip()}")
+        done.append(f"{spec} {'checked' if dry_run else 'published'}")
+    return done
+
+
+def bootstrap(runner: Runner = run, attached: Runner = run_attached) -> List[str]:
+    done = []
+    for name in all_package_names():
+        if published(name, PLACEHOLDER_VERSION, runner):
+            done.append(f"{name} already reserved")
+            continue
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            write_json(directory / "package.json", common_fields(name, PLACEHOLDER_VERSION, "Reserved for a metacodes release published from GitHub Actions"))
+            (directory / "README.md").write_text(f"`{name}` is published by https://github.com/metask-ai/metacodes. This placeholder holds no code.\n", encoding="utf-8")
+            if attached([npm(), "publish", "--access", "public", "--tag", "placeholder"], directory).returncode != 0:
+                raise NpmError(f"npm publish {name} failed")
+        if attached([npm(), "deprecate", f"{name}@{PLACEHOLDER_VERSION}", "Placeholder with no code; install a released version"], None).returncode != 0:
+            raise NpmError(f"npm deprecate {name} failed")
+        done.append(f"{name} reserved")
+    return done
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="npm_publish.py")
+    commands = parser.add_subparsers(dest="command", required=True)
+    stage_parser = commands.add_parser("stage")
+    stage_parser.add_argument("--dist", type=Path, required=True)
+    stage_parser.add_argument("--work", type=Path, required=True)
+    stage_parser.add_argument("--out", type=Path, required=True)
+    publish_parser = commands.add_parser("publish")
+    publish_parser.add_argument("--packages", type=Path, required=True)
+    publish_parser.add_argument("--dry-run", action="store_true")
+    commands.add_parser("bootstrap")
+    commands.add_parser("names")
+    args = parser.parse_args(argv)
+    root = Path(__file__).resolve().parents[1]
+    try:
+        if args.command == "stage":
+            lines = [f"{entry['name']}@{entry['version']} {entry['file']}" for entry in pack(stage(args.dist, args.work, root), args.out)]
+        elif args.command == "publish":
+            lines = publish(args.packages, args.dry_run)
+        elif args.command == "bootstrap":
+            lines = bootstrap()
+        else:
+            lines = all_package_names()
+    except NpmError as error:
+        print(f"npm_publish.py: {error}", file=sys.stderr)
+        return 1
+    print("\n".join(lines))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

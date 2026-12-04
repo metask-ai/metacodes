@@ -112,6 +112,27 @@ const RipgrepPin = struct {
     license: []const u8,
 };
 
+const BusyboxPin = struct {
+    license: []const u8,
+    artifacts: []const struct {
+        targets: []const []const u8,
+        version: []const u8,
+        revision: []const u8,
+        upstream: []const u8,
+    },
+};
+
+const BusyboxArtifact = @typeInfo(@FieldType(BusyboxPin, "artifacts")).pointer.child;
+
+fn busyboxArtifact(pin: BusyboxPin, family: []const u8) ?BusyboxArtifact {
+    for (pin.artifacts) |artifact| {
+        for (artifact.targets) |candidate| {
+            if (std.mem.eql(u8, candidate, family)) return artifact;
+        }
+    }
+    return null;
+}
+
 const TinykgContract = struct {
     tinykg_version: []const u8,
     source_repository: []const u8,
@@ -177,6 +198,8 @@ pub fn main(init: std.process.Init) !void {
     const changelog_rel = try std.fmt.allocPrint(allocator, "share/doc/CHANGELOG-{s}.md", .{declared_version});
 
     const ripgrep_pin = try readJson(RipgrepPin, allocator, init.io, "vendor/ripgrep/manifest.json");
+    const busybox_pin = try readJson(BusyboxPin, allocator, init.io, "vendor/busybox/manifest.json");
+    const busybox_rel: []const u8 = if (is_windows) "bin/busybox.exe" else "bin/busybox";
     const tinykg_contract = try readJson(TinykgContract, allocator, init.io, "deps/tinykg.json");
     const tinykg_bundle = try readJson(TinykgBundle, allocator, init.io, "vendor/tinykg/manifest.json");
     const provenance_rel = "vendor/tinykg/tinykg.provenance.json";
@@ -241,7 +264,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const components = [_]Component{
+    const fixed_components = [_]Component{
         .{
             .role = "primary_executable",
             .name = "metacodes",
@@ -314,6 +337,25 @@ pub fn main(init: std.process.Init) !void {
             .purpose = "Lean project-rule gate",
         },
     };
+    const components: []const Component = if (contract.shipsBusybox(os)) blk: {
+        const family = try std.fmt.allocPrint(allocator, "{s}-{s}", .{ architecture, os });
+        const artifact = busyboxArtifact(busybox_pin, family) orelse {
+            std.debug.print("{s}: vendor/busybox/manifest.json has no artifact for {s}\n", .{ TOOL_NAME, family });
+            return error.BusyboxPinMissing;
+        };
+        break :blk try std.mem.concat(allocator, Component, &.{ &fixed_components, &.{.{
+            .role = "runtime_asset",
+            .name = "busybox",
+            .path = busybox_rel,
+            .sha256 = digestOf(files, busybox_rel) orelse unreachable,
+            .version = artifact.version,
+            .revision = artifact.revision,
+            .upstream = artifact.upstream,
+            .license = busybox_pin.license,
+            .license_path = "share/licenses/busybox-LICENSE",
+            .purpose = "fallback shell for the Bash tool",
+        }} });
+    } else &fixed_components;
 
     const manifest = Manifest{
         .release = .{
@@ -332,7 +374,7 @@ pub fn main(init: std.process.Init) !void {
         },
         .build = .{ .optimize = optimize, .strip = strip },
         .contract = .{},
-        .components = &components,
+        .components = components,
         .compatibility = .{
             .requires = &.{.{
                 .component = "tinykg",
