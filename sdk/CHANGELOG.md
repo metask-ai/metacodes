@@ -225,6 +225,11 @@ empty `### Migration`.
 - Initialize `RuntimeConfigV1.progress_updates` to 0 and `settings` to null
   (or zero the struct) unless you use them; `RuntimeConfigV1` keeps its 96
   bytes and has no reserved word left.
+- A Session that names `Task`, `Agent` or `TaskBatch` now lists the custom
+  agents under `# Available subagents` in its system prompt, as the CLI does.
+  A Host that already names them sees that section added once on upgrading;
+  it does not change within a Session, so the prompt cache holds across the
+  Session's Runs. There is no switch to leave it out.
 - A Windows consumer of the static library links `ws2_32` too: the sign-in's
   loopback callback server uses Winsock. The manifest's
   `link.system_libraries` lists it, so a build that reads them (the Zig SDK's
