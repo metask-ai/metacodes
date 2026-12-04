@@ -108,6 +108,7 @@ pub const Host = struct {
     ctx: *anyopaque,
     on_event: *const fn (ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, event_json: []const u8) void,
     on_ui_request: *const fn (ctx: *anyopaque, run_id: u64, request: *const sdk.UiRequest, gpa: std.mem.Allocator) UiResult,
+    on_pending_input: ?*const fn (ctx: *anyopaque, run_id: u64) bool = null,
 };
 
 pub const OwnedHost = struct {
@@ -130,6 +131,11 @@ pub const Usage = struct {
 
 pub const Error = error{ OutOfMemory, Refused, Busy };
 
+pub const InputCounts = struct {
+    accepted: u32 = 0,
+    adopted: u32 = 0,
+};
+
 pub const Session = struct {
     gpa: std.mem.Allocator,
     api: sdk.Api,
@@ -144,6 +150,7 @@ pub const Session = struct {
     refusal: [512]u8 = undefined,
     refusal_len: usize = 0,
     model_error_json: []u8 = &.{},
+    last_input_counts: InputCounts = .{},
     starting_inputs: []const []const u8 = &.{},
     input_failure: ?Error = null,
     directories_json: []u8 = &.{},
@@ -198,6 +205,7 @@ pub const Session = struct {
         callbacks.on_ui_request = onUiRequest;
         callbacks.release_response = releaseResponse;
         callbacks.flags = config.callback_flags;
+        if (host.callbacks.on_pending_input != null) callbacks.on_pending_input = onPendingInput;
 
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         var handle: ?*wire.SessionHandle = null;
@@ -287,19 +295,64 @@ pub const Session = struct {
     }
 
     pub fn runInputs(self: *Session, run_id: u64, inputs: []const []const u8, options: wire.RunOptionsV1) Error!wire.RunResultV1 {
+        self.last_input_counts = .{};
         if (inputs.len == 0) return error.Refused;
         self.starting_inputs = inputs[1..];
         self.input_failure = null;
         defer self.starting_inputs = &.{};
+        var input = std.mem.zeroes(wire.RunInputV1);
+        input.struct_size = @sizeOf(wire.RunInputV1);
+        input.kind_code = wire.RUN_INPUT_TEXT;
+        input.text = sdk.bytesView(inputs[0]);
+        return self.runInput(run_id, input, options);
+    }
+
+    pub fn appendText(self: *Session, text: []const u8) Error!void {
+        var input = std.mem.zeroes(wire.RunInputV1);
+        input.struct_size = @sizeOf(wire.RunInputV1);
+        input.kind_code = wire.RUN_INPUT_TEXT;
+        input.text = sdk.bytesView(text);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.sessionControl().appendInput()(self.handle, &input, &diagnostic);
+        try self.settle(status, &diagnostic);
+        self.message_count += 1;
+    }
+
+    pub fn continueHistory(self: *Session, run_id: u64, options: wire.RunOptionsV1) Error!wire.RunResultV1 {
+        var input = std.mem.zeroes(wire.RunInputV1);
+        input.struct_size = @sizeOf(wire.RunInputV1);
+        input.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
+        self.input_failure = null;
+        return self.runInput(run_id, input, options);
+    }
+
+    fn runInput(self: *Session, run_id: u64, input: wire.RunInputV1, options: wire.RunOptionsV1) Error!wire.RunResultV1 {
         self.gpa.free(self.model_error_json);
         self.model_error_json = &.{};
+        self.last_input_counts = .{};
         var result = std.mem.zeroes(wire.RunResultV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        const status = self.api.session().runText(self.handle, run_id, sdk.bytesView(inputs[0]), &options, &result, &diagnostic);
+        const status = self.api.session().runInput()(self.handle, run_id, &input, &options, &result, &diagnostic);
+        self.last_input_counts = .{ .accepted = result.input_accepted_count, .adopted = result.input_adopted_count };
         try self.settle(status, &diagnostic);
         if (self.input_failure) |err| return err;
         try self.refresh();
         return result;
+    }
+
+    pub fn submitInput(self: *Session, run_id: u64, input_id: u64, text: []const u8) Error!wire.InputReceiptV1 {
+        var receipt = std.mem.zeroes(wire.InputReceiptV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.session().submitInput(self.handle, run_id, input_id, sdk.bytesView(text), &receipt, &diagnostic);
+        try self.settle(status, &diagnostic);
+        return receipt;
+    }
+
+    pub fn requestBackground(self: *Session, run_id: u64) Error!void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        const status = self.api.session().requestBackground()(self.handle, run_id, &diagnostic);
+        if (status != wire.STATUS_OK) return error.Refused;
     }
 
     fn submitStartingInputs(self: *Session, run_id: u64) Error!void {
@@ -376,7 +429,9 @@ pub const Session = struct {
     pub fn runShell(self: *Session, gpa: std.mem.Allocator, command: []const u8) Error![]u8 {
         const request = try std.json.Stringify.valueAlloc(gpa, .{ .command = command }, .{});
         defer gpa.free(request);
-        return self.jsonResponse(gpa, self.api.session().runShell(), request);
+        const result = try self.jsonResponse(gpa, self.api.session().runShell(), request);
+        self.message_count += 1;
+        return result;
     }
 
     pub fn readJobs(self: *Session, gpa: std.mem.Allocator) Error![]u8 {
@@ -509,6 +564,14 @@ pub const Session = struct {
             .unknown => {},
         }
         return wire.EVENT_CONTINUE;
+    }
+
+    fn onPendingInput(ctx: ?*anyopaque, run: ?*const wire.RunContextV1) callconv(.c) u32 {
+        const self = fromCtx(ctx);
+        const context = sdk.validateRunContext(run) catch return 2;
+        if (context.session != self.handle) return 2;
+        const peek = self.host.callbacks.on_pending_input orelse return 0;
+        return @intFromBool(peek(self.host.callbacks.ctx, context.run_id));
     }
 
     fn onUiRequest(ctx: ?*anyopaque, run: ?*const wire.RunContextV1, request_json: wire.BytesViewV1, out_response: ?*wire.OwnedBytesV1) callconv(.c) u32 {
