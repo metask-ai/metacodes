@@ -14,7 +14,7 @@ from pathlib import Path
 from bench.harbor import live_concurrency
 from bench.harbor.command import HARNESSES, harness_agent_kwargs, split_model, without_host_credentials
 from bench.harbor.bench.runner import acquire_worker_lock, atomic_json, now, release_worker_lock, runtime_env
-from bench.harbor.profiling import (JUDGE_TOKEN_ENV, TimingRelay, auth_for, host_trust_bundle, judge_argv, placeholder,
+from bench.harbor.profiling import (JUDGE_TOKEN_ENV, TimingRelay, agent_relay_argv, auth_for, host_trust_bundle, judge_argv, placeholder,
                                            route_problem, upstream_for)
 from bench.harbor.bench import credentials
 from bench.harbor.store.ingest import WorkerSync
@@ -74,7 +74,7 @@ def command(spec, path_arg=path_argument):
     for name, value in (options.get("verifier_env") or {}).items():
         argv += ["--ve", name + "=" + value]
     if spec.get("metrics_proxy"):
-        argv += ["--ak", "metrics_proxy=" + spec["metrics_proxy"]]
+        argv += agent_relay_argv(spec["metrics_proxy"])
     if spec.get("metrics_ca"):
         argv += ["--ak", "metrics_ca=" + spec["metrics_ca"]]
     if spec.get("judge") and spec.get("metrics_proxy"):
