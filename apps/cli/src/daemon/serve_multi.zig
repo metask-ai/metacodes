@@ -663,6 +663,7 @@ pub const MultiDaemon = struct {
         const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
         const host = try SessionHost.create(md.gpa, slot.id, @ptrCast(&slot.dctx), app_driver.driverFn, null, null);
         const resources = try @import("../web/abi_host.zig").OwnedBackend.adopt(md.gpa, &host.journal, host, SessionHost.releaseAfterSession);
+        resources.inbox = &host.inbox;
         slot.host = host;
         slot.wb = &resources.backend;
         slot.wb.abort = &slot.app.abort;

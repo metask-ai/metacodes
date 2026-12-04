@@ -44,6 +44,7 @@ pub fn driverFn(host: *SessionHost, ctx: *anyopaque) void {
         var submission: ?@import("../web/submission.zig").Submission = null;
         defer if (submission) |*message| message.deinit(infra);
         if (batch.run_planned) {
+            if (!web_session.prepareAbiBatch(abi, wb, infra, &batch)) continue;
             web_session.beginPlannedRun(wb, &batch);
         } else {
             submission = host.inbox.popFront() orelse abi.takeLeadSubmission(infra) orelse {
@@ -56,7 +57,10 @@ pub fn driverFn(host: *SessionHost, ctx: *anyopaque) void {
         defer host.generating.store(false, .release);
         const message_input = [_][]const u8{if (submission) |message| message.text else ""};
         const inputs: []const []const u8 = if (submission != null) &message_input else batch.inputs.items;
-        const result = web_session.runAbiInputs(abi.session, &app.abort, wb.runId(), inputs) catch |err| {
+        const result = (if (submission == null and batch.run_kind == .history)
+            web_session.runAbiHistory(abi.session, &app.abort, wb.runId())
+        else
+            web_session.runAbiInputs(abi.session, &app.abort, wb.runId(), inputs)) catch |err| {
             log.err("daemon", "ABI run failed: {s}: {s}", .{ @errorName(err), abi.session.lastRefusal() });
             web_session.announceRunFailed(wb, @errorName(err));
             continue;

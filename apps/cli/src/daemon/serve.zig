@@ -30,6 +30,7 @@ pub fn serve(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mo
     const host = try SessionHost.create(web_alloc, app.session_id, @ptrCast(&dctx), app_driver.driverFn, null, null);
     // host 建后 journal 就位 → 建 wb 绑 host.journal。
     const resources = try @import("../web/abi_host.zig").OwnedBackend.adopt(web_alloc, &host.journal, host, SessionHost.releaseAfterSession);
+    resources.inbox = &host.inbox;
     const wb = &resources.backend;
     wb.abort = &app.abort;
     wb.usage_totals = &app.usage;

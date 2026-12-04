@@ -50,6 +50,14 @@ const ASK_SSE =
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
     "data: {\"type\":\"message_stop\"}\n\n";
 
+const BACKGROUND_SHELL_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_bg\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_bg\",\"name\":\"Bash\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"sleep 30\\\",\\\"run_in_background\\\":true}\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
 const EnvGuard = struct {
     name: [*:0]const u8,
     previous: ?[:0]u8,
@@ -1036,6 +1044,7 @@ const DaemonHost = struct {
         const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
         self.host = try SessionHost.create(a, app.session_id, @ptrCast(&self.dctx), cc.daemon_app_driver.driverFn, null, null);
         const resources = try cc.web_abi_host.OwnedBackend.adopt(a, &self.host.journal, self.host, SessionHost.releaseAfterSession);
+        resources.inbox = &self.host.inbox;
         self.wb = &resources.backend;
         self.wb.abort = &app.abort;
         self.wb.usage_totals = &app.usage;
@@ -1335,6 +1344,97 @@ fn waitPendingRequestOtherThan(a: std.mem.Allocator, port: u16, previous: i64) !
         core.util_time.sleepMs(20);
     }
     return error.TestTimedOutWaitingForRequest;
+}
+
+test "L2 web ABI commands: text shell text keeps its order without an extra input or provider request" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var daemon: DaemonHost = undefined;
+    try daemon.startWithCommands(fx.app, &.{ "before-shell-unique", "!printf 'middle-%s-unique' shell", "after-shell-unique" });
+    defer daemon.stop();
+    const lines = try daemon.linesUntil(a, 0, "\"run_done\"");
+    defer freeLines(a, lines);
+    try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
+    try std.testing.expectEqual(@as(usize, 2), countLines(lines, "\"type\":\"user_message\""));
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"run_done\""));
+    try std.testing.expectEqual(@as(u64, 4), daemon.abi.session.message_count);
+    const captured = fx.mock.requestAt(0) orelse return error.TestExpectedProviderRequest;
+    const before = std.mem.indexOf(u8, captured.body(), "before-shell-unique") orelse return error.MissingFirstInput;
+    const middle = std.mem.indexOf(u8, captured.body(), "middle-shell-unique") orelse return error.MissingShellOutput;
+    const after = std.mem.indexOf(u8, captured.body(), "after-shell-unique") orelse return error.MissingLastInput;
+    try std.testing.expect(before < middle and middle < after);
+}
+
+test "L2 web ABI commands: mixed edits keep the shell before a later replacement and remove it when rewinding earlier" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]u8{ 1, 3 }) |position| {
+        var fx: AppFixture = undefined;
+        try fx.setup(&.{TEXT_SSE});
+        defer fx.deinit();
+        var command_buffer: [64]u8 = undefined;
+        const edit = try std.fmt.bufPrint(&command_buffer, "/edit {d} replacement-unique", .{position});
+        var daemon: DaemonHost = undefined;
+        try daemon.startWithCommands(fx.app, &.{ "before-shell-unique", "!printf 'middle-%s-unique' shell", "before-edit-unique", edit, "after-edit-unique" });
+        defer daemon.stop();
+        const lines = try daemon.linesUntil(a, 0, "\"run_done\"");
+        defer freeLines(a, lines);
+        try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
+        try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"run_done\""));
+        try std.testing.expectEqual(@as(u64, if (position == 1) 3 else 5), daemon.abi.session.message_count);
+        const captured = fx.mock.requestAt(0) orelse return error.TestExpectedProviderRequest;
+        const body = captured.body();
+        const replacement = std.mem.indexOf(u8, body, "replacement-unique") orelse return error.MissingReplacement;
+        const after = std.mem.indexOf(u8, body, "after-edit-unique") orelse return error.MissingLastInput;
+        try std.testing.expect(replacement < after);
+        try std.testing.expect(std.mem.indexOf(u8, body, "before-edit-unique") == null);
+        if (position == 1) {
+            try std.testing.expect(std.mem.indexOf(u8, body, "before-shell-unique") == null);
+            try std.testing.expect(std.mem.indexOf(u8, body, "middle-shell-unique") == null);
+        } else {
+            const before = std.mem.indexOf(u8, body, "before-shell-unique") orelse return error.MissingFirstInput;
+            const shell = std.mem.indexOf(u8, body, "middle-shell-unique") orelse return error.MissingShellOutput;
+            try std.testing.expect(before < shell and shell < replacement);
+        }
+    }
+}
+
+test "L2 web ABI commands: pending command ends a background wait normally and leaves the later message for its turn" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ BACKGROUND_SHELL_SSE, TEXT_SSE, TEXT_SSE });
+    defer fx.deinit();
+    var svc = cc.session_service.SessionService.init(fx.app);
+    try std.testing.expect(svc.setPermModeNamed("bypassPermissions").ok);
+    fx.mock.gateResponseAt(1);
+    var daemon: DaemonHost = undefined;
+    try daemon.start(fx.app);
+    defer daemon.stop();
+    defer fx.mock.releaseGatedResponse();
+    const accepted = try postMessage(a, daemon.srv.port, "{\"text\":\"start background work\"}");
+    defer a.free(accepted);
+    try fx.mock.waitUntilResponseGated();
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+    try postCommand(a, daemon.srv.port, "/mode acceptEdits");
+    const queued = try postMessage(a, daemon.srv.port, "{\"text\":\"message-after-wait-unique\"}");
+    defer a.free(queued);
+    fx.mock.releaseGatedResponse();
+    const lines = try daemon.linesUntil(a, 0, "message-after-wait-unique");
+    defer freeLines(a, lines);
+    const finished = try expectLine(lines, "{\"v\":1,\"type\":\"run_done\",\"data\":{\"run_id\":1,\"trace_id\":null,\"stop_reason\":\"end_turn\",\"error_name\":null,\"model_error\":null}}");
+    const mode = try expectLine(lines, "{\"v\":1,\"type\":\"config_changed\",\"data\":{\"mode\":\"accept_edits\"}}");
+    const message = try expectLine(lines, "{\"v\":1,\"type\":\"user_message\",\"data\":{\"run_id\":2,\"trace_id\":null,\"text\":\"message-after-wait-unique\",\"replaces\":null}}");
+    try std.testing.expect(finished < mode and mode < message);
+    try std.testing.expectEqual(@as(usize, 0), countLines(lines, "\"type\":\"input_adopted\""));
+    const deadline = core.util_time.nowMs() + 5000;
+    while (fx.mock.requestCount() < 3 and core.util_time.nowMs() < deadline) core.util_time.sleepMs(10);
+    try std.testing.expectEqual(@as(usize, 3), fx.mock.requestCount());
+    const captured = fx.mock.requestAt(2) orelse return error.TestExpectedProviderRequest;
+    try std.testing.expect(std.mem.indexOf(u8, captured.body(), "message-after-wait-unique") != null);
 }
 
 test "L2 web ABI commands: prompts and macros keep their original blocks in one request" {

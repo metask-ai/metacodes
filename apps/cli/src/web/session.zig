@@ -274,6 +274,7 @@ pub const CommandBatch = struct {
     /// (`/commit`, `/review`, `/init`) or `/retry` does not, as in the TUI.
     echoes: std.ArrayList(Echo) = .empty,
     inputs: std.ArrayList([]const u8) = .empty,
+    run_kind: enum { inputs, history } = .inputs,
 
     pub const Echo = struct { text: []u8, replaces: ?usize = null };
 
@@ -283,6 +284,15 @@ pub const CommandBatch = struct {
         for (self.inputs.items) |input| allocator.free(input);
         self.inputs.deinit(allocator);
         self.* = undefined;
+    }
+
+    pub fn appendInputs(self: *CommandBatch, session: *abi_session.Session, allocator: std.mem.Allocator) abi_session.Error!void {
+        while (self.inputs.items.len > 0) {
+            const text = self.inputs.items[0];
+            try session.appendText(text);
+            allocator.free(self.inputs.orderedRemove(0));
+            self.run_kind = .history;
+        }
     }
 
     /// Best effort, like every journal line: out of memory loses the echo,
@@ -741,6 +751,10 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
     const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
     switch (session_service_mod.service_intent.parse(trimmed)) {
         .shell => |command| if (command.len > 0) {
+            batch.appendInputs(abi.session, web_alloc) catch |err| {
+                abiCommandFailed(abi, wb, "shell", err);
+                return;
+            };
             const result = abi.session.runShell(web_alloc, command) catch |err| {
                 wb.journalHost(.{ .command_result = .{ .command = "shell", .ok = false, .error_name = @errorName(err), .message = nonEmpty(abi.session.lastRefusal()) } });
                 return;
@@ -812,6 +826,10 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
                 return;
             }
             if (std.mem.eql(u8, command.verb, "compact") and command.args.len == 0) {
+                batch.appendInputs(abi.session, web_alloc) catch |err| {
+                    abiCommandFailed(abi, wb, "compact", err);
+                    return;
+                };
                 abiCompactResult(abi, wb);
                 return;
             }
@@ -834,6 +852,15 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
 
 fn nonEmpty(text: []const u8) ?[]const u8 {
     return if (text.len > 0) text else null;
+}
+
+pub fn prepareAbiBatch(abi: *WebAbi, wb: *WebBackend, allocator: std.mem.Allocator, batch: *CommandBatch) bool {
+    if (batch.run_kind == .inputs) return true;
+    batch.appendInputs(abi.session, allocator) catch |err| {
+        abiCommandFailed(abi, wb, "prompt", err);
+        return false;
+    };
+    return true;
 }
 
 fn abiCommandFailed(abi: *WebAbi, wb: *WebBackend, command: []const u8, err: anyerror) void {
@@ -949,6 +976,16 @@ pub fn runAbi(session: *abi_session.Session, abort: *const AbortSignal, run_id: 
 }
 
 pub fn runAbiInputs(session: *abi_session.Session, abort: *const AbortSignal, run_id: u64, inputs: []const []const u8) abi_session.Error!sdk.types.RunResultV1 {
+    return runAbiInput(session, abort, run_id, .{ .inputs = inputs });
+}
+
+pub fn runAbiHistory(session: *abi_session.Session, abort: *const AbortSignal, run_id: u64) abi_session.Error!sdk.types.RunResultV1 {
+    return runAbiInput(session, abort, run_id, .history);
+}
+
+const AbiInput = union(enum) { inputs: []const []const u8, history };
+
+fn runAbiInput(session: *abi_session.Session, abort: *const AbortSignal, run_id: u64, input: AbiInput) abi_session.Error!sdk.types.RunResultV1 {
     var watcher: AbortWatch = .{ .session = session, .abort = abort, .run_id = run_id };
     const thread = @import("platform").thread.spawn(.waiter, AbortWatch.watch, .{&watcher}) catch |err| {
         log.err("web", "interrupt watcher unavailable: {s}", .{@errorName(err)});
@@ -961,7 +998,10 @@ pub fn runAbiInputs(session: *abi_session.Session, abort: *const AbortSignal, ru
     var options = std.mem.zeroes(sdk.types.RunOptionsV1);
     options.struct_size = @sizeOf(sdk.types.RunOptionsV1);
     options.max_turns = 400;
-    return session.runInputs(run_id, inputs, options);
+    return switch (input) {
+        .inputs => |inputs| session.runInputs(run_id, inputs, options),
+        .history => session.continueHistory(run_id, options),
+    };
 }
 
 pub fn modelErrorView(failure: sdk.protocol.ModelError) model_error.Detail.View {
@@ -1010,10 +1050,9 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
     // U5 B2:session_lifecycle.created 作 journal 第一条(seq 0)——事件流建立点，
     // 任何后来 attach 的客户端(since=0/快照重放)都见 session 边界起点。
     journalSessionLifecycle(journal, web_alloc, .{ .created = abi.session_id });
-    var inbox = SubmissionQueue.init(web_alloc);
-    defer inbox.deinit();
+    const inbox = resources.inbox.?;
     var generating_flag = std.atomic.Value(bool).init(false);
-    var state_src = StateSource{ .app = app, .wb = wb, .inbox = &inbox, .journal = journal, .generating = &generating_flag, .abi = &abi };
+    var state_src = StateSource{ .app = app, .wb = wb, .inbox = inbox, .journal = journal, .generating = &generating_flag, .abi = &abi };
 
     // U4 A4:装配 config 变更 sink(model/mode/dirs/reasoning 变更 → journal → SSE)。
     // setConfigEventSink 同步设 App sink + permission_ctx.event_sink(mode),并 **seed snapshot_cache**。
@@ -1028,7 +1067,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
     const srv = try WebServer.start(web_alloc, surface, .{
         .journal = journal,
         .web_backend = wb,
-        .inbox = &inbox,
+        .inbox = inbox,
         .abort = &app.abort,
         // /interrupt 只在生成期放行:空闲期的 abort 是本 driver 的"优雅退出"信号
         // (终端 SIGINT 专属),不能让浏览器 Stop 按钮误杀 daemon。
@@ -1065,6 +1104,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
         var msg: ?Submission = null;
         defer if (msg) |*m| m.deinit(web_alloc);
         if (batch.run_planned) {
+            if (!prepareAbiBatch(&abi, wb, web_alloc, &batch)) continue;
             beginPlannedRun(wb, &batch);
         } else {
             // ── 空闲期:等消息 ──────────────────────────────────────────────
@@ -1086,7 +1126,10 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
         generating_flag.store(true, .release);
         defer generating_flag.store(false, .release);
 
-        const result = runAbiInputs(session, &app.abort, wb.runId(), inputs) catch |err| {
+        const result = (if (msg == null and batch.run_kind == .history)
+            runAbiHistory(session, &app.abort, wb.runId())
+        else
+            runAbiInputs(session, &app.abort, wb.runId(), inputs)) catch |err| {
             log.err("web", "ABI run failed: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
             announceRunFailed(wb, @errorName(err));
             exit_code = 1;

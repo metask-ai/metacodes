@@ -9,6 +9,7 @@ const PermissionChoice = backend_mod.PermissionChoice;
 const log = @import("metacodes-base").util.log;
 const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
+const SubmissionQueue = @import("submission.zig").SubmissionQueue;
 
 pub const OwnedBackend = struct {
     gpa: std.mem.Allocator,
@@ -17,11 +18,19 @@ pub const OwnedBackend = struct {
     release_resource: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator) void,
     retired: std.atomic.Value(bool) = .init(false),
     closed_abort: AbortSignal = AbortSignal.init(),
+    inbox: ?*SubmissionQueue = null,
+
+    const Resources = struct {
+        journal: EventJournal,
+        inbox: SubmissionQueue,
+    };
 
     pub fn create(gpa: std.mem.Allocator) !*OwnedBackend {
-        const journal = try gpa.create(EventJournal);
-        journal.* = EventJournal.init(gpa);
-        return adopt(gpa, journal, journal, releaseJournal);
+        const resources = try gpa.create(Resources);
+        resources.* = .{ .journal = EventJournal.init(gpa), .inbox = SubmissionQueue.init(gpa) };
+        const self = try adopt(gpa, &resources.journal, resources, releaseResources);
+        self.inbox = &resources.inbox;
+        return self;
     }
 
     pub fn adopt(gpa: std.mem.Allocator, journal: *EventJournal, resource_ctx: *anyopaque, release_resource: *const fn (*anyopaque, std.mem.Allocator) void) !*OwnedBackend {
@@ -36,6 +45,7 @@ pub const OwnedBackend = struct {
     pub fn callbacks(self: *OwnedBackend) abi_session.OwnedHost {
         var callbacks_host = host(&self.backend);
         callbacks_host.on_ui_request = ownedRequest;
+        if (self.inbox != null) callbacks_host.on_pending_input = pendingInput;
         return .{ .callbacks = callbacks_host, .on_deferred_close = retire, .release = release };
     }
 
@@ -69,10 +79,18 @@ pub const OwnedBackend = struct {
         release_resource(resource_ctx, gpa);
     }
 
-    fn releaseJournal(ctx: *anyopaque, gpa: std.mem.Allocator) void {
-        const journal: *EventJournal = @ptrCast(@alignCast(ctx));
-        journal.deinit();
-        gpa.destroy(journal);
+    fn pendingInput(ctx: *anyopaque, run_id: u64) bool {
+        const backend: *WebBackend = @ptrCast(@alignCast(ctx));
+        const self: *OwnedBackend = @fieldParentPtr("backend", backend);
+        if (self.retired.load(.acquire) or run_id == 0 or run_id != backend.runId()) return false;
+        return if (self.inbox) |inbox| inbox.len() > 0 else false;
+    }
+
+    fn releaseResources(ctx: *anyopaque, gpa: std.mem.Allocator) void {
+        const resources: *Resources = @ptrCast(@alignCast(ctx));
+        resources.inbox.deinit();
+        resources.journal.deinit();
+        gpa.destroy(resources);
     }
 };
 
