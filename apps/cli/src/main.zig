@@ -66,6 +66,7 @@ const build_options = @import("build_info");
 pub const kernel_runtime = @import("kernel_runtime.zig");
 pub const abi_session = @import("abi_session.zig");
 pub const wire_line = @import("wire_line.zig");
+pub const host_tools = @import("host_tools.zig");
 pub const web_abi_host = @import("web/abi_host.zig");
 const runner_forward = @import("runner_forward.zig");
 const host_shutdown = @import("host_shutdown.zig");

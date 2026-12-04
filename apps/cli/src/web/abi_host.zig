@@ -20,6 +20,10 @@ fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, event_json
         .cache_read_input_tokens = event.usage.cache_read_input_tokens,
         .cache_creation_input_tokens = event.usage.cache_creation_input_tokens,
     });
+    switch (event.*) {
+        .model_error, .permission_provenance, .run_state => return,
+        else => {},
+    }
     const line = wire_line.fromAbiEvent(backend.allocator, if (run_id == 0) null else run_id, event_json) catch {
         log.warn("web", "dropped ABI event .{s}", .{@tagName(event.*)});
         return;
