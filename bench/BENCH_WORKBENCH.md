@@ -663,6 +663,8 @@ on the page's 模型 tab or from the CLI on the workbench machine:
 export GW_KEY=...                        # or omit --key-env and type it
 metacodes-bench provider add --id gw --base-url https://api.example.com/v1 \
   --protocol openai_chat --key-env GW_KEY --probe   # models from /models
+metacodes-bench provider add --id h200 --base-url https://api.example.com/h200-glm/v1 \
+  --protocol openai_chat --protocol openai_responses --provider-model GLM-5.3-Flash-Nice --key-env GW_KEY --probe
 metacodes-bench provider add --id claude --base-url https://api.example.com \
   --protocol anthropic_messages --provider-model claude-opus-5-5 --key-env GW_KEY
 metacodes-bench provider list
@@ -683,6 +685,14 @@ metacodes-bench provider remove --id gw
   `x-api-key` (`--auth-header`; Anthropic defaults to `x-api-key`).
 - **Models**: `--provider-model` (repeatable) or, when omitted, the
   endpoint's `/models` list.
+- **Protocols**: select every supported protocol on the page, or repeat
+  `--protocol` (API: `protocols`). One provider/model stays one catalog entry,
+  regardless of how many protocols it supports. Pi uses Chat Completions,
+  Codex uses Responses, and Claude Code uses Messages; metacodes defaults to
+  the first selected protocol. Only declare protocols the upstream supports.
+  A probe checks every declared protocol and passes only when all return the
+  expected text; the page shows each protocol's result. Changing the protocol
+  list changes the route revision, so already queued runs refuse a stale route.
 - **Key**: from `--key-env` or stdin, never argv. Kept only in
   `<state root>/bench/providers.json` (mode 0600). The page accepts it once
   in the import form and never shows it again (only its last four
