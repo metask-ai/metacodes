@@ -3176,6 +3176,50 @@ pub fn build(b: *std.Build) void {
     });
 
     addLayerCheck(b, gate_static_step, units_test_step);
+    addScriptSuiteInventoryCheck(b, gate_static_step);
+}
+
+fn scriptSuiteModule(run: *std.Build.Step.Run) ?[]const u8 {
+    var unittest = false;
+    var previous: []const u8 = "";
+    for (run.argv.items) |arg| switch (arg) {
+        .bytes => |word| {
+            if (std.mem.eql(u8, previous, "-m") and std.mem.eql(u8, word, "unittest")) unittest = true;
+            if (unittest and std.mem.startsWith(u8, word, "scripts.tests.")) return word;
+            previous = word;
+        },
+        else => previous = "",
+    };
+    return null;
+}
+
+fn addScriptSuiteInventoryCheck(b: *std.Build, gate_static_step: *std.Build.Step) void {
+    var runs: std.AutoArrayHashMapUnmanaged(*std.Build.Step.Run, void) = .empty;
+    var listing: std.ArrayList(u8) = .empty;
+    var seen: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    var pending: std.ArrayList(*std.Build.Step) = .empty;
+    for (b.top_level_steps.keys(), b.top_level_steps.values()) |name, top| {
+        seen.clearRetainingCapacity();
+        pending.append(b.allocator, &top.step) catch @panic("OOM");
+        while (pending.pop()) |step| {
+            if ((seen.getOrPut(b.allocator, step) catch @panic("OOM")).found_existing) continue;
+            pending.appendSlice(b.allocator, step.dependencies.items) catch @panic("OOM");
+            const run = step.cast(std.Build.Step.Run) orelse continue;
+            const module = scriptSuiteModule(run) orelse continue;
+            const index = (runs.getOrPut(b.allocator, run) catch @panic("OOM")).index;
+            listing.print(b.allocator, "{s}\t{d}\t{s}\n", .{ name, index, module }) catch @panic("OOM");
+        }
+    }
+    const listed = b.addWriteFiles().add("script-suite-runs.tsv", listing.items);
+    const check = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "scripts/test_id_inventory.py",
+        "--script-suite-runs",
+    });
+    check.addFileArg(listed);
+    check.setCwd(b.path("."));
+    b.step("test-ids:inventory", "Check the py-scripts-tests counts in tests/test_ids/linux-sources.tsv against the suites each Linux CI leg runs").dependOn(&check.step);
+    gate_static_step.dependOn(&check.step);
 }
 
 fn evalPythonFailure(b: *std.Build, python: []const u8) ?[]const u8 {
