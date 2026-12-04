@@ -80,8 +80,6 @@ pub const AgentSet = struct {
         /// Host state root; `<state_root>/agents` is the personal tier after
         /// `~/.claude/agents`. "" skips it.
         state_root: []const u8,
-        /// The home whose `.claude/agents` is the first personal tier; null
-        /// is the process's home.
         home: ?[]const u8,
     ) !void {
         // 0. builtin
