@@ -62,6 +62,7 @@ pub const permission = struct {
     pub const rule_spec = @import("permission/rule_spec.zig");
     pub const session_rules = @import("permission/session_rules.zig");
     pub const settings = @import("permission/settings.zig");
+    pub const settings_files = @import("permission/settings_files.zig");
     pub const settings_writer = @import("permission/settings_writer.zig");
 };
 pub const permission_root = @import("permission.zig");

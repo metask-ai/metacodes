@@ -5751,10 +5751,10 @@ pub const App = struct {
     /// 加载 5 层 settings(managed/cli/project local+shared/user)+ CLI inline 规则,
     /// 挂到 permission_ctx.settings,并填 match_ctx(cwd/project_root/home)。
     fn loadSettings(app: *App) !void {
-        const loader = @import("metacodes-internal").permission.loader;
+        const settings_files = @import("metacodes-internal").permission.settings_files;
         const home: ?[]const u8 = @import("metacodes-internal").platform.paths.homeDir();
 
-        const ms = try loader.load(app.allocator, .{
+        var loaded = try settings_files.load(app.allocator, .{
             .managed = null,
             .cli = app.config.settings_path,
             .project_root = app.project_dir,
@@ -5762,15 +5762,13 @@ pub const App = struct {
             .cli_allow = app.config.allowed_tools,
             .cli_deny = app.config.disallowed_tools,
             .cli_dirs = app.config.add_dirs,
-        });
-        app.settings = ms;
+        }, app.cwd_abs orelse "");
+        defer loaded.deinit();
+        if (app.settings) |*old| old.deinit();
+        app.settings = loaded.takeMerged();
         app.permission_ctx.settings = &app.settings.?;
-        // additionalDirectories:收集全层 + 解析为绝对路径(owned)。旧列表先 free
-        // (addDirectory 重载路径)。失败不致命:降级为空集(add-dir 语义静默失效比崩溃好,
-        // 但 warn 出来)。
-        app.rebuildAdditionalDirs(home) catch |e| {
-            @import("metacodes-internal").util.log.warn("permission", "additionalDirectories resolve failed: {s}", .{@errorName(e)});
-        };
+        app.freeAdditionalDirs();
+        app.additional_dirs_abs = loaded.takeDirectories();
         app.permission_ctx.match_ctx = .{
             .cwd = app.cwd_abs orelse "",
             .project_root = app.project_dir orelse (app.cwd_abs orelse ""),
@@ -5794,32 +5792,26 @@ pub const App = struct {
             app.permission_ctx.setMode(.default);
         }
 
-        // 解析 sandbox 段(project shared + user;managed/cli 罕见配沙箱,本期跳过)
-        app.loadSandboxConfig(home) catch |e| {
-            @import("metacodes-internal").util.log.debug("sandbox", "no sandbox config: {s}", .{@errorName(e)});
-        };
+        if (app.sandbox_settings) |*old| old.deinit();
+        app.sandbox_settings = loaded.takeSandbox();
+        app.permission_ctx.sandbox = app.sandboxPtr();
+        if (loaded.sandbox_source) |path| {
+            @import("metacodes-internal").util.log.info("sandbox", "enabled (from {s})", .{path});
+            if (!@import("metacodes-internal").sandbox.exec.hostSupported()) {
+                const consequence = if (app.sandbox_settings.?.fail_if_unavailable)
+                    "failIfUnavailable refuses every Bash command"
+                else
+                    "Bash commands run unsandboxed and autoAllowBashIfSandboxed does not apply";
+                @import("metacodes-internal").util.log.warn("sandbox", "enabled in {s}, but this host has no sandbox backend (macOS sandbox-exec, or a Linux bubblewrap at /usr/bin/bwrap, /bin/bwrap or $METACODES_BWRAP that can create user namespaces): {s}", .{ path, consequence });
+            }
+        }
+        for (loaded.diagnostics.problems.items) |problem|
+            @import("metacodes-internal").util.log.warn("permission", "{s} {s}: {s}", .{ problem.source, problem.location, problem.message });
 
         // 解析 hooks 段(同样从 project/user settings 收集 PreToolUse)
         app.loadHooks(home) catch |e| {
             @import("metacodes-internal").util.log.debug("hook", "no hooks: {s}", .{@errorName(e)});
         };
-    }
-
-    /// 重建 additional_dirs_abs:settings 全层 additionalDirectories → 绝对路径 owned 列表。
-    /// 解析逻辑在可测 seam settings.resolveAdditionalDirs(L2 组件测试直驱)。
-    fn rebuildAdditionalDirs(app: *App, home: ?[]const u8) !void {
-        app.freeAdditionalDirs();
-        if (app.settings == null) return;
-        const raw = try app.settings.?.collectAdditionalDirs(app.allocator);
-        defer app.allocator.free(raw); // 元素 borrow settings,不 free
-        if (raw.len == 0) return;
-        const settings_mod = @import("metacodes-internal").permission.settings;
-        app.additional_dirs_abs = try settings_mod.resolveAdditionalDirs(
-            app.allocator,
-            raw,
-            app.cwd_abs orelse "",
-            home orelse "",
-        );
     }
 
     fn freeAdditionalDirs(app: *App) void {
@@ -5940,47 +5932,6 @@ pub const App = struct {
         app.hooks = loaded.set;
         app.permission_ctx.hooks = &app.hooks.?;
         log.info("hook", "loaded hooks: Pre={d} Post={d} Stop={d} PreCompact={d} PostCompact={d} (merged across layers)", .{ app.hooks.?.pre_tool_use.len, app.hooks.?.post_tool_use.len, app.hooks.?.stop.len, app.hooks.?.pre_compact.len, app.hooks.?.post_compact.len });
-    }
-
-    /// 读 project/.claude/settings.json + ~/.claude/settings.json 的 sandbox 段,
-    /// 取第一个 enabled 的(简化:不跨层合并 filesystem 数组,本期足够)。
-    fn loadSandboxConfig(app: *App, home: ?[]const u8) !void {
-        const sb_config = @import("metacodes-internal").sandbox.config;
-        const candidates = [_]?[]const u8{
-            app.config.settings_path,
-            if (app.project_dir) |r| (std.fmt.allocPrint(app.allocator, "{s}/.claude/settings.json", .{r}) catch null) else null,
-            if (home) |h| (std.fmt.allocPrint(app.allocator, "{s}/.claude/settings.json", .{h}) catch null) else null,
-        };
-        // 后两个是 allocPrint 的,用完 free
-        defer {
-            if (candidates[1]) |p| app.allocator.free(p);
-            if (candidates[2]) |p| app.allocator.free(p);
-        }
-
-        for (candidates) |maybe_path| {
-            const path = maybe_path orelse continue;
-            const content = readFileAlloc(app.allocator, path) catch continue;
-            defer app.allocator.free(content);
-            var parsed = std.json.parseFromSlice(std.json.Value, app.allocator, content, .{}) catch continue;
-            defer parsed.deinit();
-            var sb = sb_config.parse(app.allocator, parsed.value) catch continue;
-            if (sb.enabled) {
-                app.sandbox_settings = sb;
-                // 权限链与 Bash 工具看同一份设置:autoAllowBashIfSandboxed 只放行
-                // sandbox_exec.plan 判为 .sandboxed 的调用(不再凭"设置开着"放行)。
-                app.permission_ctx.sandbox = app.sandboxPtr();
-                @import("metacodes-internal").util.log.info("sandbox", "enabled (from {s})", .{path});
-                if (!@import("metacodes-internal").sandbox.exec.hostSupported()) {
-                    const consequence = if (sb.fail_if_unavailable)
-                        "failIfUnavailable refuses every Bash command"
-                    else
-                        "Bash commands run unsandboxed and autoAllowBashIfSandboxed does not apply";
-                    @import("metacodes-internal").util.log.warn("sandbox", "enabled in {s}, but this host has no sandbox backend (macOS sandbox-exec, or a Linux bubblewrap at /usr/bin/bwrap, /bin/bwrap or $METACODES_BWRAP that can create user namespaces): {s}", .{ path, consequence });
-                }
-                return;
-            }
-            sb.deinit();
-        }
     }
 
     /// 运行时追加一个 additionalDirectory(/add-dir 命令),重建 settings 使其立即生效。

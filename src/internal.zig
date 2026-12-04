@@ -272,6 +272,7 @@ pub const permission = struct {
     pub const rule_spec = @import("metacodes-guard").permission.rule_spec;
     pub const session_rules = @import("metacodes-guard").permission.session_rules;
     pub const settings = @import("metacodes-guard").permission.settings;
+    pub const settings_files = @import("metacodes-guard").permission.settings_files;
     pub const settings_writer = @import("metacodes-guard").permission.settings_writer;
 };
 pub const plugin = struct {

@@ -8,6 +8,34 @@ const pfs = @import("platform").fs;
 const settings = @import("settings.zig");
 const log = @import("metacodes-base").util.log;
 
+pub const Problem = struct {
+    source: []const u8,
+    location: []const u8,
+    message: []const u8,
+};
+
+pub const Diagnostics = struct {
+    arena: std.heap.ArenaAllocator,
+    problems: std.ArrayList(Problem) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) Diagnostics {
+        return .{ .arena = std.heap.ArenaAllocator.init(allocator) };
+    }
+
+    pub fn deinit(self: *Diagnostics) void {
+        self.arena.deinit();
+    }
+
+    pub fn add(self: *Diagnostics, source: []const u8, location: []const u8, message: []const u8) !void {
+        const allocator = self.arena.allocator();
+        try self.problems.append(allocator, .{
+            .source = try allocator.dupe(u8, source),
+            .location = try allocator.dupe(u8, location),
+            .message = try allocator.dupe(u8, message),
+        });
+    }
+};
+
 pub const Paths = struct {
     /// managed-settings.json 系统级路径(可空,空就只查默认)
     managed: ?[]const u8 = null,
@@ -22,6 +50,7 @@ pub const Paths = struct {
     cli_deny: ?[]const u8 = null,
     /// --add-dir 多值,用 \x00 分隔。
     cli_dirs: ?[]const u8 = null,
+    diagnostics: ?*Diagnostics = null,
 };
 
 /// 加载所有 5 层,聚合返回。caller 负责 deinit。
@@ -43,23 +72,26 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) !settings.MergedSettings {
 
     // 顺序:managed 最高优先(放第一,但 evaluate 按 deny→allow→ask 走,
     //       deny 在哪一层都先扫,所以放第一只对 allow/ask 决胜有意义)
-    try maybePushFile(alloc, &layers, .managed, defaultManagedPath(paths));
+    try maybePushFile(alloc, &layers, .managed, defaultManagedPath(paths), paths.diagnostics);
 
     // CLI inline layer(--allowedTools/--disallowedTools/--add-dir)在 --settings 文件之前
     if (paths.cli_allow != null or paths.cli_deny != null or paths.cli_dirs != null) {
         const L = try settings.buildInlineLayer(alloc, .cli, paths.cli_allow, null, paths.cli_deny, paths.cli_dirs);
-        try layers.append(alloc, L);
+        layers.append(alloc, L) catch |err| {
+            L.deinit(alloc);
+            return err;
+        };
     }
-    try maybePushFile(alloc, &layers, .cli, paths.cli);
+    try maybePushFile(alloc, &layers, .cli, paths.cli, paths.diagnostics);
 
     if (paths.project_root) |root| {
         var buf1: [std.fs.max_path_bytes]u8 = undefined;
         const local = std.fmt.bufPrint(&buf1, "{s}/.claude/settings.local.json", .{root}) catch null;
-        if (local) |p| try maybePushFile(alloc, &layers, .local_project, p);
+        if (local) |p| try maybePushFile(alloc, &layers, .local_project, p, paths.diagnostics);
 
         var buf2: [std.fs.max_path_bytes]u8 = undefined;
         const shared = std.fmt.bufPrint(&buf2, "{s}/.claude/settings.json", .{root}) catch null;
-        if (shared) |p| try maybePushFile(alloc, &layers, .shared_project, p);
+        if (shared) |p| try maybePushFile(alloc, &layers, .shared_project, p, paths.diagnostics);
     }
 
     // HOME / Windows USERPROFILE(paths.home 优先,回退可移植 homeDir)。
@@ -67,7 +99,7 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) !settings.MergedSettings {
     if (home_path) |h| {
         var buf3: [std.fs.max_path_bytes]u8 = undefined;
         const user = std.fmt.bufPrint(&buf3, "{s}/.claude/settings.json", .{h}) catch null;
-        if (user) |p| try maybePushFile(alloc, &layers, .user, p);
+        if (user) |p| try maybePushFile(alloc, &layers, .user, p, paths.diagnostics);
     }
 
     return settings.MergedSettings{
@@ -87,27 +119,37 @@ fn maybePushFile(
     layers: *std.ArrayList(settings.Layer),
     source: settings.Source,
     path_opt: ?[]const u8,
+    diagnostics: ?*Diagnostics,
 ) !void {
     const path = path_opt orelse return;
     if (path.len == 0) return;
     const content = readFile(alloc, path) catch |e| {
+        if (e == error.OutOfMemory) return e;
         if (e == error.FileNotFound) return; // 沉默
+        if (diagnostics) |report| try report.add(path, "", @errorName(e));
         log.warn("settings", "read {s} failed: {s}", .{ path, @errorName(e) });
         return;
     };
     defer alloc.free(content);
 
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, content, .{}) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        if (diagnostics) |report| try report.add(path, "", @errorName(e));
         log.warn("settings", "parse {s} failed: {s}", .{ path, @errorName(e) });
         return;
     };
     defer parsed.deinit();
 
     const L = settings.parseLayer(alloc, source, parsed.value) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        if (diagnostics) |report| try report.add(path, "permissions", @errorName(e));
         log.warn("settings", "build layer {s} failed: {s}", .{ path, @errorName(e) });
         return;
     };
-    try layers.append(alloc, L);
+    layers.append(alloc, L) catch |err| {
+        L.deinit(alloc);
+        return err;
+    };
     log.info("settings", "loaded {s}: allow={d} ask={d} deny={d}", .{
         path,
         L.allow.len,
@@ -132,6 +174,7 @@ fn readFile(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
         const n = pfs.read(fd, &buf);
         if (n < 0) return error.ReadFailed;
         if (n == 0) break;
+        if (all.items.len + @as(usize, @intCast(n)) > 4 * 1024 * 1024) return error.FileTooLarge;
         try all.appendSlice(alloc, buf[0..@intCast(n)]);
     }
     return try all.toOwnedSlice(alloc);

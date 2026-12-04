@@ -10369,6 +10369,7 @@ metacodes-core.permission_settings.Layer.deny: []const Rule
 metacodes-core.permission_settings.Layer.additional_directories: []const []const u8 = &.{}
 metacodes-core.permission_settings.Layer.disable_bypass_permissions_mode: bool = false
 metacodes-core.permission_settings.Layer.disable_auto_mode: bool = false
+metacodes-core.permission_settings.Layer.deinit: fn deinit(self: Layer, allocator: std.mem.Allocator) void
 metacodes-core.permission_settings.MergedSettings = metacodes-core.permission.MergedSettings
 metacodes-core.permission_settings.buildRuleSet: fn buildRuleSet( allocator: std.mem.Allocator, input: RuleSetInput, limits: RuleSetLimits, ) RuleSetError!MergedSettings
 metacodes-core.permission_settings.resolveAdditionalDirs: fn resolveAdditionalDirs( alloc: std.mem.Allocator, raw: []const []const u8, cwd: []const u8, home: []const u8, ) ![]const []const u8
