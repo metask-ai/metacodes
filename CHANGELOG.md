@@ -99,6 +99,14 @@ status, compatibility boundaries, and entry points are defined by
   service. The ABI document lists every default that differs from the CLI and
   the switch that gives the CLI's behavior
   ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host's Session can send what the CLI sends.**
+  New run-policy switches give a Session the CLI's dated first message
+  (`session_start_date`), its deferred MCP tools behind `ToolSearch` and
+  `CallTool` (`defer_mcp_tools`) and its `--harnessmm`/`--rsi` options; a
+  Session with the sub-agent tools loads the CLI's custom agents. A test sends
+  one prompt through the CLI and through such a Session and compares the
+  system prompt, tools and first message byte for byte
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **AgentCore ABI revision 30: a Host's Session starts Teamwork runs.** The
   `teamwork` table's `prepare`, `interview` and `start` take a Session through
   the steps `/teamwork` takes: the interviewer drafts the task, the user

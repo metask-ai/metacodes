@@ -133,6 +133,14 @@ empty `### Migration`.
   `FormalAuditTask` in `builtin_tools`; a Session that selects one opens the
   project's knowledge graph (it starts no TinyKG service) and its Runs carry
   the graph's summary, the auto-memory index and recalled memories.
+- The run policy adds `session_start_date` (the Session's start date in the
+  first message and a notice on a later day, as the CLI does; no `currentDate`
+  block per Run), `defer_mcp_tools` (MCP tools beyond 30 deferred behind
+  `ToolSearch` and `CallTool`, which a Runtime may now name), and `harnessmm`,
+  `rsi` and `rsi_policy` (the CLI's `--harnessmm`, `--rsi`, `--rsi-policy`).
+- A Session that offers `Task`, `Agent` or `TaskBatch` loads the CLI's custom
+  agents; its system prompt lists them under `# Available subagents` and
+  `subagent_type` names one.
 - A Runtime may name `ApplyPatch`, `NotebookEdit`, `Monitor`, `CodeMap` and
   `FindSymbol` in `builtin_tools`. `ApplyPatch` asks for each file it writes as
   `Write`; a Session that selects `CodeMap` or `FindSymbol` runs its own

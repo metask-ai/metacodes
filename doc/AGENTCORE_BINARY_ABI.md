@@ -3199,6 +3199,14 @@ credential replaced with `update_credential`, and its sandbox and workspace.
 A Session's task ledger lives as
 long as the Session and is not part of its checkpoint.
 
+A Session that offers `Task`, `Agent` or `TaskBatch` loads the custom agents
+the CLI loads, in the CLI's order: the built-in agents, the Runtime's plugin
+agents, `<home>/.claude/agents`, `<state directory>/agents`, then
+`.claude/agents` and `.metacodes/agents` from the repository root down to the
+workspace root. Its system prompt lists them under `# Available subagents`, and
+a `subagent_type` names one of them. An agent file that cannot be read is
+skipped and logged.
+
 A background sub-agent is a `jobs` entry of kind `agent`. Neither it nor a
 `TaskBatch` sub-agent reaches the Host's `on_ui_request`: that callback belongs
 to the Run's own path, and these sub-agents run on threads of their own (a
@@ -3263,7 +3271,7 @@ except `request_background`, writes a JSON result; a refusal writes
 
 | Slot | Request | Result |
 |---|---|---|
-| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications","project_instructions","model_tiers":{"low","mid","high"}}` | the policy in effect, every field present |
+| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications","project_instructions","session_start_date","defer_mcp_tools","harnessmm","rsi","rsi_policy","model_tiers":{"low","mid","high"}}` | the policy in effect, every field present |
 | `session_control->reload_hooks(session, request_json, out_result_json, out_error)` | `{}` | `{"pre_tool_use","post_tool_use","stop","pre_compact","post_compact","problems":[{"kind","source","location","message"}]}` |
 | `session->run_shell(session, request_json, out_result_json, out_error)` | `{"command"}` | `{"result","message_position"}` |
 | `session->request_background(session, run_id, out_error)` | none | none |
@@ -3296,6 +3304,29 @@ knowledge graph's summary and memory index when the Session has a graph.
 every later Run, so the provider's prompt cache stays valid; changing
 `project_instructions` builds it again for the next Run. Off, the request
 carries no project instructions.
+
+`session_start_date` (off by default) dates the Session as the CLI does: the
+first user-context message states the date the Session was created on, in the
+process's time zone, and is not built again for a later date; the first Run on
+a later local date carries one notice of the new date, and the runtime adds no
+`currentDate` block to the Run's context ("Time context"). A Run that names
+`TIME_CONTEXT_UTC_OFFSET` while it is on is `INVALID_ARGUMENT`. Off, each Run
+carries its own `currentDate` block.
+
+`defer_mcp_tools` (off by default) defers the Session's MCP tools as the CLI
+does: at the first Run with it on, when no more than 30 MCP tools are
+selected they all stay in the request for the Session's life, otherwise none
+do, and a tool selected later is deferred. A deferred tool is left out of the
+request's tools and listed by name under `# Deferred tools` in the system
+prompt; the model fetches its schema with `ToolSearch` and calls it through
+`CallTool`. It needs the Session to offer both, else it is
+`invalid_run_policy` with `problem` `defer_mcp_tools`.
+
+`harnessmm`, `rsi` and `rsi_policy` are the CLI's `--harnessmm`, `--rsi` and
+`--rsi-policy`: `rsi_policy` is the absolute path of a frozen procedural-skill
+policy, read when the policy is set; `rsi` needs it, and a missing, relative,
+unreadable or invalid policy is `invalid_run_policy` with `problem`
+`rsi_policy`.
 
 `model_tiers` (null by default) names what a sub-agent's tier stands for:
 each of `low`, `mid` and `high` is `{"model","effort"}`, both optional, and
@@ -3387,12 +3418,16 @@ CLI's behavior asks for it:
 | Team tools | not admitted | with `--agent-teams` | `RuntimeConfigV1.enable_teams` |
 | Cron tools | not admitted | offered | naming them in `builtin_tools` |
 | Compaction after switching to a smaller context window | none | with the previous model before the next request | `session_control->compact` before `set_model` |
+| The date | each Run's `currentDate` block | the session's start date in the first message, a notice on a later day | `set_run_policy` `session_start_date` |
+| MCP tools beyond 30 | all in the request | deferred behind `ToolSearch` and `CallTool` | `set_run_policy` `defer_mcp_tools`, offering both tools |
+| HarnessMM and procedural-skill RSI | off | per `--harnessmm`, `--rsi`, `--rsi-policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |
 
 Some CLI behaviors need no switch, because the kernel decides them or an ABI
 mechanism already covers them: a Session whose `base_url` is under the Metask
 model gateway (the one the stored Metask sign-in or `METASK_GATEWAY_URL`
 names) appends each request to the Metask ledger as a Metask CLI session does;
-the date is each Run's `currentDate` block ("Time context"); file changes are
+a Session that offers `Task`, `Agent` or `TaskBatch` lists the custom agents
+of the workspace, the home and the state directory as the CLI does; file changes are
 the `file_changes` observation; the CLI's `/loop` steering is the Host's next
 Run; and `WebSearch` uses the same backend on both paths, the server-side
 `web_search` tool of the Session's own route.
@@ -3402,13 +3437,13 @@ Session:
 
 | Run option | On an ABI Session |
 |---|---|
-| `inject_user_context` | the Session's first user-context message: `project_instructions` and the knowledge graph |
+| `inject_user_context` | the Session's first user-context message: `project_instructions`, `session_start_date` and the knowledge graph |
 | `synthetic_user_input` | the knowledge graph's recall for the prompt; the CLI's `/loop` steering is a Host Run |
 | `model_tiers` | `set_run_policy` `model_tiers` |
 | `metask_ledger_protocol` | computed by the kernel from `base_url` and the provider |
 | `model_switch_compact` | `session_control->compact` before `set_model` |
-| `hide_deferred_tools` | a Host switch for the CLI's deferred MCP tools, not offered yet: today an ABI Session sends every MCP tool's definition, where the CLI keeps at most 30 resident and lists the rest by name for `ToolSearch` |
-| `harnessmm`, `rsi`, `rsi_policy` | not offered: research switches of `metacodes -p`; the interactive CLI leaves them off, as an ABI Session does |
+| `hide_deferred_tools` | `set_run_policy` `defer_mcp_tools` |
+| `harnessmm`, `rsi`, `rsi_policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |
 | `verbose` | removed from the Run's options: nothing read it |
 
 The CLI also does a few things an ABI Session does not:
