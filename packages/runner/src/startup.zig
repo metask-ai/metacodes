@@ -2011,20 +2011,7 @@ fn applyStoredLoginSelection(allocator: std.mem.Allocator, config: *types.Config
     }
 }
 
-/// True when the selected provider profile is Metask (or none was named).
-/// Every other named profile is resolved in its own scope, so a Metask token
-/// can never authenticate it.
-pub fn selectedProfileIsMetask(config: types.Config) bool {
-    // Naming no provider keeps the historical path.
-    if (config.provider_profile == null) return true;
-    // A named provider always has a resolved id by this point: route
-    // resolution runs first and exits on failure. Deliberately not a second
-    // registry lookup — a lookup that failed here would silently re-enter the
-    // Metask credential path for a non-Metask provider, which is precisely the
-    // cross-provider leak this scoping exists to prevent.
-    const resolved = config.resolved_provider_id orelse return false;
-    return std.mem.eql(u8, resolved, "metask");
-}
+pub const selectedProfileIsMetask = configuration.selectedProfileIsMetask;
 
 const MetaskSessionError = provider_oauth_mod.OAuthError || error{NoSession};
 
@@ -2216,67 +2203,8 @@ fn resolveProfileCredential(
     return .{ .secret = try allocator.dupe(u8, resolved.secret), .origin = origin };
 }
 
-/// The access token of `profile`'s own OAuth sign-in
-/// (`<state root>/oauth/<provider>.json`), refreshed first when it expires
-/// within `provider_oauth_mod.REFRESH_MARGIN_SECONDS` (two minutes) or already
-/// has, the way a session's turn boundary refreshes it
-/// (`App.oauthAccessToken`). Owned; zero it before freeing. Null when the
-/// profile declares no OAuth lifecycle, when there is no state root, and
-/// when no sign-in is stored. Metask's is its own path
-/// (`resolveMetaskBearer`).
-pub fn providerSignInToken(
-    allocator: std.mem.Allocator,
-    state_root: []const u8,
-    profile: *const provider_profile.ProviderProfile,
-) !?[]u8 {
-    if (!signInDeclared(profile)) return null;
-    const token_url = profile.oauth_token_url.?;
-    var session = provider_oauth_mod.Session.initHome(allocator, state_root, profile.id) catch |err| switch (err) {
-        // No state root (no `HOME`, `--state-dir` or `METACODES_HOME`): no
-        // sign-in can be stored, so there is none, and the credential help
-        // the caller prints for a missing key stands.
-        error.NoHome => return null,
-        else => return err,
-    };
-    defer session.deinit();
-    if (!(try session.load())) return null;
-    var io_runtime = @import("metacodes-internal").platform.signal.threadedIo(allocator, .{});
-    defer io_runtime.deinit();
-    // The refresh grant presents the client the sign-in recorded.
-    var exchange = oauth_exchange_mod.HttpExchange{
-        .allocator = allocator,
-        .io = io_runtime.io(),
-        .endpoint = .{ .token_url = token_url, .client_id = session.clientIdFor(profile.oauth_client_id) },
-    };
-    return try session.accessToken(@import("metacodes-internal").util.time.nowUnix(), exchange.exchange());
-}
-
-/// Whether a start reads `profile`'s own OAuth sign-in at all: it declares a
-/// token endpoint and accepts a credential kind an OAuth token serves.
-/// Metask's sign-in is its own path (`resolveMetaskBearer`).
-fn signInDeclared(profile: *const provider_profile.ProviderProfile) bool {
-    if (profile.id.eqlText("metask") or profile.oauth_token_url == null) return false;
-    for (profile.accepted_credential_kinds) |kind| {
-        if (provider_oauth_mod.servesKind(kind)) return true;
-    }
-    return false;
-}
-
-/// Whether `profile`'s own OAuth sign-in is stored, judged from the file
-/// alone: nothing is refreshed and nothing sent, so one at or past its expiry
-/// counts too (a start refreshes it, `providerSignInToken`). False wherever
-/// that finds none: no sign-in declared, none stored, one that does not
-/// parse, no state root.
-fn providerSignInStored(
-    allocator: std.mem.Allocator,
-    state_root: []const u8,
-    profile: *const provider_profile.ProviderProfile,
-) bool {
-    if (!signInDeclared(profile)) return false;
-    var session = provider_oauth_mod.Session.initHome(allocator, state_root, profile.id) catch return false;
-    defer session.deinit();
-    return session.load() catch false;
-}
+pub const providerSignInToken = configuration.providerSignInToken;
+const providerSignInStored = configuration.providerSignInStored;
 
 /// `command` is the command the user ran (`invokedCommand`); `local_path`
 /// this install's `<state root>/.env` ("" when it has no state root).

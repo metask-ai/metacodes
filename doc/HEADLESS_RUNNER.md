@@ -14,7 +14,7 @@ startup both executables share:
 | File | What it is |
 |---|---|
 | `packages/runner/src/arguments.zig` | argument parsing and process-argument ownership for both executables, including leading `--state-dir`, stdin and image/file inputs |
-| `packages/runner/src/configuration.zig` | state-root configuration loading and notices, provider Host construction and preview selection; shared product services without an `App` dependency |
+| `packages/runner/src/configuration.zig` | state-root configuration loading and notices, provider Host construction, preview selection and provider sign-in storage/refresh/scoping; shared product services without an `App` dependency |
 | `packages/runner/src/startup.zig` | provider and credential resolution, `App` initialization and the dispatch of a run (`-p`, `--resume-response`, `teamwork run`, a teammate process, `--dump-prompt`) |
 | `packages/runner/src/app.zig`, `app/` | the `App`: configuration, provider routing, MCP and TinyKG startup, session state |
 | `packages/runner/src/model_picker.zig` | the `/model` picker's state, which the `App` holds and the TUI draws: the models and routes on offer and the choice the host applies through the kernel |
