@@ -2149,7 +2149,9 @@ slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
 What the fifteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, fresh sessions under a Host-chosen `new_session_id`, saved sessions through the `transcript` table, background jobs and the Session task ledger (`list_tasks`) through the `jobs` table, team mail, the knowledge graph through the `kg` table, Teamwork runs, the run policy, shell commands, background requests and hooks, provider protocol selection, the `on_event`
 observation stream and its visible-output tags, stopping and joining background
-work while retaining the readable Session (`jobs->stop_all`), input submitted to an active
+work while retaining the readable Session (`jobs->stop_all`), independent
+diagnostic/extended observation flags and idle event pumping
+(`session_control->poll_events`), input submitted to an active
 Run (`session->submit_input`, the `input_adopted` event and the `RunResultV1`
 input counts), automatic compaction inside a Run (the model window, a
 provider's context-window refusal and checkpoint capacity each compact the

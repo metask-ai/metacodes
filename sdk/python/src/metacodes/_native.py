@@ -127,6 +127,10 @@ STOP_REASONS = {
     10: "backgrounded",
 }
 RUN_INPUT_TEXT = 1
+CALLBACK_FLAG_DIAGNOSTIC_EVENTS = 1
+CALLBACK_FLAG_EXTENDED_EVENTS = 2
+CALLBACK_FLAGS_ALL = 3
+
 EVENT_CONTINUE = 0
 EVENT_FATAL = 1
 UI_ANSWERED = 0
@@ -272,6 +276,7 @@ class SessionCallbacks(ctypes.Structure):
         ("on_ui_request", OnUiRequestFn),
         ("release_response", ReleaseResponseFn),
         ("reserved", ctypes.c_uint64 * 4),
+        ("flags", ctypes.c_uint64),
     ]
 
 
@@ -410,6 +415,7 @@ SessionCreateFn = ctypes.CFUNCTYPE(
 )
 SessionDestroyFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
 SessionStopBackgroundFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
+SessionPollEventsFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
 SessionRunInputFn = ctypes.CFUNCTYPE(
     ctypes.c_uint32,
     _P,
@@ -486,6 +492,7 @@ class SessionControlApi(ctypes.Structure):
         ("set_reasoning_effort", ctypes.c_void_p),
         ("set_route", ctypes.c_void_p),
         ("set_additional_directories", ctypes.c_void_p),
+        ("poll_events", SessionPollEventsFn),
     ]
 
 
@@ -550,7 +557,10 @@ class ApiV1(ctypes.Structure):
 
 assert ctypes.sizeof(ApiV1) == 144, "AgentCore root is 144 bytes"
 assert ctypes.sizeof(SessionApi) == 72, "AgentCore Session table is 72 bytes"
-assert ctypes.sizeof(SessionControlApi) == 128, "AgentCore Session Control table is 128 bytes"
+assert ctypes.sizeof(SessionControlApi) == 136, "AgentCore Session Control table is 136 bytes"
+assert SessionControlApi.poll_events.offset == 128
+assert ctypes.sizeof(SessionCallbacks) == 80
+assert SessionCallbacks.flags.offset == 72
 assert ctypes.sizeof(RunOptions) == 40, "AgentCore RunOptionsV1 is 40 bytes"
 
 

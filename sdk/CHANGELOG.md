@@ -189,7 +189,18 @@ empty `### Migration`.
   `on_ui_request`; a tool call it would have to ask about is denied. While a
   background sub-agent runs, `set_model`, changing the route,
   `update_permission_rules` and `reload_hooks` are BUSY.
-- The Session Control table (128 bytes, Revision 30) adds `set_run_policy`
+- Session callbacks append `flags` at offset 72 and are now 80 bytes.
+  `CALLBACK_FLAG_DIAGNOSTIC_EVENTS` and `CALLBACK_FLAG_EXTENDED_EVENTS` opt into
+  diagnostics and extended observations independently. Zero preserves the
+  existing event kinds and bytes. The public event DTOs include all CoreEvent
+  kinds, with wire-compatible payloads; `stream_done` keeps its legacy `{}`.
+  Python and Node expose two boolean Session options for the flags.
+- The Session Control table (136 bytes, Revision 30) adds `poll_events`
+  at offset 128. The Host pumps it while idle to receive completed-agent and
+  coalesced task-ledger observations. Idle observations pass a null RunContext;
+  mode changes emit during the mode mutation. A rejected observation poisons
+  the Session and fails the mutation or poll after any mode publication.
+- The Session Control table (136 bytes, Revision 30) adds `set_run_policy`
   (the check gate, isolated verifier, learning turn, test-integrity, stall and
   delivery-cadence gates and a cost budget for every later Run),
   `reload_hooks` (the project's and user's Claude Code hooks, off until the
@@ -261,6 +272,10 @@ empty `### Migration`.
   roll back the pending login.
 - Pin the revision-30 library, manifest, header and SDK together; a
   revision-29 consumer is refused at discovery.
+- A hand-written Session callback descriptor expects 80 bytes and appends
+  `flags` at offset 72. Leave it zero for the existing event set; idle extended
+  observations use a null RunContext. The Session Control table appends
+  `poll_events` at offset 128; call it from the Host's idle loop.
 - A hand-written `SessionCreateConfigV1` expects 80 bytes and the
   `new_session_id` view at offset 64; leave it empty to generate an id.
 - A hand-written Jobs table declaration appends `list_tasks` at offset 40,
@@ -282,9 +297,9 @@ empty `### Migration`.
 - A hand-written root validator expects 144 bytes, a non-null 80-byte `auth`
   table at offset 80 with all nine slots, a 56-byte `provider` table at 88
   with all six, a 40-byte `models` table at 96, a 16-byte `agents` table at
-  104, a 40-byte `transcript` table at 112, a 48-byte `jobs` table at 120,
+  104, a 40-byte `transcript` table at 112, a 56-byte `jobs` table at 120,
   a 32-byte `kg` table at 128 and a 40-byte `teamwork` table at 136, a 72-byte Session
-  table with eight slots, a 128-byte Session Control table with fifteen, a
+  table with eight slots, a 136-byte Session Control table with sixteen, a
   104-byte MCP table with twelve slots, a 40-byte Skill table with four and a
   40-byte Team table with four; the header's
   `metask_agentcore_api_v1_is_compatible` and every SDK do so already.

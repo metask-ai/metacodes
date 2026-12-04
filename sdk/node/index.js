@@ -289,6 +289,8 @@ class Session {
       workspace = '.',
       workspaceHome = '',
       newSessionId = '',
+      diagnosticEvents = false,
+      extendedEvents = false,
       tools,
       permissionMode = 'default',
       shell = 'disabled',
@@ -299,6 +301,9 @@ class Session {
       onEvent,
       onUiRequest,
     } = options;
+    if (typeof diagnosticEvents !== 'boolean' || typeof extendedEvents !== 'boolean') {
+      throw new TypeError('diagnosticEvents and extendedEvents must be booleans');
+    }
     if (!(provider in PROVIDERS)) throw new Error(`provider must be one of ${Object.keys(PROVIDERS).join(', ')}`);
     const permissionCode = permissionModeCode(permissionMode);
     if (permissionCode === null) throw new Error(`permissionMode must be one of ${Object.keys(PERMISSION_MODES).join(', ')}`);
@@ -341,6 +346,7 @@ class Session {
         workspaceRoot: path.resolve(workspace),
         workspaceHome: workspaceHome ? path.resolve(workspaceHome) : '',
         newSessionId,
+        callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0),
         model,
         tools: selected,
         allow,
@@ -353,7 +359,7 @@ class Session {
 
   _dispatch(kind, a, b) {
     if (kind === 'event') {
-      this._event(a);
+      this._event(a, b);
     } else if (kind === 'ui') {
       this._uiRequest(a, b);
     } else if (kind === 'done') {
@@ -361,8 +367,8 @@ class Session {
     }
   }
 
-  _event(json) {
-    const active = this._active;
+  _event(json, isRunEvent = true) {
+    const active = isRunEvent ? this._active : null;
     let event;
     try {
       event = JSON.parse(json);
@@ -378,8 +384,10 @@ class Session {
       } catch (error) {
         // A broken listener must not poison the Session: stop the Run and
         // reject its Promise once AgentCore has returned.
-        if (active && !active.error) active.error = error;
-        this.abort();
+        if (active) {
+          if (!active.error) active.error = error;
+          this.abort();
+        }
       }
     }
   }
@@ -516,6 +524,10 @@ class Session {
 
   describe() {
     return JSON.parse(this._native.sessionDescribe(this._handle));
+  }
+
+  pollEvents() {
+    this._native.sessionPollEvents(this._handle);
   }
 
   stopBackgroundWork() {

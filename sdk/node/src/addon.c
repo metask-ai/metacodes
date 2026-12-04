@@ -254,6 +254,7 @@ typedef struct {
     pending_t *pending;     /* MSG_UI, MSG_TOOL */
     uint32_t tool_index;    /* MSG_TOOL */
     uint32_t status;        /* MSG_DONE */
+    int is_run_event;
     metask_agentcore_run_result_v1 result; /* MSG_DONE */
 } message_t;
 
@@ -508,11 +509,11 @@ typedef struct {
 
 static uint32_t session_on_event(void *ctx, const metask_agentcore_run_context_v1 *run,
                                  metask_agentcore_bytes_view_v1 event_json) {
-    (void)run;
     session_t *session = (session_t *)ctx;
     message_t *message = (message_t *)calloc(1, sizeof(message_t));
     if (message == NULL) return METASK_AGENTCORE_EVENT_CONTINUE; /* observation only */
     message->kind = MSG_EVENT;
+    message->is_run_event = run != NULL;
     message->data = copy_bytes(event_json.ptr, (size_t)event_json.len);
     if (napi_call_threadsafe_function(session->tsfn, message, napi_tsfn_blocking) != napi_ok) {
         free(message->data.ptr);
@@ -573,7 +574,8 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
     if (message->kind == MSG_EVENT) {
         napi_create_string_utf8(env, "event", NAPI_AUTO_LENGTH, &argv[0]);
         argv[1] = make_string(env, &message->data);
-        argc = 2;
+        napi_get_boolean(env, message->is_run_event, &argv[2]);
+        argc = 3;
     } else if (message->kind == MSG_UI) {
         napi_create_string_utf8(env, "ui", NAPI_AUTO_LENGTH, &argv[0]);
         argv[1] = make_external_pending(env, message->pending);
@@ -651,6 +653,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
 
     owned_t api_key = {0}, base_url = {0}, workspace_root = {0}, workspace_home = {0}, model = {0};
     owned_t new_session_id = {0};
+    uint32_t callback_flags = 0;
     string_list_t tools = {0}, allow = {0}, ask = {0}, deny = {0};
     metask_agentcore_session_host_config_v1 host;
     memset(&host, 0, sizeof(host));
@@ -667,6 +670,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         !get_property_string(env, cfg, "workspaceRoot", &workspace_root) ||
         !get_property_string(env, cfg, "workspaceHome", &workspace_home) ||
         !get_property_string(env, cfg, "newSessionId", &new_session_id) ||
+        !get_property_u32(env, cfg, "callbackFlags", &callback_flags) ||
         !get_property_string(env, cfg, "model", &model) ||
         !get_string_list(env, cfg, "tools", &tools) ||
         !get_string_list(env, cfg, "allow", &allow) ||
@@ -722,6 +726,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     callbacks.on_event = session_on_event;
     callbacks.on_ui_request = session_on_ui_request;
     callbacks.release_response = session_release_response;
+    callbacks.flags = callback_flags;
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->session->create(runtime->handle, &config, &callbacks, &session->handle, &diagnostic);
     if (status != METASK_AGENTCORE_STATUS_OK) {
@@ -929,6 +934,24 @@ static napi_value session_describe(napi_env env, napi_callback_info info) {
     return value;
 }
 
+static napi_value session_poll_events(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (session == NULL) return NULL;
+    metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
+    uint32_t status = g_api->session_control->poll_events(session->handle, &diagnostic);
+    if (status != METASK_AGENTCORE_STATUS_OK) {
+        throw_status(env, "session.poll_events", status, &diagnostic);
+        return NULL;
+    }
+    g_api->buffer_release(&diagnostic);
+    napi_value result;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
 static napi_value session_stop_background(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -1129,6 +1152,7 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionDescribe", session_describe);
     EXPORT("sessionListTasks", session_list_tasks);
     EXPORT("sessionStopBackground", session_stop_background);
+    EXPORT("sessionPollEvents", session_poll_events);
     EXPORT("sessionSetModel", session_set_model);
     EXPORT("sessionSetPermissionMode", session_set_permission_mode);
     EXPORT("sessionRewindToUserMessage", session_rewind_to_user_message);

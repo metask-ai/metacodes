@@ -15,6 +15,17 @@ exposes `api.jobs().stopAll()`, Rust `api.jobs().stop_all()`, Python
 `session.stop_background_work()` and Node `session.stopBackgroundWork()`.
 Call it after synchronous work returns; a concurrent Run returns `BUSY`.
 
+Session callbacks append a zero-defaulted `flags` word: diagnostics and other
+extended events can be enabled independently. Python uses `diagnostic_events`
+and `extended_events`, Node `diagnosticEvents` and `extendedEvents`. Pump
+`session_control.poll_events` while idle for completed agents and coalesced
+task changes. These events have a null RunContext; mode changes arrive during
+the mode mutation. Python exposes `session.poll_events()`, Node
+`session.pollEvents()`, and the Zig/Rust Session Control bindings expose the slot.
+Session listeners receive idle observations; Run listeners receive only that
+Run’s events, including when Node delivers a queued idle observation after the
+next Run starts.
+
 - `metask/agentcore.h` — normative C11/C++17 layout declarations;
 - `zig/` — typed Zig consumer bindings;
 - `rust/` — Rust sys bindings and build integration;
