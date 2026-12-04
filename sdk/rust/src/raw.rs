@@ -57,6 +57,9 @@ pub const METASK_AGENTCORE_INSTALL_LAYOUT_DEVELOPMENT: u32 = 0;
 pub const METASK_AGENTCORE_INSTALL_LAYOUT_RELEASE: u32 = 1;
 pub const METASK_AGENTCORE_SIGNAL_POLICY_DEFAULT: u32 = 0;
 pub const METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED: u32 = 1;
+pub const METASK_AGENTCORE_RUN_CONTROL_RECORD_ABANDONED: u32 = 1;
+pub const METASK_AGENTCORE_RUN_CONTROL_ENFORCE_PROJECT_RULES: u32 = 2;
+pub const METASK_AGENTCORE_RUN_CONTROL_ALL: u32 = 3;
 pub const METASK_AGENTCORE_TELEMETRY_OFF: u32 = 0;
 pub const METASK_AGENTCORE_TELEMETRY_ON: u32 = 1;
 pub const METASK_AGENTCORE_PREVIEW_EXECUTE_CODE: u32 = 1;
@@ -1565,7 +1568,7 @@ pub struct metask_agentcore_session_create_config_v1 {
     pub model: metask_agentcore_bytes_view_v1,
     pub prompt_profile: *const metask_agentcore_prompt_profile_v1,
     pub persist_transcript: u32,
-    pub reserved1: u32,
+    pub run_control_flags: u32,
     pub saved_session_id: metask_agentcore_bytes_view_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
@@ -1590,8 +1593,8 @@ const _: () = {
         metask_agentcore_session_create_config_v1,
         persist_transcript
     ) - 40usize];
-    ["Offset of field: metask_agentcore_session_create_config_v1::reserved1"]
-        [::std::mem::offset_of!(metask_agentcore_session_create_config_v1, reserved1) - 44usize];
+    ["Offset of field: metask_agentcore_session_create_config_v1::run_control_flags"]
+        [::std::mem::offset_of!(metask_agentcore_session_create_config_v1, run_control_flags) - 44usize];
     ["Offset of field: metask_agentcore_session_create_config_v1::saved_session_id"][::std::mem::offset_of!(
         metask_agentcore_session_create_config_v1,
         saved_session_id
@@ -2581,11 +2584,14 @@ pub struct metask_agentcore_session_control_api_v1 {
     pub rewind_to_user_message: metask_agentcore_session_rewind_to_user_message_fn_v1,
     pub set_run_policy: metask_agentcore_session_json_request_fn_v1,
     pub reload_hooks: metask_agentcore_session_json_request_fn_v1,
+    pub set_reasoning_effort: metask_agentcore_session_json_request_fn_v1,
+    pub set_route: metask_agentcore_session_json_request_fn_v1,
+    pub set_additional_directories: metask_agentcore_session_json_request_fn_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_session_control_api_v1"]
-        [::std::mem::size_of::<metask_agentcore_session_control_api_v1>() - 104usize];
+        [::std::mem::size_of::<metask_agentcore_session_control_api_v1>() - 128usize];
     ["Alignment of metask_agentcore_session_control_api_v1"]
         [::std::mem::align_of::<metask_agentcore_session_control_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_session_control_api_v1::struct_size"]
@@ -2633,6 +2639,18 @@ const _: () = {
         metask_agentcore_session_control_api_v1,
         reload_hooks
     ) - 96usize];
+    ["Offset of field: metask_agentcore_session_control_api_v1::set_reasoning_effort"][::std::mem::offset_of!(
+        metask_agentcore_session_control_api_v1,
+        set_reasoning_effort
+    ) - 104usize];
+    ["Offset of field: metask_agentcore_session_control_api_v1::set_route"][::std::mem::offset_of!(
+        metask_agentcore_session_control_api_v1,
+        set_route
+    ) - 112usize];
+    ["Offset of field: metask_agentcore_session_control_api_v1::set_additional_directories"][::std::mem::offset_of!(
+        metask_agentcore_session_control_api_v1,
+        set_additional_directories
+    ) - 120usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

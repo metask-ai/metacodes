@@ -79,9 +79,10 @@ which grow the root from 80 to 144 bytes; the MCP table grows from 40 to 104
 bytes with the configuration and login slots, the Skill table from 32 to 40
 with `set_overrides`, the Team table from 24 to 40 with `deliver_message` and
 `read_inbox`, the Session table from 56 to 72 with `run_shell` and
-`request_background`, and the Session Control table from 88 to 104 with
-`set_run_policy` and `reload_hooks` (see "Run policy, shell commands and
-hooks"). A Run that reaches its cost budget or a Host's background request
+`request_background`, and the Session Control table from 88 to 128 with
+`set_run_policy`, `reload_hooks` (see "Run policy, shell commands and
+hooks"), `set_reasoning_effort`, `set_route` and `set_additional_directories`
+(see "Route, reasoning effort and additional directories"). A Run that reaches its cost budget or a Host's background request
 ends with the new stop reasons `budget` (9) and `backgrounded` (10).
 Revision 16 stays
 skipped: it named the withdrawn first-class PDF input on `main`, and a
@@ -222,7 +223,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
 | 32 | `session` | non-null 72-byte table |
-| 40 | `session_control` | non-null 104-byte table |
+| 40 | `session_control` | non-null 128-byte table |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 104-byte table |
 | 64 | `goal` | non-null 40-byte table |
@@ -1299,7 +1300,7 @@ from `base_url` or the model name. For OpenAI, an empty `base_url` lets the
 selected protocol choose its official endpoint; a non-empty `base_url` is the
 complete endpoint override and does not alter the selected protocol.
 
-The selection is Session-stable. It is retained when `set_model` rebuilds the
+The selection holds until `session_control->set_route` replaces it. It is retained when `set_model` rebuilds the
 Provider and inherited by Skill child Providers. Restore uses the current Host
 protocol selection just as it uses the current Host provider, credential, and
 endpoint; the checkpoint does not persist or override connection authority.
@@ -3366,9 +3367,46 @@ end of a Run's final turn and `PreCompact`/`PostCompact` around a compaction
 inside a Run; a Host's own `session_control->compact` runs none.
 
 `describe` reports `run_control`: `project_rules` is `ignored` or `enforced`
-(whether a project's active rule bundle gates the Session's Runs) and
-`abandoned_run` is `fail_closed` or `record_abandoned`. AgentCore Sessions
-currently report `ignored` and `fail_closed`.
+(whether a project's active rule bundle gates the Session's Runs),
+`abandoned_run` is `fail_closed` or `record_abandoned`, and
+`abandoned_notice` is null or the description of the last Run that was
+closed as abandoned. `SessionCreateConfigV1.run_control_flags` chooses them
+at creation: 0 is `ignored` and `fail_closed`; `RUN_CONTROL_RECORD_ABANDONED`
+(1) makes a Run whose process died, found when the next Run opens the durable
+journal, be closed as abandoned and the next Run proceed, as the CLI does,
+and keeps its description for `abandoned_notice`; `RUN_CONTROL_ENFORCE_PROJECT_RULES`
+(2) gates each Run by the project's rule bundle. Any bit needs a durable Run
+journal, and an unknown bit is `INVALID_ARGUMENT`. `session_control->restore`
+uses the defaults.
+
+### Route, reasoning effort and additional directories
+
+| Slot | Request | Result |
+|---|---|---|
+| `session_control->set_reasoning_effort(session, request_json, out_result_json, out_error)` | `{"reasoning_effort"}`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or null | `{"reasoning_effort"}` |
+| `session_control->set_route(session, request_json, out_result_json, out_error)` | `{"provider_kind_code","protocol_kind_code","base_url","api_key","model"}` | `{"provider_kind_code","protocol_kind_code","base_url","model"}` |
+| `session_control->set_additional_directories(session, request_json, out_result_json, out_error)` | `{"directories":[…]}` | `{"directories":[…]}` |
+
+Each is a mutation: BUSY while a Run, compact, checkpoint or other mutation is
+in progress, and a refusal changes nothing. `set_reasoning_effort` sets the
+effort every later provider request carries, null returns the provider to
+its default; a provider that takes none is `effort_unsupported`.
+
+`set_route` moves the Session to another provider connection, the TUI's
+provider switch: the provider, protocol, endpoint, credential and model change
+together, with the codes and rules of `SessionHostConfigV1` (an empty or
+missing `base_url` lets the protocol choose its official endpoint). The
+conversation, task ledger, permission grants, background work and the
+reasoning effort stay; an effort the new provider cannot take is
+`effort_unsupported`, so a Host clears it with `set_reasoning_effort` first.
+The previous credential is erased; the result never contains a credential.
+An unknown provider or protocol is `unknown_provider` or `unknown_protocol`.
+
+`set_additional_directories` replaces the directories beside the workspace
+root that the Session may edit without asking (the CLI's `--add-dir` and
+`/add-dir`), at any idle point, before the first Run included. Each must be an
+absolute directory (`invalid_directory`); a Session that decides with another
+Session's permissions is `permissions_inherited`.
 
 The CLI reads a few more things through internal modules that have no slot
 here: the process shutdown flag (a Host stops its own Sessions with `abort`),
