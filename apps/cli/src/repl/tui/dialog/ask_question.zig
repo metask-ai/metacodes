@@ -1442,7 +1442,7 @@ test "run answers only a key that follows a quiet spell: Enter typed as the box 
             _ = std.c.close(fd);
         }
     };
-    const timing: answer_gate.Timing = .{ .quiet_ms = 200, .paste_gap_ms = answer_gate.Timing.interactive.paste_gap_ms };
+    const timing: answer_gate.Timing = .interactive;
     const opts = [_]ctx.AskOption{ mkOpt("Red", ""), mkOpt("Blue", "") };
     const one = [_]ctx.AskQuestion{.{ .question = "Color?", .header = "C", .multi = false, .options = &opts }};
     const cases = [_]struct { steps: []const Step, answer: ?[]const u8 }{
@@ -1524,7 +1524,7 @@ test "run counts the quiet spell from when the box is on screen: a key typed whi
     }
     const terminal = try std.Thread.spawn(.{}, Terminal.takeFramesAfter, .{ screen[0], 600 });
     const typist = try std.Thread.spawn(.{}, Terminal.typeKeys, .{keys[1]});
-    const timing: answer_gate.Timing = .{ .quiet_ms = 200, .paste_gap_ms = answer_gate.Timing.interactive.paste_gap_ms };
+    const timing: answer_gate.Timing = .interactive;
     const saved_fd2 = std.c.dup(2);
     _ = std.c.dup2(screen[1], 2);
     const result = runTimed(a, theme_mod.monochrome, keys[0], &one, &answers, 80, timing);
