@@ -266,7 +266,8 @@ git diff --check
 `zig build gate:static` runs only the guards that read the source:
 `zig fmt --check build.zig build src apps packages tests`, the scans of `http-status:gate`,
 `subsystem:boundary` and `layer:check` (their self-tests run in `test:units`), the
-`scripts/tests/test_*_discipline.py` scans and `git diff --check`. It takes seconds, and it comes first because the build
+`scripts/tests/test_*_discipline.py` scans, the `py-scripts-tests` counts of
+`tests/test_ids/linux-sources.tsv` (`test-ids:inventory`) and `git diff --check`. It takes seconds, and it comes first because the build
 runner has no fail-fast: inside the full gate a failed guard is reported
 only when everything else has finished (#587). Every CI gate leg runs it
 first too.

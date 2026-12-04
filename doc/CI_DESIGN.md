@@ -576,7 +576,12 @@ The rules that keep the split from dropping coverage:
   The base checkout supplies the collector and TTY inventory. The collector
   verifies each leg, source, root and shard against
   `tests/test_ids/linux-sources.tsv` at the corresponding revision. Update
-  that inventory alongside changes to the Linux recording plan. Old artifacts
+  that inventory alongside changes to the Linux recording plan. `zig build
+  gate:static` (`test-ids:inventory`) checks its `py-scripts-tests` counts
+  before CI: it walks the build graph for the `python -m unittest
+  scripts.tests...` runs behind each `zig build` step a Linux leg runs, adds
+  the leg's own unittest steps from `ci.yml` under full-scope conditions, and
+  prints the counts to set. Old artifacts
   require the producer's full-scope record and raw shards for validation.
   Incomplete head scope or baseline evidence fails the migration check. Adding or removing the label runs CI again
   ([tests/README.md](../tests/README.md)).
