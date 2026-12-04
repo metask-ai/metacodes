@@ -110,6 +110,9 @@ empty `### Migration`.
   it. `saved_session_id` (offset 48) opens a saved session, the CLI's, a
   Host's or an imported one, and continues it. Both take the last three
   reserved words; a Host that zeroes the config keeps today's behavior.
+  `new_session_id` (offset 64, making the config 80 bytes) creates a fresh
+  Session under the Host's id; an id with a saved transcript is refused, so
+  for one id exactly one of the two succeeds.
 - The Jobs table (40 bytes, Revision 30), the root's thirteenth: `list`,
   `describe` and `cancel` take the Session handle and list, read the output
   of and stop its background shell commands and cron jobs; `take_due` hands

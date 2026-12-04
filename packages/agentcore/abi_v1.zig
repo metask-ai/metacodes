@@ -5200,21 +5200,40 @@ fn sessionTranscript(config: *const wire.SessionCreateConfigV1, out_error: ?*wir
     }
     var saved_id: ?core.session_id.SessionId = null;
     if (saved_text.len != 0) {
-        const id = core.session_id.SessionId.fromSlice(saved_text) orelse
+        saved_id = hostSessionId(saved_text) orelse
             return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "saved_session_id is not a session id", out_error) };
-        if (std.mem.eql(u8, &id.bytes, &core.session_id.SessionId.single.bytes))
-            return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "saved_session_id is not a session id", out_error) };
-        saved_id = id;
     }
     const root = core.state_root.resolve() catch
         return .{ .refused = fail(wire.STATUS_INVALID_STATE, "persist_transcript needs a state root: pass RuntimeSettingsV1.state_dir or set METACODES_HOME", out_error) };
     return .{ .chosen = .{ .state_root = .{ .path = root.path }, .saved_id = saved_id } };
 }
 
+fn hostSessionId(id_text: []const u8) ?core.session_id.SessionId {
+    const id = core.session_id.SessionId.fromSlice(id_text) orelse return null;
+    if (std.mem.eql(u8, &id.bytes, &core.session_id.SessionId.single.bytes)) return null;
+    return id;
+}
+
+const NewSessionIdChoice = union(enum) {
+    refused: u32,
+    chosen: ?core.session_id.SessionId,
+};
+
+fn sessionNewId(config: *const wire.SessionCreateConfigV1, out_error: ?*wire.OwnedBytesV1) NewSessionIdChoice {
+    const new_text = text(config.new_session_id) catch |err|
+        return .{ .refused = failError(wire.STATUS_INVALID_ARGUMENT, err, out_error) };
+    if (new_text.len == 0) return .{ .chosen = null };
+    if (config.saved_session_id.len != 0)
+        return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "new_session_id and saved_session_id are exclusive", out_error) };
+    const id = hostSessionId(new_text) orelse
+        return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "new_session_id is not a session id", out_error) };
+    return .{ .chosen = id };
+}
+
 fn sessionCreateErrorStatus(err: anyerror) u32 {
     return switch (err) {
         error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
-        error.TranscriptNotFound => wire.STATUS_INVALID_ARGUMENT,
+        error.TranscriptNotFound, error.TranscriptExists => wire.STATUS_INVALID_ARGUMENT,
         error.SessionAlreadyOpen => wire.STATUS_LOGICAL_SESSION_CONFLICT,
         error.NotRefreshed => wire.STATUS_MCP_NOT_REFRESHED,
         error.InvalidMcpBinding, error.InvalidSelection => wire.STATUS_INVALID_MCP_SELECTION,
@@ -6505,6 +6524,7 @@ const SessionBuildConfig = struct {
     /// Revision 24: team membership, borrowed for the call (issue #277).
     team: ?core.agent_session.TeamConfig = null,
     transcript: ?TranscriptPersistence = null,
+    new_session_id: ?core.session_id.SessionId = null,
 };
 
 const TranscriptPersistence = struct {
@@ -6521,6 +6541,17 @@ const SavedTranscriptRead = struct {
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.TranscriptNotFound;
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
         try core.transcript.loadTranscript(conversation, self.dir, allocator);
+    }
+};
+
+const AbsentTranscript = struct {
+    dir: []const u8,
+
+    fn read(ctx: *anyopaque, _: *core.conversation.Conversation) core.agent_session.RestoredSessionState.ReadError!void {
+        const self: *AbsentTranscript = @ptrCast(@alignCast(ctx));
+        var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.PathTooLong;
+        if (pfs.exists(file.ptr)) return error.TranscriptExists;
     }
 };
 
@@ -6862,6 +6893,12 @@ fn buildAbiSession(
     var saved_conversation = core.conversation.Conversation.init(allocator);
     defer saved_conversation.deinit();
     var saved_read: SavedTranscriptRead = .{ .dir = saved_dir orelse "" };
+    const new_dir: ?[]u8 = if (config.new_session_id) |id| if (config.transcript) |persistence|
+        try core.transcript.sessionDir(allocator, persistence.state_root, config.workspace.root, id)
+    else
+        null else null;
+    defer if (new_dir) |dir| allocator.free(dir);
+    var absent_read: AbsentTranscript = .{ .dir = new_dir orelse "" };
     self.core_session = if (config.restored) |decoded|
         try runtime.core_runtime.createRestoredSession(core_config, .{
             .session_id = decoded.descriptor.session_id,
@@ -6877,6 +6914,14 @@ fn buildAbiSession(
             .last_compact_id = 0,
             .conversation = &saved_conversation,
             .read_after_register = .{ .ctx = &saved_read, .read = SavedTranscriptRead.read },
+        })
+    else if (config.new_session_id) |id|
+        try runtime.core_runtime.createRestoredSession(core_config, .{
+            .session_id = id,
+            .last_run_id = 0,
+            .last_compact_id = 0,
+            .conversation = &saved_conversation,
+            .read_after_register = if (new_dir != null) .{ .ctx = &absent_read, .read = AbsentTranscript.read } else null,
         })
     else
         try runtime.core_runtime.createSession(core_config);
@@ -7576,6 +7621,10 @@ fn sessionCreate(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.
         .refused => |status| return status,
         .chosen => |chosen| chosen,
     };
+    const new_session_id = switch (sessionNewId(config, out_error)) {
+        .refused => |status| return status,
+        .chosen => |chosen| chosen,
+    };
     var workspace = skill_catalog_handles.CanonicalWorkspace.init(
         allocator,
         root,
@@ -7674,6 +7723,7 @@ fn sessionCreate(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.
         .model_capabilities = model_capabilities,
         .team = team_config,
         .transcript = transcript_persistence,
+        .new_session_id = new_session_id,
     }) catch |err| {
         return failError(
             if (err == error.OutOfMemory)

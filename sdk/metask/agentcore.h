@@ -913,6 +913,9 @@ typedef struct {
     uint32_t run_control_flags;
     /* Non-empty: open that saved Session instead of a fresh one. */
     metask_agentcore_bytes_view_v1 saved_session_id;
+    /* Non-empty: a fresh Session under this id instead of a generated one.
+     * Exclusive with saved_session_id. */
+    metask_agentcore_bytes_view_v1 new_session_id;
 } metask_agentcore_session_create_config_v1;
 
 /* Revision 26: `priority` ranks this source against the other sources of its
@@ -1788,7 +1791,7 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_model_capability_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_prompt_section_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_prompt_profile_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_context_block_v1, 56);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_create_config_v1, 64);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_create_config_v1, 80);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_source_v1, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_catalog_query_v1, 80);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_run_input_part_v1, 72);
@@ -1881,6 +1884,7 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, prompt
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, persist_transcript, 40);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, run_control_flags, 44);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, saved_session_id, 48);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, new_session_id, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_prompt_section_v1, id, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_prompt_section_v1, order, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_prompt_section_v1, text, 32);

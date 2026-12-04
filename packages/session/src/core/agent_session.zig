@@ -1214,6 +1214,7 @@ pub const RestoredSessionState = struct {
     pub const ReadError = error{
         OutOfMemory,
         TranscriptNotFound,
+        TranscriptExists,
         SuspendedPermissionModeMismatch,
         SuspendedModelMismatch,
         WriteFailed,

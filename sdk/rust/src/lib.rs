@@ -1261,7 +1261,7 @@ mod tests {
         );
         assert_eq!(
             size_of::<raw::metask_agentcore_session_create_config_v1>(),
-            64
+            80
         );
         assert_eq!(raw::METASK_AGENTCORE_STATUS_SKILL_CATALOG_INCOMPLETE, 27);
         assert_eq!(raw::METASK_AGENTCORE_STATUS_IMAGE_INPUT_UNSUPPORTED, 28);

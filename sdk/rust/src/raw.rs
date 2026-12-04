@@ -1570,11 +1570,12 @@ pub struct metask_agentcore_session_create_config_v1 {
     pub persist_transcript: u32,
     pub run_control_flags: u32,
     pub saved_session_id: metask_agentcore_bytes_view_v1,
+    pub new_session_id: metask_agentcore_bytes_view_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_session_create_config_v1"]
-        [::std::mem::size_of::<metask_agentcore_session_create_config_v1>() - 64usize];
+        [::std::mem::size_of::<metask_agentcore_session_create_config_v1>() - 80usize];
     ["Alignment of metask_agentcore_session_create_config_v1"]
         [::std::mem::align_of::<metask_agentcore_session_create_config_v1>() - 8usize];
     ["Offset of field: metask_agentcore_session_create_config_v1::struct_size"]
@@ -1599,6 +1600,10 @@ const _: () = {
         metask_agentcore_session_create_config_v1,
         saved_session_id
     ) - 48usize];
+    ["Offset of field: metask_agentcore_session_create_config_v1::new_session_id"][::std::mem::offset_of!(
+        metask_agentcore_session_create_config_v1,
+        new_session_id
+    ) - 64usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

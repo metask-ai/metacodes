@@ -151,9 +151,10 @@ optional-capability negotiation, or compatibility shim:
 - `PromptSectionV1`, `PromptProfileV1`, and `ContextBlockV1` are respectively
   72, 56, and 56 bytes; `SessionCreateConfigV1` replaces one reserved word with
   the nullable `prompt_profile` pointer (offset 32) and, in Revision 30, its
-  last three with `persist_transcript` (offset 40), `reserved1` (offset 44,
-  zero) and the `saved_session_id` view (offset 48) described in "Saved
-  sessions", and the 40-byte
+  last three with `persist_transcript` (offset 40), `run_control_flags`
+  (offset 44) and the `saved_session_id` view (offset 48) described in "Saved
+  sessions", and appends the `new_session_id` view (offset 64; 80 bytes in
+  all), and the 40-byte
   `RunOptionsV1` replaces two with the `context_blocks` pointer (offset 8) and
   `context_block_count` (offset 16), its next with `time_context_code`
   (offset 24) and `utc_offset_minutes` (offset 28), and its last with the
@@ -3116,7 +3117,19 @@ the transcript, and later Runs append to it. An id that is not a session id,
 or names no saved session for that `workspace_root`, is `INVALID_ARGUMENT`;
 one a live Session already holds is `LOGICAL_SESSION_CONFLICT`. Other values
 of `persist_transcript` are `INVALID_ARGUMENT`. `persist_transcript = 0`
-(the default) saves nothing, as before. A checkpoint `session_control->restore`
+(the default) saves nothing, as before.
+
+A non-empty `new_session_id` creates a fresh Session under that id instead of
+a generated one, with or without `persist_transcript`; it is checked like
+`saved_session_id`, and giving both is `INVALID_ARGUMENT`. An id a live
+Session of this Runtime already holds is `LOGICAL_SESSION_CONFLICT`, and the
+Host picks the id again rather than the Runtime. With
+`persist_transcript = 1` the id is registered first and the transcript
+directory read after, in the order `saved_session_id` uses: an id that already
+has a `transcript.jsonl` for that `workspace_root` is `INVALID_ARGUMENT`, and
+a refused create leaves no registration and no directory behind. For one id
+with a transcript, exactly one of `new_session_id` and `saved_session_id`
+succeeds. A checkpoint `session_control->restore`
 does not save a transcript; it restores the checkpoint's own state.
 
 | Slot | Request | Result |

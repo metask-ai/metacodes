@@ -1094,6 +1094,7 @@ pub const SessionCreateConfigV1 = extern struct {
     persist_transcript: u32,
     run_control_flags: u32,
     saved_session_id: BytesViewV1,
+    new_session_id: BytesViewV1,
 };
 
 /// One additional directory using the canonical Agent Skill format. Registering
@@ -1866,7 +1867,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(PromptSectionV1));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(PromptProfileV1));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(ContextBlockV1));
-    try std.testing.expectEqual(@as(usize, 64), @sizeOf(SessionCreateConfigV1));
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(SessionCreateConfigV1));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(SkillSourceV1));
     try std.testing.expectEqual(@as(usize, 80), @sizeOf(SkillCatalogQueryV1));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(RunInputPartV1));
@@ -1984,6 +1985,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(SessionCreateConfigV1, "persist_transcript"));
     try std.testing.expectEqual(@as(usize, 44), @offsetOf(SessionCreateConfigV1, "run_control_flags"));
     try std.testing.expectEqual(@as(usize, 48), @offsetOf(SessionCreateConfigV1, "saved_session_id"));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(SessionCreateConfigV1, "new_session_id"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(PromptSectionV1, "id"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(PromptSectionV1, "order"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(PromptSectionV1, "text"));

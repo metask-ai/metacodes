@@ -19562,6 +19562,10 @@ fn openTranscriptSession(fixture: *AuthFixture, url: []const u8, root: []const u
 }
 
 fn openTranscriptSessionWithTools(fixture: *AuthFixture, runtime: *wire.RuntimeHandle, url: []const u8, root: []const u8, persist: u32, saved_session_id: []const u8, tools: []const wire.BytesViewV1, session: *?*wire.SessionHandle) !u32 {
+    return openTranscriptSessionWithIds(fixture, runtime, url, root, persist, saved_session_id, "", tools, session);
+}
+
+fn openTranscriptSessionWithIds(fixture: *AuthFixture, runtime: *wire.RuntimeHandle, url: []const u8, root: []const u8, persist: u32, saved_session_id: []const u8, new_session_id: []const u8, tools: []const wire.BytesViewV1, session: *?*wire.SessionHandle) !u32 {
     var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
     host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
     host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
@@ -19576,6 +19580,7 @@ fn openTranscriptSessionWithTools(fixture: *AuthFixture, runtime: *wire.RuntimeH
     var config = sessionCreateConfig(&host_config, "test-model");
     config.persist_transcript = persist;
     config.saved_session_id = sdk.bytesView(saved_session_id);
+    config.new_session_id = sdk.bytesView(new_session_id);
     var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
     callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
     callbacks.on_event = acceptEvent;
@@ -19663,6 +19668,74 @@ test "L2 transcript: a Session created with persist_transcript is saved where li
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try openTranscriptSession(&fixture, url, root, 2, "", &second));
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try openTranscriptSession(&fixture, url, root, 1, "../../etc", &second));
     try std.testing.expect(second == null);
+}
+
+fn describedSessionId(fixture: *AuthFixture, session: ?*wire.SessionHandle) ![]const u8 {
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().describe()(session, &out, &diagnostic));
+    const described = try fixture.object(try fixture.take(&out));
+    return described.get("session_id").?.string;
+}
+
+fn directoryEntryCount(path: []const u8) !usize {
+    var dir = try std.Io.Dir.cwd().openDir(std.testing.io, path, .{ .iterate = true });
+    defer dir.close(std.testing.io);
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |_| count += 1;
+    return count;
+}
+
+test "L2 transcript: new_session_id creates a fresh Session under the Host's id; it reopens by saved_session_id, conflicts while open, and is refused once that id has a transcript" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const bodies = [_][]const u8{ teamTextSse("noted fig"), teamTextSse("it was fig") };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const root = try transcriptWorkspace(&fixture);
+    const id = core.session_id.gen().asSlice();
+    const owned_id = try arena.dupe(u8, id);
+
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    var second: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &second);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, fixture.runtime, url, root, 1, "", owned_id, &.{}, &session));
+    try std.testing.expectEqualStrings(owned_id, try describedSessionId(&fixture, session));
+    try std.testing.expectEqual(wire.STATUS_LOGICAL_SESSION_CONFLICT, try openTranscriptSessionWithIds(&fixture, fixture.runtime, url, root, 1, "", owned_id, &.{}, &second));
+    try runTranscriptText(&fixture, session, 1, "remember the code word fig");
+    destroyTranscriptSession(&fixture, &session);
+
+    const sid = core.session_id.SessionId.fromSlice(owned_id).?;
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, sid);
+    const entries = try directoryEntryCount(dir);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try openTranscriptSessionWithIds(&fixture, fixture.runtime, url, root, 1, "", owned_id, &.{}, &second));
+    try std.testing.expect(second == null);
+    try std.testing.expectEqual(entries, try directoryEntryCount(dir));
+
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, owned_id, &session));
+    try runTranscriptText(&fixture, session, 2, "what was the code word?");
+    const continued = (server.requestAt(1) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, continued, "remember the code word fig") != null);
+    destroyTranscriptSession(&fixture, &session);
+
+    const other = try arena.dupe(u8, core.session_id.gen().asSlice());
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try openTranscriptSessionWithIds(&fixture, fixture.runtime, url, root, 1, owned_id, other, &.{}, &second));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try openTranscriptSessionWithIds(&fixture, fixture.runtime, url, root, 1, "", "../../etc", &.{}, &second));
+    try std.testing.expect(second == null);
+
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, fixture.runtime, url, root, 0, "", other, &.{}, &session));
+    try std.testing.expectEqualStrings(other, try describedSessionId(&fixture, session));
+    destroyTranscriptSession(&fixture, &session);
+    const other_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, core.session_id.SessionId.fromSlice(other).?);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, other_dir, .{}));
 }
 
 fn transcriptSpansPath(fixture: *AuthFixture, session: ?*wire.SessionHandle, root: []const u8) ![]const u8 {

@@ -319,6 +319,7 @@ class SessionCreateConfig(ctypes.Structure):
         ("persist_transcript", ctypes.c_uint32),
         ("run_control_flags", ctypes.c_uint32),
         ("saved_session_id", BytesView),
+        ("new_session_id", BytesView),
     ]
 
 
