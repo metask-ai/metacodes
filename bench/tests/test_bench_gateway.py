@@ -251,7 +251,7 @@ class GatewayScriptTest(unittest.TestCase):
             if words[:1] == ["acl"]:
                 defined.add(words[1])
             elif words[:1] and words[0].endswith("_access") or words[:1] == ["ssl_bump"]:
-                for name in words[3 if words[0] == "cache_peer_access" else 2:]:
+                for name in words[3 if words[0] in ("cache_peer_access", "request_header_access") else 2:]:
                     self.assertIn(name.lstrip("!"), defined, line)
 
     def test_peers_get_a_locked_down_serving_port_a_tls_parent_and_htcp_siblings(self):
@@ -287,9 +287,11 @@ class GatewayScriptTest(unittest.TestCase):
                      "http_access deny forward_in manager", "http_access deny forward_in address_host",
                      "http_access deny forward_in private_dst"):
             self.assertIn(line, lines)
-        self.assertLess(lines.index("http_access deny forward_in private_dst"), lines.index("http_access allow forward_in"))
-        self.assertLess(lines.index("http_access deny forward_in manager"), lines.index("http_access allow forward_in"))
-        self.assertLess(lines.index("http_access allow forward_in"), lines.index("http_access allow localhost"))
+        grant = lines.index("http_access allow forward_in sandbox_allowed")
+        self.assertLess(lines.index("http_access deny forward_in private_dst"), grant)
+        self.assertLess(lines.index("http_access deny forward_in manager"), grant)
+        self.assertLess(grant, lines.index("http_access deny forward_in"))
+        self.assertLess(lines.index("http_access deny forward_in"), lines.index("http_access allow localhost"))
         self.assert_acls_defined_before_use(conf)
         self.assertNotIn("forward_in", gateway.squid_conf(Path("/s"), Path("/c"), 1024, 3128, 3130))
 
@@ -449,8 +451,13 @@ class ForwardTest(unittest.TestCase):
                     return
                 with conn:
                     data = conn.recv(65536)
+                    if kind != "direct" and b"\r\nX-Metacodes-Sandbox: sb:sb-1\r\n" not in data:
+                        continue
+                    if kind == "direct" and data != b"opaque":
+                        continue
                     if kind == "bump":
                         self.seen[kind] = data.split(b"\r\n")[0]
+                        self.seen["bump_headers"] = data
                         conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
                         data = conn.recv(65536)
                     self.seen.setdefault(kind + "_bytes", data)
@@ -498,6 +505,8 @@ class ForwardTest(unittest.TestCase):
         self.assertEqual(tls.recv(4), b"pong")
         self.assertEqual(self.seen["bump"], b"CONNECT files.pythonhosted.org:8443 HTTP/1.1")
         self.assertEqual(self.seen["bump_bytes"], hello)
+        self.assertIn(b"\r\nX-Metacodes-Sandbox: sb:sb-1\r\n", self.seen["bump_headers"])
+        self.assertNotIn(self.token.encode(), self.seen["bump_headers"])
 
     def test_standard_proxy_basic_authentication_uses_the_same_token_and_routing(self):
         password = self.token.removeprefix("Bearer ")
@@ -524,7 +533,7 @@ class ForwardTest(unittest.TestCase):
         tls, _ = self.tunnel("203.0.113.5:80")
         tls.sendall(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
         self.assertEqual(tls.recv(4), b"pong")
-        self.assertEqual(self.seen["http_bytes"], b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        self.assertEqual(self.seen["http_bytes"], b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Metacodes-Sandbox: sb:sb-1\r\n\r\n")
         tls, _ = self.tunnel("203.0.113.5:443")
         tls.sendall(client_hello("no_name.example"))
         self.assertEqual(tls.recv(4), b"")
@@ -536,6 +545,98 @@ class ForwardTest(unittest.TestCase):
         tls.sendall(b"opaque")
         self.assertEqual(tls.recv(4), b"pong")
         self.assertEqual(self.seen["direct_bytes"], b"opaque")
+
+    def test_denied_sandbox_cannot_open_even_an_explicitly_allowed_address(self):
+        policies = gateway.SandboxPolicies(self.state / gateway.SANDBOX_POLICIES)
+        policies.update("sb-1", {"mode": "deny"})
+        _, status = self.tunnel(self.direct)
+        self.assertEqual(status, b"HTTP/1.1 403 Forbidden")
+        self.assertEqual(self.seen, {})
+
+    def test_fragmented_http_cannot_supply_the_trusted_sandbox_header(self):
+        tls, _ = self.tunnel("203.0.113.5:80")
+        tls.sendall(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Metacodes-")
+        tls.sendall(b"Sandbox: client\r\n\r\n")
+        self.assertEqual(tls.recv(4), b"pong")
+        self.assertEqual(self.seen["http_bytes"], b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Metacodes-Sandbox: sb:sb-1\r\n\r\n")
+
+
+class SandboxPolicyTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name) / gateway.SANDBOX_POLICIES
+        self.policies = gateway.SandboxPolicies(self.path)
+        self.policies.initialize()
+
+    def test_policy_changes_survive_restart_and_apply_to_each_host(self):
+        self.policies.update("closed", {"mode": "deny"})
+        self.policies.update("limited", {"mode": "allow", "domains": ["PYPI.ORG", ".pythonhosted.org"]})
+        policies = gateway.SandboxPolicies(self.path)
+        out = io.StringIO()
+        gateway.serve_sandbox_policies(policies, [
+            "sb%3Aclosed pypi.org -\n", "sb%3Alimited pypi.org -\n",
+            "sb:limited files.pythonhosted.org -\n", "sb:limited pythonhosted.org -\n",
+            "sb:limited evilpythonhosted.org -\n", "sb:limited pypi.org.evil.org -\n",
+            "sb:unregistered example.com -\n", "client example.com -\n", "- example.com -\n"], out)
+        self.assertEqual(out.getvalue().splitlines(), ["ERR", "OK", "OK", "OK", "ERR", "ERR", "OK", "OK", "ERR"])
+        self.assertTrue(policies.accepts("sb:limited"))
+        self.assertFalse(policies.allows("sb:limited"))
+        policies.update("limited", None)
+        self.assertTrue(policies.allows("sb:limited", "example.com"))
+
+    def test_missing_or_corrupt_registry_fails_closed_without_resetting_it(self):
+        for value in ('{"closed":{"mode":"deny"}', '[]', '{"s":{"mode":"future"}}'):
+            self.path.write_text(value)
+            self.policies.initialize()
+            self.assertEqual(self.path.read_text(), value)
+            for identity in ("client", "sb:closed", "sb:new"):
+                self.assertFalse(self.policies.accepts(identity))
+                self.assertFalse(self.policies.allows(identity, "example.com"))
+        self.path.unlink()
+        self.assertFalse(self.policies.allows("client", "example.com"))
+
+    def test_invalid_policies_do_not_replace_the_existing_registry(self):
+        self.policies.update("s", {"mode": "deny"})
+        before = self.path.read_bytes()
+        for value in ({"mode": "allow", "domains": ["127.0.0.1"]}, {"mode": "allow", "domains": ["*"]},
+                      {"mode": "allow", "domains": ["good.example\nhttp_access allow all"]},
+                      {"mode": "open", "domains": []}, {"mode": "allow", "domains": "pypi.org"}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.policies.update("s", value)
+            self.assertEqual(self.path.read_bytes(), before)
+
+    def test_only_authenticated_loopback_requests_can_change_policies(self):
+        (self.path.parent / "authorization").write_text("Bearer test-administration-token\n")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.StatsHandler)
+        server.policies = self.policies
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        for token, status in ((None, 403), ("Bearer wrong", 403), ("Basic wrong", 403), ("Bearer test-administration-token", 204)):
+            with self.subTest(token=token):
+                client = http.client.HTTPConnection(*server.server_address, timeout=5)
+                client.request("PUT", gateway.POLICIES_PATH + "s", '{"mode":"deny"}',
+                               {"Authorization": token} if token else {})
+                response = client.getresponse()
+                self.assertEqual(response.status, status)
+                response.read()
+                client.close()
+        self.assertFalse(self.policies.allows("sb:s", "example.com"))
+        client = http.client.HTTPConnection(*server.server_address, timeout=5)
+        client.request("DELETE", gateway.POLICIES_PATH + "s", headers={"Authorization": "Bearer test-administration-token"})
+        self.assertEqual(client.getresponse().status, 204)
+        client.close()
+        self.assertTrue(self.policies.allows("sb:s", "example.com"))
+
+    def test_squid_uses_the_system_resolver_instead_of_an_injected_gateway_resolver(self):
+        resolver = self.path.parent / "resolv.conf"
+        resolver.write_text("nameserver 127.0.0.11\nnameserver ::1\nnameserver invalid\nnameserver 127.0.0.11\n")
+        directive = gateway.system_resolver(resolver)
+        self.assertEqual(directive, "dns_nameservers 127.0.0.11 ::1\n")
+        conf = gateway.squid_conf(Path("/s"), Path("/c"), 1024, 3128, 3130, resolver=directive)
+        self.assertIn(directive, conf)
 
 
 class TaskNetworkingTest(unittest.TestCase):
