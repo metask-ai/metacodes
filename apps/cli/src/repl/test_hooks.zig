@@ -1,5 +1,4 @@
 const std = @import("std");
-const app_mod = @import("metacodes-runner").app_root;
 const cmd_output = @import("cmd_output.zig");
 const msg_queue_mod = @import("msg_queue.zig");
 const render_region_mod = @import("tui/render_region.zig");
@@ -8,7 +7,7 @@ const tui_term_root = @import("tui/term.zig");
 
 const ENV = "METACODES_TEST_HOOKS";
 
-pub fn handle(app: *app_mod.App, allocator: std.mem.Allocator, msg_queue: *msg_queue_mod.MsgQueue, tty: bool, line: []const u8) bool {
+pub fn handle(app: anytype, allocator: std.mem.Allocator, msg_queue: *msg_queue_mod.MsgQueue, tty: bool, line: []const u8) bool {
     if (std.c.getenv(ENV) == null) return false;
     if (std.mem.eql(u8, line, "/task-test") or std.mem.startsWith(u8, line, "/task-test:")) {
         const label = if (line.len > 11) line[11..] else "test task running";
@@ -94,7 +93,7 @@ pub fn handle(app: *app_mod.App, allocator: std.mem.Allocator, msg_queue: *msg_q
     return false;
 }
 
-fn injectCompactStressHistory(app: *app_mod.App, allocator: std.mem.Allocator) !void {
+fn injectCompactStressHistory(app: anytype, allocator: std.mem.Allocator) !void {
     var i: usize = 0;
     while (i < 12) : (i += 1) {
         const text = try allocator.alloc(u8, 12_000);
