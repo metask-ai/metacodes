@@ -5,6 +5,7 @@ const abi = @import("agentcore-abi");
 const harness = @import("harness");
 const state_root = @import("metacodes-base").util.state_root;
 const scheduled = cc.repl_loop.scheduled;
+const loop_control = cc.repl_loop.loop_control;
 const wire = sdk.types;
 const a = std.testing.allocator;
 
@@ -38,6 +39,10 @@ const Fixture = struct {
     notices: usize = 0,
     due_busy: bool = false,
     catalog_unavailable: bool = false,
+    loop_probe: ?loop_control.Client = null,
+    loop_refused: bool = false,
+    cancel_id: ?[]const u8 = null,
+    cancel_busy: bool = false,
 
     fn init(self: *Fixture) !void {
         state_root.resetForTest();
@@ -62,7 +67,7 @@ const Fixture = struct {
         var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
         runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
         runtime_config.settings = &settings;
-        const tools = [_]wire.BytesViewV1{ sdk.bytesView("CronCreate"), sdk.bytesView("PushNotification") };
+        const tools = [_]wire.BytesViewV1{ sdk.bytesView("CronCreate"), sdk.bytesView("PushNotification"), sdk.bytesView("ScheduleWakeup") };
         runtime_config.builtin_tools = &tools;
         runtime_config.builtin_tool_count = tools.len;
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
@@ -92,7 +97,7 @@ const Fixture = struct {
             .workspace_root = self.root,
             .workspace_home = self.root,
             .model = "test-model",
-            .allowed_tools = &.{ "CronCreate", "PushNotification" },
+            .allowed_tools = &.{ "CronCreate", "PushNotification", "ScheduleWakeup" },
             .new_session_id = id,
             .reload_hooks = false,
             .callback_flags = wire.CALLBACK_FLAGS_ALL,
@@ -102,7 +107,19 @@ const Fixture = struct {
     fn notice(ctx: *anyopaque, _: []const u8) void {
         const self: *Fixture = @ptrCast(@alignCast(ctx));
         self.notices += 1;
+        if (self.loop_probe) |controller| {
+            const before = controller.remaining.*;
+            controller.apply(a, .off) catch |err| {
+                self.loop_refused = (err == error.Busy or err == error.WakeupIdentityUnavailable) and controller.remaining.* == before;
+            };
+        }
         const probe = self.probe orelse return;
+        if (self.cancel_id) |id| {
+            if (probe.cancel(a, id)) |response| {
+                var owned = response;
+                owned.deinit();
+            } else |err| self.cancel_busy = err == error.Busy and probe.last_status == wire.STATUS_BUSY;
+        }
         if (probe.takeDue(a, 1)) |response| {
             var owned = response;
             owned.deinit();
@@ -253,4 +270,117 @@ test "L2 REPL scheduled: a BUSY take leaves the prompt pending and the notificat
     defer again.deinit();
     try std.testing.expectEqual(@as(usize, 0), again.value.prompts.len);
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+}
+
+test "L2 REPL scheduled: loop off cancels only the actual dynamic wakeup and retains ordinary schedules" {
+    const once = try toolSse("once", "CronCreate", .{ .prompt = "ordinary once", .delaySeconds = 0, .recurring = false });
+    defer a.free(once);
+    const recurring = try toolSse("recurring", "CronCreate", .{ .prompt = "ordinary recurring", .cron = "* * * * *", .delaySeconds = 3600, .recurring = true });
+    defer a.free(recurring);
+    const wakeup = try toolSse("wakeup", "ScheduleWakeup", .{ .prompt = "dynamic check", .reason = "keep checking", .delaySeconds = 3600, .noop = false });
+    defer a.free(wakeup);
+    const replace = try toolSse("replace", "ScheduleWakeup", .{ .prompt = "new dynamic check", .reason = "replace pending", .delaySeconds = 3600, .noop = true });
+    defer a.free(replace);
+    const notify = try toolSse("notify", "PushNotification", .{ .message = "check loop" });
+    defer a.free(notify);
+    var server = try harness.MockServer.startCassette(&.{ once, recurring, wakeup, answer, replace, notify, answer }, 0);
+    defer server.stop();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var frontend = try fixture.open(server, "445566778899aabbccddeeff");
+    defer frontend.close() catch unreachable;
+    var other = try fixture.open(server, "5566778899aabbccddeeff00");
+    defer other.close() catch unreachable;
+    var remaining: u32 = 0;
+    const controller: loop_control.Client = .{ .session = frontend.session(), .remaining = &remaining };
+    try std.testing.expectError(error.MissingGoal, controller.apply(a, .{ .on = 7 }));
+    try std.testing.expectEqual(@as(u32, 0), remaining);
+    var goal: cc.repl_loop.goal_commands.Client = .{ .session = frontend.session() };
+    try goal.apply(.{ .set = "keep checking the workspace" });
+    try controller.apply(a, loop_control.parse("on 7"));
+    try std.testing.expectEqual(@as(u32, 7), remaining);
+    try run(&frontend, "create all three schedules");
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    var client: scheduled.Client = .{ .session = frontend.session() };
+    var initial = try client.list(a);
+    defer initial.deinit();
+    try std.testing.expectEqual(@as(usize, 3), initial.value.scheduled.?.len);
+    const first_wakeup = (try initial.value.dynamicWakeup()).?;
+    try std.testing.expectEqual(@as(?bool, true), first_wakeup.dynamic_wakeup);
+    try std.testing.expect(!(try controller.gate(a, 0, false)).ready());
+    var unchanged = try client.listSince(a, initial.value.revision);
+    defer unchanged.deinit();
+    try std.testing.expect(!unchanged.value.changed and unchanged.value.scheduled == null);
+    try std.testing.expectError(error.WakeupIdentityUnavailable, unchanged.value.dynamicWakeup());
+    var other_client: scheduled.Client = .{ .session = other.session() };
+    try std.testing.expectError(error.Refused, other_client.cancel(a, first_wakeup.id));
+    fixture.probe = &client;
+    fixture.loop_probe = controller;
+    fixture.cancel_id = first_wakeup.id;
+    try run(&frontend, "replace the dynamic wakeup and notify");
+    fixture.probe = null;
+    fixture.loop_probe = null;
+    fixture.cancel_id = null;
+    try std.testing.expect(fixture.loop_refused and fixture.cancel_busy and fixture.due_busy);
+    try std.testing.expectEqual(@as(usize, 1), fixture.notices);
+    try std.testing.expectEqual(@as(u32, 7), remaining);
+    var replaced = try client.listSince(a, initial.value.revision);
+    defer replaced.deinit();
+    try std.testing.expect(replaced.value.changed);
+    const replacement = (try replaced.value.dynamicWakeup()).?;
+    try std.testing.expect(!std.mem.eql(u8, first_wakeup.id, replacement.id));
+    try std.testing.expectEqual(@as(usize, 3), replaced.value.scheduled.?.len);
+    try controller.apply(a, loop_control.parse("off"));
+    try std.testing.expectEqual(@as(u32, 0), remaining);
+    var stopped = try client.listSince(a, replaced.value.revision);
+    defer stopped.deinit();
+    try std.testing.expect(stopped.value.changed);
+    try std.testing.expect((try stopped.value.dynamicWakeup()) == null);
+    try std.testing.expectEqual(@as(usize, 2), stopped.value.scheduled.?.len);
+    for (stopped.value.scheduled.?) |job| {
+        try std.testing.expectEqual(@as(?bool, false), job.dynamic_wakeup);
+        var matched: usize = 0;
+        for (initial.value.scheduled.?) |before| {
+            if (std.mem.eql(u8, before.id, job.id)) {
+                try std.testing.expectEqual(before.next_fire_unix, job.next_fire_unix);
+                try std.testing.expectEqual(before.recurring != null, job.recurring != null);
+                matched += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), matched);
+    }
+    try controller.apply(a, .{ .on = 2 });
+    try std.testing.expect((try controller.gate(a, 0, false)).ready());
+    try std.testing.expect(!(try controller.gate(a, 1, false)).ready());
+    try std.testing.expect(!(try controller.gate(a, 0, true)).ready());
+    try goal.apply(.pause);
+    try std.testing.expect(!(try controller.gate(a, 0, false)).ready());
+    try std.testing.expectError(error.GoalNotActive, controller.apply(a, .{ .on = 5 }));
+    try std.testing.expectEqual(@as(u32, 2), remaining);
+    try std.testing.expectEqual(@as(usize, 7), server.requestCount());
+    var history = try cc.repl_transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1);
+    defer history.deinit();
+    try std.testing.expectEqual(@as(usize, 14), history.messages.len);
+    try std.testing.expectEqual(@as(u64, 14), frontend.session().message_count);
+    try frontend.close();
+    try std.testing.expectEqual(@as(?bool, true), first_wakeup.dynamic_wakeup);
+    try std.testing.expectEqual(@as(usize, 2), stopped.value.scheduled.?.len);
+}
+
+test "L2 REPL scheduled: missing wakeup identity stays unknown and duplicate identities are rejected" {
+    const old = try std.json.parseFromSlice(scheduled.Listing, a, "{\"revision\":1,\"changed\":true,\"scheduled\":[{\"kind\":\"scheduled\",\"id\":\"old\",\"next_fire_unix\":0,\"recurring\":null}]}", .{});
+    defer old.deinit();
+    try std.testing.expectEqual(@as(?bool, null), old.value.scheduled.?[0].dynamic_wakeup);
+    try std.testing.expectError(error.WakeupIdentityUnavailable, old.value.dynamicWakeup());
+    var known = [_]scheduled.Job{
+        .{ .kind = .scheduled, .id = "one", .next_fire_unix = 0, .recurring = null, .dynamic_wakeup = true },
+        .{ .kind = .scheduled, .id = "two", .next_fire_unix = 0, .recurring = null, .dynamic_wakeup = true },
+    };
+    var listing: scheduled.Listing = .{ .revision = 2, .changed = true, .scheduled = &known };
+    try std.testing.expectError(error.InvalidResponse, listing.dynamicWakeup());
+    known[1].dynamic_wakeup = null;
+    try std.testing.expectError(error.WakeupIdentityUnavailable, listing.dynamicWakeup());
+    listing.scheduled = null;
+    try std.testing.expectError(error.WakeupIdentityUnavailable, listing.dynamicWakeup());
 }

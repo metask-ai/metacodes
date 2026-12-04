@@ -1,4 +1,7 @@
 const std = @import("std");
+const Session = @import("../abi_session.zig").Session;
+const goals = @import("goal_commands.zig");
+const scheduled = @import("scheduled.zig");
 
 pub const Command = union(enum) {
     status,
@@ -29,5 +32,54 @@ pub const Gate = struct {
 
     pub fn ready(self: Gate) bool {
         return self.remaining > 0 and self.queued_count == 0 and self.goal_active and !self.aborted and !self.wakeup_pending;
+    }
+};
+
+pub const Error = goals.Error || scheduled.Error || error{ MissingGoal, GoalNotActive };
+
+pub const Client = struct {
+    session: *Session,
+    remaining: *u32,
+
+    pub fn apply(self: Client, gpa: std.mem.Allocator, command: Command) Error!void {
+        switch (command) {
+            .status => {},
+            .invalid => return error.InvalidCommand,
+            .on => |count| {
+                if (count == 0) return error.InvalidCommand;
+                var client: goals.Client = .{ .session = self.session };
+                var snapshot = try client.read(gpa);
+                defer snapshot.deinit();
+                const goal = snapshot.goal orelse return error.MissingGoal;
+                if (goal.status != .active) return error.GoalNotActive;
+                self.remaining.* = count;
+            },
+            .off => {
+                var client: scheduled.Client = .{ .session = self.session };
+                var snapshot = try client.list(gpa);
+                defer snapshot.deinit();
+                if (try snapshot.value.dynamicWakeup()) |job| {
+                    var cancelled = try client.cancel(gpa, job.id);
+                    cancelled.deinit();
+                }
+                self.remaining.* = 0;
+            },
+        }
+    }
+
+    pub fn gate(self: Client, gpa: std.mem.Allocator, queued_count: usize, aborted: bool) Error!Gate {
+        var goal_client: goals.Client = .{ .session = self.session };
+        var goal = try goal_client.read(gpa);
+        defer goal.deinit();
+        var job_client: scheduled.Client = .{ .session = self.session };
+        var jobs = try job_client.list(gpa);
+        defer jobs.deinit();
+        return .{
+            .remaining = self.remaining.*,
+            .queued_count = queued_count,
+            .goal_active = if (goal.goal) |current| current.status == .active else false,
+            .aborted = aborted,
+            .wakeup_pending = (try jobs.value.dynamicWakeup()) != null,
+        };
     }
 };

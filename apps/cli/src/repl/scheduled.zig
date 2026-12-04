@@ -8,17 +8,30 @@ pub const Job = struct {
     id: []const u8,
     next_fire_unix: i64,
     recurring: ?[]const u8,
+    dynamic_wakeup: ?bool = null,
 };
 
 pub const Listing = struct {
     revision: u64,
     changed: bool,
-    scheduled: ?[]const Job,
+    scheduled: ?[]const Job = null,
+
+    pub fn dynamicWakeup(self: Listing) Error!?Job {
+        const jobs = self.scheduled orelse return error.WakeupIdentityUnavailable;
+        var pending: ?Job = null;
+        for (jobs) |job| {
+            const dynamic = job.dynamic_wakeup orelse return error.WakeupIdentityUnavailable;
+            if (!dynamic) continue;
+            if (pending != null) return error.InvalidResponse;
+            pending = job;
+        }
+        return pending;
+    }
 };
 
 pub const Prompts = struct { prompts: []const []const u8 };
 pub const Cancelled = struct { job: Job };
-pub const Error = error{ OutOfMemory, Refused, Busy, InvalidResponse };
+pub const Error = error{ OutOfMemory, Refused, Busy, InvalidResponse, WakeupIdentityUnavailable };
 
 pub fn Response(comptime Body: type) type {
     return struct {
@@ -44,6 +57,12 @@ pub const Client = struct {
 
     pub fn list(self: *Client, gpa: std.mem.Allocator) Error!Response(Listing) {
         return self.call(Listing, gpa, self.session.api.jobs().list(), "{}");
+    }
+
+    pub fn listSince(self: *Client, gpa: std.mem.Allocator, revision: u64) Error!Response(Listing) {
+        const encoded = try std.json.Stringify.valueAlloc(gpa, .{ .if_changed_from = revision }, .{});
+        defer gpa.free(encoded);
+        return self.call(Listing, gpa, self.session.api.jobs().list(), encoded);
     }
 
     pub fn takeDue(self: *Client, gpa: std.mem.Allocator, limit: usize) Error!Response(Prompts) {
