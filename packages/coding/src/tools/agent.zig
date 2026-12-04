@@ -202,6 +202,18 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         try tools_mod.redescribeForContext(ctx.allocator, filtered, &sub_prompt_ctx);
     }
 
+    var ceiling_owned: ?[]@import("metacodes-ai").json.ToolDefinition = null;
+    defer if (ceiling_owned) |definitions| ctx.allocator.free(definitions);
+    if (ctx.execution_policy) |policy| {
+        var kept: std.ArrayList(@import("metacodes-ai").json.ToolDefinition) = .empty;
+        errdefer kept.deinit(ctx.allocator);
+        for (effective_tool_defs) |definition| {
+            if (policy.allowsTool(definition.name)) try kept.append(ctx.allocator, definition);
+        }
+        ceiling_owned = try kept.toOwnedSlice(ctx.allocator);
+        effective_tool_defs = ceiling_owned.?;
+    }
+
     // AgentDef is an execution boundary, not merely a provider-schema filter.
     // The child intentionally shares DynRegistry for allowed MCP/Skill tools;
     // cap dispatch to the exact filtered definitions so guessed or ToolSearch-
@@ -524,7 +536,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             .dyn_registry = ctx.dyn_registry,
             .resource_lease = ctx.resource_lease,
             .request_gate = ctx.request_gate,
-            .tool_defs_override = if (filtered_owned != null) effective_tool_defs else null,
+            .tool_defs_override = if (filtered_owned != null or ceiling_owned != null) effective_tool_defs else null,
             .skills_set = ctx.skills,
             .execution_policy = child_execution_policy,
             .tool_observer = ctx.tool_observer,

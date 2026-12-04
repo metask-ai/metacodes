@@ -1485,7 +1485,8 @@ static napi_value load_library(napi_env env, napi_callback_info info) {
             napi_throw_error(env, "LOAD_FAILED", "metask_agentcore_get_api not exported");
             return NULL;
         }
-        const metask_agentcore_api_v1 *api = (const metask_agentcore_api_v1 *)get_api(METASK_AGENTCORE_ABI_V1);
+        const metask_agentcore_api_v1 *api = (const metask_agentcore_api_v1 *)get_api(METASK_AGENTCORE_ABI_V1_EXTENSIONS);
+        if (api == NULL) api = (const metask_agentcore_api_v1 *)get_api(METASK_AGENTCORE_ABI_V1);
         if (!metask_agentcore_api_v1_is_compatible(api)) {
             dlclose(library);
             char message[96];

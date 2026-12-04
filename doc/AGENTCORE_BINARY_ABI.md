@@ -223,7 +223,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
-| 32 | `session` | non-null 80-byte table |
+| 32 | `session` | non-null 72-byte default table; 80-byte negotiated extension |
 | 40 | `session_control` | non-null 144-byte table |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 112-byte table |
@@ -802,7 +802,13 @@ unobserved, or unavailable executions do not emit write-class references.
 
 ## Contract
 
-`metask_agentcore_get_api(1)` is the only discovery symbol. ABI v1 exposes
+`metask_agentcore_get_api` is the only discovery symbol. Argument 1 preserves
+the original Revision 30 tables, including the exact 72-byte Session table.
+Argument `METASK_AGENTCORE_ABI_V1_EXTENSIONS` (`0x00010001`) explicitly requests
+optional table tails. Both roots retain ABI version 1 and revision 30. A new SDK
+tries the extension profile first, then falls back to argument 1 if unavailable;
+an unmodified older SDK continues to discover argument 1 and run normally.
+ABI v1 exposes
 opaque Runtime, Session, and Skill-catalog handles, synchronous typed Runs,
 abort, built-in and synchronous Host tools, tagged CoreEvent JSON, and
 synchronous Host UI JSON.
@@ -3517,11 +3523,11 @@ and the optional `run_input_constrained` pointer is at offset 72. Consumers
 check the table size before reading this tail. A null descriptor has the old
 entry's behavior. Source names such as prompt, Skill and macro stay in the Host.
 
-Existing callers keep the original entry and input layouts. SDK binaries that
-require an exact 72-byte Session table can safely reject the extended table;
-update their discovery to accept the required prefix and probe this optional
-tail. The current SDKs also accept the original 72-byte Revision 30 table and
-report the extension unavailable. Revision checks remain strict.
+Existing callers keep the original entry, table size and input layouts through
+discovery argument 1. The explicit extension discovery profile exposes this
+80-byte table. Current SDKs negotiate that profile and accept the original
+72-byte Revision 30 table on fallback, reporting the extension unavailable.
+Revision checks remain strict.
 
 `RunConstraintsV1` is 72 bytes: `struct_size`, zero `reserved0`,
 `policy_json` at 8, `ctx` at 24, `on_request` at 32, `retain` at 40,

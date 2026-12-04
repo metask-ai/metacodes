@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 ABI_V1 = 1
+ABI_V1_EXTENSIONS = 0x00010001
 ABI_REVISION = 30
 
 # Status codes (METASK_AGENTCORE_STATUS_*).
@@ -691,7 +692,7 @@ class Library:
         get_api = self._dll.metask_agentcore_get_api
         get_api.argtypes = [ctypes.c_uint32]
         get_api.restype = ctypes.c_void_p
-        raw = get_api(ABI_V1)
+        raw = get_api(ABI_V1_EXTENSIONS) or get_api(ABI_V1)
         if not raw:
             raise AgentCoreError("metask_agentcore_get_api", 1, "library returned no ABI v1 table")
         self.api = ctypes.cast(raw, ctypes.POINTER(ApiV1)).contents

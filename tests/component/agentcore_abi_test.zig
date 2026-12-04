@@ -17958,7 +17958,7 @@ const AuthFixture = struct {
         };
         for (names, 0..) |name, index| self.env[index] = try EnvOverride.clear(name);
         self.env[9] = try EnvOverride.set("METASK_SITE_URL", "http://127.0.0.1:9");
-        const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+        const raw_api = abi.metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS) orelse return error.MissingApi;
         self.api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
         var settings = runtimeSettings();
         settings.state_dir = sdk.bytesView(self.settings.root);
@@ -20709,6 +20709,135 @@ test "L2 knowledge graph: a Session's first message and system prompt stay byte-
     try std.testing.expect(std.mem.indexOf(u8, plain_system, "# Memory") == null);
 }
 
+test "review C3 an omitted policy inherits the Session check gate in a fork root" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const root = fixture.settings.root;
+    try writeSkillFixture(std.testing.allocator, root, "forked", "---\nname: Forked\ndescription: Separate context\ncontext: fork\n---\nWrite the requested file.");
+    const first_write = teamToolSse("w1", "Write", "{\\\"file_path\\\":\\\"first.txt\\\",\\\"content\\\":\\\"first\\\"}");
+    const second_write = teamToolSse("w2", "Write", "{\\\"file_path\\\":\\\"second.txt\\\",\\\"content\\\":\\\"second\\\"}");
+    var server = try harness.MockServer.startCassette(&.{ first_write, FINAL_SSE, second_write, FINAL_SSE }, 0);
+    defer server.stop();
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, try server.urlOwned(fixture.arena()), root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var ids: ForkSkillIds = undefined;
+    try bindForkSkill(&fixture, &host, root, &ids);
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"check_gate\":{\"command\":\"printf checked >> checks.txt\",\"max_continuations\":0}}"));
+    var constraints = std.mem.zeroes(wire.RunConstraintsV1);
+    constraints.struct_size = @sizeOf(wire.RunConstraintsV1);
+    constraints.policy_json = sdk.bytesView("{}");
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_SKILL;
+    input.skill_id = sdk.bytesView(ids.skill_id);
+    input.catalog_revision = sdk.bytesView(ids.revision);
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    options.time_context_code = wire.TIME_CONTEXT_OFF;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    const call = fixture.api.session().runInputConstrained().?;
+    try std.testing.expectEqual(wire.STATUS_OK, call(host.session, 1, &input, &options, &constraints, &result, &diagnostic));
+    const checked_path = try std.fs.path.join(fixture.arena(), &.{ root, "checks.txt" });
+    const inherited_checked = pathExists(checked_path);
+    constraints.policy_json = sdk.bytesView("{\"policy\":{}}");
+    try std.testing.expectEqual(wire.STATUS_OK, call(host.session, 2, &input, &options, &constraints, &result, &diagnostic));
+    const explicit_checked = pathExists(checked_path);
+    std.debug.print("C3 omitted_policy_checked={} empty_policy_checked={} requests={d}\n", .{ inherited_checked, explicit_checked, server.requestCount() });
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    try std.testing.expect(inherited_checked);
+    try std.testing.expect(explicit_checked);
+}
+
+test "review C3 allowing ApplyPatch does not deny its internal Write permission identity" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const first = teamToolSse("p1", "ApplyPatch", "{\\\"patch\\\":\\\"*** Begin Patch\\\\n*** Add File: baseline.txt\\\\n+baseline\\\\n*** End Patch\\\"}");
+    const second = teamToolSse("p2", "ApplyPatch", "{\\\"patch\\\":\\\"*** Begin Patch\\\\n*** Add File: constrained.txt\\\\n+constrained\\\\n*** End Patch\\\"}");
+    var server = try harness.MockServer.startCassette(&.{ first, FINAL_SSE, second, FINAL_SSE }, 0);
+    defer server.stop();
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("ApplyPatch")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, try server.urlOwned(fixture.arena()), fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionMode()(host.session, wire.PERMISSION_DEFAULT, &diagnostic));
+    const allow = [_]wire.BytesViewV1{ sdk.bytesView("ApplyPatch"), sdk.bytesView("Write") };
+    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+    rules.allow = &allow;
+    rules.allow_count = allow.len;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionRules()(host.session, &rules, &diagnostic));
+    _ = try runConstrained(&host, 1, "apply a patch", null, 3);
+    const baseline = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "baseline.txt" });
+    try std.testing.expect(pathExists(baseline));
+    var constraints = std.mem.zeroes(wire.RunConstraintsV1);
+    constraints.struct_size = @sizeOf(wire.RunConstraintsV1);
+    constraints.policy_json = sdk.bytesView("{\"allowed_tools\":[\"ApplyPatch\"]}");
+    _ = try runConstrained(&host, 2, "apply another patch", &constraints, 3);
+    const constrained = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "constrained.txt" });
+    std.debug.print("C3 allowed_patch_written={} requests={d}\n", .{ pathExists(constrained), server.requestCount() });
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    try std.testing.expect(pathExists(constrained));
+}
+
+test "review C3 a detached ApplyPatch retains file permissions and rejects a direct Write" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    const task = teamToolSse("t1", "Task", "{\\\"description\\\":\\\"patch\\\",\\\"prompt\\\":\\\"patch\\\",\\\"run_in_background\\\":true}");
+    const child = try issue494ToolTurnSse(a, &.{
+        .{ .id = "patch", .name = "ApplyPatch", .args = "{\"patch\":\"*** Begin Patch\\n*** Add File: detached-patch.txt\\n+patched\\n*** End Patch\"}" },
+        .{ .id = "write", .name = "Write", .args = "{\"file_path\":\"detached-denied.txt\",\"content\":\"denied\"}" },
+    });
+    var server = try harness.MockServer.startCassette(&.{ task, child, FINAL_SSE }, 0);
+    defer server.stop();
+    server.gateResponseAt(1);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("Task"), sdk.bytesView("ApplyPatch"), sdk.bytesView("Write") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, try server.urlOwned(a), fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionMode()(host.session, wire.PERMISSION_DEFAULT, &diagnostic));
+    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+    rules.allow = &tools;
+    rules.allow_count = tools.len;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().updatePermissionRules()(host.session, &rules, &diagnostic));
+    var probe = ConstraintProbe{};
+    {
+        var caller_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer caller_arena.deinit();
+        var constraints = probe.descriptor();
+        constraints.policy_json = sdk.bytesView(try caller_arena.allocator().dupe(u8, "{\"allowed_tools\":[\"Task\",\"ApplyPatch\"]}"));
+        _ = try runConstrained(&host, 1, "delegate a patch", &constraints, 1);
+    }
+    server.releaseGatedResponse();
+    const deadline = core.util_time.nowMs() + 5000;
+    while (server.requestCount() < 3 and core.util_time.nowMs() < deadline) core.util_time.sleepMs(10);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.jobs().stopAll()(host.session, &diagnostic));
+    const patched = try std.fs.path.join(a, &.{ fixture.settings.root, "detached-patch.txt" });
+    try std.testing.expectEqualStrings("patched\n", try std.Io.Dir.cwd().readFileAlloc(std.testing.io, patched, a, .limited(1024)));
+    try std.testing.expect(!pathExists(try std.fs.path.join(a, &.{ fixture.settings.root, "detached-denied.txt" })));
+    try std.testing.expectEqual(@as(usize, 1), probe.releases.load(.acquire));
+}
+
 const SessionHost = struct {
     fixture: *AuthFixture,
     runtime: ?*wire.RuntimeHandle = null,
@@ -21127,6 +21256,7 @@ test "L2 run constraints: context recovery gates the summary and the recovered r
         defer a.free(url);
         var fixture = try PublicSessionFixture.init(root, url, "recovery-model");
         defer fixture.deinit();
+        fixture.api = try sdk.Api.validate(abi.metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS));
         try appendCompactablePublicHistory(&fixture);
         var probe = ConstraintProbe{ .max_requests = allowed_requests, .expected_run = 7 };
         const descriptor = probe.descriptor();

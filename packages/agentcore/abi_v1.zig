@@ -817,7 +817,6 @@ const RunResources = struct {
 
     fn decideDetached(raw: *anyopaque, name: []const u8, arguments: []const u8, imported: core.permission.ImportedPermissionDecision) ?core.permission.PermissionResult {
         const self: *RunResources = @ptrCast(@alignCast(raw));
-        if (self.constraints) |constraints| if (!constraints.allowsTool(name)) return .deny;
         const permission = self.permission_snapshot orelse return .deny;
         switch (imported.source()) {
             .core_safety, .active_skill, .session_memory => if (imported.resolved()) |decision| return if (decision == .ask) .deny else decision,
@@ -851,7 +850,6 @@ const RunResources = struct {
 
     fn decide(raw: *anyopaque, name: []const u8, arguments: []const u8, imported: core.permission.ImportedPermissionDecision) ?core.permission.PermissionResult {
         const self: *RunResources = @ptrCast(@alignCast(raw));
-        if (self.constraints) |constraints| if (!constraints.allowsTool(name)) return .deny;
         return self.facade.permissionDecisionFor(name, arguments, imported, self.servers);
     }
 };
@@ -9680,6 +9678,13 @@ const session_api_v1 = wire.SessionApiV1{
     .request_background = sessionRequestBackground,
 };
 
+const legacy_session_api_v1 = blk: {
+    var value = session_api_v1;
+    value.struct_size = @offsetOf(wire.SessionApiV1, "run_input_constrained");
+    value.run_input_constrained = null;
+    break :blk value;
+};
+
 const session_control_api_v1 = wire.SessionControlApiV1{
     .struct_size = @sizeOf(wire.SessionControlApiV1),
     .reserved0 = 0,
@@ -10376,9 +10381,18 @@ const api_v1 = wire.ApiV1{
     .teamwork = &teamwork_api_v1,
 };
 
+const legacy_api_v1 = blk: {
+    var value = api_v1;
+    value.session = &legacy_session_api_v1;
+    break :blk value;
+};
+
 pub export fn metask_agentcore_get_api(requested_abi: u32) callconv(.c) ?*const anyopaque {
-    if (requested_abi != wire.ABI_VERSION_V1) return null;
-    return @ptrCast(&api_v1);
+    return switch (requested_abi) {
+        wire.ABI_VERSION_V1 => @ptrCast(&legacy_api_v1),
+        wire.ABI_V1_EXTENSIONS => @ptrCast(&api_v1),
+        else => null,
+    };
 }
 
 const TestCheckpointBuffer = struct {
@@ -10583,8 +10597,10 @@ test "ABI discovery is versioned" {
     try std.testing.expectEqual(@as(u32, 56), api.jobs.?.struct_size);
     try std.testing.expect(api.jobs.?.stop_all != null);
     try std.testing.expectEqual(@as(u32, 32), api.kg.?.struct_size);
-    try std.testing.expectEqual(@as(u32, 80), api.session.?.struct_size);
-    try std.testing.expect(api.session.?.run_input_constrained != null);
+    try std.testing.expectEqual(@as(u32, 72), api.session.?.struct_size);
+    const extended: *const wire.ApiV1 = @ptrCast(@alignCast(metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS).?));
+    try std.testing.expectEqual(@as(u32, 80), extended.session.?.struct_size);
+    try std.testing.expect(extended.session.?.run_input_constrained != null);
     try std.testing.expect(api.session.?.update_credential != null);
     try std.testing.expect(api.runtime != null);
     try std.testing.expect(api.session != null);
