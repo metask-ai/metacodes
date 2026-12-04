@@ -59,7 +59,7 @@ const Fixture = struct {
         var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
         runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
         runtime_config.settings = &settings;
-        const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+        const tools = [_]wire.BytesViewV1{ sdk.bytesView("Bash"), sdk.bytesView("CronCreate") };
         runtime_config.builtin_tools = &tools;
         runtime_config.builtin_tool_count = tools.len;
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
@@ -93,7 +93,7 @@ const Fixture = struct {
             .workspace_root = self.root,
             .workspace_home = self.root,
             .model = model,
-            .allowed_tools = &.{"Bash"},
+            .allowed_tools = &.{ "Bash", "CronCreate" },
             .new_session_id = new_id,
             .saved_session_id = saved_id,
             .reload_hooks = false,
@@ -189,4 +189,109 @@ test "L2 REPL /clear keeps the old Session alive while its background shell job 
 
     closed = true;
     try frontend.close();
+}
+
+fn scheduledCount(session: *cc.abi_session.Session) !usize {
+    const bytes = try session.readJobs(a);
+    defer a.free(bytes);
+    const parsed = try std.json.parseFromSlice(struct { scheduled: []const std.json.Value }, a, bytes, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    return parsed.value.scheduled.len;
+}
+
+test "L2 REPL /resume back to a Session that /clear kept alive for its running job reuses it: same id, its history, nothing left retired" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const start_job = try toolSse("b1", "Bash", .{ .command = "sleep 30", .run_in_background = true, .description = "long job" });
+    defer a.free(start_job);
+    var server = try harness.MockServer.startCassette(&.{ start_job, reply("job started"), reply("cleared answer"), reply("back again") }, 0);
+    defer server.stop();
+    var frontend = try fixture.open(server, "model-first");
+    defer frontend.close() catch unreachable;
+    _ = try runText(&frontend, "start a long job");
+    const kept = frontend.session();
+    try frontend.replace(try fixture.config(server, "model-first", cleared_id, ""));
+    try std.testing.expectEqual(@as(usize, 1), frontend.retiredCount());
+    _ = try runText(&frontend, "while cleared");
+
+    try frontend.replace(try fixture.config(server, "model-first", "", first_id));
+    try std.testing.expectEqual(kept, frontend.session());
+    try std.testing.expectEqualStrings(first_id, frontend.session().session_id);
+    try std.testing.expectEqual(@as(usize, 0), frontend.retiredCount());
+    _ = try runText(&frontend, "after resume");
+    const resumed = (server.requestAt(3) orelse return error.MissingRequest).body();
+    try std.testing.expect(std.mem.indexOf(u8, resumed, "start a long job") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resumed, "job started") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resumed, "after resume") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resumed, "while cleared") == null);
+}
+
+test "L2 REPL /clear cancels the scheduled tasks of a Session it keeps alive, and its running job goes on" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const schedule = try toolSse("c1", "CronCreate", .{ .prompt = "old reminder", .delaySeconds = 3600, .recurring = false });
+    defer a.free(schedule);
+    const start_job = try toolSse("b1", "Bash", .{ .command = "sleep 30", .run_in_background = true, .description = "long job" });
+    defer a.free(start_job);
+    var server = try harness.MockServer.startCassette(&.{ schedule, start_job, reply("both started") }, 0);
+    defer server.stop();
+    var frontend = try fixture.open(server, "model-first");
+    defer frontend.close() catch unreachable;
+    _ = try runText(&frontend, "schedule and start");
+    const kept = frontend.session();
+    try std.testing.expectEqual(@as(usize, 1), try scheduledCount(kept));
+
+    try frontend.replace(try fixture.config(server, "model-first", cleared_id, ""));
+    try std.testing.expectEqual(@as(usize, 1), frontend.retiredCount());
+    try std.testing.expectEqual(@as(usize, 0), try scheduledCount(kept));
+    const jobs = try kept.readJobs(a);
+    defer a.free(jobs);
+    try std.testing.expect(std.mem.indexOf(u8, jobs, "\"status\":\"running\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), try scheduledCount(frontend.session()));
+}
+
+test "L2 REPL Ctrl+B cancels the scheduled tasks of the Session it sends to the background" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const schedule = try toolSse("c1", "CronCreate", .{ .prompt = "old reminder", .delaySeconds = 3600, .recurring = false });
+    defer a.free(schedule);
+    var server = try harness.MockServer.startCassette(&.{ schedule, reply("scheduled"), reply("background answer") }, 0);
+    defer server.stop();
+    var frontend = try fixture.open(server, "model-first");
+    defer frontend.close() catch unreachable;
+    _ = try runText(&frontend, "schedule it");
+    const old = frontend.session();
+    try std.testing.expectEqual(@as(usize, 1), try scheduledCount(old));
+
+    var queue = cc.repl_msg_queue.MsgQueue.init(a);
+    defer queue.deinit();
+    var region = cc.tui_render_region.RenderRegion.init(a, -1, cc.tui_theme.monochrome, .none);
+    defer region.deinit();
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    region.sink = &output.writer;
+    region.cols = 80;
+    var backend = cc.tui_backend.TuiBackend.init(&region);
+    defer backend.deinit();
+    const Control = struct {
+        fn background(_: *anyopaque, control: *cc.repl_abi_host.RunControl) !void {
+            const input = control.input();
+            input.background(input.ctx);
+        }
+    };
+    const stopped = try frontend.run(.{ .text = &.{"go to the background"} }, options(), &queue, .{
+        .backend = &backend,
+        .start_input = .{ .ctx = &fixture, .start = Control.background },
+    });
+    try std.testing.expectEqual(wire.STOP_BACKGROUNDED, stopped.stop_reason_code);
+    try frontend.handoff(try fixture.config(server, "model-first", cleared_id, ""), options());
+    try std.testing.expectEqual(@as(usize, 1), frontend.backgroundCount());
+    try std.testing.expectEqual(@as(usize, 0), try scheduledCount(old));
+    try std.testing.expectEqual(@as(usize, 0), try scheduledCount(frontend.session()));
 }

@@ -7,6 +7,7 @@ const run_inputs = @import("run_inputs.zig");
 const MsgQueue = @import("msg_queue.zig").MsgQueue;
 const TuiBackend = @import("tui/tui_backend.zig").TuiBackend;
 pub const footer = @import("footer.zig");
+const scheduled = @import("scheduled.zig");
 pub const agent_panel = @import("agent_panel.zig");
 pub const run_policy = @import("../app/abi_run_policy.zig");
 
@@ -39,6 +40,15 @@ pub const Error = abi_session.Error || std.Thread.SpawnError || error{
     EmptyInput,
     InvalidRunIdentity,
 };
+
+fn stopScheduled(gpa: std.mem.Allocator, session: *abi_session.Session) Error!void {
+    var client: scheduled.Client = .{ .session = session };
+    client.stopAll(gpa) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Busy => error.Busy,
+        else => error.Refused,
+    };
+}
 
 fn hasRunningWork(gpa: std.mem.Allocator, session: *abi_session.Session) bool {
     const bytes = session.readJobs(gpa) catch return true;
@@ -174,6 +184,7 @@ pub const Frontend = struct {
         old.background_options = options;
         old.background_mode = true;
         errdefer old.background_mode = false;
+        try stopScheduled(self.gpa, old.session);
         old.worker = try thread.spawn(.full, Entry.continueBackground, .{old});
         self.backgrounds.appendAssumeCapacity(old);
         self.current = replacement;
@@ -184,11 +195,22 @@ pub const Frontend = struct {
         const old = self.current;
         if (old.pending != null) return error.InputRecoveryPending;
         try self.retired.ensureUnusedCapacity(self.gpa, 1);
-        const replacement = try Entry.open(self.gpa, self.api, self.runtime, config, self.notifications);
+        const keep_old = hasRunningWork(self.gpa, old.session);
+        if (keep_old) try stopScheduled(self.gpa, old.session);
+        const replacement = self.takeRetired(config.saved_session_id) orelse
+            try Entry.open(self.gpa, self.api, self.runtime, config, self.notifications);
         self.current = replacement;
-        if (hasRunningWork(self.gpa, old.session)) {
+        if (keep_old) {
             self.retired.appendAssumeCapacity(old);
         } else old.close() catch self.retired.appendAssumeCapacity(old);
+    }
+
+    fn takeRetired(self: *Frontend, session_id: []const u8) ?*Entry {
+        if (session_id.len == 0) return null;
+        for (self.retired.items, 0..) |entry, index| {
+            if (std.mem.eql(u8, entry.session.session_id, session_id)) return self.retired.orderedRemove(index);
+        }
+        return null;
     }
 
     pub fn retiredCount(self: *const Frontend) usize {

@@ -85,6 +85,12 @@ pub const Client = struct {
         try self.send(self.session.api.jobs().cancel(), encoded, &bytes);
     }
 
+    pub fn stopAll(self: *Client, gpa: std.mem.Allocator) Error!void {
+        var listing = try self.list(gpa);
+        defer listing.deinit();
+        for (listing.value.scheduled orelse &.{}) |job| try self.stop(gpa, job.id);
+    }
+
     fn call(self: *Client, comptime Body: type, gpa: std.mem.Allocator, slot: wire.SessionJsonRequestFnV1, encoded: []const u8) Error!Response(Body) {
         var bytes = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.session.api.bufferRelease()(&bytes);
