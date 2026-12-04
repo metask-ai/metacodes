@@ -2163,6 +2163,52 @@ const _: () = {
     ["Offset of field: metask_agentcore_session_restore_config_v1::reserved"]
         [::std::mem::offset_of!(metask_agentcore_session_restore_config_v1, reserved) - 32usize];
 };
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct metask_agentcore_session_initialize_config_v1 {
+    pub struct_size: u32,
+    pub reserved0: u32,
+    pub create_config: *const metask_agentcore_session_create_config_v1,
+    pub restore_config: *const metask_agentcore_session_restore_config_v1,
+    pub initial_goal_json: metask_agentcore_bytes_view_v1,
+    pub restore_transcript: u32,
+    pub reserved1: u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of metask_agentcore_session_initialize_config_v1"]
+        [::std::mem::size_of::<metask_agentcore_session_initialize_config_v1>() - 48usize];
+    ["Alignment of metask_agentcore_session_initialize_config_v1"]
+        [::std::mem::align_of::<metask_agentcore_session_initialize_config_v1>() - 8usize];
+    ["Offset of field: metask_agentcore_session_initialize_config_v1::struct_size"][::std::mem::offset_of!(
+        metask_agentcore_session_initialize_config_v1,
+        struct_size
+    ) - 0usize];
+    ["Offset of field: metask_agentcore_session_initialize_config_v1::reserved0"]
+        [::std::mem::offset_of!(metask_agentcore_session_initialize_config_v1, reserved0) - 4usize];
+    ["Offset of field: metask_agentcore_session_initialize_config_v1::create_config"][::std::mem::offset_of!(
+        metask_agentcore_session_initialize_config_v1,
+        create_config
+    ) - 8usize];
+    ["Offset of field: metask_agentcore_session_initialize_config_v1::restore_config"][::std::mem::offset_of!(
+        metask_agentcore_session_initialize_config_v1,
+        restore_config
+    ) - 16usize];
+    ["Offset of field: metask_agentcore_session_initialize_config_v1::initial_goal_json"][::std::mem::offset_of!(
+        metask_agentcore_session_initialize_config_v1,
+        initial_goal_json
+    )
+        - 24usize];
+    ["Offset of field: metask_agentcore_session_initialize_config_v1::restore_transcript"][::std::mem::offset_of!(
+        metask_agentcore_session_initialize_config_v1,
+        restore_transcript
+    )
+        - 40usize];
+    ["Offset of field: metask_agentcore_session_initialize_config_v1::reserved1"][::std::mem::offset_of!(
+        metask_agentcore_session_initialize_config_v1,
+        reserved1
+    ) - 44usize];
+};
 pub type metask_agentcore_runtime_create_fn_v1 = ::std::option::Option<
     unsafe extern "C" fn(
         arg1: *const metask_agentcore_runtime_config_v1,
@@ -2230,6 +2276,16 @@ pub type metask_agentcore_session_restore_fn_v1 = ::std::option::Option<
     unsafe extern "C" fn(
         arg1: *mut metask_agentcore_runtime,
         arg2: *const metask_agentcore_session_restore_config_v1,
+        arg3: *const metask_agentcore_session_callbacks_v1,
+        arg4: *mut *mut metask_agentcore_session,
+        arg5: *mut metask_agentcore_owned_bytes_v1,
+        arg6: *mut metask_agentcore_owned_bytes_v1,
+    ) -> u32,
+>;
+pub type metask_agentcore_session_initialize_fn_v1 = ::std::option::Option<
+    unsafe extern "C" fn(
+        arg1: *mut metask_agentcore_runtime,
+        arg2: *const metask_agentcore_session_initialize_config_v1,
         arg3: *const metask_agentcore_session_callbacks_v1,
         arg4: *mut *mut metask_agentcore_session,
         arg5: *mut metask_agentcore_owned_bytes_v1,
@@ -2724,11 +2780,13 @@ pub struct metask_agentcore_session_control_api_v1 {
     pub set_additional_directories: metask_agentcore_session_json_request_fn_v1,
     pub poll_events: metask_agentcore_session_poll_events_fn_v1,
     pub append_input: metask_agentcore_session_append_input_fn_v1,
+    pub initialize: metask_agentcore_session_initialize_fn_v1,
+    pub export_state: metask_agentcore_session_export_checkpoint_fn_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_session_control_api_v1"]
-        [::std::mem::size_of::<metask_agentcore_session_control_api_v1>() - 144usize];
+        [::std::mem::size_of::<metask_agentcore_session_control_api_v1>() - 160usize];
     ["Alignment of metask_agentcore_session_control_api_v1"]
         [::std::mem::align_of::<metask_agentcore_session_control_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_session_control_api_v1::struct_size"]
@@ -2788,6 +2846,10 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_session_control_api_v1, poll_events) - 128usize];
     ["Offset of field: metask_agentcore_session_control_api_v1::append_input"]
         [::std::mem::offset_of!(metask_agentcore_session_control_api_v1, append_input) - 136usize];
+    ["Offset of field: metask_agentcore_session_control_api_v1::initialize"]
+        [::std::mem::offset_of!(metask_agentcore_session_control_api_v1, initialize) - 144usize];
+    ["Offset of field: metask_agentcore_session_control_api_v1::export_state"]
+        [::std::mem::offset_of!(metask_agentcore_session_control_api_v1, export_state) - 152usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

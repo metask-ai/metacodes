@@ -1126,6 +1126,16 @@ typedef struct {
     uint64_t reserved[4];
 } metask_agentcore_session_restore_config_v1;
 
+typedef struct {
+    uint32_t struct_size;
+    uint32_t reserved0;
+    const metask_agentcore_session_create_config_v1 *create_config;
+    const metask_agentcore_session_restore_config_v1 *restore_config;
+    metask_agentcore_bytes_view_v1 initial_goal_json;
+    uint32_t restore_transcript;
+    uint32_t reserved1;
+} metask_agentcore_session_initialize_config_v1;
+
 typedef uint32_t (*metask_agentcore_runtime_create_fn_v1)(
     const metask_agentcore_runtime_config_v1 *,
     const metask_agentcore_runtime_plugin_config_v1 *,
@@ -1159,6 +1169,10 @@ typedef uint32_t (*metask_agentcore_session_create_fn_v1)(
     metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_session_restore_fn_v1)(
     metask_agentcore_runtime *, const metask_agentcore_session_restore_config_v1 *,
+    const metask_agentcore_session_callbacks_v1 *, metask_agentcore_session **,
+    metask_agentcore_owned_bytes_v1 *, metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_session_initialize_fn_v1)(
+    metask_agentcore_runtime *, const metask_agentcore_session_initialize_config_v1 *,
     const metask_agentcore_session_callbacks_v1 *, metask_agentcore_session **,
     metask_agentcore_owned_bytes_v1 *, metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_session_destroy_fn_v1)(
@@ -1400,6 +1414,8 @@ typedef struct metask_agentcore_session_control_api_v1 {
     metask_agentcore_session_json_request_fn_v1 set_additional_directories;
     metask_agentcore_session_poll_events_fn_v1 poll_events;
     metask_agentcore_session_append_input_fn_v1 append_input;
+    metask_agentcore_session_initialize_fn_v1 initialize;
+    metask_agentcore_session_export_checkpoint_fn_v1 export_state;
 } metask_agentcore_session_control_api_v1;
 
 typedef struct metask_agentcore_skill_api_v1 {
@@ -1605,7 +1621,8 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->session_control !=
                (const metask_agentcore_session_control_api_v1 *)0 &&
            ((uintptr_t)api->session_control % sizeof(void *)) == 0 &&
-           api->session_control->struct_size == sizeof(*api->session_control) &&
+           api->session_control->struct_size >= offsetof(metask_agentcore_session_control_api_v1, initialize) &&
+           api->session_control->struct_size % sizeof(void *) == 0 &&
            api->session_control->reserved0 == 0 &&
            api->session_control->restore !=
                (metask_agentcore_session_restore_fn_v1)0 &&
@@ -1871,7 +1888,12 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_run_constraints_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_request_bound_v1, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_api_v1, run_input_constrained, 72);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_constraints_v1, on_request, 32);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 144);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 160);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, export_state, 152);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_initialize_config_v1, 48);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_initialize_config_v1, initial_goal_json, 24);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_initialize_config_v1, restore_transcript, 40);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, initialize, 144);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_api_v1, 112);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_api_v1, 40);

@@ -2166,6 +2166,12 @@ table tails with fallback to the original profile. Both require ABI revision 30,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
+The extension profile's optional `session_control.initialize` accepts an independent
+state descriptor over the existing create/restore configs, imports canonical Goal
+identity and usage, and can bind restored committed history to transcript recording.
+Its optional `export_state` companion saves raw history and compact positions as
+opaque schema-2 bytes; the old exporter retains its bounded model projection.
+The original restore config remains 64 bytes and its default still writes no files.
 What the fifteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, fresh sessions under a Host-chosen `new_session_id`, saved sessions through the `transcript` table, background jobs and the Session task ledger (`list_tasks`) through the `jobs` table, team mail, the knowledge graph through the `kg` table, Teamwork runs, the run policy, shell commands, background requests and hooks, provider protocol selection, the `on_event`
 observation stream and its visible-output tags, stopping and joining background
 work while retaining the readable Session (`jobs->stop_all`), independent

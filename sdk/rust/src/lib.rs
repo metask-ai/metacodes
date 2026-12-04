@@ -34,7 +34,8 @@ struct AbiPrefixV1 {
 
 impl Api {
     pub fn discover() -> Result<Self, AbiError> {
-        let mut ptr = unsafe { raw::metask_agentcore_get_api(raw::METASK_AGENTCORE_ABI_V1_EXTENSIONS) };
+        let mut ptr =
+            unsafe { raw::metask_agentcore_get_api(raw::METASK_AGENTCORE_ABI_V1_EXTENSIONS) };
         if ptr.is_null() {
             ptr = unsafe { raw::metask_agentcore_get_api(raw::METASK_AGENTCORE_ABI_V1) };
         }
@@ -286,9 +287,32 @@ pub struct SessionControlApi {
     raw: NonNull<raw::metask_agentcore_session_control_api_v1>,
 }
 
+#[repr(C)]
+struct SessionControlPrefixV1 {
+    struct_size: u32,
+    reserved0: u32,
+    restore: metask_agentcore_session_restore_fn_v1,
+    describe: metask_agentcore_session_describe_fn_v1,
+    set_model: metask_agentcore_session_set_model_fn_v1,
+    update_permission_rules: metask_agentcore_session_update_permission_rules_fn_v1,
+    compact: metask_agentcore_session_compact_fn_v1,
+    abort_compact: metask_agentcore_session_abort_compact_fn_v1,
+    export_checkpoint: metask_agentcore_session_export_checkpoint_fn_v1,
+    set_prompt_profile: metask_agentcore_session_set_prompt_profile_fn_v1,
+    update_permission_mode: metask_agentcore_session_update_permission_mode_fn_v1,
+    rewind_to_user_message: metask_agentcore_session_rewind_to_user_message_fn_v1,
+    set_run_policy: metask_agentcore_session_json_request_fn_v1,
+    reload_hooks: metask_agentcore_session_json_request_fn_v1,
+    set_reasoning_effort: metask_agentcore_session_json_request_fn_v1,
+    set_route: metask_agentcore_session_json_request_fn_v1,
+    set_additional_directories: metask_agentcore_session_json_request_fn_v1,
+    poll_events: metask_agentcore_session_poll_events_fn_v1,
+    append_input: metask_agentcore_session_append_input_fn_v1,
+}
+
 impl SessionControlApi {
-    fn table(self) -> &'static raw::metask_agentcore_session_control_api_v1 {
-        unsafe { self.raw.as_ref() }
+    fn table(self) -> &'static SessionControlPrefixV1 {
+        unsafe { self.raw.cast::<SessionControlPrefixV1>().as_ref() }
     }
 
     pub fn restore(self) -> raw::metask_agentcore_session_restore_fn_v1 {
@@ -352,6 +376,26 @@ impl SessionControlApi {
     }
     pub fn append_input(self) -> raw::metask_agentcore_session_append_input_fn_v1 {
         self.table().append_input
+    }
+
+    pub fn initialize(self) -> raw::metask_agentcore_session_initialize_fn_v1 {
+        if (self.table().struct_size as usize)
+            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, initialize)
+                + size_of::<raw::metask_agentcore_session_initialize_fn_v1>()
+        {
+            return None;
+        }
+        unsafe { ptr::addr_of!((*self.raw.as_ptr()).initialize).read() }
+    }
+
+    pub fn export_state(self) -> raw::metask_agentcore_session_export_checkpoint_fn_v1 {
+        if (self.table().struct_size as usize)
+            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, export_state)
+                + size_of::<raw::metask_agentcore_session_export_checkpoint_fn_v1>()
+        {
+            return None;
+        }
+        unsafe { ptr::addr_of!((*self.raw.as_ptr()).export_state).read() }
     }
 }
 
@@ -894,8 +938,9 @@ unsafe fn validate_session_control_api(
     {
         return false;
     }
-    let table = unsafe { &*ptr };
-    table.struct_size as usize == size_of::<raw::metask_agentcore_session_control_api_v1>()
+    let table = unsafe { &*ptr.cast::<SessionControlPrefixV1>() };
+    table.struct_size as usize >= size_of::<SessionControlPrefixV1>()
+        && table.struct_size as usize % std::mem::align_of::<SessionControlPrefixV1>() == 0
         && table.reserved0 == 0
         && table.restore.is_some()
         && table.describe.is_some()
@@ -1271,6 +1316,25 @@ mod tests {
         assert_eq!((diagnostic, extended, all), (1, 2, 3));
     }
 
+    #[test]
+    fn initialization_is_optional_on_the_original_control_prefix() {
+        let original =
+            unsafe { super::raw::metask_agentcore_get_api(super::raw::METASK_AGENTCORE_ABI_V1) };
+        let original = unsafe { super::Api::from_raw(original.cast()) }.unwrap();
+        assert!(original.session_control().initialize().is_none());
+        assert!(original.session_control().export_state().is_none());
+        assert!(super::Api::discover()
+            .unwrap()
+            .session_control()
+            .initialize()
+            .is_some());
+        assert!(super::Api::discover()
+            .unwrap()
+            .session_control()
+            .export_state()
+            .is_some());
+    }
+
     use super::*;
 
     #[test]
@@ -1432,6 +1496,15 @@ mod tests {
         );
         assert_eq!(
             size_of::<raw::metask_agentcore_session_control_api_v1>(),
+            160
+        );
+        assert_eq!(size_of::<SessionControlPrefixV1>(), 144);
+        assert_eq!(
+            size_of::<raw::metask_agentcore_session_initialize_config_v1>(),
+            48
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, initialize),
             144
         );
         assert_eq!(
