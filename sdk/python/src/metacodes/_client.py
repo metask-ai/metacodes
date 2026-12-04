@@ -459,6 +459,60 @@ class Runtime:
         self.close()
 
 
+class _ConstraintBridge:
+    def __init__(self, session, callback):
+        self.session = session
+        self.callback = callback
+        self.gate_fn = n.OnRequestGateFn(self._gate)
+        self.retain_fn = n.ConstraintRetainFn(self._retain)
+        self.release_fn = n.ConstraintReleaseFn(self._release)
+
+    def _record_error(self, error, run_id=None):
+        if run_id == self.session._active_run_id:
+            if self.session._callback_error is None:
+                self.session._callback_error = error
+        elif self.session._idle_callback_error is None:
+            self.session._idle_callback_error = error
+
+    def _retain(self, _):
+        try:
+            with self.session._constraint_lock:
+                self.session._constraint_contexts[id(self)] = self
+            return n.STATUS_OK
+        except BaseException as error:
+            self._record_error(error, self.session._active_run_id)
+            return n.STATUS_CALLBACK_FAILED
+
+    def _release(self, _):
+        try:
+            with self.session._constraint_lock:
+                self.session._constraint_contexts.pop(id(self), None)
+        except BaseException as error:
+            self._record_error(error)
+
+    def _gate(self, _, context, bound):
+        run_id = None
+        try:
+            with _InCallback(self.session._handle.value):
+                identity = context.contents
+                run_id = identity.run_id
+                limit = bound.contents
+                answer = self.callback({
+                    "session_id": n.view_bytes(identity.session_id).decode("utf-8"),
+                    "run_id": run_id,
+                    "max_input_tokens": limit.max_input_tokens,
+                    "max_output_tokens": limit.max_output_tokens,
+                })
+                if not isinstance(answer, bool):
+                    if hasattr(answer, "close") and hasattr(answer, "__await__"):
+                        answer.close()
+                    raise TypeError("request_gate must return a synchronous bool")
+                return int(answer)
+        except BaseException as error:
+            self._record_error(error, run_id)
+            return 2
+
+
 class Session:
     """One agent conversation. Runs are synchronous and one at a time.
 
@@ -542,6 +596,8 @@ class Session:
         self._callback_error: Optional[BaseException] = None
         self._idle_callback_error: Optional[BaseException] = None
         self._has_pending_input = has_pending_input
+        self._constraint_lock = threading.Lock()
+        self._constraint_contexts = {}
         self._responses: Dict[int, Any] = {}
         self._responses_lock = threading.Lock()
 
@@ -707,6 +763,8 @@ class Session:
         max_turns: Optional[int] = None,
         stream_retry_budget: int = 0,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        constraints: Optional[Dict[str, Any]] = None,
+        request_gate: Optional[Callable[[Dict[str, Any]], bool]] = None,
     ) -> RunResult:
         """Run one prompt to completion and return the final answer.
 
@@ -724,15 +782,16 @@ class Session:
         Run and waits for it to end before it propagates; a second interrupt
         stops the wait, and the Session stays busy until the Run ends.
         """
-        return self._run_input(prompt, n.RUN_INPUT_TEXT, max_turns, stream_retry_budget, on_event)
+        return self._run_input(prompt, n.RUN_INPUT_TEXT, max_turns, stream_retry_budget, on_event, constraints, request_gate)
 
     def continue_history(
         self, *, max_turns: Optional[int] = None, stream_retry_budget: int = 0,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        constraints: Optional[dict] = None, request_gate: Optional[Callable] = None,
     ) -> RunResult:
-        return self._run_input(None, n.RUN_INPUT_CONTINUE_HISTORY, max_turns, stream_retry_budget, on_event)
+        return self._run_input(None, n.RUN_INPUT_CONTINUE_HISTORY, max_turns, stream_retry_budget, on_event, constraints, request_gate)
 
-    def _run_input(self, prompt, kind_code, max_turns, stream_retry_budget, on_event) -> RunResult:
+    def _run_input(self, prompt, kind_code, max_turns, stream_retry_budget, on_event, constraints=None, request_gate=None) -> RunResult:
         if not self._handle:
             raise RuntimeError("session is closed")
         if not self._run_lock.acquire(blocking=False):
@@ -752,6 +811,23 @@ class Session:
             if not 0 <= budget <= n.MAX_STREAM_RETRY_BUDGET:
                 raise ValueError("stream_retry_budget must be between 0 and %d" % n.MAX_STREAM_RETRY_BUDGET)
             options.stream_retry_budget = budget
+            descriptor = None
+            bridge = None
+            if constraints is not None or request_gate is not None:
+                table = self._lib.api.session.contents
+                if table.struct_size < ctypes.sizeof(n.SessionApi) or not table.run_input_constrained:
+                    raise RuntimeError("the AgentCore library has no per-Run constraints extension")
+                if constraints is not None and not isinstance(constraints, dict):
+                    raise TypeError("constraints must be a dict")
+                descriptor = n.RunConstraints(struct_size=ctypes.sizeof(n.RunConstraints))
+                descriptor.policy_json = arena.view(json.dumps(constraints or {}))
+                if request_gate is not None:
+                    if not callable(request_gate):
+                        raise TypeError("request_gate must be callable")
+                    bridge = _ConstraintBridge(self, request_gate)
+                    descriptor.on_request = bridge.gate_fn
+                    descriptor.retain = bridge.retain_fn
+                    descriptor.release = bridge.release_fn
             result = n.RunResult(struct_size=ctypes.sizeof(n.RunResult))
             diagnostic = n.OwnedBytes()
             run_id = self._next_run_id
@@ -766,17 +842,16 @@ class Session:
                 self._lib.take_diagnostic(diagnostic)  # nobody reads this Run's result
                 self._finish_run()
 
+            def invoke():
+                args = (handle, run_id, ctypes.byref(run_input), ctypes.byref(options))
+                tail = (ctypes.byref(result), ctypes.byref(diagnostic))
+                if descriptor is None:
+                    return self._lib.api.session.contents.run_input(*args, *tail)
+                return self._lib.api.session.contents.run_input_constrained(*args, ctypes.byref(descriptor), *tail)
+
             call = _RunThread(
-                lambda: self._lib.api.session.contents.run_input(
-                    handle,
-                    run_id,
-                    ctypes.byref(run_input),
-                    ctypes.byref(options),
-                    ctypes.byref(result),
-                    ctypes.byref(diagnostic),
-                ),
-                close_interrupted,
-                keep=(arena, run_input, options, result, diagnostic),
+                invoke, close_interrupted,
+                keep=(arena, run_input, options, descriptor, bridge, result, diagnostic),
             )
             call.start()
             started = True
@@ -811,7 +886,8 @@ class Session:
         )
 
     def stream(
-        self, prompt: str, *, max_turns: Optional[int] = None, stream_retry_budget: int = 0
+        self, prompt: str, *, max_turns: Optional[int] = None, stream_retry_budget: int = 0,
+        constraints: Optional[dict] = None, request_gate: Optional[Callable] = None,
     ) -> "EventStream":
         """Run ``prompt`` on a background thread and iterate over its events.
 
@@ -819,7 +895,7 @@ class Session:
         ``stream.result`` holds the :class:`RunResult`. ``stream_retry_budget``
         is :meth:`run`'s.
         """
-        return EventStream(self, prompt, max_turns, stream_retry_budget)
+        return EventStream(self, prompt, max_turns, stream_retry_budget, constraints, request_gate)
 
     def abort(self) -> None:
         """Ask the active Run to stop; it returns with stop_reason 'aborted'."""
@@ -1050,7 +1126,8 @@ class EventStream:
     """Iterator over one Run's events; ``result`` is set when it ends."""
 
     def __init__(
-        self, session: Session, prompt: str, max_turns: Optional[int], stream_retry_budget: int = 0
+        self, session: Session, prompt: str, max_turns: Optional[int], stream_retry_budget: int = 0,
+        constraints: Optional[dict] = None, request_gate: Optional[Callable] = None,
     ) -> None:
         self.result: Optional[RunResult] = None
         self._queue: "queue.Queue[Any]" = queue.Queue()
@@ -1064,6 +1141,7 @@ class EventStream:
                     max_turns=max_turns,
                     stream_retry_budget=stream_retry_budget,
                     on_event=self._queue.put,
+                    constraints=constraints, request_gate=request_gate,
                 )
             except BaseException as error:
                 self._error = error

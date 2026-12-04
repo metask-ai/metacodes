@@ -1,6 +1,9 @@
 {
   "schema": "metacodes.doc-facts/v1",
   "facts": [
+    {"id": "run_constraints_size", "source": {"file": "sdk/zig/types.zig", "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(RunConstraintsV1\\)\\)"}, "assert_in": [{"file": "doc/AGENTCORE_BINARY_ABI.md", "regex": "`RunConstraintsV1` is (\\d+) bytes"}]},
+    {"id": "request_bound_size", "source": {"file": "sdk/zig/types.zig", "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(RequestBoundV1\\)\\)"}, "assert_in": [{"file": "doc/AGENTCORE_BINARY_ABI.md", "regex": "`RequestBoundV1` is (\\d+) bytes"}]},
+    {"id": "session_api_size", "source": {"file": "sdk/zig/types.zig", "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(SessionApiV1\\)\\)"}, "assert_in": [{"file": "doc/AGENTCORE_BINARY_ABI.md", "regex": "`SessionApiV1` is (\\d+) bytes"}]},
     {
       "id": "package_layers",
       "kind": "layers_table",

@@ -1687,7 +1687,36 @@ pub const SessionApiV1 = extern struct {
     update_credential: ?SessionUpdateCredentialFnV1,
     run_shell: ?SessionJsonRequestFnV1,
     request_background: ?SessionRequestBackgroundFnV1,
+    run_input_constrained: ?SessionRunInputConstrainedFnV1 = null,
 };
+
+pub const REQUEST_GATE_DENY: u32 = 0;
+pub const REQUEST_GATE_ALLOW: u32 = 1;
+pub const REQUEST_GATE_FAILED: u32 = 2;
+
+pub const RequestBoundV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    max_input_tokens: u64,
+    max_output_tokens: u64,
+};
+
+pub const OnRequestGateFnV1 = *const fn (?*anyopaque, ?*const RunContextV1, ?*const RequestBoundV1) callconv(.c) u32;
+pub const ConstraintRetainFnV1 = *const fn (?*anyopaque) callconv(.c) u32;
+pub const ConstraintReleaseFnV1 = *const fn (?*anyopaque) callconv(.c) void;
+
+pub const RunConstraintsV1 = extern struct {
+    struct_size: u32,
+    reserved0: u32,
+    policy_json: BytesViewV1,
+    ctx: ?*anyopaque,
+    on_request: ?OnRequestGateFnV1,
+    retain: ?ConstraintRetainFnV1,
+    release: ?ConstraintReleaseFnV1,
+    reserved: [2]u64,
+};
+
+pub const SessionRunInputConstrainedFnV1 = *const fn (?*SessionHandle, u64, ?*const RunInputV1, ?*const RunOptionsV1, ?*const RunConstraintsV1, ?*RunResultV1, ?*OwnedBytesV1) callconv(.c) u32;
 
 pub const SessionControlApiV1 = extern struct {
     struct_size: u32,
@@ -1908,7 +1937,11 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(RuntimeApiV1));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeApiV1, "lock_process_spawn"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RuntimeApiV1, "unlock_process_spawn"));
-    try std.testing.expectEqual(@as(usize, 72), @sizeOf(SessionApiV1));
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(SessionApiV1));
+    try std.testing.expectEqual(@as(usize, 72), @offsetOf(SessionApiV1, "run_input_constrained"));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(RunConstraintsV1));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(RequestBoundV1));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(RunConstraintsV1, "on_request"));
     try std.testing.expectEqual(@as(usize, 144), @sizeOf(SessionControlApiV1));
     try std.testing.expectEqual(@as(usize, 128), @offsetOf(SessionControlApiV1, "poll_events"));
     try std.testing.expectEqual(@as(usize, 136), @offsetOf(SessionControlApiV1, "append_input"));

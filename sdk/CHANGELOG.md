@@ -16,6 +16,11 @@ empty `### Migration`.
 
 ### Added
 
+- Revision 30 optional `session.run_input_constrained` tail and independent
+  72-byte constraints descriptor: Run-local gate overlays, tool ceilings and a
+  leased request-boundary callback inherited by background children. Zig, Rust,
+  Python and Node own the callback context; Node adds asynchronous stop/close.
+
 - Revision 30 admits `ListMcpResourcesTool` and `ReadMcpResourceTool` through
   `builtin_tools` and `allowed_tools`. Host-connector Sessions read resources
   only from selected MCP servers, using the shared CLI implementation.
@@ -246,7 +251,7 @@ empty `### Migration`.
   died as abandoned and goes on, with its description in `describe`'s
   `run_control.abandoned_notice`; `RUN_CONTROL_ENFORCE_PROJECT_RULES` gates
   Runs by the project's rule bundle. Either needs a durable Run journal.
-- The Session table (72 bytes, Revision 30) adds `run_shell` (the CLI's
+- The Session table (80 bytes, Revision 30) adds `run_shell` (the CLI's
   `!command`, recorded in the Conversation) and `request_background` (ends the
   named Run at its next turn).
 - New stop reasons `STOP_BUDGET` (9) and `STOP_BACKGROUNDED` (10); a Run that
@@ -306,6 +311,12 @@ empty `### Migration`.
   New and restored Sessions share the fix; C layouts and revision are unchanged.
 
 ### Migration
+
+- Discover `run_input_constrained` only when the Session table has 80 bytes;
+  its required prefix remains 72. Existing RunOptions (40) and callbacks (88)
+  are unchanged. Existing calls keep their defaults. Node Hosts using leased
+  background request callbacks must await asynchronous stop/close before
+  closing the Runtime. No Host source enum or default entry switches.
 
 - Configuration MCP is opt-in and cannot be combined with a catalog MCP
   selection or used from a different workspace. `connect_configured` accepts

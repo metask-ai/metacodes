@@ -73,6 +73,13 @@ AgentCore library before `PATH`, so the ripgrep that the Python wheel, the
 Node prebuild and the AgentCore bundle (`bin/rg`) carry is used even when the
 user has another on `PATH`; `RG_BIN` selects a different one.
 
+Per-Run host policy uses the optional Session table tail
+`run_input_constrained`. Its owned descriptor overlays process gates and tool
+ceilings for one Run, and carries a retained callback at the real request
+boundary. It preserves the old RunOptions/callback layouts and Session state.
+See [Per-Run constraints](AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-30)
+for inheritance, background ownership and the four SDK adapters.
+
 ## Compatibility matrix
 
 | Interface | Entry point | Status | Compatibility rule |

@@ -310,6 +310,7 @@ metacodes-core.agent_loop.JobWaitOptions.max_wakeups: u32 = 20
 metacodes-core.agent_loop.JobWaitOptions.timeout_ms: ?u64 = null
 metacodes-core.agent_loop.JobWaitOptions.poll_slice_ms: u64 = 200
 metacodes-core.agent_loop.Options: struct
+metacodes-core.agent_loop.Options.root_process_obligations: bool = false
 metacodes-core.agent_loop.Options.preview: @import("preview.zig").Features = .none
 metacodes-core.agent_loop.Options.model_error_out: ?*?model_error.Detail = null
 metacodes-core.agent_loop.Options.max_turns: u32 = 400
@@ -435,6 +436,7 @@ metacodes-core.agent_loop.EstimationProjection.messages: []types.ApiMessage
 metacodes-core.agent_loop.EstimationProjection.image_count: usize
 metacodes-core.agent_loop.EstimationProjection.deinit: fn deinit(self: EstimationProjection, allocator: std.mem.Allocator) void
 metacodes-core.agent_loop.projectPayloadsForEstimation: fn projectPayloadsForEstimation(allocator: std.mem.Allocator, messages: []const types.ApiMessage) !?EstimationProjection
+metacodes-core.agent_loop.serializedRequestInputTokenReserve: fn serializedRequestInputTokenReserve( allocator: std.mem.Allocator, provider: provider_mod.Provider, messages: []const types.ApiMessage, system_prompt: ?[]const u8, tool_defs: []const json_mod.ToolDefinition, model_override: ?[]const u8, ) !u64
 metacodes-core.agent_loop.CONTEXT_RECOVERY_COMPACT_RETRIES: const u32 = 1
 metacodes-core.skill_rsi: file
 metacodes-core.skill_rsi.FEATURE_SCHEMA: const = "metacodes-skill-text-v1"
@@ -618,6 +620,10 @@ metacodes-core.agent_session.AgentRuntime.destroy: fn destroy(self: *AgentRuntim
 metacodes-core.agent_session.AgentRuntime.createSession: fn createSession(self: *AgentRuntime, config: SessionConfig) !*AgentSession
 metacodes-core.agent_session.AgentRuntime.describePlugins: fn describePlugins(self: *const AgentRuntime, allocator: std.mem.Allocator) ![]u8
 metacodes-core.agent_session.AgentRuntime.createRestoredSession: fn createRestoredSession( self: *AgentRuntime, config: SessionConfig, restored: RestoredSessionState, ) !*AgentSession
+metacodes-core.agent_session.ExecutionPolicyIntersection: struct
+metacodes-core.agent_session.ExecutionPolicyIntersection.plugin: ToolExecutionPolicy
+metacodes-core.agent_session.ExecutionPolicyIntersection.facade: ToolExecutionPolicy
+metacodes-core.agent_session.ExecutionPolicyIntersection.policy: fn policy(self: *const ExecutionPolicyIntersection) ToolExecutionPolicy
 metacodes-core.agent_session.RuntimeHost: struct
 metacodes-core.agent_session.RuntimeHost.allocator: std.mem.Allocator
 metacodes-core.agent_session.RuntimeHost.mutex: sync.Mutex = .{}
@@ -756,12 +762,22 @@ metacodes-core.agent_session.IsolatedRunExecutor: struct
 metacodes-core.agent_session.IsolatedRunExecutor.ctx: *anyopaque
 metacodes-core.agent_session.IsolatedRunExecutor.executeFn: *const fn ( ctx: *anyopaque, allocator: std.mem.Allocator, identity: RunIdentity, backend: *const ui_backend.UiBackend, abort: *const AbortSignal, evidence: RunExecutionEvidence, out_final_text: *std.ArrayList(u8), ) anyerror!agent_loop.RunResult
 metacodes-core.agent_session.RunExecutionEvidence: struct
+metacodes-core.agent_session.RunExecutionEvidence.execution_policy: ?ToolExecutionPolicy = null
+metacodes-core.agent_session.RunExecutionEvidence.run_gates: ?@import("subagent.zig").RunGates = null
 metacodes-core.agent_session.RunExecutionEvidence.tool_observer: ?@import("context.zig").ToolObservationSink = null
 metacodes-core.agent_session.RunExecutionEvidence.execution_boundary: ?@import("execution_effect.zig").Boundary = null
 metacodes-core.agent_session.RunExecutionEvidence.system_prompt: ?[]const u8 = null
 metacodes-core.agent_session.RunExecutionEvidence.cost_budget_usd: ?f64 = null
 metacodes-core.agent_session.RunExecutionEvidence.background_request: ?*const std.atomic.Value(bool) = null
+metacodes-core.agent_session.RunConstraints: struct
+metacodes-core.agent_session.RunConstraints.policy: ?*const run_policy_mod.RunPolicy = null
+metacodes-core.agent_session.RunConstraints.journal: ?bool = null
+metacodes-core.agent_session.RunConstraints.project_rules: ?bool = null
+metacodes-core.agent_session.RunConstraints.progress_updates: ?bool = null
+metacodes-core.agent_session.RunConstraints.request_gate: ?@import("request_gate.zig").Gate = null
+metacodes-core.agent_session.RunConstraints.execution_policy: ?ToolExecutionPolicy = null
 metacodes-core.agent_session.AdmittedRun: struct
+metacodes-core.agent_session.AdmittedRun.constraints: RunConstraints = .{}
 metacodes-core.agent_session.AdmittedRun.session: *AgentSession
 metacodes-core.agent_session.AdmittedRun.identity_value: RunIdentity
 metacodes-core.agent_session.AdmittedRun.completed: bool = false
@@ -1156,6 +1172,7 @@ metacodes-core.compact_summary.defaultSummaryPrefix: fn defaultSummaryPrefix() [
 metacodes-core.compact_summary.summarize: fn summarize( allocator: std.mem.Allocator, provider: provider_mod.Provider, drop_msgs: []const msg.Message, ) ?[]u8
 metacodes-core.compact_summary.summarizeWithModel: fn summarizeWithModel( allocator: std.mem.Allocator, provider: provider_mod.Provider, drop_msgs: []const msg.Message, model_override: ?[]const u8, ) ?[]u8
 metacodes-core.compact_summary.summarizeAbortable: fn summarizeAbortable( allocator: std.mem.Allocator, provider: provider_mod.Provider, drop_msgs: []const msg.Message, model_override: ?[]const u8, abort: *const AbortSignal, usage_out: *UsageDelta, ) error{Aborted}!?[]u8
+metacodes-core.compact_summary.summarizeAbortableWithGate: fn summarizeAbortableWithGate( allocator: std.mem.Allocator, provider: provider_mod.Provider, drop_msgs: []const msg.Message, model_override: ?[]const u8, abort: *const AbortSignal, usage_out: *UsageDelta, gate: ?@import("request_gate.zig").Gate, ) error{ Aborted, RequestBudgetDenied }!?[]u8
 metacodes-core.compact_summary.applySummaryPrefix: fn applySummaryPrefix(allocator: std.mem.Allocator, summary_suffix: []const u8) ![]u8
 metacodes-core.compact_summary.buildTaskAnchor: fn buildTaskAnchor(allocator: std.mem.Allocator, tasks: *task_store.TaskStore) ?[]u8
 metacodes-core.compact_summary.appendTaskAnchor: fn appendTaskAnchor(allocator: std.mem.Allocator, summary: []u8, anchor: ?[]const u8) []u8
@@ -1168,6 +1185,7 @@ metacodes-core.compact_kernel.Outcome.compacted
 metacodes-core.compact_kernel.Outcome.no_change
 metacodes-core.compact_kernel.Outcome.degraded
 metacodes-core.compact_kernel.Outcome.aborted
+metacodes-core.compact_kernel.Outcome.budget
 metacodes-core.compact_kernel.Outcome.refused
 metacodes-core.compact_kernel.SummaryRequestOutcome: enum
 metacodes-core.compact_kernel.SummaryRequestOutcome.success
@@ -1307,7 +1325,20 @@ metacodes-core.subagent.ChildTranscript.last_text: []u8 = &.{}
 metacodes-core.subagent.ChildTranscript.bash_commands: [][]u8 = &.{}
 metacodes-core.subagent.ChildTranscript.deinit: fn deinit(self: *ChildTranscript, allocator: std.mem.Allocator) void
 metacodes-core.subagent.captureTranscript: fn captureTranscript(allocator: std.mem.Allocator, messages: []const msg.Message, out: *ChildTranscript) !void
+metacodes-core.subagent.RunGates: struct
+metacodes-core.subagent.RunGates.progress_updates: @FieldType(agent_loop.Options, "progress_updates") = false
+metacodes-core.subagent.RunGates.progress_updates_observe: @FieldType(agent_loop.Options, "progress_updates_observe") = false
+metacodes-core.subagent.RunGates.check_gate: @FieldType(agent_loop.Options, "check_gate") = null
+metacodes-core.subagent.RunGates.isolated_verifier: @FieldType(agent_loop.Options, "isolated_verifier") = null
+metacodes-core.subagent.RunGates.learning_turn: @FieldType(agent_loop.Options, "learning_turn") = null
+metacodes-core.subagent.RunGates.test_integrity: @FieldType(agent_loop.Options, "test_integrity") = null
+metacodes-core.subagent.RunGates.stall_gate: @FieldType(agent_loop.Options, "stall_gate") = null
+metacodes-core.subagent.RunGates.stall_gate_thresholds: @FieldType(agent_loop.Options, "stall_gate_thresholds") = .{}
+metacodes-core.subagent.RunGates.delivery_cadence: @FieldType(agent_loop.Options, "delivery_cadence") = false
+metacodes-core.subagent.RunGates.delivery_cadence_observe: @FieldType(agent_loop.Options, "delivery_cadence_observe") = false
+metacodes-core.subagent.RunGates.delivery_cadence_thresholds: @FieldType(agent_loop.Options, "delivery_cadence_thresholds") = .{}
 metacodes-core.subagent.SpawnOptions: struct
+metacodes-core.subagent.SpawnOptions.run_gates: ?RunGates = null
 metacodes-core.subagent.SpawnOptions.preview: @import("preview.zig").Features = .none
 metacodes-core.subagent.SpawnOptions.harnessmm: bool = false
 metacodes-core.subagent.SpawnOptions.rsi: bool = false
@@ -1325,6 +1356,7 @@ metacodes-core.subagent.SpawnOptions.session: @import("session_id.zig").SessionI
 metacodes-core.subagent.SpawnOptions.agent_depth: u8 = 1
 metacodes-core.subagent.SpawnOptions.dyn_registry: ?*const @import("dynamic.zig").DynRegistry = null
 metacodes-core.subagent.SpawnOptions.resource_lease: ?@import("context.zig").ResourceLease = null
+metacodes-core.subagent.SpawnOptions.request_gate: ?@import("request_gate.zig").Gate = null
 metacodes-core.subagent.SpawnOptions.skills_set: ?*const @import("skill.zig").SkillSet = null
 metacodes-core.subagent.SpawnOptions.tool_defs_override: ?[]const json_mod.ToolDefinition = null
 metacodes-core.subagent.SpawnOptions.permission_mode_override: ?@import("types.zig").PermissionMode = null
@@ -4180,6 +4212,7 @@ metacodes-core.agent_job_registry.SpawnParams.permission_ctx: permission_mod.Per
 metacodes-core.agent_job_registry.SpawnParams.agents: ?*const AgentSet = null
 metacodes-core.agent_job_registry.SpawnParams.dyn_registry: ?*const DynRegistry = null
 metacodes-core.agent_job_registry.SpawnParams.resource_lease: ?@import("context.zig").ResourceLease = null
+metacodes-core.agent_job_registry.SpawnParams.request_gate: ?@import("request_gate.zig").Gate = null
 metacodes-core.agent_job_registry.SpawnParams.skills: ?*const SkillSet = null
 metacodes-core.agent_job_registry.SpawnParams.agent_depth: u8 = 1
 metacodes-core.agent_job_registry.SpawnParams.max_turns: u32 = 0
@@ -9558,6 +9591,7 @@ metacodes-core.tools.ToolContext.agent_depth: u8 = 0
 metacodes-core.tools.ToolContext.dyn_registry: ?*const DynRegistry = null
 metacodes-core.tools.ToolContext.tool_dispatcher: ?ToolDispatcher = null
 metacodes-core.tools.ToolContext.resource_lease: ?ResourceLease = null
+metacodes-core.tools.ToolContext.request_gate: ?@import("request_gate.zig").Gate = null
 metacodes-core.tools.ToolContext.code_executor: ?CodeExecutor = null
 metacodes-core.tools.ToolContext.execution_policy: ?ToolExecutionPolicy = null
 metacodes-core.tools.ToolContext.host_services: ?HostServices = null
