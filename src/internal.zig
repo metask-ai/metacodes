@@ -87,7 +87,6 @@ pub const core = struct {
     pub const diagnostics_backend = @import("metacodes-coding").core.diagnostics_backend;
     pub const doctor = @import("metacodes-coding").core.doctor;
     pub const evaluation_backend = @import("metacodes-coding").core.evaluation_backend;
-    pub const event_journal = @import("metacodes-coding").core.event_journal;
     pub const execution_effect = @import("metacodes-guard").core.execution_effect;
     pub const file_change = @import("metacodes-guard").core.file_change;
     pub const file_config = @import("metacodes-coding").core.file_config;
@@ -420,6 +419,7 @@ pub const tools = struct {
 };
 pub const util = struct {
     pub const abort = @import("metacodes-base").util.abort;
+    pub const event_journal = @import("metacodes-base").util.event_journal;
     pub const file_lock = @import("metacodes-base").util.file_lock;
     pub const fs = @import("metacodes-base").util.fs;
     pub const json = @import("metacodes-base").util.json;

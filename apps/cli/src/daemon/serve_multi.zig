@@ -58,10 +58,10 @@ const util_fs = @import("metacodes-base").util.fs;
 const abort_mod = @import("metacodes-base").util.abort;
 const registry = @import("registry.zig");
 const app_driver = @import("app_driver.zig");
-const shutdown = @import("metacodes-internal").core.shutdown;
+const shutdown = @import("../host_shutdown.zig");
 const transcript = @import("metacodes-internal").core.transcript;
 const session_id_mod = @import("metacodes-internal").core.session_id;
-const EventJournal = @import("metacodes-internal").core.event_journal.EventJournal;
+const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const SubmissionQueue = @import("../web/submission.zig").SubmissionQueue;
 const web_session = @import("../web/session.zig");
 const server_mod = @import("../web/server.zig");
@@ -843,7 +843,7 @@ fn udsList(ctx: *anyopaque, allocator: std.mem.Allocator) ?[]u8 {
 /// 跑 daemon 直到 SIGINT。返回进程退出码。app0 = main 预建 app(N ≥ 1 时作首个 session,N = 0 时立即
 /// 释放)。`surface`:HTTP 面的 bind/token/版本(#251-#253;UDS 不受影响,仍是 0600 文件权限)。
 pub fn serveMulti(app0: *app_mod.App, config: types.Config, api_key: []const u8, surface: server_mod.Surface, initial: usize, max_sessions: usize, uds_path: ?[]const u8) !u8 {
-    // SIGINT handler 已在 main 装:shutdown.request()(+ 不再戳 app0.abort,见 detachSigintAbort)。
+    // SIGINT handler 由 App 装,经 main 登记的 interrupt_listener 置 host_shutdown(+ 不再戳 app0.abort,见 detachSigintAbort)。
     // 主循环 poll shutdown.requested(),并在每个 tick 回收已销毁且 lease 已全部归还的 session。
     const md = try MultiDaemon.start(std.heap.c_allocator, app0, config, api_key, .{
         .initial = initial,

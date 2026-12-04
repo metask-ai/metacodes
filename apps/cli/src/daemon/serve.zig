@@ -15,7 +15,7 @@ const time = @import("metacodes-base").util.time;
 const log = @import("metacodes-base").util.log;
 const registry = @import("registry.zig");
 const app_driver = @import("app_driver.zig");
-const shutdown = @import("metacodes-internal").core.shutdown;
+const shutdown = @import("../host_shutdown.zig");
 const web_session = @import("../web/session.zig");
 const WebBackend = @import("../web/backend.zig").WebBackend;
 const server_mod = @import("../web/server.zig");
@@ -32,7 +32,7 @@ pub fn serve(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mo
     _ = allocator; // agent_loop 用 app.allocator(见 app_driver);web 基建用 c_allocator
     const web_alloc = std.heap.c_allocator; // journal/wb/inbox 跨线程并发,须线程安全
 
-    // SIGINT → shutdown.request() + app.abort(见 app.onSigint)。serve 主循环 poll shutdown.requested()。
+    // SIGINT → app.onSigint 调 main 登记的 interrupt_listener(host_shutdown.request)+ app.abort。serve 主循环 poll shutdown.requested()。
     try app.installSigintHandler();
 
     var reg = SessionRegistry.init(web_alloc);
