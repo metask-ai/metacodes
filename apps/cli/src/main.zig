@@ -6,10 +6,10 @@ const terminal_prompt = @import("app/terminal_prompt.zig");
 const pfs = @import("platform").fs;
 const platform_signal = @import("platform").signal;
 const platform_net = @import("platform").net;
-const types = @import("metacodes-internal").types;
 const app_mod = @import("metacodes-runner").app_root;
 const startup = @import("metacodes-runner").startup;
-const startup_args = @import("startup_args.zig");
+const startup_args = startup.arguments;
+const Config = startup_args.Config;
 const startupFacts = startup.startupFacts;
 const localSignInKey = startup.localSignInKey;
 const presetFacts = startup.presetFacts;
@@ -142,7 +142,7 @@ pub const repl_model_picker = @import("metacodes-runner").model_picker;
 pub const repl_model_picker_view = @import("repl/model_picker_view.zig");
 pub const repl_picker_host = @import("repl/picker_host.zig");
 
-pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocator) types.Config {
+pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocator) Config {
     return startup.parseArgsForTest(argv, allocator, printHelp);
 }
 
@@ -155,7 +155,7 @@ pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocato
 /// falling back to model-name inference — would silently run a different vendor
 /// than the one the user chose, which is the exact substitution the offer model
 /// exists to prevent.
-pub fn applyPersistedGlobalSelection(config: *types.Config, allocator: std.mem.Allocator) bool {
+pub fn applyPersistedGlobalSelection(config: *Config, allocator: std.mem.Allocator) bool {
     return applyStoredSelection(config, allocator, null);
 }
 
@@ -240,11 +240,11 @@ const Terminal = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
-    fn refuse(_: *const types.Config) ?[]const u8 {
+    fn refuse(_: *const Config) ?[]const u8 {
         return null;
     }
 
-    fn startKernel(allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void {
+    fn startKernel(allocator: std.mem.Allocator, config: *const Config, quiet_stderr: bool) void {
         const preview_setting = @import("metacodes-internal").core.file_config.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
         const web = config.web_port != null or config.serve_port != null;
         var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -269,7 +269,7 @@ const Terminal = struct {
     // first, theme and keyboard protocol in one round trip (#327): its query
     // reads stdin, which is the splash's until it ends, and the protocol must
     // be known before the REPL first enters raw mode.
-    fn beforeApp(ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void {
+    fn beforeApp(ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, config: *const Config, quiet_stderr: bool) void {
         if (!startup.interactiveRepl(config.*)) return;
         const self = of(ctx);
         const variant = session_theme.resolveInteractiveTerminal(allocator, config.no_theme, config.state_root);
@@ -280,7 +280,7 @@ const Terminal = struct {
         @import("repl/input.zig").recordNewlineBinding(@import("app/terminal_setup/setup.zig").bindingLiveHere(gpa, config.state_root));
     }
 
-    fn afterApp(ctx: *anyopaque, gpa: std.mem.Allocator, app: *app_mod.App, config: *const types.Config) void {
+    fn afterApp(ctx: *anyopaque, gpa: std.mem.Allocator, app: *app_mod.App, config: *const Config) void {
         if (of(ctx).theme_variant) |variant| session_theme.use(variant);
         if (startup.interactiveRepl(config.*)) @import("repl/tui/copy_select.zig").enable(gpa, app.stateRoot(), 2);
     }
@@ -289,7 +289,7 @@ const Terminal = struct {
         repl.stopSplash(of(ctx).splash);
     }
 
-    fn host(_: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const types.Config, api_key: []const u8, running_version: []const u8) void {
+    fn host(_: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const Config, api_key: []const u8, running_version: []const u8) void {
         const log = @import("metacodes-base").util.log;
         // U10-D:`serve [port]` daemon 模式 → 经 registry/host/app_driver 跑 session,SIGINT 优雅关停。
         // --sessions N(N ≥ 0)或 --uds → serveMulti(sessions under /s/<id>/*, created and
@@ -326,7 +326,7 @@ const Terminal = struct {
         }
     }
 
-    fn interact(ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const types.Config) !void {
+    fn interact(ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const Config) !void {
         const self = of(ctx);
         // `--resume <id>`: the App was built as that session (above); load its
         // conversation before the first prompt, or stop before the TUI starts.
@@ -2035,7 +2035,7 @@ fn reportOAuthFailure(provider: []const u8, method: LoginMethod, failure: []cons
 
 pub fn resolveProviderScopedSecret(
     allocator: std.mem.Allocator,
-    config: types.Config,
+    config: Config,
     profile_name: []const u8,
 ) ![]u8 {
     return (try resolveProviderScopedCredential(allocator, config, profile_name)).secret;
