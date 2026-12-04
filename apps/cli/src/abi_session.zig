@@ -20,6 +20,8 @@ pub const Config = struct {
     run_control_flags: u32 = 0,
     run_journal_mode_code: u32 = wire.RUN_JOURNAL_EPHEMERAL,
     team: ?*const wire.TeamConfigV1 = null,
+    reasoning_effort: ?[]const u8 = null,
+    additional_directories: []const []const u8 = &.{},
 };
 
 pub const UiResult = union(enum) {
@@ -63,21 +65,26 @@ pub const InputCounts = struct {
 pub const Session = struct {
     gpa: std.mem.Allocator,
     api: sdk.Api,
-    handle: *wire.SessionHandle,
+    handle: ?*wire.SessionHandle,
     host: Host,
     model: []u8 = &.{},
     session_id: []u8 = &.{},
     permission_mode: sdk.protocol.PermissionMode = .default,
+    message_count: u64 = 0,
     usage: [4]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0) },
     refusal: [512]u8 = undefined,
     refusal_len: usize = 0,
     model_error_json: []u8 = &.{},
     last_input_counts: InputCounts = .{},
+    starting_inputs: []const []const u8 = &.{},
+    input_failure: ?Error = null,
+    directories_json: []u8 = &.{},
 
     pub fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, config: Config, host: Host) Error!*Session {
         const self = try gpa.create(Session);
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .api = api, .handle = undefined, .host = host };
+        errdefer self.releaseState();
 
         const tools = try gpa.alloc(wire.BytesViewV1, config.allowed_tools.len);
         defer gpa.free(tools);
@@ -121,6 +128,8 @@ pub const Session = struct {
         errdefer self.destroyHandle();
 
         try self.setRunPolicy(config.run_policy_json);
+        if (config.reasoning_effort) |effort| try self.setReasoningEffort(effort);
+        try self.setAdditionalDirectories(config.additional_directories);
         if (config.reload_hooks) try self.jsonRequest(api.sessionControl().reloadHooks(), "{}");
         try self.refresh();
         return self;
@@ -128,16 +137,27 @@ pub const Session = struct {
 
     pub fn close(self: *Session) void {
         self.destroyHandle();
-        self.gpa.free(self.model);
-        self.gpa.free(self.session_id);
-        self.gpa.free(self.model_error_json);
+        self.releaseState();
         self.gpa.destroy(self);
     }
 
+    fn releaseState(self: *Session) void {
+        self.gpa.free(self.model);
+        self.gpa.free(self.session_id);
+        self.gpa.free(self.model_error_json);
+        self.gpa.free(self.directories_json);
+    }
+
     fn destroyHandle(self: *Session) void {
+        const handle = self.handle orelse return;
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        _ = self.api.session().destroy()(self.handle, &diagnostic);
+        _ = self.api.session().destroy()(handle, &diagnostic);
         self.api.bufferRelease()(&diagnostic);
+        self.handle = null;
+    }
+
+    pub fn stop(self: *Session) void {
+        self.destroyHandle();
     }
 
     pub fn lastRefusal(self: *const Session) []const u8 {
@@ -163,14 +183,24 @@ pub const Session = struct {
     }
 
     pub fn runText(self: *Session, run_id: u64, text: []const u8, options: wire.RunOptionsV1) Error!wire.RunResultV1 {
+        return self.runInputs(run_id, &.{text}, options);
+    }
+
+    pub fn runInputs(self: *Session, run_id: u64, inputs: []const []const u8, options: wire.RunOptionsV1) Error!wire.RunResultV1 {
+        self.last_input_counts = .{};
+        if (inputs.len == 0) return error.Refused;
+        self.starting_inputs = inputs[1..];
+        self.input_failure = null;
+        defer self.starting_inputs = &.{};
         self.gpa.free(self.model_error_json);
         self.model_error_json = &.{};
-        self.last_input_counts = .{};
         var result = std.mem.zeroes(wire.RunResultV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        const status = self.api.session().runText(self.handle, run_id, sdk.bytesView(text), &options, &result, &diagnostic);
+        const status = self.api.session().runText(self.handle, run_id, sdk.bytesView(inputs[0]), &options, &result, &diagnostic);
         self.last_input_counts = .{ .accepted = result.input_accepted_count, .adopted = result.input_adopted_count };
         try self.settle(status, &diagnostic);
+        if (self.input_failure) |err| return err;
+        try self.refresh();
         return result;
     }
 
@@ -189,9 +219,21 @@ pub const Session = struct {
         if (status != wire.STATUS_OK) return error.Refused;
     }
 
+    fn submitStartingInputs(self: *Session, run_id: u64) Error!void {
+        const inputs = self.starting_inputs;
+        self.starting_inputs = &.{};
+        for (inputs, 1..) |text, input_id| {
+            var receipt = std.mem.zeroes(wire.InputReceiptV1);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            const status = self.api.session().submitInput(self.handle, run_id, input_id, sdk.bytesView(text), &receipt, &diagnostic);
+            try self.settle(status, &diagnostic);
+        }
+    }
+
     pub fn abort(self: *Session, run_id: u64) void {
+        const handle = self.handle orelse return;
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        _ = self.api.session().abort()(self.handle, run_id, wire.ABORT_USER_REQUEST, &diagnostic);
+        _ = self.api.session().abort()(handle, run_id, wire.ABORT_USER_REQUEST, &diagnostic);
         self.api.bufferRelease()(&diagnostic);
     }
 
@@ -209,15 +251,29 @@ pub const Session = struct {
         try self.refresh();
     }
 
-    pub fn setRunPolicy(self: *Session, policy_json: []const u8) Error!void {
-        try self.jsonRequest(self.api.sessionControl().setRunPolicy(), policy_json);
-    }
-
     pub fn rewindToUserMessage(self: *Session, position: u64) Error!void {
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         const status = self.api.sessionControl().rewindToUserMessage()(self.handle, position, &diagnostic);
         try self.settle(status, &diagnostic);
         try self.refresh();
+    }
+
+    pub fn setRunPolicy(self: *Session, policy_json: []const u8) Error!void {
+        try self.jsonRequest(self.api.sessionControl().setRunPolicy(), policy_json);
+    }
+
+    pub fn setReasoningEffort(self: *Session, effort: ?[]const u8) Error!void {
+        const request = try std.json.Stringify.valueAlloc(self.gpa, .{ .reasoning_effort = effort }, .{});
+        defer self.gpa.free(request);
+        try self.jsonRequest(self.api.sessionControl().setReasoningEffort(), request);
+    }
+
+    pub fn setAdditionalDirectories(self: *Session, directories: []const []const u8) Error!void {
+        const request = try std.json.Stringify.valueAlloc(self.gpa, .{ .directories = directories }, .{});
+        defer self.gpa.free(request);
+        const response = try self.jsonResponse(self.gpa, self.api.sessionControl().setAdditionalDirectories(), request);
+        self.gpa.free(self.directories_json);
+        self.directories_json = response;
     }
 
     pub fn compact(self: *Session, operation_id: u64) Error!wire.CompactResultV1 {
@@ -231,10 +287,31 @@ pub const Session = struct {
     pub fn runShell(self: *Session, gpa: std.mem.Allocator, command: []const u8) Error![]u8 {
         const request = try std.json.Stringify.valueAlloc(gpa, .{ .command = command }, .{});
         defer gpa.free(request);
+        return self.jsonResponse(gpa, self.api.session().runShell(), request);
+    }
+
+    pub fn readJobs(self: *Session, gpa: std.mem.Allocator) Error![]u8 {
+        if (self.handle == null) return error.Refused;
+        return self.jsonResponse(gpa, self.api.jobs().list(), "{}");
+    }
+
+    pub fn pollLeadInput(self: *Session, gpa: std.mem.Allocator) Error!?[]u8 {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&out);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.team().poll()(self.handle, &out, &diagnostic);
+        try self.settle(status, &diagnostic);
+        const bytes = if (out.ptr) |ptr| ptr[0..@intCast(out.len)] else return error.Refused;
+        var parsed = std.json.parseFromSlice(struct { input: ?[]const u8 }, gpa, bytes, .{}) catch return error.Refused;
+        defer parsed.deinit();
+        return if (parsed.value.input) |input| try gpa.dupe(u8, input) else null;
+    }
+
+    fn jsonResponse(self: *Session, gpa: std.mem.Allocator, slot: wire.SessionJsonRequestFnV1, request: []const u8) Error![]u8 {
         var result = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.api.bufferRelease()(&result);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        const status = self.api.session().runShell()(self.handle, sdk.bytesView(request), &result, &diagnostic);
+        const status = slot(self.handle, sdk.bytesView(request), &result, &diagnostic);
         try self.settle(status, &diagnostic);
         const bytes = if (result.ptr) |ptr| ptr[0..@intCast(result.len)] else return error.Refused;
         return gpa.dupe(u8, bytes);
@@ -267,6 +344,7 @@ pub const Session = struct {
         self.model = model;
         self.session_id = session_id;
         self.permission_mode = parsed.value.permission_mode;
+        self.message_count = parsed.value.conversation.message_count;
     }
 
     fn settle(self: *Session, status: u32, diagnostic: *wire.OwnedBytesV1) Error!void {
@@ -293,6 +371,12 @@ pub const Session = struct {
         defer parsed.deinit();
         switch (parsed.value) {
             .known => |*event| {
+                if (event.* == .run_state and event.run_state.phase == .starting) {
+                    self.submitStartingInputs(runId(run)) catch |err| {
+                        self.input_failure = err;
+                        self.abort(runId(run));
+                    };
+                }
                 if (event.* == .usage) {
                     const delta = event.usage;
                     _ = self.usage[0].fetchAdd(delta.input_tokens, .monotonic);
