@@ -56,6 +56,7 @@ const term = @import("term.zig");
 const ask_dialog = @import("dialog/ask_question.zig");
 const perm_dialog = @import("dialog/permission.zig");
 const ui_request = @import("metacodes-internal").core.protocol.ui_request;
+const sdk = @import("agentcore-sdk");
 const hard_to_undo = @import("metacodes-internal").permission.hard_to_undo;
 const terminal_title = @import("terminal_title.zig");
 
@@ -222,68 +223,20 @@ pub const TuiBackend = struct {
 
     fn emitImpl(self: *TuiBackend, ev: CoreEvent) void {
         switch (ev) {
-            .stream_begin => {
-                // 助手文本走 markdown 渲染路径(beginGenAssistant 重置状态 + 标记段首)。
-                // markdown 渲染器自带颜色,故不再裹 colorize 绿色括号。
-                if (self.continue_assistant) {
-                    self.continue_assistant = false;
-                } else self.region.beginGenAssistant();
-            },
+            .stream_begin => self.beginStream(),
             .text_chunk => |t| {
                 self.region.endGenThinking(util_time.nowMs());
                 self.region.writeGenAssistantText(t);
             },
             .thinking_chunk => |t| self.region.writeGenThinking(t, util_time.nowMs()),
-            .tool_start => |s| {
-                self.region.endGenThinking(util_time.nowMs());
-                // backend 据 tool_card 分类自决渲染(层泄漏修复:agent_loop 无条件发,不碰 tool_card)。
-                if (tool_card.usesDynamicCard(s.name)) {
-                    // WebSearch(progress 卡)+ 类A(Bash/Read/Grep/Glob,执行期动态卡):
-                    // 整张卡活在动态区。存 input 供动态卡第二行 `$ cmd` 预览。
-                    self.region.addToolCard(s.id, s.name, s.input, util_time.nowMs());
-                    // 类A 仍喂底部 spinner(卡 + spinner 并存,对齐 cc);WebSearch 不喂(沿用旧)。
-                    if (tool_card.usesLiveCard(s.name) and !self.spinner_fed) {
-                        self.region.setCurrentTool(s.name, util_time.nowMs());
-                        self.spinner_fed = true;
-                    }
-                } else if (tool_card.showStartCard(s.name)) {
-                    if (self.verbose) {
-                        var buf: [256]u8 = undefined;
-                        const v = std.fmt.bufPrint(&buf, "\n\x1b[35m[Tool: {s}]\x1b[0m", .{s.name}) catch null;
-                        if (v) |line| self.region.writeGenText(line);
-                    }
-                    // 滚动历史起始卡(renderStart)。
-                    self.renderCardStart(s.name, s.input);
-                    // 本轮第一个普通工具喂底部 spinner(取代旧 agent_loop 预算的 set_current_tool)。
-                    if (!self.spinner_fed) {
-                        self.region.setCurrentTool(s.name, util_time.nowMs());
-                        self.spinner_fed = true;
-                    }
-                }
-                // showStartCard=false(AskUserQuestion/plan/Skill)→ 跳过(走专门 UI)。
-            },
+            .tool_start => |s| self.startTool(s),
             .set_current_tool => |s| self.region.setCurrentTool(s.name, util_time.nowMs()),
             .tool_progress => |p| self.region.setToolProgress(p.id, p.text),
             .clear_current_tool => {
                 self.region.clearCurrentTool();
                 self.spinner_fed = false; // 本轮结束,重置喂 spinner 标志。
             },
-            .tool_result => |r| {
-                // P2.1:agent_loop 每工具只发一条真 content 的 tool_result,无需 content.len>0 去重。
-                // backend 自决三分支:
-                //  ① 类A(usesLiveCard):commit 动态卡进 scrollback(过去式标题)。
-                //  ② WebSearch(hasProgressCard):完成只移除动态卡(结果走助手文本)。
-                //  ③ 其余(类B 等):renderResult 写 scrollback(不变)。
-                if (tool_card.usesLiveCard(r.name)) {
-                    self.commitToolCard(r);
-                } else if (tool_card.hasProgressCard(r.name)) {
-                    self.region.clearToolCard(r.id);
-                } else {
-                    self.renderCardResult(r);
-                }
-                // 工具完成走立即通道(#328):结果卡与收掉的动态卡当场一帧画出,不等合并窗口。
-                self.region.flushGen();
-            },
+            .tool_result => |r| self.finishTool(r),
             .usage => |u| {
                 if (self.usage_acc) |acc| acc.apply(u);
             },
@@ -303,68 +256,12 @@ pub const TuiBackend = struct {
                 // U4 A1a:变体就位。A4 接 TUI statusline 重绘(config 变更反映到状态行)。
                 // 当前 no-op(TUI config 变更本就走各自 handler 的直接重绘;A4 统一到 sink)。
             },
-            .auto_compact => |c| {
-                // Same split as writer_backend: recovery is not compaction and
-                // must not read like it (2026-09-22: 75 rejections looked like
-                // "frequent auto-compact").
-                var buf: [320]u8 = undefined;
-                const s = if (std.mem.startsWith(u8, c.cause, "context_window_exceeded"))
-                    std.fmt.bufPrint(
-                        &buf,
-                        "\x1b[33m[context-window recovery ({s}): dropped {d} oldest messages, kept {d}]\x1b[0m\n",
-                        .{ c.cause, c.dropped, c.kept },
-                    ) catch return
-                else
-                    std.fmt.bufPrint(
-                        &buf,
-                        "\x1b[33m[auto-compacted {d} old messages, kept last {d}; cause={s}]\x1b[0m\n",
-                        .{ c.dropped, c.kept, c.cause },
-                    ) catch return;
-                self.region.writeGenText(s);
-            },
-            .context_warning => |w| {
-                var buf: [256]u8 = undefined;
-                const s = std.fmt.bufPrint(
-                    &buf,
-                    "\x1b[33m[context warning: {d}/{d} tokens, auto-compact at {d}, blocking at {d}]\x1b[0m\n",
-                    .{ w.current_tokens, w.warning_threshold, w.auto_compact_threshold, w.blocking_limit },
-                ) catch return;
-                self.region.writeGenText(s);
-            },
-            .retry_notice => |r| {
-                // 门控对齐旧 RetryUi(agent_loop:312-314):仅前台显示;建连重试前 3 次隐藏,
-                // 已出字的那段作废后的重发每次都提示。
-                if (!self.show_retry) return;
-                if (self.discarded_segment) {
-                    self.discarded_segment = false;
-                    self.writeDiscardedNotice(r.attempt, r.max, r.delay_ms);
-                    return;
-                }
-                if (r.attempt < 3) return;
-                const secs = (r.delay_ms + 999) / 1000;
-                var buf: [256]u8 = undefined;
-                const s = if (self.colorize)
-                    std.fmt.bufPrint(&buf, "\x1b[2mRetrying in {d}s… (attempt {d}/{d})\x1b[0m\n", .{ secs, r.attempt, r.max }) catch return
-                else
-                    std.fmt.bufPrint(&buf, "Retrying in {d}s… (attempt {d}/{d})\n", .{ secs, r.attempt, r.max }) catch return;
-                self.region.writeGenText(s);
-            },
-            .environment_fault => |f| {
-                // 环境故障:每次出现都明确告诉用户,不只靠一张红色工具卡;第 limit 次是本 run 的最后一次。
-                var buf: [768]u8 = undefined;
-                const detail = f.detail[0..@min(f.detail.len, 400)];
-                const tail: []const u8 = if (f.count >= f.limit) " — stopping this run; fix the environment, then continue." else "";
-                const s = if (self.colorize)
-                    std.fmt.bufPrint(&buf, "\x1b[33m⚠ environment fault {d}/{d} [{s} · {s}]: {s}{s}\x1b[0m\n", .{ f.count, f.limit, f.tool, f.code, detail, tail }) catch return
-                else
-                    std.fmt.bufPrint(&buf, "environment fault {d}/{d} [{s} · {s}]: {s}{s}\n", .{ f.count, f.limit, f.tool, f.code, detail, tail }) catch return;
-                self.region.writeGenText(s);
-            },
+            .auto_compact => |c| self.noteAutoCompact(c),
+            .context_warning => |w| self.noteContextWarning(w),
+            .retry_notice => |r| self.noteRetry(r),
+            .environment_fault => |f| self.noteEnvironmentFault(f),
             .stream_done => {
-                self.region.endGenThinking(util_time.nowMs());
-                // 结束助手文本行(幂等):半行补 \n,已在行首 no-op。
-                // 旧版无条件 writeGenText("\n") 在文本已以 \n 结尾时多吐空行 → 多批次 tool 卡间冒空行。
-                self.region.endScrollLine();
+                self.endStream();
                 // 每个 provider 回合结束就把新消息刷进 transcript(以前只在整个用户轮结束后刷:
                 // 一次 40 分钟的冻结 + 强杀丢掉了 17 个回合的上下文)。emitEvent 在主线程,
                 // 与 conversation 同线程,读它是安全的。
@@ -385,10 +282,7 @@ pub const TuiBackend = struct {
             // output_segment_end 的 continued(续写接在同一个 ⏺ 里)和 discarded(重发时在
             // 作废那段下面补一行说明)。区分 commentary/final 的是 web/headless/评测。
             .output_segment_begin => {},
-            .output_segment_end => |e| {
-                self.continue_assistant = e.disposition == .continued;
-                if (e.disposition == .discarded) self.discarded_segment = true;
-            },
+            .output_segment_end => |e| self.endSegment(e),
             // #452: only a Run with retractable re-issues emits it; the REPL
             // never sets them (output already in scrollback cannot be taken back).
             .thinking_discarded => {},
@@ -396,6 +290,153 @@ pub const TuiBackend = struct {
             .diag_turn_begin, .diag_turn_end, .diag_model_request, .diag_compact_request, .diag_compact_begin, .diag_compact_end, .diag_tool_stage, .diag_breaker_tripped, .diag_cache_break, .diag_continuation, .context_projection, .policy_decision, .diag_run_end => {},
             // Session-only (AgentSession run inputs); the REPL steers through queue_message.
             .input_adopted => {},
+        }
+    }
+
+    fn beginStream(self: *TuiBackend) void {
+        // 助手文本走 markdown 渲染路径(beginGenAssistant 重置状态 + 标记段首)。
+        // markdown 渲染器自带颜色,故不再裹 colorize 绿色括号。
+        if (self.continue_assistant) {
+            self.continue_assistant = false;
+        } else self.region.beginGenAssistant();
+    }
+
+    fn startTool(self: *TuiBackend, s: anytype) void {
+        self.region.endGenThinking(util_time.nowMs());
+        // backend 据 tool_card 分类自决渲染(层泄漏修复:agent_loop 无条件发,不碰 tool_card)。
+        if (tool_card.usesDynamicCard(s.name)) {
+            // WebSearch(progress 卡)+ 类A(Bash/Read/Grep/Glob,执行期动态卡):
+            // 整张卡活在动态区。存 input 供动态卡第二行 `$ cmd` 预览。
+            self.region.addToolCard(s.id, s.name, s.input, util_time.nowMs());
+            // 类A 仍喂底部 spinner(卡 + spinner 并存,对齐 cc);WebSearch 不喂(沿用旧)。
+            if (tool_card.usesLiveCard(s.name) and !self.spinner_fed) {
+                self.region.setCurrentTool(s.name, util_time.nowMs());
+                self.spinner_fed = true;
+            }
+        } else if (tool_card.showStartCard(s.name)) {
+            if (self.verbose) {
+                var buf: [256]u8 = undefined;
+                const v = std.fmt.bufPrint(&buf, "\n\x1b[35m[Tool: {s}]\x1b[0m", .{s.name}) catch null;
+                if (v) |line| self.region.writeGenText(line);
+            }
+            // 滚动历史起始卡(renderStart)。
+            self.renderCardStart(s.name, s.input);
+            // 本轮第一个普通工具喂底部 spinner(取代旧 agent_loop 预算的 set_current_tool)。
+            if (!self.spinner_fed) {
+                self.region.setCurrentTool(s.name, util_time.nowMs());
+                self.spinner_fed = true;
+            }
+        }
+        // showStartCard=false(AskUserQuestion/plan/Skill)→ 跳过(走专门 UI)。
+    }
+
+    fn finishTool(self: *TuiBackend, r: anytype) void {
+        // P2.1:agent_loop 每工具只发一条真 content 的 tool_result,无需 content.len>0 去重。
+        // backend 自决三分支:
+        //  ① 类A(usesLiveCard):commit 动态卡进 scrollback(过去式标题)。
+        //  ② WebSearch(hasProgressCard):完成只移除动态卡(结果走助手文本)。
+        //  ③ 其余(类B 等):renderResult 写 scrollback(不变)。
+        if (tool_card.usesLiveCard(r.name)) {
+            self.commitToolCard(r);
+        } else if (tool_card.hasProgressCard(r.name)) {
+            self.region.clearToolCard(r.id);
+        } else {
+            self.renderCardResult(r);
+        }
+        // 工具完成走立即通道(#328):结果卡与收掉的动态卡当场一帧画出,不等合并窗口。
+        self.region.flushGen();
+    }
+
+    fn noteAutoCompact(self: *TuiBackend, c: anytype) void {
+        // Same split as writer_backend: recovery is not compaction and
+        // must not read like it (2026-09-22: 75 rejections looked like
+        // "frequent auto-compact").
+        var buf: [320]u8 = undefined;
+        const s = if (std.mem.startsWith(u8, c.cause, "context_window_exceeded"))
+            std.fmt.bufPrint(
+                &buf,
+                "\x1b[33m[context-window recovery ({s}): dropped {d} oldest messages, kept {d}]\x1b[0m\n",
+                .{ c.cause, c.dropped, c.kept },
+            ) catch return
+        else
+            std.fmt.bufPrint(
+                &buf,
+                "\x1b[33m[auto-compacted {d} old messages, kept last {d}; cause={s}]\x1b[0m\n",
+                .{ c.dropped, c.kept, c.cause },
+            ) catch return;
+        self.region.writeGenText(s);
+    }
+
+    fn noteContextWarning(self: *TuiBackend, w: anytype) void {
+        var buf: [256]u8 = undefined;
+        const s = std.fmt.bufPrint(
+            &buf,
+            "\x1b[33m[context warning: {d}/{d} tokens, auto-compact at {d}, blocking at {d}]\x1b[0m\n",
+            .{ w.current_tokens, w.warning_threshold, w.auto_compact_threshold, w.blocking_limit },
+        ) catch return;
+        self.region.writeGenText(s);
+    }
+
+    fn noteRetry(self: *TuiBackend, r: anytype) void {
+        // 门控对齐旧 RetryUi(agent_loop:312-314):仅前台显示;建连重试前 3 次隐藏,
+        // 已出字的那段作废后的重发每次都提示。
+        if (!self.show_retry) return;
+        if (self.discarded_segment) {
+            self.discarded_segment = false;
+            self.writeDiscardedNotice(r.attempt, r.max, r.delay_ms);
+            return;
+        }
+        if (r.attempt < 3) return;
+        const secs = (r.delay_ms + 999) / 1000;
+        var buf: [256]u8 = undefined;
+        const s = if (self.colorize)
+            std.fmt.bufPrint(&buf, "\x1b[2mRetrying in {d}s… (attempt {d}/{d})\x1b[0m\n", .{ secs, r.attempt, r.max }) catch return
+        else
+            std.fmt.bufPrint(&buf, "Retrying in {d}s… (attempt {d}/{d})\n", .{ secs, r.attempt, r.max }) catch return;
+        self.region.writeGenText(s);
+    }
+
+    fn noteEnvironmentFault(self: *TuiBackend, f: anytype) void {
+        // 环境故障:每次出现都明确告诉用户,不只靠一张红色工具卡;第 limit 次是本 run 的最后一次。
+        var buf: [768]u8 = undefined;
+        const detail = f.detail[0..@min(f.detail.len, 400)];
+        const tail: []const u8 = if (f.count >= f.limit) " — stopping this run; fix the environment, then continue." else "";
+        const s = if (self.colorize)
+            std.fmt.bufPrint(&buf, "\x1b[33m⚠ environment fault {d}/{d} [{s} · {s}]: {s}{s}\x1b[0m\n", .{ f.count, f.limit, f.tool, f.code, detail, tail }) catch return
+        else
+            std.fmt.bufPrint(&buf, "environment fault {d}/{d} [{s} · {s}]: {s}{s}\n", .{ f.count, f.limit, f.tool, f.code, detail, tail }) catch return;
+        self.region.writeGenText(s);
+    }
+
+    fn endSegment(self: *TuiBackend, e: anytype) void {
+        self.continue_assistant = e.disposition == .continued;
+        if (e.disposition == .discarded) self.discarded_segment = true;
+    }
+
+    fn endStream(self: *TuiBackend) void {
+        self.region.endGenThinking(util_time.nowMs());
+        // 结束助手文本行(幂等):半行补 \n,已在行首 no-op。
+        // 旧版无条件 writeGenText("\n") 在文本已以 \n 结尾时多吐空行 → 多批次 tool 卡间冒空行。
+        self.region.endScrollLine();
+    }
+
+    pub fn emitAbi(self: *TuiBackend, ev: *const sdk.CoreEvent) void {
+        switch (ev.*) {
+            .output_segment_begin => self.beginStream(),
+            .text_chunk => |t| {
+                self.region.endGenThinking(util_time.nowMs());
+                self.region.writeGenAssistantText(t);
+            },
+            .thinking_chunk => |t| self.region.writeGenThinking(t, util_time.nowMs()),
+            .tool_start => |s| self.startTool(s),
+            .tool_progress => |p| self.region.setToolProgress(p.id, p.text),
+            .tool_result => |r| self.finishTool(r),
+            .auto_compact => |c| self.noteAutoCompact(c),
+            .context_warning => |w| self.noteContextWarning(w),
+            .retry_notice => |r| self.noteRetry(r),
+            .output_segment_end => |e| self.endSegment(e),
+            .stream_done => self.endStream(),
+            .progress, .usage, .file_changes, .thinking_discarded, .input_adopted, .run_state, .model_error, .permission_provenance, .prompt_manifest, .goal_updated => {},
         }
     }
 
@@ -1124,4 +1165,64 @@ test "the end of a reply hands an unsent draft and its cursor on, the next phase
     next.draft.?.clear();
     next.deinit();
     try std.testing.expect(unsent == null);
+}
+
+fn renderedBy(comptime path: enum { internal, abi }) ![]u8 {
+    const a = std.testing.allocator;
+    var region = RenderRegion.init(a, -1, theme_mod.monochrome, .none);
+    defer region.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    region.sink = &out.writer;
+    region.cols = 80;
+    var backend = TuiBackend.init(&region);
+    backend.theme = &theme_mod.monochrome;
+    backend.alloc = a;
+    const bash_input = "{\"command\":\"echo hi\"}";
+    switch (path) {
+        .internal => for ([_]CoreEvent{
+            .stream_begin,
+            .{ .output_segment_begin = .{ .index = 0, .turn = 1, .group = 0 } },
+            .{ .text_chunk = "Running it now.\n" },
+            .{ .tool_start = .{ .id = "t1", .name = "Bash", .input = bash_input } },
+            .{ .tool_result = .{ .id = "t1", .name = "Bash", .input = bash_input, .content = "hi\n", .is_error = false, .elapsed_ms = 12 } },
+            .{ .tool_start = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}" } },
+            .{ .tool_result = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}", .content = "ok", .is_error = true } },
+            .{ .auto_compact = .{ .dropped = 4, .kept = 2, .cause = "trigger" } },
+            .{ .context_warning = .{ .current_tokens = 9, .warning_threshold = 8, .auto_compact_threshold = 10, .blocking_limit = 12, .level = "warning" } },
+            .{ .output_segment_end = .{ .index = 0, .turn = 1, .group = 0, .disposition = .continued, .bytes = 16 } },
+            .stream_done,
+            .stream_begin,
+            .{ .output_segment_begin = .{ .index = 1, .turn = 2, .group = 0 } },
+            .{ .text_chunk = "Done." },
+            .stream_done,
+        }) |event| backend.emitImpl(event),
+        .abi => for ([_]sdk.CoreEvent{
+            .{ .output_segment_begin = .{ .index = 0, .turn = 1, .group = 0 } },
+            .{ .text_chunk = "Running it now.\n" },
+            .{ .tool_start = .{ .id = "t1", .name = "Bash", .input = bash_input } },
+            .{ .tool_result = .{ .id = "t1", .name = "Bash", .input = bash_input, .content = "hi\n", .is_error = false, .elapsed_ms = 12 } },
+            .{ .tool_start = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}" } },
+            .{ .tool_result = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}", .content = "ok", .is_error = true } },
+            .{ .auto_compact = .{ .dropped = 4, .kept = 2, .cause = "trigger" } },
+            .{ .context_warning = .{ .current_tokens = 9, .warning_threshold = 8, .auto_compact_threshold = 10, .blocking_limit = 12, .level = "warning" } },
+            .{ .output_segment_end = .{ .index = 0, .turn = 1, .group = 0, .disposition = .continued, .bytes = 16 } },
+            .stream_done,
+            .{ .output_segment_begin = .{ .index = 1, .turn = 2, .group = 0 } },
+            .{ .text_chunk = "Done." },
+            .stream_done,
+        }) |event| backend.emitAbi(&event),
+    }
+    region.endScrollLine();
+    return out.toOwnedSlice();
+}
+
+test "a reply delivered as AgentCore ABI events draws the same bytes as the same reply delivered as kernel events" {
+    const kernel = try renderedBy(.internal);
+    defer std.testing.allocator.free(kernel);
+    const abi = try renderedBy(.abi);
+    defer std.testing.allocator.free(abi);
+    try std.testing.expect(std.mem.indexOf(u8, kernel, "Done.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kernel, "auto-compacted 4") != null);
+    try std.testing.expectEqualStrings(kernel, abi);
 }
