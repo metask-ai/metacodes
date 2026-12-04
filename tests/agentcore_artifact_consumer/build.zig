@@ -202,6 +202,7 @@ pub fn build(b: *std.Build) void {
     zig_link_probe.addObjectFile(.{ .cwd_relative = lib_path });
     applySystemLinkInputs(zig_link_probe, manifest.value);
     const zig_link_exe = b.addExecutable(.{ .name = "agentcore-artifact-zig-link-probe", .root_module = zig_link_probe });
+    _ = zig_link_exe.getEmittedBin();
 
     const c_link_probe = b.createModule(.{
         .target = target,
@@ -212,6 +213,7 @@ pub fn build(b: *std.Build) void {
     c_link_probe.addObjectFile(.{ .cwd_relative = lib_path });
     applySystemLinkInputs(c_link_probe, manifest.value);
     const c_link_exe = b.addExecutable(.{ .name = "agentcore-artifact-c-link-probe", .root_module = c_link_probe });
+    _ = c_link_exe.getEmittedBin();
 
     const cpp_link_probe = b.createModule(.{
         .target = target,

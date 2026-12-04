@@ -20918,6 +20918,12 @@ test "L2 idle input: a failed transcript write stays usable and the next save re
 }
 
 test "L2 idle input: history ending in unanswered tool calls is refused without consuming the Run id" {
+    const Trace = struct {
+        fn mark(comptime phase: []const u8) void {
+            if (@import("builtin").os.tag == .windows) std.debug.print("idle history: {s}\n", .{phase});
+        }
+    };
+    Trace.mark("fixture init");
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -20934,12 +20940,20 @@ test "L2 idle input: history ending in unanswered tool calls is refused without 
         pending.deinit(std.testing.allocator);
         return err;
     };
-    var writer = try core.transcript.Writer.init(std.testing.allocator, root, .{ .path = fixture.settings.root }, "test-model", id);
-    defer writer.deinit();
-    writer.flush(&conversation);
+    {
+        var writer = try core.transcript.Writer.init(std.testing.allocator, root, .{ .path = fixture.settings.root }, "test-model", id);
+        defer writer.deinit();
+        writer.flush(&conversation);
+    }
+    Trace.mark("seed writer closed");
     var session: ?*wire.SessionHandle = null;
-    defer destroyTranscriptSession(&fixture, &session);
+    defer {
+        Trace.mark("session cleanup begin");
+        destroyTranscriptSession(&fixture, &session);
+        Trace.mark("session cleanup complete");
+    }
     try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, id.asSlice(), &session));
+    Trace.mark("restored");
     var input = std.mem.zeroes(wire.RunInputV1);
     input.struct_size = @sizeOf(wire.RunInputV1);
     input.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
@@ -20952,9 +20966,12 @@ test "L2 idle input: history ending in unanswered tool calls is refused without 
     try std.testing.expectEqual(wire.STATUS_INVALID_STATE, fixture.api.session().runInput()(session, 1, &input, &options, &result, &diagnostic));
     try std.testing.expect(std.mem.indexOf(u8, try fixture.take(&diagnostic), "NothingToContinue") != null);
     try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    Trace.mark("continue refused without a request");
     try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().rewindToUserMessage()(session, 1, &diagnostic));
+    Trace.mark("rewound");
     try runTranscriptText(&fixture, session, 1, "replacement");
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    Trace.mark("same Run id completed");
 }
 
 test "L2 idle input: multimodal validation and limits reject before changing history" {
@@ -22556,7 +22573,9 @@ test "L2 session control: set_additional_directories lets an accept-edits Sessio
     var outside_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const outside_root = try rootPath(&outside, &outside_buffer);
     const target = try std.fs.path.join(fixture.arena(), &.{ outside_root, "notes.txt" });
-    const write_sse = try toolUseSse(fixture.arena(), "w1", "Write", try std.fmt.allocPrint(fixture.arena(), "{{\\\"file_path\\\":\\\"{s}\\\",\\\"content\\\":\\\"OUTSIDE-MARKER\\\"}}", .{target}));
+    const input_json = try std.json.Stringify.valueAlloc(fixture.arena(), .{ .file_path = target, .content = "OUTSIDE-MARKER" }, .{});
+    const escaped_input = try quoted(&fixture, input_json);
+    const write_sse = try toolUseSse(fixture.arena(), "w1", "Write", escaped_input[1 .. escaped_input.len - 1]);
     const bodies = [_][]const u8{ write_sse, FINAL_SSE, write_sse, FINAL_SSE };
     var server = try harness.MockServer.startCassette(&bodies, 0);
     defer server.stop();

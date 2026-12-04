@@ -54,6 +54,11 @@ SAFE_COORDINATE = re.compile(r"^[0-9A-Za-z._+-]+$")
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 ZIP_COMPRESSION_LEVEL = 9
 KINDS = ("agentcore", "cli")
+EXECUTABLE_PATHS = frozenset({
+    "bin/metacodes", "bin/metacodes-runner", "bin/metacodes-fs-helper", "bin/rg", "bin/busybox",
+    "vendor/tinykg/tinykg", "vendor/tinykg/tinykgd",
+    "libexec/metacodes/metacodes-formal-kernel", "libexec/metacodes/metacodes-project-kernel",
+})
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agentcore_contract  # noqa: E402  (same directory, stdlib only)
@@ -75,6 +80,8 @@ def sanitized_tar_info(info: tarfile.TarInfo) -> tarfile.TarInfo:
     info.gname = ""
     info.mtime = 0
     info.pax_headers = {}
+    relative = PurePosixPath(*PurePosixPath(info.name).parts[1:]).as_posix()
+    info.mode = 0o755 if info.isdir() or relative in EXECUTABLE_PATHS else 0o644
     return info
 
 
@@ -532,6 +539,8 @@ class ArchiveTests(unittest.TestCase):
                     members["licenses/busybox-LICENSE"] = "license\n"
                 bundle = _sdk_fixture(root, target_os, target, overrides=members)
                 for name in binaries:
+                    (bundle / name).chmod(0o644)
+                for name in members.keys() - set(binaries):
                     (bundle / name).chmod(0o755)
                 archive, _ = write_archive(bundle, root / "dist", "agentcore", None)
                 coordinate = load_bundle(bundle, "agentcore").coordinate
@@ -543,7 +552,8 @@ class ArchiveTests(unittest.TestCase):
                     with tarfile.open(archive, "r:gz") as opened:
                         for name, content in members.items():
                             self.assertEqual(opened.extractfile(f"{coordinate}/{name}").read(), content.encode())
-                        self.assertTrue(all(opened.getmember(f"{coordinate}/{name}").mode & 0o111 for name in binaries))
+                        for name in members:
+                            self.assertEqual(opened.getmember(f"{coordinate}/{name}").mode, 0o755 if name in binaries else 0o644)
                 runner = bundle / binaries[0]
                 runner.write_bytes(b"tampered runner")
                 with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
@@ -631,12 +641,16 @@ class ArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             bundle = _cli_fixture(root, "linux", "x86_64-linux-gnu", "0.2.0-dev+0123456789ab", "pre")
+            executable = bundle / "bin" / "metacodes"
+            executable.chmod(0o644)
             first, _ = write_archive(bundle, root / "one", "cli", None)
+            executable.chmod(0o755)
             second, _ = write_archive(bundle, root / "two", "cli", None)
             self.assertEqual(first.name, "metacodes-0.2.0-dev+0123456789ab-x86_64-linux-gnu.tar.gz")
             self.assertEqual(first.read_bytes(), second.read_bytes())
             with tarfile.open(first, "r:gz") as opened:
                 self.assertIn("metacodes-0.2.0-dev+0123456789ab-x86_64-linux-gnu/bin/metacodes", opened.getnames())
+                self.assertEqual(opened.getmember("metacodes-0.2.0-dev+0123456789ab-x86_64-linux-gnu/bin/metacodes").mode, 0o755)
                 for member in opened.getmembers():
                     self.assertEqual((member.uid, member.gid, member.uname, member.gname, member.mtime), (0, 0, "", "", 0))
 

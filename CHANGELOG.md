@@ -250,6 +250,10 @@ status, compatibility boundaries, and entry points are defined by
   `util.path`, `util.spawn`); the old names still point there.
 ### Fixed
 
+- Unix CLI and AgentCore archives assign executable modes from the payload
+  paths, so packaging on Windows preserves runnable binaries. Receipts and
+  licenses keep data-file modes, independent of the build host's permissions.
+
 - Permission and sandbox settings release partially parsed rules and paths
   when allocation or layer publication fails; malformed rules do not leak.
 
