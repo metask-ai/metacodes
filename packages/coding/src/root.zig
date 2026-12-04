@@ -158,6 +158,7 @@ pub const mcp = struct {
     pub const result_stream = @import("mcp/result_stream.zig");
     pub const runtime = @import("mcp/runtime.zig");
     pub const schema = @import("mcp/schema.zig");
+    pub const startup = @import("mcp/startup.zig");
     pub const test_support = @import("mcp/test_support.zig");
     pub const tool_invocation = @import("mcp/tool_invocation.zig");
     pub const transport = @import("mcp/transport.zig");

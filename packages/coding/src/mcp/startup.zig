@@ -11,14 +11,18 @@
 //! list a provider sees is fixed by the outcomes, never by when they arrived.
 
 const std = @import("std");
-const pfs = @import("metacodes-internal").platform.fs;
-const mcp_config = @import("metacodes-internal").mcp.config;
-const mcp_launch = @import("metacodes-internal").mcp.launch;
-const mcp_transport = @import("metacodes-internal").mcp.transport;
-const McpClient = @import("metacodes-internal").mcp.client.McpClient;
-const mcp_oauth = @import("metacodes-internal").mcp.oauth;
-const AbortSignal = @import("metacodes-internal").util.abort.AbortSignal;
-const util_time = @import("metacodes-internal").util.time;
+const pfs = @import("platform").fs;
+const mcp_config = @import("config.zig");
+const mcp_launch = @import("launch.zig");
+const mcp_transport = @import("transport.zig");
+const McpClient = @import("client.zig").McpClient;
+const mcp_oauth = @import("oauth.zig");
+const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
+const util_time = @import("metacodes-base").util.time;
+const McpSession = @import("registry_bridge.zig").McpSession;
+const DynRegistry = @import("../tools/dynamic.zig").DynRegistry;
+const McpSessionEntry = @import("../core/mcp_session.zig").McpSessionEntry;
+const McpUnavailable = @import("../core/mcp_session.zig").McpUnavailable;
 
 /// What a renderer on any thread may read about the startup: counters only,
 /// never a pointer into the startup's memory. Lives in the App.
@@ -135,7 +139,7 @@ pub const Job = struct {
         // c_allocator: the client allocates and frees per request for the
         // whole session; an arena could never reclaim that.
         const abort: *const AbortSignal = &job.owner.cancel;
-        const options: @import("metacodes-internal").mcp.client.ConnectOptions = .{
+        const options: @import("client.zig").ConnectOptions = .{
             .spawn = .{ .argv = &.{} },
             .startup_timeout_ms = job.server.startup_timeout_ms,
             .request_timeout_ms = job.server.tool_timeout_ms,
@@ -161,7 +165,7 @@ pub const Job = struct {
                 // (a network round trip) before the first request.
                 const auth = if (job.oauth_state_root.len != 0)
                     mcp_oauth.TokenSource.load(std.heap.c_allocator, job.io, job.oauth_state_root, job.server.name, http.url) catch |err| no_login: {
-                        @import("metacodes-internal").util.log.warn("mcp", "server '{s}': stored OAuth login unreadable ({s}); connecting without it", .{ job.server.name, @errorName(err) });
+                        @import("metacodes-base").util.log.warn("mcp", "server '{s}': stored OAuth login unreadable ({s}); connecting without it", .{ job.server.name, @errorName(err) });
                         break :no_login null;
                     }
                 else
@@ -287,7 +291,7 @@ pub const Startup = struct {
         resolved: mcp_config.Resolved,
         environment: mcp_config.Environment,
     ) !*Startup {
-        const log = @import("metacodes-internal").util.log;
+        const log = @import("metacodes-base").util.log;
         for (resolved.problems) |problem| {
             log.warn("mcp", "{s} ({s}){s}{s}: {s}", .{
                 problem.origin_path,
@@ -357,7 +361,7 @@ pub const Startup = struct {
                     continue;
                 },
             }
-            thread.* = @import("metacodes-internal").platform.thread.spawn(.full, Job.run, .{job}) catch blk: {
+            thread.* = @import("platform").thread.spawn(.full, Job.run, .{job}) catch blk: {
                 job.run();
                 break :blk null;
             };
@@ -458,7 +462,7 @@ fn openLog(arena: std.mem.Allocator, state_root: []const u8, server: []const u8,
     if (state_root.len == 0) return "";
     const name = mcp_launch.logFileName(arena, server) catch return "";
     const dir = std.fs.path.join(arena, &.{ state_root, "logs", "mcp" }) catch return "";
-    @import("metacodes-internal").util.fs.mkdirParents(dir) catch return "";
+    @import("metacodes-base").util.fs.mkdirParents(dir) catch return "";
     const path = std.fs.path.join(arena, &.{ dir, name }) catch return "";
     const path_z = arena.dupeZ(u8, path) catch return "";
     // Close-on-exec: every log is open while the servers start in
@@ -466,7 +470,7 @@ fn openLog(arena: std.mem.Allocator, state_root: []const u8, server: []const u8,
     // the flag each server, and anything else spawned meanwhile, would
     // also hold every other server's log open. The fork lock keeps a
     // concurrent spawn out of the gap between open and fcntl.
-    const process = @import("metacodes-internal").platform.process;
+    const process = @import("platform").process;
     process.forkSerialLock();
     defer process.forkSerialUnlock();
     const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
@@ -477,6 +481,117 @@ fn openLog(arena: std.mem.Allocator, state_root: []const u8, server: []const u8,
     };
     fd_out.* = fd;
     return path;
+}
+
+/// One configured MCP server and what became of it at startup (`/mcp`, and
+/// the AgentCore MCP description).
+pub const ServerStatus = struct {
+    name: []const u8,
+    origin: mcp_config.Origin,
+    origin_path: []const u8,
+    /// `needs_auth`: the server answered 401/403 (a failure with its own
+    /// remedy: credentials, not a restart).
+    state: enum { connected, failed, needs_auth, connecting, not_loaded } = .failed,
+    /// Failure reason ("" when connected).
+    detail: []const u8 = "",
+    /// Negotiated protocol revision ("" when not connected).
+    protocol: []const u8 = "",
+    tool_count: usize = 0,
+    /// The server's stderr log ("" when none).
+    log_path: []const u8 = "",
+};
+
+pub const Report = struct {
+    servers: []const ServerStatus = &.{},
+    pending: []const mcp_config.Pending = &.{},
+    disabled: []const []const u8 = &.{},
+    problems: []const mcp_config.Problem = &.{},
+};
+
+/// Takes a connected client and publishes its tools; returns how many.
+pub const Registrar = struct {
+    ctx: *anyopaque,
+    register_fn: *const fn (ctx: *anyopaque, server: mcp_config.Server, client: *McpClient, tools_json: []const u8) anyerror!usize,
+};
+
+/// The status of a settled job. A connected client goes to `registrar`, or is
+/// closed here when it cannot be registered.
+pub fn settleJob(a: std.mem.Allocator, job: *Job, command_name: []const u8, registrar: Registrar) ServerStatus {
+    const log = @import("metacodes-base").util.log;
+    var status = ServerStatus{
+        .name = job.server.name,
+        .origin = job.server.origin,
+        .origin_path = job.server.origin_path,
+        .log_path = job.log_path,
+        .state = .failed,
+    };
+    switch (job.result) {
+        .pending, .kept => unreachable,
+        .failed => |err| {
+            status.detail = failureDetail(err, job);
+            if (err == error.McpAuthRequired) {
+                status.state = .needs_auth;
+                status.detail = std.fmt.allocPrint(a, "the server requires authorization (401/403); run `{s} mcp login {s}` (it connects automatically once the login is stored), or configure a bearer token or headers", .{ command_name, job.server.name }) catch status.detail;
+            }
+            log.warn("mcp", "server '{s}' ({s}) failed: {s}", .{ job.server.name, job.server.origin.label(), status.detail });
+        },
+        .connected => |connected| {
+            var client = connected.client;
+            const tools_json = connected.tools_json;
+            defer std.heap.c_allocator.free(tools_json);
+            status.protocol = client.protocol_version;
+            if (registrar.register_fn(registrar.ctx, job.server, &client, tools_json)) |count| {
+                status.state = .connected;
+                status.tool_count = count;
+                log.info("mcp", "connected '{s}' ({s}, {d} tools)", .{ job.server.name, client.protocol_version, count });
+            } else |err| {
+                client.close();
+                status.detail = @errorName(err);
+                log.warn("mcp", "server '{s}' tool registration failed: {s}", .{ job.server.name, @errorName(err) });
+            }
+        },
+    }
+    return status;
+}
+
+/// Move a connected client into `sessions` and register its tools into
+/// `registry`. Every owned resource is reserved before a definition is
+/// published, so no registry entry can point at an unowned client.
+pub fn registerServer(
+    gpa: std.mem.Allocator,
+    registry: *DynRegistry,
+    sessions: *std.ArrayList(McpSessionEntry),
+    server: mcp_config.Server,
+    client: *McpClient,
+    tools_json: []const u8,
+) !usize {
+    const name_owned = try gpa.dupe(u8, server.name);
+    errdefer gpa.free(name_owned);
+    try sessions.ensureUnusedCapacity(gpa, 1);
+    const client_heap = try gpa.create(McpClient);
+    errdefer gpa.destroy(client_heap);
+    client_heap.* = client.*;
+    var session = McpSession.init(gpa, client_heap);
+    errdefer session.deinit();
+    try session.registerToolsFromJsonFiltered(registry, name_owned, tools_json, .{
+        .enabled = server.enabled_tools,
+        .disabled = server.disabled_tools,
+        .http_param_headers = server.transport == .http,
+    });
+    const count = session.bindings.items.len;
+    sessions.appendAssumeCapacity(.{ .name = name_owned, .client = client_heap, .session = session });
+    return count;
+}
+
+/// The servers the model is told about: every one that is not connected.
+pub fn unavailableServers(a: std.mem.Allocator, servers: []const ServerStatus) []const McpUnavailable {
+    var list: std.ArrayList(McpUnavailable) = .empty;
+    for (servers) |status| {
+        if (status.state == .connected) continue;
+        const detail = if (status.state == .connecting) "still connecting; its tools are announced once it has connected" else status.detail;
+        list.append(a, .{ .name = status.name, .detail = detail }) catch return list.items;
+    }
+    return list.items;
 }
 
 // ============================================================================

@@ -251,6 +251,7 @@ pub const mcp = struct {
     pub const result_stream = @import("metacodes-coding").mcp.result_stream;
     pub const runtime = @import("metacodes-coding").mcp.runtime;
     pub const schema = @import("metacodes-coding").mcp.schema;
+    pub const startup = @import("metacodes-coding").mcp.startup;
     pub const tool_invocation = @import("metacodes-coding").mcp.tool_invocation;
     pub const transport = @import("metacodes-coding").mcp.transport;
     pub const transport_http = @import("metacodes-coding").mcp.transport_http;
