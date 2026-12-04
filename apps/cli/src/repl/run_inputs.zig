@@ -47,6 +47,10 @@ pub const Pending = struct {
             if (self.next_id == std.math.maxInt(u64)) return error.InputIdExhausted;
             try self.entries.ensureUnusedCapacity(self.allocator, 1);
             const text = self.queue.popFrontIf(isPrompt) orelse return;
+            if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
+                self.queue.allocator.free(text);
+                continue;
+            }
             const id = self.next_id;
             self.next_id += 1;
             const index = self.entries.items.len;
@@ -87,6 +91,9 @@ pub const Pending = struct {
     }
 
     fn isPrompt(text: []const u8) bool {
-        return intent.parse(text) == .prompt;
+        return switch (intent.parse(text)) {
+            .prompt, .empty => true,
+            else => false,
+        };
     }
 };

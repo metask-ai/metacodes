@@ -41,6 +41,7 @@ test "L2 abi_session REPL run inputs: a command stays ahead of later text across
     const a = std.testing.allocator;
     var queue = cc.repl_msg_queue.MsgQueue.init(a);
     defer queue.deinit();
+    try std.testing.expect(queue.push(" \t\n"));
     try std.testing.expect(queue.push("first"));
     try std.testing.expect(queue.push("/compact"));
     try std.testing.expect(queue.push("last"));
