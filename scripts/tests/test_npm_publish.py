@@ -185,7 +185,7 @@ class NpmPublishTest(unittest.TestCase):
 
     def test_bootstrap_reserves_each_name_once_and_deprecates_the_placeholder(self):
         registry = Registry(published=[f"@metask-labs/metacodes@{npm.PLACEHOLDER_VERSION}"])
-        lines = npm.bootstrap(runner=registry)
+        lines = npm.bootstrap(runner=registry, attached=registry)
         self.assertEqual(lines[-1], "@metask-labs/metacodes already reserved")
         publishes = [call for call in registry.calls if call[0] == "publish"]
         deprecations = [call for call in registry.calls if call[0] == "deprecate"]

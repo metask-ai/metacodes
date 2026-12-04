@@ -293,6 +293,10 @@ def run(argv: Sequence[str], cwd: Optional[Path] = None) -> subprocess.Completed
     return subprocess.run(list(argv), cwd=None if cwd is None else str(cwd), capture_output=True, text=True)
 
 
+def run_attached(argv: Sequence[str], cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
+    return subprocess.run(list(argv), cwd=None if cwd is None else str(cwd))
+
+
 def npm() -> str:
     return shutil.which("npm") or "npm"
 
@@ -363,7 +367,7 @@ def publish(directory: Path, dry_run: bool, runner: Runner = run) -> List[str]:
     return done
 
 
-def bootstrap(runner: Runner = run) -> List[str]:
+def bootstrap(runner: Runner = run, attached: Runner = run_attached) -> List[str]:
     done = []
     for name in all_package_names():
         if published(name, PLACEHOLDER_VERSION, runner):
@@ -373,12 +377,10 @@ def bootstrap(runner: Runner = run) -> List[str]:
             directory = Path(scratch)
             write_json(directory / "package.json", common_fields(name, PLACEHOLDER_VERSION, "Reserved for a metacodes release published from GitHub Actions"))
             (directory / "README.md").write_text(f"`{name}` is published by https://github.com/metask-ai/metacodes. This placeholder holds no code.\n", encoding="utf-8")
-            result = runner([npm(), "publish", "--access", "public", "--tag", "placeholder"], directory)
-            if result.returncode != 0:
-                raise NpmError(f"npm publish {name} failed: {result.stderr.strip()}")
-        result = runner([npm(), "deprecate", f"{name}@{PLACEHOLDER_VERSION}", "Placeholder with no code; install a released version"], None)
-        if result.returncode != 0:
-            raise NpmError(f"npm deprecate {name} failed: {result.stderr.strip()}")
+            if attached([npm(), "publish", "--access", "public", "--tag", "placeholder"], directory).returncode != 0:
+                raise NpmError(f"npm publish {name} failed")
+        if attached([npm(), "deprecate", f"{name}@{PLACEHOLDER_VERSION}", "Placeholder with no code; install a released version"], None).returncode != 0:
+            raise NpmError(f"npm deprecate {name} failed")
         done.append(f"{name} reserved")
     return done
 
