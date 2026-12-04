@@ -34,7 +34,7 @@ from bench.tests.test_bench_workbench import fixture, offline_hugging_face, stop
 KEY = 'imported-secret-key-1234'
 
 
-def fake_provider():
+def fake_provider(prefix=''):
     """An OpenAI/Anthropic-compatible endpoint. Model `echo` repeats the
     string it is asked for, `period` repeats it with a final period,
     `wrong` answers something else, `broken` fails."""
@@ -56,7 +56,7 @@ def fake_provider():
             calls.append(('GET', self.path, self.key()))
             if self.key() != KEY:
                 self.reply({'error': 'bad key ' + self.key()}, 401)
-            elif self.path == '/v1/models':
+            elif self.path == prefix + '/v1/models':
                 self.reply({'data': [{'id': 'echo'}, {'id': 'wrong'}]})
             else:
                 self.reply({}, 404)
@@ -77,11 +77,11 @@ def fake_provider():
                 self.reply({'error': {'message': 'model overloaded'}}, 503)
                 return
             text = {'echo': expected, 'period': expected + '.', 'spaced': expected + ' '}.get(model, 'Sure! ' + expected[::-1])
-            if self.path == '/v1/chat/completions':
+            if self.path == prefix + '/v1/chat/completions':
                 self.reply({'choices': [{'message': {'role': 'assistant', 'content': text}}]})
-            elif self.path == '/v1/messages':
+            elif self.path == prefix + '/v1/messages':
                 self.reply({'content': [{'type': 'thinking', 'thinking': 'x'}, {'type': 'text', 'text': text}]})
-            elif self.path == '/v1/responses':
+            elif self.path == prefix + '/v1/responses':
                 self.reply({'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': text}]}]})
             else:
                 self.reply({}, 404)
@@ -101,9 +101,20 @@ class HelpersTest(unittest.TestCase):
         self.assertEqual(normalize_base_url('https://api.x.com/v1/chat/completions', 'openai_chat'), 'https://api.x.com/v1')
         self.assertEqual(normalize_base_url('http://10.0.0.2:8000/v1', 'anthropic_messages'), 'http://10.0.0.2:8000')
         self.assertEqual(normalize_base_url('https://api.x.com/v1/messages', 'anthropic_messages'), 'https://api.x.com')
+        for protocol, base in [('openai_chat', '/h200-glm/v1'), ('openai_responses', '/h200-glm/v1'),
+                               ('anthropic_messages', '/h200-glm')]:
+            normalized = normalize_base_url('https://api.x.com/h200-glm/v1/', protocol)
+            self.assertEqual(normalized, 'https://api.x.com' + base)
+            self.assertEqual(normalize_base_url(normalized, protocol), normalized)
+        self.assertEqual(normalize_base_url('https://api.x.com/api/h200/v1/responses', 'openai_responses'),
+                         'https://api.x.com/api/h200/v1')
         for bad in ('', 'ftp://x', 'https://x.com/api/paas/v4', 'https://u:p@x.com', 'https://x.com/v1?key=1'):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 normalize_base_url(bad, 'openai_chat')
+        for path in ('/a/../v1', '/./v1', '//v1', '/a//v1', '/%2e%2e/v1', '/a%2fb/v1', '/a\\b/v1', '/a\nb/v1'):
+            for protocol in ('openai_responses', 'anthropic_messages'):
+                with self.subTest(path=path, protocol=protocol), self.assertRaises(ValueError):
+                    normalize_base_url('https://api.x.com' + path, protocol)
 
     def test_echo_must_be_the_exact_string(self):
         self.assertTrue(echoed('mc-echo-ab12', 'mc-echo-ab12'))
@@ -133,6 +144,32 @@ class ProviderStoreTest(unittest.TestCase):
         self.addCleanup(self.http.shutdown)
         self.url = f'http://127.0.0.1:{self.http.server_port}'
         self.store = Providers(self.root)
+
+    def test_prefixed_provider_discovery_probe_and_native_route(self):
+        upstream, calls = fake_provider('/h200-glm')
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        base = f'http://127.0.0.1:{upstream.server_port}/h200-glm/v1'
+        for protocol, endpoint in [('openai_chat', '/chat/completions'), ('openai_responses', '/responses'),
+                                   ('anthropic_messages', '/messages')]:
+            with self.subTest(protocol=protocol):
+                self.store.add({'id': protocol, 'base_url': base, 'api_key': KEY, 'protocol': protocol})
+                self.assertEqual(calls[-1][:3], ('GET', '/h200-glm/v1/models', KEY))
+                self.assertTrue(self.store.probe(protocol, 'echo')['ok'])
+                self.assertEqual(calls[-1][:3], ('POST', '/h200-glm/v1' + endpoint, KEY))
+                route = self.store.run_route(protocol + '/echo')
+                path = providers.write_config(self.root / (protocol + '.json'), route['config'])
+                self.assertIsNone(route_problem({'auth_mode': 'provider', 'model': route['model'], 'provider_config': path}))
+
+    def test_anthropic_displayed_base_url_can_replace_the_same_provider(self):
+        added = self.store.add({'id': 'claude', 'base_url': self.url + '/h200-glm/v1', 'api_key': KEY,
+                                'protocol': 'anthropic_messages', 'models': ['echo']})
+        revision = self.store.find('claude')['revision']
+        updated = self.store.add({'id': 'claude', 'base_url': added['base_url'], 'name': 'Renamed',
+                                  'protocol': 'anthropic_messages', 'models': ['echo'], 'replace': True})
+        self.assertEqual(updated['base_url'], self.url + '/h200-glm')
+        self.assertEqual(self.store.find('claude')['revision'], revision)
+        self.assertEqual(self.store.secret('claude', revision), KEY)
 
     def test_models_are_discovered_and_the_key_stays_in_a_private_file(self):
         added = self.store.add({'id': 'gw', 'name': 'Gateway', 'base_url': self.url + '/v1', 'api_key': KEY})

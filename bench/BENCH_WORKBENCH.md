@@ -670,10 +670,15 @@ metacodes-bench provider probe --id gw --model gw/glm-5.3   # exit 1 on failure
 metacodes-bench provider remove --id gw
 ```
 
-- **Base URL**: `http(s)://host` or `http(s)://host/v1` (a pasted
-  `/chat/completions`, `/responses` or `/messages` URL is trimmed). Other
-  paths are refused because the run's credential relay forwards to one
-  origin. Protocols: `openai_chat`, `openai_responses`,
+- **Base URL**: `http(s)://host`, `http(s)://host/v1`, or a prefixed
+  `http(s)://host/prefix/v1` (a pasted
+  `/chat/completions`, `/responses` or `/messages` URL is trimmed).
+  Anthropic also accepts its displayed canonical `http(s)://host/prefix`
+  address when editing an entry. Other OpenAI paths, encoded path segments,
+  empty segments and relative segments are refused. The credential relay
+  forwards only the supported API endpoints
+  under the configured prefix; a provider's channels must share one origin
+  and prefix. Protocols: `openai_chat`, `openai_responses`,
   `anthropic_messages`; the key goes in `Authorization: Bearer` or
   `x-api-key` (`--auth-header`; Anthropic defaults to `x-api-key`).
 - **Models**: `--provider-model` (repeatable) or, when omitted, the
