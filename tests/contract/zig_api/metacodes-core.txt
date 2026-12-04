@@ -9555,6 +9555,7 @@ metacodes-core.tools.ToolContext.withAbort: fn withAbort(allocator: std.mem.Allo
 metacodes-core.tools.ToolContext.throwIfAborted: fn throwIfAborted(self: *const ToolContext) error{Aborted}!void
 metacodes-core.tools.ToolDispatcher: struct
 metacodes-core.tools.ToolDispatcher.ctx: *const anyopaque
+metacodes-core.tools.ToolDispatcher.unknown_tool_policy: enum { reject, forward_to_client } = .reject
 metacodes-core.tools.ToolDispatcher.dispatchFn: *const fn (ctx: *const anyopaque, tool_ctx: *const ToolContext, name: []const u8, args: []const u8) anyerror!ToolDispatchOutcome
 metacodes-core.tools.ToolDispatcher.metadataFn: *const fn (ctx: *const anyopaque, name: []const u8) ?ToolMeta
 metacodes-core.tools.ToolDispatcher.nameAtFn: *const fn (ctx: *const anyopaque, index: usize) ?[]const u8

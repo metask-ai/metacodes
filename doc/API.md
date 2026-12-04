@@ -33,6 +33,8 @@ in their existing tool lists. They share the CLI resource implementation; a
 Host-connector Session reaches resources only on its selected MCP servers.
 An unoffered tool returns `unknown_tool` before asking for permission, including
 `Write` when the Host offers only `ApplyPatch`.
+A sealed Skill gateway forwards remote tool calls to the client, whose tool
+directory and permission rules remain authoritative.
 
 The CLI's `/tools` listing uses the session's teams, TinyKG and preview
 switches. Zig callers can use `tools.ToolEntry.offeredIn(tools.ToolOffer)`

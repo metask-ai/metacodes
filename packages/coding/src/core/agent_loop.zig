@@ -1531,7 +1531,10 @@ const ToolAdmission = struct {
             }
         };
         const offered_category = if (opts.tool_dispatcher) |dispatcher| dispatcher.category(tu.name) else null;
-        const not_offered = opts.tool_dispatcher != null and offered_category == null;
+        const not_offered = if (opts.tool_dispatcher) |dispatcher|
+            dispatcher.unknown_tool_policy == .reject and offered_category == null
+        else
+            false;
         const classified = if (opts.tool_dispatcher != null)
             offered_category orelse .execute
         else

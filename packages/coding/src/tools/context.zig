@@ -237,6 +237,7 @@ pub const ToolMeta = struct {
 /// process registry below `tools.zig`.
 pub const ToolDispatcher = struct {
     ctx: *const anyopaque,
+    unknown_tool_policy: enum { reject, forward_to_client } = .reject,
     dispatchFn: *const fn (ctx: *const anyopaque, tool_ctx: *const ToolContext, name: []const u8, args: []const u8) anyerror!ToolDispatchOutcome,
     /// Required single metadata resolver. Every per-name query below derives
     /// from the one `ToolMeta` it returns, so dispatch and metadata are
