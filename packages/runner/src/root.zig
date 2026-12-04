@@ -16,6 +16,7 @@ pub const app = struct {
     pub const state_env = @import("app/state_env.zig");
     pub const teammate_route = @import("app/teammate_route.zig");
 };
+pub const configuration = @import("configuration.zig");
 pub const feedback = @import("feedback.zig");
 pub const feedback_bundle = @import("feedback_bundle.zig");
 pub const feedback_reproduce = @import("feedback_reproduce.zig");

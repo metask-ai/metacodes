@@ -68,7 +68,6 @@ const headless = @import("headless.zig");
 const build_options = @import("build_info");
 const version_info = @import("metacodes-internal").version_info;
 const VERSION = @import("metacodes-internal").version.semver;
-const platform_signal = @import("metacodes-internal").platform.signal;
 const answer_queue = @import("metacodes-internal").core.answer_queue;
 const recorder = @import("metacodes-internal").core.recorder;
 const host_check = @import("metacodes-internal").core.host_check;
@@ -81,6 +80,7 @@ const teammate_route_mod = @import("app/teammate_route.zig");
 pub const no_key_placeholder = "none";
 
 pub const arguments = @import("arguments.zig");
+pub const configuration = @import("configuration.zig");
 pub const std_options = arguments.std_options;
 pub const helpRequestedFirst = arguments.helpRequestedFirst;
 
@@ -1075,110 +1075,12 @@ fn missingListingWords(failure: ?openrouter_catalog.Failure) []const u8 {
 /// that decides which names it may set is built only when there is a file
 /// to judge, so a start without one does no extra work. `gpa` owns the
 /// result (the read buffer goes back at once); `arena` the allowlist.
-pub fn loadLocalConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, state_root: []const u8) state_env_mod.Loaded {
-    const allowlist: state_env_mod.Allowlist = if (state_env_mod.exists(state_root)) localConfigAllowlist(arena) else .{};
-    return state_env_mod.load(gpa, state_root, allowlist) catch {
-        std.debug.print("error: out of memory while reading {s}{c}{s}\n", .{ state_root, std.fs.path.sep, state_env_mod.file_name });
-        std.process.exit(2);
-    };
-}
-
-/// The names `<state root>/.env` may set, from the provider runtime a
-/// session builds (`buildProviderHost`) and the config.json it read.
-pub fn localConfigAllowlist(arena: std.mem.Allocator) state_env_mod.Allowlist {
-    const host = buildProviderHost(arena) orelse return .{};
-    defer host.destroy();
-    var store = provider_config_store.Store.initHome(arena, hostRoot()) catch
-        return state_env_mod.allowlistFrom(arena, host.registry.profiles.items, null, null) catch .{};
-    defer store.deinit();
-    const text: ?[]u8 = store.readText() catch null;
-    defer if (text) |bytes| arena.free(bytes);
-    var document: ?provider_config_doc.Document = store.load() catch null;
-    defer if (document) |*value| value.deinit();
-    return state_env_mod.allowlistFrom(arena, host.registry.profiles.items, if (document) |*value| value else null, text) catch .{};
-}
-
-/// Says once what of `<state root>/.env` is not read: a file that cannot be,
-/// and the names it sets that are ignored (never a value). To the log only
-/// while the TUI owns the terminal; `metacodes doctor` shows the same.
-fn warnLocalConfig(allocator: std.mem.Allocator, local: *const state_env_mod.Loaded, to: enum { stderr, log }) void {
-    const log = @import("metacodes-internal").util.log;
-    const quiet = to == .log;
-    const problem: ?[]const u8 = switch (local.status) {
-        .unreadable => "cannot be read",
-        .not_a_file => "is not a regular file",
-        .too_large => "is larger than " ++ std.fmt.comptimePrint("{d}", .{state_env_mod.max_file_bytes / 1024}) ++ " KiB",
-        .absent, .read, .no_state_root => null,
-    };
-    if (problem) |what| {
-        if (quiet)
-            log.warn("config", "{s} {s}; nothing in it is read", .{ local.path, what })
-        else
-            std.debug.print("warning: {s} {s}; nothing in it is read\n", .{ local.path, what });
-    }
-    const summary = (local.ignoredSummary(allocator) catch null) orelse return;
-    defer allocator.free(summary);
-    if (quiet) log.warn("config", "{s}", .{summary}) else std.debug.print("warning: {s}\n", .{summary});
-}
-
-/// Level 7's other way in, after the sign-in hint: where this install's
-/// `.env` is, the template beside it when an install wrote one, and which
-/// providers' keys the file holds when it names none of them.
-fn printLocalConfigHint(local: *const state_env_mod.Loaded, unchosen: []const []const u8) void {
-    if (local.path.len == 0) return;
-    var template_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    std.debug.print(local_config_hint, .{
-        .path = local.path,
-        .template = localTemplateNote(local.path, &template_buf),
-        .guide = state_env_mod.guide_url,
-    });
-    if (unchosen.len == 0) return;
-    std.debug.print("{s} holds keys for several providers (", .{local.path});
-    for (unchosen, 0..) |id, index| std.debug.print("{s}{s}", .{ if (index == 0) "" else ", ", id });
-    std.debug.print(") and names none: add {s}=<id> to choose one.\n", .{state_env_mod.provider_variable});
-}
-
-/// The notices said once under the banner, one per line; null when none
-/// is set. In `arena` (a notice alone is returned as it is).
-fn joinNotices(arena: std.mem.Allocator, notices: []const ?[]const u8) ?[]const u8 {
-    var first: ?[]const u8 = null;
-    var out: std.Io.Writer.Allocating = .init(arena);
-    var count: usize = 0;
-    for (notices) |maybe| {
-        const notice = maybe orelse continue;
-        if (count == 0) first = notice;
-        if (count > 0) out.writer.writeByte('\n') catch return first;
-        out.writer.writeAll(notice) catch return first;
-        count += 1;
-    }
-    return if (count <= 1) first else out.written();
-}
-
-/// What the TUI says once under its banner when `.env` holds keys of
-/// several providers and names none (#486): which ones, by display name, and
-/// that `/model` chooses (`route_state.writeUnchosenLocalNotice`). In `arena`.
-fn unchosenLocalNotice(arena: std.mem.Allocator, ids: []const []const u8) ?[]const u8 {
-    if (ids.len == 0) return null;
-    const names = arena.alloc([]const u8, ids.len) catch return null;
-    const host = buildProviderHost(arena);
-    defer if (host) |built| built.destroy();
-    for (ids, names) |id, *name| {
-        const profile = if (host) |built| built.registry.find(id) else null;
-        name.* = if (profile) |found| (arena.dupe(u8, found.display_name) catch id) else id;
-    }
-    var out: std.Io.Writer.Allocating = .init(arena);
-    route_state_mod.writeUnchosenLocalNotice(&out.writer, names) catch return null;
-    return out.written();
-}
-
-/// ` (template: <dir>/.env.example)` when that file exists, else "".
-fn localTemplateNote(env_path: []const u8, buf: []u8) []const u8 {
-    const dir = std.fs.path.dirname(env_path) orelse return "";
-    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const template = std.fmt.bufPrintZ(&path_buf, "{s}{c}{s}", .{ dir, std.fs.path.sep, state_env_mod.example_file_name }) catch return "";
-    if (!pfs.exists(template.ptr)) return "";
-    return std.fmt.bufPrint(buf, " (template: {s})", .{template}) catch "";
-}
+pub const loadLocalConfig = configuration.loadLocalConfig;
+pub const localConfigAllowlist = configuration.localConfigAllowlist;
+const warnLocalConfig = configuration.warnLocalConfig;
+const printLocalConfigHint = configuration.printLocalConfigHint;
+const joinNotices = configuration.joinNotices;
+const unchosenLocalNotice = configuration.unchosenLocalNotice;
 
 /// Whether the default stored by `/model` can serve this start: its route
 /// resolves and its provider has a credential (`storedDefaultOn`). Nothing is
@@ -1754,14 +1656,6 @@ const auth_required_hint =
     \\
 ;
 
-/// The other way in after the sign-ins (#486): a provider key in this
-/// install's own `<state root>/.env`.
-const local_config_hint =
-    \\Or use your own provider key: put it in {[path]s}{[template]s}, then start again.
-    \\  How to: {[guide]s}
-    \\
-;
-
 const no_token_printed = "\nNo token value was printed.\n";
 
 /// What a run prints when the stored Metask login has no model selection.
@@ -2054,10 +1948,7 @@ fn resolveResumeSession(allocator: std.mem.Allocator, state_root: []const u8, qu
 
 /// The state root this host resolved at startup ("" when there is none).
 /// Host-only: apps/cli/src/main.zig hands it down; library code never reads it.
-pub fn hostRoot() []const u8 {
-    const resolved = @import("metacodes-internal").util.state_root.resolve() catch return "";
-    return resolved.path;
-}
+pub const hostRoot = configuration.hostRoot;
 
 fn maybePrepareTeamwork(init: std.process.Init, arena: std.mem.Allocator, leading: u8, host_config: *types.Config) !?teamwork_command.Prepared {
     var args = argsIter(init);
@@ -2142,57 +2033,7 @@ fn resolveMetaskBearer(session: *provider_oauth_mod.Session, io: std.Io) MetaskS
     return oauth_exchange_mod.metaskAccessToken(session, io, @import("metacodes-internal").util.time.nowUnix(), oauth_exchange_mod.EXCHANGE_TIMEOUT_MS);
 }
 
-/// Set once the configuration warning has been shown.
-pub var startup_warning_reported: bool = false;
-
-/// Build the provider runtime the way a session does: built-in profiles, the
-/// user's `custom_providers`, any configured catalogs, the credential pool, and
-/// the disabled set.
-///
-/// One construction path for startup route resolution, credential scoping, and
-/// `--check-providers`, because three of them assembling *different subsets*
-/// is how `--provider openrouter` came to fail for a provider the dry run
-/// happily listed. The caller destroys it.
-pub fn buildProviderHost(allocator: std.mem.Allocator) ?*provider_host.Host {
-    const host = provider_host.Host.create(allocator) catch return null;
-    // `METACODES_OPENROUTER_URL` (development, tests) moves every OpenRouter
-    // address, its requests included.
-    openrouter_login.applyOriginOverride(host);
-    // OpenRouter's models: the listing the last sign-in or refresh kept,
-    // whatever its age (no request here).
-    _ = openrouter_catalog.adoptKept(host, allocator, hostRoot());
-    var store = provider_config_store.Store.initHome(allocator, hostRoot()) catch return host;
-    defer store.deinit();
-    host.adoptDurableState(&store);
-    if (host.startup_warning) |why| {
-        // Once per process. Startup builds this runtime more than once — route
-        // resolution and credential scoping each need one — and repeating the
-        // same warning reads as more than one problem.
-        if (!startup_warning_reported) {
-            startup_warning_reported = true;
-            // Without this, a `custom_providers` section that failed to parse
-            // surfaces as `unknown provider 'my-relay'` with nothing connecting
-            // the two — which is the report this warning exists to prevent.
-            std.debug.print(
-                "warning: part of <state root>/config.json did not apply ({s}); " ++
-                    "run `metacodes --check-providers` for details\n",
-                .{why},
-            );
-        }
-    }
-    var shadowed_buf: [256]u8 = undefined;
-    if (host.shadowedNotice(&shadowed_buf)) |notice| {
-        if (!shadowed_notice_reported) {
-            shadowed_notice_reported = true;
-            std.debug.print("warning: {s}\n", .{notice});
-        }
-    }
-    return host;
-}
-
-/// Set once the notice about a configuration entry that names a built-in
-/// provider has been shown.
-pub var shadowed_notice_reported: bool = false;
+pub const buildProviderHost = configuration.buildProviderHost;
 
 /// `--check-providers`: validate the configuration and print every route it
 /// produces, without any network I/O. This is the dry run — it answers "would
