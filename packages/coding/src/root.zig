@@ -142,6 +142,7 @@ pub const mcp = struct {
     pub const client = @import("mcp/client.zig");
     pub const config = @import("mcp/config.zig");
     pub const config_edit = @import("mcp/config_edit.zig");
+    pub const configured = @import("mcp/configured.zig");
     pub const conformance = @import("mcp/conformance.zig");
     pub const era_classic = @import("mcp/era_classic.zig");
     pub const era_modern = @import("mcp/era_modern.zig");

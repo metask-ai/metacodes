@@ -224,7 +224,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 32 | `session` | non-null 72-byte table |
 | 40 | `session_control` | non-null 104-byte table |
 | 48 | `skill` | non-null 40-byte table |
-| 56 | `mcp` | non-null 104-byte table |
+| 56 | `mcp` | non-null 112-byte table |
 | 64 | `goal` | non-null 40-byte table |
 | 72 | `team` | non-null 40-byte table |
 | 80 | `auth` | non-null 80-byte table |
@@ -245,7 +245,7 @@ these mandatory slots in this order:
 | Session | `create`, `destroy`, `run_input`, `abort`, `submit_input`, `update_credential`, `run_shell`, `request_background` |
 | Session Control | `restore`, `describe`, `set_model`, `update_permission_rules`, `compact`, `abort_compact`, `export_checkpoint`, `set_prompt_profile`, `update_permission_mode`, `rewind_to_user_message`, `set_run_policy`, `reload_hooks` |
 | Skill | `resolve_catalog`, `release_catalog`, `bind_policy`, `set_overrides` |
-| MCP | `apply_configuration`, `refresh`, `describe`, `update_selection`, `list_configuration`, `edit_configuration`, `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`, `release_login`, `logout` |
+| MCP | `apply_configuration`, `refresh`, `describe`, `update_selection`, `list_configuration`, `edit_configuration`, `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`, `release_login`, `logout`, `connect_configured` |
 | Goal | `get`, `set`, `update`, `clear` |
 | Team | `describe`, `poll`, `deliver_message`, `read_inbox` |
 | Auth | `status`, `begin_login`, `poll_login`, `submit_login_input`, `complete_login`, `cancel_login`, `release_login`, `logout`, `import_token_response` |
@@ -3050,6 +3050,7 @@ read); without it only the user's files count.
 | `mcp->submit_login_input(login, input, out_error)` | the address the browser ended on | none |
 | `mcp->cancel_login(login, out_error)`, `mcp->release_login(login)` | none | none |
 | `mcp->logout(runtime, request_json, out_result_json, out_error)` | `{"name","workspace_root"}` | `{"name","login_path","removed"}` |
+| `mcp->connect_configured(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","cwd"}` | the `configured` object below |
 | `skill->set_overrides(runtime, request_json, out_result_json, out_error)` | `{"workspace_root","changes":[{"name","state"}],"names":[…]}` | `{"settings_path","states":[{"name","state","model_invocable","user_invocable"}]}` |
 | `agents->list(runtime, request_json, out_result_json, out_error)` | `{"workspace_root"}` | `{"agents":[{"name","description","origin","source_path","model","effort","permission_mode","tools","disallowed_tools","background","color","missing_description"}],"load_failures":[{"path","reason"}]}` |
 
@@ -3075,6 +3076,36 @@ Authorization header (`sends_authorization`). The Host polls; `state` is
 `transcript` holds the address to open. While `running`, `submit_login_input`
 takes the address a browser on another computer ended on. `cancel_login` ends
 the wait; `release_login` cancels, waits for the thread and frees the handle.
+
+`connect_configured` connects the servers the configuration declares, as
+the CLI does at start: the same sources (`<state root>/config.json`,
+`~/.claude.json`, the project's `.mcp.json`, Codex), each server on a
+library thread under its startup timeout, a stdio server's stderr in
+`<state root>/logs/mcp/<server>.log`, an HTTP server with its configured
+headers or its stored login. The call returns at once. `workspace_root` is
+required and absolute; `cwd` (absolute, default `workspace_root`) is where a
+stdio server starts. A Runtime connects its configured servers once; a
+second call is `INVALID_STATE`. They are closed when the Runtime is
+destroyed. These servers do not enter the catalog of `apply_configuration`:
+their tools carry the CLI's names (`mcp__<server>__<tool>`), schemas and
+`enabled_tools`/`disabled_tools`, and a permission rule names them as it
+does on the CLI.
+
+`mcp->describe` then carries a `configured` object, also when the Runtime
+has no refreshed catalog (the catalog fields are then empty, generation 0):
+`{"state","total","settled","failed","needs_auth","servers":[{"name","origin","state","detail","tool_count"}],"pending":[{"name","reason"}],"disabled","problems":[{"server","message"}]}`.
+`state` is `connecting` until every server has reported and `ready` after;
+a server is `connecting`, `connected`, `failed` or `needs_auth`, with the
+reason in `detail` as the CLI's `/mcp` gives it.
+
+A Session uses them with the run policy `configured_mcp`
+("Run policy, shell commands and hooks"). Its first Run with it on waits
+until every server has reported, as the CLI's first request does; the Run's
+tools are the Session's own, then the connected servers' tools sorted by
+name. With `defer_mcp_tools` on, the CLI's 30-tool rule applies to these
+tools, decided once for the Runtime; off, they are all in the request. A
+server that did not connect is told to the model where the CLI tells it,
+in `ToolSearch` results and tool errors.
 
 `set_overrides` writes `skillOverrides` of the project's
 `.claude/settings.local.json`, Claude Code's per-Skill visibility: `on`,
@@ -3271,7 +3302,7 @@ except `request_background`, writes a JSON result; a refusal writes
 
 | Slot | Request | Result |
 |---|---|---|
-| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications","project_instructions","session_start_date","defer_mcp_tools","harnessmm","rsi","rsi_policy","model_tiers":{"low","mid","high"}}` | the policy in effect, every field present |
+| `session_control->set_run_policy(session, request_json, out_result_json, out_error)` | `{"cost_budget_usd","check_gate":{"command","mode","max_continuations","timeout_ms"},"isolated_verifier":{"mode","model"},"learning_turn":{"mode","task_hint"},"test_integrity":{"mode"},"stall_gate":{"mode","repeat_rounds","repeat_calls","stale_rounds"},"delivery_cadence":{"observe","first","second"},"progress_updates_observe","background_job_notifications","project_instructions","session_start_date","defer_mcp_tools","harnessmm","rsi","rsi_policy","model_tiers":{"low","mid","high"},"configured_mcp"}` | the policy in effect, every field present |
 | `session_control->reload_hooks(session, request_json, out_result_json, out_error)` | `{}` | `{"pre_tool_use","post_tool_use","stop","pre_compact","post_compact","problems":[{"kind","source","location","message"}]}` |
 | `session->run_shell(session, request_json, out_result_json, out_error)` | `{"command"}` | `{"result","message_position"}` |
 | `session->request_background(session, run_id, out_error)` | none | none |
@@ -3321,6 +3352,11 @@ request's tools and listed by name under `# Deferred tools` in the system
 prompt; the model fetches its schema with `ToolSearch` and calls it through
 `CallTool`. It needs the Session to offer both, else it is
 `invalid_run_policy` with `problem` `defer_mcp_tools`.
+
+`configured_mcp` (off by default) offers the servers
+`mcp->connect_configured` connected ("MCP, Skill and agent management");
+before that call it is `invalid_run_policy` with `problem`
+`configured_mcp`.
 
 `harnessmm`, `rsi` and `rsi_policy` are the CLI's `--harnessmm`, `--rsi` and
 `--rsi-policy`: `rsi_policy` is the absolute path of a frozen procedural-skill
@@ -3420,6 +3456,7 @@ CLI's behavior asks for it:
 | Compaction after switching to a smaller context window | none | with the previous model before the next request | `session_control->compact` before `set_model` |
 | The date | each Run's `currentDate` block | the session's start date in the first message, a notice on a later day | `set_run_policy` `session_start_date` |
 | MCP tools beyond 30 | all in the request | deferred behind `ToolSearch` and `CallTool` | `set_run_policy` `defer_mcp_tools`, offering both tools |
+| MCP servers in the configuration files | not connected | connected at start | `mcp->connect_configured`, then `set_run_policy` `configured_mcp` |
 | HarnessMM and procedural-skill RSI | off | per `--harnessmm`, `--rsi`, `--rsi-policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |
 
 Some CLI behaviors need no switch, because the kernel decides them or an ABI

@@ -797,6 +797,7 @@ metacodes-core.agent_session.AgentSession.jobs: ?JobRegistry
 metacodes-core.agent_session.AgentSession.agent_jobs: ?AgentJobRegistry = null
 metacodes-core.agent_session.AgentSession.tasks: TaskStore
 metacodes-core.agent_session.AgentSession.kg: ?*kg_attachment.Attachment = null
+metacodes-core.agent_session.AgentSession.configured_mcp: ?*const @import("configured.zig").Servers = null
 metacodes-core.agent_session.AgentSession.first_context: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.first_context_built: bool = false
 metacodes-core.agent_session.AgentSession.lsp: ?*@import("service.zig").Service = null
@@ -929,6 +930,7 @@ metacodes-core.agent_session.AgentSession.setRoute: fn setRoute(self: *AgentSess
 metacodes-core.agent_session.AgentSession.runText: fn runText(self: *AgentSession, run_id: u64, prompt: []const u8, max_turns: u32, sink: EventSink) anyerror!agent_loop.RunResult
 metacodes-core.agent_session.AgentSession.runUserParts: fn runUserParts( self: *AgentSession, run_id: u64, parts: []const message_mod.UserContentPart, max_turns: u32, sink: EventSink, ) anyerror!agent_loop.RunResult
 metacodes-core.agent_session.AgentSession.setResponseObserver: fn setResponseObserver( self: *AgentSession, observer: ?@import("response_candidate.zig").Observer, ) void
+metacodes-core.agent_session.AgentSession.setConfiguredMcp: fn setConfiguredMcp(self: *AgentSession, servers: ?*const @import("configured.zig").Servers) void
 metacodes-core.agent_session.AgentSession.setCompactionControl: fn setCompactionControl( self: *AgentSession, control: ?@import("compaction_control.zig").Control, ) void
 metacodes-core.agent_session.AgentSession.setRunInputAdmission: fn setRunInputAdmission(self: *AgentSession, admission: ?run_input.Admission) void
 metacodes-core.agent_session.AgentSession.finishRunInputAdmission: fn finishRunInputAdmission(self: *AgentSession) void
@@ -9889,6 +9891,7 @@ metacodes-core.tools.toolSchemaJson: fn toolSchemaJson(allocator: std.mem.Alloca
 metacodes-core.tools.toToolDefinitions: fn toToolDefinitions(allocator: std.mem.Allocator) ![]json.ToolDefinition
 metacodes-core.tools.toToolDefinitionsWithDyn: fn toToolDefinitionsWithDyn( allocator: std.mem.Allocator, dyn: ?*const @import("dynamic.zig").DynRegistry, ) ![]json.ToolDefinition
 metacodes-core.tools.toToolDefinitionsFull: fn toToolDefinitionsFull( allocator: std.mem.Allocator, dyn: ?*const @import("dynamic.zig").DynRegistry, prompt_ctx: ?*const PromptContext, ) ![]json.ToolDefinition
+metacodes-core.tools.appendDynamicDefinitions: fn appendDynamicDefinitions( defs: *std.ArrayList(json.ToolDefinition), allocator: std.mem.Allocator, dyn: *const @import("dynamic.zig").DynRegistry, ) !void
 metacodes-core.tools.redescribeForContext: fn redescribeForContext( allocator: std.mem.Allocator, defs: []json.ToolDefinition, prompt_ctx: *const PromptContext, ) !void
 metacodes-core.tools.executeTool: fn executeTool(tool: *const ToolEntry, ctx: *const ToolContext, args: []const u8) anyerror![]u8
 metacodes-core.tools.validateRequired: fn validateRequired(name: []const u8, args: []const u8) anyerror!void

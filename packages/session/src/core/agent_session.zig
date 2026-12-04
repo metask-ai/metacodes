@@ -1794,6 +1794,7 @@ pub const AgentSession = struct {
     agent_jobs: ?AgentJobRegistry = null,
     tasks: TaskStore,
     kg: ?*kg_attachment.Attachment = null,
+    configured_mcp: ?*const @import("metacodes-coding").mcp.configured.Servers = null,
     first_context: ?[]u8 = null,
     first_context_built: bool = false,
     lsp: ?*@import("metacodes-lsp").service.Service = null,
@@ -3645,6 +3646,10 @@ pub const AgentSession = struct {
     /// Install the durable-state compaction control for the Runs that follow,
     /// or clear it with null (issue #430). Paired with the facade-owned
     /// Provider override exactly like `setResponseObserver`.
+    pub fn setConfiguredMcp(self: *AgentSession, servers: ?*const @import("metacodes-coding").mcp.configured.Servers) void {
+        self.configured_mcp = servers;
+    }
+
     pub fn setCompactionControl(
         self: *AgentSession,
         control: ?@import("metacodes-coding").core.compaction_control.Control,
@@ -3964,6 +3969,9 @@ pub const AgentSession = struct {
             .rsi_policy = self.rsi_policy,
             .time_announcer = if (policy.session_start_date) if (self.announcer) |*announcer| announcer else null else null,
             .agents = if (self.agents) |*set| set else null,
+            .dyn_registry = if (self.configured_mcp) |servers| &servers.registry else null,
+            .mcp_sessions = if (self.configured_mcp) |servers| &servers.sessions_view else null,
+            .mcp_unavailable = if (self.configured_mcp) |servers| servers.unavailable else &.{},
             .colorize = false,
             .system_prompt = system_prompt,
             .goal_meter = &self.goal_meter,

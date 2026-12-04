@@ -483,8 +483,7 @@ fn openLog(arena: std.mem.Allocator, state_root: []const u8, server: []const u8,
     return path;
 }
 
-/// One configured MCP server and what became of it at startup (`/mcp`, and
-/// the AgentCore MCP description).
+/// One configured MCP server and what became of it at startup (for /mcp).
 pub const ServerStatus = struct {
     name: []const u8,
     origin: mcp_config.Origin,
@@ -508,14 +507,11 @@ pub const Report = struct {
     problems: []const mcp_config.Problem = &.{},
 };
 
-/// Takes a connected client and publishes its tools; returns how many.
 pub const Registrar = struct {
     ctx: *anyopaque,
     register_fn: *const fn (ctx: *anyopaque, server: mcp_config.Server, client: *McpClient, tools_json: []const u8) anyerror!usize,
 };
 
-/// The status of a settled job. A connected client goes to `registrar`, or is
-/// closed here when it cannot be registered.
 pub fn settleJob(a: std.mem.Allocator, job: *Job, command_name: []const u8, registrar: Registrar) ServerStatus {
     const log = @import("metacodes-base").util.log;
     var status = ServerStatus{
@@ -554,9 +550,6 @@ pub fn settleJob(a: std.mem.Allocator, job: *Job, command_name: []const u8, regi
     return status;
 }
 
-/// Move a connected client into `sessions` and register its tools into
-/// `registry`. Every owned resource is reserved before a definition is
-/// published, so no registry entry can point at an unowned client.
 pub fn registerServer(
     gpa: std.mem.Allocator,
     registry: *DynRegistry,
@@ -583,7 +576,6 @@ pub fn registerServer(
     return count;
 }
 
-/// The servers the model is told about: every one that is not connected.
 pub fn unavailableServers(a: std.mem.Allocator, servers: []const ServerStatus) []const McpUnavailable {
     var list: std.ArrayList(McpUnavailable) = .empty;
     for (servers) |status| {

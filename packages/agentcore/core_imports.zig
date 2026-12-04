@@ -18,6 +18,7 @@ pub const json = @import("metacodes-ai").json;
 pub const mcp_canonical = @import("metacodes-coding").mcp.canonical;
 pub const mcp_catalog = @import("metacodes-coding").mcp.catalog;
 pub const mcp_client = @import("metacodes-coding").mcp.client;
+pub const mcp_configured = @import("metacodes-coding").mcp.configured;
 pub const mcp_instance_pool = @import("metacodes-coding").mcp.instance_pool;
 pub const mcp_negotiation = @import("metacodes-coding").mcp.negotiation;
 pub const mcp_registry_bridge = @import("metacodes-coding").mcp.registry_bridge;

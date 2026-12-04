@@ -514,6 +514,9 @@ pub const McpApi = struct {
     pub fn logout(self: McpApi) types.JsonRequestFnV1 {
         return self.raw.logout.?;
     }
+    pub fn connectConfigured(self: McpApi) types.JsonRequestFnV1 {
+        return self.raw.connect_configured.?;
+    }
 };
 
 /// Revision 23: the Session's goal (doc/AGENTCORE_BINARY_ABI.md, "Goals").
@@ -684,7 +687,7 @@ fn validateMcpApi(raw: ?*const types.McpApiV1) bool {
         api.update_selection != null and api.list_configuration != null and
         api.edit_configuration != null and api.begin_login != null and api.poll_login != null and
         api.submit_login_input != null and api.cancel_login != null and api.release_login != null and
-        api.logout != null;
+        api.logout != null and api.connect_configured != null;
 }
 
 pub const ModelsApi = struct {

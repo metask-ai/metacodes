@@ -34,6 +34,7 @@ pub const RunPolicy = struct {
     rsi: bool = false,
     rsi_policy: ?[]const u8 = null,
     model_tiers: ?model_tiers.ProviderTiers = null,
+    configured_mcp: bool = false,
 };
 
 pub const Error = error{ OutOfMemory, InvalidRunPolicy };

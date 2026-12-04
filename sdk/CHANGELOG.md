@@ -86,13 +86,18 @@ empty `### Migration`.
   as `Api::models()`.
 - The Agents table (16 bytes, Revision 30), the root's eleventh: `list`
   names the built-in, user and project agents with their origin.
-- The MCP table (104 bytes, Revision 30) adds `list_configuration`,
+- The MCP table (112 bytes, Revision 30) adds `list_configuration`,
   `edit_configuration` (`metacodes mcp add`/`remove` on `config.json`),
   `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`,
   `release_login` (an MCP server's OAuth login behind a
   `metask_agentcore_mcp_login` handle the Host polls) and `logout`; the
   header names the tool-name prefix and separator
   (`METASK_AGENTCORE_MCP_TOOL_PREFIX`, `METASK_AGENTCORE_MCP_TOOL_SEPARATOR`).
+  `connect_configured` connects the servers of the configuration files as
+  the CLI does at start; `describe` reports their progress and outcome under
+  `configured`, and the run policy `configured_mcp` offers their tools to a
+  Session with the CLI's names. The Zig SDK exposes it as
+  `McpApi.connectConfigured`, Rust as `McpApi::connect_configured`.
 - The Skill table (40 bytes, Revision 30) adds `set_overrides`, Claude Code's
   per-Skill visibility in the project's local settings. Each Skill catalog
   descriptor entry now carries `argument_hint` and `user_invocable`, which a
@@ -240,7 +245,7 @@ empty `### Migration`.
   104, 32-byte `transcript`, `jobs` and `kg` tables at 112, 120 and 128 with
   three slots each and a 16-byte `teamwork` table at 136, a 72-byte Session
   table with eight slots, a 104-byte Session Control table with twelve, a
-  104-byte MCP table with twelve slots, a 40-byte Skill table with four and a
+  112-byte MCP table with thirteen slots, a 40-byte Skill table with four and a
   40-byte Team table with four; the header's
   `metask_agentcore_api_v1_is_compatible` and every SDK do so already.
 - A Host that switches exhaustively over stop reasons adds `budget` (9) and

@@ -11,6 +11,7 @@ pub const mcp_instance_pool = core.mcp_instance_pool;
 pub const mcp_negotiation = core.mcp_negotiation;
 pub const mcp_session = @import("mcp_session.zig");
 pub const mcp_checkpoint = @import("mcp_checkpoint.zig");
+const mcp_configured = @import("mcp_configured.zig");
 pub const mcp_canonical = core.mcp_canonical;
 pub const prompt_checkpoint = @import("prompt_checkpoint.zig");
 pub const goal_checkpoint = @import("goal_checkpoint.zig");
@@ -663,6 +664,7 @@ const AbiRuntime = struct {
     /// current pre-freeze construction path MCP-free until the hard-cut DTO is
     /// published later in this revision.
     mcp_manager: ?mcp_catalog.Manager = null,
+    configured_mcp: std.atomic.Value(?*core.mcp_configured.Servers) = .init(null),
 
     fn handle(self: *AbiRuntime) *wire.RuntimeHandle {
         return @ptrCast(self);
@@ -3413,6 +3415,14 @@ const AbiSession = struct {
     /// Resolve the Session's copied selectors against the latest published
     /// Runtime generation. The returned View owns the generation lease for
     /// exactly one synchronous Run.
+    fn configuredMcpServers(self: *AbiSession) ?*core.mcp_configured.Servers {
+        if (!self.core_session.runPolicy().configured_mcp) return null;
+        const runtime_owner = self.runtime orelse return null;
+        const servers = runtime_owner.configured_mcp.load(.acquire) orelse return null;
+        servers.publish();
+        return servers;
+    }
+
     fn materializeMcpRunView(self: *AbiSession) !?mcp_session.View {
         const selection = if (self.mcp_selection) |*value| value else return null;
         if (selection.selectors.len == 0) return null;
@@ -3803,6 +3813,24 @@ const AbiSession = struct {
         } else null;
         var skill_environment_live = skill_environment != null;
         defer if (skill_environment_live) skill_environment.?.deinit() catch {};
+        const inner_surface = if (skill_environment) |*environment|
+            environment.surface()
+        else if (mcp_environment) |*environment|
+            environment.surface()
+        else
+            core.agent_session.RunToolSurface{
+                .definitions = self.core_session.tools.definitions,
+                .dispatcher = self.core_session.tools.dispatcher(),
+            };
+        const configured_servers = self.configuredMcpServers();
+        var configured_surface: ?mcp_configured.Surface = if (configured_servers) |servers|
+            try mcp_configured.Surface.init(allocator, inner_surface, servers, self.core_session.runPolicy().defer_mcp_tools)
+        else
+            null;
+        defer if (configured_surface) |*value| value.deinit();
+        const run_surface = if (configured_surface) |*value| value.surface() else inner_surface;
+        self.core_session.setConfiguredMcp(configured_servers);
+        defer self.core_session.setConfiguredMcp(null);
 
         var admitted = try self.core_session.admitRun(
             run_id,
@@ -3817,15 +3845,6 @@ const AbiSession = struct {
         }
         self.active_mcp_environment = if (mcp_environment) |*environment| environment else null;
         defer self.active_mcp_environment = null;
-        const inner_surface = if (skill_environment) |*environment|
-            environment.surface()
-        else if (mcp_environment) |*environment|
-            environment.surface()
-        else
-            core.agent_session.RunToolSurface{
-                .definitions = self.core_session.tools.definitions,
-                .dispatcher = self.core_session.tools.dispatcher(),
-            };
         const execution_policy = if (skill_environment) |*environment|
             environment.executionPolicy()
         else if (mcp_environment) |*environment|
@@ -3834,7 +3853,7 @@ const AbiSession = struct {
             null;
         var budget_tools = session_budget.ToolEnvironment{
             .controller = &budget_controller,
-            .base = inner_surface,
+            .base = run_surface,
         };
         // Debug-only structural check on the fully composed Run directory
         // (budget∘skill∘mcp∘Selection): every advertised name must resolve
@@ -6006,6 +6025,7 @@ fn runtimeCreateImpl(
 
     const self = allocator.create(AbiRuntime) catch return fail(wire.STATUS_OUT_OF_MEMORY, "allocating Runtime failed", out_error);
     self.mcp_manager = null;
+    self.configured_mcp = .init(null);
     var keep_self = false;
     defer if (!keep_self) allocator.destroy(self);
     self.catalogs = skill_catalog_handles.RuntimeCatalogs.init(allocator) catch |err|
@@ -6148,6 +6168,7 @@ fn runtimeDestroy(handle: ?*wire.RuntimeHandle, out_error: ?*wire.OwnedBytesV1) 
     self.core_runtime.destroy() catch |err|
         return failError(if (err == error.RuntimeBusy) wire.STATUS_BUSY else wire.STATUS_INVALID_STATE, err, out_error);
     if (self.mcp_manager) |*manager| manager.deinit();
+    if (self.configured_mcp.load(.acquire)) |servers| servers.deinit();
     self.materializations.deinitFinal();
     self.catalogs.finishDestroy();
     destroy_committed = true;
@@ -6304,11 +6325,24 @@ fn lowerHexAlloc(
 
 fn encodeMcpCatalogDescription(
     output_allocator: std.mem.Allocator,
-    description: *const mcp_catalog.Description,
+    optional_description: ?*const mcp_catalog.Description,
+    configured: ?*const core.mcp_configured.Servers,
 ) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(output_allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const empty = mcp_catalog.Description{
+        .arena = undefined,
+        .generation = 0,
+        .desired_revision = 0,
+        .active_revision = 0,
+        .convergence = .converged,
+        .fingerprint = [_]u8{0} ** 32,
+        .servers = &.{},
+        .tools = &.{},
+        .issues = &.{},
+    };
+    const description = optional_description orelse &empty;
     const servers = try a.alloc(McpCatalogServerJson, description.servers.len);
     for (description.servers, servers) |server, *dto| dto.* = .{
         .server_binding_identity = try lowerHexAlloc(a, &server.server_binding_identity),
@@ -6346,13 +6380,65 @@ fn encodeMcpCatalogDescription(
         .tools = tools,
         .issues = issues,
     };
-    const encoded = stringifyJson(output_allocator, dto) catch
-        return error.OutOfMemory;
-    if (encoded.len > wire.MAX_DESCRIPTION_JSON_BYTES_V1) {
-        output_allocator.free(encoded);
-        return error.ResourceLimit;
+    const catalog_json = try stringifyJson(a, dto);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try out.writer.writeAll(catalog_json[0 .. catalog_json.len - 1]);
+    if (configured) |configured_servers| {
+        try out.writer.writeAll(",\"configured\":");
+        try configured_servers.writeDescription(&out.writer);
     }
-    return encoded;
+    try out.writer.writeByte('}');
+    if (out.written().len > wire.MAX_DESCRIPTION_JSON_BYTES_V1) return error.ResourceLimit;
+    return output_allocator.dupe(u8, out.written());
+}
+
+const ConfiguredMcpRequest = struct {
+    workspace_root: []const u8,
+    cwd: ?[]const u8 = null,
+};
+
+fn mcpConnectConfigured(
+    runtime_handle: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    const runtime = runtimeFrom(runtime_handle orelse
+        return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error));
+    const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+    const request_bytes = jsonRequest(request_json, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const request = provider_config.parse(ConfiguredMcpRequest, arena, request_bytes, &failure) catch
+        return jsonFailed(failure, out, out_error);
+    if (!std.fs.path.isAbsolute(request.workspace_root) or (request.cwd != null and !std.fs.path.isAbsolute(request.cwd.?)))
+        return fail(wire.STATUS_INVALID_ARGUMENT, "workspace_root and cwd must be absolute paths", out_error);
+    const root = auth_login.resolvedRoot(&failure) catch return jsonFailed(failure, out, out_error);
+    if (runtime.configured_mcp.load(.acquire) != null)
+        return fail(wire.STATUS_INVALID_STATE, "the configured MCP servers are already connected for this Runtime", out_error);
+    const servers = core.mcp_configured.Servers.begin(allocator, .{
+        .io = auth_login.processIo(),
+        .state_root = root,
+        .home = @import("platform").paths.homeDir() orelse "",
+        .cwd = request.cwd orelse request.workspace_root,
+        .workspace_root = request.workspace_root,
+        .codex_home = @import("platform").paths.codexHomeEnv() orelse "",
+    }, "metacodes") catch |err| return failError(inputErrorStatus(err), err, out_error);
+    if (runtime.configured_mcp.cmpxchgStrong(null, servers, .acq_rel, .acquire) != null) {
+        servers.deinit();
+        return fail(wire.STATUS_INVALID_STATE, "the configured MCP servers are already connected for this Runtime", out_error);
+    }
+    var description: std.Io.Writer.Allocating = .init(allocator);
+    servers.writeDescription(&description.writer) catch {
+        description.deinit();
+        return fail(wire.STATUS_OUT_OF_MEMORY, "out of memory", out_error);
+    };
+    const encoded = description.toOwnedSlice() catch return fail(wire.STATUS_OUT_OF_MEMORY, "out of memory", out_error);
+    return ownedJson(out, encoded);
 }
 
 fn runtimeRefreshMcp(
@@ -6453,16 +6539,21 @@ fn runtimeDescribeMcp(
     var runtime_call = runtime.catalogs.enterCall() catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     defer runtime_call.deinit();
-    const manager = if (runtime.mcp_manager) |*value| value else return fail(wire.STATUS_INVALID_STATE, "Runtime has no MCP manager", out_error);
-    var description = manager.describeCurrent(allocator) catch |err|
-        return failError(switch (err) {
-            error.NotRefreshed => wire.STATUS_MCP_NOT_REFRESHED,
-            error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
-            error.ResourceLimit => wire.STATUS_RESOURCE_LIMIT,
-            else => wire.STATUS_CORE_ERROR,
-        }, err, out_error);
-    defer description.deinit();
-    const encoded = encodeMcpCatalogDescription(allocator, &description) catch |err|
+    const configured = runtime.configured_mcp.load(.acquire);
+    if (configured) |servers| if (servers.settled()) servers.publish();
+    var description: ?mcp_catalog.Description = if (runtime.mcp_manager) |*manager|
+        manager.describeCurrent(allocator) catch |err| switch (err) {
+            error.NotRefreshed => if (configured != null) null else return failError(wire.STATUS_MCP_NOT_REFRESHED, err, out_error),
+            error.OutOfMemory => return failError(wire.STATUS_OUT_OF_MEMORY, err, out_error),
+            error.ResourceLimit => return failError(wire.STATUS_RESOURCE_LIMIT, err, out_error),
+            else => return failError(wire.STATUS_CORE_ERROR, err, out_error),
+        }
+    else if (configured != null)
+        null
+    else
+        return fail(wire.STATUS_INVALID_STATE, "Runtime has no MCP manager", out_error);
+    defer if (description) |*value| value.deinit();
+    const encoded = encodeMcpCatalogDescription(allocator, if (description) |*value| value else null, configured) catch |err|
         return failError(inputErrorStatus(err), err, out_error);
     out.* = .{ .ptr = encoded.ptr, .len = encoded.len };
     return wire.STATUS_OK;
@@ -9011,6 +9102,7 @@ const mcp_api_v1 = wire.McpApiV1{
     .cancel_login = mcpCancelLogin,
     .release_login = mcpReleaseLogin,
     .logout = JsonCall(mcp_admin.logout).run,
+    .connect_configured = mcpConnectConfigured,
 };
 
 const goal_api_v1 = wire.GoalApiV1{
@@ -9102,7 +9194,8 @@ fn sessionSetRunPolicy(self: *AbiSession, request: []const u8, failure: *auth_lo
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
-    return run_controls.setRunPolicy(self.core_session, request, failure);
+    const configured_available = if (self.runtime) |runtime_owner| runtime_owner.configured_mcp.load(.acquire) != null else false;
+    return run_controls.setRunPolicy(self.core_session, request, configured_available, failure);
 }
 
 fn sessionReloadHooks(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
@@ -9815,7 +9908,7 @@ test "ABI discovery is versioned" {
     try std.testing.expect(api.provider.?.probe != null);
     try std.testing.expectEqual(@as(u32, 40), api.models.?.struct_size);
     try std.testing.expectEqual(@as(u32, 16), api.agents.?.struct_size);
-    try std.testing.expectEqual(@as(u32, 104), api.mcp.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 112), api.mcp.?.struct_size);
     try std.testing.expectEqual(@as(u32, 40), api.skill.?.struct_size);
 }
 
