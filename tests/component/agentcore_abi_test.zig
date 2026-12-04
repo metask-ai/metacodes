@@ -20081,6 +20081,27 @@ test "L2 jobs: list, describe and cancel a Session's background shell job, list 
     try std.testing.expect(!unchanged.get("changed").?.bool);
     try std.testing.expect(unchanged.get("shell") == null);
 
+    defer _ = jobs.stopAll()(session, &diagnostic);
+    var session_description = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&session_description);
+    for (0..2) |_| {
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().describe()(session, &session_description, &diagnostic));
+        try std.testing.expect(session_description.len > 0);
+        fixture.api.bufferRelease()(&session_description);
+    }
+
+    var checkpoint = PublicCheckpointBuffer{};
+    defer checkpoint.deinit();
+    var limits = publicCheckpointLimits();
+    var sink = checkpoint.sink();
+    var export_config = std.mem.zeroes(wire.CheckpointExportConfigV1);
+    export_config.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+    export_config.limits = &limits;
+    export_config.sink = &sink;
+    var export_result = std.mem.zeroes(wire.CheckpointExportResultV1);
+    try std.testing.expectEqual(wire.STATUS_BUSY, fixture.api.sessionControl().exportCheckpoint()(session, &export_config, &export_result, &diagnostic));
+    try std.testing.expectEqual(@as(usize, 0), checkpoint.bytes.items.len);
+
     const describe_request = try std.fmt.allocPrint(fixture.arena(), "{{\"kind\":\"shell\",\"id\":\"{s}\"}}", .{id});
     var waited: u32 = 0;
     var described = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.describe(), session, describe_request));
@@ -20094,6 +20115,9 @@ test "L2 jobs: list, describe and cancel a Session's background shell job, list 
     const cancelled = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.cancel(), session, describe_request));
     try expectFixtureShape(&fixture, cancelled, "jobs_cancel");
     try std.testing.expect(!std.mem.eql(u8, "running", cancelled.get("job").?.object.get("status").?.string));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().exportCheckpoint()(session, &export_config, &export_result, &diagnostic));
+    try std.testing.expect(checkpoint.bytes.items.len > 0);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     const after = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), session, since));
     try std.testing.expect(after.get("changed").?.bool);
 
@@ -20894,6 +20918,12 @@ test "L2 idle input: a failed transcript write stays usable and the next save re
 }
 
 test "L2 idle input: history ending in unanswered tool calls is refused without consuming the Run id" {
+    const Trace = struct {
+        fn mark(comptime phase: []const u8) void {
+            if (@import("builtin").os.tag == .windows) std.debug.print("idle history: {s}\n", .{phase});
+        }
+    };
+    Trace.mark("fixture init");
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -20910,12 +20940,20 @@ test "L2 idle input: history ending in unanswered tool calls is refused without 
         pending.deinit(std.testing.allocator);
         return err;
     };
-    var writer = try core.transcript.Writer.init(std.testing.allocator, root, .{ .path = fixture.settings.root }, "test-model", id);
-    defer writer.deinit();
-    writer.flush(&conversation);
+    {
+        var writer = try core.transcript.Writer.init(std.testing.allocator, root, .{ .path = fixture.settings.root }, "test-model", id);
+        defer writer.deinit();
+        writer.flush(&conversation);
+    }
+    Trace.mark("seed writer closed");
     var session: ?*wire.SessionHandle = null;
-    defer destroyTranscriptSession(&fixture, &session);
+    defer {
+        Trace.mark("session cleanup begin");
+        destroyTranscriptSession(&fixture, &session);
+        Trace.mark("session cleanup complete");
+    }
     try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, id.asSlice(), &session));
+    Trace.mark("restored");
     var input = std.mem.zeroes(wire.RunInputV1);
     input.struct_size = @sizeOf(wire.RunInputV1);
     input.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
@@ -20928,9 +20966,12 @@ test "L2 idle input: history ending in unanswered tool calls is refused without 
     try std.testing.expectEqual(wire.STATUS_INVALID_STATE, fixture.api.session().runInput()(session, 1, &input, &options, &result, &diagnostic));
     try std.testing.expect(std.mem.indexOf(u8, try fixture.take(&diagnostic), "NothingToContinue") != null);
     try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    Trace.mark("continue refused without a request");
     try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().rewindToUserMessage()(session, 1, &diagnostic));
+    Trace.mark("rewound");
     try runTranscriptText(&fixture, session, 1, "replacement");
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    Trace.mark("same Run id completed");
 }
 
 test "L2 idle input: multimodal validation and limits reject before changing history" {
@@ -22532,7 +22573,9 @@ test "L2 session control: set_additional_directories lets an accept-edits Sessio
     var outside_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const outside_root = try rootPath(&outside, &outside_buffer);
     const target = try std.fs.path.join(fixture.arena(), &.{ outside_root, "notes.txt" });
-    const write_sse = try toolUseSse(fixture.arena(), "w1", "Write", try std.fmt.allocPrint(fixture.arena(), "{{\\\"file_path\\\":\\\"{s}\\\",\\\"content\\\":\\\"OUTSIDE-MARKER\\\"}}", .{target}));
+    const input_json = try std.json.Stringify.valueAlloc(fixture.arena(), .{ .file_path = target, .content = "OUTSIDE-MARKER" }, .{});
+    const escaped_input = try quoted(&fixture, input_json);
+    const write_sse = try toolUseSse(fixture.arena(), "w1", "Write", escaped_input[1 .. escaped_input.len - 1]);
     const bodies = [_][]const u8{ write_sse, FINAL_SSE, write_sse, FINAL_SSE };
     var server = try harness.MockServer.startCassette(&bodies, 0);
     defer server.stop();
@@ -22639,18 +22682,18 @@ test "L2 run policy: project_instructions puts the workspace's CLAUDE.md chain i
     try std.testing.expect(std.mem.indexOf(u8, try firstReminder(body), "PROJECT_RULE_MARKER") != null);
 }
 
-test "L2 task tools: a process-only tool such as EnterWorktree is still refused" {
+test "L2 task tools: an unknown built-in is refused before publishing a Runtime" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&diagnostic);
-    const batch = [_]wire.BytesViewV1{sdk.bytesView("EnterWorktree")};
+    const batch = [_]wire.BytesViewV1{sdk.bytesView("UnsupportedProcessTool")};
     var config = std.mem.zeroes(wire.RuntimeConfigV1);
     config.struct_size = @sizeOf(wire.RuntimeConfigV1);
     config.builtin_tools = &batch;
     config.builtin_tool_count = batch.len;
     var runtime: ?*wire.RuntimeHandle = null;
-    try std.testing.expect(api.runtime().create()(&config, null, &runtime, &diagnostic) != wire.STATUS_OK);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, api.runtime().create()(&config, null, &runtime, &diagnostic));
     try std.testing.expect(runtime == null);
 }
 

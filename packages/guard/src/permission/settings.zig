@@ -68,6 +68,14 @@ pub const Layer = struct {
     additional_directories: []const []const u8 = &.{},
     disable_bypass_permissions_mode: bool = false,
     disable_auto_mode: bool = false,
+
+    pub fn deinit(self: Layer, allocator: std.mem.Allocator) void {
+        freeRules(allocator, self.allow);
+        freeRules(allocator, self.ask);
+        freeRules(allocator, self.deny);
+        for (self.additional_directories) |dir| allocator.free(dir);
+        allocator.free(self.additional_directories);
+    }
 };
 
 /// 聚合后的 settings(所有层合在一起,按 source 区分)。
@@ -76,16 +84,7 @@ pub const MergedSettings = struct {
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *MergedSettings) void {
-        for (self.layers) |L| {
-            for (L.allow) |r| self.allocator.free(r.raw);
-            for (L.ask) |r| self.allocator.free(r.raw);
-            for (L.deny) |r| self.allocator.free(r.raw);
-            self.allocator.free(L.allow);
-            self.allocator.free(L.ask);
-            self.allocator.free(L.deny);
-            for (L.additional_directories) |d| self.allocator.free(d);
-            self.allocator.free(L.additional_directories);
-        }
+        for (self.layers) |layer| layer.deinit(self.allocator);
         self.allocator.free(self.layers);
     }
 
@@ -222,6 +221,7 @@ pub fn resolveAdditionalDirs(
                 break :blk try std.fmt.allocPrint(alloc, "{s}/{s}", .{ cwd, d });
             continue;
         };
+        errdefer alloc.free(abs);
         try out.append(alloc, abs);
     }
     return try out.toOwnedSlice(alloc);
@@ -339,13 +339,13 @@ pub fn parseLayer(
     };
 
     var allow_l: std.ArrayList(Rule) = .empty;
-    errdefer allow_l.deinit(alloc);
+    errdefer deinitRuleList(alloc, &allow_l);
     var ask_l: std.ArrayList(Rule) = .empty;
-    errdefer ask_l.deinit(alloc);
+    errdefer deinitRuleList(alloc, &ask_l);
     var deny_l: std.ArrayList(Rule) = .empty;
-    errdefer deny_l.deinit(alloc);
+    errdefer deinitRuleList(alloc, &deny_l);
     var dirs_l: std.ArrayList([]const u8) = .empty;
-    errdefer dirs_l.deinit(alloc);
+    errdefer deinitDirectoryList(alloc, &dirs_l);
 
     var disable_bypass = false;
     var disable_auto = false;
@@ -360,7 +360,7 @@ pub fn parseLayer(
                 if (ad == .array) {
                     for (ad.array.items) |item| {
                         if (item == .string) {
-                            try dirs_l.append(alloc, try alloc.dupe(u8, item.string));
+                            try appendDirectory(alloc, &dirs_l, item.string);
                         }
                     }
                 }
@@ -375,15 +375,10 @@ pub fn parseLayer(
         }
     }
 
-    return Layer{
-        .source = source,
-        .allow = try allow_l.toOwnedSlice(alloc),
-        .ask = try ask_l.toOwnedSlice(alloc),
-        .deny = try deny_l.toOwnedSlice(alloc),
-        .additional_directories = try dirs_l.toOwnedSlice(alloc),
-        .disable_bypass_permissions_mode = disable_bypass,
-        .disable_auto_mode = disable_auto,
-    };
+    var layer = try finishLayer(alloc, source, &allow_l, &ask_l, &deny_l, &dirs_l);
+    layer.disable_bypass_permissions_mode = disable_bypass;
+    layer.disable_auto_mode = disable_auto;
+    return layer;
 }
 
 fn collectArray(
@@ -397,7 +392,11 @@ fn collectArray(
     for (v.array.items) |item| {
         if (item != .string) continue;
         const raw = try alloc.dupe(u8, item.string);
-        const spec = rule_spec.parseRule(raw) catch continue; // 解析失败跳过
+        errdefer alloc.free(raw);
+        const spec = rule_spec.parseRule(raw) catch {
+            alloc.free(raw);
+            continue;
+        };
         try out.append(alloc, .{ .raw = raw, .spec = spec, .source = source });
     }
 }
@@ -414,13 +413,13 @@ pub fn buildInlineLayer(
     dirs_nul: ?[]const u8,
 ) !Layer {
     var allow_l: std.ArrayList(Rule) = .empty;
-    errdefer allow_l.deinit(alloc);
+    errdefer deinitRuleList(alloc, &allow_l);
     var ask_l: std.ArrayList(Rule) = .empty;
-    errdefer ask_l.deinit(alloc);
+    errdefer deinitRuleList(alloc, &ask_l);
     var deny_l: std.ArrayList(Rule) = .empty;
-    errdefer deny_l.deinit(alloc);
+    errdefer deinitRuleList(alloc, &deny_l);
     var dirs_l: std.ArrayList([]const u8) = .empty;
-    errdefer dirs_l.deinit(alloc);
+    errdefer deinitDirectoryList(alloc, &dirs_l);
 
     try collectCsv(alloc, allow_csv, ',', source, &allow_l);
     try collectCsv(alloc, ask_csv, ',', source, &ask_l);
@@ -431,16 +430,42 @@ pub fn buildInlineLayer(
         while (it.next()) |seg| {
             const t = std.mem.trim(u8, seg, " \t");
             if (t.len == 0) continue;
-            try dirs_l.append(alloc, try alloc.dupe(u8, t));
+            try appendDirectory(alloc, &dirs_l, t);
         }
     }
 
-    return Layer{
+    return finishLayer(alloc, source, &allow_l, &ask_l, &deny_l, &dirs_l);
+}
+
+fn deinitRuleList(allocator: std.mem.Allocator, list: *std.ArrayList(Rule)) void {
+    for (list.items) |rule| allocator.free(rule.raw);
+    list.deinit(allocator);
+}
+
+fn deinitDirectoryList(allocator: std.mem.Allocator, list: *std.ArrayList([]const u8)) void {
+    for (list.items) |dir| allocator.free(dir);
+    list.deinit(allocator);
+}
+
+fn appendDirectory(allocator: std.mem.Allocator, list: *std.ArrayList([]const u8), value: []const u8) !void {
+    const owned = try allocator.dupe(u8, value);
+    errdefer allocator.free(owned);
+    try list.append(allocator, owned);
+}
+
+fn finishLayer(allocator: std.mem.Allocator, source: Source, allow_list: *std.ArrayList(Rule), ask_list: *std.ArrayList(Rule), deny_list: *std.ArrayList(Rule), dirs: *std.ArrayList([]const u8)) !Layer {
+    const allow = try allow_list.toOwnedSlice(allocator);
+    errdefer freeRules(allocator, allow);
+    const ask = try ask_list.toOwnedSlice(allocator);
+    errdefer freeRules(allocator, ask);
+    const deny = try deny_list.toOwnedSlice(allocator);
+    errdefer freeRules(allocator, deny);
+    return .{
         .source = source,
-        .allow = try allow_l.toOwnedSlice(alloc),
-        .ask = try ask_l.toOwnedSlice(alloc),
-        .deny = try deny_l.toOwnedSlice(alloc),
-        .additional_directories = try dirs_l.toOwnedSlice(alloc),
+        .allow = allow,
+        .ask = ask,
+        .deny = deny,
+        .additional_directories = try dirs.toOwnedSlice(allocator),
     };
 }
 
@@ -457,12 +482,29 @@ fn collectCsv(
         const t = std.mem.trim(u8, seg, " \t");
         if (t.len == 0) continue;
         const raw = try alloc.dupe(u8, t);
+        errdefer alloc.free(raw);
         const spec = rule_spec.parseRule(raw) catch {
             alloc.free(raw);
             continue;
         };
         try out.append(alloc, .{ .raw = raw, .spec = spec, .source = source });
     }
+}
+
+test "settings files layer allocation failures are rolled back" {
+    const Build = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+                \\{"permissions":{"allow":["Read","Bash(ls"],"ask":["Bash"],"deny":["Write"],"additionalDirectories":["extra","other"]}}
+            , .{});
+            defer parsed.deinit();
+            const layer = try parseLayer(allocator, .shared_project, parsed.value);
+            defer layer.deinit(allocator);
+            const inline_layer = try buildInlineLayer(allocator, .cli, "Read,Write", "Bash", "Edit", "extra\x00other");
+            defer inline_layer.deinit(allocator);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Build.run, .{});
 }
 
 test "Host rule set builder is strict owned and canonical" {

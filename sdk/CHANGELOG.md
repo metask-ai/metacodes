@@ -291,6 +291,15 @@ empty `### Migration`.
 
 ### Fixed
 
+- Native bundle creation accepts a relative installation prefix, including
+  the macOS static-library repack and source-free consumer checks.
+
+- `session_control.describe`, `goal.get` and `team.describe` can read an idle
+  Session while a background shell is running. The reads leave the job running;
+  checkpoint export still returns
+  `BUSY` until the job finishes or is stopped. Active foreground operations and
+  provider cancellation retain their existing admission checks.
+
 - An explicit `RuntimeSettingsV1.state_dir` now also selects the Session
   workspace's state root. Team files and workspace-scoped durable stores no
   longer fall back to `workspace_home/.metacodes` when that override is set.

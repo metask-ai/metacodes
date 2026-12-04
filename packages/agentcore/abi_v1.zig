@@ -10522,14 +10522,17 @@ test "ABI discovery is versioned" {
     try std.testing.expectEqual(@as(u32, 40), api.team.?.struct_size);
     try std.testing.expect(api.team.?.read_inbox != null);
     try std.testing.expectEqual(@as(u32, 40), api.transcript.?.struct_size);
-    try std.testing.expectEqual(@as(u32, 40), api.jobs.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 56), api.jobs.?.struct_size);
+    try std.testing.expect(api.jobs.?.stop_all != null);
     try std.testing.expectEqual(@as(u32, 32), api.kg.?.struct_size);
     try std.testing.expectEqual(@as(u32, 72), api.session.?.struct_size);
     try std.testing.expect(api.session.?.update_credential != null);
     try std.testing.expect(api.runtime != null);
     try std.testing.expect(api.session != null);
     try std.testing.expect(api.session_control != null);
-    try std.testing.expectEqual(@as(u32, 128), api.session_control.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 144), api.session_control.?.struct_size);
+    try std.testing.expect(api.session_control.?.poll_events != null);
+    try std.testing.expect(api.session_control.?.append_input != null);
     try std.testing.expect(api.session_control.?.rewind_to_user_message != null);
     try std.testing.expect(api.session_control.?.set_additional_directories != null);
     try std.testing.expect(api.skill != null);
@@ -14827,20 +14830,25 @@ test "Revision 6 restore preserves Conversation and invalidates unavailable MCP 
     try std.testing.expectEqual(@as(u32, 0), second.report.mcp_bindings_invalidated);
 }
 
-test "ABI Runtime rejects process-only built-ins as invalid input" {
-    const names = [_]wire.BytesViewV1{view("EnterWorktree")};
-    var config = std.mem.zeroes(wire.RuntimeConfigV1);
-    config.struct_size = @sizeOf(wire.RuntimeConfigV1);
-    config.builtin_tools = &names;
-    config.builtin_tool_count = names.len;
-    var runtime: ?*wire.RuntimeHandle = null;
-    var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
-    defer bufferRelease(&diagnostic);
-    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, runtimeCreate(&config, null, &runtime, &diagnostic));
-    try std.testing.expect(runtime == null);
+test "ABI Runtime rejects unknown built-ins before publishing a handle" {
+    for ([_][]const u8{ "UnknownBuiltinTool", "EnterWorktreeUnknown", "ExitWorktreeUnknown" }) |name| {
+        const names = [_]wire.BytesViewV1{view(name)};
+        var config = std.mem.zeroes(wire.RuntimeConfigV1);
+        config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        config.builtin_tools = &names;
+        config.builtin_tool_count = names.len;
+        var runtime: ?*wire.RuntimeHandle = null;
+        var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+        defer bufferRelease(&diagnostic);
+        defer if (runtime != null) {
+            _ = runtimeDestroy(runtime, &diagnostic);
+        };
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, runtimeCreate(&config, null, &runtime, &diagnostic));
+        try std.testing.expect(runtime == null);
+    }
 }
 
-test "ABI Runtime rejects unsupported workspace tools before publishing a handle" {
+test "ABI Runtime admits Session-owned workspace tools into its selected catalog" {
     for ([_][]const u8{ "EnterWorktree", "ExitWorktree" }) |name| {
         const names = [_]wire.BytesViewV1{view(name)};
         var config = std.mem.zeroes(wire.RuntimeConfigV1);
@@ -14850,8 +14858,10 @@ test "ABI Runtime rejects unsupported workspace tools before publishing a handle
         var runtime: ?*wire.RuntimeHandle = null;
         var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
         defer bufferRelease(&diagnostic);
-        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, runtimeCreate(&config, null, &runtime, &diagnostic));
-        try std.testing.expect(runtime == null);
+        try std.testing.expectEqual(wire.STATUS_OK, runtimeCreate(&config, null, &runtime, &diagnostic));
+        defer _ = runtimeDestroy(runtime, &diagnostic);
+        try std.testing.expect(runtime != null);
+        try std.testing.expect(runtimeFrom(runtime.?).core_runtime.catalog.find(name) != null);
     }
 }
 

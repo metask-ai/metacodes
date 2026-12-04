@@ -285,8 +285,6 @@ fn reportDifference(part: Part) bool {
 
 test "L2 parity: the CLI App and an ABI Session with every switch of the defaults table send the same first request" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    state_root.resetForTest();
-    defer state_root.resetForTest();
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();

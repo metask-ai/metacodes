@@ -2000,12 +2000,41 @@ test "CoreEvent decoder covers every ABI v1 tag" {
         "{\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"ship it\",\"status\":\"budget_limited\",\"token_budget\":100,\"tokens_used\":120,\"time_used_ms\":5,\"created_at_ms\":1,\"updated_at_ms\":2}}",
         "{\"notification\":{\"message\":\"done\"}}",
         "{\"stream_done\":{}}",
+        "{\"stream_begin\":null}",
+        "{\"set_current_tool\":{\"name\":\"Read\"}}",
+        "{\"clear_current_tool\":null}",
+        "{\"config_changed\":{\"mode\":\"default\"}}",
+        "{\"session_lifecycle\":{\"created\":\"0123456789abcdef01234567\"}}",
+        "{\"agent_lifecycle\":{\"spawned\":{\"id\":\"job_1\",\"agent_type\":\"Explore\",\"desc\":\"look around\",\"foreground\":true}}}",
+        "{\"tasks_changed\":{\"invalidated\":{}}}",
+        "{\"context_projection\":{\"kind\":\"large_tool_result_truncation\",\"changed_items\":1,\"bytes_before\":10,\"bytes_after\":5,\"active_messages\":3,\"cause\":\"pressure\"}}",
+        "{\"environment_fault\":{\"tool\":\"Bash\",\"code\":\"working_directory_unavailable\",\"detail\":\"gone\",\"count\":1,\"limit\":3}}",
+        "{\"ui_request_pending\":{\"tool_use_id\":\"tu_3\",\"request_json\":\"{\\\"kind\\\":\\\"video_timeline\\\"}\"}}",
+        "{\"ui_request_resolved\":null}",
+        "{\"diag_turn_begin\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turn\":1}}",
+        "{\"diag_turn_end\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turn\":1,\"tool_calls\":2}}",
+        "{\"diag_model_request\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turn\":1,\"attempt\":1,\"elapsed_ms\":30,\"outcome\":\"ok\"}}",
+        "{\"diag_compact_request\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turn\":2,\"elapsed_ms\":40,\"outcome\":\"ok\",\"cause\":\"threshold\"}}",
+        "{\"diag_compact_begin\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turn\":2,\"cause\":\"threshold\"}}",
+        "{\"diag_compact_end\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turn\":2,\"elapsed_ms\":41,\"outcome\":\"ok\",\"cause\":\"threshold\"}}",
+        "{\"diag_tool_stage\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turn\":1,\"tool_calls\":2,\"elapsed_ms\":7}}",
+        "{\"diag_breaker_tripped\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"same_err_count\":3}}",
+        "{\"diag_cache_break\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"cache_read\":10,\"cache_creation\":20}}",
+        "{\"diag_continuation\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"n\":1,\"max\":3}}",
+        "{\"policy_decision\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"id\":\"tu_1\",\"tool\":\"Bash\",\"decision\":\"allow\",\"source\":\"mode\",\"allowed\":true}}",
+        "{\"diag_run_end\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"turns\":2,\"tool_calls\":3,\"stop_reason_name\":\"end_turn\"}}",
     };
     try std.testing.expectEqual(std.meta.fields(std.meta.Tag(CoreEvent)).len, cases.len);
+    var seen = std.EnumSet(std.meta.Tag(CoreEvent)).initEmpty();
     for (cases) |encoded| {
         const parsed = try decodeCoreEvent(std.testing.allocator, encoded);
-        parsed.deinit();
+        defer parsed.deinit();
+        switch (parsed.value) {
+            .known => |event| seen.insert(std.meta.activeTag(event)),
+            .unknown => return error.UnexpectedUnknownEvent,
+        }
     }
+    try std.testing.expectEqual(std.meta.fields(std.meta.Tag(CoreEvent)).len, seen.count());
 }
 
 test "auto_compact carries the cause of a compaction inside a Run (issue #430)" {

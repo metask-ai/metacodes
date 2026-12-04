@@ -664,6 +664,7 @@
     "harnessmm": false,
     "rsi": false,
     "rsi_policy": null,
+    "configured_mcp": false,
     "model_tiers": null
   },
   "session_run_shell": {

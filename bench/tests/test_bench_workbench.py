@@ -637,6 +637,7 @@ class WorkbenchTest(unittest.TestCase):
         self.assertTrue(container['TOKENJOY_API_KEY'].startswith('mcb-'), container)
         self.assertNotIn('private-test-value', (self.manager.jobs_dir / run['name'] / 'harbor-env.json').read_text())
         self.assertTrue(any(a.startswith('metrics_proxy=https://127.0.0.1:') for a in argv))
+        self.assertEqual(argv[argv.index('--allow-agent-host') + 1], '127.0.0.1')
         self.assertEqual(final['credential'], {'container': 'placeholder', 'refreshing': False})
         job = self.client.request('api/job?name=' + run['name'])
         self.assertEqual(job['summary']['counts']['pass'], 1)

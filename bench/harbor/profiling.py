@@ -251,6 +251,10 @@ def host_trust_bundle(relay_ca: Path) -> Path:
     return bundle
 
 
+def agent_relay_argv(relay_url):
+    return ["--allow-agent-host", urlsplit(relay_url).hostname, "--ak", "metrics_proxy=" + relay_url]
+
+
 def judge_argv(judge, relay_url):
     """Harbor `--ve` arguments pointing a suite's LLM judge at the relay.
 

@@ -115,7 +115,7 @@ fn samples(manifest_entries: []cc.prompt_sections.ManifestEntry) [50]CoreEvent {
         .{ .diag_continuation = .{ .trace_id = trace, .depth = 0, .n = 1, .max = 3 } },
         .{ .policy_decision = .{ .trace_id = trace, .depth = 0, .id = "tu_1", .tool = "Bash", .decision = "allow", .source = "mode", .allowed = true } },
         .{ .diag_run_end = .{ .trace_id = trace, .depth = 0, .turns = 2, .tool_calls = 3, .stop_reason_name = "end_turn" } },
-        .{ .notification = .{ .message = "Review is ready" } },
+        .{ .notification = .{ .message = "build finished" } },
     };
 }
 

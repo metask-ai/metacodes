@@ -1301,6 +1301,7 @@ class LockedBundleTest(unittest.TestCase):
         self.assertEqual(bundle, self.tmp / "out" / f"metask-agentcore-0.1.0-dev+0123456789ab-{TARGET}")
         release_archive.load_bundle(bundle, "agentcore")
         self.assertTrue(os.access(bundle / "lib" / "libmetask_agentcore.so", os.X_OK))
+        self.assertFalse(os.access(bundle / "lib" / "libmetask_agentcore.a", os.X_OK))
         self.assertFalse(os.access(bundle / "README.md", os.X_OK))
         self.assertEqual(release.fetch_bundle(release.parse_lock(entry), self.tmp / "out", self.candidates(self.archive)), bundle)
 
