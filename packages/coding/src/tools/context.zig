@@ -473,6 +473,7 @@ pub const ToolContext = struct {
     /// though they exist in the process-wide built-in registry.
     tool_dispatcher: ?ToolDispatcher = null,
     resource_lease: ?ResourceLease = null,
+    request_gate: ?@import("../core/request_gate.zig").Gate = null,
     code_executor: ?CodeExecutor = null,
     /// Optional execution-context upper bound (for example a nested Skill
     /// PolicyFrame). It is checked independently of Session dispatch and

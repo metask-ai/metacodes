@@ -102,7 +102,24 @@ export interface SessionOptions {
   onUiRequest?: (request: UiRequest) => object | null | undefined | Promise<object | null | undefined>;
 }
 
+export interface RunConstraints {
+  policy?: Record<string, unknown> | null;
+  journal?: boolean | null;
+  project_rules?: boolean | null;
+  progress_updates?: boolean | null;
+  allowed_tools?: string[] | null;
+}
+
+export interface RequestBound {
+  sessionId: string;
+  runId: number;
+  maxInputTokens: bigint;
+  maxOutputTokens: bigint;
+}
+
 export interface RunOptions {
+  constraints?: RunConstraints | null;
+  requestGate?: ((bound: RequestBound) => boolean) | null;
   maxTurns?: number;
   /** Revision 28: re-issues after a broken-off stream, beyond each request's own one (#461), 0 to 8 (default 0). */
   streamRetryBudget?: number;
@@ -118,7 +135,7 @@ export class Session {
   readonly runtime: Runtime;
   model: string;
   run(prompt: string, options?: RunOptions): Promise<RunResult>;
-  stream(prompt: string, options?: { maxTurns?: number; streamRetryBudget?: number }): EventStream;
+  stream(prompt: string, options?: RunOptions): EventStream;
   abort(): void;
   submit(text: string): number;
   /** Revision 25: replace the provider credential in place, also mid-Run. */
@@ -127,6 +144,8 @@ export class Session {
   setRunPolicy(policy: Record<string, unknown>): Record<string, unknown>;
   listTasks(): Record<string, unknown>;
   stopBackgroundWork(): void;
+  stopBackgroundWorkAsync(): Promise<void>;
+  closeAsync(): Promise<void>;
   pollEvents(): void;
   appendInput(input: string | InputPart[]): void;
   continueHistory(options?: RunOptions): Promise<RunResult>;

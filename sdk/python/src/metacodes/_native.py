@@ -56,6 +56,7 @@ STATUS_NAMES = {
     34: "CONFIG_CONFLICT",
 }
 STATUS_OK = 0
+STATUS_CALLBACK_FAILED = 8
 
 PROVIDERS = {"anthropic": 1, "openai": 2, "gemini": 3}
 PROTOCOL_DEFAULT = 0
@@ -160,6 +161,7 @@ BUILTIN_TOOLS = (
     "ToolSearch",
     "CallTool",
     "ReadMcpResourceTool",
+    "Agent", "Task", "TaskBatch",
     "TaskCreate",
     "TaskUpdate",
     "TaskList",
@@ -481,6 +483,33 @@ class RuntimeApi(ctypes.Structure):
     ]
 
 
+REQUEST_GATE_DENY = 0
+REQUEST_GATE_ALLOW = 1
+REQUEST_GATE_FAILED = 2
+
+
+class RequestBound(ctypes.Structure):
+    _fields_ = [("struct_size", ctypes.c_uint32), ("reserved0", ctypes.c_uint32),
+                ("max_input_tokens", ctypes.c_uint64), ("max_output_tokens", ctypes.c_uint64)]
+
+
+OnRequestGateFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.POINTER(RunContext), ctypes.POINTER(RequestBound))
+ConstraintRetainFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P)
+ConstraintReleaseFn = ctypes.CFUNCTYPE(None, _P)
+
+
+class RunConstraints(ctypes.Structure):
+    _fields_ = [("struct_size", ctypes.c_uint32), ("reserved0", ctypes.c_uint32),
+                ("policy_json", BytesView), ("ctx", _P), ("on_request", OnRequestGateFn),
+                ("retain", ConstraintRetainFn), ("release", ConstraintReleaseFn),
+                ("reserved", ctypes.c_uint64 * 2)]
+
+
+SessionRunInputConstrainedFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.c_uint64,
+    ctypes.POINTER(RunInput), ctypes.POINTER(RunOptions), ctypes.POINTER(RunConstraints),
+    ctypes.POINTER(RunResult), _DIAG)
+
+
 class SessionApi(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_uint32),
@@ -493,6 +522,7 @@ class SessionApi(ctypes.Structure):
         ("update_credential", SessionUpdateCredentialFn),
         ("run_shell", ctypes.c_void_p),
         ("request_background", ctypes.c_void_p),
+        ("run_input_constrained", SessionRunInputConstrainedFn),
     ]
 
 
@@ -597,7 +627,11 @@ class ApiV1(ctypes.Structure):
 
 
 assert ctypes.sizeof(ApiV1) == 144, "AgentCore root is 144 bytes"
-assert ctypes.sizeof(SessionApi) == 72, "AgentCore Session table is 72 bytes"
+assert ctypes.sizeof(SessionApi) == 80, "AgentCore Session table is 80 bytes"
+assert SessionApi.run_input_constrained.offset == 72
+assert ctypes.sizeof(RunConstraints) == 72
+assert RunConstraints.on_request.offset == 32
+assert ctypes.sizeof(RequestBound) == 24
 assert ctypes.sizeof(SessionControlApi) == 144, "AgentCore Session Control table is 144 bytes"
 assert SessionControlApi.poll_events.offset == 128
 assert ctypes.sizeof(SessionCallbacks) == 88
@@ -698,10 +732,12 @@ class Library:
                 problems.append("null %s table" % name)
                 continue
             table = pointer.contents
-            if table.struct_size != ctypes.sizeof(layout) or table.reserved0 != 0:
+            if ((table.struct_size < 72 if name == "session" else table.struct_size != ctypes.sizeof(layout)) or table.reserved0 != 0):
                 problems.append("%s table size %d" % (name, table.struct_size))
                 continue
             for field, _ in layout._fields_[2:]:
+                if name == "session" and field == "run_input_constrained":
+                    continue
                 slot = getattr(table, field)
                 if not slot:
                     problems.append("null %s.%s" % (name, field))

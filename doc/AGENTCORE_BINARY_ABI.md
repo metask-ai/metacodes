@@ -223,7 +223,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
-| 32 | `session` | non-null 72-byte table |
+| 32 | `session` | non-null 80-byte table |
 | 40 | `session_control` | non-null 144-byte table |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 112-byte table |
@@ -3506,6 +3506,98 @@ except `request_background`, writes a JSON result; a refusal writes
 | `session_control->reload_hooks(session, request_json, out_result_json, out_error)` | `{}` | `{"pre_tool_use","post_tool_use","stop","pre_compact","post_compact","problems":[{"kind","source","location","message"}]}` |
 | `session->run_shell(session, request_json, out_result_json, out_error)` | `{"command"}` | `{"result","message_position"}` |
 | `session->request_background(session, run_id, out_error)` | none | none |
+
+### Per-Run constraints (Revision 30)
+
+`session->run_input_constrained(session, run_id, input, options, constraints,
+out_result, out_error)` adds an optional descriptor to the same execution path
+as `run_input`. `RunOptionsV1` remains 40 bytes and `SessionCallbacksV1` remains
+88 bytes. `SessionApiV1` is 80 bytes: its original 72-byte prefix is required,
+and the optional `run_input_constrained` pointer is at offset 72. Consumers
+check the table size before reading this tail. A null descriptor has the old
+entry's behavior. Source names such as prompt, Skill and macro stay in the Host.
+
+Existing callers keep the original entry and input layouts. SDK binaries that
+require an exact 72-byte Session table can safely reject the extended table;
+update their discovery to accept the required prefix and probe this optional
+tail. The current SDKs also accept the original 72-byte Revision 30 table and
+report the extension unavailable. Revision checks remain strict.
+
+`RunConstraintsV1` is 72 bytes: `struct_size`, zero `reserved0`,
+`policy_json` at 8, `ctx` at 24, `on_request` at 32, `retain` at 40,
+`release` at 48, and two zero reserved words at 56. The JSON bytes are copied
+and validated before Run admission. Empty bytes mean `{}`. Invalid layout,
+JSON, callbacks, tools or policy return `INVALID_ARGUMENT` before consuming a
+Run id; size/count limits return `RESOURCE_LIMIT`. Ordinary BUSY/STALE_RUN,
+input reconciliation, transcript, restore and permission contracts still apply.
+
+The JSON object has only these optional fields:
+
+| Field | Omitted or null | Explicit value |
+|---|---|---|
+| `policy` | inherit the Session policy | merge the supplied fields into a copied policy for this Run |
+| `journal` | use the Session journal mode | enable/disable the journal for this Run |
+| `project_rules` | inherit the Session flag | enforce/ignore project rules for this Run |
+| `progress_updates` | inherit the Runtime flag | enable/disable progress obligations for this Run |
+| `allowed_tools` | no additional ceiling | exact, case-sensitive tool names; `[]` denies every tool |
+
+`policy` accepts only `cost_budget_usd`, `check_gate`, `isolated_verifier`,
+`learning_turn`, `test_integrity`, `stall_gate`, `delivery_cadence` and
+`progress_updates_observe`, using `set_run_policy`'s field shapes. An omitted
+field inherits; null clears a nullable gate or cost budget, and false disables
+`progress_updates_observe`. Dependencies are validated after merging. Account,
+routing, project context, MCP configuration and research selections are not
+accepted here. The canonical Session policy never changes, so the next Run
+inherits the original settings. A journal cannot be enabled in an ephemeral
+Session, and effective project rules require a journal. The existing refusal
+of enforced project rules for an isolated/fork Skill Run still applies.
+
+The tool list is an execution ceiling, intersected with plugin, Skill/MCP and
+permission policy. It grants no permission. Agent, TaskBatch and in-process
+teammate children inherit the ceiling and request gate. ABI Sessions do not
+select the CLI's out-of-process teammate backend. Process obligations remain
+root-Run policy; model-tool children retain their existing defaults.
+
+`on_request(ctx, run_context, request_bound)` runs at the existing Gate's real
+provider boundary, including retries, compaction and context recovery.
+`RequestBoundV1` is 24 bytes: size, zero reserved word, then the two u64 token
+bounds (`max_input_tokens`, `max_output_tokens`). These are the serializer's
+reservation and model output ceiling, rather than actual usage. Inputs are
+read-only borrows valid only during the callback. Identity is the originating
+Session/Run, also for background children. Return `REQUEST_GATE_ALLOW` (1),
+`REQUEST_GATE_DENY` (0, original budget stop before network), or
+`REQUEST_GATE_FAILED` (2); every other return is also callback failure. Failure
+poisons the Session under the existing callback-failed contract. A background
+failure after its parent returns poisons later operations rather than silently
+allowing another request.
+
+The callback may run on any core worker, serialized per retained descriptor,
+without holding the Session lifecycle mutex. Blocking re-entry into that
+Session is unsupported; the existing abort and credential callback exceptions
+remain. `retain(ctx)` must return `STATUS_OK` and acquire one context reference;
+a failed retain acquires nothing and has no paired release. After a successful
+retain, `release(ctx)` runs exactly once, possibly on a worker, after the parent
+and all leased background work release their references. No host callback
+means all context/retain/release fields must be null. Core-owned copies and
+ResourceLease forks keep policies alive through cancellation, stop/join and
+Session destruction; descriptors and JSON may be freed after the entry returns,
+but a raw C context must survive until release. Constraints are not checkpointed.
+Retain/release perform reference ownership work without re-entering the Session
+or Runtime. The Zig lease takes ownership of its `ctx` through the supplied
+destroy function; that context and allocator remain valid until final release.
+
+Zig `RequestGateLease` and Rust `RunConstraints` own the context lease; keep the
+Zig lease/Rust descriptor owner until the entry returns, then release/drop it.
+Zig context destruction is explicit and its allocator must support worker
+threads. Rust closures are `Send + Sync + 'static`; an error or panic returns
+callback failure. Python `request_gate` and Node `requestGate` must return a
+synchronous bool; exceptions and other values fail closed. Python runs them
+with the GIL; Node marshals them to the JS event loop. For Node background
+callbacks use `await session.stopBackgroundWorkAsync()` or
+`await session.closeAsync()` to keep that event loop available during join.
+Synchronous lifecycle calls with outstanding callback leases return BUSY.
+Other Session calls during an asynchronous lifecycle operation also return
+BUSY; the handle remains protected until the worker has joined.
 
 `set_run_policy` replaces the whole policy (`{}` clears it) and holds for every
 later Run until the next call. Each gate is off when its field is absent or

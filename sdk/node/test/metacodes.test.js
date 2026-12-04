@@ -703,3 +703,39 @@ test('the openai provider speaks chat completions', { skip, timeout: TIMEOUT }, 
   assert.equal(result.stopReason, 'end_turn');
   assert.match(JSON.stringify(provider.requests[0].messages), /say hello/);
 });
+
+
+test('run constraints gate rejects before network and restores defaults', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'allowed']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const bounds = [];
+  const denied = await session.run('budget', { requestGate: (bound) => { bounds.push(bound); return false; } });
+  assert.equal(denied.stopReason, 'budget');
+  assert.equal(provider.requests.length, 0);
+  assert.equal(bounds[0].runId, 1);
+  assert.ok(bounds[0].maxInputTokens > 0n);
+  assert.ok(bounds[0].maxOutputTokens > 0n);
+  assert.equal((await session.run('ordinary', { constraints: {} })).text, 'allowed');
+  assert.equal(provider.requests.length, 1);
+});
+
+test('run constraints callback failure poisons the Session', { skip }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  await assert.rejects(session.run('invalid callback', { requestGate: () => null }), TypeError);
+  assert.equal(provider.requests.length, 0);
+  await assert.rejects(session.run('poisoned'), /poison/);
+});
+
+test('run constraints background callbacks drain through asynchronous lifecycle', { skip }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Task', { description: 'leased', prompt: 'child', run_in_background: true }]]);
+  const { session } = open(t, { tools: ['Task'] }, provider, workspace(t), { permissionMode: 'full_access' });
+  let calls = 0;
+  await session.run('delegate', { maxTurns: 1, requestGate: (bound) => { assert.equal(bound.runId, 1); return ++calls === 1; } });
+  await session.stopBackgroundWorkAsync();
+  assert.ok(calls >= 2);
+  assert.equal(provider.requests.length, 1);
+  const closing = session.closeAsync();
+  assert.throws(() => session.describe(), /lifecycle/);
+  await closing;
+});

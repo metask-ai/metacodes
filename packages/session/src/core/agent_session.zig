@@ -626,11 +626,11 @@ const RuntimeHostState = enum {
 /// Stack-borrowed conjunction used only for one synchronous Run. Plugin policy
 /// and facade policy are both upper bounds: neither can authorize what the
 /// other, native permission, Lean, or workspace policy denies.
-const ExecutionPolicyIntersection = struct {
+pub const ExecutionPolicyIntersection = struct {
     plugin: ToolExecutionPolicy,
     facade: ToolExecutionPolicy,
 
-    fn policy(self: *const ExecutionPolicyIntersection) ToolExecutionPolicy {
+    pub fn policy(self: *const ExecutionPolicyIntersection) ToolExecutionPolicy {
         return .{
             .ctx = @ptrCast(self),
             .allowsToolFn = allowsTool,
@@ -1348,6 +1348,8 @@ pub const IsolatedRunExecutor = struct {
 /// same unified journal when durability is enabled; ephemeral Sessions carry
 /// the canonical all-null value and pay no journal I/O.
 pub const RunExecutionEvidence = struct {
+    execution_policy: ?ToolExecutionPolicy = null,
+    run_gates: ?@import("metacodes-coding").core.subagent.RunGates = null,
     tool_observer: ?@import("metacodes-coding").tools.context.ToolObservationSink = null,
     execution_boundary: ?@import("metacodes-guard").core.execution_effect.Boundary = null,
     /// The system prompt the Session rendered, recorded and announced for an
@@ -1394,10 +1396,20 @@ const RunControlOpening = union(enum) {
     refused: anyerror,
 };
 
+pub const RunConstraints = struct {
+    policy: ?*const run_policy_mod.RunPolicy = null,
+    journal: ?bool = null,
+    project_rules: ?bool = null,
+    progress_updates: ?bool = null,
+    request_gate: ?@import("metacodes-coding").core.request_gate.Gate = null,
+    execution_policy: ?ToolExecutionPolicy = null,
+};
+
 /// Exactly-once capability returned after Run admission but before any
 /// Conversation mutation. AgentCore uses this narrow seam to materialize a
 /// typed Skill without duplicating the Session lifecycle state machine.
 pub const AdmittedRun = struct {
+    constraints: RunConstraints = .{},
     session: *AgentSession,
     identity_value: RunIdentity,
     completed: bool = false,
@@ -1529,6 +1541,7 @@ pub const AdmittedRun = struct {
             tool_surface,
             provider_override,
             self.stream_retry_budget,
+            self.constraints,
             if (self.lead_text) |lead|
                 .{ .led_prompts = .{ .lead = lead, .prompts = prompts } }
             else
@@ -1609,6 +1622,7 @@ pub const AdmittedRun = struct {
             tool_surface,
             provider_override,
             self.stream_retry_budget,
+            self.constraints,
             .{ .record = record },
         );
     }
@@ -1652,6 +1666,7 @@ pub const AdmittedRun = struct {
             null,
             null,
             self.stream_retry_budget,
+            self.constraints,
             .{ .resumption = results },
         );
     }
@@ -1677,6 +1692,7 @@ pub const AdmittedRun = struct {
             tool_surface,
             provider_override,
             self.stream_retry_budget,
+            self.constraints,
             .continue_history,
         );
     }
@@ -1697,7 +1713,7 @@ pub const AdmittedRun = struct {
         }
         // The executor runs its own loop, out of the project rule gate's
         // reach: refused before anything changes, the Session still usable.
-        if (self.session.run_control.project_rules == .enforced) {
+        if (self.constraints.project_rules orelse (self.session.run_control.project_rules == .enforced)) {
             _ = try self.finishWithoutConversation();
             return error.ProjectRulesUnsupportedForIsolatedRun;
         }
@@ -1723,7 +1739,7 @@ pub const AdmittedRun = struct {
             return err;
         };
         defer rendered_prompt.deinit(self.session.allocator);
-        var run_journal: ?tool_observation_journal.Journal = if (self.session.run_journal_root.len == 0)
+        var run_journal: ?tool_observation_journal.Journal = if (self.session.run_journal_root.len == 0 or self.constraints.journal == false)
             null
         else
             tool_observation_journal.Journal.initWithOptions(
@@ -1740,11 +1756,26 @@ pub const AdmittedRun = struct {
             _ = self.session.poisonRun();
             return err;
         };
+        const policy = if (self.constraints.policy) |policy| policy.* else self.session.run_policy.policy;
         const evidence = RunExecutionEvidence{
+            .execution_policy = self.constraints.execution_policy,
+            .run_gates = if (self.constraints.policy == null and self.constraints.progress_updates == null) null else .{
+                .progress_updates = self.constraints.progress_updates orelse self.session.runtime.progress_updates,
+                .progress_updates_observe = policy.progress_updates_observe,
+                .check_gate = policy.check_gate,
+                .isolated_verifier = policy.isolated_verifier,
+                .learning_turn = policy.learning_turn,
+                .test_integrity = if (policy.test_integrity) |mode| .{ .mode = mode } else null,
+                .stall_gate = if (policy.stall_gate) |stall| stall.mode else null,
+                .stall_gate_thresholds = if (policy.stall_gate) |stall| stall.thresholds else .{},
+                .delivery_cadence = policy.delivery_cadence != null,
+                .delivery_cadence_observe = if (policy.delivery_cadence) |cadence| cadence.observe else false,
+                .delivery_cadence_thresholds = if (policy.delivery_cadence) |cadence| cadence.thresholds else .{},
+            },
             .tool_observer = if (run_journal) |*journal| journal.sink() else null,
             .execution_boundary = if (run_journal) |*journal| journal.executionBoundary() else null,
             .system_prompt = rendered_prompt.text,
-            .cost_budget_usd = self.session.run_policy.policy.cost_budget_usd,
+            .cost_budget_usd = policy.cost_budget_usd,
             .background_request = &self.session.background_request,
         };
         var native_result = executor.execute(
@@ -3992,6 +4023,7 @@ pub const AgentSession = struct {
         tool_surface: ?RunToolSurface,
         provider_override: ?provider_mod.Provider,
         stream_retry_budget: u8,
+        constraints: RunConstraints,
         input: RunInput,
     ) anyerror!agent_loop.RunResult {
         // A built record is the Run's until the Conversation takes it.
@@ -4009,15 +4041,23 @@ pub const AgentSession = struct {
             surface.dispatcher
         else
             self.tools.dispatcher();
+        var constraint_intersection: ExecutionPolicyIntersection = undefined;
+        const constrained_policy: ?ToolExecutionPolicy = if (constraints.execution_policy) |ceiling| blk: {
+            if (execution_policy) |parent| {
+                constraint_intersection = .{ .plugin = ceiling, .facade = parent };
+                break :blk constraint_intersection.policy();
+            }
+            break :blk ceiling;
+        } else execution_policy;
         const plugin_policy = self.runtime.plugin_snapshot.executionPolicy();
         var policy_intersection: ExecutionPolicyIntersection = undefined;
         const effective_execution_policy: ?ToolExecutionPolicy = if (plugin_policy) |plugin| blk: {
-            if (execution_policy) |facade| {
+            if (constrained_policy) |facade| {
                 policy_intersection = .{ .plugin = plugin, .facade = facade };
                 break :blk policy_intersection.policy();
             }
             break :blk plugin;
-        } else execution_policy;
+        } else constrained_policy;
 
         const configured_prompt_definitions = self.configuredPromptDefinitions(tool_definitions) catch |err| {
             _ = self.poisonRun();
@@ -4056,9 +4096,9 @@ pub const AgentSession = struct {
         // open poisons the Session; the project rules refusing the Run fail
         // only the Run, as the daemon reports such a Run failed and takes the
         // next message: nothing of it entered the Conversation yet.
-        const run_control: ?*project_rule_activation.RunControl = if (self.run_journal_root.len == 0)
+        const run_control: ?*project_rule_activation.RunControl = if (self.run_journal_root.len == 0 or constraints.journal == false)
             null
-        else switch (self.openRunControl(identity, rendered_prompt.manifest) catch |err| {
+        else switch (self.openRunControl(identity, rendered_prompt.manifest, constraints.project_rules) catch |err| {
             _ = self.poisonRun();
             return err;
         }) {
@@ -4086,7 +4126,7 @@ pub const AgentSession = struct {
             return err;
         };
 
-        const policy = self.run_policy.policy;
+        const policy = if (constraints.policy) |policy| policy.* else self.run_policy.policy;
         const kg_recall: ?[]u8 = switch (input) {
             .prompts, .led_prompts, .record => self.kgRecall(),
             .resumption, .continue_history => null,
@@ -4097,7 +4137,8 @@ pub const AgentSession = struct {
             .background_request = &self.background_request,
             .pending_input = .{ .ctx = @ptrCast(self), .hasPendingFn = runInputPending },
             .preview = self.runtime.preview,
-            .progress_updates = self.runtime.progress_updates,
+            .progress_updates = constraints.progress_updates orelse self.runtime.progress_updates,
+            .request_gate = constraints.request_gate,
             .progress_updates_observe = policy.progress_updates_observe,
             .hide_deferred_tools = policy.defer_mcp_tools,
             .host_notifications = true,
@@ -4222,6 +4263,7 @@ pub const AgentSession = struct {
         self: *AgentSession,
         identity: RunIdentity,
         prompt: prompt_sections.Manifest,
+        project_rules: ?bool,
     ) !RunControlOpening {
         var report: tool_observation_journal.OpenReport = .{};
         const control = try project_rule_activation.RunControl.initWithOptions(
@@ -4244,7 +4286,7 @@ pub const AgentSession = struct {
                 self.abandoned_run_notice = kept;
             } else |_| {}
         }
-        switch (self.run_control.project_rules) {
+        switch (if (project_rules) |enabled| (if (enabled) ProjectRules.enforced else ProjectRules.ignored) else self.run_control.project_rules) {
             .ignored => {},
             .enforced => control.loadProjectGate(self.workspace.root, &self.abort_signal) catch |err| {
                 control.deinit();

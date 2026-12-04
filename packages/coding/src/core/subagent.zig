@@ -94,7 +94,22 @@ pub fn captureTranscript(allocator: std.mem.Allocator, messages: []const msg.Mes
     out.* = .{ .last_text = last_text, .bash_commands = owned_commands };
 }
 
+pub const RunGates = struct {
+    progress_updates: @FieldType(agent_loop.Options, "progress_updates") = false,
+    progress_updates_observe: @FieldType(agent_loop.Options, "progress_updates_observe") = false,
+    check_gate: @FieldType(agent_loop.Options, "check_gate") = null,
+    isolated_verifier: @FieldType(agent_loop.Options, "isolated_verifier") = null,
+    learning_turn: @FieldType(agent_loop.Options, "learning_turn") = null,
+    test_integrity: @FieldType(agent_loop.Options, "test_integrity") = null,
+    stall_gate: @FieldType(agent_loop.Options, "stall_gate") = null,
+    stall_gate_thresholds: @FieldType(agent_loop.Options, "stall_gate_thresholds") = .{},
+    delivery_cadence: @FieldType(agent_loop.Options, "delivery_cadence") = false,
+    delivery_cadence_observe: @FieldType(agent_loop.Options, "delivery_cadence_observe") = false,
+    delivery_cadence_thresholds: @FieldType(agent_loop.Options, "delivery_cadence_thresholds") = .{},
+};
+
 pub const SpawnOptions = struct {
+    run_gates: ?RunGates = null,
     preview: @import("metacodes-ai").preview.Features = .none,
     /// Explicit host selections, also used when continuing a prebuilt root
     /// conversation. Fresh child calls leave them disabled by default.
@@ -133,6 +148,7 @@ pub const SpawnOptions = struct {
     /// 父 agent 的 dyn_registry，子 agent 共享同一套 Skill/MCP 工具。
     dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry = null,
     resource_lease: ?@import("../tools/context.zig").ResourceLease = null,
+    request_gate: ?@import("request_gate.zig").Gate = null,
     skills_set: ?*const @import("../skills/skill.zig").SkillSet = null,
     /// 子 agent 可见的工具白名单(空 = 继承父全部)。已经应用永久禁用集 + def 过滤。
     /// 注意:此处覆盖 tool_defs 参数本身;子 agent_loop 用这个 tool_defs 跑。
@@ -307,6 +323,7 @@ pub fn spawnAgentSink(
     defer if (child_kg) |*kg| kg.deinit();
     const child_kg_ptr: ?*@import("../kg/client.zig").KgClient = if (child_kg) |*kg| kg else null;
 
+    const run_gates = opts.run_gates orelse RunGates{};
     const result = try agent_loop.run(
         &conv,
         prov,
@@ -314,6 +331,19 @@ pub fn spawnAgentSink(
         ctx_to_use,
         .{
             .max_turns = opts.max_turns,
+            .root_process_obligations = opts.run_gates != null,
+            .progress_updates = run_gates.progress_updates,
+            .progress_updates_observe = run_gates.progress_updates_observe,
+            .check_gate = run_gates.check_gate,
+            .isolated_verifier = run_gates.isolated_verifier,
+            .learning_turn = run_gates.learning_turn,
+            .test_integrity = run_gates.test_integrity,
+            .stall_gate = run_gates.stall_gate,
+            .stall_gate_thresholds = run_gates.stall_gate_thresholds,
+            .delivery_cadence = run_gates.delivery_cadence,
+            .delivery_cadence_observe = run_gates.delivery_cadence_observe,
+            .delivery_cadence_thresholds = run_gates.delivery_cadence_thresholds,
+
             .preview = opts.preview,
             .harnessmm = opts.harnessmm,
             .rsi = opts.rsi,
@@ -333,6 +363,7 @@ pub fn spawnAgentSink(
             .agent_depth = opts.agent_depth,
             .dyn_registry = opts.dyn_registry,
             .resource_lease = opts.resource_lease,
+            .request_gate = opts.request_gate,
             .skills_set = opts.skills_set,
             .tool_dispatcher = opts.tool_dispatcher,
             .execution_policy = opts.execution_policy,

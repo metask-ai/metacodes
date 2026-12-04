@@ -22,6 +22,7 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -246,7 +247,7 @@ static void pending_wait(pending_t *pending) {
     pthread_cond_destroy(&pending->cond);
 }
 
-enum message_kind { MSG_EVENT = 1, MSG_UI = 2, MSG_DONE = 3, MSG_TOOL = 4, MSG_PENDING_INPUT = 5 };
+enum message_kind { MSG_EVENT = 1, MSG_UI = 2, MSG_DONE = 3, MSG_TOOL = 4, MSG_PENDING_INPUT = 5, MSG_REQUEST_GATE = 6, MSG_CONSTRAINT_RELEASE = 7 };
 
 typedef struct {
     enum message_kind kind;
@@ -256,6 +257,9 @@ typedef struct {
     uint32_t status;        /* MSG_DONE */
     int is_run_event;
     uint64_t run_id;
+    uint64_t constraint_id;
+    uint64_t max_input_tokens;
+    uint64_t max_output_tokens;
     metask_agentcore_run_result_v1 result; /* MSG_DONE */
 } message_t;
 
@@ -549,7 +553,64 @@ typedef struct {
     uint32_t max_turns;
     uint32_t stream_retry_budget;
     uint32_t input_kind;
+    metask_agentcore_run_constraints_v1 *constraints;
+    atomic_uint constraint_owners;
+    int lifecycle_active;
 } session_t;
+
+typedef struct {
+    session_t *session;
+    uint64_t id;
+    atomic_uint refs;
+    message_t *release_message;
+} constraint_context_t;
+
+static uint32_t constraint_retain(void *raw) {
+    constraint_context_t *ctx = (constraint_context_t *)raw;
+    atomic_fetch_add(&ctx->refs, 1);
+    atomic_fetch_add(&ctx->session->constraint_owners, 1);
+    return METASK_AGENTCORE_STATUS_OK;
+}
+
+static void constraint_drop(constraint_context_t *ctx) {
+    if (atomic_fetch_sub(&ctx->refs, 1) != 1) return;
+    message_t *message = ctx->release_message;
+    if (message) {
+        message->kind = MSG_CONSTRAINT_RELEASE;
+        message->constraint_id = ctx->id;
+        if (napi_call_threadsafe_function(ctx->session->tsfn, message, napi_tsfn_blocking) != napi_ok) free(message);
+    }
+    free(ctx);
+}
+
+static void constraint_release(void *raw) {
+    constraint_context_t *ctx = (constraint_context_t *)raw;
+    atomic_fetch_sub(&ctx->session->constraint_owners, 1);
+    constraint_drop(ctx);
+}
+
+static uint32_t constraint_request(void *raw, const metask_agentcore_run_context_v1 *run, const metask_agentcore_request_bound_v1 *bound) {
+    constraint_context_t *ctx = (constraint_context_t *)raw;
+    message_t *message = (message_t *)calloc(1, sizeof(message_t));
+    if (!message || !run || !bound) { free(message); return 2; }
+    message->data = copy_bytes(run->session_id.ptr, (size_t)run->session_id.len);
+    if (!message->data.ptr && run->session_id.len) { free(message); return 2; }
+    pending_t pending;
+    pending_init(&pending);
+    message->kind = MSG_REQUEST_GATE;
+    message->pending = &pending;
+    message->constraint_id = ctx->id;
+    message->run_id = run->run_id;
+    message->max_input_tokens = bound->max_input_tokens;
+    message->max_output_tokens = bound->max_output_tokens;
+    if (napi_call_threadsafe_function(ctx->session->tsfn, message, napi_tsfn_blocking) != napi_ok) {
+        free(message->data.ptr); free(message);
+        pending_finish(&pending, 2, (owned_t){NULL,0});
+    }
+    pending_wait(&pending);
+    free(pending.result.ptr);
+    return pending.status;
+}
 
 static uint32_t session_pending_input(void *ctx, const metask_agentcore_run_context_v1 *run) {
     if (run == NULL) return 2;
@@ -631,7 +692,7 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
     if (env == NULL) {
         if (message->pending) {
             owned_t none = {NULL, 0};
-            pending_finish(message->pending, message->kind == MSG_PENDING_INPUT ? 2 : METASK_AGENTCORE_UI_UNAVAILABLE, none);
+            pending_finish(message->pending, (message->kind == MSG_PENDING_INPUT || message->kind == MSG_REQUEST_GATE) ? 2 : METASK_AGENTCORE_UI_UNAVAILABLE, none);
         }
         free(message->data.ptr);
         free(message);
@@ -645,6 +706,25 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
         napi_create_string_utf8(env, "event", NAPI_AUTO_LENGTH, &argv[0]);
         argv[1] = make_string(env, &message->data);
         napi_get_boolean(env, message->is_run_event, &argv[2]);
+        argc = 3;
+    } else if (message->kind == MSG_CONSTRAINT_RELEASE) {
+        napi_create_string_utf8(env, "constraint_release", NAPI_AUTO_LENGTH, &argv[0]);
+        napi_create_double(env, (double)message->constraint_id, &argv[1]);
+        argc = 2;
+    } else if (message->kind == MSG_REQUEST_GATE) {
+        napi_create_string_utf8(env, "request_gate", NAPI_AUTO_LENGTH, &argv[0]);
+        argv[1] = make_external_pending(env, message->pending);
+        napi_create_object(env, &argv[2]);
+        napi_value value;
+        napi_create_double(env, (double)message->constraint_id, &value);
+        napi_set_named_property(env, argv[2], "constraintId", value);
+        napi_create_double(env, (double)message->run_id, &value);
+        napi_set_named_property(env, argv[2], "runId", value);
+        napi_set_named_property(env, argv[2], "sessionId", make_string(env, &message->data));
+        napi_create_bigint_uint64(env, message->max_input_tokens, &value);
+        napi_set_named_property(env, argv[2], "maxInputTokens", value);
+        napi_create_bigint_uint64(env, message->max_output_tokens, &value);
+        napi_set_named_property(env, argv[2], "maxOutputTokens", value);
         argc = 3;
     } else if (message->kind == MSG_PENDING_INPUT) {
         napi_create_string_utf8(env, "pending_input", NAPI_AUTO_LENGTH, &argv[0]);
@@ -690,9 +770,9 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
     if (napi_call_function(env, undefined, callback, argc, argv, NULL) != napi_ok) {
         napi_value ignored;
         napi_get_and_clear_last_exception(env, &ignored);
-        if (message->kind == MSG_UI || message->kind == MSG_PENDING_INPUT) {
+        if (message->kind == MSG_UI || message->kind == MSG_PENDING_INPUT || message->kind == MSG_REQUEST_GATE) {
             owned_t none = {NULL, 0};
-            pending_finish(message->pending, message->kind == MSG_PENDING_INPUT ? 2 : METASK_AGENTCORE_UI_UNAVAILABLE, none);
+            pending_finish(message->pending, (message->kind == MSG_PENDING_INPUT || message->kind == MSG_REQUEST_GATE) ? 2 : METASK_AGENTCORE_UI_UNAVAILABLE, none);
         }
     }
     free(message->data.ptr);
@@ -714,6 +794,10 @@ static session_t *get_session(napi_env env, napi_value value) {
         return NULL;
     }
     session_t *session = (session_t *)data;
+    if (session->lifecycle_active) {
+        napi_throw_error(env, "BUSY", "a Session lifecycle operation is active");
+        return NULL;
+    }
     if (session->destroyed) {
         napi_throw_error(env, "INVALID_STATE", "session is closed");
         return NULL;
@@ -789,6 +873,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         napi_throw_error(env, NULL, "out of memory");
         goto done;
     }
+    atomic_init(&session->constraint_owners, 0);
     napi_value resource_name;
     napi_create_string_utf8(env, "metacodes.session", NAPI_AUTO_LENGTH, &resource_name);
     if (napi_create_threadsafe_function(env, argv[2], NULL, resource_name, 0, 1, NULL, NULL,
@@ -853,7 +938,14 @@ static void *run_thread(void *arg) {
     memset(result, 0, sizeof(*result));
     result->struct_size = (uint32_t)sizeof(*result);
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
-    uint32_t status = g_api->session->run_input(session->handle, session->run_id, &input, &options, result, &diagnostic);
+    uint32_t status;
+    if (session->constraints) {
+        status = g_api->session->run_input_constrained(session->handle, session->run_id, &input, &options, session->constraints, result, &diagnostic);
+        if (session->constraints->ctx) constraint_drop((constraint_context_t *)session->constraints->ctx);
+        free((void *)session->constraints->policy_json.ptr);
+        free(session->constraints);
+        session->constraints = NULL;
+    } else status = g_api->session->run_input(session->handle, session->run_id, &input, &options, result, &diagnostic);
     if (message == NULL) {
         g_api->buffer_release(&diagnostic);
         return NULL; /* out of memory: the Promise cannot be settled */
@@ -872,8 +964,8 @@ static void *run_thread(void *arg) {
 /* sessionRun(session, runId, text, maxTurns, streamRetryBudget): starts the Run;
  * completion is a "done" dispatch. */
 static napi_value session_run(napi_env env, napi_callback_info info) {
-    size_t argc = 6;
-    napi_value argv[6];
+    size_t argc = 9;
+    napi_value argv[9];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     session_t *session = get_session(env, argv[0]);
     if (session == NULL) return NULL;
@@ -900,6 +992,35 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
         napi_throw_type_error(env, NULL, "invalid input kind");
         return NULL;
     }
+    if (argc >= 7) {
+        napi_valuetype type;
+        napi_typeof(env, argv[6], &type);
+        if (type == napi_string) {
+            if (g_api->session->struct_size < sizeof(*g_api->session) || !g_api->session->run_input_constrained) {
+                free(text.ptr); napi_throw_error(env, "UNSUPPORTED", "the library has no per-Run constraints extension"); return NULL;
+            }
+            owned_t json;
+            if (!get_string(env, argv[6], &json)) { free(text.ptr); return NULL; }
+            metask_agentcore_run_constraints_v1 *descriptor = calloc(1, sizeof(*descriptor));
+            if (!descriptor) { free(text.ptr); free(json.ptr); napi_throw_error(env, NULL, "out of memory"); return NULL; }
+            descriptor->struct_size = sizeof(*descriptor);
+            descriptor->policy_json = view_of(&json);
+            uint32_t enabled = 0;
+            if (argc >= 9) napi_get_value_uint32(env, argv[8], &enabled);
+            if (enabled) {
+                constraint_context_t *ctx = calloc(1, sizeof(*ctx));
+                if (!ctx) { free(text.ptr); free(json.ptr); free(descriptor); napi_throw_error(env,NULL,"out of memory"); return NULL; }
+                int64_t token = 0;
+                napi_get_value_int64(env, argv[7], &token);
+                ctx->release_message = calloc(1, sizeof(message_t));
+                if (!ctx->release_message) { free(ctx); free(descriptor); free(json.ptr); free(text.ptr); napi_throw_error(env, NULL, "out of memory"); return NULL; }
+                ctx->session = session; ctx->id = (uint64_t)token; atomic_init(&ctx->refs, 1);
+                descriptor->ctx = ctx; descriptor->on_request = constraint_request;
+                descriptor->retain = constraint_retain; descriptor->release = constraint_release;
+            }
+            session->constraints = descriptor;
+        }
+    }
     session->input_kind = input_kind;
     session->text = text;
     session->max_turns = max_turns;
@@ -918,6 +1039,10 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
         napi_unref_threadsafe_function(env, session->tsfn);
         free(session->text.ptr);
         session->text.ptr = NULL;
+        if (session->constraints) {
+            if (session->constraints->ctx) constraint_drop((constraint_context_t *)session->constraints->ctx);
+            free((void *)session->constraints->policy_json.ptr); free(session->constraints); session->constraints = NULL;
+        }
         napi_throw_error(env, NULL, "cannot start the Run thread");
     }
     return NULL;
@@ -1123,6 +1248,10 @@ static napi_value session_stop_background(napi_env env, napi_callback_info info)
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     session_t *session = get_session(env, argv[0]);
     if (session == NULL) return NULL;
+    if (atomic_load(&session->constraint_owners) != 0) {
+        napi_throw_error(env, "BUSY", "leased request callbacks require the async lifecycle method"); return NULL;
+    }
+
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->jobs->stop_all(session->handle, &diagnostic);
     if (status != METASK_AGENTCORE_STATUS_OK) {
@@ -1223,6 +1352,10 @@ static napi_value session_destroy(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     session_t *session = get_session(env, argv[0]);
     if (session == NULL) return NULL;
+    if (atomic_load(&session->constraint_owners) != 0) {
+        napi_throw_error(env, "BUSY", "leased request callbacks require the async lifecycle method"); return NULL;
+    }
+
     if (session->running) {
         napi_throw_error(env, "BUSY", "cannot close a session while a Run is active");
         return NULL;
@@ -1238,6 +1371,77 @@ static napi_value session_destroy(napi_env env, napi_callback_info info) {
     session->handle = NULL;
     napi_release_threadsafe_function(session->tsfn, napi_tsfn_release);
     return NULL;
+}
+
+typedef struct {
+    session_t *session;
+    int destroy;
+    uint32_t status;
+    metask_agentcore_owned_bytes_v1 diagnostic;
+    napi_deferred deferred;
+    napi_async_work work;
+    napi_ref owner;
+} lifecycle_work_t;
+
+static void lifecycle_execute(napi_env env, void *raw) {
+    (void)env;
+    lifecycle_work_t *work = (lifecycle_work_t *)raw;
+    work->status = work->destroy
+        ? g_api->session->destroy(work->session->handle, &work->diagnostic)
+        : g_api->jobs->stop_all(work->session->handle, &work->diagnostic);
+}
+
+static void lifecycle_complete(napi_env env, napi_status completion, void *raw) {
+    lifecycle_work_t *work = (lifecycle_work_t *)raw;
+    work->session->running = 0;
+    work->session->lifecycle_active = 0;
+    if (completion == napi_ok && work->status == METASK_AGENTCORE_STATUS_OK) {
+        if (work->destroy) {
+            work->session->destroyed = 1;
+            work->session->handle = NULL;
+            napi_release_threadsafe_function(work->session->tsfn, napi_tsfn_release);
+        }
+        napi_value value;
+        napi_get_undefined(env, &value);
+        napi_resolve_deferred(env, work->deferred, value);
+        g_api->buffer_release(&work->diagnostic);
+    } else {
+        if (completion != napi_ok) work->status = METASK_AGENTCORE_STATUS_INTERNAL_ERROR;
+        throw_status(env, work->destroy ? "session.destroy" : "jobs.stop_all", work->status, &work->diagnostic);
+        napi_value error;
+        napi_get_and_clear_last_exception(env, &error);
+        napi_reject_deferred(env, work->deferred, error);
+    }
+    napi_delete_reference(env, work->owner);
+    napi_delete_async_work(env, work->work);
+    free(work);
+}
+
+static napi_value session_lifecycle_async(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    void *mode = NULL;
+    napi_get_cb_info(env, info, &argc, argv, NULL, &mode);
+    session_t *session = get_session(env, argv[0]);
+    if (!session) return NULL;
+    if (session->running) { napi_throw_error(env,"BUSY","a Session operation is already active"); return NULL; }
+    lifecycle_work_t *work = calloc(1,sizeof(*work));
+    if (!work) { napi_throw_error(env,NULL,"out of memory"); return NULL; }
+    work->session = session;
+    work->destroy = mode != NULL;
+    work->status = METASK_AGENTCORE_STATUS_INTERNAL_ERROR;
+    napi_value promise, name;
+    napi_create_string_utf8(env,"AgentCore lifecycle",NAPI_AUTO_LENGTH,&name);
+    napi_create_promise(env,&work->deferred,&promise);
+    napi_create_reference(env,argv[0],1,&work->owner);
+    if (napi_create_async_work(env,NULL,name,lifecycle_execute,lifecycle_complete,work,&work->work) != napi_ok || napi_queue_async_work(env,work->work) != napi_ok) {
+        if (work->work) napi_delete_async_work(env,work->work);
+        napi_delete_reference(env,work->owner);
+        free(work); napi_throw_error(env,NULL,"cannot queue Session lifecycle work"); return NULL;
+    }
+    session->running = 1;
+    session->lifecycle_active = 1;
+    return promise;
 }
 
 /* completeCall(pendingExternal, status, text?) answers a tool call or UI request. */
@@ -1326,6 +1530,12 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionSetPermissionMode", session_set_permission_mode);
     EXPORT("sessionRewindToUserMessage", session_rewind_to_user_message);
     EXPORT("sessionDestroy", session_destroy);
+    napi_value lifecycle;
+    napi_create_function(env,"sessionDestroyAsync",NAPI_AUTO_LENGTH,session_lifecycle_async,(void *)1,&lifecycle);
+    napi_set_named_property(env,exports,"sessionDestroyAsync",lifecycle);
+    napi_create_function(env,"sessionStopBackgroundAsync",NAPI_AUTO_LENGTH,session_lifecycle_async,NULL,&lifecycle);
+    napi_set_named_property(env,exports,"sessionStopBackgroundAsync",lifecycle);
+
     EXPORT("completeCall", complete_call);
     napi_value revision;
     napi_create_uint32(env, METASK_AGENTCORE_ABI_REVISION, &revision);

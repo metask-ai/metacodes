@@ -1,6 +1,8 @@
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
+mod constraints;
 pub mod raw;
+pub use constraints::{RequestBound, RunConstraints};
 pub use raw::*;
 
 use std::ffi::c_void;
@@ -215,14 +217,28 @@ impl RuntimeApi {
     }
 }
 
+#[repr(C)]
+struct SessionPrefixV1 {
+    pub struct_size: u32,
+    pub reserved0: u32,
+    pub create: metask_agentcore_session_create_fn_v1,
+    pub destroy: metask_agentcore_session_destroy_fn_v1,
+    pub run_input: metask_agentcore_session_run_input_fn_v1,
+    pub abort: metask_agentcore_session_abort_fn_v1,
+    pub submit_input: metask_agentcore_session_submit_input_fn_v1,
+    pub update_credential: metask_agentcore_session_update_credential_fn_v1,
+    pub run_shell: metask_agentcore_session_json_request_fn_v1,
+    pub request_background: metask_agentcore_session_request_background_fn_v1,
+}
+
 #[derive(Clone, Copy)]
 pub struct SessionApi {
     raw: NonNull<raw::metask_agentcore_session_api_v1>,
 }
 
 impl SessionApi {
-    fn table(self) -> &'static raw::metask_agentcore_session_api_v1 {
-        unsafe { self.raw.as_ref() }
+    fn table(self) -> &'static SessionPrefixV1 {
+        unsafe { &*self.raw.as_ptr().cast::<SessionPrefixV1>() }
     }
 
     pub fn create(self) -> raw::metask_agentcore_session_create_fn_v1 {
@@ -230,6 +246,14 @@ impl SessionApi {
     }
     pub fn destroy(self) -> raw::metask_agentcore_session_destroy_fn_v1 {
         self.table().destroy
+    }
+    pub fn run_input_constrained(
+        self,
+    ) -> raw::metask_agentcore_session_run_input_constrained_fn_v1 {
+        if self.table().struct_size < 80 {
+            return None;
+        }
+        unsafe { (*self.raw.as_ptr()).run_input_constrained }
     }
     pub fn run_input(self) -> raw::metask_agentcore_session_run_input_fn_v1 {
         self.table().run_input
@@ -841,8 +865,12 @@ unsafe fn validate_session_api(ptr: *const raw::metask_agentcore_session_api_v1)
     {
         return false;
     }
-    let table = unsafe { &*ptr };
-    table.struct_size as usize == size_of::<raw::metask_agentcore_session_api_v1>()
+    let prefix = unsafe { &*ptr.cast::<AbiPrefixV1>() };
+    if prefix.struct_size < 72 {
+        return false;
+    }
+    let table = unsafe { &*ptr.cast::<SessionPrefixV1>() };
+    table.struct_size >= 72
         && table.reserved0 == 0
         && table.create.is_some()
         && table.destroy.is_some()
@@ -1211,7 +1239,9 @@ pub fn permission_mode_code(name: &str) -> Option<u32> {
         "acceptEdits" | "accept_edits" => Some(raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS),
         "auto" => Some(raw::METASK_AGENTCORE_PERMISSION_AUTO),
         "dontAsk" | "dont_ask" => Some(raw::METASK_AGENTCORE_PERMISSION_DONT_ASK),
-        "bypassPermissions" | "bypass_permissions" | "bypass" => Some(raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS),
+        "bypassPermissions" | "bypass_permissions" | "bypass" => {
+            Some(raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS)
+        }
         _ => None,
     };
     spelled(name).or_else(|| spelled(&name.replace('-', "_")))
@@ -1233,6 +1263,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discovery_does_not_read_an_optional_tail_from_a_72_byte_session_table() {
+        let api = Api::discover().unwrap();
+        let mut prefix = unsafe { ptr::read((*api.as_raw()).session.cast::<SessionPrefixV1>()) };
+        assert_eq!(size_of::<SessionPrefixV1>(), 72);
+        prefix.struct_size = 72;
+        let mut root = unsafe { *api.as_raw() };
+        root.session = (&prefix as *const SessionPrefixV1).cast();
+        let legacy = unsafe { Api::from_raw(&root) }.unwrap();
+        assert!(legacy.session().run_input().is_some());
+        assert!(legacy.session().run_input_constrained().is_none());
+    }
+
+    #[test]
     fn permission_mode_names_map_to_their_codes() {
         let path = std::env::var("METACODES_PERMISSION_MODES_FIXTURE")
             .unwrap_or_else(|_| "tests/contract/abi/permission_modes.tsv".into());
@@ -1241,18 +1284,34 @@ mod tests {
             let mut columns = row.split('\t');
             let name = columns.next().unwrap();
             let code: u32 = columns.next().unwrap().parse().unwrap();
-            assert_eq!(permission_mode_code(name), if code == 0 { None } else { Some(code) }, "{name}");
+            assert_eq!(
+                permission_mode_code(name),
+                if code == 0 { None } else { Some(code) },
+                "{name}"
+            );
             if code != 0 {
                 let canonical = row.split('\t').nth(4).unwrap();
                 assert_eq!(permission_mode_name(code), Some(canonical), "{name}");
             }
         }
-        assert_eq!(permission_mode_code("accept-edits"), Some(raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS));
-        assert_eq!(permission_mode_code("bypass"), Some(raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS));
-        assert_eq!(permission_mode_code("prompt"), Some(raw::METASK_AGENTCORE_PERMISSION_DEFAULT));
+        assert_eq!(
+            permission_mode_code("accept-edits"),
+            Some(raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS)
+        );
+        assert_eq!(
+            permission_mode_code("bypass"),
+            Some(raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS)
+        );
+        assert_eq!(
+            permission_mode_code("prompt"),
+            Some(raw::METASK_AGENTCORE_PERMISSION_DEFAULT)
+        );
         assert_eq!(permission_mode_code("plan"), None);
         for code in 1..=5 {
-            assert_eq!(permission_mode_code(permission_mode_name(code).unwrap()), Some(code));
+            assert_eq!(
+                permission_mode_code(permission_mode_name(code).unwrap()),
+                Some(code)
+            );
         }
     }
 
@@ -1260,12 +1319,21 @@ mod tests {
     fn revision_fifteen_layout_codes_and_host_buffer_helpers_are_exact() {
         assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 30);
         assert_eq!(raw::METASK_AGENTCORE_PREVIEW_ALL, 31);
-        assert_eq!(std::mem::size_of::<raw::metask_agentcore_runtime_settings_v1>(), 120);
-        assert_eq!(std::mem::size_of::<raw::metask_agentcore_model_price_v1>(), 72);
+        assert_eq!(
+            std::mem::size_of::<raw::metask_agentcore_runtime_settings_v1>(),
+            120
+        );
+        assert_eq!(
+            std::mem::size_of::<raw::metask_agentcore_model_price_v1>(),
+            72
+        );
         assert_eq!(raw::METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1, 16_384);
         assert_eq!(raw::METASK_AGENTCORE_MAX_AUTH_REQUEST_BYTES_V1, 4_096);
         assert_eq!(raw::METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1, 64);
-        assert_eq!(raw::METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1, 16_777_216);
+        assert_eq!(
+            raw::METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1,
+            16_777_216
+        );
         assert_eq!(size_of::<raw::metask_agentcore_submitted_input_v1>(), 48);
         assert_eq!(size_of::<raw::metask_agentcore_input_receipt_v1>(), 24);
         assert_eq!(size_of::<raw::metask_agentcore_run_result_v1>(), 72);
@@ -1289,15 +1357,24 @@ mod tests {
         );
         assert_eq!(raw::METASK_AGENTCORE_STATUS_SKILL_CATALOG_INCOMPLETE, 27);
         assert_eq!(raw::METASK_AGENTCORE_STATUS_IMAGE_INPUT_UNSUPPORTED, 28);
-        assert_eq!(raw::METASK_AGENTCORE_STATUS_IMAGE_INPUT_CAPABILITY_UNKNOWN, 29);
-        assert_eq!(raw::METASK_AGENTCORE_STATUS_MESSAGE_POSITION_OUT_OF_RANGE, 31);
+        assert_eq!(
+            raw::METASK_AGENTCORE_STATUS_IMAGE_INPUT_CAPABILITY_UNKNOWN,
+            29
+        );
+        assert_eq!(
+            raw::METASK_AGENTCORE_STATUS_MESSAGE_POSITION_OUT_OF_RANGE,
+            31
+        );
         assert_eq!(raw::METASK_AGENTCORE_STATUS_NOT_USER_MESSAGE, 32);
         assert_eq!(raw::METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED, 33);
         assert_eq!(raw::METASK_AGENTCORE_STATUS_CONFIG_CONFLICT, 34);
         assert_eq!(raw::METASK_AGENTCORE_CAPABILITY_SUPPORTED, 1);
         assert_eq!(raw::METASK_AGENTCORE_CAPABILITY_UNSUPPORTED, 2);
         assert_eq!(raw::METASK_AGENTCORE_MAX_MODEL_CAPABILITIES_V1, 256);
-        assert_eq!(raw::METASK_AGENTCORE_MAX_MODEL_CAPABILITY_MODEL_BYTES_V1, 256);
+        assert_eq!(
+            raw::METASK_AGENTCORE_MAX_MODEL_CAPABILITY_MODEL_BYTES_V1,
+            256
+        );
         assert_eq!(size_of::<raw::metask_agentcore_model_capability_v1>(), 40);
         assert_eq!(
             size_of::<raw::metask_agentcore_session_host_config_v1>(),
@@ -1326,7 +1403,17 @@ mod tests {
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_SUPERSEDED, 2);
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_REJECTED, 3);
         assert_eq!(size_of::<raw::metask_agentcore_runtime_api_v1>(), 40);
-        assert_eq!(size_of::<raw::metask_agentcore_session_api_v1>(), 72);
+        assert_eq!(size_of::<raw::metask_agentcore_session_api_v1>(), 80);
+        assert_eq!(size_of::<raw::metask_agentcore_run_constraints_v1>(), 72);
+        assert_eq!(size_of::<raw::metask_agentcore_request_bound_v1>(), 24);
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_session_api_v1, run_input_constrained),
+            72
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_run_constraints_v1, on_request),
+            32
+        );
         assert_eq!(size_of::<raw::metask_agentcore_session_callbacks_v1>(), 88);
         assert_eq!(
             std::mem::offset_of!(raw::metask_agentcore_session_callbacks_v1, flags),

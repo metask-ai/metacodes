@@ -432,6 +432,8 @@ pub const VerifyRequest = struct {
 /// directory, dynamic registry, MCP sessions, host services or transcript:
 /// the verifier cannot receive what these fields would carry.
 pub const Deps = struct {
+    request_gate: ?@import("request_gate.zig").Gate = null,
+    execution_policy: ?@import("../tools/context.zig").ToolExecutionPolicy = null,
     preview: @import("metacodes-ai").preview.Features = .none,
     provider: provider_mod.Provider,
     anthropic_client: ?*client_mod.Client = null,
@@ -594,6 +596,8 @@ fn runSpawn(
         .{
             .preview = deps.preview,
             .max_turns = request.budget.max_turns,
+            .request_gate = deps.request_gate,
+            .execution_policy = deps.execution_policy,
             .system_prompt = CHARTER,
             .cost_budget_usd = request.budget.cost_usd,
             .session = deps.session,
