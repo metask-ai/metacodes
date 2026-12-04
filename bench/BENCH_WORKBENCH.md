@@ -674,9 +674,12 @@ metacodes-bench provider remove --id gw
 
 - **Base URL**: `http(s)://host`, `http(s)://host/v1`, or a prefixed
   `http(s)://host/prefix/v1` (a pasted
-  `/chat/completions`, `/responses` or `/messages` URL is trimmed).
+  `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/v1/models`
+  URL is trimmed to its base).
   Anthropic also accepts its displayed canonical `http(s)://host/prefix`
-  address when editing an entry. Other OpenAI paths, encoded path segments,
+  address when editing an entry, including prefixes ending in `messages`,
+  `responses`, `chat/completions` or `models`. Reimporting the displayed
+  address preserves the route revision and probe results. Other OpenAI paths, encoded path segments,
   empty segments and relative segments are refused. The credential relay
   forwards only the supported API endpoints
   under the configured prefix; a provider's channels must share one origin

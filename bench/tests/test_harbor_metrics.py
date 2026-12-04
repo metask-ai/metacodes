@@ -400,12 +400,20 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(original['custom_providers']['p']['channels'][0]['base_url'], 'https://provider.example/v1')
 
     def test_prefixed_routes_use_canonical_container_endpoints(self):
+        from bench.harbor.command import HARNESSES, relay_base_url
+
         original = {'custom_providers': {'p': {'channels': [
+            {'protocol': 'openai_chat', 'base_url': 'https://provider.example/h200-glm/v1'},
             {'protocol': 'openai_responses', 'base_url': 'https://provider.example/h200-glm/v1'},
             {'protocol': 'anthropic_messages', 'base_url': 'https://provider.example/h200-glm'}]}}}
         changed = routed_config(original, 'p', 'http://172.17.0.1:1234', 'task__one')
         self.assertEqual([c['base_url'] for c in changed['custom_providers']['p']['channels']],
-                         ['http://172.17.0.1:1234/task__one/v1', 'http://172.17.0.1:1234/task__one'])
+                         ['http://172.17.0.1:1234/task__one/v1', 'http://172.17.0.1:1234/task__one/v1',
+                          'http://172.17.0.1:1234/task__one'])
+        for harness, entry in HARNESSES.items():
+            with self.subTest(harness=harness):
+                channel = next(c for c in changed['custom_providers']['p']['channels'] if c['protocol'] == entry['protocol'])
+                self.assertEqual(relay_base_url('http://172.17.0.1:1234/', 'task__one', harness), channel['base_url'])
         self.assertEqual(original['custom_providers']['p']['channels'][0]['base_url'],
                          'https://provider.example/h200-glm/v1')
 

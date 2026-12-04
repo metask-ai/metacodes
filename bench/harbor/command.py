@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from bench.workbuddy.trace import TraceError, load_trace_ir
+from bench.harbor.profiling import channel_base
 
 # Where the bundle lands in the task container.  Outside the task's own tree
 # (`/app`, `/workspace`, ...) so a verifier diff never sees it.
@@ -82,7 +83,7 @@ ADVANCED_FEATURES = {
 
 HARNESSES = {
     "claude-code": {"label": "Claude Code", "agent": "bench.harbor.harnesses:ClaudeCodeHarness",
-                    "protocol": "anthropic_messages", "api_suffix": "",
+                    "protocol": "anthropic_messages",
                     "npm_packages": ("@anthropic-ai/claude-code",), "efforts": {"none": "low", "minimal": "low"},
                     "settings": {
                         "max_turns": {"label": "最多轮数", "kind": "integer", "min": 1, "max": 10000, "default": 256},
@@ -95,7 +96,7 @@ HARNESSES = {
                                              "default": 92},
                     }},
     "codex": {"label": "Codex CLI", "agent": "bench.harbor.harnesses:CodexHarness",
-              "protocol": "openai_responses", "api_suffix": "/v1",
+              "protocol": "openai_responses",
               "npm_packages": ("@openai/codex",), "efforts": {},
               "settings": {
                   "reasoning_effort": {"label": "推理强度", "kind": "choice", "optional": True,
@@ -106,7 +107,7 @@ HARNESSES = {
                                  "choices": ("disabled", "cached", "live")},
               }},
     "pi": {"label": "Pi", "agent": "bench.harbor.harnesses:PiHarness",
-           "protocol": "openai_chat", "api_suffix": "/v1",
+           "protocol": "openai_chat",
            "npm_packages": ("@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"), "efforts": {"none": "off"},
            "settings": {
                "reasoning_effort": {"label": "推理强度", "kind": "choice", "optional": True,
@@ -511,7 +512,7 @@ def harness_view(harness: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any
 
 
 def relay_base_url(proxy: str, trial: str, harness_name: str) -> str:
-    return proxy.rstrip("/") + "/" + trial + HARNESSES[harness_name]["api_suffix"]
+    return channel_base(proxy.rstrip("/") + "/" + trial, HARNESSES[harness_name]["protocol"])
 
 
 def task_difficulty(trial_dir: Path) -> str:
