@@ -7954,6 +7954,22 @@ fn sessionDestroy(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) 
     return wire.STATUS_OK;
 }
 
+fn sessionStopBackground(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    emptyError(out_error);
+    const self = sessionFrom(handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
+    const runtime = self.runtime orelse
+        return fail(wire.STATUS_INVALID_STATE, "Session has no owning Runtime", out_error);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    if (!self.tryBeginMutation()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    defer self.finishMutation();
+    self.core_session.stopBackgroundWork() catch |err|
+        return failError(if (err == error.SessionBusy) wire.STATUS_BUSY else wire.STATUS_INVALID_STATE, err, out_error);
+    self.teamwork.deinit();
+    return wire.STATUS_OK;
+}
+
 fn deinitAbiSession(self: *AbiSession, runtime: *AbiRuntime) void {
     self.clearStagedPermission();
     self.run_state_projector.deinit();
@@ -9349,6 +9365,7 @@ const jobs_api_v1 = wire.JobsApiV1{
     .cancel = SessionJsonCall(jobsCancel).run,
     .take_due = SessionJsonCall(jobsTakeDue).run,
     .list_tasks = SessionJsonCall(jobsListTasks).run,
+    .stop_all = sessionStopBackground,
 };
 
 const teamwork_api_v1 = wire.TeamworkApiV1{

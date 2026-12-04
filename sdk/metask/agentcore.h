@@ -1153,6 +1153,8 @@ typedef uint32_t (*metask_agentcore_session_restore_fn_v1)(
     metask_agentcore_owned_bytes_v1 *, metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_session_destroy_fn_v1)(
     metask_agentcore_session *, metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_session_stop_background_fn_v1)(
+    metask_agentcore_session *, metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_session_describe_fn_v1)(
     metask_agentcore_session *, metask_agentcore_owned_bytes_v1 *,
     metask_agentcore_owned_bytes_v1 *);
@@ -1458,6 +1460,7 @@ typedef struct metask_agentcore_jobs_api_v1 {
     metask_agentcore_session_json_request_fn_v1 cancel;
     metask_agentcore_session_json_request_fn_v1 take_due;
     metask_agentcore_session_json_request_fn_v1 list_tasks;
+    metask_agentcore_session_stop_background_fn_v1 stop_all;
 } metask_agentcore_jobs_api_v1;
 
 typedef struct metask_agentcore_kg_api_v1 {
@@ -1689,6 +1692,7 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->jobs->cancel != (metask_agentcore_session_json_request_fn_v1)0 &&
            api->jobs->take_due != (metask_agentcore_session_json_request_fn_v1)0 &&
            api->jobs->list_tasks != (metask_agentcore_session_json_request_fn_v1)0 &&
+           api->jobs->stop_all != (metask_agentcore_session_stop_background_fn_v1)0 &&
            api->kg != (const metask_agentcore_kg_api_v1 *)0 &&
            ((uintptr_t)api->kg % sizeof(void *)) == 0 &&
            api->kg->struct_size == sizeof(*api->kg) &&
@@ -1824,7 +1828,7 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_provider_api_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_models_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_agents_api_v1, 16);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_transcript_api_v1, 40);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_jobs_api_v1, 48);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_jobs_api_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_kg_api_v1, 32);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_teamwork_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_api_v1, 144);
@@ -1962,6 +1966,8 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, session, 32);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, session_control, 40);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, skill, 48);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_api_v1, mcp, 56);
+
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_jobs_api_v1, stop_all, 48);
 
 #undef METASK_AGENTCORE_ASSERT_OFFSET
 #undef METASK_AGENTCORE_ASSERT_SIZE

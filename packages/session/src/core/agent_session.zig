@@ -2360,6 +2360,35 @@ pub const AgentSession = struct {
         return registry.runningCount() != 0;
     }
 
+    pub fn stopBackgroundWork(self: *AgentSession) LifecycleError!void {
+        self.mutex.lock();
+        if (self.in_flight_provider_cancels != 0) {
+            self.mutex.unlock();
+            return error.SessionBusy;
+        }
+        const previous = self.state;
+        switch (previous) {
+            .idle, .poisoned => self.state = .mutating,
+            .destroying => {
+                self.mutex.unlock();
+                return error.InvalidSessionState;
+            },
+            else => {
+                self.mutex.unlock();
+                return error.SessionBusy;
+            },
+        }
+        self.mutex.unlock();
+        defer {
+            self.mutex.lock();
+            self.state = previous;
+            self.mutex.unlock();
+        }
+        if (self.agent_jobs) |*registry| registry.stop();
+        if (self.swarm) |*swarm| swarm.detachTeam();
+        if (self.jobs) |*registry| _ = registry.killAll();
+    }
+
     /// Destroy requires unique ownership of `self` and is valid only after the
     /// synchronous activity and every matching abort and `submitInput` call
     /// have returned. As

@@ -9,6 +9,12 @@ The Session task ledger is available through `jobs.list_tasks` (Zig
 `{"tasks":[...]}` snapshot, including progress and completion metadata, and can
 be read during a Run or from a callback.
 
+`jobs.stop_all` stops and joins a Session's background work while keeping its
+history, task ledger and job records readable until `session.destroy`. Zig
+exposes `api.jobs().stopAll()`, Rust `api.jobs().stop_all()`, Python
+`session.stop_background_work()` and Node `session.stopBackgroundWork()`.
+Call it after synchronous work returns; a concurrent Run returns `BUSY`.
+
 - `metask/agentcore.h` — normative C11/C++17 layout declarations;
 - `zig/` — typed Zig consumer bindings;
 - `rust/` — Rust sys bindings and build integration;

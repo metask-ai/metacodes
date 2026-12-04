@@ -1368,6 +1368,7 @@ pub const SessionRestoreFnV1 = *const fn (
 /// the same handle, including destroy. STATUS_OK invalidates the handle; any
 /// later call with that pointer is invalid.
 pub const SessionDestroyFnV1 = *const fn (?*SessionHandle, ?*OwnedBytesV1) callconv(.c) u32;
+pub const SessionStopBackgroundFnV1 = *const fn (?*SessionHandle, ?*OwnedBytesV1) callconv(.c) u32;
 pub const SessionDescribeFnV1 = *const fn (
     session: ?*SessionHandle,
     out_description_json: ?*OwnedBytesV1,
@@ -1820,6 +1821,7 @@ pub const JobsApiV1 = extern struct {
     cancel: ?SessionJsonRequestFnV1,
     take_due: ?SessionJsonRequestFnV1,
     list_tasks: ?SessionJsonRequestFnV1,
+    stop_all: ?SessionStopBackgroundFnV1,
 };
 
 pub const TeamworkApiV1 = extern struct {
@@ -1909,8 +1911,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 120), @offsetOf(ApiV1, "jobs"));
     try std.testing.expectEqual(@as(usize, 128), @offsetOf(ApiV1, "kg"));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(TranscriptApiV1));
-    try std.testing.expectEqual(@as(usize, 48), @sizeOf(JobsApiV1));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(JobsApiV1));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(JobsApiV1, "list_tasks"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(JobsApiV1, "stop_all"));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(KgApiV1));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(ApiV1, "goal"));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(ApiV1, "team"));

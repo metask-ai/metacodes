@@ -694,6 +694,10 @@ impl JobsApi {
     pub fn list_tasks(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
         self.table().list_tasks
     }
+
+    pub fn stop_all(self) -> raw::metask_agentcore_session_stop_background_fn_v1 {
+        self.table().stop_all
+    }
 }
 
 unsafe fn validate_jobs_api(ptr: *const raw::metask_agentcore_jobs_api_v1) -> bool {
@@ -710,6 +714,7 @@ unsafe fn validate_jobs_api(ptr: *const raw::metask_agentcore_jobs_api_v1) -> bo
         && table.cancel.is_some()
         && table.take_due.is_some()
         && table.list_tasks.is_some()
+        && table.stop_all.is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -1328,7 +1333,11 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_models_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_agents_api_v1>(), 16);
         assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 40);
-        assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 48);
+        assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 56);
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_jobs_api_v1, stop_all),
+            48
+        );
         assert_eq!(size_of::<raw::metask_agentcore_kg_api_v1>(), 32);
         assert_eq!(size_of::<raw::metask_agentcore_teamwork_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_api_v1>(), 144);

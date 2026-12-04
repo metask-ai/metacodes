@@ -105,9 +105,9 @@ optional-capability negotiation, or compatibility shim:
 - `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 30`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
-  40, 72, 104, 40, 104, 40, 40, 80, 56, 40, 16, 40, 32, 32, and 16 bytes;
-- the root plus child tables expose 80 functions: root `buffer_release` and
-  79 domain slots;
+  40, 72, 128, 40, 104, 40, 40, 80, 56, 40, 16, 40, 56, 32, and 40 bytes;
+- the root plus child tables expose 89 functions: root `buffer_release` and
+  88 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
@@ -234,7 +234,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 96 | `models` | non-null 40-byte table |
 | 104 | `agents` | non-null 16-byte table |
 | 112 | `transcript` | non-null 40-byte table |
-| 120 | `jobs` | non-null 48-byte table |
+| 120 | `jobs` | non-null 56-byte table |
 | 128 | `kg` | non-null 32-byte table |
 | 136 | `teamwork` | non-null 40-byte table |
 
@@ -255,7 +255,7 @@ these mandatory slots in this order:
 | Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota` |
 | Agents | `list` |
 | Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session` |
-| Jobs | `list`, `describe`, `cancel`, `take_due` |
+| Jobs | `list`, `describe`, `cancel`, `take_due`, `list_tasks`, `stop_all` |
 | Kg | `status`, `plan_view`, `sync` |
 | Teamwork | `snapshot`, `prepare`, `interview`, `start` |
 
@@ -3168,6 +3168,23 @@ item stays opaque). Messages before `compact_boundary` were summarized into
 `compact_summary` for the model and are still listed.
 
 ### Background jobs
+
+`jobs->stop_all(session, out_error)` stops and joins this Session's background
+agents, detaches its team, stops its background shell processes and closes its
+teamwork work. It reuses the core's existing shutdown operations. It does not
+destroy the Session, unregister its id or free its conversation, task ledger,
+job records or output files. On a usable Session these remain readable until `session->destroy`.
+Other Sessions are unaffected. Repeating the call is allowed; background agent
+admission stays closed after stopping, as in the CLI shutdown operation.
+
+Call it after the Session's synchronous work and abort calls have returned.
+A Run, compact, checkpoint or other mutation in progress returns `BUSY`,
+including a call made from that Run's callbacks. Cleanup remains available
+after a poisoned Run. A successful call does not clear poison. The call returns
+a status and optional diagnostic, without allocating a JSON result. The Jobs
+table appends this slot at offset 48 and is 56 bytes in Revision 30. Zig exposes
+`jobs().stopAll()`, Rust `jobs().stop_all()`, Python
+`Session.stop_background_work()` and Node `Session.stopBackgroundWork()`.
 
 The `jobs` table lists, reads and stops one Session's background work: the
 shell commands its `Bash` tool started with `run_in_background` (`shell`), its

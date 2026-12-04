@@ -812,6 +812,14 @@ class Session:
         self._lib.check("session.set_model", status, diagnostic)
         self.model = model
 
+    def stop_background_work(self) -> None:
+        diagnostic = n.OwnedBytes()
+        with self._handle_lock:
+            if not self._handle:
+                raise RuntimeError("the Session is closed")
+            status = self._lib.api.jobs.contents.stop_all(self._handle, ctypes.byref(diagnostic))
+        self._lib.check("jobs.stop_all", status, diagnostic)
+
     def list_tasks(self) -> Dict[str, Any]:
         arena = n.ViewArena()
         output = n.OwnedBytes()
