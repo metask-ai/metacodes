@@ -677,7 +677,7 @@ pub const MultiDaemon = struct {
         errdefer slot.abi.deinit();
         try slot.abi.publish();
         slot.dctx = .{ .app = slot.app, .wb = slot.wb, .abi = &slot.abi };
-        slot.config_sink = .{ .wb = slot.wb };
+        slot.config_sink = .{ .wb = slot.wb, .mode_source = .kernel };
         slot.state_src = .{ .app = slot.app, .wb = slot.wb, .inbox = &host.inbox, .journal = &host.journal, .generating = &host.generating, .abi = &slot.abi };
         slot.app.setConfigEventSink(slot.config_sink.sink());
         errdefer slot.app.setConfigEventSink(null);

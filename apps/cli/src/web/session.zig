@@ -58,8 +58,10 @@ fn stringifyJson(allocator: std.mem.Allocator, value: anytype) ![]u8 {
 /// 进 journal 串,SSE 线程后读的是 dup,borrow 释放安全(dup 发生在 emit 调用内,早于下一次 mutation)。
 pub const WebConfigSink = struct { // U10-D:daemon app_driver 复用
     wb: *WebBackend,
+    mode_source: enum { app, kernel } = .app,
     fn emitThunk(ctx: *anyopaque, ev: ui_event.ConfigChange) void {
         const self: *WebConfigSink = @ptrCast(@alignCast(ctx));
+        if (self.mode_source == .kernel and ev == .mode) return;
         self.wb.journalEvent(.{ .config_changed = ev }); // journal dup → borrow 同步序列化后即可释放
     }
     pub fn sink(self: *WebConfigSink) ui_event.ConfigEventSink { // U10-D 复用
@@ -414,7 +416,7 @@ fn refusalName(outcome: session_service_mod.CommandOutcome) []const u8 {
 /// saved selection, which `/model` writes, is left alone
 /// (SessionService.setTurnModel).
 pub fn startSubmission(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission) bool {
-    if (!applySubmissionConfig(app, wb, web_alloc, submission)) return false;
+    if (!applySubmissionConfig(app, wb, web_alloc, submission, null)) return false;
     var svc = session_service_mod.SessionService.init(app);
     var reason_buf: [256]u8 = undefined;
     const d = svc.submitPrompt(submission.text);
@@ -427,7 +429,7 @@ pub fn startSubmission(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Al
     return true;
 }
 
-fn applySubmissionConfig(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission) bool {
+fn applySubmissionConfig(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission, abi: ?*WebAbi) bool {
     var svc = session_service_mod.SessionService.init(app);
     var reason_buf: [256]u8 = undefined;
     // Check the mode before switching the model: a refusal found after setTurnModel would
@@ -448,6 +450,13 @@ fn applySubmissionConfig(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.
     if (submission.permission_mode) |mode| {
         // Allowed by the check above; nothing between it and here reloads settings. Should
         // that ever change, refuse the turn rather than run it in a mode the settings forbid.
+        if (abi) |session| {
+            session.setPermissionMode(app, wb, mode) catch {
+                journalRejected(wb, submission, session.session.lastRefusal());
+                return false;
+            };
+            return true;
+        }
         const applied = svc.setPermMode(mode);
         if (!applied.ok) {
             journalRejected(wb, submission, applied.render(&reason_buf));
@@ -589,6 +598,23 @@ pub const WebAbi = struct {
         try self.session.stopBackgroundWork();
     }
 
+    pub fn pollEvents(self: *WebAbi) abi_session.Error!void {
+        try self.session.pollEvents();
+    }
+
+    pub fn publishToApp(self: *WebAbi, app: *app_mod.App) error{OutOfMemory}!void {
+        app.setPermMode(nativeMode(self.session.permission_mode));
+        try self.publish();
+    }
+
+    fn setPermissionMode(self: *WebAbi, app: *app_mod.App, wb: *WebBackend, mode: std.meta.Child(@FieldType(Submission, "permission_mode"))) abi_session.Error!void {
+        const unchanged = permissionCode(mode) == modeCode(self.session.permission_mode);
+        try self.session.setPermissionMode(permissionCode(mode));
+        app.setPermMode(nativeMode(self.session.permission_mode));
+        if (unchanged) wb.journalEvent(.{ .config_changed = .{ .mode = app.permMode() } });
+        try self.publish();
+    }
+
     pub fn takeLeadSubmission(self: *WebAbi, allocator: std.mem.Allocator) ?Submission {
         const now = time.nowMs();
         if (now - self.last_mail_poll_ms < 500) return null;
@@ -671,6 +697,16 @@ fn modeName(mode: sdk.protocol.PermissionMode) []const u8 {
     };
 }
 
+fn nativeMode(mode: sdk.protocol.PermissionMode) std.meta.Child(@FieldType(Submission, "permission_mode")) {
+    return switch (mode) {
+        .default => .default,
+        .accept_edits => .accept_edits,
+        .auto => .auto,
+        .dont_ask => .dont_ask,
+        .full_access => .bypass_permissions,
+    };
+}
+
 const RunPolicy = struct {
     const Stall = struct { mode: []const u8 };
     stall_gate: ?Stall = null,
@@ -731,11 +767,12 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
         .run_policy_json = policy,
         .reasoning_effort = if (app.config.reasoning_effort) |effort| effort.name() else null,
         .additional_directories = app.additionalDirs(),
+        .callback_flags = sdk.types.CALLBACK_FLAGS_ALL,
     }, host);
 }
 
 pub fn startAbiSubmission(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission) bool {
-    if (!applySubmissionConfig(app, wb, web_alloc, submission)) return false;
+    if (!applySubmissionConfig(app, wb, web_alloc, submission, abi)) return false;
     abi.follow(app) catch {
         journalRejected(wb, submission, abi.session.lastRefusal());
         return false;
@@ -784,6 +821,26 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
             return;
         },
         .command => |command| {
+            if (std.mem.eql(u8, command.verb, "mode")) {
+                const mode: std.meta.Child(@FieldType(Submission, "permission_mode")) = if (command.args.len == 0)
+                    app_mod.App.nextPermMode(app.permMode())
+                else
+                    @import("../permission_names.zig").parseName(command.args) orelse {
+                        _ = execCommand(app, wb, web_alloc, trimmed, batch);
+                        return;
+                    };
+                var svc = session_service_mod.SessionService.init(app);
+                const outcome = svc.checkPermMode(mode) orelse blk: {
+                    abi.setPermissionMode(app, wb, mode) catch |err| {
+                        abiCommandFailed(abi, wb, "mode", err);
+                        return;
+                    };
+                    break :blk session_service_mod.CommandOutcome{ .kind = .mode_changed, .ok = true, .data = .{ .mode = app.permMode() } };
+                };
+                var buffer: [256]u8 = undefined;
+                wb.journalHost(.{ .command_result = .{ .command = "mode", .ok = outcome.ok, .error_name = if (outcome.ok) null else refusalName(outcome), .message = outcome.render(&buffer) } });
+                return;
+            }
             if (std.mem.eql(u8, command.verb, "edit")) {
                 abiEdit(abi, wb, web_alloc, command.args, batch);
                 return;
@@ -1060,7 +1117,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
     // 线程 snapshot() 撞 null-cache fallback(直读 app.additionalDirs(),driver 若此刻 mutate 则 UAF)。
     // 提前 seed 关死该窗口:server 起来时 cache 必已就位。defer setConfigEventSink(null) 注册在
     // srv.stop 之前 → LIFO 保证它在 server 停后才清(无 HTTP 线程读已清 sink)。
-    var config_sink = WebConfigSink{ .wb = wb };
+    var config_sink = WebConfigSink{ .wb = wb, .mode_source = .kernel };
     app.setConfigEventSink(config_sink.sink());
     defer app.setConfigEventSink(null);
 
@@ -1089,6 +1146,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
     var exit_code: u8 = 0;
 
     outer: while (true) {
+        abi.pollEvents() catch |err| {
+            log.err("web", "ABI idle events failed: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
+            exit_code = 1;
+            break;
+        };
         var batch: CommandBatch = .{};
         defer batch.deinit(web_alloc);
         while (inbox.popCommand()) |c| {
@@ -1135,7 +1197,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
             exit_code = 1;
             continue;
         };
-        abi.publish() catch {};
+        abi.publishToApp(app) catch {};
         const stop = sdk.types.StopReason.fromCode(result.stop_reason_code) catch {
             announceRunFailed(wb, "UnknownStopReason");
             exit_code = 1;

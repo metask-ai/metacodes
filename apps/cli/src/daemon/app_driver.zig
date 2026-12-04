@@ -29,6 +29,10 @@ pub fn driverFn(host: *SessionHost, ctx: *anyopaque) void {
     const abi = dctx.abi;
 
     while (!host.stopRequested()) {
+        abi.pollEvents() catch |err| {
+            log.err("daemon", "ABI idle events failed: {s}: {s}", .{ @errorName(err), abi.session.lastRefusal() });
+            return;
+        };
         var batch: web_session.CommandBatch = .{};
         defer batch.deinit(infra);
         while (host.inbox.popCommand()) |command| {
@@ -65,7 +69,7 @@ pub fn driverFn(host: *SessionHost, ctx: *anyopaque) void {
             web_session.announceRunFailed(wb, @errorName(err));
             continue;
         };
-        abi.publish() catch {};
+        abi.publishToApp(app) catch {};
         const stop = sdk.types.StopReason.fromCode(result.stop_reason_code) catch {
             web_session.announceRunFailed(wb, "UnknownStopReason");
             continue;

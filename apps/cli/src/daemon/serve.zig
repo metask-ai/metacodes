@@ -46,7 +46,7 @@ pub fn serve(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mo
 
     // config 变更 → host.journal(SSE);setConfigEventSink 也 seed snapshot_cache(须在 server.start 前,
     // 对齐 web run() 的 U5 MINOR#3)。
-    var config_sink = web_session.WebConfigSink{ .wb = wb };
+    var config_sink = web_session.WebConfigSink{ .wb = wb, .mode_source = .kernel };
     app.setConfigEventSink(config_sink.sink());
     defer app.setConfigEventSink(null);
 

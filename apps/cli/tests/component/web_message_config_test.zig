@@ -1054,7 +1054,7 @@ const DaemonHost = struct {
         errdefer self.abi.deinit();
         try self.abi.publish();
         self.dctx = .{ .app = app, .wb = self.wb, .abi = &self.abi };
-        self.config_sink = .{ .wb = self.wb };
+        self.config_sink = .{ .wb = self.wb, .mode_source = .kernel };
         app.setConfigEventSink(self.config_sink.sink());
         errdefer app.setConfigEventSink(null);
         self.state_src = .{ .app = app, .wb = self.wb, .inbox = &self.host.inbox, .journal = &self.host.journal, .generating = &self.host.generating, .abi = &self.abi };
@@ -1344,6 +1344,53 @@ fn waitPendingRequestOtherThan(a: std.mem.Allocator, port: u16, previous: i64) !
         core.util_time.sleepMs(20);
     }
     return error.TestTimedOutWaitingForRequest;
+}
+
+test "L2 web ABI events: idle task invalidation follows the completed Run without another model request" {
+    const a = std.testing.allocator;
+    const create = try taskToolSse(a, "TaskCreate", "{\"subject\":\"idle poll task\",\"description\":\"notification after completion\",\"activeForm\":\"working\"}");
+    defer a.free(create);
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ create, TEXT_SSE });
+    defer fx.deinit();
+    var daemon: DaemonHost = undefined;
+    try daemon.start(fx.app);
+    defer daemon.stop();
+    const accepted = try postMessage(a, daemon.srv.port, "{\"text\":\"create an idle poll task\"}");
+    defer a.free(accepted);
+    const idle_event = "{\"v\":1,\"type\":\"tasks_changed\",\"data\":";
+    const lines = try daemon.linesUntil(a, 0, idle_event);
+    defer freeLines(a, lines);
+    try std.testing.expect(try expectLine(lines, "\"type\":\"run_done\"") < try expectLine(lines, idle_event));
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, idle_event));
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"user_message\""));
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"run_done\""));
+    try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
+}
+
+test "L2 web ABI events: unchanged and cycled modes are each announced once before acknowledgement without a Run" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var daemon: DaemonHost = undefined;
+    try daemon.start(fx.app);
+    defer daemon.stop();
+    try postCommand(a, daemon.srv.port, "/mode default");
+    const lines = try daemon.linesUntil(a, 0, "permission mode \xe2\x86\x92 default");
+    defer freeLines(a, lines);
+    try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"config_changed\""));
+    try std.testing.expectEqual(@as(usize, 0), countLines(lines, "\"type\":\"user_message\""));
+    try std.testing.expectEqual(@as(usize, 0), countLines(lines, "\"type\":\"run_done\""));
+    try std.testing.expectEqual(@as(usize, 0), fx.mock.requestCount());
+    try postCommand(a, daemon.srv.port, "/mode");
+    const cycled = try daemon.linesUntil(a, 0, "permission mode \xe2\x86\x92 accept_edits");
+    defer freeLines(a, cycled);
+    const changed = try expectLine(cycled, "{\"v\":1,\"type\":\"config_changed\",\"data\":{\"mode\":\"accept_edits\"}}");
+    const acknowledged = try expectLine(cycled, "permission mode \xe2\x86\x92 accept_edits");
+    try std.testing.expect(changed < acknowledged);
+    try std.testing.expectEqual(@as(usize, 2), countLines(cycled, "\"type\":\"config_changed\""));
+    try std.testing.expectEqual(@as(usize, 0), fx.mock.requestCount());
 }
 
 test "L2 web ABI commands: text shell text keeps its order without an extra input or provider request" {
