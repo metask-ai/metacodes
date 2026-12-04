@@ -8,6 +8,7 @@
 const std = @import("std");
 const core = @import("core_imports.zig");
 const public = @import("metask_agentcore_protocol");
+const wire = @import("metask_agentcore_types");
 
 fn repairUtf8(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     if (std.unicode.utf8ValidateSlice(input)) return allocator.dupe(u8, input);
@@ -42,6 +43,118 @@ const InternalUiRequest = core.protocol.ui_request.UiRequest;
 const InternalUiResponse = core.protocol.ui_request.UiResponse;
 const internal_file_reference = core.file_reference;
 const internal_file_change = core.file_change;
+
+fn eventSample(comptime T: type, arena: std.mem.Allocator) error{OutOfMemory}!T {
+    return switch (@typeInfo(T)) {
+        .void => {},
+        .bool => true,
+        .int => 1,
+        .float => 1.25,
+        .@"enum" => |info| @enumFromInt(info.fields[0].value),
+        .optional => |info| try eventSample(info.child, arena),
+        .array => |info| blk: {
+            if (info.child == u8) break :blk [_]u8{'a'} ** info.len;
+            var result: T = undefined;
+            for (&result) |*value| value.* = try eventSample(info.child, arena);
+            break :blk result;
+        },
+        .@"struct" => |info| blk: {
+            var result: T = undefined;
+            inline for (info.fields) |field| @field(result, field.name) = try eventSample(field.type, arena);
+            break :blk result;
+        },
+        .@"union" => |info| @unionInit(T, info.fields[0].name, try eventSample(info.fields[0].type, arena)),
+        .pointer => |info| switch (info.size) {
+            .slice => blk: {
+                if (info.child == u8) break :blk try arena.dupe(u8, "sample \"field\"\n");
+                const items = try arena.alloc(info.child, 1);
+                items[0] = try eventSample(info.child, arena);
+                break :blk items;
+            },
+            .one => blk: {
+                const item = try arena.create(info.child);
+                item.* = try eventSample(info.child, arena);
+                break :blk item;
+            },
+            else => @compileError("unsupported event sample pointer"),
+        },
+        else => @compileError("unsupported event sample field"),
+    };
+}
+
+test "event projection: both flags project every core event with the wire payload bytes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    inline for (std.meta.fields(InternalEvent)) |field| {
+        const native: InternalEvent = if (comptime std.mem.eql(u8, field.name, "config_changed"))
+            .{ .config_changed = .{ .mode = .accept_edits } }
+        else
+            @unionInit(InternalEvent, field.name, try eventSample(field.type, arena));
+        const projected = (try eventWithFlags(arena, native, wire.CALLBACK_FLAGS_ALL)) orelse {
+            std.debug.print("event projection omitted {s}\n", .{field.name});
+            return error.MissingEventProjection;
+        };
+        const encoded = try std.json.Stringify.valueAlloc(arena, projected, .{});
+        const line = try core.protocol.wire.writeEvent(arena, native);
+        const data_start = (std.mem.indexOf(u8, line, ",\"data\":") orelse return error.MissingWireData) + 8;
+        const data = line[data_start .. line.len - 1];
+        if (comptime std.mem.eql(u8, field.name, "stream_done")) {
+            try std.testing.expectEqualStrings("{\"stream_done\":{}}", encoded);
+            try std.testing.expectEqualStrings("null", data);
+        } else {
+            const expected = try std.fmt.allocPrint(arena, "{{\"{s}\":{s}}}", .{ field.name, data });
+            std.testing.expectEqualStrings(expected, encoded) catch |err| {
+                std.debug.print("event payload differs: {s}\n", .{field.name});
+                return err;
+            };
+        }
+        const default = try event(arena, native);
+        if (default) |legacy| {
+            const previous = try std.json.Stringify.valueAlloc(arena, legacy, .{});
+            try std.testing.expectEqualStrings(previous, encoded);
+        } else {
+            const selected = if (comptime std.mem.startsWith(u8, field.name, "diag_")) wire.CALLBACK_FLAG_DIAGNOSTIC_EVENTS else wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+            try std.testing.expect((try eventWithFlags(arena, native, selected)) != null);
+            try std.testing.expect((try eventWithFlags(arena, native, wire.CALLBACK_FLAGS_ALL ^ selected)) == null);
+            var decoded = try public.decodeCoreEvent(arena, encoded);
+            defer decoded.deinit();
+            try std.testing.expect(decoded.value == .known);
+            try std.testing.expectEqualStrings(field.name, @tagName(decoded.value.known));
+        }
+    }
+}
+
+test "event projection: configuration axes owned by the host stay outside kernel observations" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    inline for (std.meta.fields(core.protocol.ui_event.ConfigChange)) |field| {
+        if (comptime !std.mem.eql(u8, field.name, "mode")) {
+            const value: InternalEvent = .{ .config_changed = @unionInit(core.protocol.ui_event.ConfigChange, field.name, try eventSample(field.type, arena)) };
+            try std.testing.expect((try eventWithFlags(arena, value, wire.CALLBACK_FLAGS_ALL)) == null);
+        }
+    }
+}
+
+test "event projection: every nested agent, task and session lifecycle matches wire data" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    inline for (.{ "agent_lifecycle", "tasks_changed", "session_lifecycle" }) |name| {
+        const Payload = @FieldType(InternalEvent, name);
+        inline for (std.meta.fields(Payload)) |field| {
+            const nested = @unionInit(Payload, field.name, try eventSample(field.type, arena));
+            const native: InternalEvent = @unionInit(InternalEvent, name, nested);
+            const projected = (try eventWithFlags(arena, native, wire.CALLBACK_FLAGS_ALL)).?;
+            const encoded = try std.json.Stringify.valueAlloc(arena, projected, .{});
+            const line = try core.protocol.wire.writeEvent(arena, native);
+            const data_start = std.mem.indexOf(u8, line, ",\"data\":").? + 8;
+            const expected = try std.fmt.allocPrint(arena, "{{\"{s}\":{s}}}", .{ name, line[data_start .. line.len - 1] });
+            try std.testing.expectEqualStrings(expected, encoded);
+        }
+    }
+}
 
 // The event adapter borrows the reference slice for the duration of the
 // synchronous callback. Keep the zero-copy cast, but make its safety claim
@@ -93,6 +206,10 @@ comptime {
 /// internal value; `arena` holds what a projection must build (the prompt
 /// manifest's hex digests) until the synchronous callback returns.
 pub fn event(arena: std.mem.Allocator, value: InternalEvent) error{OutOfMemory}!?public.CoreEvent {
+    return eventWithFlags(arena, value, 0);
+}
+
+pub fn eventWithFlags(arena: std.mem.Allocator, value: InternalEvent, flags: u64) error{OutOfMemory}!?public.CoreEvent {
     return switch (value) {
         .text_chunk => |v| .{ .text_chunk = v },
         .thinking_chunk => |v| .{ .thinking_chunk = v },
@@ -186,6 +303,7 @@ pub fn event(arena: std.mem.Allocator, value: InternalEvent) error{OutOfMemory}!
             .bytes = v.bytes,
         } },
         .stream_done => .stream_done,
+        .notification => |notice| .{ .notification = .{ .message = notice.message } },
         .prompt_manifest => |manifest| .{ .prompt_manifest = try promptManifest(arena, manifest) },
         .goal_updated => |goal| .{ .goal_updated = .{
             .id = &goal.id,
@@ -205,34 +323,54 @@ pub fn event(arena: std.mem.Allocator, value: InternalEvent) error{OutOfMemory}!
             .updated_at_ms = goal.updated_at_ms,
         } },
 
-        // Presentation hints, diagnostics and App/daemon coordination remain
-        // internal. Exporting them would freeze UI policy or implementation
-        // details rather than AgentSession observations.
-        .stream_begin,
-        .set_current_tool,
-        .clear_current_tool,
-        .diag_turn_begin,
-        .diag_turn_end,
-        .diag_model_request,
-        .diag_compact_request,
-        .diag_compact_begin,
-        .diag_compact_end,
-        .diag_tool_stage,
-        .diag_breaker_tripped,
-        .environment_fault,
-        .diag_cache_break,
-        .diag_continuation,
-        .context_projection,
-        .policy_decision,
-        .diag_run_end,
-        .config_changed,
-        .session_lifecycle,
-        .agent_lifecycle,
-        .tasks_changed,
-        .ui_request_pending,
-        .ui_request_resolved,
-        => null,
+        .diag_turn_begin => |v| if ((flags & wire.CALLBACK_FLAG_DIAGNOSTIC_EVENTS) != 0) copyEventPayload(.diag_turn_begin, v) else null,
+        .diag_turn_end => |v| if ((flags & wire.CALLBACK_FLAG_DIAGNOSTIC_EVENTS) != 0) copyEventPayload(.diag_turn_end, v) else null,
+        .diag_model_request => |v| if ((flags & wire.CALLBACK_FLAG_DIAGNOSTIC_EVENTS) != 0) copyEventPayload(.diag_model_request, v) else null,
+        .diag_compact_request => |v| if ((flags & wire.CALLBACK_FLAG_DIAGNOSTIC_EVENTS) != 0) copyEventPayload(.diag_compact_request, v) else null,
+        .diag_compact_begin => |v| if ((flags & wire.CALLBACK_FLAG_DIAGNOSTIC_EVENTS) != 0) copyEventPayload(.diag_compact_begin, v) else null,
+        .diag_compact_end => |v| if ((flags & wire.CALLBACK_FLAG_DIAGNOSTIC_EVENTS) != 0) copyEventPayload(.diag_compact_end, v) else null,
+        .diag_tool_stage => |v| if ((flags & wire.CALLBACK_FLAG_DIAGNOSTIC_EVENTS) != 0) copyEventPayload(.diag_tool_stage, v) else null,
+        .diag_breaker_tripped => |v| if ((flags & wire.CALLBACK_FLAG_DIAGNOSTIC_EVENTS) != 0) copyEventPayload(.diag_breaker_tripped, v) else null,
+        .diag_cache_break => |v| if ((flags & wire.CALLBACK_FLAG_DIAGNOSTIC_EVENTS) != 0) copyEventPayload(.diag_cache_break, v) else null,
+        .diag_continuation => |v| if ((flags & wire.CALLBACK_FLAG_DIAGNOSTIC_EVENTS) != 0) copyEventPayload(.diag_continuation, v) else null,
+        .diag_run_end => |v| if ((flags & wire.CALLBACK_FLAG_DIAGNOSTIC_EVENTS) != 0) copyEventPayload(.diag_run_end, v) else null,
+        .context_projection => |v| if ((flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) copyEventPayload(.context_projection, v) else null,
+        .policy_decision => |v| if ((flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) copyEventPayload(.policy_decision, v) else null,
+        .environment_fault => |v| if ((flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) copyEventPayload(.environment_fault, v) else null,
+        .ui_request_pending => |v| if ((flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) copyEventPayload(.ui_request_pending, v) else null,
+        .set_current_tool => |v| if ((flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) copyEventPayload(.set_current_tool, v) else null,
+        .stream_begin => if ((flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) .{ .stream_begin = null } else null,
+        .clear_current_tool => if ((flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) .{ .clear_current_tool = null } else null,
+        .ui_request_resolved => if ((flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) .{ .ui_request_resolved = null } else null,
+        .config_changed => |v| if ((flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) == 0) null else switch (v) {
+            .mode => |mode| .{ .config_changed = .{ .mode = @tagName(mode) } },
+            else => null,
+        },
+        .session_lifecycle => |v| if ((flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) == 0) null else .{ .session_lifecycle = switch (v) {
+            .created => |id| .{ .created = id },
+            .closed => |id| .{ .closed = id },
+        } },
+        .agent_lifecycle => |v| if ((flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) == 0) null else .{ .agent_lifecycle = switch (v) {
+            .spawned => |agent| .{ .spawned = .{ .id = agent.id, .agent_type = agent.agent_type, .desc = agent.desc, .foreground = agent.foreground } },
+            .status => |agent| .{ .status = .{ .id = agent.id, .state = agent.state, .turns = agent.turns, .tool_calls = agent.tool_calls } },
+            .done => |agent| .{ .done = .{ .id = agent.id, .state = agent.state, .turns = agent.turns, .tool_calls = agent.tool_calls, .tokens = agent.tokens } },
+        } },
+        .tasks_changed => |v| if ((flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) == 0) null else .{ .tasks_changed = switch (v) {
+            .invalidated => .invalidated,
+            .task => |task| .{ .task = .{ .id = task.id, .state = task.state, .claimed_by = task.claimed_by } },
+        } },
     };
+}
+
+fn copyEventPayload(comptime tag: std.meta.Tag(public.CoreEvent), value: anytype) public.CoreEvent {
+    const Payload = @FieldType(public.CoreEvent, @tagName(tag));
+    comptime {
+        if (std.meta.fields(Payload).len != std.meta.fields(@TypeOf(value)).len)
+            @compileError("event payload fields changed; update the public projection");
+    }
+    var payload: Payload = undefined;
+    inline for (std.meta.fields(Payload)) |field| @field(payload, field.name) = @field(value, field.name);
+    return @unionInit(public.CoreEvent, @tagName(tag), payload);
 }
 
 fn promptManifest(arena: std.mem.Allocator, manifest: core.prompt_sections.Manifest) error{OutOfMemory}!public.PromptManifest {

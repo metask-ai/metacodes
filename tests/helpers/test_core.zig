@@ -48,6 +48,7 @@ pub const plugin = @import("metacodes-internal").plugin.root;
 pub const tool_catalog = @import("metacodes-internal").core.tool_catalog;
 pub const workspace_policy = @import("metacodes-internal").core.workspace_policy;
 pub const core_subagent = @import("metacodes-internal").core.subagent;
+pub const ephemeral_query = @import("metacodes-internal").core.ephemeral_query;
 pub const agent_job_registry = @import("metacodes-internal").core.agent_job_registry;
 pub const job_registry = @import("metacodes-internal").core.job_registry;
 pub const util_time = @import("metacodes-internal").util.time;

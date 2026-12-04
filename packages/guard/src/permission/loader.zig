@@ -48,6 +48,7 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) !settings.MergedSettings {
     // CLI inline layer(--allowedTools/--disallowedTools/--add-dir)在 --settings 文件之前
     if (paths.cli_allow != null or paths.cli_deny != null or paths.cli_dirs != null) {
         const L = try settings.buildInlineLayer(alloc, .cli, paths.cli_allow, null, paths.cli_deny, paths.cli_dirs);
+        errdefer L.deinit(alloc);
         try layers.append(alloc, L);
     }
     try maybePushFile(alloc, &layers, .cli, paths.cli);
@@ -107,6 +108,7 @@ fn maybePushFile(
         log.warn("settings", "build layer {s} failed: {s}", .{ path, @errorName(e) });
         return;
     };
+    errdefer L.deinit(alloc);
     try layers.append(alloc, L);
     log.info("settings", "loaded {s}: allow={d} ask={d} deny={d}", .{
         path,
@@ -142,6 +144,18 @@ fn readFile(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
 // ============================================================================
 
 const testing = std.testing;
+
+test "load: inline layer allocation failures release the uncommitted layer" {
+    const Build = struct {
+        fn run(allocator: std.mem.Allocator, home: []const u8) !void {
+            var merged = try load(allocator, .{ .home = home, .cli_allow = "Read,Write", .cli_deny = "Bash(*)", .cli_dirs = "extra\x00other" });
+            defer merged.deinit();
+        }
+    };
+    var path_buf: [512]u8 = undefined;
+    const home = @import("metacodes-base").tools.test_tmp.path(&path_buf, "settings-allocation-home");
+    try testing.checkAllAllocationFailures(testing.allocator, Build.run, .{home});
+}
 
 test "load: cli layer parse + evaluate" {
     const alloc = testing.allocator;

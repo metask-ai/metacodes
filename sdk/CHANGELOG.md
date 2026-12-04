@@ -16,6 +16,18 @@ empty `### Migration`.
 
 ### Added
 
+- Revision 30 admits `ListMcpResourcesTool` and `ReadMcpResourceTool` through
+  `builtin_tools` and `allowed_tools`. Host-connector Sessions read resources
+  only from selected MCP servers, using the shared CLI implementation.
+
+- Python `Session(new_session_id=...)` and Node `SessionOptions.newSessionId`
+  pass the Host's chosen id to `SessionCreateConfigV1.new_session_id`; an empty
+  string keeps generated ids, and persistence remains off in these wrappers.
+- Bundles include the same-commit headless runner with the release layout,
+  validated TinyKG client/daemon and receipts, licenses, and the existing
+  BusyBox runtime on Linux/Windows. These payloads are covered by the
+  manifest, source-free consumer checks and archive digest.
+
 - Zig SDK provider and MCP refusal decoders expose typed reason enums and
   diagnostic fields. Unknown reasons fail decoding; wire JSON and ABI revision
   are unchanged.
@@ -86,13 +98,23 @@ empty `### Migration`.
   as `Api::models()`.
 - The Agents table (16 bytes, Revision 30), the root's eleventh: `list`
   names the built-in, user and project agents with their origin.
-- The MCP table (104 bytes, Revision 30) adds `list_configuration`,
+- The MCP table (112 bytes, Revision 30) adds `list_configuration`,
   `edit_configuration` (`metacodes mcp add`/`remove` on `config.json`),
   `begin_login`, `poll_login`, `submit_login_input`, `cancel_login`,
   `release_login` (an MCP server's OAuth login behind a
   `metask_agentcore_mcp_login` handle the Host polls) and `logout`; the
   header names the tool-name prefix and separator
   (`METASK_AGENTCORE_MCP_TOOL_PREFIX`, `METASK_AGENTCORE_MCP_TOOL_SEPARATOR`).
+  `connect_configured` connects the servers of the configuration files as
+  the CLI does at start; `describe` reports their progress and outcome under
+  `configured`, and the run policy `configured_mcp` offers their tools to a
+  Session with the CLI's names. The Zig SDK exposes it as
+  `McpApi.connectConfigured`, Rust as `McpApi::connect_configured`.
+  Subsequent calls reread and retry configuration; optional `server` forces a
+  named reconnect, and a concurrent connect is `BUSY`. Runs and background
+  agents retain connection snapshots until they finish. Session grants bind
+  to the endpoint and schema, and checkpoint restore invalidates configured
+  MCP grants.
 - The Skill table (40 bytes, Revision 30) adds `set_overrides`, Claude Code's
   per-Skill visibility in the project's local settings. Each Skill catalog
   descriptor entry now carries `argument_hint` and `user_invocable`, which a
@@ -110,7 +132,17 @@ empty `### Migration`.
   it. `saved_session_id` (offset 48) opens a saved session, the CLI's, a
   Host's or an imported one, and continues it. Both take the last three
   reserved words; a Host that zeroes the config keeps today's behavior.
-- The Jobs table (40 bytes, Revision 30), the root's thirteenth: `list`,
+  `new_session_id` (offset 64, making the config 80 bytes) creates a fresh
+  Session under the Host's id; with persistence enabled, an id with a saved
+  transcript is refused. Once no live Session holds that id, exactly one of
+  the two succeeds.
+- `jobs.stop_all` stops and joins background work while keeping the Session,
+  conversation, local task ledger and job records readable until destroy. It
+  appends a status-only slot at offset 48; the Jobs table is now 56 bytes.
+  It is idle-only, idempotent and also permits cleanup after a poisoned Run.
+  Zig exposes `stopAll`, Rust `stop_all`, Python `stop_background_work`, and
+  Node `stopBackgroundWork`.
+- The Jobs table (56 bytes, Revision 30), the root's thirteenth: `list`,
   `describe` and `cancel` take the Session handle and list, read the output
   of and stop its background shell commands and cron jobs; `take_due` hands
   the Host the cron prompts due now, to run as Runs. Naming a cron tool in
@@ -118,7 +150,16 @@ empty `### Migration`.
   `ScheduleWakeup`; `list` returns a
   `revision` and, given the last one in `if_changed_from`, says whether
   anything changed. The Zig SDK exposes it as `Api.jobs()`, Rust as
-  `Api::jobs()`.
+  `Api::jobs()`. `list_tasks` takes `{}` and returns the Session's local task
+  ledger with progress, claim and completion metadata. It is safe during a Run
+  and from its callbacks, and is exposed by all four SDKs. Python and Node also
+  accept explicit selections of `TaskCreate`, `TaskUpdate`, `TaskList`,
+  `TaskGet` and `TaskStop`.
+- `TaskUpdate` copies updated text fields into the task store's allocator
+  under its lock. A tool worker's temporary arena no longer owns the task's
+  subject, description, activity or owner, so later ledger reads and Runs
+  retain the values after that worker returns. The existing move-based
+  `TaskStore.update` entry keeps its ownership contract.
 - The Kg table (32 bytes, Revision 30), the root's fourteenth: `status`,
   `plan_view` and `sync` report the project's TinyKG with the reason and fix
   when it cannot be reached, render its plan and re-import auto-memory, as
@@ -167,11 +208,44 @@ empty `### Migration`.
   `on_ui_request`; a tool call it would have to ask about is denied. While a
   background sub-agent runs, `set_model`, changing the route,
   `update_permission_rules` and `reload_hooks` are BUSY.
-- The Session Control table (104 bytes, Revision 30) adds `set_run_policy`
+- Session callbacks append `flags` at offset 72 and are now 88 bytes.
+  `CALLBACK_FLAG_DIAGNOSTIC_EVENTS` and `CALLBACK_FLAG_EXTENDED_EVENTS` opt into
+  diagnostics and extended observations independently. Zero preserves the
+  existing event kinds and bytes. The public event DTOs include all CoreEvent
+  kinds, with wire-compatible payloads; `stream_done` keeps its legacy `{}`.
+  Python and Node expose two boolean Session options for the flags.
+- Session callbacks append optional `on_pending_input` at offset 80. It peeks
+  at Host input during the synchronous Run's job wait, without a lifecycle
+  lock. Return 0/1; any other value is a fatal callback failure. It neither
+  consumes commands nor counts adoption. Python and Node expose synchronous
+  boolean probes carrying Session/Run identity, with the default unset.
+- The Session Control table (144 bytes, Revision 30) adds `append_input` at
+  offset 136 for one idle text/multimodal user record, with ordinary validation,
+  image capability checks, budget admission and optional transcript saving.
+  `RUN_INPUT_CONTINUE_HISTORY` (5) runs existing history without appending input,
+  using the ordinary Run pipeline. Empty/uncontinuable history is refused
+  before admission without poisoning or consuming an ID. Python/Node add
+  append/continue methods and bindings for the existing run-policy setter.
+  Successful shell records are saved after budget acceptance; rejected records
+  are removed before saving. Shared Writer I/O failures retain warning/repair
+  semantics; paged transcript reads may lag until the next successful repair.
+- The Session Control table (144 bytes, Revision 30) adds `poll_events`
+  at offset 128. The Host pumps it while idle to receive completed-agent and
+  coalesced task-ledger observations. Idle observations pass a null RunContext;
+  mode changes emit during the mode mutation. A rejected observation poisons
+  the Session and fails the mutation or poll after any mode publication.
+- The Session Control table (144 bytes, Revision 30) adds `set_run_policy`
   (the check gate, isolated verifier, learning turn, test-integrity, stall and
-  delivery-cadence gates and a cost budget for every later Run) and
+  delivery-cadence gates and a cost budget for every later Run),
   `reload_hooks` (the project's and user's Claude Code hooks, off until the
-  Host calls it).
+  Host calls it), `set_reasoning_effort`, `set_route` (provider, protocol,
+  endpoint, credential and model at once, keeping the conversation, task
+  ledger, grants and background jobs) and `set_additional_directories`.
+- `SessionCreateConfigV1.run_control_flags` (offset 44, the former
+  `reserved1`): `RUN_CONTROL_RECORD_ABANDONED` closes a Run whose process
+  died as abandoned and goes on, with its description in `describe`'s
+  `run_control.abandoned_notice`; `RUN_CONTROL_ENFORCE_PROJECT_RULES` gates
+  Runs by the project's rule bundle. Either needs a durable Run journal.
 - The Session table (72 bytes, Revision 30) adds `run_shell` (the CLI's
   `!command`, recorded in the Conversation) and `request_background` (ends the
   named Run at its next turn).
@@ -215,16 +289,65 @@ empty `### Migration`.
   `INVALID_ARGUMENT`. Python `Runtime(preview=True)` and Node.js
   `new Runtime({preview: true})` still enable every feature.
 
+### Fixed
+
+- Native bundle creation accepts a relative installation prefix, including
+  the macOS static-library repack and source-free consumer checks.
+
+- `session_control.describe`, `goal.get` and `team.describe` can read an idle
+  Session while a background shell is running. The reads leave the job running;
+  checkpoint export still returns
+  `BUSY` until the job finishes or is stopped. Active foreground operations and
+  provider cancellation retain their existing admission checks.
+
+- An explicit `RuntimeSettingsV1.state_dir` now also selects the Session
+  workspace's state root. Team files and workspace-scoped durable stores no
+  longer fall back to `workspace_home/.metacodes` when that override is set.
+  New and restored Sessions share the fix; C layouts and revision are unchanged.
+
 ### Migration
+
+- Configuration MCP is opt-in and cannot be combined with a catalog MCP
+  selection or used from a different workspace. `connect_configured` accepts
+  repeated calls and optional `server`; pending work returns `BUSY`.
+  Sessions in one Runtime share server state. Checkpoint restore invalidates
+  configured MCP grants before the Host reconnects and enables the policy.
+  Worktree tools now switch only their Session's root. Background and
+  `TaskBatch` approvals still fail closed, and Teamwork interviews still
+  require waiting for their return; neither difference is an asynchronous UI
+  or cancellation API.
+- Resource tools need no new C layout or SDK method: name them in the existing
+  tool lists and select an MCP tool from each catalog server they may reach.
+  A direct call to an unoffered tool, including `Write` when only `ApplyPatch`
+  is offered, now returns `unknown_tool` without asking the Host.
+- A Host using `RuntimeSettingsV1.state_dir` needs no new field; its Session
+  workspace now writes state below that directory too.
 
 - Existing `complete_login` callers need no change. A Host that needs live-session
   rollback may use `action: "store"`, bind its session, then explicitly finish or
   roll back the pending login.
 - Pin the revision-30 library, manifest, header and SDK together; a
   revision-29 consumer is refused at discovery.
+- A hand-written Session callback descriptor expects 88 bytes and appends
+  `flags` at offset 72. Leave it zero for the existing event set; idle extended
+  observations use a null RunContext. The Session Control table appends
+  `poll_events` at offset 128 and `append_input` at offset 136. The optional
+  `on_pending_input` callback at offset 80 defaults to null. Continue-history
+  input kind 5 carries no payload or context blocks.
+- A hand-written `SessionCreateConfigV1` expects 80 bytes and the
+  `new_session_id` view at offset 64; leave it empty to generate an id.
+- A hand-written Jobs table declaration appends `list_tasks` at offset 40,
+  `stop_all` at offset 48, and
+  expects 56 bytes with all six slots non-null. The library returns an owned
+  JSON task snapshot; release it with `buffer_release` as for the other calls.
 - Initialize `RuntimeConfigV1.progress_updates` to 0 and `settings` to null
   (or zero the struct) unless you use them; `RuntimeConfigV1` keeps its 96
   bytes and has no reserved word left.
+- A Session that names `Task`, `Agent` or `TaskBatch` now lists the custom
+  agents under `# Available subagents` in its system prompt, as the CLI does.
+  A Host that already names them sees that section added once on upgrading;
+  it does not change within a Session, so the prompt cache holds across the
+  Session's Runs. There is no switch to leave it out.
 - A Windows consumer of the static library links `ws2_32` too: the sign-in's
   loopback callback server uses Winsock. The manifest's
   `link.system_libraries` lists it, so a build that reads them (the Zig SDK's
@@ -235,6 +358,11 @@ empty `### Migration`.
   104, 32-byte `transcript`, `jobs` and `kg` tables at 112, 120 and 128 with
   three slots each and a 16-byte `teamwork` table at 136, a 72-byte Session
   table with eight slots, a 104-byte Session Control table with twelve, a
+  112-byte MCP table with thirteen slots, a 40-byte Skill table with four and a
+  104, a 40-byte `transcript` table at 112, a 48-byte `jobs` table at 120,
+  104, a 40-byte `transcript` table at 112, a 56-byte `jobs` table at 120,
+  a 32-byte `kg` table at 128 and a 40-byte `teamwork` table at 136, a 72-byte Session
+  table with eight slots, a 144-byte Session Control table with seventeen, a
   104-byte MCP table with twelve slots, a 40-byte Skill table with four and a
   40-byte Team table with four; the header's
   `metask_agentcore_api_v1_is_compatible` and every SDK do so already.

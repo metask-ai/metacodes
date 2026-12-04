@@ -132,6 +132,8 @@ pub const SpawnOptions = struct {
     agent_depth: u8 = 1,
     /// 父 agent 的 dyn_registry，子 agent 共享同一套 Skill/MCP 工具。
     dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry = null,
+    resource_lease: ?@import("../tools/context.zig").ResourceLease = null,
+    skills_set: ?*const @import("../skills/skill.zig").SkillSet = null,
     /// 子 agent 可见的工具白名单(空 = 继承父全部)。已经应用永久禁用集 + def 过滤。
     /// 注意:此处覆盖 tool_defs 参数本身;子 agent_loop 用这个 tool_defs 跑。
     tool_defs_override: ?[]const json_mod.ToolDefinition = null,
@@ -330,6 +332,8 @@ pub fn spawnAgentSink(
             .tool_defs = effective_tool_defs,
             .agent_depth = opts.agent_depth,
             .dyn_registry = opts.dyn_registry,
+            .resource_lease = opts.resource_lease,
+            .skills_set = opts.skills_set,
             .tool_dispatcher = opts.tool_dispatcher,
             .execution_policy = opts.execution_policy,
             .tool_observer = opts.tool_observer,

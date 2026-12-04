@@ -242,6 +242,10 @@ const EventTramp = struct {
         const self: *@This() = @ptrCast(@alignCast(state));
         self.be.emitEvent(self.session, .{ .tasks_changed = ev });
     }
+    fn notificationCb(state: *anyopaque, message: []const u8) void {
+        const self: *@This() = @ptrCast(@alignCast(state));
+        self.be.emitEvent(self.session, .{ .notification = .{ .message = message } });
+    }
 };
 
 /// Auto-compact 阈值下限:避免 catalog 返回异常小值(测试 mock、未知模型)导致每 turn 都 compact。
@@ -532,6 +536,7 @@ pub const Options = struct {
     agent_depth: u8 = 0,
     /// 运行时工具（Skill/MCP）注册表。null = 仅静态工具。
     dyn_registry: ?*const @import("../tools/dynamic.zig").DynRegistry = null,
+    resource_lease: ?@import("../tools/context.zig").ResourceLease = null,
     /// Embedding Sessions set this to route execution through the same
     /// immutable selection that produced `tool_defs`. Null preserves the App's
     /// existing process registry behavior.
@@ -600,6 +605,7 @@ pub const Options = struct {
     /// Skill 集合(Task 工具 subagent preload_skills 字段用)。
     skills_set: ?*const @import("../skills/skill.zig").SkillSet = null,
     hide_deferred_tools: bool = false,
+    host_notifications: bool = false,
     /// Borrowed immutable upper bound for this execution context. The owner
     /// keeps it alive until this synchronous Run and all tool workers quiesce.
     execution_policy: ?tools_mod.ToolExecutionPolicy = null,
@@ -1525,23 +1531,19 @@ const ToolAdmission = struct {
                 return dslot;
             }
         };
-        // With a Session dispatcher present, the directory is the only
-        // classification authority. A name it cannot resolve is not a
-        // known-read tool — default it to `.execute` (deny in dont_ask,
-        // ask in default) instead of the legacy name-based read fallback.
-        // Dispatch of such a name still fails as UnknownTool; note the
-        // deny happens before dispatch, so the UnknownTool "did you
-        // mean X" guidance does not fire on the denied path. The legacy
-        // branch classifies canonical_name (resolved above, same
-        // normalizer as executeOne) so classification can never look at
-        // a different name than what dispatch will actually run.
         const offered_category = if (opts.tool_dispatcher) |dispatcher| dispatcher.category(tu.name) else null;
-        const not_offered = opts.tool_dispatcher != null and offered_category == null;
+        const not_offered = if (opts.tool_dispatcher) |dispatcher|
+            dispatcher.unknown_tool_policy == .reject and offered_category == null
+        else
+            false;
         const classified = if (opts.tool_dispatcher != null)
             offered_category orelse .execute
         else
             legacyToolCategory(opts.dyn_registry, canonical_name);
-        var perm_result = permission_mod.checkPermissionClassified(&pc_nohooks, canonical_name, eff_input, classified);
+        var perm_result: permission_mod.PermissionResult = if (not_offered)
+            .deny
+        else
+            permission_mod.checkPermissionClassified(&pc_nohooks, canonical_name, eff_input, classified);
         // A confirmation demanded from outside the chain (sealed `confirm:
         // true`) only tightens: an allow becomes an ask whose prompt skips
         // "allow always" memory; deny and ask are untouched.
@@ -3332,6 +3334,7 @@ const TurnDriver = struct {
             .tool_defs = opts.tool_defs,
             .agent_depth = opts.agent_depth,
             .dyn_registry = opts.dyn_registry,
+            .resource_lease = opts.resource_lease,
             .tool_dispatcher = opts.tool_dispatcher,
             .execution_policy = opts.execution_policy,
             .tool_observer = opts.tool_observer,
@@ -4874,6 +4877,7 @@ const TurnDriver = struct {
             .tool_defs = opts.tool_defs,
             .agent_depth = opts.agent_depth,
             .dyn_registry = opts.dyn_registry,
+            .resource_lease = opts.resource_lease,
             .tool_dispatcher = opts.tool_dispatcher,
             .execution_policy = opts.execution_policy,
             .tool_observer = opts.tool_observer,
@@ -4934,6 +4938,7 @@ const TurnDriver = struct {
                 .ctx = @ptrCast(&event_tramp),
                 .agentFn = &EventTramp.agentCb,
                 .tasksFn = &EventTramp.tasksCb,
+                .notificationFn = if (opts.host_notifications) &EventTramp.notificationCb else null,
             };
         }
 

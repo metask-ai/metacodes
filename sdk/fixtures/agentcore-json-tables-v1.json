@@ -371,6 +371,37 @@
     "login_path": "/home/ada/.metacodes/mcp-oauth/docs.json",
     "removed": true
   },
+  "mcp_configured": {
+    "state": "ready",
+    "total": 2,
+    "settled": 2,
+    "failed": 1,
+    "needs_auth": 0,
+    "servers": [
+      {
+        "name": "docs",
+        "origin": "metacodes",
+        "state": "failed",
+        "detail": "command not found on the server's PATH",
+        "tool_count": 0
+      }
+    ],
+    "pending": [
+      {
+        "name": "local",
+        "reason": "needs_approval"
+      }
+    ],
+    "disabled": [
+      "old"
+    ],
+    "problems": [
+      {
+        "server": "broken",
+        "message": "<why the entry was skipped>"
+      }
+    ]
+  },
   "mcp_login_poll": {
     "name": "docs",
     "state": "succeeded",
@@ -633,11 +664,26 @@
     "harnessmm": false,
     "rsi": false,
     "rsi_policy": null,
+    "configured_mcp": false,
     "model_tiers": null
   },
   "session_run_shell": {
     "result": "<tool result JSON>",
     "message_position": 1
+  },
+  "session_set_reasoning_effort": {
+    "reasoning_effort": "high"
+  },
+  "session_set_route": {
+    "provider_kind_code": 1,
+    "protocol_kind_code": 0,
+    "base_url": "https://api.example.com",
+    "model": "next-model"
+  },
+  "session_set_additional_directories": {
+    "directories": [
+      "/work/shared"
+    ]
   },
   "session_reload_hooks": {
     "pre_tool_use": 1,
@@ -711,6 +757,24 @@
   "jobs_take_due": {
     "prompts": [
       "check the nightly build"
+    ]
+  },
+  "jobs_list_tasks": {
+    "tasks": [
+      {
+        "id": "1",
+        "subject": "LEDGER_SUBJECT",
+        "description": "write the parser",
+        "active_form": "writing",
+        "owner": "worker",
+        "status": "completed",
+        "completed_ms": 1,
+        "claim_seq": 0,
+        "claimed_by": null,
+        "claimed_at_ms": 0,
+        "blocks": [],
+        "blocked_by": []
+      }
     ]
   },
   "refusals": {
@@ -959,6 +1023,14 @@
     "invalid_run_policy": [
       "problem"
     ],
+    "effort_unsupported": [],
+    "missing_route_field": [],
+    "invalid_model": [],
+    "invalid_credential": [
+      "cause"
+    ],
+    "invalid_directory": [],
+    "permissions_inherited": [],
     "empty_command": [],
     "shell_unavailable": [],
     "shell_failed": [],

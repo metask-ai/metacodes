@@ -105,6 +105,20 @@ test('a text run returns the final answer, events and usage', { skip }, async (t
   assert.match(JSON.stringify(provider.requests[0].messages), /say hello/);
 });
 
+test('the Host selects a new session id', { skip }, async (t) => {
+  const newSessionId = '1234567890abcdef12345678';
+  const provider = await withProvider(t, [['text', 'selected']]);
+  const root = workspace(t);
+  const { runtime, session } = open(t, { tools: [] }, provider, root, { newSessionId });
+  const options = { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, newSessionId };
+  assert.equal(session.describe().session_id, newSessionId);
+  assert.throws(() => runtime.session('mock-model', options), { code: 'LOGICAL_SESSION_CONFLICT' });
+  assert.equal((await session.run('hello')).text, 'selected');
+  session.close();
+  assert.equal(runtime.session('mock-model', options).describe().session_id, newSessionId);
+  assert.throws(() => runtime.session('mock-model', { ...options, newSessionId: '../../etc' }), { code: 'INVALID_ARGUMENT' });
+});
+
 test('a model failure reaches the result and a later success clears it', { skip }, async (t) => {
   const provider = await withProvider(t, [
     ['status', 402, { 'x-request-id': 'req-node-1' }, { error: { code: 'insufficient_balance', message: 'Balance too low' } }],
@@ -264,6 +278,18 @@ test('unsupported workspace builtins are rejected', () => {
   }
 });
 
+test('MCP resource and worktree builtins reach the provider tool surface', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'ready']]);
+  const tools = ['ListMcpResourcesTool', 'ReadMcpResourceTool', 'EnterWorktree', 'ExitWorktree'];
+  const { runtime, session } = open(t, { tools }, provider, workspace(t));
+  assert.throws(() => runtime.connectConfigured({}), { code: 'INVALID_ARGUMENT' });
+  assert.equal(session.setRunPolicy({}).configured_mcp, false);
+  assert.throws(() => session.setRunPolicy({ configured_mcp: true }), { code: 'INVALID_ARGUMENT' });
+  const result = await session.run('inspect the available tools');
+  assert.equal(result.text, 'ready');
+  assert.deepEqual(provider.requests[0].tools.map((tool) => tool.name).sort(), [...tools, 'ReadArtifact'].sort());
+});
+
 test('a permission request reaches the handler and a deny holds', { skip }, async (t) => {
   const root = workspace(t);
   const target = path.join(root, 'out.txt');
@@ -319,6 +345,75 @@ test('a throwing listener rejects the Run and the session survives', { skip }, a
   assert.equal(result.text, 'answer');
 });
 
+test('idle observations stay on the Session when the next Run starts', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'answer']]);
+  const allEvents = [];
+  const runEvents = [];
+  const { session } = open(t, { tools: [] }, provider, workspace(t), {
+    diagnosticEvents: true, extendedEvents: true, onEvent: (event) => allEvents.push(event),
+  });
+  session.setPermissionMode('accept_edits');
+  const result = await session.run('one', { onEvent: (event) => runEvents.push(event) });
+  assert.equal(result.text, 'answer');
+  assert.equal(allEvents.filter((event) => event.config_changed).length, 1);
+  assert.equal(runEvents.filter((event) => event.config_changed).length, 0);
+  assert.ok(runEvents.some((event) => event.diag_turn_begin));
+  assert.ok(runEvents.some((event) => Object.hasOwn(event, 'stream_begin')));
+  session.setPermissionMode('accept_edits');
+  session.pollEvents();
+  await new Promise(setImmediate);
+  assert.equal(allEvents.filter((event) => event.config_changed).length, 1);
+});
+
+test('idle inputs continue existing history without an extra user message', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'answer']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  await assert.rejects(session.continueHistory(), (error) => error.code === 'INVALID_STATE' && /NothingToContinue/.test(error.diagnostic));
+  session.appendInput('input-alpha');
+  session.appendInput([{ kind: 'text', text: 'input-beta' }, { kind: 'text', text: 'input-gamma' }]);
+  assert.equal(provider.requests.length, 0);
+  const result = await session.continueHistory();
+  assert.equal(result.text, 'answer');
+  assert.equal(provider.requests.length, 1);
+  assert.equal(session.describe().conversation.message_count, 3);
+  assert.equal(result.inputAccepted, 0);
+  assert.equal(result.inputAdopted, 0);
+  const message = JSON.stringify(provider.requests[0].messages);
+  assert.ok(message.indexOf('input-alpha') < message.indexOf('input-beta'));
+  assert.ok(message.indexOf('input-beta') < message.indexOf('input-gamma'));
+});
+
+test('pending input probes end the job wait normally and validate their result', { skip }, async (t) => {
+  for (const invalid of [false, true]) {
+    const provider = await withProvider(t, [
+      ['tool', 'Bash', { command: 'sleep 30', run_in_background: true }], ['text', 'waiting'],
+    ]);
+    let calls = 0;
+    const { session } = open(t, { tools: ['Bash'] }, provider, workspace(t), {
+      permissionMode: 'full_access', shell: 'unrestricted',
+      hasPendingInput: (run) => {
+        calls += 1;
+        assert.equal(run.runId, 1);
+        assert.match(run.sessionId, /^[0-9a-f]{24}$/);
+        return invalid ? Promise.resolve(true) : true;
+      },
+    });
+    session.setRunPolicy({ background_job_notifications: true });
+    if (invalid) {
+      await assert.rejects(session.run('start a background command'), /hasPendingInput must return a boolean/);
+      await assert.rejects(session.run('poisoned'), (error) => error.code === 'INVALID_STATE');
+    } else {
+      const result = await session.run('start a background command');
+      assert.equal(result.stopReason, 'end_turn');
+      assert.equal(result.inputAccepted, 0);
+      assert.equal(result.inputAdopted, 0);
+    }
+    assert.equal(calls, 1);
+    assert.equal(provider.requests.length, 2);
+    session.close();
+  }
+});
+
 test('a second concurrent run on one session is refused', { skip }, async (t) => {
   const provider = await withProvider(t, [['text', 'first'], ['text', 'second']]);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
@@ -351,10 +446,31 @@ test('a shell tool requires a shell policy', { skip }, async (t) => {
   );
 });
 
+test('the Host reads a model task ledger from event callbacks', { skip }, async (t) => {
+  const provider = await withProvider(t, [
+    ['tool', 'TaskCreate', { subject: 'parser', description: 'write it', activeForm: 'writing' }],
+    ['tool', 'TaskUpdate', { taskId: '1', status: 'completed', owner: 'worker' }],
+    ['text', 'done'],
+  ]);
+  const { session } = open(t, { tools: ['TaskCreate', 'TaskUpdate'] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const snapshots = [];
+  const result = await session.run('plan', { onEvent: () => snapshots.push(session.listTasks()) });
+  const { tasks } = session.listTasks();
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].subject, 'parser');
+  assert.equal(tasks[0].active_form, 'writing');
+  assert.equal(tasks[0].owner, 'worker');
+  assert.equal(tasks[0].status, 'completed');
+  assert.ok(tasks[0].completed_ms > 0);
+  assert.ok(snapshots.some((snapshot) => snapshot.tasks.some((row) => row.status === 'pending')));
+});
+
 test('describe and setModel', { skip }, async (t) => {
   const provider = await withProvider(t, []);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
   assert.match(JSON.stringify(session.describe()), /mock-model/);
+  assert.deepEqual(session.listTasks(), { tasks: [] });
   session.setModel('mock-model-2');
   assert.match(JSON.stringify(session.describe()), /mock-model-2/);
 });

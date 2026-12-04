@@ -36,9 +36,14 @@ pub const SkillSet = struct {
     }
 
     pub fn replaceFromSnapshot(self: *SkillSet, snapshot: *const catalog.Snapshot) !void {
+        return self.replaceFromSnapshotView(snapshot, .all);
+    }
+
+    pub fn replaceFromSnapshotView(self: *SkillSet, snapshot: *const catalog.Snapshot, view: @import("runtime/availability.zig").View) !void {
         var replacement: std.ArrayList(Skill) = .empty;
         errdefer deinitItems(self.allocator, &replacement);
-        for (snapshot.skills) |record| {
+        for (snapshot.skills, 0..) |record, index| {
+            if (!view.isEnabledAt(snapshot, index)) continue;
             const projected = try cloneProjection(self.allocator, record);
             errdefer projected.deinit(self.allocator);
             try replacement.append(self.allocator, projected);

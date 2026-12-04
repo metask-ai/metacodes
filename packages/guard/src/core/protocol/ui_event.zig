@@ -146,6 +146,12 @@ pub const EventReporter = struct {
     ctx: *anyopaque,
     agentFn: *const fn (ctx: *anyopaque, ev: AgentLifecycle) void,
     tasksFn: *const fn (ctx: *anyopaque, ev: TasksChanged) void,
+    notificationFn: ?*const fn (ctx: *anyopaque, message: []const u8) void = null,
+    pub fn notify(self: EventReporter, message: []const u8) bool {
+        const deliver = self.notificationFn orelse return false;
+        deliver(self.ctx, message);
+        return true;
+    }
     pub fn agentLifecycle(self: EventReporter, ev: AgentLifecycle) void {
         self.agentFn(self.ctx, ev);
     }
@@ -161,6 +167,10 @@ pub const EventReporter = struct {
 pub const CoreEvent = union(enum) {
     /// assistant 文本流(进 scrollback)。borrow slice。
     text_chunk: []const u8,
+
+    notification: struct {
+        message: []const u8,
+    },
 
     /// 思考过程流(reasoning_content / thinking_delta)。borrow slice。
     /// 与 text_chunk 分离:UI 折叠显示,不混入最终回答;多轮 preserved thinking 回传需要它。
