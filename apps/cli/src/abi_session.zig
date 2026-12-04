@@ -53,6 +53,11 @@ pub const Usage = struct {
     output_tokens: u64 = 0,
     cache_read_input_tokens: u64 = 0,
     cache_creation_input_tokens: u64 = 0,
+
+    pub fn costUsd(self: Usage, model: []const u8) f64 {
+        const pricing = @import("metacodes-base").util.pricing;
+        return pricing.computeCost(pricing.effectiveRates(model), self.input_tokens, self.output_tokens, self.cache_read_input_tokens, self.cache_creation_input_tokens);
+    }
 };
 
 pub const Error = error{ OutOfMemory, Refused };
@@ -270,6 +275,11 @@ pub const Session = struct {
     pub fn readJobs(self: *Session, gpa: std.mem.Allocator) Error![]u8 {
         if (self.handle == null) return error.Refused;
         return self.jsonResponse(gpa, self.api.jobs().list(), "{}");
+    }
+
+    pub fn readTasks(self: *Session, gpa: std.mem.Allocator) Error![]u8 {
+        if (self.handle == null) return error.Refused;
+        return self.jsonResponse(gpa, self.api.jobs().listTasks(), "{}");
     }
 
     pub fn pollLeadInput(self: *Session, gpa: std.mem.Allocator) Error!?[]u8 {

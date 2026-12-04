@@ -107,13 +107,12 @@ pub const StateSource = struct {
         const self: *StateSource = @ptrCast(@alignCast(ctx));
         const seq = self.journal.count(); // 锁内取（Linus ①：seq 定序 + 跨线程可见性）
         const epoch = self.journal.epochHex(); // seq 所属的 journal(重连游标 ?since=seq&epoch=epoch)
-        // slice-safe 读（cache mutex 内 dup）：model + dirs。
-        const slices = try self.app.snapshotSlices(allocator);
-        defer {
-            allocator.free(slices.model);
-            for (slices.dirs) |d| allocator.free(d);
-            allocator.free(slices.dirs);
-        }
+        const slices: ?app_mod.SnapshotSlices = if (self.abi == null) try self.app.snapshotSlices(allocator) else null;
+        defer if (slices) |legacy| {
+            allocator.free(legacy.model);
+            for (legacy.dirs) |d| allocator.free(d);
+            allocator.free(legacy.dirs);
+        };
         // **U6 A4:附着 agent roster**。attach 客户端据此见 attach 前已 spawn 的 agent(之后靠
         // agent_lifecycle SSE 增量)。snapshotJobs **线程安全**(registry mutex 内 dup 值语义),
         // 比 U5 model/dirs 更省心(JobSnapshot 本就是 owned 值拷贝,非裸跨线程 slice)。
@@ -171,10 +170,22 @@ pub const StateSource = struct {
         // **task#19:附着快照带 task 列表**。TaskStore 加 mutex 后 HTTP 线程可安全读(snapshotTasks
         // 锁内 dup 值语义)。attach 客户端由此见 attach 前 mid-session 已有 task,不再只靠 tasks_changed 增量。
         const TaskView = struct { id: []const u8, subject: []const u8, state: []const u8 };
-        const raw_tasks = self.app.tasks.snapshotTasks(allocator) catch &.{};
+        const raw_tasks = if (self.abi == null) self.app.tasks.snapshotTasks(allocator) catch &.{} else &.{};
         defer @import("metacodes-internal").core.task_store.TaskStore.freeTaskViews(allocator, raw_tasks);
+        const abi_tasks_json: ?[]u8 = if (self.abi) |abi| try abi.readTasks(allocator) else null;
+        defer if (abi_tasks_json) |json| allocator.free(json);
+        const AbiTask = struct { id: []const u8, subject: []const u8, status: []const u8 };
+        const AbiTasks = struct { tasks: []const AbiTask };
+        var abi_tasks = if (abi_tasks_json) |json|
+            try std.json.parseFromSlice(AbiTasks, allocator, json, .{ .ignore_unknown_fields = true })
+        else
+            null;
+        defer if (abi_tasks) |*parsed| parsed.deinit();
         var task_views: []TaskView = &.{};
-        if (raw_tasks.len > 0) task_views = allocator.alloc(TaskView, raw_tasks.len) catch &.{};
+        if (abi_tasks) |tasks| {
+            task_views = try allocator.alloc(TaskView, tasks.value.tasks.len);
+            for (task_views, tasks.value.tasks) |*view, task| view.* = .{ .id = task.id, .subject = task.subject, .state = task.status };
+        } else if (raw_tasks.len > 0) task_views = allocator.alloc(TaskView, raw_tasks.len) catch &.{};
         defer if (task_views.len > 0) allocator.free(task_views);
         for (raw_tasks, 0..) |t, i| {
             if (i >= task_views.len) break;
@@ -208,19 +219,24 @@ pub const StateSource = struct {
         else
             null;
         defer if (abi_directories) |*dirs| dirs.deinit();
-        const model = if (abi_view) |v| v.model else slices.model;
+        const model = if (abi_view) |v| v.model else slices.?.model;
         const u = &self.app.usage; // u64 无锁读，良性 skew（poll-based）
-        const tokens: abi_session.Usage = if (self.abi) |abi| abi.session.usageTotals() else .{ .input_tokens = u.input_tokens, .output_tokens = u.output_tokens };
+        const tokens: abi_session.Usage = if (self.abi) |abi| abi.session.usageTotals() else .{
+            .input_tokens = u.input_tokens,
+            .output_tokens = u.output_tokens,
+            .cache_read_input_tokens = u.cache_read_input_tokens,
+            .cache_creation_input_tokens = u.cache_creation_input_tokens,
+        };
         return stringifyJson(allocator, .{
             .seq = seq,
             .epoch = @as([]const u8, &epoch),
             .session_id = if (abi_view) |v| v.session_id else self.app.session_id.asSlice(),
             .model = model,
-            .additional_dirs = if (abi_directories) |dirs| dirs.value.directories else slices.dirs,
+            .additional_dirs = if (abi_directories) |dirs| dirs.value.directories else slices.?.dirs,
             .permission_mode = if (abi_view) |v| v.permission_mode else @tagName(self.app.permMode()),
             .input_tokens = tokens.input_tokens,
             .output_tokens = tokens.output_tokens,
-            .cost_usd = u.costUsd(model),
+            .cost_usd = tokens.costUsd(model),
             .generating = self.generating.load(.acquire),
             .pending_request_id = self.wb.pendingId(),
             .queued = self.inbox.len(),
@@ -534,6 +550,12 @@ pub const WebAbi = struct {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
         return self.session.readJobs(allocator);
+    }
+
+    pub fn readTasks(self: *WebAbi, allocator: std.mem.Allocator) abi_session.Error![]u8 {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        return self.session.readTasks(allocator);
     }
 
     pub fn stop(self: *WebAbi) void {

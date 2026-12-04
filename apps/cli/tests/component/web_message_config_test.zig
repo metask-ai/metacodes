@@ -615,6 +615,46 @@ test "L2 web ABI commands: edit rewinds the real history and a refused edit star
     try std.testing.expect(std.mem.indexOf(u8, body, "done here") == null);
 }
 
+test "L2 web ABI state: tasks created and updated by the kernel appear in the HTTP snapshot" {
+    const a = std.testing.allocator;
+    const create = try taskToolSse(a, "TaskCreate", "{\"subject\":\"original ABI task\",\"description\":\"from the kernel\",\"activeForm\":\"working\"}");
+    defer a.free(create);
+    const update = try taskToolSse(a, "TaskUpdate", "{\"taskId\":\"1\",\"subject\":\"updated ABI task\",\"status\":\"in_progress\",\"owner\":\"worker\"}");
+    defer a.free(update);
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{ create, update, TEXT_SSE });
+    defer fx.deinit();
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    try std.testing.expectEqual(@as(usize, 0), before.field("tasks").array.items.len);
+    const ack = try postMessage(a, web.port, "{\"text\":\"create a task and update it\"}");
+    defer a.free(ack);
+    const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(done);
+    var after = try getState(a, web.port);
+    defer after.deinit();
+    const tasks = after.field("tasks").array.items;
+    try std.testing.expectEqual(@as(usize, 1), tasks.len);
+    try std.testing.expectEqualStrings("1", tasks[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("updated ABI task", tasks[0].object.get("subject").?.string);
+    try std.testing.expectEqualStrings("in_progress", tasks[0].object.get("state").?.string);
+    try std.testing.expectEqual(@as(usize, 3), fx.mock.requestCount());
+}
+
+fn taskToolSse(a: std.mem.Allocator, name: []const u8, input: []const u8) ![]u8 {
+    const escaped = try std.json.Stringify.valueAlloc(a, input, .{});
+    defer a.free(escaped);
+    return std.fmt.allocPrint(a, "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_task\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_{s}\",\"name\":\"{s}\",\"input\":{{}}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+        "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+        "data: {{\"type\":\"message_stop\"}}\n\n", .{ name, name, escaped });
+}
+
 /// A stream frame carrying a business code this codebase has never heard of.
 const BUSINESS_ERROR_SSE = "data: {\"type\":\"error\",\"error\":{\"type\":\"billing_error\",\"code\":\"insufficient_balance\",\"message\":\"Balance too low\"},\"request_id\":\"req-web-1\"}\n\n";
 
