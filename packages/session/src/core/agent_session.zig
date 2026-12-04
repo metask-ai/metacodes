@@ -101,7 +101,7 @@ pub const TEAM_BUILTIN_TOOLS = [_][]const u8{ "TeamCreate", "TeamDelete", "SendM
 /// idle, as `SessionHost` and the C ABI's `jobs->take_due` do.
 pub const CRON_BUILTIN_TOOLS = [_][]const u8{ "CronCreate", "CronDelete", "CronList", "ScheduleWakeup" };
 
-pub const WORKSPACE_BUILTIN_TOOLS = [_][]const u8{ "ApplyPatch", "NotebookEdit", "Monitor" };
+pub const WORKSPACE_BUILTIN_TOOLS = [_][]const u8{ "ApplyPatch", "NotebookEdit", "Monitor", "PushNotification" };
 
 pub const LSP_BUILTIN_TOOLS = [_][]const u8{ "CodeMap", "FindSymbol" };
 
@@ -2938,9 +2938,6 @@ pub const AgentSession = struct {
         }
     }
 
-    /// Replace the Session's reasoning effort at the idle mutation boundary;
-    /// null returns the provider to its default. The next provider request
-    /// carries it, and `setModel` keeps it.
     pub fn setRunPolicy(self: *AgentSession, policy: run_policy_mod.RunPolicy) RunPolicyMutationError!void {
         var next = try run_policy_mod.Owned.initCopy(self.allocator, policy);
         errdefer next.deinit();
@@ -3047,6 +3044,9 @@ pub const AgentSession = struct {
         return self.run_policy.policy;
     }
 
+    /// Replace the Session's reasoning effort at the idle mutation boundary;
+    /// null returns the provider to its default. The next provider request
+    /// carries it, and `setModel` keeps it.
     pub fn setReasoningEffort(
         self: *AgentSession,
         effort: ?types.ReasoningEffort,
@@ -3907,6 +3907,7 @@ pub const AgentSession = struct {
             .progress_updates = self.runtime.progress_updates,
             .progress_updates_observe = policy.progress_updates_observe,
             .hide_deferred_tools = policy.defer_mcp_tools,
+            .host_notifications = true,
             .cost_budget_usd = policy.cost_budget_usd,
             .check_gate = policy.check_gate,
             .isolated_verifier = policy.isolated_verifier,
@@ -6466,7 +6467,7 @@ test "restored AgentSession preserves logical identity and operation continuity"
 
 test "AgentRuntime rejects process-only built-ins that AgentSession cannot wire" {
     try std.testing.expectError(error.UnsupportedBuiltinTool, AgentRuntime.create(std.testing.allocator, .{
-        .builtin_tools = &.{"PushNotification"},
+        .builtin_tools = &.{"EnterWorktree"},
     }));
 }
 
