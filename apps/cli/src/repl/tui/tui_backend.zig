@@ -232,10 +232,7 @@ pub const TuiBackend = struct {
             .tool_start => |s| self.startTool(s),
             .set_current_tool => |s| self.region.setCurrentTool(s.name, util_time.nowMs()),
             .tool_progress => |p| self.region.setToolProgress(p.id, p.text),
-            .clear_current_tool => {
-                self.region.clearCurrentTool();
-                self.spinner_fed = false; // 本轮结束,重置喂 spinner 标志。
-            },
+            .clear_current_tool => self.finishToolRound(),
             .tool_result => |r| self.finishTool(r),
             .usage => |u| {
                 if (self.usage_acc) |acc| acc.apply(u);
@@ -292,6 +289,11 @@ pub const TuiBackend = struct {
             // Session-only (AgentSession run inputs); the REPL steers through queue_message.
             .input_adopted => {},
         }
+    }
+
+    fn finishToolRound(self: *TuiBackend) void {
+        self.region.clearCurrentTool();
+        self.spinner_fed = false;
     }
 
     fn beginStream(self: *TuiBackend) void {
@@ -430,14 +432,19 @@ pub const TuiBackend = struct {
             },
             .thinking_chunk => |t| self.region.writeGenThinking(t, util_time.nowMs()),
             .tool_start => |s| self.startTool(s),
+            .set_current_tool => |s| self.region.setCurrentTool(s.name, util_time.nowMs()),
+            .clear_current_tool => self.finishToolRound(),
             .tool_progress => |p| self.region.setToolProgress(p.id, p.text),
             .tool_result => |r| self.finishTool(r),
             .auto_compact => |c| self.noteAutoCompact(c),
             .context_warning => |w| self.noteContextWarning(w),
             .retry_notice => |r| self.noteRetry(r),
+            .environment_fault => |f| self.noteEnvironmentFault(f),
             .output_segment_end => |e| self.endSegment(e),
             .stream_done => self.endStream(),
             .progress, .usage, .file_changes, .thinking_discarded, .input_adopted, .run_state, .model_error, .permission_provenance, .prompt_manifest, .goal_updated, .notification => {},
+            .stream_begin, .ui_request_pending, .ui_request_resolved, .config_changed, .session_lifecycle, .agent_lifecycle, .tasks_changed => {},
+            .diag_turn_begin, .diag_turn_end, .diag_model_request, .diag_compact_request, .diag_compact_begin, .diag_compact_end, .diag_tool_stage, .diag_breaker_tripped, .diag_cache_break, .diag_continuation, .context_projection, .policy_decision, .diag_run_end => {},
         }
     }
 
@@ -1206,9 +1213,12 @@ fn renderedBy(comptime path: enum { internal, abi }) ![]u8 {
             .{ .output_segment_begin = .{ .index = 0, .turn = 1, .group = 0 } },
             .{ .text_chunk = "Running it now.\n" },
             .{ .tool_start = .{ .id = "t1", .name = "Bash", .input = bash_input } },
+            .{ .set_current_tool = .{ .name = "Bash" } },
             .{ .tool_result = .{ .id = "t1", .name = "Bash", .input = bash_input, .content = "hi\n", .is_error = false, .elapsed_ms = 12 } },
             .{ .tool_start = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}" } },
             .{ .tool_result = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}", .content = "ok", .is_error = true } },
+            .clear_current_tool,
+            .{ .environment_fault = .{ .tool = "Bash", .code = "missing_executable", .detail = "command unavailable", .count = 1, .limit = 1 } },
             .{ .auto_compact = .{ .dropped = 4, .kept = 2, .cause = "trigger" } },
             .{ .context_warning = .{ .current_tokens = 9, .warning_threshold = 8, .auto_compact_threshold = 10, .blocking_limit = 12, .level = "warning" } },
             .{ .output_segment_end = .{ .index = 0, .turn = 1, .group = 0, .disposition = .continued, .bytes = 16 } },
@@ -1219,16 +1229,21 @@ fn renderedBy(comptime path: enum { internal, abi }) ![]u8 {
             .stream_done,
         }) |event| backend.emitImpl(event),
         .abi => for ([_]sdk.CoreEvent{
+            .{ .stream_begin = null },
             .{ .output_segment_begin = .{ .index = 0, .turn = 1, .group = 0 } },
             .{ .text_chunk = "Running it now.\n" },
             .{ .tool_start = .{ .id = "t1", .name = "Bash", .input = bash_input } },
+            .{ .set_current_tool = .{ .name = "Bash" } },
             .{ .tool_result = .{ .id = "t1", .name = "Bash", .input = bash_input, .content = "hi\n", .is_error = false, .elapsed_ms = 12 } },
             .{ .tool_start = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}" } },
             .{ .tool_result = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}", .content = "ok", .is_error = true } },
+            .{ .clear_current_tool = null },
+            .{ .environment_fault = .{ .tool = "Bash", .code = "missing_executable", .detail = "command unavailable", .count = 1, .limit = 1 } },
             .{ .auto_compact = .{ .dropped = 4, .kept = 2, .cause = "trigger" } },
             .{ .context_warning = .{ .current_tokens = 9, .warning_threshold = 8, .auto_compact_threshold = 10, .blocking_limit = 12, .level = "warning" } },
             .{ .output_segment_end = .{ .index = 0, .turn = 1, .group = 0, .disposition = .continued, .bytes = 16 } },
             .stream_done,
+            .{ .stream_begin = null },
             .{ .output_segment_begin = .{ .index = 1, .turn = 2, .group = 0 } },
             .{ .text_chunk = "Done." },
             .stream_done,
@@ -1245,5 +1260,6 @@ test "over ABI: a reply draws the same bytes as the same reply delivered as kern
     defer std.testing.allocator.free(abi);
     try std.testing.expect(std.mem.indexOf(u8, kernel, "Done.") != null);
     try std.testing.expect(std.mem.indexOf(u8, kernel, "auto-compacted 4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kernel, "command unavailable") != null);
     try std.testing.expectEqualStrings(kernel, abi);
 }

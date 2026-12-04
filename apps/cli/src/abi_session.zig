@@ -83,6 +83,7 @@ pub const Config = struct {
     team: ?*const wire.TeamConfigV1 = null,
     reasoning_effort: ?[]const u8 = null,
     additional_directories: []const []const u8 = &.{},
+    callback_flags: u64 = 0,
 };
 
 pub const UiResult = union(enum) {
@@ -196,6 +197,7 @@ pub const Session = struct {
         callbacks.on_event = onEvent;
         callbacks.on_ui_request = onUiRequest;
         callbacks.release_response = releaseResponse;
+        callbacks.flags = config.callback_flags;
 
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         var handle: ?*wire.SessionHandle = null;
@@ -330,6 +332,12 @@ pub const Session = struct {
         const status = self.api.sessionControl().updatePermissionMode()(self.handle, code, &diagnostic);
         try self.settle(status, &diagnostic);
         try self.refresh();
+    }
+
+    pub fn pollEvents(self: *Session) Error!void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.sessionControl().pollEvents()(self.handle, &diagnostic);
+        try self.settle(status, &diagnostic);
     }
 
     pub fn rewindToUserMessage(self: *Session, position: u64) Error!void {

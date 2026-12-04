@@ -19,10 +19,27 @@ const Recorder = struct {
     events: usize = 0,
     text: std.ArrayList(u8) = .empty,
     gpa: std.mem.Allocator,
+    session: ?*cc.abi_session.Session = null,
+    poll_on_start: bool = false,
+    poll_refused: bool = false,
+    stream_begins: usize = 0,
+    diagnostic_events: usize = 0,
+    idle_events: usize = 0,
+    mode_changes: usize = 0,
 
-    fn onEvent(ctx: *anyopaque, _: u64, event: *const sdk.CoreEvent, _: []const u8) void {
+    fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, _: []const u8) void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));
+        if (event.* == .run_state and event.run_state.phase == .starting and self.poll_on_start) {
+            self.poll_on_start = false;
+            self.session.?.pollEvents() catch |err| {
+                self.poll_refused = err == error.Refused;
+            };
+        }
         self.events += 1;
+        if (run_id == 0) self.idle_events += 1;
+        if (event.* == .stream_begin) self.stream_begins += 1;
+        if (event.* == .diag_turn_begin) self.diagnostic_events += 1;
+        if (event.* == .config_changed) self.mode_changes += 1;
         if (event.* == .text_chunk) self.text.appendSlice(self.gpa, event.text_chunk) catch {};
     }
 
@@ -82,8 +99,11 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
         .model = "test-model",
         .run_policy_json = "{\"project_instructions\":true}",
         .reload_hooks = false,
+        .callback_flags = wire.CALLBACK_FLAGS_ALL,
     }, .{ .callbacks = .{ .ctx = recorder, .on_event = Recorder.onEvent, .on_ui_request = Recorder.onUiRequest }, .release = Recorder.release });
     defer session.close() catch |err| std.debug.panic("Session destroy refused: {s}", .{@errorName(err)});
+    recorder.session = session;
+    recorder.poll_on_start = true;
     try std.testing.expectEqualStrings("test-model", session.model);
     try std.testing.expectEqual(@as(usize, 24), session.session_id.len);
     try std.testing.expectEqual(sdk.protocol.PermissionMode.full_access, session.permission_mode);
@@ -95,9 +115,25 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
     try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
     try std.testing.expect(recorder.events > 0);
     try std.testing.expectEqualStrings("done", recorder.text.items);
+    try std.testing.expect(recorder.poll_refused);
+    try std.testing.expect(recorder.stream_begins > 0);
+    try std.testing.expect(recorder.diagnostic_events > 0);
     const usage = session.usageTotals();
     try std.testing.expectEqual(@as(u64, 7), usage.input_tokens);
     try std.testing.expect(usage.output_tokens > 0);
+
+    try session.setPermissionMode(wire.PERMISSION_DONT_ASK);
+    try std.testing.expectEqual(@as(usize, 1), recorder.mode_changes);
+    try std.testing.expectEqual(@as(usize, 1), recorder.idle_events);
+    try std.testing.expectEqual(.dont_ask, session.permission_mode);
+    try session.setPermissionMode(wire.PERMISSION_DONT_ASK);
+    try std.testing.expectEqual(@as(usize, 1), recorder.mode_changes);
+    try session.setPermissionMode(wire.PERMISSION_FULL_ACCESS);
+    try std.testing.expectEqual(@as(usize, 2), recorder.mode_changes);
+    try session.pollEvents();
+    const idle_after_poll = recorder.idle_events;
+    try session.pollEvents();
+    try std.testing.expectEqual(idle_after_poll, recorder.idle_events);
 
     var projects = try tmp.dir.openDir(std.testing.io, "state/projects", .{ .iterate = true });
     defer projects.close(std.testing.io);
@@ -108,6 +144,25 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
         if (std.mem.eql(u8, entry.basename, "transcript.jsonl") and std.mem.indexOf(u8, entry.path, session.session_id) != null) saved = true;
     }
     try std.testing.expect(saved);
+
+    const muted_recorder = try a.create(Recorder);
+    muted_recorder.* = .{ .gpa = a };
+    const muted = try cc.abi_session.Session.open(a, api, runtime.?, .{
+        .provider_kind_code = wire.PROVIDER_ANTHROPIC,
+        .permission_mode_code = wire.PERMISSION_FULL_ACCESS,
+        .api_key = "test-key",
+        .base_url = url,
+        .workspace_root = root,
+        .workspace_home = root,
+        .model = "test-model",
+        .new_session_id = "333333333333333333333333",
+        .reload_hooks = false,
+    }, .{ .callbacks = .{ .ctx = muted_recorder, .on_event = Recorder.onEvent, .on_ui_request = Recorder.onUiRequest }, .release = Recorder.release });
+    defer muted.close() catch |err| std.debug.panic("muted Session destroy refused: {s}", .{@errorName(err)});
+    try muted.setPermissionMode(wire.PERMISSION_DONT_ASK);
+    try muted.pollEvents();
+    try std.testing.expectEqual(@as(usize, 0), muted_recorder.events);
+    try std.testing.expect(server.requestAt(1) == null);
 }
 
 test "L2 abi_session: failed initialization retains callbacks on destroy refusal and Runtime shutdown retries them" {
