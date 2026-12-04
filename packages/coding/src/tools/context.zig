@@ -395,6 +395,10 @@ pub const ToolSetExecutionPolicy = struct {
 };
 
 pub const ToolContext = struct {
+    pub fn childEnv(self: *const ToolContext) @import("../core/child_environment.zig").ChildEnvironment {
+        return @import("../core/child_environment.zig").ChildEnvironment.from(self.*);
+    }
+
     /// Resolved Host opt-in; model input and plugins cannot enable it.
     preview: @import("metacodes-ai").preview.Features = .none,
     allocator: std.mem.Allocator,

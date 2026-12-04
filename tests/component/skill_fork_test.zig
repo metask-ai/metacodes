@@ -776,6 +776,89 @@ fn bashToolSse(allocator: std.mem.Allocator, command: []const u8) ![]u8 {
     );
 }
 
+test "L2: forked Skill tool receives the complete parent environment and journal" {
+    const allocator = std.testing.allocator;
+    var root_buf: [512]u8 = undefined;
+    const root = fixtureRoot(&root_buf, "cc-zig-skill-fork-environment");
+    defer cleanup(root, "envfork");
+    try makeSkill(root, "envfork", "---\nname: envfork\ndescription: inspects environment\ncontext: fork\n---\nInspect the environment.\n");
+    const probe_sse = try std.mem.replaceOwned(u8, allocator, READ_TOOL_SSE, "Read", "ProbeEnvironment");
+    defer allocator.free(probe_sse);
+    const bodies = [_][]const u8{ probe_sse, MINIMAL_END_TURN_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(allocator);
+    defer allocator.free(url);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    var fixture: Fixture = undefined;
+    try fixture.init(allocator, io_runtime.io(), root);
+    defer fixture.deinit(allocator);
+    var journal = cc.file_change.Journal.init(allocator);
+    defer journal.deinit();
+    var metrics: cc.tool_result_metrics.Metrics = .{};
+    var tiers: cc.model_tiers.ProviderTiers = .{};
+    const sandbox: cc.sandbox_config.SandboxSettings = .{ .enabled = false };
+    var ctx = fixture.context(allocator, root, &client);
+    ctx.sandbox = &sandbox;
+    ctx.home_dir = root;
+    ctx.state_root = root;
+    ctx.artifact_root = root;
+    ctx.additional_dirs = &.{root};
+    ctx.path_aliases = &.{.{ .name = "WORKSPACE", .target = root }};
+    ctx.resolve_relative_paths = true;
+    ctx.file_change_journal = &journal;
+    ctx.tool_result_metrics = &metrics;
+    ctx.model_tiers = &tiers;
+    var kg = try cc.kg_client.KgClient.init(allocator, .{
+        .state_root = root,
+        .domain = "fork-environment",
+        .env_bin = "",
+        .env_store = "",
+    });
+    defer kg.deinit();
+    ctx.kg = &kg;
+    ctx.kg_projects_dir = root;
+    const Probe = struct {
+        parent: cc.tools.ToolContext,
+        calls: usize = 0,
+
+        fn execute(child: *const cc.tools.ToolContext, _: []const u8, raw: ?*anyopaque) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const parent_env = self.parent.childEnv();
+            const child_env = child.childEnv();
+            inline for (std.meta.fields(@TypeOf(parent_env))) |field| {
+                errdefer std.debug.print("environment mismatch: {s}\n", .{field.name});
+                if (comptime std.mem.eql(u8, field.name, "kg")) {
+                    try std.testing.expect(child.kg != null);
+                    try std.testing.expect(child.kg != self.parent.kg);
+                    try std.testing.expectEqualStrings(self.parent.kg.?.domain, child.kg.?.domain);
+                    try std.testing.expectEqual(self.parent.kg.?.transport, child.kg.?.transport);
+                } else if (@typeInfo(field.type) == .optional) {
+                    try std.testing.expectEqual(@field(parent_env, field.name), @field(child_env, field.name));
+                } else {
+                    try std.testing.expectEqualDeep(@field(parent_env, field.name), @field(child_env, field.name));
+                }
+            }
+            self.calls += 1;
+            return child.allocator.dupe(u8, "environment inherited");
+        }
+    };
+    var probe: Probe = .{ .parent = ctx };
+    try fixture.registry.register("ProbeEnvironment", "Inspect child environment", &.{}, &Probe.execute, &probe, false);
+    const tool_defs = try cc.tools.toToolDefinitionsWithDyn(allocator, &fixture.registry);
+    allocator.free(fixture.tool_defs);
+    fixture.tool_defs = tool_defs;
+    ctx.tool_defs = tool_defs;
+    const entry = fixture.registry.find("Skill").?;
+    var output = try entry.execute(&ctx, "{\"name\":\"envfork\"}");
+    defer output.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+}
+
 test "L2: a forked Skill's child runs its Bash under the parent's sandbox" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const allocator = std.testing.allocator;

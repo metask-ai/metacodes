@@ -458,10 +458,7 @@ pub const Runtime = struct {
             .abort = abort,
             .project_dir = ctx.project_dir,
             .session_id = ctx.session_id,
-            .sandbox = ctx.sandbox,
-            .cwd_abs = ctx.cwd_abs,
-            .home_dir = ctx.home_dir,
-            .additional_dirs = ctx.additional_dirs,
+            .env = ctx.childEnv(),
             .parent_agent_depth = ctx.agent_depth,
         });
         errdefer activation.deinit() catch {};
@@ -818,6 +815,12 @@ pub fn handleSlash(
         .additional_dirs = app.additionalDirs(),
         .home_dir = app.homeDir(),
         .state_root = app.stateRoot(),
+        .artifact_root = app.sessionDir() orelse "",
+        .tool_result_metrics = &app.tool_result_metrics,
+        .file_change_journal = &app.file_change_journal,
+        .model_tiers = app.activeModelTiers(),
+        .kg = if (app.kg) |*kg| kg else null,
+        .kg_projects_dir = app.kg_projects_dir,
         .agents = &app.agents,
         .parent_model = app.activeModel(),
         .skills = app.currentSkills(),
@@ -1053,11 +1056,7 @@ fn executeFork(
                 .skip_codebase_context = preload.shouldSkipCodebaseContext(definition.name) or
                     (sealed != null and !sealed.?.sendsCodebaseContext()),
                 .abort = ctx.abort,
-                .sandbox = ctx.sandbox,
-                .cwd_abs = ctx.cwd_abs,
-                .home_dir = ctx.home_dir,
-                .state_root = ctx.state_root,
-                .additional_dirs = ctx.additional_dirs,
+                .env = ctx.childEnv(),
             });
             system_prompt = owned_prompt.?;
         }
@@ -1130,7 +1129,7 @@ fn executeFork(
             .max_turns = if (sealed) |remote| remote.maxTurns() else 20,
             .agent_depth = ctx.agent_depth + 1,
             .preview = ctx.preview,
-            .state_root = ctx.state_root,
+            .env = ctx.childEnv(),
             .dyn_registry = ctx.dyn_registry,
             .model_override = if (sealed != null) null else model_override,
             .cost_budget_usd = if (sealed) |remote| remote.costBudgetUsd() else null,
@@ -1139,10 +1138,6 @@ fn executeFork(
             .project_dir = ctx.project_dir,
             .execution_policy = child_execution_policy,
             .agent_ident = child_ident,
-            .sandbox = ctx.sandbox,
-            .cwd_abs = ctx.cwd_abs,
-            .home_dir = ctx.home_dir,
-            .additional_dirs = ctx.additional_dirs,
         },
     ) catch |run_error| {
         self.unregisterContextStrict(child_ident) catch

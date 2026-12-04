@@ -106,9 +106,11 @@ fn checkPreviewRoute(route: Route, selected: bool) !void {
                 .session = cc.session_id.SessionId.single,
                 .agent_depth = 1,
                 .max_turns = 2,
-                .cwd_abs = root,
-                .home_dir = root,
-                .artifact_root = artifact_root,
+                .env = .{
+                    .cwd_abs = root,
+                    .home_dir = root,
+                    .artifact_root = artifact_root,
+                },
             }, &backend);
             defer result.deinit();
             try std.testing.expectEqual(expected_calls, result.tool_calls);
@@ -127,9 +129,11 @@ fn checkPreviewRoute(route: Route, selected: bool) !void {
                 .permission_ctx = permission,
                 .agent_depth = 0,
                 .max_turns = 2,
-                .cwd_abs = root,
-                .home_dir = root,
-                .artifact_root = artifact_root,
+                .env = .{
+                    .cwd_abs = root,
+                    .home_dir = root,
+                    .artifact_root = artifact_root,
+                },
                 .prebuilt_conversation = try conversation.cloneInto(a),
             });
             const entry = registry.get(id) orelse return error.MissingBackgroundJob;
