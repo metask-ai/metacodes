@@ -443,6 +443,42 @@ changelog rewrite imposes no parser contract on the bundle. Two changes to
 skipped on that path because there is no tag (today it is unconditional and
 would fail).
 
+### Stage C′ — npm packages (`release.yml` jobs `npm-stage` and `npm`)
+
+AgentCore and the CLI also go to npm, each under its own version and under the
+`@metask-labs` scope. `scripts/npm_publish.py` turns the release archives into
+eleven packages, platform packages first:
+
+| Package | Contents | Version |
+|---|---|---|
+| `@metask-labs/agentcore-<os>-<cpu>` (darwin-arm64, darwin-x64, linux-x64, linux-arm64) | that platform's `metacodes-node-<version>-<target>.tgz`, renamed, with `os` and `cpu` set | AgentCore (`sdk/VERSION`) |
+| `@metask-labs/agentcore` | a loader that requires the platform package; the platform packages are its `optionalDependencies` | AgentCore |
+| `@metask-labs/metacodes-<os>-<cpu>` (the four above and win32-x64) | the whole release unit under `unit/`, so the executable finds its layout as an installed archive would | main project (`build.zig.zon`) |
+| `@metask-labs/metacodes` | `bin/metacodes.js`, which runs the platform package's `unit/bin/metacodes` and passes its exit status through | main project |
+
+npm installs only the platform package whose `os` and `cpu` match, so a user
+downloads one platform. The Node binding has no Windows build
+(`sdk/node/scripts/build.js`), so `@metask-labs/agentcore` has none either.
+
+`npm-stage` runs on every release run, dry runs and the nightly schedule
+included: it stages and packs the packages from the `archives-*` artifacts and
+runs `npm publish --dry-run` on each. `npm` runs only where `publish` does,
+needs both, and holds the only `id-token: write` in the workflow. It runs in
+the GitHub environment `npm`, whose required reviewer approves each release,
+and publishes with npm trusted publishing (`--provenance`, no stored token;
+npm 11.5.1 or newer). It refuses any version that is not a bare `X.Y.Z` and
+skips each package the registry already has at that version. A release whose
+AgentCore is reused therefore publishes only the CLI packages, and a rerun
+finishes what a failed run left.
+
+Trusted publishing is configured per package and only for a package that
+exists. `python3 scripts/npm_publish.py bootstrap`, run once by a maintainer
+after `npm login`, publishes and deprecates a `0.0.0-placeholder` for each name
+not yet on the registry (`python3 scripts/npm_publish.py names` lists them).
+Each package's Trusted Publisher is then GitHub Actions with organization
+`metask-ai`, repository `metacodes`, workflow `release.yml` and environment
+`npm`.
+
 ### Stage D — reopen development (`scripts/release_cut.py --reopen`)
 
 For the same recursion-guard reason as stage A, the reopen PR is opened by the

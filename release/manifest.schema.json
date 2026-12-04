@@ -71,14 +71,14 @@
     "components": {
       "type": "array",
       "minItems": 6,
-      "maxItems": 6,
+      "maxItems": 7,
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": ["role", "name", "path", "sha256", "version"],
         "properties": {
           "role": { "enum": ["primary_executable", "runtime_asset"] },
-          "name": { "enum": ["metacodes", "ripgrep", "tinykg", "tinykgd", "formal_kernel", "project_kernel"] },
+          "name": { "enum": ["metacodes", "ripgrep", "busybox", "tinykg", "tinykgd", "formal_kernel", "project_kernel"] },
           "path": { "type": "string" },
           "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
           "version": { "type": "string" },

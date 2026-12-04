@@ -43,8 +43,8 @@ prompt labels injected user-role text as `Host` and preserves the CLI's bytes.
 provider, tools, permission context and abort signal, without adding a system
 prompt or initial context. Free both returned byte slices with their allocator.
 
-On Windows, when the Bash tool runs PowerShell or cmd because Git Bash is not
-installed, the CLI and the Zig `AgentRuntime`'s default `coding` and
+On Windows, when the Bash tool runs PowerShell or cmd because neither Git
+Bash nor the BusyBox shipped beside the executable is available, the CLI and the Zig `AgentRuntime`'s default `coding` and
 `offline-coding` profiles add `Grep` and `Glob`, provided ripgrep resolves.
 They run the bundled ripgrep, are read tools like Read (no approval inside the
 workspace), return `No matches found` for an empty search and report a ripgrep

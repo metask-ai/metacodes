@@ -1,7 +1,7 @@
 //! 可移植 shell 抽象 —— shell 选择 + exec 参数。
 //!
-//! - POSIX:`/bin/sh -c <cmd>`
-//! - Windows:装了 Git Bash 就用 `bash.exe -c <cmd>`;否则 `pwsh`/`powershell -NoProfile -NonInteractive -Command <cmd>`,兜底 `cmd /c <cmd>`
+//! - POSIX:`/bin/sh -c <cmd>`;没有 `/bin/sh` 时用附带的 BusyBox(`busybox env -u BB_OVERRIDE_APPLETS sh -c <cmd>`)
+//! - Windows:装了 Git Bash 就用 `bash.exe -c <cmd>`;否则用附带的 BusyBox;再否则 `pwsh`/`powershell -NoProfile -NonInteractive -Command <cmd>`,兜底 `cmd /c <cmd>`
 //!
 //! 平台化工具描述在 tools/descriptions.zig。
 //! 危险命令防护(PowerShell/cmd 等价)在 tools/shell_lex.zig validateWindows。
@@ -14,7 +14,7 @@ const is_windows = builtin.os.tag == .windows;
 const toolchain = @import("metacodes-base").util.toolchain;
 const win = std.os.windows;
 
-pub const ShellType = enum { sh, bash, powershell, cmd };
+pub const ShellType = enum { sh, bash, busybox, powershell, cmd };
 
 pub const Shell = struct {
     kind: ShellType,
@@ -25,6 +25,7 @@ pub const Shell = struct {
         return switch (self.kind) {
             .sh => "sh",
             .bash => "bash",
+            .busybox => "busybox",
             .powershell => "powershell",
             .cmd => "cmd",
         };
@@ -85,16 +86,37 @@ fn detectUncached() Detected {
             .git_bash_env = platform.paths.gitBashEnv(),
             .git_exe = platform.exe_lookup.lookup("git", &git_exe_buf),
             .exists = fileExists,
+            .busybox = busyboxPtr(),
         }, &git_bash_path_buf);
     }
+    return selectPosix(.{ .exists = fileExists, .busybox = busyboxPtr() });
+}
+
+fn busyboxPtr() ?[*:0]const u8 {
+    return if (toolchain.busyboxPath()) |path| path.ptr else null;
+}
+
+pub const PosixInstall = struct {
+    exists: *const fn ([:0]const u8) bool,
+    busybox: ?[*:0]const u8,
+};
+
+pub fn selectPosix(install: PosixInstall) Detected {
     const sh: Shell = .{ .kind = .sh, .path = "/bin/sh" };
-    return .{ .system = sh, .bash_tool = sh };
+    const shell: Shell = if (install.exists("/bin/sh"))
+        sh
+    else if (install.busybox) |path|
+        .{ .kind = .busybox, .path = path }
+    else
+        sh;
+    return .{ .system = shell, .bash_tool = shell };
 }
 
 pub const WindowsInstall = struct {
     git_bash_env: ?[]const u8,
     git_exe: ?[]const u8,
     exists: *const fn ([:0]const u8) bool,
+    busybox: ?[*:0]const u8 = null,
 };
 
 pub fn selectWindows(install: WindowsInstall, path_buf: []u8) Detected {
@@ -104,7 +126,12 @@ pub fn selectWindows(install: WindowsInstall, path_buf: []u8) Detected {
         .{ .kind = .powershell, .path = WINPS }
     else
         .{ .kind = .cmd, .path = WINCMD };
-    const bash_tool: Shell = if (gitBashPath(install, path_buf)) |path| .{ .kind = .bash, .path = path.ptr } else system;
+    const bash_tool: Shell = if (gitBashPath(install, path_buf)) |path|
+        .{ .kind = .bash, .path = path.ptr }
+    else if (install.busybox) |path|
+        .{ .kind = .busybox, .path = path }
+    else
+        system;
     return .{ .system = system, .bash_tool = bash_tool };
 }
 
@@ -133,19 +160,23 @@ fn bashBesideGit(git_exe: []const u8, path_buf: []u8) ?[:0]const u8 {
 
 const git_tools_path = "export PATH=\"/mingw64/bin:/usr/bin:$PATH\"; ";
 
+pub const ExecArgs = [8]?[*:0]const u8;
+
 /// 把命令拼成 exec argv(复刻 codex derive_exec_args)。写进 out(尾部 null 填充);
-/// 调用方把整个 out[0..] 传给 spawn(spawn 遇 null 即停,多余槽位无害)。out 至少 [6]。
+/// 调用方把整个 out[0..] 传给 spawn(spawn 遇 null 即停,多余槽位无害)。
 /// - Sh/Bash:`[sh, "-c", cmd, null, ...]`
+/// - BusyBox:`[busybox, "env", "-u", "BB_OVERRIDE_APPLETS", "sh", "-c", cmd, null]`
 /// - PowerShell:`[ps, "-NoProfile", "-NonInteractive", "-Command", cmd, null]`
 ///   -NoProfile:不加载用户配置(快+纯净);-NonInteractive:cmdlet 遇确认提示直接失败而非
 ///   挂到超时(子进程无可用 stdin,交互提示会死等)。
 /// - Cmd:`[cmd, "/c", cmd, null, ...]`
-pub fn deriveExecArgs(shell: Shell, command_z: [*:0]const u8, out: *[6]?[*:0]const u8) void {
-    switch (shell.kind) {
-        .sh, .bash => out.* = .{ shell.path, "-c", command_z, null, null, null },
-        .powershell => out.* = .{ shell.path, "-NoProfile", "-NonInteractive", "-Command", command_z, null },
-        .cmd => out.* = .{ shell.path, "/c", command_z, null, null, null },
-    }
+pub fn deriveExecArgs(shell: Shell, command_z: [*:0]const u8, out: *ExecArgs) void {
+    out.* = switch (shell.kind) {
+        .sh, .bash => .{ shell.path, "-c", command_z, null, null, null, null, null },
+        .busybox => .{ shell.path, "env", "-u", "BB_OVERRIDE_APPLETS", "sh", "-c", command_z, null },
+        .powershell => .{ shell.path, "-NoProfile", "-NonInteractive", "-Command", command_z, null, null, null },
+        .cmd => .{ shell.path, "/c", command_z, null, null, null, null, null },
+    };
 }
 
 /// 为 shell 准备最终要跑的命令串(caller free)。PowerShell:前置强制 UTF-8 输出编码——
@@ -158,7 +189,7 @@ pub fn wrapCommand(allocator: std.mem.Allocator, shell: Shell, command: []const 
     return switch (shell.kind) {
         .powershell => std.fmt.allocPrintSentinel(allocator, "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; {s}", .{command}, 0),
         .cmd => std.fmt.allocPrintSentinel(allocator, "chcp 65001>nul & {s}", .{command}, 0),
-        .sh => allocator.dupeZ(u8, command),
+        .sh, .busybox => allocator.dupeZ(u8, command),
         .bash => std.fmt.allocPrintSentinel(allocator, git_tools_path ++ "{s}", .{command}, 0),
     };
 }
@@ -289,7 +320,7 @@ test "selectWindows: without Git Bash the order stays pwsh7, Windows PowerShell,
 
 test "deriveExecArgs: sh 走 -c" {
     const s = Shell{ .kind = .sh, .path = "/bin/sh" };
-    var argv: [6]?[*:0]const u8 = undefined;
+    var argv: ExecArgs = undefined;
     deriveExecArgs(s, "echo hi", &argv);
     try testing.expectEqualStrings("/bin/sh", std.mem.span(argv[0].?));
     try testing.expectEqualStrings("-c", std.mem.span(argv[1].?));
@@ -299,7 +330,7 @@ test "deriveExecArgs: sh 走 -c" {
 
 test "deriveExecArgs: powershell 走 -NoProfile -NonInteractive -Command" {
     const s = Shell{ .kind = .powershell, .path = "powershell.exe" };
-    var argv: [6]?[*:0]const u8 = undefined;
+    var argv: ExecArgs = undefined;
     deriveExecArgs(s, "Get-ChildItem", &argv);
     try testing.expectEqualStrings("-NoProfile", std.mem.span(argv[1].?));
     try testing.expectEqualStrings("-NonInteractive", std.mem.span(argv[2].?));
@@ -310,7 +341,7 @@ test "deriveExecArgs: powershell 走 -NoProfile -NonInteractive -Command" {
 
 test "deriveExecArgs: cmd 走 /c" {
     const s = Shell{ .kind = .cmd, .path = "cmd.exe" };
-    var argv: [6]?[*:0]const u8 = undefined;
+    var argv: ExecArgs = undefined;
     deriveExecArgs(s, "dir", &argv);
     try testing.expectEqualStrings("/c", std.mem.span(argv[1].?));
     try testing.expectEqualStrings("dir", std.mem.span(argv[2].?));
@@ -337,6 +368,41 @@ test "wrapCommand: powershell 前置 UTF-8 编码;sh 原样" {
     const w2 = try wrapCommand(a, sh, "echo hi");
     defer a.free(w2);
     try testing.expectEqualStrings("echo hi", w2);
+}
+
+test "selectWindows: without Git Bash the bundled BusyBox comes before PowerShell and cmd" {
+    const busybox = "C:\\metacodes\\bin\\busybox.exe";
+    try expectSelected(.busybox, busybox, .{ .git_bash_env = null, .git_exe = null, .exists = installedOnly(&.{ PWSH7, WINPS }), .busybox = busybox });
+    try expectSelected(.busybox, busybox, .{ .git_bash_env = null, .git_exe = null, .exists = installedOnly(&.{}), .busybox = busybox });
+    try expectSelected(.bash, GIT_BASH_INSTALLS[0], .{ .git_bash_env = null, .git_exe = null, .exists = installedOnly(&.{ GIT_BASH_INSTALLS[0], PWSH7 }), .busybox = busybox });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const selected = selectWindows(.{ .git_bash_env = null, .git_exe = null, .exists = installedOnly(&.{PWSH7}), .busybox = busybox }, &buf);
+    try testing.expectEqual(ShellType.powershell, selected.system.kind);
+}
+
+test "selectPosix: /bin/sh first, the bundled BusyBox only when it is missing" {
+    const busybox = "/opt/metacodes/bin/busybox";
+    const with_sh = selectPosix(.{ .exists = installedOnly(&.{"/bin/sh"}), .busybox = busybox });
+    try testing.expectEqual(ShellType.sh, with_sh.bash_tool.kind);
+    try testing.expectEqual(ShellType.sh, with_sh.system.kind);
+    const without_sh = selectPosix(.{ .exists = installedOnly(&.{}), .busybox = busybox });
+    try testing.expectEqual(ShellType.busybox, without_sh.bash_tool.kind);
+    try testing.expectEqualStrings(busybox, std.mem.span(without_sh.bash_tool.path));
+    try testing.expectEqual(ShellType.busybox, without_sh.system.kind);
+    const nothing = selectPosix(.{ .exists = installedOnly(&.{}), .busybox = null });
+    try testing.expectEqualStrings("/bin/sh", std.mem.span(nothing.bash_tool.path));
+}
+
+test "deriveExecArgs: busybox runs its own sh with applet overrides removed" {
+    const s = Shell{ .kind = .busybox, .path = "/opt/metacodes/bin/busybox" };
+    var argv: ExecArgs = undefined;
+    deriveExecArgs(s, "find . -name x", &argv);
+    const expected = [_][]const u8{ "/opt/metacodes/bin/busybox", "env", "-u", "BB_OVERRIDE_APPLETS", "sh", "-c", "find . -name x" };
+    for (expected, 0..) |arg, index| try testing.expectEqualStrings(arg, std.mem.span(argv[index].?));
+    try testing.expect(argv[7] == null);
+    const w = try wrapCommand(testing.allocator, s, "echo hi");
+    defer testing.allocator.free(w);
+    try testing.expectEqualStrings("echo hi", w);
 }
 
 test "withPathAppended: the bundled tools directory goes last on PATH" {
