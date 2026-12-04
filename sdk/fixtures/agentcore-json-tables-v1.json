@@ -525,7 +525,8 @@
         "kind": "scheduled",
         "id": "0f1e2d3c4b5a",
         "next_fire_unix": 1767229200,
-        "recurring": "0 * * * *"
+        "recurring": "0 * * * *",
+        "dynamic_wakeup": false
       }
     ],
     "agent": [
@@ -572,7 +573,8 @@
       "kind": "scheduled",
       "id": "0f1e2d3c4b5a",
       "next_fire_unix": 1767229200,
-      "recurring": "0 * * * *"
+      "recurring": "0 * * * *",
+      "dynamic_wakeup": false
     }
   },
   "jobs_cancel": {

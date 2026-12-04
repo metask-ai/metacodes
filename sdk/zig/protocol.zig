@@ -7,6 +7,40 @@
 
 const std = @import("std");
 
+pub const ScheduledJob = struct {
+    kind: []const u8,
+    id: []const u8,
+    next_fire_unix: i64,
+    recurring: ?[]const u8,
+    dynamic_wakeup: ?bool = null,
+};
+
+pub fn decodeScheduledJob(allocator: std.mem.Allocator, encoded: []const u8) DecodeError!std.json.Parsed(ScheduledJob) {
+    const parsed = std.json.parseFromSlice(ScheduledJob, allocator, encoded, .{
+        .allocate = .alloc_always,
+        .ignore_unknown_fields = true,
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| return normalizeDecodeError(err);
+    errdefer parsed.deinit();
+    if (!std.mem.eql(u8, parsed.value.kind, "scheduled") or parsed.value.id.len != 12) return error.InvalidPayload;
+    for (parsed.value.id) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.InvalidPayload;
+    return parsed;
+}
+
+test "scheduled job decoder preserves unknown dynamic wakeup identity from old libraries" {
+    const a = std.testing.allocator;
+    const prefix = "{\"kind\":\"scheduled\",\"id\":\"0123456789ab\",\"next_fire_unix\":42,\"recurring\":null";
+    var legacy = try decodeScheduledJob(a, prefix ++ "}");
+    defer legacy.deinit();
+    try std.testing.expect(legacy.value.dynamic_wakeup == null);
+    inline for (.{ false, true }) |dynamic| {
+        var parsed = try decodeScheduledJob(a, prefix ++ ",\"dynamic_wakeup\":" ++ (if (dynamic) "true" else "false") ++ "}");
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(?bool, dynamic), parsed.value.dynamic_wakeup);
+    }
+    try std.testing.expectError(error.InvalidPayload, decodeScheduledJob(a, prefix ++ ",\"dynamic_wakeup\":\"false\"}"));
+}
+
 pub const PermissionChoice = enum {
     deny_once,
     deny_session,

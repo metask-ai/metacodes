@@ -3398,8 +3398,17 @@ event projection.
 
 A `shell` job is `{"kind":"shell","id","monitor","status","exit_code","started_ms","ended_ms","command"}`
 with `status` `running`, `exited`, `killed` or `failed`; a `scheduled` job is
-`{"kind":"scheduled","id","next_fire_unix","recurring"}`, `recurring` being
-its cron expression or null for a one-shot job; an `agent` job is
+`{"kind":"scheduled","id","next_fire_unix","recurring","dynamic_wakeup"}`,
+`recurring` being its cron expression or null for a one-shot job.
+`dynamic_wakeup` is always a boolean in this library, copied from the scheduler:
+true only for the current `ScheduleWakeup` job, false for ordinary one-shot and
+recurring jobs. The same projection appears in list, describe and cancel results;
+it exposes no prompt. Cancel that ID through the existing `jobs->cancel` slot.
+Replacement, cancellation and due collection update the list digest normally.
+An older library can omit the field: preserve that as unknown, never false or
+proof that no wakeup exists. The Zig `protocol.ScheduledJob` codec uses `?bool`
+with null for unknown; raw Rust, Python and Node JSON consumers must likewise
+preserve absence (`Option<bool>`, `None`, or `undefined`). An `agent` job is
 `{"kind":"agent","id","status","description","agent_type","foreground","turns","tool_calls","tokens","started_ms"}`
 with `status` `running`, `done`, `failed` or `killed`, and its `output` is
 what the sub-agent wrote so far. `revision` is a digest of the
@@ -3421,6 +3430,12 @@ returns the prompts due now, oldest job first, at most `limit` (1 to 256), and
 reschedules a recurring job or removes a one-shot one; the Host then runs each
 prompt as a Run, as `metacodes` does between turns. A prompt beyond `limit`
 stays due for the next call.
+
+Scheduled cancellation prepares its complete response before removing the job.
+Due collection prepares all selected prompts and the complete response before
+removing one-shots or rescheduling recurring jobs under the Session lock.
+BUSY, invalid input and allocation/response preparation failures leave those jobs
+unchanged. This preparation is internal serialization, not a Host callback.
 
 ### Sub-agents and tasks
 

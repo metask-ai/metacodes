@@ -22553,6 +22553,124 @@ test "L2 task tools: a TaskBatch child's tool call that needs approval is denied
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, written, .{}));
 }
 
+test "L2 dynamic wakeup projection: mixed schedules, replacement, scoped cancel and busy calls preserve identity" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    const wakeup = "{\"delaySeconds\":3600,\"reason\":\"check\",\"prompt\":\"PRIVATE_WAKEUP\",\"noop\":false}";
+    const bodies = [_][]const u8{
+        try issue494ToolTurnSse(a, &.{
+            .{ .id = "once", .name = "CronCreate", .args = "{\"prompt\":\"ordinary\",\"delaySeconds\":0,\"recurring\":false}" },
+            .{ .id = "repeat", .name = "CronCreate", .args = "{\"prompt\":\"recurring\",\"cron\":\"* * * * *\",\"delaySeconds\":3600,\"recurring\":true}" },
+            .{ .id = "wake", .name = "ScheduleWakeup", .args = wakeup },
+        }),
+        FINAL_SSE,
+        try issue494ToolTurnSse(a, &.{.{ .id = "replace", .name = "ScheduleWakeup", .args = wakeup }}),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const WakeupProbe = struct {
+        fixture: *AuthFixture,
+        request: []const u8 = "",
+        checked: bool = false,
+        valid: bool = true,
+
+        fn event(raw: ?*anyopaque, run: ?*const wire.RunContextV1, payload: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.request.len == 0 or self.checked or run == null) return wire.EVENT_CONTINUE;
+            const json = sdk.borrowedBytes(payload) catch return wire.EVENT_CONTINUE;
+            if (std.mem.indexOf(u8, json, "text_chunk") == null) return wire.EVENT_CONTINUE;
+            self.checked = true;
+            const jobs = self.fixture.api.jobs();
+            for ([_]wire.SessionJsonRequestFnV1{ jobs.describe(), jobs.cancel(), jobs.takeDue() }, 0..) |call, i| {
+                const answer = sessionJson(self.fixture, call, run.?.session, if (i == 2) "{}" else self.request) catch {
+                    self.valid = false;
+                    continue;
+                };
+                if (answer.code != wire.STATUS_BUSY) self.valid = false;
+            }
+            return wire.EVENT_CONTINUE;
+        }
+    };
+    var probe = WakeupProbe{ .fixture = &fixture };
+    const callbacks = eventCallbacks(&probe, WakeupProbe.event);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("CronCreate"), sdk.bytesView("ScheduleWakeup") };
+    const url = try server.urlOwned(a);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var other_host = std.mem.zeroes(wire.SessionHostConfigV1);
+    other_host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    other_host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    other_host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    other_host.shell_policy_code = wire.SHELL_DISABLED;
+    other_host.api_key = sdk.bytesView("test-key");
+    other_host.base_url = sdk.bytesView(url);
+    other_host.workspace_root = sdk.bytesView(fixture.settings.root);
+    other_host.workspace_home = sdk.bytesView(fixture.settings.root);
+    other_host.allowed_tools = &tools;
+    other_host.allowed_tool_count = tools.len;
+    var other_config = sessionCreateConfig(&other_host, "test-model");
+    var other_session: ?*wire.SessionHandle = null;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(host.runtime, &other_config, &callbacks, &other_session, &diagnostic));
+    defer _ = fixture.api.session().destroy()(other_session, &diagnostic);
+    const jobs = fixture.api.jobs();
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try host.run("schedule all three")).stop_reason_code);
+    const initial = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), host.session, "{}"));
+    const rows = initial.get("scheduled").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), rows.len);
+    var dynamic_id: []const u8 = "";
+    var dynamic_count: usize = 0;
+    for (rows) |row| {
+        if (row.object.get("dynamic_wakeup").?.bool) {
+            dynamic_id = row.object.get("id").?.string;
+            dynamic_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), dynamic_count);
+    const query = try std.json.Stringify.valueAlloc(a, .{ .kind = "scheduled", .id = dynamic_id }, .{});
+    probe.request = query;
+    const described = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.describe(), host.session, query));
+    const encoded = try std.json.Stringify.valueAlloc(a, described.get("job").?, .{});
+    var decoded = try sdk.protocol.decodeScheduledJob(a, encoded);
+    defer decoded.deinit();
+    try std.testing.expectEqual(@as(?bool, true), decoded.value.dynamic_wakeup);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "PRIVATE_WAKEUP") == null);
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, jobs.cancel(), other_session, query), wire.STATUS_INVALID_ARGUMENT, "job_not_found");
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, jobs.takeDue(), host.session, "{\"limit\":0}"), wire.STATUS_INVALID_ARGUMENT, "invalid_limit");
+    const since = try std.json.Stringify.valueAlloc(a, .{ .if_changed_from = initial.get("revision").?.integer }, .{});
+    const unchanged = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), host.session, since));
+    try std.testing.expect(!unchanged.get("changed").?.bool);
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try host.run("replace only the dynamic wakeup")).stop_reason_code);
+    try std.testing.expect(probe.checked and probe.valid);
+    const replaced = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), host.session, since));
+    try std.testing.expect(replaced.get("changed").?.bool);
+    try std.testing.expectEqual(@as(usize, 3), replaced.get("scheduled").?.array.items.len);
+    var replacement_id: []const u8 = "";
+    for (replaced.get("scheduled").?.array.items) |row| {
+        if (row.object.get("dynamic_wakeup").?.bool) replacement_id = row.object.get("id").?.string;
+    }
+    try std.testing.expect(!std.mem.eql(u8, dynamic_id, replacement_id));
+    const replacement_query = try std.json.Stringify.valueAlloc(a, .{ .kind = "scheduled", .id = replacement_id }, .{});
+    const cancelled = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.cancel(), host.session, replacement_query));
+    try std.testing.expect(cancelled.get("job").?.object.get("dynamic_wakeup").?.bool);
+    const after_cancel = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), host.session, "{}"));
+    try std.testing.expectEqual(@as(usize, 2), after_cancel.get("scheduled").?.array.items.len);
+    for (after_cancel.get("scheduled").?.array.items) |row| try std.testing.expect(!row.object.get("dynamic_wakeup").?.bool);
+    const due = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.takeDue(), host.session, "{}"));
+    try std.testing.expectEqual(@as(usize, 1), due.get("prompts").?.array.items.len);
+    try std.testing.expectEqualStrings("ordinary", due.get("prompts").?.array.items[0].string);
+    const after_due = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), host.session, "{}"));
+    try std.testing.expect(after_due.get("revision").?.integer != after_cancel.get("revision").?.integer);
+    try std.testing.expectEqual(@as(usize, 1), after_due.get("scheduled").?.array.items.len);
+    try std.testing.expect(!after_due.get("scheduled").?.array.items[0].object.get("dynamic_wakeup").?.bool);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+}
+
 test "L2 jobs.take_due: a Runtime that names CronCreate admits the cron tools, and the Host takes a due prompt once to run it" {
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;

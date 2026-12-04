@@ -1919,7 +1919,8 @@ leaving every Host to rebuild them:
   `snapshot().cron_jobs` lists them oldest first, each a
   `session_host.CronJob`: `id` (a `CronJobId`, the 12 hex digits
   `CronCreate` gave the model), `next_fire_unix` (unix seconds) and
-  `schedule`, `.once` or `.recurring` with its cron expression; the prompt
+  `schedule`, `.once` or `.recurring` with its cron expression, and
+  `dynamic_wakeup`, true only for the current dynamically scheduled wakeup; the prompt
   stays with the model. The list is as of the last time the Session was
   between Runs: a job a Run creates or deletes shows from its `run_done` on,
   and a one-shot job is gone once it fired. `command(.{ .cancel_cron_job =

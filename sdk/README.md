@@ -3,6 +3,14 @@
 This directory contains source-free host bindings for the experimental AgentCore
 C ABI v1 revision 30.
 
+Scheduled `jobs.list` / `describe` / `cancel` JSON includes `dynamic_wakeup`:
+true for a dynamic wakeup, false for ordinary one-shot and recurring tasks.
+Use the existing cancel slot with that ID. Older libraries omit the field;
+retain unknown rather than defaulting to false. Zig provides
+`protocol.decodeScheduledJob` with `?bool`. Rust raw JSON consumers should use
+`Option<bool>`; Python `row.get("dynamic_wakeup")` retains `None`, and Node
+`row.dynamic_wakeup` retains `undefined`. No ABI layout or table slot changes.
+
 The Session task ledger is available through `jobs.list_tasks` (Zig
 `api.jobs().listTasks()`, Rust `api.jobs().list_tasks()`, Python
 `session.list_tasks()`, Node `session.listTasks()`). It returns an owned
