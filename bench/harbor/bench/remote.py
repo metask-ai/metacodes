@@ -683,7 +683,7 @@ def run(spec_path):
     hung_up = threading.Event()
     try:
         if spec.get("relay"):
-            from bench.harbor.profiling import JUDGE_TOKEN_ENV, agent_relay_argv, host_trust_bundle, judge_argv
+            from bench.harbor.profiling import JUDGE_TOKEN_ENV, relay_wiring
             options = spec["relay"]
             if options.get("refuse_local_upstream"):
                 from bench.harbor.bench.egress import names_this_machine
@@ -708,14 +708,9 @@ def run(spec_path):
                 return 2
             relay = start_relay(options, run_dir, real or token, token, judge_token, judge_real)
             credential = relay.credential
-            argv += agent_relay_argv(relay.url) + ["--ak", "metrics_ca=" + str(relay.ca_path)]
-            if judge:
-                argv += judge_argv(judge, relay.url)
-                for role in ("api_key", "base_url", "model"):
-                    name = judge["env"][role]
-                    if name != spec["key_env"]:
-                        env.pop(name, None)
-                env["SSL_CERT_FILE"] = str(host_trust_bundle(relay.ca_path))
+            relay_argv, apply_env = relay_wiring(relay.url, relay.ca_path, judge, spec["key_env"])
+            argv += relay_argv
+            apply_env(env)
         if spec.get("egress") or spec.get("ghcr_mirror"):
             from bench.harbor.bench import egress
         if spec.get("egress"):
