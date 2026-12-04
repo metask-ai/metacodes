@@ -19,6 +19,7 @@ const help =
     \\  metacodes-runner [--state-dir <dir>] --preview=teamwork teamwork run --request-file <file> --approve [...]
     \\  metacodes-runner [--state-dir <dir>] teamwork status <id> [--json] | teamwork resume <id> --approve
     \\  metacodes-runner [--state-dir <dir>] doctor [--json | --plain] [--strict]
+    \\  metacodes-runner [--state-dir <dir>] feedback reproduce <FB-id | report.zip>
     \\  metacodes-runner [--state-dir <dir>] import <claude-code|codex|workbuddy|dsh> <session-file>
     \\  metacodes-runner [--state-dir <dir>] kg install [--config <path>] [--store <path>] [--port <port>]
     \\  metacodes-runner [--state-dir <dir>] kgd [--config <path>] [--store <path>]
@@ -31,7 +32,7 @@ const help =
     \\(`metacodes --help` lists them all), and prints the same output: with
     \\--json --stream-json, one NDJSON event per line on stdout.
     \\
-    \\doctor, import, kg, kgd, ledger, sealed and teamwork take the same arguments and
+    \\doctor, feedback, import, kg, kgd, ledger, sealed and teamwork take the same arguments and
     \\print the same output as the `metacodes` subcommands of the same name.
     \\
     \\An interactive session, --web and serve belong to `metacodes`; so do

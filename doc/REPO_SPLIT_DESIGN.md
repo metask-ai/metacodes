@@ -404,7 +404,7 @@ EOF2
 |---|---|---|---|---|
 | 会话记录的回看 | `core.conversation`、`core.message`、`core.host_injection_meter`、`core.session_id` 中回放和查看器的部分（约 11） | `repl/replay.zig`、`repl/transcript_viewer.zig` | `transcript` 表的 `read_messages`、`resolve_session_id` | 有（Runtime 级）；留到切 Session：回放的是 `App` 已载入的对话，现在改读 `transcript` 表要另写一套消息模型 |
 | 知识图谱命令 | `kg.client`、`kg.plan_view`、`kg.autosync`（3） | `repl/loop.zig` | `kg` 表的 `status`、`plan_view`、`sync` | 有（Runtime 级）；留到切 Session：`/kg` 的 `mem`、`projects`、`gc`、`merge`、`forget`、`refs` 用 `App.kg`，表里没有对应的槽 |
-| 内核自有子命令 | `feedback_reproduce`、`headless`、`startup`、`login_status`、`key_sign_in`、`app.*` 启动项（约 14，runner） | `main.zig`、`app/` | 转给运行器可执行文件（见下文“子命令转发”）或 `auth`、`provider` 表 | `doctor`、`import`、`kg`、`kgd`、`ledger`、`sealed` 已转发；`feedback reproduce` 要先拆成内核侧恢复、TUI 侧打开（运行器拒绝交互会话，恢复后打不开），和 #1116 带进来的其余 feedback 引用一起做 |
+| 内核自有子命令 | `headless`、`startup`、`login_status`、`key_sign_in`、`app.*` 启动项（约 13，runner） | `main.zig`、`app/` | 转给运行器可执行文件（见下文“子命令转发”）或 `auth`、`provider` 表 | `doctor`、`feedback`、`import`、`kg`、`kgd`、`ledger`、`sealed` 已转发；`feedback reproduce` 由运行器恢复、TUI 打开 |
 | 呈现逻辑和值类型 | `types`（12）、`api.catalog`、`core.usage`（4）、`api.model_error`（4）、`core.shutdown`（3） | 各处 | 搬进 TUI 或 `base`（任务 3.11）；用量和模型错误走 `on_event` 的 `usage` 和模型失败详情 | 不需要新表；`usage` 事件有，随 ABI Session 消费；关停标志不加 ABI：TUI 自己的标志在信号处理里置位，退出时对每个 Session 调 `abort`；`types` 是 `App` 字段的类型，留到切 Session |
 | 权限对话 | `permission.bash_parser`、`tools.ask_user`、`tools.context`、`core.protocol` 中对话的部分 | `repl/tui/dialog/` | `on_ui_request`，权限请求带“难以撤销”标记 | 标记归 META-367 的 c、d，内核算好放进权限请求；合入前不动 `repl/tui/dialog/hard_to_undo.zig` |
 | 事件和 UI 后端 | `core.protocol`（17）、`api.stream`、`core.*_backend`（4） | `repl/tui/tui_backend.zig`、`web/backend.zig`、`daemon/` | `on_event`、`on_ui_request` | 有，但要 Session |
@@ -435,7 +435,8 @@ Ctrl+C、等它结束并带回退出码（`platform.process.execReplacing`）。
 |---|---|
 | `teamwork run`、`status`、`resume` 和 teamwork MCP 服务 | 能，运行器已接受同样的参数；等 META-367 a2 合入后做 |
 | 打印模式（`-p`、`-`、`--resume-response`） | 能，运行器就是为它写的（`doc/HEADLESS_RUNNER.md`） |
-| `feedback reproduce` | 先拆：内核侧恢复交给运行器，打开恢复的会话留在 TUI |
+| `feedback reproduce` | 已做：运行器恢复（`--restored-json` 报告会话），TUI 打开 |
+| `/feedback`、`/bug` 和报错上报（`repl/feedback_flow.zig`、`main.zig` 的 `feedback.build`） | 不能：在 REPL 里交互，上传用 Metask 凭据和内核的 HTTP 栈。要么给 ABI 加一张反馈表，要么随切 Session 时把它作为宿主的一个运行器子命令（如 `feedback submit`）；待定 |
 | 交互会话、`--web`、`serve` 和其余各组 | 不能，它们是 TUI 自己的运行路径，要经 ABI Session |
 
 ## 8. 第 2、3 步的任务分解

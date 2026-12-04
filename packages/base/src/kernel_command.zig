@@ -1,1 +1,1 @@
-pub const KernelCommand = enum { doctor, import, kg, kgd, ledger, sealed };
+pub const KernelCommand = enum { doctor, feedback, import, kg, kgd, ledger, sealed };

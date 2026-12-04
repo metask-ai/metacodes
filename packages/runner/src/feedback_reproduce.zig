@@ -29,10 +29,12 @@ pub fn run(args: anytype, gpa: std.mem.Allocator, io: std.Io, state_root: []cons
         return 2;
     }
     var source: ?[]const u8 = null;
-    var resume_after = true;
+    var restored_json = false;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--no-resume")) {
-            resume_after = false;
+            continue;
+        } else if (std.mem.eql(u8, arg, "--restored-json")) {
+            restored_json = true;
         } else if (source == null and !std.mem.startsWith(u8, arg, "-")) {
             source = arg;
         } else {
@@ -57,13 +59,21 @@ pub fn run(args: anytype, gpa: std.mem.Allocator, io: std.Io, state_root: []cons
     };
     std.debug.print("{s}", .{restored.summary});
     std.debug.print("Restored as session {s} in {s}\n", .{ restored.session_id, restored.session_dir });
-    if (!resume_after) {
+    if (!restored_json) {
         std.debug.print("Resume it with: metacodes --resume {s}\n", .{restored.session_id});
         return 0;
     }
-    if (restored.model) |model| std.debug.print("Resuming with the reported model {s} (switch with /model)\n", .{model});
-    return resumeSession(arena, state_root, restored.session_id, restored.model);
+    const restored_line = std.json.Stringify.valueAlloc(arena, RestoredSession{ .session_id = restored.session_id, .state_root = state_root, .model = restored.model }, .{}) catch return 1;
+    _ = platform.fs.writeAll(1, restored_line);
+    _ = platform.fs.writeAll(1, "\n");
+    return 0;
 }
+
+pub const RestoredSession = struct {
+    session_id: []const u8,
+    state_root: []const u8,
+    model: ?[]const u8,
+};
 
 fn describe(err: anyerror) []const u8 {
     return switch (err) {
@@ -265,27 +275,6 @@ fn writeScalar(w: *std.Io.Writer, value: std.json.Value) !void {
         .string => |text| try w.writeAll(text),
         else => try std.json.Stringify.value(value, .{}, w),
     }
-}
-
-fn resumeSession(arena: std.mem.Allocator, state_root: []const u8, session_id: []const u8, model: ?[]const u8) u8 {
-    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const exe = platform.paths.selfExePath(&exe_buf) orelse {
-        std.debug.print("Resume it with: metacodes --resume {s}\n", .{session_id});
-        return 1;
-    };
-    var argv: std.ArrayList(?[*:0]const u8) = .empty;
-    for ([_][]const u8{ exe, "--state-dir", state_root, "--resume", session_id }) |arg| {
-        argv.append(arena, (arena.dupeZ(u8, arg) catch return 1).ptr) catch return 1;
-    }
-    if (model) |name| for ([_][]const u8{ "--model", name }) |arg| {
-        argv.append(arena, (arena.dupeZ(u8, arg) catch return 1).ptr) catch return 1;
-    };
-    argv.append(arena, null) catch return 1;
-    const code = platform.process.runInherit(argv.items, true) catch |err| {
-        std.debug.print("error: could not start the resumed session ({s}); run: metacodes --resume {s}\n", .{ @errorName(err), session_id });
-        return 1;
-    };
-    return @intCast(std.math.clamp(code, 0, 255));
 }
 
 const testing = std.testing;
