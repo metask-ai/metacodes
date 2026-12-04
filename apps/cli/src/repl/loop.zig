@@ -53,6 +53,7 @@ const writer_backend_mod = @import("metacodes-internal").core.writer_backend;
 const tee_backend_mod = @import("metacodes-internal").core.tee_backend;
 const diagnostics_backend_mod = @import("metacodes-internal").core.diagnostics_backend;
 pub const run_policy = @import("../app/run_policy.zig");
+pub const goal_commands = @import("goal_commands.zig");
 const run_journal = run_policy.journal;
 const tui_backend_mod = @import("tui/tui_backend.zig");
 const terminal_title = @import("tui/terminal_title.zig");
@@ -4299,39 +4300,8 @@ fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
     cmd_output.print("Usage: /config [show|path]\n", .{});
 }
 
-pub const GoalCommand = union(enum) {
-    view: void,
-    help: void,
-    clear: void,
-    set: []const u8,
-    edit: []const u8,
-    budget: ?u64,
-    pause: void,
-    resume_goal: void,
-    complete: void,
-    blocked: void,
-    invalid: void,
-};
-
-pub fn parseGoalCommand(rest_raw: []const u8) GoalCommand {
-    const rest = std.mem.trim(u8, rest_raw, " \t");
-    if (rest.len == 0 or std.mem.eql(u8, rest, "view") or std.mem.eql(u8, rest, "status")) return .{ .view = {} };
-    if (std.mem.eql(u8, rest, "help")) return .{ .help = {} };
-    if (std.mem.eql(u8, rest, "clear")) return .{ .clear = {} };
-    if (std.mem.startsWith(u8, rest, "set ")) return .{ .set = std.mem.trim(u8, rest[4..], " \t") };
-    if (std.mem.startsWith(u8, rest, "edit ")) return .{ .edit = std.mem.trim(u8, rest[5..], " \t") };
-    if (std.mem.startsWith(u8, rest, "budget ")) {
-        const arg = std.mem.trim(u8, rest[7..], " \t");
-        if (std.mem.eql(u8, arg, "none") or std.mem.eql(u8, arg, "clear")) return .{ .budget = null };
-        const budget = std.fmt.parseInt(u64, arg, 10) catch return .{ .invalid = {} };
-        return .{ .budget = budget };
-    }
-    if (std.mem.eql(u8, rest, "pause")) return .{ .pause = {} };
-    if (std.mem.eql(u8, rest, "resume")) return .{ .resume_goal = {} };
-    if (std.mem.eql(u8, rest, "complete")) return .{ .complete = {} };
-    if (std.mem.eql(u8, rest, "blocked") or std.mem.eql(u8, rest, "block")) return .{ .blocked = {} };
-    return .{ .invalid = {} };
-}
+pub const GoalCommand = goal_commands.Command;
+pub const parseGoalCommand = goal_commands.parse;
 
 /// /kg —— KG 用户面(设计 v3-final §7:状态/记忆列表/删除/导出)。
 /// 无参=状态;`mem`=最近记忆;`forget <id>`=删除(投毒自救);`export`=导出 markdown。
