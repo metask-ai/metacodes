@@ -397,6 +397,12 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         null
     else
         b.addFail("AgentCore bundle requires explicit -Dtarget=<triple>");
+    const sdk_check_step = addSdkLinkChecks(b, target, optimize, agentcore_sdk_mod, agentcore_lib);
+    if (missing_agentcore_target) |failure| sdk_check_step.dependOn(&failure.step);
+    sdk_check_step.dependOn(&agentcore_symbol_gate_cmd.step);
+    sdk_check_step.dependOn(&agentcore_shared_gate_cmd.step);
+    sdk_check_step.dependOn(&agentcore_header_obj.step);
+    sdk_check_step.dependOn(&agentcore_cpp_header_obj.step);
     const manifest_cmd = b.addRunArtifact(agentcore_manifest_tool);
     const install_agentcore_quickjs_license = b.addInstallFileWithDir(
         b.path("vendor/quickjs/LICENSE"),
@@ -624,4 +630,59 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .host_agentcore_triple = host_agentcore_triple,
         .resolved_agentcore_target = resolved_agentcore_target,
     };
+}
+
+fn addSdkLinkChecks(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    sdk: *std.Build.Module,
+    library: *std.Build.Step.Compile,
+) *std.Build.Step {
+    const step = b.step("agentcore:sdk-check", "Compile AgentCore libraries and link Zig, C and C++ SDK consumers");
+    const zig_module = b.createModule(.{
+        .root_source_file = b.path("tests/agentcore_artifact_consumer/link_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    zig_module.addImport("metask_agentcore", sdk);
+    zig_module.linkLibrary(library);
+    const zig_exe = b.addExecutable(.{ .name = "agentcore-sdk-zig-link-probe", .root_module = zig_module });
+    _ = zig_exe.getEmittedBin();
+    step.dependOn(&zig_exe.step);
+
+    inline for (.{
+        .{ "c", "-std=c11" },
+        .{ "cpp", "-std=c++17" },
+    }) |language| {
+        const module = b.createModule(.{ .target = target, .optimize = optimize });
+        module.addCSourceFile(.{
+            .file = b.path("tests/agentcore_artifact_consumer/link_probe." ++ language[0]),
+            .flags = &.{language[1]},
+        });
+        module.addIncludePath(b.path("sdk"));
+        module.linkLibrary(library);
+        const exe = b.addExecutable(.{ .name = "agentcore-sdk-" ++ language[0] ++ "-link-probe", .root_module = module });
+        _ = exe.getEmittedBin();
+        step.dependOn(&exe.step);
+    }
+
+    const dynamic_module = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    dynamic_module.addCSourceFile(.{
+        .file = b.path("tests/agentcore_artifact_consumer/consumer.c"),
+        .flags = &.{ "-std=c11", "-DMETASK_AGENTCORE_CONSUMER_DYNAMIC=1" },
+    });
+    dynamic_module.addIncludePath(b.path("sdk"));
+    if (target.result.os.tag == .windows)
+        dynamic_module.linkSystemLibrary("ws2_32", .{ .use_pkg_config = .no });
+    if (target.result.os.tag == .linux)
+        dynamic_module.linkSystemLibrary("dl", .{ .use_pkg_config = .no });
+    const dynamic_exe = b.addExecutable(.{ .name = "agentcore-sdk-dynamic-link-probe", .root_module = dynamic_module });
+    _ = dynamic_exe.getEmittedBin();
+    step.dependOn(&dynamic_exe.step);
+    return step;
 }

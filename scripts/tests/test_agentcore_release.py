@@ -1494,6 +1494,23 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
                     self.assertLess(steps.index(suite), steps.index(clean))
                     self.assertIn("--summary all", suite["run"])
 
+    def test_windows_arm64_sdk_checks_remain_a_release_gate(self) -> None:
+        job = self.jobs["windows-arm-cross"]
+        self.assertEqual(job["strategy"]["matrix"]["target"], [
+            "aarch64-windows-gnu", "aarch64-windows-msvc",
+        ])
+        self.assertNotIn("if", job)
+        self.assertNotIn("continue-on-error", job)
+        build, = [s for s in job["steps"] if s.get("run", "").startswith("zig build ")]
+        self.assertIn("agentcore:sdk-check", build["run"])
+        self.assertIn("-Dtarget=${{ matrix.target }}", build["run"])
+        self.assertIn("-Doptimize=ReleaseSafe", build["run"])
+        self.assertNotIn("if", build)
+        self.assertNotIn("continue-on-error", build)
+        self.assertIn("windows-arm-cross", self.jobs["publish"]["needs"])
+        self.assertFalse(any(s.get("uses", "").startswith("actions/upload-artifact@")
+                             for s in job["steps"]))
+
     def test_only_the_packaging_leg_produces_intel_release_archives(self) -> None:
         tests = self.jobs["test-macos-intel"]["steps"]
         posix = self.jobs["build-posix"]["steps"]
