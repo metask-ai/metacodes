@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const manifest_contract = @import("manifest_contract.zig");
+const consumer_run = @import("run.zig");
 const link_probes = @import("link_probes.zig");
 
 const Manifest = manifest_contract.Manifest;
@@ -196,7 +197,7 @@ pub fn build(b: *std.Build) void {
         .static_library = .{ .cwd_relative = lib_path },
         .link = manifest.value.link,
     });
-    const cpp_run = b.addRunArtifact(probes.cpp);
+    const cpp_run = consumer_run.add(b, probes.cpp);
 
     const app = b.createModule(.{
         .root_source_file = b.path("main.zig"),
@@ -217,7 +218,7 @@ pub fn build(b: *std.Build) void {
     app.addObjectFile(.{ .cwd_relative = lib_path });
     link_probes.applySystemLinkInputs(app, manifest.value.link);
     const exe = b.addExecutable(.{ .name = "agentcore-artifact-consumer", .root_module = app });
-    const run = b.addRunArtifact(exe);
+    const run = consumer_run.add(b, exe);
 
     const c_app = b.createModule(.{
         .target = target,
@@ -232,10 +233,10 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .windows)
         c_app.linkSystemLibrary("ws2_32", .{ .use_pkg_config = .no });
     const c_exe = b.addExecutable(.{ .name = "agentcore-artifact-c-consumer", .root_module = c_app });
-    const c_run = b.addRunArtifact(c_exe);
+    const c_run = consumer_run.add(b, c_exe);
 
-    const c_dynamic_run = b.addRunArtifact(probes.dynamic);
-    c_dynamic_run.addArg(shared_library_path);
+    const c_dynamic_run = consumer_run.add(b, probes.dynamic);
+    c_dynamic_run.addFileArg(.{ .cwd_relative = shared_library_path });
 
     const link_step = b.step("link", "Link source-free Zig, C and C++ consumers");
     link_step.dependOn(&probes.zig.step);
