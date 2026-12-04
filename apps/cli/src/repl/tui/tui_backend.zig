@@ -122,6 +122,12 @@ const ReplyPaste = union(enum) {
     }
 };
 
+pub const InputControl = struct {
+    ctx: *anyopaque,
+    abort: *const fn (*anyopaque) void,
+    background: *const fn (*anyopaque) void,
+};
+
 pub const TuiBackend = struct {
     region: *RenderRegion,
     /// 工具卡渲染所需(renderStart/renderResult)。null → 卡渲染跳过(等价无 theme)。
@@ -145,6 +151,7 @@ pub const TuiBackend = struct {
     history: ?*history_mod.History = null,
     abort_signal: ?*const abort.AbortSignal = null,
     state_root: []const u8 = "",
+    run_control: ?InputControl = null,
 
     // ── 生成期输入子系统(阶段 C:watcher 归属 backend)──────────────────────
     // 旧 loop.zig 硬编码的 stdinAbortWatcher 线程移到这里。TuiBackend owns 键盘输入:
@@ -571,7 +578,7 @@ pub const TuiBackend = struct {
         if (self.cancel_sent) return;
         const ab = self.input_abort orelse return;
         if (!ab.isAborted()) return;
-        app.provider().cancel(ab);
+        if (self.run_control) |control| control.abort(control.ctx) else app.provider().cancel(ab);
         self.cancel_sent = true;
     }
 
@@ -814,11 +821,7 @@ pub const TuiBackend = struct {
                 // 读 stdin 同见 EOF → 走既有 Ctrl+D 退出路径。
                 dead_reads += 1;
                 if (dead_reads >= 8) {
-                    if (self.input_abort) |ab| {
-                        ab.abort(.user_ctrl_c);
-                        app.provider().cancel(ab);
-                    }
-                    if (app.agent_jobs) |*reg| _ = reg.abortAllRunningForSession(app.session_id);
+                    self.interruptCurrentRun(app);
                     return;
                 }
                 continue;
@@ -877,6 +880,12 @@ pub const TuiBackend = struct {
 
     /// 中断当前推理(Esc / 原始字节 Ctrl+C 共用):置 abort + 真的 shutdown 在飞连接 + 停 agent job。
     fn interruptCurrentRun(self: *TuiBackend, app: *app_mod.App) void {
+        if (self.run_control) |control| {
+            if (self.input_abort) |ab| ab.abort(.user_ctrl_c);
+            control.abort(control.ctx);
+            self.cancel_sent = true;
+            return;
+        }
         if (self.input_abort) |ab| {
             ab.abort(.user_ctrl_c);
             // 标志之外还要真的 shutdown 连接:对端沉默时主线程卡在 readv,标志永远没人看。
@@ -939,7 +948,7 @@ pub const TuiBackend = struct {
                 // Ctrl+B 生成期:置位转后台请求信号。agent_loop 在下个 turn 边界 load 到 → 返回
                 // .backgrounded;loop.zig 据此深拷贝 conversation 转后台 + reset 前台。watcher 这里
                 // 只 store 信号(对齐 esc 直戳 abort),不碰 conversation/IO(那是主线程 run 返回后的事)。
-                app.background_request.store(true, .release);
+                if (self.run_control) |control| control.background(control.ctx) else app.background_request.store(true, .release);
                 return;
             },
             .open_model_picker => {

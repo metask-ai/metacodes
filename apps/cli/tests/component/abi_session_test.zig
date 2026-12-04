@@ -20,9 +20,23 @@ const Recorder = struct {
     text: std.ArrayList(u8) = .empty,
     gpa: std.mem.Allocator,
     adapter: ?*cc.repl_abi_host.Adapter = null,
+    control: ?*cc.repl_abi_host.RunControl = null,
+    action: enum { none, abort, background } = .none,
 
     fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, bytes: []const u8) void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));
+        if (event.* == .run_state and event.run_state.phase == .starting) {
+            if (self.control) |control| {
+                const action = self.action;
+                self.action = .none;
+                const target = control.input();
+                switch (action) {
+                    .none => {},
+                    .abort => target.abort(target.ctx),
+                    .background => target.background(target.ctx),
+                }
+            }
+        }
         if (self.adapter) |adapter| {
             const host = adapter.host();
             host.on_event(host.ctx, run_id, event, bytes);
@@ -142,6 +156,21 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
     try std.testing.expect(std.mem.indexOf(u8, shell, "abi-shell-output") != null);
     try std.testing.expectError(error.Refused, session.rewindToUserMessage(0));
     try session.rewindToUserMessage(1);
+
+    var interrupted_control: cc.repl_abi_host.RunControl = .{ .session = session, .id = 3 };
+    recorder.control = &interrupted_control;
+    defer recorder.control = null;
+    recorder.action = .abort;
+    const interrupted = try session.runText(3, "interrupted input", options);
+    try std.testing.expectEqual(wire.STOP_ABORTED, interrupted.stop_reason_code);
+
+    var background_control: cc.repl_abi_host.RunControl = .{ .session = session, .id = 4 };
+    recorder.control = &background_control;
+    recorder.action = .background;
+    const backgrounded = try session.runText(4, "background input", options);
+    try std.testing.expectEqual(wire.STOP_BACKGROUNDED, backgrounded.stop_reason_code);
+    try std.testing.expect(!background_control.background_refused.load(.acquire));
+    try std.testing.expect(server.requestAt(1) == null);
 
     var projects = try tmp.dir.openDir(std.testing.io, "state/projects", .{ .iterate = true });
     defer projects.close(std.testing.io);

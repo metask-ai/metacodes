@@ -11,6 +11,28 @@ pub const Notifications = struct {
     send: *const fn (ctx: *anyopaque, message: []const u8) void,
 };
 
+pub const RunControl = struct {
+    session: *abi_session.Session,
+    id: u64,
+    background_refused: std.atomic.Value(bool) = .init(false),
+
+    pub fn input(self: *RunControl) @import("tui/tui_backend.zig").InputControl {
+        return .{ .ctx = self, .abort = abort, .background = background };
+    }
+
+    fn abort(ctx: *anyopaque) void {
+        const self: *RunControl = @ptrCast(@alignCast(ctx));
+        self.session.abort(self.id);
+    }
+
+    fn background(ctx: *anyopaque) void {
+        const self: *RunControl = @ptrCast(@alignCast(ctx));
+        self.session.requestBackground(self.id) catch {
+            self.background_refused.store(true, .release);
+        };
+    }
+};
+
 pub const Adapter = struct {
     const Run = struct {
         session: *abi_session.Session,

@@ -184,8 +184,9 @@ pub const Session = struct {
 
     pub fn requestBackground(self: *Session, run_id: u64) Error!void {
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
         const status = self.api.session().requestBackground()(self.handle, run_id, &diagnostic);
-        try self.settle(status, &diagnostic);
+        if (status != wire.STATUS_OK) return error.Refused;
     }
 
     pub fn abort(self: *Session, run_id: u64) void {
