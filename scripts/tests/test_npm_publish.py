@@ -68,6 +68,28 @@ def fake_dist(directory: Path, cli=CLI_VERSION, agentcore=AGENTCORE_VERSION, age
         add_file(tar, "debug/metacodes.debug", b"symbols", 0o644)
 
 
+STAND_IN_CLI = """#!python3
+import os
+import signal
+import sys
+import time
+
+
+def stop(number, frame):
+    print(signal.Signals(number).name[3:], flush=True)
+    os._exit(128 + number)
+
+
+signal.signal(signal.SIGINT, stop)
+signal.signal(signal.SIGTERM, stop)
+if sys.argv[1:] == ["status"]:
+    sys.exit(7)
+print("READY", flush=True)
+while True:
+    time.sleep(0.05)
+"""
+
+
 def stop_group(pid: int) -> None:
     try:
         os.killpg(pid, signal.SIGKILL)
@@ -164,7 +186,7 @@ class NpmPublishTest(unittest.TestCase):
         platform_package = npm.package_name(npm.METACODES, host_target()).split("/")[1]
         shutil.copytree(self.work / platform_package, modules / platform_package)
         executable = modules / platform_package / "unit/bin/metacodes"
-        executable.write_text("#!/bin/sh\ntrap 'echo INT; exit 130' INT\ntrap 'echo TERM; exit 143' TERM\n[ \"$1\" = status ] && exit 7\necho READY\nwhile :; do sleep 0.05; done\n", encoding="utf-8")
+        executable.write_text(STAND_IN_CLI.replace("#!python3", f"#!{sys.executable}"), encoding="utf-8")
         launcher = str(modules / "metacodes/bin/metacodes.js")
         self.assertEqual(subprocess.run(["node", launcher, "status"], timeout=30).returncode, 7)
         for sent, status in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
