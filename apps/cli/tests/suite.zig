@@ -6,6 +6,7 @@
 
 comptime {
     _ = @import("component/provider_offer_test.zig");
+    _ = @import("component/abi_cli_parity_test.zig");
     _ = @import("component/metask_api_key_picker_test.zig");
     _ = @import("component/credential_route_scope_test.zig");
     _ = @import("component/token_renewal_test.zig");

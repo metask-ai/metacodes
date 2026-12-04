@@ -33,6 +33,7 @@ const secure = @import("metacodes-base").util.secure;
 const tool_catalog = @import("metacodes-coding").core.tool_catalog;
 const plugin_contract = @import("metacodes-coding").plugin.contract;
 const plugin_runtime = @import("metacodes-coding").plugin.runtime;
+const AgentSet = @import("metacodes-coding").agents.set.AgentSet;
 const plugin_support = @import("metacodes-coding").plugin.support;
 const first_party_plugins = @import("metacodes-coding").plugin.first_party;
 const workspace_mod = @import("metacodes-guard").core.workspace_policy;
@@ -1794,6 +1795,7 @@ pub const AgentSession = struct {
     first_context: ?[]u8 = null,
     first_context_built: bool = false,
     lsp: ?*@import("metacodes-lsp").service.Service = null,
+    agents: ?AgentSet = null,
     telemetry: ?telemetry_mod.RunTelemetry = null,
     metask_ledger: bool = false,
     run_policy: run_policy_mod.Owned,
@@ -2189,6 +2191,14 @@ pub const AgentSession = struct {
                 break;
             }
         }
+        for ([_][]const u8{ "Task", "Agent", "TaskBatch" }) |name| {
+            if (selected_tools.contains(name)) {
+                self.agents = AgentSet.init(self.allocator);
+                self.agents.?.loadFromStandardPathsWithPluginSources(self.workspace.root, self.runtime.plugin_snapshot.agent_sources, self.workspace.state_root) catch |err|
+                    log.warn("agents", "custom agents unavailable: {s}", .{@errorName(err)});
+                break;
+            }
+        }
         return self;
     }
 
@@ -2370,6 +2380,7 @@ pub const AgentSession = struct {
         if (self.kg) |kg| kg.destroy();
         if (self.first_context) |text| self.allocator.free(text);
         if (self.lsp) |service| service.shutdown();
+        if (self.agents) |*set| set.deinit();
         self.tasks.deinit();
         self.provider.deinit();
         self.conversation.deinit();
@@ -3802,6 +3813,7 @@ pub const AgentSession = struct {
             .profile = self.promptProfile(),
             .memdir_abs = kg_inputs.memdir_abs,
             .kg_ready = kg_inputs.ready,
+            .agents = if (self.agents) |*set| set else null,
         }) catch |err| {
             _ = self.poisonRun();
             return err;
@@ -3911,6 +3923,7 @@ pub const AgentSession = struct {
             .sandbox = self.workspace.sandbox(),
             .parent_model = self.model,
             .model_tiers = self.model_tiers,
+            .agents = if (self.agents) |*set| set else null,
             .colorize = false,
             .system_prompt = system_prompt,
             .goal_meter = &self.goal_meter,

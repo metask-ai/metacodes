@@ -360,8 +360,9 @@ pub fn buildSubagentSystemPrompt(allocator: std.mem.Allocator, model: []const u8
 }
 
 /// The AgentSession prompt (#184): the kernel sections built from the Run's
-/// tool surface, edited by the Session's prompt profile. Skills, subagents,
-/// memory and TinyKG sections are CLI-only and stay empty here.
+/// tool surface, edited by the Session's prompt profile. The skills section
+/// stays empty here: an AgentCore Session lists its Skills through its own
+/// catalog.
 pub const SessionPromptInput = struct {
     preview: @import("metacodes-ai").preview.Features = .none,
     model: []const u8,
@@ -371,6 +372,7 @@ pub const SessionPromptInput = struct {
     profile: prompt_sections.Profile = .{},
     memdir_abs: []const u8 = "",
     kg_ready: bool = false,
+    agents: ?*const @import("../agents/set.zig").AgentSet = null,
 };
 
 pub fn renderSessionPrompt(allocator: std.mem.Allocator, input: SessionPromptInput) !prompt_sections.Rendered {
@@ -379,7 +381,7 @@ pub fn renderSessionPrompt(allocator: std.mem.Allocator, input: SessionPromptInp
         allocator,
         input.model,
         null,
-        null,
+        input.agents,
         input.enabled_tool_names,
         input.memdir_abs,
         input.kg_ready,
