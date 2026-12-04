@@ -27,6 +27,7 @@ pub const login_status = @import("login_status.zig");
 pub const model_picker = @import("model_picker.zig");
 pub const next_step = @import("next_step.zig");
 pub const sealed_cli = @import("sealed_cli.zig");
+pub const arguments = @import("arguments.zig");
 pub const startup = @import("startup.zig");
 pub const stream_json_backend = @import("stream_json_backend.zig");
 pub const teamwork_host = @import("teamwork_host.zig");

@@ -7,6 +7,92 @@ const WebBackend = backend_mod.WebBackend;
 const ui_request = backend_mod.ui_request;
 const PermissionChoice = backend_mod.PermissionChoice;
 const log = @import("metacodes-base").util.log;
+const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
+const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
+const SubmissionQueue = @import("submission.zig").SubmissionQueue;
+
+pub const OwnedBackend = struct {
+    gpa: std.mem.Allocator,
+    backend: WebBackend,
+    resource_ctx: *anyopaque,
+    release_resource: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator) void,
+    retired: std.atomic.Value(bool) = .init(false),
+    closed_abort: AbortSignal = AbortSignal.init(),
+    inbox: ?*SubmissionQueue = null,
+
+    const Resources = struct {
+        journal: EventJournal,
+        inbox: SubmissionQueue,
+    };
+
+    pub fn create(gpa: std.mem.Allocator) !*OwnedBackend {
+        const resources = try gpa.create(Resources);
+        resources.* = .{ .journal = EventJournal.init(gpa), .inbox = SubmissionQueue.init(gpa) };
+        const self = try adopt(gpa, &resources.journal, resources, releaseResources);
+        self.inbox = &resources.inbox;
+        return self;
+    }
+
+    pub fn adopt(gpa: std.mem.Allocator, journal: *EventJournal, resource_ctx: *anyopaque, release_resource: *const fn (*anyopaque, std.mem.Allocator) void) !*OwnedBackend {
+        const self = gpa.create(OwnedBackend) catch |err| {
+            release_resource(resource_ctx, gpa);
+            return err;
+        };
+        self.* = .{ .gpa = gpa, .backend = WebBackend.init(gpa, journal), .resource_ctx = resource_ctx, .release_resource = release_resource };
+        return self;
+    }
+
+    pub fn callbacks(self: *OwnedBackend) abi_session.OwnedHost {
+        var callbacks_host = host(&self.backend);
+        callbacks_host.on_ui_request = ownedRequest;
+        if (self.inbox != null) callbacks_host.on_pending_input = pendingInput;
+        return .{ .callbacks = callbacks_host, .on_deferred_close = retire, .release = release };
+    }
+
+    fn retire(ctx: *anyopaque) void {
+        const backend: *WebBackend = @ptrCast(@alignCast(ctx));
+        const self: *OwnedBackend = @fieldParentPtr("backend", backend);
+        self.retired.store(true, .release);
+        _ = backend.mutex.lock();
+        defer _ = backend.mutex.unlock();
+        self.closed_abort.abort(.user_ctrl_c);
+        backend.abort = &self.closed_abort;
+        backend.usage_totals = null;
+        _ = backend.cond.broadcast();
+    }
+
+    fn ownedRequest(ctx: *anyopaque, run_id: u64, request: *const sdk.UiRequest, gpa: std.mem.Allocator) abi_session.UiResult {
+        const backend: *WebBackend = @ptrCast(@alignCast(ctx));
+        const self: *OwnedBackend = @fieldParentPtr("backend", backend);
+        if (self.retired.load(.acquire)) return .unavailable;
+        return onUiRequest(ctx, run_id, request, gpa);
+    }
+
+    fn release(ctx: *anyopaque) void {
+        const backend: *WebBackend = @ptrCast(@alignCast(ctx));
+        const self: *OwnedBackend = @fieldParentPtr("backend", backend);
+        const gpa = self.gpa;
+        const resource_ctx = self.resource_ctx;
+        const release_resource = self.release_resource;
+        self.backend.deinit();
+        gpa.destroy(self);
+        release_resource(resource_ctx, gpa);
+    }
+
+    fn pendingInput(ctx: *anyopaque, run_id: u64) bool {
+        const backend: *WebBackend = @ptrCast(@alignCast(ctx));
+        const self: *OwnedBackend = @fieldParentPtr("backend", backend);
+        if (self.retired.load(.acquire) or run_id == 0 or run_id != backend.runId()) return false;
+        return if (self.inbox) |inbox| inbox.len() > 0 else false;
+    }
+
+    fn releaseResources(ctx: *anyopaque, gpa: std.mem.Allocator) void {
+        const resources: *Resources = @ptrCast(@alignCast(ctx));
+        resources.inbox.deinit();
+        resources.journal.deinit();
+        gpa.destroy(resources);
+    }
+};
 
 pub fn host(backend: *WebBackend) abi_session.Host {
     return .{ .ctx = backend, .on_event = onEvent, .on_ui_request = onUiRequest };
@@ -14,12 +100,16 @@ pub fn host(backend: *WebBackend) abi_session.Host {
 
 fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, event_json: []const u8) void {
     const backend: *WebBackend = @ptrCast(@alignCast(ctx));
-    if (event.* == .usage) if (backend.usage_totals) |totals| totals.apply(.{
-        .input_tokens = event.usage.input_tokens,
-        .output_tokens = event.usage.output_tokens,
-        .cache_read_input_tokens = event.usage.cache_read_input_tokens,
-        .cache_creation_input_tokens = event.usage.cache_creation_input_tokens,
-    });
+    if (event.* == .usage) {
+        _ = backend.mutex.lock();
+        defer _ = backend.mutex.unlock();
+        if (backend.usage_totals) |totals| totals.apply(.{
+            .input_tokens = event.usage.input_tokens,
+            .output_tokens = event.usage.output_tokens,
+            .cache_read_input_tokens = event.usage.cache_read_input_tokens,
+            .cache_creation_input_tokens = event.usage.cache_creation_input_tokens,
+        });
+    }
     switch (event.*) {
         .model_error, .permission_provenance, .run_state => return,
         else => {},
@@ -42,7 +132,7 @@ fn onUiRequest(ctx: *anyopaque, _: u64, request: *const sdk.UiRequest, gpa: std.
     const outcome = backend.request(arena, &internal, &answer) catch |err| {
         if (err == error.UiRequestCancelled) return .cancelled;
         if (err == error.InputAborted) {
-            if (backend.abort) |signal| if (signal.isAborted()) return .cancelled;
+            if (backend.isAborted()) return .cancelled;
         }
         return .unavailable;
     };

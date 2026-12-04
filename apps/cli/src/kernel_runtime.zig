@@ -98,9 +98,15 @@ pub fn started() ?Started {
 
 pub fn stop() void {
     const api = g_api orelse return;
+    if (!@import("abi_session.zig").retryDeferredCloses()) return;
     var diagnostic: sdk.types.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
-    _ = api.runtime().destroy()(g_runtime, &diagnostic);
-    if (diagnostic.ptr != null) api.bufferRelease()(&diagnostic);
+    const status = api.runtime().destroy()(g_runtime, &diagnostic);
+    defer api.bufferRelease()(&diagnostic);
+    if (status != sdk.types.STATUS_OK) {
+        const message = if (diagnostic.ptr) |ptr| ptr[0..@intCast(diagnostic.len)] else "";
+        std.debug.print("error: the kernel refused Runtime destroy; retaining it: {s}\n", .{message});
+        return;
+    }
     g_api = null;
     g_runtime = null;
 }

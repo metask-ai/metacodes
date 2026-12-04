@@ -6,16 +6,17 @@ const terminal_prompt = @import("app/terminal_prompt.zig");
 const pfs = @import("platform").fs;
 const platform_signal = @import("platform").signal;
 const platform_net = @import("platform").net;
-const types = @import("metacodes-internal").types;
 const app_mod = @import("metacodes-runner").app_root;
 const startup = @import("metacodes-runner").startup;
+const startup_args = startup.arguments;
+const Config = startup_args.Config;
 const startupFacts = startup.startupFacts;
 const localSignInKey = startup.localSignInKey;
 const presetFacts = startup.presetFacts;
 const providerIsMetask = startup.providerIsMetask;
 const applyAuthPrecedenceEnv = startup.applyAuthPrecedenceEnv;
-const argsIter = startup.argsIter;
-const helpRequestedFirst = startup.helpRequestedFirst;
+const argsIter = startup_args.argsIter;
+const helpRequestedFirst = startup_args.helpRequestedFirst;
 const applyStoredSelection = startup.applyStoredSelection;
 pub const fetchMissingOpenRouterListing = startup.fetchMissingOpenRouterListing;
 const localConfigAllowlist = startup.localConfigAllowlist;
@@ -28,7 +29,7 @@ const invokedCommand = startup.invokedCommand;
 pub const TeammateHost = startup.TeammateHost;
 pub const interactiveRepl = startup.interactiveRepl;
 const dumpWrite = startup.dumpWrite;
-const leadingStateDir = startup.leadingStateDir;
+const leadingStateDir = startup_args.leadingStateDir;
 const hostStateRoot = startup.hostStateRoot;
 const loadLocalConfig = startup.loadLocalConfig;
 const hostRoot = startup.hostRoot;
@@ -38,8 +39,9 @@ pub const resolveProviderScopedCredential = startup.resolveProviderScopedCredent
 pub const providerSignInToken = startup.providerSignInToken;
 pub const resolveLearningTurn = startup.resolveLearningTurn;
 pub const resolveVerifier = startup.resolveVerifier;
-pub const WebEnv = startup.WebEnv;
-pub const resolveWebSurface = startup.resolveWebSurface;
+const http_surface = @import("metacodes-base").util.http_surface;
+pub const WebEnv = http_surface.Env;
+pub const resolveWebSurface = http_surface.resolve;
 const repl = @import("repl/loop.zig");
 const auth_sdk = @import("agentcore-sdk");
 const sign_in = @import("repl/sign_in.zig");
@@ -80,7 +82,7 @@ const key_sign_in = @import("metacodes-runner").key_sign_in;
 
 const VERSION = @import("metacodes-base").version.semver;
 
-pub const std_options = startup.std_options;
+pub const std_options = startup_args.std_options;
 
 /// Panics go through the default handler (message, stack trace, abort), after
 /// the TUI writes the reply text its merge window still holds (#328) and turns
@@ -143,7 +145,7 @@ pub const repl_model_picker = @import("metacodes-runner").model_picker;
 pub const repl_model_picker_view = @import("repl/model_picker_view.zig");
 pub const repl_picker_host = @import("repl/picker_host.zig");
 
-pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocator) types.Config {
+pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocator) Config {
     return startup.parseArgsForTest(argv, allocator, printHelp);
 }
 
@@ -156,7 +158,7 @@ pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocato
 /// falling back to model-name inference — would silently run a different vendor
 /// than the one the user chose, which is the exact substitution the offer model
 /// exists to prevent.
-pub fn applyPersistedGlobalSelection(config: *types.Config, allocator: std.mem.Allocator) bool {
+pub fn applyPersistedGlobalSelection(config: *Config, allocator: std.mem.Allocator) bool {
     return applyStoredSelection(config, allocator, null);
 }
 
@@ -206,10 +208,10 @@ pub fn main(init: std.process.Init) !void {
 
 fn forwardKernelCommand(init: std.process.Init, allocator: std.mem.Allocator) void {
     var argv: std.ArrayList([:0]const u8) = .empty;
-    var args = startup.argsIter(init);
+    var args = argsIter(init);
     defer args.deinit();
     while (args.next()) |arg| argv.append(allocator, allocator.dupeZ(u8, arg) catch return) catch return;
-    const leading = startup.leadingStateDir(init, allocator).consumed;
+    const leading = leadingStateDir(init, allocator).consumed;
     const subcommand = runner_forward.forwardedCommand(argv.items, leading) orelse return;
     startup.recordInvocation(init, allocator);
     const command_name = startup.invokedCommand(allocator);
@@ -241,18 +243,25 @@ const Terminal = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
-    fn refuse(_: *const types.Config) ?[]const u8 {
+    fn refuse(_: *const Config) ?[]const u8 {
         return null;
     }
 
-    fn startKernel(allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void {
+    fn startKernel(allocator: std.mem.Allocator, config: *const Config, quiet_stderr: bool) void {
         const preview_setting = @import("metacodes-internal").core.file_config.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
+        const web = config.web_port != null or config.serve_port != null;
+        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
         kernel_runtime.start(.{
             .state_dir = config.state_root,
             .release_layout = build_options.release_layout,
             .verbose = config.verbose,
             .quiet_stderr = quiet_stderr,
             .preview_bits = kernel_runtime.previewBits(preview_setting.features()),
+            .builtin_tools = if (web) &host_tools.builtin else &.{},
+            .enable_teams = web and config.agent_teams,
+            .progress_updates = web and config.progress_updates,
+            .telemetry_on = web,
+            .kg_service_executable = if (web) (@import("platform").paths.selfExeRealPath(&exe_buf) orelse "") else "",
         }) catch std.process.exit(2);
     }
 
@@ -263,7 +272,7 @@ const Terminal = struct {
     // first, theme and keyboard protocol in one round trip (#327): its query
     // reads stdin, which is the splash's until it ends, and the protocol must
     // be known before the REPL first enters raw mode.
-    fn beforeApp(ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void {
+    fn beforeApp(ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, config: *const Config, quiet_stderr: bool) void {
         if (!startup.interactiveRepl(config.*)) return;
         const self = of(ctx);
         const variant = session_theme.resolveInteractiveTerminal(allocator, config.no_theme, config.state_root);
@@ -274,7 +283,7 @@ const Terminal = struct {
         @import("repl/input.zig").recordNewlineBinding(@import("app/terminal_setup/setup.zig").bindingLiveHere(gpa, config.state_root));
     }
 
-    fn afterApp(ctx: *anyopaque, gpa: std.mem.Allocator, app: *app_mod.App, config: *const types.Config) void {
+    fn afterApp(ctx: *anyopaque, gpa: std.mem.Allocator, app: *app_mod.App, config: *const Config) void {
         if (of(ctx).theme_variant) |variant| session_theme.use(variant);
         if (startup.interactiveRepl(config.*)) @import("repl/tui/copy_select.zig").enable(gpa, app.stateRoot(), 2);
     }
@@ -283,16 +292,16 @@ const Terminal = struct {
         repl.stopSplash(of(ctx).splash);
     }
 
-    fn host(_: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const types.Config, api_key: []const u8, running_version: []const u8) void {
+    fn host(_: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const Config, api_key: []const u8, running_version: []const u8) void {
         const log = @import("metacodes-base").util.log;
         // U10-D:`serve [port]` daemon 模式 → 经 registry/host/app_driver 跑 session,SIGINT 优雅关停。
         // --sessions N(N ≥ 0)或 --uds → serveMulti(sessions under /s/<id>/*, created and
         // destroyed over HTTP, U10-C/#254)。
         if (config.serve_port) |port| {
-            const surface = startup.webSurface(config, port, running_version);
+            const surface = http_surface.fromConfig(config, port, running_version);
             if (config.serve_sessions != null or config.uds_path != null) {
                 // serveMulti owns `app` from here: a session adopts it, or (N = 0) it is released at once.
-                const code = daemon_serve_multi.serveMulti(app, config.*, api_key, surface, config.serve_sessions orelse 1, startup.multiSessionCap(config.*), config.uds_path) catch |err| blk: {
+                const code = daemon_serve_multi.serveMulti(app, config.*, api_key, surface, config.serve_sessions orelse 1, http_surface.sessionCap(config.*), config.uds_path) catch |err| blk: {
                     log.err("daemon", "serve-multi failed: {s}", .{@errorName(err)});
                     break :blk @as(u8, 1);
                 };
@@ -310,7 +319,7 @@ const Terminal = struct {
 
         // Web 模式:`--web [port]` → 起 HTTP+SSE 服务器驱动 agent loop,不进 TUI REPL。
         if (config.web_port) |port| {
-            const code = @import("web/session.zig").run(app, gpa, startup.webSurface(config, port, running_version)) catch |err| blk: {
+            const code = @import("web/session.zig").run(app, gpa, http_surface.fromConfig(config, port, running_version)) catch |err| blk: {
                 log.err("web", "web session failed: {s}", .{@errorName(err)});
                 break :blk 1;
             };
@@ -320,7 +329,7 @@ const Terminal = struct {
         }
     }
 
-    fn interact(ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const types.Config) !void {
+    fn interact(ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const Config) !void {
         const self = of(ctx);
         // `--resume <id>`: the App was built as that session (above); load its
         // conversation before the first prompt, or stop before the TUI starts.
@@ -2029,7 +2038,7 @@ fn reportOAuthFailure(provider: []const u8, method: LoginMethod, failure: []cons
 
 pub fn resolveProviderScopedSecret(
     allocator: std.mem.Allocator,
-    config: types.Config,
+    config: Config,
     profile_name: []const u8,
 ) ![]u8 {
     return (try resolveProviderScopedCredential(allocator, config, profile_name)).secret;

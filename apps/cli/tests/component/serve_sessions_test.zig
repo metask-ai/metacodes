@@ -35,6 +35,19 @@ const SessionId = core.session_id.SessionId;
 const TOKEN = "lifecycle-t0ken";
 const VERSION = "serve-sessions-test";
 
+fn resetKernelProcess() void {
+    @import("agentcore-abi").runtime_settings.resetForTest();
+    @import("metacodes-base").util.state_root.resetForTest();
+    @import("metacodes-base").util.toolchain.resetLayoutForTest();
+    @import("metacodes-internal").core.context_caps.configureStateRoot("");
+}
+
+fn stopKernel() void {
+    cc.kernel_runtime.stop();
+    @import("platform").process.stopSharingSpawnLockForTest();
+    resetKernelProcess();
+}
+
 fn textSse(comptime text: []const u8) []const u8 {
     return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n" ++
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
@@ -163,6 +176,15 @@ const Fixture = struct {
             .surface = .{ .version = VERSION, .token = options.token },
             .uds_path = self.uds_path,
         };
+        resetKernelProcess();
+        try cc.kernel_runtime.start(.{
+            .state_dir = self.state_root,
+            .release_layout = false,
+            .quiet_stderr = true,
+            .builtin_tools = &cc.host_tools.builtin,
+            .enable_teams = options.agent_teams,
+        });
+        errdefer stopKernel();
         self.md = try MultiDaemon.start(std.heap.c_allocator, null, self.config, "test-key", self.daemon_options);
     }
 
@@ -180,6 +202,7 @@ const Fixture = struct {
     fn deinit(self: *Fixture) void {
         self.md.stop();
         self.md.destroy();
+        stopKernel();
         self.provider.stop();
         var i = self.guards.len;
         while (i > 0) {
@@ -780,6 +803,161 @@ test "#254 the destroy's provider cancel is serialized with a route switch (App.
     try std.testing.expect(canceller.returned.load(.acquire));
 }
 
+test "ABI daemon: rejected final destroy retains the callback owner and id until a later reap succeeds" {
+    const sdk = @import("agentcore-sdk");
+    const Gate = @import("../helpers/abi_destroy_gate.zig").Gate;
+    const a = std.testing.allocator;
+    for ([_]u32{ sdk.types.STATUS_BUSY, sdk.types.STATUS_INVALID_STATE }) |refusal| {
+        var gate: Gate = undefined;
+        defer gate.deinit();
+        var fx: Fixture = undefined;
+        try fx.setup(.{});
+        defer fx.deinit();
+        const wanted = "00000000000000aa00000009";
+        const id = try fx.create("{\"session_id\":\"" ++ wanted ++ "\"}");
+        const held = fx.md.resolve(id.asSlice()) orelse return error.NotResolvable;
+        var held_out = true;
+        defer if (held_out) held.release();
+        const view = held.view;
+        const state: *cc.web_session.StateSource = @ptrCast(@alignCast(view.state_ctx));
+        const session = state.abi.?.session;
+        gate.install(session.api, refusal);
+        defer gate.status = sdk.types.STATUS_OK;
+        session.api = try gate.api();
+        var path_buffer: [96]u8 = undefined;
+        const destroyed = try fx.call("POST", Fixture.lifecyclePath(&path_buffer, id, "destroy"), "");
+        defer a.free(destroyed);
+        try expectStatus(destroyed, "200");
+        held.release();
+        held_out = false;
+        fx.md.reap();
+        try std.testing.expectEqual(@as(usize, 0), fx.md.stats().reaped);
+        try std.testing.expectEqual(@as(usize, 1), fx.md.stats().retired);
+        const snapshot = try view.state_fn(view.state_ctx, a);
+        defer a.free(snapshot);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, wanted) != null);
+        try std.testing.expect(view.journal.isClosed());
+        const duplicate = try fx.call("POST", "/sessions/create", "{\"session_id\":\"" ++ wanted ++ "\"}");
+        defer a.free(duplicate);
+        try expectStatus(duplicate, "409");
+        gate.status = sdk.types.STATUS_OK;
+        fx.md.reap();
+        try std.testing.expectEqual(@as(usize, 1), fx.md.stats().reaped);
+        try std.testing.expectEqual(@as(usize, 0), fx.md.stats().retired);
+    }
+}
+
+test "ABI daemon: a create waiting behind a rejected destroy cannot reuse its id" {
+    const sdk = @import("agentcore-sdk");
+    const Gate = @import("../helpers/abi_destroy_gate.zig").Gate;
+    var gate: Gate = undefined;
+    defer gate.deinit();
+    var fx: Fixture = undefined;
+    try fx.setup(.{});
+    defer fx.deinit();
+    const wanted = "00000000000000aa00000011";
+    const body = "{\"session_id\":\"" ++ wanted ++ "\"}";
+    const id = try fx.create(body);
+    const held = fx.md.resolve(id.asSlice()) orelse return error.NotResolvable;
+    const state: *cc.web_session.StateSource = @ptrCast(@alignCast(held.view.state_ctx));
+    const session = state.abi.?.session;
+    gate.install(session.api, sdk.types.STATUS_BUSY);
+    defer gate.status = sdk.types.STATUS_OK;
+    session.api = try gate.api();
+    held.release();
+    var path_buffer: [96]u8 = undefined;
+    try std.testing.expectEqual(@as(u16, 200), try fx.status("POST", Fixture.lifecyclePath(&path_buffer, id, "destroy"), ""));
+    const Attempt = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        resume_destroy: std.atomic.Value(bool) = .init(false),
+        result: anyerror!u16 = error.NotReturned,
+
+        fn pause(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.entered.store(true, .release);
+            while (!self.resume_destroy.load(.acquire)) core.util_time.sleepMs(1);
+        }
+
+        fn create(self: *@This(), fixture: *Fixture, request: []const u8) void {
+            self.result = fixture.status("POST", "/sessions/create", request);
+        }
+    };
+    var attempt: Attempt = .{};
+    gate.destroy_context = &attempt;
+    gate.before_destroy = Attempt.pause;
+    defer gate.before_destroy = null;
+    const reaper = try std.Thread.spawn(.{}, MultiDaemon.reap, .{fx.md});
+    defer {
+        attempt.resume_destroy.store(true, .release);
+        reaper.join();
+    }
+    const deadline = core.util_time.nowMs() + 5000;
+    while (!attempt.entered.load(.acquire)) {
+        if (core.util_time.nowMs() >= deadline) return error.DestroyNeverEntered;
+        core.util_time.sleepMs(1);
+    }
+    const creator = try std.Thread.spawn(.{}, Attempt.create, .{ &attempt, &fx, body });
+    var creator_joined = false;
+    defer {
+        attempt.resume_destroy.store(true, .release);
+        if (!creator_joined) creator.join();
+    }
+    var reserved = false;
+    while (!reserved and core.util_time.nowMs() < deadline) {
+        fx.md.mutex.lock();
+        reserved = fx.md.reserved.contains(id.bytes);
+        fx.md.mutex.unlock();
+        if (!reserved) core.util_time.sleepMs(1);
+    }
+    attempt.resume_destroy.store(true, .release);
+    try std.testing.expect(reserved);
+    creator.join();
+    creator_joined = true;
+    try std.testing.expectEqual(@as(u16, 409), try attempt.result);
+}
+
+test "ABI daemon: refused background stop is retried before closing a leased session" {
+    const sdk = @import("agentcore-sdk");
+    const Gate = @import("../helpers/abi_destroy_gate.zig").Gate;
+    const a = std.testing.allocator;
+    var gate: Gate = undefined;
+    defer gate.deinit();
+    var fx: Fixture = undefined;
+    try fx.setup(.{});
+    defer fx.deinit();
+    const id = try fx.create("");
+    const held = fx.md.resolve(id.asSlice()) orelse return error.NotResolvable;
+    var held_out = true;
+    defer if (held_out) held.release();
+    const state: *cc.web_session.StateSource = @ptrCast(@alignCast(held.view.state_ctx));
+    const session = state.abi.?.session;
+    gate.install(session.api, sdk.types.STATUS_OK);
+    gate.stop_status = sdk.types.STATUS_BUSY;
+    defer gate.stop_status = null;
+    session.api = try gate.api();
+    var path_buffer: [96]u8 = undefined;
+    const response = try fx.call("POST", Fixture.lifecyclePath(&path_buffer, id, "destroy"), "");
+    defer a.free(response);
+    try expectStatus(response, "500");
+    try std.testing.expect(!held.view.journal.isClosed());
+    fx.md.reap();
+    try std.testing.expectEqual(@as(usize, 0), fx.md.stats().drivers_joined);
+    try std.testing.expect(!held.view.journal.isClosed());
+    const snapshot = try held.view.state_fn(held.view.state_ctx, a);
+    defer a.free(snapshot);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, id.asSlice()) != null);
+    gate.stop_status = null;
+    fx.md.reap();
+    try std.testing.expectEqual(@as(usize, 1), fx.md.stats().drivers_joined);
+    try std.testing.expect(held.view.journal.isClosed());
+    try std.testing.expectEqual(@as(usize, 0), fx.md.stats().reaped);
+    held.release();
+    held_out = false;
+    fx.md.reap();
+    try std.testing.expectEqual(@as(usize, 1), fx.md.stats().reaped);
+    try std.testing.expectEqual(@as(usize, 0), fx.md.stats().retired);
+}
+
 // ── create ──────────────────────────────────────────────────────────────────
 
 test "#254 create: caller id, 409 live duplicate, 400 malformed, 429 at the cap (live sessions only), 404 unknown routes" {
@@ -1077,6 +1255,29 @@ fn addMember(c: AddMemberCtx, tf: *swarm_team.TeamFile) anyerror!void {
         .lease_id = c.lease,
         .backend_type = "process",
     });
+}
+
+test "ABI daemon: the configured state root holds the team's configuration" {
+    var fx: Fixture = undefined;
+    try fx.setup(.{
+        .agent_teams = true,
+        .responses = &.{
+            toolUseSse("tu_team", "TeamCreate", "{\\\"name\\\":\\\"crew\\\"}"),
+            textSse("team ready"),
+        },
+    });
+    defer fx.deinit();
+    const id = try fx.create("");
+    const stream = try Stream.openSse(&fx, id);
+    defer stream.destroy();
+    try fx.message(id, "form a team");
+    try stream.waitFor("team ready");
+    try stream.waitFor("\"run_done\"");
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = swarm_team.configPath(fx.state_root, "crew", &path_buffer);
+    const path_z = try std.testing.allocator.dupeZ(u8, path);
+    defer std.testing.allocator.free(path_z);
+    try std.testing.expect(pfs.exists(path_z.ptr));
 }
 
 test "#277 an idle daemon lead takes a teammate's reply as its next turn, without a new message" {

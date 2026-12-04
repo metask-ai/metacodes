@@ -429,7 +429,9 @@ pub const Session = struct {
     pub fn runShell(self: *Session, gpa: std.mem.Allocator, command: []const u8) Error![]u8 {
         const request = try std.json.Stringify.valueAlloc(gpa, .{ .command = command }, .{});
         defer gpa.free(request);
-        return self.jsonResponse(gpa, self.api.session().runShell(), request);
+        const result = try self.jsonResponse(gpa, self.api.session().runShell(), request);
+        self.message_count += 1;
+        return result;
     }
 
     pub fn readJobs(self: *Session, gpa: std.mem.Allocator) Error![]u8 {

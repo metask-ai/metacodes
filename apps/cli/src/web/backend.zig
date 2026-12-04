@@ -353,6 +353,12 @@ pub const WebBackend = struct {
         return requestThunk(@ptrCast(self), std.mem.zeroes(SessionId), allocator, req, out);
     }
 
+    pub fn isAborted(self: *WebBackend) bool {
+        self.lock();
+        defer self.unlock();
+        return if (self.abort) |signal| signal.isAborted() else false;
+    }
+
     pub fn journalLine(self: *WebBackend, line: []const u8) void {
         self.journal.append(line);
     }

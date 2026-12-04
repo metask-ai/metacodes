@@ -415,7 +415,19 @@ EOF2
 | 知识图谱召回 | `kg.inject`、`kg.scoped_recall`（6） | `repl/loop.zig`、`web/session.zig`、`daemon/app_driver.zig` | 在 Session 的 Run 内召回 | 等 META-367 b |
 | 运行环境 | `telemetry.*`（3）、`client`、`api.last_error` | `web/`、`session_service.zig` | Session 持有，遥测开关进运行时配置 | 等 META-367 c |
 | 扩展、工具和权限对象 | `app.mcp_startup`（5）、`skills.cli_adapter`、`tools_root`、`tools.bash`、`permission_root`、`permission.mode`、`permission.hooks`、`core.hosted_session`、`core.agent_loop` | `session_service.zig`、`repl/loop.zig` | Session 持有，和 `mcp`、`skill` 表对齐 | 等 META-367 d |
-| `App` 和模型选择器 | `app_root`（17）、`model_picker`（9）、`app.*` 其余、`feedback*`、`next_step`、`web_surface` | 几乎每个宿主文件 | 宿主持有 ABI Session；选择器经 `models` 表和 Session 取数据 | 要 Session |
+| `App` 和模型选择器 | `app_root`（17）、`model_picker`（9）、`app.*` 其余、`feedback*`、`next_step` | 几乎每个宿主文件 | 宿主持有 ABI Session；选择器经 `models` 表和 Session 取数据 | 要 Session |
+
+HTTP 宿主的地址、令牌校验、暴露限制及环境变量优先级已移到 `base.util.http_surface`。
+TUI 的 server 和启动装配直接使用它；运行器的旧模块转发到同一份实现，不再由 TUI 引用运行器的 `web_surface` 源码。
+
+HTTP `/spans` 的读取和 OTLP/JSON 包装已移到 `base.util.span_store`，内核仍负责记录 span。
+ABI 路径通过 `transcript.list_sessions` 返回的 `project_dir` 和已发布的 Session ID 找到存储目录，
+不再借用 `App` 的目录；从项目子目录启动时也读取实际内核会话的追踪。读取器保留 32 MiB 尾部、
+完整行及原 OTLP 编码规则。遥测开关通过 Runtime 设置下发；公共启动和其余 `App` 清理仍未完成。
+
+宿主停止后台工作后仍保留 ABI Session 给已有 lease 读取；最终 destroy 成功后才释放回调后端、
+日志和包装器。初始化失败或销毁被拒绝时，这些资源保留到重试成功，Runtime 也不会提前销毁。
+web、单会话 daemon 的回调上下文由 Session 接管，多会话 daemon 的回收器保留完整关闭中的 slot。
 
 **哪个宿主现在就能切：没有一个能整体切。** web 和 daemon 的运行路径用到知识图谱召回（b）和遥测（c），REPL
 另外用到团队（a2）和扩展（d），所以三个宿主的运行路径都要等 META-367 做完。会话回看、`/kg` 命令和值类型
