@@ -21516,6 +21516,53 @@ test "L2 symbol tools: CodeMap and FindSymbol reach the Session's language-serve
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "no language server is registered for this file type") != null);
 }
 
+test "L2 run policy: session_start_date puts the session's start date in the first message as the CLI does, keeps it byte for byte on a later day and tells the model the new date once" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const start: i64 = 1_796_385_600;
+    core.util_time.unix_override_for_test = start;
+    defer core.util_time.unix_override_for_test = null;
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &.{}, null, &callbacks, null);
+    defer host.deinit();
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"session_start_date\":true}"));
+
+    _ = try host.run("first day");
+    core.util_time.unix_override_for_test = start + std.time.s_per_day;
+    _ = try host.run("next day");
+
+    const arena = fixture.arena();
+    const zone = core.time_context.systemZone(start);
+    const first_day = try core.time_context.today(arena, start, &zone);
+    const first = try requestBody(server, 0);
+    const second = try requestBody(server, 1);
+    try std.testing.expect(std.mem.indexOf(u8, first, first_day) != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "The host application provided the following context") == null);
+    const opening = (server.requestAt(0) orelse return error.NoRequestCaptured).jsonField("messages").?;
+    const first_message_end = std.mem.indexOf(u8, opening, "first day").?;
+    try std.testing.expect(std.mem.startsWith(u8, (server.requestAt(1) orelse return error.NoRequestCaptured).jsonField("messages").?, opening[0..first_message_end]));
+    try std.testing.expect(std.mem.indexOf(u8, second, "The date has changed. ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "The date has changed. ") == null);
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    options.time_context_code = wire.TIME_CONTEXT_UTC_OFFSET;
+    options.utc_offset_minutes = 480;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.session().runText(host.session, 3, sdk.bytesView("offset"), &options, &result, &diagnostic));
+}
+
 test "L2 run policy: project_instructions puts the workspace's CLAUDE.md chain in the first message; off, the request carries none" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

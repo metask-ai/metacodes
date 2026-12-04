@@ -79,6 +79,7 @@ const PolicyRequest = struct {
     progress_updates_observe: bool = false,
     background_job_notifications: bool = false,
     project_instructions: bool = false,
+    session_start_date: bool = false,
     defer_mcp_tools: bool = false,
     model_tiers: ?TiersRequest = null,
 };
@@ -108,6 +109,7 @@ pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: 
         .progress_updates_observe = request.progress_updates_observe,
         .background_job_notifications = request.background_job_notifications,
         .project_instructions = request.project_instructions,
+        .session_start_date = request.session_start_date,
         .defer_mcp_tools = request.defer_mcp_tools,
         .model_tiers = if (request.model_tiers) |tiers| .{
             .low = TierRequest.spec(tiers.low),
@@ -203,6 +205,8 @@ pub fn writePolicy(out: *Writer, policy: run_policy.RunPolicy) !void {
     try out.boolean(policy.background_job_notifications);
     try out.raw(",\"project_instructions\":");
     try out.boolean(policy.project_instructions);
+    try out.raw(",\"session_start_date\":");
+    try out.boolean(policy.session_start_date);
     try out.raw(",\"defer_mcp_tools\":");
     try out.boolean(policy.defer_mcp_tools);
     try out.raw(",\"model_tiers\":");

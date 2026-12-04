@@ -34,6 +34,7 @@ const tool_catalog = @import("metacodes-coding").core.tool_catalog;
 const plugin_contract = @import("metacodes-coding").plugin.contract;
 const plugin_runtime = @import("metacodes-coding").plugin.runtime;
 const AgentSet = @import("metacodes-coding").agents.set.AgentSet;
+const time_context = @import("metacodes-coding").core.time_context;
 const plugin_support = @import("metacodes-coding").plugin.support;
 const first_party_plugins = @import("metacodes-coding").plugin.first_party;
 const workspace_mod = @import("metacodes-guard").core.workspace_policy;
@@ -1796,6 +1797,9 @@ pub const AgentSession = struct {
     first_context_built: bool = false,
     lsp: ?*@import("metacodes-lsp").service.Service = null,
     agents: ?AgentSet = null,
+    session_start: i64 = 0,
+    session_zone: time_context.Zone = time_context.Zone.utc_unknown,
+    announcer: ?time_context.Announcer = null,
     telemetry: ?telemetry_mod.RunTelemetry = null,
     metask_ledger: bool = false,
     run_policy: run_policy_mod.Owned,
@@ -2191,6 +2195,9 @@ pub const AgentSession = struct {
                 break;
             }
         }
+        self.session_start = @import("metacodes-base").util.time.nowUnix();
+        self.session_zone = time_context.systemZone(self.session_start);
+        self.announcer = time_context.Announcer.init(self.session_start, &self.session_zone, time_context.Announcer.defaultNow);
         for ([_][]const u8{ "Task", "Agent", "TaskBatch" }) |name| {
             if (selected_tools.contains(name)) {
                 self.agents = AgentSet.init(self.allocator);
@@ -2274,8 +2281,9 @@ pub const AgentSession = struct {
         if (self.first_context_built) return self.first_context;
         self.first_context_built = true;
         const project = self.run_policy.policy.project_instructions;
+        const dated = self.run_policy.policy.session_start_date;
         if (self.kg) |kg| kg.settle();
-        if (!project and self.kg == null) return null;
+        if (!project and !dated and self.kg == null) return null;
         const memory_index: []u8 = if (self.kg) |kg| kg.memoryIndex(self.workspace.root) else &.{};
         defer if (memory_index.len > 0) self.allocator.free(memory_index);
         const built = @import("metacodes-coding").core.memory.user_context.build(self.allocator, .{
@@ -2284,7 +2292,9 @@ pub const AgentSession = struct {
             .state_root = if (project) self.workspace.state_root else "",
             .auto_mem = memory_index,
             .kg_summary = if (self.kg) |kg| kg.summary else "",
-            .date = false,
+            .now = self.session_start,
+            .zone = self.session_zone,
+            .date = dated,
         }) catch |err| {
             log.warn("session", "first message context skipped: {s}", .{@errorName(err)});
             return null;
@@ -2934,7 +2944,8 @@ pub const AgentSession = struct {
             .poisoned, .destroying => return error.InvalidSessionState,
         }
         const tiers = if (next.policy.model_tiers) |table| try self.keepTiers(table) else null;
-        const instructions_changed = self.run_policy.policy.project_instructions != policy.project_instructions;
+        const instructions_changed = self.run_policy.policy.project_instructions != policy.project_instructions or
+            self.run_policy.policy.session_start_date != policy.session_start_date;
         self.run_policy.deinit();
         self.run_policy = next;
         self.model_tiers = tiers;
@@ -3923,6 +3934,7 @@ pub const AgentSession = struct {
             .sandbox = self.workspace.sandbox(),
             .parent_model = self.model,
             .model_tiers = self.model_tiers,
+            .time_announcer = if (policy.session_start_date) if (self.announcer) |*announcer| announcer else null else null,
             .agents = if (self.agents) |*set| set else null,
             .colorize = false,
             .system_prompt = system_prompt,

@@ -4949,6 +4949,7 @@ fn timeContextBlock(
     options: *const wire.RunOptionsV1,
     host_blocks: []const core.context_blocks.Block,
     unix_seconds: i64,
+    session_dated: bool,
 ) !?core.context_blocks.Block {
     const host_has_time = for (host_blocks) |block| {
         if (std.mem.eql(u8, block.label, core.time_context.label)) break true;
@@ -4956,11 +4957,11 @@ fn timeContextBlock(
     const zone: core.time_context.Zone = switch (options.time_context_code) {
         wire.TIME_CONTEXT_SYSTEM => blk: {
             if (options.utc_offset_minutes != 0) return error.InvalidTimeContext;
-            if (host_has_time) return null;
+            if (host_has_time or session_dated) return null;
             break :blk core.time_context.systemZone(unix_seconds);
         },
         wire.TIME_CONTEXT_UTC_OFFSET => blk: {
-            if (host_has_time) return error.ConflictingTimeContext;
+            if (host_has_time or session_dated) return error.ConflictingTimeContext;
             break :blk core.time_context.Zone.fromHostOffset(options.utc_offset_minutes) catch
                 return error.InvalidTimeContext;
         },
@@ -8397,6 +8398,7 @@ fn sessionRunInput(
         options,
         context_blocks,
         core.time_context.currentUnixSeconds(),
+        self.core_session.runPolicy().session_start_date,
     ) catch |err| return failError(inputErrorStatus(err), err, out_error);
     const run_blocks: []const core.context_blocks.Block = if (time_block) |block| blk: {
         const all = context_scratch.allocator().alloc(core.context_blocks.Block, context_blocks.len + 1) catch

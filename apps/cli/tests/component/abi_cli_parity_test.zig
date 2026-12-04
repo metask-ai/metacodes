@@ -18,6 +18,7 @@ const REPLY_SSE =
 
 const PROMPT = "hello";
 const MODEL = "test-model";
+const FIXED_NOW: i64 = 1_796_385_600;
 
 const EnvGuard = struct {
     name: [*:0]const u8,
@@ -38,9 +39,9 @@ const EnvGuard = struct {
 };
 
 const SCRUBBED = [_][*:0]const u8{
-    "CODEX_HOME",               "METACODES_BASE_URL",     "METACODES_CONFIG_FILE", "METACODES_AUTH_FILE",
-    "METACODES_PROVIDER",       "METACODES_MODEL",        "ANTHROPIC_BASE_URL",    "ANTHROPIC_API_KEY",
-    "METASK_GATEWAY_URL",       "METACODES_KG_TRANSPORT", "METACODES_KG_BIN",      "METACODES_KG_STORE",
+    "CODEX_HOME",                     "METACODES_BASE_URL",     "METACODES_CONFIG_FILE", "METACODES_AUTH_FILE",
+    "METACODES_PROVIDER",             "METACODES_MODEL",        "ANTHROPIC_BASE_URL",    "ANTHROPIC_API_KEY",
+    "METASK_GATEWAY_URL",             "METACODES_KG_TRANSPORT", "METACODES_KG_BIN",      "METACODES_KG_STORE",
     "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
 };
 
@@ -196,8 +197,7 @@ fn abiRequest(a: std.mem.Allocator, ws: *Workspace, builtins: []const []const u8
     defer _ = api.session().destroy()(session, &diagnostic);
 
     var policy_out = std.mem.zeroes(wire.OwnedBytesV1);
-    const policy = "{\"project_instructions\":true,\"background_job_notifications\":true,\"defer_mcp_tools\":" ++
-        "false}";
+    const policy = "{\"project_instructions\":true,\"session_start_date\":true,\"background_job_notifications\":true}";
     try std.testing.expectEqual(wire.STATUS_OK, api.sessionControl().setRunPolicy()(session, sdk.bytesView(policy), &policy_out, &diagnostic));
     api.bufferRelease()(&policy_out);
 
@@ -254,6 +254,9 @@ test "L2 parity: the CLI App and an ABI Session with every switch of the default
     defer ws.deinit();
     defer abi.runtime_settings.resetForTest();
     try ws.write("CLAUDE.md", "Parity project rule: keep the tests green.");
+    const clock = @import("metacodes-internal").util.time;
+    clock.unix_override_for_test = FIXED_NOW;
+    defer clock.unix_override_for_test = null;
 
     const cli = try cliRequest(arena);
     const builtins = try toolNames(arena, cli);
