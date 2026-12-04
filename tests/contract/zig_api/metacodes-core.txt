@@ -694,6 +694,9 @@ metacodes-core.agent_session.Config = metacodes-core.agent_session.SessionConfig
 metacodes-core.agent_session.EventSink: struct
 metacodes-core.agent_session.EventSink.ctx: *anyopaque
 metacodes-core.agent_session.EventSink.emit: *const fn (ctx: *anyopaque, session_id: SessionId, run_id: u64, event: CoreEvent) bool
+metacodes-core.agent_session.SessionEventSink: struct
+metacodes-core.agent_session.SessionEventSink.ctx: *anyopaque
+metacodes-core.agent_session.SessionEventSink.emit: *const fn (ctx: *anyopaque, session_id: SessionId, event: CoreEvent) void
 metacodes-core.agent_session.RunToolSurface: struct
 metacodes-core.agent_session.RunToolSurface.definitions: []const ToolDefinition
 metacodes-core.agent_session.RunToolSurface.dispatcher: ToolDispatcher
@@ -832,6 +835,7 @@ metacodes-core.agent_session.AgentSession.swarm_self_name: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.abort_signal: AbortSignal
 metacodes-core.agent_session.AgentSession.compact_abort_signal: AbortSignal
 metacodes-core.agent_session.AgentSession.active_sink: ?EventSink = null
+metacodes-core.agent_session.AgentSession.session_event_sink: ?SessionEventSink = null
 metacodes-core.agent_session.AgentSession.response_observer: ?@import("response_candidate.zig").Observer = null
 metacodes-core.agent_session.AgentSession.compaction_control: ?@import("compaction_control.zig").Control = null
 metacodes-core.agent_session.AgentSession.run_inputs: run_input.Queue
@@ -869,6 +873,7 @@ metacodes-core.agent_session.AgentSession.KgFirstRequest.user_context: ?[]const 
 metacodes-core.agent_session.AgentSession.KgFirstRequest.recall: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.KgFirstRequest.deinit: fn deinit(self: *KgFirstRequest) void
 metacodes-core.agent_session.AgentSession.kgFirstRequest: fn kgFirstRequest(self: *AgentSession, prompt: []const u8) KgFirstRequest
+metacodes-core.agent_session.AgentSession.stopBackgroundWork: fn stopBackgroundWork(self: *AgentSession) LifecycleError!void
 metacodes-core.agent_session.AgentSession.destroy: fn destroy(self: *AgentSession) LifecycleError!void
 metacodes-core.agent_session.AgentSession.isPoisoned: fn isPoisoned(self: *AgentSession) bool
 metacodes-core.agent_session.AgentSession.pluginGeneration: fn pluginGeneration(self: *const AgentSession) plugin_contract.GenerationId
@@ -1338,6 +1343,21 @@ metacodes-core.subagent.SpawnOptions.mcp_late: ?@import("mcp_session.zig").McpLa
 metacodes-core.subagent.SpawnOptions.transcript_out: ?*ChildTranscript = null
 metacodes-core.subagent.spawnAgent: fn spawnAgent( allocator: std.mem.Allocator, prov: provider_mod.Provider, anthropic_client: ?*client_mod.Client, tool_defs: []const json_mod.ToolDefinition, permission_ctx: *const permission_mod.PermissionContext, abort: ?*const AbortSignal, prompt: []const u8, opts: SpawnOptions, ) !SubagentResult
 metacodes-core.subagent.spawnAgentSink: fn spawnAgentSink( allocator: std.mem.Allocator, prov: provider_mod.Provider, anthropic_client: ?*client_mod.Client, tool_defs: []const json_mod.ToolDefinition, permission_ctx: *const permission_mod.PermissionContext, abort: ?*const AbortSignal, prompt: []const u8, opts: SpawnOptions, backend: *const ui_backend.UiBackend, ) !SubagentResult
+metacodes-core.ephemeral_query: file
+metacodes-core.ephemeral_query.Query: union(enum)
+metacodes-core.ephemeral_query.Query.side_question: []const u8
+metacodes-core.ephemeral_query.Query.recap
+metacodes-core.ephemeral_query.Error: const = error{ OutOfMemory, EmptyQuestion, NotEnoughConversation }
+metacodes-core.ephemeral_query.Execution: struct
+metacodes-core.ephemeral_query.Execution.provider: ai.api.provider.Provider
+metacodes-core.ephemeral_query.Execution.anthropic_client: ?*ai.client.Client
+metacodes-core.ephemeral_query.Execution.tool_defs: []const ai.json.ToolDefinition
+metacodes-core.ephemeral_query.Execution.permission_ctx: *const guard.permission_root.PermissionContext
+metacodes-core.ephemeral_query.Execution.abort: ?*const AbortSignal
+metacodes-core.ephemeral_query.Execution.session_id: kernel.session_id.SessionId
+metacodes-core.ephemeral_query.Execution.preview: ai.preview.Features
+metacodes-core.ephemeral_query.buildPrompt: fn buildPrompt(allocator: std.mem.Allocator, conversation: *const kernel.conversation.Conversation, query: Query) Error![]u8
+metacodes-core.ephemeral_query.run: fn run(allocator: std.mem.Allocator, prompt: []const u8, execution: Execution) ![]u8
 metacodes-core.tool_exec: file
 metacodes-core.tool_exec.MAX_TOOL_CONCURRENCY: const usize = 8
 metacodes-core.tool_exec.MAX_TOOL_ERROR_PAYLOAD_BYTES_V1: const usize = 1024 * 1024
@@ -3895,6 +3915,24 @@ metacodes-core.task_store.TaskStore.TaskView.subject: []u8
 metacodes-core.task_store.TaskStore.TaskView.status: TaskStatus
 metacodes-core.task_store.TaskStore.TaskView.expired_claim: bool = false
 metacodes-core.task_store.TaskStore.snapshotTasks: fn snapshotTasks(self: *TaskStore, allocator: std.mem.Allocator) ![]TaskView
+metacodes-core.task_store.TaskStore.LedgerEntry: struct
+metacodes-core.task_store.TaskStore.LedgerEntry.id: []const u8
+metacodes-core.task_store.TaskStore.LedgerEntry.subject: []const u8
+metacodes-core.task_store.TaskStore.LedgerEntry.description: []const u8
+metacodes-core.task_store.TaskStore.LedgerEntry.active_form: ?[]const u8
+metacodes-core.task_store.TaskStore.LedgerEntry.owner: ?[]const u8
+metacodes-core.task_store.TaskStore.LedgerEntry.status: TaskStatus
+metacodes-core.task_store.TaskStore.LedgerEntry.completed_ms: i64
+metacodes-core.task_store.TaskStore.LedgerEntry.claim_seq: u64
+metacodes-core.task_store.TaskStore.LedgerEntry.claimed_by: ?[]const u8
+metacodes-core.task_store.TaskStore.LedgerEntry.claimed_at_ms: i64
+metacodes-core.task_store.TaskStore.LedgerEntry.blocks: []const []const u8
+metacodes-core.task_store.TaskStore.LedgerEntry.blocked_by: []const []const u8
+metacodes-core.task_store.TaskStore.LedgerSnapshot: struct
+metacodes-core.task_store.TaskStore.LedgerSnapshot.arena: std.heap.ArenaAllocator
+metacodes-core.task_store.TaskStore.LedgerSnapshot.tasks: []const LedgerEntry
+metacodes-core.task_store.TaskStore.LedgerSnapshot.deinit: fn deinit(self: *LedgerSnapshot) void
+metacodes-core.task_store.TaskStore.snapshotLedger: fn snapshotLedger(self: *TaskStore, backing: std.mem.Allocator) error{OutOfMemory}!LedgerSnapshot
 metacodes-core.task_store.TaskStore.snapshotOwnInProgress: fn snapshotOwnInProgress(self: *TaskStore, allocator: std.mem.Allocator) ![]TaskView
 metacodes-core.task_store.TaskStore.freeTaskViews: fn freeTaskViews(allocator: std.mem.Allocator, views: []const TaskView) void
 metacodes-core.task_store.TaskStore.deinit: fn deinit(self: *TaskStore) void
@@ -3910,6 +3948,7 @@ metacodes-core.task_store.TaskStore.ledgerCounts: fn ledgerCounts(self: *TaskSto
 metacodes-core.task_store.TaskStore.noteKgMirrorClosed: fn noteKgMirrorClosed(self: *TaskStore) void
 metacodes-core.task_store.TaskStore.updateStatus: fn updateStatus(self: *TaskStore, id: []const u8, status: TaskStatus) !void
 metacodes-core.task_store.TaskStore.update: fn update( self: *TaskStore, id: []const u8, opts: struct { subject: ?[]u8 = null, description: ?[]u8 = null, active_form: ?[]u8 = null, owner: ?[]u8 = null, }, ) !void
+metacodes-core.task_store.TaskStore.updateBorrowed: fn updateBorrowed( self: *TaskStore, id: []const u8, opts: struct { subject: ?[]const u8 = null, description: ?[]const u8 = null, active_form: ?[]const u8 = null, owner: ?[]const u8 = null, }, ) !void
 metacodes-core.task_store.TaskStore.addBlocks: fn addBlocks(self: *TaskStore, id: []const u8, blocked_ids: []const []const u8) !void
 metacodes-core.task_store.TaskStore.addBlockedBy: fn addBlockedBy(self: *TaskStore, id: []const u8, blocker_ids: []const []const u8) !void
 metacodes-core.job_registry: file

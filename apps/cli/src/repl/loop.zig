@@ -22,7 +22,7 @@ const isolated_verifier_mod = @import("metacodes-internal").core.isolated_verifi
 const learning_turn_mod = @import("metacodes-internal").core.learning_turn;
 const test_integrity_mod = @import("metacodes-internal").core.test_integrity;
 const stall_gate_mod = @import("metacodes-internal").core.stall_gate;
-const host_injection_meter = @import("metacodes-internal").core.host_injection_meter;
+const ephemeral_query = @import("metacodes-internal").core.ephemeral_query;
 const input = @import("input.zig");
 const copy_select = @import("tui/copy_select.zig");
 const complete = @import("complete.zig");
@@ -5082,45 +5082,16 @@ fn stopLoopIfGoalLimited(app: *app_mod.App, loop_remaining: *u32) void {
     cmd_output.print("\x1b[2m[goal budget reached]\x1b[0m\n", .{});
 }
 
-/// 把当前 conversation 拍平成纯文本(role: text),用于 /btw /recap 的上下文喂养。
-fn flattenConversation(app: *app_mod.App, allocator: std.mem.Allocator) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    for (app.conversation.messages.items) |m| {
-        const role = switch (m.role) {
-            .user => "User",
-            .assistant => "Assistant",
-        };
-        for (m.blocks) |b| switch (b) {
-            .text => |t| {
-                // host 注入的 user 记录(进度提醒等)不是用户说的话:标 Host,别让 /recap 当成用户诉求。
-                const label = if (m.role == .user and host_injection_meter.isHostText(m, t)) "Host" else role;
-                try out.appendSlice(allocator, label);
-                try out.appendSlice(allocator, ": ");
-                try out.appendSlice(allocator, t);
-                try out.append(allocator, '\n');
-            },
-            else => {},
-        };
-    }
-    return try out.toOwnedSlice(allocator);
-}
-
-/// 用临时 subagent 跑一个不进主历史的查询(/btw /recap 共用)。
 fn runEphemeral(app: *app_mod.App, allocator: std.mem.Allocator, prompt: []const u8) ![]u8 {
-    const subagent = @import("metacodes-internal").core.subagent;
-    const result = try subagent.spawnAgent(
-        allocator,
-        app.provider(),
-        app.anthropicClientOrNull(),
-        app.tool_defs,
-        &app.permission_ctx,
-        &app.abort,
-        prompt,
-        .{ .max_turns = 1, .agent_depth = 1, .session = app.session_id, .preview = app.config.preview.features() }, // 单轮,无工具(纯回答)
-    );
-    defer result.deinit();
-    return try allocator.dupe(u8, result.final_text);
+    return ephemeral_query.run(allocator, prompt, .{
+        .provider = app.provider(),
+        .anthropic_client = app.anthropicClientOrNull(),
+        .tool_defs = app.tool_defs,
+        .permission_ctx = &app.permission_ctx,
+        .abort = &app.abort,
+        .session_id = app.session_id,
+        .preview = app.config.preview.features(),
+    });
 }
 
 /// /btw <question>:侧问。看当前对话上下文,但不进主历史。
@@ -5129,9 +5100,7 @@ fn handleBtw(app: *app_mod.App, allocator: std.mem.Allocator, question: []const 
         cmd_output.print("usage: /btw <question>\n", .{});
         return;
     }
-    const ctx_text = try flattenConversation(app, allocator);
-    defer allocator.free(ctx_text);
-    const prompt = try std.fmt.allocPrint(allocator, "Here is the current conversation so far:\n\n{s}\n\nSide question (answer concisely from context only, do not use tools): {s}", .{ ctx_text, question });
+    const prompt = try ephemeral_query.buildPrompt(allocator, &app.conversation, .{ .side_question = question });
     defer allocator.free(prompt);
 
     const answer = runEphemeral(app, allocator, prompt) catch |err| {
@@ -5148,9 +5117,7 @@ fn handleRecap(app: *app_mod.App, allocator: std.mem.Allocator) !void {
         cmd_output.print("(not enough conversation to recap)\n", .{});
         return;
     }
-    const ctx_text = try flattenConversation(app, allocator);
-    defer allocator.free(ctx_text);
-    const prompt = try std.fmt.allocPrint(allocator, "Summarize this session in ONE concise line (what was worked on, current state):\n\n{s}", .{ctx_text});
+    const prompt = try ephemeral_query.buildPrompt(allocator, &app.conversation, .recap);
     defer allocator.free(prompt);
 
     const recap = runEphemeral(app, allocator, prompt) catch |err| {

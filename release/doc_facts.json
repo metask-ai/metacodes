@@ -516,6 +516,40 @@
           "regex": "The Session Control table \\((\\d+) bytes"
         }
       ]
+    },
+    {
+      "id": "session_callback_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @sizeOf\\(SessionCallbacksV1\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_SIZE\\(metask_agentcore_session_callbacks_v1, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "`SessionCallbacksV1` is (\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "session_callback_flags_offset",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @offsetOf\\(SessionCallbacksV1, \"flags\"\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "sdk/metask/agentcore.h",
+          "regex": "METASK_AGENTCORE_ASSERT_OFFSET\\(metask_agentcore_session_callbacks_v1, flags, (\\d+)\\)"
+        },
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "Its appended `flags` word at offset (\\d+)"
+        }
+      ]
     }
   ]
 }

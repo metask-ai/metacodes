@@ -26,6 +26,9 @@ status, compatibility boundaries, and entry points are defined by
   Both enter the same domain routing and private-address restrictions
   ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#opensandbox-sandboxes-through-the-gateway)).
 
+- Zig source callers can use `ephemeral_query` for the CLI's side-question
+  and recap prompts and one-turn child execution. Host-injected text keeps
+  its `Host` label, and the CLI's provider request bytes are preserved.
 - **`metacodes import` brings in sessions from other agents.**
   `metacodes import <claude-code|codex|workbuddy|dsh> <session-file>` turns a
   Claude Code, Codex, WorkBuddy (or CodeBuddy Code) or DeepSeek Harness session

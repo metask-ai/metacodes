@@ -1,4 +1,4 @@
-agentcore.h sha256 f5cd914ba2fad18efc0889f936efd0229bf96d739c7a52756aa1d1636182fc0d
+agentcore.h sha256 19258946c19bc55c54523464b76e66becbe517b4d16ab845ffc440bd602e119a
 
 opaque metask_agentcore_runtime
 
@@ -223,7 +223,7 @@ typedef metask_agentcore_on_ui_request_fn_v1 = ?*const fn (?*anyopaque, [*c]cons
 
 typedef metask_agentcore_release_response_fn_v1 = ?*const fn (?*anyopaque, [*c]metask_agentcore_owned_bytes_v1) void
 
-struct metask_agentcore_session_callbacks_v1 size 72 align 8
+struct metask_agentcore_session_callbacks_v1 size 80 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 ctx: ?*anyopaque
@@ -231,6 +231,7 @@ struct metask_agentcore_session_callbacks_v1 size 72 align 8
     24   8 on_ui_request: metask_agentcore_host_execute_fn_v1
     32   8 release_response: metask_agentcore_host_release_fn_v1
     40  32 reserved: [4]u64
+    72   8 flags: u64
 
 struct metask_agentcore_skill_policy_v1 size 56 align 8
      0   4 struct_size: u32
@@ -529,6 +530,10 @@ typedef metask_agentcore_session_restore_fn_v1 = ?*const fn (?*metask_agentcore_
 
 typedef metask_agentcore_session_destroy_fn_v1 = ?*const fn (?*metask_agentcore_session, [*c]metask_agentcore_owned_bytes_v1) u32
 
+typedef metask_agentcore_session_poll_events_fn_v1 = ?*const fn (?*metask_agentcore_session, [*c]metask_agentcore_owned_bytes_v1) u32
+
+typedef metask_agentcore_session_stop_background_fn_v1 = ?*const fn (?*metask_agentcore_session, [*c]metask_agentcore_owned_bytes_v1) u32
+
 typedef metask_agentcore_session_describe_fn_v1 = ?*const fn (?*metask_agentcore_session, [*c]metask_agentcore_owned_bytes_v1, [*c]metask_agentcore_owned_bytes_v1) u32
 
 typedef metask_agentcore_session_set_model_fn_v1 = ?*const fn (?*metask_agentcore_session, metask_agentcore_bytes_view_v1, [*c]metask_agentcore_owned_bytes_v1) u32
@@ -631,7 +636,7 @@ struct metask_agentcore_session_api_v1 size 72 align 8
     56   8 run_shell: metask_agentcore_session_json_request_fn_v1
     64   8 request_background: metask_agentcore_session_abort_compact_fn_v1
 
-struct metask_agentcore_session_control_api_v1 size 128 align 8
+struct metask_agentcore_session_control_api_v1 size 136 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 restore: metask_agentcore_session_restore_fn_v1
@@ -649,6 +654,7 @@ struct metask_agentcore_session_control_api_v1 size 128 align 8
    104   8 set_reasoning_effort: metask_agentcore_session_json_request_fn_v1
    112   8 set_route: metask_agentcore_session_json_request_fn_v1
    120   8 set_additional_directories: metask_agentcore_session_json_request_fn_v1
+   128   8 poll_events: metask_agentcore_session_destroy_fn_v1
 
 struct metask_agentcore_skill_api_v1 size 40 align 8
      0   4 struct_size: u32
@@ -734,13 +740,15 @@ struct metask_agentcore_transcript_api_v1 size 40 align 8
     24   8 resolve_session_id: metask_agentcore_auth_logout_fn_v1
     32   8 import_session: metask_agentcore_auth_logout_fn_v1
 
-struct metask_agentcore_jobs_api_v1 size 40 align 8
+struct metask_agentcore_jobs_api_v1 size 56 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 list: metask_agentcore_session_json_request_fn_v1
     16   8 describe: metask_agentcore_session_json_request_fn_v1
     24   8 cancel: metask_agentcore_session_json_request_fn_v1
     32   8 take_due: metask_agentcore_session_json_request_fn_v1
+    40   8 list_tasks: metask_agentcore_session_json_request_fn_v1
+    48   8 stop_all: metask_agentcore_session_destroy_fn_v1
 
 struct metask_agentcore_kg_api_v1 size 32 align 8
      0   4 struct_size: u32
@@ -1026,6 +1034,9 @@ const METASK_AGENTCORE_MCP_NOTIFY_FAILED = 1
 const METASK_AGENTCORE_CHECKPOINT_IO_OK = 0
 const METASK_AGENTCORE_CHECKPOINT_IO_FAILED = 1
 const METASK_AGENTCORE_CHECKPOINT_IO_FATAL = 2
+const METASK_AGENTCORE_CALLBACK_FLAG_DIAGNOSTIC_EVENTS = 1
+const METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS = 2
+const METASK_AGENTCORE_CALLBACK_FLAGS_ALL = 3
 const METASK_AGENTCORE_EVENT_CONTINUE = 0
 const METASK_AGENTCORE_EVENT_FATAL = 1
 const METASK_AGENTCORE_UI_ANSWERED = 0

@@ -997,6 +997,11 @@ pub const EventSink = struct {
     emit: *const fn (ctx: *anyopaque, session_id: SessionId, run_id: u64, event: CoreEvent) bool,
 };
 
+pub const SessionEventSink = struct {
+    ctx: *anyopaque,
+    emit: *const fn (ctx: *anyopaque, session_id: SessionId, event: CoreEvent) void,
+};
+
 /// Borrowed, immutable tool surface for one admitted Run. Facades may add
 /// run-scoped tools without mutating the Session catalog or the shared agent
 /// loop. The owner must keep both fields alive until the synchronous Run and
@@ -1851,6 +1856,7 @@ pub const AgentSession = struct {
     abort_signal: AbortSignal,
     compact_abort_signal: AbortSignal,
     active_sink: ?EventSink = null,
+    session_event_sink: ?SessionEventSink = null,
     /// Run-scoped candidate-response boundary (issue #34).
     ///
     /// Installed by the embedding facade around one Run, alongside whatever
@@ -2358,6 +2364,35 @@ pub const AgentSession = struct {
     fn agentJobsRunning(self: *AgentSession) bool {
         const registry = if (self.agent_jobs) |*registry| registry else return false;
         return registry.runningCount() != 0;
+    }
+
+    pub fn stopBackgroundWork(self: *AgentSession) LifecycleError!void {
+        self.mutex.lock();
+        if (self.in_flight_provider_cancels != 0) {
+            self.mutex.unlock();
+            return error.SessionBusy;
+        }
+        const previous = self.state;
+        switch (previous) {
+            .idle, .poisoned => self.state = .mutating,
+            .destroying => {
+                self.mutex.unlock();
+                return error.InvalidSessionState;
+            },
+            else => {
+                self.mutex.unlock();
+                return error.SessionBusy;
+            },
+        }
+        self.mutex.unlock();
+        defer {
+            self.mutex.lock();
+            self.state = previous;
+            self.mutex.unlock();
+        }
+        if (self.agent_jobs) |*registry| registry.stop();
+        if (self.swarm) |*swarm| swarm.detachTeam();
+        if (self.jobs) |*registry| _ = registry.killAll();
     }
 
     /// Destroy requires unique ownership of `self` and is valid only after the
@@ -4285,8 +4320,18 @@ pub const AgentSession = struct {
         const already_failed = self.callback_failed;
         const run_id = self.active_run_id;
         const sink = self.active_sink;
+        const observer = self.session_event_sink;
         self.mutex.unlock();
-        if (already_failed or run_id == 0 or sink == null) return;
+        if (already_failed) return;
+        if (run_id == 0) {
+            switch (event) {
+                .config_changed, .agent_lifecycle, .tasks_changed => {},
+                else => return,
+            }
+            if (observer) |session_sink| session_sink.emit(session_sink.ctx, self.session_id, event);
+            return;
+        }
+        if (sink == null) return;
 
         if (!sink.?.emit(sink.?.ctx, self.session_id, run_id, event)) {
             self.noteCallbackFailure();

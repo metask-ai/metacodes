@@ -463,6 +463,9 @@ pub const SessionControlApi = struct {
     pub fn setAdditionalDirectories(self: SessionControlApi) types.SessionJsonRequestFnV1 {
         return self.raw.set_additional_directories.?;
     }
+    pub fn pollEvents(self: SessionControlApi) types.SessionPollEventsFnV1 {
+        return self.raw.poll_events.?;
+    }
 };
 
 pub const SkillApi = struct {
@@ -675,7 +678,7 @@ fn validateSessionControlApi(raw: ?*const types.SessionControlApiV1) bool {
         api.abort_compact != null and api.export_checkpoint != null and
         api.set_prompt_profile != null and api.update_permission_mode != null and
         api.rewind_to_user_message != null and api.set_run_policy != null and api.reload_hooks != null and
-        api.set_reasoning_effort != null and api.set_route != null and api.set_additional_directories != null;
+        api.set_reasoning_effort != null and api.set_route != null and api.set_additional_directories != null and api.poll_events != null;
 }
 
 fn validateSkillApi(raw: ?*const types.SkillApiV1) bool {
@@ -776,13 +779,21 @@ pub const JobsApi = struct {
     pub fn takeDue(self: JobsApi) types.SessionJsonRequestFnV1 {
         return self.raw.take_due.?;
     }
+
+    pub fn listTasks(self: JobsApi) types.SessionJsonRequestFnV1 {
+        return self.raw.list_tasks.?;
+    }
+
+    pub fn stopAll(self: JobsApi) types.SessionStopBackgroundFnV1 {
+        return self.raw.stop_all.?;
+    }
 };
 
 fn validateJobsApi(raw: ?*const types.JobsApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.JobsApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.JobsApiV1) and api.reserved0 == 0 and
-        api.list != null and api.describe != null and api.cancel != null and api.take_due != null;
+        api.list != null and api.describe != null and api.cancel != null and api.take_due != null and api.list_tasks != null and api.stop_all != null;
 }
 
 pub const KgApi = struct {

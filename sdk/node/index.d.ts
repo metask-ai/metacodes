@@ -86,6 +86,9 @@ export interface SessionOptions {
   baseUrl?: string;
   workspace?: string;
   workspaceHome?: string;
+  newSessionId?: string;
+  diagnosticEvents?: boolean;
+  extendedEvents?: boolean;
   tools?: string[];
   permissionMode?: 'default' | 'acceptEdits' | 'accept_edits' | 'accept-edits' | 'auto' | 'dontAsk' | 'dont_ask' | 'dont-ask' | 'bypassPermissions' | 'bypass_permissions' | 'bypass-permissions' | 'prompt' | 'bypass' | 'full_access' | 'full-access';
   shell?: 'disabled' | 'sandboxed' | 'unrestricted';
@@ -119,6 +122,9 @@ export class Session {
   /** Revision 25: replace the provider credential in place, also mid-Run. */
   updateCredential(apiKey: string): void;
   describe(): Record<string, unknown>;
+  listTasks(): Record<string, unknown>;
+  stopBackgroundWork(): void;
+  pollEvents(): void;
   setModel(model: string): void;
   setPermissionMode(mode: NonNullable<SessionOptions['permissionMode']>): void;
   /** Revision 27: drop the user message at a 1-based position and everything after it. */

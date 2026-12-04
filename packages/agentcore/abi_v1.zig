@@ -805,6 +805,7 @@ const AbiSession = struct {
     const CallState = enum { idle, running, compacting, mutating, checkpointing, destroying };
 
     callbacks: wire.SessionCallbacksV1,
+    task_fingerprint: u64 = std.hash.Wyhash.hash(0, "[]"),
     callback_status: std.atomic.Value(u32),
     facade_poisoned: std.atomic.Value(bool),
     core_session: *core.agent_session.AgentSession,
@@ -1635,7 +1636,7 @@ const AbiSession = struct {
         const callback = self.callbacks.on_event orelse return true;
         var event_arena = std.heap.ArenaAllocator.init(allocator);
         defer event_arena.deinit();
-        const public_event = (protocol_v1.event(event_arena.allocator(), event) catch {
+        const public_event = (protocol_v1.eventWithFlags(event_arena.allocator(), event, self.callbacks.flags) catch {
             self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
             return false;
         }) orelse return true;
@@ -1649,6 +1650,59 @@ const AbiSession = struct {
         const accepted = callback(self.callbacks.ctx, &run, view(json)) == wire.EVENT_CONTINUE;
         if (!accepted) self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
         return accepted;
+    }
+
+    fn configChanged(raw: *anyopaque, change: core.protocol.ui_event.ConfigChange) void {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        self.core_session.emitLifecycleEvent(.{ .config_changed = change });
+    }
+
+    fn emitSessionEvent(raw: *anyopaque, _: core.session_id.SessionId, event: core.protocol.ui_event.CoreEvent) void {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        if (self.facade_poisoned.load(.acquire)) return;
+        const callback = self.callbacks.on_event orelse return;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const projected = (protocol_v1.eventWithFlags(arena.allocator(), event, self.callbacks.flags) catch {
+            self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+            self.facade_poisoned.store(true, .release);
+            return;
+        }) orelse return;
+        const json = encodePublicEventJson(allocator, projected) catch {
+            self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+            self.facade_poisoned.store(true, .release);
+            return;
+        };
+        defer allocator.free(json);
+        if (callback(self.callbacks.ctx, null, view(json)) == wire.EVENT_CONTINUE) return;
+        self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
+        self.facade_poisoned.store(true, .release);
+    }
+
+    fn pollEvents(self: *AbiSession) !void {
+        var ledger = try self.core_session.tasks.snapshotLedger(allocator);
+        defer ledger.deinit();
+        const encoded = try std.json.Stringify.valueAlloc(allocator, ledger.tasks, .{});
+        defer allocator.free(encoded);
+        const fingerprint = std.hash.Wyhash.hash(0, encoded);
+        if (fingerprint != self.task_fingerprint) {
+            self.core_session.emitLifecycleEvent(.{ .tasks_changed = .invalidated });
+            if (self.callback_status.load(.acquire) != wire.STATUS_OK) return error.CallbackFailed;
+            self.task_fingerprint = fingerprint;
+        }
+        const registry = if (self.core_session.agent_jobs) |*registry| registry else return;
+        const completed = try registry.drainNewlyDoneForSession(allocator, self.core_session.session_id);
+        defer core.agent_job_registry.AgentJobRegistry.freeDoneInfos(allocator, completed);
+        for (completed) |job| {
+            self.core_session.emitLifecycleEvent(.{ .agent_lifecycle = .{ .done = .{
+                .id = job.id,
+                .state = @tagName(job.status),
+                .turns = job.turns,
+                .tool_calls = job.tool_calls,
+                .tokens = job.tokens,
+            } } });
+            if (self.callback_status.load(.acquire) != wire.STATUS_OK) return error.CallbackFailed;
+        }
     }
 
     fn requestUi(raw: *anyopaque, identity: core.agent_session.RunIdentity, response_allocator: std.mem.Allocator, req: *const ui_request.UiRequest, out: *ui_request.UiResponse) anyerror!ui_request.RequestOutcome {
@@ -6859,6 +6913,8 @@ fn buildAbiSession(
         config.provider_kind,
         config.protocol_kind_code,
     ) orelse return error.InvalidProviderProtocol;
+    var workspace = config.workspace;
+    if (workspace.state_root.len == 0) workspace.state_root = runtime_settings.stateDirectoryOverride();
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
         .openai_protocol = openai_protocol,
@@ -6867,7 +6923,7 @@ fn buildAbiSession(
         .base_url = config.base_url,
         .permission_mode = config.permission_mode,
         .permission_rules = config.permission_rules,
-        .workspace = config.workspace,
+        .workspace = workspace,
         .kg_state_root = if (core.state_root.resolve()) |resolved| resolved.path else |_| "",
         .kg_service_executable = runtime_settings.kgServiceExecutable(),
         .metask_ledger = usesMetaskGateway(config.base_url),
@@ -6944,6 +7000,10 @@ fn buildAbiSession(
     // AgentCore owns its Session rules. Disconnect the product-level
     // name-only memory and install the optional, otherwise inert shared seam.
     self.core_session.permission_ctx.session_rules = null;
+    if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) {
+        self.core_session.session_event_sink = .{ .ctx = self, .emit = AbiSession.emitSessionEvent };
+        self.core_session.permission_ctx.event_sink = .{ .ctx = self, .emitFn = AbiSession.configChanged };
+    }
     self.core_session.permission_ctx.decision_override = .{
         .ctx = self,
         .decideFn = AbiSession.permissionDecisionOverride,
@@ -7588,7 +7648,7 @@ fn sessionCreate(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const wire.
     if (config.struct_size != @sizeOf(wire.SessionCreateConfigV1) or config.reserved0 != 0 or (config.run_control_flags & ~wire.RUN_CONTROL_ALL) != 0 or
         host.struct_size != @sizeOf(wire.SessionHostConfigV1) or
         callbacks.struct_size != @sizeOf(wire.SessionCallbacksV1) or callbacks.reserved0 != 0 or
-        !allZero(callbacks.reserved) or callbacks.on_event == null or
+        !allZero(callbacks.reserved) or (callbacks.flags & ~wire.CALLBACK_FLAGS_ALL) != 0 or callbacks.on_event == null or
         (callbacks.on_ui_request != null and callbacks.release_response == null))
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid Session create, Host, or callback config", out_error);
     const kind = provider(host.provider_kind_code) orelse
@@ -7774,7 +7834,7 @@ fn sessionRestore(
         config.reserved0 != 0 or !allZero(config.reserved) or
         host.struct_size != @sizeOf(wire.SessionHostConfigV1) or
         callbacks.struct_size != @sizeOf(wire.SessionCallbacksV1) or
-        callbacks.reserved0 != 0 or !allZero(callbacks.reserved) or
+        callbacks.reserved0 != 0 or !allZero(callbacks.reserved) or (callbacks.flags & ~wire.CALLBACK_FLAGS_ALL) != 0 or
         callbacks.on_event == null or
         (callbacks.on_ui_request != null and callbacks.release_response == null) or
         source_raw.struct_size != @sizeOf(wire.CheckpointSourceV1) or
@@ -7949,6 +8009,40 @@ fn sessionDestroy(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) 
         return failError(if (err == error.SessionBusy) wire.STATUS_BUSY else wire.STATUS_INVALID_STATE, err, out_error);
     };
     deinitAbiSession(self, runtime);
+    return wire.STATUS_OK;
+}
+
+fn sessionPollEvents(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    emptyError(out_error);
+    const self = sessionFrom(handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
+    const runtime = self.runtime orelse return fail(wire.STATUS_INVALID_STATE, "Session has no owning Runtime", out_error);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    if (!self.tryBeginMutation()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return fail(wire.STATUS_INVALID_STATE, "Session is poisoned", out_error);
+    if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) == 0) return wire.STATUS_OK;
+    self.pollEvents() catch |err| {
+        if (err == error.OutOfMemory) self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+        return self.failOnRecordedCallbackFailure(out_error);
+    };
+    return wire.STATUS_OK;
+}
+
+fn sessionStopBackground(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    emptyError(out_error);
+    const self = sessionFrom(handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
+    const runtime = self.runtime orelse
+        return fail(wire.STATUS_INVALID_STATE, "Session has no owning Runtime", out_error);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    if (!self.tryBeginMutation()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    defer self.finishMutation();
+    self.core_session.stopBackgroundWork() catch |err|
+        return failError(if (err == error.SessionBusy) wire.STATUS_BUSY else wire.STATUS_INVALID_STATE, err, out_error);
+    self.teamwork.deinit();
     return wire.STATUS_OK;
 }
 
@@ -8268,6 +8362,7 @@ fn sessionUpdatePermissionMode(
         return fail(wire.STATUS_INVALID_ARGUMENT, "unknown permission mode", out_error);
     self.updatePermissionModeAdmitted(mode) catch |err|
         return failError(sessionMutationStatus(err), err, out_error);
+    if (self.facade_poisoned.load(.acquire)) return self.failOnRecordedCallbackFailure(out_error);
     return wire.STATUS_OK;
 }
 
@@ -9049,6 +9144,7 @@ const session_control_api_v1 = wire.SessionControlApiV1{
     .set_reasoning_effort = SessionJsonCall(sessionSetReasoningEffort).run,
     .set_route = SessionJsonCall(sessionSetRoute).run,
     .set_additional_directories = SessionJsonCall(sessionSetAdditionalDirectories).run,
+    .poll_events = sessionPollEvents,
 };
 
 const skill_api_v1 = wire.SkillApiV1{
@@ -9209,6 +9305,7 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         .model = route.model,
         .base_url = base_url,
     }, failure);
+    self.core_session.metask_ledger = usesMetaskGateway(base_url);
     self.commitDurableReplacement(projected);
     self.setTranscriptModel(route.model);
     return session_route.writeRoute(failure, route);
@@ -9289,6 +9386,11 @@ fn jobsList(self: *AbiSession, request: []const u8, failure: *auth_login.Failure
     return jobs_admin.list(self.core_session, request, failure);
 }
 
+fn jobsListTasks(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return @import("task_ledger.zig").list(self.core_session, request, failure);
+}
+
 fn jobsDescribe(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return jobs_admin.describe(self.core_session, request, failure);
@@ -9340,6 +9442,8 @@ const jobs_api_v1 = wire.JobsApiV1{
     .describe = SessionJsonCall(jobsDescribe).run,
     .cancel = SessionJsonCall(jobsCancel).run,
     .take_due = SessionJsonCall(jobsTakeDue).run,
+    .list_tasks = SessionJsonCall(jobsListTasks).run,
+    .stop_all = sessionStopBackground,
 };
 
 const teamwork_api_v1 = wire.TeamworkApiV1{

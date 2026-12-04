@@ -127,6 +127,10 @@ STOP_REASONS = {
     10: "backgrounded",
 }
 RUN_INPUT_TEXT = 1
+CALLBACK_FLAG_DIAGNOSTIC_EVENTS = 1
+CALLBACK_FLAG_EXTENDED_EVENTS = 2
+CALLBACK_FLAGS_ALL = 3
+
 EVENT_CONTINUE = 0
 EVENT_FATAL = 1
 UI_ANSWERED = 0
@@ -150,6 +154,11 @@ BUILTIN_TOOLS = (
     "WebSearch",
     "WebFetch",
     "AskUserQuestion",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskGet",
+    "TaskStop",
 )
 
 
@@ -267,6 +276,7 @@ class SessionCallbacks(ctypes.Structure):
         ("on_ui_request", OnUiRequestFn),
         ("release_response", ReleaseResponseFn),
         ("reserved", ctypes.c_uint64 * 4),
+        ("flags", ctypes.c_uint64),
     ]
 
 
@@ -404,6 +414,8 @@ SessionCreateFn = ctypes.CFUNCTYPE(
     _DIAG,
 )
 SessionDestroyFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
+SessionStopBackgroundFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
+SessionPollEventsFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
 SessionRunInputFn = ctypes.CFUNCTYPE(
     ctypes.c_uint32,
     _P,
@@ -424,6 +436,7 @@ SessionSubmitInputFn = ctypes.CFUNCTYPE(
 )
 SessionUpdateCredentialFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, _DIAG)
 SessionDescribeFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.POINTER(OwnedBytes), _DIAG)
+SessionJsonRequestFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, ctypes.POINTER(OwnedBytes), _DIAG)
 SessionSetModelFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, _DIAG)
 SessionUpdateRulesFn = ctypes.CFUNCTYPE(
     ctypes.c_uint32, _P, ctypes.POINTER(PermissionRuleSet), _DIAG
@@ -479,6 +492,7 @@ class SessionControlApi(ctypes.Structure):
         ("set_reasoning_effort", ctypes.c_void_p),
         ("set_route", ctypes.c_void_p),
         ("set_additional_directories", ctypes.c_void_p),
+        ("poll_events", SessionPollEventsFn),
     ]
 
 
@@ -486,6 +500,19 @@ def _slot_table(name: str, slots: int) -> type:
     fields = [("struct_size", ctypes.c_uint32), ("reserved0", ctypes.c_uint32)]
     fields += [("slot%d" % index, ctypes.c_void_p) for index in range(slots)]
     return type(name, (ctypes.Structure,), {"_fields_": fields})
+
+
+class JobsApi(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("list", ctypes.c_void_p),
+        ("describe", ctypes.c_void_p),
+        ("cancel", ctypes.c_void_p),
+        ("take_due", ctypes.c_void_p),
+        ("list_tasks", SessionJsonRequestFn),
+        ("stop_all", SessionStopBackgroundFn),
+    ]
 
 
 # Tables this module does not call; they are validated for size and non-null
@@ -499,7 +526,6 @@ ProviderApi = _slot_table("ProviderApi", 6)
 ModelsApi = _slot_table("ModelsApi", 4)
 AgentsApi = _slot_table("AgentsApi", 1)
 TranscriptApi = _slot_table("TranscriptApi", 4)
-JobsApi = _slot_table("JobsApi", 4)
 KgApi = _slot_table("KgApi", 3)
 TeamworkApi = _slot_table("TeamworkApi", 4)
 
@@ -531,7 +557,10 @@ class ApiV1(ctypes.Structure):
 
 assert ctypes.sizeof(ApiV1) == 144, "AgentCore root is 144 bytes"
 assert ctypes.sizeof(SessionApi) == 72, "AgentCore Session table is 72 bytes"
-assert ctypes.sizeof(SessionControlApi) == 128, "AgentCore Session Control table is 128 bytes"
+assert ctypes.sizeof(SessionControlApi) == 136, "AgentCore Session Control table is 136 bytes"
+assert SessionControlApi.poll_events.offset == 128
+assert ctypes.sizeof(SessionCallbacks) == 80
+assert SessionCallbacks.flags.offset == 72
 assert ctypes.sizeof(RunOptions) == 40, "AgentCore RunOptionsV1 is 40 bytes"
 
 

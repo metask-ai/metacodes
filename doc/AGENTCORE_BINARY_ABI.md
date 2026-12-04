@@ -79,8 +79,8 @@ which grow the root from 80 to 144 bytes; the MCP table grows from 40 to 104
 bytes with the configuration and login slots, the Skill table from 32 to 40
 with `set_overrides`, the Team table from 24 to 40 with `deliver_message` and
 `read_inbox`, the Session table from 56 to 72 with `run_shell` and
-`request_background`, and the Session Control table from 88 to 128 with
-`set_run_policy`, `reload_hooks` (see "Run policy, shell commands and
+`request_background`, and the Session Control table from 88 to 136 with
+`poll_events`, `set_run_policy`, `reload_hooks` (see "Run policy, shell commands and
 hooks"), `set_reasoning_effort`, `set_route` and `set_additional_directories`
 (see "Route, reasoning effort and additional directories"). A Run that reaches its cost budget or a Host's background request
 ends with the new stop reasons `budget` (9) and `backgrounded` (10).
@@ -105,9 +105,9 @@ optional-capability negotiation, or compatibility shim:
 - `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 30`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
-  40, 72, 104, 40, 104, 40, 40, 80, 56, 40, 16, 40, 32, 32, and 16 bytes;
-- the root plus child tables expose 80 functions: root `buffer_release` and
-  79 domain slots;
+  40, 72, 136, 40, 104, 40, 40, 80, 56, 40, 16, 40, 56, 32, and 40 bytes;
+- the root plus child tables expose 90 functions: root `buffer_release` and
+  89 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
@@ -224,7 +224,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
 | 32 | `session` | non-null 72-byte table |
-| 40 | `session_control` | non-null 128-byte table |
+| 40 | `session_control` | non-null 136-byte table |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 104-byte table |
 | 64 | `goal` | non-null 40-byte table |
@@ -234,7 +234,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 96 | `models` | non-null 40-byte table |
 | 104 | `agents` | non-null 16-byte table |
 | 112 | `transcript` | non-null 40-byte table |
-| 120 | `jobs` | non-null 40-byte table |
+| 120 | `jobs` | non-null 56-byte table |
 | 128 | `kg` | non-null 32-byte table |
 | 136 | `teamwork` | non-null 40-byte table |
 
@@ -255,7 +255,7 @@ these mandatory slots in this order:
 | Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota` |
 | Agents | `list` |
 | Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session` |
-| Jobs | `list`, `describe`, `cancel`, `take_due` |
+| Jobs | `list`, `describe`, `cancel`, `take_due`, `list_tasks`, `stop_all` |
 | Kg | `status`, `plan_view`, `sync` |
 | Teamwork | `snapshot`, `prepare`, `interview`, `start` |
 
@@ -582,13 +582,60 @@ Events describe observations, not commands. A Host may render, aggregate,
 persist, or ignore them; consuming an event never drives the core execution
 loop.
 
-`on_event` is a non-durable Run observation stream delivered serially per
+`on_event` is a non-durable observation stream delivered serially per
 Session. A Host processes one Session's events in callback-arrival order, and
 the callback is not concurrently re-entered for that Session even when events
 originate from concurrent Tool workers. Different Sessions have no global
 ordering and may invoke their callbacks concurrently. The stream has no common
 event sequence number, cursor, replay, or exactly-once contract; only
 `run_state.transition_seq` orders RunState snapshots.
+
+`SessionCallbacksV1` is 80 bytes. Its appended `flags` word at offset 72
+defaults to zero. `CALLBACK_FLAG_DIAGNOSTIC_EVENTS` (1) enables `diag_*`;
+`CALLBACK_FLAG_EXTENDED_EVENTS` (2) enables the other kernel observations.
+The bits are independent; unknown bits are `INVALID_ARGUMENT` at create and
+restore. With zero flags the existing event kinds and encoded bytes stay the
+same. Python exposes `diagnostic_events` and `extended_events`, Node
+`diagnosticEvents` and `extendedEvents`; Zig and Rust set the callback flags.
+
+Both flags provide a projection for every CoreEvent kind. Each new tagged
+payload matches the `data` bytes from `core/protocol/wire.zig`; the ABI wraps
+that data as `{"tag":data}`. Existing fork projection and child-event boundaries
+still apply. These are the wire comparison exceptions:
+
+| Observation | ABI behavior | Reason |
+|---|---|---|
+| `stream_done` | Keeps the existing `{}` payload; wire uses `null` | Preserves the default Host's bytes |
+| Strings with invalid UTF-8 | Repairs invalid bytes to U+FFFD | The ABI guarantees valid UTF-8 JSON |
+| `file_changes` with an invalid or truncated UTF-8 diff | Keeps only a valid prefix and clears `diff_complete` | Preserves the existing file-change completeness contract |
+| `config_changed` axes other than `mode` | The Host records model, route, reasoning and directory changes after its API call | The kernel's source is `PermissionContext.setMode` |
+| `session_lifecycle` | The Host records creation and closure; the typed wire projection supports both values | Session creation and destruction own that stream boundary |
+| ABI `run_state`, `model_error` and `permission_provenance` | Retain their existing ABI schemas | They have no corresponding CoreEvent variant |
+
+With extended events, a successful mode change emits `config_changed` once
+from the permission context. Setting the current mode again emits nothing.
+Idle events use `on_event(ctx, null, event_json)`: there is no Run identity,
+and the callback's Session context identifies the owner. Events during a Run
+keep their existing RunContext.
+
+The Host calls `session_control->poll_events(session, out_error)` from its
+idle loop to deliver newly completed background agents and a coalesced
+`tasks_changed.invalidated` when the local ledger changed since the previous
+poll. It reuses the registry's completion drain; that marker is independent
+of notices delivered to the model. A second unchanged poll emits nothing.
+Mode changes arrive during the mutation itself. Polling starts no worker or
+provider request and consumes no run id; it is a status-only call. A Run,
+compact, checkpoint or other facade call in progress returns `BUSY`, including
+re-entry from these callbacks. `jobs.list_tasks` remains callable in them.
+Without extended events, polling succeeds without delivering events.
+
+A rejected idle observation or an admitted poll that cannot construct its
+observations returns the callback failure status and poisons the Session,
+as a Run observation failure does. A mode change is already committed when
+its observation is delivered. The Host may still stop background work and
+destroy the poisoned Session. The Session Control table appends `poll_events`
+at offset 128; Zig exposes `pollEvents`, Rust `poll_events`, Python
+`Session.poll_events()` and Node `Session.pollEvents()`.
 
 `on_event` is mandatory in Revision 30. `run_state` is emitted for admitted-run
 start, phase/tool-set/turn/tool-call changes, and terminal closure; it is not a
@@ -756,6 +803,11 @@ with the prices as IEEE doubles in USD per million tokens at offsets 24, 32,
 `MAX_MODEL_PRICE_MODEL_BYTES_V1` (256) bytes, matched case-insensitively and
 also against a model named with a leading `provider/` segment, as
 `config.json`'s `model_prices` is. Every price is finite and non-negative.
+
+An explicit `state_dir` also supplies the Session workspace's state root,
+including team files and workspace-scoped durable stores. New and restored
+Sessions use the same override. Without it, a Session workspace keeps its
+`workspace_home/.metacodes` default.
 
 After applying settings the library writes one `info` line for module
 `agentcore`, `runtime settings applied`, so a Host can see its log
@@ -1761,8 +1813,9 @@ wire contract and accepts only:
 - `METASK_AGENTCORE_RUN_JOURNAL_EPHEMERAL` (`0`): the default, zero-journal-I/O
   embedded profile;
 - `METASK_AGENTCORE_RUN_JOURNAL_DURABLE_WORKSPACE` (`1`): append and fsync the
-  unified journal under
-  `<workspace_home>/.metacodes/agentcore/sessions/<session_id>/`.
+  unified journal under `<workspace state root>/agentcore/sessions/<session_id>/`.
+  The root is an explicit `RuntimeSettingsV1.state_dir`, or
+  `<workspace_home>/.metacodes` without that override.
 
 The durable profile writes the Run start before provider/tool execution, one
 intent/result pair for every physical provider attempt and actual tool
@@ -3128,8 +3181,10 @@ Host picks the id again rather than the Runtime. With
 directory read after, in the order `saved_session_id` uses: an id that already
 has a `transcript.jsonl` for that `workspace_root` is `INVALID_ARGUMENT`, and
 a refused create leaves no registration and no directory behind. For one id
-with a transcript, exactly one of `new_session_id` and `saved_session_id`
-succeeds. A checkpoint `session_control->restore`
+with a transcript and no live holder, exactly one of `new_session_id` and
+`saved_session_id` succeeds. Registration serializes creates within one
+Runtime; checking a shared state root is not atomic across processes.
+A checkpoint `session_control->restore`
 does not save a transcript; it restores the checkpoint's own state.
 
 | Slot | Request | Result |
@@ -3161,10 +3216,48 @@ item stays opaque). Messages before `compact_boundary` were summarized into
 
 ### Background jobs
 
+`jobs->stop_all(session, out_error)` stops and joins this Session's background
+agents, detaches its team, stops its background shell processes and closes its
+teamwork work. It reuses the core's existing shutdown operations. It does not
+destroy the Session, unregister its id or free its conversation, task ledger,
+job records or output files. On a usable Session these remain readable until `session->destroy`.
+Other Sessions are unaffected. Repeating the call is allowed; background agent
+admission stays closed after stopping, as in the CLI shutdown operation.
+
+Call it after the Session's synchronous work and abort calls have returned.
+A Run, compact, checkpoint or other mutation in progress returns `BUSY`,
+including a call made from that Run's callbacks. Cleanup remains available
+after a poisoned Run. A successful call does not clear poison. The call returns
+a status and optional diagnostic, without allocating a JSON result. The Jobs
+table appends this slot at offset 48 and is 56 bytes in Revision 30. Zig exposes
+`jobs().stopAll()`, Rust `jobs().stop_all()`, Python
+`Session.stop_background_work()` and Node `Session.stopBackgroundWork()`.
+
 The `jobs` table lists, reads and stops one Session's background work: the
 shell commands its `Bash` tool started with `run_in_background` (`shell`), its
 cron jobs (`scheduled`) and its sub-agents (`agent`, see "Sub-agents and
 tasks"). A Session sees only its own jobs.
+
+Revision 30 also appends `list_tasks(session, request_json, out_result_json,
+out_error)` to this table. The request is `{}` and the response is
+`{"tasks":[...]}`. These are the Session's task ledger rows, distinct from its
+background jobs. Rows appear in creation order and include `id`, `subject`,
+`description`, nullable `active_form` and `owner`, `status`, `completed_ms`,
+`claim_seq`, nullable `claimed_by`, `claimed_at_ms`, and the `blocks` and
+`blocked_by` ID arrays. Status is `pending`, `in_progress` or `completed`;
+deleted tasks are absent. `completed_ms` uses the kernel's monotonic millisecond
+clock, and `claimed_at_ms` uses Unix milliseconds. A completed task has zero
+`claim_seq`; among tasks in progress a larger sequence means a more recent claim.
+
+This read is available while a Run executes and from that Session's callbacks.
+It copies the entire local ledger under its own lock, then releases the lock
+before encoding. The caller owns the returned JSON until `buffer_release`,
+regardless of later task changes. It does not start a Run, call a provider,
+change permissions or refresh KG or file mirrors. It reads the same local
+projection the CLI renders. Each call reads only that Session's local
+projection; configured KG or file mirroring retains its existing sharing
+semantics. A host may refresh after `tasks_changed` when it enables the extended
+event projection.
 
 | Slot | Request | Result |
 |---|---|---|
@@ -3462,6 +3555,8 @@ CLI's behavior asks for it:
 | Span recording and OTLP export | off | on | `RuntimeSettingsV1.telemetry_code` = `TELEMETRY_ON` |
 | Starting the TinyKG service a graph needs | never | with its own executable | `RuntimeSettingsV1.kg_service_executable` |
 | Claude Code hooks | none | loaded at start | `session_control->reload_hooks` |
+| Diagnostic observations | off | handled by CLI diagnostics | `SessionCallbacksV1.flags` `CALLBACK_FLAG_DIAGNOSTIC_EVENTS` |
+| Extended kernel observations | off | available to the CLI backend | `SessionCallbacksV1.flags` `CALLBACK_FLAG_EXTENDED_EVENTS`; call `poll_events` while idle |
 | Telling the model when background commands end | off | on | `set_run_policy` `background_job_notifications` |
 | Progress-update reminder during silent tool rounds | off | on | `RuntimeConfigV1.progress_updates` |
 | Sub-agent tier names (`low`/`mid`/`high`) | the parent's model | the provider's configured tiers | `set_run_policy` `model_tiers` |
@@ -3554,16 +3649,18 @@ yet; its budget bounds it.
 
 | Path | Concurrency/ordering | Failure semantics |
 |---|---|---|
-| `on_event` | Serialized within one Session; different Sessions may call shared Host state concurrently | Any value other than `METASK_AGENTCORE_EVENT_CONTINUE` aborts the Run and poisons the Session |
+| `on_event` | Serialized within one Session; different Sessions may call shared Host state concurrently; an idle observation has a null RunContext | Any value other than `METASK_AGENTCORE_EVENT_CONTINUE` poisons the Session and fails the driving Run, mutation or poll |
 | Host tool `execute` | Different Sessions and parallel tool calls in one Session may invoke it concurrently | `METASK_AGENTCORE_HOST_FAILED`/`METASK_AGENTCORE_HOST_REJECTED` becomes a normal tool result; `METASK_AGENTCORE_HOST_FATAL` aborts and poisons without a model-visible tool result |
 | `on_ui_request` | Synchronous in the Run path | `METASK_AGENTCORE_UI_UNAVAILABLE` is an ordinary reusable outcome; fatal/unknown status or invalid, mismatched, or oversized response aborts and poisons |
 | release callbacks | Exactly once for every accepted Host-owned buffer; no thread affinity | Must not re-enter Run or destroy |
 | `session_abort` | May run concurrently with the matching synchronous Run, including from a callback | Cooperative; callback or provider code that blocks can delay completion |
 | `session_submit_input` | May run concurrently with the matching synchronous Run, with abort, and with other `submit_input` calls, including from a callback | Never blocks on the Run; a refusal changes nothing and never ends, aborts, or poisons the Run |
 | `session_update_credential` | May run concurrently with any call on the same handle except `destroy`: a Run (also from inside its callbacks), compact, checkpoint export, mutations, `abort`, `submit_input`, and other updates, which are linearized | Never blocks and never returns `STATUS_BUSY`; a refusal keeps the previous credential and never ends, aborts, or poisons a Run |
+| `jobs->list_tasks` | May overlap any call on the same handle except `destroy`, including a Run and its callbacks; copies the local task ledger under the task-store lock | A refusal changes no Session state; the returned JSON owns its bytes |
 | `session_abort_compact` | May run concurrently only with the matching synchronous compact | Cancellation propagates to in-flight provider I/O |
 | `set_prompt_profile` | An idle-Session mutation like `set_model`; never concurrent with a Run, compact, checkpoint, or another mutation | Busy Session returns `STATUS_BUSY`; refusal leaves the profile unchanged |
-| `update_permission_mode` | An idle-Session mutation like `update_permission_rules`; never concurrent with a Run (including from its callbacks), compact, checkpoint, or another mutation | Busy Session returns `STATUS_BUSY`; any refusal leaves mode, policy generation and grants unchanged |
+| `update_permission_mode` | An idle-Session mutation like `update_permission_rules`; never concurrent with a Run (including from its callbacks), compact, checkpoint, or another mutation | Validation or busy refusal leaves mode, policy generation and grants unchanged; an enabled observation failure occurs after publication and poisons the Session |
+| `poll_events` | Idle-only; callbacks are serialized with other observations | An admitted observation failure poisons the Session; busy refusal changes nothing |
 | `goal->get` | Like `describe`: never concurrent with a Run, compact, checkpoint, or mutation | Busy Session returns `STATUS_BUSY`; a Run reports goal changes as `goal_updated` events instead |
 | `goal->set`, `update`, `clear` | Idle-Session mutations like `set_prompt_profile` | Busy Session returns `STATUS_BUSY`; every refusal leaves the goal unchanged |
 | `lock_process_spawn`, `unlock_process_spawn` | Any thread, any time, independent of Runtimes and Sessions; each lock is paired with one unlock on the same thread | Cannot fail; holding the lock across a library call or from a callback can deadlock the library's own spawns |
@@ -3575,16 +3672,18 @@ aborts and resubmits. The untyped in-process steering seam —
 `UiBackend.poll` returning `UiEvent.queue_message` — remains a source-level
 `metacodes-core` facility; the facade's backend poll always returns null.
 
-Callbacks may request abort, submit input, and update the credential. A
+Callbacks may request abort, submit input, update the credential, and read the
+task ledger through `jobs->list_tasks`. A
 callback attempt to re-enter Run or destroy on the same handle returns
 `METASK_AGENTCORE_STATUS_BUSY`; callers must not spin or wait for that
 operation from inside the callback. Matching abort, matching `submit_input`,
-and `update_credential` are the only concurrency exceptions to ordinary
+`update_credential`, and `jobs->list_tasks` are the concurrency exceptions to ordinary
 Session operations. The Host must wait for every `session_abort`,
 `session_submit_input`, and `session_abort_compact` call to return before
 issuing any subsequent call on the same handle, including a new Run, compact,
 mutation, or destroy; a `session_update_credential` call may overlap any of
-them and must only return before destroy. A successful destroy invalidates the handle; calling any API with that
+them and must only return before destroy. Every `jobs->list_tasks` call must
+also return before destroy. A successful destroy invalidates the handle; calling any API with that
 pointer afterward is invalid Host behavior. C++ exceptions,
 `longjmp`, and other non-local control transfers must never cross an AgentCore
 callback or release-callback boundary.

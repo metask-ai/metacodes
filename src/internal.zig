@@ -86,6 +86,7 @@ pub const core = struct {
     pub const delivery_cadence = @import("metacodes-coding").core.delivery_cadence;
     pub const diagnostics_backend = @import("metacodes-coding").core.diagnostics_backend;
     pub const doctor = @import("metacodes-coding").core.doctor;
+    pub const ephemeral_query = @import("metacodes-coding").core.ephemeral_query;
     pub const evaluation_backend = @import("metacodes-coding").core.evaluation_backend;
     pub const execution_effect = @import("metacodes-guard").core.execution_effect;
     pub const file_change = @import("metacodes-guard").core.file_change;

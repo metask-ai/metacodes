@@ -496,6 +496,10 @@ pub const CHECKPOINT_IO_OK: u32 = 0;
 pub const CHECKPOINT_IO_FAILED: u32 = 1;
 pub const CHECKPOINT_IO_FATAL: u32 = 2;
 
+pub const CALLBACK_FLAG_DIAGNOSTIC_EVENTS: u64 = 1;
+pub const CALLBACK_FLAG_EXTENDED_EVENTS: u64 = 2;
+pub const CALLBACK_FLAGS_ALL: u64 = CALLBACK_FLAG_DIAGNOSTIC_EVENTS | CALLBACK_FLAG_EXTENDED_EVENTS;
+
 pub const EVENT_CONTINUE: u32 = 0;
 pub const EVENT_FATAL: u32 = 1;
 pub const UI_ANSWERED: u32 = 0;
@@ -886,6 +890,7 @@ pub const SessionCallbacksV1 = extern struct {
     on_ui_request: ?OnUiRequestFnV1,
     release_response: ?ReleaseResponseFnV1,
     reserved: [4]u64,
+    flags: u64 = 0,
 };
 
 /// Complete default-deny authorization policy for one exact Catalog. Every
@@ -1368,6 +1373,8 @@ pub const SessionRestoreFnV1 = *const fn (
 /// the same handle, including destroy. STATUS_OK invalidates the handle; any
 /// later call with that pointer is invalid.
 pub const SessionDestroyFnV1 = *const fn (?*SessionHandle, ?*OwnedBytesV1) callconv(.c) u32;
+pub const SessionPollEventsFnV1 = *const fn (?*SessionHandle, ?*OwnedBytesV1) callconv(.c) u32;
+pub const SessionStopBackgroundFnV1 = *const fn (?*SessionHandle, ?*OwnedBytesV1) callconv(.c) u32;
 pub const SessionDescribeFnV1 = *const fn (
     session: ?*SessionHandle,
     out_description_json: ?*OwnedBytesV1,
@@ -1692,6 +1699,7 @@ pub const SessionControlApiV1 = extern struct {
     set_reasoning_effort: ?SessionJsonRequestFnV1,
     set_route: ?SessionJsonRequestFnV1,
     set_additional_directories: ?SessionJsonRequestFnV1,
+    poll_events: ?SessionPollEventsFnV1,
 };
 
 pub const SkillApiV1 = extern struct {
@@ -1819,6 +1827,8 @@ pub const JobsApiV1 = extern struct {
     describe: ?SessionJsonRequestFnV1,
     cancel: ?SessionJsonRequestFnV1,
     take_due: ?SessionJsonRequestFnV1,
+    list_tasks: ?SessionJsonRequestFnV1,
+    stop_all: ?SessionStopBackgroundFnV1,
 };
 
 pub const TeamworkApiV1 = extern struct {
@@ -1857,7 +1867,8 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 96), @sizeOf(RuntimeConfigV1));
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(ProcessPluginSourceV1));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(RuntimePluginConfigV1));
-    try std.testing.expectEqual(@as(usize, 72), @sizeOf(SessionCallbacksV1));
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(SessionCallbacksV1));
+    try std.testing.expectEqual(@as(usize, 72), @offsetOf(SessionCallbacksV1, "flags"));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(SkillPolicyV1));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(PermissionRuleSetV1));
     try std.testing.expectEqual(@as(usize, 80), @sizeOf(McpSelectorV1));
@@ -1887,7 +1898,8 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeApiV1, "lock_process_spawn"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RuntimeApiV1, "unlock_process_spawn"));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(SessionApiV1));
-    try std.testing.expectEqual(@as(usize, 128), @sizeOf(SessionControlApiV1));
+    try std.testing.expectEqual(@as(usize, 136), @sizeOf(SessionControlApiV1));
+    try std.testing.expectEqual(@as(usize, 128), @offsetOf(SessionControlApiV1, "poll_events"));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(SkillApiV1));
     try std.testing.expectEqual(@as(usize, 104), @sizeOf(McpApiV1));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(GoalApiV1));
@@ -1908,7 +1920,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 120), @offsetOf(ApiV1, "jobs"));
     try std.testing.expectEqual(@as(usize, 128), @offsetOf(ApiV1, "kg"));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(TranscriptApiV1));
-    try std.testing.expectEqual(@as(usize, 40), @sizeOf(JobsApiV1));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(JobsApiV1));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(JobsApiV1, "list_tasks"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(JobsApiV1, "stop_all"));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(KgApiV1));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(ApiV1, "goal"));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(ApiV1, "team"));

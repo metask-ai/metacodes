@@ -285,11 +285,11 @@ fn writeSteps(allocator: std.mem.Allocator, target: Target, steps: []const Step)
             };
             tb.emitAbi(&.{ .tool_result = .{ .id = r.id, .name = r.name, .input = r.input, .content = r.content, .is_error = r.is_error } });
         },
-        .end_round => tb.finishToolRound(),
+        .end_round => tb.emitAbi(&.{ .clear_current_tool = null }),
         .continuation => tb.emitAbi(&.{ .output_segment_end = .{ .index = 0, .turn = 0, .group = 0, .disposition = .continued, .bytes = 0 } }),
     };
     for (open_calls.items) |id| target.region.clearToolCard(id);
-    tb.finishToolRound();
+    tb.emitAbi(&.{ .clear_current_tool = null });
     target.region.endScrollLine();
 }
 
