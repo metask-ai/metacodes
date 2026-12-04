@@ -12,6 +12,14 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **Bench's forward gateway supports per-sandbox network policies.**
+  A local authenticated registration API stores `open`, `deny` or domain
+  allowlists before sandbox creation. Squid checks persistent and decrypted
+  HTTP requests using the connection's authenticated sandbox identity;
+  existing clients retain their default access. Gateway setup also preserves
+  the container's system DNS resolver
+  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#sandbox-policies)).
+
 - **Bench's TLS cache gateway accepts standard proxy authentication.**
   containerd and other Go proxy clients can use Basic authentication with
   the existing gateway token, while OpenSandbox keeps using Bearer.
