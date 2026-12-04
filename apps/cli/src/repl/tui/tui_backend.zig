@@ -56,6 +56,7 @@ const term = @import("term.zig");
 const ask_dialog = @import("dialog/ask_question.zig");
 const perm_dialog = @import("dialog/permission.zig");
 const ui_request = @import("metacodes-internal").core.protocol.ui_request;
+const hard_to_undo = @import("metacodes-internal").permission.hard_to_undo;
 const terminal_title = @import("terminal_title.zig");
 
 const RenderRegion = render_region.RenderRegion;
@@ -637,13 +638,15 @@ pub const TuiBackend = struct {
                 const Ctx = struct {
                     threadlocal var tool: []const u8 = "";
                     threadlocal var args: []const u8 = "";
+                    threadlocal var hard: bool = false;
                     threadlocal var always_comes_back: bool = false;
                     fn run(fd: c_int, th: Theme, a: std.mem.Allocator) perm_dialog.PermissionChoice {
-                        return perm_dialog.promptLoop(a, th, fd, 2, tool, args, always_comes_back) orelse .deny_once;
+                        return perm_dialog.promptLoop(a, th, fd, 2, tool, args, hard, always_comes_back) orelse .deny_once;
                     }
                 };
                 Ctx.tool = p.tool;
                 Ctx.args = p.args;
+                Ctx.hard = hard_to_undo.isHardToUndo(allocator, p.tool, p.args);
                 Ctx.always_comes_back = if (title_app) |a| alwaysComesBack(a) else false;
                 const choice = self.withTerminalTakeover(perm_dialog.PermissionChoice, &Ctx.run) orelse .deny_once;
                 out.* = .{ .permission = choice };

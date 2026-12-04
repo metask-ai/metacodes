@@ -7,7 +7,7 @@
 //! - 工具名 + 参数(按框宽折行,超过 10 行折叠,Tab 展开/收起)
 //! - 选项:[y] 允许一次 / [a] 以后都允许这个工具(只在规则下次启动读得回时给) / [n] 拒绝 /
 //!   [d] 本会话里一律拒绝这个工具;
-//!   难回滚的 Bash 命令(hard_to_undo.zig)不给 [a],默认停在 [n]
+//!   内核标为难回滚(hard_to_undo)的调用不给 [a],默认停在 [n]
 //! - 键盘选择(y/a/n/d 直接选 + ↑↓ 移动高亮 + Enter 确认)
 //! - 返回 PermissionChoice
 //!
@@ -26,7 +26,6 @@ const reflow = @import("../reflow.zig");
 const input_mod = @import("../../input.zig");
 const util_time = @import("metacodes-base").util.time;
 const answer_gate = @import("answer_gate.zig");
-const hard_to_undo = @import("hard_to_undo.zig");
 const Theme = theme_mod.Theme;
 
 /// PermissionChoice 已移到中立协议位置(core/protocol/);此处 re-export 保 UI 端引用兼容。
@@ -239,16 +238,15 @@ fn lineWord(n: usize) []const u8 {
 /// 重画用 render 实际行数(不再硬编码 8——参数长会折行变多行,硬编码会错位)。
 /// 回顶按终端现在的宽度数上一帧占的行:框比终端宽时画的那一刻就折了行,终端变窄后
 /// 又会把每行重排成多行(reflow.zig);回顶后 ED 0 清掉旧帧多出的行。
-pub fn promptLoop(alloc: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, tool_name: []const u8, args: []const u8, always_comes_back: bool) ?PermissionChoice {
-    return answerLoop(alloc, th, in_fd, out_fd, tool_name, args, always_comes_back, .interactive);
+pub fn promptLoop(alloc: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, tool_name: []const u8, args: []const u8, hard_to_undo_call: bool, always_comes_back: bool) ?PermissionChoice {
+    return answerLoop(alloc, th, in_fd, out_fd, tool_name, args, hard_to_undo_call, always_comes_back, .interactive);
 }
 
-fn promptLoopTimed(alloc: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, tool_name: []const u8, args: []const u8, timing: answer_gate.Timing) ?PermissionChoice {
-    return answerLoop(alloc, th, in_fd, out_fd, tool_name, args, true, timing);
+fn promptLoopTimed(alloc: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, tool_name: []const u8, args: []const u8, hard: bool, timing: answer_gate.Timing) ?PermissionChoice {
+    return answerLoop(alloc, th, in_fd, out_fd, tool_name, args, hard, true, timing);
 }
 
-fn answerLoop(alloc: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, tool_name: []const u8, args: []const u8, always_comes_back: bool, timing: answer_gate.Timing) ?PermissionChoice {
-    const hard = hard_to_undo.isHardToUndo(alloc, tool_name, args);
+fn answerLoop(alloc: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, tool_name: []const u8, args: []const u8, hard: bool, always_comes_back: bool, timing: answer_gate.Timing) ?PermissionChoice {
     const always_offered = always_comes_back and !hard;
     const choices = optionsFor(always_offered);
     var view: View = .{ .selected = firstSelected(choices, hard), .always_offered = always_offered };
@@ -602,7 +600,7 @@ test "promptLoop: a call that is hard to undo answers Enter with No, has no a, a
         defer _ = std.c.close(fds[0]);
         try testing.expect(pfs.writeAll(fds[1], c.now));
         const thread = try std.Thread.spawn(.{}, Later.send, .{ fds[1], c.later });
-        const got = promptLoopTimed(testing.allocator, theme_mod.monochrome, fds[0], sink, "Bash", "{\"command\":\"git push origin main\"}", .immediate);
+        const got = promptLoopTimed(testing.allocator, theme_mod.monochrome, fds[0], sink, "Bash", "{\"command\":\"git push origin main\"}", true, .immediate);
         thread.join();
         try testing.expectEqual(c.choice, got.?);
     }
@@ -642,7 +640,7 @@ test "promptLoop: Tab shows the rest of long arguments, and Tab again folds them
     const reader = try std.Thread.spawn(.{}, Screen.take, .{ &screen, out[0] });
     const typist = try std.Thread.spawn(.{}, Screen.typeKeys, .{keys[1]});
     var buf: [60 * 30]u8 = undefined;
-    const got = promptLoopTimed(testing.allocator, theme_mod.monochrome, keys[0], out[1], "Write", argsOfLines(&buf, 25), .immediate);
+    const got = promptLoopTimed(testing.allocator, theme_mod.monochrome, keys[0], out[1], "Write", argsOfLines(&buf, 25), false, .immediate);
     _ = std.c.close(out[1]);
     typist.join();
     reader.join();
@@ -672,7 +670,7 @@ test "promptLoop 读 Windows 控制台送来的按键记录:y、n、Ctrl+C 各�
     };
     for (cases) |c| {
         try console.sendChars(c.records);
-        try testing.expectEqual(c.choice, promptLoopTimed(testing.allocator, theme_mod.dark, 0, sink, "Write", "{}", .immediate).?);
+        try testing.expectEqual(c.choice, promptLoopTimed(testing.allocator, theme_mod.dark, 0, sink, "Write", "{}", false, .immediate).?);
     }
 }
 
@@ -701,7 +699,7 @@ test "promptLoop with no answer delay reads whole keys: Ctrl+C sent as CSI u ref
         defer _ = std.c.close(fds[0]);
         try testing.expect(pfs.writeAll(fds[1], c.now));
         const thread = try std.Thread.spawn(.{}, Later.send, .{ fds[1], c.later });
-        const got = promptLoopTimed(testing.allocator, theme_mod.monochrome, fds[0], sink, "Write", "{}", .immediate);
+        const got = promptLoopTimed(testing.allocator, theme_mod.monochrome, fds[0], sink, "Write", "{}", false, .immediate);
         thread.join();
         try testing.expectEqual(c.choice, got.?);
     }
@@ -744,7 +742,7 @@ test "promptLoop answers only a key that follows a quiet spell: keys typed as th
         try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
         defer _ = std.c.close(fds[0]);
         const thread = try std.Thread.spawn(.{}, Script.play, .{ fds[1], c.steps });
-        const got = promptLoopTimed(testing.allocator, theme_mod.monochrome, fds[0], sink, "Write", "{}", timing);
+        const got = promptLoopTimed(testing.allocator, theme_mod.monochrome, fds[0], sink, "Write", "{}", false, timing);
         thread.join();
         try testing.expectEqual(c.choice, got.?);
     }
@@ -786,7 +784,7 @@ test "promptLoop counts the quiet spell from when the box is on screen: a key ty
     const terminal = try std.Thread.spawn(.{}, Terminal.takeFramesAfter, .{ screen[0], 600 });
     const typist = try std.Thread.spawn(.{}, Terminal.typeKeys, .{keys[1]});
     const timing: answer_gate.Timing = .{ .quiet_ms = 200, .paste_gap_ms = answer_gate.Timing.interactive.paste_gap_ms };
-    const got = promptLoopTimed(testing.allocator, theme_mod.monochrome, keys[0], screen[1], "Write", "{}", timing);
+    const got = promptLoopTimed(testing.allocator, theme_mod.monochrome, keys[0], screen[1], "Write", "{}", false, timing);
     _ = std.c.close(screen[1]);
     terminal.join();
     typist.join();
@@ -795,5 +793,4 @@ test "promptLoop counts the quiet spell from when the box is on screen: a key ty
 
 test {
     _ = answer_gate;
-    _ = hard_to_undo;
 }
