@@ -70,9 +70,12 @@ pub fn reproduceThenOpen(arena: std.mem.Allocator, argv: []const [:0]const u8, c
         std.debug.print("error: cannot start {s}: {s}\n", .{ runner, @errorName(err) });
         std.process.exit(2);
     };
+    if (code != 0) {
+        pfs.unlinkPath(json_path) catch {};
+        std.process.exit(@intCast(std.math.clamp(code, 1, 255)));
+    }
     const restored_line = readSmall(arena, json_path);
     pfs.unlinkPath(json_path) catch {};
-    if (code != 0) std.process.exit(@intCast(std.math.clamp(code, 1, 255)));
     const restored = std.json.parseFromSliceLeaky(RestoredSession, arena, std.mem.trim(u8, restored_line, " \r\n"), .{}) catch {
         std.debug.print("error: {s} did not report the restored session\n", .{runner});
         std.process.exit(1);

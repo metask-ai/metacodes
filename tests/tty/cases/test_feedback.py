@@ -248,6 +248,62 @@ def test_reproduce_restores_a_reported_session_that_resumes(bin_path):
     assert "Resumed session (2 messages)" in screen, screen
     assert "remember HERON-42" in screen, screen
 
+    handoff = case_tmpdir("cc-tty-feedback-handoff-")
+    raw = run(bin_path, [wait_for("Resumed session (2 messages)"), READY],
+              term_size=(ROWS, COLS), base_url=None, permission=None,
+              env={"METACODES_HOME": state, "METASK_API_KEY": "tty-dummy-key",
+                   "TMPDIR": handoff, "TEMP": handoff, "TMP": handoff},
+              cwd=project, extra_args=["feedback", "reproduce", bundle])
+    screen = screen_of(raw)
+    assert "Resumed session (2 messages)" in screen, screen
+    assert "remember HERON-42" in screen, screen
+    assert glob.glob(os.path.join(handoff, "metacodes-restored-*.json")) == []
+
+
+def test_failed_reproduce_does_not_open_an_unwritten_handoff_fifo(bin_path):
+    if os.name != "posix":
+        return
+    import signal
+    state = case_tmpdir("cc-tty-feedback-failed-")
+    handoff = case_tmpdir("cc-tty-feedback-failed-handoff-")
+    arrived = threading.Event()
+    reply = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            arrived.set()
+            if reply.wait(15):
+                self.send_error(404)
+
+        def log_message(self, *args):
+            pass
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as service:
+        service.daemon_threads = True
+        worker = threading.Thread(target=service.serve_forever, daemon=True)
+        worker.start()
+        env = dict(os.environ, METACODES_HOME=state, HOME=state, TMPDIR=handoff,
+                   METACODES_FEEDBACK_URL="http://127.0.0.1:%d" % service.server_address[1],
+                   METACODES_FEEDBACK_TOKEN="test-token")
+        proc = None
+        try:
+            proc = subprocess.Popen([os.path.abspath(bin_path), "feedback", "reproduce", "FB-20261203-ABCDEFGH"],
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            path = os.path.join(handoff, "metacodes-restored-%d.json" % proc.pid)
+            assert arrived.wait(15), "the runner never requested the report"
+            os.mkfifo(path)
+            reply.set()
+            _, stderr = proc.communicate(timeout=10)
+            assert proc.returncode != 0, stderr.decode(errors="replace")
+            assert not os.path.exists(path), "failed reproduce left its handoff behind"
+        finally:
+            reply.set()
+            if proc is not None and proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate(timeout=10)
+            service.shutdown()
+            worker.join()
+
 
 def test_ctrl_c_while_reproduce_downloads_stops_everything_and_restores_nothing(bin_path):
     if os.name != "posix":
