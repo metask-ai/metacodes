@@ -1,0 +1,227 @@
+const std = @import("std");
+const sdk = @import("agentcore-sdk");
+const thread = @import("platform").thread;
+const abi_session = @import("../abi_session.zig");
+const abi_host = @import("abi_host.zig");
+const run_inputs = @import("run_inputs.zig");
+const MsgQueue = @import("msg_queue.zig").MsgQueue;
+const TuiBackend = @import("tui/tui_backend.zig").TuiBackend;
+
+pub const Request = union(enum) {
+    text: []const []const u8,
+    current_history,
+};
+
+pub const Binding = struct {
+    backend: ?*TuiBackend = null,
+    start_input: ?struct {
+        ctx: *anyopaque,
+        start: *const fn (*anyopaque, *abi_host.RunControl) anyerror!void,
+    } = null,
+};
+
+pub const Background = union(enum) {
+    running,
+    completed: sdk.types.RunResultV1,
+    failed: abi_session.Error,
+};
+
+pub const Error = abi_session.Error || std.Thread.SpawnError || error{
+    BackgroundNotRequested,
+    RunIdExhausted,
+    InputRecoveryPending,
+    EmptyInput,
+};
+
+pub const Frontend = struct {
+    gpa: std.mem.Allocator,
+    api: sdk.Api,
+    runtime: *sdk.types.RuntimeHandle,
+    notifications: abi_host.Notifications,
+    current: *Entry,
+    backgrounds: std.ArrayList(*Entry) = .empty,
+    closed: bool = false,
+
+    pub fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *sdk.types.RuntimeHandle, config: abi_session.Config, notifications: abi_host.Notifications) Error!Frontend {
+        return .{
+            .gpa = gpa,
+            .api = api,
+            .runtime = runtime,
+            .notifications = notifications,
+            .current = try Entry.open(gpa, api, runtime, config, notifications),
+        };
+    }
+
+    pub fn session(self: *Frontend) *abi_session.Session {
+        std.debug.assert(!self.closed);
+        return self.current.session;
+    }
+
+    pub fn run(self: *Frontend, request: Request, options: sdk.types.RunOptionsV1, queue: *MsgQueue, binding: Binding) !sdk.types.RunResultV1 {
+        std.debug.assert(!self.closed);
+        const entry = self.current;
+        if (entry.pending != null) return error.InputRecoveryPending;
+        const first_id: u64 = switch (request) {
+            .text => |texts| if (texts.len > 0) @intCast(texts.len) else return error.EmptyInput,
+            .current_history => 1,
+        };
+        const id = try entry.nextRun();
+        const pending = try self.gpa.create(run_inputs.Pending);
+        pending.* = run_inputs.Pending.init(self.gpa, queue, first_id);
+        entry.pending = pending;
+        entry.control = .{ .session = entry.session, .id = id };
+        entry.last_stop = null;
+        entry.adapter.backend = binding.backend;
+        entry.adapter.beginControlledRun(&entry.control, pending);
+        defer {
+            if (binding.backend) |backend| {
+                backend.stopInput();
+                backend.run_control = null;
+            }
+            entry.adapter.backend = null;
+        }
+        if (binding.backend) |backend| backend.run_control = entry.control.input();
+        if (binding.start_input) |input| input.start(input.ctx, &entry.control) catch |err| {
+            if (binding.backend) |backend| backend.stopInput();
+            try entry.recoverInputs();
+            return err;
+        };
+        const outcome = switch (request) {
+            .text => |texts| entry.session.runInputs(id, texts, options),
+            .current_history => entry.session.continueHistory(id, options),
+        };
+        if (binding.backend) |backend| backend.stopInput();
+        try entry.recoverInputs();
+        const result = try outcome;
+        entry.last_stop = result.stop_reason_code;
+        return result;
+    }
+
+    pub fn recoverInputs(self: *Frontend) Error!void {
+        try self.current.recoverInputs();
+    }
+
+    pub fn handoff(self: *Frontend, config: abi_session.Config, options: sdk.types.RunOptionsV1) Error!void {
+        std.debug.assert(!self.closed);
+        const old = self.current;
+        if (old.pending != null) return error.InputRecoveryPending;
+        if (old.last_stop != sdk.types.STOP_BACKGROUNDED) return error.BackgroundNotRequested;
+        try self.backgrounds.ensureUnusedCapacity(self.gpa, 1);
+        const replacement = try Entry.open(self.gpa, self.api, self.runtime, config, self.notifications);
+        errdefer replacement.destroy();
+        const id = try old.nextRun();
+        old.control = .{ .session = old.session, .id = id };
+        old.background_options = options;
+        old.background_mode = true;
+        errdefer old.background_mode = false;
+        old.worker = try thread.spawn(.full, Entry.continueBackground, .{old});
+        self.backgrounds.appendAssumeCapacity(old);
+        self.current = replacement;
+    }
+
+    pub fn backgroundCount(self: *const Frontend) usize {
+        return self.backgrounds.items.len;
+    }
+
+    pub fn background(self: *const Frontend, index: usize) Background {
+        const entry = self.backgrounds.items[index];
+        return if (entry.finished.load(.acquire)) entry.outcome else .running;
+    }
+
+    pub fn close(self: *Frontend) Error!void {
+        if (self.closed) return;
+        for (self.backgrounds.items) |entry| entry.join();
+        try self.current.session.stopBackground();
+        for (self.backgrounds.items) |entry| try entry.session.stopBackground();
+        try self.current.recoverInputs();
+        self.current.destroy();
+        for (self.backgrounds.items) |entry| entry.destroy();
+        self.backgrounds.deinit(self.gpa);
+        self.closed = true;
+    }
+};
+
+const Entry = struct {
+    gpa: std.mem.Allocator,
+    session: *abi_session.Session,
+    adapter: abi_host.Adapter,
+    control: abi_host.RunControl = undefined,
+    pending: ?*run_inputs.Pending = null,
+    next_id: u64 = 1,
+    last_stop: ?u32 = null,
+    worker: ?std.Thread = null,
+    background_mode: bool = false,
+    background_options: sdk.types.RunOptionsV1 = undefined,
+    finished: std.atomic.Value(bool) = .init(false),
+    outcome: Background = .running,
+
+    fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *sdk.types.RuntimeHandle, config: abi_session.Config, notifications: abi_host.Notifications) Error!*Entry {
+        const self = try gpa.create(Entry);
+        errdefer gpa.destroy(self);
+        self.* = .{ .gpa = gpa, .session = undefined, .adapter = .{ .notifications = notifications } };
+        var host = self.adapter.host();
+        host.ctx = self;
+        host.on_event = onEvent;
+        host.on_ui_request = onUiRequest;
+        host.on_pending_input = onPendingInput;
+        self.session = try abi_session.Session.open(gpa, api, runtime, config, host);
+        return self;
+    }
+
+    fn nextRun(self: *Entry) Error!u64 {
+        if (self.next_id == std.math.maxInt(u64)) return error.RunIdExhausted;
+        const id = self.next_id;
+        self.next_id += 1;
+        return id;
+    }
+
+    fn recoverInputs(self: *Entry) Error!void {
+        const pending = self.pending orelse return;
+        try self.adapter.finishRun();
+        pending.deinit();
+        self.gpa.destroy(pending);
+        self.pending = null;
+    }
+
+    fn continueBackground(self: *Entry) void {
+        self.outcome = if (self.session.continueHistory(self.control.id, self.background_options)) |result|
+            .{ .completed = result }
+        else |err|
+            .{ .failed = err };
+        self.finished.store(true, .release);
+    }
+
+    fn join(self: *Entry) void {
+        if (self.worker) |worker| {
+            const input = self.control.input();
+            input.abort(input.ctx);
+            worker.join();
+            self.worker = null;
+        }
+    }
+
+    fn destroy(self: *Entry) void {
+        std.debug.assert(self.worker == null and self.pending == null);
+        self.session.close();
+        self.gpa.destroy(self);
+    }
+
+    fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, bytes: []const u8) void {
+        const self: *Entry = @ptrCast(@alignCast(ctx));
+        if (self.background_mode and event.* == .run_state and event.run_state.phase == .starting) self.control.starting();
+        const host = self.adapter.host();
+        host.on_event(host.ctx, run_id, event, bytes);
+    }
+
+    fn onUiRequest(ctx: *anyopaque, run_id: u64, request: *const sdk.UiRequest, gpa: std.mem.Allocator) abi_session.UiResult {
+        const self: *Entry = @ptrCast(@alignCast(ctx));
+        const host = self.adapter.host();
+        return host.on_ui_request(host.ctx, run_id, request, gpa);
+    }
+
+    fn onPendingInput(ctx: *anyopaque, run_id: u64) bool {
+        const self: *Entry = @ptrCast(@alignCast(ctx));
+        const host = self.adapter.host();
+        return host.on_pending_input.?(host.ctx, run_id);
+    }
+};

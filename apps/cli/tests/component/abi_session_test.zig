@@ -218,6 +218,11 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
     };
     defer a.free(shell);
     try std.testing.expect(std.mem.indexOf(u8, shell, "abi-shell-output") != null);
+    var after_shell = try cc.repl_transcript.Snapshot.read(a, api, runtime.?, root, session.session_id, 1);
+    defer after_shell.deinit();
+    try std.testing.expectEqual(@as(usize, 5), after_shell.messages.len);
+    try std.testing.expect(std.mem.indexOf(u8, after_shell.messages[4].blocks[0].text.text, "abi-shell-output") != null);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
     try std.testing.expectError(error.Refused, session.rewindToUserMessage(0));
     try session.rewindToUserMessage(1);
 

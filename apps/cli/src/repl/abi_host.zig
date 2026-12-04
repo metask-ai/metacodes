@@ -15,6 +15,8 @@ pub const RunControl = struct {
     session: *abi_session.Session,
     id: u64,
     background_refused: std.atomic.Value(bool) = .init(false),
+    abort_requested: std.atomic.Value(bool) = .init(false),
+    background_requested: std.atomic.Value(bool) = .init(false),
 
     pub fn input(self: *RunControl) @import("tui/tui_backend.zig").InputControl {
         return .{ .ctx = self, .abort = abort, .background = background };
@@ -22,14 +24,28 @@ pub const RunControl = struct {
 
     fn abort(ctx: *anyopaque) void {
         const self: *RunControl = @ptrCast(@alignCast(ctx));
+        self.abort_requested.store(true, .release);
         self.session.abort(self.id);
     }
 
     fn background(ctx: *anyopaque) void {
         const self: *RunControl = @ptrCast(@alignCast(ctx));
+        self.background_requested.store(true, .release);
+        self.applyBackground();
+    }
+
+    pub fn starting(self: *RunControl) void {
+        if (self.abort_requested.load(.acquire)) {
+            self.session.abort(self.id);
+        } else if (self.background_requested.load(.acquire)) self.applyBackground();
+    }
+
+    fn applyBackground(self: *RunControl) void {
         self.session.requestBackground(self.id) catch {
             self.background_refused.store(true, .release);
+            return;
         };
+        self.background_refused.store(false, .release);
     }
 };
 
@@ -38,6 +54,7 @@ pub const Adapter = struct {
         session: *abi_session.Session,
         id: u64,
         inputs: *run_inputs.Pending,
+        control: ?*RunControl = null,
     };
 
     notifications: Notifications,
@@ -46,7 +63,7 @@ pub const Adapter = struct {
     input_failure: ?anyerror = null,
 
     pub fn host(self: *Adapter) abi_session.Host {
-        return .{ .ctx = self, .on_event = onEvent, .on_ui_request = onUiRequest };
+        return .{ .ctx = self, .on_event = onEvent, .on_ui_request = onUiRequest, .on_pending_input = hasPendingInput };
     }
 
     pub fn beginRun(self: *Adapter, session: *abi_session.Session, id: u64, inputs: *run_inputs.Pending) void {
@@ -61,6 +78,17 @@ pub const Adapter = struct {
         try run.inputs.finish(run.session.last_input_counts.adopted);
         run.inputs.observer = null;
         self.active_run = null;
+    }
+
+    pub fn beginControlledRun(self: *Adapter, control: *RunControl, inputs: *run_inputs.Pending) void {
+        self.beginRun(control.session, control.id, inputs);
+        self.active_run.?.control = control;
+    }
+
+    fn hasPendingInput(ctx: *anyopaque, run_id: u64) bool {
+        const self: *Adapter = @ptrCast(@alignCast(ctx));
+        const run = self.active_run orelse return false;
+        return run.id == run_id and run.inputs.queue.len() > 0;
     }
 
     fn submit(ctx: *anyopaque, input_id: u64, text: []const u8) !u32 {
@@ -85,6 +113,9 @@ fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, _: []const
     const adapter: *Adapter = @ptrCast(@alignCast(ctx));
     if (adapter.active_run) |run| {
         if (run.id == run_id) {
+            if (event.* == .run_state and event.run_state.phase == .starting) {
+                if (run.control) |control| control.starting();
+            }
             if (event.* == .input_adopted) run.inputs.adopted(event.input_adopted.input_id);
             const terminal = event.* == .run_state and switch (event.run_state.phase) {
                 .finalizing, .completed, .failed, .aborted, .poisoned => true,

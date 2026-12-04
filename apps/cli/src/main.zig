@@ -71,6 +71,7 @@ pub const web_abi_host = @import("web/abi_host.zig");
 pub const repl_abi_host = @import("repl/abi_host.zig");
 pub const repl_run_inputs = @import("repl/run_inputs.zig");
 pub const repl_transcript = @import("repl/transcript.zig");
+pub const repl_foreground = @import("repl/foreground.zig");
 const runner_forward = @import("runner_forward.zig");
 const host_shutdown = @import("host_shutdown.zig");
 pub const permission_names = @import("permission_names.zig");
