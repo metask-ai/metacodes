@@ -271,6 +271,8 @@ OnUiRequestFn = ctypes.CFUNCTYPE(
     ctypes.POINTER(OwnedBytes),
 )
 ReleaseResponseFn = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(OwnedBytes))
+OnPendingInputFn = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(RunContext))
+RUN_INPUT_CONTINUE_HISTORY = 5
 
 
 class SessionCallbacks(ctypes.Structure):
@@ -283,6 +285,7 @@ class SessionCallbacks(ctypes.Structure):
         ("release_response", ReleaseResponseFn),
         ("reserved", ctypes.c_uint64 * 4),
         ("flags", ctypes.c_uint64),
+        ("on_pending_input", OnPendingInputFn),
     ]
 
 
@@ -336,6 +339,17 @@ class SessionCreateConfig(ctypes.Structure):
         ("run_control_flags", ctypes.c_uint32),
         ("saved_session_id", BytesView),
         ("new_session_id", BytesView),
+    ]
+
+
+class RunInputPart(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("kind_code", ctypes.c_uint32),
+        ("text", BytesView),
+        ("media_type", BytesView),
+        ("data", BytesView),
+        ("reserved", ctypes.c_uint64 * 2),
     ]
 
 
@@ -422,6 +436,8 @@ SessionCreateFn = ctypes.CFUNCTYPE(
 SessionDestroyFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
 SessionStopBackgroundFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
 SessionPollEventsFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
+SessionAppendInputFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.POINTER(RunInput), _DIAG)
+SessionJsonRequestFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, _DIAG, _DIAG)
 SessionRunInputFn = ctypes.CFUNCTYPE(
     ctypes.c_uint32,
     _P,
@@ -494,12 +510,13 @@ class SessionControlApi(ctypes.Structure):
         ("set_prompt_profile", ctypes.c_void_p),
         ("update_permission_mode", SessionUpdateModeFn),
         ("rewind_to_user_message", SessionRewindFn),
-        ("set_run_policy", JsonRequestFn),
+        ("set_run_policy", SessionJsonRequestFn),
         ("reload_hooks", ctypes.c_void_p),
         ("set_reasoning_effort", ctypes.c_void_p),
         ("set_route", ctypes.c_void_p),
         ("set_additional_directories", ctypes.c_void_p),
         ("poll_events", SessionPollEventsFn),
+        ("append_input", SessionAppendInputFn),
     ]
 
 
@@ -581,9 +598,11 @@ class ApiV1(ctypes.Structure):
 
 assert ctypes.sizeof(ApiV1) == 144, "AgentCore root is 144 bytes"
 assert ctypes.sizeof(SessionApi) == 72, "AgentCore Session table is 72 bytes"
-assert ctypes.sizeof(SessionControlApi) == 136, "AgentCore Session Control table is 136 bytes"
+assert ctypes.sizeof(SessionControlApi) == 144, "AgentCore Session Control table is 144 bytes"
 assert SessionControlApi.poll_events.offset == 128
-assert ctypes.sizeof(SessionCallbacks) == 80
+assert ctypes.sizeof(SessionCallbacks) == 88
+assert SessionCallbacks.on_pending_input.offset == 80
+assert SessionControlApi.append_input.offset == 136
 assert SessionCallbacks.flags.offset == 72
 assert ctypes.sizeof(RunOptions) == 40, "AgentCore RunOptionsV1 is 40 bytes"
 

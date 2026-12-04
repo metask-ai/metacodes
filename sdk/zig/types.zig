@@ -402,6 +402,7 @@ pub const RUN_INPUT_MULTIMODAL: u32 = 3;
 /// Revision 23: continue toward the Session's active goal. Every input field
 /// is empty; the runtime writes the Run's input from the goal.
 pub const RUN_INPUT_GOAL_CONTINUATION: u32 = 4;
+pub const RUN_INPUT_CONTINUE_HISTORY: u32 = 5;
 
 pub const RUN_INPUT_PART_TEXT: u32 = 1;
 pub const RUN_INPUT_PART_IMAGE: u32 = 2;
@@ -880,6 +881,11 @@ pub const ReleaseResponseFnV1 = *const fn (
     response: ?*OwnedBytesV1,
 ) callconv(.c) void;
 
+pub const OnPendingInputFnV1 = *const fn (
+    session_ctx: ?*anyopaque,
+    run: ?*const RunContextV1,
+) callconv(.c) u32;
+
 /// Host owns `ctx` through successful Session destroy. AgentCore copies this
 /// descriptor during Session creation but never frees `ctx`.
 pub const SessionCallbacksV1 = extern struct {
@@ -891,6 +897,7 @@ pub const SessionCallbacksV1 = extern struct {
     release_response: ?ReleaseResponseFnV1,
     reserved: [4]u64,
     flags: u64 = 0,
+    on_pending_input: ?OnPendingInputFnV1 = null,
 };
 
 /// Complete default-deny authorization policy for one exact Catalog. Every
@@ -1374,6 +1381,7 @@ pub const SessionRestoreFnV1 = *const fn (
 /// later call with that pointer is invalid.
 pub const SessionDestroyFnV1 = *const fn (?*SessionHandle, ?*OwnedBytesV1) callconv(.c) u32;
 pub const SessionPollEventsFnV1 = *const fn (?*SessionHandle, ?*OwnedBytesV1) callconv(.c) u32;
+pub const SessionAppendInputFnV1 = *const fn (?*SessionHandle, ?*const RunInputV1, ?*OwnedBytesV1) callconv(.c) u32;
 pub const SessionStopBackgroundFnV1 = *const fn (?*SessionHandle, ?*OwnedBytesV1) callconv(.c) u32;
 pub const SessionDescribeFnV1 = *const fn (
     session: ?*SessionHandle,
@@ -1700,6 +1708,7 @@ pub const SessionControlApiV1 = extern struct {
     set_route: ?SessionJsonRequestFnV1,
     set_additional_directories: ?SessionJsonRequestFnV1,
     poll_events: ?SessionPollEventsFnV1,
+    append_input: ?SessionAppendInputFnV1,
 };
 
 pub const SkillApiV1 = extern struct {
@@ -1868,8 +1877,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 96), @sizeOf(RuntimeConfigV1));
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(ProcessPluginSourceV1));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(RuntimePluginConfigV1));
-    try std.testing.expectEqual(@as(usize, 80), @sizeOf(SessionCallbacksV1));
+    try std.testing.expectEqual(@as(usize, 88), @sizeOf(SessionCallbacksV1));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(SessionCallbacksV1, "flags"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(SessionCallbacksV1, "on_pending_input"));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(SkillPolicyV1));
     try std.testing.expectEqual(@as(usize, 88), @sizeOf(PermissionRuleSetV1));
     try std.testing.expectEqual(@as(usize, 80), @sizeOf(McpSelectorV1));
@@ -1899,8 +1909,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeApiV1, "lock_process_spawn"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RuntimeApiV1, "unlock_process_spawn"));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(SessionApiV1));
-    try std.testing.expectEqual(@as(usize, 136), @sizeOf(SessionControlApiV1));
+    try std.testing.expectEqual(@as(usize, 144), @sizeOf(SessionControlApiV1));
     try std.testing.expectEqual(@as(usize, 128), @offsetOf(SessionControlApiV1, "poll_events"));
+    try std.testing.expectEqual(@as(usize, 136), @offsetOf(SessionControlApiV1, "append_input"));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(SkillApiV1));
     try std.testing.expectEqual(@as(usize, 112), @sizeOf(McpApiV1));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(GoalApiV1));

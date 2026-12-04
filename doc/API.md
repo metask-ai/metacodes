@@ -51,6 +51,15 @@ prompt labels injected user-role text as `Host` and preserves the CLI's bytes.
 provider, tools, permission context and abort signal, without adding a system
 prompt or initial context. Free both returned byte slices with their allocator.
 
+ABI interactive hosts append idle text/image input through
+`session_control.append_input` and continue existing history with
+`RUN_INPUT_CONTINUE_HISTORY`, preserving the shared Run pipeline without a
+placeholder message. Optional `on_pending_input` peeks at pending Host commands
+inside the synchronous Run's background completion wait. A positive result
+ends the wait normally and leaves both input and completion notifications
+unconsumed. Successful shell history is saved after budget acceptance when
+transcript persistence is enabled.
+
 On Windows, when the Bash tool runs PowerShell or cmd because neither Git
 Bash nor the BusyBox shipped beside the executable is available, the CLI and the Zig `AgentRuntime`'s default `coding` and
 `offline-coding` profiles add `Grep` and `Glob`, provided ripgrep resolves.

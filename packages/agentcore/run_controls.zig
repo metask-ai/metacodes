@@ -280,6 +280,7 @@ pub fn runShell(session: *agent_session.AgentSession, request_json: []const u8, 
         error.InvalidSessionState => auth.refuse(failure, wire.STATUS_INVALID_STATE, "the session can no longer be used"),
     };
     errdefer allocator.free(tool_result.result_json);
+    errdefer session.discardShellRecord(tool_result) catch {};
     var out = Writer.init();
     defer out.deinit();
     writeShell(&out, tool_result.result_json, tool_result.message_count_before + 1) catch return auth.outOfMemory(failure);

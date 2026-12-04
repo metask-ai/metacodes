@@ -1002,6 +1002,11 @@ pub const SessionEventSink = struct {
     emit: *const fn (ctx: *anyopaque, session_id: SessionId, event: CoreEvent) void,
 };
 
+pub const HostPendingInputProbe = struct {
+    ctx: *anyopaque,
+    hasPendingFn: *const fn (ctx: *anyopaque, identity: RunIdentity) anyerror!bool,
+};
+
 /// Borrowed, immutable tool surface for one admitted Run. Facades may add
 /// run-scoped tools without mutating the Session catalog or the shared agent
 /// loop. The owner must keep both fields alive until the synchronous Run and
@@ -1368,6 +1373,7 @@ const RunInput = union(enum) {
     /// Results for the suspended turn's tool calls
     /// (`agent_loop.resumeRunWithResults`, #446). Borrowed.
     resumption: []const agent_loop.SuspendInfo.CompletedResult,
+    continue_history,
 };
 
 /// `RunInput.led_prompts`: `lead` and `prompts[0]` are the two text parts of
@@ -1650,6 +1656,31 @@ pub const AdmittedRun = struct {
         );
     }
 
+    pub fn continueHistoryWithToolSurfaceUsingProvider(
+        self: *AdmittedRun,
+        max_turns: u32,
+        execution_policy: ?ToolExecutionPolicy,
+        tool_surface: ?RunToolSurface,
+        provider_override: provider_mod.Provider,
+    ) anyerror!agent_loop.RunResult {
+        if (self.completed) return error.InvalidSessionState;
+        checkContinuableHistory(&self.session.conversation) catch |err| {
+            _ = try self.finishWithoutConversation();
+            return err;
+        };
+        try self.session.claimAdmittedRun(self.identity_value);
+        self.completed = true;
+        return self.session.runLoop(
+            self.identity_value,
+            max_turns,
+            execution_policy,
+            tool_surface,
+            provider_override,
+            self.stream_retry_budget,
+            .continue_history,
+        );
+    }
+
     /// Run a synchronous child executor under this already-admitted Run. The
     /// parent Conversation receives the supplied root records and, only after
     /// successful quiescence, the executor's non-empty final assistant text.
@@ -1867,6 +1898,7 @@ pub const AgentSession = struct {
     compact_abort_signal: AbortSignal,
     active_sink: ?EventSink = null,
     session_event_sink: ?SessionEventSink = null,
+    host_pending_input: ?HostPendingInputProbe = null,
     /// Run-scoped candidate-response boundary (issue #34).
     ///
     /// Installed by the embedding facade around one Run, alongside whatever
@@ -3086,8 +3118,26 @@ pub const AgentSession = struct {
     }
 
     fn runInputPending(ctx: *anyopaque) bool {
-        const queue: *run_input.Queue = @ptrCast(@alignCast(ctx));
-        return queue.next() != null;
+        const self: *AgentSession = @ptrCast(@alignCast(ctx));
+        if (self.run_inputs.next() != null) return true;
+        self.mutex.lock();
+        const probe = self.host_pending_input;
+        const identity: ?RunIdentity = if (self.state == .running and self.active_run_id != 0)
+            .{ .session_id = self.session_id, .run_id = self.active_run_id }
+        else
+            null;
+        self.mutex.unlock();
+        const host = probe orelse return false;
+        return host.hasPendingFn(host.ctx, identity orelse return false) catch {
+            self.noteCallbackFailure();
+            return true;
+        };
+    }
+
+    pub fn appendIdleUserParts(self: *AgentSession, parts: []const message_mod.UserContentPart) !void {
+        try self.beginGoalMutation();
+        defer self.endGoalMutation();
+        try self.conversation.appendUserParts(parts);
     }
 
     pub fn recordSpansIn(self: *AgentSession, session_dir: ?[]const u8) void {
@@ -3947,7 +3997,7 @@ pub const AgentSession = struct {
         // A built record is the Run's until the Conversation takes it.
         var pending_record: ?message_mod.Message = switch (input) {
             .record => |record| record,
-            .prompts, .led_prompts, .resumption => null,
+            .prompts, .led_prompts, .resumption, .continue_history => null,
         };
         defer if (pending_record) |record| record.deinit(self.conversation.allocator);
         var backend = ui_backend.UiBackend{ .ctx = @ptrCast(self), .emit = backendEmit, .poll = backendPoll };
@@ -4039,13 +4089,13 @@ pub const AgentSession = struct {
         const policy = self.run_policy.policy;
         const kg_recall: ?[]u8 = switch (input) {
             .prompts, .led_prompts, .record => self.kgRecall(),
-            .resumption => null,
+            .resumption, .continue_history => null,
         };
         defer if (kg_recall) |text| self.allocator.free(text);
         const kg_context = self.firstUserContext();
         const run_options: agent_loop.Options = .{
             .background_request = &self.background_request,
-            .pending_input = .{ .ctx = @ptrCast(&self.run_inputs), .hasPendingFn = runInputPending },
+            .pending_input = .{ .ctx = @ptrCast(self), .hasPendingFn = runInputPending },
             .preview = self.runtime.preview,
             .progress_updates = self.runtime.progress_updates,
             .progress_updates_observe = policy.progress_updates_observe,
@@ -4133,7 +4183,7 @@ pub const AgentSession = struct {
         const run_provider = provider_override orelse self.provider.provider();
         var native_result = (switch (input) {
             .resumption => |results| agent_loop.resumeRunWithResults(&self.conversation, run_provider, tool_definitions, &self.permission_ctx, results, run_options, &backend, self.allocator),
-            .prompts, .led_prompts, .record => agent_loop.run(&self.conversation, run_provider, tool_definitions, &self.permission_ctx, run_options, &backend, self.allocator),
+            .prompts, .led_prompts, .record, .continue_history => agent_loop.run(&self.conversation, run_provider, tool_definitions, &self.permission_ctx, run_options, &backend, self.allocator),
         }) catch |err| {
             if (run_control) |control| control.finishRun(@errorName(err)) catch {};
             if (err == error.HostToolFatal) {
@@ -4220,7 +4270,7 @@ pub const AgentSession = struct {
             .prompts => |prompts| try self.appendUserTexts(null, prompts),
             .led_prompts => |led| try self.appendUserTexts(led.lead, led.prompts),
             .record => |record| try self.conversation.append(record),
-            .resumption => {},
+            .resumption, .continue_history => {},
         }
     }
 
@@ -4524,6 +4574,16 @@ pub const AgentSession = struct {
         return null;
     }
 };
+
+pub fn checkContinuableHistory(conversation: *const Conversation) error{NothingToContinue}!void {
+    const messages = conversation.messages.items;
+    if (messages.len <= conversation.activeStart()) return error.NothingToContinue;
+    const last = messages[messages.len - 1];
+    if (last.blocks.len == 0) return error.NothingToContinue;
+    if (last.role == .assistant) for (last.blocks) |block| {
+        if (block == .tool_use) return error.NothingToContinue;
+    };
+}
 
 /// `AdmittedRun.resumeWithResults`'s precondition: the Conversation ends in
 /// the suspended assistant turn, and every result answers one of its tool
@@ -6457,6 +6517,28 @@ test "AgentSession callback failure aborts delivery and poisons the Session" {
     try std.testing.expect(self.isPoisoned());
     try std.testing.expectError(error.InvalidSessionState, self.beginRun(8, probe.sink()));
     try self.destroy();
+}
+
+test "AgentSession idle input allocation failures leave history and lifecycle unchanged" {
+    const allocator = std.testing.allocator;
+    const runtime = try createTestRuntime(allocator);
+    defer runtime.destroy() catch unreachable;
+    const cwd = try testCwd();
+    defer allocator.free(cwd);
+    const self = try createTestSession(runtime, .default, cwd);
+    defer self.destroy() catch unreachable;
+    for (0..3) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        self.conversation.allocator = failing.allocator();
+        defer self.conversation.allocator = allocator;
+        try std.testing.expectError(error.OutOfMemory, self.appendIdleUserParts(&.{.{ .text = "copied input" }}));
+        try std.testing.expectEqual(State.idle, self.state);
+        try std.testing.expectEqual(@as(usize, 0), self.conversation.len());
+        try std.testing.expectEqual(@as(u64, 0), self.lastAdmittedRunId());
+    }
+    try self.appendIdleUserParts(&.{.{ .text = "accepted later" }});
+    try std.testing.expectEqual(@as(usize, 1), self.conversation.len());
+    try std.testing.expectEqual(@as(u64, 0), self.lastAdmittedRunId());
 }
 
 test "unexpected pre-run allocation failure poisons the Session" {

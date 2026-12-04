@@ -208,18 +208,33 @@ empty `### Migration`.
   `on_ui_request`; a tool call it would have to ask about is denied. While a
   background sub-agent runs, `set_model`, changing the route,
   `update_permission_rules` and `reload_hooks` are BUSY.
-- Session callbacks append `flags` at offset 72 and are now 80 bytes.
+- Session callbacks append `flags` at offset 72 and are now 88 bytes.
   `CALLBACK_FLAG_DIAGNOSTIC_EVENTS` and `CALLBACK_FLAG_EXTENDED_EVENTS` opt into
   diagnostics and extended observations independently. Zero preserves the
   existing event kinds and bytes. The public event DTOs include all CoreEvent
   kinds, with wire-compatible payloads; `stream_done` keeps its legacy `{}`.
   Python and Node expose two boolean Session options for the flags.
-- The Session Control table (136 bytes, Revision 30) adds `poll_events`
+- Session callbacks append optional `on_pending_input` at offset 80. It peeks
+  at Host input during the synchronous Run's job wait, without a lifecycle
+  lock. Return 0/1; any other value is a fatal callback failure. It neither
+  consumes commands nor counts adoption. Python and Node expose synchronous
+  boolean probes carrying Session/Run identity, with the default unset.
+- The Session Control table (144 bytes, Revision 30) adds `append_input` at
+  offset 136 for one idle text/multimodal user record, with ordinary validation,
+  image capability checks, budget admission and optional transcript saving.
+  `RUN_INPUT_CONTINUE_HISTORY` (5) runs existing history without appending input,
+  using the ordinary Run pipeline. Empty/uncontinuable history is refused
+  before admission without poisoning or consuming an ID. Python/Node add
+  append/continue methods and bindings for the existing run-policy setter.
+  Successful shell records are saved after budget acceptance; rejected records
+  are removed before saving. Shared Writer I/O failures retain warning/repair
+  semantics; paged transcript reads may lag until the next successful repair.
+- The Session Control table (144 bytes, Revision 30) adds `poll_events`
   at offset 128. The Host pumps it while idle to receive completed-agent and
   coalesced task-ledger observations. Idle observations pass a null RunContext;
   mode changes emit during the mode mutation. A rejected observation poisons
   the Session and fails the mutation or poll after any mode publication.
-- The Session Control table (136 bytes, Revision 30) adds `set_run_policy`
+- The Session Control table (144 bytes, Revision 30) adds `set_run_policy`
   (the check gate, isolated verifier, learning turn, test-integrity, stall and
   delivery-cadence gates and a cost budget for every later Run),
   `reload_hooks` (the project's and user's Claude Code hooks, off until the
@@ -304,10 +319,12 @@ empty `### Migration`.
   roll back the pending login.
 - Pin the revision-30 library, manifest, header and SDK together; a
   revision-29 consumer is refused at discovery.
-- A hand-written Session callback descriptor expects 80 bytes and appends
+- A hand-written Session callback descriptor expects 88 bytes and appends
   `flags` at offset 72. Leave it zero for the existing event set; idle extended
   observations use a null RunContext. The Session Control table appends
-  `poll_events` at offset 128; call it from the Host's idle loop.
+  `poll_events` at offset 128 and `append_input` at offset 136. The optional
+  `on_pending_input` callback at offset 80 defaults to null. Continue-history
+  input kind 5 carries no payload or context blocks.
 - A hand-written `SessionCreateConfigV1` expects 80 bytes and the
   `new_session_id` view at offset 64; leave it empty to generate an id.
 - A hand-written Jobs table declaration appends `list_tasks` at offset 40,
@@ -336,7 +353,7 @@ empty `### Migration`.
   104, a 40-byte `transcript` table at 112, a 48-byte `jobs` table at 120,
   104, a 40-byte `transcript` table at 112, a 56-byte `jobs` table at 120,
   a 32-byte `kg` table at 128 and a 40-byte `teamwork` table at 136, a 72-byte Session
-  table with eight slots, a 136-byte Session Control table with sixteen, a
+  table with eight slots, a 144-byte Session Control table with seventeen, a
   104-byte MCP table with twelve slots, a 40-byte Skill table with four and a
   40-byte Team table with four; the header's
   `metask_agentcore_api_v1_is_compatible` and every SDK do so already.

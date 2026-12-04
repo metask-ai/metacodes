@@ -26,6 +26,16 @@ Session listeners receive idle observations; Run listeners receive only that
 Run’s events, including when Node delivers a queued idle observation after the
 next Run starts.
 
+For mixed interactive input, append text or ordered text/image parts with
+`session_control.append_input`, then run `RUN_INPUT_CONTINUE_HISTORY` (5) once.
+Python provides `append_input`/`continue_history`, Node
+`appendInput`/`continueHistory`. This adds no placeholder user record.
+Optional synchronous `has_pending_input` (Python) / `hasPendingInput` (Node)
+callbacks peek at Host input during the background-job wait, carry the current
+Session/Run IDs, and return a bool. They must leave commands queued for the
+Host. Enable that wait through `set_run_policy`/`setRunPolicy` with
+`background_job_notifications: true`; the probe defaults to unset.
+
 - `metask/agentcore.h` — normative C11/C++17 layout declarations;
 - `zig/` — typed Zig consumer bindings;
 - `rust/` — Rust sys bindings and build integration;

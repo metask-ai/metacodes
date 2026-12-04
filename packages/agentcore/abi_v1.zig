@@ -1884,6 +1884,20 @@ const AbiSession = struct {
         self.core_session.emitLifecycleEvent(.{ .config_changed = change });
     }
 
+    fn pendingInput(raw: *anyopaque, identity: core.agent_session.RunIdentity) !bool {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        const callback = self.callbacks.on_pending_input orelse return false;
+        const run = self.runContext(&identity);
+        return switch (callback(self.callbacks.ctx, &run)) {
+            0 => false,
+            1 => true,
+            else => {
+                self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
+                return error.CallbackFailed;
+            },
+        };
+    }
+
     fn emitSessionEvent(raw: *anyopaque, _: core.session_id.SessionId, event: core.protocol.ui_event.CoreEvent) void {
         const self: *AbiSession = @ptrCast(@alignCast(raw));
         if (self.facade_poisoned.load(.acquire)) return;
@@ -3927,6 +3941,7 @@ const AbiSession = struct {
     const RootRunInput = union(enum) {
         text: []const u8,
         parts: []const core.message.UserContentPart,
+        continue_history,
     };
 
     fn runTextWithBoundSkills(
@@ -3999,6 +4014,15 @@ const AbiSession = struct {
         const preflight = switch (input) {
             .text => |prompt| try self.preflightRootRecords(&.{prompt}),
             .parts => |parts| try self.preflightRootParts(parts),
+            .continue_history => continuation: {
+                var lease = try self.core_session.snapshotCommittedForRunMeasurement();
+                core.agent_session.checkContinuableHistory(lease.conversation) catch |err| {
+                    lease.deinit();
+                    return err;
+                };
+                lease.deinit();
+                break :continuation try self.preflightRootRecords(&.{});
+            },
         };
         var budget_controller = session_budget.Controller.init(
             allocator,
@@ -4153,6 +4177,12 @@ const AbiSession = struct {
                 );
         }
         const run_attempt = switch (input) {
+            .continue_history => admitted.continueHistoryWithToolSurfaceUsingProvider(
+                max_turns,
+                execution_policy,
+                budget_tools.surface(),
+                budget_provider.provider(),
+            ),
             .text => |prompt| admitted.runUserMessagesWithToolSurfaceUsingProvider(
                 &.{prompt},
                 max_turns,
@@ -5129,6 +5159,44 @@ fn parseMultimodalParts(
     return parsed;
 }
 
+fn parseUserInputParts(arena: std.mem.Allocator, input: *const wire.RunInputV1, has_image: *bool) ![]const core.message.UserContentPart {
+    if (input.struct_size != @sizeOf(wire.RunInputV1) or !allZero(input.reserved) or
+        !canonicalEmpty(input.skill_id) or !canonicalEmpty(input.catalog_revision) or
+        !canonicalEmpty(input.arguments_json)) return error.InvalidUserInput;
+    has_image.* = false;
+    return switch (input.kind_code) {
+        wire.RUN_INPUT_TEXT => parts: {
+            if (input.parts != null or input.part_count != 0) return error.InvalidUserInput;
+            if (input.text.len > wire.MAX_PROMPT_BYTES_V1) return error.ResourceLimit;
+            const prompt = try text(input.text);
+            const result = try arena.alloc(core.message.UserContentPart, 1);
+            result[0] = .{ .text = prompt };
+            break :parts result;
+        },
+        wire.RUN_INPUT_MULTIMODAL => parts: {
+            if (!canonicalEmpty(input.text)) return error.InvalidUserInput;
+            break :parts try parseMultimodalParts(arena, input.parts, input.part_count, has_image);
+        },
+        else => error.InvalidUserInput,
+    };
+}
+
+fn preflightImageInput(self: *AbiSession, has_image: bool, out_error: ?*wire.OwnedBytesV1) u32 {
+    if (!has_image) return wire.STATUS_OK;
+    const resolution = self.core_session.provider.provider().imageInput(null);
+    if (resolution.supported) return wire.STATUS_OK;
+    return fail(
+        if (resolution.isUnknown()) wire.STATUS_IMAGE_INPUT_CAPABILITY_UNKNOWN else wire.STATUS_IMAGE_INPUT_UNSUPPORTED,
+        switch (resolution.source) {
+            .unknown => "image input capability of the Session model is unknown: no Host declaration, provider catalog entry or built-in model family covers it; declare it in SessionHostConfigV1.model_capabilities",
+            .host => "the Session model does not take image input (declared by the Host)",
+            .catalog => "the Session model does not take image input (declared by the provider catalog)",
+            .model_family => "the Session model does not take image input (built-in model family)",
+        },
+        out_error,
+    );
+}
+
 /// Wire validation of a prompt profile: layouts, codes and limits, every
 /// length bounded before its pointer is read. The profile's own rules are
 /// `refusePromptProfile`'s. Slices borrow the Host's memory for the call.
@@ -5636,6 +5704,7 @@ fn runErrorStatus(self: *const AbiSession, err: anyerror) u32 {
         error.StaleRun => wire.STATUS_STALE_RUN,
         error.InvalidSessionState => wire.STATUS_INVALID_STATE,
         error.CallbackFailed => self.callbackFailureStatus(),
+        error.NothingToContinue => wire.STATUS_INVALID_STATE,
         error.CheckpointBudgetRequired => wire.STATUS_CHECKPOINT_BUDGET_REQUIRED,
         error.ImageInputUnsupported => wire.STATUS_IMAGE_INPUT_UNSUPPORTED,
         else => wire.STATUS_CORE_ERROR,
@@ -7393,6 +7462,8 @@ fn buildAbiSession(
     // AgentCore owns its Session rules. Disconnect the product-level
     // name-only memory and install the optional, otherwise inert shared seam.
     self.core_session.permission_ctx.session_rules = null;
+    if (self.callbacks.on_pending_input != null)
+        self.core_session.host_pending_input = .{ .ctx = self, .hasPendingFn = AbiSession.pendingInput };
     if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) {
         self.core_session.session_event_sink = .{ .ctx = self, .emit = AbiSession.emitSessionEvent };
         self.core_session.permission_ctx.event_sink = .{ .ctx = self, .emitFn = AbiSession.configChanged };
@@ -8405,6 +8476,33 @@ fn sessionDestroy(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) 
     return wire.STATUS_OK;
 }
 
+fn sessionAppendInput(handle: ?*wire.SessionHandle, input_ptr: ?*const wire.RunInputV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    emptyError(out_error);
+    const self = sessionFrom(handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
+    const runtime = self.runtime orelse return fail(wire.STATUS_INVALID_STATE, "Session has no owning Runtime", out_error);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    if (!self.tryBeginMutation()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return fail(wire.STATUS_INVALID_STATE, "Session is poisoned", out_error);
+    const input = input_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "RunInputV1 is required", out_error);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var has_image = false;
+    const parts = parseUserInputParts(arena.allocator(), input, &has_image) catch |err|
+        return failError(inputErrorStatus(err), err, out_error);
+    const image_status = preflightImageInput(self, has_image, out_error);
+    if (image_status != wire.STATUS_OK) return image_status;
+    const preflight = self.preflightRootParts(parts) catch |err|
+        return failError(if (err == error.CheckpointBudgetRequired) wire.STATUS_CHECKPOINT_BUDGET_REQUIRED else runErrorStatus(self, err), err, out_error);
+    self.core_session.appendIdleUserParts(parts) catch |err|
+        return failError(runErrorStatus(self, err), err, out_error);
+    self.commitDurableReplacement(preflight.projected_usage_bytes);
+    self.persistTranscript();
+    return wire.STATUS_OK;
+}
+
 fn sessionPollEvents(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
     emptyError(out_error);
     const self = sessionFrom(handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
@@ -8921,6 +9019,12 @@ fn sessionRunInput(
     if (options.stream_retry_budget > wire.MAX_STREAM_RETRY_BUDGET_V1)
         return fail(wire.STATUS_RESOURCE_LIMIT, "stream_retry_budget exceeds AgentCore ABI v1 limit", out_error);
     const stream_retry_budget: u8 = @intCast(options.stream_retry_budget);
+    if (input.kind_code == wire.RUN_INPUT_CONTINUE_HISTORY and
+        (!canonicalEmpty(input.text) or !canonicalEmpty(input.skill_id) or
+            !canonicalEmpty(input.catalog_revision) or !canonicalEmpty(input.arguments_json) or
+            input.parts != null or input.part_count != 0 or
+            options.context_blocks != null or options.context_block_count != 0))
+        return fail(wire.STATUS_INVALID_ARGUMENT, "ContinueHistory has no input or context blocks", out_error);
     // Host context blocks become one <system-reminder> text part leading the
     // Run's user record: conversation content, so later requests keep it in
     // their cached prefix and checkpoints keep it byte for byte.
@@ -8965,6 +9069,23 @@ fn sessionRunInput(
             else => wire.STATUS_CORE_ERROR,
         }, err, out_error);
     const execution: SkillExecution = switch (input.kind_code) {
+        wire.RUN_INPUT_CONTINUE_HISTORY => self.runRootWithBoundSkills(
+            &runtime.materializations,
+            run_id,
+            .continue_history,
+            options.max_turns,
+            stream_retry_budget,
+        ) catch |err| {
+            if (err == error.CheckpointBudgetRequired) writeRunBudgetFields(self, out);
+            return self.reconcileRunFailure(
+                self.core_session.session_id,
+                run_id,
+                runErrorStatus(self, err),
+                err,
+                self.core_session.isPoisoned(),
+                out_error,
+            );
+        },
         wire.RUN_INPUT_TEXT, wire.RUN_INPUT_GOAL_CONTINUATION => text_run: {
             if (!canonicalEmpty(input.skill_id) or !canonicalEmpty(input.catalog_revision) or
                 !canonicalEmpty(input.arguments_json))
@@ -8972,10 +9093,10 @@ fn sessionRunInput(
             if (input.parts != null or input.part_count != 0)
                 return fail(wire.STATUS_INVALID_ARGUMENT, "TextInput parts must be null with zero count", out_error);
             const prompt = if (input.kind_code == wire.RUN_INPUT_TEXT) prompt: {
-                if (input.text.len > wire.MAX_PROMPT_BYTES_V1)
-                    return fail(wire.STATUS_RESOURCE_LIMIT, "prompt exceeds AgentCore ABI v1 limit", out_error);
-                break :prompt text(input.text) catch |err|
-                    return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
+                var has_image = false;
+                const parts = parseUserInputParts(context_scratch.allocator(), input, &has_image) catch |err|
+                    return failError(inputErrorStatus(err), err, out_error);
+                break :prompt parts[0].text;
             } else prompt: {
                 // Revision 23 (#277): the runtime writes the input from the
                 // Session's goal, which only this admitted call can change now.
@@ -9069,12 +9190,8 @@ fn sessionRunInput(
             var scratch = std.heap.ArenaAllocator.init(allocator);
             defer scratch.deinit();
             var has_image = false;
-            const parts = parseMultimodalParts(
-                scratch.allocator(),
-                input.parts,
-                input.part_count,
-                &has_image,
-            ) catch |err| return failError(inputErrorStatus(err), err, out_error);
+            const parts = parseUserInputParts(scratch.allocator(), input, &has_image) catch |err|
+                return failError(inputErrorStatus(err), err, out_error);
             const record_parts = if (context_reminder) |reminder| with_context: {
                 const all = scratch.allocator().alloc(core.message.UserContentPart, parts.len + 1) catch
                     return fail(wire.STATUS_OUT_OF_MEMORY, "out of memory", out_error);
@@ -9087,22 +9204,8 @@ fn sessionRunInput(
             // before admission and before any Provider request, so the Run ID stays
             // reusable and Conversation is untouched. An unknown capability is its
             // own status: a declaration fixes it, another model is not required.
-            if (has_image) {
-                const resolution = self.core_session.provider.provider().imageInput(null);
-                if (!resolution.supported) return fail(
-                    if (resolution.isUnknown())
-                        wire.STATUS_IMAGE_INPUT_CAPABILITY_UNKNOWN
-                    else
-                        wire.STATUS_IMAGE_INPUT_UNSUPPORTED,
-                    switch (resolution.source) {
-                        .unknown => "image input capability of the Session model is unknown: no Host declaration, provider catalog entry or built-in model family covers it; declare it in SessionHostConfigV1.model_capabilities",
-                        .host => "the Session model does not take image input (declared by the Host)",
-                        .catalog => "the Session model does not take image input (declared by the provider catalog)",
-                        .model_family => "the Session model does not take image input (built-in model family)",
-                    },
-                    out_error,
-                );
-            }
+            const image_status = preflightImageInput(self, has_image, out_error);
+            if (image_status != wire.STATUS_OK) return image_status;
             const multimodal_execution = self.runMultimodalWithBoundSkills(
                 &runtime.materializations,
                 run_id,
@@ -9538,6 +9641,7 @@ const session_control_api_v1 = wire.SessionControlApiV1{
     .set_route = SessionJsonCall(sessionSetRoute).run,
     .set_additional_directories = SessionJsonCall(sessionSetAdditionalDirectories).run,
     .poll_events = sessionPollEvents,
+    .append_input = sessionAppendInput,
 };
 
 const skill_api_v1 = wire.SkillApiV1{
@@ -9767,6 +9871,7 @@ fn sessionRunShell(self: *AbiSession, request: []const u8, failure: *auth_login.
         return shellOverBudget(failure);
     }
     self.commitDurableReplacement(usage.total_bytes);
+    self.persistTranscript();
     return record.takeResult();
 }
 

@@ -365,6 +365,55 @@ test('idle observations stay on the Session when the next Run starts', { skip },
   assert.equal(allEvents.filter((event) => event.config_changed).length, 1);
 });
 
+test('idle inputs continue existing history without an extra user message', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'answer']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  await assert.rejects(session.continueHistory(), (error) => error.code === 'INVALID_STATE' && /NothingToContinue/.test(error.diagnostic));
+  session.appendInput('input-alpha');
+  session.appendInput([{ kind: 'text', text: 'input-beta' }, { kind: 'text', text: 'input-gamma' }]);
+  assert.equal(provider.requests.length, 0);
+  const result = await session.continueHistory();
+  assert.equal(result.text, 'answer');
+  assert.equal(provider.requests.length, 1);
+  assert.equal(session.describe().conversation.message_count, 3);
+  assert.equal(result.inputAccepted, 0);
+  assert.equal(result.inputAdopted, 0);
+  const message = JSON.stringify(provider.requests[0].messages);
+  assert.ok(message.indexOf('input-alpha') < message.indexOf('input-beta'));
+  assert.ok(message.indexOf('input-beta') < message.indexOf('input-gamma'));
+});
+
+test('pending input probes end the job wait normally and validate their result', { skip }, async (t) => {
+  for (const invalid of [false, true]) {
+    const provider = await withProvider(t, [
+      ['tool', 'Bash', { command: 'sleep 30', run_in_background: true }], ['text', 'waiting'],
+    ]);
+    let calls = 0;
+    const { session } = open(t, { tools: ['Bash'] }, provider, workspace(t), {
+      permissionMode: 'full_access', shell: 'unrestricted',
+      hasPendingInput: (run) => {
+        calls += 1;
+        assert.equal(run.runId, 1);
+        assert.match(run.sessionId, /^[0-9a-f]{24}$/);
+        return invalid ? Promise.resolve(true) : true;
+      },
+    });
+    session.setRunPolicy({ background_job_notifications: true });
+    if (invalid) {
+      await assert.rejects(session.run('start a background command'), /hasPendingInput must return a boolean/);
+      await assert.rejects(session.run('poisoned'), (error) => error.code === 'INVALID_STATE');
+    } else {
+      const result = await session.run('start a background command');
+      assert.equal(result.stopReason, 'end_turn');
+      assert.equal(result.inputAccepted, 0);
+      assert.equal(result.inputAdopted, 0);
+    }
+    assert.equal(calls, 1);
+    assert.equal(provider.requests.length, 2);
+    session.close();
+  }
+});
+
 test('a second concurrent run on one session is refused', { skip }, async (t) => {
   const provider = await withProvider(t, [['text', 'first'], ['text', 'second']]);
   const { session } = open(t, { tools: [] }, provider, workspace(t));

@@ -487,6 +487,7 @@ class Session:
         new_session_id: str = "",
         diagnostic_events: bool = False,
         extended_events: bool = False,
+        has_pending_input: Optional[Callable[[Dict[str, Any]], bool]] = None,
         tools: Optional[Sequence[str]] = None,
         permission_mode: str = "default",
         shell: str = "disabled",
@@ -499,6 +500,8 @@ class Session:
     ) -> None:
         if not isinstance(diagnostic_events, bool) or not isinstance(extended_events, bool):
             raise TypeError("diagnostic_events and extended_events must be booleans")
+        if has_pending_input is not None and not callable(has_pending_input):
+            raise TypeError("has_pending_input must be callable")
         if provider not in n.PROVIDERS:
             raise ValueError("provider must be one of %s" % ", ".join(n.PROVIDERS))
         permission_code = n.permission_mode_code(permission_mode)
@@ -538,6 +541,7 @@ class Session:
         self._run_on_event: Optional[Callable[[Dict[str, Any]], None]] = None
         self._callback_error: Optional[BaseException] = None
         self._idle_callback_error: Optional[BaseException] = None
+        self._has_pending_input = has_pending_input
         self._responses: Dict[int, Any] = {}
         self._responses_lock = threading.Lock()
 
@@ -573,6 +577,9 @@ class Session:
         callbacks.on_event = self._event_fn
         callbacks.on_ui_request = self._ui_fn
         callbacks.release_response = self._release_fn
+        self._pending_fn = n.OnPendingInputFn(self._pending_input) if has_pending_input is not None else None
+        if self._pending_fn is not None:
+            callbacks.on_pending_input = self._pending_fn
         callbacks.flags = (
             (n.CALLBACK_FLAG_DIAGNOSTIC_EVENTS if diagnostic_events else 0)
             | (n.CALLBACK_FLAG_EXTENDED_EVENTS if extended_events else 0)
@@ -615,6 +622,22 @@ class Session:
             elif self._idle_callback_error is None:
                 self._idle_callback_error = error
         return n.EVENT_CONTINUE
+
+    def _pending_input(self, _ctx: Any, run: Any) -> int:
+        with _InCallback(self._handle.value):
+            try:
+                identity = run.contents
+                pending = self._has_pending_input({
+                    "session_id": n.view_bytes(identity.session_id).decode("utf-8"),
+                    "run_id": identity.run_id,
+                })
+                if not isinstance(pending, bool):
+                    raise TypeError("has_pending_input must return a bool")
+                return int(pending)
+            except BaseException as error:
+                if self._callback_error is None:
+                    self._callback_error = error
+                return 2
 
     def _raise_idle_callback_error(self) -> None:
         error, self._idle_callback_error = self._idle_callback_error, None
@@ -701,6 +724,15 @@ class Session:
         Run and waits for it to end before it propagates; a second interrupt
         stops the wait, and the Session stays busy until the Run ends.
         """
+        return self._run_input(prompt, n.RUN_INPUT_TEXT, max_turns, stream_retry_budget, on_event)
+
+    def continue_history(
+        self, *, max_turns: Optional[int] = None, stream_retry_budget: int = 0,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> RunResult:
+        return self._run_input(None, n.RUN_INPUT_CONTINUE_HISTORY, max_turns, stream_retry_budget, on_event)
+
+    def _run_input(self, prompt, kind_code, max_turns, stream_retry_budget, on_event) -> RunResult:
         if not self._handle:
             raise RuntimeError("session is closed")
         if not self._run_lock.acquire(blocking=False):
@@ -708,8 +740,9 @@ class Session:
         started = False
         try:
             arena = n.ViewArena()
-            run_input = n.RunInput(struct_size=ctypes.sizeof(n.RunInput), kind_code=n.RUN_INPUT_TEXT)
-            run_input.text = arena.view(prompt)
+            run_input = n.RunInput(struct_size=ctypes.sizeof(n.RunInput), kind_code=kind_code)
+            if kind_code == n.RUN_INPUT_TEXT:
+                run_input.text = arena.view(prompt)
             options = n.RunOptions(struct_size=ctypes.sizeof(n.RunOptions))
             turns = DEFAULT_MAX_TURNS if max_turns is None else int(max_turns)
             if not 1 <= turns <= n.MAX_TURNS:
@@ -871,6 +904,37 @@ class Session:
         status = self._lib.api.session_control.contents.poll_events(self._handle, ctypes.byref(diagnostic))
         self._lib.check("session.poll_events", status, diagnostic)
         self._raise_idle_callback_error()
+
+    def append_input(self, value) -> None:
+        arena = n.ViewArena()
+        record = n.RunInput(struct_size=ctypes.sizeof(n.RunInput))
+        if isinstance(value, str):
+            record.kind_code = n.RUN_INPUT_TEXT
+            record.text = arena.view(value)
+        else:
+            if not isinstance(value, (list, tuple)) or not 1 <= len(value) <= 64:
+                raise ValueError("input must be text or 1..64 ordered parts")
+            record.kind_code = 3
+            parts = (n.RunInputPart * len(value))()
+            for target, source in zip(parts, value):
+                target.struct_size = ctypes.sizeof(n.RunInputPart)
+                kind = source.get("kind")
+                if kind == "text":
+                    target.kind_code = 1
+                    target.text = arena.view(source["text"])
+                elif kind == "image":
+                    target.kind_code = 2
+                    target.media_type = arena.view(source["media_type"])
+                    target.data = arena.view(source["data"])
+                else:
+                    raise ValueError("input part kind must be text or image")
+            record.parts = ctypes.cast(parts, ctypes.c_void_p)
+            record.part_count = len(parts)
+        diagnostic = n.OwnedBytes()
+        status = self._lib.api.session_control.contents.append_input(
+            self._handle, ctypes.byref(record), ctypes.byref(diagnostic)
+        )
+        self._lib.check("session.append_input", status, diagnostic)
 
     def stop_background_work(self) -> None:
         diagnostic = n.OwnedBytes()

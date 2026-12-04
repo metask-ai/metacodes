@@ -20696,6 +20696,10 @@ const SessionHost = struct {
     }
 
     fn initJournaled(self: *SessionHost, fixture: *AuthFixture, url: []const u8, root: []const u8, tools: []const wire.BytesViewV1, settings: ?*const wire.RuntimeSettingsV1, callbacks: *const wire.SessionCallbacksV1, budget: ?*const wire.DurableBudgetProfileV1, run_journal_mode_code: u32) !void {
+        return self.initConfigured(fixture, url, root, tools, settings, callbacks, budget, run_journal_mode_code, false);
+    }
+
+    fn initConfigured(self: *SessionHost, fixture: *AuthFixture, url: []const u8, root: []const u8, tools: []const wire.BytesViewV1, settings: ?*const wire.RuntimeSettingsV1, callbacks: *const wire.SessionCallbacksV1, budget: ?*const wire.DurableBudgetProfileV1, run_journal_mode_code: u32, persist: bool) !void {
         self.* = .{ .fixture = fixture };
         var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
         runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
@@ -20719,6 +20723,7 @@ const SessionHost = struct {
         host_config.durable_budget = budget;
         host_config.run_journal_mode_code = run_journal_mode_code;
         var config = sessionCreateConfig(&host_config, "test-model");
+        config.persist_transcript = @intFromBool(persist);
         try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(self.runtime, &config, callbacks, &self.session, &diagnostic));
     }
 
@@ -20761,6 +20766,224 @@ fn eventCallbacks(ctx: ?*anyopaque, on_event: wire.OnEventFnV1) wire.SessionCall
     callbacks.ctx = ctx;
     callbacks.on_event = on_event;
     return callbacks;
+}
+
+test "L2 idle input: mixed shell history is saved before a single continuation, rewound and restored without fabricated input" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(fixture.arena());
+    const root = try transcriptWorkspace(&fixture);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.settings.root);
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.initConfigured(&fixture, url, root, &tools, &settings, &callbacks, null, wire.RUN_JOURNAL_EPHEMERAL, true);
+    defer host.deinit();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    const run = fixture.api.session().runInput();
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, run(host.session, 1, &input, &options, &result, &diagnostic));
+    try std.testing.expect(std.mem.indexOf(u8, try fixture.take(&diagnostic), "NothingToContinue") != null);
+    const control = fixture.api.sessionControl();
+    input.kind_code = wire.RUN_INPUT_TEXT;
+    input.text = sdk.bytesView("input-alpha");
+    try std.testing.expectEqual(wire.STATUS_OK, control.appendInput()(host.session, &input, &diagnostic));
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.session().runShell(), host.session, "{\"command\":\"printf abi-shell-output\"}"));
+    const id = try describedSessionId(&fixture, host.session);
+    const request = try std.fmt.allocPrint(fixture.arena(), "{{\"cwd\":{s},\"session_id\":\"{s}\"}}", .{ try quoted(&fixture, root), id });
+    const shell_page = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), request));
+    try std.testing.expectEqual(@as(i64, 2), shell_page.get("total").?.integer);
+    const shell_text = shell_page.get("messages").?.array.items[1].object.get("blocks").?.array.items[0].object.get("text").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, shell_text, "abi-shell-output") != null);
+    input.text = sdk.bytesView("input-beta");
+    try std.testing.expectEqual(wire.STATUS_OK, control.appendInput()(host.session, &input, &diagnostic));
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    input.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
+    input.text = sdk.bytesView("must not be ignored");
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, run(host.session, 1, &input, &options, &result, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    input.text = sdk.bytesView("");
+    try std.testing.expectEqual(wire.STATUS_OK, run(host.session, 1, &input, &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 0), result.input_accepted_count);
+    try std.testing.expectEqual(@as(u32, 0), result.input_adopted_count);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    const body = try requestBody(server, 0);
+    const alpha = std.mem.indexOf(u8, body, "input-alpha").?;
+    const shell = std.mem.indexOf(u8, body, "abi-shell-output").?;
+    const beta = std.mem.indexOf(u8, body, "input-beta").?;
+    try std.testing.expect(alpha < shell and shell < beta);
+    const page = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), request));
+    try std.testing.expectEqual(@as(i64, 4), page.get("total").?.integer);
+    try std.testing.expectEqual(@as(i64, 4), (try host.describe()).get("conversation").?.object.get("message_count").?.integer);
+    try std.testing.expectEqual(wire.STATUS_STALE_RUN, run(host.session, 1, &input, &options, &result, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, control.rewindToUserMessage()(host.session, 3, &diagnostic));
+    input.kind_code = wire.RUN_INPUT_TEXT;
+    input.text = sdk.bytesView("revision-gamma");
+    try std.testing.expectEqual(wire.STATUS_OK, control.appendInput()(host.session, &input, &diagnostic));
+    input.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
+    input.text = sdk.bytesView("");
+    try std.testing.expectEqual(wire.STATUS_OK, run(host.session, 2, &input, &options, &result, &diagnostic));
+    const edited = try requestBody(server, 1);
+    try std.testing.expect(std.mem.indexOf(u8, edited, "revision-gamma") != null);
+    try std.testing.expect(std.mem.indexOf(u8, edited, "input-beta") == null);
+    destroyTranscriptSession(&fixture, &host.session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithTools(&fixture, host.runtime.?, url, root, 1, id, &tools, &host.session));
+    try std.testing.expectEqual(wire.STATUS_OK, run(host.session, 3, &input, &options, &result, &diagnostic));
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    const restored = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), request));
+    try std.testing.expectEqual(@as(i64, 5), restored.get("total").?.integer);
+}
+
+test "L2 idle input: a failed transcript write stays usable and the next save repairs without duplication" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const root = try transcriptWorkspace(&fixture);
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, "http://127.0.0.1:9/v1/messages", root, 1, "", &session));
+    const id = try describedSessionId(&fixture, session);
+    const sid = core.session_id.SessionId.fromSlice(id).?;
+    const dir = try core.transcript.sessionDir(fixture.arena(), .{ .path = fixture.settings.root }, root, sid);
+    const dir_z = try fixture.arena().dupeZ(u8, dir);
+    const held_z = try std.fmt.allocPrintSentinel(fixture.arena(), "{s}.held", .{dir}, 0);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_TEXT;
+    input.text = sdk.bytesView("first accepted record");
+    const append = fixture.api.sessionControl().appendInput();
+    try std.testing.expectEqual(wire.STATUS_OK, append(session, &input, &diagnostic));
+    try std.testing.expectEqual(@as(c_int, 0), pfs.renameReplace(dir_z.ptr, held_z.ptr));
+    var moved = true;
+    defer if (moved) {
+        pfs.unlinkPath(dir_z.ptr) catch {};
+        _ = pfs.renameReplace(held_z.ptr, dir_z.ptr);
+    };
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = dir, .data = "blocks the transcript directory" });
+    input.text = sdk.bytesView("accepted while saving is unavailable");
+    try std.testing.expectEqual(wire.STATUS_OK, append(session, &input, &diagnostic));
+    try pfs.unlinkPath(dir_z.ptr);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.renameReplace(held_z.ptr, dir_z.ptr));
+    moved = false;
+    input.text = sdk.bytesView("accepted after repair");
+    try std.testing.expectEqual(wire.STATUS_OK, append(session, &input, &diagnostic));
+    const request = try std.fmt.allocPrint(fixture.arena(), "{{\"cwd\":{s},\"session_id\":\"{s}\"}}", .{ try quoted(&fixture, root), id });
+    const page = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), request));
+    try std.testing.expectEqual(@as(i64, 3), page.get("total").?.integer);
+    const messages = page.get("messages").?.array.items;
+    try std.testing.expectEqualStrings("first accepted record", messages[0].object.get("blocks").?.array.items[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("accepted while saving is unavailable", messages[1].object.get("blocks").?.array.items[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("accepted after repair", messages[2].object.get("blocks").?.array.items[0].object.get("text").?.string);
+}
+
+test "L2 idle input: history ending in unanswered tool calls is refused without consuming the Run id" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const root = try transcriptWorkspace(&fixture);
+    const url = try server.urlOwned(fixture.arena());
+    const id = core.session_id.gen();
+    var conversation = core.conversation.Conversation.init(std.testing.allocator);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "unfinished request");
+    const pending = try core.transcript.parseMessageJson("{\"role\":\"assistant\",\"blocks\":[{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"Read\",\"input\":\"{}\"}]}", std.testing.allocator);
+    conversation.append(pending) catch |err| {
+        pending.deinit(std.testing.allocator);
+        return err;
+    };
+    var writer = try core.transcript.Writer.init(std.testing.allocator, root, .{ .path = fixture.settings.root }, "test-model", id);
+    defer writer.deinit();
+    writer.flush(&conversation);
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, url, root, 1, id.asSlice(), &session));
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 1;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, fixture.api.session().runInput()(session, 1, &input, &options, &result, &diagnostic));
+    try std.testing.expect(std.mem.indexOf(u8, try fixture.take(&diagnostic), "NothingToContinue") != null);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().rewindToUserMessage()(session, 1, &diagnostic));
+    try runTranscriptText(&fixture, session, 1, "replacement");
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+test "L2 idle input: multimodal validation and limits reject before changing history" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(fixture.arena());
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &.{}, null, &callbacks, null);
+    defer host.deinit();
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_MULTIMODAL;
+    var parts = [_]wire.RunInputPartV1{ sdk.textPart("before-image"), sdk.imagePart("image/png", "aGVsbG8="), sdk.textPart("after-image") };
+    input.parts = &parts;
+    input.part_count = parts.len;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    const append = fixture.api.sessionControl().appendInput();
+    try std.testing.expectEqual(wire.STATUS_IMAGE_INPUT_CAPABILITY_UNKNOWN, append(host.session, &input, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    parts[1] = sdk.imagePart("image/png", "invalid base64");
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, append(host.session, &input, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    input.kind_code = wire.RUN_INPUT_TEXT;
+    input.parts = null;
+    input.part_count = 0;
+    input.text = .{ .ptr = null, .len = wire.MAX_PROMPT_BYTES_V1 + 1 };
+    try std.testing.expectEqual(wire.STATUS_RESOURCE_LIMIT, append(host.session, &input, &diagnostic));
+    fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(@as(i64, 0), (try host.describe()).get("conversation").?.object.get("message_count").?.integer);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setModel()(host.session, sdk.bytesView("claude-sonnet-4-5"), &diagnostic));
+    parts[1] = sdk.imagePart("image/png", "aGVsbG8=");
+    input.kind_code = wire.RUN_INPUT_MULTIMODAL;
+    input.text = sdk.bytesView("");
+    input.parts = &parts;
+    input.part_count = parts.len;
+    try std.testing.expectEqual(wire.STATUS_OK, append(host.session, &input, &diagnostic));
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 1;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runInput()(host.session, 1, &input, &options, &result, &diagnostic));
+    const body = try requestBody(server, 0);
+    try std.testing.expect(std.mem.indexOf(u8, body, "aGVsbG8=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "before-image").? < std.mem.indexOf(u8, body, "after-image").?);
+    try std.testing.expectEqual(@as(i64, 2), (try host.describe()).get("conversation").?.object.get("message_count").?.integer);
 }
 
 test "L2 run policy: set_run_policy validates and echoes the policy, a Run that reaches the cost budget stops with STOP_BUDGET, and the Session stays usable" {
@@ -21347,15 +21570,33 @@ test "L2 run_shell: a record that would exceed the durable budget is taken back 
     const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
     const callbacks = eventCallbacks(null, acceptEvent);
     var host: SessionHost = undefined;
-    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, &budget);
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(fixture.settings.root);
+    try host.initConfigured(&fixture, url, fixture.settings.root, &tools, &settings, &callbacks, &budget, wire.RUN_JOURNAL_EPHEMERAL, true);
     defer host.deinit();
     const run_shell = fixture.api.session().runShell();
     const big = "{\"command\":\"head -c 4000 /dev/zero | tr '\\\\0' x\"}";
 
     _ = try expectProviderOk(&fixture, try sessionJson(&fixture, run_shell, host.session, big));
+    const id = try describedSessionId(&fixture, host.session);
+    const sid = core.session_id.SessionId.fromSlice(id).?;
+    const dir = try core.transcript.sessionDir(fixture.arena(), .{ .path = fixture.settings.root }, fixture.settings.root, sid);
+    const path = try std.fs.path.join(fixture.arena(), &.{ dir, "transcript.jsonl" });
+    const before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, fixture.arena(), .limited(32 * 1024));
     const refused = try sessionJson(&fixture, run_shell, host.session, big);
     try std.testing.expectEqual(wire.STATUS_CHECKPOINT_BUDGET_REQUIRED, refused.code);
     try std.testing.expect(refused.diagnostic.len > 0);
+    try std.testing.expectEqual(@as(i64, 1), (try host.describe()).get("conversation").?.object.get("message_count").?.integer);
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_TEXT;
+    const too_large = [_]u8{'x'} ** 600;
+    input.text = sdk.bytesView(&too_large);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_CHECKPOINT_BUDGET_REQUIRED, fixture.api.sessionControl().appendInput()(host.session, &input, &diagnostic));
+    const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, fixture.arena(), .limited(32 * 1024));
+    try std.testing.expectEqualStrings(before, after);
     try std.testing.expectEqual(@as(i64, 1), (try host.describe()).get("conversation").?.object.get("message_count").?.integer);
     const small = try expectProviderOk(&fixture, try sessionJson(&fixture, run_shell, host.session, "{\"command\":\"true\"}"));
     try std.testing.expectEqual(@as(i64, 2), small.get("message_position").?.integer);
@@ -22705,6 +22946,91 @@ test "L2 run policy: background_job_notifications makes the Run wait for a backg
     try std.testing.expectEqual(wire.STOP_END_TURN, waited.stop_reason_code);
     try std.testing.expectEqual(@as(usize, 5), server.requestCount());
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "task-notification") != null);
+}
+
+test "L2 pending input: the Host can end a job wait normally without consuming a command or a completion" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const PendingProbe = struct {
+        api: sdk.Api,
+        command: ?[]const u8 = "!pwd",
+        calls: usize = 0,
+        identity_valid: bool = true,
+        append_status: u32 = wire.STATUS_OK,
+        stale_abort_status: u32 = wire.STATUS_OK,
+
+        fn pending(raw: ?*anyopaque, context: ?*const wire.RunContextV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const run = context orelse return 2;
+            self.calls += 1;
+            self.identity_valid = self.identity_valid and run.run_id == 1 and run.session != null and
+                core.session_id.SessionId.fromSlice(sdk.borrowedBytes(run.session_id) catch "") != null;
+            var input = std.mem.zeroes(wire.RunInputV1);
+            input.struct_size = @sizeOf(wire.RunInputV1);
+            input.kind_code = wire.RUN_INPUT_TEXT;
+            input.text = sdk.bytesView("must stay out");
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            self.append_status = self.api.sessionControl().appendInput()(run.session, &input, &diagnostic);
+            self.api.bufferRelease()(&diagnostic);
+            self.stale_abort_status = self.api.session().abort()(run.session, run.run_id + 1, wire.ABORT_USER_REQUEST, &diagnostic);
+            self.api.bufferRelease()(&diagnostic);
+            return @intFromBool(self.command != null);
+        }
+    };
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const launch = teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"sleep 0.4; printf done\\\",\\\"run_in_background\\\":true}");
+    var server = try harness.MockServer.startCassette(&.{ launch, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(fixture.arena());
+    var probe: PendingProbe = .{ .api = fixture.api };
+    var callbacks = eventCallbacks(&probe, acceptEvent);
+    callbacks.on_pending_input = PendingProbe.pending;
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"background_job_notifications\":true}"));
+    const result = try host.run("start the background command");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try std.testing.expectEqual(@as(u32, 0), result.input_accepted_count);
+    try std.testing.expectEqual(@as(u32, 0), result.input_adopted_count);
+    try std.testing.expect(probe.calls != 0 and probe.identity_valid);
+    try std.testing.expectEqual(wire.STATUS_BUSY, probe.append_status);
+    try std.testing.expectEqual(wire.STATUS_STALE_RUN, probe.stale_abort_status);
+    try std.testing.expectEqualStrings("!pwd", probe.command.?);
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.session().runShell(), host.session, "{\"command\":\"pwd\"}"));
+    probe.command = null;
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_TEXT;
+    input.text = sdk.bytesView("ordinary input after the command");
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().appendInput()(host.session, &input, &diagnostic));
+    const deadline = core.util_time.nowMs() + 3000;
+    while (true) {
+        const jobs = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+        const status = jobs.get("shell").?.array.items[0].object.get("status").?.string;
+        if (!std.mem.eql(u8, status, "running")) break;
+        if (core.util_time.nowMs() >= deadline) return error.BackgroundJobDidNotFinish;
+        core.util_time.sleepMs(10);
+    }
+    input.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
+    input.text = sdk.bytesView("");
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    var resumed = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runInput()(host.session, 2, &input, &options, &resumed, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, resumed.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    const body = try requestBody(server, 2);
+    try std.testing.expect(std.mem.indexOf(u8, body, "task-notification") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "[shell] $ pwd").? < std.mem.indexOf(u8, body, "ordinary input after the command").?);
+    try std.testing.expect(std.mem.indexOf(u8, body, "must stay out") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "!pwd") == null);
 }
 
 test "L2 jobs: stop_all keeps a stopped Session readable and registered while another Session keeps running" {

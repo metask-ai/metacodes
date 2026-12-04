@@ -698,6 +698,9 @@ metacodes-core.agent_session.EventSink.emit: *const fn (ctx: *anyopaque, session
 metacodes-core.agent_session.SessionEventSink: struct
 metacodes-core.agent_session.SessionEventSink.ctx: *anyopaque
 metacodes-core.agent_session.SessionEventSink.emit: *const fn (ctx: *anyopaque, session_id: SessionId, event: CoreEvent) void
+metacodes-core.agent_session.HostPendingInputProbe: struct
+metacodes-core.agent_session.HostPendingInputProbe.ctx: *anyopaque
+metacodes-core.agent_session.HostPendingInputProbe.hasPendingFn: *const fn (ctx: *anyopaque, identity: RunIdentity) anyerror!bool
 metacodes-core.agent_session.RunToolSurface: struct
 metacodes-core.agent_session.RunToolSurface.definitions: []const ToolDefinition
 metacodes-core.agent_session.RunToolSurface.dispatcher: ToolDispatcher
@@ -774,6 +777,7 @@ metacodes-core.agent_session.AdmittedRun.runUserMessagesWithToolSurfaceUsingProv
 metacodes-core.agent_session.AdmittedRun.runUserParts: fn runUserParts( self: *AdmittedRun, parts: []const message_mod.UserContentPart, max_turns: u32, ) anyerror!agent_loop.RunResult
 metacodes-core.agent_session.AdmittedRun.runUserPartsWithToolSurfaceUsingProvider: fn runUserPartsWithToolSurfaceUsingProvider( self: *AdmittedRun, parts: []const message_mod.UserContentPart, max_turns: u32, execution_policy: ?ToolExecutionPolicy, tool_surface: ?RunToolSurface, provider_override: provider_mod.Provider, ) anyerror!agent_loop.RunResult
 metacodes-core.agent_session.AdmittedRun.resumeWithResults: fn resumeWithResults( self: *AdmittedRun, results: []const agent_loop.SuspendInfo.CompletedResult, max_turns: u32, ) anyerror!agent_loop.RunResult
+metacodes-core.agent_session.AdmittedRun.continueHistoryWithToolSurfaceUsingProvider: fn continueHistoryWithToolSurfaceUsingProvider( self: *AdmittedRun, max_turns: u32, execution_policy: ?ToolExecutionPolicy, tool_surface: ?RunToolSurface, provider_override: provider_mod.Provider, ) anyerror!agent_loop.RunResult
 metacodes-core.agent_session.AdmittedRun.runIsolated: fn runIsolated( self: *AdmittedRun, root_records: []const []const u8, executor: IsolatedRunExecutor, ) anyerror!agent_loop.RunResult
 metacodes-core.agent_session.AdmittedCompletion: struct
 metacodes-core.agent_session.AdmittedCompletion.aborted: bool
@@ -847,6 +851,7 @@ metacodes-core.agent_session.AgentSession.abort_signal: AbortSignal
 metacodes-core.agent_session.AgentSession.compact_abort_signal: AbortSignal
 metacodes-core.agent_session.AgentSession.active_sink: ?EventSink = null
 metacodes-core.agent_session.AgentSession.session_event_sink: ?SessionEventSink = null
+metacodes-core.agent_session.AgentSession.host_pending_input: ?HostPendingInputProbe = null
 metacodes-core.agent_session.AgentSession.response_observer: ?@import("response_candidate.zig").Observer = null
 metacodes-core.agent_session.AgentSession.compaction_control: ?@import("compaction_control.zig").Control = null
 metacodes-core.agent_session.AgentSession.run_inputs: run_input.Queue
@@ -917,6 +922,7 @@ metacodes-core.agent_session.AgentSession.HookSummary.post_compact: usize
 metacodes-core.agent_session.AgentSession.reloadHooks: fn reloadHooks(self: *AgentSession) (error{ OutOfMemory, SessionBusy, InvalidSessionState })!HookSummary
 metacodes-core.agent_session.AgentSession.hookDiagnostics: fn hookDiagnostics(self: *const AgentSession) []const @import("hooks.zig").Problem
 metacodes-core.agent_session.AgentSession.requestBackground: fn requestBackground(self: *AgentSession, run_id: u64) error{ StaleRun, AbortTooLate, InvalidSessionState }!void
+metacodes-core.agent_session.AgentSession.appendIdleUserParts: fn appendIdleUserParts(self: *AgentSession, parts: []const message_mod.UserContentPart) !void
 metacodes-core.agent_session.AgentSession.recordSpansIn: fn recordSpansIn(self: *AgentSession, session_dir: ?[]const u8) void
 metacodes-core.agent_session.AgentSession.runPolicy: fn runPolicy(self: *const AgentSession) run_policy_mod.RunPolicy
 metacodes-core.agent_session.AgentSession.setReasoningEffort: fn setReasoningEffort( self: *AgentSession, effort: ?types.ReasoningEffort, ) ReasoningEffortMutationError!void
@@ -961,6 +967,7 @@ metacodes-core.agent_session.AgentSession.admitRun: fn admitRun( self: *AgentSes
 metacodes-core.agent_session.AgentSession.abort: fn abort(self: *AgentSession, run_id: u64, reason: AbortReason) LifecycleError!void
 metacodes-core.agent_session.AgentSession.emitLifecycleEvent: fn emitLifecycleEvent(self: *AgentSession, event: CoreEvent) void
 metacodes-core.agent_session.AgentSession.noteCallbackFailure: fn noteCallbackFailure(self: *AgentSession) void
+metacodes-core.agent_session.checkContinuableHistory: fn checkContinuableHistory(conversation: *const Conversation) error{NothingToContinue}!void
 metacodes-core.agent_session.secureClear: fn secureClear(bytes: []u8) void
 metacodes-core.tool_catalog: file
 metacodes-core.tool_catalog.MAX_HOST_SYNC_RESULT_BYTES: const usize = 16 * 1024 * 1024
