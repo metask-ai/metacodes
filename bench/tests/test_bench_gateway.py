@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import http.client
 import io
@@ -426,18 +427,34 @@ class ForwardTest(unittest.TestCase):
         patcher = patch.multiple(gateway, FORWARD_BUMP_PORT=self.squid["bump"], FORWARD_HTTP_PORT=self.squid["http"])
         patcher.start()
         self.addCleanup(patcher.stop)
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            self.port = probe.getsockname()[1]
-        gateway.serve_forward(self.state, ["127.0.0.1", "gateway.example.com"], [self.direct], port=self.port)
+        directory = gateway.ensure_forward_server(self.state, ["127.0.0.1", "gateway.example.com"])
         self.token = (self.state / gateway.FORWARD_TOKEN).read_text().strip()
         self.context = gateway.ssl.create_default_context(cafile=str(self.state / "ca/ca.pem"))
-        for _ in range(50):
-            try:
-                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
-                break
-            except OSError:
-                threading.Event().wait(0.1)
+        self.loop = asyncio.new_event_loop()
+        self.worker = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.worker.start()
+        self.server = None
+        self.addCleanup(self.close_forward_server)
+        self.server = asyncio.run_coroutine_threadsafe(
+            gateway.create_forward_server(0, directory, self.token.encode(), [self.direct]), self.loop).result(10)
+        self.port = self.server.sockets[0].getsockname()[1]
+
+    def close_forward_server(self):
+        async def close():
+            if self.server is not None:
+                self.server.close()
+                await self.server.wait_closed()
+            pending = asyncio.all_tasks() - {asyncio.current_task()}
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        try:
+            asyncio.run_coroutine_threadsafe(close(), self.loop).result(10)
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.worker.join(10)
+            self.loop.close()
 
     def listener(self, kind):
         server = socket.create_server(("127.0.0.1", 0))

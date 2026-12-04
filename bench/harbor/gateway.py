@@ -630,13 +630,17 @@ def is_address(name: str) -> bool:
     return True
 
 
-async def forward_server(port: int, directory: Path, token: bytes, allowed: List[str]) -> None:
+async def create_forward_server(port: int, directory: Path, token: bytes, allowed: List[str]) -> asyncio.AbstractServer:
     context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     context.load_cert_chain(directory / "cert.pem", directory / "key.pem")
     policies = SandboxPolicies(directory / "sandbox-policies.json")
     policies.initialize()
-    server = await asyncio.start_server(lambda reader, writer: forward_session(reader, writer, token, allowed, policies),
-                                        "0.0.0.0", port, ssl=context, ssl_handshake_timeout=30, backlog=256)
+    return await asyncio.start_server(lambda reader, writer: forward_session(reader, writer, token, allowed, policies),
+                                      "0.0.0.0", port, ssl=context, ssl_handshake_timeout=30, backlog=256)
+
+
+async def forward_server(port: int, directory: Path, token: bytes, allowed: List[str]) -> None:
+    server = await create_forward_server(port, directory, token, allowed)
     async with server:
         await server.serve_forever()
 
