@@ -370,8 +370,10 @@ pub const Session = struct {
     }
 
     pub fn runInputsConstrained(self: *Session, run_id: u64, inputs: []const []const u8, options: wire.RunOptionsV1, constraints: ?*const wire.RunConstraintsV1) Error!wire.RunResultV1 {
-        self.last_input_counts = .{};
-        if (inputs.len == 0) return error.Refused;
+        if (inputs.len == 0) {
+            self.prepareRun();
+            return error.Refused;
+        }
         self.starting_inputs = inputs[1..];
         defer self.starting_inputs = &.{};
         var input = std.mem.zeroes(wire.RunInputV1);
@@ -404,14 +406,11 @@ pub const Session = struct {
     }
 
     pub fn runInputConstrained(self: *Session, run_id: u64, input: wire.RunInputV1, options: wire.RunOptionsV1, constraints: ?*const wire.RunConstraintsV1) Error!wire.RunResultV1 {
+        self.prepareRun();
         const constrained: ?wire.SessionRunInputConstrainedFnV1 = if (constraints != null)
             self.api.session().runInputConstrained() orelse return error.ConstraintsUnavailable
         else
             null;
-        self.input_failure = null;
-        self.gpa.free(self.model_error_json);
-        self.model_error_json = &.{};
-        self.last_input_counts = .{};
         var result = std.mem.zeroes(wire.RunResultV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         const status = if (constrained) |run|
@@ -423,6 +422,13 @@ pub const Session = struct {
         if (self.input_failure) |err| return err;
         try self.refresh();
         return result;
+    }
+
+    fn prepareRun(self: *Session) void {
+        self.input_failure = null;
+        self.gpa.free(self.model_error_json);
+        self.model_error_json = &.{};
+        self.last_input_counts = .{};
     }
 
     pub fn submitInput(self: *Session, run_id: u64, input_id: u64, text: []const u8) Error!wire.InputReceiptV1 {

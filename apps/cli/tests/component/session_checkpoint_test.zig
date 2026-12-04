@@ -743,3 +743,81 @@ test "L2 host C3: constrained history continuation never adds a synthetic user r
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
     try fixture.history(2, "do the work");
 }
+
+const RefusedInput = enum { typed, history, batch, empty_batch };
+
+fn expectRefusedInputClearsState(kind: RefusedInput) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var old = fixture.api.raw.session.?.*;
+    old.struct_size = @offsetOf(wire.SessionApiV1, "run_input_constrained");
+    old.run_input_constrained = null;
+    var api = fixture.api.raw.*;
+    api.session = &old;
+    fixture.api = try sdk.Api.validate(&api);
+    var server = try harness.MockServer.startRepeatingStatus(
+        "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"previous request refused\"}}",
+        "HTTP/1.1 401 Unauthorized",
+        "",
+    );
+    defer server.stop();
+    const session = try fixture.open(server, false);
+    defer session.close() catch unreachable;
+    const previous = try session.runInputs(1, &.{ "previous input", "first adopted input", "second adopted input" }, options());
+    try std.testing.expectEqual(wire.STOP_API_ERROR, previous.stop_reason_code);
+    try std.testing.expectEqual(@as(u32, 2), session.last_input_counts.accepted);
+    try std.testing.expectEqual(@as(u32, 2), session.last_input_counts.adopted);
+    const previous_error = session.lastModelError(fixture.arena.allocator()) orelse return error.MissingModelError;
+    try std.testing.expectEqual(sdk.protocol.ModelErrorCategory.authentication, previous_error.category);
+    try std.testing.expectEqualStrings("previous request refused", previous_error.message);
+    const before = session.message_count;
+    try std.testing.expectEqual(@as(u64, 3), before);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try fixture.history(@intCast(before), "previous input");
+
+    var descriptor = std.mem.zeroes(wire.RunConstraintsV1);
+    descriptor.struct_size = @sizeOf(wire.RunConstraintsV1);
+    descriptor.policy_json = sdk.bytesView("{}");
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_TEXT;
+    input.text = sdk.bytesView("rejected input");
+    const attempt = switch (kind) {
+        .typed => session.runInputConstrained(2, input, options(), &descriptor),
+        .history => session.continueHistoryConstrained(2, options(), &descriptor),
+        .batch => session.runInputsConstrained(2, &.{ "rejected input", "rejected queued input" }, options(), &descriptor),
+        .empty_batch => session.runInputsConstrained(2, &.{}, options(), &descriptor),
+    };
+    try std.testing.expectError(if (kind == .empty_batch) error.Refused else error.ConstraintsUnavailable, attempt);
+    try std.testing.expectEqual(@as(u32, 0), session.last_input_counts.accepted);
+    try std.testing.expectEqual(@as(u32, 0), session.last_input_counts.adopted);
+    try std.testing.expectEqual(@as(?sdk.protocol.ModelError, null), session.lastModelError(fixture.arena.allocator()));
+    try std.testing.expectEqual(@as(usize, 0), session.model_error_json.len);
+    try session.refresh();
+    try std.testing.expectEqual(before, session.message_count);
+    try fixture.history(@intCast(before), "previous input");
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+
+    const next = try session.runText(2, "same Run id remains available", options());
+    try std.testing.expectEqual(wire.STOP_API_ERROR, next.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try std.testing.expectEqual(before + 1, session.message_count);
+    try fixture.history(@intCast(before + 1), "previous input");
+}
+
+test "L2 host C3: a missing typed extension clears prior adoption counts and model errors" {
+    try expectRefusedInputClearsState(.typed);
+}
+
+test "L2 host C3: a missing history extension clears prior adoption counts and model errors" {
+    try expectRefusedInputClearsState(.history);
+}
+
+test "L2 host C3: a missing batch extension clears prior adoption counts and model errors" {
+    try expectRefusedInputClearsState(.batch);
+}
+
+test "L2 host C3: an empty batch clears prior adoption counts and model errors" {
+    try expectRefusedInputClearsState(.empty_batch);
+}
