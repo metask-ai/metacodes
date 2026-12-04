@@ -55,6 +55,7 @@ const diagnostics_backend_mod = @import("metacodes-internal").core.diagnostics_b
 pub const run_policy = @import("../app/run_policy.zig");
 pub const goal_commands = @import("goal_commands.zig");
 pub const model_switch = @import("model_switch.zig");
+pub const history_commands = @import("history_commands.zig");
 pub const loop_control = @import("loop_control.zig");
 pub const loop_driver = @import("loop_driver.zig");
 pub const scheduled = @import("scheduled.zig");
