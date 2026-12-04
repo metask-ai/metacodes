@@ -1522,14 +1522,16 @@ fn backgroundCurrentSession(app: *app_mod.App) !void {
         .host_services = app.backgroundSessionServices(),
         // task#12(Linus review 第四处):Ctrl+B 转后台的是**主会话**(全权限+Bash),更不能丢 sandbox。
         // 前台 agent_loop 有 sandbox,转后台若不透传则主会话 Bash 突然脱离 sandbox。
-        .sandbox = app.sandboxPtr(),
-        .cwd_abs = app.cwdAbs(),
-        .home_dir = app.homeDir(),
-        .state_root = app.stateRoot(),
-        .artifact_root = app.sessionDir() orelse "",
-        .tool_result_metrics = &app.tool_result_metrics,
-        .file_change_journal = &app.file_change_journal,
-        .additional_dirs = app.additionalDirs(),
+        .env = .{
+            .sandbox = app.sandboxPtr(),
+            .cwd_abs = app.cwdAbs(),
+            .home_dir = app.homeDir(),
+            .state_root = app.stateRoot(),
+            .artifact_root = app.sessionDir() orelse "",
+            .tool_result_metrics = &app.tool_result_metrics,
+            .file_change_journal = &app.file_change_journal,
+            .additional_dirs = app.additionalDirs(),
+        },
         .prebuilt_conversation = copy,
     });
 

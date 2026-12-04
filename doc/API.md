@@ -1416,6 +1416,19 @@ control is the socket file's mode 0600 (owner only).
 
 ## Zig source embedding
 
+`ToolContext.childEnv()` captures the inherited execution environment. Pass it
+as `subagent.SpawnOptions.env`, `agent_job_registry.SpawnParams.env`, or the
+Skill activation's `ExecuteOptions.env`. These replace the separate sandbox,
+path, artifact, journal, metrics, knowledge-graph and model-tier fields on those spawn options.
+`ChildEnvironment.with(.{ .cwd_abs = worktree_path, .resolve_relative_paths = true })`
+overrides a worktree's location while preserving the other inherited fields.
+Background jobs and in-process teammates copy environment paths into their own
+storage and borrow session-owned sandbox, journal, metrics and model-tier pointers.
+The environment carries the parent knowledge-graph client as a source; the child
+run clones it into a separate client with the same store and project identity.
+This is a Zig source API migration; tool schemas, wire formats and the C ABI
+retain their existing layouts.
+
 `src/lib.zig` exports the UI-neutral core. In a consumer, these types are reached
 through the module namespaces `mc.agent_session.AgentRuntime`,
 `mc.agent_session.RuntimeHost`, and `mc.agent_session.AgentSession` (where
