@@ -1392,16 +1392,17 @@ test "run answers only a key that follows a quiet spell: Enter typed as the box 
         }
     };
     const timing: answer_gate.Timing = .interactive;
+    const after_quiet_ms = timing.quiet_ms + 250;
     const opts = [_]ctx.AskOption{ mkOpt("Red", ""), mkOpt("Blue", "") };
     const one = [_]ctx.AskQuestion{.{ .question = "Color?", .header = "C", .multi = false, .options = &opts }};
     const cases = [_]struct { steps: []const Step, answer: ?[]const u8 }{
-        .{ .steps = &.{ .{ .after_ms = 0, .bytes = "\r" }, .{ .after_ms = 450, .bytes = "2" } }, .answer = "Blue" },
-        .{ .steps = &.{ .{ .after_ms = 450, .bytes = "1\r" }, .{ .after_ms = 450, .bytes = "\x1b[B" }, .{ .after_ms = 60, .bytes = "\r" } }, .answer = "Blue" },
-        .{ .steps = &.{ .{ .after_ms = 450, .bytes = "a" }, .{ .after_ms = 20, .bytes = "\r" }, .{ .after_ms = 450, .bytes = "2" } }, .answer = "Blue" },
-        .{ .steps = &.{ .{ .after_ms = 0, .bytes = "\x1b[27u" }, .{ .after_ms = 450, .bytes = "\r" } }, .answer = null },
+        .{ .steps = &.{ .{ .after_ms = 0, .bytes = "\r" }, .{ .after_ms = after_quiet_ms, .bytes = "2" } }, .answer = "Blue" },
+        .{ .steps = &.{ .{ .after_ms = after_quiet_ms, .bytes = "1\r" }, .{ .after_ms = after_quiet_ms, .bytes = "\x1b[B" }, .{ .after_ms = 60, .bytes = "\r" } }, .answer = "Blue" },
+        .{ .steps = &.{ .{ .after_ms = after_quiet_ms, .bytes = "a" }, .{ .after_ms = 20, .bytes = "\r" }, .{ .after_ms = after_quiet_ms, .bytes = "2" } }, .answer = "Blue" },
+        .{ .steps = &.{ .{ .after_ms = 0, .bytes = "\x1b[27u" }, .{ .after_ms = after_quiet_ms, .bytes = "\r" } }, .answer = null },
         .{ .steps = &.{
-            .{ .after_ms = 450, .bytes = "\x1b[B" },      .{ .after_ms = 60, .bytes = "\x1b[B" },
-            .{ .after_ms = 60, .bytes = "\xe4\xbd\xa0" }, .{ .after_ms = 60, .bytes = "\r" },
+            .{ .after_ms = after_quiet_ms, .bytes = "\x1b[B" }, .{ .after_ms = 60, .bytes = "\x1b[B" },
+            .{ .after_ms = 60, .bytes = "\xe4\xbd\xa0" },       .{ .after_ms = 60, .bytes = "\r" },
         }, .answer = "\xe4\xbd\xa0" },
     };
     for (cases) |c| {
@@ -1455,7 +1456,7 @@ test "run counts the quiet spell from when the box is on screen: a key typed whi
         fn typeKeys(fd: c_int) void {
             sync.sleepMs(300);
             _ = pfs.writeAll(fd, "2");
-            sync.sleepMs(700);
+            sync.sleepMs(answer_gate.Timing.interactive.quiet_ms + 500);
             _ = pfs.writeAll(fd, "1");
             sync.sleepMs(300);
             _ = std.c.close(fd);

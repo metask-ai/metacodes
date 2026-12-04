@@ -724,20 +724,21 @@ test "promptLoop answers only a key that follows a quiet spell: keys typed as th
         }
     };
     const timing: answer_gate.Timing = .interactive;
+    const after_quiet_ms = timing.quiet_ms + 250;
     const cases = [_]struct { steps: []const Step, choice: PermissionChoice }{
-        .{ .steps = &.{ .{ .after_ms = 0, .bytes = "a" }, .{ .after_ms = 450, .bytes = "d" } }, .choice = .deny_tool_session },
-        .{ .steps = &.{ .{ .after_ms = 0, .bytes = "\r" }, .{ .after_ms = 450, .bytes = "d" } }, .choice = .deny_tool_session },
+        .{ .steps = &.{ .{ .after_ms = 0, .bytes = "a" }, .{ .after_ms = after_quiet_ms, .bytes = "d" } }, .choice = .deny_tool_session },
+        .{ .steps = &.{ .{ .after_ms = 0, .bytes = "\r" }, .{ .after_ms = after_quiet_ms, .bytes = "d" } }, .choice = .deny_tool_session },
         .{ .steps = &.{
-            .{ .after_ms = 0, .bytes = "t" },   .{ .after_ms = 20, .bytes = "e" }, .{ .after_ms = 20, .bytes = "a" },
-            .{ .after_ms = 20, .bytes = "y" },  .{ .after_ms = 20, .bytes = "n" }, .{ .after_ms = 20, .bytes = "\r" },
-            .{ .after_ms = 450, .bytes = "d" },
+            .{ .after_ms = 0, .bytes = "t" },              .{ .after_ms = 20, .bytes = "e" }, .{ .after_ms = 20, .bytes = "a" },
+            .{ .after_ms = 20, .bytes = "y" },             .{ .after_ms = 20, .bytes = "n" }, .{ .after_ms = 20, .bytes = "\r" },
+            .{ .after_ms = after_quiet_ms, .bytes = "d" },
         }, .choice = .deny_tool_session },
-        .{ .steps = &.{ .{ .after_ms = 450, .bytes = "say hi\r" }, .{ .after_ms = 450, .bytes = "d" } }, .choice = .deny_tool_session },
-        .{ .steps = &.{ .{ .after_ms = 450, .bytes = "yes\r" }, .{ .after_ms = 450, .bytes = "d" } }, .choice = .deny_tool_session },
-        .{ .steps = &.{ .{ .after_ms = 450, .bytes = "t" }, .{ .after_ms = 20, .bytes = "y" }, .{ .after_ms = 450, .bytes = "d" } }, .choice = .deny_tool_session },
-        .{ .steps = &.{.{ .after_ms = 450, .bytes = "y" }}, .choice = .allow_once },
-        .{ .steps = &.{ .{ .after_ms = 450, .bytes = "\x1b[B" }, .{ .after_ms = 60, .bytes = "\r" } }, .choice = .allow_always },
-        .{ .steps = &.{ .{ .after_ms = 0, .bytes = "\x1b[99;5u" }, .{ .after_ms = 450, .bytes = "y" } }, .choice = .deny_once },
+        .{ .steps = &.{ .{ .after_ms = after_quiet_ms, .bytes = "say hi\r" }, .{ .after_ms = after_quiet_ms, .bytes = "d" } }, .choice = .deny_tool_session },
+        .{ .steps = &.{ .{ .after_ms = after_quiet_ms, .bytes = "yes\r" }, .{ .after_ms = after_quiet_ms, .bytes = "d" } }, .choice = .deny_tool_session },
+        .{ .steps = &.{ .{ .after_ms = after_quiet_ms, .bytes = "t" }, .{ .after_ms = 20, .bytes = "y" }, .{ .after_ms = after_quiet_ms, .bytes = "d" } }, .choice = .deny_tool_session },
+        .{ .steps = &.{.{ .after_ms = after_quiet_ms, .bytes = "y" }}, .choice = .allow_once },
+        .{ .steps = &.{ .{ .after_ms = after_quiet_ms, .bytes = "\x1b[B" }, .{ .after_ms = 60, .bytes = "\r" } }, .choice = .allow_always },
+        .{ .steps = &.{ .{ .after_ms = 0, .bytes = "\x1b[99;5u" }, .{ .after_ms = after_quiet_ms, .bytes = "y" } }, .choice = .deny_once },
     };
     for (cases) |c| {
         var fds: [2]std.c.fd_t = undefined;
@@ -774,7 +775,7 @@ test "promptLoop counts the quiet spell from when the box is on screen: a key ty
         fn typeKeys(fd: c_int) void {
             sync.sleepMs(300);
             _ = pfs.writeAll(fd, "y");
-            sync.sleepMs(700);
+            sync.sleepMs(answer_gate.Timing.interactive.quiet_ms + 500);
             _ = pfs.writeAll(fd, "n");
             sync.sleepMs(300);
             _ = std.c.close(fd);
