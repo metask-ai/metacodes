@@ -101,10 +101,13 @@ if os.environ.get('FAKE_JUDGE_REQUEST'):
    k, v = args[i + 1].split('=', 1)
    ve[k] = os.environ[v[2:-1]] if v.startswith('${{') and v.endswith('}}') else v
  (root / 'verifier-env.json').write_text(json.dumps(ve))
- body = json.dumps({{'model': ve['JUDGE_MODEL'], 'messages': [{{'role': 'user', 'content': 'grade'}}]}}).encode()
+ judge_model = ve.get('JUDGE_MODEL') or ve['WORKBUDDY_VERIFIER_LLM_MODEL']
+ judge_key = ve.get('OPENAI_API_KEY') or ve['WORKBUDDY_VERIFIER_LLM_API_KEY']
+ judge_url = ve.get('OPENAI_BASE_URL') or ve['WORKBUDDY_VERIFIER_LLM_BASE_URL']
+ body = json.dumps({{'model': judge_model, 'messages': [{{'role': 'user', 'content': 'grade'}}]}}).encode()
  statuses = {{}}
- for label, token in (('judge', ve['OPENAI_API_KEY']), ('agent-token', os.environ[key_env])):
-  req = urllib.request.Request(ve['OPENAI_BASE_URL'] + '/chat/completions', data=body, headers={{'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}})
+ for label, token in (('judge', judge_key), ('agent-token', os.environ[key_env])):
+  req = urllib.request.Request(judge_url + '/chat/completions', data=body, headers={{'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}})
   try:
    with urllib.request.urlopen(req, timeout=10, context=ssl.create_default_context(cafile=os.environ['SSL_CERT_FILE'])) as response:
     statuses[label] = [response.status, json.loads(response.read())['choices'][0]['message']['content']]
