@@ -169,6 +169,14 @@ test "L2 REPL foreground control: Ctrl+B preserves the old Session on failed rep
     const running_footer = try frontend.footerSnapshot(a);
     try std.testing.expectEqual(@as(usize, 1), running_footer.agents.total);
     try std.testing.expectEqual(@as(usize, 1), running_footer.agents.running);
+    var current_agents = try frontend.agentSnapshot(a);
+    defer current_agents.deinit();
+    var background_agents = try frontend.backgroundAgentSnapshot(a, 0);
+    defer background_agents.deinit();
+    try std.testing.expectEqualStrings("222222222222222222222222", &current_agents.session_id);
+    try std.testing.expectEqualStrings("111111111111111111111111", &background_agents.session_id);
+    try std.testing.expectEqual(@as(usize, 0), current_agents.jobs.len);
+    try std.testing.expectEqual(@as(usize, 0), background_agents.jobs.len);
     try std.testing.expectEqualStrings("222222222222222222222222", frontend.session().session_id);
     try std.testing.expectEqual(@as(u64, 0), frontend.session().message_count);
     const old_request = server.requestAt(0) orelse return error.MissingRequest;

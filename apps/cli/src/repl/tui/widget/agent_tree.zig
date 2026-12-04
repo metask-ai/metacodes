@@ -21,93 +21,39 @@ const std = @import("std");
 const Theme = @import("../theme.zig").Theme;
 const term = @import("../term.zig");
 const registry = @import("metacodes-internal").core.agent_job_registry;
-const tool_card = @import("tool_card.zig");
-const util_time = @import("metacodes-base").util.time;
 const progress = @import("metacodes-internal").teamwork.progress;
 const teamwork_types = @import("metacodes-internal").teamwork.types;
-const TerminalEnv = @import("../term.zig").TerminalEnv;
+pub const widget = @import("agent_list.zig");
 
 const JobSnapshot = registry.AgentJobRegistry.JobSnapshot;
 const JobStatus = registry.JobStatus;
 
-/// 对齐 cc MAX_PROGRESS_MESSAGES_TO_SHOW。
-pub const MAX_SHOWN: usize = 3;
+pub const MAX_SHOWN = widget.MAX_SHOWN;
+pub const BACKGROUND_HINT_MS = widget.BACKGROUND_HINT_MS;
 
-/// 起后多久显示 (ctrl+b to run in background) 提示(对齐 cc PROGRESS_THRESHOLD_MS)。
-pub const BACKGROUND_HINT_MS: i64 = 2000;
-
-/// 渲染 agent 进度树。jobs 为空 → 返回空串(caller 据此决定是否占行)。
-/// now_ms:当前时刻(毫秒),用于 ctrl+b 提示的 2s 门控 + 防 Date.now 散用。caller free 返回值。
 pub fn render(alloc: std.mem.Allocator, th: Theme, jobs: []const JobSnapshot, now_ms: i64) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    if (jobs.len == 0) return try out.toOwnedSlice(alloc);
-
-    // 统计 running 数 + 判断是否同质 type(标题分组)。
-    var running: usize = 0;
-    var running_type: ?[]const u8 = null;
-    var homogeneous = true;
-    for (jobs) |j| {
-        if (j.status != .running) continue;
-        running += 1;
-        if (running_type) |t| {
-            if (!std.mem.eql(u8, t, j.agent_type)) homogeneous = false;
-        } else {
-            running_type = j.agent_type;
-        }
-    }
-
-    // 标题行:⏺ Running N <Type> agent(s)… / N subagent(s) finished
-    try out.appendSlice(alloc, th.accent);
-    try out.appendSlice(alloc, th.icon_act);
-    try out.appendSlice(alloc, th.reset);
-    try out.append(alloc, ' ');
-    if (running > 0) {
-        if (homogeneous and running_type != null and running_type.?.len > 0) {
-            try out.print(alloc, "Running {d} {s} agent{s}…", .{ running, running_type.?, plural(running) });
-        } else {
-            try out.print(alloc, "Running {d} agent{s}…", .{ running, plural(running) });
-        }
-    } else {
-        try out.print(alloc, "{d} subagent{s} finished", .{ jobs.len, plural(jobs.len) });
-    }
-    try out.append(alloc, '\n');
-
-    const shown = @min(jobs.len, MAX_SHOWN);
-    for (jobs[0..shown], 0..) |j, idx| {
-        const is_last = (idx == shown - 1) and (jobs.len <= MAX_SHOWN);
-        try renderJobLine(alloc, th, j, is_last, &out);
-    }
-
-    if (jobs.len > MAX_SHOWN) {
-        const more = jobs.len - MAX_SHOWN;
-        try out.appendSlice(alloc, "   ");
-        try out.appendSlice(alloc, th.dim);
-        try out.print(alloc, "… +{d} more", .{more});
-        try out.appendSlice(alloc, th.reset);
-        try out.append(alloc, '\n');
-    }
-
-    // (ctrl+b to run in background):any running 且最早 agent 起后 >= 2s。
-    if (running > 0) {
-        var min_start: i64 = std.math.maxInt(i64);
-        for (jobs) |j| {
-            if (j.status == .running and j.started_ms != 0 and j.started_ms < min_start) min_start = j.started_ms;
-        }
-        if (min_start != std.math.maxInt(i64) and now_ms - min_start >= BACKGROUND_HINT_MS) {
-            try out.appendSlice(alloc, "     ");
-            try out.appendSlice(alloc, th.dim);
-            try out.appendSlice(alloc, backgroundHint());
-            try out.appendSlice(alloc, th.reset);
-            try out.append(alloc, '\n');
-        }
-    }
-
-    return try out.toOwnedSlice(alloc);
-}
-
-fn backgroundHint() []const u8 {
-    return if (TerminalEnv.fromProcess().insideTmux()) "(ctrl+b ctrl+b to run in background)" else "(ctrl+b to run in background)";
+    const views = try alloc.alloc(widget.Job, jobs.len);
+    defer alloc.free(views);
+    for (jobs, views) |job, *view| view.* = .{
+        .kind = "agent",
+        .id = job.id,
+        .status = switch (job.status) {
+            .running => .running,
+            .done => .done,
+            .failed => .failed,
+            .killed => .killed,
+        },
+        .description = job.desc,
+        .agent_type = job.agent_type,
+        .foreground = job.foreground,
+        .turns = job.turns,
+        .tool_calls = job.tool_calls,
+        .tokens = job.tokens,
+        .started_ms = job.started_ms,
+        .current_tool = job.current_tool,
+        .current_tool_input = job.current_tool_input,
+    };
+    return widget.render(alloc, th, views, now_ms);
 }
 
 pub fn renderTeamwork(alloc: std.mem.Allocator, th: Theme, snapshot: progress.Snapshot, max_cols: ?usize) ![]u8 {
@@ -209,82 +155,6 @@ fn goalCharWidth(char: []const u8) usize {
 
 fn isControl(char: []const u8) bool {
     return char.len == 1 and (char[0] < 0x20 or char[0] == 0x7f);
-}
-
-/// token 数格式化:17300 → "17.3k";<1000 原样。
-fn fmtTokens(alloc: std.mem.Allocator, n: u64) ![]u8 {
-    if (n < 1000) return std.fmt.allocPrint(alloc, "{d}", .{n});
-    const k = @as(f64, @floatFromInt(n)) / 1000.0;
-    // 一位小数(对齐 cc 17.3k);整 k 也显 .0?实拍是 17.3k/18.1k,统一一位小数。
-    return std.fmt.allocPrint(alloc, "{d:.1}k", .{k});
-}
-
-/// 一个 job 的两行:分支行 `├ <desc> · N tool use(s) [· X tokens]` + 动作行三态。
-fn renderJobLine(alloc: std.mem.Allocator, th: Theme, j: JobSnapshot, is_last: bool, out: *std.ArrayList(u8)) !void {
-    const branch = if (is_last) th.tree_end else th.tree_branch;
-    // 分支行(缩进 3 空格 + 树枝符)。
-    try out.appendSlice(alloc, "   ");
-    try out.appendSlice(alloc, th.dim);
-    try out.appendSlice(alloc, branch);
-    try out.appendSlice(alloc, th.reset);
-    try out.append(alloc, ' ');
-    // 状态着色:running=accent / done=success dim / failed=danger / killed=warn。
-    const sc = switch (j.status) {
-        .running => th.accent,
-        .done => th.success,
-        .failed => th.danger,
-        .killed => th.warn,
-    };
-    try out.appendSlice(alloc, sc);
-    try out.appendSlice(alloc, j.desc);
-    try out.appendSlice(alloc, th.reset);
-    try out.appendSlice(alloc, th.dim);
-    // `· N tool use(s)`(对齐 cc:tool use 单/tool uses 复)。
-    try out.print(alloc, " · {d} tool use{s}", .{ j.tool_calls, plural(j.tool_calls) });
-    // `· X tokens` 仅当 tool_calls>0(对齐实拍:0 tool uses 不显 tokens)。
-    if (j.tool_calls > 0 and j.tokens > 0) {
-        const tk = try fmtTokens(alloc, j.tokens);
-        defer alloc.free(tk);
-        try out.print(alloc, " · {s} tokens", .{tk});
-    }
-    try out.appendSlice(alloc, th.reset);
-    try out.append(alloc, '\n');
-
-    // 动作行三态(对齐实拍):
-    //   running + 有当前工具 → `Tool: arg`(冒号式)
-    //   running + 无工具    → `Initializing…`
-    //   非 running          → `Done`
-    try out.appendSlice(alloc, "   ");
-    try out.appendSlice(alloc, th.dim);
-    if (is_last) {
-        try out.appendSlice(alloc, " "); // 末枝下无竖管
-    } else {
-        try out.appendSlice(alloc, th.tree_pipe);
-    }
-    try out.appendSlice(alloc, "  ");
-    try out.appendSlice(alloc, th.gutter);
-    try out.append(alloc, ' ');
-    if (j.status == .running) {
-        if (j.current_tool.len > 0) {
-            const label = tool_card.actionLabelColon(alloc, j.current_tool, j.current_tool_input) catch null;
-            if (label) |l| {
-                defer alloc.free(l);
-                try out.appendSlice(alloc, l);
-            } else {
-                try out.appendSlice(alloc, j.current_tool);
-            }
-        } else {
-            try out.appendSlice(alloc, "Initializing…");
-        }
-    } else {
-        try out.appendSlice(alloc, "Done");
-    }
-    try out.appendSlice(alloc, th.reset);
-    try out.append(alloc, '\n');
-}
-
-fn plural(n: anytype) []const u8 {
-    return if (n == 1) "" else "s";
 }
 
 // ============================================================================

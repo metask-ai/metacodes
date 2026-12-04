@@ -33,6 +33,7 @@ comptime {
     _ = @import("component/repl_scheduled_test.zig");
     _ = @import("component/repl_task_panel_test.zig");
     _ = @import("component/repl_footer_test.zig");
+    _ = @import("component/repl_agent_panel_test.zig");
     _ = @import("component/openrouter_login_test.zig");
     _ = @import("component/kimi_code_provider_test.zig");
     _ = @import("component/plugin_runtime_test.zig");

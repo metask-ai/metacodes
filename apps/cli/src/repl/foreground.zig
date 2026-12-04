@@ -7,6 +7,7 @@ const run_inputs = @import("run_inputs.zig");
 const MsgQueue = @import("msg_queue.zig").MsgQueue;
 const TuiBackend = @import("tui/tui_backend.zig").TuiBackend;
 pub const footer = @import("footer.zig");
+pub const agent_panel = @import("agent_panel.zig");
 pub const run_policy = @import("../app/abi_run_policy.zig");
 
 pub const Request = union(enum) {
@@ -151,6 +152,17 @@ pub const Frontend = struct {
 
     pub fn backgroundCount(self: *const Frontend) usize {
         return self.backgrounds.items.len;
+    }
+
+    pub fn agentSnapshot(self: *Frontend, gpa: std.mem.Allocator) agent_panel.Error!agent_panel.Snapshot {
+        std.debug.assert(!self.closed);
+        return agent_panel.Snapshot.read(gpa, self.current.session, self.current.identity);
+    }
+
+    pub fn backgroundAgentSnapshot(self: *Frontend, gpa: std.mem.Allocator, index: usize) agent_panel.Error!agent_panel.Snapshot {
+        std.debug.assert(!self.closed);
+        const entry = self.backgrounds.items[index];
+        return agent_panel.Snapshot.read(gpa, entry.session, entry.identity);
     }
 
     pub fn footerSnapshot(self: *Frontend, gpa: std.mem.Allocator) footer.Error!footer.Snapshot {
