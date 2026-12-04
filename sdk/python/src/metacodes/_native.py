@@ -156,6 +156,11 @@ BUILTIN_TOOLS = (
     "ToolSearch",
     "CallTool",
     "ReadMcpResourceTool",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskGet",
+    "TaskStop",
 )
 
 
@@ -410,6 +415,7 @@ SessionCreateFn = ctypes.CFUNCTYPE(
     _DIAG,
 )
 SessionDestroyFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
+SessionStopBackgroundFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
 SessionRunInputFn = ctypes.CFUNCTYPE(
     ctypes.c_uint32,
     _P,
@@ -431,6 +437,7 @@ SessionSubmitInputFn = ctypes.CFUNCTYPE(
 SessionUpdateCredentialFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, _DIAG)
 SessionDescribeFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.POINTER(OwnedBytes), _DIAG)
 JsonRequestFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, ctypes.POINTER(OwnedBytes), _DIAG)
+SessionJsonRequestFn = JsonRequestFn
 SessionSetModelFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, BytesView, _DIAG)
 SessionUpdateRulesFn = ctypes.CFUNCTYPE(
     ctypes.c_uint32, _P, ctypes.POINTER(PermissionRuleSet), _DIAG
@@ -495,6 +502,19 @@ def _slot_table(name: str, slots: int) -> type:
     return type(name, (ctypes.Structure,), {"_fields_": fields})
 
 
+class JobsApi(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("list", ctypes.c_void_p),
+        ("describe", ctypes.c_void_p),
+        ("cancel", ctypes.c_void_p),
+        ("take_due", ctypes.c_void_p),
+        ("list_tasks", SessionJsonRequestFn),
+        ("stop_all", SessionStopBackgroundFn),
+    ]
+
+
 # Tables this module does not call; they are validated for size and non-null
 # slots exactly like the header's metask_agentcore_api_v1_is_compatible.
 SkillApi = _slot_table("SkillApi", 4)
@@ -523,7 +543,6 @@ ProviderApi = _slot_table("ProviderApi", 6)
 ModelsApi = _slot_table("ModelsApi", 4)
 AgentsApi = _slot_table("AgentsApi", 1)
 TranscriptApi = _slot_table("TranscriptApi", 4)
-JobsApi = _slot_table("JobsApi", 4)
 KgApi = _slot_table("KgApi", 3)
 TeamworkApi = _slot_table("TeamworkApi", 4)
 

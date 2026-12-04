@@ -758,6 +758,24 @@
       "check the nightly build"
     ]
   },
+  "jobs_list_tasks": {
+    "tasks": [
+      {
+        "id": "1",
+        "subject": "LEDGER_SUBJECT",
+        "description": "write the parser",
+        "active_form": "writing",
+        "owner": "worker",
+        "status": "completed",
+        "completed_ms": 1,
+        "claim_seq": 0,
+        "claimed_by": null,
+        "claimed_at_ms": 0,
+        "blocks": [],
+        "blocked_by": []
+      }
+    ]
+  },
   "refusals": {
     "invalid_id": [
       "id"

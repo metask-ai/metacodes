@@ -14,6 +14,7 @@ const BUILTIN_TOOLS = [
   'ListMcpResourcesTool', 'ReadMcpResourceTool',
   'EnterWorktree', 'ExitWorktree',
   'ToolSearch', 'CallTool',
+  'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TaskStop',
 ];
 const DEFAULT_TOOLS = ['Read'];
 const SHELL_TOOLS = ['Bash', 'BashOutput', 'KillShell'];
@@ -298,6 +299,7 @@ class Session {
       baseUrl = '',
       workspace = '.',
       workspaceHome = '',
+      newSessionId = '',
       tools,
       permissionMode = 'default',
       shell = 'disabled',
@@ -349,6 +351,7 @@ class Session {
         baseUrl,
         workspaceRoot: path.resolve(workspace),
         workspaceHome: workspaceHome ? path.resolve(workspaceHome) : '',
+        newSessionId,
         model,
         tools: selected,
         allow,
@@ -528,6 +531,14 @@ class Session {
 
   setRunPolicy(policy) {
     return JSON.parse(this._native.sessionSetRunPolicy(this._handle, toJson(policy, 'Run policy')));
+  }
+
+  stopBackgroundWork() {
+    this._native.sessionStopBackground(this._handle);
+  }
+
+  listTasks() {
+    return JSON.parse(this._native.sessionListTasks(this._handle));
   }
 
   setModel(model) {

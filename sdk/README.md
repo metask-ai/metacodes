@@ -1,7 +1,19 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 30:
+C ABI v1 revision 30.
+
+The Session task ledger is available through `jobs.list_tasks` (Zig
+`api.jobs().listTasks()`, Rust `api.jobs().list_tasks()`, Python
+`session.list_tasks()`, Node `session.listTasks()`). It returns an owned
+`{"tasks":[...]}` snapshot, including progress and completion metadata, and can
+be read during a Run or from a callback.
+
+`jobs.stop_all` stops and joins a Session's background work while keeping its
+history, task ledger and job records readable until `session.destroy`. Zig
+exposes `api.jobs().stopAll()`, Rust `api.jobs().stop_all()`, Python
+`session.stop_background_work()` and Node `session.stopBackgroundWork()`.
+Call it after synchronous work returns; a concurrent Run returns `BUSY`.
 
 - `metask/agentcore.h` — normative C11/C++17 layout declarations;
 - `zig/` — typed Zig consumer bindings;
@@ -45,6 +57,11 @@ until it has closed its copies of the child's ends.
 names the spellings of each permission mode, and every SDK parses them the same
 way (Zig `PermissionMode.parseName`, Python `permission_mode_code`, Node
 `permissionModeCode`, Rust `permission_mode_code`).
+`SessionCreateConfigV1.new_session_id` selects a fresh Session's id. The Python
+and Node constructors accept it as `new_session_id` and `newSessionId`,
+respectively. An empty string uses a generated id; an id already open in the
+same Runtime is `LOGICAL_SESSION_CONFLICT`. These constructors keep their
+existing non-persistent behavior.
 `SessionCreateConfigV1.prompt_profile` edits the named system-prompt sections
 (replace the identity, add Host sections; governance sections stay locked) and
 is frozen into the Session and its checkpoints; `session_control->set_prompt_profile`

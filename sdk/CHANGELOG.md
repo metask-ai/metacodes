@@ -20,6 +20,9 @@ empty `### Migration`.
   `builtin_tools` and `allowed_tools`. Host-connector Sessions read resources
   only from selected MCP servers, using the shared CLI implementation.
 
+- Python `Session(new_session_id=...)` and Node `SessionOptions.newSessionId`
+  pass the Host's chosen id to `SessionCreateConfigV1.new_session_id`; an empty
+  string keeps generated ids, and persistence remains off in these wrappers.
 - Zig SDK provider and MCP refusal decoders expose typed reason enums and
   diagnostic fields. Unknown reasons fail decoding; wire JSON and ABI revision
   are unchanged.
@@ -125,9 +128,16 @@ empty `### Migration`.
   Host's or an imported one, and continues it. Both take the last three
   reserved words; a Host that zeroes the config keeps today's behavior.
   `new_session_id` (offset 64, making the config 80 bytes) creates a fresh
-  Session under the Host's id; an id with a saved transcript is refused, so
-  for one id exactly one of the two succeeds.
-- The Jobs table (40 bytes, Revision 30), the root's thirteenth: `list`,
+  Session under the Host's id; with persistence enabled, an id with a saved
+  transcript is refused. Once no live Session holds that id, exactly one of
+  the two succeeds.
+- `jobs.stop_all` stops and joins background work while keeping the Session,
+  conversation, local task ledger and job records readable until destroy. It
+  appends a status-only slot at offset 48; the Jobs table is now 56 bytes.
+  It is idle-only, idempotent and also permits cleanup after a poisoned Run.
+  Zig exposes `stopAll`, Rust `stop_all`, Python `stop_background_work`, and
+  Node `stopBackgroundWork`.
+- The Jobs table (56 bytes, Revision 30), the root's thirteenth: `list`,
   `describe` and `cancel` take the Session handle and list, read the output
   of and stop its background shell commands and cron jobs; `take_due` hands
   the Host the cron prompts due now, to run as Runs. Naming a cron tool in
@@ -135,7 +145,16 @@ empty `### Migration`.
   `ScheduleWakeup`; `list` returns a
   `revision` and, given the last one in `if_changed_from`, says whether
   anything changed. The Zig SDK exposes it as `Api.jobs()`, Rust as
-  `Api::jobs()`.
+  `Api::jobs()`. `list_tasks` takes `{}` and returns the Session's local task
+  ledger with progress, claim and completion metadata. It is safe during a Run
+  and from its callbacks, and is exposed by all four SDKs. Python and Node also
+  accept explicit selections of `TaskCreate`, `TaskUpdate`, `TaskList`,
+  `TaskGet` and `TaskStop`.
+- `TaskUpdate` copies updated text fields into the task store's allocator
+  under its lock. A tool worker's temporary arena no longer owns the task's
+  subject, description, activity or owner, so later ledger reads and Runs
+  retain the values after that worker returns. The existing move-based
+  `TaskStore.update` entry keeps its ownership contract.
 - The Kg table (32 bytes, Revision 30), the root's fourteenth: `status`,
   `plan_view` and `sync` report the project's TinyKG with the reason and fix
   when it cannot be reached, render its plan and re-import auto-memory, as
@@ -239,6 +258,13 @@ empty `### Migration`.
   `INVALID_ARGUMENT`. Python `Runtime(preview=True)` and Node.js
   `new Runtime({preview: true})` still enable every feature.
 
+### Fixed
+
+- An explicit `RuntimeSettingsV1.state_dir` now also selects the Session
+  workspace's state root. Team files and workspace-scoped durable stores no
+  longer fall back to `workspace_home/.metacodes` when that override is set.
+  New and restored Sessions share the fix; C layouts and revision are unchanged.
+
 ### Migration
 
 - Configuration MCP is opt-in and cannot be combined with a catalog MCP
@@ -254,12 +280,20 @@ empty `### Migration`.
   tool lists and select an MCP tool from each catalog server they may reach.
   A direct call to an unoffered tool, including `Write` when only `ApplyPatch`
   is offered, now returns `unknown_tool` without asking the Host.
+- A Host using `RuntimeSettingsV1.state_dir` needs no new field; its Session
+  workspace now writes state below that directory too.
 
 - Existing `complete_login` callers need no change. A Host that needs live-session
   rollback may use `action: "store"`, bind its session, then explicitly finish or
   roll back the pending login.
 - Pin the revision-30 library, manifest, header and SDK together; a
   revision-29 consumer is refused at discovery.
+- A hand-written `SessionCreateConfigV1` expects 80 bytes and the
+  `new_session_id` view at offset 64; leave it empty to generate an id.
+- A hand-written Jobs table declaration appends `list_tasks` at offset 40,
+  `stop_all` at offset 48, and
+  expects 56 bytes with all six slots non-null. The library returns an owned
+  JSON task snapshot; release it with `buffer_release` as for the other calls.
 - Initialize `RuntimeConfigV1.progress_updates` to 0 and `settings` to null
   (or zero the struct) unless you use them; `RuntimeConfigV1` keeps its 96
   bytes and has no reserved word left.
@@ -279,6 +313,8 @@ empty `### Migration`.
   three slots each and a 16-byte `teamwork` table at 136, a 72-byte Session
   table with eight slots, a 104-byte Session Control table with twelve, a
   112-byte MCP table with thirteen slots, a 40-byte Skill table with four and a
+  104, a 40-byte `transcript` table at 112, a 48-byte `jobs` table at 120,
+  a 32-byte `kg` table at 128 and a 40-byte `teamwork` table at 136, a 72-byte Session
   table with eight slots, a 128-byte Session Control table with fifteen, a
   104-byte MCP table with twelve slots, a 40-byte Skill table with four and a
   40-byte Team table with four; the header's

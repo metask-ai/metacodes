@@ -230,6 +230,63 @@ pub const TaskStore = struct {
         return dupeViews(allocator, self.tasks.items, null);
     }
 
+    pub const LedgerEntry = struct {
+        id: []const u8,
+        subject: []const u8,
+        description: []const u8,
+        active_form: ?[]const u8,
+        owner: ?[]const u8,
+        status: TaskStatus,
+        completed_ms: i64,
+        claim_seq: u64,
+        claimed_by: ?[]const u8,
+        claimed_at_ms: i64,
+        blocks: []const []const u8,
+        blocked_by: []const []const u8,
+    };
+
+    pub const LedgerSnapshot = struct {
+        arena: std.heap.ArenaAllocator,
+        tasks: []const LedgerEntry,
+
+        pub fn deinit(self: *LedgerSnapshot) void {
+            self.arena.deinit();
+            self.* = undefined;
+        }
+    };
+
+    pub fn snapshotLedger(self: *TaskStore, backing: std.mem.Allocator) error{OutOfMemory}!LedgerSnapshot {
+        var arena = std.heap.ArenaAllocator.init(backing);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        const entries = try a.alloc(LedgerEntry, self.tasks.items.len);
+        for (self.tasks.items, entries) |task, *entry| {
+            entry.* = .{
+                .id = try a.dupe(u8, task.id),
+                .subject = try a.dupe(u8, task.subject),
+                .description = try a.dupe(u8, task.description),
+                .active_form = if (task.active_form) |s| try a.dupe(u8, s) else null,
+                .owner = if (task.owner) |s| try a.dupe(u8, s) else null,
+                .status = task.status,
+                .completed_ms = task.completed_ms,
+                .claim_seq = task.claim_seq,
+                .claimed_by = if (task.claimed_by) |s| try a.dupe(u8, s) else null,
+                .claimed_at_ms = task.claimed_at_ms,
+                .blocks = try copyLedgerIds(a, task.blocks.items),
+                .blocked_by = try copyLedgerIds(a, task.blocked_by.items),
+            };
+        }
+        return .{ .arena = arena, .tasks = entries };
+    }
+
+    fn copyLedgerIds(a: std.mem.Allocator, ids: []const []const u8) error{OutOfMemory}![]const []const u8 {
+        const copy = try a.alloc([]const u8, ids.len);
+        for (ids, copy) |id, *out| out.* = try a.dupe(u8, id);
+        return copy;
+    }
+
     /// 本 agent 该处理的进行中任务:先是自己的(最近认领在前,与 latestInProgress 同一
     /// 规则),再是别人租约已过期的(expired_claim = true,同样最近在前);别人仍持有的不含。
     /// 共享镜像先重放磁盘:队友/别的会话刚接手或关闭的行不能按陈旧的本地副本被点名。
@@ -863,6 +920,37 @@ pub const TaskStore = struct {
     ) !void {
         _ = self.mutex.lock(); // task#19
         defer _ = self.mutex.unlock();
+        return self.updateLocked(id, opts);
+    }
+
+    pub fn updateBorrowed(
+        self: *TaskStore,
+        id: []const u8,
+        opts: struct {
+            subject: ?[]const u8 = null,
+            description: ?[]const u8 = null,
+            active_form: ?[]const u8 = null,
+            owner: ?[]const u8 = null,
+        },
+    ) !void {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        const a = self.allocator;
+        const owned = copied: {
+            const subject = if (opts.subject) |s| try a.dupe(u8, s) else null;
+            errdefer if (subject) |s| a.free(s);
+            const description = if (opts.description) |s| try a.dupe(u8, s) else null;
+            errdefer if (description) |s| a.free(s);
+            const active_form = if (opts.active_form) |s| try a.dupe(u8, s) else null;
+            errdefer if (active_form) |s| a.free(s);
+            const owner = if (opts.owner) |s| try a.dupe(u8, s) else null;
+            errdefer if (owner) |s| a.free(s);
+            break :copied .{ .subject = subject, .description = description, .active_form = active_form, .owner = owner };
+        };
+        return self.updateLocked(id, owned);
+    }
+
+    fn updateLocked(self: *TaskStore, id: []const u8, opts: anytype) !void {
         // 先用可变局部变量接管所有权(在任何可失败步骤之前,含下方 dupe/txn)。
         // 任一错误路径由 errdefer 释放。
         var subject = opts.subject;
@@ -950,6 +1038,72 @@ pub const TaskStore = struct {
 // ============================================================================
 
 const testing = std.testing;
+
+test "TaskStore: ledger snapshots own every field after the live tasks are removed" {
+    var store = TaskStore.init(testing.allocator);
+    defer store.deinit();
+    _ = try store.create("first", "description", "doing first");
+    _ = try store.create("second", "another", null);
+    try store.setClaimer("local");
+    try store.update("1", .{ .owner = try testing.allocator.dupe(u8, "worker") });
+    try store.updateStatus("1", .in_progress);
+    try store.addBlocks("1", &.{"2"});
+    try store.addBlockedBy("2", &.{"1"});
+    var snapshot = try store.snapshotLedger(testing.allocator);
+    defer snapshot.deinit();
+    try store.updateStatus("1", .deleted);
+    try store.updateStatus("2", .deleted);
+    try testing.expectEqual(@as(usize, 2), snapshot.tasks.len);
+    const first = snapshot.tasks[0];
+    try testing.expectEqualStrings("first", first.subject);
+    try testing.expectEqualStrings("description", first.description);
+    try testing.expectEqualStrings("doing first", first.active_form.?);
+    try testing.expectEqualStrings("worker", first.owner.?);
+    try testing.expectEqualStrings("local", first.claimed_by.?);
+    try testing.expect(first.status == .in_progress);
+    try testing.expect(first.claim_seq > 0);
+    try testing.expect(first.claimed_at_ms > 0);
+    try testing.expectEqualStrings("2", first.blocks[0]);
+    try testing.expectEqualStrings("1", snapshot.tasks[1].blocked_by[0]);
+}
+
+test "TaskStore: borrowed field updates keep the old row on allocation failure" {
+    const BorrowedUpdateProbe = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var store = TaskStore.init(a);
+            defer store.deinit();
+            _ = try store.create("old", "old description", "old activity");
+            store.updateBorrowed("1", .{
+                .subject = "new",
+                .description = "new description",
+                .active_form = "new activity",
+                .owner = "worker",
+            }) catch |err| {
+                const task = store.get("1").?;
+                try testing.expectEqualStrings("old", task.subject);
+                try testing.expectEqualStrings("old description", task.description);
+                try testing.expectEqualStrings("old activity", task.active_form.?);
+                try testing.expect(task.owner == null);
+                return err;
+            };
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, BorrowedUpdateProbe.run, .{});
+}
+
+test "TaskStore: ledger snapshots release partial copies on allocation failure" {
+    var store = TaskStore.init(testing.allocator);
+    defer store.deinit();
+    _ = try store.create("first", "description", "doing first");
+    try store.addBlocks("1", &.{ "2", "3" });
+    const Probe = struct {
+        fn snapshot(a: std.mem.Allocator, tasks: *TaskStore) !void {
+            var view = try tasks.snapshotLedger(a);
+            defer view.deinit();
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Probe.snapshot, .{&store});
+}
 
 test "TaskStore: create/get/update/delete cycle" {
     var store = TaskStore.init(testing.allocator);

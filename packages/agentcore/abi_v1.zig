@@ -7252,6 +7252,8 @@ fn buildAbiSession(
         config.provider_kind,
         config.protocol_kind_code,
     ) orelse return error.InvalidProviderProtocol;
+    var workspace = config.workspace;
+    if (workspace.state_root.len == 0) workspace.state_root = runtime_settings.stateDirectoryOverride();
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
         .openai_protocol = openai_protocol,
@@ -7260,7 +7262,7 @@ fn buildAbiSession(
         .base_url = config.base_url,
         .permission_mode = config.permission_mode,
         .permission_rules = config.permission_rules,
-        .workspace = config.workspace,
+        .workspace = workspace,
         .kg_state_root = if (core.state_root.resolve()) |resolved| resolved.path else |_| "",
         .kg_service_executable = runtime_settings.kgServiceExecutable(),
         .metask_ledger = usesMetaskGateway(config.base_url),
@@ -8342,6 +8344,22 @@ fn sessionDestroy(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) 
         return failError(if (err == error.SessionBusy) wire.STATUS_BUSY else wire.STATUS_INVALID_STATE, err, out_error);
     };
     deinitAbiSession(self, runtime);
+    return wire.STATUS_OK;
+}
+
+fn sessionStopBackground(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    emptyError(out_error);
+    const self = sessionFrom(handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session is required", out_error));
+    const runtime = self.runtime orelse
+        return fail(wire.STATUS_INVALID_STATE, "Session has no owning Runtime", out_error);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    if (!self.tryBeginMutation()) return fail(wire.STATUS_BUSY, "Session has an active facade call", out_error);
+    defer self.finishMutation();
+    self.core_session.stopBackgroundWork() catch |err|
+        return failError(if (err == error.SessionBusy) wire.STATUS_BUSY else wire.STATUS_INVALID_STATE, err, out_error);
+    self.teamwork.deinit();
     return wire.STATUS_OK;
 }
 
@@ -9616,6 +9634,7 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         .model = route.model,
         .base_url = base_url,
     }, failure);
+    self.core_session.metask_ledger = usesMetaskGateway(base_url);
     self.commitDurableReplacement(projected);
     self.setTranscriptModel(route.model);
     return session_route.writeRoute(failure, route);
@@ -9696,6 +9715,11 @@ fn jobsList(self: *AbiSession, request: []const u8, failure: *auth_login.Failure
     return jobs_admin.list(self.core_session, request, failure);
 }
 
+fn jobsListTasks(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return @import("task_ledger.zig").list(self.core_session, request, failure);
+}
+
 fn jobsDescribe(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
     return jobs_admin.describe(self.core_session, request, failure);
@@ -9747,6 +9771,8 @@ const jobs_api_v1 = wire.JobsApiV1{
     .describe = SessionJsonCall(jobsDescribe).run,
     .cancel = SessionJsonCall(jobsCancel).run,
     .take_due = SessionJsonCall(jobsTakeDue).run,
+    .list_tasks = SessionJsonCall(jobsListTasks).run,
+    .stop_all = sessionStopBackground,
 };
 
 const teamwork_api_v1 = wire.TeamworkApiV1{

@@ -484,6 +484,7 @@ class Session:
         base_url: Optional[str] = None,
         workspace: str = ".",
         workspace_home: Optional[str] = None,
+        new_session_id: str = "",
         tools: Optional[Sequence[str]] = None,
         permission_mode: str = "default",
         shell: str = "disabled",
@@ -558,6 +559,7 @@ class Session:
         config = n.SessionCreateConfig(struct_size=ctypes.sizeof(n.SessionCreateConfig))
         config.host = ctypes.pointer(host)
         config.model = arena.view(model)
+        config.new_session_id = arena.view(new_session_id)
 
         self._event_fn = n.OnEventFn(self._event)
         self._ui_fn = n.OnUiRequestFn(self._ui_request)
@@ -846,6 +848,28 @@ class Session:
         )
         self._lib.check("session.set_model", status, diagnostic)
         self.model = model
+
+    def stop_background_work(self) -> None:
+        diagnostic = n.OwnedBytes()
+        with self._handle_lock:
+            if not self._handle:
+                raise RuntimeError("the Session is closed")
+            status = self._lib.api.jobs.contents.stop_all(self._handle, ctypes.byref(diagnostic))
+        self._lib.check("jobs.stop_all", status, diagnostic)
+
+    def list_tasks(self) -> Dict[str, Any]:
+        arena = n.ViewArena()
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        with self._handle_lock:
+            if not self._handle:
+                raise RuntimeError("the Session is closed")
+            call = self._lib.api.jobs.contents.list_tasks
+            status = call(self._handle, arena.view("{}"), ctypes.byref(output), ctypes.byref(diagnostic))
+        if status != n.STATUS_OK:
+            self._lib.take_bytes(output)
+        self._lib.check("jobs.list_tasks", status, diagnostic)
+        return json.loads(self._lib.take_bytes(output).decode("utf-8"))
 
     def set_permission_mode(self, mode: str) -> None:
         permission_code = n.permission_mode_code(mode)
