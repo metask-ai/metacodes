@@ -17,7 +17,6 @@ const pfs = @import("platform").fs;
 const net = @import("platform").net;
 const rng = @import("platform").rng;
 const util_fs = @import("metacodes-base").util.fs;
-const common = @import("metacodes-guard").tools.common;
 const identity_mod = @import("identity.zig");
 const KgClient = @import("../client.zig").KgClient;
 
@@ -264,7 +263,7 @@ fn ensureStore(allocator: std.mem.Allocator, cli_path: []const u8, store_path: [
     const cli_z = allocator.dupeZ(u8, cli_path) catch return Error.OutOfMemory;
     defer allocator.free(cli_z);
     const argv = [_]?[*:0]const u8{ cli_z.ptr, "init", store_z.ptr, null };
-    const stdout = common.spawnCaptureStdoutAbortableTimed(&argv, allocator, null, STORE_INIT_TIMEOUT_MS) catch
+    const stdout = @import("metacodes-base").util.spawn.captureStdout(&argv, allocator, null, STORE_INIT_TIMEOUT_MS, 0) catch
         return Error.StoreInitFailed;
     allocator.free(stdout);
     if (!pfs.exists(store_z.ptr)) return Error.StoreInitFailed;

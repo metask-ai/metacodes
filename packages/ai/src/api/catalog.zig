@@ -77,6 +77,12 @@ pub const Catalog = struct {
         pub fn supportsReasoning(self: Entry, effort: types.ReasoningEffort) bool {
             return (self.reasoning_mask & reasoningBit(effort)) != 0;
         }
+
+        pub fn reasoningLevels(self: Entry) ReasoningLevels {
+            var levels: ReasoningLevels = .{ .buffer = undefined, .len = 0 };
+            levels.len = reasoningOptions(self.reasoning_mask, &levels.buffer).len;
+            return levels;
+        }
     };
 
     pub fn init(allocator: std.mem.Allocator) Catalog {
@@ -278,6 +284,15 @@ pub const none_withheld: u8 = 1 << 7;
 
 /// `none` first, then every level `mask` declares, low to max.
 pub const ReasoningOptions = [6]types.ReasoningEffort;
+
+pub const ReasoningLevels = struct {
+    buffer: ReasoningOptions,
+    len: usize,
+
+    pub fn slice(self: *const ReasoningLevels) []const types.ReasoningEffort {
+        return self.buffer[0..self.len];
+    }
+};
 
 /// The reasoning menu for a model (`/models`, `/login`, `metacodes login`):
 /// `none` unless the catalog withholds it, then each level its catalog entry

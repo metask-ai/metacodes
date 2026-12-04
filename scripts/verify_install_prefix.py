@@ -30,7 +30,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-ALLOWED_ENTRIES = frozenset(("bin", "bin/metacodes", "bin/metacodes.exe", "bin/metacodes-fs-helper", "bin/metacodes-fs-helper.exe", "vendor", "vendor/tinykg", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
+ALLOWED_ENTRIES = frozenset(("bin", "bin/metacodes", "bin/metacodes.exe", "bin/metacodes-fs-helper", "bin/metacodes-fs-helper.exe", "bin/metacodes-runner", "bin/metacodes-runner.exe", "vendor", "vendor/tinykg", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
 RIPGREP_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/ripgrep-LICENSE-MIT", "bin/rg", "bin/rg.exe"))
 BUSYBOX_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/busybox-LICENSE", "bin/busybox", "bin/busybox.exe"))
 # release:stage adds the unit's own licence, TinyKG's, the notices, the docs,
@@ -111,9 +111,11 @@ def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str
     if any(p.endswith(".exe") for p in actual if p.startswith("bin/")):
         expected.remove("bin/metacodes")
         expected.remove("bin/metacodes-fs-helper")
+        expected.remove("bin/metacodes-runner")
     else:
         expected.remove("bin/metacodes.exe")
         expected.remove("bin/metacodes-fs-helper.exe")
+        expected.remove("bin/metacodes-runner.exe")
     if ripgrep:
         if "bin/rg.exe" in actual:
             expected.remove("bin/rg")

@@ -16,6 +16,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
 const picker_mod = cc.repl_model_picker;
@@ -122,7 +123,7 @@ const Case = struct {
 
     /// The config `main` hands `App.init` on the historical path: no provider
     /// named, no `--api-key`, no Metask session login.
-    fn config(self: *Case, argv: []const [*:0]const u8) !cc.types_mod.Config {
+    fn config(self: *Case, argv: []const [*:0]const u8) !core.types_mod.Config {
         var parsed = cc.parseArgsForTest(argv, self.arena.allocator());
         try std.testing.expect(parsed.parse_error == null);
         parsed.state_root = self.root;
@@ -188,7 +189,7 @@ fn waitUntil(app: *App, comptime done: fn (*App) bool) !void {
 }
 
 fn sendOneTurn(app: *App, server: *harness.MockServer) !harness.CapturedRequest {
-    const empty: []const cc.types_mod.ApiMessage = &.{};
+    const empty: []const core.types_mod.ApiMessage = &.{};
     var response = try app.api_client.sendMessageStream(empty, null, null);
     while (true) {
         const maybe = response.next() catch break;
@@ -449,8 +450,8 @@ test "L2 metask api-key route: a warm start offers the cached gateway models, an
     var server = try harness.MockServer.startCassette(&bodies, 0);
     defer server.stop();
     const messages_url = try allocator.dupeZ(u8, try server.urlOwned(allocator));
-    const key = cc.models_cache.Key.of(messages_url, .{ .name = "authorization", .value = "Bearer " ++ SESSION_KEY });
-    try cc.models_cache.store(allocator, case.root, key, messages_url, GATEWAY_MODELS, cc.util_time.nowUnix());
+    const key = core.models_cache.Key.of(messages_url, .{ .name = "authorization", .value = "Bearer " ++ SESSION_KEY });
+    try core.models_cache.store(allocator, case.root, key, messages_url, GATEWAY_MODELS, core.util_time.nowUnix());
 
     const argv = [_][*:0]const u8{ "metacodes", "--base-url", messages_url.ptr, "--model", "glm-5.3-flash" };
     const config = try case.config(&argv);
@@ -527,7 +528,7 @@ test "L2 metask api-key route: a pick for every future session stays current whe
     const app = try App.init(allocator, io_runtime.io(), config, SESSION_KEY);
     defer app.deinit();
     const host = try app.providerHost();
-    try std.testing.expect(host.kernel.currentOfferId().?.eql(try cc.provider_ids.OfferId.parse(&started_on)));
+    try std.testing.expect(host.kernel.currentOfferId().?.eql(try core.provider_ids.OfferId.parse(&started_on)));
 
     const deepseek = for (host.kernel.catalogSnapshot().items()) |*candidate| {
         if (candidate.provider_id.eqlText("deepseek") and std.mem.eql(u8, candidate.request_model_id, "deepseek-v4-pro")) break candidate;
@@ -583,13 +584,13 @@ test "L2 metask api-key route: a cold start waits for a /v1/models that never an
     const config = try case.config(&argv);
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
     defer io_runtime.deinit();
-    const started = cc.util_time.nowMs();
+    const started = core.util_time.nowMs();
     const app = try App.initWithOptions(std.testing.allocator, io_runtime.io(), config, SESSION_KEY, .{ .models_cache = true });
     defer app.deinit();
-    const waited = cc.util_time.nowMs() - started;
+    const waited = core.util_time.nowMs() - started;
 
-    try std.testing.expect(waited >= cc.models_cache.STARTUP_WAIT_MS - 100);
-    try std.testing.expect(waited < cc.models_cache.STARTUP_WAIT_MS + 3_000);
+    try std.testing.expect(waited >= core.models_cache.STARTUP_WAIT_MS - 100);
+    try std.testing.expect(waited < core.models_cache.STARTUP_WAIT_MS + 3_000);
     try std.testing.expectEqualStrings("GET /v1/models HTTP/1.1", requestLine(server.requestAt(0).?));
     try std.testing.expect(app.modelsRefreshRunning());
     try std.testing.expectEqual(@as(usize, 0), app.api_client.catalog.entries.items.len);
@@ -616,9 +617,9 @@ test "L2 metask api-key route: opening the key menu returns at once while the ac
     const app = try App.init(std.testing.allocator, io_runtime.io(), config, SESSION_KEY);
     defer app.deinit();
 
-    const started = cc.util_time.nowMs();
+    const started = core.util_time.nowMs();
     app.ensureApiKeyCatalog();
-    try std.testing.expect(cc.util_time.nowMs() - started < 1_000);
+    try std.testing.expect(core.util_time.nowMs() - started < 1_000);
     try std.testing.expect(app.apiKeyCatalogLoading());
     try waitForRequests(server, 2);
     try std.testing.expect(std.mem.startsWith(u8, requestLine(server.requestAt(1).?), "GET /api/v1/keys?"));
@@ -650,9 +651,9 @@ test "L2 metask api-key route: a key pick returns at once while that key's /v1/m
     app.ensureApiKeyCatalog();
     try waitUntil(app, App.takeApiKeyCatalog);
 
-    const started = cc.util_time.nowMs();
+    const started = core.util_time.nowMs();
     try app.selectApiKeyForModels(1);
-    try std.testing.expect(cc.util_time.nowMs() - started < 1_000);
+    try std.testing.expect(core.util_time.nowMs() - started < 1_000);
     try std.testing.expect(app.modelsRefreshRunning());
     try waitForRequests(server, 3);
     try std.testing.expectEqualStrings("Bearer " ++ KEY_DEV, headerValue(server.requestAt(2).?, "authorization").?);
@@ -673,24 +674,24 @@ test "L2 catalog transports: a server that accepts and never answers ends each G
     const io = io_runtime.io();
     const limit_ms: u32 = 300;
 
-    var started = cc.util_time.nowMs();
-    try std.testing.expectError(error.TimedOut, cc.api_catalog_fetch.fetchAnswer(allocator, io, .{ .url = models_url, .bearer = SESSION_KEY, .timeout_ms = limit_ms }));
+    var started = core.util_time.nowMs();
+    try std.testing.expectError(error.TimedOut, core.api_catalog_fetch.fetchAnswer(allocator, io, .{ .url = models_url, .bearer = SESSION_KEY, .timeout_ms = limit_ms }));
     try expectEndedNear(started, limit_ms);
 
     var http_client = std.http.Client{ .allocator = allocator, .io = io };
     defer http_client.deinit();
     var status: u16 = 0;
-    started = cc.util_time.nowMs();
-    try std.testing.expectError(error.TimedOut, cc.client_mod.getModelsList(allocator, &http_client, messages_url, .{ .header = .{ .name = "authorization", .value = "Bearer " ++ SESSION_KEY } }, &status, limit_ms));
+    started = core.util_time.nowMs();
+    try std.testing.expectError(error.TimedOut, core.client_mod.getModelsList(allocator, &http_client, messages_url, .{ .header = .{ .name = "authorization", .value = "Bearer " ++ SESSION_KEY } }, &status, limit_ms));
     try expectEndedNear(started, limit_ms);
 
-    started = cc.util_time.nowMs();
-    try std.testing.expectError(error.TimedOut, cc.api_api_keys.fetchList(allocator, io, models_url, SESSION_KEY, limit_ms));
+    started = core.util_time.nowMs();
+    try std.testing.expectError(error.TimedOut, core.api_api_keys.fetchList(allocator, io, models_url, SESSION_KEY, limit_ms));
     try expectEndedNear(started, limit_ms);
 }
 
 fn expectEndedNear(started: i64, limit_ms: u32) !void {
-    const waited = cc.util_time.nowMs() - started;
+    const waited = core.util_time.nowMs() - started;
     try std.testing.expect(waited >= limit_ms - 50);
     try std.testing.expect(waited < limit_ms + 3_000);
 }

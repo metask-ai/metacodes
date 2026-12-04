@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const core = @import("test_core");
 
 const verbs = cc.tui_verbs;
 
@@ -47,7 +48,7 @@ test "L2 TUI: spinner frames unicode/ascii 不越界" {
 
 test "L2 TUI TaskTab: 选 in_progress 的 active_form(无则 subject)" {
     const a = std.testing.allocator;
-    var store = cc.core_task_store.TaskStore.init(a);
+    var store = core.core_task_store.TaskStore.init(a);
     defer store.deinit();
 
     // 无 in_progress → null
@@ -65,7 +66,7 @@ test "L2 TUI TaskTab: 选 in_progress 的 active_form(无则 subject)" {
 
 test "L2 TUI TaskTab: 多个 in_progress 时显示最近认领的,不是最早开的僵尸任务" {
     const a = std.testing.allocator;
-    var store = cc.core_task_store.TaskStore.init(a);
+    var store = core.core_task_store.TaskStore.init(a);
     defer store.deinit();
     const zombie = try store.create("v189 旧思路", "d", null);
     const current = try store.create("v277 当前", "d", null);
@@ -79,7 +80,7 @@ test "L2 TUI TaskTab: 多个 in_progress 时显示最近认领的,不是最早�
 test "L2 TUI 任务清单:放不下时保留最近认领的进行中任务,其余按 待办>刚完成 补位,按清单序画" {
     const a = std.testing.allocator;
     const rr = cc.tui_render_region;
-    var store = cc.core_task_store.TaskStore.init(a);
+    var store = core.core_task_store.TaskStore.init(a);
     defer store.deinit();
     // 1..5 是开了没关的旧任务,6 是待办,7 刚完成,8 是当前任务(最后认领)。
     for (0..8) |_| _ = try store.create("t", "", null);
@@ -109,7 +110,7 @@ test "L2 TUI 任务清单:完成时戳比 now 大(上一次开机写入镜像)�
 
 test "L2 TUI TaskTab: 无 active_form 回退 subject" {
     const a = std.testing.allocator;
-    var store = cc.core_task_store.TaskStore.init(a);
+    var store = core.core_task_store.TaskStore.init(a);
     defer store.deinit();
     const t = try store.create("do the thing", "d", null);
     try store.updateStatus(t.id, .in_progress);

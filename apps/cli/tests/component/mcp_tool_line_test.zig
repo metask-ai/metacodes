@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
 const region_harness = @import("region_harness.zig");
@@ -195,9 +196,9 @@ test "L2 an MCP tool call reaches the TUI as a tool line: the tool and its argum
     try app.conversation.appendText(.user, "set the conveyor speed");
     var options = cc.session_service.buildRunOptions(app, null);
     options.max_turns = 3;
-    const result = try cc.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
+    const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
     t.region.leaveGenerating(app);
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     const second = server.requestAt(1).?.body();
     try std.testing.expect(std.mem.indexOf(u8, second, MESSAGE) != null);
@@ -258,9 +259,9 @@ test "L2 two MCP calls in one reply each reach the TUI as their call line with t
     try app.conversation.appendText(.user, "echo two things");
     var options = cc.session_service.buildRunOptions(app, null);
     options.max_turns = 3;
-    const result = try cc.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
+    const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
     t.region.leaveGenerating(app);
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
 
     const screen = try t.transcriptAlloc(.{});
@@ -321,9 +322,9 @@ test "L2 an MCP result whose text holds half a surrogate pair reaches the model 
     try app.conversation.appendText(.user, "echo it back");
     var options = cc.session_service.buildRunOptions(app, null);
     options.max_turns = 3;
-    const result = try cc.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
+    const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
     t.region.leaveGenerating(app);
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     const second = server.requestAt(1).?.body();
     const result_json = try toolResultContent(second);
@@ -371,9 +372,9 @@ test "L2 an MCP call the server marks as failed shows its first line of text in 
     try app.conversation.appendText(.user, "set the conveyor speed");
     var options = cc.session_service.buildRunOptions(app, null);
     options.max_turns = 3;
-    const result = try cc.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
+    const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
     t.region.leaveGenerating(app);
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     const second = server.requestAt(1).?.body();
     try std.testing.expect(std.mem.indexOf(u8, second, "line 3 is locked") != null);

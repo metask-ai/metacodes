@@ -48,6 +48,7 @@ import base64
 import hashlib
 import json
 import queue
+import socketserver
 import sys
 import threading
 import urllib.parse
@@ -348,8 +349,16 @@ class Handler(BaseHTTPRequestHandler):
         return {"access_token": "at-%d" % n, "token_type": "Bearer", "expires_in": 3600, "refresh_token": "rt-%d" % n, "scope": scope}
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
 def main():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LoopbackServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     sys.stdout.write("%d\n" % server.server_address[1])
     sys.stdout.flush()

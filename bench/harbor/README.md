@@ -3,9 +3,8 @@
 [Harbor](https://harborframework.com) runs agents on containerized benchmark
 tasks: Terminal-Bench 2.x and later, DeepSWE, and the datasets on Harbor Hub.
 `metacodes_agent.py` makes metacodes one of its installed agents, loaded by
-import path. It targets Harbor 0.26 and the upstream task format; the
-WorkBuddy-Bench overlay in `../workbuddy/` is a separate adapter for that
-benchmark's pinned Harbor fork and its local proxy.
+import path. It targets Harbor 0.26 and the upstream task format, which
+WorkBuddy-Bench also runs on (`adapters/_workbuddy.py`).
 
 | File | What it is |
 |---|---|
@@ -14,9 +13,9 @@ benchmark's pinned Harbor fork and its local proxy.
 | `smoke.py`, `smoke_provider.py`, `fixtures/smoke-task/` | zero-cost end-to-end smoke through the real `harbor run` |
 | `bench/` | Bench runtime: job projection, launches, durable workers, executors, providers, the `Workbench` facade |
 | `viewer/` | web page over the runtime ([viewer/README.md](viewer/README.md)) |
-| `cli.py` | `metacodes bench`: terminal presentation of the runtime |
+| `cli.py` | `metacodes-bench`: terminal presentation of the runtime |
 | `store/` | evaluation database (SQLite or PostgreSQL) the workbench syncs jobs into and reads from |
-| `suites/` | benchmark catalog (categories, harbor-registry / harbor-local / WorkBuddy suites) and the WorkBuddy runner |
+| `suites/` | benchmark catalog (categories, harbor-registry / harbor-local suites) |
 | `adapters/` | dataset adapters for harbor-local suites ([adapters/README.md](adapters/README.md)) |
 
 Contract tests: `bench/tests/test_harbor_adapter.py` (part of
@@ -150,7 +149,7 @@ The workbench defaults to the Metask account selected by `metacodes login`.
 Its model list uses the current CLI session's gateway and bearer. Legacy
 account logins combine all active keys/model groups; each launch uses the
 chosen model's matching credential. Existing
-gateway configurations stay in provider mode until `metacodes bench --auth
+gateway configurations stay in provider mode until `metacodes-bench --auth
 metask` is selected; see [account configuration](../BENCH_WORKBENCH.md#configure-execution).
 ## Smoke
 

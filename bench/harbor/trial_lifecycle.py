@@ -92,6 +92,17 @@ def docker_operations(task_dir):
     return found
 
 
+def harness_operations(trial_config):
+    from bench.harbor import harness_install
+
+    spec = harness_install.for_trial(trial_config)
+    if spec is None:
+        return []
+    registry = harness_install.npm_registry(trial_config)
+    return [Operation("harness:" + spec.key, "harness", spec.package + "@" + spec.version,
+                      lambda: harness_install.prepare(spec, registry))]
+
+
 def brief(error):
     return str(error)[-ERROR_LIMIT:]
 
@@ -160,10 +171,12 @@ class Ticket:
 
 
 class Scheduler:
-    def __init__(self, limit, poll_seconds, operations=None, now=utc_now, parallel=PREPARE_PARALLEL):
+    def __init__(self, limit, poll_seconds, operations=None, now=utc_now, parallel=PREPARE_PARALLEL,
+                 harness=harness_operations):
         self.limit = limit
         self.poll_seconds = poll_seconds
         self.operations = operations if operations is not None else docker_operations
+        self.harness = harness
         self.now = now
         self.parallel = parallel
         self.waiting = collections.deque()
@@ -199,6 +212,7 @@ class Scheduler:
             ticket.mark("prepare_started_at")
             try:
                 found = await self.offload(self.operations, ticket.task_dir)
+                found += self.harness(ticket.config)
             except Exception as exc:
                 ticket.prepared({"status": "skipped", "error": brief(f"{type(exc).__name__}: {exc}"), "items": []})
                 return

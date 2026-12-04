@@ -19,7 +19,7 @@ from bench.harbor.profiling import StreamMetrics, TimingRelay, routed_config, us
 from bench.harbor.bench import data
 from bench.harbor.bench.workbench import Workbench
 from bench.harbor.viewer import server
-from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
+from bench.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
 from bench.tests.test_harbor_viewer import _job, _trial, _write
 
 
@@ -86,6 +86,55 @@ class StreamTest(unittest.TestCase):
 
 
 class RelayTest(unittest.TestCase):
+    def test_prefixed_upstream_preserves_fixed_endpoints_and_credentials(self):
+        seen = []
+
+        class Provider(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.reply()
+
+            def do_POST(self):
+                self.reply()
+
+            def reply(self):
+                body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
+                seen.append((self.command, self.path, self.headers['Authorization'], body))
+                self.send_response(200)
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'{}')
+
+            def log_message(self, *_args):
+                pass
+
+        upstream = ThreadingHTTPServer(('127.0.0.1', 0), Provider)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        for base in ('/h200-glm', '/h200-glm/v1'):
+            for model_gateway in (False, True):
+                with self.subTest(base=base, model_gateway=model_gateway), tempfile.TemporaryDirectory() as temp, TimingRelay(
+                        f'http://127.0.0.1:{upstream.server_port}' + base, 'private-key', temp,
+                        bind='127.0.0.1', record=False, model_gateway=model_gateway) as relay:
+                    root = relay.url + ('' if model_gateway else '/task__one')
+                    for endpoint in ('/models', '/messages', '/chat/completions', '/responses'):
+                        body = None if endpoint == '/models' else b'{"input":"echo"}'
+                        request = urllib.request.Request(root + '/v1' + endpoint, data=body,
+                                                         headers={'Authorization': 'Bearer ' + relay.token})
+                        with urllib.request.urlopen(request, timeout=5) as response:
+                            self.assertEqual(response.read(), b'{}')
+                        self.assertEqual(seen[-1], ('GET' if body is None else 'POST',
+                                                  '/h200-glm/v1' + endpoint, 'Bearer private-key', body or b''))
+                    reached = len(seen)
+                    for path in ('/h200-glm/v1/responses', '/v1/../responses', '/v1/%2e%2e/responses', '/v1/files'):
+                        request = urllib.request.Request(root + path, data=b'{}',
+                                                         headers={'Authorization': 'Bearer ' + relay.token})
+                        with self.assertRaises(urllib.error.HTTPError) as caught:
+                            urllib.request.urlopen(request, timeout=5).close()
+                        self.assertEqual(caught.exception.code, 404)
+                        caught.exception.close()
+                    self.assertEqual(len(seen), reached)
+
     def test_idle_tls_connection_does_not_block_other_trials_or_shutdown(self):
         with tempfile.TemporaryDirectory() as temp:
             relay = TimingRelay('http://127.0.0.1:1', 'test-key', temp, bind='127.0.0.1', tls=True)
@@ -323,6 +372,16 @@ class RouteTest(unittest.TestCase):
             self.assertIsNone(problem(good))
             self.assertEqual(upstream_for({'auth_mode': 'provider', 'model': 'p/m', 'provider_config': str(path)}),
                              'https://h.example/v1')
+            self.assertIsNone(problem({'channels': [
+                {'protocol': 'openai_responses', 'base_url': 'https://h.example/h200-glm/v1'},
+                {'protocol': 'anthropic_messages', 'base_url': 'https://h.example/h200-glm'}]}))
+            self.assertIn('路径前缀', problem({'channels': [
+                {'protocol': 'openai_chat', 'base_url': 'https://h.example/first/v1'},
+                {'protocol': 'openai_responses', 'base_url': 'https://h.example/second/v1'}]}))
+            for target in ('https://h.example/a/../v1', 'https://h.example/%2e%2e/v1',
+                           'https://h.example/a//v1', 'https://u:p@h.example/v1', 'https://h.example/v1?token=x'):
+                with self.subTest(target=target):
+                    self.assertIn('base_url', problem({'channels': [{'protocol': 'openai_responses', 'base_url': target}]}))
             self.assertIn('channels', problem({}))
             self.assertIn('base_url', problem({'channels': [{'protocol': 'openai_chat', 'base_url': 'https://h.example/api/v4'}]}))
             self.assertIn('协议', problem({'channels': [{'protocol': 'gemini', 'base_url': 'https://h.example'}]}))
@@ -339,6 +398,16 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(channel['base_url'], 'http://172.17.0.1:1234/task__one/v1')
         self.assertEqual(channel['protocol'], 'openai_responses')
         self.assertEqual(original['custom_providers']['p']['channels'][0]['base_url'], 'https://provider.example/v1')
+
+    def test_prefixed_routes_use_canonical_container_endpoints(self):
+        original = {'custom_providers': {'p': {'channels': [
+            {'protocol': 'openai_responses', 'base_url': 'https://provider.example/h200-glm/v1'},
+            {'protocol': 'anthropic_messages', 'base_url': 'https://provider.example/h200-glm'}]}}}
+        changed = routed_config(original, 'p', 'http://172.17.0.1:1234', 'task__one')
+        self.assertEqual([c['base_url'] for c in changed['custom_providers']['p']['channels']],
+                         ['http://172.17.0.1:1234/task__one/v1', 'http://172.17.0.1:1234/task__one'])
+        self.assertEqual(original['custom_providers']['p']['channels'][0]['base_url'],
+                         'https://provider.example/h200-glm/v1')
 
 
 class MetricProjectionTest(unittest.TestCase):

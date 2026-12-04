@@ -23,6 +23,8 @@ const rng = @import("platform").rng;
 const sync = @import("platform").sync;
 const client_mod = @import("metacodes-ai").client;
 const pf = @import("metacodes-ai").api.provider_factory;
+const credential_mod = @import("metacodes-ai").api.credential_cell;
+const image_capability = @import("metacodes-ai").api.image_capability;
 const dialect_mod = @import("metacodes-ai").api.dialect;
 const types_mod = @import("metacodes-ai").types;
 const json_mod = @import("metacodes-ai").json;
@@ -365,6 +367,7 @@ pub const SpawnParams = struct {
     /// /add-dir realloc,借用悬挂 → 快照)。
     sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings = null,
     cwd_abs: []const u8 = "",
+    resolve_relative_paths: bool = false,
     home_dir: []const u8 = "",
     /// Host state root; job-owned copy in JobInput (survives the parent turn).
     state_root: []const u8 = "",
@@ -418,6 +421,7 @@ const JobInput = struct {
     // 深拷贝(job-owned;additional_dirs 深拷贝外层+每条,防 /add-dir realloc 悬挂)。cleanup 释放。
     sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings,
     cwd_abs: []u8,
+    resolve_relative_paths: bool,
     home_dir: []u8,
     state_root: []u8,
     artifact_root: []u8,
@@ -513,7 +517,61 @@ pub const AgentJobRegistry = struct {
     /// per-job provider 的正文阶段流空闲上限平覆盖;null = env/按 max_tokens 自动。测试注入小值。
     stream_body_idle_timeout_ms: ?u64 = null,
     token_renewal: client_mod.TokenRenewal = .{},
+    credential_cell: ?*credential_mod.Cell = null,
+    capability_declarations: image_capability.Declarations = .{},
+    ask_host_off_run_thread: bool = true,
     seq: u32 = 0,
+
+    pub const Endpoint = struct {
+        credential: credential_mod.Credential,
+        base_url: ?[]const u8,
+        model: []const u8,
+        provider_kind: types_mod.ProviderKind,
+        openai_protocol: types_mod.OpenAIProtocol = .chat_completions,
+        auth_scheme: ?@import("metacodes-ai").provider.credential.AuthScheme = null,
+        dialect: dialect_mod.DialectDeclaration = .{},
+    };
+
+    pub const Route = struct {
+        endpoint: Endpoint,
+        dialect_resolver: dialect_mod.Resolver = .builtin(),
+        limits: ?@import("metacodes-ai").api.model_limits.ModelLimitsSource = null,
+        token_renewal: client_mod.TokenRenewal = .{},
+        capability_declarations: image_capability.Declarations = .{},
+        ask_host_off_run_thread: bool = true,
+    };
+
+    pub fn initForRoute(route: Route) error{OutOfMemory}!AgentJobRegistry {
+        const endpoint = route.endpoint;
+        var registry = try initWithDialectResolver(std.heap.c_allocator, fixedKey(endpoint.credential), endpoint.base_url, endpoint.model, endpoint.provider_kind, endpoint.openai_protocol, route.dialect_resolver);
+        errdefer registry.deinit();
+        if (route.limits) |limits| try registry.installLimits(limits);
+        registry.auth_scheme = endpoint.auth_scheme;
+        registry.dialect = endpoint.dialect;
+        registry.credential_cell = credentialCell(endpoint.credential);
+        registry.token_renewal = route.token_renewal;
+        registry.capability_declarations = route.capability_declarations;
+        registry.ask_host_off_run_thread = route.ask_host_off_run_thread;
+        return registry;
+    }
+
+    fn fixedKey(credential: credential_mod.Credential) []const u8 {
+        return switch (credential) {
+            .fixed => |bytes| bytes,
+            .replaceable => "",
+        };
+    }
+
+    fn credentialCell(credential: credential_mod.Credential) ?*credential_mod.Cell {
+        return switch (credential) {
+            .fixed => null,
+            .replaceable => |cell| cell,
+        };
+    }
+
+    fn routeCredential(self: *const AgentJobRegistry) credential_mod.Credential {
+        return if (self.credential_cell) |cell| .{ .replaceable = cell } else .{ .fixed = self.api_key };
+    }
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -583,16 +641,13 @@ pub const AgentJobRegistry = struct {
         // that catalog; keeping the lock across the clone prevents a caller
         // racing close from reading the borrowed catalog after teardown starts.
         self.listLock();
-        if (self.closing) {
-            self.listUnlock();
-            return error.RegistryClosed;
-        }
-        var snapshot: ?@import("metacodes-ai").api.catalog.Catalog = null;
-        if (source.catalog) |catalog| snapshot = catalog.clone(self.allocator) catch |err| {
-            self.listUnlock();
-            return err;
-        };
         defer self.listUnlock();
+        if (self.closing) return error.RegistryClosed;
+        try self.installLimits(source);
+    }
+
+    fn installLimits(self: *AgentJobRegistry, source: @import("metacodes-ai").api.model_limits.ModelLimitsSource) error{OutOfMemory}!void {
+        const snapshot: ?@import("metacodes-ai").api.catalog.Catalog = if (source.catalog) |catalog| try catalog.clone(self.allocator) else null;
         if (self.catalog_snapshot) |*old| old.deinit();
         self.catalog_snapshot = snapshot;
         self.limits = source;
@@ -621,26 +676,20 @@ pub const AgentJobRegistry = struct {
     ///
     /// One call, because these fields are one decision: a registry holding this
     /// provider's key while still pointing at the previous provider's endpoint
-    /// would send the credential to the wrong vendor. Both allocations happen
+    /// would send the credential to the wrong vendor. Every allocation happens
     /// before the swap, so a failure leaves the previous route completely
     /// intact. Jobs already running keep the provider they were constructed
     /// with; this affects the ones spawned next.
-    pub fn setRoute(
-        self: *AgentJobRegistry,
-        api_key: []const u8,
-        base_url: ?[]const u8,
-        provider_kind: types_mod.ProviderKind,
-        openai_protocol: types_mod.OpenAIProtocol,
-        auth_scheme: ?@import("metacodes-ai").provider.credential.AuthScheme,
-        dialect: dialect_mod.DialectDeclaration,
-    ) !void {
-        const key_owned = try self.allocator.dupe(u8, api_key);
+    pub fn setRoute(self: *AgentJobRegistry, endpoint: Endpoint) error{ OutOfMemory, RegistryClosed }!void {
+        const key_owned = try self.allocator.dupe(u8, fixedKey(endpoint.credential));
         errdefer {
             @memset(key_owned, 0);
             self.allocator.free(key_owned);
         }
-        const url_owned: ?[]u8 = if (base_url) |url| try self.allocator.dupe(u8, url) else null;
+        const url_owned: ?[]u8 = if (endpoint.base_url) |url| try self.allocator.dupe(u8, url) else null;
         errdefer if (url_owned) |url| self.allocator.free(url);
+        const model_owned = try self.allocator.dupe(u8, endpoint.model);
+        errdefer self.allocator.free(model_owned);
 
         self.listLock();
         if (self.closing) {
@@ -650,15 +699,19 @@ pub const AgentJobRegistry = struct {
         defer self.listUnlock();
         const old_key = self.api_key;
         const old_url = self.base_url;
+        const old_model = self.model;
         self.api_key = key_owned;
+        self.credential_cell = credentialCell(endpoint.credential);
         self.base_url = url_owned;
-        self.provider_kind = provider_kind;
-        self.openai_protocol = openai_protocol;
-        self.auth_scheme = auth_scheme;
-        self.dialect = dialect;
+        self.model = model_owned;
+        self.provider_kind = endpoint.provider_kind;
+        self.openai_protocol = endpoint.openai_protocol;
+        self.auth_scheme = endpoint.auth_scheme;
+        self.dialect = endpoint.dialect;
         @memset(old_key, 0);
         self.allocator.free(old_key);
         if (old_url) |url| self.allocator.free(url);
+        self.allocator.free(old_model);
     }
 
     fn listLock(self: *AgentJobRegistry) void {
@@ -829,15 +882,15 @@ pub const AgentJobRegistry = struct {
         // construction so setRoute/setApiKey/setModel cannot free or replace
         // these slices mid-call.
         self.listLock();
-        var owned = pf.makeProviderOwningRoute(
+        var owned = pf.makeProviderOwningRouteFor(
             self.allocator,
             self.provider_kind,
-            self.api_key,
+            self.routeCredential(),
             self.model,
             self.base_url,
             self.openai_protocol,
             self.dialect_resolver,
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal },
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = self.limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations },
         ) catch |err| {
             self.listUnlock();
             return err;
@@ -903,6 +956,7 @@ pub const AgentJobRegistry = struct {
         permission_owned.match_ctx.home = home_owned;
         permission_owned.match_ctx.additional_dirs = adirs_owned;
         permission_owned.match_ctx.alloc = a;
+        if (!self.ask_host_off_run_thread) permission_owned.ui_requester = null;
 
         var active_skill_owned: ?ActiveSkillState = if (p.permission_ctx.active_skill) |skill|
             try ActiveSkillState.initFromPolicyFrame(a, skill.skill_name, skill.policy_frame)
@@ -939,6 +993,7 @@ pub const AgentJobRegistry = struct {
             .kg_projects_dir = p.kg_projects_dir,
             .sandbox = p.sandbox, // task#12:borrow(App-lifetime)
             .cwd_abs = cwd_owned,
+            .resolve_relative_paths = p.resolve_relative_paths,
             .home_dir = home_owned,
             .state_root = state_root_owned,
             .artifact_root = artifact_root_owned,
@@ -1412,15 +1467,15 @@ pub const AgentJobRegistry = struct {
         if (self.closing) return error.RegistryClosed;
         var limits = self.limits;
         if (limits) |*value| value.catalog = if (self.catalog_snapshot) |*catalog| catalog else null;
-        return pf.makeProviderOwningRoute(
+        return pf.makeProviderOwningRouteFor(
             std.heap.c_allocator,
             self.provider_kind,
-            self.api_key,
+            self.routeCredential(),
             self.model,
             self.base_url,
             self.openai_protocol,
             self.dialect_resolver,
-            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal },
+            .{ .auth_scheme = self.auth_scheme, .dialect = self.dialect, .limits = limits, .stream_idle_timeout_ms = self.stream_idle_timeout_ms, .stream_body_idle_timeout_ms = self.stream_body_idle_timeout_ms, .token_renewal = self.token_renewal, .capability_declarations = self.capability_declarations },
         );
     }
 
@@ -1749,6 +1804,7 @@ fn jobThreadMain(input: *JobInput) void {
         // task#12:后台 subagent 继承父 sandbox(否则 Bash 绕过用户 sandbox 配置)。
         .sandbox = input.sandbox,
         .cwd_abs = input.cwd_abs,
+        .resolve_relative_paths = input.resolve_relative_paths,
         .home_dir = input.home_dir,
         .state_root = input.state_root,
         .artifact_root = input.artifact_root,
@@ -1828,7 +1884,7 @@ test "AgentJobRegistry mutators reject a closing registry" {
 
     try testing.expectError(error.RegistryClosed, reg.setModel("new-model"));
     try testing.expectError(error.RegistryClosed, reg.setApiKey("new-key"));
-    try testing.expectError(error.RegistryClosed, reg.setRoute("new-key", null, .anthropic, .chat_completions, null, .{}));
+    try testing.expectError(error.RegistryClosed, reg.setRoute(.{ .credential = .{ .fixed = "new-key" }, .base_url = null, .model = "new-model", .provider_kind = .anthropic }));
     try testing.expectError(error.RegistryClosed, reg.setLimits(.{}));
     try testing.expectError(error.RegistryClosed, reg.makeProvider());
 }
@@ -2133,27 +2189,25 @@ test "task#18: drainNewlyDone 排终态 job 一次(done_emitted 防重复)+ 跳 
     try std.testing.expectEqual(@as(usize, 0), second.len);
 }
 
-test "issue #16: setRoute moves key, endpoint, and transport together" {
+test "issue #16: setRoute moves key, endpoint, transport and model together" {
     const a = std.testing.allocator;
     var reg = try AgentJobRegistry.init(a, "old-key", "https://old.invalid", "old-model", .anthropic);
     defer reg.deinit();
 
-    try reg.setRoute(
-        "new-key",
-        "https://new.invalid/api/coding/paas/v4",
-        .openai,
-        .chat_completions,
-        .{ .api_key_header = "x-api-key" },
-        .{ .route = .glm },
-    );
+    try reg.setRoute(.{
+        .credential = .{ .fixed = "new-key" },
+        .base_url = "https://new.invalid/api/coding/paas/v4",
+        .model = "new-model",
+        .provider_kind = .openai,
+        .auth_scheme = .{ .api_key_header = "x-api-key" },
+        .dialect = .{ .route = .glm },
+    });
     try std.testing.expectEqualStrings("new-key", reg.api_key);
     try std.testing.expectEqual(dialect_mod.Vendor.glm, reg.dialect.route.?);
     try std.testing.expectEqualStrings("https://new.invalid/api/coding/paas/v4", reg.base_url.?);
     try std.testing.expectEqual(types_mod.ProviderKind.openai, reg.provider_kind);
     try std.testing.expect(reg.auth_scheme != null);
-    // The model is a separate decision with its own seam; setRoute must not
-    // silently reset it.
-    try std.testing.expectEqualStrings("old-model", reg.model);
+    try std.testing.expectEqualStrings("new-model", reg.model);
 }
 
 test "issue #16: a failed setRoute leaves the previous route completely intact" {
@@ -2161,26 +2215,24 @@ test "issue #16: a failed setRoute leaves the previous route completely intact" 
     var reg = try AgentJobRegistry.init(a, "old-key", "https://old.invalid", "old-model", .anthropic);
     defer reg.deinit();
 
-    // Fail on the *second* allocation, so the key has already been duped: the
-    // swap must still not have happened. A registry holding the new key while
-    // pointing at the old endpoint would send the credential to the wrong
-    // vendor, which is the whole reason these move together.
-    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
-    reg.allocator = failing.allocator();
-    try std.testing.expectError(error.OutOfMemory, reg.setRoute(
-        "new-key",
-        "https://new.invalid",
-        .openai,
-        .chat_completions,
-        null,
-        .{ .route = .deepseek },
-    ));
-    reg.allocator = a;
+    for (0..3) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        reg.allocator = failing.allocator();
+        try std.testing.expectError(error.OutOfMemory, reg.setRoute(.{
+            .credential = .{ .fixed = "new-key" },
+            .base_url = "https://new.invalid",
+            .model = "new-model",
+            .provider_kind = .openai,
+            .dialect = .{ .route = .deepseek },
+        }));
+        reg.allocator = a;
 
-    try std.testing.expectEqualStrings("old-key", reg.api_key);
-    try std.testing.expectEqualStrings("https://old.invalid", reg.base_url.?);
-    try std.testing.expectEqual(types_mod.ProviderKind.anthropic, reg.provider_kind);
-    try std.testing.expect(reg.dialect.bound() == null);
+        try std.testing.expectEqualStrings("old-key", reg.api_key);
+        try std.testing.expectEqualStrings("https://old.invalid", reg.base_url.?);
+        try std.testing.expectEqualStrings("old-model", reg.model);
+        try std.testing.expectEqual(types_mod.ProviderKind.anthropic, reg.provider_kind);
+        try std.testing.expect(reg.dialect.bound() == null);
+    }
 }
 
 test "AgentJobRegistry provider inherits and defaults its model limits" {
@@ -2217,8 +2269,7 @@ test "a child provider keeps its route after setRoute and setModel free the regi
     var child = try reg.makeProvider();
     defer child.deinit();
 
-    try reg.setRoute("second-key", "http://127.0.0.1:9/second/v1/messages", .anthropic, .chat_completions, null, .{});
-    try reg.setModel("second-model");
+    try reg.setRoute(.{ .credential = .{ .fixed = "second-key" }, .base_url = "http://127.0.0.1:9/second/v1/messages", .model = "second-model", .provider_kind = .anthropic });
 
     const client = child.anthropicClient().?;
     const header = try client.credential.header(a, null);

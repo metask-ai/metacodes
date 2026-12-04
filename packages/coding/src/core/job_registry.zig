@@ -578,6 +578,54 @@ pub const JobRegistry = struct {
         return n;
     }
 
+    pub const BackgroundView = struct {
+        id: [12]u8,
+        monitor: bool,
+        status: JobStatus,
+        exit_code: ?i32,
+        started_ms: util_time.Millis,
+        ended_ms: ?util_time.Millis,
+        command_preview: []const u8,
+        stdout_path: ?[]const u8,
+        stderr_path: ?[]const u8,
+    };
+
+    pub fn backgroundJobsForOwner(self: *JobRegistry, allocator: std.mem.Allocator, owner: SessionId) ![]BackgroundView {
+        self.lock();
+        defer self.unlock();
+        self.reapExitedLocked();
+        var views: std.ArrayList(BackgroundView) = .empty;
+        errdefer views.deinit(allocator);
+        for (self.jobs.items) |*entry| {
+            if (entry.retention != .background or !std.mem.eql(u8, &entry.owner.bytes, &owner.bytes)) continue;
+            try views.append(allocator, backgroundView(entry));
+        }
+        return views.toOwnedSlice(allocator);
+    }
+
+    pub fn backgroundJobForOwner(self: *JobRegistry, id: []const u8, owner: SessionId) ?BackgroundView {
+        self.lock();
+        defer self.unlock();
+        self.reapExitedLocked();
+        const entry = self.getPtrLocked(id) orelse return null;
+        if (entry.retention != .background or !std.mem.eql(u8, &entry.owner.bytes, &owner.bytes)) return null;
+        return backgroundView(entry);
+    }
+
+    fn backgroundView(entry: *const JobEntry) BackgroundView {
+        return .{
+            .id = entry.id,
+            .monitor = entry.kind == .monitor,
+            .status = entry.status,
+            .exit_code = entry.exit_code,
+            .started_ms = entry.started_ms,
+            .ended_ms = entry.ended_ms,
+            .command_preview = entry.command_preview,
+            .stdout_path = if (entry.spool_released) null else entry.stdout_path,
+            .stderr_path = if (entry.spool_released) null else entry.stderr_path,
+        };
+    }
+
     /// 非阻塞 reap：对所有 running job waitpid(WNOHANG)，把已退出的状态更新。
     pub fn reapExited(self: *JobRegistry) void {
         self.lock();
@@ -1186,6 +1234,20 @@ fn readSpoolFrom(allocator: std.mem.Allocator, path: []const u8, offset: u64, ma
         filled += @intCast(n);
     }
     return allocator.realloc(out, filled);
+}
+
+pub const SpoolTail = struct {
+    bytes: []u8,
+    total: u64,
+};
+
+pub fn readSpoolTailAlloc(allocator: std.mem.Allocator, path: []const u8, max: usize) !SpoolTail {
+    const total = spoolFileSize(path) catch |err| switch (err) {
+        error.OpenFailed => return .{ .bytes = try allocator.alloc(u8, 0), .total = 0 },
+        else => return err,
+    };
+    const start = total -| max;
+    return .{ .bytes = try readSpoolFrom(allocator, path, start, @intCast(total - start)), .total = total };
 }
 
 fn spoolFileSize(path: []const u8) !u64 {

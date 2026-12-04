@@ -67,7 +67,7 @@ pub const AgentSet = struct {
     /// 标准加载入口。cwd 用于沿父级向上扫 project 级;"" 跳过。不读状态根下的
     /// personal agents(宿主经 loadFromStandardPathsWithPluginSources 传入状态根)。
     pub fn loadFromStandardPaths(self: *AgentSet, cwd: []const u8) !void {
-        return self.loadFromStandardPathsWithPluginSources(cwd, &.{}, "");
+        return self.loadFromStandardPathsWithPluginSources(cwd, &.{}, "", null);
     }
 
     /// 加载顺序严格保持 builtin < plugin < personal < project。插件 agent 的
@@ -80,6 +80,9 @@ pub const AgentSet = struct {
         /// Host state root; `<state_root>/agents` is the personal tier after
         /// `~/.claude/agents`. "" skips it.
         state_root: []const u8,
+        /// The home whose `.claude/agents` is the first personal tier; null
+        /// is the process's home.
+        home: ?[]const u8,
     ) !void {
         // 0. builtin
         try injectBuiltins(self);
@@ -90,8 +93,8 @@ pub const AgentSet = struct {
         }
 
         // 2. personal: ~/.claude/agents 然后 <state root>/agents
-        if (@import("platform").paths.homeDir()) |home| {
-            const claude_path = try std.fmt.allocPrint(self.allocator, "{s}/.claude/agents", .{home});
+        if (home orelse @import("platform").paths.homeDir()) |home_dir| {
+            const claude_path = try std.fmt.allocPrint(self.allocator, "{s}/.claude/agents", .{home_dir});
             defer self.allocator.free(claude_path);
             try self.loadFromDirRecursive(claude_path, .personal);
         }
@@ -103,7 +106,7 @@ pub const AgentSet = struct {
 
         // 2. project chain — 沿 cwd 向上找 .git
         if (cwd.len > 0) {
-            const root = @import("../skills/skill.zig").findRepoRoot(self.allocator, cwd) catch null;
+            const root = @import("metacodes-base").util.path.findRepoRoot(self.allocator, cwd) catch null;
             if (root) |r| {
                 defer self.allocator.free(r);
                 try self.loadProjectChain(r, cwd);

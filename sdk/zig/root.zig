@@ -58,6 +58,23 @@ pub const decodeSkillCatalog = protocol.decodeSkillCatalog;
 pub const decodeMcpCatalog = protocol.decodeMcpCatalog;
 pub const decodeSessionDescription = protocol.decodeSessionDescription;
 pub const decodeRestoreReport = protocol.decodeRestoreReport;
+pub const ProviderRefusalKind = protocol.ProviderRefusalKind;
+pub const McpRefusalKind = protocol.McpRefusalKind;
+pub const ProviderRefusal = protocol.ProviderRefusal;
+pub const McpRefusal = protocol.McpRefusal;
+pub const decodeProviderRefusal = protocol.decodeProviderRefusal;
+pub const decodeMcpRefusal = protocol.decodeMcpRefusal;
+pub const AuthRevocation = protocol.AuthRevocation;
+pub const AuthReplaced = protocol.AuthReplaced;
+pub const AuthImportErrorKind = protocol.AuthImportErrorKind;
+pub const AuthHostNotices = protocol.AuthHostNotices;
+pub const AuthMetaskLogout = protocol.AuthMetaskLogout;
+pub const AuthProviderLogout = protocol.AuthProviderLogout;
+pub const AuthLogoutResult = protocol.AuthLogoutResult;
+pub const AuthImportRefusal = protocol.AuthImportRefusal;
+pub const AuthImportResult = protocol.AuthImportResult;
+pub const decodeAuthLogoutResult = protocol.decodeAuthLogoutResult;
+pub const decodeAuthImportResult = protocol.decodeAuthImportResult;
 pub const decodeGoalDocument = protocol.decodeGoalDocument;
 pub const encodeUiResponse = protocol.encodeUiResponse;
 pub const encodeSkillArguments = protocol.encodeSkillArguments;
@@ -166,7 +183,11 @@ pub const Api = struct {
             !validateSessionApi(raw.session) or
             !validateSessionControlApi(raw.session_control) or
             !validateSkillApi(raw.skill) or !validateMcpApi(raw.mcp) or
-            !validateGoalApi(raw.goal) or !validateTeamApi(raw.team))
+            !validateGoalApi(raw.goal) or !validateTeamApi(raw.team) or
+            !validateAuthApi(raw.auth) or !validateProviderApi(raw.provider) or
+            !validateModelsApi(raw.models) or !validateAgentsApi(raw.agents) or
+            !validateTranscriptApi(raw.transcript) or !validateJobsApi(raw.jobs) or
+            !validateKgApi(raw.kg) or !validateTeamworkApi(raw.teamwork))
             return error.UnsupportedAbi;
         return .{ .raw = raw };
     }
@@ -192,6 +213,30 @@ pub const Api = struct {
     pub fn team(self: Api) TeamApi {
         return .{ .raw = self.raw.team.? };
     }
+    pub fn auth(self: Api) AuthApi {
+        return .{ .raw = self.raw.auth.? };
+    }
+    pub fn provider(self: Api) ProviderApi {
+        return .{ .raw = self.raw.provider.? };
+    }
+    pub fn models(self: Api) ModelsApi {
+        return .{ .raw = self.raw.models.? };
+    }
+    pub fn agents(self: Api) AgentsApi {
+        return .{ .raw = self.raw.agents.? };
+    }
+    pub fn transcript(self: Api) TranscriptApi {
+        return .{ .raw = self.raw.transcript.? };
+    }
+    pub fn jobs(self: Api) JobsApi {
+        return .{ .raw = self.raw.jobs.? };
+    }
+    pub fn kg(self: Api) KgApi {
+        return .{ .raw = self.raw.kg.? };
+    }
+    pub fn teamwork(self: Api) TeamworkApi {
+        return .{ .raw = self.raw.teamwork.? };
+    }
     pub fn bufferRelease(self: Api) types.BufferReleaseFnV1 {
         return self.raw.buffer_release.?;
     }
@@ -210,6 +255,12 @@ pub const RuntimeApi = struct {
     }
     pub fn destroy(self: RuntimeApi) types.RuntimeDestroyFnV1 {
         return self.raw.destroy.?;
+    }
+    pub fn lockProcessSpawn(self: RuntimeApi) types.LockProcessSpawnFnV1 {
+        return self.raw.lock_process_spawn.?;
+    }
+    pub fn unlockProcessSpawn(self: RuntimeApi) types.UnlockProcessSpawnFnV1 {
+        return self.raw.unlock_process_spawn.?;
     }
 };
 
@@ -351,6 +402,12 @@ pub const SessionApi = struct {
     pub fn updateCredential(self: SessionApi) types.SessionUpdateCredentialFnV1 {
         return self.raw.update_credential.?;
     }
+    pub fn runShell(self: SessionApi) types.SessionJsonRequestFnV1 {
+        return self.raw.run_shell.?;
+    }
+    pub fn requestBackground(self: SessionApi) types.SessionRequestBackgroundFnV1 {
+        return self.raw.request_background.?;
+    }
 };
 
 pub const SessionControlApi = struct {
@@ -391,6 +448,12 @@ pub const SessionControlApi = struct {
     pub fn rewindToUserMessage(self: SessionControlApi) types.SessionRewindToUserMessageFnV1 {
         return self.raw.rewind_to_user_message.?;
     }
+    pub fn setRunPolicy(self: SessionControlApi) types.SessionJsonRequestFnV1 {
+        return self.raw.set_run_policy.?;
+    }
+    pub fn reloadHooks(self: SessionControlApi) types.SessionJsonRequestFnV1 {
+        return self.raw.reload_hooks.?;
+    }
 };
 
 pub const SkillApi = struct {
@@ -406,6 +469,9 @@ pub const SkillApi = struct {
     /// replaces only the policy when the Catalog argument is null.
     pub fn bindPolicy(self: SkillApi) types.SessionBindSkillsFnV1 {
         return self.raw.bind_policy.?;
+    }
+    pub fn setOverrides(self: SkillApi) types.JsonRequestFnV1 {
+        return self.raw.set_overrides.?;
     }
 };
 
@@ -423,6 +489,30 @@ pub const McpApi = struct {
     }
     pub fn updateSelection(self: McpApi) types.SessionUpdateMcpFnV1 {
         return self.raw.update_selection.?;
+    }
+    pub fn listConfiguration(self: McpApi) types.JsonRequestFnV1 {
+        return self.raw.list_configuration.?;
+    }
+    pub fn editConfiguration(self: McpApi) types.JsonRequestFnV1 {
+        return self.raw.edit_configuration.?;
+    }
+    pub fn beginLogin(self: McpApi) types.McpBeginLoginFnV1 {
+        return self.raw.begin_login.?;
+    }
+    pub fn pollLogin(self: McpApi) types.McpPollLoginFnV1 {
+        return self.raw.poll_login.?;
+    }
+    pub fn submitLoginInput(self: McpApi) types.McpSubmitLoginInputFnV1 {
+        return self.raw.submit_login_input.?;
+    }
+    pub fn cancelLogin(self: McpApi) types.McpCancelLoginFnV1 {
+        return self.raw.cancel_login.?;
+    }
+    pub fn releaseLogin(self: McpApi) types.McpReleaseLoginFnV1 {
+        return self.raw.release_login.?;
+    }
+    pub fn logout(self: McpApi) types.JsonRequestFnV1 {
+        return self.raw.logout.?;
     }
 };
 
@@ -461,20 +551,101 @@ pub const TeamApi = struct {
     pub fn poll(self: TeamApi) types.TeamPollFnV1 {
         return self.raw.poll.?;
     }
+    pub fn deliverMessage(self: TeamApi) types.SessionJsonRequestFnV1 {
+        return self.raw.deliver_message.?;
+    }
+    pub fn readInbox(self: TeamApi) types.SessionJsonRequestFnV1 {
+        return self.raw.read_inbox.?;
+    }
 };
 
 fn validateTeamApi(raw: ?*const types.TeamApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.TeamApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.TeamApiV1) and api.reserved0 == 0 and
-        api.describe != null and api.poll != null;
+        api.describe != null and api.poll != null and api.deliver_message != null and
+        api.read_inbox != null;
+}
+
+pub const AuthApi = struct {
+    raw: *const types.AuthApiV1,
+
+    pub fn status(self: AuthApi) types.AuthStatusFnV1 {
+        return self.raw.status.?;
+    }
+    pub fn beginLogin(self: AuthApi) types.AuthBeginLoginFnV1 {
+        return self.raw.begin_login.?;
+    }
+    pub fn pollLogin(self: AuthApi) types.AuthPollLoginFnV1 {
+        return self.raw.poll_login.?;
+    }
+    pub fn submitLoginInput(self: AuthApi) types.AuthSubmitLoginInputFnV1 {
+        return self.raw.submit_login_input.?;
+    }
+    pub fn completeLogin(self: AuthApi) types.AuthCompleteLoginFnV1 {
+        return self.raw.complete_login.?;
+    }
+    pub fn cancelLogin(self: AuthApi) types.AuthCancelLoginFnV1 {
+        return self.raw.cancel_login.?;
+    }
+    pub fn releaseLogin(self: AuthApi) types.AuthReleaseLoginFnV1 {
+        return self.raw.release_login.?;
+    }
+    pub fn logout(self: AuthApi) types.AuthLogoutFnV1 {
+        return self.raw.logout.?;
+    }
+    pub fn importTokenResponse(self: AuthApi) types.AuthImportTokenResponseFnV1 {
+        return self.raw.import_token_response.?;
+    }
+};
+
+fn validateAuthApi(raw: ?*const types.AuthApiV1) bool {
+    const api = raw orelse return false;
+    if (@intFromPtr(api) % @alignOf(types.AuthApiV1) != 0) return false;
+    return api.struct_size == @sizeOf(types.AuthApiV1) and api.reserved0 == 0 and
+        api.status != null and api.begin_login != null and api.poll_login != null and
+        api.submit_login_input != null and api.complete_login != null and
+        api.cancel_login != null and api.release_login != null and api.logout != null and
+        api.import_token_response != null;
+}
+
+pub const ProviderApi = struct {
+    raw: *const types.ProviderApiV1,
+
+    pub fn list(self: ProviderApi) types.JsonQueryFnV1 {
+        return self.raw.list.?;
+    }
+    pub fn describe(self: ProviderApi) types.JsonRequestFnV1 {
+        return self.raw.describe.?;
+    }
+    pub fn addCustom(self: ProviderApi) types.JsonKeyedRequestFnV1 {
+        return self.raw.add_custom.?;
+    }
+    pub fn removeCustom(self: ProviderApi) types.JsonRequestFnV1 {
+        return self.raw.remove_custom.?;
+    }
+    pub fn setDefault(self: ProviderApi) types.JsonRequestFnV1 {
+        return self.raw.set_default.?;
+    }
+    pub fn probe(self: ProviderApi) types.JsonKeyedRequestFnV1 {
+        return self.raw.probe.?;
+    }
+};
+
+fn validateProviderApi(raw: ?*const types.ProviderApiV1) bool {
+    const api = raw orelse return false;
+    if (@intFromPtr(api) % @alignOf(types.ProviderApiV1) != 0) return false;
+    return api.struct_size == @sizeOf(types.ProviderApiV1) and api.reserved0 == 0 and
+        api.list != null and api.describe != null and api.add_custom != null and
+        api.remove_custom != null and api.set_default != null and api.probe != null;
 }
 
 fn validateRuntimeApi(raw: ?*const types.RuntimeApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.RuntimeApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.RuntimeApiV1) and api.reserved0 == 0 and
-        api.create != null and api.destroy != null;
+        api.create != null and api.destroy != null and
+        api.lock_process_spawn != null and api.unlock_process_spawn != null;
 }
 
 fn validateSessionApi(raw: ?*const types.SessionApiV1) bool {
@@ -482,7 +653,8 @@ fn validateSessionApi(raw: ?*const types.SessionApiV1) bool {
     if (@intFromPtr(api) % @alignOf(types.SessionApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.SessionApiV1) and api.reserved0 == 0 and
         api.create != null and api.destroy != null and api.run_input != null and api.abort != null and
-        api.submit_input != null and api.update_credential != null;
+        api.submit_input != null and api.update_credential != null and api.run_shell != null and
+        api.request_background != null;
 }
 
 fn validateSessionControlApi(raw: ?*const types.SessionControlApiV1) bool {
@@ -493,14 +665,15 @@ fn validateSessionControlApi(raw: ?*const types.SessionControlApiV1) bool {
         api.update_permission_rules != null and api.compact != null and
         api.abort_compact != null and api.export_checkpoint != null and
         api.set_prompt_profile != null and api.update_permission_mode != null and
-        api.rewind_to_user_message != null;
+        api.rewind_to_user_message != null and api.set_run_policy != null and api.reload_hooks != null;
 }
 
 fn validateSkillApi(raw: ?*const types.SkillApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.SkillApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.SkillApiV1) and api.reserved0 == 0 and
-        api.resolve_catalog != null and api.release_catalog != null and api.bind_policy != null;
+        api.resolve_catalog != null and api.release_catalog != null and api.bind_policy != null and
+        api.set_overrides != null;
 }
 
 fn validateMcpApi(raw: ?*const types.McpApiV1) bool {
@@ -508,7 +681,143 @@ fn validateMcpApi(raw: ?*const types.McpApiV1) bool {
     if (@intFromPtr(api) % @alignOf(types.McpApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.McpApiV1) and api.reserved0 == 0 and
         api.apply_configuration != null and api.refresh != null and api.describe != null and
-        api.update_selection != null;
+        api.update_selection != null and api.list_configuration != null and
+        api.edit_configuration != null and api.begin_login != null and api.poll_login != null and
+        api.submit_login_input != null and api.cancel_login != null and api.release_login != null and
+        api.logout != null;
+}
+
+pub const ModelsApi = struct {
+    raw: *const types.ModelsApiV1,
+
+    pub fn listOffers(self: ModelsApi) types.JsonRequestFnV1 {
+        return self.raw.list_offers.?;
+    }
+    pub fn validateSelection(self: ModelsApi) types.JsonRequestFnV1 {
+        return self.raw.validate_selection.?;
+    }
+    pub fn resolveSelection(self: ModelsApi) types.JsonRequestFnV1 {
+        return self.raw.resolve_selection.?;
+    }
+    pub fn usageQuota(self: ModelsApi) types.JsonRequestFnV1 {
+        return self.raw.usage_quota.?;
+    }
+};
+
+fn validateModelsApi(raw: ?*const types.ModelsApiV1) bool {
+    const api = raw orelse return false;
+    if (@intFromPtr(api) % @alignOf(types.ModelsApiV1) != 0) return false;
+    return api.struct_size == @sizeOf(types.ModelsApiV1) and api.reserved0 == 0 and
+        api.list_offers != null and api.validate_selection != null and
+        api.resolve_selection != null and api.usage_quota != null;
+}
+
+pub const AgentsApi = struct {
+    raw: *const types.AgentsApiV1,
+
+    pub fn list(self: AgentsApi) types.JsonRequestFnV1 {
+        return self.raw.list.?;
+    }
+};
+
+fn validateAgentsApi(raw: ?*const types.AgentsApiV1) bool {
+    const api = raw orelse return false;
+    if (@intFromPtr(api) % @alignOf(types.AgentsApiV1) != 0) return false;
+    return api.struct_size == @sizeOf(types.AgentsApiV1) and api.reserved0 == 0 and api.list != null;
+}
+
+pub const TranscriptApi = struct {
+    raw: *const types.TranscriptApiV1,
+
+    pub fn listSessions(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.list_sessions.?;
+    }
+    pub fn readMessages(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.read_messages.?;
+    }
+    pub fn resolveSessionId(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.resolve_session_id.?;
+    }
+    pub fn importSession(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.import_session.?;
+    }
+};
+
+fn validateTranscriptApi(raw: ?*const types.TranscriptApiV1) bool {
+    const api = raw orelse return false;
+    if (@intFromPtr(api) % @alignOf(types.TranscriptApiV1) != 0) return false;
+    return api.struct_size == @sizeOf(types.TranscriptApiV1) and api.reserved0 == 0 and
+        api.list_sessions != null and api.read_messages != null and api.resolve_session_id != null and
+        api.import_session != null;
+}
+
+pub const JobsApi = struct {
+    raw: *const types.JobsApiV1,
+
+    pub fn list(self: JobsApi) types.SessionJsonRequestFnV1 {
+        return self.raw.list.?;
+    }
+    pub fn describe(self: JobsApi) types.SessionJsonRequestFnV1 {
+        return self.raw.describe.?;
+    }
+    pub fn cancel(self: JobsApi) types.SessionJsonRequestFnV1 {
+        return self.raw.cancel.?;
+    }
+    pub fn takeDue(self: JobsApi) types.SessionJsonRequestFnV1 {
+        return self.raw.take_due.?;
+    }
+};
+
+fn validateJobsApi(raw: ?*const types.JobsApiV1) bool {
+    const api = raw orelse return false;
+    if (@intFromPtr(api) % @alignOf(types.JobsApiV1) != 0) return false;
+    return api.struct_size == @sizeOf(types.JobsApiV1) and api.reserved0 == 0 and
+        api.list != null and api.describe != null and api.cancel != null and api.take_due != null;
+}
+
+pub const KgApi = struct {
+    raw: *const types.KgApiV1,
+
+    pub fn status(self: KgApi) types.JsonRequestFnV1 {
+        return self.raw.status.?;
+    }
+    pub fn planView(self: KgApi) types.JsonRequestFnV1 {
+        return self.raw.plan_view.?;
+    }
+    pub fn sync(self: KgApi) types.JsonRequestFnV1 {
+        return self.raw.sync.?;
+    }
+};
+
+fn validateKgApi(raw: ?*const types.KgApiV1) bool {
+    const api = raw orelse return false;
+    if (@intFromPtr(api) % @alignOf(types.KgApiV1) != 0) return false;
+    return api.struct_size == @sizeOf(types.KgApiV1) and api.reserved0 == 0 and
+        api.status != null and api.plan_view != null and api.sync != null;
+}
+
+pub const TeamworkApi = struct {
+    raw: *const types.TeamworkApiV1,
+
+    pub fn snapshot(self: TeamworkApi) types.JsonRequestFnV1 {
+        return self.raw.snapshot.?;
+    }
+    pub fn prepare(self: TeamworkApi) types.SessionJsonRequestFnV1 {
+        return self.raw.prepare.?;
+    }
+    pub fn interview(self: TeamworkApi) types.SessionJsonRequestFnV1 {
+        return self.raw.interview.?;
+    }
+    pub fn start(self: TeamworkApi) types.SessionJsonRequestFnV1 {
+        return self.raw.start.?;
+    }
+};
+
+fn validateTeamworkApi(raw: ?*const types.TeamworkApiV1) bool {
+    const api = raw orelse return false;
+    if (@intFromPtr(api) % @alignOf(types.TeamworkApiV1) != 0) return false;
+    return api.struct_size == @sizeOf(types.TeamworkApiV1) and api.reserved0 == 0 and api.snapshot != null and
+        api.prepare != null and api.interview != null and api.start != null;
 }
 
 fn allZero(values: anytype) bool {

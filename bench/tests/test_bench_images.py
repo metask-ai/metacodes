@@ -1,4 +1,4 @@
-"""`metacodes bench pull`: task images are pulled or built on the executor before a run."""
+"""`metacodes-bench pull`: task images are pulled or built on the executor before a run."""
 from __future__ import annotations
 
 import contextlib
@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from bench.harbor import cli
 from bench.harbor.bench import egress, executors, images
-from scripts.eval.tests.posix_only import requires_posix_exec
+from bench.tests.posix_only import requires_posix_exec
 
 FAKE_DOCKER = r'''#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
@@ -86,7 +86,7 @@ class BenchPullTest(unittest.TestCase):
     def bench(self, *args):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = cli.main(["pull", "--state-root", str(self.tmp / "state"), "--suite", "humaneval",
+            code = cli.main(["pull", "--state-dir", str(self.tmp / "state"), "--suite", "humaneval",
                              "--dataset", f"humaneval={self.dataset}", "--json", *args])
         self.stderr = err.getvalue()
         return code, json.loads(out.getvalue()) if out.getvalue() else None

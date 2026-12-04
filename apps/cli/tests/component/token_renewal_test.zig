@@ -1,13 +1,14 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const net = @import("platform").net;
 
 const App = cc.app_module.App;
-const Slug = cc.provider_ids.Slug;
-const ui_request = cc.ui_request;
-const REFRESH_MARGIN_SECONDS = cc.provider_oauth.REFRESH_MARGIN_SECONDS;
+const Slug = core.provider_ids.Slug;
+const ui_request = core.ui_request;
+const REFRESH_MARGIN_SECONDS = core.provider_oauth.REFRESH_MARGIN_SECONDS;
 
 const ACCESS_1 = "fake-renewal-access-0001";
 const ACCESS_2 = "fake-renewal-access-0002";
@@ -122,17 +123,17 @@ const Case = struct {
         return self.io_runtime.io();
     }
 
-    fn config(self: *Case, argv: []const [*:0]const u8) !cc.types_mod.Config {
+    fn config(self: *Case, argv: []const [*:0]const u8) !core.types_mod.Config {
         var parsed = cc.parseArgsForTest(argv, self.arena.allocator());
         try std.testing.expect(parsed.parse_error == null);
         parsed.state_root = self.root;
         return parsed;
     }
 
-    fn storeOAuthLogin(self: *Case, provider: []const u8, outcome: cc.provider_oauth.RefreshOutcome) !void {
-        var session = try cc.provider_oauth.Session.initHome(std.testing.allocator, self.root, try Slug.parse(provider));
+    fn storeOAuthLogin(self: *Case, provider: []const u8, outcome: core.provider_oauth.RefreshOutcome) !void {
+        var session = try core.provider_oauth.Session.initHome(std.testing.allocator, self.root, try Slug.parse(provider));
         defer session.deinit();
-        try session.importOutcome(outcome, cc.util_time.nowUnix());
+        try session.importOutcome(outcome, core.util_time.nowUnix());
     }
 
     fn metaskApp(self: *Case, server: *harness.MockServer, wire: Wire) !*App {
@@ -300,12 +301,12 @@ fn leaveSecondsOnToken(app: *App, seconds_left: i64) void {
     const session = &app.oauth_session.?;
     session.mutex.lock();
     defer session.mutex.unlock();
-    session.tokens.?.expires_at = cc.util_time.nowUnix() + seconds_left;
+    session.tokens.?.expires_at = core.util_time.nowUnix() + seconds_left;
 }
 
 const RunOutcome = struct {
-    stop_reason: cc.agent_loop.StopReason,
-    failure: ?cc.api_model_error.Detail,
+    stop_reason: core.agent_loop.StopReason,
+    failure: ?core.api_model_error.Detail,
 };
 
 fn runOneTurn(app: *App, wait: *PermissionWait) !RunOutcome {
@@ -313,13 +314,13 @@ fn runOneTurn(app: *App, wait: *PermissionWait) !RunOutcome {
     var options = cc.session_service.buildRunOptions(app, null);
     options.max_turns = 4;
     options.ui_requester = wait.requester();
-    var failure: ?cc.api_model_error.Detail = null;
+    var failure: ?core.api_model_error.Detail = null;
     options.model_error_out = &failure;
     app.permission_ctx.ui_requester = wait.requester();
     defer app.permission_ctx.ui_requester = null;
-    var render = cc.writer_backend.WriterBackend.initNull();
+    var render = core.writer_backend.WriterBackend.initNull();
     const backend = render.backend();
-    const result = try cc.agent_loop.run(
+    const result = try core.agent_loop.run(
         &app.conversation,
         app.provider(),
         app.tool_defs,
@@ -343,7 +344,7 @@ fn expectRenewedBeforeSecondRequest(wire: Wire) !void {
     var wait = PermissionWait{ .app = app, .seconds_left_after = REFRESH_MARGIN_SECONDS - 30 };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 1), wait.asked);
     try std.testing.expectEqual(@as(usize, 4), server.requestCount());
     try expectCatalogFetch(server, 0);
@@ -373,7 +374,7 @@ fn expectNoRenewalWhileFresh(wire: Wire) !void {
     var wait = PermissionWait{ .app = app, .seconds_left_after = REFRESH_MARGIN_SECONDS + 30 };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 1), wait.asked);
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
     try expectCatalogFetch(server, 0);
@@ -404,8 +405,8 @@ test "L2 token renewal: a failed renewal sends the current token, and the gatewa
     var wait = PermissionWait{ .app = app, .seconds_left_after = REFRESH_MARGIN_SECONDS - 30 };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, outcome.stop_reason);
-    try std.testing.expectEqual(cc.api_model_error.Category.authentication, outcome.failure.?.category);
+    try std.testing.expectEqual(core.agent_loop.StopReason.api_error, outcome.stop_reason);
+    try std.testing.expectEqual(core.api_model_error.Category.authentication, outcome.failure.?.category);
     try std.testing.expectEqual(@as(usize, 5), server.requestCount());
     try expectCatalogFetch(server, 0);
     try expectRequest(server, 1, "/v1/messages", ACCESS_1);
@@ -430,7 +431,7 @@ test "L2 token renewal: a failed renewal leaves a token the gateway still accept
     var wait = PermissionWait{ .app = app, .seconds_left_after = REFRESH_MARGIN_SECONDS - 30 };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 4), server.requestCount());
     try expectCatalogFetch(server, 0);
     try expectRequest(server, 1, "/v1/messages", ACCESS_1);
@@ -454,7 +455,7 @@ test "L2 token renewal: a credential the client carries that is not the sign-in'
     var wait = PermissionWait{ .app = app, .seconds_left_after = REFRESH_MARGIN_SECONDS - 60 };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
     try expectCatalogFetch(server, 0);
     try expectRequest(server, 1, "/v1/messages", picked_key);
@@ -489,7 +490,7 @@ test "L2 token renewal: a route on an API key never renews or sends the sign-in'
     var wait = PermissionWait{ .app = app, .seconds_left_after = REFRESH_MARGIN_SECONDS - 30 };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 1), wait.asked);
     try expectNoTokenSent(relay, ACCESS_1);
     try expectNoTokenSent(relay, ACCESS_2);
@@ -511,7 +512,7 @@ fn houseOAuthDefinition(allocator: std.mem.Allocator, channel_origin: []const u8
     , .{ token_origin, channel_origin });
 }
 
-fn offerIdText(app: *App, provider: []const u8, model: []const u8) ![cc.provider_ids.OFFER_ID_TEXT_LEN]u8 {
+fn offerIdText(app: *App, provider: []const u8, model: []const u8) ![core.provider_ids.OFFER_ID_TEXT_LEN]u8 {
     const host = try app.providerHost();
     for (host.kernel.catalogSnapshot().items()) |offer| {
         if (!offer.provider_id.eqlText(provider)) continue;
@@ -526,7 +527,7 @@ fn offerIdText(app: *App, provider: []const u8, model: []const u8) ![cc.provider
 fn commitForSession(app: *App, provider: []const u8, model: []const u8) !void {
     const rendered = try offerIdText(app, provider, model);
     const host = try app.providerHost();
-    const offer = host.kernel.catalogSnapshot().find(try cc.provider_ids.OfferId.parse(&rendered)) orelse return error.OfferMissing;
+    const offer = host.kernel.catalogSnapshot().find(try core.provider_ids.OfferId.parse(&rendered)) orelse return error.OfferMissing;
     const outcome = try app.commitModelSelection(.{
         .offer_id = offer.offer_id,
         .offer_revision = offer.offer_revision,
@@ -567,7 +568,7 @@ test "L2 token renewal: a provider's own OAuth sign-in is renewed before a reque
     var wait = PermissionWait{ .app = app, .seconds_left_after = REFRESH_MARGIN_SECONDS - 30 };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 1), wait.asked);
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
     try expectRequest(server, 0, "/oauth/v1/messages", ACCESS_1);
@@ -601,7 +602,7 @@ test "L2 token renewal: a pick bound with a provider's own OAuth sign-in renews 
     var wait = PermissionWait{ .app = app, .seconds_left_after = REFRESH_MARGIN_SECONDS - 30 };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 1), wait.asked);
     try std.testing.expectEqual(@as(usize, 1), token.requestCount());
     try expectTokenRequest(token, 0, "/token", REFRESH_1);
@@ -624,8 +625,8 @@ const InFlightRequest = struct {
     }
 
     fn send(self: *InFlightRequest) !void {
-        const messages = [_]cc.types_mod.ApiMessage{
-            .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+        const messages = [_]core.types_mod.ApiMessage{
+            .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
         };
         var handle = try self.app.provider().sendStream(&messages, null, null, null, null, null, "");
         defer handle.deinit();
@@ -638,13 +639,13 @@ const InFlightRequest = struct {
 
 const ProviderSwitch = struct {
     app: *App,
-    profile: *const cc.provider_profile.ProviderProfile,
+    profile: *const core.provider_profile.ProviderProfile,
     done: std.atomic.Value(bool) = .init(false),
     failure: ?anyerror = null,
 
     fn run(self: *ProviderSwitch) void {
         defer self.done.store(true, .release);
-        const token = self.app.oauthAccessToken(self.profile, cc.util_time.nowUnix()) catch |err| {
+        const token = self.app.oauthAccessToken(self.profile, core.util_time.nowUnix()) catch |err| {
             self.failure = err;
             return;
         };
@@ -656,7 +657,7 @@ const ProviderSwitch = struct {
 };
 
 fn storedAccessToken(case: *Case, provider: []const u8) ![]u8 {
-    var session = try cc.provider_oauth.Session.initHome(std.testing.allocator, case.root, try Slug.parse(provider));
+    var session = try core.provider_oauth.Session.initHome(std.testing.allocator, case.root, try Slug.parse(provider));
     defer session.deinit();
     if (!try session.load()) return error.NoStoredLogin;
     return case.arena.allocator().dupe(u8, session.tokens.?.access_token);
@@ -693,7 +694,7 @@ test "L2 token renewal: switching the process's sign-in while a renewal is in fl
     var change = ProviderSwitch{ .app = app, .profile = house };
     const switcher = try std.Thread.spawn(.{}, ProviderSwitch.run, .{&change});
     var waited_ms: u32 = 0;
-    while (!change.done.load(.acquire) and waited_ms < 1500) : (waited_ms += 10) cc.util_time.sleepMs(10);
+    while (!change.done.load(.acquire) and waited_ms < 1500) : (waited_ms += 10) core.util_time.sleepMs(10);
     const switched_while_renewing = change.done.load(.acquire);
     server.releaseGatedResponse();
     sender.join();
@@ -746,10 +747,10 @@ const UnacceptedListener = struct {
 };
 
 fn waitWithin(done: *const std.atomic.Value(bool), limit_ms: i64) bool {
-    const started = cc.util_time.nowMs();
+    const started = core.util_time.nowMs();
     while (!done.load(.acquire)) {
-        if (cc.util_time.nowMs() - started >= limit_ms) return false;
-        cc.util_time.sleepMs(10);
+        if (core.util_time.nowMs() - started >= limit_ms) return false;
+        core.util_time.sleepMs(10);
     }
     return true;
 }
@@ -773,12 +774,12 @@ const TurnInThread = struct {
 fn runTurnAgainstSilentSite(app: *App, site: anytype) !RunOutcome {
     var wait = PermissionWait{ .app = app, .seconds_left_after = REFRESH_MARGIN_SECONDS - 30 };
     var turn = TurnInThread{ .app = app, .wait = &wait };
-    const started = cc.util_time.nowMs();
+    const started = core.util_time.nowMs();
     const runner = try std.Thread.spawn(.{}, TurnInThread.run, .{&turn});
     const gave_up = waitWithin(&turn.done, HANG_LIMIT_MS);
     if (!gave_up) site.stop();
     runner.join();
-    const elapsed = cc.util_time.nowMs() - started;
+    const elapsed = core.util_time.nowMs() - started;
     if (!gave_up) {
         std.debug.print("the renewal was still waiting for the token endpoint after {d} ms\n", .{HANG_LIMIT_MS});
         return error.ExchangeNeverGaveUp;
@@ -803,7 +804,7 @@ test "L2 token renewal: a Metask renewal whose token endpoint accepts and never 
 
     const outcome = try runTurnAgainstSilentSite(app, &site);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 1), site.server.requestCount());
     try expectTokenRequest(site.server, 0, "/api/oauth/token", REFRESH_1);
     try std.testing.expectEqual(@as(usize, 3), gateway.requestCount());
@@ -843,7 +844,7 @@ test "L2 token renewal: a provider's own OAuth renewal whose token endpoint acce
 
     const outcome = try runTurnAgainstSilentSite(app, &site);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 1), site.server.requestCount());
     try expectTokenRequest(site.server, 0, "/token", REFRESH_1);
     try std.testing.expectEqual(@as(usize, 2), house.requestCount());
@@ -868,7 +869,7 @@ test "L2 token renewal: a token endpoint that never finishes the TLS handshake e
 
     const outcome = try runTurnAgainstSilentSite(app, &site);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 3), gateway.requestCount());
     try expectRequest(gateway, 1, "/v1/messages", ACCESS_1);
     try expectRequest(gateway, 2, "/v1/messages", ACCESS_1);
@@ -902,7 +903,7 @@ test "L2 token renewal: switching the process's sign-in while a renewal waits on
     const house = host.registry.findById(Slug.lit("house-oauth")) orelse return error.NoHouseProfile;
     leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
 
-    const started = cc.util_time.nowMs();
+    const started = core.util_time.nowMs();
     var request = InFlightRequest{ .app = app };
     const sender = try std.Thread.spawn(.{}, InFlightRequest.run, .{&request});
     var sender_joined = false;
@@ -915,7 +916,7 @@ test "L2 token renewal: switching the process's sign-in while a renewal waits on
     var change = ProviderSwitch{ .app = app, .profile = house };
     const switcher = try std.Thread.spawn(.{}, ProviderSwitch.run, .{&change});
     const switched = waitWithin(&change.done, HANG_LIMIT_MS);
-    const switch_elapsed = cc.util_time.nowMs() - started;
+    const switch_elapsed = core.util_time.nowMs() - started;
     if (!switched) site.stop();
     switcher.join();
     sender.join();
@@ -943,7 +944,7 @@ const FOREGROUND_TASK = "{\"subagent_type\":\"general-purpose\",\"description\":
 const BACKGROUND_TASK = "{\"subagent_type\":\"general-purpose\",\"description\":\"glob\",\"prompt\":\"glob\",\"run_in_background\":true}";
 const TEAMMATE_TASK = "{\"subagent_type\":\"general-purpose\",\"prompt\":\"glob\",\"name\":\"helper\"}";
 
-fn childToolContext(app: *App) cc.tool_context.ToolContext {
+fn childToolContext(app: *App) core.tool_context.ToolContext {
     return .{
         .allocator = app.allocator,
         .session_id = app.session_id.asSlice(),
@@ -970,7 +971,7 @@ fn waitUntil(comptime what: []const u8, done: anytype) !void {
             std.debug.print("timed out waiting for {s}\n", .{what});
             return error.Timeout;
         }
-        cc.util_time.sleepMs(10);
+        core.util_time.sleepMs(10);
     }
 }
 
@@ -1055,7 +1056,7 @@ fn expectSubagentRenewal(wire: Wire) !void {
 
     const outcome = try runTurnWhileChildWaits(app, gateway, 2, REFRESH_MARGIN_SECONDS - 30);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 1), site.requestCount());
     try expectTokenRequest(site, 0, "/api/oauth/token", REFRESH_1);
     try std.testing.expectEqual(@as(usize, 5), gateway.requestCount());
@@ -1094,7 +1095,7 @@ test "L2 token renewal: a subagent's request with a token outside the refresh ma
 
     const outcome = try runTurnWhileChildWaits(app, gateway, 2, REFRESH_MARGIN_SECONDS + 30);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 0), site.requestCount());
     try std.testing.expectEqual(@as(usize, 5), gateway.requestCount());
     for (1..5) |index| try expectRequest(gateway, index, "/v1/messages", ACCESS_1);
@@ -1117,7 +1118,7 @@ test "L2 token renewal: a subagent's 401 token_expired is refreshed and replayed
     var wait = PermissionWait{ .app = app, .seconds_left_after = null };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 1), site.requestCount());
     try expectTokenRequest(site, 0, "/api/oauth/token", REFRESH_1);
     try std.testing.expectEqual(@as(usize, 5), gateway.requestCount());
@@ -1148,7 +1149,7 @@ test "L2 token renewal: a background subagent's request after a turn-boundary to
     var gate_open = false;
     defer if (!gate_open) gateway.releaseGatedResponse();
     var ctx = childToolContext(app);
-    const out = try cc.agent_tool.execute(&ctx, BACKGROUND_TASK);
+    const out = try core.agent_tool.execute(&ctx, BACKGROUND_TASK);
     defer app.allocator.free(out);
     const job = try agentJobId(out);
     try gateway.waitUntilResponseGated();
@@ -1188,8 +1189,8 @@ fn expectTeammateRequests(seconds_left: i64, token_requests: usize, second_token
     var gate_open = false;
     defer if (!gate_open) gateway.releaseGatedResponse();
     var ctx = childToolContext(app);
-    app.allocator.free(try cc.swarm_tools.executeTeamCreate(&ctx, "{\"name\":\"renewal\"}"));
-    app.allocator.free(try cc.agent_tool.execute(&ctx, TEAMMATE_TASK));
+    app.allocator.free(try core.swarm_tools.executeTeamCreate(&ctx, "{\"name\":\"renewal\"}"));
+    app.allocator.free(try core.agent_tool.execute(&ctx, TEAMMATE_TASK));
     try gateway.waitUntilResponseGated();
     leaveSecondsOnToken(app, seconds_left);
     gateway.releaseGatedResponse();
@@ -1223,7 +1224,7 @@ test "L2 token renewal: a turn-boundary refresh moves the team's key to the rene
     defer app.deinit();
     _ = try app.providerHost();
     var ctx = childToolContext(app);
-    app.allocator.free(try cc.swarm_tools.executeTeamCreate(&ctx, "{\"name\":\"renewal\"}"));
+    app.allocator.free(try core.swarm_tools.executeTeamCreate(&ctx, "{\"name\":\"renewal\"}"));
     try std.testing.expectEqualStrings(ACCESS_1, app.swarm.teammates.?.api_key);
 
     leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
@@ -1297,7 +1298,7 @@ fn expectFollowsSignInMadeElsewhere(wire: Wire) !void {
     var wait = PermissionWait{ .app = app, .seconds_left_after = null };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
     try expectCatalogFetch(server, 0);
     try expectRequest(server, 1, messagesPath(wire), ACCESS_1);
@@ -1329,7 +1330,7 @@ test "L2 shared sign-in: a token the gateway calls invalid is refreshed once and
     var wait = PermissionWait{ .app = app, .seconds_left_after = null };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 4), server.requestCount());
     try expectRequest(server, 1, "/v1/messages", ACCESS_1);
     try expectTokenRequest(server, 2, "/api/oauth/token", REFRESH_1);
@@ -1351,8 +1352,8 @@ test "L2 shared sign-in: when the stored sign-in is the revoked one, its refresh
     var wait = PermissionWait{ .app = app, .seconds_left_after = null };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, outcome.stop_reason);
-    try std.testing.expectEqual(cc.api_model_error.Category.authentication, outcome.failure.?.category);
+    try std.testing.expectEqual(core.agent_loop.StopReason.api_error, outcome.stop_reason);
+    try std.testing.expectEqual(core.api_model_error.Category.authentication, outcome.failure.?.category);
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
     try expectRequest(server, 1, "/v1/messages", ACCESS_1);
     try expectTokenRequest(server, 2, "/api/oauth/token", REFRESH_1);
@@ -1370,13 +1371,13 @@ test "L2 shared sign-in: after a sign-out elsewhere removed the stored sign-in, 
     defer server.stop();
     const app = try case.metaskApp(server, .messages);
     defer app.deinit();
-    try std.testing.expect(try cc.provider_oauth.Session.removeStored(std.testing.allocator, case.root, Slug.lit("metask")));
+    try std.testing.expect(try core.provider_oauth.Session.removeStored(std.testing.allocator, case.root, Slug.lit("metask")));
 
     var wait = PermissionWait{ .app = app, .seconds_left_after = null };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, outcome.stop_reason);
-    try std.testing.expectEqual(cc.api_model_error.Category.authentication, outcome.failure.?.category);
+    try std.testing.expectEqual(core.agent_loop.StopReason.api_error, outcome.stop_reason);
+    try std.testing.expectEqual(core.api_model_error.Category.authentication, outcome.failure.?.category);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     try expectRequest(server, 1, "/v1/messages", ACCESS_1);
 }
@@ -1399,7 +1400,7 @@ test "L2 shared sign-in: a sign-in stored elsewhere for another gateway is not a
     var wait = PermissionWait{ .app = app, .seconds_left_after = null };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.api_error, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     try expectRequest(server, 1, "/v1/messages", ACCESS_1);
     try expectNoTokenSent(server, ACCESS_2);
@@ -1425,7 +1426,7 @@ test "L2 shared sign-in: a route on an API key that the gateway rejects is not s
     var wait = PermissionWait{ .app = app, .seconds_left_after = null };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.api_error, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 1), relay.requestCount());
     try expectRequest(relay, 0, "/relay/v1/messages", RELAY_KEY);
     try expectNoTokenSent(relay, ACCESS_1);
@@ -1471,10 +1472,10 @@ test "L2 shared sign-in: two processes on a provider's own OAuth sign-in renew i
 
     leaveSecondsOnToken(first, REFRESH_MARGIN_SECONDS - 30);
     var first_wait = PermissionWait{ .app = first, .seconds_left_after = null };
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, (try runOneTurn(first, &first_wait)).stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, (try runOneTurn(first, &first_wait)).stop_reason);
     leaveSecondsOnToken(second, REFRESH_MARGIN_SECONDS - 30);
     var second_wait = PermissionWait{ .app = second, .seconds_left_after = null };
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, (try runOneTurn(second, &second_wait)).stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, (try runOneTurn(second, &second_wait)).stop_reason);
 
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
     try expectTokenRequest(server, 0, "/token", REFRESH_1);
@@ -1501,7 +1502,7 @@ test "L2 shared sign-in: a subagent's request the gateway rejects as revoked is 
     var wait = PermissionWait{ .app = app, .seconds_left_after = null };
     const outcome = try runOneTurn(app, &wait);
 
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, outcome.stop_reason);
     try std.testing.expectEqual(@as(usize, 0), site.requestCount());
     try std.testing.expectEqual(@as(usize, 5), gateway.requestCount());
     try expectRequest(gateway, 1, "/v1/messages", ACCESS_1);

@@ -408,8 +408,13 @@ has them open.
   `ps` command lines instead. The update process itself is excluded.
   Processes of other users may be invisible; the scan is best effort.
 - **Classes.** A process is this install's **TinyKG service** if it is
-  `vendor/tinykg/tinykgd` from the prefix, or a `bin/metacodes` from the
-  prefix that is the parent of one. Everything else from the prefix is a
+  `vendor/tinykg/tinykgd` from the prefix, a `bin/metacodes` or
+  `bin/metacodes-runner` from the prefix that is the parent of one, or, on
+  Windows, a `bin/metacodes` from the prefix that is the parent of such a
+  runner. `metacodes kgd` hands itself to the runner: on POSIX the runner
+  replaces it and is the parent of tinykgd; on Windows `metacodes kgd` waits
+  on its runner child. Only these two levels count, so the REPL whose TinyKG
+  autostart started the service stays a session. Everything else from the prefix is a
   **session**: the REPLs and headless runs, and the kernels, rg and tinykg
   CLI they spawn. Classifying by parentage needs no access to another
   process's argv. A kgd that has not spawned its tinykgd yet counts as a
@@ -471,7 +476,7 @@ Two repairs now cover it, and they write the same value:
    when a session reports `stale_pin`. A session that holds the old pin
    re-reads the file on its next probe. The full rule is
    doc/TINYKG_INTEGRATION.md, "A stale pin"; the L2 tests are the three
-   "stale pin" tests in `apps/cli/tests/component/kgd_e2e_test.zig`.
+   "stale pin" tests in `tests/component/kgd_e2e_runner_test.zig`.
 
 ## 7. Windows
 
@@ -555,8 +560,8 @@ under the lock.
 | `apps/cli/src/main.zig` | the subcommand, its usage text and error hints, and the new install options |
 | `scripts/install.sh`, `scripts/install.ps1` | pass `--release-base`, `--checkout` and `-ReleaseBase` to units that know them |
 | `apps/cli/src/app/archive_fixture.zig` | test-only `.tar.gz` and `.zip` writers (and raw tar headers for hard links and devices) |
-| `tests/_harness/update_unit_probe.zig`, `apps/cli/src/install_root.zig` | the fixture unit executable of §11 and the module root that gives it the installer |
-| `apps/cli/tests/component/update_test.zig`, `apps/cli/tests/component/kgd_e2e_test.zig` | the L2 evidence of §11 |
+| `apps/cli/tests/_harness/update_unit_probe.zig`, `apps/cli/src/install_root.zig` | the fixture unit executable of §11 and the module root that gives it the installer |
+| `apps/cli/tests/component/update_test.zig`, `tests/component/kgd_e2e_test.zig`, `tests/component/kgd_e2e_runner_test.zig` | the L2 evidence of §11 |
 | `doc/INSTALL_DESIGN.md`, `doc/API.md` (CLI surface), `doc/GETTING_STARTED.md`, `README.md`, `CHANGELOG.md` | document `update` and `update_source`; correct the §4 sentence (§6.1) |
 
 ## 11. Evidence
@@ -610,7 +615,7 @@ Each wiring point was mutation-checked: dropping `--release-base`, skipping
 the digest comparison, ignoring sessions or the service, skipping the repin,
 or downloading for an up-to-date install each turns a named test red.
 
-**L2, the §6.3 premise** (`apps/cli/tests/component/kgd_e2e_test.zig`): a real service
+**L2, the §6.3 premise** (`tests/component/kgd_e2e_test.zig`, `tests/component/kgd_e2e_runner_test.zig`): a real service
 refuses a client holding a pin for other binaries, autostart would not start
 one for that state, and `kg install` repins it with the key kept.
 

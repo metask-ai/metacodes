@@ -73,7 +73,6 @@ pub const project_rule_activation = @import("metacodes-coding").core.project_rul
 pub const message_repair = @import("metacodes-coding").core.message_repair;
 pub const tool_error = @import("metacodes-coding").core.tool_error;
 pub const read_state = @import("metacodes-coding").core.read_state;
-pub const edit_hl_cache = @import("metacodes-coding").core.edit_hl_cache;
 pub const task_store = @import("metacodes-coding").core.task_store;
 pub const job_registry = @import("metacodes-coding").core.job_registry;
 pub const job_notification = @import("metacodes-coding").core.job_notification;
@@ -81,7 +80,7 @@ pub const agent_job_registry = @import("metacodes-coding").core.agent_job_regist
 pub const cron_registry = @import("metacodes-coding").core.cron_registry;
 pub const cache_break = @import("metacodes-coding").core.cache_break;
 pub const transcript = @import("metacodes-coding").core.transcript;
-pub const event_journal = @import("metacodes-coding").core.event_journal; // bounded seq+epoch event log for SSE-style replay
+pub const event_journal = @import("metacodes-base").util.event_journal; // bounded seq+epoch event log for SSE-style replay
 pub const session_host = @import("metacodes-session").core.session_host; // multi-session service over AgentSession for network Hosts
 pub const typed_submission = @import("metacodes-coding").core.typed_submission; // a submission's source/kind/key/attributes and its template (#447)
 pub const idempotency_ledger = @import("metacodes-coding").core.idempotency_ledger; // one Run per idempotency key, across restarts (#447)
@@ -193,6 +192,7 @@ pub const tools_dynamic = @import("metacodes-coding").tools.dynamic; // Skill/MC
 
 // ── 权限 ─────────────────────────────────────────────────────────────────
 pub const permission = @import("metacodes-guard").permission_root; // PermissionContext
+pub const permission_mode = @import("metacodes-guard").permission.mode;
 pub const permission_decision = @import("metacodes-guard").permission.decision;
 pub const permission_rule_spec = @import("metacodes-guard").permission.rule_spec;
 pub const permission_settings = @import("metacodes-guard").permission.settings;
@@ -269,6 +269,7 @@ pub const util_abort = @import("metacodes-base").util.abort; // AbortSignal
 pub const util_log = @import("metacodes-base").util.log;
 pub const util_time = @import("metacodes-base").util.time;
 pub const util_json = @import("metacodes-base").util.json;
+pub const util_pricing = @import("metacodes-base").util.pricing;
 pub const util_toolchain = @import("metacodes-base").util.toolchain; // ripgrep 解析/可用性探测(Glob/Grep 依赖)
 pub const util_state_root = @import("metacodes-base").util.state_root; // per-install state root (--state-dir / METACODES_HOME / install.json / ~/.metacodes)
 

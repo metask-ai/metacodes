@@ -1,7 +1,7 @@
 # Harbor dataset adapters
 
 Benchmarks that Harbor 0.26 has no adapter for, written for the
-`metacodes bench` workbench. Each module turns a pinned public dataset into
+`metacodes-bench` workbench. Each module turns a pinned public dataset into
 Harbor task directories that `harbor run -p <dataset dir>` runs and
 `harbor run -p <dataset dir> -i <task id>` filters (the `-i` patterns match
 task directory names; Harbor 0.26 `src/harbor/cli/jobs.py`,
@@ -15,6 +15,7 @@ task directory names; Harbor 0.26 `src/harbor/cli/jobs.py`,
 | `alfworld.py` | `alfworld` | 交互规划 | 134 (valid_unseen) | the environment's `won` flag within 50 actions |
 | `searchqa.py` | `searchqa` | 问答 | 200 (pinned test subset) | normalised exact match (EM = 1) |
 | `livemath.py` | `livemath` | 数学推理 | v202412 English sets | deterministic answer equivalence |
+| `workbuddy_code.py`, `workbuddy_sec.py`, `workbuddy_web.py`, `workbuddy_office.py` | `workbuddy-<subset>` | 办公 Agent | 80 / 60 / 70 / 50 | WorkBuddy-Bench's own verifiers (`CompositeVerifier`, Security: `tests/test.sh`) |
 
 ## Contract
 
@@ -33,13 +34,17 @@ suite's id and category; the suite id differs from the module name only for
   (`dest/.metacodes-dataset.json`: suite, fingerprint of pins and generator
   sources, per-task tree SHA-256) and returned without network access. A
   damaged or outdated dataset is rebuilt from the cache in a scratch
-  directory; the marker is written last.
+  directory; the marker is written last. Entries the build writes beside
+  the task directories (WorkBuddy's `dataset.toml` and `shared/`) are
+  recorded in the marker's `files` and replaced the same way.
+- Optional `VERIFIER` (Harbor `--verifier` import path), `VERIFIER_ENV`
+  (fixed `--ve` settings) and `TIMEOUT_MULTIPLIER` (`--timeout-multiplier`);
+  the WorkBuddy adapters take them from the fork's bench configs.
 - `tasks(dataset) -> list[str]`: the task directory names.
 - `livemath.check(ctx)`: reports the missing Hugging Face token.
 
 Task ids match `[A-Za-z0-9][A-Za-z0-9._-]*` (no glob characters). Python
-3.9, standard library only; every file here is embedded in the
-`metacodes bench` binary through `bench/assets.zig`.
+3.9, standard library only; every file here ships in the bench package.
 
 ## Task shape
 

@@ -20,7 +20,7 @@
 //! to <dir> instead of comparing.
 
 const std = @import("std");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const CoreEvent = cc.ui_event.CoreEvent;
 const UiRequest = cc.ui_request.UiRequest;

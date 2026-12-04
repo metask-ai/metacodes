@@ -7,15 +7,14 @@ Usage: metacodes [options]
   teamwork status <id> [--json] | teamwork resume <id> --approve
                         Approved SWE loop with required sandbox; teamwork --help for options
   --version             Print version and build identity and exit (--json: one JSON document)
-  bench [open|info|list|run|prepare|setup|db] [--url <workbench>] [--no-open]
-                        Open Bench workbench; pick a benchmark suite, tasks and model, run evaluations.
-                        bench run [--suite <id>] [--executor <name>] --task <name> --wait prints the result link.
-                        bench setup prepares an execution machine; bench db status|import|migrate.
   doctor [--json | --plain] [--strict]
                         Report where ripgrep and TinyKG resolve from and whether they match this build
   terminal-setup [--dry-run | --restore] [--terminal <name>] [--keybindings <file>]
                         Bind Shift+Enter to a newline in Apple Terminal or VS Code (and forks),
                         after a backup; --restore undoes it (terminal-setup --help for more)
+  import <claude-code|codex|workbuddy|dsh> <session-file>
+                        Copy another agent's saved session into this directory's sessions, to
+                        continue with --resume; import --help for where each agent keeps them
   mcp add <name> --url <url> | mcp add <name> -- <command> [<arg>...] | mcp remove <name>
   | mcp list | mcp login <server> [--no-browser] | mcp logout <server>
                         Install an MCP server in config.json (checked on the spot), list each

@@ -29,9 +29,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const is_windows = builtin.os.tag == .windows;
-const state_root = @import("metacodes-internal").util.state_root;
-const util_fs = @import("metacodes-internal").util.fs;
+const state_root = @import("metacodes-base").util.state_root;
+const util_fs = @import("metacodes-base").util.fs;
 const release_source = @import("release_source.zig");
+const launcher_script = @import("metacodes-runner").app.launcher;
+pub const launcherTarget = launcher_script.launcherTarget;
+pub const launcherBody = launcher_script.launcherBody;
 pub const UpdateSource = release_source.UpdateSource;
 
 pub const Options = struct {
@@ -574,7 +577,7 @@ fn planLauncher(arena: std.mem.Allocator, io: std.Io, dir: []const u8, name: []c
     const file_name = if (is_windows) try std.fmt.allocPrint(arena, "{s}.cmd", .{name}) else name;
     const path = try std.fs.path.join(arena, &.{ dir, file_name });
     const body = try launcherBody(arena, executable);
-    const pfs = @import("metacodes-internal").platform.fs;
+    const pfs = @import("platform").fs;
     const path_z = try arena.dupeZ(u8, path);
     // Never write through a symlink: `~/.local/bin/metacodes -> <a build>` is
     // common, and following it would overwrite that binary with this script.
@@ -609,7 +612,7 @@ fn planLauncher(arena: std.mem.Allocator, io: std.Io, dir: []const u8, name: []c
 
 fn writeLauncher(arena: std.mem.Allocator, io: std.Io, plan: Launcher, log: *std.Io.Writer) ![]const u8 {
     const cwd = std.Io.Dir.cwd();
-    const pfs = @import("metacodes-internal").platform.fs;
+    const pfs = @import("platform").fs;
     const path_z = try arena.dupeZ(u8, plan.path);
     if (plan.replace_symlink) pfs.unlinkPath(path_z.ptr) catch return error.LinkOccupied;
     try cwd.createDirPath(io, plan.dir);
@@ -619,74 +622,10 @@ fn writeLauncher(arena: std.mem.Allocator, io: std.Io, plan: Launcher, log: *std
     return plan.path;
 }
 
-/// The executable a launcher written by `launcherBody` runs, or null when
-/// `body` is anything else (another script, a binary). Any form
-/// `launcherBody` has written reads back: the marker line and the `exec`
-/// line are all it looks at.
-pub fn launcherTarget(arena: std.mem.Allocator, body: []const u8) !?[]const u8 {
-    var target: std.ArrayList(u8) = .empty;
-    if (is_windows) {
-        if (!std.mem.startsWith(u8, body, "@\"")) return null;
-        const end = std.mem.lastIndexOf(u8, body, "\" %*") orelse return null;
-        if (end < 2) return null;
-        var i: usize = 2;
-        while (i < end) : (i += 1) {
-            try target.append(arena, body[i]);
-            if (body[i] == '%' and i + 1 < end and body[i + 1] == '%') i += 1;
-        }
-        return target.items;
-    }
-    if (std.mem.indexOf(u8, body, "\n# metacodes launcher written by `metacodes install`\n") == null) return null;
-    const start = (std.mem.indexOf(u8, body, "\nexec '") orelse return null) + "\nexec '".len;
-    var i = start;
-    while (true) {
-        const close = std.mem.indexOfScalarPos(u8, body, i, '\'') orelse return null;
-        try target.appendSlice(arena, body[i..close]);
-        // `'\''` is a closed quote, an escaped quote, and a reopened one.
-        if (std.mem.startsWith(u8, body[close..], "'\\''")) {
-            try target.append(arena, '\'');
-            i = close + 4;
-            continue;
-        }
-        break;
-    }
-    return target.items;
-}
-
-/// The launcher script for `executable`, quoted so that no character of the
-/// path is interpreted by the shell (POSIX) or by cmd's `%` expansion.
-///
-/// The POSIX script exports its own path (`$0`) as `METACODES_LAUNCHER`
-/// first: `exec` hands the executable its own path as argv[0], the same for
-/// every install, so this is how a run learns that the user typed
-/// `metacodes-dev` and names that command in its messages
-/// (app/invocation.zig, #482). Argv[0] itself is left alone, so `ps` still
-/// shows the install's path, which `install.sh --uninstall` looks for.
-pub fn launcherBody(arena: std.mem.Allocator, executable: []const u8) ![]const u8 {
-    var quoted: std.ArrayList(u8) = .empty;
-    if (is_windows) {
-        for (executable) |c| {
-            if (c == '%') try quoted.append(arena, '%');
-            try quoted.append(arena, c);
-        }
-        return std.fmt.allocPrint(arena, "@\"{s}\" %*\r\n", .{quoted.items});
-    }
-    try quoted.append(arena, '\'');
-    for (executable) |c| {
-        if (c == '\'') try quoted.appendSlice(arena, "'\\''") else try quoted.append(arena, c);
-    }
-    try quoted.append(arena, '\'');
-    return std.fmt.allocPrint(
-        arena,
-        "#!/bin/sh\n# metacodes launcher written by `metacodes install`\nexport {s}=\"$0\"\nexec {s} \"$@\"\n",
-        .{ @import("metacodes-internal").platform.paths.launcher_env_name, quoted.items },
-    );
-}
-
 /// The installed executable vouches for itself: every runtime asset resolves
 /// adjacent and matches, and the state root comes from this install's record.
 fn selfCheck(arena: std.mem.Allocator, outcome: Outcome, log: *std.Io.Writer) !void {
-    const process = @import("metacodes-internal").platform.process;
+    const process = @import("platform").process;
     const exe_z = try arena.dupeZ(u8, outcome.executable);
     const argv = [_]?[*:0]const u8{ exe_z.ptr, "doctor", "--strict", null };
     // An empty environment on POSIX: no HOME, no METACODES_HOME, no override

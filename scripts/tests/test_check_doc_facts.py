@@ -142,5 +142,97 @@ class DocFactsTest(unittest.TestCase):
         self.assertRegex(output, r"checked \d+ facts and \d+ assertion points in \d+ files")
 
 
+class LayersTableTest(unittest.TestCase):
+    _tree = DocFactsTest._tree
+    _main = DocFactsTest._main
+    source = '.{ .packages = .{ .{ .name = "base", .allowed_dependencies = .{} }, ' \
+             '.{ .name = "cli", .allowed_dependencies = .{"base"} }, ' \
+             '.{ .name = "testing", .allowed_dependencies = .{"base"} } } }'
+    table = (
+        "## Packages\n\n"
+        "| 包 | 目录和 named module | 里面是什么 | 可以 import 的包 |\n"
+        "|----|---------------------|------------|------------------|\n"
+        "| `base` | arbitrary prose | ignored | 无 |\n"
+        "| `cli`(前端) | | | base |\n"
+        "| `testing` | | | 除 `cli` 外的以上各包 |\n"
+    )
+
+    def layers_tree(self, document: str, source: str | None = None) -> tuple[Path, Path]:
+        return self._tree(self.source if source is None else source, document, {
+            "schema": SCHEMA,
+            "facts": [{"id": "layers", "kind": "layers_table", "source": {"file": "src.txt"},
+                       "assert_in": [{"file": "doc.md", "section": "## Packages"}]}],
+        })
+
+    def test_package_table_matches(self) -> None:
+        for cell in ("base", "`base`", "以上各包"):
+            with self.subTest(cell=cell):
+                root, path = self.layers_tree(self.table.replace("| base |", f"| {cell} |"))
+                self.assertEqual([], check(root, path))
+                self.assertEqual(0, self._main(["--root", str(root), "--facts", str(path)])[0])
+
+    def test_missing_extra_duplicate_and_reordered_rows(self) -> None:
+        rows = self.table.splitlines(keepends=True)
+        for document, word in (
+            ("".join(rows[:-1]), "missing ['testing']"),
+            (self.table + "| `extra` | | | 无 |\n", "extra ['extra']"),
+            (self.table + rows[-1], "package order"),
+            ("".join(rows[:4] + [rows[5], rows[4], rows[6]]), "package order"),
+        ):
+            with self.subTest(problem=word):
+                root, path = self.layers_tree(document)
+                findings = check(root, path)
+                self.assertTrue(any(word in item.message and item.line is not None for item in findings))
+                self.assertEqual(1, self._main(["--root", str(root), "--facts", str(path)])[0])
+
+    def test_import_mismatch_reports_package_line_and_difference(self) -> None:
+        root, path = self.layers_tree(self.table.replace("| base |", "| 无 |"))
+        findings = check(root, path)
+        self.assertEqual(1, len(findings))
+        self.assertEqual(6, findings[0].line)
+        self.assertIn("cli imports expected ['base']", findings[0].message)
+        self.assertIn("missing ['base']", findings[0].message)
+
+    def test_unparseable_table_fails_closed(self) -> None:
+        for document in (
+            "no table",
+            self.table.replace("## Packages", "## Renamed"),
+            self.table + "\n" + self.table,
+            self.table.replace("|----|", "|bad|"),
+            self.table.replace("`base` | arbitrary", "base | arbitrary"),
+            self.table.replace("| base |", "| 所有包 |"),
+            self.table.replace("| base |", "| `base |"),
+            self.table.replace("| base |", "| base、base |"),
+            self.table.replace("除 `cli`", "除 `missing`"),
+            self.table.replace("`testing` |", "`testing` / `tests` |"),
+        ):
+            with self.subTest(document=document):
+                root, path = self.layers_tree(document)
+                findings = check(root, path)
+                self.assertTrue(any("sensor detached" in item.message for item in findings))
+                self.assertEqual(1, self._main(["--root", str(root), "--facts", str(path)])[0])
+
+    def test_malformed_authority_fails_without_traceback(self) -> None:
+        for source in ("", ".{", ".{}", '.{ .packages = "wrong" }',
+                       self.source.replace('.{"base"}', '.{"unknown"}')):
+            with self.subTest(source=source):
+                root, path = self.layers_tree(self.table, source)
+                status, output = self._main(["--root", str(root), "--facts", str(path)])
+                self.assertEqual(1, status)
+                self.assertIn("cannot parse authority", output)
+
+    def test_registry_rejects_unknown_kind_and_bad_table_specs(self) -> None:
+        root, path = self.layers_tree(self.table)
+        original = json.loads(path.read_text(encoding="utf-8"))
+        for field, value in (("kind", "typo"), ("source", {"file": 7}),
+                             ("assert_in", [{"file": "doc.md", "section": ""}]),
+                             ("assert_in", [{"file": "doc.md", "regex": "(.*)"}])):
+            registry = json.loads(json.dumps(original))
+            registry["facts"][0][field] = value
+            path.write_text(json.dumps(registry), encoding="utf-8")
+            with self.subTest(field=field, value=value), self.assertRaises(FactsError):
+                load_facts(path)
+
+
 if __name__ == "__main__":
     unittest.main()

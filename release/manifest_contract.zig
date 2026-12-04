@@ -407,7 +407,7 @@ pub const lean_runtime_licenses = [_][]const u8{
     "share/licenses/libuv-LICENSE-extra",
 };
 
-pub const MAX_EXPECTED_FILES: usize = 26;
+pub const MAX_EXPECTED_FILES: usize = 27;
 
 pub fn shipsBusybox(os: []const u8) bool {
     return std.mem.eql(u8, os, "linux") or std.mem.eql(u8, os, "windows");
@@ -435,6 +435,7 @@ pub fn expectedFiles(
     const fixed = [_][]const u8{
         if (is_windows) "bin/metacodes.exe" else "bin/metacodes",
         if (is_windows) "bin/metacodes-fs-helper.exe" else "bin/metacodes-fs-helper",
+        if (is_windows) "bin/metacodes-runner.exe" else "bin/metacodes-runner",
         if (is_windows) "bin/rg.exe" else "bin/rg",
         formal,
         formal_provenance,
@@ -493,6 +494,7 @@ const linux_files = [_]FileEntry{
     .{ .path = "bin/busybox", .sha256 = digest_h },
     .{ .path = "bin/metacodes", .sha256 = digest_a },
     .{ .path = "bin/metacodes-fs-helper", .sha256 = digest_a },
+    .{ .path = "bin/metacodes-runner", .sha256 = digest_a },
     .{ .path = "bin/rg", .sha256 = digest_b },
     .{ .path = "libexec/metacodes/metacodes-formal-kernel", .sha256 = digest_e },
     .{ .path = "libexec/metacodes/metacodes-formal-kernel.build-receipt.json", .sha256 = digest_d },
@@ -666,6 +668,7 @@ test "a valid Windows manifest names the .exe files and their sidecars" {
         const renames = [_][2][]const u8{
             .{ "bin/metacodes", "bin/metacodes.exe" },
             .{ "bin/metacodes-fs-helper", "bin/metacodes-fs-helper.exe" },
+            .{ "bin/metacodes-runner", "bin/metacodes-runner.exe" },
             .{ "bin/rg", "bin/rg.exe" },
             .{ "bin/busybox", "bin/busybox.exe" },
             .{ "libexec/metacodes/metacodes-formal-kernel", "libexec/metacodes/metacodes-formal-kernel.exe" },
@@ -1007,9 +1010,10 @@ test "the expected file list is sorted and target-specific" {
     const windows = expectedFiles("windows", "share/doc/CHANGELOG-0.1.0.md", true, &windows_buffer, &windows_storage);
     try testing.expectEqualStrings("bin/busybox.exe", windows[0]);
     try testing.expectEqualStrings("bin/metacodes-fs-helper.exe", windows[1]);
-    try testing.expectEqualStrings("bin/metacodes.exe", windows[2]);
-    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe", windows[4]);
-    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe.build-receipt.json", windows[5]);
+    try testing.expectEqualStrings("bin/metacodes-runner.exe", windows[2]);
+    try testing.expectEqualStrings("bin/metacodes.exe", windows[3]);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe", windows[5]);
+    try testing.expectEqualStrings("libexec/metacodes/metacodes-formal-kernel.exe.build-receipt.json", windows[6]);
     try testing.expectEqualStrings("vendor/tinykg/tinykgd.exe", windows[windows.len - 2]);
     var macos_buffer: [MAX_EXPECTED_FILES][]const u8 = undefined;
     var macos_storage: PathStorage = undefined;

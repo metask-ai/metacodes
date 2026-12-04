@@ -8,7 +8,7 @@ encoder and parser are `packages/coding/src/core/protocol/wire.zig`; routing by 
 capabilities is `packages/coding/src/core/protocol/frontend_capabilities.zig`. Conformance
 vectors: `tests/fixtures/wire/v1`. Evidence that a declaration changes what a
 frontend is asked: `apps/cli/tests/component/frontend_capabilities_test.zig` (HTTP
-surface and `SessionHost`) and `tests/e2e/frontend_capabilities_e2e.py` (the
+surface), `tests/component/frontend_capabilities_test.zig` (`SessionHost`) and `tests/e2e/frontend_capabilities_e2e.py` (the
 installed `serve` with a second-process frontend).
 [API.md](API.md#wire-lines-for-out-of-process-hosts) summarizes the same
 contract for embedders.
@@ -193,6 +193,16 @@ event, outside its journal frames. A `v` would also make them look like
 journal lines, which a reader would then count.
 
 ### 1.4 Requests nobody answered
+
+Native SessionHost and AgentCore adapters share
+`protocol.wire.noAnswerError(request, why)`; AgentSession uses the same policy
+through `isNoAnswerError(request, err)` to decide whether a callback error
+leaves the Session usable. Permissions and questions leave the Session usable;
+custom requests poison it. AgentCore's `UI_CANCELLED` maps to
+`.cancelled`; the ABI has no timeout/unreadable status and rejects custom
+requests before invoking the Host callback. Invalid callback answers remain
+Host failures. `cancelResponse` retains the wire/terminal
+`InputAborted` result for questions.
 
 A request can close without the client's answer: `SessionHost`'s
 `ui_request_timeout_ms` runs out, an interrupt or a close cancels it, or the

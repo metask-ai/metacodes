@@ -598,7 +598,7 @@ pub fn loadRecord(gpa: std.mem.Allocator, path: []const u8, server_url: []const 
 pub fn saveRecord(gpa: std.mem.Allocator, path: []const u8, record: Record) !void {
     const bytes = try std.json.Stringify.valueAlloc(gpa, record, .{ .emit_null_optional_fields = false, .whitespace = .indent_2 });
     defer provider_oauth.secureFree(gpa, bytes);
-    provider_oauth.writeAtomicPrivate(gpa, path, bytes) catch return Error.McpOAuthPersistFailed;
+    @import("metacodes-base").util.fs.writeAtomicPrivate(gpa, path, bytes) catch return Error.McpOAuthPersistFailed;
 }
 
 /// Forget the stored login. True when there was one.

@@ -19,6 +19,7 @@ const net = @import("platform").net;
 const sync = @import("platform").sync;
 const builtin = @import("builtin");
 const fs_util = @import("metacodes-base").util.fs;
+pub const openBrowser = @import("platform").browser.open;
 const time = @import("metacodes-base").util.time;
 const types = @import("../types.zig");
 const ResponseStatus = @import("../api/http_status.zig").ResponseStatus;
@@ -112,6 +113,7 @@ pub const PasteBox = struct {
     len: usize = 0,
     pending: bool = false,
     last_refusal: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+    prompt: ?[]const u8 = null,
 
     pub fn submit(self: *PasteBox, text: []const u8) void {
         self.mutex.lock();
@@ -129,7 +131,7 @@ pub const PasteBox = struct {
     }
 
     pub fn source(self: *PasteBox) PasteSource {
-        return .{ .ctx = self, .take = take, .refused = refused };
+        return .{ .ctx = self, .take = take, .refused = refused, .prompt = self.prompt };
     }
 
     fn take(ctx: *anyopaque, out: []u8) ?[]const u8 {
@@ -1064,48 +1066,6 @@ fn postTokenForm(allocator: std.mem.Allocator, form: []const u8) ![]u8 {
     return response_body;
 }
 
-/// The program that opens a URL when `BROWSER` names none. macOS has no
-/// `xdg-open`: with it as the default, `/usr/bin/env` exec'd fine and then
-/// exited 127, so no sign-in page ever opened there and nothing said so.
-fn defaultOpener(os_tag: std.Target.Os.Tag) []const u8 {
-    return switch (os_tag) {
-        .macos => "open",
-        else => "xdg-open",
-    };
-}
-
-pub fn openBrowser(allocator: std.mem.Allocator, url: []const u8) !void {
-    const opener = if (std.c.getenv("BROWSER")) |b| std.mem.span(b) else defaultOpener(builtin.os.tag);
-    const env_path = "/usr/bin/env";
-    const env_z = try allocator.dupeZ(u8, env_path);
-    defer allocator.free(env_z);
-    const opener_z = try allocator.dupeZ(u8, opener);
-    defer allocator.free(opener_z);
-    const url_z = try allocator.dupeZ(u8, url);
-    defer allocator.free(url_z);
-    // detached fire-and-forget（关 stdio、不 wait），走可移植 platform/process。
-    // POSIX：/usr/bin/env <opener> <url>；Windows：系统目录的 rundll32.exe url.dll,FileProtocolHandler <url>，不经 cmd.exe。
-    if (builtin.os.tag == .windows) {
-        const launcher = try windowsUrlLauncher(allocator, if (std.c.getenv("SystemRoot")) |root| std.mem.span(root) else null);
-        defer allocator.free(launcher);
-        var argv = windowsOpenUrlArgv(launcher.ptr, url_z.ptr);
-        process.spawnDetached(&argv, true) catch return error.ForkFailed;
-    } else {
-        var argv = [_]?[*:0]const u8{ env_z.ptr, opener_z.ptr, url_z.ptr, null };
-        process.spawnDetached(&argv, true) catch return error.ForkFailed;
-    }
-}
-
-fn windowsUrlLauncher(allocator: std.mem.Allocator, system_root: ?[]const u8) ![:0]u8 {
-    const root = std.mem.trimEnd(u8, system_root orelse "", "\\");
-    if (root.len == 0) return allocator.dupeZ(u8, "rundll32.exe");
-    return std.fmt.allocPrintSentinel(allocator, "{s}\\System32\\rundll32.exe", .{root}, 0);
-}
-
-fn windowsOpenUrlArgv(launcher: [*:0]const u8, url: [*:0]const u8) [4]?[*:0]const u8 {
-    return .{ launcher, "url.dll,FileProtocolHandler", url, null };
-}
-
 const RefreshTokenPolicy = enum { required, optional_replacement };
 
 fn parseOAuthTokenResponse(
@@ -1448,6 +1408,25 @@ test "import OAuth token response requires refresh token and positive expiry" {
     , 100));
 }
 
+test "recordSessionChoice: the model choice replaces an older key in auth.json, and a copy that runs out of memory leaves it whole (#485, #527)" {
+    const Run = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var stored: StoredCredentials = .{};
+            defer stored.deinit(allocator);
+            stored.api_key = try allocator.dupe(u8, "sk-previous-key");
+            stored.selected_model = try allocator.dupe(u8, "previous-model");
+            try stored.recordSessionChoice(allocator, "glm-5", .low);
+            try std.testing.expect(stored.api_key == null);
+            try std.testing.expect(stored.oauth == null);
+            try std.testing.expectEqualStrings("glm-5", stored.selected_model.?);
+            try std.testing.expectEqual(@as(?types.ReasoningEffort, .low), stored.reasoning_effort);
+        }
+    };
+    // Every allocation fails in turn; the testing allocator reports a double
+    // free or a leak in any of them.
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Run.run, .{});
+}
+
 test "stored credentials roundtrip keeps file private" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1621,33 +1600,6 @@ test "the loopback wait stops when the signal aborts" {
     t.join();
 }
 
-test "on Windows the whole URL reaches rundll32 as one argument, with no cmd.exe to end it at the first & (#727)" {
-    const a = std.testing.allocator;
-    const launcher = try windowsUrlLauncher(a, "C:\\Windows\\");
-    defer a.free(launcher);
-    const url = "https://www.metask-ai.com/oauth/authorize?response_type=code&client_id=metacodes&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fmetask%2Fcallback&scope=read%20model%3Ainvoke&state=a^b|c<d>e%PATH%";
-    var argv = windowsOpenUrlArgv(launcher.ptr, url);
-    const cmdline = try process.buildWindowsCmdline(a, &argv);
-    defer a.free(cmdline);
-    const expected = try std.unicode.utf8ToUtf16LeAllocZ(a, "C:\\Windows\\System32\\rundll32.exe url.dll,FileProtocolHandler " ++ url);
-    defer a.free(expected);
-    try std.testing.expectEqualSlices(u16, expected, cmdline);
-
-    const bare = try windowsUrlLauncher(a, null);
-    defer a.free(bare);
-    try std.testing.expectEqualStrings("rundll32.exe", bare);
-}
-
-test "the rundll32 a Windows sign-in hands its URL to is where this machine keeps it (#727)" {
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const root = std.c.getenv("SystemRoot") orelse return error.SkipZigTest;
-    const launcher = try windowsUrlLauncher(a, std.mem.span(root));
-    defer a.free(launcher);
-    try std.testing.expect(std.fs.path.isAbsolute(launcher));
-    try std.testing.expect(pfs.exists(launcher.ptr));
-}
-
 test "the loopback wait keeps serving a wrong-state callback and still aborts" {
     var server = try CallbackServer.bind(0);
     defer server.close();
@@ -1686,10 +1638,4 @@ test "the loopback wait is not pinned by a client that connects and stalls" {
     const t = try std.Thread.spawn(.{}, Worker.run, .{ server.port, &signal });
     defer t.join();
     try std.testing.expectError(error.Aborted, server.waitForAuthorizationCode(std.testing.allocator, "s", &signal));
-}
-
-test "the default URL opener exists on the platform it is used on" {
-    try std.testing.expectEqualStrings("open", defaultOpener(.macos));
-    try std.testing.expectEqualStrings("xdg-open", defaultOpener(.linux));
-    try std.testing.expectEqualStrings("xdg-open", defaultOpener(.freebsd));
 }

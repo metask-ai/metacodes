@@ -25,6 +25,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const core = @import("test_core");
 const harness = @import("harness");
 const ppaths = @import("platform").paths;
 
@@ -89,11 +90,11 @@ const ToolResults = struct {
         self.contents.deinit(self.allocator);
     }
 
-    fn backend(self: *ToolResults) cc.ui_backend.UiBackend {
+    fn backend(self: *ToolResults) core.ui_backend.UiBackend {
         return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
     }
 
-    fn emit(raw: *anyopaque, _: cc.session_id.SessionId, event: cc.ui_event.CoreEvent) void {
+    fn emit(raw: *anyopaque, _: core.session_id.SessionId, event: core.ui_event.CoreEvent) void {
         const self: *ToolResults = @ptrCast(@alignCast(raw));
         switch (event) {
             .tool_result => |result| {
@@ -117,7 +118,7 @@ const ToolResults = struct {
         }
     }
 
-    fn poll(_: *anyopaque, _: cc.session_id.SessionId) ?cc.ui_event.UiEvent {
+    fn poll(_: *anyopaque, _: core.session_id.SessionId) ?core.ui_event.UiEvent {
         return null;
     }
 
@@ -141,7 +142,7 @@ fn runGit(a: std.mem.Allocator, cwd: []const u8, args: []const []const u8) !void
     for ([_][]const u8{ "/usr/bin/env", "git", "-C", cwd }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     try argv.append(a, null);
-    const out = try cc.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 30_000, null, cc.tools_common.MAX_SPAWN_CAPTURE_BYTES, null);
+    const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 30_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, null);
     defer a.free(out.stdout);
     defer a.free(out.stderr);
     if (out.exit_code != 0) {
@@ -215,7 +216,7 @@ const Fixture = struct {
         try std.testing.expect(config.parse_error == null);
 
         // The App snapshots the process cwd as its session root.
-        self.previous_cwd = try cc.util_fs.getCwd(a);
+        self.previous_cwd = try core.util_fs.getCwd(a);
         errdefer a.free(self.previous_cwd);
         try chdirZ(self.repo);
         errdefer chdirZ(self.previous_cwd) catch {};
@@ -244,15 +245,15 @@ const Fixture = struct {
     /// One Run with the options the product assembles for the main session.
     fn run(self: *Fixture, results: *ToolResults, prompt: []const u8) !void {
         try self.app.conversation.appendText(.user, prompt);
-        var jobs = try cc.job_registry.JobRegistry.init(std.testing.allocator);
+        var jobs = try core.job_registry.JobRegistry.init(std.testing.allocator);
         defer jobs.deinit();
         var options = cc.session_service.buildRunOptions(self.app, null);
         options.max_turns = 8;
         options.emit_tool_cards = true;
         options.jobs = &jobs;
         const backend = results.backend();
-        const result = try cc.agent_loop.run(&self.app.conversation, self.app.provider(), self.app.tool_defs, &self.app.permission_ctx, options, &backend, self.app.allocator);
-        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+        const result = try core.agent_loop.run(&self.app.conversation, self.app.provider(), self.app.tool_defs, &self.app.permission_ctx, options, &backend, self.app.allocator);
+        try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     }
 };
 
@@ -319,7 +320,7 @@ test "L2 worktree: a later call, the next Run and Bash follow EnterWorktree; Exi
     try std.testing.expectEqualStrings(fx.repo, fx.app.permission_ctx.match_ctx.cwd);
     try expectContains(fx.app.system_prompt.?, WORKTREE_SWITCHED_MODEL);
     try std.testing.expect(std.mem.indexOf(u8, fx.app.system_prompt.?, WORKTREE_DISPLAY_NAME) == null);
-    const process_cwd = try cc.util_fs.getCwd(a);
+    const process_cwd = try core.util_fs.getCwd(a);
     defer a.free(process_cwd);
     try std.testing.expectEqualStrings(fx.repo, process_cwd);
 }
@@ -355,7 +356,7 @@ test "L2 worktree: Bash after EnterWorktree in the same response is not run ahea
 test "L2 worktree: with the sandbox on, Bash can commit in the worktree" {
     // Seatbelt or bubblewrap; the fixture lives under .zig-cache/tmp,
     // outside the temp directories every sandboxed command may write.
-    if (!cc.sandbox_exec.hostSupported()) return error.SkipZigTest;
+    if (!core.sandbox_exec.hostSupported()) return error.SkipZigTest;
     const a = std.testing.allocator;
     const commit = "{\"command\":\"git -c user.email=t@t -c user.name=t commit -q --allow-empty -m from-worktree && git log -1 --format=%s\"}";
     const enter = try toolUseMessage(a, 0, &.{.{ .name = "EnterWorktree", .input = "{\"name\":\"wt-sandbox\"}" }});

@@ -39,21 +39,22 @@
 //! poll 恒 null(生产路径无人消费 poll,与 TuiBackend 现状一致)。
 
 const std = @import("std");
-const sync = @import("metacodes-internal").platform.sync;
+const sync = @import("platform").sync;
 const ui_backend = @import("metacodes-internal").core.protocol.ui_backend;
 const ui_event = @import("metacodes-internal").core.protocol.ui_event;
 const ui_request = @import("metacodes-internal").core.protocol.ui_request;
-const abort_mod = @import("metacodes-internal").util.abort;
+const abort_mod = @import("metacodes-base").util.abort;
 const usage_mod = @import("metacodes-internal").core.usage;
-const journal_mod = @import("metacodes-internal").core.event_journal;
-const log = @import("metacodes-internal").util.log;
-const util_time = @import("metacodes-internal").util.time;
+const journal_mod = @import("metacodes-base").util.event_journal;
+const log = @import("metacodes-base").util.log;
+const util_time = @import("metacodes-base").util.time;
 const wire = @import("metacodes-internal").core.protocol.wire;
 const frontend_capabilities = @import("metacodes-internal").core.protocol.frontend_capabilities;
 
 const CoreEvent = ui_event.CoreEvent;
 const UiEvent = ui_event.UiEvent;
 const UiBackend = ui_backend.UiBackend;
+const EventSink = @import("../session_service.zig").EventSink;
 const SessionId = ui_backend.SessionId;
 const UiRequest = ui_request.UiRequest;
 const UiResponse = ui_request.UiResponse;
@@ -135,6 +136,10 @@ pub const WebBackend = struct {
 
     pub fn backend(self: *WebBackend) UiBackend {
         return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk };
+    }
+
+    pub fn sink(self: *WebBackend) EventSink {
+        return .{ .ctx = @ptrCast(self), .emit = sinkThunk };
     }
 
     pub fn requester(self: *WebBackend) UiRequester {
@@ -247,6 +252,11 @@ pub const WebBackend = struct {
             if (self.usage_totals) |u| u.apply(ev.usage);
         }
         self.journalEvent(ev);
+    }
+
+    fn sinkThunk(ctx: *anyopaque, session: SessionId, _: u64, ev: CoreEvent) bool {
+        emitThunk(ctx, session, ev);
+        return true;
     }
 
     fn pollThunk(_: *anyopaque, _: SessionId) ?UiEvent {

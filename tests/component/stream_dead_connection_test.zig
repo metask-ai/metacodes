@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const Registry = cc.api_provider.RequestAbortRegistry;
 

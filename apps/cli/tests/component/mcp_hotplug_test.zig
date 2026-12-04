@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
 const psync = @import("platform").sync;
@@ -173,10 +174,10 @@ const Session = struct {
         try app.conversation.appendText(.user, prompt);
         var options = cc.session_service.buildRunOptions(app, null);
         options.max_turns = 6;
-        var render = cc.writer_backend.WriterBackend.initNull();
+        var render = core.writer_backend.WriterBackend.initNull();
         const backend = render.backend();
-        const result = try cc.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
-        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+        const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
+        try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     }
 
     fn repl(self: *Session, ws: *Workspace, text: []const u8) !void {

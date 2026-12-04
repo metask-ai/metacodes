@@ -1,4 +1,4 @@
-"""`metacodes bench setup` and SSH executors, against fake tools.
+"""`metacodes-bench setup` and SSH executors, against fake tools.
 
 Every package manager, container tool and the SSH client are fakes on PATH
 that log their argv and change only files under the test's temp directory.
@@ -34,23 +34,35 @@ from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
+import bench
 from bench.harbor import cli, live_concurrency
 from bench.harbor.command import BUNDLE_EXECUTABLES, check_bundle
 from bench.harbor.bench import data, executors, remote, setup, worker
 from bench.harbor.bench import node as node_protocol
+from bench import workbuddy
 from bench.harbor.viewer import server
 from bench.harbor.bench.runner import RunManager, atomic_json
 from bench.harbor.bench.workbench import Workbench
-from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
-from scripts.eval.tests.posix_only import POSIX
-from bench.tests.test_bench_workbench import (FAKE_HARBOR, RotatingGateway, gaia2_dataset, node_script,
+from bench.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
+from bench.tests.posix_only import POSIX
+from bench.tests.test_bench_workbench import (FAKE_HARBOR, RotatingGateway, gaia2_dataset, legacy_node_script, node_script,
                                                      offline_hugging_face, session_fixture, stop_profiles_and_workers,
                                                      wait_run)
 
 # Every class keeps its state in per-test temporary directories and binds only
-# ephemeral or randomly drawn ports, so `run_shard.py --jobs` runs the classes
-# side by side (scripts/eval/tests/run_shard.py).
-EVAL_SHARD_BY_CLASS = True
+# ephemeral or randomly drawn ports, so bench/tests/run.py runs the classes
+# side by side.
+SPLIT_BY_CLASS = True
+
+
+def workbuddy_source(state_root):
+    root = state_root / "workbuddy" / workbuddy.source_name()
+    (root / "src/workbuddy_bench").mkdir(parents=True)
+    (root / "src/workbuddy_bench/__init__.py").write_text("")
+    (root / "pyproject.toml").write_text("[project]\nname = \"workbuddy-bench\"\n")
+    (root / "LICENSE").write_text("license\n")
+    (root / workbuddy.SOURCE_COMPLETE).touch()
+    return root
 
 FAKES = r'''
 import json, os, shutil, subprocess, sys, time
@@ -90,6 +102,8 @@ elif name == "uv":
     elif args[:2] == ["tool", "install"]:
         place("harbor", Path(env["HOME"]) / ".local/bin")
         (state / "harbor").touch()
+        requirements = [args[i + 1] for i, arg in enumerate(args) if arg == "--with"]
+        (Path(env["HOME"]) / ".local/uv-receipt.toml").write_text(json.dumps(requirements))
 elif name == "curl":
     url = args[-1]
     if "astral.sh/uv/" in url:
@@ -204,7 +218,7 @@ elif name == "ssh":
         time.sleep(float(env.get("FAKE_SSH_PACK_DELAY") or 0))
     os.chdir(home)
     drops = env.get("FAKE_SSH_DROPS")
-    if drops and " node run " in command and int(Path(drops).read_text()) > 0:
+    if drops and "$node run " in command and int(Path(drops).read_text()) > 0:
         # The network fails under a run's session: the driver's stdin ends
         # and its stdout breaks while it keeps running. FAKE_SSH_DROP_SILENT:
         # none of its events got through before that.
@@ -236,7 +250,7 @@ elif name == "ssh":
         # life of the session (ExitOnForwardFailure: a busy port fails it).
         import socket, threading
         _, rport, _, lport = reverse.split(":")
-        refusals = env.get("FAKE_REFUSED_ATTACH_FORWARDS" if " node attach " in command else "FAKE_REFUSED_FORWARDS")
+        refusals = env.get("FAKE_REFUSED_ATTACH_FORWARDS" if "$node attach " in command else "FAKE_REFUSED_FORWARDS")
         listener = socket.socket()
         try:
             if refusals and int(Path(refusals).read_text()) > 0:
@@ -305,27 +319,6 @@ elif name == "metacodes":
     print("Open https://example.invalid/device and enter the code ABCD-1234", file=sys.stderr, flush=True)
 '''
 
-# Appended to test_bench_suites.FAKE_UV: WorkBuddy's host proxy making model
-# requests for a while, through whatever endpoint and key it was given.
-FAKE_UV_REQUESTS = r'''
-import time, urllib.error, urllib.request
-statuses = []
-for _ in range(int(os.environ.get('FAKE_RELAY_REQUESTS') or 0)):
-    request = urllib.request.Request(os.environ[spec['backend_url_env']], data=b'{}', method='POST',
-                                     headers={'Authorization': 'Bearer ' + os.environ[spec['backend_key_env']]})
-    try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            response.read()
-            statuses.append(response.status)
-    except urllib.error.HTTPError as exc:
-        statuses.append(exc.code)
-    time.sleep(float(os.environ.get('FAKE_RELAY_INTERVAL') or 0))
-(jobs_dir.parent / 'relay-statuses.json').write_text(json.dumps(statuses))
-observed = json.loads((jobs_dir.parent / 'observed.json').read_text())
-observed['key'] = os.environ.get(spec['backend_key_env'])
-(jobs_dir.parent / 'observed.json').write_text(json.dumps(observed))
-'''
-
 SIMPLE = ("uname", "brew", "uv", "curl", "sudo", "docker", "colima", "ssh", "zig", "metacodes", "sysctl",
           "systemctl")
 SYSTEM_TOOLS = ("sh", "env", "mkdir", "tar", "cp", "chmod", "rm", "mv", "mktemp", "touch", "cat", "python3",
@@ -341,7 +334,7 @@ def release_fixture(root, version="9.9.9", corrupt=False):
     for file in BUNDLE_EXECUTABLES:
         path = unit / file
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(node_script() if file == "bin/metacodes" else b"release " + file.encode())
+        path.write_bytes(b"release " + file.encode())
         path.chmod(0o755)
     atomic_json(unit / "manifest.json", {"target": {"id": "x86_64-linux-gnu", "os": "linux"},
                                          "release": {"version": version},
@@ -543,6 +536,7 @@ class SetupFixture(unittest.TestCase):
         atomic_json(native, {"custom_providers": {"tokenjoy": {
             "channels": [{"id": "default", "protocol": "openai_chat", "base_url": "https://tokenjoy.invalid/v1"}],
             "models": [{"request_model_id": "test-model"}]}}})
+        self.workbuddy_source = workbuddy_source(self.state / "bench")
         atomic_json(self.config, {"auth_mode": "provider", "provider_config": str(native), "model": "tokenjoy/test-model",
                                   "key_env": "TOKENJOY_API_KEY", "jobs_dir": str(self.state / "bench/jobs"),
                                   "metacodes": {"binary": str(self.templates / "metacodes"), "version": "9.9.9"},
@@ -558,13 +552,12 @@ class SetupFixture(unittest.TestCase):
         return json.loads(self.config.read_text())
 
     def add_ssh_executor(self, node=True, **extra):
-        """`node`: the executor already has its metacodes node (as setup leaves it)."""
         cfg = self.cfg()
         cfg["executors"] = [{"name": "devbox-mac", "kind": "local"},
                             {"name": "relay-4090", "kind": "ssh", "host": "10.126.126.1", "user": "bench", **extra}]
         atomic_json(self.config, cfg)
         if node:
-            path = self.remote_home / (extra.get("state_dir") or ".metacodes-bench") / "bin" / "metacodes"
+            path = self.remote_home / (extra.get("state_dir") or ".metacodes-bench") / "bin" / "metacodes-bench"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(node_script())
             path.chmod(0o755)
@@ -582,7 +575,8 @@ class LocalSetupTest(SetupFixture):
         progress = setup.run_setup(self.config, dry_run=True)
         planned = self.mutations(progress)
         self.assertIn("brew install uv", planned)
-        self.assertTrue(any(c.endswith("uv tool install --force --python 3.12 harbor==0.26.0'") for c in planned), planned)
+        self.assertTrue(any(c.endswith(f"uv tool install --force --python 3.12 harbor==0.26.0 --with {self.workbuddy_source}'")
+                            for c in planned), planned)
         self.assertIn("brew install docker docker-compose docker-buildx colima", planned)
         start = next(c for c in planned if c.startswith("colima start"))
         for flag in ("--vm-type vz", "--vz-rosetta", "--arch aarch64", "--runtime docker", "--mount " + str(self.home.resolve()) + ":w"):
@@ -604,7 +598,8 @@ class LocalSetupTest(SetupFixture):
         brew = [c[1] for c in self.calls("brew") if c[1][:1] == ["install"]]
         self.assertEqual(brew, [["install", "uv"], ["install", "docker", "docker-compose", "docker-buildx", "colima"]])
         self.assertEqual([c[1][:2] for c in self.calls("uv") if c[1][:2] == ["tool", "install"]], [["tool", "install"]])
-        self.assertIn(["tool", "install", "--force", "--python", "3.12", "harbor==0.26.0"], [c[1] for c in self.calls("uv")])
+        self.assertIn(["tool", "install", "--force", "--python", "3.12", "harbor==0.26.0", "--with", str(self.workbuddy_source)],
+                      [c[1] for c in self.calls("uv")])
         start = next(c[1] for c in self.calls("colima") if c[1][:1] == ["start"])
         self.assertEqual(start[start.index("--vm-type") + 1], "vz")
         self.assertIn(["run", "--rm", "--platform", "linux/amd64", "alpine:3.20", "uname", "-m"], [c[1] for c in self.calls("docker")])
@@ -641,22 +636,21 @@ class LocalSetupTest(SetupFixture):
         self.assertNotIn("bundle", self.cfg())
         self.assertEqual(list((self.state / "bench/bundles").iterdir()), [])
 
-    def test_source_checkout_is_found_in_either_layout(self):
-        for marker in setup.CHECKOUT_MARKERS:
-            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as temp:
-                checkout = Path(temp)
-                (checkout / marker).parent.mkdir(parents=True)
-                for name in ("build.zig", "build.zig.zon", marker):
-                    (checkout / name).write_text("")
-                found = setup.find_checkout(types.SimpleNamespace(options={"source": str(checkout)}, cfg={}))
-                self.assertEqual(found, checkout.resolve())
+    def test_source_checkout_is_found(self):
+        with tempfile.TemporaryDirectory() as temp:
+            checkout = Path(temp)
+            (checkout / setup.CHECKOUT_MARKER).parent.mkdir(parents=True)
+            for name in ("build.zig", "build.zig.zon", setup.CHECKOUT_MARKER):
+                (checkout / name).write_text("")
+            found = setup.find_checkout(types.SimpleNamespace(options={"source": str(checkout)}, cfg={}))
+            self.assertEqual(found, checkout.resolve())
 
     def test_development_binary_cross_compiles_on_the_verified_release(self):
         checkout = self.root / "checkout"
-        (checkout / "scripts").mkdir(parents=True)
+        (checkout / setup.CHECKOUT_MARKER).parent.mkdir(parents=True)
         (checkout / "build.zig").write_text("")
         (checkout / "build.zig.zon").write_text('.{ .minimum_zig_version = "0.16.0" }')
-        (checkout / "scripts/bench_assets.zig").write_text("")
+        (checkout / setup.CHECKOUT_MARKER).write_text("")
         cfg = self.cfg()
         cfg["metacodes"]["version"] = "9.9.10-dev"
         atomic_json(self.config, cfg)
@@ -719,13 +713,16 @@ class LocalSetupTest(SetupFixture):
         self.assertEqual(self.step(setup.run_setup(self.config, dry_run=True), "psycopg")["status"], "skipped")
 
     def test_cli_setup_json(self):
+        metacodes = self.root / "opt/metacodes/bin/metacodes"
+        metacodes.parent.mkdir(parents=True)
+        metacodes.write_text('#!/bin/sh\n[ "$*" = "--version --json" ] && echo \'{"name": "metacodes", "version": "9.9.9"}\'\n')
+        metacodes.chmod(0o755)
         out = io.StringIO()
         with patch("sys.stdout", out), patch("sys.stderr", io.StringIO()):
-            code = cli.main(["--state-root", str(self.state), "setup", "--dry-run", "--json",
-                             "--metacodes-version", "9.9.9", "--metacodes-binary", "/opt/metacodes/bin/metacodes"])
+            code = cli.main(["--state-dir", str(self.state), "setup", "--dry-run", "--json", "--metacodes", str(metacodes)])
         progress = json.loads(out.getvalue())
         self.assertEqual((code, progress["dry_run"], progress["status"]), (0, True, "planned"))
-        self.assertEqual(self.cfg()["metacodes"], {"binary": "/opt/metacodes/bin/metacodes", "version": "9.9.9"})
+        self.assertEqual(self.cfg()["metacodes"], {"binary": str(metacodes.resolve()), "version": "9.9.9"})
 
 
 class ExecutorConfigTest(unittest.TestCase):
@@ -911,7 +908,54 @@ class ExecutorConfigTest(unittest.TestCase):
         self.assertEqual(remote_spec["harness"], spec["harness"])
         argv = remote_spec["argv"]
         self.assertEqual(argv[argv.index("-a") + 1], "bench.harbor.harnesses:ClaudeCodeHarness")
-        self.assertFalse([a for a in argv if a.startswith("bundle=")])
+        self.assertFalse([a for a in argv if (isinstance(a, str) and a.startswith("bundle="))
+                          or (isinstance(a, dict) and a["prefix"] == "bundle=")])
+
+
+class RemotePathArgumentsTest(unittest.TestCase):
+    def execute(self, harness=None, kwargs=None):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        home = Path(temporary.name).resolve()
+        executor = executors.parse({"name": "relay", "kind": "ssh", "host": "h", "state_dir": "bench-root"})
+        spec = {"name": "r", "executor": executor.spec(), "model": "metask/test", "key_env": "TEST_KEY",
+                "harbor": "harbor", "remote_harbor": "~/.local/bin/harbor", "bundle": "local bundle",
+                "provider_config": "local.json", "attempts": 1, "concurrency": 1,
+                "tasks": ["t"], "dataset_args": ["-p", "local tasks", "-i", "t*"], "harness": harness}
+        run = executors.RemoteRun(spec, log=lambda _text: None)
+        run.bundle, run.dataset, run.overlay = "bench root/bundle", "bench root/tasks", {"services": {}}
+        with patch.object(worker, "harness_agent_kwargs", return_value=kwargs or {}):
+            shipped = json.loads(json.dumps(run.remote_spec()))
+        spec_path = home / "spec.json"
+        atomic_json(spec_path, shipped)
+        previous = Path.cwd()
+        try:
+            with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}), \
+                    patch.object(remote.sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(b'{"env":{}}\n'))), \
+                    patch.object(remote, "claim"), patch.object(remote, "Handoff"), \
+                    patch.object(remote, "supervise", return_value=0) as supervise:
+                self.assertEqual(remote.run(str(spec_path)), 0)
+        finally:
+            os.chdir(previous)
+        argv = supervise.call_args.args[1]
+        self.assertEqual(argv[0], str(home / ".local/bin/harbor"))
+        self.assertEqual(argv[argv.index("-o") + 1], str(home / "bench-root/jobs"))
+        self.assertEqual(argv[argv.index("--extra-docker-compose") + 1],
+                         str(home / "bench-root/runs/r" / executors.COMPOSE_OVERLAY))
+        self.assertEqual(remote.dataset_selection(argv), (str(home / "bench root/tasks"), ["t*", "terminal-bench/t"]))
+        self.assertEqual(shipped["schema_version"], 2)
+        return home, argv
+
+    def test_metacodes_paths_reach_harbor_as_absolute_paths(self):
+        home, argv = self.execute()
+        self.assertIn("bundle=" + str(home / "bench root/bundle"), argv)
+        self.assertIn("config=" + str(home / "bench-root/runs/r/provider.json"), argv)
+
+    def test_harness_bundle_and_config_are_opaque(self):
+        kwargs = {"bundle": "{not a path}", "config": '{"includeCoAuthoredBy":false,"value":"~/literal"}'}
+        _, argv = self.execute({"name": "claude-code", "version": "2.1.187"}, kwargs)
+        for key, value in kwargs.items():
+            self.assertIn(key + "=" + value, argv)
 
 class ExecutorEntryTest(SetupFixture):
     def test_rejected_executor_changes_leave_config_and_backups_untouched(self):
@@ -983,6 +1027,7 @@ class ExecutorEntryTest(SetupFixture):
         harbor = home / ".local/bin/harbor"
         harbor.write_text('#!/bin/sh\necho "harbor 0.26.0"\n')
         harbor.chmod(0o755)
+        (home / ".local/uv-receipt.toml").write_text(json.dumps([workbuddy.source_name()]))
         os.symlink(self.templates / "uv", self.remote_bin / "uv")
         (self.root / "state-remote").mkdir(exist_ok=True)
         (self.root / "state-remote" / "harbor").touch()
@@ -1023,21 +1068,20 @@ class SshExecutorTest(SetupFixture):
         ssh_commands = [c[1][-1] for c in self.calls("ssh")]
         self.assertTrue(all(c[1][c[1].index("-p") + 1] == "22" and "bench@10.126.126.1" in c[1] for c in self.calls("ssh")))
         self.assertTrue(any("astral.sh/uv/0.13.9/install.sh" in c and "UV_INSTALL_DIR" in c for c in ssh_commands))
-        self.assertTrue(any("uv tool install --force --python 3.12 harbor==0.26.0" in c for c in ssh_commands))
+        self.assertTrue(any("uv tool install --force --python 3.12 harbor==0.26.0 --with " in c for c in ssh_commands))
         self.assertIn(["-n", "sh", "-c", "curl -fsSL https://get.docker.com | sh"],
                       [c[1] for c in self.calls("sudo", "remote")])
         self.assertEqual([c for c in self.calls() if c[0] in ("brew", "colima")], [])
         relay = next(e for e in self.cfg()["executors"] if e["name"] == "relay-4090")
         self.assertEqual(relay["harbor"], str(self.remote_home / ".local/bin/harbor"))
-        bundles = list((self.remote_home / ".metacodes-bench/bundles").iterdir())
-        self.assertFalse((self.remote_home / ".metacodes-bench/runtime").exists())
-        self.assertTrue(os.access(bundles[0] / "bin/metacodes", os.X_OK))
-        # The executor's own metacodes, also on its PATH, answers as a node
-        # and remembers the workbench that asked.
-        node = self.remote_home / ".metacodes-bench/bin/metacodes"
-        self.assertEqual(node.resolve(), (bundles[0] / "bin/metacodes").resolve())
-        self.assertEqual(Path(os.readlink(self.remote_home / ".local/bin/metacodes")).resolve(), node.resolve())
-        self.assertIn("metacodes 9.9.9 节点", self.step(progress, "node")["detail"])
+        self.assertFalse((self.remote_home / ".metacodes-bench/bundles").exists())
+        runtimes = list((self.remote_home / ".metacodes-bench/runtime").iterdir())
+        self.assertTrue((runtimes[0] / "bench/harbor/cli.py").is_file())
+        self.assertFalse((runtimes[0] / "bench/tests").exists())
+        node = self.remote_home / ".metacodes-bench/bin/metacodes-bench"
+        self.assertEqual(node.resolve(), (runtimes[0] / "metacodes-bench").resolve())
+        self.assertEqual(Path(os.readlink(self.remote_home / ".local/bin/metacodes-bench")).resolve(), node.resolve())
+        self.assertIn(f"Bench {bench.VERSION} 节点", self.step(progress, "node")["detail"])
         peers = json.loads((self.remote_home / ".metacodes/bench/peers.json").read_text())
         self.assertEqual(list(peers), [executors.workbench_name()])
         catalog = RunManager(self.state / "bench/jobs", self.config).catalog()
@@ -1053,16 +1097,12 @@ class SshExecutorTest(SetupFixture):
         os.environ.update(FAKE_REMOTE_SUDO="1", FAKE_REMOTE_DOCKER_DAEMON="1")
         os.symlink(self.templates / "uv", self.local_bin / "uv")
         self.assertEqual(setup.run_setup(self.config, "relay-4090")["status"], "ready")
-        node = self.remote_home / ".metacodes-bench/bin/metacodes"
+        node = self.remote_home / ".metacodes-bench/bin/metacodes-bench"
         installed = node.resolve()
-        # A candidate bundle whose metacodes speaks another protocol.
-        candidate = self.root / "candidate-bundle"
-        shutil.copytree(self.cfg()["bundle"], candidate)
-        (candidate / "bin/metacodes").write_text('#!/bin/sh\necho \'{"protocol": 17, "version": "x", "host": "h"}\'\n')
-        cfg = self.cfg()
-        cfg["bundle"] = str(candidate)
-        atomic_json(self.config, cfg)
-        progress = setup.run_setup(self.config, "relay-4090")
+        incompatible = {"protocol": node_protocol.PROTOCOL + 1, "version": "x", "host": "h"}
+        other_protocol = ("#!/bin/sh\necho '" + json.dumps(incompatible) + "'\n").encode()
+        with patch.object(executors, "NODE_LAUNCHER", other_protocol):
+            progress = setup.run_setup(self.config, "relay-4090")
         step = self.step(progress, "node")
         self.assertEqual(step["status"], "failed", step)
         self.assertIn("原有节点保持不变", step["detail"])
@@ -1072,30 +1112,52 @@ class SshExecutorTest(SetupFixture):
         self.assertEqual(json.loads(info.stdout)["protocol"], node_protocol.PROTOCOL, info.stderr)
 
     def test_a_run_keeps_its_node_when_setup_switches_the_entry(self):
+        layouts = (("metacodes-bench", "runtime/{}/metacodes-bench", node_script()),
+                   ("metacodes", "bundles/{}/bin/metacodes", legacy_node_script()))
+        for entry_name, pinned, script in layouts:
+            with self.subTest(node=entry_name):
+                state = self.remote_home / ".metacodes-bench"
+                shutil.rmtree(state, ignore_errors=True)
+                self.add_ssh_executor(node=False)
+                entry = state / "bin" / entry_name
+                started = state / pinned.format("old")
+                upgraded = state / pinned.format("new")
+                for binary, content in ((started, script), (upgraded, b"#!/bin/sh\nexit 3\n")):
+                    binary.parent.mkdir(parents=True)
+                    binary.write_bytes(content)
+                    binary.chmod(0o755)
+                entry.parent.mkdir(parents=True)
+                entry.symlink_to(started)
+                relay = executors.find(self.cfg(), "relay-4090")
+                run = executors.RemoteRun({"name": "pinned", "executor": relay.spec(), "jobs_dir": str(self.root / "jobs")},
+                                          log=lambda _t: None)
+                run.node = executors.resolve_node(relay)
+                self.assertEqual(Path(run.node), started.resolve())
+                entry.unlink()
+                entry.symlink_to(upgraded)
+                self.assertEqual(run.job_sync().manifest(), {})
+                self.assertIn(run.node, executors.node_argv(relay, "run", "spec.json", binary=run.node)[-1])
+
+    def test_a_node_set_up_before_bench_left_the_binary_still_answers(self):
         self.add_ssh_executor(node=False)
-        entry = self.remote_home / ".metacodes-bench/bin/metacodes"
-        started = self.remote_home / ".metacodes-bench/bundles/old/bin/metacodes"
-        upgraded = self.remote_home / ".metacodes-bench/bundles/new/bin/metacodes"
-        for binary, script in ((started, node_script()), (upgraded, b"#!/bin/sh\nexit 3\n")):
-            binary.parent.mkdir(parents=True)
-            binary.write_bytes(script)
-            binary.chmod(0o755)
-        entry.parent.mkdir(parents=True)
-        entry.symlink_to(started)
+        legacy = self.remote_home / ".metacodes-bench/bin/metacodes"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_bytes(legacy_node_script())
+        legacy.chmod(0o755)
         relay = executors.find(self.cfg(), "relay-4090")
-        run = executors.RemoteRun({"name": "pinned", "executor": relay.spec(), "jobs_dir": str(self.root / "jobs")},
-                                  log=lambda _t: None)
-        run.node = executors.resolve_node(relay)
-        self.assertEqual(Path(run.node), started.resolve())
-        entry.unlink()
-        entry.symlink_to(upgraded)
-        self.assertEqual(run.job_sync().manifest(), {})
-        self.assertIn(run.node, executors.node_argv(relay, "run", "spec.json", binary=run.node)[-1])
+        facts = executors.probe(relay)
+        self.assertEqual(facts["node"]["protocol"], node_protocol.PROTOCOL, facts)
+        listing = subprocess.run(executors.node_argv(relay, "manifest", "nowhere"), capture_output=True, text=True)
+        self.assertEqual((listing.returncode, json.loads(listing.stdout)), (0, {}), listing.stderr)
+        current = self.remote_home / ".metacodes-bench/bin/metacodes-bench"
+        current.write_bytes(node_script())
+        current.chmod(0o755)
+        self.assertEqual(executors.resolve_node(relay), str(current.resolve()))
 
     def test_a_missing_node_refuses_the_run(self):
         self.add_ssh_executor(node=False)
         relay = executors.find(self.cfg(), "relay-4090")
-        with self.assertRaisesRegex(ValueError, "找不到 metacodes 节点"):
+        with self.assertRaisesRegex(ValueError, "找不到 Bench 节点"):
             executors.resolve_node(relay)
 
     def test_an_unreachable_executor_is_not_reported_as_a_missing_node(self):
@@ -1113,16 +1175,14 @@ class SshExecutorTest(SetupFixture):
             executors.resolve_node(relay, timeout)
 
     def test_a_node_on_the_path_runs_with_the_configured_python(self):
-        """No setup-managed entry: the `metacodes` on the executor's PATH is
-        the node, started with the entry's `python`, for probe and commands."""
         calls = self.root / "python-calls.log"
         python = self.remote_home / "opt/bench/bin/python3.12"
         python.parent.mkdir(parents=True)
         python.write_text(f'#!/bin/sh\necho "$*" >> {calls}\nexec {sys.executable} "$@"\n')
         python.chmod(0o755)
         self.add_ssh_executor(node=False, python=str(python))
-        (self.remote_bin / "metacodes").write_bytes(node_script())
-        (self.remote_bin / "metacodes").chmod(0o755)
+        (self.remote_bin / "metacodes-bench").write_bytes(node_script())
+        (self.remote_bin / "metacodes-bench").chmod(0o755)
         os.environ["FAKE_REMOTE_DOCKER_DAEMON"] = "1"
         relay = executors.find(self.cfg(), "relay-4090")
         facts = executors.probe(relay)
@@ -1150,8 +1210,8 @@ class SshRunTest(SetupFixture):
         harbor.chmod(0o755)
         os.symlink(self.templates / "docker", self.remote_bin / "docker")
         os.environ["FAKE_REMOTE_DOCKER_DAEMON"] = "1"
-        from bench.tests.test_bench_suites import workbuddy_bundle
-        bundle = workbuddy_bundle(self.root / "bundle")
+        from bench.tests.test_bench_suites import linux_bundle
+        bundle = linux_bundle(self.root / "bundle")
         self.add_ssh_executor(metrics_bind="127.0.0.1", metrics_enabled=profile)
         cfg = self.cfg()
         cfg.update(auth_mode="metask", account_state_dir=str(state), bundle=str(bundle), metrics_enabled=profile,
@@ -1178,7 +1238,7 @@ class SshRunTest(SetupFixture):
         output = io.StringIO()
         with patch("bench.harbor.bench.results.request", side_effect=AssertionError("CLI polled the worker")), \
                 contextlib.redirect_stdout(output):
-            code = cli.main(["--state-root", str(self.state), "run", "--url", client.url, "--task", "fix-git", "--executor", "relay-4090",
+            code = cli.main(["--state-dir", str(self.state), "run", "--url", client.url, "--task", "fix-git", "--executor", "relay-4090",
                              "--model", "metask/session-model", "--wait", "--json"])
         self.assertEqual(code, 0, output.getvalue())
         run = json.loads(output.getvalue())
@@ -1326,7 +1386,7 @@ class SshRunTest(SetupFixture):
                     atomic_json(receipt, {**json.loads(receipt.read_text()), "result_owner": "relay-4090"})
                 output = io.StringIO()
                 with contextlib.redirect_stdout(output):
-                    self.assertEqual(cli.main(["--state-root", str(self.state), "sync", "--run", name, "--json"]), 0)
+                    self.assertEqual(cli.main(["--state-dir", str(self.state), "sync", "--run", name, "--json"]), 0)
                 self.assertTrue(json.loads(output.getvalue())["archived"])
                 self.assertFalse(local.exists())
                 self.assertEqual(client.request("api/trial?job=" + name + "&trial=fix-git__fake")["row"]["status"], "pass")
@@ -1354,6 +1414,8 @@ class SshRunTest(SetupFixture):
         argv = json.loads((local / "argv.json").read_text())
         self.assertEqual(argv[argv.index("-a") + 1], "bench.harbor.harnesses:ClaudeCodeHarness")
         self.assertFalse([a for a in argv if a.startswith("bundle=")])
+        settings = json.loads(next(a for a in argv if a.startswith("config="))[len("config="):])
+        self.assertEqual(settings["permissions"]["deny"], ["WebSearch", "AskUserQuestion"])
         harbor_env = json.loads((local / "harbor-env.json").read_text())
         self.assertFalse(set(node_credentials) & set(harbor_env))
         self.assertTrue(harbor_env["METASK_API_KEY"].startswith("mcb-"))
@@ -1595,7 +1657,7 @@ class SshRunTest(SetupFixture):
         # Harbor exited 0, but the results never reached this host.
         self.assertEqual((final["status"], final["exit_code"]), ("failed", 0), final)
         self.assertEqual(final["remote_results"]["path"], ".metacodes-bench/jobs/" + run["name"])
-        self.assertIn("metacodes bench sync --run " + run["name"], final["error"])
+        self.assertIn("metacodes-bench sync --run " + run["name"], final["error"])
         local = manager.jobs_dir / run["name"]
         self.assertFalse((local / "fix-git__fake" / "result.json").exists())
 
@@ -1606,7 +1668,7 @@ class SshRunTest(SetupFixture):
         del os.environ["FAKE_SSH_PACK_FAIL"]
         output = io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
-            code = cli.main(["--state-root", str(self.state), "sync", "--run", run["name"], "--json"])
+            code = cli.main(["--state-dir", str(self.state), "sync", "--run", run["name"], "--json"])
         self.assertEqual(code, 0, output.getvalue())
         self.assertEqual(json.loads(output.getvalue())["status"], "finished")
         self.assertFalse(local.exists())
@@ -1740,7 +1802,7 @@ class SshRunTest(SetupFixture):
         log = data.tail(manager.records / (run["name"] + ".log"))
         self.assertEqual((final["status"], final["exit_code"], final["reconnects"]), ("finished", 0, 1), (final, log))
         self.assertIn("心跳超时，断开重连", log)
-        self.assertEqual(len([c for c in self.calls("ssh") if " node run " in c[1][-1]]), 1)
+        self.assertEqual(len([c for c in self.calls("ssh") if "$node run " in c[1][-1]]), 1)
 
     def test_the_attach_socket_is_short_and_private_for_a_deep_state_dir(self):
         self.prepare_remote()
@@ -2237,14 +2299,9 @@ class SuiteOnExecutorTest(SetupFixture):
         self.assertEqual((catalog["ready"], catalog["reasons"]), (False, local["reasons"]))
         self.assertEqual(tb["reasons"], local["reasons"])
         wb = suites_by_id["workbuddy-code"]
-        # On the SSH executor its readiness is what the node reports about
-        # its own WorkBuddy checkout.
         on_ssh = wb["executors"]["relay-4090"]["reasons"]
-        self.assertTrue(any("未配置 WorkBuddy checkout" in r for r in on_ssh), on_ssh)
-        # WorkBuddy brings its own Harbor: the local executor's Harbor/Docker
-        # probe is not its readiness (it checks its own tools).
-        self.assertFalse(set(local["reasons"]) & set(wb["executors"]["devbox-mac"]["reasons"]) - set(wb["suite_reasons"]))
-        with self.assertRaisesRegex(ValueError, "未配置 WorkBuddy checkout"):
+        self.assertTrue(any("relay-4090 的 Harbor 环境没有装 WorkBuddy-Bench" in r for r in on_ssh), on_ssh)
+        with self.assertRaisesRegex(ValueError, "WorkBuddy-Bench"):
             client.request("api/runs", {"suite": "workbuddy-code", "model": "metask/session-model",
                                         "tasks": ["bug_fix-easy-alpha"], "executor": "relay-4090"})
         with self.assertRaisesRegex(ValueError, "Docker"):
@@ -2252,268 +2309,11 @@ class SuiteOnExecutorTest(SetupFixture):
                                         "tasks": ["aime_i-1"], "executor": "devbox-mac"})
         self.assertEqual(manager.runs(), [])
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            cli.main(["info", "--state-root", str(self.state), "--url", client.url])
+            cli.main(["info", "--state-dir", str(self.state), "--url", client.url])
         text = out.getvalue()
         self.assertIn("执行机器：relay-4090", text)
         self.assertIn("竞赛数学：", text)
-        self.assertIn("执行机器：relay-4090（SSH bench@10.126.126.1:22） · metacodes 9.9.9：已就绪", text)
-
-    def test_workbuddy_runs_on_the_ssh_node_with_the_nodes_own_checkout(self):
-        """The node reports its WorkBuddy checkout, tasks and readiness; a run
-        uses that checkout there with an image staged from the run's bundle,
-        behind the node's relay, which receives each refreshed session token
-        over the SSH stdin."""
-        from bench.harbor.bench.setup import sha256_file
-        from bench.harbor.suites import workbuddy as wb_suite
-        from bench.tests.test_bench_suites import FAKE_UV, workbuddy_checkout
-        from scripts.eval.workbuddy import WORKBUDDY_JUDGE_KEY_ENV
-        gateway = RotatingGateway(self.root, lifetime=4)
-        self.addCleanup(gateway.close)
-        manager, client, _ = self.prepare_remote(gateway=gateway)
-        os.environ.update(METACODES_BENCH_REFRESH_MARGIN="2", METACODES_BENCH_REFRESH_INTERVAL="0.2",
-                          FAKE_RELAY_REQUESTS="30", FAKE_RELAY_INTERVAL="0.3")
-        uv = self.remote_home / ".local/bin/uv"
-        uv.write_text(FAKE_UV.format(python=sys.executable, judge=WORKBUDDY_JUDGE_KEY_ENV) + FAKE_UV_REQUESTS)
-        uv.chmod(0o755)
-        # WorkBuddy brings its own Harbor: the executor's missing Harbor CLI
-        # keeps Harbor suites from running there, not WorkBuddy.
-        (self.remote_home / ".local/bin/harbor").unlink()
-        repo = self.node_checkout(workbuddy_checkout)
-        # The mount image is built with buildx: a node without it says so.
-        os.environ["FAKE_NO_BUILDX"] = "1"
-        catalog = client.request("api/workbench")
-        wb = next(s for s in catalog["suites"] if s["id"] == "workbuddy-code")
-        self.assertTrue(any("buildx" in r for r in wb["executors"]["relay-4090"]["reasons"]), wb["executors"])
-        del os.environ["FAKE_NO_BUILDX"]
-        manager.probe_cache.clear()
-        catalog = client.request("api/workbench")
-        wb = next(s for s in catalog["suites"] if s["id"] == "workbuddy-code")
-        tb = next(s for s in catalog["suites"] if s["id"] == "terminal-bench-2.1")
-        self.assertTrue(wb["executors"]["relay-4090"]["ready"], wb["executors"]["relay-4090"])
-        self.assertFalse(tb["executors"]["relay-4090"]["ready"])
-        self.assertFalse(wb["executors"]["devbox-mac"]["ready"])  # no checkout on the workbench machine
-        relay = next(e for e in catalog["executors"] if e["name"] == "relay-4090")
-        self.assertEqual(relay["node"]["version"], "9.9.9")
-        self.assertIn("metacodes 9.9.9", relay["label"])
-        self.assertEqual(len(client.request("api/suite?id=workbuddy-code&executor=relay-4090")["tasks"]), 3)
-        self.assertEqual(client.request("api/suite?id=workbuddy-code")["tasks"], [])
-        with self.assertRaisesRegex(ValueError, "没有这些任务"):
-            client.request("api/runs", {"suite": "workbuddy-code", "model": "metask/session-model",
-                                        "tasks": ["not-a-workbuddy-task"], "executor": "relay-4090"})
-        # The mount image of an earlier staging is cached under the shared
-        # tag, which run.sh would reuse (and another workbench could move):
-        # the run mounts an image of its own tag, staged from its bundle.
-        images = Path(os.environ["FAKE_REMOTE_STATE"]) / "images"
-        images.mkdir(parents=True, exist_ok=True)
-        (images / wb_suite.HARNESS_IMAGE.replace("/", "_")).touch()
-        run = client.request("api/runs", {"suite": "workbuddy-code", "model": "metask/session-model",
-                                          "tasks": ["bug_fix-easy-alpha", "data_quality-hard-beta"],
-                                          "attempts": 1, "concurrency": 2, "executor": "relay-4090"})
-        final = wait_run(manager, run["name"], timeout=60)
-        self.assertEqual(final["status"], "finished", data.tail(manager.records / (run["name"] + ".log")))
-        local = self.remote_home / ".metacodes-bench/jobs" / run["name"]
-        observed = json.loads((local / "observed.json").read_text())
-        self.assertEqual(Path(observed["cwd"]).resolve(), repo.resolve())
-        self.assertEqual(final["features"], run["features"])
-        self.assertEqual({key: value for key, value in observed["job"]["harness_params_override"].items()
-                          if key != "METACODES_REASONING_EFFORT"},
-                         {wb_suite.FEATURE_PARAMS[name]: True for name in run["features"]})
-        # WorkBuddy holds a placeholder and talks to the node's loopback relay.
-        self.assertTrue(observed["key"].startswith("mcb-"), observed["key"])
-        self.assertTrue(observed["base_url"].startswith("http://127.0.0.1:"), observed["base_url"])
-        self.assertTrue(observed["base_url"].endswith("/workbuddy/v1/messages"), observed["base_url"])
-        # Every request across 2.5 token lifetimes was authorized upstream with
-        # tokens that could only have arrived over the channel.
-        self.assertEqual(json.loads((local / "relay-statuses.json").read_text()), [200] * 30)
-        self.assertGreaterEqual(len({token for token, _, _ in gateway.requests}), 3)
-        self.assertTrue(all(ok for _, ok, _ in gateway.requests), gateway.requests)
-        self.assertGreaterEqual(final["credential"]["refresh_count"], 2)
-        slug = "metacodes-" + run["name"]
-        self.assertFalse((repo / "configs/jobs" / (slug + ".yaml")).exists())
-        view = client.request("api/job?name=" + run["name"])
-        self.assertEqual((view["summary"]["counts"]["pass"], view["summary"]["counts"]["fail"]), (1, 1))
-        builds = [c[1] for c in self.calls("docker", "remote") if c[1][:2] == ["buildx", "build"]]
-        tag = wb_suite.run_image_tag(run["name"])
-        self.assertEqual(len(builds), 1, builds)
-        self.assertEqual(builds[0][builds[0].index("--tag") + 1], tag)
-        self.assertNotEqual(Path(builds[0][-1]).resolve(), (repo / wb_suite.HARNESS_CONTEXT).resolve())
-        staged = json.loads((images / (tag + ".manifest").replace("/", "_")).read_text())
-        self.assertEqual({label: row["sha256"] for label, row in staged["executables"].items()},
-                         {"metacodes": sha256_file(self.root / "bundle/bin/metacodes"),
-                          "tinykg": sha256_file(self.root / "bundle/vendor/tinykg/tinykg"),
-                          "metacodes-formal-kernel":
-                              sha256_file(self.root / "bundle/libexec/metacodes/metacodes-formal-kernel"),
-                          "ripgrep": sha256_file(self.root / "bundle/bin/rg")})
-        # WorkBuddy resolved that tag through the run's own harness version,
-        # the pinned one plus the image; both transient files are gone and the
-        # run's tag is removed (the shared one is untouched).
-        self.assertEqual(observed["job"]["harness"], "metacodes/" + slug)
-        pinned = (repo / wb_suite.HARNESS_VERSIONS / "0.1.0.yaml").read_text()
-        self.assertEqual(observed["harness_version"], pinned.rstrip("\n") + f'\n  mount:\n    images:\n      local: "{tag}"\n')
-        self.assertFalse((repo / wb_suite.HARNESS_VERSIONS / (slug + ".yaml")).exists())
-        self.assertIn(["image", "rm", tag], [c[1] for c in self.calls("docker", "remote")])
-        self.assertTrue((images / wb_suite.HARNESS_IMAGE.replace("/", "_")).exists())
-        self.assertIsNotNone(json.loads((self.remote_home / ".metacodes-bench/jobs" / run["name"] / "result.json").read_text())["finished_at"])
-        remote_files = [p for p in self.remote_home.rglob("*") if p.is_file() and ".metacodes-bench/" in str(p)]
-        public = b"".join(p.read_bytes() for p in remote_files + list(manager.records.iterdir())
-                          + [p for p in local.rglob("*") if p.is_file()])
-        for secret in gateway.issued:
-            self.assertNotIn(secret.encode(), public, secret)
-
-    def test_claude_code_runs_workbuddy_on_the_ssh_node_without_a_bundle_or_run_image(self):
-        from bench.harbor.suites import workbuddy as wb_suite
-        from bench.tests.test_bench_suites import FAKE_UV, workbuddy_checkout
-        from scripts.eval.workbuddy import WORKBUDDY_JUDGE_KEY_ENV
-        gateway = RotatingGateway(self.root, lifetime=60)
-        self.addCleanup(gateway.close)
-        manager, client, _ = self.prepare_remote(gateway=gateway)
-        uv = self.remote_home / ".local/bin/uv"
-        uv.write_text(FAKE_UV.format(python=sys.executable, judge=WORKBUDDY_JUDGE_KEY_ENV) + FAKE_UV_REQUESTS)
-        uv.chmod(0o755)
-        repo = self.node_checkout(workbuddy_checkout)
-        run = manager.launch({"suite": "workbuddy-code", "model": "metask/session-model",
-                              "tasks": ["bug_fix-easy-alpha"], "attempts": 1, "concurrency": 1,
-                              "executor": "relay-4090"}, harness={"name": "claude-code", "version": "2.1.333"})
-        final = wait_run(manager, run["name"], timeout=60)
-        self.assertEqual(final["status"], "finished", data.tail(manager.records / (run["name"] + ".log")))
-        observed = json.loads((self.remote_home / ".metacodes-bench/jobs" / run["name"] / "observed.json").read_text())
-        slug = "metacodes-" + run["name"]
-        self.assertEqual(observed["job"]["harness"], "claude-code/" + slug)
-        self.assertEqual(json.loads(observed["harness_version"])["harness"]["params"], {"CLAUDE_CODE_VERSION": "2.1.333"})
-        self.assertTrue(observed["base_url"].endswith("/workbuddy/v1/messages"), observed["base_url"])
-        self.assertTrue(observed["key"].startswith("mcb-"), observed["key"])
-        self.assertFalse((repo / wb_suite.harness_versions("claude-code") / (slug + ".yaml")).exists())
-        docker = [c[1] for c in self.calls("docker", "remote")]
-        self.assertFalse([c for c in docker if c[:2] == ["buildx", "build"] or c[:2] == ["image", "rm"]], docker)
-        self.assertFalse(list((self.remote_home / ".metacodes-bench").rglob("bundles/*")))
-
-    def node_checkout(self, workbuddy_checkout):
-        """A WorkBuddy checkout the node prepared."""
-        repo = workbuddy_checkout(self.remote_home)
-        atomic_json(self.remote_home / ".metacodes/bench/workbench.json", {"workbuddy_checkout": str(repo)})
-        return repo
-
-    def test_a_slow_mount_image_build_keeps_the_channel_alive_and_cancels(self):
-        """The node builds the run's mount image under heartbeats; a cancel
-        during the build kills it and ends the run before WorkBuddy starts."""
-        from bench.tests.test_bench_suites import workbuddy_checkout
-        self.prepare_remote()
-        uv = self.remote_home / ".local/bin/uv"
-        uv.write_text("#!/bin/sh\ntouch \"$HOME/uv-ran\"\n")
-        uv.chmod(0o755)
-        self.node_checkout(workbuddy_checkout)
-        spec = {"schema_version": 1, "runner": "workbuddy", "jobs_dir": "jobs", "name": "slow", "suite": "workbuddy-code",
-                "model": "metask/session-model", "tasks": ["bug_fix-easy-alpha"], "attempts": 1, "concurrency": 1,
-                "account_gateway": "http://127.0.0.1:9", "bundle": str(self.root / "bundle")}
-        (self.remote_home / "spec.json").write_text(json.dumps(spec))
-        relay = executors.find(self.cfg(), "relay-4090")
-        env = {**os.environ, "FAKE_BUILD_DELAY": "60"}
-        process = subprocess.Popen(executors.node_argv(relay, "run", "spec.json"), stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, env=env)
-        self.addCleanup(process.kill)
-        process.stdin.write(b'{"env": {}, "credential": "access"}\n')
-        process.stdin.flush()
-        beats = [json.loads(process.stdout.readline()) for _ in range(2)]
-        self.assertEqual([(e["event"], e.get("phase")) for e in beats], [("heartbeat", "prepare")] * 2)
-        started = time.monotonic()
-        process.stdin.write(b"cancel\n")
-        process.stdin.flush()
-        events = [json.loads(line) for line in process.stdout]
-        # The process itself ends with the reported code (the stdin reader
-        # never holds up its exit) while the channel is still open.
-        self.assertEqual(process.wait(30), 130)
-        self.assertLess(time.monotonic() - started, 10)
-        self.assertEqual(events[-1], {"event": "exit", "code": 130, "cancelled": True})
-        self.assertNotIn("started", [e["event"] for e in events])
-        self.assertFalse((self.remote_home / "uv-ran").exists())
-
-    def test_cleanup_runs_under_heartbeats_before_the_one_terminal_event(self):
-        """A finished WorkBuddy run removes its tag and transient harness
-        version (slowly here) while heartbeats continue, then reports once."""
-        from bench.harbor.suites import workbuddy as wb_suite
-        from bench.tests.test_bench_suites import workbuddy_checkout
-        self.prepare_remote()
-        uv = self.remote_home / ".local/bin/uv"
-        uv.write_text("#!/bin/sh\nexit 0\n")
-        uv.chmod(0o755)
-        repo = self.node_checkout(workbuddy_checkout)
-        spec = {"schema_version": 1, "runner": "workbuddy", "jobs_dir": "jobs", "name": "quick",
-                "suite": "workbuddy-code", "model": "metask/session-model", "tasks": ["bug_fix-easy-alpha"],
-                "attempts": 1, "concurrency": 1, "account_gateway": "http://127.0.0.1:9", "bundle": str(self.root / "bundle")}
-        (self.remote_home / "spec.json").write_text(json.dumps(spec))
-        relay = executors.find(self.cfg(), "relay-4090")
-        env = {**os.environ, "FAKE_RM_DELAY": "5"}
-        process = subprocess.Popen(executors.node_argv(relay, "run", "spec.json"), stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, env=env)
-        self.addCleanup(process.kill)
-        process.stdin.write(b'{"env": {}, "credential": "access"}\n')
-        process.stdin.flush()
-        events = [json.loads(line) for line in process.stdout]
-        self.assertEqual(process.wait(30), 0)
-        kinds = [(e["event"], e.get("phase")) for e in events]
-        exit_at = kinds.index(("exit", None))
-        self.assertEqual(exit_at, len(events) - 1, kinds)
-        self.assertEqual(events[-1], {"event": "exit", "code": 0, "cancelled": False})
-        self.assertGreaterEqual(kinds[kinds.index(("started", None)):].count(("heartbeat", "finish")), 2, kinds)
-        self.assertIn(["image", "rm", wb_suite.run_image_tag("quick")], [c[1] for c in self.calls("docker", "remote")])
-        self.assertFalse((repo / wb_suite.HARNESS_VERSIONS / "metacodes-quick.yaml").exists())
-
-    def test_a_workbuddy_launch_failure_cleans_up_and_reports_the_real_error(self):
-        """uv breaks after the readiness check: the node removes the run's tag
-        and transient harness versions, then reports why it could not start."""
-        from bench.harbor.suites import workbuddy as wb_suite
-        from bench.tests.test_bench_suites import workbuddy_checkout
-        manager, client, _ = self.prepare_remote()
-        uv = self.remote_home / ".local/bin/uv"
-        uv.write_text("#!/bin/sh\nexit 0\n")
-        uv.chmod(0o755)
-        repo = self.node_checkout(workbuddy_checkout)
-        os.environ["FAKE_BUILD_BREAKS"] = str(uv)
-        spec = {"schema_version": 1, "runner": "workbuddy", "jobs_dir": "jobs", "name": "broken",
-                "suite": "workbuddy-code", "model": "metask/session-model", "tasks": ["bug_fix-easy-alpha"],
-                "attempts": 1, "concurrency": 1, "account_gateway": "http://127.0.0.1:9", "bundle": str(self.root / "bundle")}
-        (self.remote_home / "spec.json").write_text(json.dumps(spec))
-        relay = executors.find(self.cfg(), "relay-4090")
-        process = subprocess.Popen(executors.node_argv(relay, "run", "spec.json"), stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE)
-        self.addCleanup(process.kill)
-        process.stdin.write(b'{"env": {}, "credential": "access"}\n')
-        process.stdin.flush()
-        events = [json.loads(line) for line in process.stdout]
-        self.assertEqual(process.wait(30), 2)
-        self.assertNotIn("started", [e["event"] for e in events])
-        self.assertEqual(events[-1]["event"], "error", events)
-        self.assertIn("启动失败", events[-1]["message"])
-        self.assertIn(str(uv), events[-1]["message"])
-        self.assertIn(["image", "rm", wb_suite.run_image_tag("broken")], [c[1] for c in self.calls("docker", "remote")])
-        self.assertEqual(list((repo / wb_suite.HARNESS_VERSIONS).glob("metacodes-broken*")), [])
-        self.assertEqual(list((repo / "configs").rglob("metacodes-broken*")), [])
-        # Through the worker, the run fails with that reason, not a lost channel.
-        uv.chmod(0o755)
-        run = client.request("api/runs", {"suite": "workbuddy-code", "model": "metask/session-model",
-                                          "tasks": ["bug_fix-easy-alpha"], "executor": "relay-4090"})
-        final = wait_run(manager, run["name"], timeout=60)
-        self.assertEqual(final["status"], "failed", final)
-        self.assertIn("启动失败", final["error"])
-        self.assertNotIn("SSH 连接中断", final["error"])
-        self.assertEqual(list((repo / "configs").rglob("metacodes-" + run["name"] + "*")), [])
-
-    def test_a_stale_node_overlay_refuses_a_workbuddy_run_with_gates(self):
-        from bench.harbor.suites import workbuddy as wb_suite
-        from bench.tests.test_bench_suites import workbuddy_checkout
-        manager, client, _ = self.prepare_remote()
-        uv = self.remote_home / ".local/bin/uv"
-        uv.write_text("#!/bin/sh\nexit 0\n")
-        uv.chmod(0o755)
-        repo = self.node_checkout(workbuddy_checkout)
-        (repo / wb_suite.AGENT).write_text("# an older overlay\n")
-        run = client.request("api/runs", {"suite": "workbuddy-code", "model": "metask/session-model",
-                                          "tasks": ["bug_fix-easy-alpha"], "executor": "relay-4090",
-                                          "features": ["stall_gate"]})
-        final = wait_run(manager, run["name"], timeout=60)
-        self.assertEqual(final["status"], "failed", final)
-        self.assertIn("install_overlay", final["error"])
-        self.assertEqual(list((repo / "configs").rglob("metacodes-" + run["name"] + "*")), [])
+        self.assertIn(f"执行机器：relay-4090（SSH bench@10.126.126.1:22） · Bench {bench.VERSION}：已就绪", text)
 
     def test_registry_suite_runs_on_ssh_executor_into_the_store(self):
         """A registry suite on an SSH executor is downloaded on the workbench
@@ -2668,7 +2468,7 @@ class SuiteOnExecutorTest(SetupFixture):
         with offline_adapter_sources(self.root / "sources"):
             for suite_id in ADAPTER_IDS:
                 with contextlib.redirect_stdout(io.StringIO()) as out:
-                    self.assertEqual(cli.main(["prepare", "--state-root", str(self.state), "--suite", suite_id,
+                    self.assertEqual(cli.main(["prepare", "--state-dir", str(self.state), "--suite", suite_id,
                                                "--json"]), 0)
                 prepared[suite_id] = Path(json.loads(out.getvalue())["dataset"])
         cfg = settings(self.config)
@@ -3081,12 +2881,12 @@ class EgressRunTest(SetupFixture):
                                           "tasks": ["humaneval-7"], "executor": "relay-4090"})
         final = wait_run(manager, run["name"], timeout=60)
         self.assertEqual(final["status"], "finished", (final, data.tail(manager.records / (run["name"] + ".log"))))
-        session = next(c[1] for c in self.calls("ssh") if " node run " in c[1][-1])
+        session = next(c[1] for c in self.calls("ssh") if "$node run " in c[1][-1])
         forward = session[session.index("-R") + 1]
         self.assertRegex(forward, r"^127\.0\.0\.1:\d+:127\.0\.0\.1:\d+$")
         self.assertIn("ExitOnForwardFailure=yes", session)
         # Only the run session carries the forward.
-        self.assertEqual([c for c in self.calls("ssh") if "-R" in c[1] and " node run " not in c[1][-1]], [])
+        self.assertEqual([c for c in self.calls("ssh") if "-R" in c[1] and "$node run " not in c[1][-1]], [])
         local = self.remote_home / ".metacodes-bench/jobs" / run["name"]
         harbor_env = json.loads((local / "harbor-env.json").read_text())
         self.assertEqual(harbor_env["TZ"], "UTC")
@@ -3153,7 +2953,7 @@ class EgressRunTest(SetupFixture):
                                           "tasks": ["humaneval-7"], "executor": "relay-4090"})
         final = wait_run(manager, run["name"], timeout=60)
         sessions = [c[1] for c in self.calls("ssh") if "-R" in c[1]]
-        self.assertTrue(all(" node run " in session[-1] for session in sessions), sessions)
+        self.assertTrue(all("$node run " in session[-1] for session in sessions), sessions)
         ports = [int(session[session.index("-R") + 1].split(":")[1]) for session in sessions]
         self.assertEqual(len(set(ports)), len(ports), ports)
         self.assertTrue(all(20000 <= port < LOWEST_EPHEMERAL_PORT for port in ports), ports)
@@ -3174,8 +2974,8 @@ class EgressRunTest(SetupFixture):
         log = data.tail(manager.records / (run["name"] + ".log"))
         self.assertEqual((final["status"], final["exit_code"]), ("finished", 0), (final, log))
         self.assertEqual(refusals.read_text(), "0")
-        actions = [re.search(r" node (run|attach) ", c[1][-1]).group(1) for c in self.calls("ssh")
-                   if re.search(r" node (run|attach) ", c[1][-1])]
+        actions = [re.search(r"\$node (run|attach) ", c[1][-1]).group(1) for c in self.calls("ssh")
+                   if re.search(r"\$node (run|attach) ", c[1][-1])]
         self.assertEqual(actions.count("run"), 1, actions)
         self.assertGreaterEqual(actions.count("attach"), 2, actions)
         sessions = [c[1] for c in self.calls("ssh") if "-R" in c[1]]

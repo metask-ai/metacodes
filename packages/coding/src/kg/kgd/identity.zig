@@ -10,7 +10,6 @@
 //! TinyKG bundle does, which is the point.
 
 const std = @import("std");
-const common = @import("metacodes-guard").tools.common;
 const pfs = @import("platform").fs;
 
 pub const SERVICE_IMPLEMENTATION = "metacodes-kgd";
@@ -108,7 +107,7 @@ pub fn discover(
         null,
     };
     defer allocator.free(std.mem.span(argv[0].?));
-    const stdout = common.spawnCaptureStdoutAbortableTimed(&argv, allocator, null, VERSION_PROBE_TIMEOUT_MS) catch
+    const stdout = @import("metacodes-base").util.spawn.captureStdout(&argv, allocator, null, VERSION_PROBE_TIMEOUT_MS, 0) catch
         return Error.VersionProbeFailed;
     defer allocator.free(stdout);
 

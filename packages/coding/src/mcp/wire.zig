@@ -439,14 +439,14 @@ fn structuralLimits(encoded_len: usize, limits: canonical.Limits) json.Limits {
     };
 }
 
-pub fn numberAsNonNegativeFloat(value: std.json.Value) ?f64 {
+pub fn numberAsFiniteFloat(value: std.json.Value) ?f64 {
     const number: f64 = switch (value) {
-        .integer => |integer| if (integer >= 0) @floatFromInt(integer) else return null,
+        .integer => |integer| @floatFromInt(integer),
         .float => |float_value| float_value,
         .number_string => |encoded| std.fmt.parseFloat(f64, encoded) catch return null,
         else => return null,
     };
-    if (number < 0 or !std.math.isFinite(number)) return null;
+    if (!std.math.isFinite(number)) return null;
     return number;
 }
 

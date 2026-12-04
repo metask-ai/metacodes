@@ -19,7 +19,7 @@ function timeTitle(r) {
   const queue = r.lifecycle ? `排队 ${dur(r.lifecycle.queue_s)}（不计入） · ` : '';
   return queue + timeParts(r).filter(([, v]) => v !== null && v !== undefined).map(([, v, l]) => `${l} ${dur(v)}`).join(' · ');
 }
-const REFRESH_S = 10;
+const POLL_S = 10;
 
 const PROFILE_COLORS = ['#6a9dd9', '#71b69e', '#d8af65', '#a99be0', '#eb7c8e', '#5cb8c8', '#c76f5e'];
 const profileColor = (index) => PROFILE_COLORS[index % PROFILE_COLORS.length];
@@ -34,7 +34,8 @@ const PRICE_LABELS = Object.fromEntries(BOARD_PRICE_SCHEDULES);
 const MAX_TARGETS = 8;
 const COST_VIEWS = new Set(['overview', 'profile', 'task', 'job', 'trial', 'leaderboard', 'compare', 'trace']);
 
-const state = { auto: true, countdown: REFRESH_S, timer: null, busy: false, overviewDirty: false, live: false,
+const state = { auto: true, countdown: POLL_S, timer: null, busy: false, overviewDirty: false, live: false, poll: false,
+  changes: null, stale: false,
 
   jobFilter: 'all', jobSearch: '', suite: null, comparisons: new Map(), sort: { key: 'task', dir: 1 }, selected: new Set(),
   suitePick: null, profileSuite: 'all', profileModel: 'all', taskFilter: 'all', taskSearch: '', taskSort: 'default',
@@ -336,6 +337,7 @@ async function render() {
   if (state.busy) return;
   state.busy = true;
   state.editing = false;
+  state.poll = false;
   if (location.hash === '#/new') history.replaceState(null, '', '#/');
   const hash = location.hash;
   const r = route();
@@ -409,6 +411,9 @@ const profileActive = (b) => ['queued', 'running', 'cancelling'].includes(b.stat
 const profileName = (b) => b.name || b.default_name || b.id;
 const profileHref = (b) => '#/profile/' + encodeURIComponent(b.id);
 const featuresText = (b) => (b.features || []).join(', ') || '未开启';
+const harnessSettingsText = (harness) => harness.settings_view
+  ? harness.settings_view.map((x) => `${x.label} ${x.value === '' ? '（无）' : x.value}`).join(' · ') || 'harness 默认'
+  : '未记录（创建于 agent 设置之前）';
 const skippedFeatures = (b, item) => item.features ? (b.features || []).filter((name) => !item.features.includes(name)) : [];
 
 // Fills the run form for another run on profile `b` with one model (the
@@ -1073,7 +1078,8 @@ async function renderProfile(id) {
           h('dt', { text: '编号' }), h('dd', { class: 'mono', text: b.id }),
           ...(b.harness ? [
             h('dt', { text: 'Harness' }), h('dd', {}, h('b', { class: 'mono', text: b.harness.label }),
-              h('span', { class: 'muted', text: ' · Harbor 内置 agent，按版本冻结' }))] : [
+              h('span', { class: 'muted', text: ' · Harbor 内置 agent，按版本和 agent 设置冻结' })),
+            h('dt', { text: 'Agent 设置' }), h('dd', { class: 'mono', text: harnessSettingsText(b.harness) })] : [
             h('dt', { text: 'metacodes 版本' }), h('dd', {}, h('b', { class: 'mono', text: m.label || '—' }), m.release ? h('span', { class: 'muted', text: ' · 发行包 ' + m.release }) : null),
             h('dt', { text: '冻结' }), h('dd', { class: 'mono', text: m.digest ? `内容摘要 ${m.digest}${m.commit ? ' · commit ' + m.commit : ''}` : '—' }),
             h('dt', { text: '二进制 SHA-256' }), h('dd', { class: 'mono', text: m.binary_sha256 || '—' }),
@@ -1308,7 +1314,7 @@ function concurrencyControl(setting, canRun, onChange = render) {
   const result = state.concurrencyResult;
   const warning = result?.concurrency === setting.concurrency && result.warning;
   const hint = '所有 Profile 同时运行的 trial 总数：运行中和等待的评测集轮流各分到 1 个，余下的平均分给它们';
-  const autoHint = '勾选后这个数是上限：执行机器 CPU 或内存超过 80% 时少开 trial，空闲时逐步加到上限（WorkBuddy 不支持）';
+  const autoHint = '勾选后这个数是上限：执行机器 CPU 或内存超过 80% 时少开 trial，空闲时逐步加到上限';
   const feedback = h('span', { class: 'muted', role: 'status', text: warning || hint });
   const form = h('form', { class: 'rename' }, input,
     h('label', { class: 'check', title: autoHint }, auto, h('span', { text: '按负载自动调整' })),
@@ -1441,7 +1447,7 @@ const SETUP_RESULT = { running: '进行中', ready: '已就绪', planned: '预�
 const RUN_STATUS = { queued: '等待启动', starting: '准备环境', running: '运行中',
   cancelling: '正在停止', cancelled: '已停止', finished: '运行完成', failed: '执行失败', interrupted: '执行中断' };
 
-const RUNNERS = { 'harbor-registry': 'Harbor 注册表', 'harbor-local': '本地生成数据集', workbuddy: 'WorkBuddy' };
+const RUNNERS = { 'harbor-registry': 'Harbor 注册表', 'harbor-local': '本地生成数据集' };
 // The LLM judge that scores a suite/run: model id and how it is reached.
 const judgeText = (j) => '评委 ' + j.model + (j.via === 'metask' ? '（Metask 网关）' : j.via === 'host_env' ? '（执行机器环境变量）' : '');
 
@@ -1544,6 +1550,36 @@ function runForm(c, refreshForm, dialog, close) {
   const chosenHarnesses = new Set((draft.harnesses || []).filter((id) => harnesses.some((x) => x.id === id)));
   const harnessVersions = draft.harnessVersions || (draft.harnessVersions = {});
   const versionOf = (id) => (harnessVersions[id] || '').trim();
+  const harnessSettings = draft.harnessSettings || (draft.harnessSettings = {});
+  const settingsDraft = (x) => harnessSettings[x.id] || (harnessSettings[x.id] = Object.fromEntries(
+    (x.settings || []).map((f) => [f.key, f.default === undefined || f.default === null ? '' : String(f.default)])));
+  const settingsOf = (x) => Object.fromEntries((x.settings || []).flatMap((f) => {
+    const raw = String(settingsDraft(x)[f.key] ?? '').trim();
+    if (f.kind === 'tools') return [[f.key, raw]];
+    if (raw === '') return f.optional ? [] : [[f.key, null]];
+    return [[f.key, f.kind === 'integer' ? Number(raw) : raw]];
+  }));
+  const settingsIssues = (x) => (x.settings || []).flatMap((f) => {
+    const raw = String(settingsDraft(x)[f.key] ?? '').trim();
+    if (f.kind !== 'integer' || (raw === '' && f.optional)) return [];
+    const n = Number(raw);
+    return raw !== '' && Number.isInteger(n) && n >= f.min && n <= f.max ? [] : [`${x.label} 的「${f.label}」需要 ${f.min}–${f.max} 的整数`];
+  });
+  function settingsField(x, f, enabled) {
+    const values = settingsDraft(x);
+    const update = (value) => { values[f.key] = value; syncSubmit(); };
+    const shown = f.default === undefined ? '' : `默认 ${f.default}`;
+    const control = f.kind === 'choice'
+      ? h('select', { disabled: !enabled, 'aria-label': `${x.label} 的${f.label}`, onchange: (e) => update(e.target.value) },
+        ...(f.optional ? [h('option', { value: '', selected: values[f.key] === '', text: '默认（harness 自己决定）' })] : []),
+        ...f.choices.map((c) => h('option', { value: c, selected: values[f.key] === c, text: c })))
+      : h('input', { type: f.kind === 'integer' ? 'number' : 'text', disabled: !enabled, value: values[f.key],
+        min: f.min, max: f.max, maxlength: f.kind === 'tools' ? 600 : null,
+        placeholder: f.kind === 'tools' ? '逗号分隔，留空为不禁用' : (f.optional ? '留空为 harness 默认' : ''),
+        'aria-label': `${x.label} 的${f.label}`, oninput: (e) => update(e.target.value) });
+    return h('label', { class: 'harness-setting' }, h('span', { text: f.label }), control,
+      shown ? h('small', { class: 'muted', text: shown }) : null);
+  }
   const harnessRows = h('div', {});
   function drawHarnessRows(releases) {
     harnessRows.replaceChildren(...harnesses.map((x) => {
@@ -1565,14 +1601,20 @@ function runForm(c, refreshForm, dialog, close) {
         if (check.checked) chosenHarnesses.add(x.id); else chosenHarnesses.delete(x.id);
         draft.harnesses = harnesses.filter((y) => chosenHarnesses.has(y.id)).map((y) => y.id);
         pick.disabled = custom.disabled = !check.checked;
+        settings?.querySelectorAll('input, select').forEach((el) => { el.disabled = !check.checked; });
         drawHarness(); syncSubmit();
       } });
       check.checked = chosenHarnesses.has(x.id);
       pick.disabled = custom.disabled = !check.checked;
       const note = !releases ? '读取版本列表…' : known.error;
+      const settings = (x.settings || []).length ? h('details', { class: 'harness-settings', open: Boolean(state.harnessSettingsOpen?.[x.id]),
+        ontoggle: (e) => { (state.harnessSettingsOpen ||= {})[x.id] = e.target.open; } },
+        h('summary', { text: 'Agent 设置' }),
+        ...x.settings.map((f) => settingsField(x, f, check.checked))) : null;
       return h('div', { class: 'harness-option' },
         h('label', { class: 'task-option', title: `Harbor 内置，${x.protocol}` }, check, h('span', { text: x.label })),
-        h('div', { class: 'harness-version' }, versions.length ? pick : null, custom, note ? h('small', { class: 'muted', text: note }) : null));
+        h('div', { class: 'harness-version' }, versions.length ? pick : null, custom, note ? h('small', { class: 'muted', text: note }) : null),
+        settings);
     }));
   }
   drawHarnessRows(state.harnessReleases);
@@ -1587,7 +1629,7 @@ function runForm(c, refreshForm, dialog, close) {
   }
   const targets = () => [
     ...bundles.filter((b) => chosenBundles.has(b.id)).map((b) => ({ bundle: b.id })),
-    ...harnesses.filter((x) => chosenHarnesses.has(x.id)).map((x) => ({ harness: { name: x.id, version: versionOf(x.id) } }))];
+    ...harnesses.filter((x) => chosenHarnesses.has(x.id)).map((x) => ({ harness: { name: x.id, version: versionOf(x.id), settings: settingsOf(x) } }))];
   const commitBox = h('div', { class: 'commit-builder', hidden: !state.commitsOpen });
   const commitToggle = h('button', { type: 'button', class: 'button', onclick: () => {
     state.commitsOpen = !state.commitsOpen;
@@ -1638,9 +1680,7 @@ function runForm(c, refreshForm, dialog, close) {
   const facts = h('span', { class: 'form-facts' });
 
   function setupReasons() {
-    const harbor = [...state.suitePick.keys()].some((id) => (byId.get(id) || {}).runner !== 'workbuddy');
-    return [...(c.global_reasons || []), ...(harbor ? (c.harbor_reasons || []) : []),
-      ...(harbor ? (selectedExecutor().reasons || []) : [])];
+    return [...(c.global_reasons || []), ...(c.harbor_reasons || []), ...(selectedExecutor().reasons || [])];
   }
   function syncSubmit() {
     const picked = [...state.suitePick.entries()];
@@ -1663,6 +1703,7 @@ function runForm(c, refreshForm, dialog, close) {
         const missing = chosenHarnesses.has(x.id) && !versionOf(x.id);
         harnessRows.querySelector(`input[data-harness="${x.id}"]`)?.classList.toggle('missing', missing);
         if (missing) harnessIssues.push(`填写 ${x.label} 的版本`);
+        if (chosenHarnesses.has(x.id)) harnessIssues.push(...settingsIssues(x));
       }
     }
     const modelNames = models.filter((m) => chosenModels.has(m.id)).map((m) => m.label);
@@ -2191,9 +2232,9 @@ function prepareCase(life) {
 function prepareItems(prepare) {
   if (!prepare || !prepare.items.length) return null;
   return h('div', { class: 'table-scroll' }, h('table', {},
-    h('thead', {}, h('tr', {}, ['准备动作', '镜像', '结果', '用时'].map((x, i) => h('th', { class: i === 3 ? 'num' : null, text: x })))),
+    h('thead', {}, h('tr', {}, ['准备动作', '镜像或 harness', '结果', '用时'].map((x, i) => h('th', { class: i === 3 ? 'num' : null, text: x })))),
     h('tbody', {}, prepare.items.map((x) => h('tr', {},
-      h('td', { text: x.kind === 'build' ? '构建' : '拉取' }),
+      h('td', { text: { build: '构建', harness: '安装 harness' }[x.kind] || '拉取' }),
       h('td', {}, h('span', { class: 'mono', text: x.image }), x.error ? h('span', { class: 'sub flag', text: x.error }) : null),
       h('td', { class: x.status === 'failed' ? 'flag' : null, text: (PREPARE_RESULTS[x.status] || x.status) + (x.shared ? '（与同镜像的题共用）' : '')
         + (x.attempts > 1 ? (x.status === 'failed' ? ` · 试了 ${x.attempts} 次` : ` · 第 ${x.attempts} 次成功`) : '') }),
@@ -2391,20 +2432,6 @@ function stepSignature(step) {
   const tools = (step.tool_calls || []).map((c) => canonicalToolName(c.name)).join(',');
   return tools || (step.source || '');
 }
-function laneSpansFromDetail(detail) {
-  return (detail?.steps || []).map((step) => {
-    const calls = step.tool_calls || [];
-    const obs = step.observations || [];
-    const tools = calls.map((c) => c.name || '?');
-    const errors = obs.filter((o) => o.is_error).length;
-    const timed = calls.map((c) => c.elapsed_ms).filter((v) => typeof v === 'number');
-    const elapsed_ms = timed.length ? timed.reduce((a, b) => a + b, 0) : null;
-    const kind = errors ? 'error' : tools.length ? 'tool' : step.source === 'user' ? 'user' : 'think';
-    const label = tools.length ? (tools.length === 1 ? tools[0] : `${tools[0]} ×${tools.length}`)
-      : step.source === 'user' ? '任务' : step.reasoning ? '思考' : '回复';
-    return { id: step.id, source: step.source, kind, label, tools, tool_count: calls.length, errors, elapsed_ms };
-  });
-}
 function pickContrastTrials(trials, limit = 3, preferredKey = null) {
   const chosen = [];
   const add = (t) => {
@@ -2562,57 +2589,15 @@ async function renderTraceCompare(routeReq) {
   const queryParts = ['task=' + encodeURIComponent(taskName)];
   if (effectiveSuite) queryParts.push('suite=' + encodeURIComponent(effectiveSuite));
   if (routeReq.model) queryParts.push('model=' + encodeURIComponent(routeReq.model));
+  const picks = [...(routeReq.picks || [])];
+  if (routeReq.job && routeReq.trial) picks.push({ job: routeReq.job, trial: routeReq.trial });
+  if (picks.length) queryParts.push('picks=' + encodeURIComponent(JSON.stringify(picks)));
   let indexError = null;
   let indexData = await api(withPrice('/api/task-traces?' + queryParts.join('&'))).catch((err) => {
     indexError = err;
     return null;
   });
   const groups = (indexData?.groups || []).map((g) => ({ ...g, trials: [...g.trials] }));
-
-  const fallbackPicks = [...(routeReq.picks || [])];
-  if (routeReq.job && routeReq.trial && !fallbackPicks.some((p) => p.job === routeReq.job && p.trial === routeReq.trial)) {
-    fallbackPicks.push({ job: routeReq.job, trial: routeReq.trial });
-  }
-  for (const p of fallbackPicks) {
-    const k = traceKey(p.job, p.trial);
-    const exists = groups.some((g) => g.trials.some((t) => traceKey(t.job, t.trial) === k));
-    if (!exists) {
-      const detail = preloaded.get(k) || await loadTrial(p.job, p.trial, null).catch(() => null);
-      if (!detail) continue;
-      const jobMeta = await api('/api/job?name=' + encodeURIComponent(p.job)).catch(() => ({ name: p.job }));
-      const r = detail.row;
-      const suiteId = jobMeta.suite || detail.suite || null;
-      const suiteName = jobMeta.suite_name || detail.suite_name || jobMeta.dataset || null;
-      groups.push({
-        id: `job::${p.job}::${suiteId || ''}`,
-        label: jobTitle(jobMeta),
-        version_label: jobMeta.profile_version_label || detail.agent?.name || null,
-        harness_name: jobMeta.profile_harness || detail.agent?.name || null,
-        profile: jobMeta.profile || null,
-        features: jobMeta.profile_features || [],
-        model: jobMeta.model || r.model || null,
-        suite: suiteId,
-        suite_name: suiteName,
-        started_at: jobMeta.started_at || r.started_at || null,
-        authoritative: Boolean(jobMeta.authoritative),
-        jobs: [p.job],
-        passed: r.status === 'pass' ? 1 : 0,
-        valid: VALID_STATUSES.includes(r.status) ? 1 : 0,
-        total: 1,
-        trials: [{
-          ...r,
-          job: p.job,
-          trial: r.trial,
-          attempt_number: r.attempt_number || 1,
-          first_attempt: r.first_attempt ?? true,
-          submission_label: jobMeta.submission_label || null,
-          authoritative: Boolean(jobMeta.authoritative),
-          step_count: (detail.steps || []).length,
-          spans: laneSpansFromDetail(detail),
-        }],
-      });
-    }
-  }
 
   for (const g of groups) {
     for (const t of g.trials) {
@@ -3027,13 +3012,13 @@ async function renderTraceCompare(routeReq) {
           });
 
           const minimap = steps.length ? h('div', { class: 'tc-minimap' }, stepMeta.map(({ s, hasErr, isDiv }) => {
-            const firstTool = s.tool_calls?.[0]?.name || (s.source === 'user' ? '任务' : '思考');
+            const label = (t.spans || []).find((span) => span.id === s.id)?.label || '';
             const isAct = viewState.syncStep && viewState.activeStepId === s.id;
             return h('button', {
               type: 'button',
               class: 'tc-mini-pill' + (hasErr ? ' err' : isDiv ? ' div' : '') + (isAct ? ' act' : ''),
               'data-step-id': String(s.id),
-              text: `#${s.id} ${firstTool}`,
+              text: `#${s.id} ${label}`,
               onclick: () => jumpToStepInPlace(s.id, entry.key),
             });
           })) : null;
@@ -4002,6 +3987,7 @@ async function renderLogin() {
     catalog.can_run ? '当前工作台未启用 Metask 账号登录。' : '只读模式'));
   const login = await api('/api/login');
   state.live = login.running;
+  state.poll = login.running;
   const signedIn = catalog.login.signed_in || login.signed_in;
   const button = h('button', { class: 'button', disabled: login.running, onclick: async () => {
     button.disabled = true;
@@ -4416,7 +4402,7 @@ function dockerPanel(m) {
 }
 function cachesPanel(m) {
   const { apt = {}, download = {}, gateway = {}, images = {} } = m.caches || {};
-  const setup = `运行 metacodes bench setup --executor ${m.executor.name}`;
+  const setup = `运行 metacodes-bench setup --executor ${m.executor.name}`;
   const aptBody = apt.answering ? h('dl', { class: 'kv' },
     h('dt', { text: '命中率' }), h('dd', { text: hitText(apt.hit_rate, apt.hits, apt.requests) + (apt.log_truncated ? '（只统计了日志的最后 64 MiB）' : '') }),
     h('dt', { text: '未命中（回源）' }), h('dd', { text: `${int(apt.misses)} 次 · 错误 ${int(apt.errors)} 次` }),
@@ -4458,6 +4444,7 @@ function cachesPanel(m) {
 }
 async function renderMonitor(name) {
   state.live = true;
+  state.poll = true;
   navCurrent('monitor');
   $('#title').textContent = '监控';
   crumbs([{ text: 'Profiles', href: '#/' }, { text: '执行机器的负载、网络、镜像源、Docker 和缓存' }]);
@@ -4476,13 +4463,33 @@ async function renderMonitor(name) {
 }
 
 // ------------------------------------------------------------ refresh loop
+function editing() { return Boolean(document.querySelector('.run-dialog[open]') || state.editing); }
 function tick() {
   const label = $('#countdown');
-  if (document.querySelector('.run-dialog[open]') || state.editing) { label.textContent = '编辑中'; return; }
+  if (document.hidden) return;
+  if (editing()) { label.textContent = '编辑中'; return; }
   if (!state.auto || !state.live) { label.textContent = state.live ? '已暂停' : '无运行中'; return; }
+  if (!state.poll) {
+    label.textContent = state.changes?.readyState === EventSource.OPEN ? '实时' : '连接中';
+    if (state.stale && !state.busy) { state.stale = false; render(); }
+    return;
+  }
   state.countdown -= 1;
   label.textContent = state.countdown + 's';
-  if (state.countdown <= 0) { state.countdown = REFRESH_S; render(); }
+  if (state.countdown <= 0) { state.countdown = POLL_S; render(); }
+}
+function watchChanges() {
+  if (document.hidden) {
+    state.changes?.close();
+    state.changes = null;
+    return;
+  }
+  if (state.changes) return;
+  const source = new EventSource('/api/changes');
+  let opened = false;
+  source.onopen = () => { if (opened) state.stale = true; opened = true; };
+  source.onmessage = () => { state.stale = true; };
+  state.changes = source;
 }
 document.addEventListener('DOMContentLoaded', () => {
   $('#create-run').addEventListener('click', openRunDialog);
@@ -4494,7 +4501,7 @@ document.addEventListener('DOMContentLoaded', () => {
       render();
     });
   }
-  $('#refresh').addEventListener('click', () => { state.countdown = REFRESH_S; render(); });
+  $('#refresh').addEventListener('click', () => { state.countdown = POLL_S; render(); });
   $('#auto').addEventListener('click', (e) => { state.auto = !state.auto; e.currentTarget.setAttribute('aria-pressed', String(state.auto)); tick(); });
   window.addEventListener('hashchange', (event) => {
     const dialog = document.querySelector('.run-dialog[open]');
@@ -4512,10 +4519,15 @@ document.addEventListener('DOMContentLoaded', () => {
       Object.assign(state, draft);
       openRunDialog();
     }
-    state.countdown = REFRESH_S;
+    state.countdown = POLL_S;
     window.scrollTo(0, 0);
     render();
   });
+  document.addEventListener('visibilitychange', () => {
+    watchChanges();
+    if (!document.hidden) { state.stale = false; state.countdown = POLL_S; render(); }
+  });
+  watchChanges();
   render();
   state.timer = setInterval(tick, 1000);
 });

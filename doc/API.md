@@ -54,13 +54,19 @@ user has another on `PATH`; `RG_BIN` selects a different one.
 | CLI | `metacodes-<version>-<target-id>/bin/metacodes` (the release unit, `release/LAYOUT.md`; `zig-out/bin/metacodes` in a development tree) | pre-1.0 | flags may evolve with changelog notice; `manifest.json` records version, commit, target, contract numbers and every file's digest |
 | Provider control plane | `packages/ai/src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
 | Zig source API | `@import("metacodes-core")` | experimental | pin repository commit and Zig toolchain |
-| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 29 | exact root/child layouts and bundle manifest |
+| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 30 | exact root/child layouts and bundle manifest |
 | Python package | `import metacodes` ([sdk/python](../sdk/python/README.md)) | experimental, unpublished | speaks exactly the AgentCore ABI revision it was built for and refuses any other |
 | Node package | `require('metacodes')` ([sdk/node](../sdk/node/README.md)) | experimental, unpublished; macOS and Linux | same exact-revision rule; the addon is rebuilt per platform |
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
 | Plugin inventory | `--dump-plugins`, Zig, Web state | versioned v1 | additive observation fields only where specified |
 | TinyKG executable distribution | `vendor/tinykg/manifest.json` | bundle v1 | exact target, format, source commit, and SHA-256 pinning |
 | Web/daemon HTTP surface | `metacodes --web`, `metacodes serve` | pre-1.0 | endpoints, authentication and bind rules as in [Web and daemon HTTP surface](#web-and-daemon-http-surface); changes with changelog notice |
+
+Python and Node accept the same permission-mode names in Session creation,
+mode updates and their public lookup helper, including canonical camelCase,
+underscore and hyphenated spellings, historical aliases and `full_access`.
+Their SDK aliases do not extend the CLI vocabulary; see
+[AgentCore permission names](AGENTCORE_BINARY_ABI.md#runtime-settings).
 
 Beyond the endpoints and access rules of
 [Web and daemon HTTP surface](#web-and-daemon-http-surface), there is no
@@ -94,9 +100,11 @@ on this setting.
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
-AgentCore ABI revision 29 exposes `RuntimeConfigV1.preview` (0 or 1, default
-0), where 1 enables every feature; Python uses `Runtime(preview=True)` and
-Node.js uses `new Runtime({ preview: true })`. The SDKs include `ExecuteCode`
+AgentCore ABI revision 30 exposes `RuntimeConfigV1.preview` as one bit per
+feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
+`_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
+bit; default 0); Python's `Runtime(preview=True)` and Node.js's
+`new Runtime({ preview: true })` set every bit. The SDKs include `ExecuteCode`
 when enabled. Selecting a preview built-in by name while its feature is
 disabled is rejected.
 
@@ -145,14 +153,15 @@ rules are in [PROGRAMMATIC_TOOL_CALLING.md](PROGRAMMATIC_TOOL_CALLING.md).
 
 ## Provider selection surface
 
-The `metacodes bench` CLI starts/opens a Bench workbench, inspects jobs and
-launches Harbor trials. Its command, JSON output, HTTP launch contract
+The `metacodes-bench` command (installed with the `bench/` Python package;
+`metacodes bench` now only prints how to install it) starts/opens a Bench
+workbench, inspects jobs and launches Harbor trials. Its command, JSON output, HTTP launch contract
 (`suite` and `executor` in `POST /api/runs`, `GET /api/suite`,
 `/api/setup`, `/api/login` and `/api/providers`), `bench setup`, `bench provider`,
 `bench prepare`, `bench pull`, `bench monitor` (and `GET /api/monitor`,
 `POST /api/monitor/mirrors`) and
 the `bench db` evaluation-database commands are documented in
-[Bench workbench](../bench/BENCH_WORKBENCH.md). This adds a CLI surface;
+[Bench workbench](../bench/BENCH_WORKBENCH.md). Bench is a separate program;
 AgentCore ABI and SDK layouts are unchanged.
 
 ### Metask device OAuth and gateway
@@ -485,7 +494,7 @@ independently of the approved task configuration. `Run.start`, `reopen`,
 hosts project the resolved `app.config.preview.features()` and propagate it into native
 seat and verifier subagents and worker launch admission. Third-party Claude
 Code is gated before probing/launch; it is not passed metacodes-only flags.
-This increment adds no AgentCore ABI field: the shared revision-29 preview
+This increment adds no AgentCore ABI field: the shared revision-30 preview
 setting and SDK bindings come from the preview framework dependency.
 
 Configuration precedence is `<state root>/config.json`'s `teamwork` object,
@@ -741,6 +750,12 @@ The flag surface is fail-closed: an unknown flag or positional argument exits wi
 harnesses pass treatment configuration through this surface. Headless
 automation uses `-p/--print` (or `-` for stdin) with `--json`/`--stream-json`
 NDJSON output; introspection uses `--dump-prompt` and `--dump-plugins`.
+`metacodes-runner` takes the same print-mode options and prints the same
+output without the terminal UI; see [HEADLESS_RUNNER.md](HEADLESS_RUNNER.md).
+It also has the kernel's own subcommands, `doctor`, `kg`, `kgd`, `ledger`,
+`sealed` and `teamwork`, with the same arguments, output and exit codes as
+`metacodes <subcommand>`, which runs the same code
+([HEADLESS_RUNNER.md](HEADLESS_RUNNER.md#kernel-subcommands)).
 Two independent preview features default to off and are selected only by
 their own switches; the shared preview setting neither selects nor blocks them.
 `--harnessmm` / `--no-harnessmm`
@@ -804,7 +819,32 @@ same, then shows the command and what it restored. An id that names no session e
 transcript is on disk exits (`/exit`, Ctrl+C or Ctrl+D twice, EOF), the REPL
 prints, dim, `Resume this session with:` and `metacodes --resume <id>` (with
 `--state-dir <dir>` when that flag chose the state root); a session that never
-persisted a turn, and a run whose stdin is not a terminal, print nothing. Every
+persisted a turn, and a run whose stdin is not a terminal, print nothing.
+`metacodes import <claude-code|codex|workbuddy|dsh> <session-file>` copies a
+session another agent saved into a new session of the working directory and
+prints its id, for `--resume` and `/resume`
+(`packages/coding/src/core/session_import.zig`). It reads Claude Code's
+`~/.claude/projects/*/*.jsonl`, Codex's `~/.codex/sessions/**/rollout-*.jsonl`,
+WorkBuddy's and CodeBuddy Code's `~/.workbuddy/projects/*/*.jsonl` and
+`~/.codebuddy/projects/*/*.jsonl`, and DeepSeek Harness's
+`~/.dsh/sessions/*/*/session.v<N>.jsonl[.zstd]` (zstd frames are
+decompressed). It keeps user and assistant text, inline base64 images
+(images a tool returned follow its result in the same user message), tool
+calls and their results. It drops thinking and provider reasoning, system and
+developer messages, subagent records, images stored outside the file, and the
+blocks those agents inject at the start of a user turn (`AGENTS.md`,
+`<environment_context>`, `<system-reminder>`, slash-command echoes), each
+only from its opening through its closing tag, so the user's words after it
+stay. A Codex session is read the way Codex resumes it: a compaction
+checkpoint replaces the history before it and a rolled-back turn is removed
+with what followed it. Claude Code and WorkBuddy sessions are read in file
+order, so a branch abandoned by rewinding or editing a prompt is imported too.
+A tool call without its result and a result without its call are dropped,
+messages of one role in a row are merged and the conversation starts at the
+first user message, so the provider accepts the history. The session's model
+reads `imported:<source>`. A file that is not that source's session, and a
+session larger than the transcript loader reads back (16 MiB per message, 128
+MiB in all), exit 1 and store nothing. Every
 NDJSON line is valid UTF-8: string fields go through the repository's JSON
 encoder, which replaces bytes that are not valid UTF-8 (binary tool output,
 such as a PDF read with `Read`) with U+FFFD while `content_bytes` and
@@ -822,6 +862,28 @@ placeholders rather than a claim of free work. Explicit numeric zero usage is
 writes one `warning: MCP server '<name>' did not connect: <detail>` line per
 server to stderr before it starts; with every server connected, neither
 appears. Flag removals or semantic changes require a changelog entry.
+
+### Feedback
+
+Feedback goes to `https://support.metask-ai.com` (`POST /v1/feedback`).
+`METACODES_FEEDBACK_URL` names another origin: `https://`, or `http://` to
+this machine only. Each report carries its own `Idempotency-Key`. A
+signed-in Metask session's unexpired access token goes along as
+`Authorization: Bearer` only when the report goes to the built-in origin: a
+token goes only to the server it belongs to, so a report sent to the origin
+`METACODES_FEEDBACK_URL` names carries none, and the token is never refreshed
+for a report.
+Every report carries the environment as `client`: `product`, `version`,
+`commit`, `dirty`, `os`, `arch`, `terminal` (`TERM_PROGRAM`, else `TERM`), and
+the labels of the `model` and `provider` in use.
+
+| Surface | Contract |
+|---|---|
+| `/feedback [text]` | sends `kind=suggestion` with the text (asked for when not given) and prints the report id |
+| `/bug [text]` | asks for a description when not given, then whether to attach this session. Attaching shows `transcript.jsonl`, `meta.json` and `spans.jsonl` of the session directory with their sizes and the lines where secrets were masked, and uploads them only after a second yes. Secrets are masked with the shapes `model_error` masks (key prefixes such as `sk-`, `Bearer` tokens, `api_key=`/`token:`-style values). A line that is JSON is masked inside its decoded string values, JSON nested in a string included, and the value of a field named like a secret (`api_key`, `token`, `password`, …) is replaced; the record is written back as valid JSON. Sends `kind=bug` and prints the report id. A refused upload (a 413 included) or an unreachable service offers the same report as a zip, `<state root>/feedback/metacodes-feedback-<key>.zip` (`report.json` and `files/<name>`) |
+| model failure | a turn the TUI ends with `api_error` sends `kind=error` in the background with the environment and `diagnostics`: `stop_reason`, `category`, `retry`, `code`, `http_status`, `request_id`, `attempts`. No message, description or session content is sent. A session sends the same report once, and at most 16 different ones; a new session (`/clear`, `/resume`) starts over. The first such failure of a session adds `To report this with the session attached, use /bug.` under the error. Leaving the TUI waits up to 3 s for a report still being sent |
+| `METACODES_ERROR_REPORTS=off` | turns the background error reports off (`0`, `false` and `no` too); `/feedback` and `/bug` stay available |
+| `metacodes feedback reproduce <FB-id \| report.zip> [--no-resume]` | for maintainers: downloads `GET /api/reports/<id>/bundle` with `METACODES_FEEDBACK_TOKEN` as the Bearer token (or reads a local zip of the same layout), prints the report's kind, version, commit, platform, model, provider, diagnostics and description, refuses a bundle with any entry other than `report.json` and `files/<name>` before extracting it, restores `files/transcript.jsonl` and `files/meta.json` as a new session of the working directory, and resumes it with `--resume` on the reported model. `--no-resume` stops after the restore and prints the `--resume` command. Exit 1 when the report has no session or cannot be fetched, 2 for invalid arguments |
 
 ### System-One memory advisor (optional)
 
@@ -1395,7 +1457,7 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `WorkspaceConfig.additional_dirs` widens exactly what the workspace root grants:
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
-AgentCore revision 29 does not carry them.
+AgentCore revision 30 does not carry them.
 
 ### Permission modes the settings disable
 
@@ -1485,12 +1547,22 @@ holder a Host keeps.
 malformed or of another version fails as a cancellation, never as a
 grant, and closes as `malformed` (`wire.closedOnParseError`). An answer that
 races an interrupt or close loses: it is refused or discarded and the request
-closes as `cancelled`. A request nobody answered fails through
-`wire.cancelResponse(request, why)`: a permission prompt with the
-`ui_request.Unanswered` error naming the timeout, cancellation or unreadable
-answer, so the model reads that nobody answered instead of that the user
-declined; a question or a custom UI with `InputAborted`
-([WIRE_PROTOCOL.md](WIRE_PROTOCOL.md#14-requests-nobody-answered)). `tests/fixtures/wire/v1` pins one line for every event tag and request
+closes as `cancelled`. Native Session adapters use
+`mc.protocol.wire.noAnswerError(request, why)` and AgentSession uses
+`isNoAnswerError(request, err)` from the same policy. Permissions return the
+reason-specific `Unanswered` error; questions return `UiCancelled` and fail
+only the tool; custom requests return `InputAborted` and poison the Session.
+AgentCore maps `UI_CANCELLED` through this policy, preserving permission
+provenance `user_cancelled`. Its ABI has no timeout or unreadable status and
+rejects custom requests before invoking the Host callback; invalid callback
+answers still follow the Host failure path.
+
+The wire/terminal interface uses `wire.cancelResponse(request, why)`:
+permissions retain the reason-specific `Unanswered` error, while questions
+and custom UI return `InputAborted`. Both interfaces report an unanswered
+permission prompt to the model without attributing it to the user's refusal
+([WIRE_PROTOCOL.md](WIRE_PROTOCOL.md#14-requests-nobody-answered)).
+`tests/fixtures/wire/v1` pins one line for every event tag and request
 kind, plus capability frames with core's reply to each, and doubles as
 conformance vectors for Hosts in other languages. The bundled `--web` UI
 consumes exactly these lines and declares `permission` and `ask_question`
@@ -2031,15 +2103,25 @@ See [LIB_API.md](LIB_API.md) for the dependency/build wiring and
 
 ## AgentCore binary embedding
 
+Zig hosts decode auth logout and token-import JSON with
+`decodeAuthLogoutResult` and `decodeAuthImportResult`. Their owned results
+expose typed outcomes, notices and enums; missing required fields and unknown
+enum values fail decoding. Release each result with `deinit`.
+
+Provider and MCP administration refusals decode with `decodeProviderRefusal`
+and `decodeMcpRefusal`. Their `error` fields are `ProviderRefusalKind` and
+`McpRefusalKind` enums; unknown reasons fail decoding. Optional diagnostic
+fields remain available, and each owned result is released with `deinit`.
+
 The source-free bundle is one coordinate root: `sdk/metask/agentcore.h`
 (C11/C++17), the `sdk/zig` and `sdk/rust` bindings, one target-specific static
 library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
-`metask_agentcore_get_api(METASK_AGENTCORE_ABI_V1)` and must validate ABI revision 29,
-the exact 80-byte root, all seven mandatory typed tables, reserved zeros, function
+`metask_agentcore_get_api(METASK_AGENTCORE_ABI_V1)` and must validate ABI revision 30,
+the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
-What the seven tables cover, provider protocol selection, the `on_event`
+What the fifteen tables cover, signing in and out through the `auth` table, provider configuration through the `provider` table, model offers through the `models` table, MCP, Skill and agent management, saved sessions through the `transcript` table, background jobs through the `jobs` table, team mail, the knowledge graph through the `kg` table, Teamwork runs, the run policy, shell commands, background requests and hooks, provider protocol selection, the `on_event`
 observation stream and its visible-output tags, input submitted to an active
 Run (`session->submit_input`, the `input_adopted` event and the `RunResultV1`
 input counts), automatic compaction inside a Run (the model window, a
@@ -2060,7 +2142,8 @@ edit-and-rerun (`session_control->rewind_to_user_message` and its three refusal 
 config, and the `team` table's `describe` and `poll`), the Workspace Skill
 catalog and its source priorities (`SkillSourceV1.priority` and the query's
 `default_user_source_priority` / `default_workspace_source_priority`, which
-pick one winner among same-scope sources defining one Skill name), process plugins, Host streaming tools, journal profiles,
+pick one winner among same-scope sources defining one Skill name), the
+progress-update reminder for silent tool rounds (`RuntimeConfigV1.progress_updates`, #1046), process plugins, Host streaming tools, journal profiles,
 and the Completion boundary are specified once in
 [AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) and not repeated here.
 

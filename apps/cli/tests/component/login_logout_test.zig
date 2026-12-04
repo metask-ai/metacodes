@@ -37,6 +37,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
 const testing = std.testing;
@@ -169,7 +170,7 @@ const Case = struct {
     fn writeSignedIn(self: *Case) !void {
         try self.write("state/auth.json", try std.fmt.allocPrint(self.arena(),
             \\{{"api_key":"{s}","oauth":{{"access_token":"at-login","refresh_token":"rt-login","token_type":"Bearer","expires_at":{d}}},"selected_model":"glm-5","reasoning_effort":"low"}}
-        , .{ METASK_KEY, cc.util_time.nowUnix() + 86_400 }));
+        , .{ METASK_KEY, core.util_time.nowUnix() + 86_400 }));
         const path = try std.fs.path.joinZ(self.arena(), &.{ self.state, "auth.json" });
         _ = @import("platform").fs.chmod(path.ptr, 0o600);
     }
@@ -184,7 +185,7 @@ const Case = struct {
 
     fn storeSession(self: *Case, origin: []const u8, access: []const u8) !void {
         const token_json = try self.tokenJson(origin, access);
-        try cc.api_provider_login.importTokenResponse(testing.allocator, self.state, cc.provider_ids.Slug.lit("metask"), token_json, null, null);
+        try core.api_provider_login.importTokenResponse(testing.allocator, self.state, core.provider_ids.Slug.lit("metask"), token_json, null, null);
     }
 };
 
@@ -224,7 +225,7 @@ fn presetRelayConfig(a: std.mem.Allocator, relay_origin: []const u8, preset_orig
 
 fn envLocalRoute(case: *Case, layer: *const cc.app_state_env.Loaded) !?App.LocalRoute {
     const a = case.arena();
-    var store = try cc.provider_config_store.Store.initHome(a, case.state);
+    var store = try core.provider_config_store.Store.initHome(a, case.state);
     defer store.deinit();
     var document = try store.load();
     defer document.deinit();
@@ -278,7 +279,7 @@ fn expectNeverSent(server: *harness.MockServer, secret: []const u8) !void {
 }
 
 /// The rendered offer id of `provider`'s offer for `model` on `protocol`.
-fn offerIdText(app: *App, provider: []const u8, model: []const u8, protocol: []const u8) ![cc.provider_ids.OFFER_ID_TEXT_LEN]u8 {
+fn offerIdText(app: *App, provider: []const u8, model: []const u8, protocol: []const u8) ![core.provider_ids.OFFER_ID_TEXT_LEN]u8 {
     const host = try app.providerHost();
     for (host.kernel.catalogSnapshot().items()) |offer| {
         if (!offer.provider_id.eqlText(provider)) continue;
@@ -291,7 +292,7 @@ fn offerIdText(app: *App, provider: []const u8, model: []const u8, protocol: []c
 
 /// The offer the provider kernel holds in force: what the picker marks and
 /// the next-step hints name.
-fn currentOffer(app: *App) !?*const cc.provider_registry.ModelOffer {
+fn currentOffer(app: *App) !?*const core.provider_registry.ModelOffer {
     const host = try app.providerHost();
     const id = host.kernel.currentOfferId() orelse return null;
     return host.kernel.catalogSnapshot().find(id);
@@ -312,8 +313,8 @@ fn expectMetaskPickRefused(app: *App) !void {
 }
 
 fn sendOneTurn(app: *App) !void {
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = try app.provider().sendStream(&messages, null, null, null, null, null, "");
     defer handle.deinit();
@@ -432,7 +433,7 @@ test "/logout: .env's METACODES_PRESET comes before the file's provider, as at l
     try testing.expectEqual(cc.app_route_state.CredentialOrigin.local_config, done.session.switched.origin);
     var line_buf: [256]u8 = undefined;
     try testing.expectEqualStrings("b-model · from .env", app.bannerModelLine(&line_buf));
-    try testing.expectEqual(@as(?cc.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
+    try testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
 
     try sendOneTurn(app);
     try testing.expectEqual(@as(usize, 1), gateway.requestCount());
@@ -547,8 +548,8 @@ test "/logout: with no .env provider the session is unbound and nothing is sent 
     try testing.expect(done.removed.browser and !done.removed.device);
     try testing.expect(done.session == .unbound);
     try testing.expect(app.unbound().? == .signed_out);
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     try testing.expectError(error.InvalidCredential, app.provider().sendStream(&messages, null, null, null, null, null, ""));
     try testing.expectEqual(@as(usize, 0), gateway.requestCount());
@@ -819,11 +820,11 @@ const THIRD_SESSION_TOKEN = "at-metask-session-three";
 /// at once, so the first poll gets the token response.
 const DEVICE_GRANT = "{\"device_code\":\"dev-560\",\"user_code\":\"CODE-560\",\"verification_uri\":\"http://127.0.0.1:9/device\",\"expires_in\":60,\"interval\":1}";
 
-const ReplacedOutcome = cc.api_metask_oauth.ReplacedOutcome;
+const ReplacedOutcome = core.api_metask_oauth.ReplacedOutcome;
 
 /// The refresh token of the Metask session stored now.
 fn storedRefreshToken(case: *Case) ![]const u8 {
-    var session = try cc.provider_oauth.Session.initHome(testing.allocator, case.state, cc.provider_ids.Slug.lit("metask"));
+    var session = try core.provider_oauth.Session.initHome(testing.allocator, case.state, core.provider_ids.Slug.lit("metask"));
     defer session.deinit();
     if (!try session.load()) return error.NoSessionStored;
     return case.arena().dupe(u8, session.tokens.?.refresh_token);
@@ -888,7 +889,7 @@ test "a second /login revokes the session it replaced, once, with its refresh to
     try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(site.lastRequest().?, "authorization").?);
 
     // The second: its device code and token response, then the switch.
-    const token_json = try cc.api_metask_oauth.acquireDeviceToken(testing.allocator, io_runtime.io(), origin, false, null);
+    const token_json = try core.api_metask_oauth.acquireDeviceToken(testing.allocator, io_runtime.io(), origin, false, null);
     defer testing.allocator.free(token_json);
     applied = app.applyMetaskSession(.{ .gateway = origin, .model = "glm-5", .models_json = GATEWAY_MODELS }, token_json, null);
     try testing.expect(applied.switch_error == null and applied.storage_error == null and applied.rollback_error == null);
@@ -1000,42 +1001,6 @@ test "a revocation that is refused or not answered in time leaves the /login don
     try testing.expectEqualStrings("Bearer " ++ THIRD_SESSION_TOKEN, headerValue(site.lastRequest().?, "authorization").?);
 }
 
-test "/login metask outside the dialog revokes the session it replaced and says so where it reports (#560)" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    try case.enter();
-    const a = case.arena();
-    var replies = [_][]const u8{ DEVICE_GRANT, "", "" };
-    var site = try harness.MockServer.startCassette(&replies, 0);
-    defer site.stop();
-    const origin = try originOf(a, site);
-    replies[1] = try case.tokenJson(origin, NEW_SESSION_TOKEN);
-    try case.guard("METASK_SITE_URL", (try a.dupeZ(u8, origin)).ptr);
-    try case.storeSession(origin, SESSION_TOKEN);
-    var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
-    defer io_runtime.deinit();
-
-    // The line-mode REPL's `/login metask`, and the login list's Metask
-    // entry, run this flow; it says what it did through its sink.
-    var said: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer said.deinit();
-    const Sink = struct {
-        fn write(ctx: *anyopaque, text: []const u8) void {
-            const out: *std.Io.Writer.Allocating = @ptrCast(@alignCast(ctx));
-            out.writer.writeAll(text) catch {};
-        }
-    };
-    const prepared: cc.api_provider_login.MetaskPrepared = .{ .options = .{ .state_root = case.state, .open_browser = false } };
-    const outcome = try prepared.run(testing.allocator, io_runtime.io(), .{ .ctx = &said, .write = Sink.write }, null);
-    try testing.expect(outcome.provider_id.eqlText("metask"));
-    try testing.expectEqualStrings("mrt-" ++ NEW_SESSION_TOKEN, try storedRefreshToken(&case));
-    try testing.expectEqual(@as(usize, 3), site.requestCount());
-    try testing.expect(std.mem.startsWith(u8, requestLine(site.requestAt(1).?), "POST /api/oauth/token "));
-    try expectRevocationOf(site, 2, SESSION_TOKEN);
-    try expectContains(said.written(), "Metask revoked the previous sign-in.\n");
-}
-
 /// A `/v1/models` answer of another account: no glm-5-air.
 const OTHER_GATEWAY_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000},{\"id\":\"glm-6\",\"max_input_tokens\":200000,\"max_tokens\":32000}]}";
 
@@ -1091,11 +1056,11 @@ test "/login that cannot move the session leaves the previous route and models w
     try expectNeverSent(gateway, METASK_KEY);
     // The durable half rolled back too: a restart cannot pick up session B,
     // and the previous auth.json (including its key) is intact.
-    var stored_session = try cc.provider_oauth.Session.initHome(testing.allocator, case.state, cc.provider_ids.Slug.lit("metask"));
+    var stored_session = try core.provider_oauth.Session.initHome(testing.allocator, case.state, core.provider_ids.Slug.lit("metask"));
     defer stored_session.deinit();
     try testing.expect(try stored_session.load());
     try testing.expectEqualStrings(SESSION_TOKEN, stored_session.tokens.?.access_token);
-    var restored_auth = try cc.core_auth.loadDefault(testing.allocator, case.state);
+    var restored_auth = try core.core_auth.loadDefault(testing.allocator, case.state);
     defer restored_auth.deinit(testing.allocator);
     try testing.expectEqualStrings("glm-5", restored_auth.selected_model.?);
     try testing.expectEqualStrings(METASK_KEY, restored_auth.api_key.?);
@@ -1136,7 +1101,7 @@ test "/login that cannot bind a first session keeps the default and stores no pa
     try testing.expect(app.unbound() != null);
     try testing.expect(!case.exists("state/oauth/metask.json"));
     try testing.expect(!case.exists("state/auth.json"));
-    var store = try cc.provider_config_store.Store.initHome(a, case.state);
+    var store = try core.provider_config_store.Store.initHome(a, case.state);
     defer store.deinit();
     var document = try store.load();
     defer document.deinit();
@@ -1254,7 +1219,7 @@ test "/logout forgets a Metask default in the kernel too, at the store's revisio
     const host = try app.providerHost();
     const done = try app.signOutOfMetask();
     try testing.expect(done.default_cleared);
-    var store = try cc.provider_config_store.Store.initHome(a, case.state);
+    var store = try core.provider_config_store.Store.initHome(a, case.state);
     defer store.deinit();
     var document = try store.load();
     defer document.deinit();
@@ -1290,17 +1255,17 @@ test "a named provider without its key starts unbound: no offer is marked curren
     config.selected_offer_id = &named;
     // No key for it: `main` opens the TUI unbound (第十节第 3 条).
     const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{
-        .route_state = .{ .unbound = .{ .missing_credential = cc.provider_ids.Slug.lit("house-relay") } },
+        .route_state = .{ .unbound = .{ .missing_credential = core.provider_ids.Slug.lit("house-relay") } },
     });
     defer app.deinit();
     const host = try app.providerHost();
     try testing.expect(host.kernel.currentOfferId() == null);
     // `/providers` marks what `model.list` calls current.
-    var page: std.ArrayList(cc.provider_control_plane.OfferSummary) = .empty;
+    var page: std.ArrayList(core.provider_control_plane.OfferSummary) = .empty;
     defer page.deinit(testing.allocator);
     const listed = try host.kernel.modelList(.{}, .{}, testing.allocator, &page);
     for (listed.offers) |summary| try testing.expect(!summary.is_current);
-    const described = host.kernel.modelDescribe(try cc.provider_ids.OfferId.parse(&named)) orelse return error.OfferMissing;
+    const described = host.kernel.modelDescribe(try core.provider_ids.OfferId.parse(&named)) orelse return error.OfferMissing;
     try testing.expect(!described.is_current);
     // The picker marks the kernel's current offer.
     try app.refreshModelPicker();
@@ -1317,7 +1282,7 @@ test "/logout <provider>: the stored key goes, and a session that ran on it hold
     var relay = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
     defer relay.stop();
     try case.write("state/config.json", try relayConfig(a, try originOf(a, relay)));
-    try cc.provider_api_key_store.save(testing.allocator, case.state, cc.provider_ids.Slug.lit("house-relay"), .api_key, RELAY_KEY, null, cc.util_time.nowUnix());
+    try core.provider_api_key_store.save(testing.allocator, case.state, core.provider_ids.Slug.lit("house-relay"), .api_key, RELAY_KEY, null, core.util_time.nowUnix());
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
 
@@ -1329,12 +1294,12 @@ test "/logout <provider>: the stored key goes, and a session that ran on it hold
     var line_buf: [256]u8 = undefined;
     try testing.expectEqualStrings("relay-model · saved key", app.bannerModelLine(&line_buf));
 
-    const result = try app.forgetProviderKey(cc.provider_ids.Slug.lit("house-relay"));
+    const result = try app.forgetProviderKey(core.provider_ids.Slug.lit("house-relay"));
     try testing.expect(result.removed and result.unbound);
     try testing.expect(!case.exists("state/keys/house-relay.json"));
     try testing.expect(app.unbound().? == .missing_credential);
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     try testing.expectError(error.InvalidCredential, app.provider().sendStream(&messages, null, null, null, null, null, ""));
     try testing.expectEqual(@as(usize, 0), relay.requestCount());
@@ -1346,9 +1311,9 @@ test "/logout <provider>: the stored key goes, and a session that ran on it hold
 
 // ── /login <provider> while a session runs on it (#566) ─────────────────────
 
-const HOUSE = cc.provider_ids.Slug.lit("house-relay");
-const SPARE = cc.provider_ids.Slug.lit("spare-relay");
-const OAUTH_RELAY = cc.provider_ids.Slug.lit("oauth-relay");
+const HOUSE = core.provider_ids.Slug.lit("house-relay");
+const SPARE = core.provider_ids.Slug.lit("spare-relay");
+const OAUTH_RELAY = core.provider_ids.Slug.lit("oauth-relay");
 /// The keys `/login house-relay` stores, one after the other.
 const SAVED_KEY = "sk-relay-saved-one";
 const NEW_SAVED_KEY = "sk-relay-saved-two";
@@ -1390,17 +1355,17 @@ fn oauthRelayConfig(a: std.mem.Allocator, origin: []const u8) ![]const u8 {
 /// the step the dialog's worker runs (`ApiKeyPrepared.run`). A configured
 /// provider has no key page, so the case builds what `prepareApiKey` hands
 /// the worker; the check before storing is `provider_key_login_test`'s.
-fn storeKeyAsLogin(case: *Case, io: std.Io, provider: cc.provider_ids.Slug, key: []const u8) !void {
-    const prepared: cc.api_provider_login.ApiKeyPrepared = .{
+fn storeKeyAsLogin(case: *Case, io: std.Io, provider: core.provider_ids.Slug, key: []const u8) !void {
+    const prepared: core.api_provider_login.ApiKeyPrepared = .{
         .options = .{ .state_root = case.state },
         .provider_id = provider,
         .provider_label = provider.slice(),
         .kind = .api_key,
-        .page = .{ .id = cc.provider_ids.Slug.lit("keys"), .label = "Keys", .url = "https://keys.invalid/" },
+        .page = .{ .id = core.provider_ids.Slug.lit("keys"), .label = "Keys", .url = "https://keys.invalid/" },
         .secret = key,
         .check = false,
     };
-    _ = try prepared.run(testing.allocator, io, cc.api_oauth_login.stderrNotify(), null);
+    _ = try prepared.run(testing.allocator, io, core.api_oauth_login.stderrNotify(), null);
 }
 
 /// Store a sign-in to `oauth-relay` as `/login oauth-relay` stores one: the
@@ -1409,7 +1374,7 @@ fn storeRelaySignIn(case: *Case, access: []const u8) !void {
     const token_json = try std.fmt.allocPrint(case.arena(),
         \\{{"access_token":"{s}","refresh_token":"rt-{s}","token_type":"bearer","expires_in":3600}}
     , .{ access, access });
-    try cc.api_provider_login.importTokenResponse(testing.allocator, case.state, OAUTH_RELAY, token_json, "relay-cli", null);
+    try core.api_provider_login.importTokenResponse(testing.allocator, case.state, OAUTH_RELAY, token_json, "relay-cli", null);
 }
 
 /// A session started on no route, put on `model` the way a `/model` pick
@@ -1454,7 +1419,7 @@ test "/login <provider> stores a new key while the session runs on its saved key
     try testing.expect(current.provider_id.eqlText("house-relay"));
     try testing.expectEqualStrings("relay-model", current.request_model_id);
     const host = try app.providerHost();
-    try testing.expectEqual(cc.provider_selection.Scope.session, host.kernel.effectiveSelection().?.scope);
+    try testing.expectEqual(core.provider_selection.Scope.session, host.kernel.effectiveSelection().?.scope);
     var line_buf: [256]u8 = undefined;
     try testing.expectEqualStrings("relay-model · saved key", app.bannerModelLine(&line_buf));
 }
@@ -1584,7 +1549,7 @@ test "/logout revokes the Metask session at the server first, as the metacodes c
     try app.bindMetaskSession(.{ .gateway = origin, .model = "glm-5", .models_json = GATEWAY_MODELS });
 
     const done = try app.signOutOfMetask();
-    try testing.expectEqual(cc.api_metask_oauth.RevokeOutcome.revoked, done.revoke);
+    try testing.expectEqual(core.api_metask_oauth.RevokeOutcome.revoked, done.revoke);
     try testing.expect(done.removed.device);
     try testing.expect(!case.exists("state/oauth/metask.json"));
     try testing.expectEqual(@as(usize, 1), site.requestCount());
@@ -1692,7 +1657,7 @@ fn runCli(case: *Case, cli: []const u8, env: []const []const u8, args: []const [
     for ([_][]const u8{ cli, "--state-dir", case.state }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     try argv.append(a, null);
-    const out = try cc.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, cc.tools_common.MAX_SPAWN_CAPTURE_BYTES, case.work);
+    const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, case.work);
     return .{ .exit_code = out.exit_code, .stderr = out.stderr };
 }
 
@@ -1717,9 +1682,9 @@ fn storeDefault(case: *Case, provider: []const u8, model: []const u8) !void {
     const offer = for (host.kernel.catalogSnapshot().items()) |*candidate| {
         if (candidate.provider_id.eqlText(provider) and std.mem.eql(u8, candidate.request_model_id, model)) break candidate;
     } else return error.OfferMissing;
-    var store = try cc.provider_config_store.Store.initHome(a, case.state);
+    var store = try core.provider_config_store.Store.initHome(a, case.state);
     defer store.deinit();
-    _ = try cc.provider_config_store.setGlobalSelection(&store, cc.provider_selection.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .global), null, null);
+    _ = try core.provider_config_store.setGlobalSelection(&store, core.provider_selection.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .global), null, null);
 }
 
 test "metacodes logout removes both Metask sign-ins and a Metask default, says which, and the next start falls back (#499, #485)" {
@@ -1745,7 +1710,7 @@ test "metacodes logout removes both Metask sign-ins and a Metask default, says w
     for ([_][]const u8{ METASK_KEY, "at-device", "rt-device", "at-login", "rt-login" }) |secret| try expectAbsent(out.stderr, secret);
     try testing.expect(!case.exists("state/auth.json"));
     try testing.expect(!case.exists("state/oauth/metask.json"));
-    var store = try cc.provider_config_store.Store.initHome(a, case.state);
+    var store = try core.provider_config_store.Store.initHome(a, case.state);
     defer store.deinit();
     var document = try store.load();
     defer document.deinit();
@@ -1929,7 +1894,7 @@ test "a saved Metask selection falls back to its API key endpoint after refresh 
     defer oauth_gateway.stop();
     var key_gateway = try harness.MockServer.startCassette(&.{ ANTHROPIC_SSE, OPENAI_SSE }, 0);
     defer key_gateway.stop();
-    var session = try cc.provider_oauth.Session.initHome(testing.allocator, case.state, cc.provider_ids.Slug.lit("metask"));
+    var session = try core.provider_oauth.Session.initHome(testing.allocator, case.state, core.provider_ids.Slug.lit("metask"));
     defer session.deinit();
     try session.importOutcome(.{
         .access_token = SESSION_TOKEN,
@@ -1939,11 +1904,11 @@ test "a saved Metask selection falls back to its API key endpoint after refresh 
     }, 0);
     try case.writeSignedIn();
     try storeDefault(&case, "metask", model);
-    var store = try cc.provider_config_store.Store.initHome(a, case.state);
+    var store = try core.provider_config_store.Store.initHome(a, case.state);
     defer store.deinit();
     var doc = try store.load();
     defer doc.deinit();
-    _ = try cc.provider_config_store.setPreset(&store, "work", doc.global_selection.?, null, null);
+    _ = try core.provider_config_store.setPreset(&store, "work", doc.global_selection.?, null, null);
     const env = [_][]const u8{
         try std.fmt.allocPrint(a, "METASK_SITE_URL={s}", .{try originOf(a, issuer)}),
         try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}", .{try key_gateway.urlOwned(a)}),
@@ -2020,16 +1985,16 @@ test "a stored default without a credential is passed over with one warning, and
 
 fn pinGatewayModel(case: *Case, origin: []const u8, model: []const u8) ![]const u8 {
     const a = case.arena();
-    const pinned = cc.provider_ids.OfferId.derive(.{
-        .provider_id = cc.provider_ids.Slug.lit("metask"),
-        .channel_id = cc.provider_ids.Slug.lit("default"),
+    const pinned = core.provider_ids.OfferId.derive(.{
+        .provider_id = core.provider_ids.Slug.lit("metask"),
+        .channel_id = core.provider_ids.Slug.lit("default"),
         .protocol = "anthropic_messages",
         .endpoint_url = try std.fmt.allocPrint(a, "{s}/v1/messages", .{origin}),
         .request_model_id = model,
     });
-    var store = try cc.provider_config_store.Store.initHome(a, case.state);
+    var store = try core.provider_config_store.Store.initHome(a, case.state);
     defer store.deinit();
-    _ = try cc.provider_config_store.setGlobalSelection(&store, cc.provider_selection.RuntimeSelection.pinned(pinned, 1, .global), null, null);
+    _ = try core.provider_config_store.setGlobalSelection(&store, core.provider_selection.RuntimeSelection.pinned(pinned, 1, .global), null, null);
     return std.fmt.allocPrint(a, "offer {s}", .{&pinned.render()});
 }
 

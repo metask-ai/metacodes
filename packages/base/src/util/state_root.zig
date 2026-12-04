@@ -202,6 +202,24 @@ pub fn setFlagOverride(dir: []const u8) Error!void {
     flag_override = try absoluteInto(dir, &flag_override_buf);
 }
 
+pub fn adoptFlagOverride(dir: []const u8) (Error || error{AlreadyResolved})!void {
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    if (cached) |result| {
+        const resolved = result catch return error.AlreadyResolved;
+        if (std.mem.eql(u8, resolved.path, dir)) return;
+        return error.AlreadyResolved;
+    }
+    flag_override = try absoluteInto(dir, &flag_override_buf);
+}
+
+pub fn resetForTest() void {
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    flag_override = null;
+    cached = null;
+}
+
 /// The process's state root, resolved once and cached (errors included).
 /// Host entry points only (apps/cli/src/main.zig); see the module comment.
 pub fn resolve() Error!Resolved {

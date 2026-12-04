@@ -187,7 +187,7 @@ pub const Runtime = struct {
         projection: *skill_projection.SkillSet,
         load: Load,
     ) !void {
-        const workspace_root = skill_projection.findRepoRoot(self.allocator, cwd) catch
+        const workspace_root = @import("metacodes-base").util.path.findRepoRoot(self.allocator, cwd) catch
             try self.allocator.dupe(u8, cwd);
         defer self.allocator.free(workspace_root);
 
@@ -1139,6 +1139,10 @@ fn executeFork(
             .project_dir = ctx.project_dir,
             .execution_policy = child_execution_policy,
             .agent_ident = child_ident,
+            .sandbox = ctx.sandbox,
+            .cwd_abs = ctx.cwd_abs,
+            .home_dir = ctx.home_dir,
+            .additional_dirs = ctx.additional_dirs,
         },
     ) catch |run_error| {
         self.unregisterContextStrict(child_ident) catch

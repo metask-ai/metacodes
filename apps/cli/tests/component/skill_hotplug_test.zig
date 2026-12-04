@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const core = @import("test_core");
 const harness = @import("harness");
 const ppaths = @import("platform").paths;
 const pfs = @import("platform").fs;
@@ -96,7 +97,7 @@ const Fixture = struct {
         const argv = [_][*:0]const u8{ "metacodes", "--base-url", url_z.ptr, "--model", "test-model", "--permission", "bypassPermissions" };
         const config = cc.parseArgsForTest(&argv, allocator);
         try std.testing.expect(config.parse_error == null);
-        self.previous_cwd = try cc.util_fs.getCwd(a);
+        self.previous_cwd = try core.util_fs.getCwd(a);
         try chdirTo(repo);
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
         self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
@@ -140,10 +141,10 @@ const Fixture = struct {
         try self.app.conversation.appendText(.user, prompt);
         var options = cc.session_service.buildRunOptions(self.app, null);
         options.max_turns = 5;
-        var sink = cc.writer_backend.WriterBackend.initNull();
+        var sink = core.writer_backend.WriterBackend.initNull();
         const backend = sink.backend();
-        const result = try cc.agent_loop.run(&self.app.conversation, self.app.provider(), self.app.tool_defs, &self.app.permission_ctx, options, &backend, self.app.allocator);
-        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+        const result = try core.agent_loop.run(&self.app.conversation, self.app.provider(), self.app.tool_defs, &self.app.permission_ctx, options, &backend, self.app.allocator);
+        try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     }
 
     fn request(self: *Fixture, index: usize) []const u8 {

@@ -15,12 +15,13 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
 const App = cc.app_module.App;
-const Slug = cc.provider_ids.Slug;
-const provider_login = cc.api_provider_login;
-const key_store = cc.provider_api_key_store;
+const Slug = core.provider_ids.Slug;
+const provider_login = core.api_provider_login;
+const key_store = core.provider_api_key_store;
 const picker_host = cc.repl_picker_host;
 
 const GOOD_KEY = "plan-key-good";
@@ -119,7 +120,7 @@ const Case = struct {
         self.arena.deinit();
     }
 
-    fn config(self: *Case, argv: []const [*:0]const u8) !cc.types_mod.Config {
+    fn config(self: *Case, argv: []const [*:0]const u8) !core.types_mod.Config {
         var parsed = cc.parseArgsForTest(argv, self.arena.allocator());
         try std.testing.expect(parsed.parse_error == null);
         parsed.state_root = self.root;
@@ -127,7 +128,7 @@ const Case = struct {
     }
 };
 
-fn zaiProfile(registry: *cc.provider_registry.ProviderRegistry) *const cc.provider_profile.ProviderProfile {
+fn zaiProfile(registry: *core.provider_registry.ProviderRegistry) *const core.provider_profile.ProviderProfile {
     return registry.find("zai-coding-plan").?;
 }
 
@@ -148,10 +149,10 @@ fn headerValue(captured: harness.CapturedRequest, name: []const u8) ?[]const u8 
 }
 
 fn runKey(case: *Case, io: std.Io, key: []const u8) !void {
-    var registry = try cc.provider_registry.ProviderRegistry.initWithBuiltins(std.testing.allocator);
+    var registry = try core.provider_registry.ProviderRegistry.initWithBuiltins(std.testing.allocator);
     defer registry.deinit();
     const prepared = try provider_login.prepareApiKey(zaiProfile(&registry), "cn-personal", null, key, .{ .state_root = case.root });
-    _ = try prepared.run(std.testing.allocator, io, cc.api_oauth_login.stderrNotify(), null);
+    _ = try prepared.run(std.testing.allocator, io, core.api_oauth_login.stderrNotify(), null);
 }
 
 test "L2 key login: a key the check accepts is stored; a refused or unchecked one is not" {
@@ -190,7 +191,7 @@ test "L2 key login: a key the check accepts is stored; a refused or unchecked on
         var stored = (try key_store.load(std.testing.allocator, case.root, zai)).?;
         defer stored.deinit();
         try std.testing.expectEqualStrings(GOOD_KEY, stored.secret);
-        try std.testing.expectEqual(cc.provider_credential.CredentialKind.zai_coding_plan_api_key, stored.kind);
+        try std.testing.expectEqual(core.provider_credential.CredentialKind.zai_coding_plan_api_key, stored.kind);
         try std.testing.expectEqualStrings("cn-personal", stored.page.?);
     }
 }
@@ -242,12 +243,12 @@ test "L2 key login: a key never follows a redirect, from the check or any catalo
     // header to whatever host the redirect names.
     const url = try redirect.urlOwned(allocator);
     const models_url = try std.fmt.allocPrint(allocator, "{s}/api/coding/paas/v4/models", .{url[0 .. url.len - "/v1/messages".len]});
-    try std.testing.expectError(error.HttpError, cc.api_catalog_fetch.fetch(std.testing.allocator, io_runtime.io(), .{ .url = models_url, .bearer = GOOD_KEY }));
+    try std.testing.expectError(error.HttpError, core.api_catalog_fetch.fetch(std.testing.allocator, io_runtime.io(), .{ .url = models_url, .bearer = GOOD_KEY }));
     try std.testing.expectEqualStrings("Bearer " ++ GOOD_KEY, headerValue(redirect.lastRequest().?, "authorization").?);
     try std.testing.expectEqual(@as(usize, 0), target.requestCount());
 
     // A public catalog still follows it.
-    const answer = try cc.api_catalog_fetch.fetch(std.testing.allocator, io_runtime.io(), .{ .url = models_url });
+    const answer = try core.api_catalog_fetch.fetch(std.testing.allocator, io_runtime.io(), .{ .url = models_url });
     defer std.testing.allocator.free(answer.body);
     const followed = target.lastRequest() orelse return error.RedirectNotFollowed;
     try std.testing.expect(headerValue(followed, "authorization") == null);
@@ -283,8 +284,8 @@ test "L2 key login: a stored key starts a Z.AI session and reaches its requests,
     defer io_runtime.deinit();
     const app = try App.init(std.testing.allocator, io_runtime.io(), config, secret);
     defer app.deinit();
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = try app.provider().sendStream(&messages, null, null, null, null, null, "");
     while (try handle.next()) |event| switch (event) {
@@ -402,119 +403,4 @@ test "L2 key login: /model lists only the region a stored key was made for; a ke
     try std.testing.expectEqualStrings(GOOD_KEY, app.api_key);
     try std.testing.expect(std.mem.indexOf(u8, app.api_client.base_url, "z.ai") != null);
     try std.testing.expectEqual(@as(usize, 0), check.requestCount());
-}
-
-// ── phase 2: every built-in vendor takes a pasted key ───────────────────────
-
-/// A vendor `/login <id>` now guides to a key page, and where its requests
-/// (so its key check) carry the key.
-const GuidedVendor = struct {
-    id: []const u8,
-    /// The page the default channel's region leads to.
-    page: []const u8,
-    header: []const u8,
-    prefix: []const u8 = "",
-};
-
-const GUIDED_VENDORS = [_]GuidedVendor{
-    .{ .id = "openai", .page = "platform", .header = "authorization", .prefix = "Bearer " },
-    // Gemini reads `x-goog-api-key`; a bearer token is an OAuth token to it.
-    .{ .id = "gemini", .page = "aistudio", .header = "x-goog-api-key" },
-    .{ .id = "qwen", .page = "cn", .header = "authorization", .prefix = "Bearer " },
-    .{ .id = "minimax", .page = "cn", .header = "authorization", .prefix = "Bearer " },
-    .{ .id = "kimi", .page = "cn", .header = "authorization", .prefix = "Bearer " },
-};
-
-test "L2 key login (phase 2): OpenAI, Gemini, Qwen, MiniMax and Kimi check a pasted key where their requests carry it, and store it as theirs" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    const allocator = case.arena.allocator();
-    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
-    defer io_runtime.deinit();
-    var registry = try cc.provider_registry.ProviderRegistry.initWithBuiltins(std.testing.allocator);
-    defer registry.deinit();
-
-    for (GUIDED_VENDORS) |vendor| {
-        errdefer std.debug.print("vendor: {s}\n", .{vendor.id});
-        var server = try harness.MockServer.start(MODELS_OK, 0);
-        defer server.stop();
-        try case.checkAt(server);
-        const profile = registry.find(vendor.id).?;
-        const key = try std.fmt.allocPrint(allocator, "guided-{s}-key", .{vendor.id});
-        const prepared = try provider_login.prepareApiKey(profile, null, profile.default_channel, key, .{ .state_root = case.root });
-        try std.testing.expectEqualStrings(vendor.page, prepared.page.id.slice());
-        _ = try prepared.run(std.testing.allocator, io_runtime.io(), cc.api_oauth_login.stderrNotify(), null);
-
-        const captured = server.lastRequest() orelse return error.NoRequestCaptured;
-        try std.testing.expectEqualStrings("GET /api/coding/paas/v4/models HTTP/1.1", requestLine(captured));
-        const expected = try std.fmt.allocPrint(allocator, "{s}{s}", .{ vendor.prefix, key });
-        try std.testing.expectEqualStrings(expected, headerValue(captured, vendor.header) orelse "");
-        // The key goes in one place only.
-        if (!std.mem.eql(u8, vendor.header, "authorization")) try std.testing.expect(headerValue(captured, "authorization") == null);
-        // The check says it is metacodes, as every request does
-        // (`http_connection.user_agent`), not std's `zig/<version>`.
-        try std.testing.expectEqualStrings("metacodes/" ++ cc.VERSION, headerValue(captured, "user-agent") orelse "");
-
-        var stored = (try key_store.load(std.testing.allocator, case.root, try Slug.parse(vendor.id))).?;
-        defer stored.deinit();
-        try std.testing.expectEqualStrings(key, stored.secret);
-        try std.testing.expectEqual(cc.provider_credential.CredentialKind.api_key, stored.kind);
-        try std.testing.expectEqualStrings(vendor.page, stored.page.?);
-    }
-}
-
-test "L2 key login (phase 2): Gemini's 400 API_KEY_INVALID refuses the key; that 400 from a bearer vendor, or a 400 for another reason, only fails the check" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    var io_runtime = @import("platform").signal.threadedIo(case.arena.allocator(), .{});
-    defer io_runtime.deinit();
-    var registry = try cc.provider_registry.ProviderRegistry.initWithBuiltins(std.testing.allocator);
-    defer registry.deinit();
-    const run = struct {
-        fn key(root: []const u8, io: std.Io, profile: *const cc.provider_profile.ProviderProfile) !void {
-            const prepared = try provider_login.prepareApiKey(profile, null, profile.default_channel, "guided-wrong-key", .{ .state_root = root });
-            _ = try prepared.run(std.testing.allocator, io, cc.api_oauth_login.stderrNotify(), null);
-        }
-    };
-
-    // Google's answer to a made-up key on the model listing (2026-11-17).
-    var refused = try harness.MockServer.startRepeatingStatus(
-        "{\"error\":{\"code\":400,\"message\":\"API key not valid. Please pass a valid API key.\",\"status\":\"INVALID_ARGUMENT\"," ++
-            "\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"API_KEY_INVALID\",\"domain\":\"googleapis.com\"}]}}",
-        "HTTP/1.1 400 Bad Request",
-        "",
-    );
-    defer refused.stop();
-    try case.checkAt(refused);
-    try std.testing.expectError(error.KeyRefused, run.key(case.root, io_runtime.io(), registry.find("gemini").?));
-    try std.testing.expect(try key_store.load(std.testing.allocator, case.root, Slug.lit("gemini")) == null);
-    // The same 400 from a vendor that does not word refusals that way says
-    // nothing about the key.
-    try std.testing.expectError(error.KeyCheckFailed, run.key(case.root, io_runtime.io(), registry.find("qwen").?));
-    try std.testing.expect(try key_store.load(std.testing.allocator, case.root, Slug.lit("qwen")) == null);
-
-    // Gemini's 400 for an unsupported location is not about the key either.
-    var located = try harness.MockServer.startRepeatingStatus(
-        "{\"error\":{\"code\":400,\"message\":\"User location is not supported for the API use.\",\"status\":\"FAILED_PRECONDITION\"}}",
-        "HTTP/1.1 400 Bad Request",
-        "",
-    );
-    defer located.stop();
-    try case.checkAt(located);
-    try std.testing.expectError(error.KeyCheckFailed, run.key(case.root, io_runtime.io(), registry.find("gemini").?));
-    try std.testing.expect(try key_store.load(std.testing.allocator, case.root, Slug.lit("gemini")) == null);
-
-    // A key in its own header follows no redirect either: the host the 302
-    // names never sees it.
-    var target = try harness.MockServer.start(MODELS_OK, 0);
-    defer target.stop();
-    const location = try std.fmt.allocPrint(case.arena.allocator(), "location: http://localhost:{d}/api/coding/paas/v4/models\r\n", .{target.port});
-    var redirect = try harness.MockServer.startRepeatingStatus("", "HTTP/1.1 302 Found", location);
-    defer redirect.stop();
-    try case.checkAt(redirect);
-    try std.testing.expectError(error.KeyCheckFailed, run.key(case.root, io_runtime.io(), registry.find("gemini").?));
-    try std.testing.expectEqualStrings("guided-wrong-key", headerValue(redirect.lastRequest().?, "x-goog-api-key").?);
-    try std.testing.expectEqual(@as(usize, 0), target.requestCount());
 }

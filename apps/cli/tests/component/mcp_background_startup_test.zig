@@ -22,6 +22,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
 const psync = @import("platform").sync;
@@ -130,7 +131,7 @@ const Session = struct {
     io_rt: std.Io.Threaded,
     app: *cc.app_module.App,
 
-    fn init(self: *Session, base_url: []const u8, mode: cc.types_mod.McpConnect, model: ?[]const u8) !void {
+    fn init(self: *Session, base_url: []const u8, mode: core.types_mod.McpConnect, model: ?[]const u8) !void {
         self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         errdefer self.arena.deinit();
         const a = self.arena.allocator();
@@ -290,7 +291,7 @@ test "only the interactive REPL defers the MCP join" {
     const repl = cc.parseArgsForTest(&.{"metacodes"}, arena.allocator());
     try std.testing.expect(cc.interactiveRepl(repl));
     // Default: App.init connects (tests, library hosts, every other frontend).
-    try std.testing.expectEqual(cc.types_mod.McpConnect.app_init, repl.mcp_connect);
+    try std.testing.expectEqual(core.types_mod.McpConnect.app_init, repl.mcp_connect);
     const others = [_][]const [*:0]const u8{
         &.{ "metacodes", "-p", "hi" },
         &.{ "metacodes", "--web", "0" },
@@ -348,9 +349,9 @@ test "leaving while an MCP server connects interrupts the handshake and reaps th
     } else return error.ServerNeverStarted;
     try std.testing.expect(!session.app.mcpStartupSettled());
 
-    const started = cc.util_time.nowMs();
+    const started = core.util_time.nowMs();
     session.deinit();
-    const elapsed_ms = cc.util_time.nowMs() - started;
+    const elapsed_ms = core.util_time.nowMs() - started;
     // The handshake polls its interrupt every 100 ms; without it the join
     // would wait out the 10 s probe bound and then the startup timeout.
     try std.testing.expect(elapsed_ms < 5_000);

@@ -29,3 +29,6 @@ output/
 vendor/tinykg/tinykg
 vendor/tinykg/tinykg.exe
 vendor/tinykg/tinykg.provenance.json
+
+bench/build/
+bench/*.egg-info/

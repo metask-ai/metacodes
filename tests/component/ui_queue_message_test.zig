@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const UiEvent = cc.ui_event.UiEvent;
 const CoreEvent = cc.ui_event.CoreEvent;

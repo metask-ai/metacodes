@@ -24,7 +24,7 @@ from bench.harbor.bench import data, executors, monitor, monitor_probe
 from bench.harbor.bench.runner import RunManager, atomic_json
 from bench.harbor.bench.workbench import Workbench
 from bench.harbor.viewer import server
-from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
+from bench.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
 from bench.tests.test_bench_setup import SetupFixture
 
 PROC_STAT = ("cpu  28661035 53032 6910150 633554989 405074 0 206397 1915 0 0\n"
@@ -678,12 +678,12 @@ class MonitorHttpTest(SetupFixture):
     def test_the_cli_prints_the_same_snapshot(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = cli.main(["monitor", "--state-root", str(self.state), "--executor", "relay-4090", "--json"])
+            code = cli.main(["monitor", "--state-dir", str(self.state), "--executor", "relay-4090", "--json"])
         value = json.loads(out.getvalue())
         self.assertEqual((code, value["caches"]["apt"]["hits"], value["docker"]["version"]), (0, 3, "29.1.3"))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = cli.main(["monitor", "--state-root", str(self.state), "--url", self.url, "--executor", "relay-4090"])
+            code = cli.main(["monitor", "--state-dir", str(self.state), "--url", self.url, "--executor", "relay-4090"])
         self.assertEqual(code, 0)
         self.assertIn("apt 缓存：命中 3 / 5（60%）", out.getvalue())
         self.assertIn("下载缓存：命中 900 / 1000（90%）", out.getvalue())

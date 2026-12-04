@@ -150,7 +150,7 @@ pub fn run(host: Host, allocator: std.mem.Allocator, id: Identity) !u8 {
                     return 2;
                 };
                 const new_cwd = allocator.dupe(u8, resolved) catch null;
-                const new_root = @import("../skills/skill.zig").findRepoRoot(allocator, resolved) catch null;
+                const new_root = @import("metacodes-base").util.path.findRepoRoot(allocator, resolved) catch null;
                 host.vtable.enterWorktree(host.ctx, new_cwd, new_root);
                 log.info("swarm", "teammate {s} chdir + cwd_abs → {s} (worktree isolation)", .{ name_s, resolved });
             }

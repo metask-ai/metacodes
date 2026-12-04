@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const platform = @import("platform");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const TlsFront = harness.TlsFront;
 const REQUIRE_ENV = "METACODES_TEST_REQUIRE_TLS";

@@ -28,7 +28,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("cc");
+const core = @import("test_core");
 
 const testing = std.testing;
 
@@ -177,13 +177,13 @@ const Case = struct {
         for ([_][]const u8{ self.cli, "--state-dir", self.state }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         try argv.append(a, null);
-        const out = try cc.tools_common.spawnCaptureWithStderrTimed(
+        const out = try core.tools_common.spawnCaptureWithStderrTimed(
             argv.items,
             a,
             null,
             60_000,
             null,
-            cc.tools_common.MAX_SPAWN_CAPTURE_BYTES,
+            core.tools_common.MAX_SPAWN_CAPTURE_BYTES,
             cwd,
         );
         return .{ .exit_code = out.exit_code, .stdout = out.stdout, .stderr = out.stderr };

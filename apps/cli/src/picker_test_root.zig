@@ -8,7 +8,7 @@
 
 const std = @import("std");
 
-pub const model_picker = @import("repl/model_picker.zig");
+pub const model_picker = @import("metacodes-runner").model_picker;
 pub const model_picker_view = @import("repl/model_picker_view.zig");
 
 test {

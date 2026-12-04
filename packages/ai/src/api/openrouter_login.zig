@@ -59,20 +59,6 @@ pub const Error = error{
     KeyGrantExchangeFailed,
 };
 
-/// One line for a failed sign-in, in the words the UI shows, into `buffer`.
-/// `retry` is how the user starts over (`/login openrouter`, or the CLI's
-/// command). A failure that is not the grant's own (the network, the disk)
-/// is named by its error: "Could not reach OpenRouter (…)".
-pub fn failureLine(buffer: []u8, err: anyerror, provider_label: []const u8, retry: []const u8) []const u8 {
-    return switch (err) {
-        error.KeyGrantDeclined => std.fmt.bufPrint(buffer, "{s} did not create a key: the request was declined. Nothing was stored.", .{provider_label}),
-        error.KeyGrantCodeExpired => std.fmt.bufPrint(buffer, "That code expired (codes last 10 minutes). Run {s} again.", .{retry}),
-        error.KeyGrantCodeRefused => std.fmt.bufPrint(buffer, "{s} refused the code. Copy it whole from the page that showed it, or start over with {s}.", .{ provider_label, retry }),
-        error.KeyGrantExchangeFailed => std.fmt.bufPrint(buffer, "{s} answered without a key. Nothing was stored; run {s} again.", .{ provider_label, retry }),
-        else => std.fmt.bufPrint(buffer, "Could not reach {s} ({s}). Nothing was stored.", .{ provider_label, @errorName(err) }),
-    } catch "The sign-in failed. Nothing was stored.";
-}
-
 /// The origin every address of `grant` hangs off: `METACODES_OPENROUTER_URL`
 /// when it is one this module takes (`originAccepted`), else the profile's.
 pub fn origin(grant: KeyGrant) []const u8 {
@@ -557,23 +543,6 @@ test "an exchange answer gives the key, and its failures say which" {
     try testing.expectEqual(error.KeyGrantCodeRefused, exchangeFailure(403, "{\"error\":{\"code\":403,\"message\":\"Invalid code or code_verifier\"}}"));
     try testing.expectEqual(error.KeyGrantExchangeFailed, exchangeFailure(400, "{\"error\":{\"code\":400,\"message\":\"Invalid code_challenge_method\"}}"));
     try testing.expectEqual(error.KeyGrantExchangeFailed, exchangeFailure(500, ""));
-    var line: [256]u8 = undefined;
-    try testing.expectEqualStrings(
-        "That code expired (codes last 10 minutes). Run /login openrouter again.",
-        failureLine(&line, error.KeyGrantCodeExpired, "OpenRouter", "/login openrouter"),
-    );
-    try testing.expectEqualStrings(
-        "OpenRouter refused the code. Copy it whole from the page that showed it, or start over with metacodes login --provider openrouter.",
-        failureLine(&line, error.KeyGrantCodeRefused, "OpenRouter", "metacodes login --provider openrouter"),
-    );
-    try testing.expectEqualStrings(
-        "OpenRouter did not create a key: the request was declined. Nothing was stored.",
-        failureLine(&line, error.KeyGrantDeclined, "OpenRouter", "/login openrouter"),
-    );
-    try testing.expectEqualStrings(
-        "Could not reach OpenRouter (ConnectionRefused). Nothing was stored.",
-        failureLine(&line, error.ConnectionRefused, "OpenRouter", "/login openrouter"),
-    );
 }
 
 test "the key's description: label, limit, expiry and free tier, absent or null as none" {

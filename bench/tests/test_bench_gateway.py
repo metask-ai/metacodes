@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import re
 import shutil
 import socket
 import struct
@@ -19,7 +20,7 @@ from bench.harbor import command, gateway
 from bench.harbor.bench import executors, monitor, monitor_probe, setup, task_files
 from bench.harbor.bench.executors import SshExecutor
 from bench.harbor.profiling import GATEWAY_CA, TRUST_BUNDLE
-from scripts.eval.tests.posix_only import requires_posix_exec, requires_posix_mode_bits
+from bench.tests.posix_only import requires_posix_exec, requires_posix_mode_bits
 
 CA = "-----BEGIN CERTIFICATE-----\nZ2F0ZXdheQ==\n-----END CERTIFICATE-----\n"
 ROUTE = {"ca": CA, "bundle": "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n" + CA,
@@ -229,6 +230,18 @@ class GatewayScriptTest(unittest.TestCase):
         self.assertNotIn("cache_peer", conf)
         self.assertNotIn("(?", next(line for line in conf.splitlines() if line.startswith("acl signed ")))
         self.assert_acls_defined_before_use(conf)
+
+    def test_harness_installers_downloads_are_decrypted_and_versioned_releases_kept(self):
+        self.assertIn("nodejs.org", gateway.unique_domains([]))
+        self.assertIn("downloads.claude.ai", gateway.unique_domains([]))
+        rules = [line.split()[-9] for line in gateway.squid_conf(Path("/s"), Path("/c"), 1024, 3128, 3130).splitlines()
+                 if line.startswith("refresh_pattern") and "override-expire" in line]
+        kept = [rule for rule in rules
+                if re.search(rule, "https://downloads.claude.ai/claude-code-releases/2.1.334/linux-x64/claude")]
+        self.assertEqual(1, len(kept))
+        self.assertFalse(any(re.search(rule, "https://downloads.claude.ai/claude-code-releases/latest") for rule in rules))
+        self.assertTrue(any(re.search(rule, "https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-x64.tar.xz", re.I)
+                            for rule in rules))
 
     def assert_acls_defined_before_use(self, conf):
         defined = {"all", "localhost", "manager"}
@@ -1033,12 +1046,10 @@ class GatewayMonitorTest(unittest.TestCase):
         self.assertEqual(monitor.probe_options(relay, Path("/s"), Path("/j"), {})["gateway_port"], 3144)
         self.assertIsNone(monitor.probe_options(SshExecutor("relay", "10.0.0.1"), Path("/s"), Path("/j"), {})["gateway_port"])
 
-    def test_the_binary_carries_the_scripts_setup_builds_its_caches_from(self):
-        assets = Path(setup.__file__).resolve().parents[2] / "assets.zig"
-        root = assets.parent.parent
+    def test_a_node_runtime_carries_the_scripts_setup_builds_its_caches_from(self):
+        root, names = executors.runtime_files()
         for script in (setup.GATEWAY_SCRIPT, setup.DOWNLOAD_CACHE_SCRIPT):
-            embed = f'.path = "{script.relative_to(root).as_posix()}"'
-            self.assertIn(embed, assets.read_text(encoding="utf-8"))
+            self.assertIn(script.relative_to(root).as_posix(), names)
 
     def test_the_gateway_network_avoids_host_routes_and_existing_docker_networks(self):
         self.assertEqual(setup.gateway_subnet("default via 1.1.1.1 dev eth0\n10.231.4.0/24 dev eth1\n", "172.17.0.0/16"),

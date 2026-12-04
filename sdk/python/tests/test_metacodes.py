@@ -8,6 +8,8 @@ METACODES_PY_SDK_REQUIRE_LIB=1, which CI sets so a missing library fails.
 from __future__ import annotations
 
 import copy
+import ctypes
+import csv
 import os
 import shutil
 import subprocess
@@ -51,6 +53,30 @@ def with_restart_request(request):
 
 
 class PythonSdkTest(unittest.TestCase):
+    def test_shared_permission_names_reach_session_and_control(self):
+        fixture = Path(__file__).resolve().parents[3] / "tests/contract/abi/permission_modes.tsv"
+        with fixture.open() as source:
+            cases = list(csv.DictReader(source, delimiter="\t"))
+        with metacodes.Runtime(tools=()) as runtime:
+            session = runtime.session("mock-model", api_key="test-key", workspace=str(self.root))
+            for case in cases:
+                name, code = case["name"], int(case["sdk_code"])
+                with self.subTest(name=name):
+                    if code:
+                        created = runtime.session(
+                            "mock-model", api_key="test-key", workspace=str(self.root), permission_mode=name
+                        )
+                        expected = {1: "default", 2: "accept_edits", 3: "auto", 4: "dont_ask", 5: "full_access"}[code]
+                        self.assertEqual(created.describe()["permission_mode"], expected)
+                        session.set_permission_mode(name)
+                        self.assertEqual(session.describe()["permission_mode"], expected)
+                        created.close()
+                    else:
+                        with self.assertRaises(ValueError):
+                            runtime.session("mock-model", permission_mode=name)
+                        with self.assertRaises(ValueError):
+                            session.set_permission_mode(name)
+
     def setUp(self) -> None:
         self.workspace = tempfile.TemporaryDirectory()
         self.addCleanup(self.workspace.cleanup)
@@ -64,7 +90,24 @@ class PythonSdkTest(unittest.TestCase):
     def test_discovery_validates_the_exact_revision(self) -> None:
         library = _native.load()
         self.assertEqual(library.api.abi_revision, metacodes.ABI_REVISION)
-        self.assertEqual(library.api.struct_size, 80)
+        self.assertEqual(library.api.struct_size, 144)
+
+    def test_revision_30_layouts_and_permission_mode_names(self) -> None:
+        self.assertEqual(ctypes.sizeof(_native.RuntimeConfig), 96)
+        self.assertEqual(_native.RuntimeConfig.progress_updates.offset, 80)
+        self.assertEqual(_native.RuntimeConfig.settings.offset, 88)
+        self.assertEqual(ctypes.sizeof(_native.RuntimeSettings), 120)
+        self.assertEqual(_native.RuntimeSettings.signal_policy_code.offset, 80)
+        self.assertEqual(_native.RuntimeSettings.telemetry_code.offset, 84)
+        self.assertEqual(_native.RuntimeSettings.kg_service_executable.offset, 88)
+        self.assertEqual(ctypes.sizeof(_native.ModelPrice), 72)
+        self.assertEqual(_native.PREVIEW_ALL, 0x1F)
+        self.assertEqual(metacodes.permission_mode_code("accept-edits"), 2)
+        self.assertEqual(metacodes.permission_mode_code("bypass"), 5)
+        self.assertEqual(metacodes.permission_mode_code("prompt"), 1)
+        self.assertIsNone(metacodes.permission_mode_code("plan"))
+        for code, name in _native.PERMISSION_MODE_NAMES.items():
+            self.assertEqual(metacodes.permission_mode_code(name), code)
 
     def test_text_run_returns_final_answer_and_usage(self) -> None:
         events = []

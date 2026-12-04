@@ -14,9 +14,10 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const pnet = @import("platform").net;
 
-const EventJournal = cc.event_journal.EventJournal;
+const EventJournal = core.event_journal.EventJournal;
 const WebBackend = cc.web_backend.WebBackend;
 const WebServer = cc.web_server.WebServer;
 const SubmissionQueue = cc.web_submission.SubmissionQueue;
@@ -60,7 +61,7 @@ const Fixture = struct {
     journal: EventJournal,
     wb: WebBackend = undefined,
     inbox: SubmissionQueue,
-    sig: cc.util_abort.AbortSignal,
+    sig: core.util_abort.AbortSignal,
     probe: Probe = .{},
     srv: *WebServer = undefined,
 
@@ -68,7 +69,7 @@ const Fixture = struct {
         return .{
             .journal = EventJournal.init(a),
             .inbox = SubmissionQueue.init(a),
-            .sig = cc.util_abort.AbortSignal.init(),
+            .sig = core.util_abort.AbortSignal.init(),
         };
     }
 
@@ -264,7 +265,7 @@ test "#252 token: GET /events streams with ?token=, and refuses without it" {
     defer fx.deinit();
     try fx.start(a, .{ .version = VERSION, .token = TOKEN }, null);
     const be = fx.wb.backend();
-    be.emitEvent(cc.session_id.SessionId.single, .{ .text_chunk = "streamed to the token holder" });
+    be.emitEvent(core.session_id.SessionId.single, .{ .text_chunk = "streamed to the token holder" });
 
     const refused = try request(a, fx.srv.port, "GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     defer a.free(refused);
@@ -331,7 +332,7 @@ test "#252 token: a refused POST whose body follows its head still reads a clean
     pnet.setRecvTimeoutMs(sock, 3000);
     const head = "POST /message HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 14\r\n\r\n";
     try std.testing.expectEqual(@as(isize, head.len), pnet.send(sock, head));
-    cc.util_time.sleepMs(50);
+    core.util_time.sleepMs(50);
     try std.testing.expectEqual(@as(isize, 14), pnet.send(sock, "{\"text\":\"pwn\"}"));
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
@@ -562,7 +563,7 @@ fn startSurface(fx: *Fixture, a: std.mem.Allocator, surface: Surface) !void {
 /// `--web-token` copy. A token `resolveWebSurface` takes from the
 /// environment stays the caller's and is not freed here.
 const Parsed = struct {
-    config: cc.types_mod.Config,
+    config: core.types_mod.Config,
     owned_token: ?[]const u8,
 
     fn deinit(self: *const Parsed, a: std.mem.Allocator) void {

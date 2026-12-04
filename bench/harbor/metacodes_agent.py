@@ -59,6 +59,7 @@ from bench.harbor.profiling import GATEWAY_CA, TRUST_BUNDLE, routed_config
 
 # Set instead of `--ak bundle=...` when every trial of a job uses one bundle.
 BUNDLE_ENV = "METACODES_HARBOR_BUNDLE"
+EXECUTABLE_ENV = "METACODES_HARBOR_EXECUTABLE"
 
 live_concurrency.install(TrialQueue)
 
@@ -114,6 +115,7 @@ class MetacodesAgent(BaseInstalledAgent):
         logs_dir: Path,
         *args: Any,
         bundle: Optional[str] = None,
+        executable: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
         max_tokens: Optional[Any] = None,
         disallowed_tools: Optional[str] = None,
@@ -131,9 +133,13 @@ class MetacodesAgent(BaseInstalledAgent):
                 f"or set {BUNDLE_ENV}"
             )
         self._bundle = Path(bundle_path).expanduser().resolve()
-        manifest = cmd.check_bundle(self._bundle)
+        self._executable = cmd.checked_executable(
+            executable or os.environ.get(EXECUTABLE_ENV) or cmd.DEFAULT_EXECUTABLE
+        )
+        self._binary = cmd.remote_binary(self._executable)
+        manifest = cmd.check_bundle(self._bundle, self._executable)
         self._bundle_version = str(manifest.get("version") or "")
-        self._binary_sha256 = _sha256(self._bundle / "bin" / "metacodes")
+        self._binary_sha256 = _sha256(self._bundle / "bin" / self._executable)
         self._reasoning_effort = reasoning_effort
         self._max_tokens = int(max_tokens) if max_tokens is not None else None
         self._metrics_proxy = metrics_proxy
@@ -169,7 +175,7 @@ class MetacodesAgent(BaseInstalledAgent):
         return "metacodes"
 
     def get_version_command(self) -> Optional[str]:
-        return f"{shlex.quote(cmd.REMOTE_BINARY)} --version --json"
+        return f"{shlex.quote(self._binary)} --version --json"
 
     def parse_version(self, stdout: str) -> str:
         for line in reversed(stdout.strip().splitlines()):
@@ -186,9 +192,10 @@ class MetacodesAgent(BaseInstalledAgent):
         await self.exec_as_root(environment, command=f"rm -rf {remote} && mkdir -p {remote}")
         await environment.upload_dir(self._bundle, cmd.REMOTE_BUNDLE)
         executables = " ".join(
-            shlex.quote(f"{cmd.REMOTE_BUNDLE}/{rel}") for rel in cmd.BUNDLE_EXECUTABLES
+            shlex.quote(f"{cmd.REMOTE_BUNDLE}/{rel}")
+            for rel in dict.fromkeys(cmd.BUNDLE_EXECUTABLES + (f"bin/{self._executable}",))
         )
-        binary = shlex.quote(cmd.REMOTE_BINARY)
+        binary = shlex.quote(self._binary)
         await self.exec_as_root(
             environment,
             command=(
@@ -275,6 +282,7 @@ class MetacodesAgent(BaseInstalledAgent):
                 flags=flags,
                 config_path=remote_config,
                 mcp_servers=list(servers),
+                binary=self._binary,
             )
         else:
             script = cmd.run_command(
@@ -282,6 +290,7 @@ class MetacodesAgent(BaseInstalledAgent):
                 instruction_path=remote_instruction,
                 flags=flags,
                 config_path=remote_config,
+                binary=self._binary,
             )
         try:
             await self.exec_as_agent(environment, command=f"bash -c {shlex.quote(script)}")

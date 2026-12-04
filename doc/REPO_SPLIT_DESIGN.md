@@ -184,6 +184,8 @@ EOF
 
 第 3 类的引用数大，是因为日志、时间、文件系统这些基础工具到处在用；它们不需要改调用点，只需要换依赖。真正的工作量在第 2 类和第 1 类背后的代码移动。
 
+第 3 类已经换完：`cli` 的模块直接接 `metacodes-base` 和 `platform`，`apps/cli/src` 里经 `metacodes-internal` 引用 `base` 条目的地方为 0（规则见 [AGENTS.md](../AGENTS.md)）。
+
 ### 5.4 第 4 类：呈现逻辑
 
 | 条目 | 引用数 | TUI 调用点 | 处理 |
@@ -343,6 +345,99 @@ EOF
 
 `apps/cli/tests/component/session_api_parity_test.zig` 已经锁住了两条路径的一部分等价关系（[API overview](API.md)），第 3 步换路径时以它为起点扩充。
 
+### 7.1 换路径之后（任务 3.2）
+
+TUI、web 和 daemon 不再直接调 `agent_loop.run`，而是经 `App.hosted`（`HostedSession`，
+`packages/session/src/core/hosted_session.zig`）运行。宿主交给它的是一份分组的运行参数
+`hosted_session.RunOptions`，由 `session_service.buildHostedOptions` 统一装配，web 和 daemon 用
+`web/session.zig` 的 `webHostedOptions`，REPL 在主 run 前补本节表里“过程门”“运行控制”“信号”三组。
+`hosted_session.loopOptions` 是把这份参数映射成 `agent_loop.Options` 的唯一位置；事件经
+`EventSink`（带 run id）交给宿主，生成期的输入经 `HostInput` 取。
+
+`HostedSession` 与 `AgentSession` 并列，而不是给 `AgentSession` 加一种模式：`AgentSession` 自己持有
+对话、provider、权限上下文和工具集，ABI 宿主经它创建和修改这些状态；TUI 的 `App` 也各持有一份，
+`apps/cli/src` 里引用 `.conversation` 110 处、`permission_ctx` 96 处。`HostedSession` 每次运行借用宿主
+的这几样对象，Session 一侧负责参数装配、运行身份和事件路由。下表的分组就是任务 3.6 到 3.10 补 ABI
+时的单位：值类的组（提示和设置、过程门、运行控制）可以原样成为 ABI 的运行策略，对象类的组要先改成
+由 Session 自己持有。
+
+TUI 设置而 `HostedSession` 不设置的字段数为 0（106 是 `Options` 当前的字段数，69 是 TUI 设置的字段数）：
+
+```sh
+python3 - <<'EOF2'
+import re
+def body(path, start, end):
+    t = open(path).read(); a = t.index(start); return t[a:t.index(end, a)]
+opts = body('packages/coding/src/core/agent_loop.zig', 'pub const Options = struct', '\n};')
+fields = re.findall(r'^    (\w+): ', opts, re.M)
+def sets(text): return {f for f in fields if re.search(r'(?<!\w)\.' + f + r'\s*=(?!=)', text)}
+hosted = sets(body('packages/session/src/core/hosted_session.zig', 'pub fn loopOptions', '\n}\n'))
+repl = body('apps/cli/src/repl/loop.zig', 'var run_opts = session_service.buildHostedOptions', 'session_service.runHosted(')
+for group in ('signals', 'control', 'gates'): repl = repl.replace('run_opts.' + group + '.', '.')
+tui = sets(body('apps/cli/src/session_service.zig', 'pub fn buildHostedOptions', '\n}\n')) | sets(repl.replace('run_opts.', '.'))
+print(len(fields), len(tui), len(tui - hosted))   # 106 69 0
+EOF2
+```
+
+§7 的 46 个字段在 main `2347c8cf` 上还剩 44 个（`edit_hl_cache` 已不在 `Options` 里，`progress_updates`
+已由 Session 路径设置）的去向：
+
+| 组（`hosted_session.RunOptions` 的字段） | 字段 | 现在 | 之后进 ABI |
+|---|---|---|---|
+| `objects`：宿主持有的对象（18） | `agent_jobs`、`agents`、`api_client`、`dyn_registry`、`file_change_journal`、`host_services`、`jev`、`job_notifications`、`kg`、`kg_projects_dir`、`lsp`、`mcp_sessions`、`mcp_unavailable`、`memdir_abs`、`skills_set`、`tasks`、`telemetry`、`time_announcer` | 宿主经 Session 的运行参数借给它 | 改由 Session 自己持有：后台任务和团队 3.8，MCP、Skill、自定义 agent 3.9，知识图谱 3.10，遥测随 §6.6 的运行时配置 |
+| `prompt`：提示和设置（10） | `harnessmm`、`hide_deferred_tools`、`inject_user_context`、`metask_ledger_protocol`、`model_switch_compact`、`model_tiers`、`rsi`、`rsi_policy`、`synthetic_user_input`、`verbose` | 宿主传值 | 值随 Session 配置或运行选项传入（3.6），模型分级和换模型压缩随模型列表（3.5） |
+| `gates`：过程门和评估门（9） | `check_gate`、`delivery_cadence`、`delivery_cadence_observe`、`delivery_cadence_thresholds`、`isolated_verifier`、`learning_turn`、`progress_updates_observe`、`stall_gate`、`test_integrity` | 宿主传值，默认关；REPL 主 run 和 web、daemon 自己打开 | `session_control.set_run_policy`（3.6） |
+| `control`：运行控制（2） | `cost_budget_usd`、`request_gate` | 宿主传值 | 成本上限进 `set_run_policy`；评估请求闸门留在评估宿主（3.6） |
+| `signals`：回调和信号（5） | `background_request`、`mcp_late`、`pending_input`、`spawn_tick_fn`、`tool_changes` | 宿主传回调 | “有待处理输入”和“转后台”进 `session.run_input` 的选项，工具进度心跳进 `on_event`（3.6）；MCP 迟到探测和工具集变化随 MCP 管理（3.9） |
+
+没有字段需要留在 TUI。Session 设置而 `HostedSession` 不设置的 11 个字段（§7 末尾）保持 TUI 原来的
+取值：它们是 ABI 宿主的约定（Run 身份、宿主工具、Skill 目录、候选回复观察、流式重试次数、按工作区
+解析相对路径、不着色），TUI 设了会改变发给 provider 的字节或终端显示。
+
+**剩余引用清单（任务 3.12，main `e4c714a59` 时整理，之后按合入的改动更新）。** `apps/cli/src` 里 `metacodes-internal` 162 处、
+`metacodes-runner` 55 处（整理时 56 处，子命令转发去掉 1 处），`layer:check` 让两个数都只减不增（`doc/CI_DESIGN.md` §2）。TUI 现在经
+`apps/cli/src/kernel_runtime.zig` 持有一个进程级的 ABI Runtime，没有 ABI Session，所以 Runtime 级的表现在
+就能用，Session 级的表要等 TUI 改为持有 ABI Session，后者又要 Session 能提供 TUI 的全部工具和对象
+（META-367 第 3 部分的 a2、b、c、d）。下表按改走的地方分组，处数是 `"metacodes-…").路径` 的出现次数：
+
+| 组 | 引用（处数） | 主要文件 | 改走 | main 上有没有 |
+|---|---|---|---|---|
+| 会话记录的回看 | `core.conversation`、`core.message`、`core.host_injection_meter`、`core.session_id` 中回放和查看器的部分（约 11） | `repl/replay.zig`、`repl/transcript_viewer.zig` | `transcript` 表的 `read_messages`、`resolve_session_id` | 有（Runtime 级）；留到切 Session：回放的是 `App` 已载入的对话，现在改读 `transcript` 表要另写一套消息模型 |
+| 知识图谱命令 | `kg.client`、`kg.plan_view`、`kg.autosync`（3） | `repl/loop.zig` | `kg` 表的 `status`、`plan_view`、`sync` | 有（Runtime 级）；留到切 Session：`/kg` 的 `mem`、`projects`、`gc`、`merge`、`forget`、`refs` 用 `App.kg`，表里没有对应的槽 |
+| 内核自有子命令 | `feedback_reproduce`、`headless`、`startup`、`login_status`、`key_sign_in`、`app.*` 启动项（约 14，runner） | `main.zig`、`app/` | 转给运行器可执行文件（见下文“子命令转发”）或 `auth`、`provider` 表 | `doctor`、`import`、`kg`、`kgd`、`ledger`、`sealed` 已转发；`feedback reproduce` 要先拆成内核侧恢复、TUI 侧打开（运行器拒绝交互会话，恢复后打不开），和 #1116 带进来的其余 feedback 引用一起做 |
+| 呈现逻辑和值类型 | `types`（12）、`api.catalog`、`core.usage`（4）、`api.model_error`（4）、`core.shutdown`（3） | 各处 | 搬进 TUI 或 `base`（任务 3.11）；用量和模型错误走 `on_event` 的 `usage` 和模型失败详情 | 不需要新表；`usage` 事件有，随 ABI Session 消费；关停标志不加 ABI：TUI 自己的标志在信号处理里置位，退出时对每个 Session 调 `abort`；`types` 是 `App` 字段的类型，留到切 Session |
+| 权限对话 | `permission.bash_parser`、`tools.ask_user`、`tools.context`、`core.protocol` 中对话的部分 | `repl/tui/dialog/` | `on_ui_request`，权限请求带“难以撤销”标记 | 标记归 META-367 的 c、d，内核算好放进权限请求；合入前不动 `repl/tui/dialog/hard_to_undo.zig` |
+| 事件和 UI 后端 | `core.protocol`（17）、`api.stream`、`core.*_backend`（4） | `repl/tui/tui_backend.zig`、`web/backend.zig`、`daemon/` | `on_event`、`on_ui_request` | 有，但要 Session |
+| 运行策略 | `core.check_gate`、`isolated_verifier`、`learning_turn`、`test_integrity`、`delivery_cadence`、`stall_gate`（7） | `repl/loop.zig`、`web/session.zig` | `session_control.set_run_policy` | 有（#1096），要 Session |
+| 后台任务和子 agent | `core.agent_job_registry`（8）、`core.task_store`（3）、`core.subagent` | `repl/tui/`、`web/session.zig` | `jobs` 表 | 有（#1117、#1119），要 Session |
+| 事件日志和运行记录 | `core.event_journal`（5）、`core.tool_observation_journal`（3）、`core.project_rule_activation`（3）、`core.transcript`（2） | `web/`、`daemon/` | 订阅事件后宿主自己落盘；`describe` 的 `run_control` | 不加 ABI：`event_journal.zig` 只依赖 `std` 和 `base`，挪进 `base`，web、daemon 经 `metacodes-base` 用，事件来自 `on_event`；放在切 web、daemon 的 PR 里 |
+| 团队和 teamwork | `teamwork.*`（13）、`swarm.*`（9）、`teamwork_host` | `repl/teamwork*.zig`、`repl/tui/widget/agent_tree.zig`、`repl/loop.zig` | `team`、`teamwork` 表 | `snapshot` 有，`prepare`/`start`/`interview` 等 META-367 a2 |
+| 知识图谱召回 | `kg.inject`、`kg.scoped_recall`（6） | `repl/loop.zig`、`web/session.zig`、`daemon/app_driver.zig` | 在 Session 的 Run 内召回 | 等 META-367 b |
+| 运行环境 | `telemetry.*`（3）、`client`、`api.last_error` | `web/`、`session_service.zig` | Session 持有，遥测开关进运行时配置 | 等 META-367 c |
+| 扩展、工具和权限对象 | `app.mcp_startup`（5）、`skills.cli_adapter`、`tools_root`、`tools.bash`、`permission_root`、`permission.mode`、`permission.hooks`、`core.hosted_session`、`core.agent_loop` | `session_service.zig`、`repl/loop.zig` | Session 持有，和 `mcp`、`skill` 表对齐 | 等 META-367 d |
+| `App` 和模型选择器 | `app_root`（17）、`model_picker`（9）、`app.*` 其余、`feedback*`、`next_step`、`web_surface` | 几乎每个宿主文件 | 宿主持有 ABI Session；选择器经 `models` 表和 Session 取数据 | 要 Session |
+
+**哪个宿主现在就能切：没有一个能整体切。** web 和 daemon 的运行路径用到知识图谱召回（b）和遥测（c），REPL
+另外用到团队（a2）和扩展（d），所以三个宿主的运行路径都要等 META-367 做完。会话回看、`/kg` 命令和值类型
+现在改都会在切 Session 时重写，留到那时做；现在做了的只有子命令转发。
+
+**子命令转发。** 发行包里 `bin/metacodes` 旁边有 `bin/metacodes-runner`。`metacodes doctor`、`import`、`kg`、
+`kgd`、`ledger`、`sealed` 在 `main` 的第一步就交给它（`apps/cli/src/runner_forward.zig`）：按
+`platform.paths.selfExeRealPath` 找到同目录的运行器，参数原样传，`METACODES_INVOKED_COMMAND` 带上 TUI 算好的
+命令名（运行器的提示用它，如 `import` 的 `--resume`）。转发在 `startup.begin` 之前，不改进程状态。POSIX 用
+`execve` 换掉本进程；Windows 起子进程，只继承三个标准句柄，放进随本进程关闭而结束的 Job Object，本进程忽略
+Ctrl+C、等它结束并带回退出码（`platform.process.execReplacing`）。运行器缺失时报出期望的路径和修复办法，
+不回退到进程内；`install`、`update` 仍在 TUI 进程内，坏掉的安装还能靠它们修。
+
+剩余各组能不能用这套转发：
+
+| 组 | 能否转发 |
+|---|---|
+| `teamwork run`、`status`、`resume` 和 teamwork MCP 服务 | 能，运行器已接受同样的参数；等 META-367 a2 合入后做 |
+| 打印模式（`-p`、`-`、`--resume-response`） | 能，运行器就是为它写的（`doc/HEADLESS_RUNNER.md`） |
+| `feedback reproduce` | 先拆：内核侧恢复交给运行器，打开恢复的会话留在 TUI |
+| 交互会话、`--web`、`serve` 和其余各组 | 不能，它们是 TUI 自己的运行路径，要经 ABI Session |
+
 ## 8. 第 2、3 步的任务分解
 
 规模按改动量估：S 是一个 PR、几百行以内；M 是两三个 PR 或一两千行；L 是五个以上 PR 或跨多个大文件的移动。估计基于上面的归类，没有试做。
@@ -384,7 +479,7 @@ grep -rl '@import("cc")' apps/cli/tests | wc -l                                 
 
 | 编号 | 任务 | 对应 | 依赖 | 规模 |
 |---|---|---|---|---|
-| 3.0 | 在 `layer:check` 里把 `apps/cli/src` 对 `metacodes-internal` 的引用数设成只减不增（现在 1331）：和 PR 的 base 比，`cli-internal-growth` 标签放行紧急修复（`doc/CI_DESIGN.md` §2） | — | 无 | S |
+| 3.0 | 在 `layer:check` 里把 `apps/cli/src` 对 `metacodes-internal` 和 `metacodes-runner` 的引用数设成只减不增（开始时 1331，`metacodes-runner` 后来加入，当时 56）：和 PR 的 base 比，`cli-internal-growth` 标签放行紧急修复（`doc/CI_DESIGN.md` §2） | — | 无 | S |
 | 3.1 | 运行时配置：扩展 Runtime 和 Session 配置，传入 §4.3 的设置（含宿主声明的信号策略，内核创建 I/O 时遵守）；解决 `platform/process.zig` 两份 fork 锁的问题 | §4.3、§6.6 | 2.6 | M |
 | 3.2 | TUI、web、daemon 在 Zig 层换到 `AgentSession`，补齐 §7 的 46 个字段 | §6.4、§7 | 2.2 | L |
 | 3.3 | ABI：登录与凭据 | §6.1 | 3.1 | M |

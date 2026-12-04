@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 ABI_V1 = 1
-ABI_REVISION = 29
+ABI_REVISION = 30
 
 # Status codes (METASK_AGENTCORE_STATUS_*).
 STATUS_NAMES = {
@@ -53,20 +53,64 @@ STATUS_NAMES = {
     31: "MESSAGE_POSITION_OUT_OF_RANGE",
     32: "NOT_USER_MESSAGE",
     33: "MESSAGE_POSITION_COMPACTED",
+    34: "CONFIG_CONFLICT",
 }
 STATUS_OK = 0
 
 PROVIDERS = {"anthropic": 1, "openai": 2, "gemini": 3}
 PROTOCOL_DEFAULT = 0
 OPENAI_PROTOCOL_RESPONSES = 1
+PERMISSION_MODE_NAMES = {
+    1: "default",
+    2: "acceptEdits",
+    3: "auto",
+    4: "dontAsk",
+    5: "bypassPermissions",
+}
 PERMISSION_MODES = {
     "default": 1,
-    "accept_edits": 2,
+    "acceptEdits": 2,
     "auto": 3,
+    "dontAsk": 4,
+    "bypassPermissions": 5,
+    "accept_edits": 2,
     "dont_ask": 4,
+    "bypass_permissions": 5,
+    "prompt": 1,
+    "bypass": 5,
     "full_access": 5,
 }
+
+
+def permission_mode_code(name: str) -> Optional[int]:
+    if len(name) > 32:
+        return None
+    return PERMISSION_MODES.get(name, PERMISSION_MODES.get(name.replace("-", "_")))
+
+
 SHELL_POLICIES = {"disabled": 1, "sandboxed": 2, "unrestricted": 3}
+LOG_LEVEL_FROM_ENVIRONMENT = 0
+LOG_LEVEL_DEBUG = 1
+LOG_LEVEL_INFO = 2
+LOG_LEVEL_WARN = 3
+LOG_LEVEL_ERROR = 4
+LOG_STDERR_ALLOWED = 0
+LOG_STDERR_SUPPRESSED = 1
+INSTALL_LAYOUT_DEVELOPMENT = 0
+INSTALL_LAYOUT_RELEASE = 1
+SIGNAL_POLICY_DEFAULT = 0
+SIGNAL_POLICY_SIGPIPE_IGNORED = 1
+TELEMETRY_OFF = 0
+TELEMETRY_ON = 1
+PREVIEW_EXECUTE_CODE = 1 << 0
+PREVIEW_TEAMWORK = 1 << 1
+PREVIEW_COMMENT_GUARD = 1 << 2
+PREVIEW_BACKGROUND_WATCHDOG = 1 << 3
+PREVIEW_MONITOR_EVENTS = 1 << 4
+PREVIEW_ALL = (
+    PREVIEW_EXECUTE_CODE | PREVIEW_TEAMWORK | PREVIEW_COMMENT_GUARD | PREVIEW_BACKGROUND_WATCHDOG | PREVIEW_MONITOR_EVENTS
+)
+MAX_MODEL_PRICES = 256
 ABORT_USER_REQUEST = 1
 STOP_REASONS = {
     1: "end_turn",
@@ -77,6 +121,8 @@ STOP_REASONS = {
     6: "tool_loop",
     7: "checkpoint_budget_exhausted",
     8: "checkpoint_resource_limit",
+    9: "budget",
+    10: "backgrounded",
 }
 RUN_INPUT_TEXT = 1
 EVENT_CONTINUE = 0
@@ -148,6 +194,37 @@ class HostTool(ctypes.Structure):
     ]
 
 
+class ModelPrice(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("model", BytesView),
+        ("input_per_mtok", ctypes.c_double),
+        ("output_per_mtok", ctypes.c_double),
+        ("cache_read_per_mtok", ctypes.c_double),
+        ("cache_write_per_mtok", ctypes.c_double),
+        ("reserved", ctypes.c_uint64 * 2),
+    ]
+
+
+class RuntimeSettings(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("log_level_code", ctypes.c_uint32),
+        ("log_modules", BytesView),
+        ("log_file", BytesView),
+        ("state_dir", BytesView),
+        ("model_prices", ctypes.POINTER(ModelPrice)),
+        ("model_price_count", ctypes.c_uint64),
+        ("log_stderr_code", ctypes.c_uint32),
+        ("install_layout_code", ctypes.c_uint32),
+        ("signal_policy_code", ctypes.c_uint32),
+        ("telemetry_code", ctypes.c_uint32),
+        ("kg_service_executable", BytesView),
+        ("reserved", ctypes.c_uint64 * 2),
+    ]
+
+
 class RuntimeConfig(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_uint32),
@@ -161,7 +238,8 @@ class RuntimeConfig(ctypes.Structure):
         ("mcp_catalog_limits", ctypes.c_void_p),
         ("enable_teams", ctypes.c_uint64),
         ("preview", ctypes.c_uint64),
-        ("reserved", ctypes.c_uint64 * 2),
+        ("progress_updates", ctypes.c_uint64),
+        ("settings", ctypes.POINTER(RuntimeSettings)),
     ]
 
 
@@ -236,7 +314,9 @@ class SessionCreateConfig(ctypes.Structure):
         ("host", ctypes.POINTER(SessionHostConfig)),
         ("model", BytesView),
         ("prompt_profile", ctypes.c_void_p),
-        ("reserved", ctypes.c_uint64 * 3),
+        ("persist_transcript", ctypes.c_uint32),
+        ("reserved1", ctypes.c_uint32),
+        ("saved_session_id", BytesView),
     ]
 
 
@@ -348,6 +428,7 @@ SessionUpdateRulesFn = ctypes.CFUNCTYPE(
 SessionUpdateModeFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.c_uint32, _DIAG)
 SessionRewindFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, ctypes.c_uint64, _DIAG)
 BufferReleaseFn = ctypes.CFUNCTYPE(None, ctypes.POINTER(OwnedBytes))
+ProcessSpawnLockFn = ctypes.CFUNCTYPE(None)
 
 
 class RuntimeApi(ctypes.Structure):
@@ -356,6 +437,8 @@ class RuntimeApi(ctypes.Structure):
         ("reserved0", ctypes.c_uint32),
         ("create", RuntimeCreateFn),
         ("destroy", RuntimeDestroyFn),
+        ("lock_process_spawn", ProcessSpawnLockFn),
+        ("unlock_process_spawn", ProcessSpawnLockFn),
     ]
 
 
@@ -369,6 +452,8 @@ class SessionApi(ctypes.Structure):
         ("abort", SessionAbortFn),
         ("submit_input", SessionSubmitInputFn),
         ("update_credential", SessionUpdateCredentialFn),
+        ("run_shell", ctypes.c_void_p),
+        ("request_background", ctypes.c_void_p),
     ]
 
 
@@ -386,6 +471,8 @@ class SessionControlApi(ctypes.Structure):
         ("set_prompt_profile", ctypes.c_void_p),
         ("update_permission_mode", SessionUpdateModeFn),
         ("rewind_to_user_message", SessionRewindFn),
+        ("set_run_policy", ctypes.c_void_p),
+        ("reload_hooks", ctypes.c_void_p),
     ]
 
 
@@ -397,10 +484,18 @@ def _slot_table(name: str, slots: int) -> type:
 
 # Tables this module does not call; they are validated for size and non-null
 # slots exactly like the header's metask_agentcore_api_v1_is_compatible.
-SkillApi = _slot_table("SkillApi", 3)
-McpApi = _slot_table("McpApi", 4)
+SkillApi = _slot_table("SkillApi", 4)
+McpApi = _slot_table("McpApi", 12)
 GoalApi = _slot_table("GoalApi", 4)
-TeamApi = _slot_table("TeamApi", 2)
+TeamApi = _slot_table("TeamApi", 4)
+AuthApi = _slot_table("AuthApi", 9)
+ProviderApi = _slot_table("ProviderApi", 6)
+ModelsApi = _slot_table("ModelsApi", 4)
+AgentsApi = _slot_table("AgentsApi", 1)
+TranscriptApi = _slot_table("TranscriptApi", 4)
+JobsApi = _slot_table("JobsApi", 4)
+KgApi = _slot_table("KgApi", 3)
+TeamworkApi = _slot_table("TeamworkApi", 4)
 
 
 class ApiV1(ctypes.Structure):
@@ -417,13 +512,21 @@ class ApiV1(ctypes.Structure):
         ("mcp", ctypes.POINTER(McpApi)),
         ("goal", ctypes.POINTER(GoalApi)),
         ("team", ctypes.POINTER(TeamApi)),
+        ("auth", ctypes.POINTER(AuthApi)),
+        ("provider", ctypes.POINTER(ProviderApi)),
+        ("models", ctypes.POINTER(ModelsApi)),
+        ("agents", ctypes.POINTER(AgentsApi)),
+        ("transcript", ctypes.POINTER(TranscriptApi)),
+        ("jobs", ctypes.POINTER(JobsApi)),
+        ("kg", ctypes.POINTER(KgApi)),
+        ("teamwork", ctypes.POINTER(TeamworkApi)),
     ]
 
 
-assert ctypes.sizeof(ApiV1) == 80, "AgentCore Revision 28 root is 80 bytes"
-assert ctypes.sizeof(SessionApi) == 56, "AgentCore Revision 28 Session table is 56 bytes"
-assert ctypes.sizeof(SessionControlApi) == 88, "AgentCore Revision 28 Session Control table is 88 bytes"
-assert ctypes.sizeof(RunOptions) == 40, "AgentCore Revision 28 RunOptionsV1 is 40 bytes"
+assert ctypes.sizeof(ApiV1) == 144, "AgentCore root is 144 bytes"
+assert ctypes.sizeof(SessionApi) == 72, "AgentCore Session table is 72 bytes"
+assert ctypes.sizeof(SessionControlApi) == 104, "AgentCore Session Control table is 104 bytes"
+assert ctypes.sizeof(RunOptions) == 40, "AgentCore RunOptionsV1 is 40 bytes"
 
 
 class AgentCoreError(RuntimeError):
@@ -502,6 +605,14 @@ class Library:
             ("mcp", McpApi),
             ("goal", GoalApi),
             ("team", TeamApi),
+            ("auth", AuthApi),
+            ("provider", ProviderApi),
+            ("models", ModelsApi),
+            ("agents", AgentsApi),
+            ("transcript", TranscriptApi),
+            ("jobs", JobsApi),
+            ("kg", KgApi),
+            ("teamwork", TeamworkApi),
         )
         for name, layout in tables:
             pointer = getattr(api, name)

@@ -5,7 +5,7 @@
 //! and invokes the same typed activation used by AgentCore.
 
 const std = @import("std");
-const cc = @import("cc");
+const cc = @import("test_core");
 const pfs = @import("platform").fs;
 
 const Runtime = cc.skills_cli_adapter.Runtime;
@@ -404,7 +404,7 @@ test "Skills E2E: project root lookup remains presentation-only utility" {
     const allocator = std.testing.allocator;
     const cwd = try cc.util_fs.getCwd(allocator);
     defer allocator.free(cwd);
-    const root = try cc.skills.findRepoRoot(allocator, cwd);
+    const root = try cc.util_path.findRepoRoot(allocator, cwd);
     defer allocator.free(root);
 
     const root_is_cwd = std.mem.eql(u8, root, cwd);

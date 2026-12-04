@@ -1,4 +1,4 @@
-"""`metacodes bench build --ref`: real git, a fake `docker` standing in for the builder."""
+"""`metacodes-bench build --ref`: real git, a fake `docker` standing in for the builder."""
 from __future__ import annotations
 
 import hashlib
@@ -28,8 +28,8 @@ from bench.harbor.viewer import server
 from bench.harbor.bench import builds, executors
 from bench.harbor.bench.profiles import bundle_choices
 from bench.harbor.command import BUNDLE_EXECUTABLES
-from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
-from scripts.eval.tests.posix_only import POSIX
+from bench.tests.http_fixture import BoundedThreadingHTTPServer as ThreadingHTTPServer
+from bench.tests.posix_only import POSIX
 
 FAKE_DOCKER = """\
 import json, os, pathlib, sys, time
@@ -98,7 +98,7 @@ with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as archive:
         add(name)
 """
 
-# The executor's node: `metacodes bench node ...` with its own state root.
+# The executor's node: `metacodes-bench node ...` with its own state root.
 FAKE_NODE = """\
 import sys
 sys.path.insert(0, {root!r})
@@ -107,7 +107,7 @@ from bench.harbor.bench import data
 from bench.harbor.bench.runner import RunManager
 from bench.harbor.bench.workbench import Workbench
 from bench.harbor.viewer import server
-sys.exit(cli.main(['--state-root', {state!r}] + sys.argv[2:]))
+sys.exit(cli.main(['--state-dir', {state!r}] + sys.argv[2:]))
 """
 
 
@@ -387,13 +387,13 @@ class GitRefBuildTest(unittest.TestCase):
         for _ in range(2):
             output = io.StringIO()
             with patch('sys.stdout', output):
-                self.assertEqual(cli.main(['build', '--state-root', str(state), '--ref', 'main', '--json']), 0)
+                self.assertEqual(cli.main(['build', '--state-dir', str(state), '--ref', 'main', '--json']), 0)
             value = json.loads(output.getvalue())
             self.assertEqual(value['bundle'], builds.unit_path(self.bench, value['commit']).name)
         with patch('sys.stderr', io.StringIO()):
-            self.assertEqual(cli.main(['build', '--state-root', str(state), '--ref', '']), 1)
+            self.assertEqual(cli.main(['build', '--state-dir', str(state), '--ref', '']), 1)
             with self.assertRaises(SystemExit):
-                cli.main(['build', '--state-root', str(state)])
+                cli.main(['build', '--state-dir', str(state)])
 
     def test_failed_build_publishes_nothing(self):
         with patch.dict(os.environ, {'FAKE_BUILD_FAIL': '1'}):

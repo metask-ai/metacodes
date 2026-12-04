@@ -255,7 +255,7 @@ def prepare(dest: Path, ctx=None, log=stderr_log) -> Path:
         return dest
     uv = tool("uv")
     if not uv:
-        raise ValueError("生成 GAIA2 需要 uv（metacodes bench setup 会安装），请安装后重试")
+        raise ValueError("生成 GAIA2 需要 uv（metacodes-bench setup 会安装），请安装后重试")
     problem = hf_reachable()
     if problem:
         raise ValueError("生成 GAIA2 需要访问 Hugging Face 公开数据集 " + HF_DATASET + "：" + problem
@@ -310,7 +310,7 @@ def check(ctx):
         # Not prepared yet: say what `bench prepare --suite gaia2-cli` needs.
         missing = [name for name in ("uv",) + (() if os.environ.get(SOURCE_ENV) else ("git",)) if not tool(name)]
         if missing:
-            reasons.append("准备 GAIA2 数据集需要 " + "、".join(missing) + "（metacodes bench setup 安装 uv；git 请用系统包管理器安装）")
+            reasons.append("准备 GAIA2 数据集需要 " + "、".join(missing) + "（metacodes-bench setup 安装 uv；git 请用系统包管理器安装）")
         problem = cached_hf_problem()
         if problem:
             reasons.append("准备 GAIA2 数据集需要访问 Hugging Face：" + problem + "（可设置 HF_ENDPOINT 指向镜像）")

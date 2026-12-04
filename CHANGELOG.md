@@ -10,6 +10,207 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Added
+
+- **`metacodes import` brings in sessions from other agents.**
+  `metacodes import <claude-code|codex|workbuddy|dsh> <session-file>` turns a
+  Claude Code, Codex, WorkBuddy (or CodeBuddy Code) or DeepSeek Harness session
+  file into a session of the current directory, to continue with
+  `metacodes --resume <id>` or `/resume`. Text, images, tool calls and their
+  results are kept; thinking and injected context are not
+  ([doc/API.md](doc/API.md)).
+- **AgentCore Hosts share the CLI's saved sessions.** With
+  `SessionCreateConfigV1.persist_transcript`, a Session created through the
+  ABI saves itself where `metacodes --resume` finds it; `saved_session_id`
+  opens any saved session, the CLI's included, and continues it; and
+  `transcript->import_session` is `metacodes import` for a Host
+  ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#saved-sessions)).
+
+### Changed
+
+- **`metacodes doctor`, `import`, `kg`, `kgd`, `ledger` and `sealed` run in
+  `metacodes-runner`.** The CLI hands them, argv unchanged, to the runner that
+  ships beside it; output and exit codes are unchanged. Without the runner
+  beside it they exit 2 and name the missing file. With `METACODES_LOG` set
+  they no longer log the AgentCore Runtime's `runtime settings applied`.
+
+- **Unanswered Host UI requests share one error and Session recovery policy.**
+  SessionHost and AgentCore use the same mapping: unanswered permissions deny
+  the call, cancelled questions fail the tool, and both keep the Session
+  usable. Cancelled custom requests and broken Host callbacks still poison it.
+
+- **Python and Node accept the same permission names at every Session entry.**
+  Construction, mode updates and the public lookup helper now share one parser,
+  retaining `full_access`. Shared cases check the SDKs and CLI against the
+  kernel, and Python checks its ABI mirrors against the header snapshot.
+
+- **Bench tests cover the shipped WorkBuddy trace auditor and overlay.**
+  Kernel schema checks cover both auditor copies, and feature-flag alignment
+  runs on the kernel side so bench tests no longer read kernel source files.
+  The repository boundary guard also rejects those path literals in bench.
+
+- **AgentCore ABI revision 30: a Host sets the library's process settings.**
+  `RuntimeConfigV1.settings` carries the log level, module filter, log file
+  and stderr policy, the state root, model prices, the install layout and the
+  SIGPIPE policy into the library's own process state, and
+  `RuntimeConfigV1.preview` becomes one bit per preview feature. Hosts that
+  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host signs the user in through the library.**
+  The new `auth` table reports what the state root stores, runs the Metask and
+  provider sign-ins (browser with PKCE, device code, pasted key) behind a
+  handle the Host polls, signs out and imports a token response, with the same
+  code and files as `metacodes login` and `metacodes logout`, in the root's
+  eighth table ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host configures providers, models, MCP
+  servers, Skills and agents through the library.** The new `provider` table
+  lists the providers the state root offers, adds, changes and removes the
+  user's own, stores the `/model` default and probes an endpoint for its
+  models, with the same code and files as `metacodes providers`; a
+  conditional write that lost a race returns the new `CONFIG_CONFLICT`
+  status. The new `models` table lists, checks and resolves model offers; the
+  MCP table edits `mcpServers` and runs an MCP server's OAuth login, the
+  Skill table sets per-Skill visibility, and the new `agents` table lists the
+  custom agents. The ABI root grows to 112 bytes
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host reads saved sessions, background jobs,
+  team mail and the knowledge graph through the library.** The new
+  `transcript` table lists the sessions saved for a working directory,
+  resolves an id prefix and reads a session's messages a page at a time,
+  marking the text the Host added; the new `jobs` table lists, reads and stops
+  a Session's background shell commands and cron jobs and tells a Host when
+  they changed; the Team table delivers a message to a teammate and reads a
+  Session's unread mail; the new `kg` table reports the project's knowledge
+  graph, renders its plan and syncs auto-memory into it
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host's Session remembers through the
+  knowledge graph.** A Runtime that names `KgRemember`, `KgRecall`,
+  `KgContext` or `FormalAuditTask` gives its Sessions the project's TinyKG:
+  the tools work, and each Run's prompt carries the graph's summary, the
+  auto-memory index and the recalled memories, as the CLI's does. The CLI and
+  the library open the graph with one function
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host's Session gets the CLI's workspace
+  tools, project instructions and telemetry.** A Runtime may name
+  `ApplyPatch`, `NotebookEdit`, `Monitor`, `CodeMap` and `FindSymbol`; the run
+  policy's `project_instructions` puts the `CLAUDE.md` chain in the first
+  message and `model_tiers` resolves a sub-agent's tier; `RuntimeSettingsV1`
+  turns on span recording and names the executable that starts the TinyKG
+  service. The ABI document lists every default that differs from the CLI and
+  the switch that gives the CLI's behavior
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host's Session can send what the CLI sends.**
+  New run-policy switches give a Session the CLI's dated first message
+  (`session_start_date`), its deferred MCP tools behind `ToolSearch` and
+  `CallTool` (`defer_mcp_tools`) and its `--harnessmm`/`--rsi` options; a
+  Session with the sub-agent tools loads the CLI's custom agents. A test sends
+  one prompt through the CLI and through such a Session and compares the
+  system prompt, tools and first message byte for byte
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host's Session starts Teamwork runs.** The
+  `teamwork` table's `prepare`, `interview` and `start` take a Session through
+  the steps `/teamwork` takes: the interviewer drafts the task, the user
+  approves, edits or rejects it, and an approved run continues in the
+  background, owned by the Session. The CLI and the library share one
+  implementation of these steps ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host's Session can run sub-agents and keep a
+  task ledger.** A Runtime that names `Task`, `Agent`, `TaskBatch`,
+  `TaskOutput`, `TaskStop`, `TaskCreate`, `TaskGet`, `TaskList` or `TaskUpdate`
+  in `builtin_tools` offers them to the model; sub-agents run on the Session's route and credential, and
+  a background one is listed, read and stopped through the `jobs` table as
+  kind `agent`. The run policy's `background_job_notifications` makes a Run
+  wait for its background shell commands and tell the model when they end, as
+  the CLI does. The CLI and AgentCore build the sub-agent registry with the
+  same function ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **AgentCore ABI revision 30: a Host controls its Session's Runs as the CLI
+  does.** `session_control->set_run_policy` turns on the check gate, the
+  isolated verifier, the learning turn, the test-integrity, stall and
+  delivery-cadence gates and a cost budget; `session->request_background`
+  ends a Run at its next turn; `session->run_shell` runs `!command` and keeps
+  its output in the Conversation; `session_control->reload_hooks` turns on the
+  project's and the user's Claude Code hooks. A Run that reaches the budget or
+  is sent to the background ends with the new stop reasons `budget` and
+  `backgrounded` and the Session stays usable. Permission requests carry
+  `hard_to_undo`, `describe` reports whether project rules gate the Session,
+  and the new `teamwork` table reads a Teamwork run's state. The ABI root grows
+  to 144 bytes ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **Bench is its own program, `metacodes-bench`.** The workbench no longer
+  ships inside the `metacodes` binary: install the `bench/` Python package
+  (`python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"`)
+  and run `metacodes-bench` with the same actions and options as before, plus
+  `--state-dir` and `--metacodes <path>`. It keeps using `<state root>/bench`,
+  so existing jobs and settings carry over. `metacodes bench` now prints these
+  instructions and exits with status 2. `metacodes-bench setup --executor`
+  ships the bench package to SSH nodes; a node set up earlier keeps working
+  until setup replaces it. Bench depends on metacodes only through a release
+  bundle, published or built from a git revision of `source_repo`.
+### Added
+
+- **Feedback from the TUI, and reproducing it.** `/feedback` sends a
+  suggestion and `/bug` a bug report to `https://support.metask-ai.com`,
+  with the version, commit, platform, terminal, model and provider labels.
+  `/bug` can attach the session's transcript, metadata and spans after a
+  preview of each file, its size and the lines where secrets were masked; a
+  refused upload is offered as a local zip. A turn that ends in a model
+  failure sends its structured diagnostics in the background, without any
+  message or session content, and says once per session that `/bug` can send
+  the session too; `METACODES_ERROR_REPORTS=off` turns that off.
+  `metacodes feedback reproduce <FB-id|zip>` restores a report's session as a
+  new local session and resumes it ([doc/API.md](doc/API.md#feedback)).
+
+- **Every `main` commit has a lockable AgentCore bundle.** Each push to `main`
+  or to a `release/X.Y` maintenance branch publishes that commit's AgentCore
+  development bundle for Linux x86_64, macOS ARM64 and Windows x86_64 as a
+  90-day workflow artifact. `scripts/agentcore_release.py lock` prints a lock
+  entry (commit or version, target, ABI revision, SHA-256) and `fetch-bundle`
+  downloads, verifies and unpacks the bundle it pins. The compatibility and
+  maintenance rules are in `doc/RELEASE_AUTOMATION_DESIGN.md` §2b and §4.
+- **AgentCore Hosts can turn on progress updates (#1046).** ABI revision 30
+  adds `RuntimeConfigV1.progress_updates` (offset 80, taking one reserved
+  word; 0 or 1, default 0). With 1, a Run whose tool rounds stay silent for
+  three rounds and ten seconds gets the same bounded `[progress update]`
+  reminder the streaming CLI sends, so a Host that shows commentary hears from
+  the model during long multi-step work instead of only at the final answer.
+  The Zig, Rust, Python and Node bindings speak revision 30.
+  passed `preview = 1` for every feature pass `METASK_AGENTCORE_PREVIEW_ALL`.
+  The Runtime table adds `lock_process_spawn` and `unlock_process_spawn`, the
+  library's child-process serial lock, so a Host that creates its own child
+  processes never leaks a pipe into one of the library's children or the
+  other way round ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **`metacodes-runner`, a headless runner without the terminal UI.** `zig
+  build runner` installs `bin/metacodes-runner`. It takes the
+  print-mode options of `metacodes` (`-p`, `-` for stdin, `--json
+  --stream-json`, `--provider`, `--model`, `--permission`, `--preview`,
+  `teamwork run`, `--version`) and runs the same startup code, now in the
+  `runner` package below `cli`; an interactive session, `--web` and `serve`
+  are refused with exit code 2. The contract tests run every fixed headless
+  scenario through both executables against the same snapshots
+  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md)).
+- **Release units ship `bin/metacodes-runner`, and Bench can run it.** `zig
+  build` and every release unit now carry the runner beside the CLI
+  (release/LAYOUT.md); `release:verify` checks that both executables report
+  the same `--version --json`. The Harbor agent takes
+  `--ak executable=metacodes-runner` (or `METACODES_HARBOR_EXECUTABLE`) to run
+  trials on it; the default stays `metacodes`.
+- **`metacodes-runner` has the kernel's own subcommands.** `doctor`, `kg`,
+  `kgd`, `ledger`, `sealed` and `teamwork run|status|resume` now live in the
+  `runner` package, and `metacodes-runner <subcommand>` takes the same
+  arguments and prints the same output and exit code as
+  `metacodes <subcommand>`, which calls the same entry. Contract tests run
+  every case through both executables, including Bench's
+  `--preview=teamwork teamwork run --request-file … --approve`
+  ([doc/HEADLESS_RUNNER.md](doc/HEADLESS_RUNNER.md#kernel-subcommands)).
+
+### Changed
+
+- **The kernel no longer keeps display state for the TUI.** The edit card
+  highlights the new side of each hunk in the `gitDiff` it is given, so
+  `agent_loop.Options.edit_hl_cache`, `ToolContext.edit_hl_cache` and the
+  `edit_hl_cache` module are gone. `teamwork_progress.Board` moved into the
+  CLI; `teamwork.command.startInteractive` takes a `teamwork_progress.Display`
+  instead. `writeAtomicPrivate`, `findRepoRoot` and the stdout capture behind
+  `spawnCaptureStdoutAbortableTimed` now live in `base` (`util.fs`,
+  `util.path`, `util.spawn`); the old names still point there.
 ### Fixed
 
 - **The Bash tool has a shell on Windows without Git Bash and on Linux
@@ -22,6 +223,43 @@ status, compatibility boundaries, and entry points are defined by
   `find`, `sort` and other applets take precedence over programs of the same
   name, so read-only classification describes the program that runs, and the
   release manifest lists BusyBox as a component on those targets.
+- **Bench trace comparisons share job visibility, status and pricing rules.**
+  Legacy trace selections use server-generated lanes, and reply labels agree
+  between lanes and the step minimap.
+
+- **MCP Tools from a server that lists them with `ttlMs: 0` can be used
+  (#1086).** `ttlMs` now means what the MCP caching contract says: how long a
+  listing may be reused before it is fetched again. A stale server still shows
+  `fresh: false` and is fetched again by the next refresh, but its Tools stay
+  selectable by `session.create` and `update_selection`, survive restore and
+  reach new Runs. Before, `ttlMs: 0` made every selection fail with
+  `MCP_NOT_REFRESHED` and dropped the Tools from every Run, and an expired
+  positive TTL did the same until the Host refreshed. A negative `ttlMs`
+  counts as `0` instead of rejecting the server's catalog.
+- **A merged release PR is tagged again.** Since 2026-12-02 GitHub blocks
+  `pull_request_target` workflows on public repositories unless an Actions
+  policy allows them, so every `release-tag.yml` run ended in
+  `startup_failure` and the next release PR would have merged without a tag
+  or a `release.yml` run. The tag job now runs on `push` to `main`, finds the
+  release PR merged as the pushed commit through the API and applies the same
+  checks (merged into `main` from this repository, `release` label,
+  `release: X.Y.Z` title matching `build.zig.zon`). Every merge starts the
+  job, since a rebase-merged release PR can end on a review fix's commit;
+  an ordinary merge finds its own PR and ends green in seconds.
+
+- **The input box keeps its row while a reply runs.** It used to jump up
+  whenever the part above it got shorter: when the live thinking folded into
+  one line, when a tool card finished and when the reply ended. The rows that
+  go away above the box now stay as blank rows under the spinner and the tool
+  cards until new output fills them, so the box moves down only when the
+  history needs the room (#1042).
+- **A Host that cancels a permission request no longer poisons the AgentCore
+  Session (#1024).** `UI_CANCELLED` on a permission request now denies only
+  that tool call: the model receives the recoverable "did not run, cancelled
+  before anyone answered" tool error, `permission_provenance` reports
+  `user_cancelled`, the Run ends normally and the Session takes its next Run.
+  Before, the Run failed with `CALLBACK_FAILED` and the Session refused every
+  later Run.
 - **The Bash tool can run the bundled ripgrep.** When `rg` resolves beside the
   executable or library (the release layout, AgentCore bundle or SDK package),
   its directory is appended to `PATH` for Bash tool commands, so `rg` works in
@@ -49,6 +287,17 @@ status, compatibility boundaries, and entry points are defined by
   delivery counts toward the deadline, and capture errors stop and reap the
   child before returning.
 
+- **A signal no longer fails a command metacodes runs and captures.** Hooks,
+  plugin calls, formal kernels, sandbox checks and the CLI's update and
+  install steps run their command through one capture routine on POSIX.
+  std.Io's handlers and the REPL's terminal-resize handler do not restart
+  interrupted calls, so a signal that reached the waiting thread made the
+  capture report a read error while the command was still running, or close
+  the command's input after the first 64 KiB while the command could still
+  exit 0. Capture retries an interrupted wait, read or write within the same
+  time limit. Reading `/dev/urandom` retries an interrupted read the same way
+  instead of reporting the entropy source as unavailable.
+
 - **A token endpoint that stops answering no longer holds the session.**
   Renewing an OAuth access token (before a request, after the gateway's
   `401 token_expired`, or at a turn boundary or pick) had no connect, head or
@@ -71,6 +320,17 @@ status, compatibility boundaries, and entry points are defined by
   already holds, so the answer is immediate and the PID cannot be reused
   before `taskkill`. A command line it cannot read still leaves the process
   running.
+
+- **The SessionHost cron ordering tests no longer depend on thread timing.**
+  The #445 and #493 tests check that a due cron prompt waits for work queued
+  behind the current Run. They queued that work with a second call right
+  after the first submission, assuming the call lands before Run 1's two
+  loopback requests finish. On a loaded macOS runner it did not, so the
+  driver found an empty queue and a due job, the prompt ran as Run 2, and
+  the #445 test failed. SessionHost already runs queued work first: it pops
+  the queue before it checks cron, under the lock `submit` takes. Each test
+  now holds Run 1's last provider response until the queued work is in place,
+  so the ordering it checks no longer depends on scheduling.
 
 ## 0.15.0 — 2026-12-01
 

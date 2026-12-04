@@ -354,7 +354,7 @@ class Runtime:
             )
         builtin, builtin_count = self._arena.views(self.tools)
         config = n.RuntimeConfig(struct_size=ctypes.sizeof(n.RuntimeConfig))
-        config.preview = int(preview)
+        config.preview = n.PREVIEW_ALL if preview else 0
         if builtin_count:
             config.builtin_tools = builtin
             config.builtin_tool_count = builtin_count
@@ -473,7 +473,8 @@ class Session:
     ) -> None:
         if provider not in n.PROVIDERS:
             raise ValueError("provider must be one of %s" % ", ".join(n.PROVIDERS))
-        if permission_mode not in n.PERMISSION_MODES:
+        permission_code = n.permission_mode_code(permission_mode)
+        if permission_code is None:
             raise ValueError("permission_mode must be one of %s" % ", ".join(n.PERMISSION_MODES))
         if shell not in n.SHELL_POLICIES:
             raise ValueError("shell must be one of %s" % ", ".join(n.SHELL_POLICIES))
@@ -515,7 +516,7 @@ class Session:
         host = n.SessionHostConfig(struct_size=ctypes.sizeof(n.SessionHostConfig))
         host.provider_kind_code = n.PROVIDERS[provider]
         host.protocol_kind_code = protocol
-        host.permission_mode_code = n.PERMISSION_MODES[permission_mode]
+        host.permission_mode_code = permission_code
         host.shell_policy_code = n.SHELL_POLICIES[shell]
         host.api_key = arena.view(api_key or "")
         host.base_url = arena.view(base_url or "")
@@ -810,11 +811,12 @@ class Session:
         self.model = model
 
     def set_permission_mode(self, mode: str) -> None:
-        if mode not in n.PERMISSION_MODES:
+        permission_code = n.permission_mode_code(mode)
+        if permission_code is None:
             raise ValueError("permission_mode must be one of %s" % ", ".join(n.PERMISSION_MODES))
         diagnostic = n.OwnedBytes()
         status = self._lib.api.session_control.contents.update_permission_mode(
-            self._handle, n.PERMISSION_MODES[mode], ctypes.byref(diagnostic)
+            self._handle, permission_code, ctypes.byref(diagnostic)
         )
         self._lib.check("session.update_permission_mode", status, diagnostic)
 

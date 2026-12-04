@@ -39,7 +39,7 @@ pub fn linkHost() LinkHost {
 }
 
 const testing = std.testing;
-const ppaths = @import("metacodes-internal").platform.paths;
+const ppaths = @import("platform").paths;
 
 const SavedEnv = struct {
     name: [*:0]const u8,

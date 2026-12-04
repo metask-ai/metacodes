@@ -58,6 +58,8 @@ pub const BUILTIN_VERBS = [_]VerbSpec{
     .{ .name = "btw", .class = .local },
     .{ .name = "recap", .class = .local },
     .{ .name = "agents", .class = .local },
+    .{ .name = "feedback", .class = .local },
+    .{ .name = "bug", .class = .local },
     .{ .name = "hooks", .class = .local },
     .{ .name = "permissions", .class = .local },
     .{ .name = "memory", .class = .local }, // edit 走 $EDITOR(tty),终端宏
@@ -175,6 +177,12 @@ test "parse: 内建命令与参数切分" {
 
     const h = parse("/help").command;
     try testing.expect(h.class == .local);
+
+    const b = parse("/bug the reply ignored me").command;
+    try testing.expectEqualStrings("bug", b.verb);
+    try testing.expectEqualStrings("the reply ignored me", b.args);
+    try testing.expect(b.class == .local);
+    try testing.expect(parse("/feedback").command.class == .local);
 }
 
 test "parse: 裸 exit 与 ? 特例" {

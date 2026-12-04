@@ -20,9 +20,9 @@ L2 必要条件:一条组件测试要跨 ≥3 个真实模块接线(声明=接�
 ## 常用命令
 
 ```bash
-zig build test                   # 完整离线门:core + 聚合 L2/L3 + eval + TinyKG 合约 + 规则传感器 + 隔离根(platform/lsp/provider/picker)
+zig build test                   # 完整离线门:core + 聚合 L2/L3 + eval + TinyKG 合约 + 规则传感器 + 隔离根(platform/provider/picker/mcp)
 zig build test:lib               # core 全图:每个包一个分片二进制加 lib.zig 的一个;coding 默认 4 个确定性、fail-closed 分片
-zig build test:coding            # 只跑一个包的内联测试(base、ai、kernel、guard、coding、session、teamwork、facade、agentcore、cli)
+zig build test:coding            # 只跑一个包的内联测试(base、lsp、ai、kernel、guard、jev、telemetry、coding、session、teamwork、facade、agentcore、runner、cli)
 zig build test:lib -Dlib-test-shards=2   # 资源紧张机器可降低并发,不减覆盖
 zig build test:lib-monolithic    # 单进程诊断/与分片基线对照
 zig build test:lib-times         # 逐测试耗时、slow buckets 与 top-N
@@ -34,7 +34,7 @@ zig build test:integration-monolithic # 聚合 L2/L3 单进程对照
 zig build test:eval              # harness 评估框架(Python 合同测试 + 原生零付费 smoke)
 zig build test:platform          # 可移植平台抽象层(fork 子进程的测试另需 METACODES_PROC_TEST=1)
 zig build test:mem               # 记忆系统 L2(隔离)
-zig build test:lsp               # LSP 子系统(隔离)
+zig build test:lsp               # lsp 包的内联测试;属于 test:units
 zig build agentcore:test         # AgentCore 二进制 ABI v1 测试
 zig build dev                    # 仅 Debug app;保存即编的最快编辑环
 zig build dev:full               # Debug app + TinyKG;首次安装或 TinyKG 变更后运行
@@ -83,6 +83,16 @@ tests/
 ├── fixtures/ helpers/       数据与辅助
 ```
 
+`tests/tty` 和 `apps/cli/tests` 归 TUI 所有,只改内核的 PR 以后不跑它们
+([doc/REPO_SPLIT_DESIGN.md](../doc/REPO_SPLIT_DESIGN.md) 第 4 步)。所以 TTY 用例只负责"TUI 把内核的结果画对、把输入交对":
+用例里顺带验证的内核行为(凭据和配置落盘、发给 provider 的请求、MCP/TinyKG 启动、teamwork 路由、
+信号收尾、账本),在 `tests/component`、`tests/integration` 或 `tests/contract` 里要有一条不经终端、
+行为改坏就失败的测试。每个 TTY 用例在 `tests/tty/kernel_equivalents.json` 里登记一类
+(`tui`、`harness`、`mixed`、`kernel`);`mixed` 和 `kernel` 列出等价的内核侧测试(`<文件>: <test 名>`,
+或 `tests/contract/scenarios/<场景>`)。`zig build test:tty-kernel-equivalents`(在 `gate:static` 和
+`test:units` 里)检查每个用例都有条目、`mixed`/`kernel` 至少列了一个测试、列出的测试确实存在且不在
+`apps/` 下。新增 TTY 用例或给内核测试改名时同步改这张表。
+
 新增 component/integration 测试文件必须登记进 `tests/integration_suite.zig`;
 `apps/cli/tests/component/` 下的登记进 `apps/cli/tests/suite.zig`
 (build graph 会在构建期强制检查,漏登记直接失败)。
@@ -120,8 +130,33 @@ macOS 套件设 `METACODES_TEST_REQUIRE_TLS=1`,缺工具也算失败。Windows �
 
 组件测试按「用到的最高一层」放:用到 cli 的(`cc` 里来自 `apps/cli/src` 的声明、`main.zig`
 里的 `parseArgsForTest` 等函数,或经 `METACODES_TEST_CLI_BIN` 只测 CLI 自身的 help、preset)放
-`apps/cli/tests/component/`,其余留在 `tests/component/`。`apps/cli/tests/` 在 `layers.zon` 里属于
-`tests` 包(可以用 harness),但只改它的 PR 由 `scripts/ci_scope.py` 算作 cli 包的改动,跑 `test:cli`。
+`apps/cli/tests/component/`,其余留在 `tests/component/`。`tests/component/`、`tests/integration/`、
+`tests/contract/` 和 `tests/helpers/` 用 `@import("test_core")`,根是 `tests/helpers/test_core.zig`,只经
+`metacodes-internal` 导出内核侧的名字,编译不依赖 `apps/cli/`。测运行器(`packages/runner`,headless 运行、stream-json 输出、App 启动)的用例同样放 `tests/component/`,经 `@import("test_runner")`(根是 `tests/helpers/test_runner.zig`)取运行器的名字,它和 `test_core` 共用同一份 `metacodes-internal`。要看整个进程的行为(信号、启动时的拒绝、落盘的账本)时,用例经环境变量
+`METACODES_TEST_RUNNER_BIN` 起 headless 运行器 `metacodes-runner`,不起 CLI;聚合套件的每个进程都有这个变量(`runner_process_test.zig`)。`apps/cli/tests/` 经
+`@import("cc")`(根是 `apps/cli/src/main.zig`)只取 CLI 自己的声明,内核侧的名字同样经
+`@import("test_core")` 取;这里的 `test_core` 和 `cc` 共用同一份 `metacodes-internal`,两边的类型才是同一个。
+下面的命令列出仍经 `cc` 取内核名字的地方,应当没有输出:
+
+```sh
+python3 - <<'PY'
+import os, re
+main = open('apps/cli/src/main.zig').read()
+hidden = set(re.findall(r'^const (\w+) = @import\("metacodes-internal"\)', main, re.M))
+kernel = set(re.findall(r'^pub const (\w+) = @import\("metacodes-internal"\)', main, re.M))
+kernel |= {n for n, v in re.findall(r'^pub const (\w+) = (\w+);', main, re.M) if v in hidden}
+for d, _, fs in os.walk('apps/cli/tests'):
+    for f in fs:
+        p = os.path.join(d, f)
+        for n in sorted(set(re.findall(r'(?:\bcc|@import\("cc"\))\.(\w+)', open(p).read())) & kernel):
+            print(p, n)
+PY
+```
+
+只给 CLI 用的 harness 放
+`apps/cli/tests/_harness/`。`layers.zon` 里 `tests/` 属于 `tests` 包,`allowed_dependencies` 不含 `cli`,
+由 `zig build layer:check` 强制;`apps/cli/tests/` 属于 `cli_tests` 包(可以用 `cli`、harness 和 `tests`),
+只改它的 PR 由 `scripts/ci_scope.py` 算作 cli 包的改动,跑 `test:cli`。
 
 TUI 渲染的组件测试断言"终端最后显示什么",不断言字节序:`apps/cli/tests/component/vterm.zig` 是
 `tty/screen.py` 的 Zig 移植(行列网格、光标、SGR、ED/EL、autowrap pending-wrap、DEC 2026 帧、
@@ -151,6 +186,15 @@ ONLCR 回放进去。只走公共入口驱动 render_region,只读屏幕/scrollb
 | 落盘格式(写) | `scenarios/<场景>/expected/session-N/*`、`state-files.txt` | 运行后的 transcript.jsonl、meta.json 和 state 目录文件清单 |
 | 落盘格式(读) | `state_fixture/read-back.txt` | 检入的旧 session(`state_fixture/projects/PROJECT/`)用当前代码读回,再序列化 |
 | CLI 外观 | `cli/*.txt` | `--help`、子命令 help、主要错误路径的退出码和输出 |
+
+`test:contract` 还会在编译期把 C 头文件与权威定义 `sdk/zig/types.zig` 双向核对:
+整数常量必须同值,V1 结构体必须有相同的大小、对齐、字段偏移、字段大小和字段对齐。
+`zig build test:agentcore-projection` 可单独运行这项检查,不生成或更新快照。
+`tests/contract/agentcore_projection.zig` 的别名清单记录 C 的 `ABI_V1` 与 Zig 的
+`ABI_VERSION_V1`、C 的 `namespace_` 与 Zig 的 `namespace` 之间的命名差异及原因;
+`derived_constants` 另将 C 的 `ASK_CHAT_SENTINEL_BYTES` 与 Zig 的
+`ASK_CHAT_SENTINEL.len` 比较:字符串以 NUL 开头,C 调用方不能用 `strlen` 获取长度。
+这些别名和派生常量仍须通过数值或布局核对,没有跳过项。缺失或新增的单侧声明也会失败并报出名字。
 
 `-p` 场景:`single_turn`、`tool_multi_turn`(Read 后 Write)、`parallel_tools`(一轮两个 Read)、
 `permission_denied`(无人确认时 Write 被拒、规则禁止 Bash)、`subagent`(Task 派 Explore)、`mcp_tool`

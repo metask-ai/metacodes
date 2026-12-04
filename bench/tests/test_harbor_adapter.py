@@ -21,8 +21,8 @@ from pathlib import Path
 
 from bench.harbor import command as cmd
 from bench.harbor import smoke_provider as sp
-from scripts.eval.tests.posix_only import POSIX
-from scripts.eval.workbuddy.trace import TraceError
+from bench.tests.posix_only import POSIX
+from bench.workbuddy.trace import TraceError
 
 BASH = shutil.which("bash")
 
@@ -64,6 +64,19 @@ class BundleTest(unittest.TestCase):
         (self.tmp / "bare" / "bin").mkdir(parents=True)
         with self.assertRaisesRegex(cmd.BundleError, "manifest.json"):
             cmd.check_bundle(self.tmp / "bare")
+
+    def test_the_runner_must_be_in_the_bundle_that_runs_it(self):
+        bundle = _write_bundle(self.tmp / "runner")
+        with self.assertRaisesRegex(cmd.BundleError, "bin/metacodes-runner"):
+            cmd.check_bundle(bundle, "metacodes-runner")
+        (bundle / "bin" / "metacodes-runner").write_bytes(b"\x7fELF")
+        self.assertEqual(cmd.check_bundle(bundle, "metacodes-runner")["target"]["os"], "linux")
+        self.assertEqual(cmd.remote_binary("metacodes-runner"), "/opt/metacodes/bin/metacodes-runner")
+
+    def test_only_the_cli_and_the_runner_are_executables(self):
+        self.assertEqual(cmd.checked_executable("metacodes-runner"), "metacodes-runner")
+        with self.assertRaisesRegex(ValueError, "metacodes-runner"):
+            cmd.checked_executable("metacodes-debug")
 
 
 class ModelAndFlagsTest(unittest.TestCase):
@@ -172,20 +185,6 @@ class ModelAndFlagsTest(unittest.TestCase):
             cmd.checked_features(["teamwork", "execute_code"])
         with self.assertRaisesRegex(ValueError, "unknown feature"):
             cmd.checked_features(["bogus"])
-
-    def test_every_feature_flag_is_one_metacodes_parses(self):
-        root = Path(__file__).resolve().parents[2]
-        main = (root / "apps" / "cli" / "src" / "main.zig").read_text(encoding="utf-8")
-        types = (root / "packages/ai/src/types.zig").read_text(encoding="utf-8")
-        preview = types.split("pub const PreviewFeature = enum {", 1)[1].split("pub fn", 1)[0]
-        for name, entry in cmd.ADVANCED_FEATURES.items():
-            flag = entry["flag"]
-            with self.subTest(feature=name):
-                if flag.startswith("--preview="):
-                    self.assertIn(flag[len("--preview="):] + ",", preview)
-                else:
-                    self.assertIn('std.mem.eql(u8, arg, "' + flag + '")', main)
-
 
 class CaBundleTest(unittest.TestCase):
     def test_check_covers_every_path_metacodes_reads(self):

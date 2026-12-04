@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const process = @import("platform").process;
 
@@ -138,10 +139,10 @@ test "L2 a configured MCP server that answered 401 is named, with its remedy, by
     try app.conversation.appendText(.user, "make a song with locked");
     var options = cc.session_service.buildRunOptions(app, null);
     options.max_turns = 4;
-    var render = cc.writer_backend.WriterBackend.initNull();
+    var render = core.writer_backend.WriterBackend.initNull();
     const backend = render.backend();
-    const result = try cc.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
 
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
     const after_search = try lastToolResult(aa, server.requestAt(1).?.body());
@@ -212,7 +213,7 @@ test "L2 a server in ~/.metacode/config.toml starts with the session, is reporte
         try std.testing.expectEqual(@as(usize, 1), app.mcp_report.servers.len);
         const status = app.mcp_report.servers[0];
         try std.testing.expectEqualStrings("locked", status.name);
-        try std.testing.expectEqual(cc.mcp_config.Origin.metacode_user, status.origin);
+        try std.testing.expectEqual(core.mcp_config.Origin.metacode_user, status.origin);
         try std.testing.expectEqual(.needs_auth, status.state);
 
         const notice = (try cc.repl_headless.mcpUnavailableNotice(a, app.mcp_unavailable)).?;
@@ -254,10 +255,10 @@ fn runSearchAndCall(app: *cc.app_module.App, prompt: []const u8) !void {
     try app.conversation.appendText(.user, prompt);
     var options = cc.session_service.buildRunOptions(app, null);
     options.max_turns = 4;
-    var render = cc.writer_backend.WriterBackend.initNull();
+    var render = core.writer_backend.WriterBackend.initNull();
     const backend = render.backend();
-    const result = try cc.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
 }
 
 test "L2 a server added inside the working directories after the session started is named, with how to load it, before the next request, by ToolSearch and by a call to its tool" {
@@ -382,7 +383,7 @@ test "L2 a stored login that the server does not accept leaves it needing author
     try std.testing.expectEqual(@as(usize, 1), app.mcp_unavailable.len);
 
     const state_root = try std.fs.path.join(aa, &.{ root, ".metacodes" });
-    const login_path = try cc.mcp_oauth.storePath(aa, state_root, "locked", server_url);
+    const login_path = try core.mcp_oauth.storePath(aa, state_root, "locked", server_url);
     const relative = login_path[root.len + 1 ..];
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = relative, .data = "{}" });
     try runSearchAndCall(app, "make a song with locked");
@@ -401,9 +402,9 @@ test "L2 a stored login that the server does not accept leaves it needing author
     try app.conversation.appendText(.user, "again");
     var options = cc.session_service.buildRunOptions(app, null);
     options.max_turns = 2;
-    var render = cc.writer_backend.WriterBackend.initNull();
+    var render = core.writer_backend.WriterBackend.initNull();
     const backend = render.backend();
-    _ = try cc.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
+    _ = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
     try std.testing.expectEqual(@as(usize, 1), app.mcp_report.disabled.len);
     try std.testing.expectEqualStrings("off", app.mcp_report.disabled[0]);

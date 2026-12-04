@@ -457,7 +457,6 @@ pub const Options = struct {
     /// This is intentionally not written to Conversation/transcript; extensions such
     /// as /loop use it to continue work without fabricating a persisted user turn.
     synthetic_user_input: ?[]const u8 = null,
-    verbose: bool = false,
     abort: ?*const AbortSignal = null,
     /// 转后台请求信号(Ctrl+B 生成期置位)。run() 每轮**开头**(turn 边界,conversation 干净时)
     /// load 一次,命中则返回 stop_reason=.backgrounded(不中断当前未完成的 turn)。调用方据此把
@@ -466,8 +465,6 @@ pub const Options = struct {
     background_request: ?*const std.atomic.Value(bool) = null,
     /// 传给 Write/Edit 做 must-read-first 校验。null → 单测/headless 简化路径（不校验）
     read_state: ?*ReadState = null,
-    /// Edit/Write 旁路高亮缓存(diff 工具卡 tree-sitter 着色用)。null → 不缓存。
-    edit_hl_cache: ?*@import("edit_hl_cache.zig").EditHlCache = null,
     /// LSP 服务(CLI 默认开,`--no-lsp` 关)。透传进 ToolContext 供 Edit/Write finalizeWrite +
     /// CodeMap/FindSymbol/Read-outline 用。
     ///
@@ -3318,7 +3315,6 @@ const TurnDriver = struct {
             .allocator = allocator,
             .abort = opts.abort,
             .read_state = opts.read_state,
-            .edit_hl_cache = opts.edit_hl_cache,
             .lsp = opts.lsp,
             .jobs = opts.jobs,
             .agent_jobs = opts.agent_jobs,
@@ -4851,7 +4847,6 @@ const TurnDriver = struct {
             .allocator = allocator,
             .abort = opts.abort,
             .read_state = opts.read_state,
-            .edit_hl_cache = opts.edit_hl_cache,
             .lsp = opts.lsp,
             .jobs = opts.jobs,
             .agent_jobs = opts.agent_jobs,

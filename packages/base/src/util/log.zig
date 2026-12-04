@@ -80,6 +80,14 @@ pub fn initFromEnv() void {
         unlock();
         return;
     }
+    initFromEnvLocked();
+    unlock();
+
+    // 初始化后写一条 banner——也方便确认 logger 本身工作
+    info("log", "logger initialized; default_level={s}", .{g_default_level.name()});
+}
+
+fn initFromEnvLocked() void {
     g_initialized = true;
 
     if (std.c.getenv("METACODES_LOG")) |env_c| {
@@ -98,10 +106,6 @@ pub fn initFromEnv() void {
     // 不追求密码学强度，只是让不同进程启动的日志 id 前缀不同，便于 grep。
     const seed_ns = time.nowNs();
     g_reqid_seed = if (seed_ns == 0) 0xDEADBEEF else @truncate(@as(u128, @bitCast(seed_ns)));
-    unlock();
-
-    // 初始化后写一条 banner——也方便确认 logger 本身工作
-    info("log", "logger initialized; default_level={s}", .{g_default_level.name()});
 }
 
 /// 把全局默认 level 提到 .info（CLI 的 --verbose 调用）。
@@ -218,6 +222,54 @@ fn parseLogSpec(spec: []const u8) !void {
     };
     @memcpy(Static.backing[0..n], buf[0..n]);
     g_module_filters = Static.backing[0..n];
+}
+
+pub const ModuleFiltersError = error{ InvalidLogModules, OutOfMemory };
+
+pub fn parseModuleFilters(gpa: std.mem.Allocator, spec: []const u8) ModuleFiltersError![]const ModuleFilter {
+    if (spec.len == 0) return &.{};
+    var filters: std.ArrayList(ModuleFilter) = .empty;
+    errdefer {
+        for (filters.items) |filter| gpa.free(filter.name);
+        filters.deinit(gpa);
+    }
+    var it = std.mem.splitScalar(u8, spec, ',');
+    while (it.next()) |entry| {
+        const colon = std.mem.indexOfScalar(u8, entry, ':') orelse return error.InvalidLogModules;
+        const name = entry[0..colon];
+        if (name.len == 0 or std.mem.eql(u8, name, "*")) return error.InvalidLogModules;
+        const level = levelFromName(entry[colon + 1 ..]) orelse return error.InvalidLogModules;
+        const owned = try gpa.dupe(u8, name);
+        filters.append(gpa, .{ .name = owned, .level = level }) catch {
+            gpa.free(owned);
+            return error.OutOfMemory;
+        };
+    }
+    return filters.toOwnedSlice(gpa);
+}
+
+pub const Configuration = struct {
+    levels: ?struct { default: Level, modules: []const ModuleFilter } = null,
+    file_fd: ?pfs.Fd = null,
+    stderr_enabled: bool = true,
+};
+
+pub fn configure(configuration: Configuration) void {
+    lock();
+    defer unlock();
+    if (!g_initialized) initFromEnvLocked();
+    if (configuration.levels) |levels| {
+        g_default_level = levels.default;
+        g_module_filters = levels.modules;
+    }
+    if (configuration.file_fd) |fd| g_log_file_fd = fd;
+    g_stderr_enabled = configuration.stderr_enabled;
+}
+
+pub fn stderrEnabled() bool {
+    lock();
+    defer unlock();
+    return g_stderr_enabled;
 }
 
 fn effectiveLevel(module: []const u8) Level {

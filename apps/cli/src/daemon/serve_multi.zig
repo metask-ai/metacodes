@@ -48,20 +48,20 @@
 //! 之前(freeSlot 的顺序)。
 
 const std = @import("std");
-const sync = @import("metacodes-internal").platform.sync;
-const pfs = @import("metacodes-internal").platform.fs;
-const app_mod = @import("../app.zig");
+const sync = @import("platform").sync;
+const pfs = @import("platform").fs;
+const app_mod = @import("metacodes-runner").app_root;
 const types = @import("metacodes-internal").types;
-const time = @import("metacodes-internal").util.time;
-const log = @import("metacodes-internal").util.log;
-const util_fs = @import("metacodes-internal").util.fs;
-const abort_mod = @import("metacodes-internal").util.abort;
+const time = @import("metacodes-base").util.time;
+const log = @import("metacodes-base").util.log;
+const util_fs = @import("metacodes-base").util.fs;
+const abort_mod = @import("metacodes-base").util.abort;
 const registry = @import("registry.zig");
 const app_driver = @import("app_driver.zig");
-const shutdown = @import("metacodes-internal").core.shutdown;
+const shutdown = @import("../host_shutdown.zig");
 const transcript = @import("metacodes-internal").core.transcript;
 const session_id_mod = @import("metacodes-internal").core.session_id;
-const EventJournal = @import("metacodes-internal").core.event_journal.EventJournal;
+const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const SubmissionQueue = @import("../web/submission.zig").SubmissionQueue;
 const web_session = @import("../web/session.zig");
 const server_mod = @import("../web/server.zig");
@@ -74,12 +74,7 @@ const SessionHost = registry.SessionHost;
 const SessionId = session_id_mod.SessionId;
 const CreateError = server_mod.CreateError;
 
-/// `--max-sessions` when not given. Each live session holds a driver thread,
-/// an io runtime with its own worker threads, its App (MCP servers, language
-/// servers, the TinyKG client) and a bounded journal; the HTTP server serves
-/// at most `server.MAX_CONNS` (64) connections, so 32 sessions with one SSE
-/// stream each leave half of them for requests.
-pub const DEFAULT_MAX_SESSIONS: usize = 32;
+pub const DEFAULT_MAX_SESSIONS = @import("metacodes-runner").web_surface.DEFAULT_MAX_SESSIONS;
 
 pub const Options = struct {
     /// Sessions created before the transports start (`--sessions N`).
@@ -621,7 +616,7 @@ pub const MultiDaemon = struct {
         errdefer md.gpa.destroy(slot);
         const io_rt = try md.gpa.create(std.Io.Threaded);
         errdefer md.gpa.destroy(io_rt);
-        io_rt.* = @import("metacodes-internal").platform.signal.threadedIo(md.gpa, .{});
+        io_rt.* = @import("platform").signal.threadedIo(md.gpa, .{});
         errdefer io_rt.deinit();
         slot.* = .{ .id = id, .id_text = id.bytes, .io_rt = io_rt, .app = undefined };
         var config = md.config;
@@ -848,7 +843,7 @@ fn udsList(ctx: *anyopaque, allocator: std.mem.Allocator) ?[]u8 {
 /// 跑 daemon 直到 SIGINT。返回进程退出码。app0 = main 预建 app(N ≥ 1 时作首个 session,N = 0 时立即
 /// 释放)。`surface`:HTTP 面的 bind/token/版本(#251-#253;UDS 不受影响,仍是 0600 文件权限)。
 pub fn serveMulti(app0: *app_mod.App, config: types.Config, api_key: []const u8, surface: server_mod.Surface, initial: usize, max_sessions: usize, uds_path: ?[]const u8) !u8 {
-    // SIGINT handler 已在 main 装:shutdown.request()(+ 不再戳 app0.abort,见 detachSigintAbort)。
+    // SIGINT handler 由 App 装,经 main 登记的 interrupt_listener 置 host_shutdown(+ 不再戳 app0.abort,见 detachSigintAbort)。
     // 主循环 poll shutdown.requested(),并在每个 tick 回收已销毁且 lease 已全部归还的 session。
     const md = try MultiDaemon.start(std.heap.c_allocator, app0, config, api_key, .{
         .initial = initial,

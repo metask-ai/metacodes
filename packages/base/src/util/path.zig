@@ -219,6 +219,35 @@ fn expectNorm(expected: []const u8, path: []const u8, opts: NormalizeOptions) !v
     try testing.expectEqualStrings(expected, got);
 }
 
+/// Locate the canonical repository root used as the Runtime workspace scope.
+pub fn findRepoRoot(allocator: std.mem.Allocator, start_dir: []const u8) ![]u8 {
+    var buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (start_dir.len >= buffer.len) return error.PathTooLong;
+    @memcpy(buffer[0..start_dir.len], start_dir);
+    var dir_len = start_dir.len;
+    while (dir_len > 1 and isSep(buffer[dir_len - 1])) dir_len -= 1;
+
+    while (dir_len > 0) {
+        const suffix = "/.git";
+        if (dir_len + suffix.len + 1 >= buffer.len) return error.PathTooLong;
+        @memcpy(buffer[dir_len .. dir_len + suffix.len], suffix);
+        buffer[dir_len + suffix.len] = 0;
+        const path_z: [*:0]const u8 = @ptrCast(&buffer);
+        if (@import("platform").fs.exists(path_z)) return allocator.dupe(u8, buffer[0..dir_len]);
+        if (dir_len == 1) break;
+        var parent_len = dir_len;
+        while (parent_len > 1 and !isSep(buffer[parent_len - 1])) parent_len -= 1;
+        while (parent_len > 1 and isSep(buffer[parent_len - 1])) parent_len -= 1;
+        if (parent_len == dir_len) break;
+        dir_len = parent_len;
+    }
+    return error.NotInGitRepo;
+}
+
+inline fn isSep(value: u8) bool {
+    return value == '/' or value == '\\';
+}
+
 test "normalize: ~ 展开" {
     const home = "/Users/x";
     try expectNorm("/Users/x/foo", "~/foo", .{ .home = home });

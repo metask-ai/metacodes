@@ -31,7 +31,7 @@
 //! 字段场景 N/A;③ 与 codex 的**故意语义分歧**:codex Add File 撞已存在文件会覆盖、失败后留部分改动,
 //! 本实现 Add 撞已存在→报错、phase-1 失败→零落盘(更安全)。见 doc/E2E gap matrix。
 //!
-//! **复用**:path 归一化 / read_state 刷新 / patch.zig 的 gitDiff 生成 / edit_hl_cache(首文件高亮)。
+//! **复用**:path 归一化 / read_state 刷新 / patch.zig 的 gitDiff 生成。
 
 const std = @import("std");
 const pfs = @import("platform").fs;
@@ -466,7 +466,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     for (hunks.items) |h| {
         switch (h) {
             .add_file => |af| {
-                const abs = try path_mod.normalizeChecked(arena, af.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs });
+                const abs = try path_mod.normalizeChecked(arena, af.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
                 // Add File 撞已存在文件 → 报错(不静默 TRUNC 覆盖,那会把 diff 画成"新建"却毁掉旧文件)。
                 if ((read_state.statPath(abs) catch null) != null) {
                     setDetail(ctx, allocator, "apply_patch: cannot add '{s}' (already exists)", .{af.path});
@@ -475,7 +475,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
                 try plans.append(arena, .{ .path = abs, .old_content = "", .new_content = af.contents, .kind = .add });
             },
             .delete_file => |df| {
-                const abs = try path_mod.normalizeChecked(arena, df.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs });
+                const abs = try path_mod.normalizeChecked(arena, df.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
                 const old = readFileArena(arena, abs) catch {
                     setDetail(ctx, allocator, "apply_patch: cannot delete '{s}' (not found)", .{df.path});
                     return error.FileNotFound;
@@ -483,7 +483,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
                 try plans.append(arena, .{ .path = abs, .old_content = old, .new_content = "", .kind = .delete });
             },
             .update_file => |uf| {
-                const abs = try path_mod.normalizeChecked(arena, uf.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs });
+                const abs = try path_mod.normalizeChecked(arena, uf.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
                 const original = readFileArena(arena, abs) catch {
                     setDetail(ctx, allocator, "apply_patch: cannot update '{s}' (not found)", .{uf.path});
                     return error.FileNotFound;
@@ -494,7 +494,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
                     return err;
                 };
                 if (uf.move_path) |mp| {
-                    const dst = try path_mod.normalizeChecked(arena, mp, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs });
+                    const dst = try path_mod.normalizeChecked(arena, mp, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
                     try plans.append(arena, .{ .path = dst, .old_content = original, .new_content = new_content, .kind = .move, .move_from = abs });
                 } else {
                     try plans.append(arena, .{ .path = abs, .old_content = original, .new_content = new_content, .kind = .update });
@@ -540,16 +540,6 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             publishPlanChange(ctx, arena, pl, if (pl.kind == .delete) .failed else .partial);
             for (plans.items[plan_index + 1 ..]) |*rest| publishPlanChange(ctx, arena, rest, .rejected);
             return err;
-        }
-    }
-
-    // 首个修改文件存 edit_hl_cache(供工具卡 hl-zig 高亮;多文件仅首个)。
-    if (ctx.edit_hl_cache) |cache| {
-        for (plans.items) |pl| {
-            if (pl.kind == .add or pl.kind == .update or pl.kind == .move) {
-                cache.put(ctx.progress_tool_id, pl.old_content, pl.new_content);
-                break;
-            }
         }
     }
 
@@ -601,7 +591,7 @@ pub fn publishRejectedTargets(ctx: *const ToolContext, args: []const u8) void {
 /// 归一化一条**只用于上报**的路径。归一化失败 → 跳过该条:一条连路径都解析不出来的目标,
 /// 报出去只会让消费者看到垃圾。
 fn normalizeForReport(arena: std.mem.Allocator, ctx: *const ToolContext, raw: []const u8) ?[]const u8 {
-    return path_mod.normalizeChecked(arena, raw, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs }) catch null;
+    return path_mod.normalizeChecked(arena, raw, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths }) catch null;
 }
 
 /// 落一个计划(写/删/移),并把本文件的 gitDiff 算进 plan(供上报与结果 JSON 共用)。

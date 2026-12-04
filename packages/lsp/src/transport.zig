@@ -17,6 +17,15 @@ pub const AbortCheck = struct {
     pub fn isAborted(self: AbortCheck) bool {
         return self.isAbortedFn(self.ctx);
     }
+
+    pub fn fromSignal(signal: *const @import("metacodes-base").util.abort.AbortSignal) AbortCheck {
+        return .{ .ctx = @ptrCast(@constCast(signal)), .isAbortedFn = signalAborted };
+    }
+
+    fn signalAborted(ctx: *anyopaque) bool {
+        const signal: *const @import("metacodes-base").util.abort.AbortSignal = @ptrCast(@alignCast(ctx));
+        return signal.isAborted();
+    }
 };
 
 pub const Transport = struct {

@@ -17,12 +17,9 @@ import json
 import os
 import re
 import shutil
-import socket
-import subprocess
 import sys
 import tempfile
 import threading
-import time
 import types
 import unittest
 from pathlib import Path
@@ -31,50 +28,16 @@ from unittest.mock import patch
 from bench.harbor import cli, suites
 from bench.harbor import command as cmd
 from bench.harbor.adapters import gaia2_cli
-from bench.harbor.suites import workbuddy as wb
 from bench.harbor.bench import data
 from bench.harbor.viewer import server
 from bench.harbor.bench.runner import RunManager, atomic_json
 from bench.harbor.bench.workbench import Workbench
-from scripts.eval.tests.posix_only import POSIX
+from bench.tests.posix_only import POSIX
 from bench.tests.test_bench_workbench import (fixture, offline_hugging_face, session_fixture,
                                                      stop_profiles_and_workers, wait_run)
-from scripts.eval.workbuddy import WORKBUDDY_JUDGE_KEY_ENV, WORKBUDDY_PINNED_COMMIT
+from bench.workbuddy import WORKBUDDY_PINNED_COMMIT
 
 REPO = Path(__file__).resolve().parents[2]
-
-FAKE_UV = '''#!{python}
-import json, os, pathlib, sys
-args = sys.argv[1:]
-slug = args[args.index('--job') + 1]
-cwd = pathlib.Path.cwd()
-job = json.loads((cwd / 'configs/jobs' / (slug + '.yaml')).read_text())
-model = json.loads((cwd / 'configs/models' / (slug + '.yaml')).read_text())
-jobs_dir = pathlib.Path(job['jobs_dir'])
-judge_path = cwd / 'configs/models' / (slug + '-judge.yaml')
-judge = json.loads(judge_path.read_text()) if judge_path.exists() else None
-family, version = job['harness'].split('/')
-version_path = cwd / 'configs/harnesses' / family / 'versions' / (version + '.yaml')
-spec = model['model']
-(jobs_dir.parent / 'observed.json').write_text(json.dumps({{
-    'argv': args, 'cwd': str(cwd), 'job': job, 'model': model, 'judge': judge,
-    'harness_version': version_path.read_text() if version_path.is_file() else None,
-    'host_credentials': sorted(name for name in ('CODEX_AUTH_JSON_PATH', 'ANTHROPIC_API_KEY') if name in os.environ),
-    'base_url': os.environ.get(spec['backend_url_env']),
-    'judge_base_url': os.environ.get(judge['model']['backend_url_env']) if judge else None,
-    'key_matches': os.environ.get(spec['backend_key_env']) == os.environ.get('FAKE_EXPECT_ACCOUNT_KEY'),
-    'judge_key': os.environ.get('{judge}'), 'metask_key': 'METASK_API_KEY' in os.environ,
-    'shard_concurrency': os.environ.get('SHARD_CONCURRENCY'), 'platform': os.environ.get('DOCKER_DEFAULT_PLATFORM')}}))
-for run in ('2026-11-18__10-00-00',):
-    for name in job['task_selection']['names']:
-        trial = jobs_dir / run / (name + '__wb1')
-        trial.mkdir(parents=True)
-        (trial / 'config.json').write_text('{{}}')
-        (trial / 'result.json').write_text(json.dumps({{'task_name': name,
-            'started_at': '2026-11-18T10:00:00Z', 'finished_at': '2026-11-18T10:02:00Z',
-            'verifier_result': {{'rewards': {{'reward': 1.0 if name.startswith('bug') else 0.0}}}}}}))
-'''
-
 
 def fake_adapter(module_name, tasks, **suite):
     """A harbor-local adapter module as the adapter interface defines it."""
@@ -192,7 +155,8 @@ class CatalogTest(unittest.TestCase):
 
     def test_every_adapter_suite_maps_to_its_module(self):
         harbor_local = [s for s in suites.ALL if s.runner == suites.HARBOR_LOCAL]
-        self.assertEqual({s.id for s in harbor_local}, set(ADAPTER_IDS) | {"gaia2-cli"})
+        self.assertEqual({s.id for s in harbor_local},
+                         set(ADAPTER_IDS) | {"gaia2-cli"} | {s.id for s in suites.WORKBUDDY_SUITES})
         for suite in harbor_local:
             module = suites.adapter_module(suite)
             self.assertIsNotNone(module, suite.id)
@@ -285,12 +249,6 @@ class CatalogTest(unittest.TestCase):
         self.assertIsNone(suites.infer("aime"))  # aime and aime-2025 share it
         self.assertEqual(suites.label("aime-2025")["category_name"], "竞赛数学")
 
-    def test_workbuddy_platform_matches_the_stager(self):
-        from scripts.eval.workbuddy.environment_preflight import DEFAULT_HARNESS_IMAGE
-        from scripts.eval.workbuddy.stage_artifacts import TARGET_PLATFORM
-        self.assertEqual(wb.TARGET_PLATFORM, TARGET_PLATFORM)
-        self.assertEqual(wb.HARNESS_IMAGE, DEFAULT_HARNESS_IMAGE)
-
     def test_published_boards_name_catalog_suites_and_cite_their_source(self):
         from bench.harbor.suites import leaderboards
         boards = leaderboards.boards()
@@ -311,19 +269,6 @@ class CatalogTest(unittest.TestCase):
                     self.assertTrue(0 <= entry["score"] <= 100)
                     cost = entry.get("cost_per_task_usd")
                     self.assertTrue(cost is None or cost >= 0)
-
-    def test_binary_carries_every_module_the_workbench_imports(self):
-        assets = {path for name in ("bench/assets.zig", "scripts/workbuddy_assets.zig")
-                  for path in re.findall(r'\.path = "([^"]+)"', (REPO / name).read_text())}
-        probe = ("import sys, json\n"
-                 "import bench.harbor.cli, bench.harbor.viewer.server, bench.harbor.bench.worker\n"
-                 "import bench.harbor.suites.workbuddy, bench.harbor.adapters.gaia2_cli\n"
-                 "import scripts.eval.workbuddy.stage_artifacts\n"
-                 "print(json.dumps(sorted(m.__file__ for n, m in sys.modules.items() if n.startswith(('scripts', 'bench')) and getattr(m, '__file__', None))))")
-        loaded = json.loads(subprocess.run([sys.executable, "-c", probe], cwd=REPO, check=True,
-                                           capture_output=True, text=True).stdout)
-        missing = [p for p in (Path(f).resolve().relative_to(REPO).as_posix() for f in loaded) if p not in assets]
-        self.assertEqual(missing, [])
 
 
 FAKE_GIT = '''#!{python}
@@ -402,7 +347,7 @@ class Gaia2PrepareTest(unittest.TestCase):
 
     def prepare(self):
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
-            code = cli.main(["prepare", "--state-root", str(self.state), "--suite", "gaia2-cli", "--json"])
+            code = cli.main(["prepare", "--state-dir", str(self.state), "--suite", "gaia2-cli", "--json"])
         self.assertEqual(code, 0, err.getvalue())
         return json.loads(out.getvalue()), err.getvalue()
 
@@ -457,14 +402,14 @@ class Gaia2PrepareTest(unittest.TestCase):
         self.assertEqual(len(self.calls("uv")), 2)
         atomic_json(config, {"prepare": {"gaia2-cli": {"configs": ["nope"]}}})
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(cli.main(["prepare", "--state-root", str(self.state), "--suite", "gaia2-cli"]), 1)
+            self.assertEqual(cli.main(["prepare", "--state-dir", str(self.state), "--suite", "gaia2-cli"]), 1)
         self.assertIn("prepare.gaia2-cli.configs", err.getvalue())
 
     def test_a_wrong_checkout_or_failed_fetch_is_refused_and_nothing_is_kept(self):
         for env, message in (({"FAKE_GIT_HEAD": "0" * 40}, "版本不符"), ({"FAKE_GIT_FAIL": "1"}, "拉取 Harbor 源码失败")):
             with self.subTest(env=env), patch.dict(os.environ, env):
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-                    code = cli.main(["prepare", "--state-root", str(self.state), "--suite", "gaia2-cli"])
+                    code = cli.main(["prepare", "--state-dir", str(self.state), "--suite", "gaia2-cli"])
                 self.assertEqual(code, 1)
                 self.assertIn(message, err.getvalue())
                 self.assertEqual(list((self.state / "bench" / "sources").iterdir()), [])
@@ -477,7 +422,7 @@ class Gaia2PrepareTest(unittest.TestCase):
                 patch.object(gaia2_cli, "cached_hf_problem", lambda: "无法连接 Hugging Face（https://huggingface.co）"):
             reasons = suites.readiness(suite, ctx)
         text = " ".join(reasons)
-        self.assertIn("metacodes bench prepare --suite gaia2-cli", reasons[0])
+        self.assertIn("metacodes-bench prepare --suite gaia2-cli", reasons[0])
         self.assertIn("需要 uv、git", text)
         self.assertIn("Hugging Face", text)
         self.assertIn("HF_ENDPOINT", text)
@@ -489,14 +434,14 @@ class Gaia2PrepareTest(unittest.TestCase):
         # Preparing without uv says so before anything is fetched.
         with patch.object(gaia2_cli, "tool", lambda name: None if name == "uv" else shutil.which(name)):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-                code = cli.main(["prepare", "--state-root", str(self.state), "--suite", "gaia2-cli"])
+                code = cli.main(["prepare", "--state-dir", str(self.state), "--suite", "gaia2-cli"])
         self.assertEqual(code, 1)
         self.assertIn("需要 uv", err.getvalue())
         self.assertEqual(self.calls("git"), [])
         # Hugging Face unreachable: refused before cloning, with the reason.
         with patch.object(gaia2_cli, "hf_reachable", lambda timeout=10: "无法连接 Hugging Face（x）"):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-                code = cli.main(["prepare", "--state-root", str(self.state), "--suite", "gaia2-cli"])
+                code = cli.main(["prepare", "--state-dir", str(self.state), "--suite", "gaia2-cli"])
         self.assertEqual(code, 1)
         self.assertIn("Hugging Face", err.getvalue())
         self.assertEqual(self.calls("git"), [])
@@ -537,7 +482,7 @@ class McpForwardingTest(unittest.TestCase):
             agent.__dict__.update(
                 logs_dir=Path("/tmp/trial-x/agent"), mcp_servers=[types.SimpleNamespace(
                     name="are", transport="streamable-http", url="http://are-sidecar:8000/mcp", headers={})],
-                config_source=None, _flags=["--model", "m"], _provider=None, _metrics_proxy=None, _teamwork=False,
+                config_source=None, _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes", _provider=None, _metrics_proxy=None, _teamwork=False,
                 _model_prices=None,
                 _account_gateway=None)
             environment = CapturingEnvironment()
@@ -551,7 +496,7 @@ class McpForwardingTest(unittest.TestCase):
         with stubbed_harbor() as agent_module:
             agent = agent_module.MetacodesAgent.__new__(agent_module.MetacodesAgent)
             agent.__dict__.update(
-                logs_dir=Path("/tmp/trial-x/agent"), mcp_servers=[], config_source=None, _flags=["--model", "m"],
+                logs_dir=Path("/tmp/trial-x/agent"), mcp_servers=[], config_source=None, _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes",
                 _provider=None, _metrics_proxy=None, _teamwork=False, _account_gateway=None,
                 _model_prices={"m": {"input": 0.15, "output": 0.6}})
             environment = CapturingEnvironment()
@@ -564,7 +509,7 @@ class McpForwardingTest(unittest.TestCase):
             agent = agent_module.MetacodesAgent.__new__(agent_module.MetacodesAgent)
             agent.__dict__.update(
                 logs_dir=Path(tmp) / "trial-x" / "agent", mcp_servers=[], config_source=None,
-                _flags=["--model", "m"], _provider=None, _metrics_proxy=None, _teamwork=True, _account_gateway=None,
+                _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes", _provider=None, _metrics_proxy=None, _teamwork=True, _account_gateway=None,
                 _model_prices=None)
 
             async def killed(environment, command):
@@ -623,9 +568,7 @@ def stubbed_harbor():
         yield module
 
 
-def workbuddy_bundle(bundle, machine=62):
-    """A Linux bundle stage_artifacts accepts: ELF64 headers of `machine`,
-    the source commits and the licenses it stages."""
+def linux_bundle(bundle, machine=62):
     header = bytearray(64)
     header[:7] = b"\x7fELF\x02\x01\x01"
     header[18:20] = machine.to_bytes(2, "little")
@@ -635,25 +578,22 @@ def workbuddy_bundle(bundle, machine=62):
         (bundle / file).write_bytes(bytes(header) + file.encode())
         (bundle / file).chmod(0o755)
     atomic_json(bundle / "manifest.json", {"target": {"os": "linux"}, "source": {"commit": "a" * 40}})
-    atomic_json(bundle / "vendor/tinykg/tinykg.provenance.json", {"source_commit": "b" * 40})
-    (bundle / "share/licenses").mkdir(parents=True, exist_ok=True)
-    for _, _, name in wb.BUNDLE_LICENSES:
-        (bundle / "share/licenses" / name).write_text(name + "\n")
     return bundle
 
 
-def workbuddy_checkout(root, *, head=WORKBUDDY_PINNED_COMMIT, subset="code"):
-    repo = root / "workbuddy-bench"
-    (repo / ".git").mkdir(parents=True)
-    (repo / ".git/HEAD").write_text(head + "\n")
-    (repo / ".venv").mkdir()
-    atomic_json(repo / wb.OVERLAY, {"workbuddy_commit": WORKBUDDY_PINNED_COMMIT})
-    shutil.copytree(wb.OVERLAY_SOURCE, repo, dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
-    for task in ("bug_fix-easy-alpha", "data_quality-hard-beta", "data_quality-hard-gamma"):
-        (repo / wb.dataset_rel(subset) / task).mkdir(parents=True)
-        (repo / wb.dataset_rel(subset) / task / "task.toml").write_text("[task]\n")
-    return repo
+def workbuddy_dataset(root, tasks=("bug_fix-easy-alpha", "data_quality-hard-beta")):
+    for task in tasks:
+        (root / task).mkdir(parents=True)
+        (root / task / "task.toml").write_text("[task]\n")
+    (root / "dataset.toml").write_text("[dataset]\n")
+    (root / "shared").mkdir()
+    return root
+
+
+def harbor_with_workbuddy(harbor_dir, commit=WORKBUDDY_PINNED_COMMIT):
+    (harbor_dir.resolve().parent / "uv-receipt.toml").write_text(
+        '[tool]\nrequirements = [{ name = "harbor" }, '
+        f'{{ name = "workbuddy-bench", directory = "/state/workbuddy/workbuddy-bench-{commit}" }}]\n')
 
 
 @unittest.skipUnless(POSIX, "fake executables and worker signals are POSIX")
@@ -664,9 +604,6 @@ class SuiteLaunchTest(unittest.TestCase):
         self.root = Path(tmp.name)
         config, self.binary_dir = fixture(self.root)
         offline_hugging_face(self)
-        uv = self.binary_dir / "uv"
-        uv.write_text(FAKE_UV.format(python=sys.executable, judge=WORKBUDDY_JUDGE_KEY_ENV))
-        uv.chmod(0o755)
         env = patch.dict(os.environ, {"PATH": str(self.binary_dir) + os.pathsep + os.environ.get("PATH", ""),
                                       "TOKENJOY_API_KEY": "private-test-value"})
         env.start()
@@ -739,7 +676,7 @@ class SuiteLaunchTest(unittest.TestCase):
         adapter = fake_adapter("humaneval", ["humaneval-0", "humaneval-7"])
         with patch.dict(sys.modules, {adapter.__name__: adapter}):
             with contextlib.redirect_stdout(io.StringIO()) as out:
-                code = cli.main(["prepare", "--state-root", str(self.root / "state"), "--suite", "humaneval", "--json"])
+                code = cli.main(["prepare", "--state-dir", str(self.root / "state"), "--suite", "humaneval", "--json"])
             self.assertEqual(code, 0)
             prepared = json.loads(out.getvalue())
             self.assertEqual(prepared["task_count"], 2)
@@ -760,7 +697,7 @@ class SuiteLaunchTest(unittest.TestCase):
                 with self.subTest(suite=suite_id):
                     self.assertFalse(before[suite_id]["ready"])
                     with contextlib.redirect_stdout(io.StringIO()) as out:
-                        code = cli.main(["prepare", "--state-root", str(state), "--suite", suite_id, "--json"])
+                        code = cli.main(["prepare", "--state-dir", str(state), "--suite", suite_id, "--json"])
                     self.assertEqual(code, 0)
                     prepared = json.loads(out.getvalue())
                     self.assertGreater(prepared["task_count"], 0)
@@ -786,319 +723,110 @@ class SuiteLaunchTest(unittest.TestCase):
 
     def test_cli_runs_a_suite_with_its_default_sample(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            code = cli.main(["run", "--state-root", str(self.root / "state"), "--url", self.client.url,
+            code = cli.main(["run", "--state-dir", str(self.root / "state"), "--url", self.client.url,
                              "--suite", "aime-2025", "--model", "tokenjoy/test-model", "--wait", "--json"])
         self.assertEqual(code, 0, out.getvalue())
         record = json.loads(out.getvalue())
         argv = json.loads((self.manager.jobs_dir / record["name"] / "argv.json").read_text())
         self.assertEqual(self.filters(argv), list(suites.AIME_2025))
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            cli.main(["info", "--state-root", str(self.root / "state"), "--url", self.client.url])
+            cli.main(["info", "--state-dir", str(self.root / "state"), "--url", self.client.url])
         self.assertIn("竞赛数学：", out.getvalue())
         self.assertIn("aime-2025", out.getvalue())
 
-    def test_workbuddy_launch_runs_the_official_runner_and_shows_its_trials(self):
+
+    def use_workbuddy_dataset(self, suite_id):
+        dataset = workbuddy_dataset(self.root / "datasets" / suite_id)
+        cfg = json.loads(self.manager.config_path.read_text())
+        cfg.setdefault("datasets", {})[suite_id] = str(dataset)
+        atomic_json(self.manager.config_path, cfg)
+        return dataset
+
+    def option(self, argv, flag):
+        return [argv[i + 1] for i, a in enumerate(argv) if a == flag]
+
+    def test_a_workbuddy_suite_runs_on_our_harbor_with_its_own_verifier(self):
+        dataset = self.use_workbuddy_dataset("workbuddy-code")
+        entry = {s["id"]: s for s in self.client.request("api/workbench")["suites"]}["workbuddy-code"]
+        self.assertFalse(entry["ready"])
+        self.assertIn("WorkBuddy-Bench " + WORKBUDDY_PINNED_COMMIT[:12], " ".join(entry["reasons"]))
+        harbor_with_workbuddy(self.binary_dir, "0" * 40)
+        entry = {s["id"]: s for s in self.client.request("api/workbench")["suites"]}["workbuddy-code"]
+        self.assertIn("WorkBuddy-Bench " + WORKBUDDY_PINNED_COMMIT[:12], " ".join(entry["reasons"]))
+        harbor_with_workbuddy(self.binary_dir)
+        entry = {s["id"]: s for s in self.client.request("api/workbench")["suites"]}["workbuddy-code"]
+        self.assertTrue(entry["ready"], entry["reasons"])
+        self.assertEqual((entry["runner"], entry["task_count"]), ("harbor-local", 2))
+        run, argv = self.launch(suite="workbuddy-code", tasks=["data_quality-hard-beta"])
+        self.assertEqual(self.option(argv, "-p"), [str(dataset.resolve())])
+        self.assertEqual(self.option(argv, "-a"), ["bench.harbor.metacodes_agent:MetacodesAgent"])
+        self.assertEqual(self.option(argv, "--verifier"), ["workbuddy_bench.judge:CompositeVerifier"])
+        self.assertEqual(self.option(argv, "--timeout-multiplier"), ["2.0"])
+        self.assertEqual(self.filters(argv), ["data_quality-hard-beta"])
+        self.assertFalse([a for a in argv if "run.sh" in a or "workbuddy-bench/" in a])
+        self.assertEqual((run["suite"], run["runner"]), ("workbuddy-code", "harbor-local"))
+
+    def test_workbuddy_security_keeps_harbors_own_verifier(self):
+        self.use_workbuddy_dataset("workbuddy-sec")
+        entry = {s["id"]: s for s in self.client.request("api/workbench")["suites"]}["workbuddy-sec"]
+        self.assertTrue(entry["ready"], entry["reasons"])
+        _, argv = self.launch(suite="workbuddy-sec", tasks=["bug_fix-easy-alpha"])
+        self.assertEqual(self.option(argv, "--verifier"), [])
+        self.assertEqual(self.option(argv, "--timeout-multiplier"), ["2.0"])
+
+    def test_a_judged_workbuddy_suite_sends_its_judge_through_the_relay(self):
         state, upstream, _ = session_fixture(self.root)
         self.addCleanup(upstream.server_close)
         self.addCleanup(upstream.shutdown)
-        repo = workbuddy_checkout(self.root)
+        self.use_workbuddy_dataset("workbuddy-web")
+        harbor_with_workbuddy(self.binary_dir)
+        entry = {s["id"]: s for s in self.client.request("api/workbench")["suites"]}["workbuddy-web"]
+        self.assertIn("Metask", " ".join(entry["reasons"]))
         cfg = json.loads(self.manager.config_path.read_text())
-        cfg.update(auth_mode="metask", account_state_dir=str(state), workbuddy_checkout=str(repo),
-                   bundle=str(workbuddy_bundle(self.root / "wb-bundle")))
+        cfg.update(auth_mode="metask", account_state_dir=str(state),
+                   judges={"workbuddy-web": {"model": "metask/session-model"}})
         atomic_json(self.manager.config_path, cfg)
-        with patch.dict(os.environ, {"METASK_SITE_URL": f"http://127.0.0.1:{upstream.server_port}",
-                                     "FAKE_EXPECT_ACCOUNT_KEY": "session-access",
-                                     WORKBUDDY_JUDGE_KEY_ENV: "judge-secret"}):
-            catalog = self.client.request("api/workbench")
-            by_id = {s["id"]: s for s in catalog["suites"]}
-            self.assertTrue(by_id["workbuddy-code"]["ready"], by_id["workbuddy-code"]["reasons"])
-            self.assertEqual(by_id["workbuddy-code"]["task_count"], 3)
-            self.assertNotIn("LLM judge", " ".join(by_id["workbuddy-web"]["reasons"]))
-            with self.assertRaises(ValueError):
-                self.client.request("api/runs", {"suite": "workbuddy-code", "model": "metask/session-model",
-                                                 "tasks": ["not-a-workbuddy-task"]})
-            run = self.client.request("api/runs", {"suite": "workbuddy-code", "model": "metask/session-model",
-                                                   "tasks": ["bug_fix-easy-alpha", "data_quality-hard-beta"],
-                                                   "attempts": 1, "concurrency": 2})
-            final = wait_run(self.manager, run["name"])
-        self.assertEqual(final["status"], "finished", final)
-        job_root = self.manager.jobs_dir / run["name"]
-        observed = json.loads((job_root / "observed.json").read_text())
-        slug = "metacodes-" + run["name"]
-        self.assertEqual(observed["argv"][:2] + observed["argv"][3:], ["run", "--frozen", "scripts/run.sh", "--job", slug])
-        self.assertEqual(Path(observed["cwd"]).resolve(), repo.resolve())
-        job = observed["job"]
-        # The trials mount the image staged from the run's bundle.
-        self.assertEqual((job["harness"], job["dataset"], job["model"]),
-                         ("metacodes/" + slug, "datasets/wb-bench-code-v1.0/tasks", slug))
-        self.assertEqual(job["task_selection"], {"mode": "name", "names": ["bug_fix-easy-alpha", "data_quality-hard-beta"]})
-        self.assertEqual(job["jobs_dir"], str(job_root / "workbuddy"))
-        self.assertEqual(job["orchestrator_override"], {"n_concurrent_trials": 2})
-        self.assertEqual(run["features"], ["verification_final_gate", "requirement_ledger", "test_integrity",
-                                           "delivery_cadence", "stall_gate"])
-        self.assertEqual(job["harness_params_override"], {
-            "METACODES_REASONING_EFFORT": "max", "METACODES_VERIFICATION_FINAL_GATE": True,
-            "METACODES_REQUIREMENT_LEDGER": True, "METACODES_TEST_INTEGRITY": True,
-            "METACODES_DELIVERY_CADENCE": True, "METACODES_STALL_GATE": True})
-        self.assertNotIn("llm_judge_override", job)
-        self.assertIsNone(observed["judge"])
-        self.assertEqual(observed["model"]["model"]["name"], "session-model")
-        self.assertEqual(observed["base_url"], f"http://127.0.0.1:{upstream.server_port}/v1/messages")
-        self.assertTrue(observed["key_matches"])
-        self.assertEqual((observed["judge_key"], observed["metask_key"]), (None, False))
-        self.assertEqual((observed["shard_concurrency"], observed["platform"]), ("2", "linux/amd64"))
-        # Transient configs are removed; the checkout stays clean.
-        self.assertFalse((repo / "configs/jobs" / (slug + ".yaml")).exists())
-        self.assertFalse((repo / "configs/models" / (slug + ".yaml")).exists())
-        view = self.client.request("api/job?name=" + run["name"])
-        self.assertEqual((view["suite"], view["category_name"], view["running"]), ("workbuddy-code", "办公 Agent", False))
-        self.assertEqual(view["summary"]["counts"]["pass"], 1)
-        self.assertEqual(view["summary"]["counts"]["fail"], 1)
-        self.assertEqual(view["dataset"], "workbuddy/wb-bench-code-v1.0")
-        trial = self.client.request(f"api/trial?job={run['name']}&trial=bug_fix-easy-alpha__wb1")
-        self.assertEqual(trial["row"]["status"], "pass")
-        public = json.dumps(catalog) + "".join(p.read_text() for p in self.manager.records.iterdir())
-        self.assertNotIn("session-access", public)
-
-    def test_every_harness_runs_a_workbuddy_suite_with_its_own_workbuddy_agent(self):
-        state, upstream, _ = session_fixture(self.root)
-        self.addCleanup(upstream.server_close)
-        self.addCleanup(upstream.shutdown)
-        repo = workbuddy_checkout(self.root)
-        cfg = json.loads(self.manager.config_path.read_text())
-        cfg.update(auth_mode="metask", account_state_dir=str(state), workbuddy_checkout=str(repo))
-        atomic_json(self.manager.config_path, cfg)
-        request = {"suite": "workbuddy-code", "model": "metask/session-model", "tasks": ["bug_fix-easy-alpha"],
-                   "attempts": 1, "concurrency": 1}
-        gateway = f"http://127.0.0.1:{upstream.server_port}"
-        expected = {
-            "claude-code": ({"params": {"CLAUDE_CODE_VERSION": "2.1.333"}, "settings_file": wb.CLAUDE_CODE_SETTINGS,
-                             "env": {**wb.CLAUDE_CODE_ENV, "CLAUDE_CODE_EFFORT_LEVEL": "max"}},
-                            ["anthropic"], gateway + "/v1/messages"),
-            "codex": ({"params": {"CODEX_VERSION": "2.1.333", "reasoning_effort": "max"}},
-                      ["openai"], gateway + "/v1"),
-            "pi": ({"params": {"PI_VERSION": "2.1.333", "PI_THINKING": "max"}}, ["openai"], gateway + "/v1"),
-        }
-        self.assertEqual(set(wb.WORKBUDDY_HARNESSES), set(cmd.HARNESSES))
-        self.assertEqual(set(expected), set(cmd.HARNESSES))
-        host = {"METASK_SITE_URL": gateway, "FAKE_EXPECT_ACCOUNT_KEY": "session-access",
-                "CODEX_AUTH_JSON_PATH": "/host/auth.json", "ANTHROPIC_API_KEY": "host-key"}
-        for name in cmd.HARNESSES:
-            version_file, protocols, base_url = expected[name]
-            with self.subTest(harness=name), patch.dict(os.environ, host):
-                run = self.manager.launch(request, harness={"name": name, "version": "2.1.333"})
-                final = wait_run(self.manager, run["name"])
-                self.assertEqual(final["status"], "finished", final)
-                self.assertEqual(final["harness"], {"name": name, "version": "2.1.333"})
-                self.assertNotIn("metacodes", final)
-                job_root = self.manager.jobs_dir / run["name"]
-                observed = json.loads((job_root / "observed.json").read_text())
-                slug = "metacodes-" + run["name"]
-                job = observed["job"]
-                self.assertEqual((job["harness"], job["model"]), (name + "/" + slug, slug))
-                self.assertNotIn("harness_params_override", job)
-                self.assertEqual(json.loads(observed["harness_version"]),
-                                 {"harness": {**version_file, "mount": {"image_prefix": "wbh/"}}})
-                self.assertEqual((observed["model"]["model"]["protocols"], observed["base_url"]), (protocols, base_url))
-                self.assertTrue(observed["key_matches"])
-                self.assertEqual(observed["host_credentials"], [])
-                self.assertEqual(json.loads((job_root / "config.json").read_text())["agents"][0]["name"], name)
-                self.assertFalse((repo / wb.harness_versions(name) / (slug + ".yaml")).exists())
-                self.assertFalse((repo / "configs/jobs" / (slug + ".yaml")).exists())
-                self.assertEqual(self.client.request("api/job?name=" + run["name"])["summary"]["counts"]["pass"], 1)
-
-    def test_an_unregistered_workbuddy_harness_is_refused_before_side_effects(self):
-        for name in ("unknown-harness", "opencode"):
-            with self.subTest(harness=name), patch.dict(cmd.HARNESSES, {"opencode": {"protocol": "openai_chat"}}):
-                spec = {"harness": {"name": name, "version": "1.0.0"}}
-                self.assertEqual(set(cmd.HARNESSES) - set(wb.WORKBUDDY_HARNESSES), {"opencode"})
-                for entry in (wb.harness_settings, wb.harness_version_file, wb.job_documents):
-                    with self.subTest(entry=entry.__name__), self.assertRaisesRegex(ValueError, name):
-                        entry(spec)
-                with patch.object(wb, "refresh_overlay") as refresh:
-                    with self.assertRaisesRegex(ValueError, name):
-                        wb.launch(spec, {})
-                    refresh.assert_not_called()
-
-    def test_workbuddy_model_protocol_follows_the_command_registry(self):
-        spec = {"harness": {"name": "pi", "version": "1.0.0"}, "model": "metask/m", "name": "run",
-                "concurrency": 1, "attempts": 1, "jobs_dir": "/jobs", "tasks": ["t"],
-                "workbuddy": {"subset": "code"}}
-        for protocol, expected, url_env in (("openai_responses", "openai", wb.JUDGE_BASE_URL_ENV),
-                                             ("anthropic_messages", "anthropic", wb.BASE_URL_ENV)):
-            with self.subTest(protocol=protocol), patch.dict(cmd.HARNESSES["pi"], protocol=protocol):
-                model, _ = wb.job_documents(spec)
-                self.assertEqual(model["model"]["protocols"], [expected])
-                self.assertEqual(model["model"]["backend_url_env"], url_env)
-
-    def test_a_harness_version_file_maps_the_runs_reasoning_effort(self):
-        for name, effort, field, value in (("claude-code", None, "CLAUDE_CODE_EFFORT_LEVEL", "max"),
-                                           ("claude-code", "minimal", "CLAUDE_CODE_EFFORT_LEVEL", "low"),
-                                           ("claude-code", "high", "CLAUDE_CODE_EFFORT_LEVEL", "high"),
-                                           ("pi", "none", "PI_THINKING", "off"),
-                                           ("codex", "low", "reasoning_effort", "low")):
-            with self.subTest(harness=name, effort=effort):
-                document = wb.harness_version_file({"harness": {"name": name, "version": "1.0.0"},
-                                                    "model": "metask/m", "reasoning_effort": effort})
-                section = document["harness"]["env" if name == "claude-code" else "params"]
-                self.assertEqual(section[field], value)
-        for name in ("codex", "pi"):
-            document = wb.harness_version_file({"harness": {"name": name, "version": "1.0.0"}, "model": "metask/m"})
-            self.assertNotIn("reasoning_effort", document["harness"]["params"])
-            self.assertNotIn("PI_THINKING", document["harness"]["params"])
-
-    def test_a_judged_workbuddy_subset_runs_its_judge_on_the_account_route(self):
-        state, upstream, _ = session_fixture(self.root)
-        self.addCleanup(upstream.server_close)
-        self.addCleanup(upstream.shutdown)
-        repo = workbuddy_checkout(self.root, subset="web")
-        cfg = json.loads(self.manager.config_path.read_text())
-        cfg.update(auth_mode="metask", account_state_dir=str(state), workbuddy_checkout=str(repo),
-                   judges={"workbuddy-web": {"model": "metask/judge-model"}},
-                   bundle=str(workbuddy_bundle(self.root / "wb-bundle")))
-        atomic_json(self.manager.config_path, cfg)
-        with patch.dict(os.environ, {"METASK_SITE_URL": f"http://127.0.0.1:{upstream.server_port}",
-                                     "FAKE_EXPECT_ACCOUNT_KEY": "session-access"}):
-            by_id = {s["id"]: s for s in self.client.request("api/workbench")["suites"]}
-            self.assertTrue(by_id["workbuddy-web"]["ready"], by_id["workbuddy-web"]["reasons"])
+        with patch.dict(os.environ, {"METASK_SITE_URL": f"http://127.0.0.1:{upstream.server_port}"}):
+            entry = {s["id"]: s for s in self.client.request("api/workbench")["suites"]}["workbuddy-web"]
+            self.assertTrue(entry["ready"], entry["reasons"])
             run = self.client.request("api/runs", {"suite": "workbuddy-web", "model": "metask/session-model",
-                                                   "tasks": ["bug_fix-easy-alpha"], "attempts": 1, "concurrency": 16})
+                                                   "tasks": ["bug_fix-easy-alpha"], "attempts": 1, "concurrency": 1})
             final = wait_run(self.manager, run["name"])
         self.assertEqual(final["status"], "finished", final)
-        observed = json.loads((self.manager.jobs_dir / run["name"] / "observed.json").read_text())
-        slug = "metacodes-" + run["name"]
-        self.assertEqual(observed["job"]["llm_judge_override"],
-                         {"enabled": True, "mode": "in_container", "model": slug + "-judge"})
-        judge = observed["judge"]["model"]
-        self.assertEqual((judge["name"], judge["protocols"], judge["backend_key_env"]),
-                         ("judge-model", ["openai"], observed["model"]["model"]["backend_key_env"]))
-        self.assertEqual(observed["judge_base_url"], f"http://127.0.0.1:{upstream.server_port}/v1")
-        self.assertEqual(observed["job"]["orchestrator_override"], {"n_concurrent_trials": 16})
-        self.assertFalse((repo / "configs/models" / (slug + "-judge.yaml")).exists())
+        argv = json.loads((self.manager.jobs_dir / run["name"] / "argv.json").read_text())
+        verifier_env = dict(v.split("=", 1) for v in self.option(argv, "--ve"))
+        self.assertEqual(verifier_env["WEB_BENCH_LLM_JUDGE_MODE"], "full")
+        self.assertEqual(verifier_env["WEB_BENCH_LLM_TIMEOUT_SEC"], "1200")
+        self.assertEqual(verifier_env["WORKBUDDY_VERIFIER_LLM_MODEL"], "session-model")
+        self.assertTrue(verifier_env["WORKBUDDY_VERIFIER_LLM_BASE_URL"].endswith("/bench-judge/v1"))
+        self.assertTrue(verifier_env["WORKBUDDY_VERIFIER_LLM_API_KEY"].startswith("${"))
+        self.assertEqual(self.option(argv, "--verifier"), ["workbuddy_bench.judge:CompositeVerifier"])
+        self.assertEqual(final["judge"], {"model": "session-model", "via": "metask"})
 
-    def test_a_judged_workbuddy_run_reaches_the_ssh_node_with_its_judge_and_is_refused_without_one(self):
-        from bench.harbor.bench import executors
-        spec = {"runner": "workbuddy", "name": "bench-x", "suite": "workbuddy-web", "model": "metask/m",
-                "tasks": ["t"], "attempts": 1, "concurrency": 16, "workbuddy_judge": "kimi-k3.1-pro",
-                "executor": {"name": "relay-4090", "kind": "ssh", "host": "h", "user": "u"}}
-        remote = executors.RemoteRun(spec).remote_spec()
-        self.assertEqual(remote["workbuddy_judge"], "kimi-k3.1-pro")
-        self.assertIsNone(remote["max_tokens"])
-        self.assertIsNone(remote["harness"])
-        claude = {"name": "claude-code", "version": "2.1.333"}
-        self.assertEqual(executors.RemoteRun({**spec, "harness": claude}).remote_spec()["harness"], claude)
-        capped = executors.RemoteRun({**spec, "max_tokens": 32000}).remote_spec()
-        self.assertEqual(capped["max_tokens"], 32000)
-        model, job = wb.job_documents({**capped, "jobs_dir": "/j", "workbuddy": {"subset": "web"}})
-        self.assertEqual(model["model"]["params"]["max_output_tokens"], 32000)
-        self.assertNotIn("verifier_user", job)
-        judge = wb.model_document("judge", capped, "openai", wb.JUDGE_BASE_URL_ENV)
-        self.assertEqual(judge["model"]["params"]["max_output_tokens"], 32768)
-        repo = workbuddy_checkout(self.root, subset="web")
-        unjudged = {**spec, "workbuddy_judge": None, "jobs_dir": str(self.root / "jobs"),
-                    "workbuddy": {"checkout": str(repo), "subset": "web", "uv": "uv", "bash": "bash"}}
-        with self.assertRaisesRegex(ValueError, "LLM judge"):
-            wb.launch(unjudged, {"METASK_API_KEY": "k"})
-        self.assertFalse((repo / "configs/jobs/metacodes-bench-x.yaml").exists())
+    def test_a_profile_without_its_own_effort_takes_the_accounts(self):
+        from bench.harbor.bench.worker import command
+        base = {"name": "run", "model": "metask/m", "harbor": "harbor", "dataset": "d", "key_env": "K",
+                "attempts": 1, "concurrency": 1, "jobs_dir": "/j", "tasks": ["t"]}
+        for name, account in (("codex", "max"), ("pi", "none"), ("pi", "high")):
+            harness = cmd.checked_harness({"name": name, "version": "1.0.0"}, with_defaults=True)
+            self.assertEqual(harness["settings"], {})
+            with self.subTest(harness=name, account=account):
+                argv = command({**base, "harness": harness, "reasoning_effort": account})
+                self.assertEqual([a for a in argv if a.startswith("reasoning_effort=")], ["reasoning_effort=" + account])
+            own = {**harness, "settings": {"reasoning_effort": "low"}}
+            with self.subTest(harness=name, own="low"):
+                argv = command({**base, "harness": own, "reasoning_effort": account})
+                self.assertEqual([a for a in argv if a.startswith("reasoning_effort=")], ["reasoning_effort=low"])
 
-    def test_a_run_mount_image_reference_fits_dockers_image_mount_directory_name(self):
-        name = "bench-20261122-201744-334243" + "-x" * 40
-        tag = wb.run_image_tag(name)
-        self.assertNotEqual(tag, wb.run_image_tag(name + "y"))
-        key = "0" * 64 + ",src=" + tag + ",dst=/opt/metacodes"
-        self.assertLessEqual(len(key.encode().hex()), 255)
-
-    def test_workbuddy_judge_model_defaults_and_rejects_other_settings(self):
-        self.assertIsNone(wb.judge_model(suites.get("workbuddy-code"), {}))
-        self.assertEqual(wb.judge_model(suites.get("workbuddy-office"), {}), wb.DEFAULT_JUDGE_MODEL)
-        with self.assertRaises(ValueError):
-            wb.judge_model(suites.get("workbuddy-web"), {"judges": {"workbuddy-web": {"model": "x y"}}})
-        with self.assertRaises(ValueError):
-            wb.judge_model(suites.get("workbuddy-web"), {"judges": {"workbuddy-web": {"key": "k"}}})
-
-    def test_the_mount_image_is_staged_from_the_runs_bundle(self):
-        """The build context holds the bundle's own executables; a bundle
-        stage_artifacts refuses never reaches Docker."""
-        import threading
-        repo = workbuddy_checkout(self.root)
-        bundle = workbuddy_bundle(self.root / "bundle")
-        seen = self.root / "seen"
-        docker = self.root / "docker"
-        docker.write_text(f"#!/bin/sh\ncp -R \"$8\" {seen}\n")
-        docker.chmod(0o755)
-        self.assertTrue(wb.build_harness_image(repo, bundle, "t:x", threading.Event(), docker=str(docker)))
-        self.assertEqual((seen / "artifacts/bin/metacodes").read_bytes(), (bundle / "bin/metacodes").read_bytes())
-        self.assertEqual((seen / "artifacts/bin/tinykg").read_bytes(), (bundle / "vendor/tinykg/tinykg").read_bytes())
-        self.assertEqual((seen / "Dockerfile").read_bytes(), (repo / wb.HARNESS_CONTEXT / "Dockerfile").read_bytes())
-        arm = workbuddy_bundle(self.root / "arm", machine=183)
-        with self.assertRaisesRegex(ValueError, "arm.*不能用于 WorkBuddy"):
-            wb.build_harness_image(repo, arm, "t:x", threading.Event(), docker=str(self.root / "no-docker"))
-
-    def test_workbuddy_readiness_reports_an_unpinned_checkout(self):
-        repo = workbuddy_checkout(self.root, head="0" * 40)
-        ctx = suites.Context({"workbuddy_checkout": str(repo)}, self.root)
-        reasons = suites.readiness(suites.get("workbuddy-code"), ctx)
-        self.assertTrue(any("固定提交" in r for r in reasons), reasons)
-        ctx = suites.Context({"workbuddy_checkout": str(repo), "provider_config": "/x"}, self.root)
-        self.assertTrue(any("Metask" in r for r in suites.readiness(suites.get("workbuddy-sec"), ctx)))
-
-    def test_a_workbuddy_launch_reinstalls_an_outdated_overlay(self):
-        repo = workbuddy_checkout(self.root)
-        self.assertTrue(wb.overlay_current(repo))
-        codex_agent = repo / "src/workbuddy_bench/agents/codex_agent.py"
-        codex_agent.unlink()
-        self.assertFalse(wb.overlay_current(repo))
-        shutil.copy(wb.OVERLAY_SOURCE / codex_agent.relative_to(repo), codex_agent)
-        (repo / wb.AGENT).write_text("# an older overlay\n")
-        spec = {"name": "bench-x", "model": "metask/m", "tasks": ["t"], "attempts": 1, "concurrency": 1,
-                "features": ["stall_gate"], "jobs_dir": str(self.root / "jobs"), "account_gateway": "http://g",
-                "workbuddy": {"checkout": str(repo), "subset": "code", "uv": "uv", "bash": "bash"}}
-        with self.assertRaisesRegex(ValueError, "自动重装失败.*install_overlay"):
-            wb.launch(spec, {"METASK_API_KEY": "k"})
-        self.assertFalse((repo / "configs/jobs/metacodes-bench-x.yaml").exists())
-
-        def install(target):
-            shutil.copy(wb.OVERLAY_SOURCE / wb.AGENT, target / wb.AGENT)
-        with patch("scripts.eval.workbuddy.install_overlay.install", side_effect=install) as installer:
-            wb.launch(spec, {"METASK_API_KEY": "k"})
-            wb.launch({**spec, "name": "bench-y"}, {"METASK_API_KEY": "k"})
-        installer.assert_called_once_with(repo)
-        self.assertTrue(wb.overlay_current(repo))
-        self.assertTrue((repo / "configs/jobs/metacodes-bench-x.yaml").exists())
-
-    def test_overlay_refreshes_started_together_install_once(self):
-        repo = workbuddy_checkout(self.root)
-        (repo / wb.AGENT).write_text("# an older overlay\n")
-
-        def install(target):
-            time.sleep(.3)
-            shutil.copy(wb.OVERLAY_SOURCE / wb.AGENT, target / wb.AGENT)
-        with patch("scripts.eval.workbuddy.install_overlay.install", side_effect=install) as installer:
-            threads = [threading.Thread(target=wb.refresh_overlay, args=(repo,)) for _ in range(2)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-        installer.assert_called_once_with(repo)
-        self.assertTrue(wb.overlay_current(repo))
-
-    def test_each_workbuddy_launch_gets_a_proxy_port_no_one_holds(self):
-        repo = workbuddy_checkout(self.root)
-        spec = {"name": "bench-x", "model": "metask/m", "tasks": ["t"], "attempts": 1, "concurrency": 1,
-                "jobs_dir": str(self.root / "jobs"), "account_gateway": "http://g",
-                "workbuddy": {"checkout": str(repo), "subset": "code", "uv": "uv", "bash": "bash"}}
-        with socket.socket() as held:
-            held.bind(("", 0))
-            held.listen()
-            first = int(wb.launch(spec, {"METASK_API_KEY": "k", "PROXY_PORT": str(held.getsockname()[1])})[2]["PROXY_PORT"])
-            with socket.socket() as proxy:
-                proxy.bind(("", first))
-                proxy.listen()
-                second = int(wb.launch({**spec, "name": "bench-y"}, {"METASK_API_KEY": "k"})[2]["PROXY_PORT"])
-            self.assertNotIn(held.getsockname()[1], (first, second))
-        self.assertNotEqual(first, second)
-        with socket.socket() as proxy:
-            proxy.bind(("", second))
+    def test_a_pi_profile_with_max_turns_runs_a_workbuddy_suite(self):
+        from bench.harbor.bench.worker import command
+        pi = cmd.checked_harness({"name": "pi", "version": "1.0.0", "settings": {"max_turns": 10}})
+        argv = command({"harness": pi, "name": "run", "model": "metask/m", "harbor": "harbor", "key_env": "K",
+                        "attempts": 1, "concurrency": 1, "jobs_dir": "/j", "tasks": ["t"],
+                        "dataset_args": ["-p", "/d"], "task_filters": ["t"],
+                        "harbor_options": suites.harbor_options(suites.get("workbuddy-code"))})
+        self.assertIn("max_turns=10", self.option(argv, "--ak"))
+        self.assertEqual(self.option(argv, "--verifier"), ["workbuddy_bench.judge:CompositeVerifier"])
 
 
 if __name__ == "__main__":

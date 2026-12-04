@@ -549,6 +549,7 @@ pub const Environment = struct {
         defer subagent_prompt.deinit(self.allocator);
         const subagent_system_prompt = subagent_prompt.text;
 
+        const kg_inputs = self.session.kgRunInputs();
         const child = core.subagent.spawnAgentSink(
             self.allocator,
             if (budget_provider) |*provider|
@@ -584,6 +585,8 @@ pub const Environment = struct {
                 .home_dir = self.session.workspace.home,
                 .state_root = self.session.workspace.state_root,
                 .additional_dirs = self.session.permission_ctx.match_ctx.additional_dirs,
+                .kg = kg_inputs.kg,
+                .kg_projects_dir = kg_inputs.projects_dir,
             },
             &child_backend,
         ) catch |run_error| {

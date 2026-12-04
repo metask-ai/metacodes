@@ -1,12 +1,14 @@
 const std = @import("std");
-const app_mod = @import("../app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const cmd_output = @import("cmd_output.zig");
 const command = @import("metacodes-internal").teamwork.command;
 const interview = @import("metacodes-internal").teamwork.interview;
 const types = @import("metacodes-internal").teamwork.types;
 const progress = @import("metacodes-internal").teamwork.progress;
+const teamwork_board = @import("teamwork_board.zig");
 const agent_tree = @import("tui/widget/agent_tree.zig");
 const session_theme = @import("tui/session_theme.zig");
+const teamwork_host = @import("metacodes-runner").teamwork_host;
 
 pub const LineReader = struct {
     ctx: *anyopaque,
@@ -19,7 +21,7 @@ pub const LineReader = struct {
 
 pub const Session = struct {
     job: ?*command.Background = null,
-    board: progress.Board = .init(std.heap.c_allocator),
+    board: teamwork_board.Board = .init(std.heap.c_allocator),
 
     pub fn deinit(self: *Session) void {
         defer self.board.deinit();
@@ -29,57 +31,6 @@ pub const Session = struct {
         job.stop();
     }
 };
-
-pub fn appHost(app: *app_mod.App) command.AppHost {
-    return .{ .ctx = app, .vtable = &app_host_vtable };
-}
-
-const app_host_vtable: command.AppHost.VTable = .{
-    .view = view,
-    .publishMcpServers = publishMcpServers,
-    .makeBackgroundProvider = makeBackgroundProvider,
-    .rememberObservation = rememberObservation,
-};
-
-fn appOf(ctx: *anyopaque) *app_mod.App {
-    return @ptrCast(@alignCast(ctx));
-}
-
-fn view(ctx: *anyopaque) command.AppHost.View {
-    const app = appOf(ctx);
-    return .{
-        .allocator = app.allocator,
-        .active_model = app.activeModel(),
-        .abort = &app.abort,
-        .seat = .{
-            .preview = app.config.preview.features(),
-            .provider = app.provider(),
-            .anthropic_client = app.anthropicClientOrNull(),
-            .tool_defs = app.tool_defs,
-            .permission_ctx = &app.permission_ctx,
-            .host_sandbox = app.sandboxPtr(),
-            .home_dir = app.homeDir(),
-            .state_root = app.stateRoot(),
-            .artifact_root = app.sessionDir() orelse "",
-            .session = app.session_id,
-        },
-    };
-}
-
-fn publishMcpServers(ctx: *anyopaque) anyerror!void {
-    return appOf(ctx).publishMcpServers();
-}
-
-fn makeBackgroundProvider(ctx: *anyopaque) anyerror!command.AppHost.OwnedProvider {
-    const jobs = if (appOf(ctx).agent_jobs) |*registry| registry else return error.TeamworkBackgroundUnavailable;
-    return jobs.makeProvider();
-}
-
-fn rememberObservation(ctx: *anyopaque, text: []const u8, schema_type: []const u8) bool {
-    const kg = if (appOf(ctx).kg) |*client| client else return false;
-    _ = kg.remember(.observation, text, schema_type, false) catch return false;
-    return true;
-}
 
 pub const usage =
     \\Usage: /teamwork [skip-interview] [seats=<role>:<harness>[:<model>],...] <request>
@@ -113,7 +64,7 @@ pub fn handle(app: *app_mod.App, allocator: std.mem.Allocator, session: *Session
     var prompter_state: Prompter = .{ .app = app, .allocator = allocator, .reader = reader };
     defer prompter_state.deinit();
     cmd_output.print("Preparing the teamwork run; unless the request says [skip-interview], the interviewer drafts the task first…\n", .{});
-    const result = command.startInteractive(appHost(app), app.cwdAbs(), args, prompter_state.prompter(), &session.board);
+    const result = command.startInteractive(teamwork_host.appHost(app), app.cwdAbs(), args, prompter_state.prompter(), session.board.display());
     app.abort.reset();
     settleBoard(&session.board, result);
     const outcome = result catch |err| {
@@ -132,7 +83,7 @@ pub fn handle(app: *app_mod.App, allocator: std.mem.Allocator, session: *Session
     }
 }
 
-fn settleBoard(board: *progress.Board, result: anyerror!command.Interactive) void {
+fn settleBoard(board: *teamwork_board.Board, result: anyerror!command.Interactive) void {
     const outcome = result catch return board.clear();
     if (outcome != .started) board.clear();
 }
@@ -175,7 +126,7 @@ fn showResumeHint(job: *command.Background) void {
     }
 }
 
-fn showProgress(allocator: std.mem.Allocator, board: *progress.Board) bool {
+fn showProgress(allocator: std.mem.Allocator, board: *teamwork_board.Board) bool {
     var copy = (board.read(allocator) catch return false) orelse return false;
     defer copy.deinit();
     const text = agent_tree.renderTeamwork(allocator, session_theme.theme, copy.snapshot(), null) catch return false;
@@ -230,7 +181,7 @@ fn eqlAny(text: []const u8, options: []const []const u8) bool {
 
 test "teamwork REPL: an interview that starts no run leaves no progress panel behind" {
     const runtime = @import("metacodes-internal").teamwork.runtime;
-    var board = progress.Board.init(std.testing.allocator);
+    var board = teamwork_board.Board.init(std.testing.allocator);
     defer board.deinit();
     const id = try types.RunId.parse("run-1");
     const seats = [_]runtime.SeatSnapshot{.{ .id = types.seatIdFor(.interviewer, 1), .role = .interviewer, .harness = .metacodes, .status = .needs_you }};

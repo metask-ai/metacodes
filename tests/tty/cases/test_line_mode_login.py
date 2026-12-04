@@ -40,6 +40,7 @@ def _line_mode_login(bin_path, mock, wait_for_second_turn):
             proc.stdin.write(b"/login metask\n")
             proc.stdin.flush()
             assert _wait(lambda: len(mock.sessions) >= 2), "the second sign-in was never issued"
+            assert mock.device_requests, "/login metask in line mode signs in with a device code"
             time.sleep(1.0)
             proc.stdin.write(b"second message\n")
             proc.stdin.flush()

@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
 const testing = std.testing;
 const ppaths = @import("platform").paths;
@@ -87,7 +88,7 @@ const Case = struct {
         var argv: std.ArrayList(?[*:0]const u8) = .empty;
         for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         try argv.append(a, null);
-        const out = try cc.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, cc.tools_common.MAX_SPAWN_CAPTURE_BYTES, self.work);
+        const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, self.work);
         errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
         try testing.expectEqual(@as(i32, 0), out.exit_code);
         try testing.expectEqual(@as(usize, 1), server.requestCount());

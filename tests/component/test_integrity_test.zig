@@ -13,7 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const ti = cc.test_integrity;
 const gate_mod = cc.check_gate;

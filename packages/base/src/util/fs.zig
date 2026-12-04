@@ -419,6 +419,62 @@ test "testing.isFixturePath: refuses anything outside <tmpRoot>/cc-zig-" {
 
 const pfs = @import("platform").fs;
 
+/// Temp file + fsync + rename, 0600, with the parent created on demand — the
+/// same durability contract `config_store` uses, for the same reason: a partial
+/// write here costs the user their login.
+pub fn writeAtomicPrivate(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
+    if (std.fs.path.dirname(path)) |dir| mkdirParents(dir) catch {};
+    const temp = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    defer allocator.free(temp);
+    const temp_z = try allocator.dupeZ(u8, temp);
+    defer allocator.free(temp_z);
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+
+    // Remove a stale temp first, then create exclusively without following a
+    // pre-created symlink. The unlink+EXCL pair ensures the temp path cannot
+    // redirect token bytes to an attacker-chosen target.
+    _ = pfs.unlinkPath(temp_z) catch {};
+    const fd = pfs.open(temp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600);
+    if (fd < 0) return error.PersistFailed;
+    var wrote: usize = 0;
+    while (wrote < bytes.len) {
+        const n = pfs.write(fd, bytes[wrote..]);
+        if (n <= 0) {
+            pfs.close(fd);
+            _ = pfs.unlinkPath(temp_z) catch {};
+            return error.PersistFailed;
+        }
+        wrote += @intCast(n);
+    }
+    pfs.fsyncChecked(fd) catch {
+        pfs.close(fd);
+        _ = pfs.unlinkPath(temp_z) catch {};
+        return error.PersistFailed;
+    };
+    pfs.close(fd);
+    if (pfs.renameReplace(temp_z.ptr, path_z.ptr) != 0) {
+        _ = pfs.unlinkPath(temp_z) catch {};
+        return error.PersistFailed;
+    }
+    // Directory fsync is best effort: the file itself is already fsynced and
+    // renamed, and some filesystems / sandboxes refuse to open or sync a
+    // directory. Failing the rotation here would be worse than a rare lost
+    // rename after power loss.
+    fsyncParentDir(allocator, path) catch {};
+}
+
+fn fsyncParentDir(allocator: std.mem.Allocator, path: []const u8) !void {
+    if (@import("builtin").os.tag == .windows) return;
+    const dir = std.fs.path.dirname(path) orelse ".";
+    const dir_z = try allocator.dupeZ(u8, dir);
+    defer allocator.free(dir_z);
+    const fd = pfs.open(dir_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    if (fd < 0) return error.OpenFailed;
+    defer _ = pfs.close(fd);
+    try pfs.fsyncChecked(fd);
+}
+
 test "removeTeamDirTree: 删 teams 子树 + 护栏拒非 teams 路径 + 不跟随 symlink" {
     var hb: [256]u8 = undefined;
     // 造 {root}/teams/proj/{config.json, inboxes/bob.json}(root 在 <tmpRoot>/cc-zig-)。

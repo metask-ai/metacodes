@@ -149,7 +149,7 @@ fn dispatchKey(state: *UiState, key: input.Key, now_ms: i64, pasted: bool) Effec
         return .{ .action = .picker_key, .picker_key = .cancel };
     }
     if (ix.picker_open and key != .ctrl_c and key != .ctrl_d) {
-        const mapped: ?@import("../model_picker.zig").Key = switch (key) {
+        const mapped: ?@import("metacodes-runner").model_picker.Key = switch (key) {
             .up => .up,
             .down => .down,
             .page_up => .page_up,

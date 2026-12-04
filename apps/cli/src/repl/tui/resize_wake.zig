@@ -1,9 +1,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const platform = @import("metacodes-internal").platform;
+const platform = @import("platform");
 const pfs = platform.fs;
 const platform_term = platform.terminal;
-const util_time = @import("metacodes-internal").util.time;
+const util_time = @import("metacodes-base").util.time;
 
 const signals = builtin.os.tag != .windows;
 

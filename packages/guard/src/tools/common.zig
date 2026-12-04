@@ -4,7 +4,7 @@ const pfs = @import("platform").fs;
 const process = @import("platform").process;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const artifact_store = @import("../core/tool_result_artifact.zig");
-const log = @import("metacodes-base").util.log;
+const spawn = @import("metacodes-base").util.spawn;
 const util_time = @import("metacodes-base").util.time;
 const util_json = @import("metacodes-base").util.json;
 
@@ -200,18 +200,16 @@ pub fn spawnCaptureStdoutAbortable(
     allocator: std.mem.Allocator,
     abort: ?*const AbortSignal,
 ) ![]u8 {
-    return spawnCaptureStdoutAbortableTimed(argv, allocator, abort, 0);
+    return spawn.captureStdout(argv, allocator, abort, 0, 0);
 }
 
-/// spawnCaptureStdoutAbortable 的增强版：额外 timeout_ms 参数。
-/// timeout_ms == 0 表示无超时；> 0 则在 wall-clock 超过 timeout_ms 后 killGroup 并返 error.Timeout。
 pub fn spawnCaptureStdoutAbortableTimed(
     argv: []const ?[*:0]const u8,
     allocator: std.mem.Allocator,
     abort: ?*const AbortSignal,
     timeout_ms: u64,
 ) ![]u8 {
-    return spawnCaptureStdoutAbortableTimedCapped(argv, allocator, abort, timeout_ms, 0);
+    return spawn.captureStdout(argv, allocator, abort, timeout_ms, 0);
 }
 
 /// 巨型仓库防护变体:max_bytes>0 时,捕获到 ≥max_bytes 就 killpg 子进程并返回已读部分
@@ -224,7 +222,7 @@ pub fn spawnCaptureStdoutCapped(
     timeout_ms: u64,
     max_bytes: usize,
 ) ![]u8 {
-    return spawnCaptureStdoutAbortableTimedCapped(argv, allocator, abort, timeout_ms, max_bytes);
+    return spawn.captureStdout(argv, allocator, abort, timeout_ms, max_bytes);
 }
 
 /// v39 G2(终局取证:并行工具爆发下受限容器 fork 压力,Glob/Grep SpawnError
@@ -237,48 +235,6 @@ pub fn captureWithSpawnRetry(
     opts: process.CaptureOpts,
 ) process.CaptureError!process.Captured {
     return process.captureWithSpawnRetry(argv, allocator, opts);
-}
-
-fn spawnCaptureStdoutAbortableTimedCapped(
-    argv: []const ?[*:0]const u8,
-    allocator: std.mem.Allocator,
-    abort: ?*const AbortSignal,
-    timeout_ms: u64,
-    max_bytes: usize,
-) ![]u8 {
-    logSpawnArgv(argv, timeout_ms);
-    // 委托可移植 platform/process.zig。stdout-only(want_stderr=false → 子进程 stderr→null/NUL,
-    // 不泄漏污染 TUI)。abort 包 opaque 回调。行为对齐:timeout→error.Timeout/abort→error.Aborted/
-    // cap→Ok部分/error.SpawnError。
-    const AbortBridge = struct {
-        fn poll(ctx: ?*const anyopaque) bool {
-            const a: *const AbortSignal = @ptrCast(@alignCast(ctx.?));
-            return a.isAborted();
-        }
-    };
-    const r = captureWithSpawnRetry(argv, allocator, .{
-        .timeout_ms = timeout_ms,
-        .max_bytes = if (max_bytes == 0) std.math.maxInt(usize) else max_bytes,
-        .want_stderr = false,
-        .abort_ctx = @ptrCast(abort),
-        .abort_poll = if (abort != null) AbortBridge.poll else null,
-    }) catch |e| switch (e) {
-        error.Timeout => return error.Timeout,
-        error.Aborted => return error.Aborted,
-        error.OutOfMemory => return error.OutOfMemory,
-        // 子进程自己交代的失败原样上抛(process.takeLastSpawnFailure 有原因),
-        // 让工具层能说清是 cwd 没了还是程序起不来,而不是笼统的 SpawnError。
-        error.ChildChdirFailed, error.ChildExecFailed => return e,
-        else => return error.SpawnError,
-    };
-    allocator.free(r.stderr); // want_stderr=false → 空 slice，defensive free
-    return r.stdout;
-}
-
-/// 把 argv 打印成可读形式，最多取前 N 个参数防止日志爆炸。
-fn logSpawnArgv(argv: []const ?[*:0]const u8, timeout_ms: u64) void {
-    var buf: [1024]u8 = undefined;
-    log.info("spawn", "exec argv=[{s}] timeout_ms={d}", .{ process.describeArgv(&buf, argv), timeout_ms });
 }
 
 fn exitCode(status: c_int) i32 {
@@ -327,7 +283,7 @@ pub fn spawnCaptureToSpoolTimed(
     cwd: ?[]const u8,
 ) !SpoolSpawnOut {
     if (max_bytes == 0 or stderr_max_bytes == 0) return error.InvalidCaptureLimit;
-    logSpawnArgv(argv, timeout_ms);
+    spawn.logArgv(argv, timeout_ms);
 
     var stdout = try artifact_store.Capture.begin(allocator, artifact_root, max_bytes);
     errdefer stdout.deinit();
@@ -424,7 +380,7 @@ fn processLabel(argv: []const ?[*:0]const u8) []const u8 {
 }
 
 /// spawn 子进程并同时捕获 stdout 和 stderr 到两个独立 buffer，返回 exit_code。
-/// 与 spawnCaptureStdoutAbortableTimed 语义一致（abort/timeout 行为、进程组、kill 策略相同），
+/// 与 util.spawn.captureStdout 语义一致（abort/timeout 行为、进程组、kill 策略相同），
 /// 区别只在于多了一条 stderr pipe。给 Bash tool 使用，让模型能看到错误信息。
 ///
 /// timeout_ms == 0 无超时；>0 时超时返 error.Timeout（已发 kill）。abort 触发返 error.Aborted。
@@ -487,7 +443,7 @@ fn captureTimed(
     cwd: ?[]const u8,
     tree_stop: process.TreeStop,
 ) !SpawnOut {
-    logSpawnArgv(argv, timeout_ms);
+    spawn.logArgv(argv, timeout_ms);
     // 委托可移植 platform/process.zig(POSIX fork+poll / Windows CreateProcessW+reader线程)。
     // AbortSignal / tick_fn 包成 opaque 回调(process 层不依赖 util/abort)。行为对齐:
     // timeout→error.Timeout、abort→error.Aborted、cap 命中→Ok 部分、tick label=basename(argv0)。

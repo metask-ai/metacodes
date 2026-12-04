@@ -28,10 +28,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
 
-const ui_request = cc.ui_request;
+const ui_request = core.ui_request;
 
 const MOCK_MCP = "zig-out/bin/mock_mcp_server";
 /// The mock lists `echo` with no annotations; registered under server `plc`.
@@ -217,7 +218,7 @@ const Session = struct {
         const argv = [_][*:0]const u8{ "metacodes", "--permission", mode, "--base-url", url.ptr, "--model", "test-model" };
         const config = cc.parseArgsForTest(&argv, a);
         try std.testing.expect(config.parse_error == null);
-        try std.testing.expectEqual(cc.types_mod.McpConnect.app_init, config.mcp_connect);
+        try std.testing.expectEqual(core.types_mod.McpConnect.app_init, config.mcp_connect);
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
         self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
@@ -231,7 +232,7 @@ const Session = struct {
 
     /// One turn on the canonical host Run options with `host` answering
     /// permission requests, as `--web` and `serve` attach their dialog.
-    fn turn(self: *Session, host: *Host) !cc.agent_loop.StopReason {
+    fn turn(self: *Session, host: *Host) !core.agent_loop.StopReason {
         const app = self.app;
         try app.conversation.appendText(.user, "set the conveyor speed");
         var options = cc.session_service.buildRunOptions(app, null);
@@ -239,9 +240,9 @@ const Session = struct {
         options.ui_requester = host.requester();
         app.permission_ctx.ui_requester = host.requester();
         defer app.permission_ctx.ui_requester = null;
-        var render = cc.writer_backend.WriterBackend.initNull();
+        var render = core.writer_backend.WriterBackend.initNull();
         const backend = render.backend();
-        const result = try cc.agent_loop.run(
+        const result = try core.agent_loop.run(
             &app.conversation,
             app.provider(),
             app.tool_defs,
@@ -287,7 +288,7 @@ fn expectCase(case: Case) !void {
     try std.testing.expectEqualStrings("plc", entry.mcp_server.?);
 
     var host = Host{ .home = &home, .answer = case.answer };
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, try session.turn(&host));
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try session.turn(&host));
     errdefer std.debug.print("mode={s} allow={s}: asked {d} time(s), server saw {d} tools/call\n", .{
         case.mode,
         case.allow_rule orelse "-",
@@ -372,7 +373,7 @@ test "L2 #473 on the same App, Read runs without asking in default; Grep, Glob a
     const app = session.app;
 
     var host = Host{ .home = &home, .answer = .deny_once };
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, try session.turn(&host));
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try session.turn(&host));
     try std.testing.expectEqual(@as(usize, 0), host.asked);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     try std.testing.expect(std.mem.indexOf(u8, server.requestAt(1).?.body(), "600 rpm") != null);
@@ -389,13 +390,13 @@ test "L2 #473 on the same App, Read runs without asking in default; Grep, Glob a
     for (calls) |call| {
         try std.testing.expect(app.dyn_registry.category(call.name) == null);
         try std.testing.expectEqual(
-            cc.permission.PermissionResult.allow,
-            cc.permission.checkPermissionClassified(&app.permission_ctx, call.name, call.args, app.dyn_registry.category(call.name)),
+            core.permission.PermissionResult.allow,
+            core.permission.checkPermissionClassified(&app.permission_ctx, call.name, call.args, app.dyn_registry.category(call.name)),
         );
     }
     // The same pass on the MCP tool asks.
     try std.testing.expectEqual(
-        cc.permission.PermissionResult.ask,
-        cc.permission.checkPermissionClassified(&app.permission_ctx, MCP_TOOL, "{\"message\":\"x\"}", app.dyn_registry.category(MCP_TOOL)),
+        core.permission.PermissionResult.ask,
+        core.permission.checkPermissionClassified(&app.permission_ctx, MCP_TOOL, "{\"message\":\"x\"}", app.dyn_registry.category(MCP_TOOL)),
     );
 }

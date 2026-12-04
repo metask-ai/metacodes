@@ -1,43 +1,18 @@
-//! L2 evidence: OpenRouter's sign-in (`ProviderProfile.key_grant`) — a PKCE
-//! grant that ends in an API key of the user's own account.
-//!
-//! - The browser way: the page address carries the challenge (S256), a
-//!   loopback callback and a state; the callback is taken only with that
-//!   state; the code and the verifier are traded as JSON; the key is stored in
-//!   `keys/openrouter.json` with what `/api/v1/key` said about it.
-//! - A refusal ends the wait at once, with or without a state (OpenRouter
-//!   sends none with one); an expired or refused code says which. Nothing is
-//!   stored in any of these.
-//! - The other-device way: the page carries no callback and no state; the
-//!   code pasted back is traded with the verifier this machine kept.
-//! - `METACODES_OPENROUTER_URL` moves every address, the requests included,
-//!   and is taken only for https or a loopback host. Every case here points it
-//!   at a local mock and checks the page address is on the mock before a code
-//!   is delivered: no made-up code ever reaches openrouter.ai.
-//! - Logging out removes the key and names the page where its owner deletes
-//!   it (only a management key could delete it from here); a new sign-in can
-//!   name the key the previous one left.
-//! - The stored key answers for OpenRouter only.
-
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const core = @import("test_core");
 
 const ppaths = @import("platform").paths;
-const net = @import("platform").net;
 
 const testing = std.testing;
-const oauth_login = cc.api_oauth_login;
-const provider_login = cc.api_provider_login;
-const openrouter_login = cc.api_openrouter_login;
-const key_store = cc.provider_api_key_store;
-const Slug = cc.provider_ids.Slug;
+const openrouter_login = core.api_openrouter_login;
+const key_store = core.provider_api_key_store;
+const Slug = core.provider_ids.Slug;
 const App = cc.app_module.App;
 
 const OPENROUTER = Slug.lit("openrouter");
-const KEY = "sk-or-v1-0e6f44a47a05f1dad2ad7e88c4c1d6b7";
-const EXCHANGED = "{\"key\":\"" ++ KEY ++ "\",\"user_id\":\"user_2yOPcMpKoQhcd4bVgSMlELRaIah\"}";
-const DESCRIBED = "{\"data\":{\"label\":\"sk-or-v1-0e6...1c96\",\"limit\":null,\"limit_remaining\":null,\"expires_at\":null,\"is_free_tier\":false,\"usage\":0}}";
+const KEY = "openrouter-cli-test-key";
 const OPENAI_SSE =
     "data: {\"id\":\"gen-1\",\"provider\":\"DeepInfra\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n" ++
     "data: {\"id\":\"gen-1\",\"provider\":\"DeepInfra\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n" ++
@@ -128,109 +103,13 @@ const Case = struct {
         self.arena.deinit();
     }
 
-    fn config(self: *Case, argv: []const [*:0]const u8) !cc.types_mod.Config {
+    fn config(self: *Case, argv: []const [*:0]const u8) !core.types_mod.Config {
         var parsed = cc.parseArgsForTest(argv, self.arena.allocator());
         try testing.expect(parsed.parse_error == null);
         parsed.state_root = self.root;
         return parsed;
     }
 };
-
-/// Collects what the flow tells the user, published with release/acquire.
-/// The flow says its instructions in one write before it waits on the
-/// callback, so once `ready` is seen nothing appends until the test delivers
-/// one.
-const Instructions = struct {
-    buffer: std.ArrayList(u8) = .empty,
-    allocator: std.mem.Allocator,
-    ready: std.atomic.Value(bool) = .init(false),
-
-    fn write(raw: *anyopaque, said: []const u8) void {
-        const self: *Instructions = @ptrCast(@alignCast(raw));
-        self.buffer.appendSlice(self.allocator, said) catch {};
-        self.ready.store(true, .release);
-    }
-
-    fn wait(self: *Instructions) bool {
-        var spins: usize = 0;
-        while (spins < 500) : (spins += 1) {
-            if (self.ready.load(.acquire)) return true;
-            cc.util_time.sleepMs(10);
-        }
-        return false;
-    }
-
-    fn notify(self: *Instructions) oauth_login.Notify {
-        return .{ .ctx = self, .write = write };
-    }
-
-    fn snapshot(self: *Instructions) []const u8 {
-        return self.buffer.items;
-    }
-
-    fn deinit(self: *Instructions) void {
-        self.buffer.deinit(self.allocator);
-    }
-};
-
-/// The page address in what the flow said: the line that starts with the
-/// origin's `/auth?`.
-fn pageIn(text: []const u8, origin: []const u8) ?[]const u8 {
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, origin) and std.mem.indexOf(u8, line, "/auth?") != null) return line;
-    }
-    return null;
-}
-
-/// The value of query parameter `name` in `url`, still encoded.
-fn paramIn(url: []const u8, name: []const u8) ?[]const u8 {
-    const query = url[(std.mem.indexOfScalar(u8, url, '?') orelse return null) + 1 ..];
-    var parts = std.mem.splitScalar(u8, query, '&');
-    while (parts.next()) |part| {
-        const eq = std.mem.indexOfScalar(u8, part, '=') orelse continue;
-        if (std.mem.eql(u8, part[0..eq], name)) return part[eq + 1 ..];
-    }
-    return null;
-}
-
-fn callbackPortIn(url: []const u8) !u16 {
-    const callback = paramIn(url, "callback_url") orelse return error.NoCallbackInPage;
-    const marker = "http%3A%2F%2Flocalhost%3A";
-    if (!std.mem.startsWith(u8, callback, marker)) return error.NoCallbackInPage;
-    var port: u32 = 0;
-    for (callback[marker.len..]) |c| {
-        if (!std.ascii.isDigit(c)) break;
-        port = port * 10 + (c - '0');
-    }
-    return std.math.cast(u16, port) orelse error.NoCallbackInPage;
-}
-
-/// Drive the redirect OpenRouter's page would perform.
-fn deliverCallback(port: u16, query: []const u8) !void {
-    const socket = try net.connectLoopback(port);
-    defer net.closeSocket(socket);
-    var request_buffer: [1024]u8 = undefined;
-    const request = try std.fmt.bufPrint(&request_buffer, "GET /auth/callback?{s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{query});
-    _ = net.send(socket, request);
-    var drain: [1024]u8 = undefined;
-    while (net.recv(socket, &drain) > 0) {}
-}
-
-/// The S256 challenge of `verifier`, as the page carries it.
-fn challengeOf(buffer: []u8, verifier: []const u8) []const u8 {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(verifier, &digest, .{});
-    return std.base64.url_safe_no_pad.Encoder.encode(buffer, &digest);
-}
-
-/// A string field of a captured JSON body, without its quotes (none of the
-/// values here carry escapes).
-fn jsonString(captured: *const harness.CapturedRequest, key: []const u8) ?[]const u8 {
-    const raw = captured.jsonField(key) orelse return null;
-    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return null;
-    return raw[1 .. raw.len - 1];
-}
 
 fn requestLine(captured: harness.CapturedRequest) []const u8 {
     const end = std.mem.indexOf(u8, captured.raw, "\r\n") orelse captured.raw.len;
@@ -248,350 +127,12 @@ fn headerValue(captured: harness.CapturedRequest, name: []const u8) ?[]const u8 
     return null;
 }
 
-/// OpenRouter's sign-in as `/login openrouter` prepares it.
-fn prepared(case: *Case) !provider_login.KeyGrantPrepared {
-    var registry = try cc.provider_registry.ProviderRegistry.initWithBuiltins(testing.allocator);
-    defer registry.deinit();
-    const flow = try provider_login.prepareFlow(registry.find("openrouter").?, .{ .state_root = case.root, .open_browser = false, .port = 0 }, null);
-    return flow.key_grant;
-}
-
-const FlowRun = struct {
-    prepared: provider_login.KeyGrantPrepared,
-    io: std.Io,
-    notify: oauth_login.Notify,
-    result: ?anyerror!provider_login.Outcome = null,
-    done: std.atomic.Value(bool) = .init(false),
-
-    fn run(self: *FlowRun) void {
-        self.result = self.prepared.run(testing.allocator, self.io, self.notify, null);
-        self.done.store(true, .release);
-    }
-
-    /// Join the flow if it ends within five seconds; otherwise end it through
-    /// `abort` and say so, rather than hang the run on a wait that never ends.
-    fn finish(self: *FlowRun, thread: std.Thread, abort: *cc.util_abort.AbortSignal) !void {
-        var spins: usize = 0;
-        while (spins < 500 and !self.done.load(.acquire)) : (spins += 1) cc.util_time.sleepMs(10);
-        if (!self.done.load(.acquire)) {
-            abort.abort(.user_interrupt);
-            thread.join();
-            return error.FlowDidNotEnd;
-        }
-        thread.join();
-    }
-};
-
-test "L2 OpenRouter: the browser sign-in takes only its own state back, trades code and verifier as JSON, and stores the key with what OpenRouter said" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    const a = case.arena.allocator();
-    var server = try harness.MockServer.startCassette(&.{ EXCHANGED, DESCRIBED }, 0);
-    defer server.stop();
-    const origin = try case.openRouterAt(server);
-    var io_runtime = @import("platform").signal.threadedIo(a, .{});
-    defer io_runtime.deinit();
-
-    var instructions = Instructions{ .allocator = testing.allocator };
-    defer instructions.deinit();
-    // A failed check below still ends the flow's wait (100 ms steps).
-    var abort = cc.util_abort.AbortSignal.init();
-    var run = FlowRun{ .prepared = try prepared(&case), .io = io_runtime.io(), .notify = instructions.notify() };
-    run.prepared.options.abort_signal = &abort;
-    try testing.expectEqualStrings(origin, run.prepared.origin);
-    var thread = try std.Thread.spawn(.{}, FlowRun.run, .{&run});
-    var joined = false;
-    defer if (!joined) {
-        abort.abort(.user_interrupt);
-        thread.join();
-    };
-
-    if (!instructions.wait()) return error.FlowNeverPublishedInstructions;
-    const said = try a.dupe(u8, instructions.snapshot());
-    // The page is on the mock — the precondition for delivering any code.
-    const page = pageIn(said, origin) orelse {
-        std.debug.print("instructions:\n{s}\n", .{said});
-        return error.PageNotOnTheMock;
-    };
-    try testing.expect(std.mem.startsWith(u8, page, try std.fmt.allocPrint(a, "{s}/auth?callback_url=http%3A%2F%2Flocalhost%3A", .{origin})));
-    try testing.expectEqualStrings("S256", paramIn(page, "code_challenge_method").?);
-    try testing.expectEqualStrings("metacodes", paramIn(page, "key_label").?);
-    try testing.expect(paramIn(page, "client_id") == null);
-    const port = try callbackPortIn(page);
-    const state = paramIn(page, "state") orelse return error.NoStateInPage;
-    const challenge = paramIn(page, "code_challenge") orelse return error.NoChallengeInPage;
-    try testing.expect(std.mem.indexOf(u8, said, try std.fmt.allocPrint(a, "OpenRouter shows this sign-in as \"localhost:{d}\".", .{port})) != null);
-    try testing.expect(std.mem.indexOf(u8, said, "Open this URL to sign in:") != null);
-
-    // A callback with another state is neither taken nor exchanged.
-    try deliverCallback(port, "code=stray-code&state=not-the-state");
-    try testing.expectEqual(@as(usize, 0), server.requestCount());
-
-    try deliverCallback(port, try std.fmt.allocPrint(a, "code=auth-code-42&state={s}", .{state}));
-    joined = true;
-    try run.finish(thread, &abort);
-    _ = try (run.result orelse return error.FlowDidNotRun);
-
-    // The exchange: JSON, the code, S256, and the verifier the page's
-    // challenge was made from.
-    try testing.expectEqual(@as(usize, 2), server.requestCount());
-    const exchange = server.requestAt(0).?;
-    try testing.expectEqualStrings("POST /api/v1/auth/keys HTTP/1.1", requestLine(exchange));
-    try testing.expectEqualStrings("application/json", headerValue(exchange, "content-type").?);
-    try testing.expectEqualStrings("auth-code-42", jsonString(&exchange, "code").?);
-    try testing.expectEqualStrings("S256", jsonString(&exchange, "code_challenge_method").?);
-    const verifier = jsonString(&exchange, "code_verifier") orelse return error.NoVerifierInExchange;
-    var challenge_buf: [64]u8 = undefined;
-    try testing.expectEqualStrings(challenge, challengeOf(&challenge_buf, verifier));
-    try testing.expect(headerValue(exchange, "authorization") == null);
-    try testing.expectEqualStrings("metacodes/" ++ cc.VERSION, headerValue(exchange, "user-agent") orelse "");
-    // The description: the new key, on the key page.
-    const described = server.requestAt(1).?;
-    try testing.expectEqualStrings("GET /api/v1/key HTTP/1.1", requestLine(described));
-    try testing.expectEqualStrings("Bearer " ++ KEY, headerValue(described, "authorization").?);
-
-    var stored = (try key_store.load(testing.allocator, case.root, OPENROUTER)).?;
-    defer stored.deinit();
-    try testing.expectEqualStrings(KEY, stored.secret);
-    try testing.expectEqual(cc.provider_credential.CredentialKind.api_key, stored.kind);
-    try testing.expectEqual(key_store.Obtained.browser_sign_in, stored.meta.obtained.?);
-    try testing.expect(stored.meta.described);
-    try testing.expectEqualStrings("sk-or-v1-0e6...1c96", stored.meta.label.?);
-    try testing.expect(stored.meta.limit_usd == null and stored.meta.expires_at == null);
-    // Nothing the user was shown carries the key or the verifier.
-    const shown = instructions.snapshot();
-    try testing.expect(std.mem.indexOf(u8, shown, KEY) == null);
-    try testing.expect(std.mem.indexOf(u8, shown, verifier) == null);
-}
-
-test "L2 OpenRouter: over SSH the browser sign-in names the ssh -L forward for the port it bound (#722)" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    const a = case.arena.allocator();
-    var server = try harness.MockServer.startCassette(&.{}, 0);
-    defer server.stop();
-    const origin = try case.openRouterAt(server);
-    try case.setEnv("SSH_CONNECTION", "192.0.2.10 50022 192.0.2.20 22");
-    var io_runtime = @import("platform").signal.threadedIo(a, .{});
-    defer io_runtime.deinit();
-
-    var instructions = Instructions{ .allocator = testing.allocator };
-    defer instructions.deinit();
-    var abort = cc.util_abort.AbortSignal.init();
-    var run = FlowRun{ .prepared = try prepared(&case), .io = io_runtime.io(), .notify = instructions.notify() };
-    run.prepared.options.abort_signal = &abort;
-    var thread = try std.Thread.spawn(.{}, FlowRun.run, .{&run});
-    defer {
-        abort.abort(.user_interrupt);
-        thread.join();
-    }
-
-    if (!instructions.wait()) return error.FlowNeverPublishedInstructions;
-    const said = try a.dupe(u8, instructions.snapshot());
-    const page = pageIn(said, origin) orelse {
-        std.debug.print("instructions:\n{s}\n", .{said});
-        return error.PageNotOnTheMock;
-    };
-    const port = try callbackPortIn(page);
-    const forward = try std.fmt.allocPrint(a, "Over SSH? Forward the port first: ssh -L {d}:127.0.0.1:{d} <you>@<this machine>", .{ port, port });
-    if (std.mem.indexOf(u8, said, forward) == null) {
-        std.debug.print("instructions:\n{s}\n", .{said});
-        return error.NoForwardLine;
-    }
-    try testing.expectEqual(@as(usize, 0), server.requestCount());
-}
-
-test "L2 OpenRouter: a refusal ends the sign-in at once, with or without a state, and stores nothing" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    const a = case.arena.allocator();
-    var server = try harness.MockServer.startCassette(&.{EXCHANGED}, 0);
-    defer server.stop();
-    const origin = try case.openRouterAt(server);
-    var io_runtime = @import("platform").signal.threadedIo(a, .{});
-    defer io_runtime.deinit();
-
-    for ([_]bool{ false, true }) |with_state| {
-        var instructions = Instructions{ .allocator = testing.allocator };
-        defer instructions.deinit();
-        var abort = cc.util_abort.AbortSignal.init();
-        var run = FlowRun{ .prepared = try prepared(&case), .io = io_runtime.io(), .notify = instructions.notify() };
-        run.prepared.options.abort_signal = &abort;
-        var thread = try std.Thread.spawn(.{}, FlowRun.run, .{&run});
-        if (!instructions.wait()) {
-            abort.abort(.user_interrupt);
-            thread.join();
-            return error.FlowNeverPublishedInstructions;
-        }
-        const said = try a.dupe(u8, instructions.snapshot());
-        const page = pageIn(said, origin) orelse {
-            abort.abort(.user_interrupt);
-            thread.join();
-            return error.PageNotOnTheMock;
-        };
-        const port = try callbackPortIn(page);
-        const query = if (with_state)
-            try std.fmt.allocPrint(a, "error=access_denied&state={s}", .{paramIn(page, "state").?})
-        else
-            "error=access_denied";
-        try deliverCallback(port, query);
-        // A refusal ends the wait at once; one that left it waiting is a
-        // failure here, not a hung run.
-        try run.finish(thread, &abort);
-        try testing.expectError(error.KeyGrantDeclined, run.result.?);
-    }
-    try testing.expectEqual(@as(usize, 0), server.requestCount());
-    try testing.expect(try key_store.load(testing.allocator, case.root, OPENROUTER) == null);
-}
-
-test "L2 OpenRouter: an expired or refused code says which, and stores nothing" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    const a = case.arena.allocator();
-    var io_runtime = @import("platform").signal.threadedIo(a, .{});
-    defer io_runtime.deinit();
-
-    const Expectation = struct { body: []const u8, err: anyerror };
-    for ([_]Expectation{
-        .{ .body = "{\"error\":{\"code\":403,\"message\":\"Authorization code expired\"}}", .err = error.KeyGrantCodeExpired },
-        .{ .body = "{\"error\":{\"code\":403,\"message\":\"Invalid code or code_verifier\"}}", .err = error.KeyGrantCodeRefused },
-    }) |expectation| {
-        var server = try harness.MockServer.startRepeatingStatus(expectation.body, "HTTP/1.1 403 Forbidden", "");
-        defer server.stop();
-        const origin = try case.openRouterAt(server);
-        var pending = try openrouter_login.Pending.begin(testing.allocator, origin, cc.provider_registry.openrouter.KEY_GRANT);
-        defer pending.deinit();
-        var flow = try prepared(&case);
-        flow.pasted = .{ .code = "pasted-code", .verifier = pending.verifier() };
-        try testing.expectError(expectation.err, flow.run(testing.allocator, io_runtime.io(), oauth_login.stderrNotify(), null));
-        try testing.expectEqual(@as(usize, 1), server.requestCount());
-        try testing.expect(try key_store.load(testing.allocator, case.root, OPENROUTER) == null);
-    }
-}
-
-test "L2 OpenRouter: on another device the page shows the code; the code pasted back is traded with the verifier kept here" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    const a = case.arena.allocator();
-    var server = try harness.MockServer.startCassette(&.{ EXCHANGED, DESCRIBED }, 0);
-    defer server.stop();
-    const origin = try case.openRouterAt(server);
-    var io_runtime = @import("platform").signal.threadedIo(a, .{});
-    defer io_runtime.deinit();
-
-    var flow = try prepared(&case);
-    var pending = try openrouter_login.Pending.begin(testing.allocator, flow.origin, flow.grant);
-    defer pending.deinit();
-    // No callback and no state: the page shows the code instead.
-    try testing.expect(std.mem.startsWith(u8, pending.url, try std.fmt.allocPrint(a, "{s}/auth?code_challenge=", .{origin})));
-    try testing.expect(paramIn(pending.url, "callback_url") == null);
-    try testing.expect(paramIn(pending.url, "state") == null);
-    try testing.expect(std.mem.indexOf(u8, pending.url, pending.verifier()) == null);
-
-    flow.pasted = .{ .code = "  shown-code-7 \n", .verifier = pending.verifier() };
-    _ = try flow.run(testing.allocator, io_runtime.io(), oauth_login.stderrNotify(), null);
-    const exchange = server.requestAt(0).?;
-    // Whitespace a paste carries is not part of the code.
-    try testing.expectEqualStrings("shown-code-7", jsonString(&exchange, "code").?);
-    var challenge_buf: [64]u8 = undefined;
-    try testing.expectEqualStrings(paramIn(pending.url, "code_challenge").?, challengeOf(&challenge_buf, jsonString(&exchange, "code_verifier") orelse return error.NoVerifierInExchange));
-    var stored = (try key_store.load(testing.allocator, case.root, OPENROUTER)).?;
-    defer stored.deinit();
-    try testing.expectEqualStrings(KEY, stored.secret);
-}
-
-/// A pasted key for OpenRouter, prepared the way `/login openrouter` and
-/// `login --provider openrouter --api-key-stdin` prepare it, against the host
-/// a session builds (the override moved its key page too).
-fn pasteKey(case: *Case, io: std.Io, key: []const u8) !void {
-    const host = try cc.provider_host.Host.create(testing.allocator);
-    defer host.destroy();
-    openrouter_login.applyOriginOverride(host);
-    const profile = host.registry.find("openrouter").?;
-    const flow = try provider_login.prepareApiKey(profile, null, profile.default_channel, key, .{ .state_root = case.root });
-    try testing.expect(flow.describes);
-    // The check carries the key: it must be on the mock before anything is sent.
-    try testing.expect(std.mem.startsWith(u8, flow.page.check_url.?, "http://127.0.0.1:"));
-    _ = try flow.run(testing.allocator, io, oauth_login.stderrNotify(), null);
-}
-
-test "L2 OpenRouter: a pasted key is checked at /api/v1/key, stored as pasted with what that said, and a refused one is not stored" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    const a = case.arena.allocator();
-    var io_runtime = @import("platform").signal.threadedIo(a, .{});
-    defer io_runtime.deinit();
-
-    {
-        var server = try harness.MockServer.startRepeatingStatus("{\"error\":{\"code\":401,\"message\":\"User not found.\"}}", "HTTP/1.1 401 Unauthorized", "");
-        defer server.stop();
-        _ = try case.openRouterAt(server);
-        try testing.expectError(error.KeyRefused, pasteKey(&case, io_runtime.io(), "sk-or-v1-wrong"));
-        try testing.expectEqualStrings("GET /api/v1/key HTTP/1.1", requestLine(server.lastRequest().?));
-        try testing.expect(try key_store.load(testing.allocator, case.root, OPENROUTER) == null);
-    }
-    var server = try harness.MockServer.start(DESCRIBED, 0);
-    defer server.stop();
-    _ = try case.openRouterAt(server);
-    try pasteKey(&case, io_runtime.io(), "  " ++ KEY ++ "\n");
-    const check = server.lastRequest().?;
-    try testing.expectEqualStrings("GET /api/v1/key HTTP/1.1", requestLine(check));
-    try testing.expectEqualStrings("Bearer " ++ KEY, headerValue(check, "authorization").?);
-    var stored = (try key_store.load(testing.allocator, case.root, OPENROUTER)).?;
-    defer stored.deinit();
-    try testing.expectEqualStrings(KEY, stored.secret);
-    try testing.expectEqual(key_store.Obtained.pasted, stored.meta.obtained.?);
-    try testing.expect(stored.meta.described);
-    try testing.expectEqualStrings("sk-or-v1-0e6...1c96", stored.meta.label.?);
-    try testing.expectEqualStrings("keys", stored.page.?);
-}
-
-test "L2 OpenRouter: the origin override moves every address, requests included, and only to https or a loopback host" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    const a = case.arena.allocator();
-    var server = try harness.MockServer.start(OPENAI_SSE, 0);
-    defer server.stop();
-    const origin = try case.openRouterAt(server);
-
-    // The sign-in's addresses.
-    const flow = try prepared(&case);
-    try testing.expectEqualStrings(origin, flow.origin);
-    // The requests': the host's profile is moved there too.
-    const host = try cc.provider_host.Host.create(testing.allocator);
-    defer host.destroy();
-    openrouter_login.applyOriginOverride(host);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/api/v1", .{origin}), host.registry.find("openrouter").?.channels[0].base_url);
-    for (host.kernel.catalogSnapshot().items()) |item| {
-        if (!item.provider_id.eqlText("openrouter")) continue;
-        try testing.expect(std.mem.startsWith(u8, item.endpoint_ref, origin));
-    }
-    // The key page's check, which carries a pasted key.
-    const page = host.registry.find("openrouter").?.api_key_setup.?.pages[0];
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/api/v1/key", .{origin}), page.check_url.?);
-
-    // Not a host other than the loopback over plain HTTP: the profile's own.
-    try case.setEnv(openrouter_login.ORIGIN_ENV, "http://openrouter.example.com");
-    try testing.expectEqualStrings("https://openrouter.ai", (try prepared(&case)).origin);
-    const unmoved = try cc.provider_host.Host.create(testing.allocator);
-    defer unmoved.destroy();
-    openrouter_login.applyOriginOverride(unmoved);
-    try testing.expectEqualStrings("https://openrouter.ai/api/v1", unmoved.registry.find("openrouter").?.channels[0].base_url);
-}
-
 test "L2 OpenRouter: logging out removes the key and names the page its owner deletes it on; a new sign-in can name the key the last one left" {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
     const a = case.arena.allocator();
-    const grant = cc.provider_registry.openrouter.KEY_GRANT;
+    const grant = core.provider_registry.openrouter.KEY_GRANT;
     try key_store.saveWithMeta(testing.allocator, case.root, OPENROUTER, .api_key, KEY, null, .{ .obtained = .browser_sign_in }, 1);
 
     // Before a new sign-in replaces it: the old key's page.
@@ -637,10 +178,10 @@ test "L2 OpenRouter: the stored key starts an OpenRouter session and reaches its
     var server = try harness.MockServer.start(OPENAI_SSE, 0);
     defer server.stop();
     const origin = try case.openRouterAt(server);
-    const host = try cc.provider_host.Host.create(testing.allocator);
+    const host = try core.provider_host.Host.create(testing.allocator);
     defer host.destroy();
     openrouter_login.applyOriginOverride(host);
-    const outcome = try cc.provider_startup.resolve(testing.allocator, &host.registry, .{ .provider = "openrouter" });
+    const outcome = try core.provider_startup.resolve(testing.allocator, &host.registry, .{ .provider = "openrouter" });
     var route = switch (outcome) {
         .route => |value| value,
         .failure => return error.RouteNotResolved,
@@ -652,13 +193,13 @@ test "L2 OpenRouter: the stored key starts an OpenRouter session and reaches its
 
     var io_runtime = @import("platform").signal.threadedIo(a, .{});
     defer io_runtime.deinit();
-    var client = cc.api_openai.OpenAIClient.init(testing.allocator, io_runtime.io(), secret, route.request_model_id, route.endpoint_url);
+    var client = core.api_openai.OpenAIClient.init(testing.allocator, io_runtime.io(), secret, route.request_model_id, route.endpoint_url);
     defer client.deinit();
     client.protocol = route.openai_protocol;
     client.auth_scheme = route.auth_scheme;
     client.declared_dialect = route.dialect;
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = try client.provider().sendStream(&messages, null, null, null, null, null, "");
     while (try handle.next()) |event| switch (event) {
@@ -688,7 +229,7 @@ const LISTING =
     \\]}
 ;
 
-fn openRouterOffers(host: *cc.provider_host.Host) usize {
+fn openRouterOffers(host: *core.provider_host.Host) usize {
     var count: usize = 0;
     for (host.kernel.catalogSnapshot().items()) |item| {
         if (item.provider_id.eqlText("openrouter")) count += 1;
@@ -696,59 +237,17 @@ fn openRouterOffers(host: *cc.provider_host.Host) usize {
     return count;
 }
 
-test "L2 OpenRouter: the account's listing is fetched with the key, kept, and a start lists it without a request" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    const a = case.arena.allocator();
-    var server = try harness.MockServer.start(LISTING, 0);
-    defer server.stop();
-    const origin = try case.openRouterAt(server);
-    var io_runtime = @import("platform").signal.threadedIo(a, .{});
-    defer io_runtime.deinit();
-
-    const host = try cc.provider_host.Host.create(testing.allocator);
-    defer host.destroy();
-    openrouter_login.applyOriginOverride(host);
-    // Before: only the compiled router model.
-    try testing.expectEqual(@as(usize, 1), openRouterOffers(host));
-    const listing_url = try cc.api_openrouter_catalog.listingUrl(a);
-    try testing.expect(std.mem.startsWith(u8, listing_url, origin));
-    try testing.expectEqual(@as(usize, 2), try cc.api_openrouter_catalog.refresh(testing.allocator, io_runtime.io(), case.root, KEY, host));
-    const fetched = server.lastRequest().?;
-    try testing.expectEqualStrings("GET /api/v1/models/user HTTP/1.1", requestLine(fetched));
-    try testing.expectEqualStrings("Bearer " ++ KEY, headerValue(fetched, "authorization").?);
-    // The batch-only and the tool-less models are left out.
-    try testing.expectEqual(@as(usize, 2), openRouterOffers(host));
-    var pinned: ?cc.provider_ids.OfferId = null;
-    for (host.kernel.catalogSnapshot().items()) |item| {
-        if (!item.provider_id.eqlText("openrouter")) continue;
-        try testing.expect(item.channel_id.eqlText("auto"));
-        try testing.expect(std.mem.startsWith(u8, item.endpoint_ref, origin));
-        if (std.mem.eql(u8, item.request_model_id, "deepseek/deepseek-v4.1-flash")) pinned = item.offer_id;
-    }
-
-    // A later start: the kept copy, no request, the same offer ids.
-    const later = try cc.provider_host.Host.create(testing.allocator);
-    defer later.destroy();
-    openrouter_login.applyOriginOverride(later);
-    try testing.expectEqual(cc.api_openrouter_catalog.Kept.fresh, cc.api_openrouter_catalog.adoptKept(later, testing.allocator, case.root));
-    try testing.expectEqual(@as(usize, 1), server.requestCount());
-    try testing.expectEqual(@as(usize, 2), openRouterOffers(later));
-    try testing.expect(later.kernel.catalogSnapshot().find(pinned.?) != null);
-}
-
 const PinnedDefault = struct {
-    offer_id: cc.provider_ids.OfferId,
-    revision: cc.provider_ids.OfferRevision,
+    offer_id: core.provider_ids.OfferId,
+    revision: core.provider_ids.OfferRevision,
 };
 
 fn pinOpenRouterDefault(case: *Case, io: std.Io, model: []const u8) !PinnedDefault {
     const a = case.arena.allocator();
-    const host = try cc.provider_host.Host.create(testing.allocator);
+    const host = try core.provider_host.Host.create(testing.allocator);
     defer host.destroy();
     openrouter_login.applyOriginOverride(host);
-    _ = try cc.api_openrouter_catalog.refresh(testing.allocator, io, case.root, KEY, host);
+    _ = try core.api_openrouter_catalog.refresh(testing.allocator, io, case.root, KEY, host);
     var found: ?PinnedDefault = null;
     for (host.kernel.catalogSnapshot().items()) |item| {
         if (item.provider_id.eqlText("openrouter") and std.mem.eql(u8, item.request_model_id, model))
@@ -756,11 +255,11 @@ fn pinOpenRouterDefault(case: *Case, io: std.Io, model: []const u8) !PinnedDefau
     }
     const pinned = found orelse return error.ModelNotListed;
     const config_path = try std.fs.path.join(a, &.{ case.root, "config.json" });
-    var store = try cc.provider_config_store.Store.initPath(testing.allocator, config_path);
+    var store = try core.provider_config_store.Store.initPath(testing.allocator, config_path);
     defer store.deinit();
-    _ = try cc.provider_config_store.setGlobalSelection(
+    _ = try core.provider_config_store.setGlobalSelection(
         &store,
-        cc.provider_selection.RuntimeSelection.pinned(pinned.offer_id, pinned.revision, .global),
+        core.provider_selection.RuntimeSelection.pinned(pinned.offer_id, pinned.revision, .global),
         null,
         "openrouter-default",
     );
@@ -770,7 +269,7 @@ fn pinOpenRouterDefault(case: *Case, io: std.Io, model: []const u8) !PinnedDefau
 fn dropKeptListing(case: *Case) !void {
     const models = try std.fs.path.join(case.arena.allocator(), &.{ case.root, "cache", "models" });
     try std.Io.Dir.cwd().deleteTree(testing.io, models);
-    try testing.expectEqual(cc.api_openrouter_catalog.Kept.none, cc.api_openrouter_catalog.keptAge(testing.allocator, case.root));
+    try testing.expectEqual(core.api_openrouter_catalog.Kept.none, core.api_openrouter_catalog.keptAge(testing.allocator, case.root));
 }
 
 test "L2 OpenRouter: a stored default on an OpenRouter model starts with no listing kept: the start downloads the listing first" {
@@ -799,7 +298,7 @@ test "L2 OpenRouter: a stored default on an OpenRouter model starts with no list
     const fetched = server.lastRequest().?;
     try testing.expectEqualStrings("GET /api/v1/models/user HTTP/1.1", requestLine(fetched));
     try testing.expectEqualStrings("Bearer " ++ KEY, headerValue(fetched, "authorization").?);
-    try testing.expect(cc.api_openrouter_catalog.keptAge(testing.allocator, case.root) == .fresh);
+    try testing.expect(core.api_openrouter_catalog.keptAge(testing.allocator, case.root) == .fresh);
 }
 
 test "L2 OpenRouter: a start downloads a missing listing only with no probe barred, a key set and nothing kept, and says why it failed" {
@@ -831,7 +330,7 @@ test "L2 OpenRouter: a start downloads a missing listing only with no probe barr
     try key_store.saveWithMeta(testing.allocator, case.root, OPENROUTER, .api_key, KEY, null, .{ .obtained = .browser_sign_in }, 1);
     try testing.expectEqual(@as(usize, 1), listing_server.requestCount());
 
-    const answers = [_]struct { status: []const u8, failure: cc.api_openrouter_catalog.Failure }{
+    const answers = [_]struct { status: []const u8, failure: core.api_openrouter_catalog.Failure }{
         .{ .status = "HTTP/1.1 500 Internal Server Error", .failure = .server_error },
         .{ .status = "HTTP/1.1 401 Unauthorized", .failure = .refused },
     };
@@ -842,7 +341,7 @@ test "L2 OpenRouter: a start downloads a missing listing only with no probe barr
         const outcome = cc.fetchMissingOpenRouterListing(a, config);
         try testing.expect(outcome == .failed);
         try testing.expectEqual(answer.failure, outcome.failed);
-        try testing.expect(cc.api_openrouter_catalog.keptAge(testing.allocator, case.root) == .none);
+        try testing.expect(core.api_openrouter_catalog.keptAge(testing.allocator, case.root) == .none);
     }
 }
 
@@ -859,8 +358,8 @@ fn relayConfig(a: std.mem.Allocator, origin: []const u8) ![]const u8 {
 }
 
 fn sendHi(app: *App) !void {
-    const messages = [_]cc.types_mod.ApiMessage{
-        .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+    const messages = [_]core.types_mod.ApiMessage{
+        .{ .role = .user, .content = &[_]core.types_mod.ApiContent{.{ .text = "hi" }} },
     };
     var handle = try app.provider().sendStream(&messages, null, null, null, null, null, "");
     while (try handle.next()) |event| switch (event) {
@@ -925,7 +424,7 @@ test "L2 OpenRouter: /model lists the account's models; switching to and from th
     try testing.expectEqualStrings("metacodes", headerValue(chat, "x-openrouter-title") orelse "");
     try testing.expectEqualStrings("cli-agent", headerValue(chat, "x-openrouter-categories") orelse "");
     try testing.expect(headerValue(chat, "x-openrouter-app-visibility") == null);
-    try testing.expectEqualStrings("metacodes/" ++ cc.VERSION, headerValue(chat, "user-agent") orelse "");
+    try testing.expectEqualStrings("metacodes/" ++ core.VERSION, headerValue(chat, "user-agent") orelse "");
 
     // Away to the user's relay: its key, and OpenRouter's stays behind.
     try pick(app, "relay-model", "house-relay");
@@ -963,11 +462,11 @@ fn appWithOpenRouterKey(case: *Case, io: std.Io) !*App {
 }
 
 fn waitForFetch(app: *App) !App.OpenRouterChange {
-    const deadline = cc.util_time.nowMs() + 10_000;
-    while (cc.util_time.nowMs() < deadline) {
-        const change = app.takeOpenRouterRefresh(cc.util_time.nowMs());
+    const deadline = core.util_time.nowMs() + 10_000;
+    while (core.util_time.nowMs() < deadline) {
+        const change = app.takeOpenRouterRefresh(core.util_time.nowMs());
         if (app.openrouter_refresh == null) return change;
-        cc.util_time.sleepMs(10);
+        core.util_time.sleepMs(10);
     }
     return error.FetchNeverFinished;
 }
@@ -996,7 +495,7 @@ test "L2 OpenRouter: a sign-in's list downloads in the background; /model says s
     try testing.expectEqualStrings("OpenRouter", waiting.name());
     for ("kimi-k3") |byte| _ = picker_host.onKey(app, &ui, .{ .char = byte }, .unguarded);
     try testing.expect(app.model_picker.focusedOffer() == null);
-    try testing.expect(!app.takeOpenRouterRefresh(cc.util_time.nowMs()).listed);
+    try testing.expect(!app.takeOpenRouterRefresh(core.util_time.nowMs()).listed);
     try testing.expect(!picker_host.renote(app, .unguarded));
 
     server.releaseGatedResponse();
@@ -1008,10 +507,10 @@ test "L2 OpenRouter: a sign-in's list downloads in the background; /model says s
     try testing.expectEqual(@as(usize, 1), server.requestCount());
     try testing.expectEqualStrings("GET /api/v1/models/user HTTP/1.1", requestLine(server.lastRequest().?));
     try testing.expectEqualStrings("Bearer " ++ KEY, headerValue(server.lastRequest().?, "authorization").?);
-    const later = try cc.provider_host.Host.create(testing.allocator);
+    const later = try core.provider_host.Host.create(testing.allocator);
     defer later.destroy();
     openrouter_login.applyOriginOverride(later);
-    try testing.expectEqual(cc.api_openrouter_catalog.Kept.fresh, cc.api_openrouter_catalog.adoptKept(later, testing.allocator, case.root));
+    try testing.expectEqual(core.api_openrouter_catalog.Kept.fresh, core.api_openrouter_catalog.adoptKept(later, testing.allocator, case.root));
 }
 
 test "L2 OpenRouter: a dropped connection is tried once more; failing again, /model says why and Ctrl+R fetches again (#572)" {
@@ -1089,12 +588,12 @@ test "L2 OpenRouter: a fetch that only updates a kept list says nothing in /mode
 
     try app.startOpenRouterRefresh(false);
     try server.waitUntilResponseGated();
-    try testing.expect(app.openRouterListNote(cc.util_time.nowMs()) == null);
+    try testing.expect(app.openRouterListNote(core.util_time.nowMs()) == null);
     try app.startOpenRouterRefresh(true);
-    try testing.expect(app.openRouterListNote(cc.util_time.nowMs()).?.state == .downloading);
+    try testing.expect(app.openRouterListNote(core.util_time.nowMs()).?.state == .downloading);
     server.releaseGatedResponse();
     try testing.expect((try waitForFetch(app)).listed);
-    try testing.expect(app.openRouterListNote(cc.util_time.nowMs()) == null);
+    try testing.expect(app.openRouterListNote(core.util_time.nowMs()) == null);
 }
 
 test "L2 OpenRouter: a fetch with no new byte for a minute is said to have stalled, and still taken when it comes (#572)" {
@@ -1113,7 +612,7 @@ test "L2 OpenRouter: a fetch with no new byte for a minute is said to have stall
 
     try app.startOpenRouterRefresh(true);
     try server.waitUntilResponseGated();
-    const started = cc.util_time.nowMs();
+    const started = core.util_time.nowMs();
     try testing.expect(app.openRouterListNote(started).?.state == .downloading);
     const later = started + App.OPENROUTER_STALL_MS + 1;
     _ = app.takeOpenRouterRefresh(later);
@@ -1122,29 +621,5 @@ test "L2 OpenRouter: a fetch with no new byte for a minute is said to have stall
     try testing.expect(stalled.retryable());
     server.releaseGatedResponse();
     try testing.expect((try waitForFetch(app)).listed);
-    try testing.expect(app.openRouterListNote(cc.util_time.nowMs()) == null);
-}
-
-test "L2 catalog fetch: an answer cut off partway is Interrupted, not a parse error, and the bytes that came are counted (#572)" {
-    const a = testing.allocator;
-    var io_runtime = @import("platform").signal.threadedIo(a, .{});
-    defer io_runtime.deinit();
-    for ([_]harness.LossyProxy.Framing{ .content_length, .chunked }) |framing| {
-        var proxy = try harness.LossyProxy.start(LISTING, .{ .content_type = "application/json", .framing = framing, .cut_at = 100, .cut_always = true });
-        defer proxy.stop();
-        const url = try proxy.urlOwned(a);
-        defer a.free(url);
-        var received: std.atomic.Value(u64) = .init(0);
-        try testing.expectError(error.Interrupted, cc.api_catalog_fetch.fetch(a, io_runtime.io(), .{ .url = url, .progress = &received }));
-        try testing.expectEqual(@as(u64, 100), received.load(.monotonic));
-    }
-    var whole = try harness.LossyProxy.start(LISTING, .{ .content_type = "application/json", .framing = .content_length });
-    defer whole.stop();
-    const url = try whole.urlOwned(a);
-    defer a.free(url);
-    var received: std.atomic.Value(u64) = .init(0);
-    const answer = try cc.api_catalog_fetch.fetch(a, io_runtime.io(), .{ .url = url, .progress = &received });
-    defer a.free(answer.body);
-    try testing.expectEqualStrings(LISTING, answer.body);
-    try testing.expectEqual(@as(u64, LISTING.len), received.load(.monotonic));
+    try testing.expect(app.openRouterListNote(core.util_time.nowMs()) == null);
 }

@@ -21,6 +21,7 @@ const win = std.os.windows;
 /// std.Io.Threaded 装的空 SIGPIPE 处理器。库被宿主嵌入时宿主不调 ignoreBrokenPipe,
 /// 信号策略归宿主,threadedIo 的行为与 std 一致。
 var g_keep_broken_pipe_ignored = std.atomic.Value(bool).init(false);
+var g_io_restores_broken_pipe = std.atomic.Value(bool).init(false);
 
 /// 忽略 broken-pipe（向已关闭 pipe/socket 写不杀进程）,并声明本进程恒如此:之后经
 /// threadedIo 创建的 std.Io.Threaded 不再把它换成处理器。Windows no-op。
@@ -28,6 +29,28 @@ pub fn ignoreBrokenPipe() void {
     if (is_windows) return;
     g_keep_broken_pipe_ignored.store(true, .release);
     setBrokenPipe(.{ .handler = std.posix.SIG.IGN });
+}
+
+pub fn keepsBrokenPipeIgnored() bool {
+    return g_keep_broken_pipe_ignored.load(.acquire);
+}
+
+pub fn ioRestoresBrokenPipe() bool {
+    return g_io_restores_broken_pipe.load(.acquire);
+}
+
+pub fn forgetBrokenPipeForTest() void {
+    g_keep_broken_pipe_ignored.store(false, .release);
+    g_io_restores_broken_pipe.store(false, .release);
+}
+
+pub fn markIoRestoresBrokenPipeForTest() void {
+    g_io_restores_broken_pipe.store(true, .release);
+}
+
+fn threadedRestoresBrokenPipe(threaded: *const std.Io.Threaded) bool {
+    if (comptime @FieldType(std.Io.Threaded, "old_sig_pipe") == void) return false;
+    return threaded.have_signal_handler;
 }
 
 /// 子进程侧(fork 之后、execve 之前):把 SIGPIPE 恢复为默认。exec 会把**捕获**的信号复位为
@@ -74,7 +97,11 @@ pub fn threadedIo(gpa: std.mem.Allocator, options: std.Io.Threaded.InitOptions) 
     if (stated.stack_size == std.Thread.SpawnConfig.default_stack_size)
         stated.stack_size = @import("thread.zig").Stack.io_worker.bytes();
     var threaded = std.Io.Threaded.init(gpa, stated);
-    if (builtin.is_test or g_keep_broken_pipe_ignored.load(.acquire)) keepBrokenPipeIgnored(&threaded);
+    if (builtin.is_test or g_keep_broken_pipe_ignored.load(.acquire)) {
+        keepBrokenPipeIgnored(&threaded);
+    } else if (threadedRestoresBrokenPipe(&threaded)) {
+        g_io_restores_broken_pipe.store(true, .release);
+    }
     return threaded;
 }
 

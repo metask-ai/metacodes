@@ -31,7 +31,7 @@ from bench.harbor.bench.runner import ACTIVE, ExecutorUnreachable, RunManager, a
 from bench.harbor.bench.setup import LoginManager
 from bench.harbor.bench import workbench as workbench_module
 from bench.harbor.bench.workbench import Workbench
-from scripts.eval.tests.posix_only import POSIX
+from bench.tests.posix_only import POSIX
 from bench.tests.test_bench_setup import release_fixture
 from bench.tests.test_bench_workbench import fixture, offline_hugging_face, stop_profiles_and_workers, wait_run
 
@@ -40,6 +40,32 @@ def _write(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(value if isinstance(value, str) else "\n".join(json.dumps(v) for v in value) + "\n"
                     if isinstance(value, list) else json.dumps(value), encoding="utf-8")
+
+
+class HarnessSettingsTest(unittest.TestCase):
+    def test_every_harness_defines_valid_settings(self):
+        for name, entry in cmd.HARNESSES.items():
+            with self.subTest(harness=name, setting='settings'):
+                self.assertIn('settings', entry)
+                self.assertIsInstance(entry['settings'], dict)
+            for key, spec in entry.get('settings', {}).items():
+                with self.subTest(harness=name, setting=key):
+                    self.assertIsInstance(spec, dict)
+                    self.assertIsInstance(spec['label'], str)
+                    self.assertIn(spec['kind'], ('integer', 'choice', 'tools'))
+                    if 'optional' in spec:
+                        self.assertIsInstance(spec['optional'], bool)
+                    if spec['kind'] == 'integer':
+                        self.assertIs(type(spec['min']), int)
+                        self.assertIs(type(spec['max']), int)
+                        self.assertLessEqual(spec['min'], spec['max'])
+                    if spec['kind'] == 'choice':
+                        self.assertIsInstance(spec['choices'], (tuple, list))
+                        self.assertTrue(spec['choices'])
+                        self.assertTrue(all(isinstance(choice, str) for choice in spec['choices']))
+                        self.assertEqual(len(spec['choices']), len(set(spec['choices'])))
+                    if 'default' in spec:
+                        self.assertEqual(cmd.checked_setting(entry['label'], spec, spec['default']), spec['default'])
 
 
 class CompositionTest(unittest.TestCase):
@@ -152,6 +178,8 @@ class LoginStatusTest(unittest.TestCase):
 
 
 HARNESS = {'name': 'claude-code', 'version': '2.1.187'}
+CLAUDE_DEFAULTS = {'auto_compact_pct': 92, 'auto_compact_window': 200000, 'disallowed_tools': 'WebSearch,AskUserQuestion',
+                   'max_turns': 256, 'reasoning_effort': 'max'}
 
 
 @unittest.skipUnless(POSIX, 'fake executable and worker signal test are POSIX')
@@ -174,6 +202,14 @@ class ProfileTest(unittest.TestCase):
         self.addCleanup(self.http.shutdown)
         self.addCleanup(stop_profiles_and_workers, self.manager)
         self.client = cli.Client(f'http://127.0.0.1:{self.http.server_address[1]}/')
+
+    def watch_changes(self):
+        self.workbench.watch_changes()
+        caches = self.workbench.library.caches.values()
+        deadline = time.monotonic() + 10
+        while not all(cache.live for cache in caches) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(all(cache.live for cache in caches))
 
     def request(self, **override):
         return {'model': 'tokenjoy/test-model', 'attempts': 1, 'name': '回归',
@@ -321,13 +357,6 @@ class ProfileTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, '其他 jobs 目录'):
             self.client.request('api/profile/rename', {'id': 'profile-elsewhere', 'name': 'x'})
         self.assertTrue(self.client.request('api/jobs?profile=all')['can_run'])
-
-    def test_a_workbuddy_suite_takes_only_the_run_gates(self):
-        with self.assertRaisesRegex(ValueError, 'WorkBuddy 评测暂不支持这些高级功能：execute_code'):
-            self.manager.launch({'suite': 'workbuddy-code', 'model': 'tokenjoy/test-model', 'tasks': ['x'],
-                                 'attempts': 1, 'concurrency': 1, 'features': ['stall_gate', 'execute_code']})
-        self.assertEqual(profiles.run_features(['stall_gate', 'execute_code'], 'workbuddy-code'), ['stall_gate'])
-        self.assertEqual(profiles.run_features(['execute_code'], 'terminal-bench-2.1'), ['execute_code'])
 
     def test_a_single_run_takes_the_page_default_features(self):
         run = self.client.request('api/runs', {'model': 'tokenjoy/test-model', 'tasks': ['fix-git']})
@@ -753,26 +782,19 @@ class ProfileTest(unittest.TestCase):
         profile = self.client.request('api/profiles/run', self.request(attempts=5))['id']
         record = self.manager.profiles.get(profile)
         receipts = {}
-        for index, (name, runner, extra) in enumerate((('bench-first', 'harbor-registry', {}),
-                                                       ('bench-held', suites.WORKBUDDY, {}),
-                                                       ('bench-stopping', 'harbor-registry', {'stop_pending': True}))):
-            if index < 2:
-                record['items'][index].update(status='running', run=name, concurrency=5,
-                                              started_at=f'2026-11-30T00:00:0{index}+00:00')
-            receipts[name] = {'name': name, 'runner': runner, 'status': 'running', 'concurrency': 5, **extra}
+        for index, (name, extra) in enumerate((('bench-first', {}), ('bench-stopping', {'stop_pending': True}))):
+            record['items'][index].update(status='running', run=name, concurrency=5,
+                                          started_at=f'2026-11-30T00:00:0{index}+00:00')
+            receipts[name] = {'name': name, 'runner': 'harbor-registry', 'status': 'running', 'concurrency': 5, **extra}
             atomic_json(self.manager.records / (name + '.json'), receipts[name])
         self.manager.profiles.save(record)
         live_concurrency.write(self.manager.records / 'bench-first.concurrency', 5)
         try:
-            changed = self.client.request('api/concurrency', {'concurrency': 7})
-            self.assertIn('WorkBuddy 保持并发 5', changed['warning'])
+            self.client.request('api/concurrency', {'concurrency': 7})
             items = self.manager.profiles.get(profile)['items']
             self.assertEqual([i['concurrency'] for i in items], [2, 5])
             self.assertEqual((self.manager.records / 'bench-first.concurrency').read_text(), '2')
 
-            record = self.manager.profiles.get(profile)
-            record['items'][1]['run'] = 'bench-stopping'
-            self.manager.profiles.save(record)
             self.client.request('api/concurrency', {'concurrency': 6})
             self.assertEqual([i['concurrency'] for i in self.manager.profiles.get(profile)['items']], [1, 5])
             self.assertEqual((self.manager.records / 'bench-first.concurrency').read_text(), '1')
@@ -885,59 +907,6 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual((self.manager.records / (last + '.concurrency')).read_text(), 'auto 4')
         self.assertFalse(runs[record['items'][0]['run']]['auto_concurrency'])
 
-    def test_auto_concurrency_is_resolved_per_dataset_at_launch(self):
-        self.manager.profiles.stop()
-        self.manager.profiles._thread.join()
-        created = self.client.request('api/profiles/run', self.request())
-        record = self.manager.profiles.get(created['id'])
-        record['items'][1].update(suites.label('workbuddy-code'))
-        self.manager.profiles.save(record)
-        self.client.request('api/concurrency', {'concurrency': 6, 'auto': True})
-        view = self.client.request('api/profile?id=' + created['id'])
-        self.assertTrue(view['concurrency_setting']['auto_concurrency'])
-        catalog = self.manager.catalog()
-        for suite in catalog['suites']:
-            for executor in suite['executors'].values():
-                executor['reasons'] = []
-        with patch.object(self.manager, 'catalog', return_value=catalog), \
-                patch.object(self.manager, 'node_tasks', return_value=['fix-git']), \
-                patch.object(suites, 'validate_tasks', return_value=['fix-git']):
-            launched = [self.manager.launch({'suite': item['suite'], 'model': 'tokenjoy/test-model',
-                                             'tasks': ['fix-git'], 'concurrency': 6, 'auto_concurrency': True},
-                                            dry_run=True)['auto_concurrency'] for item in view['items']]
-        self.assertEqual(launched, [True, False])
-        stored = self.manager.profiles.get(created['id'])
-        self.assertTrue(all('auto_concurrency' not in item and 'auto_concurrency' not in item['request']
-                            for item in stored['items']))
-
-    def test_saving_concurrency_leaves_active_workbuddy_at_its_starting_value(self):
-        self.manager.profiles.stop()
-        self.manager.profiles._thread.join()
-        profile = self.client.request('api/profiles/run', self.request())['id']
-        record = self.manager.profiles.get(profile)
-        name = 'bench-workbuddy'
-        record['items'][0].update(status='running', run=name, concurrency=10, **suites.label('workbuddy-code'))
-        self.manager.profiles.save(record)
-        receipt = {'name': name, 'runner': suites.WORKBUDDY, 'status': 'running', 'concurrency': 10}
-        path = self.manager.records / (name + '.json')
-        atomic_json(path, receipt)
-        try:
-            changed = self.client.request('api/concurrency', {'concurrency': 4})
-            self.assertEqual(changed['run'], name)
-            self.assertIn('WorkBuddy 保持并发 10', changed['warning'])
-            self.assertEqual(self.manager.profiles.concurrency().limit, 4)
-            self.assertFalse(path.with_suffix('.concurrency').exists())
-            view = self.client.request('api/profile?id=' + profile)
-            self.assertEqual([i.get('concurrency') for i in view['items']], [10, None])
-            self.manager.profiles.advance()
-            self.assertEqual(self.manager.profiles.get(profile)['items'][1]['status'], 'pending')
-        finally:
-            atomic_json(path, {**receipt, 'status': 'finished'})
-        record = self.wait_profile(profile)
-        following = record['items'][1]
-        run = next(r for r in self.manager.runs() if r['name'] == following['run'])
-        self.assertEqual((following['status'], run['concurrency']), ('finished', 1))
-
     def test_queued_dataset_uses_current_capped_value_despite_legacy_request(self):
         self.manager.profiles.stop()
         self.manager.profiles._thread.join()
@@ -976,7 +945,9 @@ class ProfileTest(unittest.TestCase):
         run = doomed['items'][0]['run']
         atomic_json(self.manager.records / 'launch-failed.json', {'name': 'launch-failed', 'status': 'failed',
                                                                   'profile': doomed['id'], 'error': 'OSError'})
+        self.watch_changes()
         self.client.request('api/profile?id=' + doomed['id'])
+        self.client.request('api/jobs?profile=all')
         before = self.client.request('api/store')['counts']
         self.assertEqual((before['profiles'], before['jobs'], before['runs']), (2, 2, 3))
 
@@ -1026,7 +997,9 @@ class ProfileTest(unittest.TestCase):
     def test_deleting_a_job_removes_its_run_files_and_rows_and_keeps_its_profile(self):
         record = self.wait_profile(self.client.request('api/profiles/run', self.request())['id'])
         doomed, kept = [item['run'] for item in record['items']]
+        self.watch_changes()
         self.client.request('api/profile?id=' + record['id'])
+        self.client.request('api/jobs?profile=all')
 
         deleted = self.client.request('api/job/delete', {'name': doomed})
 
@@ -1444,14 +1417,14 @@ class ProfileTest(unittest.TestCase):
         atomic_json(state / 'bench' / 'workbench.json',
                     {'bundle_source': {'kind': 'checkout-overlay', 'commit': '0' * 12}})
         with patch('sys.stdout', io.StringIO()):
-            cli.main(['info', '--state-root', str(state), '--bundle', str(self.root / 'bundle'), '--json'])
+            cli.main(['info', '--state-dir', str(state), '--bundle', str(self.root / 'bundle'), '--json'])
         saved = json.loads((state / 'bench' / 'workbench.json').read_text())
         self.assertEqual(saved['bundle'], str((self.root / 'bundle').resolve()))
         self.assertNotIn('bundle_source', saved)
         source = {'kind': 'checkout-overlay', 'commit': 'worktree', 'base_release': '0.12.0'}
         atomic_json(state / 'bench' / 'workbench.json', {**saved, 'bundle_source': source})
         with patch('sys.stdout', io.StringIO()):
-            cli.main(['info', '--state-root', str(state), '--bundle', str(self.root / 'bundle'), '--json'])
+            cli.main(['info', '--state-dir', str(state), '--bundle', str(self.root / 'bundle'), '--json'])
         self.assertEqual(json.loads((state / 'bench' / 'workbench.json').read_text())['bundle_source'], source)
 
     def test_one_queue_runs_every_dataset_with_each_model(self):
@@ -1920,21 +1893,31 @@ class ProfileTest(unittest.TestCase):
         with patch.dict(os.environ, host):
             created = self.client.request('api/profiles/run', self.harness_request())
             record = self.wait_profile(created['id'])
-        self.assertEqual(created['id'], profiles.harness_profile_id(HARNESS))
-        self.assertEqual(created['harness'], {**HARNESS, 'label': 'Claude Code 2.1.187'})
+        frozen = {**HARNESS, 'settings': CLAUDE_DEFAULTS}
+        self.assertEqual(created['id'], profiles.harness_profile_id(frozen))
+        self.assertNotEqual(created['id'], profiles.harness_profile_id(HARNESS))
+        self.assertEqual({k: created['harness'][k] for k in ('name', 'version', 'settings', 'label')},
+                         {**frozen, 'label': 'Claude Code 2.1.187'})
+        self.assertEqual(created['default_name'], 'profile-claude-code-2.1.187')
         self.assertEqual(created['profile_version_label'], 'Claude Code 2.1.187')
         self.assertNotIn('metacodes', created)
         self.assertFalse((self.root / 'bundles' / 'frozen').exists())
         self.assertEqual([i['status'] for i in record['items']], ['finished'])
         run = next(r for r in self.manager.runs() if r['name'] == record['items'][0]['run'])
-        self.assertEqual(run['harness'], HARNESS)
+        self.assertEqual(run['harness'], frozen)
         self.assertNotIn('metacodes', run)
         argv = json.loads((self.manager.jobs_dir / run['name'] / 'argv.json').read_text())
         self.assertEqual(argv[argv.index('-a') + 1], 'bench.harbor.harnesses:ClaudeCodeHarness')
         self.assertEqual(argv[argv.index('-m') + 1], 'test-model')
         self.assertIn('version=2.1.187', argv)
         self.assertEqual(argv[argv.index('--api-key-name') + 1], 'TOKENJOY_API_KEY')
-        self.assertFalse([a for a in argv if a.startswith(('bundle=', 'features=', 'config=', 'max_tokens='))])
+        self.assertFalse([a for a in argv if a.startswith(('bundle=', 'features=', 'max_tokens='))])
+        for value in ('max_turns=256', 'reasoning_effort=max', 'auto_compact_window=200000', 'auto_compact_pct=92'):
+            self.assertIn(value, argv)
+        self.assertEqual(len([a for a in argv if a.startswith('reasoning_effort=')]), 1)
+        config = json.loads(next(a for a in argv if a.startswith('config='))[len('config='):])
+        self.assertEqual(config['permissions']['deny'], ['WebSearch', 'AskUserQuestion'])
+        self.assertEqual(config['env']['DISABLE_TELEMETRY'], '1')
         self.assertTrue(any(a.startswith('metrics_proxy=https://127.0.0.1:') for a in argv))
         harbor_env = json.loads((self.manager.jobs_dir / run['name'] / 'harbor-env.json').read_text())
         self.assertFalse(set(host) & set(harbor_env))
@@ -1959,7 +1942,8 @@ class ProfileTest(unittest.TestCase):
         created = self.client.request('api/profiles/run', request)
         ids = [p['id'] for p in created['profiles']]
         self.assertEqual(len(set(ids)), 3)
-        self.assertEqual(ids[1:], [profiles.harness_profile_id(HARNESS), profiles.harness_profile_id(pi)])
+        self.assertEqual(ids[1:], [profiles.harness_profile_id({**HARNESS, 'settings': CLAUDE_DEFAULTS}),
+                                   profiles.harness_profile_id({**pi, 'settings': {}})])
         self.assertEqual(created['url'], '/#/batch/' + created['submission'])
         planned = [[(i['suite'], i['model'], i['tasks'], i['attempts']) for i in p['items']] for p in created['profiles']]
         self.assertEqual(planned, [[('terminal-bench-2.1', 'tokenjoy/test-model', ['fix-git'], 1),
@@ -2066,6 +2050,51 @@ class ProfileTest(unittest.TestCase):
         harbor_env = json.loads((self.manager.jobs_dir / record['items'][0]['run'] / 'harbor-env.json').read_text())
         self.assertEqual(harbor_env['OPENAI_BASE_URL'], 'https://host.example')
 
+    def test_agent_settings_freeze_a_profile_of_their_own_and_reach_the_harbor_command(self):
+        self.offer_anthropic_messages()
+        custom = {**HARNESS, 'settings': {'max_turns': 64, 'reasoning_effort': 'high', 'disallowed_tools': '',
+                                          'auto_compact_window': 150000}}
+        targets = [{'harness': HARNESS}, {'harness': custom}]
+        request = {k: v for k, v in self.request(targets=targets).items() if k != 'name'}
+        created = self.client.request('api/profiles/run', request)
+        default, tuned = created['profiles']
+        self.assertNotEqual(default['id'], tuned['id'])
+        self.assertEqual(tuned['harness']['settings'], {**CLAUDE_DEFAULTS, 'max_turns': 64, 'reasoning_effort': 'high',
+                                                        'disallowed_tools': '', 'auto_compact_window': 150000})
+        self.assertRegex(tuned['default_name'], r'^profile-claude-code-2\.1\.187-[0-9a-f]{6}$')
+        self.assertIn({'key': 'max_turns', 'label': '最多轮数', 'value': 64}, tuned['harness']['settings_view'])
+        record = self.wait_profile(tuned['id'])
+        argv = json.loads((self.manager.jobs_dir / record['items'][0]['run'] / 'argv.json').read_text())
+        for value in ('max_turns=64', 'reasoning_effort=high', 'auto_compact_window=150000'):
+            self.assertIn(value, argv)
+        self.assertFalse([a for a in argv if a.startswith('disallowed_tools=')])
+        config = json.loads(next(a for a in argv if a.startswith('config='))[len('config='):])
+        self.assertEqual(config['permissions']['deny'], [])
+        listed = {x['id']: x for x in self.client.request('api/workbench')['harnesses']}
+        self.assertEqual({f['key']: f.get('default') for f in listed['claude-code']['settings']}, CLAUDE_DEFAULTS)
+        self.assertEqual([f['key'] for f in listed['pi']['settings']], ['reasoning_effort', 'max_turns'])
+
+    def test_harness_with_no_settings_needs_only_one_registry_entry(self):
+        harness = {'name': 'opencode', 'version': '1.0.0'}
+        entry = {**cmd.HARNESSES['codex'], 'label': 'OpenCode', 'settings': {}}
+        with patch.dict(cmd.HARNESSES, opencode=entry):
+            self.assertEqual(cmd.checked_harness(harness, with_defaults=True), {**harness, 'settings': {}})
+            self.assertEqual(cmd.checked_harness(harness), harness)
+            self.assertEqual(cmd.harness_view({**harness, 'settings': {}})['settings_view'], [])
+            listed = self.client.request('api/workbench')['harnesses']
+            self.assertEqual(listed[-1], {'id': 'opencode', 'label': 'OpenCode',
+                                         'protocol': entry['protocol'], 'settings': []})
+
+    def test_agent_settings_are_refused_when_they_are_not_the_harness_own(self):
+        self.offer_anthropic_messages()
+        for settings, message in (({'max_turns': 0}, '1–10000'), ({'max_turns': True}, '整数'),
+                                  ({'reasoning_effort': 'none'}, '只接受'), ({'temperature': 1}, '没有这些'),
+                                  ({'disallowed_tools': 'Web Search'}, '工具名'), ({'max_turns': None}, '不能为空'),
+                                  ({'disallowed_tools': 'Bash,Bash'}, '重复'), ([], '对象')):
+            with self.subTest(settings=settings), self.assertRaisesRegex(ValueError, message):
+                self.client.request('api/profiles/run', self.harness_request(harness={**HARNESS, 'settings': settings}))
+        self.assertEqual(self.manager.profiles.records(), [])
+
     def test_a_pi_profile_speaks_openai_chat_through_the_relay(self):
         pi = {'name': 'pi', 'version': '0.85.1'}
         created = self.client.request('api/profiles/run', self.request(harness=pi, items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}]))
@@ -2135,6 +2164,44 @@ for agent_class in (ClaudeCodeHarness, CodexHarness, PiHarness):
 print(json.dumps(result))
 '''
 
+CLAUDE_SETTINGS_PROBE = r'''
+import asyncio, json, os, sys, tempfile
+from pathlib import Path
+from bench.harbor import command as cmd
+from bench.harbor.harnesses import ClaudeCodeHarness
+from harbor.models.agent.context import AgentContext
+os.environ.clear()
+os.environ["RELAY_KEY"] = "relay-placeholder"
+
+class Done:
+    return_code, stderr, stdout = 0, "", ""
+
+class Container:
+    default_user = None
+    def __init__(self):
+        self.seen = []
+    async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
+        self.seen.append({"command": command, "env": env or {}})
+        return Done()
+    async def upload_file(self, source, target):
+        self.seen.append({"upload": target, "text": Path(source).read_text(errors="ignore")})
+    async def upload_dir(self, source, target):
+        pass
+
+harness = cmd.checked_harness(json.loads(sys.argv[1]), with_defaults=True)
+kwargs = cmd.harness_agent_kwargs(harness)
+logs = Path(tempfile.mkdtemp()) / "fix-git__abc" / "agent"
+logs.mkdir(parents=True)
+(logs.parent / "ca.pem").write_text("ca")
+relay = {"metrics_proxy": "https://172.17.0.1:9", "metrics_ca": str(logs.parent / "ca.pem")}
+ClaudeCodeHarness.preflight(kwargs={"version": "1.0.0", **relay, **kwargs}, env={})
+agent = ClaudeCodeHarness(logs_dir=logs, model_name="anthropic/claude-sonnet-4", model_api_key_name="RELAY_KEY",
+                          extra_env={"RELAY_KEY": "relay-placeholder"}, version="1.0.0", **relay, **kwargs)
+container = Container()
+asyncio.run(agent.run("fix it", container, AgentContext()))
+print(json.dumps({"seen": container.seen, "extra_env": agent.extra_env}))
+'''
+
 
 def harbor_python():
     harbor = shutil.which('harbor')
@@ -2166,6 +2233,28 @@ class HarborHarnessTest(unittest.TestCase):
                         self.assertNotIn(secret, seen)
 
 
+    def test_claude_code_runs_with_the_profiles_agent_settings(self):
+        python = harbor_python()
+        if not python or subprocess.run([python, '-c', 'import harbor.agents.installed.claude_code'],
+                                        capture_output=True).returncode:
+            self.skipTest('Harbor is not installed')
+        root = str(Path(__file__).resolve().parents[2])
+        custom = {'name': 'claude-code', 'version': '1.0.0', 'settings': {'max_turns': 64, 'reasoning_effort': 'high',
+                                                                          'auto_compact_window': 150000}}
+        done = subprocess.run([python, '-c', CLAUDE_SETTINGS_PROBE, json.dumps(custom)], capture_output=True, text=True,
+                              cwd=root, env={**os.environ, 'PYTHONPATH': root})
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        probe = json.loads(done.stdout.splitlines()[-1])
+        run = next(x for x in probe['seen'] if 'command' in x and 'claude ' in x['command'] and '--print' in x['command'])
+        self.assertRegex(run['command'], r'--max-turns[ =]64\b')
+        self.assertRegex(run['command'], r'--effort[ =]high\b')
+        self.assertEqual((probe['extra_env']['CLAUDE_CODE_AUTO_COMPACT_WINDOW'],
+                          probe['extra_env']['CLAUDE_AUTOCOMPACT_PCT_OVERRIDE']), ('150000', '92'))
+        settings = json.loads(next(x['text'] for x in probe['seen'] if x.get('upload', '').endswith('settings.json')))
+        self.assertEqual(settings['permissions']['deny'], ['WebSearch', 'AskUserQuestion'])
+        self.assertEqual(settings['env']['DISABLE_TELEMETRY'], '1')
+
+
 class TeamworkRunTest(unittest.TestCase):
     def test_a_harness_command_names_harbors_agent_and_keeps_the_relay_and_price(self):
         from bench.harbor.bench.worker import command
@@ -2183,6 +2272,11 @@ class TeamworkRunTest(unittest.TestCase):
                       "metrics_ca=/ca.pem", "reasoning_effort=high", 'model_price={"input":1,"output":2}'):
             self.assertIn(value, argv)
         self.assertFalse([a for a in argv if a.startswith(("bundle=", "account_gateway="))])
+        self.assertFalse([a for a in argv if a.startswith(("web_search=", "reasoning_summary="))])
+        tuned = command({**spec, "harness": {**spec["harness"], "settings": {"reasoning_effort": "low",
+                                                                             "web_search": "disabled"}}})
+        self.assertEqual([a for a in tuned if a.startswith(("reasoning_effort=", "web_search="))],
+                         ["reasoning_effort=low", "web_search=disabled"])
         self.assertEqual(cmd.relay_base_url("https://172.17.0.1:9/", "fix-git__a", "codex"), "https://172.17.0.1:9/fix-git__a/v1")
         self.assertEqual(cmd.relay_base_url("https://172.17.0.1:9", "fix-git__a", "claude-code"), "https://172.17.0.1:9/fix-git__a")
 

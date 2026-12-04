@@ -4,14 +4,17 @@ name: Release tag
 # `scripts/release_cut.py`, label `release`, title `release: X.Y.Z`) merges,
 # tag its merge commit and start release.yml.
 #
-# `pull_request_target`, not `pull_request`: a pull_request run would execute
-# the workflow file from the PR's merge commit, so a PR that edited this file
-# would run its own edit with the write token below. pull_request_target runs
-# the file from the base branch, and this job checks out nothing: every input
-# comes from the event payload or the API.
+# `push` to main, not `pull_request_target`: since 2026-12-02 GitHub blocks
+# `pull_request_target` on public repositories unless an Actions policy allows
+# it, and every run here ended in startup_failure. A push run executes the
+# workflow file at the pushed commit, which is main itself (only merged PRs
+# get there), so a PR that edits this file still cannot run its edit with the
+# write token below before it is reviewed and merged. The job checks out
+# nothing: the PR is found through the API by its merge commit. Every merge
+# starts the job, because no commit message is a reliable filter: a release
+# PR rebase-merged after a review fix ends on that fix's commit.
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [main]
 
 permissions:
@@ -20,25 +23,45 @@ permissions:
 jobs:
   tag:
     name: Tag the merged release PR
-    if: >-
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.base.ref == 'main' &&
-      contains(github.event.pull_request.labels.*.name, 'release') &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.title, 'release: ')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write # create the tag through the git-data API
       actions: write # dispatch release.yml
+      pull-requests: read # find the PR merged as this commit
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }} # no checkout: gh needs the repository named explicitly
-      MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-      PR_TITLE: ${{ github.event.pull_request.title }}
+      MERGE_SHA: ${{ github.sha }}
     steps:
+      - name: Find the release PR merged as this commit
+        id: pr
+        run: |
+          set -euo pipefail
+          # The commit-to-PR index can lag the push by a few seconds, so ask
+          # again only while no PR merged as this commit shows up; an ordinary
+          # merge finds its own PR on the first try and stops there.
+          merged='[]'
+          for attempt in 1 2 3; do
+            merged=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${MERGE_SHA}/pulls" \
+              --jq '[.[] | select(.merged_at != null and .merge_commit_sha == env.MERGE_SHA)]')
+            [ "$merged" != "[]" ] && break
+            if [ "$attempt" -lt 3 ]; then sleep 10; fi
+          done
+          # The release PR: merged into main from this repository, with the
+          # `release` label and a `release: ` title.
+          title=$(printf '%s' "$merged" | jq -r '[.[] | select(.base.ref == "main" and .head.repo.full_name == env.GITHUB_REPOSITORY
+                   and any(.labels[]; .name == "release") and (.title | startswith("release: ")))] | first // empty | .title')
+          if [ -z "$title" ]; then
+            echo "$MERGE_SHA is not the merge commit of a labelled release PR; nothing to tag"
+            exit 0
+          fi
+          echo "title=$title" >> "$GITHUB_OUTPUT"
       - name: Version from build.zig.zon at the merge commit must match the title
         id: version
+        if: steps.pr.outputs.title != ''
+        env:
+          PR_TITLE: ${{ steps.pr.outputs.title }}
         run: |
           set -euo pipefail
           version="${PR_TITLE#release: }"
@@ -52,6 +75,7 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Create the annotated tag at the merge commit (fail on a mismatched existing tag)
+        if: steps.pr.outputs.title != ''
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -79,6 +103,7 @@ jobs:
         # A tag created with the repository token does not fire release.yml's
         # push trigger (recursion guard); workflow_dispatch is the documented
         # exception. The run uses the workflow file at the tag.
+        if: steps.pr.outputs.title != ''
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: gh workflow run release.yml --repo "$GH_REPO" --ref "$VERSION" -f tag="$VERSION" -f dry_run=false

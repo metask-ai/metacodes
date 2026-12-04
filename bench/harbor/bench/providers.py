@@ -32,7 +32,7 @@ import urllib.request
 from pathlib import Path
 
 from bench.harbor.bench import data
-from bench.harbor.profiling import manager_tls
+from bench.harbor.profiling import manager_tls, upstream_prefix
 from bench.harbor.bench.account import NoRedirect, private_json, refresh_lock
 
 PROTOCOLS = {"openai_chat": "OpenAI Chat Completions", "openai_responses": "OpenAI Responses",
@@ -59,11 +59,10 @@ def now():
 
 
 def normalize_base_url(value, protocol):
-    """The native channel base URL: the origin for Anthropic Messages,
-    `<origin>/v1` for the OpenAI protocols (metacodes appends `/v1/messages`
-    or `/chat/completions` / `/responses` to it)."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError("请填写 Base URL")
+    if any(c in value for c in "\\\r\n\t"):
+        raise ValueError("Base URL 不能含反斜杠或控制字符")
     parts = urllib.parse.urlsplit(value.strip())
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError("Base URL 必须是 http(s):// 开头的地址")
@@ -74,10 +73,14 @@ def normalize_base_url(value, protocol):
         if path.endswith(suffix):
             path = path[: -len(suffix)].rstrip("/")
             break
-    if path not in ("", "/v1"):
-        raise ValueError("Base URL 只能是 http(s)://主机 或 http(s)://主机/v1（评测时凭据代理只转发到这个上游）")
+    if protocol != "anthropic_messages" and path and not path.endswith("/v1"):
+        raise ValueError("Base URL 路径必须以 /v1 结尾，支持 /路径前缀/v1")
     origin = parts.scheme + "://" + parts.netloc
-    return origin if protocol == "anthropic_messages" else origin + "/v1"
+    try:
+        prefix = upstream_prefix(origin + path)
+    except ValueError:
+        raise ValueError("Base URL 路径前缀不能含编码、空段或相对路径") from None
+    return origin + prefix + ("" if protocol == "anthropic_messages" else "/v1")
 
 
 def check_models(models):

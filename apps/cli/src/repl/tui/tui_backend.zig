@@ -29,9 +29,9 @@
 //! 卡渲染用 alloc(堆),渲染完即 free,TuiBackend 不持有跨调用。
 
 const std = @import("std");
-const pfs = @import("metacodes-internal").platform.fs;
-const sync = @import("metacodes-internal").platform.sync;
-const platform_term = @import("metacodes-internal").platform.terminal;
+const pfs = @import("platform").fs;
+const sync = @import("platform").sync;
+const platform_term = @import("platform").terminal;
 const render_region = @import("render_region.zig");
 const resize_wake = @import("resize_wake.zig");
 const ui_backend = @import("metacodes-internal").core.protocol.ui_backend;
@@ -40,17 +40,17 @@ const msg_queue = @import("../msg_queue.zig");
 const history_mod = @import("../history.zig");
 const user_echo = @import("../user_echo.zig");
 const session_intent = @import("../../session_intent.zig");
-const abort = @import("metacodes-internal").util.abort;
-const util_time = @import("metacodes-internal").util.time;
+const abort = @import("metacodes-base").util.abort;
+const util_time = @import("metacodes-base").util.time;
 const api_stream = @import("metacodes-internal").api.stream;
 const tool_card = @import("widget/tool_card.zig");
 const theme_mod = @import("theme.zig");
 const input = @import("../input.zig");
 const copy_select = @import("copy_select.zig");
-const app_mod = @import("../../app.zig");
+const app_mod = @import("metacodes-runner").app_root;
 const transcript_viewer = @import("../transcript_viewer.zig");
 const picker_host = @import("../picker_host.zig");
-const model_picker = @import("../model_picker.zig");
+const model_picker = @import("metacodes-runner").model_picker;
 const paste_mod = @import("../paste.zig");
 const term = @import("term.zig");
 const ask_dialog = @import("dialog/ask_question.zig");
@@ -125,8 +125,6 @@ pub const TuiBackend = struct {
     /// 工具卡渲染所需(renderStart/renderResult)。null → 卡渲染跳过(等价无 theme)。
     theme: ?*const Theme = null,
     alloc: ?std.mem.Allocator = null,
-    /// Edit/Write diff 的 tree-sitter 高亮缓存(loop.zig 注入 &app.edit_hl_cache)。
-    edit_hl_cache: ?*@import("metacodes-internal").core.edit_hl_cache.EditHlCache = null,
     /// 颜色括号(stream_begin/stream_done)+ retry 着色。
     colorize: bool = false,
     /// verbose:tool_start 前打 `[Tool: name]` 行(对齐旧 agent_loop:387)。
@@ -422,16 +420,9 @@ pub const TuiBackend = struct {
     /// 结果卡 RenderOpts(cols + verbose)。抽成 helper 便于回归测试:
     /// cols 必须来自 region(漏传=0 → diff 背景块不 padEnd → 右缘参差,非矩形)。
     fn cardResultOpts(self: *const TuiBackend) tool_card.RenderOpts {
-        return self.cardResultOptsFor("");
-    }
-
-    /// 带 tool_id 的 RenderOpts(Edit/Write diff 高亮按 tool_id 查缓存)。
-    fn cardResultOptsFor(self: *const TuiBackend, tool_id: []const u8) tool_card.RenderOpts {
         return .{
             .cols = self.region.cols,
             .verbose = self.verbose,
-            .edit_hl_cache = self.edit_hl_cache,
-            .tool_id = tool_id,
         };
     }
 
@@ -440,7 +431,7 @@ pub const TuiBackend = struct {
         const th = self.theme orelse return;
         const a = self.alloc orelse return;
         const kind: tool_card.ResultKind = if (r.is_error) .err else .ok;
-        const card = tool_card.renderResult(a, th.*, r.name, r.input, r.content, kind, r.elapsed_ms, self.cardResultOptsFor(r.id)) catch return;
+        const card = tool_card.renderResult(a, th.*, r.name, r.input, r.content, kind, r.elapsed_ms, self.cardResultOpts()) catch return;
         defer a.free(card);
         self.region.writeGenText(card); // 空串(hidden 成功结果) → writeGenText no-op
     }
@@ -452,7 +443,7 @@ pub const TuiBackend = struct {
         const th = self.theme orelse return;
         const a = self.alloc orelse return;
         const kind: tool_card.ResultKind = if (r.is_error) .err else .ok;
-        const card = tool_card.renderLiveDone(a, th.*, r.name, r.input, r.content, kind, r.elapsed_ms, self.cardResultOptsFor(r.id)) catch return;
+        const card = tool_card.renderLiveDone(a, th.*, r.name, r.input, r.content, kind, r.elapsed_ms, self.cardResultOpts()) catch return;
         defer a.free(card);
         self.region.clearToolCard(r.id); // 先移除动态卡
         self.region.writeGenText(card); // 再 commit 进 scrollback
@@ -513,7 +504,7 @@ pub const TuiBackend = struct {
 
     // ── 生成期输入子系统 ────────────────────────────────────────────────────
 
-    /// 启动生成期键盘监听线程(loop.zig 在 agent_loop.run 前调)。
+    /// 启动生成期键盘监听线程(loop.zig 在 HostedSession 运行前调)。
     /// fd=stdin;app 供 spinner 重画;queue/input_abort 须已在 backend 上设好。
     /// 非 tty / 无 region 时不应调用(loop.zig 已门控)。
     pub fn startInput(self: *TuiBackend, fd: c_int, app: *app_mod.App, allocator: std.mem.Allocator) !void {
@@ -525,7 +516,7 @@ pub const TuiBackend = struct {
         self.input_ctx.set(fd, app, allocator); // 持 I 锁写;spawn 的 release 另给初值可见性
         self.input_stop.store(false, .release);
         self.cancel_sent = false;
-        self.input_thread = try @import("metacodes-internal").platform.thread.spawn(.full, watcherMain, .{self});
+        self.input_thread = try @import("platform").thread.spawn(.full, watcherMain, .{self});
     }
 
     /// SIGINT 桥:abort 标志已置但连接还没被 shutdown → 代 handler 调 provider.cancel(一次)。
@@ -537,7 +528,7 @@ pub const TuiBackend = struct {
         self.cancel_sent = true;
     }
 
-    /// 停止并 join 输入线程(loop.zig 在 agent_loop.run 返回后调,成功/错误路径都要)。
+    /// 停止并 join 输入线程(loop.zig 在 HostedSession 运行返回后调,成功/错误路径都要)。
     pub fn stopInput(self: *TuiBackend) void {
         if (self.input_thread) |t| {
             self.input_stop.store(true, .release);
@@ -596,7 +587,7 @@ pub const TuiBackend = struct {
         const a = snap.alloc orelse return null;
 
         self.stopInput();
-        self.region.enterExclusiveOverlay();
+        self.region.enterExclusiveOverlay(.main);
         defer {
             self.region.exitExclusiveOverlay(app);
             self.startInput(fd, app, a) catch {};
@@ -629,7 +620,7 @@ pub const TuiBackend = struct {
                 const app = snap.app orelse return error.NotATty;
                 const th = if (self.theme) |t| t.* else theme_mod.dark;
                 self.stopInput();
-                self.region.enterExclusiveOverlay();
+                self.region.enterExclusiveOverlay(.main);
                 defer {
                     self.region.exitExclusiveOverlay(app);
                     if (snap.alloc) |a| self.startInput(fd, app, a) catch {};
@@ -860,7 +851,7 @@ pub const TuiBackend = struct {
             },
             .suspend_process => {
                 if (@import("builtin").os.tag == .windows) return;
-                self.region.enterExclusiveOverlay();
+                self.region.enterExclusiveOverlay(.main);
                 input.stopSelf();
                 _ = input.reconcileAfterResume(snap.fd);
                 self.region.exitExclusiveOverlay(app);
@@ -918,7 +909,7 @@ pub const TuiBackend = struct {
                 const sz = term.getSize(snap.fd);
                 const rows: usize = if (sz) |s| s.rows else 24;
                 const th = if (self.theme) |t| t.* else theme_mod.dark;
-                self.region.enterExclusiveOverlay();
+                self.region.enterExclusiveOverlay(.alternate);
                 // anchor_hint:DEAD since 2026-06-13 alt-screen 切换 —— viewer 已 `_ = anchor_hint;` 丢弃
                 // (独立缓冲全屏绝对定位,不需区顶 anchor)。此调用 + overlayAnchorHint/overlay_region_height
                 // 整条链路现为死代码,保留仅为遵守"其他保持不变"scope;后续清理时一并删。
@@ -1065,7 +1056,7 @@ test "a paste during a reply with no picker open goes into the draft whole, its 
 
 test "a long paste during a reply is held as a placeholder, and the queued message reaches the model whole (#755)" {
     const a = std.testing.allocator;
-    const test_fs = @import("metacodes-internal").util.fs.testing;
+    const test_fs = @import("metacodes-base").util.fs.testing;
     var root_buf: [512]u8 = undefined;
     const state_root = test_fs.perPidDir(&root_buf, "cc-zig-reply-paste-root");
     _ = pfs.mkdir(state_root.ptr, 0o700);

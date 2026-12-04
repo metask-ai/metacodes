@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const cc = @import("cc");
+const cc = @import("test_core");
 
 const MOCK: [*:0]const u8 = "zig-out/bin/mock_mcp_server";
 
@@ -92,7 +92,7 @@ test "MCP: a server ping is answered and pagination follows an empty-string curs
     var pinging = try connectMock(&.{"--ping"}, .{ .spawn = undefined });
     defer pinging.close();
     // Without a ping reply the mock never sends the list: bound the wait.
-    pinging.transport.setDeadline(@import("cc").util_time.nowMs() + 5_000);
+    pinging.transport.setDeadline(@import("test_core").util_time.nowMs() + 5_000);
     const listed = try pinging.listTools();
     defer std.testing.allocator.free(listed);
     try expectTool(listed, "echo");

@@ -18,6 +18,7 @@ pub const Inputs = struct {
     test_harness_mod: *std.Build.Module,
     sandbox_helper_exe: *std.Build.Step.Compile,
     http_status_gate_step: *std.Build.Step,
+    tinykg: ?root.StagedTinyKg,
 };
 
 pub const Outputs = struct {
@@ -204,7 +205,9 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .root_module = agentcore_contract_mod,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
-    agentcore_test_step.dependOn(&addTestRunArtifact(b, agentcore_contract_test).step);
+    const agentcore_contract_run = addTestRunArtifact(b, agentcore_contract_test);
+    root.wireTinyKgTestInput(agentcore_contract_run, inputs.tinykg);
+    agentcore_test_step.dependOn(&agentcore_contract_run.step);
 
     const agentcore_lib = b.addLibrary(.{
         .name = "metask_agentcore",
@@ -561,6 +564,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
                 b.getInstallPath(.prefix, b.fmt(".cargo-agentcore-test/{s}", .{resolved_agentcore_target})),
             });
             rust_test_cmd.setEnvironmentVariable("METASK_AGENTCORE_BUNDLE_DIR", agentcore_install_root_abs);
+            rust_test_cmd.setEnvironmentVariable("METACODES_PERMISSION_MODES_FIXTURE", b.pathFromRoot("tests/contract/abi/permission_modes.tsv"));
             rust_test_cmd.setCwd(b.path("."));
             rust_test_cmd.step.dependOn(&manifest_cmd.step);
             agentcore_gate_step.dependOn(&rust_test_cmd.step);

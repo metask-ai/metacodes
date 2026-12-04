@@ -66,7 +66,7 @@ CACHED_DOMAINS = (
     "proxy.golang.org", "sum.golang.org", "dl.google.com",
     "repo.anaconda.com", "conda.anaconda.org",
     "static.rust-lang.org", "index.crates.io", "static.crates.io",
-    ".astral.sh", "cloud.r-project.org",
+    ".astral.sh", "cloud.r-project.org", "nodejs.org", "downloads.claude.ai",
     "registry-1.docker.io", "production.cloudflare.docker.com", "production.cloudfront.docker.com",
     ".r2.cloudflarestorage.com",
     "ghcr.io", "pkg-containers.githubusercontent.com", ".quay.io", "registry.k8s.io", ".pkg.dev",
@@ -113,6 +113,7 @@ collapsed_forwarding on
 refresh_pattern -i ^https?://[^/]+/[^?]*\\.(whl|tar\\.gz|tgz|tar\\.bz2|tar\\.xz|zip|conda|deb|udeb|rpm|crate|jar|gem)$ 129600 100% 525600 override-expire override-lastmod ignore-reload ignore-no-store ignore-private
 refresh_pattern -i ^https?://[^/]+/.*/@v/[^/]+\\.(info|mod|zip)$ 129600 100% 525600 override-expire override-lastmod ignore-reload ignore-no-store ignore-private
 refresh_pattern -i ^https?://[^/]+/.*/by-hash/ 129600 100% 525600 override-expire override-lastmod ignore-reload ignore-no-store ignore-private
+refresh_pattern ^https://downloads\\.claude\\.ai/claude-code-releases/[0-9]+\\.[0-9]+\\.[0-9]+[^/]*/ 129600 100% 525600 override-expire override-lastmod ignore-reload ignore-no-store ignore-private
 refresh_pattern -i \\.metacodes-store-id$ 129600 100% 525600 override-expire override-lastmod ignore-reload ignore-no-store ignore-private
 refresh_pattern -i /(Packages|Sources|Release|InRelease|Translation-[^/]*)(\\.(gz|bz2|xz|lzma))?$ 0 0% 0 refresh-ims
 refresh_pattern . 0 20% 4320

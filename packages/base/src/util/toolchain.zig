@@ -93,6 +93,22 @@ pub fn setLayout(layout: Layout) void {
     current_layout = layout;
 }
 
+pub fn adoptLayout(layout: Layout) error{AlreadyResolved}!void {
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    if (current_layout == layout) return;
+    if (cache_done.load(.acquire)) return error.AlreadyResolved;
+    current_layout = layout;
+}
+
+pub fn resetLayoutForTest() void {
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    current_layout = .development;
+    cached_resolution = null;
+    cache_done.store(false, .release);
+}
+
 pub fn currentLayout() Layout {
     _ = init_mutex.lock();
     defer _ = init_mutex.unlock();

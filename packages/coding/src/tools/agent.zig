@@ -407,6 +407,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             // task#12(Linus review):后台 subagent 也透传父 sandbox(此前只同步路径修了,后台漏了)。
             .sandbox = ctx.sandbox,
             .cwd_abs = effective_cwd,
+            .resolve_relative_paths = background_worktree != null or ctx.resolve_relative_paths,
             .home_dir = ctx.home_dir,
             .state_root = ctx.state_root,
             .artifact_root = ctx.artifact_root,
@@ -534,7 +535,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             // task#12:透传父 sandbox 到 subagent(Bash 继承,不给绕过后门)。
             .sandbox = ctx.sandbox,
             .cwd_abs = effective_cwd,
-            .resolve_relative_paths = agent_worktree != null,
+            .resolve_relative_paths = agent_worktree != null or ctx.resolve_relative_paths,
             .home_dir = ctx.home_dir,
             .state_root = ctx.state_root,
             .artifact_root = ctx.artifact_root,

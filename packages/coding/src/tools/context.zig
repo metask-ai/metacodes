@@ -414,9 +414,6 @@ pub const ToolContext = struct {
     /// ReadState 表：Read 成功后会 record，Write/Edit 入口查 get 做 must-read-first 校验。
     /// 单元测试可用 `simple` 构造跳过（无校验）。
     read_state: ?*ReadState = null,
-    /// Edit/Write 旁路高亮缓存:finalizeWrite 把新旧全文 put 进来(key=progress_tool_id),
-    /// diff 工具卡渲染时取出做 tree-sitter 着色。null = 不缓存(headless/测试)。
-    edit_hl_cache: ?*@import("../core/edit_hl_cache.zig").EditHlCache = null,
     /// LSP 被动诊断服务(Y2 Step3):Edit/Write finalizeWrite 写前 snapshotBaseline + 写后
     /// getDiagnostics,把类型诊断 delta 附进工具结果给模型。null = 未装配(`--no-lsp`,或库调用方
     /// 本就没接 Service)。CLI 默认非 null。

@@ -48,15 +48,16 @@
 //! only access control and takes no token.
 
 const std = @import("std");
-const time = @import("metacodes-internal").util.time;
-const journal_mod = @import("metacodes-internal").core.event_journal;
+const time = @import("metacodes-base").util.time;
+const journal_mod = @import("metacodes-base").util.event_journal;
 const backend_mod = @import("backend.zig");
 const submission_mod = @import("submission.zig");
-const abort_mod = @import("metacodes-internal").util.abort;
-const log = @import("metacodes-internal").util.log;
-const net = @import("metacodes-internal").platform.net;
-const http = @import("metacodes-internal").util.http;
-const util_json = @import("metacodes-internal").util.json;
+const abort_mod = @import("metacodes-base").util.abort;
+const log = @import("metacodes-base").util.log;
+const net = @import("platform").net;
+const web_surface = @import("metacodes-runner").web_surface;
+const http = @import("metacodes-base").util.http;
+const util_json = @import("metacodes-base").util.json;
 const SessionId = @import("metacodes-internal").core.session_id.SessionId;
 const wire = @import("metacodes-internal").core.protocol.wire;
 
@@ -90,47 +91,12 @@ pub const SpansFn = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator) an
 /// The trace waterfall page served at `GET /trace` (reads `GET /spans`).
 pub const TRACE_HTML: []const u8 = @embedFile("trace.html");
 
-/// Longest bearer token accepted (#252). A token travels in a header and, on
-/// a GET, in the query; 4 KiB leaves room for a JWT.
-pub const MAX_TOKEN_LEN: usize = 4096;
-
-pub const TokenError = error{ EmptyToken, TokenTooLong, TokenCharset };
-
-/// A token is 1..MAX_TOKEN_LEN visible ASCII bytes (0x21-0x7e): it has to
-/// cross an HTTP header unchanged, and a space or control byte would not.
-pub fn validateToken(token: []const u8) TokenError!void {
-    if (token.len == 0) return error.EmptyToken;
-    if (token.len > MAX_TOKEN_LEN) return error.TokenTooLong;
-    for (token) |byte| if (byte < 0x21 or byte > 0x7e) return error.TokenCharset;
-}
-
-/// How the process exposes this surface, resolved by main from flags and
-/// environment (#251-#253) and handed to every host unchanged. Borrowed for
-/// the server's lifetime.
-pub const Surface = struct {
-    /// IP literal to bind; its port is the requested one (0 = kernel-assigned).
-    address: net.IpAddress = net.loopback(0),
-    /// Bearer token every route but `GET /health` requires; null = none, which
-    /// `start` accepts only on a loopback address unless `allow_unauth`.
-    token: ?[]const u8 = null,
-    /// `--web-allow-unauth`: the operator accepts a non-loopback address
-    /// without a token.
-    allow_unauth: bool = false,
-    /// What `metacodes --version` prints (semver, plus `+commit` on dev
-    /// builds), reported by `GET /health` so an orchestrator can check the
-    /// running release.
-    version: []const u8,
-};
-
-pub const ExposureError = error{UnauthenticatedNonLoopback};
-
-/// #253: a non-loopback bind hands the session (shell, files, permission
-/// answers) to whoever reaches the port, so it needs a token, or the
-/// operator's explicit `--web-allow-unauth`.
-pub fn checkExposure(address: net.IpAddress, token: ?[]const u8, allow_unauth: bool) ExposureError!void {
-    if (net.isLoopbackAddress(address) or token != null or allow_unauth) return;
-    return error.UnauthenticatedNonLoopback;
-}
+pub const MAX_TOKEN_LEN = web_surface.MAX_TOKEN_LEN;
+pub const TokenError = web_surface.TokenError;
+pub const validateToken = web_surface.validateToken;
+pub const Surface = web_surface.Surface;
+pub const ExposureError = web_surface.ExposureError;
+pub const checkExposure = web_surface.checkExposure;
 
 /// Which Host headers a request may carry (DNS-rebinding guard, see the header).
 pub const HostPolicy = enum {
@@ -343,7 +309,7 @@ pub const WebServer = struct {
             .version = surface.version,
             .deps = deps,
         };
-        self.accept_thread = try @import("metacodes-internal").platform.thread.spawn(.full, acceptLoop, .{self});
+        self.accept_thread = try @import("platform").thread.spawn(.full, acceptLoop, .{self});
         return self;
     }
 
@@ -427,7 +393,7 @@ pub const WebServer = struct {
             }
             // 计数在 spawn 前加(accept 线程侧):避免"已 accept 未及计数"时 stop 误判 0。
             _ = self.live_conns.fetchAdd(1, .acq_rel);
-            const t = @import("metacodes-internal").platform.thread.spawn(.full, handleConn, .{ self, conn_fd }) catch {
+            const t = @import("platform").thread.spawn(.full, handleConn, .{ self, conn_fd }) catch {
                 _ = self.live_conns.fetchSub(1, .acq_rel);
                 net.closeSocket(conn_fd);
                 continue;
@@ -1020,7 +986,7 @@ fn writeError(fd: net.Socket, comptime status: []const u8, message: []const u8) 
 }
 
 /// SSE 游标来源优先级:?since=N(&epoch=E) > Last-Event-ID 头 > 0。解析与续接判定在
-/// core/event_journal.zig(`Cursor`、`EventJournal.planResume`),任何宿主共用同一规则。
+/// base 的 util/event_journal.zig(`Cursor`、`EventJournal.planResume`),任何宿主共用同一规则。
 pub fn resolveCursor(query: []const u8, head: []const u8) journal_mod.Cursor {
     if (queryParam(query, "since")) |since| return journal_mod.Cursor.fromSince(since, queryParam(query, "epoch"));
     if (headerValue(head, "last-event-id")) |raw| return journal_mod.Cursor.fromLastEventId(raw);
