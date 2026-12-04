@@ -473,7 +473,7 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
     // up, and joins both before its first request; every other frontend
     // waits for them in App.init.
     if (interactive_tui) {
-        config.mcp_connect = .first_request;
+        config.mcp_connect = .disabled;
         config.kg_connect = .first_request;
     }
 

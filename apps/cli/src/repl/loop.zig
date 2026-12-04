@@ -73,6 +73,10 @@ const session_service = @import("../session_service.zig");
 const replay = @import("replay.zig");
 const saved_transcript = @import("transcript.zig");
 const kernel_runtime = @import("../kernel_runtime.zig");
+const abi_session = @import("../abi_session.zig");
+const foreground = @import("foreground.zig");
+const host_tools = @import("../host_tools.zig");
+const abi_run_policy = @import("../app/abi_run_policy.zig");
 const skill_cli_adapter = @import("metacodes-internal").skills.cli_adapter;
 const teamwork = @import("teamwork.zig");
 const feedback_flow_mod = @import("feedback_flow.zig");
@@ -248,9 +252,27 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     var feedback_flow: feedback_flow_mod.Flow = .{ .gpa = allocator };
     defer feedback_flow.deinit();
 
+    const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
+    var abi_start = try startAbi(app, allocator);
+    defer abi_start.deinit(allocator);
+    const first_id: AbiSessionId = if (startup.resumed != null) .{ .saved = app.session_id.asSlice() } else .{ .new = app.session_id.asSlice() };
+    const first_config = abi_start.config(app, first_id) catch {
+        cmd_output.print("{s}Bedrock is not available on this path yet; choose another provider.{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
+        return;
+    };
+    var mcp_client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = first_config.workspace_root };
+    mcp_client.connect(allocator, null) catch {
+        allocator.free(abi_start.policy_json);
+        abi_start.policy_json = try abiRunPolicyJson(app, allocator, false);
+    };
+    var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice });
+    defer frontend.close() catch {};
+
     var loop_remaining: u32 = 0;
     const turn_host: TurnHost = .{
         .app = app,
+        .frontend = &frontend,
+        .mcp = &mcp_client,
         .loop_remaining = &loop_remaining,
         .allocator = allocator,
         .tty = tty,
@@ -926,17 +948,126 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             break :blk paste_mod.expandPlaceholders(allocator, app.stateRoot(), final_input) catch null;
         };
         defer if (expanded) |e| allocator.free(e);
-        try app.conversation.appendText(.user, expanded orelse final_input);
-
-        try runTurn(&turn_host, .prompt, null);
+        try runTurnAbi(&turn_host, .prompt, .{ .text = &.{expanded orelse final_input} });
     }
     // Every way out of the prompt (/exit, Ctrl+C or Ctrl+D twice, EOF) ends here.
     if (tty) printResumeHint(app);
 }
 
 /// What the generation path needs from the REPL loop that owns it.
+const AbiRunPolicy = struct {
+    progress_updates_observe: bool,
+    background_job_notifications: bool = true,
+    project_instructions: bool = true,
+    session_start_date: bool = true,
+    configured_mcp: bool = true,
+    defer_mcp_tools: bool = true,
+    harnessmm: bool,
+    rsi: bool,
+};
+
+fn abiRunPolicyJson(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: bool) error{OutOfMemory}![]u8 {
+    return std.json.Stringify.valueAlloc(gpa, AbiRunPolicy{
+        .configured_mcp = configured_mcp,
+        .progress_updates_observe = app.config.progress_updates_observe,
+        .harnessmm = app.config.harnessmm,
+        .rsi = app.config.rsi,
+    }, .{});
+}
+
+fn abiPermissionCode(mode: anytype) u32 {
+    return switch (mode) {
+        .default, .prompt => sdk.types.PERMISSION_DEFAULT,
+        .accept_edits => sdk.types.PERMISSION_ACCEPT_EDITS,
+        .auto => sdk.types.PERMISSION_AUTO,
+        .dont_ask => sdk.types.PERMISSION_DONT_ASK,
+        .bypass_permissions, .bypass => sdk.types.PERMISSION_FULL_ACCESS,
+    };
+}
+
+const team_tools = host_tools.builtin ++ [_][]const u8{ "TeamCreate", "TeamDelete", "SendMessage", "SpawnTeammate" };
+
+const AbiStart = struct {
+    policy_json: []u8,
+    team: sdk.types.TeamConfigV1,
+
+    fn deinit(self: *AbiStart, gpa: std.mem.Allocator) void {
+        gpa.free(self.policy_json);
+    }
+
+    fn config(self: *const AbiStart, app: *app_mod.App, session_id: AbiSessionId) error{ProviderNotOnAbi}!abi_session.Config {
+        const provider_code: u32, const base_url: []const u8 = switch (app.config.provider_kind) {
+            .anthropic => .{ sdk.types.PROVIDER_ANTHROPIC, app.api_client.base_url },
+            .openai => .{ sdk.types.PROVIDER_OPENAI, app.openai_client.?.base_url orelse "" },
+            .gemini => .{ sdk.types.PROVIDER_GEMINI, app.gemini_client.?.base_url },
+            .bedrock => return error.ProviderNotOnAbi,
+        };
+        const project_dir = app.project_dir_or_empty();
+        return .{
+            .provider_kind_code = provider_code,
+            .protocol_kind_code = if (app.config.provider_kind == .openai and app.config.openai_protocol == .responses) sdk.types.OPENAI_PROTOCOL_RESPONSES else sdk.types.PROTOCOL_DEFAULT,
+            .permission_mode_code = abiPermissionCode(app.permMode()),
+            .api_key = app.api_key,
+            .base_url = base_url,
+            .workspace_root = if (project_dir.len > 0) project_dir else app.cwdAbs(),
+            .workspace_home = app.homeDir(),
+            .model = app.activeModel(),
+            .allowed_tools = if (app.config.agent_teams) &team_tools else &host_tools.builtin,
+            .saved_session_id = switch (session_id) {
+                .saved => |id| id,
+                .new => "",
+            },
+            .new_session_id = switch (session_id) {
+                .saved => "",
+                .new => |id| id,
+            },
+            .run_control_flags = sdk.types.RUN_CONTROL_ALL,
+            .run_journal_mode_code = sdk.types.RUN_JOURNAL_DURABLE_WORKSPACE,
+            .team = if (app.config.agent_teams) &self.team else null,
+            .run_policy_json = self.policy_json,
+            .reasoning_effort = if (app.config.reasoning_effort) |effort| effort.name() else null,
+            .additional_directories = app.additionalDirs(),
+            .callback_flags = sdk.types.CALLBACK_FLAGS_ALL,
+        };
+    }
+};
+
+const AbiSessionId = union(enum) { new: []const u8, saved: []const u8 };
+
+fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{OutOfMemory}!AbiStart {
+    var team = std.mem.zeroes(sdk.types.TeamConfigV1);
+    team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
+    team.role_code = sdk.types.TEAM_ROLE_LEAD;
+    return .{ .policy_json = try abiRunPolicyJson(app, gpa, true), .team = team };
+}
+
+fn printAbiNotice(_: *anyopaque, message: []const u8) void {
+    cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.warn, message, session_theme.theme.reset });
+}
+
+fn abiPolicySource(kind: TurnKind) run_policy.Source {
+    return switch (kind) {
+        .prompt => .prompt,
+        .skill => .skill,
+        .macro => .macro,
+    };
+}
+
+fn abiModelContext(app: *app_mod.App) run_policy.ModelContext {
+    const provider = app.provider();
+    return .{
+        .provider = @tagName(app.config.provider_kind),
+        .model = app.activeModel(),
+        .permission_mode = @tagName(app.permMode()),
+        .max_input_tokens = provider.maxInputTokens(),
+        .max_output_tokens = provider.maxTokens(),
+    };
+}
+
 const TurnHost = struct {
     app: *app_mod.App,
+    frontend: *foreground.Frontend,
+    mcp: *mcp_status.Client,
     loop_remaining: *u32,
     allocator: std.mem.Allocator,
     tty: bool,
@@ -1051,6 +1182,88 @@ fn awaitMcpConnects(host: *const TurnHost, wait: McpWait) !bool {
 
 /// Run one model turn on the conversation as it stands (the caller appended
 /// the user side) through the interactive generation path.
+fn waitForAbiMcp(host: *const TurnHost) void {
+    while (true) {
+        var status = host.mcp.read(host.allocator) catch return;
+        defer status.deinit();
+        if (status.ready()) return;
+        @import("platform").sync.sleepMs(50);
+    }
+}
+
+fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request) !void {
+    const app = host.app;
+    const allocator = host.allocator;
+    if (refusedUnbound(app)) return;
+    cmd_output.end();
+    const gen_region = host.region;
+    if (gen_region) |r| r.enterGenerating(app, host.msg_queue);
+    defer if (gen_region) |r| leaveGenerationRegion(app, r);
+    if (host.tty) terminal_title.setFromApp(app, .working);
+    const gen_raw_orig = if (host.tty) input.enterRawMode(host.stdin_fd) else null;
+    defer if (gen_raw_orig) |o| input.restoreMode(host.stdin_fd, o);
+    var tui_be: ?tui_backend_mod.TuiBackend = if (gen_region) |r| turnBackend(host, r) else null;
+    defer if (tui_be) |*tb| tb.deinit();
+    waitForAbiMcp(host);
+
+    var integrity_report = run_policy.IntegrityReport.init(allocator);
+    defer integrity_report.deinit();
+    var prepared = try abi_run_policy.Prepared.init(allocator, abiPolicySource(kind), app.config, .{
+        .journal_available = true,
+        .evaluation = null,
+        .model = abiModelContext(app),
+        .abort = &app.abort,
+        .integrity_report = &integrity_report,
+        .limits = .{ .max_turns = maxTurnsFromEnv(), .cost_budget_usd = costBudgetFromEnv() },
+    });
+    defer prepared.deinit();
+    var options = std.mem.zeroes(sdk.types.RunOptionsV1);
+    options.struct_size = @sizeOf(sdk.types.RunOptionsV1);
+    options.max_turns = prepared.max_turns;
+
+    if (host.tty) if (tui_be) |*tb| try tb.startInput(host.stdin_fd, app, allocator);
+    const result = host.frontend.run(request, options, host.msg_queue, .{
+        .backend = if (tui_be) |*tb| tb else null,
+        .policy = &prepared,
+    }) catch |err| {
+        if (tui_be) |*tb| tb.stopInput();
+        if (host.tty) drainStdin(host.stdin_fd);
+        cmd_output.print("\x1b[31mError: {s}\x1b[0m\n", .{@errorName(err)});
+        if (err == error.Refused) {
+            const why = host.frontend.session().lastRefusal();
+            if (why.len > 0) cmd_output.print("\x1b[31m  {s}\x1b[0m\n", .{why});
+        }
+        return;
+    };
+    if (tui_be) |*tb| tb.stopInput();
+    if (gen_region) |r| leaveGenerationRegion(app, r);
+    if (host.tty) terminal_title.setFromApp(app, .idle);
+    if (host.tty) drainStdin(host.stdin_fd);
+    app.abort.reset();
+
+    if (integrity_report.renderNotice(allocator) catch null) |notice| {
+        defer allocator.free(notice);
+        cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{notice});
+    }
+    switch (result.stop_reason_code) {
+        sdk.types.STOP_ABORTED => printInterrupted(),
+        sdk.types.STOP_MAX_TURNS => {
+            cmd_output.print("\x1b[33mStopped after {d} turns; the task may be unfinished.\x1b[0m\n", .{result.turns});
+            cmd_output.print("\x1b[33mType your next step to continue, or change direction.\x1b[0m\n", .{});
+        },
+        sdk.types.STOP_API_ERROR => {
+            var scratch = std.heap.ArenaAllocator.init(allocator);
+            defer scratch.deinit();
+            if (host.frontend.session().lastModelError(scratch.allocator())) |failure| {
+                cmd_output.print("\x1b[31mAPI request failed; the turn stopped.\n  {s}\x1b[0m\n", .{failure.message});
+            } else cmd_output.print("\x1b[31mAPI request failed (retries exhausted, server error, or context too long); the turn stopped.\x1b[0m\n", .{});
+        },
+        sdk.types.STOP_BUDGET => cmd_output.print("\x1b[33mCost budget reached; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.\x1b[0m\n", .{}),
+        sdk.types.STOP_BACKGROUNDED => cmd_output.print("\x1b[33mMoving a turn to the background is not available on this path yet.\x1b[0m\n", .{}),
+        else => {},
+    }
+}
+
 fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const u8) !void {
     const app = host.app;
     const allocator = host.allocator;

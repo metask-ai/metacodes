@@ -255,7 +255,7 @@ const Terminal = struct {
 
     fn startKernel(allocator: std.mem.Allocator, config: *const Config, quiet_stderr: bool) void {
         const preview_setting = configuration.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
-        const web = config.web_port != null or config.serve_port != null;
+        const web = config.web_port != null or config.serve_port != null or startup.interactiveRepl(config.*);
         var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
         kernel_runtime.start(.{
             .state_dir = config.state_root,
