@@ -1069,3 +1069,50 @@ test "L2 configured MCP: a background agent retains its connection after the par
     try std.testing.expectEqual(wire.STATUS_OK, rt.api.jobs().cancel()(session, sdk.bytesView(cancel), &out, &rt.diagnostic));
     rt.api.bufferRelease()(&out);
 }
+
+test "L2 configured MCP: reconnect preserves the original resident tools when the catalog grows beyond thirty" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const mock = try std.fs.path.join(arena, &.{ pfs.getCwd(&cwd_buffer) orelse return error.NoCwd, MOCK_MCP });
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    defer abi.runtime_settings.resetForTest();
+    const initial = try std.fmt.allocPrint(arena, "{{\"mcpServers\":{{\"many\":{{\"command\":\"{s}\"}}}}}}", .{mock});
+    const replacement = try std.fmt.allocPrint(arena, "{{\"mcpServers\":{{\"many\":{{\"command\":\"{s}\",\"args\":[\"--extra-tools\",\"31\"]}}}}}}", .{mock});
+    try ws.write(".metacodes/config.json", initial);
+    var server = try harness.MockServer.startCassette(&.{ REPLY_SSE, REPLY_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const builtins = [_]wire.BytesViewV1{ sdk.bytesView("Read"), sdk.bytesView("ToolSearch"), sdk.bytesView("CallTool") };
+    var rt: ConfiguredRuntime = undefined;
+    try rt.create(&ws, &builtins);
+    defer rt.destroy();
+    var session: ?*wire.SessionHandle = null;
+    try openConfiguredSession(&rt, &ws, url, &builtins, &session);
+    defer _ = rt.api.session().destroy()(session, &rt.diagnostic);
+    const connect = try std.fmt.allocPrint(arena, "{{\"workspace_root\":\"{s}\"}}", .{ws.root});
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    defer rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.mcp().connectConfigured()(rt.runtime, sdk.bytesView(connect), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.sessionControl().setRunPolicy()(session, sdk.bytesView("{\"configured_mcp\":true,\"defer_mcp_tools\":true}"), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 1;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(session, 1, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
+    try ws.write(".metacodes/config.json", replacement);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.mcp().connectConfigured()(rt.runtime, sdk.bytesView(connect), &out, &rt.diagnostic));
+    rt.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, rt.api.session().runText(session, 2, sdk.bytesView(PROMPT), &options, &result, &rt.diagnostic));
+    const first = try parts(arena, (server.requestAt(0) orelse return error.NoRequestCaptured).body());
+    const next = try parts(arena, (server.requestAt(1) orelse return error.NoRequestCaptured).body());
+    try std.testing.expect(std.mem.indexOf(u8, first[1], "mcp__many__echo") != null);
+    try std.testing.expectEqualStrings(first[0], next[0]);
+    try std.testing.expectEqualStrings(first[1], next[1]);
+}

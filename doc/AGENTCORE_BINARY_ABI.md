@@ -3181,7 +3181,8 @@ be aborted without sending a model request or publishing a partial tool set.
 The Run's
 tools are the Session's own, then the connected servers' tools sorted by
 name. With `defer_mcp_tools` on, the CLI's 30-tool rule applies to these
-tools, decided once for the Runtime; off, they are all in the request. A
+tools, decided once for the Runtime; reconnection preserves the original
+resident names and newly added names stay deferred. Off, they are all in the request. A
 server that did not connect is told to the model where the CLI tells it,
 in `ToolSearch` results and tool errors. Explicit reconnection uses the CLI's
 `tool_changes` notices for connected, removed, failed and unauthenticated

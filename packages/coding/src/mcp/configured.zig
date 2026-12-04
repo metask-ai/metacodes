@@ -132,6 +132,12 @@ pub const Servers = struct {
         self.workspace_root = try resolveRoot(self.arena.allocator(), inputs.workspace_root);
         self.cwd = try resolveRoot(self.arena.allocator(), inputs.cwd);
         self.reconnect = previous != null;
+        if (previous) |old| {
+            const names = &self.registry.resident_mcp.names;
+            try names.ensureTotalCapacity(gpa, old.registry.resident_mcp.names.count());
+            var keys = old.registry.resident_mcp.names.keyIterator();
+            while (keys.next()) |name| names.putAssumeCapacity(try gpa.dupe(u8, name.*), {});
+        }
         const arena = self.arena.allocator();
         var stable_inputs = inputs;
         stable_inputs.workspace_root = self.workspace_root;
@@ -274,7 +280,7 @@ pub const Servers = struct {
             .problems = self.startup.problems,
         };
         self.unavailable = startup.unavailableServers(a, self.report.servers);
-        self.registry.makeMcpResident(RESIDENT_MCP_TOOL_LIMIT) catch |err| {
+        if (!self.reconnect) self.registry.makeMcpResident(RESIDENT_MCP_TOOL_LIMIT) catch |err| {
             @import("metacodes-base").util.log.warn("mcp", "configured MCP tools stay deferred: {s}", .{@errorName(err)});
         };
         self.sessions_view = self.sessions.items;
