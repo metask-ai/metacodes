@@ -16,12 +16,6 @@ const app_mod = @import("metacodes-runner").app_root;
 const Conversation = @import("metacodes-internal").core.conversation.Conversation;
 const tools = @import("metacodes-internal").tools_root;
 const agent_loop = @import("metacodes-internal").core.agent_loop;
-const delivery_cadence_mod = @import("metacodes-internal").core.delivery_cadence;
-const check_gate_mod = @import("metacodes-internal").core.check_gate;
-const isolated_verifier_mod = @import("metacodes-internal").core.isolated_verifier;
-const learning_turn_mod = @import("metacodes-internal").core.learning_turn;
-const test_integrity_mod = @import("metacodes-internal").core.test_integrity;
-const stall_gate_mod = @import("metacodes-internal").core.stall_gate;
 const ephemeral_query = @import("metacodes-internal").core.ephemeral_query;
 const input = @import("input.zig");
 const copy_select = @import("tui/copy_select.zig");
@@ -58,9 +52,8 @@ const ui_backend_mod = @import("metacodes-internal").core.protocol.ui_backend;
 const writer_backend_mod = @import("metacodes-internal").core.writer_backend;
 const tee_backend_mod = @import("metacodes-internal").core.tee_backend;
 const diagnostics_backend_mod = @import("metacodes-internal").core.diagnostics_backend;
-const evaluation_backend_mod = @import("metacodes-internal").core.evaluation_backend;
-const project_activation = @import("metacodes-internal").core.project_rule_activation;
-const run_journal = @import("metacodes-internal").core.tool_observation_journal;
+pub const run_policy = @import("../app/run_policy.zig");
+const run_journal = run_policy.journal;
 const tui_backend_mod = @import("tui/tui_backend.zig");
 const terminal_title = @import("tui/terminal_title.zig");
 const goal_mod = @import("metacodes-internal").core.goal;
@@ -169,12 +162,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // Evaluation is opt-in and fail-closed: without METACODES_EVAL_METADATA no
     // object is created; when set, malformed/incomplete grounding aborts before
     // any rollout can be mistaken for comparable evidence.
-    var eval_runtime = try evaluation_backend_mod.RuntimeConfig.fromEnvironment(allocator);
+    var eval_runtime = try run_policy.EvaluationRuntime.fromEnvironment(allocator);
     defer if (eval_runtime) |*runtime| runtime.deinit();
-    const eval_execution_policy = if (eval_runtime) |*runtime|
-        runtime.toolExecutionPolicy()
-    else
-        null;
 
     // 启动 prompt 建议:基于 git 最近改动的文件给一条灰色提示(对齐 Claude Code)。它的 git log
     // 先在后台跑起来,与 banner 并行;首个输入框至多等它 STARTUP_SUGGESTION_WAIT_MS。
@@ -263,7 +252,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .unsent_draft = &unsent_draft,
         .history = &history,
         .eval_runtime = &eval_runtime,
-        .eval_execution_policy = eval_execution_policy,
         .spawn_tick = spawn_tick,
         .feedback = &feedback_flow,
     };
@@ -947,8 +935,7 @@ const TurnHost = struct {
     msg_queue: *msg_queue_mod.MsgQueue,
     unsent_draft: *?input.LineEditor,
     history: *history_mod.History,
-    eval_runtime: *?evaluation_backend_mod.RuntimeConfig,
-    eval_execution_policy: ?@import("metacodes-internal").tools_root.ToolExecutionPolicy,
+    eval_runtime: *?run_policy.EvaluationRuntime,
     spawn_tick: ?*const fn (u64, []const u8) void,
     feedback: *feedback_flow_mod.Flow,
 };
@@ -965,7 +952,7 @@ const TurnHost = struct {
 ///     always did for Skill runs;
 ///   - `macro`: a prompt the host injected (`/init`, `/commit`, `/review`,
 ///     `/retry`, cron, loop continuation); none of the above, as before.
-const TurnKind = enum { prompt, skill, macro };
+const TurnKind = run_policy.Source;
 
 /// The TUI backend of a generating phase: renders into `region`, owns the
 /// keyboard while it runs (Esc / Ctrl+C interrupt, Enter queues). Lives on
@@ -1159,27 +1146,22 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     // unpublished, refuses this turn and says why; the REPL stays up. A Run
     // whose process died is closed as abandoned first, and said so.
     var lease_report: run_journal.OpenReport = .{};
-    const run_control: ?*project_activation.RunControl = if (kind == .macro)
-        null
-    else if (app.sessionDir()) |dir|
-        project_activation.RunControl.init(
-            allocator,
-            dir,
-            app.session_id,
-            if (app.project_dir_or_empty().len > 0) app.project_dir_or_empty() else app.cwdAbs(),
-            &app.abort,
-            &lease_report,
-        ) catch |err| {
-            var text_buf: [512]u8 = undefined;
-            const text = run_journal.describeRefusal(&text_buf, err, &lease_report) orelse
-                std.fmt.bufPrint(&text_buf, "This turn could not start: the session's run journal failed to open ({s}).", .{@errorName(err)}) catch @errorName(err);
-            if (gen_region) |r| leaveGenerationRegion(app, r);
-            if (host.tty) terminal_title.setFromApp(app, .idle);
-            printNotice(session_theme.theme.danger, text);
-            return;
-        }
-    else
-        null;
+    const run_control = kind.openProject(
+        allocator,
+        app.sessionDir(),
+        app.session_id,
+        if (app.project_dir_or_empty().len > 0) app.project_dir_or_empty() else app.cwdAbs(),
+        &app.abort,
+        &lease_report,
+    ) catch |err| {
+        var text_buf: [512]u8 = undefined;
+        const text = run_journal.describeRefusal(&text_buf, err, &lease_report) orelse
+            std.fmt.bufPrint(&text_buf, "This turn could not start: the session's run journal failed to open ({s}).", .{@errorName(err)}) catch @errorName(err);
+        if (gen_region) |r| leaveGenerationRegion(app, r);
+        if (host.tty) terminal_title.setFromApp(app, .idle);
+        printNotice(session_theme.theme.danger, text);
+        return;
+    };
     defer if (run_control) |control| control.deinit();
     if (run_control != null) if (lease_report.unfinished) |abandoned| {
         var text_buf: [512]u8 = undefined;
@@ -1198,24 +1180,17 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     // Native evaluation events are a second decorator over the normal UI
     // (and optional diagnostics decorator). Each user submission is one
     // invocation inside the execution-grounded scenario rollout.
-    var eval_be: ?evaluation_backend_mod.EvaluationBackend = if (kind != .prompt) null else if (host.eval_runtime.*) |*runtime| blk: {
+    const evaluation_runtime = kind.evaluationRuntime(if (host.eval_runtime.*) |*runtime| runtime else null);
+    var eval_be: ?run_policy.EvaluationBackend = if (evaluation_runtime) |runtime| blk: {
         const active_provider = app.provider();
-        runtime.configureBudgetReserve(
-            active_provider.maxInputTokens(),
-            active_provider.maxTokens(),
-            app.activeModel(),
-        );
-        const evaluation = try runtime.initEvaluation(allocator, runtime.nextMetadata(
-            @tagName(app.config.provider_kind),
-            app.activeModel(),
-            @tagName(app.permission_ctx.modeValue()),
-        ));
-        break :blk evaluation;
+        break :blk try run_policy.beginEvaluation(allocator, runtime, .{
+            .max_input_tokens = active_provider.maxInputTokens(),
+            .max_output_tokens = active_provider.maxTokens(),
+            .model = app.activeModel(),
+            .provider = @tagName(app.config.provider_kind),
+            .permission_mode = @tagName(app.permission_ctx.modeValue()),
+        });
     } else null;
-    const eval_request_gate = if (kind != .prompt) null else if (host.eval_runtime.*) |*runtime|
-        runtime.requestGate(&app.abort)
-    else
-        null;
     defer if (eval_be) |*evaluation| {
         if (host.eval_runtime.*) |*runtime| {
             runtime.appendEvaluation(evaluation) catch |err| {
@@ -1242,7 +1217,7 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
         app.permission_ctx.ui_requester = null;
     };
     // scoped 自动召回(一等公民 P1):按用户请求自动装配相关记忆到尾部(cache-safe,有命中才注入)。
-    const scoped_recall = if (kind != .prompt) null else if (app.kg) |*k| (scoped_recall_mod.build(allocator, k, &app.conversation, &app.abort, .{ .advisor = app.jevAdvisor() }) catch null) else null;
+    const scoped_recall = if (!kind.primary()) null else if (app.kg) |*k| (scoped_recall_mod.build(allocator, k, &app.conversation, &app.abort, .{ .advisor = app.jevAdvisor() }) catch null) else null;
     defer if (scoped_recall) |s| allocator.free(s);
     // 会话根目录跟着改名走:这里是唯一向用户说一句的地方(buildRunOptions 里的再次调用是 no-op)。
     switch (app.refreshWorkspaceRoot()) {
@@ -1255,61 +1230,21 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     }
     // U11:App 可导出字段统一走 canonical buildRunOptions(五处前端装配漂移的收敛点);
     // 宿主专属字段(eval gate/policy、run_control 三件套、预算、UI requester、心跳)在此补。
-    var run_opts = session_service.buildHostedOptions(app, if (kind == .prompt) scoped_recall else synthetic_user_input);
+    var run_opts = session_service.buildHostedOptions(app, kind.userContext(scoped_recall, synthetic_user_input));
     run_opts.signals.pending_input = .{ .ctx = @ptrCast(host.msg_queue), .hasPendingFn = &hasPendingRunInput };
     // 宿主契约:主 REPL 是唯一消化 .backgrounded(下方尾声)并复位 flag 的宿主,
     // 故 background_request 在此接——canonical 不带(见 buildRunOptions 注)。
     run_opts.signals.background_request = &app.background_request;
-    run_opts.control.request_gate = eval_request_gate;
-    run_opts.control.execution_boundary = if (run_control) |control| control.executionBoundary() else null;
-    run_opts.control.max_turns = maxTurnsFromEnv();
-    run_opts.control.cost_budget_usd = costBudgetFromEnv();
-    run_opts.control.execution_policy = if (kind == .prompt) host.eval_execution_policy else null;
-    run_opts.control.tool_observer = if (run_control) |control| control.observer() else null;
-    run_opts.control.project_rule_gate = if (run_control) |control| control.formalGate() else null;
-    var integrity_report = test_integrity_mod.Report.init(allocator);
+    var integrity_report = run_policy.IntegrityReport.init(allocator);
     defer integrity_report.deinit();
-    if (kind == .prompt) {
-        // Delivery-cadence obligation: the REPL honours the same flags as
-        // headless so a scripted (non-tty) session measures what a print-mode
-        // run measures. Primary run only: canonical buildRunOptions excludes
-        // the process-obligation fields by contract (see its comment), so
-        // injected macro runs (cron / retry / `/commit`) stay ungated.
-        run_opts.gates.delivery_cadence = app.config.delivery_cadence;
-        run_opts.gates.delivery_cadence_observe = app.config.delivery_cadence_observe;
-        run_opts.gates.delivery_cadence_thresholds = .{
-            .first = app.config.delivery_cadence_first orelse delivery_cadence_mod.DEFAULT_FIRST_THRESHOLD,
-            .second = app.config.delivery_cadence_second orelse delivery_cadence_mod.DEFAULT_SECOND_THRESHOLD,
-        };
-        // Progress-update obligation (#114): a person is reading this run, so the
-        // model is asked for a progress note after a long silent stretch. Same
-        // host-contract shape as the cadence gate: primary run only.
-        run_opts.gates.progress_updates = app.config.progress_updates;
-        run_opts.gates.progress_updates_observe = app.config.progress_updates_observe;
-        // Stall gate: a person is here to resume, so a run that keeps getting
-        // nothing new back is stopped and handed over. Primary run only, same
-        // host-contract shape as the gates above.
-        run_opts.gates.stall_gate = stall_gate_mod.modeFor(app.config.stall_gate, .interactive);
-        // Host check gate: primary run only, same host-contract shape (a macro
-        // run must not trigger a check or emit a second terminal record).
-        run_opts.gates.check_gate = check_gate_mod.optionsFromFlags(app.config.host_check_command, app.config.check_gate, app.config.check_gate_observe, app.config.check_gate_max);
-        // Isolated verifier: follows the check gate's green verdicts.
-        run_opts.gates.isolated_verifier = if (run_opts.gates.check_gate != null)
-            isolated_verifier_mod.optionsFromFlags(app.config.verifier, app.config.verifier_observe, app.config.verifier_model)
-        else
-            null;
-        // Learning turn: primary run only, armed where the check gate gives it
-        // a verdict; lesson headers name the run by its journal id.
-        run_opts.gates.learning_turn = learning_turn_mod.labelled(learning_turn_mod.inRunOptions(
-            learning_turn_mod.modeFromFlags(app.config.learning_turn, app.config.learning_turn_observe),
-            run_opts.gates.check_gate != null,
-            learning_turn_mod.taskHintFromEnv(),
-        ), run_control);
-        // Test integrity: primary run only, same host-contract shape. The end
-        // state is printed after the run whatever the model did.
-        run_opts.gates.test_integrity = test_integrity_mod.optionsFromFlags(app.config.test_integrity, app.config.test_integrity_observe);
-        if (run_opts.gates.test_integrity) |*integrity| integrity.report = &integrity_report;
-    }
+    const constraints = run_policy.assemble(kind, app.config, .{
+        .project = run_control,
+        .evaluation = evaluation_runtime,
+        .abort = &app.abort,
+        .integrity_report = &integrity_report,
+        .limits = .{ .max_turns = maxTurnsFromEnv(), .cost_budget_usd = costBudgetFromEnv() },
+    });
+    constraints.apply(&run_opts);
     run_opts.ui_requester = if (tui_be) |*tb| .{ .ctx = @as(*anyopaque, @ptrCast(tb)), .requestFn = &tui_backend_mod.TuiBackend.uiRequestTrampoline } else null;
     run_opts.signals.spawn_tick_fn = host.spawn_tick;
     // issue #16:turn 边界刷新 OAuth access token。commit 时拷的是当时有效的
@@ -1419,7 +1354,7 @@ fn runTurn(host: *const TurnHost, kind: TurnKind, synthetic_user_input: ?[]const
     // 无进展停止(stall gate):连续几轮工具调用没带回任何新结果。说清证据和续接方式;
     // 对话完整保留,下一句输入即续接。
     if (result.stall) |report| {
-        if (stall_gate_mod.renderStopNotice(allocator, report)) |notice| {
+        if (run_policy.renderStallStopNotice(allocator, report)) |notice| {
             defer allocator.free(notice);
             cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{notice});
         } else |_| cmd_output.print("\x1b[33mStopped: several turns of tool calls brought back nothing new. Type your next step to continue.\x1b[0m\n", .{});
