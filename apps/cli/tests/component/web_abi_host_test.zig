@@ -66,6 +66,7 @@ test "L2 web over ABI: a permission request is announced as a wire ui_request an
         .session_id = "000001a23e9d4f4e769f380a",
         .run_id = 1,
         .tool_call_id = "c1",
+        .hard_to_undo = true,
         .tool = .{ .namespace = .builtin, .name = "Bash", .binding = "" },
         .canonical_arguments_digest = "d",
         .policy_generation = 3,

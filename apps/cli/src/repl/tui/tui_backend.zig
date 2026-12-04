@@ -437,7 +437,7 @@ pub const TuiBackend = struct {
             .retry_notice => |r| self.noteRetry(r),
             .output_segment_end => |e| self.endSegment(e),
             .stream_done => self.endStream(),
-            .progress, .usage, .file_changes, .thinking_discarded, .input_adopted, .run_state, .model_error, .permission_provenance, .prompt_manifest, .goal_updated => {},
+            .progress, .usage, .file_changes, .thinking_discarded, .input_adopted, .run_state, .model_error, .permission_provenance, .prompt_manifest, .goal_updated, .notification => {},
         }
     }
 
@@ -647,51 +647,19 @@ pub const TuiBackend = struct {
         req: *const ui_request.UiRequest,
         out: *ui_request.UiResponse,
     ) anyerror!void {
-        // tab 标题:进入需要用户操作(权限/问题/计划审批)→ 标 needs input;返回时恢复 working。
-        // (最有用的信号:切走到别的 tab 时,标签栏提示"这个 session 在等你"。)
-        const title_app = self.input_ctx.snapshot().app;
-        if (title_app) |a| terminal_title.setFromApp(a, .action_required);
-        defer if (title_app) |a| terminal_title.setFromApp(a, .working);
         switch (req.*) {
             .ask_question => |questions| {
-                // ask_question 的 answers 挂调用方传入的 allocator;不能用 withTerminalTakeover
-                // 的固定签名(它传 input_ctx.alloc),故就地展开同款接管骨架。
-                // 读在 stopInput 之前 → 与存活 watcher 真并发,经 I 锁 snapshot;defer 重启沿用 snap(已拷出)。
-                const snap = self.input_ctx.snapshot();
-                const fd = snap.fd;
-                if (!term.isatty(fd)) return error.NotATty;
-                const app = snap.app orelse return error.NotATty;
-                const th = if (self.theme) |t| t.* else theme_mod.dark;
-                self.stopInput();
-                self.region.enterExclusiveOverlay(.main);
-                defer {
-                    self.region.exitExclusiveOverlay(app);
-                    if (snap.alloc) |a| self.startInput(fd, app, a) catch {};
-                }
                 var answers: std.ArrayList([]const u8) = .empty;
                 errdefer {
                     for (answers.items) |it| allocator.free(@constCast(it));
                     answers.deinit(allocator);
                 }
-                try ask_dialog.run(allocator, th, fd, questions, &answers, self.region.cols);
+                try self.askQuestions(allocator, questions, &answers);
                 out.* = .{ .answers = try answers.toOwnedSlice(allocator) };
             },
             .permission => |p| {
-                const Ctx = struct {
-                    threadlocal var tool: []const u8 = "";
-                    threadlocal var args: []const u8 = "";
-                    threadlocal var hard: bool = false;
-                    threadlocal var always_comes_back: bool = false;
-                    fn run(fd: c_int, th: Theme, a: std.mem.Allocator) perm_dialog.PermissionChoice {
-                        return perm_dialog.promptLoop(a, th, fd, 2, tool, args, hard, always_comes_back) orelse .deny_once;
-                    }
-                };
-                Ctx.tool = p.tool;
-                Ctx.args = p.args;
-                Ctx.hard = hard_to_undo.isHardToUndo(allocator, p.tool, p.args);
-                Ctx.always_comes_back = if (title_app) |a| alwaysComesBack(a) else false;
-                const choice = self.withTerminalTakeover(perm_dialog.PermissionChoice, &Ctx.run) orelse .deny_once;
-                out.* = .{ .permission = choice };
+                const app = self.input_ctx.snapshot().app;
+                out.* = .{ .permission = self.askPermission(p.tool, p.args, hard_to_undo.isHardToUndo(allocator, p.tool, p.args), if (app) |a| alwaysComesBack(a) else false) };
             },
             .custom => {
                 // L2:同步终端 backend 无法渲染任意动态 UI(它只会画固定对话框)。custom 信封
@@ -700,6 +668,58 @@ pub const TuiBackend = struct {
                 return error.CustomUiUnsupported;
             },
         }
+    }
+
+    pub fn askPermission(self: *TuiBackend, tool: []const u8, args: []const u8, hard: bool, always_comes_back: bool) perm_dialog.PermissionChoice {
+        const app = self.input_ctx.snapshot().app;
+        if (app) |a| terminal_title.setFromApp(a, .action_required);
+        defer if (app) |a| terminal_title.setFromApp(a, .working);
+        const Prompt = struct {
+            threadlocal var tool_name: []const u8 = "";
+            threadlocal var arguments: []const u8 = "";
+            threadlocal var hard_to_undo_call: bool = false;
+            threadlocal var persists: bool = false;
+
+            fn run(fd: c_int, th: Theme, a: std.mem.Allocator) perm_dialog.PermissionChoice {
+                return perm_dialog.promptLoop(a, th, fd, 2, tool_name, arguments, hard_to_undo_call, persists) orelse .deny_once;
+            }
+        };
+        Prompt.tool_name = tool;
+        Prompt.arguments = args;
+        Prompt.hard_to_undo_call = hard;
+        Prompt.persists = always_comes_back;
+        return self.withTerminalTakeover(perm_dialog.PermissionChoice, &Prompt.run) orelse .deny_once;
+    }
+
+    fn askQuestions(self: *TuiBackend, allocator: std.mem.Allocator, questions: []const ui_request.AskQuestion, out: anytype) !void {
+        const snap = self.input_ctx.snapshot();
+        const fd = snap.fd;
+        if (!term.isatty(fd)) return error.NotATty;
+        const app = snap.app orelse return error.NotATty;
+        const th = if (self.theme) |t| t.* else theme_mod.dark;
+        terminal_title.setFromApp(app, .action_required);
+        defer terminal_title.setFromApp(app, .working);
+        self.stopInput();
+        self.region.enterExclusiveOverlay(.main);
+        defer {
+            self.region.exitExclusiveOverlay(app);
+            if (snap.alloc) |a| self.startInput(fd, app, a) catch {};
+        }
+        if (comptime @TypeOf(out) == *std.ArrayList(sdk.protocol.Answer)) {
+            try ask_dialog.runAnswers(allocator, th, fd, questions, out, self.region.cols);
+        } else try ask_dialog.run(allocator, th, fd, questions, out, self.region.cols);
+    }
+
+    pub fn askQuestionsAbi(self: *TuiBackend, arena: std.mem.Allocator, questions: []const sdk.protocol.AskQuestion) ![]const sdk.protocol.Answer {
+        const copied = try arena.alloc(ui_request.AskQuestion, questions.len);
+        for (questions, copied) |question, *dest| {
+            const options = try arena.alloc(ui_request.AskOption, question.options.len);
+            for (question.options, options) |option, *slot| slot.* = .{ .label = option.label, .description = option.description, .preview = option.preview };
+            dest.* = .{ .question = question.question, .header = question.header, .multi = question.multi, .options = options };
+        }
+        var answers: std.ArrayList(sdk.protocol.Answer) = .empty;
+        try self.askQuestions(arena, copied, &answers);
+        return try answers.toOwnedSlice(arena);
     }
 
     fn alwaysComesBack(app: *const app_mod.App) bool {
@@ -1218,7 +1238,7 @@ fn renderedBy(comptime path: enum { internal, abi }) ![]u8 {
     return out.toOwnedSlice();
 }
 
-test "a reply delivered as AgentCore ABI events draws the same bytes as the same reply delivered as kernel events" {
+test "over ABI: a reply draws the same bytes as the same reply delivered as kernel events" {
     const kernel = try renderedBy(.internal);
     defer std.testing.allocator.free(kernel);
     const abi = try renderedBy(.abi);
