@@ -21935,18 +21935,25 @@ test "L2 session control: set_route sends the next request to the new endpoint w
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    var first = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    var ledger_dir = try EnvOverride.clear("METACODES_LEDGER_DIR");
+    defer ledger_dir.restore();
+    var first = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
     defer first.stop();
     const first_url = try first.urlOwned(a);
     defer a.free(first_url);
-    var second = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    var second = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
     defer second.stop();
     const second_url = try second.urlOwned(a);
     defer a.free(second_url);
+    const origin = second_url[0 .. std.mem.indexOf(u8, second_url, "/v1/") orelse second_url.len];
+    var gateway = try EnvOverride.set("METASK_GATEWAY_URL", try fixture.arena().dupeZ(u8, origin));
+    defer gateway.restore();
+    const ledger = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, ".metacodes", "ledger", "metask.ndjson" });
     var session: ?*wire.SessionHandle = null;
     try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, fixture.runtime, wire.PROVIDER_ANTHROPIC, first_url, fixture.settings.root, &.{}, wire.RUN_JOURNAL_EPHEMERAL, 0, &session));
     defer destroyTranscriptSession(&fixture, &session);
     try runControlText(&fixture, session, 1, "remember the parrot");
+    try std.testing.expect(!pathExists(ledger));
 
     const request = try std.fmt.allocPrint(fixture.arena(), "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"second-key\",\"model\":\"second-model\"}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(second_url, .{}) });
     const echoed = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, request));
@@ -21957,11 +21964,34 @@ test "L2 session control: set_route sends the next request to the new endpoint w
     const moved = second.requestAt(0) orelse return error.NoRequestCaptured;
     try std.testing.expectEqualStrings("\"second-model\"", moved.jsonField("model").?);
     try std.testing.expect(std.mem.indexOf(u8, moved.body(), "remember the parrot") != null);
+    const entered = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, ledger, fixture.arena(), .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, entered, "\n"));
+    try std.testing.expect(std.mem.indexOf(u8, entered, "\"model\":\"second-model\"") != null);
     {
         const described = try decodeDescription(fixture.api, session);
         defer described.deinit();
         try std.testing.expectEqualStrings("second-model", described.value.model);
     }
+
+    const failed_exit = try std.fmt.allocPrint(fixture.arena(), "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"bad\\nkey\",\"model\":\"bad-model\"}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(first_url, .{}) });
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, failed_exit), wire.STATUS_INVALID_ARGUMENT, "invalid_credential");
+    try runControlText(&fixture, session, 3, "still at the gateway");
+    try std.testing.expectEqual(@as(usize, 2), second.requestCount());
+    const before_exit = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, ledger, fixture.arena(), .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, before_exit, "\n"));
+
+    const back = try std.fmt.allocPrint(fixture.arena(), "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"first-key\",\"model\":\"back-model\"}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(first_url, .{}) });
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, back));
+    try runControlText(&fixture, session, 4, "back outside the gateway");
+    const exited = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, ledger, fixture.arena(), .limited(1 << 20));
+    try std.testing.expectEqualStrings(before_exit, exited);
+    const failed_entry = try std.fmt.allocPrint(fixture.arena(), "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"bad\\nkey\",\"model\":\"bad-model\"}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(second_url, .{}) });
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, failed_entry), wire.STATUS_INVALID_ARGUMENT, "invalid_credential");
+    try runControlText(&fixture, session, 5, "still outside the gateway");
+    const kept = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, ledger, fixture.arena(), .limited(1 << 20));
+    try std.testing.expectEqualStrings(before_exit, kept);
+    try std.testing.expectEqual(@as(usize, 3), first.requestCount());
+    try std.testing.expectEqual(@as(usize, 2), second.requestCount());
 
     const unknown = try std.fmt.allocPrint(fixture.arena(), "{{\"provider_kind_code\":999,\"api_key\":\"k\",\"model\":\"m\"}}", .{});
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, unknown), wire.STATUS_INVALID_ARGUMENT, "unknown_provider");

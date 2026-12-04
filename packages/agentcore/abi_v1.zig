@@ -9209,6 +9209,7 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         .model = route.model,
         .base_url = base_url,
     }, failure);
+    self.core_session.metask_ledger = usesMetaskGateway(base_url);
     self.commitDurableReplacement(projected);
     self.setTranscriptModel(route.model);
     return session_route.writeRoute(failure, route);
