@@ -1,5 +1,6 @@
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
+const secure = @import("metacodes-base").util.secure;
 const wire = sdk.types;
 const log = @import("metacodes-base").util.log;
 const sync = @import("platform").sync;
@@ -85,6 +86,14 @@ pub const Config = struct {
     reasoning_effort: ?[]const u8 = null,
     additional_directories: []const []const u8 = &.{},
     callback_flags: u64 = 0,
+};
+
+pub const Route = struct {
+    provider_kind_code: u32,
+    protocol_kind_code: u32 = wire.PROTOCOL_DEFAULT,
+    base_url: []const u8 = "",
+    api_key: []const u8,
+    model: []const u8,
 };
 
 pub const UiResult = union(enum) {
@@ -510,6 +519,13 @@ pub const Session = struct {
         const request = try std.json.Stringify.valueAlloc(self.gpa, .{ .reasoning_effort = effort }, .{});
         defer self.gpa.free(request);
         try self.jsonRequest(self.api.sessionControl().setReasoningEffort(), request);
+    }
+
+    pub fn setRoute(self: *Session, route: Route) Error!void {
+        const request = try std.json.Stringify.valueAlloc(self.gpa, route, .{});
+        defer secure.free(self.gpa, request);
+        try self.jsonRequest(self.api.sessionControl().setRoute(), request);
+        try self.refresh();
     }
 
     pub fn setAdditionalDirectories(self: *Session, directories: []const []const u8) Error!void {

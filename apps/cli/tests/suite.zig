@@ -30,6 +30,7 @@ comptime {
     _ = @import("component/repl_run_policy_test.zig");
     _ = @import("component/repl_abi_policy_test.zig");
     _ = @import("component/repl_goal_commands_test.zig");
+    _ = @import("component/repl_model_switch_test.zig");
     _ = @import("component/repl_scheduled_test.zig");
     _ = @import("component/repl_task_panel_test.zig");
     _ = @import("component/repl_footer_test.zig");
