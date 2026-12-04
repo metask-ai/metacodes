@@ -518,6 +518,10 @@ class Session {
     return JSON.parse(this._native.sessionDescribe(this._handle));
   }
 
+  stopBackgroundWork() {
+    this._native.sessionStopBackground(this._handle);
+  }
+
   listTasks() {
     return JSON.parse(this._native.sessionListTasks(this._handle));
   }

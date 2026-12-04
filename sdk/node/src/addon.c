@@ -929,6 +929,24 @@ static napi_value session_describe(napi_env env, napi_callback_info info) {
     return value;
 }
 
+static napi_value session_stop_background(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (session == NULL) return NULL;
+    metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
+    uint32_t status = g_api->jobs->stop_all(session->handle, &diagnostic);
+    if (status != METASK_AGENTCORE_STATUS_OK) {
+        throw_status(env, "jobs.stop_all", status, &diagnostic);
+        return NULL;
+    }
+    g_api->buffer_release(&diagnostic);
+    napi_value result;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
 static napi_value session_list_tasks(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -1110,6 +1128,7 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionUpdateCredential", session_update_credential);
     EXPORT("sessionDescribe", session_describe);
     EXPORT("sessionListTasks", session_list_tasks);
+    EXPORT("sessionStopBackground", session_stop_background);
     EXPORT("sessionSetModel", session_set_model);
     EXPORT("sessionSetPermissionMode", session_set_permission_mode);
     EXPORT("sessionRewindToUserMessage", session_rewind_to_user_message);

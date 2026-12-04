@@ -869,6 +869,7 @@ metacodes-core.agent_session.AgentSession.KgFirstRequest.user_context: ?[]const 
 metacodes-core.agent_session.AgentSession.KgFirstRequest.recall: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.KgFirstRequest.deinit: fn deinit(self: *KgFirstRequest) void
 metacodes-core.agent_session.AgentSession.kgFirstRequest: fn kgFirstRequest(self: *AgentSession, prompt: []const u8) KgFirstRequest
+metacodes-core.agent_session.AgentSession.stopBackgroundWork: fn stopBackgroundWork(self: *AgentSession) LifecycleError!void
 metacodes-core.agent_session.AgentSession.destroy: fn destroy(self: *AgentSession) LifecycleError!void
 metacodes-core.agent_session.AgentSession.isPoisoned: fn isPoisoned(self: *AgentSession) bool
 metacodes-core.agent_session.AgentSession.pluginGeneration: fn pluginGeneration(self: *const AgentSession) plugin_contract.GenerationId

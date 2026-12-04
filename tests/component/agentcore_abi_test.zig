@@ -20155,6 +20155,10 @@ test "L2 team mail: a lead and a member deliver to each other's inboxes, read_in
     options.max_turns = 3;
     var result = std.mem.zeroes(wire.RunResultV1);
     try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(lead, 1, sdk.bytesView("form a team"), &options, &result, &diagnostic));
+    var team_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expect(pathExists(core.swarm_team.configPath(root, "crew", &team_path_buffer)));
+    const fallback_root = try std.fs.path.join(fixture.arena(), &.{ root, ".metacodes" });
+    try std.testing.expect(!pathExists(core.swarm_team.configPath(fallback_root, "crew", &team_path_buffer)));
 
     var lead_desc = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
     defer fixture.api.bufferRelease()(&lead_desc);
@@ -20284,7 +20288,7 @@ test "L2 Metask ledger: a Session whose base_url is the Metask model gateway app
     defer server.stop();
     const url = try server.urlOwned(a);
     defer a.free(url);
-    const ledger = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, ".metacodes", "ledger", "metask.ndjson" });
+    const ledger = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "ledger", "metask.ndjson" });
     const callbacks = eventCallbacks(null, acceptEvent);
     {
         var plain: SessionHost = undefined;
@@ -20480,7 +20484,7 @@ test "L2 knowledge graph: a learning turn on a Session with a durable run journa
     } else return error.NoLearningTurnRequest;
     try std.testing.expect(!std.mem.eql(u8, label, "run-1"));
     const session_id = (try host.describe()).get("session_id").?.string;
-    const journal = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, ".metacodes", "agentcore", "sessions", session_id, "tool-observations.jsonl" });
+    const journal = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "agentcore", "sessions", session_id, "tool-observations.jsonl" });
     const records = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, journal, fixture.arena(), .limited(1 << 22));
     const field = try std.fmt.allocPrint(fixture.arena(), "\"run_id\":\"{s}\"", .{label});
     try std.testing.expect(std.mem.indexOf(u8, records, field) != null);
@@ -22091,7 +22095,7 @@ test "L2 session control: set_route sends the next request to the new endpoint w
     const origin = second_url[0 .. std.mem.indexOf(u8, second_url, "/v1/") orelse second_url.len];
     var gateway = try EnvOverride.set("METASK_GATEWAY_URL", try fixture.arena().dupeZ(u8, origin));
     defer gateway.restore();
-    const ledger = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, ".metacodes", "ledger", "metask.ndjson" });
+    const ledger = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "ledger", "metask.ndjson" });
     var session: ?*wire.SessionHandle = null;
     try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, fixture.runtime, wire.PROVIDER_ANTHROPIC, first_url, fixture.settings.root, &.{}, wire.RUN_JOURNAL_EPHEMERAL, 0, &session));
     defer destroyTranscriptSession(&fixture, &session);
@@ -22203,7 +22207,7 @@ test "L2 session create: run_control_flags record an abandoned Run instead of cl
         break :blk try fixture.arena().dupe(u8, described.value.session_id);
     };
     const sid = core.session_id.SessionId.fromSlice(session_id).?;
-    const journal_dir = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, ".metacodes", "agentcore", "sessions", session_id });
+    const journal_dir = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "agentcore", "sessions", session_id });
     {
         var dead = try core.tool_observation_journal.Journal.init(journal_dir, sid);
         defer dead.deinit();
@@ -22454,7 +22458,7 @@ test "L2 task tools: a background sub-agent's tool call that needs approval is d
     try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
 }
 
-test "L2 task tools: while a background sub-agent runs, permission rules, hooks and the model stay put, and destroying the Session stops it" {
+test "L2 task tools: while a background sub-agent runs, permission rules, hooks and the model stay put, and stop_all joins it while retaining the Session" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
@@ -22469,10 +22473,27 @@ test "L2 task tools: while a background sub-agent runs, permission rules, hooks 
     const url = try server.urlOwned(a);
     defer a.free(url);
     const tools = [_]wire.BytesViewV1{ sdk.bytesView("Task"), sdk.bytesView("TaskOutput") };
-    const callbacks = eventCallbacks(null, acceptEvent);
+    const StopProbe = struct {
+        api: sdk.Api,
+        session: ?*wire.SessionHandle = null,
+        saw_busy: bool = false,
+
+        fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.api.bufferRelease()(&diagnostic);
+            if (self.api.jobs().stopAll()(self.session, &diagnostic) != wire.STATUS_BUSY)
+                return wire.EVENT_FATAL;
+            self.saw_busy = true;
+            return wire.EVENT_CONTINUE;
+        }
+    };
+    var probe = StopProbe{ .api = fixture.api };
+    const callbacks = eventCallbacks(&probe, StopProbe.event);
     var host: SessionHost = undefined;
     try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
     defer host.deinit();
+    probe.session = host.session;
     var options = std.mem.zeroes(wire.RunOptionsV1);
     options.struct_size = @sizeOf(wire.RunOptionsV1);
     options.max_turns = 1;
@@ -22495,8 +22516,22 @@ test "L2 task tools: while a background sub-agent runs, permission rules, hooks 
     try std.testing.expectEqual(wire.STATUS_BUSY, (try sessionJson(&fixture, control.reloadHooks(), host.session, "{}")).code);
     try std.testing.expectEqual(wire.STATUS_BUSY, control.setModel()(host.session, sdk.bytesView("other-model"), &diagnostic));
     fixture.api.bufferRelease()(&diagnostic);
-    const listed = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+    var listed = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
     try std.testing.expectEqualStrings("running", listed.get("agent").?.array.items[0].object.get("status").?.string);
+    try std.testing.expect(probe.saw_busy);
+    const before = try host.describe();
+    const id = before.get("session_id").?.string;
+    const count = before.get("conversation").?.object.get("message_count").?.integer;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.jobs().stopAll()(host.session, &diagnostic));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.jobs().stopAll()(host.session, &diagnostic));
+    listed = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+    const stopped = listed.get("agent").?.array.items[0].object;
+    try std.testing.expectEqualStrings("killed", stopped.get("status").?.string);
+    const request = try std.fmt.allocPrint(fixture.arena(), "{{\"kind\":\"agent\",\"id\":\"{s}\"}}", .{stopped.get("id").?.string});
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().describe(), host.session, request));
+    const after = try host.describe();
+    try std.testing.expectEqualStrings(id, after.get("session_id").?.string);
+    try std.testing.expectEqual(count, after.get("conversation").?.object.get("message_count").?.integer);
 }
 
 test "L2 run policy: background_job_notifications makes the Run wait for a background shell job and tells the model it ended; off, the Run ends at once" {
@@ -22525,4 +22560,53 @@ test "L2 run policy: background_job_notifications makes the Run wait for a backg
     try std.testing.expectEqual(wire.STOP_END_TURN, waited.stop_reason_code);
     try std.testing.expectEqual(@as(usize, 5), server.requestCount());
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "task-notification") != null);
+}
+
+test "L2 jobs: stop_all keeps a stopped Session readable and registered while another Session keeps running" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const launch = teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"printf tick; sleep 30\\\",\\\"run_in_background\\\":true}");
+    const bodies = [_][]const u8{ launch, FINAL_SSE, launch, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var second: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &second);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, host.runtime.?, url, fixture.settings.root, 0, "", "", &tools, &second));
+    const before = try host.describe();
+    const id = before.get("session_id").?.string;
+    _ = try host.run("start first watcher");
+    try runTranscriptText(&fixture, second, 1, "start second watcher");
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    const jobs = fixture.api.jobs();
+    try std.testing.expectEqual(wire.STATUS_OK, jobs.stopAll()(host.session, &diagnostic));
+    try std.testing.expectEqual(wire.STATUS_OK, jobs.stopAll()(host.session, &diagnostic));
+    const first_jobs = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), host.session, "{}"));
+    const shell = first_jobs.get("shell").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), shell.len);
+    try std.testing.expectEqualStrings("killed", shell[0].object.get("status").?.string);
+    const request = try std.fmt.allocPrint(fixture.arena(), "{{\"kind\":\"shell\",\"id\":\"{s}\"}}", .{shell[0].object.get("id").?.string});
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.describe(), host.session, request));
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.listTasks(), host.session, "{}"));
+    const other_jobs = try expectProviderOk(&fixture, try sessionJson(&fixture, jobs.list(), second, "{}"));
+    try std.testing.expectEqualStrings("running", other_jobs.get("shell").?.array.items[0].object.get("status").?.string);
+    const after = try host.describe();
+    try std.testing.expectEqualStrings(id, after.get("session_id").?.string);
+    try std.testing.expectEqual(@as(i64, 4), after.get("conversation").?.object.get("message_count").?.integer);
+    var duplicate: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &duplicate);
+    try std.testing.expectEqual(wire.STATUS_LOGICAL_SESSION_CONFLICT, try openTranscriptSessionWithIds(&fixture, host.runtime.?, url, fixture.settings.root, 0, "", id, &tools, &duplicate));
+    try std.testing.expect(duplicate == null);
+    try std.testing.expectEqual(wire.STATUS_OK, jobs.stopAll()(second, &diagnostic));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, jobs.stopAll()(null, &diagnostic));
 }

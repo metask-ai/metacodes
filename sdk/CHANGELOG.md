@@ -117,7 +117,13 @@ empty `### Migration`.
   Session under the Host's id; with persistence enabled, an id with a saved
   transcript is refused. Once no live Session holds that id, exactly one of
   the two succeeds.
-- The Jobs table (48 bytes, Revision 30), the root's thirteenth: `list`,
+- `jobs.stop_all` stops and joins background work while keeping the Session,
+  conversation, local task ledger and job records readable until destroy. It
+  appends a status-only slot at offset 48; the Jobs table is now 56 bytes.
+  It is idle-only, idempotent and also permits cleanup after a poisoned Run.
+  Zig exposes `stopAll`, Rust `stop_all`, Python `stop_background_work`, and
+  Node `stopBackgroundWork`.
+- The Jobs table (56 bytes, Revision 30), the root's thirteenth: `list`,
   `describe` and `cancel` take the Session handle and list, read the output
   of and stop its background shell commands and cron jobs; `take_due` hands
   the Host the cron prompts due now, to run as Runs. Naming a cron tool in
@@ -257,8 +263,9 @@ empty `### Migration`.
   revision-29 consumer is refused at discovery.
 - A hand-written `SessionCreateConfigV1` expects 80 bytes and the
   `new_session_id` view at offset 64; leave it empty to generate an id.
-- A hand-written Jobs table declaration appends `list_tasks` at offset 40 and
-  expects 48 bytes with all five slots non-null. The library returns an owned
+- A hand-written Jobs table declaration appends `list_tasks` at offset 40,
+  `stop_all` at offset 48, and
+  expects 56 bytes with all six slots non-null. The library returns an owned
   JSON task snapshot; release it with `buffer_release` as for the other calls.
 - Initialize `RuntimeConfigV1.progress_updates` to 0 and `settings` to null
   (or zero the struct) unless you use them; `RuntimeConfigV1` keeps its 96

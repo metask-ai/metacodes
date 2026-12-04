@@ -409,6 +409,7 @@ SessionCreateFn = ctypes.CFUNCTYPE(
     _DIAG,
 )
 SessionDestroyFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
+SessionStopBackgroundFn = ctypes.CFUNCTYPE(ctypes.c_uint32, _P, _DIAG)
 SessionRunInputFn = ctypes.CFUNCTYPE(
     ctypes.c_uint32,
     _P,
@@ -503,6 +504,7 @@ class JobsApi(ctypes.Structure):
         ("cancel", ctypes.c_void_p),
         ("take_due", ctypes.c_void_p),
         ("list_tasks", SessionJsonRequestFn),
+        ("stop_all", SessionStopBackgroundFn),
     ]
 
 

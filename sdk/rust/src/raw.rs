@@ -2210,6 +2210,12 @@ pub type metask_agentcore_session_destroy_fn_v1 = ::std::option::Option<
         arg2: *mut metask_agentcore_owned_bytes_v1,
     ) -> u32,
 >;
+pub type metask_agentcore_session_stop_background_fn_v1 = ::std::option::Option<
+    unsafe extern "C" fn(
+        arg1: *mut metask_agentcore_session,
+        arg2: *mut metask_agentcore_owned_bytes_v1,
+    ) -> u32,
+>;
 pub type metask_agentcore_session_describe_fn_v1 = ::std::option::Option<
     unsafe extern "C" fn(
         arg1: *mut metask_agentcore_session,
@@ -2964,11 +2970,12 @@ pub struct metask_agentcore_jobs_api_v1 {
     pub cancel: metask_agentcore_session_json_request_fn_v1,
     pub take_due: metask_agentcore_session_json_request_fn_v1,
     pub list_tasks: metask_agentcore_session_json_request_fn_v1,
+    pub stop_all: metask_agentcore_session_stop_background_fn_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_jobs_api_v1"]
-        [::std::mem::size_of::<metask_agentcore_jobs_api_v1>() - 48usize];
+        [::std::mem::size_of::<metask_agentcore_jobs_api_v1>() - 56usize];
     ["Alignment of metask_agentcore_jobs_api_v1"]
         [::std::mem::align_of::<metask_agentcore_jobs_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_jobs_api_v1::struct_size"]
@@ -2985,6 +2992,8 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_jobs_api_v1, take_due) - 32usize];
     ["Offset of field: metask_agentcore_jobs_api_v1::list_tasks"]
         [::std::mem::offset_of!(metask_agentcore_jobs_api_v1, list_tasks) - 40usize];
+    ["Offset of field: metask_agentcore_jobs_api_v1::stop_all"]
+        [::std::mem::offset_of!(metask_agentcore_jobs_api_v1, stop_all) - 48usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
