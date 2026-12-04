@@ -12,6 +12,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **Bench's TLS cache gateway accepts standard proxy authentication.**
+  containerd and other Go proxy clients can use Basic authentication with
+  the existing gateway token, while OpenSandbox keeps using Bearer.
+  Both enter the same domain routing and private-address restrictions
+  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#opensandbox-sandboxes-through-the-gateway)).
+
 - **`metacodes import` brings in sessions from other agents.**
   `metacodes import <claude-code|codex|workbuddy|dsh> <session-file>` turns a
   Claude Code, Codex, WorkBuddy (or CodeBuddy Code) or DeepSeek Harness session

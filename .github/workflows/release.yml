@@ -515,6 +515,34 @@ jobs:
         shell: cmd
         run: zig build agentcore:bundle -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk-arm64"
 
+  npm-stage:
+    name: npm packages
+    needs: [release-source, build-posix, build-windows]
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout-release
+      - *check-release-source
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: archives-*
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: Stage the npm packages from the release archives
+        run: python3 scripts/npm_publish.py stage --dist "$RUNNER_TEMP/dist" --work "$RUNNER_TEMP/npm-work" --out "$RUNNER_TEMP/npm"
+      - name: npm checks every package without publishing
+        run: python3 scripts/npm_publish.py publish --packages "$RUNNER_TEMP/npm" --dry-run
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npm-packages
+          path: ${{ runner.temp }}/npm/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
   publish:
     name: Draft release
     needs: [release-source, build-posix, test-macos-intel, build-windows, windows-arm-cross]
@@ -590,3 +618,28 @@ jobs:
               --notes-file "$RUNNER_TEMP/notes.md" \
               "$RUNNER_TEMP"/dist/*
           fi
+
+  npm:
+    name: Publish npm packages
+    needs: [release-source, publish, npm-stage]
+    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - *checkout-release
+      - *check-release-source
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: npm-packages
+          path: ${{ runner.temp }}/npm
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: npm that supports trusted publishing
+        run: npm install --global npm@11.21.3
+      - name: Publish every package the registry does not have yet
+        run: python3 scripts/npm_publish.py publish --packages "$RUNNER_TEMP/npm"

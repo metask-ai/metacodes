@@ -663,6 +663,8 @@ on the page's 模型 tab or from the CLI on the workbench machine:
 export GW_KEY=...                        # or omit --key-env and type it
 metacodes-bench provider add --id gw --base-url https://api.example.com/v1 \
   --protocol openai_chat --key-env GW_KEY --probe   # models from /models
+metacodes-bench provider add --id h200 --base-url https://api.example.com/h200-glm/v1 \
+  --protocol openai_chat --protocol openai_responses --provider-model GLM-5.3-Flash-Nice --key-env GW_KEY --probe
 metacodes-bench provider add --id claude --base-url https://api.example.com \
   --protocol anthropic_messages --provider-model claude-opus-5-5 --key-env GW_KEY
 metacodes-bench provider list
@@ -683,6 +685,14 @@ metacodes-bench provider remove --id gw
   `x-api-key` (`--auth-header`; Anthropic defaults to `x-api-key`).
 - **Models**: `--provider-model` (repeatable) or, when omitted, the
   endpoint's `/models` list.
+- **Protocols**: select every supported protocol on the page, or repeat
+  `--protocol` (API: `protocols`). One provider/model stays one catalog entry,
+  regardless of how many protocols it supports. Pi uses Chat Completions,
+  Codex uses Responses, and Claude Code uses Messages; metacodes defaults to
+  the first selected protocol. Only declare protocols the upstream supports.
+  A probe checks every declared protocol and passes only when all return the
+  expected text; the page shows each protocol's result. Changing the protocol
+  list changes the route revision, so already queued runs refuse a stale route.
 - **Key**: from `--key-env` or stdin, never argv. Kept only in
   `<state root>/bench/providers.json` (mode 0600). The page accepts it once
   in the import form and never shows it again (only its last four
@@ -1507,10 +1517,21 @@ ca_cert_path = "/etc/metacodes-gateway/ca.pem"   # Kubernetes: ca_secret_name, k
   or DNS names sandboxes dial; the sidecar trusts it through the CA above.
 - **Token.** The gateway makes a random `Bearer` token on first start and
   keeps it in its volume at `/var/spool/metacodes-gateway/forward/authorization`;
-  a tunnel without exactly that `Proxy-Authorization` gets `407`. Copy it to
+  a tunnel without valid `Proxy-Authorization` gets `407`. Copy it to
   the sandbox host without printing it, for example
   `ssh relay-4090 'docker exec metacodes-gateway cat /var/spool/metacodes-gateway/forward/authorization' | ssh h200 'sudo install -D -m 600 /dev/stdin /etc/metacodes-gateway/authorization'`.
   It changes only when the file is deleted and the gateway restarted.
+- **Standard proxy clients.** The same TLS entry also accepts Basic proxy
+  authentication with username `gateway` and the token's value as password
+  (without the `Bearer ` prefix). This lets Go clients such as containerd
+  use `HTTPS_PROXY=https://gateway:<token-value>@<gateway-host>:<port>`.
+  K3s can scope this to its embedded runtime with `CONTAINERD_HTTPS_PROXY`;
+  keep cluster and node addresses in its `NO_PROXY` exclusions.
+  Keep that environment in the runtime's protected startup configuration,
+  rather than a shell command or a tracked file, and install the gateway CA
+  in the client's system trust store. Restarting with a new token invalidates
+  old credentials in both authentication forms. This configures image downloads; sandbox
+  traffic still needs OpenSandbox's forward mode and its own CA trust.
 - **Routing by name.** After authentication the gateway never connects to
   the `CONNECT` address. TLS goes to squid as `CONNECT <SNI>:<port>`, so the
   decrypted domains are cached and the rest are passed through to the named

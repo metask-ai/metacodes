@@ -145,6 +145,48 @@ class ProviderStoreTest(unittest.TestCase):
         self.url = f'http://127.0.0.1:{self.http.server_port}'
         self.store = Providers(self.root)
 
+    def test_one_model_has_multiple_protocol_routes_and_each_is_probed(self):
+        upstream, calls = fake_provider('/gateway/messages')
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        base = f'http://127.0.0.1:{upstream.server_port}/gateway/messages/v1'
+        protocols = ['openai_chat', 'openai_responses', 'anthropic_messages']
+        self.store.add({'id': 'gw', 'base_url': base, 'api_key': KEY, 'protocols': protocols, 'models': ['echo']})
+        self.assertEqual([m['id'] for m in self.store.models()], ['gw/echo'])
+        route = self.store.run_route('gw/echo')
+        channels = route['config']['custom_providers']['bench-gw']['channels']
+        self.assertEqual([c['protocol'] for c in channels], protocols)
+        self.assertEqual([c['base_url'] for c in channels], [base, base, base[:-3]])
+        path = providers.write_config(self.root / 'route.json', route['config'])
+        self.assertIsNone(route_problem({'auth_mode': 'provider', 'model': route['model'], 'provider_config': path}))
+        result = self.store.probe('gw', 'echo')
+        self.assertTrue(result['ok'], result)
+        self.assertEqual([r['protocol'] for r in result['results']], protocols)
+        self.assertEqual([c[1] for c in calls], [base.split(str(upstream.server_port), 1)[1] + suffix for suffix in
+                                               ['/chat/completions', '/responses', '/messages']])
+        self.assertTrue(all(c[2] == KEY for c in calls))
+        with patch.object(self.store, 'probe_one', side_effect=lambda entry, model: {
+                'model': model, 'protocol': entry['protocol'], 'ok': entry['protocol'] != 'openai_responses',
+                'error': 'HTTP 404', 'latency_ms': 1}):
+            self.assertFalse(self.store.probe('gw', 'echo')['ok'])
+        self.assertFalse(self.store.models()[0]['probe']['ok'])
+
+    def test_protocol_capabilities_rotate_the_route_without_duplicating_the_model(self):
+        self.store.add({'id': 'gw', 'base_url': self.url, 'api_key': KEY, 'models': ['echo']})
+        old = self.store.run_route('gw/echo')['revision']
+        self.store.probe('gw', 'echo')
+        self.store.add({'id': 'gw', 'base_url': self.url, 'models': ['echo'], 'replace': True,
+                        'protocols': ['openai_chat', 'openai_responses']})
+        current = self.store.find('gw')['revision']
+        self.assertNotEqual(current, old)
+        self.assertIsNone(self.store.models()[0]['probe'])
+        with self.assertRaises(ValueError):
+            self.store.secret('gw', old)
+        self.store.add({'id': 'gw', 'base_url': self.url, 'models': ['echo'], 'replace': True,
+                        'protocols': ['openai_chat', 'openai_responses']})
+        self.assertEqual(self.store.find('gw')['revision'], current)
+        self.assertEqual([m['id'] for m in self.store.models()], ['gw/echo'])
+
     def test_prefixed_provider_discovery_probe_and_native_route(self):
         upstream, calls = fake_provider('/h200-glm')
         self.addCleanup(upstream.server_close)
@@ -496,6 +538,17 @@ class ProviderCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(Providers(self.state / 'bench').entries(), [])
 
+    def test_repeated_protocol_flags_keep_one_model_and_probe_each_protocol(self):
+        code, out = self.run_cli('provider', 'add', '--id', 'gw', '--base-url', self.url,
+                                '--protocol', 'openai_chat', '--protocol', 'openai_responses',
+                                '--provider-model', 'echo', '--probe', '--json', stdin=KEY + '\n')
+        self.assertEqual(code, 0, out)
+        result = json.loads(out)
+        self.assertEqual([m['id'] for m in result['models']], ['gw/echo'])
+        self.assertEqual(result['protocols'], ['openai_chat', 'openai_responses'])
+        self.assertTrue(result['probe']['ok'])
+        self.assertEqual([r['protocol'] for r in result['probe']['results']], result['protocols'])
+
 
 @unittest.skipUnless(POSIX, 'fake executable and worker signal test are POSIX')
 class ImportedProviderRunTest(unittest.TestCase):
@@ -522,6 +575,20 @@ class ImportedProviderRunTest(unittest.TestCase):
         self.addCleanup(self.http.shutdown)
         self.addCleanup(stop_profiles_and_workers, self.manager)
         self.client = cli.Client(f'http://127.0.0.1:{self.http.server_address[1]}/')
+
+    def test_the_same_catalog_model_can_launch_pi_or_codex(self):
+        added = self.client.request('api/providers', {
+            'id': 'local', 'base_url': f'http://127.0.0.1:{self.upstream.server_port}/v1',
+            'api_key': KEY, 'protocols': ['openai_chat', 'openai_responses'], 'models': ['echo'], 'probe': True})
+        self.assertTrue(added['probe']['ok'], added)
+        self.assertEqual(len(added['probe']['results']), 2)
+        catalog = self.client.request('api/workbench')
+        self.assertEqual([m['id'] for m in catalog['models'] if m.get('provider') == 'local'], ['local/echo'])
+        routes = [self.manager.launch({'model': 'local/echo', 'tasks': ['fix-git']}, dry_run=True,
+                                      harness={'name': name, 'version': '1.0.0'})['route']
+                  for name in ['pi', 'codex']]
+        self.assertEqual(routes[0], routes[1])
+        self.assertEqual(routes[0]['provider'], 'local')
 
     def test_imported_model_runs_with_only_a_placeholder_and_the_relay_sends_the_key(self):
         added = self.client.request('api/providers', {
