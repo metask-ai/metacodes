@@ -1,0 +1,236 @@
+const std = @import("std");
+const sdk = @import("agentcore-sdk");
+const wire = sdk.types;
+
+pub const Config = struct {
+    provider_kind_code: u32,
+    permission_mode_code: u32,
+    shell_policy_code: u32 = wire.SHELL_UNRESTRICTED,
+    api_key: []const u8,
+    base_url: []const u8 = "",
+    workspace_root: []const u8,
+    workspace_home: []const u8,
+    model: []const u8,
+    allowed_tools: []const []const u8 = &.{},
+    saved_session_id: []const u8 = "",
+    run_policy_json: []const u8 = "{}",
+    reload_hooks: bool = true,
+};
+
+pub const Host = struct {
+    ctx: *anyopaque,
+    on_event: *const fn (ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent) void,
+    on_ui_request: *const fn (ctx: *anyopaque, run_id: u64, request: *const sdk.UiRequest, gpa: std.mem.Allocator) ?[]u8,
+};
+
+pub const Usage = struct {
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+    cache_read_input_tokens: u64 = 0,
+    cache_creation_input_tokens: u64 = 0,
+};
+
+pub const Error = error{ OutOfMemory, Refused };
+
+pub const Session = struct {
+    gpa: std.mem.Allocator,
+    api: sdk.Api,
+    handle: *wire.SessionHandle,
+    host: Host,
+    model: []u8 = &.{},
+    session_id: []u8 = &.{},
+    permission_mode: sdk.protocol.PermissionMode = .default,
+    usage: [4]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0) },
+    refusal: [512]u8 = undefined,
+    refusal_len: usize = 0,
+
+    pub fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, config: Config, host: Host) Error!*Session {
+        const self = try gpa.create(Session);
+        errdefer gpa.destroy(self);
+        self.* = .{ .gpa = gpa, .api = api, .handle = undefined, .host = host };
+
+        const tools = try gpa.alloc(wire.BytesViewV1, config.allowed_tools.len);
+        defer gpa.free(tools);
+        for (config.allowed_tools, tools) |name, *slot| slot.* = sdk.bytesView(name);
+        var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+        host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host_config.provider_kind_code = config.provider_kind_code;
+        host_config.permission_mode_code = config.permission_mode_code;
+        host_config.shell_policy_code = config.shell_policy_code;
+        host_config.api_key = sdk.bytesView(config.api_key);
+        host_config.base_url = sdk.bytesView(config.base_url);
+        host_config.workspace_root = sdk.bytesView(config.workspace_root);
+        host_config.workspace_home = sdk.bytesView(config.workspace_home);
+        if (tools.len > 0) {
+            host_config.allowed_tools = tools.ptr;
+            host_config.allowed_tool_count = tools.len;
+        }
+        var create_config = std.mem.zeroes(wire.SessionCreateConfigV1);
+        create_config.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+        create_config.host = &host_config;
+        create_config.model = sdk.bytesView(config.model);
+        create_config.persist_transcript = 1;
+        create_config.saved_session_id = sdk.bytesView(config.saved_session_id);
+        var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+        callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+        callbacks.ctx = self;
+        callbacks.on_event = onEvent;
+        callbacks.on_ui_request = onUiRequest;
+        callbacks.release_response = releaseResponse;
+
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        var handle: ?*wire.SessionHandle = null;
+        const status = api.session().create()(runtime, &create_config, &callbacks, &handle, &diagnostic);
+        try self.settle(status, &diagnostic);
+        self.handle = handle orelse return error.Refused;
+        errdefer self.destroyHandle();
+
+        try self.setRunPolicy(config.run_policy_json);
+        if (config.reload_hooks) try self.jsonRequest(api.sessionControl().reloadHooks(), "{}");
+        try self.refresh();
+        return self;
+    }
+
+    pub fn close(self: *Session) void {
+        self.destroyHandle();
+        self.gpa.free(self.model);
+        self.gpa.free(self.session_id);
+        self.gpa.destroy(self);
+    }
+
+    fn destroyHandle(self: *Session) void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        _ = self.api.session().destroy()(self.handle, &diagnostic);
+        self.api.bufferRelease()(&diagnostic);
+    }
+
+    pub fn lastRefusal(self: *const Session) []const u8 {
+        return self.refusal[0..self.refusal_len];
+    }
+
+    pub fn usageTotals(self: *const Session) Usage {
+        return .{
+            .input_tokens = self.usage[0].load(.monotonic),
+            .output_tokens = self.usage[1].load(.monotonic),
+            .cache_read_input_tokens = self.usage[2].load(.monotonic),
+            .cache_creation_input_tokens = self.usage[3].load(.monotonic),
+        };
+    }
+
+    pub fn runText(self: *Session, run_id: u64, text: []const u8, options: wire.RunOptionsV1) Error!wire.RunResultV1 {
+        var result = std.mem.zeroes(wire.RunResultV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.session().runText(self.handle, run_id, sdk.bytesView(text), &options, &result, &diagnostic);
+        try self.settle(status, &diagnostic);
+        return result;
+    }
+
+    pub fn abort(self: *Session, run_id: u64) void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        _ = self.api.session().abort()(self.handle, run_id, wire.ABORT_USER_REQUEST, &diagnostic);
+        self.api.bufferRelease()(&diagnostic);
+    }
+
+    pub fn setModel(self: *Session, model: []const u8) Error!void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.sessionControl().setModel()(self.handle, sdk.bytesView(model), &diagnostic);
+        try self.settle(status, &diagnostic);
+        try self.refresh();
+    }
+
+    pub fn setPermissionMode(self: *Session, code: u32) Error!void {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.sessionControl().updatePermissionMode()(self.handle, code, &diagnostic);
+        try self.settle(status, &diagnostic);
+        try self.refresh();
+    }
+
+    pub fn setRunPolicy(self: *Session, policy_json: []const u8) Error!void {
+        try self.jsonRequest(self.api.sessionControl().setRunPolicy(), policy_json);
+    }
+
+    fn jsonRequest(self: *Session, slot: wire.SessionJsonRequestFnV1, request: []const u8) Error!void {
+        var result = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&result);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = slot(self.handle, sdk.bytesView(request), &result, &diagnostic);
+        try self.settle(status, &diagnostic);
+    }
+
+    pub fn refresh(self: *Session) Error!void {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&out);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.sessionControl().describe()(self.handle, &out, &diagnostic);
+        try self.settle(status, &diagnostic);
+        const bytes = if (out.ptr) |ptr| ptr[0..@intCast(out.len)] else return error.Refused;
+        var parsed = sdk.protocol.decodeSessionDescription(self.gpa, bytes) catch return error.Refused;
+        defer parsed.deinit();
+        const model = try self.gpa.dupe(u8, parsed.value.model);
+        const session_id = self.gpa.dupe(u8, parsed.value.session_id) catch |err| {
+            self.gpa.free(model);
+            return err;
+        };
+        self.gpa.free(self.model);
+        self.gpa.free(self.session_id);
+        self.model = model;
+        self.session_id = session_id;
+        self.permission_mode = parsed.value.permission_mode;
+    }
+
+    fn settle(self: *Session, status: u32, diagnostic: *wire.OwnedBytesV1) Error!void {
+        defer self.api.bufferRelease()(diagnostic);
+        if (status == wire.STATUS_OK) return;
+        const text = if (diagnostic.ptr) |ptr| ptr[0..@intCast(diagnostic.len)] else "";
+        self.refusal_len = @min(text.len, self.refusal.len);
+        @memcpy(self.refusal[0..self.refusal_len], text[0..self.refusal_len]);
+        return error.Refused;
+    }
+
+    fn fromCtx(ctx: ?*anyopaque) *Session {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+
+    fn runId(run: ?*const wire.RunContextV1) u64 {
+        return if (run) |context| context.run_id else 0;
+    }
+
+    fn onEvent(ctx: ?*anyopaque, run: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+        const self = fromCtx(ctx);
+        const bytes = sdk.borrowedBytes(event_json) catch return wire.EVENT_CONTINUE;
+        var parsed = sdk.protocol.decodeCoreEvent(self.gpa, bytes) catch return wire.EVENT_CONTINUE;
+        defer parsed.deinit();
+        switch (parsed.value) {
+            .known => |*event| {
+                if (event.* == .usage) {
+                    const delta = event.usage;
+                    _ = self.usage[0].fetchAdd(delta.input_tokens, .monotonic);
+                    _ = self.usage[1].fetchAdd(delta.output_tokens, .monotonic);
+                    _ = self.usage[2].fetchAdd(delta.cache_read_input_tokens, .monotonic);
+                    _ = self.usage[3].fetchAdd(delta.cache_creation_input_tokens, .monotonic);
+                }
+                self.host.on_event(self.host.ctx, runId(run), event);
+            },
+            .unknown => {},
+        }
+        return wire.EVENT_CONTINUE;
+    }
+
+    fn onUiRequest(ctx: ?*anyopaque, run: ?*const wire.RunContextV1, request_json: wire.BytesViewV1, out_response: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const self = fromCtx(ctx);
+        const out = out_response orelse return wire.UI_UNAVAILABLE;
+        const bytes = sdk.borrowedBytes(request_json) catch return wire.UI_UNAVAILABLE;
+        var parsed = sdk.protocol.decodeUiRequest(self.gpa, bytes) catch return wire.UI_UNAVAILABLE;
+        defer parsed.deinit();
+        const response = self.host.on_ui_request(self.host.ctx, runId(run), &parsed.value, self.gpa) orelse return wire.UI_UNAVAILABLE;
+        out.* = .{ .ptr = response.ptr, .len = response.len };
+        return wire.UI_ANSWERED;
+    }
+
+    fn releaseResponse(ctx: ?*anyopaque, response: ?*wire.OwnedBytesV1) callconv(.c) void {
+        const self = fromCtx(ctx);
+        const owned = response orelse return;
+        if (owned.ptr) |ptr| self.gpa.free(ptr[0..@intCast(owned.len)]);
+        owned.* = .{ .ptr = null, .len = 0 };
+    }
+};

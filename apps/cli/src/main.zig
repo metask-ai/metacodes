@@ -64,6 +64,7 @@ pub const app_providers_cli = @import("app/providers_cli.zig");
 const presets_mod = app_presets;
 const build_options = @import("build_info");
 pub const kernel_runtime = @import("kernel_runtime.zig");
+pub const abi_session = @import("abi_session.zig");
 const runner_forward = @import("runner_forward.zig");
 const host_shutdown = @import("host_shutdown.zig");
 pub const permission_names = @import("permission_names.zig");
@@ -2265,6 +2266,7 @@ test {
     _ = &@import("app/terminal_setup/cli.zig");
     _ = &@import("session_service.zig");
     _ = &@import("kernel_runtime.zig");
+    _ = &@import("abi_session.zig");
     _ = &@import("runner_forward.zig");
     _ = &@import("host_shutdown.zig");
     _ = &@import("permission_names.zig");
