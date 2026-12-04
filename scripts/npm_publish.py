@@ -15,6 +15,10 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agentcore_contract as contract  # noqa: E402  (same directory, stdlib only)
+from release_common import CutError  # noqa: E402  (same directory, stdlib only)
+
 SCOPE = "@metask-labs"
 REPOSITORY = {"type": "git", "url": "git+https://github.com/metask-ai/metacodes.git"}
 HOMEPAGE = "https://github.com/metask-ai/metacodes"
@@ -61,8 +65,7 @@ try {
 }
 const executable = path.join(root, 'unit', 'bin', process.platform === 'win32' ? 'metacodes.exe' : 'metacodes');
 const child = spawn(executable, process.argv.slice(2), { stdio: 'inherit' });
-process.on('SIGINT', () => {});
-for (const signal of ['SIGTERM', 'SIGHUP']) {
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(signal, () => child.kill(signal));
 }
 child.on('error', (error) => {
@@ -175,17 +178,25 @@ def common_fields(name: str, version: str, description: str) -> dict:
     }
 
 
-def one_version(found: Dict[str, Path], kind: str) -> str:
+def one_version(found: Dict[str, Tuple[str, Path]], kind: str) -> str:
     versions = sorted({version for version, _ in found.values()})
     if len(versions) != 1:
         raise NpmError(f"expected one {kind} version in the release assets, found {versions}")
     return versions[0]
 
 
+def npm_package_version(coordinate: str) -> str:
+    try:
+        base, development = contract.base_of_built(coordinate)
+    except CutError as error:
+        raise NpmError(str(error)) from error
+    return contract.node_version(f"{base}-dev" if development else base)
+
+
 def find_assets(dist: Path, prefix: str, suffixes: Sequence[str], product: Product) -> Dict[str, Tuple[str, Path]]:
     found: Dict[str, Tuple[str, Path]] = {}
     for target in product.targets:
-        pattern = re.compile(rf"^{re.escape(prefix)}(?P<version>[0-9][0-9A-Za-z.-]*)-{re.escape(target)}(?:{'|'.join(map(re.escape, suffixes))})$")
+        pattern = re.compile(rf"^{re.escape(prefix)}(?P<version>[0-9][0-9A-Za-z.+-]*)-{re.escape(target)}(?:{'|'.join(map(re.escape, suffixes))})$")
         matches = [(m.group("version"), path) for path in sorted(dist.iterdir()) for m in [pattern.match(path.name)] if m]
         if not matches:
             raise NpmError(f"no {product.name} asset for {target} in {dist}")
@@ -197,7 +208,7 @@ def find_assets(dist: Path, prefix: str, suffixes: Sequence[str], product: Produ
 
 def stage_agentcore(dist: Path, out: Path) -> List[Package]:
     found = find_assets(dist, "metacodes-node-", [".tgz"], AGENTCORE)
-    version = one_version(found, "AgentCore")
+    version = npm_package_version(one_version(found, "AgentCore"))
     packages = []
     for target in AGENTCORE.targets:
         os_name, cpu = NPM_PLATFORMS[target]
@@ -241,14 +252,15 @@ def stage_agentcore(dist: Path, out: Path) -> List[Package]:
 
 def stage_metacodes(dist: Path, out: Path, root: Path) -> List[Package]:
     found = find_assets(dist, "metacodes-", [".tar.gz", ".zip"], METACODES)
-    version = one_version(found, "metacodes")
+    coordinate = one_version(found, "metacodes")
+    version = npm_package_version(coordinate)
     packages = []
     for target in METACODES.targets:
         os_name, cpu = NPM_PLATFORMS[target]
         name = package_name(METACODES, target)
         directory = out / name.split("/")[1]
         archive = found[target][1]
-        strip = f"metacodes-{version}-{target}"
+        strip = f"metacodes-{coordinate}-{target}"
         if archive.name.endswith(".zip"):
             extract_zip(archive, strip, directory / "unit")
         else:

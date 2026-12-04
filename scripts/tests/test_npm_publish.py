@@ -3,7 +3,11 @@ from __future__ import annotations
 import io
 import json
 import os
+import platform
+import shutil
+import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -55,13 +59,27 @@ def cli_archive(directory: Path, version: str, target: str) -> None:
         add_file(tar, f"{top}/manifest.json", b"{}", 0o644)
 
 
-def fake_dist(directory: Path) -> None:
+def fake_dist(directory: Path, cli=CLI_VERSION, agentcore=AGENTCORE_VERSION, agentcore_package=AGENTCORE_VERSION) -> None:
     for target in npm.AGENTCORE.targets:
-        node_tgz(directory / f"metacodes-node-{AGENTCORE_VERSION}-{target}.tgz", AGENTCORE_VERSION, target)
+        node_tgz(directory / f"metacodes-node-{agentcore}-{target}.tgz", agentcore_package, target)
     for target in npm.METACODES.targets:
-        cli_archive(directory, CLI_VERSION, target)
-    with tarfile.open(directory / f"metacodes-{CLI_VERSION}-x86_64-linux-gnu-debug.tar.gz", "w:gz") as tar:
+        cli_archive(directory, cli, target)
+    with tarfile.open(directory / f"metacodes-{cli}-x86_64-linux-gnu-debug.tar.gz", "w:gz") as tar:
         add_file(tar, "debug/metacodes.debug", b"symbols", 0o644)
+
+
+def stop_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def host_target():
+    machine = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64", "amd64": "x86_64"}.get(platform.machine().lower())
+    system = {"darwin": "macos", "linux": "linux-gnu"}.get(sys.platform)
+    target = f"{machine}-{system}" if machine and system else None
+    return target if target in npm.METACODES.targets else None
 
 
 def manifest(directory: Path) -> dict:
@@ -121,6 +139,45 @@ class NpmPublishTest(unittest.TestCase):
         self.assertTrue(os.access(self.work / "metacodes-darwin-arm64/unit/bin/metacodes", os.X_OK))
         self.assertTrue((self.work / "metacodes-win32-x64/unit/bin/metacodes.exe").is_file())
         self.assertEqual(manifest(self.work / "metacodes-win32-x64")["cpu"], ["x64"])
+
+    def test_stage_maps_development_coordinates_to_npm_versions(self):
+        fake_dist(self.dist, cli="1.2.4-dev+0123456789ab", agentcore="0.4.6-dev+0123456789ab", agentcore_package="0.4.6-dev.0")
+        packages = npm.stage(self.dist, self.work, ROOT)
+        versions = {package.name: package.version for package in packages}
+        self.assertEqual(versions["@metask-labs/agentcore"], "0.4.6-dev.0")
+        self.assertEqual(versions["@metask-labs/metacodes-linux-x64"], "1.2.4-dev.0")
+        self.assertEqual(manifest(self.work / "metacodes")["optionalDependencies"]["@metask-labs/metacodes-win32-x64"], "1.2.4-dev.0")
+        self.assertTrue((self.work / "metacodes-linux-x64/unit/bin/metacodes").is_file())
+
+    def test_stage_refuses_a_node_package_whose_version_disagrees_with_its_archive(self):
+        fake_dist(self.dist, agentcore="0.4.6-dev+0123456789ab", agentcore_package="0.4.5-dev.0")
+        with self.assertRaisesRegex(npm.NpmError, "0.4.5-dev.0"):
+            npm.stage(self.dist, self.work, ROOT)
+
+    @unittest.skipIf(shutil.which("node") is None or host_target() is None, "needs node on macOS or Linux")
+    def test_launcher_passes_signals_sent_to_it_and_the_exit_status(self):
+        fake_dist(self.dist)
+        npm.stage(self.dist, self.work, ROOT)
+        modules = Path(self.tmp.name) / "node_modules" / "@metask-labs"
+        modules.mkdir(parents=True)
+        shutil.copytree(self.work / "metacodes", modules / "metacodes")
+        platform_package = npm.package_name(npm.METACODES, host_target()).split("/")[1]
+        shutil.copytree(self.work / platform_package, modules / platform_package)
+        executable = modules / platform_package / "unit/bin/metacodes"
+        executable.write_text("#!/bin/sh\ntrap 'echo INT; exit 130' INT\ntrap 'echo TERM; exit 143' TERM\n[ \"$1\" = status ] && exit 7\necho READY\nwhile :; do sleep 0.05; done\n", encoding="utf-8")
+        launcher = str(modules / "metacodes/bin/metacodes.js")
+        self.assertEqual(subprocess.run(["node", launcher, "status"], timeout=30).returncode, 7)
+        for sent, status in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            process = subprocess.Popen(["node", launcher], stdout=subprocess.PIPE, text=True, start_new_session=True)
+            self.addCleanup(process.stdout.close)
+            self.addCleanup(stop_group, process.pid)
+            self.assertEqual(process.stdout.readline().strip(), "READY")
+            os.kill(process.pid, sent)
+            try:
+                self.assertEqual(process.wait(timeout=10), status)
+            except subprocess.TimeoutExpired:
+                self.fail(f"{sent.name} sent to the launcher did not reach the CLI")
+            self.assertEqual(process.stdout.readline().strip(), sent.name[3:])
 
     def test_stage_refuses_a_missing_platform(self):
         fake_dist(self.dist)
