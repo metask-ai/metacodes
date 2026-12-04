@@ -1718,6 +1718,7 @@ pub const McpApiV1 = extern struct {
     cancel_login: ?McpCancelLoginFnV1,
     release_login: ?McpReleaseLoginFnV1,
     logout: ?JsonRequestFnV1,
+    connect_configured: ?JsonRequestFnV1,
 };
 
 /// Revision 23: the Session's goal (see doc/AGENTCORE_BINARY_ABI.md, "Goals").
@@ -1889,7 +1890,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(SessionApiV1));
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(SessionControlApiV1));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(SkillApiV1));
-    try std.testing.expectEqual(@as(usize, 104), @sizeOf(McpApiV1));
+    try std.testing.expectEqual(@as(usize, 112), @sizeOf(McpApiV1));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(GoalApiV1));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(TeamApiV1));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(TeamApiV1, "read_inbox"));
@@ -1922,6 +1923,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(ModelsApiV1));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(AgentsApiV1));
     try std.testing.expectEqual(@as(usize, 96), @offsetOf(McpApiV1, "logout"));
+    try std.testing.expectEqual(@as(usize, 104), @offsetOf(McpApiV1, "connect_configured"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(SkillApiV1, "set_overrides"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(RunContextV1, "session"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(RunContextV1, "run_id"));

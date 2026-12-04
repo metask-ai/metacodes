@@ -493,7 +493,7 @@ def _slot_table(name: str, slots: int) -> type:
 # Tables this module does not call; they are validated for size and non-null
 # slots exactly like the header's metask_agentcore_api_v1_is_compatible.
 SkillApi = _slot_table("SkillApi", 4)
-McpApi = _slot_table("McpApi", 12)
+McpApi = _slot_table("McpApi", 13)
 GoalApi = _slot_table("GoalApi", 4)
 TeamApi = _slot_table("TeamApi", 4)
 AuthApi = _slot_table("AuthApi", 9)
