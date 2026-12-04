@@ -67,6 +67,12 @@ const Recorder = struct {
     }
 
     fn notify(_: *anyopaque, _: []const u8) void {}
+
+    fn release(ctx: *anyopaque) void {
+        const self: *Recorder = @ptrCast(@alignCast(ctx));
+        self.text.deinit(self.gpa);
+        self.gpa.destroy(self);
+    }
 };
 
 test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage, and saves its transcript" {
@@ -104,9 +110,9 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
     try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
     defer _ = api.runtime().destroy()(runtime, &diagnostic);
 
-    var recorder: Recorder = .{ .gpa = a };
-    defer recorder.text.deinit(a);
-    const session = cc.abi_session.Session.open(a, api, runtime.?, .{
+    const recorder = try a.create(Recorder);
+    recorder.* = .{ .gpa = a };
+    const session = try cc.abi_session.Session.open(a, api, runtime.?, .{
         .provider_kind_code = wire.PROVIDER_ANTHROPIC,
         .permission_mode_code = wire.PERMISSION_FULL_ACCESS,
         .api_key = "test-key",
@@ -121,11 +127,8 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
         .run_policy_json = "{\"project_instructions\":true}",
         .reload_hooks = false,
         .callback_flags = wire.CALLBACK_FLAGS_ALL,
-    }, .{ .ctx = &recorder, .on_event = Recorder.onEvent, .on_ui_request = Recorder.onUiRequest }) catch |err| {
-        std.debug.print("refused: {s}\n", .{diagnostic.ptr.?[0..diagnostic.len]});
-        return err;
-    };
-    defer session.close();
+    }, .{ .callbacks = .{ .ctx = recorder, .on_event = Recorder.onEvent, .on_ui_request = Recorder.onUiRequest }, .release = Recorder.release });
+    defer session.close() catch unreachable;
     recorder.session = session;
     recorder.poll_on_start = true;
     try std.testing.expectEqualStrings("test-model", session.model);
@@ -141,7 +144,7 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
     try std.testing.expect(queue.push("queued input through ABI"));
     var pending = cc.repl_run_inputs.Pending.init(a, &queue, 2);
     defer pending.deinit();
-    var adapter: cc.repl_abi_host.Adapter = .{ .notifications = .{ .ctx = &recorder, .send = Recorder.notify } };
+    var adapter: cc.repl_abi_host.Adapter = .{ .notifications = .{ .ctx = recorder, .send = Recorder.notify } };
     recorder.adapter = &adapter;
     defer recorder.adapter = null;
     adapter.beginRun(session, 1, &pending);
@@ -251,8 +254,8 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
     }
     try std.testing.expect(saved);
 
-    var muted_recorder: Recorder = .{ .gpa = a };
-    defer muted_recorder.text.deinit(a);
+    const muted_recorder = try a.create(Recorder);
+    muted_recorder.* = .{ .gpa = a };
     const muted = try cc.abi_session.Session.open(a, api, runtime.?, .{
         .provider_kind_code = wire.PROVIDER_ANTHROPIC,
         .permission_mode_code = wire.PERMISSION_FULL_ACCESS,
@@ -263,8 +266,8 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
         .model = "test-model",
         .new_session_id = "333333333333333333333333",
         .reload_hooks = false,
-    }, .{ .ctx = &muted_recorder, .on_event = Recorder.onEvent, .on_ui_request = Recorder.onUiRequest });
-    defer muted.close();
+    }, .{ .callbacks = .{ .ctx = muted_recorder, .on_event = Recorder.onEvent, .on_ui_request = Recorder.onUiRequest }, .release = Recorder.release });
+    defer muted.close() catch unreachable;
     try muted.setPermissionMode(wire.PERMISSION_DONT_ASK);
     try muted.pollEvents();
     try std.testing.expectEqual(@as(usize, 0), muted_recorder.events);
@@ -315,8 +318,9 @@ test "L2 abi_session: a refused Run preserves input counts without carrying them
     var session: cc.abi_session.Session = .{
         .gpa = a,
         .api = .{ .raw = &table },
+        .runtime = @ptrCast(&storage),
         .handle = @ptrCast(&storage),
-        .host = .{ .ctx = &recorder, .on_event = Recorder.onEvent, .on_ui_request = Recorder.onUiRequest },
+        .host = .{ .callbacks = .{ .ctx = &recorder, .on_event = Recorder.onEvent, .on_ui_request = Recorder.onUiRequest }, .release = Recorder.release },
     };
     var options = std.mem.zeroes(wire.RunOptionsV1);
     options.struct_size = @sizeOf(wire.RunOptionsV1);

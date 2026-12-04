@@ -108,7 +108,7 @@ pub const Frontend = struct {
         if (old.last_stop != sdk.types.STOP_BACKGROUNDED) return error.BackgroundNotRequested;
         try self.backgrounds.ensureUnusedCapacity(self.gpa, 1);
         const replacement = try Entry.open(self.gpa, self.api, self.runtime, config, self.notifications);
-        errdefer replacement.destroy();
+        errdefer replacement.close() catch replacement.session.deferClose();
         const id = try old.nextRun();
         old.control = .{ .session = old.session, .id = id };
         old.background_options = options;
@@ -131,11 +131,14 @@ pub const Frontend = struct {
     pub fn close(self: *Frontend) Error!void {
         if (self.closed) return;
         for (self.backgrounds.items) |entry| entry.join();
-        try self.current.session.stopBackground();
-        for (self.backgrounds.items) |entry| try entry.session.stopBackground();
+        try self.current.session.stopBackgroundWork();
+        for (self.backgrounds.items) |entry| try entry.session.stopBackgroundWork();
         try self.current.recoverInputs();
-        self.current.destroy();
-        for (self.backgrounds.items) |entry| entry.destroy();
+        while (self.backgrounds.items.len > 0) {
+            try self.backgrounds.items[self.backgrounds.items.len - 1].close();
+            _ = self.backgrounds.pop();
+        }
+        try self.current.close();
         self.backgrounds.deinit(self.gpa);
         self.closed = true;
     }
@@ -154,17 +157,21 @@ const Entry = struct {
     background_options: sdk.types.RunOptionsV1 = undefined,
     finished: std.atomic.Value(bool) = .init(false),
     outcome: Background = .running,
+    retired: bool = false,
 
     fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *sdk.types.RuntimeHandle, config: abi_session.Config, notifications: abi_host.Notifications) Error!*Entry {
         const self = try gpa.create(Entry);
-        errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .session = undefined, .adapter = .{ .notifications = notifications } };
         var host = self.adapter.host();
         host.ctx = self;
         host.on_event = onEvent;
         host.on_ui_request = onUiRequest;
         host.on_pending_input = onPendingInput;
-        self.session = try abi_session.Session.open(gpa, api, runtime, config, host);
+        self.session = try abi_session.Session.open(gpa, api, runtime, config, .{
+            .callbacks = host,
+            .on_deferred_close = retire,
+            .release = release,
+        });
         return self;
     }
 
@@ -200,14 +207,25 @@ const Entry = struct {
         }
     }
 
-    fn destroy(self: *Entry) void {
+    fn close(self: *Entry) Error!void {
         std.debug.assert(self.worker == null and self.pending == null);
-        self.session.close();
+        try self.session.close();
+    }
+
+    fn retire(ctx: *anyopaque) void {
+        const self: *Entry = @ptrCast(@alignCast(ctx));
+        self.retired = true;
+    }
+
+    fn release(ctx: *anyopaque) void {
+        const self: *Entry = @ptrCast(@alignCast(ctx));
+        std.debug.assert(self.worker == null and self.pending == null);
         self.gpa.destroy(self);
     }
 
     fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, bytes: []const u8) void {
         const self: *Entry = @ptrCast(@alignCast(ctx));
+        if (self.retired) return;
         if (self.background_mode and event.* == .run_state and event.run_state.phase == .starting) self.control.starting();
         const host = self.adapter.host();
         host.on_event(host.ctx, run_id, event, bytes);
@@ -215,12 +233,14 @@ const Entry = struct {
 
     fn onUiRequest(ctx: *anyopaque, run_id: u64, request: *const sdk.UiRequest, gpa: std.mem.Allocator) abi_session.UiResult {
         const self: *Entry = @ptrCast(@alignCast(ctx));
+        if (self.retired) return .unavailable;
         const host = self.adapter.host();
         return host.on_ui_request(host.ctx, run_id, request, gpa);
     }
 
     fn onPendingInput(ctx: *anyopaque, run_id: u64) bool {
         const self: *Entry = @ptrCast(@alignCast(ctx));
+        if (self.retired) return false;
         const host = self.adapter.host();
         return host.on_pending_input.?(host.ctx, run_id);
     }

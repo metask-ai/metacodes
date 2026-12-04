@@ -72,6 +72,7 @@ const Fixture = struct {
     }
 
     fn deinit(self: *Fixture) void {
+        std.debug.assert(cc.abi_session.retryDeferredCloses());
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         std.debug.assert(self.api.runtime().destroy()(self.runtime, &diagnostic) == wire.STATUS_OK);
         self.api.bufferRelease()(&diagnostic);
@@ -123,7 +124,7 @@ fn options() wire.RunOptionsV1 {
     return value;
 }
 
-test "L2 REPL foreground: Ctrl+B preserves the old Session on failed replacement and continues it without a fake input" {
+test "L2 REPL foreground control: Ctrl+B preserves the old Session on failed replacement and continues it without a fake input" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -199,7 +200,7 @@ test "L2 REPL foreground: Ctrl+B preserves the old Session on failed replacement
     try std.testing.expectEqualStrings("foreground only", current.messages[1].blocks[0].text.text);
 }
 
-test "L2 REPL foreground: idle append is saved before continuing and an early abort is retained" {
+test "L2 REPL foreground control: idle append is saved before continuing and an early abort is retained" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -231,7 +232,78 @@ test "L2 REPL foreground: idle append is saved before continuing and an early ab
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
 }
 
-test "L2 REPL foreground: a queued command ends background waiting without consuming text or notifications" {
+test "L2 REPL foreground control: refused destruction retains the callback context for a later close" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Gate = @import("../helpers/abi_destroy_gate.zig").Gate;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{reply("unused")}, 0);
+    defer server.stop();
+    var gate: Gate = undefined;
+    gate.install(fixture.api, wire.STATUS_BUSY);
+    defer {
+        gate.status = wire.STATUS_OK;
+        std.debug.assert(cc.abi_session.retryDeferredCloses());
+        gate.deinit();
+    }
+    var frontend = try cc.repl_foreground.Frontend.open(a, try gate.api(), fixture.runtime, try fixture.config(server, "555555555555555555555555"), fixture.notifications());
+    defer frontend.close() catch unreachable;
+    defer gate.status = wire.STATUS_OK;
+    const original = frontend.session();
+    const handle = original.handle;
+    try std.testing.expectError(error.Busy, frontend.close());
+    try std.testing.expect(!frontend.closed);
+    try std.testing.expectEqual(original, frontend.session());
+    try std.testing.expectEqual(handle, original.handle);
+    const callbacks = gate.callbacks.?;
+    const event = try std.json.Stringify.valueAlloc(a, sdk.CoreEvent{ .notification = .{ .message = "callback after refusal" } }, .{});
+    defer a.free(event);
+    try std.testing.expectEqual(wire.EVENT_CONTINUE, callbacks.on_event.?(callbacks.ctx, null, sdk.bytesView(event)));
+    try std.testing.expectEqual(@as(usize, 1), fixture.notices);
+    try std.testing.expectEqualStrings("callback after refusal", fixture.notice[0..fixture.notice_len]);
+    gate.status = wire.STATUS_INVALID_STATE;
+    try std.testing.expectError(error.Refused, frontend.close());
+    try std.testing.expectEqual(handle, frontend.session().handle);
+    gate.status = wire.STATUS_OK;
+    try frontend.close();
+    try frontend.close();
+    try std.testing.expect(frontend.closed);
+}
+
+test "L2 REPL foreground control: failed creation retains an owned context and retires borrowed UI callbacks" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Gate = @import("../helpers/abi_destroy_gate.zig").Gate;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{reply("unused")}, 0);
+    defer server.stop();
+    var gate: Gate = undefined;
+    gate.install(fixture.api, wire.STATUS_BUSY);
+    defer {
+        gate.status = wire.STATUS_OK;
+        std.debug.assert(cc.abi_session.retryDeferredCloses());
+        gate.deinit();
+    }
+    defer gate.status = wire.STATUS_OK;
+    var config = try fixture.config(server, "666666666666666666666666");
+    config.run_policy_json = "[]";
+    try std.testing.expectError(error.Refused, cc.repl_foreground.Frontend.open(a, try gate.api(), fixture.runtime, config, fixture.notifications()));
+    try std.testing.expect(cc.abi_session.hasDeferredSessionId(fixture.runtime, config.new_session_id));
+    const callbacks = gate.callbacks.?;
+    const event = try std.json.Stringify.valueAlloc(a, sdk.CoreEvent{ .notification = .{ .message = "retired UI" } }, .{});
+    defer a.free(event);
+    try std.testing.expectEqual(wire.EVENT_CONTINUE, callbacks.on_event.?(callbacks.ctx, null, sdk.bytesView(event)));
+    try std.testing.expectEqual(@as(usize, 0), fixture.notices);
+    gate.status = wire.STATUS_INVALID_STATE;
+    try std.testing.expect(!cc.abi_session.retryDeferredCloses());
+    gate.status = wire.STATUS_OK;
+    try std.testing.expect(cc.abi_session.retryDeferredCloses());
+    try std.testing.expect(!cc.abi_session.hasDeferredSessionId(fixture.runtime, config.new_session_id));
+}
+
+test "L2 REPL foreground pending: a queued command ends background waiting without consuming text or notifications" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -275,7 +347,7 @@ test "L2 REPL foreground: a queued command ends background waiting without consu
     var jobs = try std.json.parseFromSlice(std.json.Value, a, output.ptr.?[0..@intCast(output.len)], .{});
     defer jobs.deinit();
     try std.testing.expectEqualStrings("running", jobs.value.object.get("shell").?.array.items[0].object.get("status").?.string);
-    try frontend.session().stopBackground();
+    try frontend.session().stopBackgroundWork();
     const shell = try frontend.session().runShell(a, "printf host-shell-result");
     defer a.free(shell);
     try frontend.session().appendText("after shell");
