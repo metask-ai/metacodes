@@ -9,13 +9,14 @@ const platform_net = @import("platform").net;
 const types = @import("metacodes-internal").types;
 const app_mod = @import("metacodes-runner").app_root;
 const startup = @import("metacodes-runner").startup;
+const startup_args = @import("startup_args.zig");
 const startupFacts = startup.startupFacts;
 const localSignInKey = startup.localSignInKey;
 const presetFacts = startup.presetFacts;
 const providerIsMetask = startup.providerIsMetask;
 const applyAuthPrecedenceEnv = startup.applyAuthPrecedenceEnv;
-const argsIter = startup.argsIter;
-const helpRequestedFirst = startup.helpRequestedFirst;
+const argsIter = startup_args.argsIter;
+const helpRequestedFirst = startup_args.helpRequestedFirst;
 const applyStoredSelection = startup.applyStoredSelection;
 pub const fetchMissingOpenRouterListing = startup.fetchMissingOpenRouterListing;
 const localConfigAllowlist = startup.localConfigAllowlist;
@@ -28,7 +29,7 @@ const invokedCommand = startup.invokedCommand;
 pub const TeammateHost = startup.TeammateHost;
 pub const interactiveRepl = startup.interactiveRepl;
 const dumpWrite = startup.dumpWrite;
-const leadingStateDir = startup.leadingStateDir;
+const leadingStateDir = startup_args.leadingStateDir;
 const hostStateRoot = startup.hostStateRoot;
 const loadLocalConfig = startup.loadLocalConfig;
 const hostRoot = startup.hostRoot;
@@ -78,7 +79,7 @@ const key_sign_in = @import("metacodes-runner").key_sign_in;
 
 const VERSION = @import("metacodes-base").version.semver;
 
-pub const std_options = startup.std_options;
+pub const std_options = startup_args.std_options;
 
 /// Panics go through the default handler (message, stack trace, abort), after
 /// the TUI writes the reply text its merge window still holds (#328) and turns
@@ -204,10 +205,10 @@ pub fn main(init: std.process.Init) !void {
 
 fn forwardKernelCommand(init: std.process.Init, allocator: std.mem.Allocator) void {
     var argv: std.ArrayList([:0]const u8) = .empty;
-    var args = startup.argsIter(init);
+    var args = argsIter(init);
     defer args.deinit();
     while (args.next()) |arg| argv.append(allocator, allocator.dupeZ(u8, arg) catch return) catch return;
-    const leading = startup.leadingStateDir(init, allocator).consumed;
+    const leading = leadingStateDir(init, allocator).consumed;
     const subcommand = runner_forward.forwardedCommand(argv.items, leading) orelse return;
     startup.recordInvocation(init, allocator);
     const command_name = startup.invokedCommand(allocator);
