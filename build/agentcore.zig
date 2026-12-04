@@ -646,7 +646,7 @@ fn addSdkLinkChecks(
         .optimize = optimize,
     });
     zig_module.addImport("metask_agentcore", sdk);
-    zig_module.linkLibrary(library);
+    linkSdkLibrary(zig_module, library, target.result.os.tag);
     const zig_exe = b.addExecutable(.{ .name = "agentcore-sdk-zig-link-probe", .root_module = zig_module });
     _ = zig_exe.getEmittedBin();
     step.dependOn(&zig_exe.step);
@@ -661,7 +661,7 @@ fn addSdkLinkChecks(
             .flags = &.{language[1]},
         });
         module.addIncludePath(b.path("sdk"));
-        module.linkLibrary(library);
+        linkSdkLibrary(module, library, target.result.os.tag);
         const exe = b.addExecutable(.{ .name = "agentcore-sdk-" ++ language[0] ++ "-link-probe", .root_module = module });
         _ = exe.getEmittedBin();
         step.dependOn(&exe.step);
@@ -685,4 +685,13 @@ fn addSdkLinkChecks(
     _ = dynamic_exe.getEmittedBin();
     step.dependOn(&dynamic_exe.step);
     return step;
+}
+
+fn linkSdkLibrary(module: *std.Build.Module, library: *std.Build.Step.Compile, os: std.Target.Os.Tag) void {
+    module.linkLibrary(library);
+    if (os == .windows) {
+        const contract = @import("../tests/agentcore_artifact_consumer/manifest_contract.zig");
+        for (contract.windows_system_link_inputs) |name|
+            module.linkSystemLibrary(name, .{ .use_pkg_config = .no });
+    }
 }
