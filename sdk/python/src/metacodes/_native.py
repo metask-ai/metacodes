@@ -613,7 +613,7 @@ GoalApi = _slot_table("GoalApi", 4)
 TeamApi = _slot_table("TeamApi", 4)
 AuthApi = _slot_table("AuthApi", 9)
 ProviderApi = _slot_table("ProviderApi", 6)
-ModelsApi = _slot_table("ModelsApi", 4)
+ModelsApi = _slot_table("ModelsApi", 5)
 AgentsApi = _slot_table("AgentsApi", 1)
 TranscriptApi = _slot_table("TranscriptApi", 4)
 KgApi = _slot_table("KgApi", 3)
@@ -750,7 +750,7 @@ class Library:
             ("kg", KgApi),
             ("teamwork", TeamworkApi),
         )
-        prefixes = {"session": 72, "session_control": 144}
+        prefixes = {"session": 72, "session_control": 144, "models": 40}
         for name, layout in tables:
             pointer = getattr(api, name)
             if not pointer:
@@ -767,6 +767,8 @@ class Library:
                 if name == "session" and field == "run_input_constrained":
                     continue
                 if name == "session_control" and field in ("initialize", "export_state"):
+                    continue
+                if name == "models" and field == "slot4":
                     continue
                 slot = getattr(table, field)
                 if not slot:

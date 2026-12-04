@@ -665,6 +665,15 @@ impl ModelsApi {
     pub fn usage_quota(self) -> raw::metask_agentcore_json_request_fn_v1 {
         self.table().usage_quota
     }
+    pub fn bind_selection(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        if (self.table().struct_size as usize)
+            < std::mem::offset_of!(raw::metask_agentcore_models_api_v1, bind_selection)
+                + size_of::<raw::metask_agentcore_json_request_fn_v1>()
+        {
+            return None;
+        }
+        unsafe { ptr::addr_of!((*self.raw.as_ptr()).bind_selection).read() }
+    }
 }
 
 unsafe fn validate_models_api(ptr: *const raw::metask_agentcore_models_api_v1) -> bool {
@@ -674,7 +683,10 @@ unsafe fn validate_models_api(ptr: *const raw::metask_agentcore_models_api_v1) -
         return false;
     }
     let table = unsafe { &*ptr };
-    table.struct_size as usize == size_of::<raw::metask_agentcore_models_api_v1>()
+    table.struct_size as usize
+        >= std::mem::offset_of!(raw::metask_agentcore_models_api_v1, bind_selection)
+        && (table.struct_size as usize) % std::mem::align_of::<raw::metask_agentcore_models_api_v1>()
+            == 0
         && table.reserved0 == 0
         && table.list_offers.is_some()
         && table.validate_selection.is_some()

@@ -56,6 +56,7 @@ pub const api = struct {
     pub const openai_client = @import("api/openai_client.zig");
     pub const openrouter_catalog = @import("api/openrouter_catalog.zig");
     pub const openrouter_login = @import("api/openrouter_login.zig");
+    pub const selection_credentials = @import("api/selection_credentials.zig");
     pub const provider = @import("api/provider.zig");
     pub const provider_factory = @import("api/provider_factory.zig");
     pub const provider_login = @import("api/provider_login.zig");

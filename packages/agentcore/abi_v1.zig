@@ -9752,7 +9752,10 @@ fn bufferRelease(buffer: ?*wire.OwnedBytesV1) callconv(.c) void {
         out.* = .{ .ptr = null, .len = 0 };
         return;
     };
-    if (len != 0) if (out.ptr) |ptr| allocator.free(ptr[0..len]);
+    if (len != 0) if (out.ptr) |ptr| {
+        std.crypto.secureZero(u8, ptr[0..len]);
+        allocator.free(ptr[0..len]);
+    };
     out.* = .{ .ptr = null, .len = 0 };
 }
 
@@ -9978,6 +9981,8 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         return provider_config.invalid(failure, "unknown_protocol", &.{.{ .key = "protocol", .value = std.fmt.bufPrint(&code_text, "{d}", .{route.protocol_kind_code}) catch "" }});
     if (route.model.len == 0 or route.api_key.len == 0)
         return provider_config.invalid(failure, "missing_route_field", &.{});
+    const auth_scheme = if (route.auth_scheme) |scheme_text| session_route.parseAuthScheme(scheme_text) orelse
+        return provider_config.invalid(failure, "invalid_auth_scheme", &.{.{ .key = "auth_scheme", .value = scheme_text }}) else null;
     if (route.model.len > wire.MAX_METADATA_STRING_BYTES_V1 or route.api_key.len > wire.MAX_CREDENTIAL_BYTES_V1)
         return auth_login.refuse(failure, wire.STATUS_RESOURCE_LIMIT, "the route exceeds an AgentCore ABI v1 limit");
     const projected = self.admitDurableReplacement(self.core_session.model.len, route.model.len) catch |err|
@@ -9986,6 +9991,8 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
     try session_route.applyRoute(self.core_session, .{
         .provider_kind = kind,
         .openai_protocol = protocol,
+        .auth_scheme = auth_scheme,
+        .dialect = route.dialect orelse .{},
         .api_key = route.api_key,
         .model = route.model,
         .base_url = base_url,
@@ -10461,6 +10468,14 @@ const models_api_v1 = wire.ModelsApiV1{
     .validate_selection = JsonCall(models_config.validateSelection).run,
     .resolve_selection = JsonCall(models_config.resolveSelection).run,
     .usage_quota = JsonCall(models_config.usageQuota).run,
+    .bind_selection = JsonCall(models_config.bindSelection).run,
+};
+
+const legacy_models_api_v1 = blk: {
+    var value = models_api_v1;
+    value.struct_size = @offsetOf(wire.ModelsApiV1, "bind_selection");
+    value.bind_selection = null;
+    break :blk value;
 };
 
 const agents_api_v1 = wire.AgentsApiV1{
@@ -10496,6 +10511,7 @@ const legacy_api_v1 = blk: {
     var value = api_v1;
     value.session = &legacy_session_api_v1;
     value.session_control = &legacy_session_control_api_v1;
+    value.models = &legacy_models_api_v1;
     break :blk value;
 };
 
@@ -10730,6 +10746,9 @@ test "ABI discovery is versioned" {
     try std.testing.expectEqual(@as(u32, 56), api.provider.?.struct_size);
     try std.testing.expect(api.provider.?.probe != null);
     try std.testing.expectEqual(@as(u32, 40), api.models.?.struct_size);
+    try std.testing.expect(api.models.?.bind_selection == null);
+    try std.testing.expectEqual(@as(u32, 48), extended.models.?.struct_size);
+    try std.testing.expect(extended.models.?.bind_selection != null);
     try std.testing.expectEqual(@as(u32, 16), api.agents.?.struct_size);
     try std.testing.expectEqual(@as(u32, 112), api.mcp.?.struct_size);
     try std.testing.expectEqual(@as(u32, 40), api.skill.?.struct_size);

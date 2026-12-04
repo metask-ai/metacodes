@@ -12,6 +12,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Added
 
+- **AgentCore: a Host binds a picked model offer to a route.** The models
+  table's `bind_selection` turns an offer into the full `set_route` request,
+  with the provider's own authentication header and dialect, through the same
+  credential steps as the CLI's `/model`; `set_default` and
+  `validate_selection` take the picked `offer_id`
+  ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - Zig source callers can use `ephemeral_query` for the CLI's side-question
   and recap prompts and one-turn child execution. Host-injected text keeps
   its `Host` label, and the CLI's provider request bytes are preserved.

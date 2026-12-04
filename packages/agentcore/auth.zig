@@ -194,6 +194,19 @@ pub const Writer = struct {
     pub fn finish(self: *Writer) ![]u8 {
         return self.buf.toOwnedSlice();
     }
+
+    pub fn reserve(self: *Writer, additional: usize) !void {
+        try self.buf.ensureUnusedCapacity(additional);
+    }
+
+    pub fn wipe(self: *Writer) void {
+        std.crypto.secureZero(u8, self.buf.writer.buffer);
+    }
+
+    pub fn finishWiped(self: *Writer) ![]u8 {
+        defer self.wipe();
+        return allocator.dupe(u8, self.buf.written());
+    }
 };
 
 pub fn status(failure: *Failure) Error![]u8 {

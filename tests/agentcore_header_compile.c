@@ -23,7 +23,7 @@ _Static_assert(offsetof(metask_agentcore_provider_api_v1, probe) == 48,
 _Static_assert(offsetof(metask_agentcore_api_v1, models) == 96 &&
                    offsetof(metask_agentcore_api_v1, agents) == 104,
                "AgentCore root models and agents tables moved");
-_Static_assert(sizeof(metask_agentcore_models_api_v1) == 40 &&
+_Static_assert(sizeof(metask_agentcore_models_api_v1) == 48 &&
                    sizeof(metask_agentcore_agents_api_v1) == 16,
                "Models and Agents table layouts changed");
 _Static_assert(offsetof(metask_agentcore_mcp_api_v1, logout) == 96 &&

@@ -231,7 +231,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 72 | `team` | non-null 40-byte table |
 | 80 | `auth` | non-null 80-byte table |
 | 88 | `provider` | non-null 56-byte table |
-| 96 | `models` | non-null 40-byte table |
+| 96 | `models` | non-null 40-byte default table; 48-byte negotiated extension |
 | 104 | `agents` | non-null 16-byte table |
 | 112 | `transcript` | non-null 40-byte table |
 | 120 | `jobs` | non-null 56-byte table |
@@ -252,7 +252,7 @@ these mandatory slots in this order:
 | Team | `describe`, `poll`, `deliver_message`, `read_inbox` |
 | Auth | `status`, `begin_login`, `poll_login`, `submit_login_input`, `complete_login`, `cancel_login`, `release_login`, `logout`, `import_token_response` |
 | Provider | `list`, `describe`, `add_custom`, `remove_custom`, `set_default`, `probe` |
-| Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota` |
+| Models | `list_offers`, `validate_selection`, `resolve_selection`, `usage_quota`, `bind_selection` (extension profile only) |
 | Agents | `list` |
 | Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session` |
 | Jobs | `list`, `describe`, `cancel`, `take_due`, `list_tasks`, `stop_all` |
@@ -2845,7 +2845,7 @@ ABI v1 has three ownership classes:
 | `metask_agentcore_bytes_view_v1` inputs and event/request views | Borrowed for the current synchronous call or callback | Never released |
 | Host tool results and UI responses | Host-owned callback output | Canonical `{NULL,0}` is never released; every other descriptor is passed to its paired Host release callback exactly once, independent of status |
 | MCP response bodies | Host-owned callback output inside `metask_agentcore_mcp_response_v1` | Canonical `{NULL,0}` is never released; every other body is passed as `&response.body` to `release_response` exactly once, independent of exchange status or descriptor validity |
-| AgentCore catalog descriptors and API diagnostics | Library-owned output | Released only with the discovered `buffer_release` function |
+| AgentCore catalog descriptors and API diagnostics | Library-owned output | Released only with the discovered `buffer_release` function, which zeroes the bytes before freeing them |
 
 Status controls whether callback output is consumed, not whether it is
 released. `METASK_AGENTCORE_HOST_OK` consumes success text. `METASK_AGENTCORE_HOST_FAILED` and
@@ -3055,7 +3055,7 @@ by its id. A model is named by its provider's id and its request id, as
 | `describe(runtime, request_json, out_result_json, out_error)` | `{"provider": "<id or alias>"}` | `list`'s head with `"provider"`, one entry of `providers` |
 | `add_custom(runtime, request_json, api_key, out_result_json, out_error)` | `{"id","replace":false,"dry_run":false,"display_name","subscription_plan","auth":"bearer"\|"header:<name>"\|"header:<name>:<prefix>","key_env","dialect","base_url","channels":[{"protocol","base_url"}],"models":[{"id","display_name","context_window","max_output_tokens"}],"expected_revision"}` | `{"dry_run":false,"id","replaced","config_path","config_revision","channels","models","key_stored","key_error","key_path","had_stored_key"}`; a dry run `{"dry_run":true,"id","config_path","existing","stored_key","auth","probe_target","channels","models"}` |
 | `remove_custom(runtime, request_json, out_result_json, out_error)` | `{"provider","expected_revision"}` | `{"provider","config_path","config_revision","definition","settings","default_forgotten","key":{"path","removed","left"},"login":{"path","removed","left"}}` |
-| `set_default(runtime, request_json, out_result_json, out_error)` | `{"provider","model","effort","expected_revision"}`; a null `provider` clears it | `{"config_path","config_revision","cleared","default": null \| {"provider","model","effort","resolved"}}` |
+| `set_default(runtime, request_json, out_result_json, out_error)` | `{"provider","model","offer_id","effort","expected_revision"}`; a null `provider` clears it | `{"config_path","config_revision","cleared","default": null \| {"provider","model","offer_id","effort","resolved"}}` |
 | `probe(runtime, request_json, api_key, out_result_json, out_error)` | `{"provider","base_url","channels":[{"protocol","base_url"}],"auth"}` | `{"auth","key_from","results":[{"label","protocol","base_url","url","outcome","status","cause","models":[{"id","name","context_window","max_output_tokens"}],"dropped"}]}` |
 
 `list` reports every provider the registry offers: the built-in ones, the
@@ -3085,6 +3085,10 @@ revoked); a built-in provider is `builtin_id`.
 
 `set_default` stores the `/model` default on one of the provider's models,
 with `effort` as its `reasoning_effort`, after the catalog accepts the choice.
+With `offer_id` it stores that offer, the one the user picked: one provider can
+serve a model on several offers (another protocol, another pooled credential),
+and `model` alone takes the first that matches. An `offer_id` the provider does
+not serve is `unknown_offer`. Every `default` names its `offer_id`.
 It changes no running Session: a Session reads the default when it starts,
 and `session_control.set_model` changes a running one.
 
@@ -3122,9 +3126,10 @@ running Session's model; this table only reads and checks.
 | Slot | Request | Result |
 |---|---|---|
 | `list_offers(runtime, request_json, out_result_json, out_error)` | `{"provider","search","protocol","capability","offset","limit","refresh":false}` | `{"config_warning","shadowed_notice","catalog_revision","refresh": null \| {"provider":"metask","outcome","reason"},"total","truncated","offers":[…]}`; each offer is `{"offer_id","offer_revision","provider","channel","model","display_name","canonical_model","upstream_model","protocol","endpoint","region","plan","availability","health","default","limits":{"context_window","max_input_tokens","max_output_tokens"},"capabilities":{…},"price","controls":[{"id","label","kind","values","min","max","default","confirmation_required","warning"}]}` |
-| `validate_selection(runtime, request_json, out_result_json, out_error)` | `{"provider","model","effort"}` | `{"valid","reason","control","offer","effective_controls","cleared","warnings","requires_confirmation"}` |
+| `validate_selection(runtime, request_json, out_result_json, out_error)` | `{"provider","model","offer_id","effort"}` | `{"valid","reason","control","offer","effective_controls","cleared","warnings","requires_confirmation"}` |
 | `resolve_selection(runtime, request_json, out_result_json, out_error)` | `{"input","provider"}` | `{"input","tier","model","effort","resolved","ambiguous","matches"}` |
 | `usage_quota(runtime, request_json, out_result_json, out_error)` | `{"status","body","offset_minutes"}` | `{"refusal","resets_at","wait_ms","kind","detail"}` |
+| `bind_selection(runtime, request_json, out_result_json, out_error)` | `{"offer_id","offer_revision"}` | `session_control->set_route`'s request: `{"provider_kind_code","protocol_kind_code","base_url","api_key","model","auth_scheme","dialect"}` |
 
 `list_offers` filters by provider (id or alias), a substring of the model's
 names (`search`), protocol and a capability every offer must support
@@ -3145,8 +3150,9 @@ a Metask sign-in (`complete_login`) listed. A model a Host shows from
 `list_offers` is therefore one it can validate, resolve and store as the
 default. A Metask `logout` drops that listing.
 
-`validate_selection` checks a provider's model and a reasoning effort the way
-a commit would: `valid` false with `reason` `unknown_model`, an unavailable
+`validate_selection` checks a provider's model, or with `offer_id` that
+offer, and a reasoning effort the way a commit would: `valid` false with
+`reason` `unknown_model` (`unknown_offer` for an `offer_id`), an unavailable
 route's reason, or `unsupported_by_offer` / `invalid_value` naming the
 `control`. A valid choice reports the controls in effect, the ones the offer
 dropped, its warnings and whether it wants the user's confirmation.
@@ -3164,6 +3170,24 @@ Messages and Chat routes) and `matches` lists them all.
 (`limit_reached` with its reset time, or `not_included`) and the text the CLI
 shows for it, in the zone `offset_minutes` east of UTC (the local zone when
 absent). Any other answer has a null `refusal`.
+
+`bind_selection` turns an offer a Host listed into the route the CLI's `/model`
+commit moves a session onto, through the same code: the provider's stored
+sign-in (refreshed and written back when stale), its credential pool, the key
+stored for it, then the environment, and the offer's endpoint, protocol,
+request model, authentication header and dialect. The Host passes the result
+to `session_control->set_route` unread. The slot is in the models table of the
+extension discovery profile only (48 bytes, at offset 40); the argument-1
+table stays 40 bytes, so probe `struct_size` first. An offer the catalog does
+not hold is `unknown_offer`, one whose `offer_revision` changed is
+`stale_offer` (`CONFIG_CONFLICT`; list again), a provider with no usable
+credential is `no_credential`, and one whose only credential is a sign-in that
+could not be renewed is `oauth_login_invalid` with its `cause`. An offer no
+ABI provider code can carry (Bedrock) is `unbindable_offer`.
+
+The result carries the credential. It never reaches a log or a diagnostic, and
+like every library-owned buffer it is zeroed by `buffer_release`; the Host
+wipes its own copies, as it does the `set_route` request it builds.
 
 ### MCP, Skill and agent management
 
@@ -3848,7 +3872,7 @@ uses the defaults.
 | Slot | Request | Result |
 |---|---|---|
 | `session_control->set_reasoning_effort(session, request_json, out_result_json, out_error)` | `{"reasoning_effort"}`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or null | `{"reasoning_effort"}` |
-| `session_control->set_route(session, request_json, out_result_json, out_error)` | `{"provider_kind_code","protocol_kind_code","base_url","api_key","model"}` | `{"provider_kind_code","protocol_kind_code","base_url","model"}` |
+| `session_control->set_route(session, request_json, out_result_json, out_error)` | `{"provider_kind_code","protocol_kind_code","base_url","api_key","model","auth_scheme","dialect"}` | `{"provider_kind_code","protocol_kind_code","base_url","model","auth_scheme","dialect"}` |
 | `session_control->set_additional_directories(session, request_json, out_result_json, out_error)` | `{"directories":[…]}` | `{"directories":[…]}` |
 
 Each is a mutation: BUSY while a Run, compact, checkpoint or other mutation is
@@ -3865,6 +3889,18 @@ reasoning effort stay; an effort the new provider cannot take is
 `effort_unsupported`, so a Host clears it with `set_reasoning_effort` first.
 The previous credential is erased; the result never contains a credential.
 An unknown provider or protocol is `unknown_provider` or `unknown_protocol`.
+`auth_scheme` is how the credential is presented: `bearer`, `header:<name>`,
+`header:<name>:<prefix>` or `signed:<adapter>` (`invalid_auth_scheme`
+otherwise); absent keeps the historical `authorization: Bearer` bytes.
+`dialect` is the offer's vendor declaration,
+`{"route","model","request_profile"}`; absent declares none. Both come from
+`models->bind_selection`, and a route without them sends the bytes it sent
+before.
+
+`SessionHostConfigV1` carries neither field. A Host that creates or restores a
+Session on an offer that needs them calls `set_route` with the bound route
+before the Session's first Run; the Session is idle then, and the first
+request already carries the offer's header and dialect.
 
 `set_additional_directories` replaces the directories beside the workspace
 root that the Session may edit without asking (the CLI's `--add-dir` and

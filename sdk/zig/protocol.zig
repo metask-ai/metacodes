@@ -1351,6 +1351,7 @@ pub const ProviderRefusalKind = enum {
     unknown_model,
     invalid_effort,
     selection_rejected,
+    unknown_offer,
 };
 
 pub const McpRefusalKind = enum {

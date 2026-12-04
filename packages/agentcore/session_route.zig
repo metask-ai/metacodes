@@ -4,6 +4,9 @@ const auth = @import("auth.zig");
 const provider = @import("provider.zig");
 const agent_session = @import("metacodes-session").core.agent_session;
 const types = @import("metacodes-ai").types;
+const custom_admin = @import("metacodes-ai").provider.custom_admin;
+const AuthScheme = @import("metacodes-ai").provider.credential.AuthScheme;
+pub const Dialect = @import("metacodes-ai").provider.vendor.Declaration;
 
 const allocator = std.heap.c_allocator;
 const Failure = auth.Failure;
@@ -42,7 +45,28 @@ pub const RouteRequest = struct {
     base_url: ?[]const u8 = null,
     api_key: []const u8,
     model: []const u8,
+    auth_scheme: ?[]const u8 = null,
+    dialect: ?Dialect = null,
 };
+
+const signed_prefix = "signed:";
+
+pub fn parseAuthScheme(text: []const u8) ?AuthScheme {
+    if (std.mem.startsWith(u8, text, signed_prefix)) {
+        const name = text[signed_prefix.len..];
+        return if (name.len == 0) null else .{ .signed_adapter = name };
+    }
+    return custom_admin.parseAuth(text);
+}
+
+pub fn formatAuthScheme(arena: std.mem.Allocator, scheme: AuthScheme) error{OutOfMemory}![]const u8 {
+    return switch (scheme) {
+        .bearer => "bearer",
+        .api_key_header => |name| std.fmt.allocPrint(arena, "header:{s}", .{name}),
+        .custom_header => |custom| std.fmt.allocPrint(arena, "header:{s}:{s}", .{ custom.name, custom.value_prefix }),
+        .signed_adapter => |name| std.fmt.allocPrint(arena, signed_prefix ++ "{s}", .{name}),
+    };
+}
 
 pub fn parseRoute(arena: std.mem.Allocator, request_json: []const u8, failure: *Failure) Error!RouteRequest {
     return provider.parse(RouteRequest, arena, request_json, failure);
@@ -62,19 +86,39 @@ pub fn applyRoute(session: *AgentSession, route: agent_session.Route, failure: *
 pub fn writeRoute(failure: *Failure, request: RouteRequest) Error![]u8 {
     var out = Writer.init();
     defer out.deinit();
-    writeRouteFields(&out, request) catch return auth.outOfMemory(failure);
+    writeRouteFields(&out, request, .without_key) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
 }
 
-fn writeRouteFields(out: *Writer, request: RouteRequest) !void {
+pub fn writeRouteWithKey(out: *Writer, request: RouteRequest) !void {
+    return writeRouteFields(out, request, .with_key);
+}
+
+fn writeRouteFields(out: *Writer, request: RouteRequest, key: enum { with_key, without_key }) !void {
     try out.raw("{\"provider_kind_code\":");
     try out.number(request.provider_kind_code);
     try out.raw(",\"protocol_kind_code\":");
     try out.number(request.protocol_kind_code);
     try out.raw(",\"base_url\":");
     try out.optionalString(request.base_url);
+    if (key == .with_key) {
+        try out.raw(",\"api_key\":");
+        try out.string(request.api_key);
+    }
     try out.raw(",\"model\":");
     try out.string(request.model);
+    try out.raw(",\"auth_scheme\":");
+    try out.optionalString(request.auth_scheme);
+    try out.raw(",\"dialect\":");
+    if (request.dialect) |dialect| {
+        try out.raw("{\"route\":");
+        try out.optionalString(if (dialect.route) |vendor| @tagName(vendor) else null);
+        try out.raw(",\"model\":");
+        try out.optionalString(if (dialect.model) |vendor| @tagName(vendor) else null);
+        try out.raw(",\"request_profile\":");
+        try out.optionalString(if (dialect.request_profile) |profile| @tagName(profile) else null);
+        try out.raw("}");
+    } else try out.raw("null");
     try out.raw("}");
 }
 

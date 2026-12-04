@@ -16,6 +16,15 @@ empty `### Migration`.
 
 ### Added
 
+- The Models table (48 bytes in the negotiated extension profile) adds
+  `bind_selection`: an offer's `offer_id` and `offer_revision` become the
+  complete `set_route` request, credential, authentication header and dialect
+  included, bound the way the CLI's `/model` commit binds it. `set_route`
+  takes `auth_scheme` and `dialect`; `provider->set_default` and
+  `models->validate_selection` take an `offer_id`, and every stored default
+  names its `offer_id`. `buffer_release` zeroes what it frees. The argument-1
+  models table is unchanged at 40 bytes.
+
 - Agent job list, describe and cancel project the registry's bounded
   `current_tool` and `current_tool_input` snapshots. New libraries distinguish
   known empty strings from fields missing in old libraries; SDK consumers
@@ -108,7 +117,7 @@ empty `### Migration`.
   `MAX_JSON_REQUEST_BYTES_V1` (64 KiB) bounds a request of this and the
   tables below. The Zig SDK exposes it as `Api.provider()`, Rust as
   `Api::provider()`.
-- The Models table (40 bytes, Revision 30), the root's tenth:
+- The Models table (Revision 30, 40 bytes by default), the root's tenth:
   `list_offers` lists the model offers of the state root's catalog (filter by
   provider, search, protocol or capability, paged; `refresh` asks Metask's
   gateway first), `validate_selection` checks a model and reasoning effort as

@@ -23797,6 +23797,101 @@ test "L2 session control: set_route sends the next request to the new endpoint w
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, unknown), wire.STATUS_INVALID_ARGUMENT, "unknown_provider");
 }
 
+const RELAY_HEADER_KEY = "relay-header-secret";
+
+fn offerByProtocol(result: std.json.ObjectMap, protocol: []const u8) std.json.ObjectMap {
+    for (result.get("offers").?.array.items) |item| {
+        if (std.mem.eql(u8, item.object.get("protocol").?.string, protocol)) return item.object;
+    }
+    unreachable;
+}
+
+test "L2 models: bind_selection turns an offer into the route set_route takes, with the provider's own auth header, and set_default and validate_selection take the offer_id the user picked" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.api = try sdk.Api.validate(abi.metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS));
+    const arena = fixture.arena();
+    const models = fixture.api.models();
+    const bind = models.bindSelection() orelse return error.MissingSlot;
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const base = try std.fmt.allocPrint(arena, "{s}/v1", .{url[0 .. std.mem.indexOf(u8, url, "/v1/") orelse url.len]});
+    const add = try std.fmt.allocPrint(arena, "{{\"id\":\"house-relay\",\"auth\":\"header:x-relay-key\",\"dialect\":\"claude\",\"channels\":[{{\"protocol\":\"anthropic_messages\",\"base_url\":{f}}},{{\"protocol\":\"openai_chat\",\"base_url\":{f}}}],\"models\":[{{\"id\":\"relay-model\"}}]}}", .{ std.json.fmt(base, .{}), std.json.fmt(base, .{}) });
+    _ = try expectProviderOk(&fixture, try providerKeyed(&fixture, .add_custom, add, RELAY_HEADER_KEY));
+
+    const listed = try expectProviderOk(&fixture, try tableCall(&fixture, models.listOffers(), "{\"provider\":\"house-relay\"}"));
+    try std.testing.expectEqual(@as(i64, 2), listed.get("total").?.integer);
+    const messages = offerByProtocol(listed, "anthropic_messages");
+    const chat = offerByProtocol(listed, "openai_chat");
+    const messages_id = messages.get("offer_id").?.string;
+    const chat_id = chat.get("offer_id").?.string;
+
+    const chose_chat = try expectProviderOk(&fixture, try providerCall(&fixture, .set_default, try std.fmt.allocPrint(arena, "{{\"provider\":\"house-relay\",\"offer_id\":\"{s}\"}}", .{chat_id})));
+    try std.testing.expectEqualStrings(chat_id, chose_chat.get("default").?.object.get("offer_id").?.string);
+    try std.testing.expectEqualStrings(chat_id, (try providerList(&fixture)).get("default").?.object.get("offer_id").?.string);
+    const after_chat = try expectProviderOk(&fixture, try tableCall(&fixture, models.listOffers(), "{\"provider\":\"house-relay\"}"));
+    try std.testing.expect(offerByProtocol(after_chat, "openai_chat").get("default").?.bool);
+    try std.testing.expect(!offerByProtocol(after_chat, "anthropic_messages").get("default").?.bool);
+    _ = try expectProviderOk(&fixture, try providerCall(&fixture, .set_default, try std.fmt.allocPrint(arena, "{{\"provider\":\"house-relay\",\"offer_id\":\"{s}\"}}", .{messages_id})));
+    try std.testing.expectEqualStrings(messages_id, (try providerList(&fixture)).get("default").?.object.get("offer_id").?.string);
+    const unknown_offer = "{\"provider\":\"house-relay\",\"offer_id\":\"offer-00000000000000000000000000000000\"}";
+    _ = try expectProviderRefusal(&fixture, try providerCall(&fixture, .set_default, unknown_offer), wire.STATUS_INVALID_ARGUMENT, "unknown_offer");
+    const valid_chat = try expectProviderOk(&fixture, try tableCall(&fixture, models.validateSelection(), try std.fmt.allocPrint(arena, "{{\"provider\":\"house-relay\",\"offer_id\":\"{s}\"}}", .{chat_id})));
+    try std.testing.expect(valid_chat.get("valid").?.bool);
+    try std.testing.expectEqualStrings("openai_chat", valid_chat.get("offer").?.object.get("protocol").?.string);
+    const unknown_valid = try expectProviderOk(&fixture, try tableCall(&fixture, models.validateSelection(), unknown_offer));
+    try std.testing.expectEqualStrings("unknown_offer", unknown_valid.get("reason").?.string);
+
+    const bind_request = try std.fmt.allocPrint(arena, "{{\"offer_id\":\"{s}\",\"offer_revision\":{d}}}", .{ messages_id, messages.get("offer_revision").?.integer });
+    const bound = try tableCall(&fixture, bind, bind_request);
+    try std.testing.expectEqual(wire.STATUS_OK, bound.code);
+    const route = try fixture.object(bound.json);
+    try expectFixtureShape(&fixture, route, "bind_selection");
+    try std.testing.expectEqual(@as(i64, wire.PROVIDER_ANTHROPIC), route.get("provider_kind_code").?.integer);
+    try std.testing.expectEqualStrings(RELAY_HEADER_KEY, route.get("api_key").?.string);
+    try std.testing.expectEqualStrings("relay-model", route.get("model").?.string);
+    try std.testing.expectEqualStrings("header:x-relay-key", route.get("auth_scheme").?.string);
+    try std.testing.expectEqualStrings("claude", route.get("dialect").?.object.get("route").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, bound.diagnostic, RELAY_HEADER_KEY) == null);
+    const stale = try std.fmt.allocPrint(arena, "{{\"offer_id\":\"{s}\",\"offer_revision\":{d}}}", .{ messages_id, messages.get("offer_revision").?.integer + 1 });
+    _ = try expectProviderRefusal(&fixture, try tableCall(&fixture, bind, stale), wire.STATUS_CONFIG_CONFLICT, "stale_offer");
+    _ = try expectProviderRefusal(&fixture, try tableCall(&fixture, bind, "{\"offer_id\":\"offer-00000000000000000000000000000000\",\"offer_revision\":1}"), wire.STATUS_INVALID_ARGUMENT, "unknown_offer");
+    const keyless = try std.fmt.allocPrint(arena, "{{\"id\":\"keyless-relay\",\"key_env\":\"KEYLESS_RELAY_TEST_KEY_UNSET\",\"channels\":[{{\"protocol\":\"anthropic_messages\",\"base_url\":{f}}}],\"models\":[{{\"id\":\"keyless-model\"}}]}}", .{std.json.fmt(base, .{})});
+    _ = try expectProviderOk(&fixture, try providerKeyed(&fixture, .add_custom, keyless, ""));
+    const keyless_offers = try expectProviderOk(&fixture, try tableCall(&fixture, models.listOffers(), "{\"provider\":\"keyless-relay\"}"));
+    const keyless_offer = keyless_offers.get("offers").?.array.items[0].object;
+    const keyless_bind = try std.fmt.allocPrint(arena, "{{\"offer_id\":\"{s}\",\"offer_revision\":{d}}}", .{ keyless_offer.get("offer_id").?.string, keyless_offer.get("offer_revision").?.integer });
+    _ = try expectProviderRefusal(&fixture, try tableCall(&fixture, bind, keyless_bind), wire.STATUS_INVALID_STATE, "no_credential");
+
+    const root = fixture.settings.root;
+    var bearer: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, fixture.runtime, wire.PROVIDER_ANTHROPIC, url, root, &.{}, wire.RUN_JOURNAL_EPHEMERAL, 0, &bearer));
+    defer destroyTranscriptSession(&fixture, &bearer);
+    try runControlText(&fixture, bearer, 1, "plain route");
+    const plain = (server.requestAt(0) orelse return error.NoRequestCaptured).raw;
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(plain, "x-relay-key") == null);
+
+    var routed: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, fixture.runtime, wire.PROVIDER_ANTHROPIC, url, root, &.{}, wire.RUN_JOURNAL_EPHEMERAL, 0, &routed));
+    defer destroyTranscriptSession(&fixture, &routed);
+    const echoed = try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), routed, bound.json);
+    try std.testing.expectEqual(wire.STATUS_OK, echoed.code);
+    const echoed_route = try fixture.object(echoed.json);
+    try std.testing.expect(echoed_route.get("api_key") == null);
+    try std.testing.expectEqualStrings("header:x-relay-key", echoed_route.get("auth_scheme").?.string);
+    try runControlText(&fixture, routed, 1, "header route");
+    const headed = (server.requestAt(1) orelse return error.NoRequestCaptured).raw;
+    const header_at = std.ascii.indexOfIgnoreCase(headed, "x-relay-key: " ++ RELAY_HEADER_KEY) orelse return error.MissingAuthHeader;
+    _ = header_at;
+    try std.testing.expect(std.mem.indexOf(u8, headed, "Bearer " ++ RELAY_HEADER_KEY) == null);
+    try std.testing.expect(std.mem.indexOf(u8, headed, "\"model\":\"relay-model\"") != null);
+    _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), routed, "{\"provider_kind_code\":1,\"api_key\":\"k\",\"model\":\"m\",\"auth_scheme\":\"cookie\"}"), wire.STATUS_INVALID_ARGUMENT, "invalid_auth_scheme");
+}
+
 test "L2 session control: set_additional_directories lets an accept-edits Session write beside the workspace without asking" {
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;

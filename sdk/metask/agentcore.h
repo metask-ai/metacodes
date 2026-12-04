@@ -1497,6 +1497,8 @@ typedef struct metask_agentcore_models_api_v1 {
     metask_agentcore_json_request_fn_v1 validate_selection;
     metask_agentcore_json_request_fn_v1 resolve_selection;
     metask_agentcore_json_request_fn_v1 usage_quota;
+    /* Extension table only (ABI_V1_EXTENSIONS); check struct_size first. */
+    metask_agentcore_json_request_fn_v1 bind_selection;
 } metask_agentcore_models_api_v1;
 
 typedef struct metask_agentcore_agents_api_v1 {
@@ -1730,7 +1732,8 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->provider->probe != (metask_agentcore_json_keyed_request_fn_v1)0 &&
            api->models != (const metask_agentcore_models_api_v1 *)0 &&
            ((uintptr_t)api->models % sizeof(void *)) == 0 &&
-           api->models->struct_size == sizeof(*api->models) &&
+           api->models->struct_size >= offsetof(metask_agentcore_models_api_v1, bind_selection) &&
+           (api->models->struct_size % sizeof(void *)) == 0 &&
            api->models->reserved0 == 0 &&
            api->models->list_offers != (metask_agentcore_json_request_fn_v1)0 &&
            api->models->validate_selection != (metask_agentcore_json_request_fn_v1)0 &&
@@ -1903,7 +1906,8 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_set_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_goal_update_v1, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_auth_api_v1, 80);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_provider_api_v1, 56);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_models_api_v1, 40);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_models_api_v1, 48);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_models_api_v1, bind_selection, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_agents_api_v1, 16);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_transcript_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_jobs_api_v1, 56);

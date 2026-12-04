@@ -344,7 +344,7 @@
         },
         {
           "file": "doc/AGENTCORE_BINARY_ABI.md",
-          "regex": "\\| 96 \\| `models` \\| non-null (\\d+)-byte table \\|"
+          "regex": "\\| 96 \\| `models` \\| non-null 40-byte default table; (\\d+)-byte negotiated extension \\|"
         },
         {
           "file": "sdk/CHANGELOG.md",

@@ -10,6 +10,7 @@
     "default": {
       "provider": "my-relay",
       "model": "relay-mini",
+      "offer_id": "offer-0123456789abcdef0123456789abcdef",
       "effort": null,
       "resolved": true
     },
@@ -158,6 +159,7 @@
     "default": {
       "provider": "my-relay",
       "model": "relay-mini",
+      "offer_id": "offer-0123456789abcdef0123456789abcdef",
       "effort": null,
       "resolved": true
     }
@@ -296,6 +298,19 @@
     "wait_ms": 7200000,
     "kind": "ChatGPT usage limit",
     "detail": "the plan's Codex quota is used up; it resets at 2026-12-03 04:00 (+00:00), in about 2 h"
+  },
+  "bind_selection": {
+    "provider_kind_code": 1,
+    "protocol_kind_code": 0,
+    "base_url": "https://api.example.com/v1",
+    "api_key": "<credential>",
+    "model": "example-model",
+    "auth_scheme": "header:x-api-key",
+    "dialect": {
+      "route": null,
+      "model": "claude",
+      "request_profile": null
+    }
   },
   "mcp_list": {
     "config_path": "/home/ada/.metacodes/config.json",
@@ -689,7 +704,13 @@
     "provider_kind_code": 1,
     "protocol_kind_code": 0,
     "base_url": "https://api.example.com",
-    "model": "next-model"
+    "model": "next-model",
+    "auth_scheme": "header:x-api-key",
+    "dialect": {
+      "route": null,
+      "model": "claude",
+      "request_profile": null
+    }
   },
   "session_set_additional_directories": {
     "directories": [
@@ -893,6 +914,22 @@
       "model",
       "reason"
     ],
+    "unknown_offer": [
+      "offer_id"
+    ],
+    "stale_offer": [
+      "offer_id"
+    ],
+    "no_credential": [
+      "provider"
+    ],
+    "oauth_login_invalid": [
+      "provider",
+      "cause"
+    ],
+    "unbindable_offer": [
+      "cause"
+    ],
     "unknown_capability": [
       "capability"
     ],
@@ -1038,6 +1075,9 @@
     ],
     "effort_unsupported": [],
     "missing_route_field": [],
+    "invalid_auth_scheme": [
+      "auth_scheme"
+    ],
     "invalid_model": [],
     "invalid_credential": [
       "cause"
@@ -1107,7 +1147,8 @@
       "missing_model",
       "unknown_model",
       "invalid_effort",
-      "selection_rejected"
+      "selection_rejected",
+      "unknown_offer"
     ],
     "mcp": [
       "lock_busy",

@@ -54,6 +54,7 @@ pub const RefusalKind = enum {
     unknown_model,
     invalid_effort,
     selection_rejected,
+    unknown_offer,
 };
 
 comptime {
@@ -122,6 +123,7 @@ const RemoveRequest = struct {
 const DefaultRequest = struct {
     provider: ?[]const u8,
     model: ?[]const u8 = null,
+    offer_id: ?[]const u8 = null,
     effort: ?[]const u8 = null,
     expected_revision: ?u64 = null,
 };
@@ -316,15 +318,22 @@ fn writeDefault(out: *Writer, loaded: *Loaded) !void {
 fn writeSelection(out: *Writer, host: *provider_host.Host, chosen: selection_mod.RuntimeSelection) !void {
     var provider: ?[]const u8 = null;
     var model: ?[]const u8 = null;
+    var offer_id: ?ai.provider.ids.OfferId = null;
     if (selection_mod.resolve(host.kernel.catalogSnapshot(), chosen)) |resolution| {
         const offer = resolution.primary();
         provider = offer.provider_id.slice();
         model = offer.request_model_id;
+        offer_id = offer.offer_id;
     } else |_| {}
     try out.raw("{\"provider\":");
     try out.optionalString(provider);
     try out.raw(",\"model\":");
     try out.optionalString(model);
+    try out.raw(",\"offer_id\":");
+    if (offer_id) |id| {
+        const rendered = id.render();
+        try out.string(&rendered);
+    } else try out.raw("null");
     try out.raw(",\"effort\":");
     const effort: ?[]const u8 = if (chosen.controls.get(EFFORT_CONTROL)) |value| switch (value) {
         .text => |text| text.slice(),
@@ -849,13 +858,17 @@ pub fn setDefault(request_json: []const u8, failure: *Failure) Error![]u8 {
         writeCleared(&out, file.path, outcome) catch return auth.outOfMemory(failure);
         return out.finish() catch auth.outOfMemory(failure);
     };
-    const model = request.model orelse return invalidProvider(failure, .missing_model, &.{});
+    if (request.model == null and request.offer_id == null) return invalidProvider(failure, .missing_model, &.{});
     const host = (try catalog_mod.build(failure, root, false)).host;
     defer host.destroy();
     const profile = host.registry.find(provider_name) orelse
         return invalidProvider(failure, .unknown_provider, &.{.{ .key = "provider", .value = provider_name }});
-    const offer = findOffer(host, profile.id, model) orelse
-        return invalidProvider(failure, .unknown_model, &.{ .{ .key = "provider", .value = profile.id.slice() }, .{ .key = "model", .value = model } });
+    const offer = if (request.offer_id) |offer_id|
+        findOfferById(host, profile.id, offer_id) orelse
+            return invalidProvider(failure, .unknown_offer, &.{.{ .key = "offer_id", .value = offer_id }})
+    else
+        findOffer(host, profile.id, request.model.?) orelse
+            return invalidProvider(failure, .unknown_model, &.{ .{ .key = "provider", .value = profile.id.slice() }, .{ .key = "model", .value = request.model.? } });
     var candidate = selection_mod.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .global);
     if (request.effort) |effort| {
         const value = controls_mod.Value.fromText(effort) catch return invalidProvider(failure, .invalid_effort, &.{.{ .key = "effort", .value = effort }});
@@ -863,7 +876,7 @@ pub fn setDefault(request_json: []const u8, failure: *Failure) Error![]u8 {
     }
     const accepted = switch (host.kernel.selectionCommit(.{}, candidate, .global)) {
         .committed => |committed| committed.selection,
-        .rejected => |outcome| return invalidProvider(failure, .selection_rejected, &.{ .{ .key = "provider", .value = profile.id.slice() }, .{ .key = "model", .value = model }, .{ .key = "reason", .value = @tagName(outcome) } }),
+        .rejected => |outcome| return invalidProvider(failure, .selection_rejected, &.{ .{ .key = "provider", .value = profile.id.slice() }, .{ .key = "model", .value = request.model orelse offer.request_model_id }, .{ .key = "reason", .value = @tagName(outcome) } }),
         .conflict => return rejectProvider(failure, wire.STATUS_CONFIG_CONFLICT, "the provider catalog changed", .revision_conflict, &.{.{ .key = "path", .value = file.path }}),
     };
     const written = config_store.setGlobalSelection(&file, accepted, expected, null) catch |err| return storeFailure(failure, err, file.path);
@@ -871,6 +884,12 @@ pub fn setDefault(request_json: []const u8, failure: *Failure) Error![]u8 {
     defer out.deinit();
     writeChosen(&out, file.path, host, accepted, written.config_revision) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
+}
+
+pub fn findOfferById(host: *provider_host.Host, id: Slug, offer_id: []const u8) ?*const ai.provider.offer.ModelOffer {
+    const parsed = ai.provider.ids.OfferId.parse(offer_id) catch return null;
+    const offer = host.kernel.catalogSnapshot().find(parsed) orelse return null;
+    return if (offer.provider_id.eql(id)) offer else null;
 }
 
 pub fn findOffer(host: *provider_host.Host, id: Slug, model: []const u8) ?*const ai.provider.offer.ModelOffer {

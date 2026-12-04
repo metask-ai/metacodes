@@ -740,12 +740,16 @@ pub const ModelsApi = struct {
     pub fn usageQuota(self: ModelsApi) types.JsonRequestFnV1 {
         return self.raw.usage_quota.?;
     }
+    pub fn bindSelection(self: ModelsApi) ?types.JsonRequestFnV1 {
+        if (self.raw.struct_size < @offsetOf(types.ModelsApiV1, "bind_selection") + @sizeOf(?types.JsonRequestFnV1)) return null;
+        return self.raw.bind_selection;
+    }
 };
 
 fn validateModelsApi(raw: ?*const types.ModelsApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.ModelsApiV1) != 0) return false;
-    return api.struct_size == @sizeOf(types.ModelsApiV1) and api.reserved0 == 0 and
+    return api.struct_size >= @offsetOf(types.ModelsApiV1, "bind_selection") and api.struct_size % @alignOf(types.ModelsApiV1) == 0 and api.reserved0 == 0 and
         api.list_offers != null and api.validate_selection != null and
         api.resolve_selection != null and api.usage_quota != null;
 }

@@ -1856,6 +1856,7 @@ pub const ModelsApiV1 = extern struct {
     validate_selection: ?JsonRequestFnV1,
     resolve_selection: ?JsonRequestFnV1,
     usage_quota: ?JsonRequestFnV1,
+    bind_selection: ?JsonRequestFnV1,
 };
 
 pub const AgentsApiV1 = extern struct {
@@ -1997,7 +1998,8 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 48), @offsetOf(ProviderApiV1, "probe"));
     try std.testing.expectEqual(@as(usize, 96), @offsetOf(ApiV1, "models"));
     try std.testing.expectEqual(@as(usize, 104), @offsetOf(ApiV1, "agents"));
-    try std.testing.expectEqual(@as(usize, 40), @sizeOf(ModelsApiV1));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(ModelsApiV1));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(ModelsApiV1, "bind_selection"));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(AgentsApiV1));
     try std.testing.expectEqual(@as(usize, 96), @offsetOf(McpApiV1, "logout"));
     try std.testing.expectEqual(@as(usize, 104), @offsetOf(McpApiV1, "connect_configured"));
