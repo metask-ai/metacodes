@@ -276,6 +276,13 @@ Completed and failed requests are appended as one NDJSON record to
 `$HOME/.metacodes/ledger/metask.ndjson` (or `METACODES_LEDGER_DIR`), with
 server-reported usage only, local/server request ids, HTTP status, retry
 attempt, outcome, and elapsed time. `metacodes ledger metask` prints the file.
+AgentCore Sessions and `metacodes -p` enable this ledger with the shared
+`api_metask_oauth.usesGateway(allocator, state_root, base_url)` Zig helper:
+the address must equal the Metask gateway origin or start with that origin
+followed by `/`. `METASK_GATEWAY_URL` takes precedence over the stored Metask
+sign-in's gateway. The provider profile's name does not select the ledger;
+`metask_ledger.protocolFor` still selects the protocol name. The interactive
+CLI keeps its provider-name rule until its migration to AgentCore.
 The schema-1 keys are `ts` (unix milliseconds), `session_id`, `provider_id`,
 `protocol`, `model`, `local_request_id`, `server_request_id`, `http_status`,
 `outcome`, `retry_attempt`, `input_tokens`, `output_tokens`,

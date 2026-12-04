@@ -3719,7 +3719,8 @@ CLI's behavior asks for it:
 Some CLI behaviors need no switch, because the kernel decides them or an ABI
 mechanism already covers them: a Session whose `base_url` is under the Metask
 model gateway (the one the stored Metask sign-in or `METASK_GATEWAY_URL`
-names) appends each request to the Metask ledger as a Metask CLI session does;
+names) appends each request to the Metask ledger. The ABI and `metacodes -p`
+share this address-based rule, regardless of the provider profile's name;
 a Session that offers `Task`, `Agent` or `TaskBatch` lists the custom agents
 of the workspace, the home and the state directory as the CLI does; file changes are
 the `file_changes` observation; the CLI's `/loop` steering is the Host's next
@@ -3734,7 +3735,7 @@ Session:
 | `inject_user_context` | the Session's first user-context message: `project_instructions`, `session_start_date` and the knowledge graph |
 | `synthetic_user_input` | the knowledge graph's recall for the prompt; the CLI's `/loop` steering is a Host Run |
 | `model_tiers` | `set_run_policy` `model_tiers` |
-| `metask_ledger_protocol` | computed by the kernel from `base_url` and the provider |
+| `metask_ledger_protocol` | the same rule as `metacodes -p`: enabled when `base_url` is under the Metask gateway, with the protocol name selected by provider kind |
 | `model_switch_compact` | `session_control->compact` before `set_model` |
 | `hide_deferred_tools` | `set_run_policy` `defer_mcp_tools` |
 | `harnessmm`, `rsi`, `rsi_policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |

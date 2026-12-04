@@ -656,7 +656,7 @@ pub fn buildOptions(
         .home_dir = app.homeDir(),
         .state_root = app.stateRoot(),
         .artifact_root = app.sessionDir() orelse "",
-        .metask_ledger_protocol = if (std.ascii.eqlIgnoreCase(app.config.provider_profile orelse "", "metask"))
+        .metask_ledger_protocol = if (@import("metacodes-internal").api.metask_oauth.usesGateway(app.allocator, app.stateRoot(), app.config.base_url))
             @import("metacodes-internal").provider.metask_ledger.protocolFor(app.config.provider_kind)
         else
             null,

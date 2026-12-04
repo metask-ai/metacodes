@@ -7227,12 +7227,8 @@ fn restoreHealth(
 }
 
 fn usesMetaskGateway(base_url: ?[]const u8) bool {
-    const base = base_url orelse return false;
     const root = core.state_root.resolve() catch return false;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const gateway = auth_login.metaskGateway(arena.allocator(), root.path) orelse return false;
-    return auth_login.underGateway(base, gateway);
+    return @import("metacodes-ai").api.metask_oauth.usesGateway(allocator, root.path, base_url);
 }
 
 /// Construct a facade only from canonical, already-bounded inputs. The caller
