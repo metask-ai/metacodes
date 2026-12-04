@@ -491,11 +491,28 @@
         },
         {
           "file": "doc/AGENTCORE_BINARY_ABI.md",
-          "regex": "\\| 32 \\| `session` \\| non-null (\\d+)-byte table \\|"
+          "regex": "\\| 32 \\| `session` \\| non-null \\d+-byte default table; (\\d+)-byte negotiated extension \\|"
         },
         {
           "file": "sdk/CHANGELOG.md",
           "regex": "The Session table \\((\\d+) bytes"
+        }
+      ]
+    },
+    {
+      "id": "legacy_session_table_bytes",
+      "source": {
+        "file": "sdk/zig/types.zig",
+        "regex": "expectEqual\\(@as\\(usize, (\\d+)\\), @offsetOf\\(SessionApiV1, \"run_input_constrained\"\\)\\)"
+      },
+      "assert_in": [
+        {
+          "file": "doc/AGENTCORE_BINARY_ABI.md",
+          "regex": "\\| 32 \\| `session` \\| non-null (\\d+)-byte default table; \\d+-byte negotiated extension \\|"
+        },
+        {
+          "file": "packages/agentcore/abi_v1.zig",
+          "regex": "expectEqual\\(@as\\(u32, (\\d+)\\), api.session.\\?\\.struct_size\\)"
         }
       ]
     },
