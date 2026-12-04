@@ -89,7 +89,18 @@ const PolicyRequest = struct {
 };
 
 pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: *Failure) Error!run_policy.RunPolicy {
+    const policy = try decodePolicy(arena, request_json, failure);
+    if (run_policy.firstProblem(policy)) |problem|
+        return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the run policy is not valid", "invalid_run_policy", &.{.{ .key = "problem", .value = problem.field() }});
+    return policy;
+}
+
+fn decodePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: *Failure) Error!run_policy.RunPolicy {
     const request = try provider.parse(PolicyRequest, arena, request_json, failure);
+    return policyFromRequest(request);
+}
+
+fn policyFromRequest(request: PolicyRequest) run_policy.RunPolicy {
     const policy: run_policy.RunPolicy = .{
         .cost_budget_usd = request.cost_budget_usd,
         .check_gate = if (request.check_gate) |gate| .{
@@ -125,9 +136,31 @@ pub fn parsePolicy(arena: std.mem.Allocator, request_json: []const u8, failure: 
             .high = TierRequest.spec(tiers.high),
         } else null,
     };
-    if (run_policy.firstProblem(policy)) |problem|
-        return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the run policy is not valid", "invalid_run_policy", &.{.{ .key = "problem", .value = problem.field() }});
     return policy;
+}
+
+pub fn patchPolicy(arena: std.mem.Allocator, value: std.json.Value, base: run_policy.RunPolicy, failure: *Failure) Error!run_policy.RunPolicy {
+    if (value != .object) return provider.invalid(failure, "invalid_run_policy_patch", &.{});
+    var result = base;
+    const fields = .{ "cost_budget_usd", "check_gate", "isolated_verifier", "learning_turn", "test_integrity", "stall_gate", "delivery_cadence", "progress_updates_observe" };
+    for (value.object.keys()) |key| {
+        var found = false;
+        inline for (fields) |field| {
+            if (std.mem.eql(u8, key, field)) found = true;
+        }
+        if (!found) return provider.invalid(failure, "invalid_run_policy_patch", &.{});
+    }
+    const request = std.json.parseFromValueLeaky(PolicyRequest, arena, value, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => auth.outOfMemory(failure),
+        else => provider.invalid(failure, "invalid_run_policy_patch", &.{}),
+    };
+    const patch = policyFromRequest(request);
+    inline for (fields) |field| {
+        if (value.object.contains(field)) @field(result, field) = @field(patch, field);
+    }
+    if (run_policy.firstProblem(result)) |problem|
+        return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "the run policy is not valid", "invalid_run_policy", &.{.{ .key = "problem", .value = problem.field() }});
+    return result;
 }
 
 pub fn setRunPolicy(session: *agent_session.AgentSession, request_json: []const u8, configured_available: bool, failure: *Failure) Error![]u8 {

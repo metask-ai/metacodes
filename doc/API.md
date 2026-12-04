@@ -73,6 +73,13 @@ AgentCore library before `PATH`, so the ripgrep that the Python wheel, the
 Node prebuild and the AgentCore bundle (`bin/rg`) carry is used even when the
 user has another on `PATH`; `RG_BIN` selects a different one.
 
+Per-Run host policy uses the optional Session table tail
+`run_input_constrained`. Its owned descriptor overlays process gates and tool
+ceilings for one Run, and carries a retained callback at the real request
+boundary. It preserves the old RunOptions/callback layouts and Session state.
+See [Per-Run constraints](AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-30)
+for inheritance, background ownership and the four SDK adapters.
+
 ## Compatibility matrix
 
 | Interface | Entry point | Status | Compatibility rule |
@@ -2169,7 +2176,9 @@ The source-free bundle is one coordinate root: `sdk/metask/agentcore.h`
 (C11/C++17), the `sdk/zig` and `sdk/rust` bindings, one target-specific static
 library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
-`metask_agentcore_get_api(METASK_AGENTCORE_ABI_V1)` and must validate ABI revision 30,
+`metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
+original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
+table tails with fallback to the original profile. Both require ABI revision 30,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.

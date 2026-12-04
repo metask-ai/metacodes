@@ -17,6 +17,7 @@ extern "C" {
  * AgentCore ABI v1 remains experimental. Consumers pin an exact bundle and
  * must validate the exact root and mandatory child-table layouts together. */
 #define METASK_AGENTCORE_ABI_V1 1u
+#define METASK_AGENTCORE_ABI_V1_EXTENSIONS 0x00010001u
 #define METASK_AGENTCORE_ABI_REVISION 30u
 
 #define METASK_AGENTCORE_STATUS_OK 0u
@@ -1337,6 +1338,34 @@ typedef struct metask_agentcore_runtime_api_v1 {
     metask_agentcore_unlock_process_spawn_fn_v1 unlock_process_spawn;
 } metask_agentcore_runtime_api_v1;
 
+#define METASK_AGENTCORE_REQUEST_GATE_DENY 0u
+#define METASK_AGENTCORE_REQUEST_GATE_ALLOW 1u
+#define METASK_AGENTCORE_REQUEST_GATE_FAILED 2u
+
+typedef struct metask_agentcore_request_bound_v1 {
+    uint32_t struct_size;
+    uint32_t reserved0;
+    uint64_t max_input_tokens;
+    uint64_t max_output_tokens;
+} metask_agentcore_request_bound_v1;
+
+typedef uint32_t (*metask_agentcore_on_request_gate_fn_v1)(void *, const metask_agentcore_run_context_v1 *, const metask_agentcore_request_bound_v1 *);
+typedef uint32_t (*metask_agentcore_constraint_retain_fn_v1)(void *);
+typedef void (*metask_agentcore_constraint_release_fn_v1)(void *);
+
+typedef struct metask_agentcore_run_constraints_v1 {
+    uint32_t struct_size;
+    uint32_t reserved0;
+    metask_agentcore_bytes_view_v1 policy_json;
+    void *ctx;
+    metask_agentcore_on_request_gate_fn_v1 on_request;
+    metask_agentcore_constraint_retain_fn_v1 retain;
+    metask_agentcore_constraint_release_fn_v1 release;
+    uint64_t reserved[2];
+} metask_agentcore_run_constraints_v1;
+
+typedef uint32_t (*metask_agentcore_session_run_input_constrained_fn_v1)(metask_agentcore_session *, uint64_t, const metask_agentcore_run_input_v1 *, const metask_agentcore_run_options_v1 *, const metask_agentcore_run_constraints_v1 *, metask_agentcore_run_result_v1 *, metask_agentcore_owned_bytes_v1 *);
+
 typedef struct metask_agentcore_session_api_v1 {
     uint32_t struct_size;
     uint32_t reserved0;
@@ -1348,6 +1377,7 @@ typedef struct metask_agentcore_session_api_v1 {
     metask_agentcore_session_update_credential_fn_v1 update_credential;
     metask_agentcore_session_json_request_fn_v1 run_shell;
     metask_agentcore_session_request_background_fn_v1 request_background;
+    metask_agentcore_session_run_input_constrained_fn_v1 run_input_constrained;
 } metask_agentcore_session_api_v1;
 
 typedef struct metask_agentcore_session_control_api_v1 {
@@ -1559,7 +1589,7 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->runtime->unlock_process_spawn != (metask_agentcore_unlock_process_spawn_fn_v1)0 &&
            api->session != (const metask_agentcore_session_api_v1 *)0 &&
            ((uintptr_t)api->session % sizeof(void *)) == 0 &&
-           api->session->struct_size == sizeof(*api->session) &&
+           api->session->struct_size >= 72 &&
            api->session->reserved0 == 0 &&
            api->session->create != (metask_agentcore_session_create_fn_v1)0 &&
            api->session->destroy != (metask_agentcore_session_destroy_fn_v1)0 &&
@@ -1733,6 +1763,9 @@ static inline const metask_agentcore_api_v1 *
 metask_agentcore_api_v1_discover(void) {
     const metask_agentcore_api_v1 *api =
         (const metask_agentcore_api_v1 *)metask_agentcore_get_api(
+            METASK_AGENTCORE_ABI_V1_EXTENSIONS);
+    if (api == (const metask_agentcore_api_v1 *)0)
+        api = (const metask_agentcore_api_v1 *)metask_agentcore_get_api(
             METASK_AGENTCORE_ABI_V1);
     return metask_agentcore_api_v1_is_compatible(api) ? api : (const metask_agentcore_api_v1 *)0;
 }
@@ -1833,7 +1866,11 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_export_config_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_export_result_v1, 96);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_restore_config_v1, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_api_v1, 40);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_api_v1, 72);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_api_v1, 80);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_run_constraints_v1, 72);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_request_bound_v1, 24);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_api_v1, run_input_constrained, 72);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_constraints_v1, on_request, 32);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 144);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_api_v1, 112);

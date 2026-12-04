@@ -9,6 +9,7 @@ const platform_net = @import("platform").net;
 const app_mod = @import("metacodes-runner").app_root;
 const startup = @import("metacodes-runner").startup;
 const startup_args = startup.arguments;
+const configuration = startup.configuration;
 const Config = startup_args.Config;
 const startupFacts = startup.startupFacts;
 const localSignInKey = startup.localSignInKey;
@@ -19,7 +20,7 @@ const argsIter = startup_args.argsIter;
 const helpRequestedFirst = startup_args.helpRequestedFirst;
 const applyStoredSelection = startup.applyStoredSelection;
 pub const fetchMissingOpenRouterListing = startup.fetchMissingOpenRouterListing;
-const localConfigAllowlist = startup.localConfigAllowlist;
+const localConfigAllowlist = configuration.localConfigAllowlist;
 pub const storedDefaultOn = startup.storedDefaultOn;
 const providerDisplayName = startup.providerDisplayName;
 const nonEmptyEnv = startup.nonEmptyEnv;
@@ -31,12 +32,12 @@ pub const interactiveRepl = startup.interactiveRepl;
 const dumpWrite = startup.dumpWrite;
 const leadingStateDir = startup_args.leadingStateDir;
 const hostStateRoot = startup.hostStateRoot;
-const loadLocalConfig = startup.loadLocalConfig;
-const hostRoot = startup.hostRoot;
-pub const selectedProfileIsMetask = startup.selectedProfileIsMetask;
-const buildProviderHost = startup.buildProviderHost;
+const loadLocalConfig = configuration.loadLocalConfig;
+const hostRoot = configuration.hostRoot;
+pub const selectedProfileIsMetask = configuration.selectedProfileIsMetask;
+const buildProviderHost = configuration.buildProviderHost;
 pub const resolveProviderScopedCredential = startup.resolveProviderScopedCredential;
-pub const providerSignInToken = startup.providerSignInToken;
+pub const providerSignInToken = configuration.providerSignInToken;
 pub const resolveLearningTurn = startup.resolveLearningTurn;
 pub const resolveVerifier = startup.resolveVerifier;
 const http_surface = @import("metacodes-base").util.http_surface;
@@ -67,6 +68,7 @@ const presets_mod = app_presets;
 const build_options = @import("build_info");
 pub const kernel_runtime = @import("kernel_runtime.zig");
 pub const abi_session = @import("abi_session.zig");
+pub const session_checkpoint = @import("session_checkpoint.zig");
 pub const wire_line = @import("wire_line.zig");
 pub const host_tools = @import("host_tools.zig");
 pub const web_abi_host = @import("web/abi_host.zig");
@@ -248,7 +250,7 @@ const Terminal = struct {
     }
 
     fn startKernel(allocator: std.mem.Allocator, config: *const Config, quiet_stderr: bool) void {
-        const preview_setting = @import("metacodes-internal").core.file_config.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
+        const preview_setting = configuration.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
         const web = config.web_port != null or config.serve_port != null;
         var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
         kernel_runtime.start(.{
@@ -1716,16 +1718,16 @@ fn logoutThroughKernel(allocator: std.mem.Allocator, state_dir: []const u8, prov
 }
 
 fn printHostNotices(notices: auth_sdk.AuthHostNotices) void {
-    if (notices.config_warning) |why| if (!startup.startup_warning_reported) {
-        startup.startup_warning_reported = true;
+    if (notices.config_warning) |why| if (!configuration.startup_warning_reported) {
+        configuration.startup_warning_reported = true;
         std.debug.print(
             "warning: part of <state root>/config.json did not apply ({s}); " ++
                 "run `metacodes --check-providers` for details\n",
             .{why},
         );
     };
-    if (notices.shadowed_notice) |notice| if (!startup.shadowed_notice_reported) {
-        startup.shadowed_notice_reported = true;
+    if (notices.shadowed_notice) |notice| if (!configuration.shadowed_notice_reported) {
+        configuration.shadowed_notice_reported = true;
         std.debug.print("warning: {s}\n", .{notice});
     };
 }

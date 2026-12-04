@@ -29,6 +29,7 @@ pub const InitError = error{
 };
 
 pub const Options = struct {
+    ceiling: ?core.tools.ToolExecutionPolicy = null,
     allocator: std.mem.Allocator,
     session: *core.agent_session.AgentSession,
     materializations: *materialization.Manager,
@@ -45,6 +46,7 @@ pub const Options = struct {
     base_surface: ?core.agent_session.RunToolSurface = null,
     base_policy: ?core.tools.ToolExecutionPolicy = null,
     mcp_view: ?*const mcp_session.View = null,
+    request_gate: ?@import("metacodes-coding").core.request_gate.Gate = null,
     configured_servers: ?*const core.mcp_configured.Servers = null,
     initial_mcp_restrictions: []const mcp_session.SkillRestriction = &.{},
     /// Borrowed from the synchronous AgentCore Run. Nested fork Skills share
@@ -59,6 +61,7 @@ pub const Options = struct {
 /// dispatcher state, PolicyFrames and materialized trees are all borrowed by
 /// the agent loop only until that Run (and all child loops) quiesces.
 pub const Environment = struct {
+    ceiling: ?core.tools.ToolExecutionPolicy = null,
     allocator: std.mem.Allocator,
     session: *core.agent_session.AgentSession,
     materializations: *materialization.Manager,
@@ -75,6 +78,7 @@ pub const Environment = struct {
     base_dispatcher: core.tools.ToolDispatcher,
     base_policy: ?core.tools.ToolExecutionPolicy,
     mcp_view: ?*const mcp_session.View,
+    request_gate: ?@import("metacodes-coding").core.request_gate.Gate = null,
     configured_servers: ?*const core.mcp_configured.Servers,
     budget_controller: ?*session_budget.Controller,
     permission_owner: child_permission.Owner,
@@ -201,8 +205,10 @@ pub const Environment = struct {
             .base_definitions = base_definitions,
             .base_dispatcher = base_dispatcher,
             .base_policy = options.base_policy,
+            .ceiling = options.ceiling,
             .mcp_view = options.mcp_view,
             .configured_servers = options.configured_servers,
+            .request_gate = options.request_gate,
             .budget_controller = options.budget_controller,
             .permission_owner = options.permission_owner,
             .mcp_restrictions = mcp_restrictions,
@@ -326,6 +332,7 @@ pub const Environment = struct {
 
     fn allowsTool(raw: *const anyopaque, name: []const u8) bool {
         const self: *const Environment = @ptrCast(@alignCast(raw));
+        if (self.ceiling) |ceiling| if (!ceiling.allowsTool(name)) return false;
         if (std.mem.eql(u8, name, TOOL_NAME))
             return self.base_frame.allowsSkillTool();
         if (self.configured_servers) |servers| if (servers.registry.find(name) != null) {
@@ -347,6 +354,7 @@ pub const Environment = struct {
         arguments_json: []const u8,
     ) bool {
         const self: *const Environment = @ptrCast(@alignCast(raw));
+        if (self.ceiling) |ceiling| if (!ceiling.allowsInvocation(name, arguments_json)) return false;
         if (std.mem.eql(u8, name, TOOL_NAME))
             return self.current_frame.allowsSkillInvocation(arguments_json);
         if (self.configured_servers) |servers| if (servers.registry.find(name) != null) {
@@ -498,8 +506,10 @@ pub const Environment = struct {
                 .dispatcher = self.base_dispatcher,
             },
             .base_policy = self.base_policy,
+            .ceiling = self.ceiling,
             .mcp_view = self.mcp_view,
             .configured_servers = self.configured_servers,
+            .request_gate = self.request_gate,
             .initial_mcp_restrictions = self.mcp_restrictions.items,
             .budget_controller = self.budget_controller,
             .permission_owner = self.permission_owner,
@@ -587,6 +597,7 @@ pub const Environment = struct {
                 .agent_depth = child_depth,
                 .tool_dispatcher = child_surface.dispatcher,
                 .resource_lease = self.session.run_resources_lease,
+                .request_gate = self.request_gate,
                 .skills_set = self.session.run_skills,
                 .dyn_registry = if (self.configured_servers) |servers| &servers.registry else null,
                 .mcp_sessions = if (self.configured_servers) |servers| &servers.sessions_view else null,
@@ -749,6 +760,7 @@ test "Skill metadata preserves base identity category and replay while disabling
     };
 
     var environment: Environment = undefined;
+    environment.ceiling = null;
     environment.base_dispatcher = Base.dispatcher();
     const dispatcher = environment.dispatcher();
 
@@ -796,6 +808,7 @@ test "Skill execution policy cannot re-authorize a denied MCP base tool" {
     );
     defer root.release();
     var environment: Environment = undefined;
+    environment.ceiling = null;
     environment.base_frame = root;
     environment.current_frame = root;
     environment.base_policy = Deny.policy();
@@ -889,6 +902,7 @@ test "Skill execution policy matches MCP metadata against canonical tool identit
     );
     defer root.release();
     var environment: Environment = undefined;
+    environment.ceiling = null;
     environment.base_frame = root;
     environment.current_frame = root;
     environment.base_policy = null;

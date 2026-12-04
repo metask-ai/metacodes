@@ -53,7 +53,7 @@ _Static_assert(offsetof(metask_agentcore_runtime_api_v1, lock_process_spawn) == 
                "Runtime table lock_process_spawn moved");
 _Static_assert(offsetof(metask_agentcore_runtime_api_v1, unlock_process_spawn) == 32,
                "Runtime table unlock_process_spawn moved");
-_Static_assert(sizeof(metask_agentcore_session_api_v1) == 72,
+_Static_assert(sizeof(metask_agentcore_session_api_v1) == 80,
                "Session table layout changed");
 _Static_assert(METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 == 16384ULL,
                "credential byte limit changed");

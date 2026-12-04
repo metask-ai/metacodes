@@ -1,6 +1,9 @@
 //! Typed Zig convenience layer shipped beside the binary ABI. No AgentCore
 //! implementation source is imported (source-free binary consumption).
 
+pub const RequestGateLease = @import("request_gate.zig").Lease;
+pub const RequestGateRequest = @import("request_gate.zig").Request;
+
 pub const types = @import("metask_agentcore_types");
 pub const protocol = @import("metask_agentcore_protocol");
 
@@ -165,7 +168,8 @@ pub const Api = struct {
     raw: *const types.ApiV1,
 
     pub fn discover() error{UnsupportedAbi}!Api {
-        const ptr = metask_agentcore_get_api(types.ABI_VERSION_V1) orelse return error.UnsupportedAbi;
+        const ptr = metask_agentcore_get_api(types.ABI_V1_EXTENSIONS) orelse
+            metask_agentcore_get_api(types.ABI_VERSION_V1) orelse return error.UnsupportedAbi;
         return validate(ptr);
     }
 
@@ -273,6 +277,11 @@ pub const SessionApi = struct {
     pub fn destroy(self: SessionApi) types.SessionDestroyFnV1 {
         return self.raw.destroy.?;
     }
+    pub fn runInputConstrained(self: SessionApi) ?types.SessionRunInputConstrainedFnV1 {
+        if (self.raw.struct_size < @sizeOf(types.SessionApiV1)) return null;
+        return self.raw.run_input_constrained;
+    }
+
     pub fn runInput(self: SessionApi) types.SessionRunInputFnV1 {
         return self.raw.run_input.?;
     }
@@ -669,7 +678,7 @@ fn validateRuntimeApi(raw: ?*const types.RuntimeApiV1) bool {
 fn validateSessionApi(raw: ?*const types.SessionApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.SessionApiV1) != 0) return false;
-    return api.struct_size == @sizeOf(types.SessionApiV1) and api.reserved0 == 0 and
+    return api.struct_size >= 72 and api.reserved0 == 0 and
         api.create != null and api.destroy != null and api.run_input != null and api.abort != null and
         api.submit_input != null and api.update_credential != null and api.run_shell != null and
         api.request_background != null;
@@ -940,4 +949,8 @@ test "Revision 28 SDK rejects Revision 13 through 27 and stale reference roots" 
         stale_reference.abi_revision = revision;
         try std.testing.expectError(error.UnsupportedAbi, Api.validate(&stale_reference));
     }
+}
+
+test {
+    _ = @import("request_gate.zig");
 }

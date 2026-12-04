@@ -339,6 +339,8 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .prefix,
         b.fmt("{s}/bindings/zig/src/root.zig", .{agentcore_bundle_rel}),
     );
+    const install_agentcore_request_gate = b.addInstallFileWithDir(b.path("sdk/zig/request_gate.zig"), .prefix, b.fmt("{s}/bindings/zig/src/request_gate.zig", .{agentcore_bundle_rel}));
+    const install_agentcore_rust_constraints = b.addInstallFileWithDir(b.path("sdk/rust/src/constraints.rs"), .prefix, b.fmt("{s}/bindings/rust/src/constraints.rs", .{agentcore_bundle_rel}));
     const install_agentcore_protocol = b.addInstallFileWithDir(
         b.path("sdk/zig/protocol.zig"),
         .prefix,
@@ -426,6 +428,8 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     manifest_cmd.step.dependOn(runner_runtime_step);
     manifest_cmd.step.dependOn(&install_agentcore_header.step);
     manifest_cmd.step.dependOn(&install_agentcore_sdk.step);
+    manifest_cmd.step.dependOn(&install_agentcore_request_gate.step);
+    manifest_cmd.step.dependOn(&install_agentcore_rust_constraints.step);
     manifest_cmd.step.dependOn(&install_agentcore_protocol.step);
     manifest_cmd.step.dependOn(&install_agentcore_types.step);
     manifest_cmd.step.dependOn(&install_agentcore_zig_build.step);

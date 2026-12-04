@@ -209,3 +209,27 @@ zig build agentcore:gate -Dtarget=<native-target> -Doptimize=ReleaseSafe
 
 Normative semantics and the support matrix are in
 [`doc/AGENTCORE_BINARY_ABI.md`](../doc/AGENTCORE_BINARY_ABI.md).
+
+## Per-Run host policy
+
+Revision 30's optional `session.run_input_constrained` tail accepts an owned
+policy overlay and request gate without changing the 40-byte RunOptions or
+88-byte callbacks. Missing fields inherit; nullable policy fields clear with
+null; explicit false disables boolean flags. `allowed_tools` only narrows the
+existing tool/permission policy. Session policy and checkpoint state stay intact.
+
+Python: `session.run("task", constraints={"allowed_tools": ["Read"]},
+request_gate=lambda bound: bound["max_input_tokens"] < remaining)`.
+Node: `session.run('task', { constraints: { allowed_tools: ['Read'] },
+requestGate: bound => bound.maxInputTokens < remaining })` (token bounds are
+bigints). The callbacks must return synchronous bools. Exceptions fail closed.
+For leased Node background work, await `stopBackgroundWorkAsync`/`closeAsync`
+before closing the Runtime, allowing JS to answer callbacks during join.
+
+Zig `RequestGateLease` and Rust `RunConstraints::with_request_gate` retain a
+heap/Arc context for background children; release/drop the caller's owner after
+the synchronous entry returns. A raw C context must live until its paired
+release. See the [binary contract](../doc/AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-30)
+for exact field, validation and thread semantics. Sources and evaluation budget
+accounting remain Host choices; the kernel applies the existing request gate
+and tool ceilings at their original execution boundaries.

@@ -626,6 +626,13 @@
     "failed": 0,
     "skipped": 1
   },
+  "session_run_constraints": {
+    "policy": {"check_gate": null, "delivery_cadence": null, "progress_updates_observe": false},
+    "journal": false,
+    "project_rules": false,
+    "progress_updates": false,
+    "allowed_tools": ["Read"]
+  },
   "session_set_run_policy": {
     "cost_budget_usd": 1.5,
     "check_gate": {

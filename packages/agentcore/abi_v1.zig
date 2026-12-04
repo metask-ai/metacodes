@@ -1,6 +1,7 @@
 //! Thin C ABI v1 facade over AgentRuntime and AgentSession.
 
 const std = @import("std");
+pub const run_constraints = @import("run_constraints.zig");
 pub const session_checkpoint = @import("session_checkpoint.zig");
 pub const session_budget = @import("session_budget.zig");
 pub const session_authority = @import("session_authority.zig");
@@ -679,14 +680,16 @@ const RunResources = struct {
     skills: ?core.skill_projection.SkillSet = null,
     skills_view: ?*const core.skill_projection.SkillSet = null,
     parent: ?*RunResources = null,
+    constraints: ?*run_constraints.Owned = null,
     permission_snapshot: ?core.permission.PermissionContext = null,
     settings_arena: ?std.heap.ArenaAllocator = null,
     settings_snapshot: ?core.permission_settings.MergedSettings = null,
 
-    fn create(facade: *AbiSession, servers: ?*core.mcp_configured.Servers, binding: ?*const SkillBinding) !*RunResources {
+    fn create(facade: *AbiSession, servers: ?*core.mcp_configured.Servers, binding: ?*const SkillBinding, constraints: ?*run_constraints.Owned) !*RunResources {
         const self = try allocator.create(RunResources);
         if (servers) |configured| configured.retain();
-        self.* = .{ .facade = facade, .servers = servers };
+        self.* = .{ .facade = facade, .servers = servers, .constraints = constraints };
+        if (self.constraints) |owned_constraints| owned_constraints.retain();
         errdefer self.release();
         if (binding) |value| {
             self.skills = core.skill_projection.SkillSet.init(allocator);
@@ -746,6 +749,7 @@ const RunResources = struct {
 
     fn release(self: *RunResources) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (self.constraints) |constraints| constraints.release();
         if (self.servers) |servers| servers.release();
         if (self.skills) |*skills| skills.deinit();
         if (self.settings_arena) |*arena| arena.deinit();
@@ -755,7 +759,7 @@ const RunResources = struct {
 
     fn fork(raw: *anyopaque, permission: *core.permission.PermissionContext) !core.tool_context.ResourceLease {
         const parent: *RunResources = @ptrCast(@alignCast(raw));
-        const self = try create(parent.facade, parent.servers, null);
+        const self = try create(parent.facade, parent.servers, null, parent.constraints);
         errdefer self.release();
         _ = parent.refs.fetchAdd(1, .monotonic);
         self.parent = parent;
@@ -1012,8 +1016,16 @@ fn encodePublicEventJson(
 }
 
 const AbiSession = struct {
+    fn constraintFailed(raw: *anyopaque) void {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
+        self.facade_poisoned.store(true, .release);
+        self.core_session.noteCallbackFailure();
+    }
+
     const CallState = enum { idle, running, compacting, mutating, checkpointing, destroying };
 
+    active_constraints: ?*run_constraints.Owned = null,
     callbacks: wire.SessionCallbacksV1,
     task_fingerprint: u64 = std.hash.Wyhash.hash(0, "[]"),
     callback_status: std.atomic.Value(u32),
@@ -4094,6 +4106,7 @@ const AbiSession = struct {
         var admitted = try self.core_session.admitRun(run_id, .{ .ctx = self, .emit = AbiSession.emit });
         errdefer _ = admitted.finishWithoutConversation() catch {};
         admitted.stream_retry_budget = stream_retry_budget;
+        if (self.active_constraints) |constraints| admitted.constraints = constraints.native();
         if (!self.startRunState(identity.session_id, run_id)) return error.CallbackFailed;
         const configured_servers = self.configuredMcpServers(admitted.abortSignal()) catch |err| {
             const completion = try admitted.finishWithoutConversation();
@@ -4112,7 +4125,7 @@ const AbiSession = struct {
         defer if (configured_surface) |*value| value.deinit();
         self.active_configured_surface = if (configured_surface) |*value| value else null;
         defer self.active_configured_surface = null;
-        const resources = if (configured_servers != null or binding != null) try RunResources.create(self, configured_servers, binding) else null;
+        const resources = if (configured_servers != null or binding != null or self.active_constraints != null) try RunResources.create(self, configured_servers, binding, self.active_constraints) else null;
         defer if (resources) |value| value.release();
         var resource_scope: ?RunResources.Scope = if (resources) |value| value.enter() else null;
         defer if (resource_scope) |*scope| scope.deinit();
@@ -4143,6 +4156,8 @@ const AbiSession = struct {
                 .mcp_view = if (has_mcp) &mcp_run_view.? else null,
                 .configured_servers = configured_servers,
                 .budget_controller = &budget_controller,
+                .request_gate = if (self.active_constraints) |constraints| constraints.native().request_gate else null,
+                .ceiling = if (self.active_constraints) |constraints| constraints.native().execution_policy else null,
                 .permission_owner = self.permissionForkOwner(),
             });
         } else null;
@@ -4284,6 +4299,7 @@ const AbiSession = struct {
             run_id,
             .{ .ctx = self, .emit = AbiSession.emit },
         );
+        if (self.active_constraints) |constraints| admitted.constraints = constraints.native();
         if (!self.startRunState(self.core_session.session_id, run_id)) {
             _ = admitted.finishWithoutConversation() catch {};
             return error.CallbackFailed;
@@ -4295,7 +4311,7 @@ const AbiSession = struct {
         };
         defer if (configured_servers) |servers| servers.release();
         const binding = if (self.skill_binding) |*value| value else null;
-        const resources = if (configured_servers != null or binding != null) RunResources.create(self, configured_servers, binding) catch |err| {
+        const resources = if (configured_servers != null or binding != null or self.active_constraints != null) RunResources.create(self, configured_servers, binding, self.active_constraints) catch |err| {
             _ = try admitted.finishWithoutConversation();
             return err;
         } else null;
@@ -4501,6 +4517,8 @@ const MaterializedSkillRun = struct {
                     .mcp_view = if (has_mcp) &self.mcp_view.? else null,
                     .configured_servers = configured_servers,
                     .budget_controller = budget_controller,
+                    .request_gate = if (self.facade.active_constraints) |constraints| constraints.native().request_gate else null,
+                    .ceiling = if (self.facade.active_constraints) |constraints| constraints.native().execution_policy else null,
                     .permission_owner = self.facade.permissionForkOwner(),
                 }) catch |environment_error| {
                     _ = try self.finishWithoutConversation();
@@ -4799,6 +4817,8 @@ const ForkExecutorContext = struct {
                     .mcp_view = if (has_mcp) self.mcp_view else null,
                     .configured_servers = self.configured_servers,
                     .budget_controller = self.budget_controller,
+                    .request_gate = if (self.facade.active_constraints) |constraints| constraints.native().request_gate else null,
+                    .ceiling = if (self.facade.active_constraints) |constraints| constraints.native().execution_policy else null,
                     .permission_owner = self.facade.permissionForkOwner(),
                 })
             else
@@ -4843,6 +4863,12 @@ const ForkExecutorContext = struct {
             mcp_env.executionPolicy()
         else
             self.activation.frame.executionPolicy();
+
+        var constraint_intersection: core.agent_session.ExecutionPolicyIntersection = undefined;
+        const effective_execution_policy = if (evidence.execution_policy) |ceiling| blk: {
+            constraint_intersection = .{ .plugin = ceiling, .facade = execution_policy };
+            break :blk constraint_intersection.policy();
+        } else execution_policy;
 
         self.facade.active_mcp_environment = if (mcp_environment) |*mcp_env| mcp_env else null;
         defer self.facade.active_mcp_environment = null;
@@ -4906,12 +4932,17 @@ const ForkExecutorContext = struct {
                 .agent_depth = child_depth,
                 .tool_dispatcher = child_surface.dispatcher,
                 .resource_lease = self.session.run_resources_lease,
+                .request_gate = if (self.facade.active_constraints) |constraints| constraints.native().request_gate else null,
                 .skills_set = self.session.run_skills,
                 .dyn_registry = if (self.configured_servers) |servers| &servers.registry else null,
                 .mcp_sessions = if (self.configured_servers) |servers| &servers.sessions_view else null,
-                .execution_policy = execution_policy,
+                .execution_policy = effective_execution_policy,
                 .tool_observer = evidence.tool_observer,
                 .execution_boundary = evidence.execution_boundary,
+                .run_gates = switch (mode) {
+                    .external_run_root => evidence.run_gates,
+                    .model_tool => null,
+                },
                 .cost_budget_usd = switch (mode) {
                     .external_run_root => evidence.cost_budget_usd,
                     .model_tool => null,
@@ -8973,6 +9004,22 @@ fn sessionRunInput(
     out_result: ?*wire.RunResultV1,
     out_error: ?*wire.OwnedBytesV1,
 ) callconv(.c) u32 {
+    return sessionRunInputImpl(handle, run_id, input_ptr, options_ptr, null, out_result, out_error);
+}
+
+fn sessionRunInputConstrained(handle: ?*wire.SessionHandle, run_id: u64, input_ptr: ?*const wire.RunInputV1, options_ptr: ?*const wire.RunOptionsV1, constraints_ptr: ?*const wire.RunConstraintsV1, out_result: ?*wire.RunResultV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    return sessionRunInputImpl(handle, run_id, input_ptr, options_ptr, constraints_ptr, out_result, out_error);
+}
+
+fn sessionRunInputImpl(
+    handle: ?*wire.SessionHandle,
+    run_id: u64,
+    input_ptr: ?*const wire.RunInputV1,
+    options_ptr: ?*const wire.RunOptionsV1,
+    constraints_ptr: ?*const wire.RunConstraintsV1,
+    out_result: ?*wire.RunResultV1,
+    out_error: ?*wire.OwnedBytesV1,
+) u32 {
     // Defensive hygiene only. ABI v1 defines RunResult fields only on OK.
     if (out_result) |out| out.* = std.mem.zeroes(wire.RunResultV1);
     emptyError(out_error);
@@ -9025,6 +9072,14 @@ fn sessionRunInput(
             input.parts != null or input.part_count != 0 or
             options.context_blocks != null or options.context_block_count != 0))
         return fail(wire.STATUS_INVALID_ARGUMENT, "ContinueHistory has no input or context blocks", out_error);
+    var constraints: ?*run_constraints.Owned = null;
+    defer if (constraints) |owned| owned.release();
+    if (constraints_ptr) |descriptor| {
+        var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+        constraints = run_constraints.Owned.create(descriptor, self.core_session.runPolicy(), self.core_session.run_journal_root.len != 0, self.core_session.run_control.project_rules == .enforced, .{ .session_id = self.core_session.session_id, .run_id = run_id }, self.handle(), self, AbiSession.constraintFailed, &failure) catch return fail(failure.status, failure.message, out_error);
+    }
+    self.active_constraints = constraints;
+    defer self.active_constraints = null;
     // Host context blocks become one <system-reminder> text part leading the
     // Run's user record: conversation content, so later requests keep it in
     // their cached prefix and checkpoints keep it byte for byte.
@@ -9506,7 +9561,7 @@ fn sessionCompact(
             .degraded => wire.COMPACT_DEGRADED,
             // A budget refusal of the replacement reports as the frozen v1
             // ABORTED code; the budget outcome carries the reason.
-            .aborted, .refused => wire.COMPACT_ABORTED,
+            .aborted, .budget, .refused => wire.COMPACT_ABORTED,
         },
         .before_context_tokens = @intCast(report.before_tokens),
         .after_context_tokens = @intCast(report.after_tokens),
@@ -9615,11 +9670,19 @@ const session_api_v1 = wire.SessionApiV1{
     .create = sessionCreate,
     .destroy = sessionDestroy,
     .run_input = sessionRunInput,
+    .run_input_constrained = sessionRunInputConstrained,
     .abort = sessionAbort,
     .submit_input = sessionSubmitInput,
     .update_credential = sessionUpdateCredential,
     .run_shell = SessionJsonCall(sessionRunShell).run,
     .request_background = sessionRequestBackground,
+};
+
+const legacy_session_api_v1 = blk: {
+    var value = session_api_v1;
+    value.struct_size = @offsetOf(wire.SessionApiV1, "run_input_constrained");
+    value.run_input_constrained = null;
+    break :blk value;
 };
 
 const session_control_api_v1 = wire.SessionControlApiV1{
@@ -10318,9 +10381,18 @@ const api_v1 = wire.ApiV1{
     .teamwork = &teamwork_api_v1,
 };
 
+const legacy_api_v1 = blk: {
+    var value = api_v1;
+    value.session = &legacy_session_api_v1;
+    break :blk value;
+};
+
 pub export fn metask_agentcore_get_api(requested_abi: u32) callconv(.c) ?*const anyopaque {
-    if (requested_abi != wire.ABI_VERSION_V1) return null;
-    return @ptrCast(&api_v1);
+    return switch (requested_abi) {
+        wire.ABI_VERSION_V1 => @ptrCast(&legacy_api_v1),
+        wire.ABI_V1_EXTENSIONS => @ptrCast(&api_v1),
+        else => null,
+    };
 }
 
 const TestCheckpointBuffer = struct {
@@ -10526,6 +10598,9 @@ test "ABI discovery is versioned" {
     try std.testing.expect(api.jobs.?.stop_all != null);
     try std.testing.expectEqual(@as(u32, 32), api.kg.?.struct_size);
     try std.testing.expectEqual(@as(u32, 72), api.session.?.struct_size);
+    const extended: *const wire.ApiV1 = @ptrCast(@alignCast(metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS).?));
+    try std.testing.expectEqual(@as(u32, 80), extended.session.?.struct_size);
+    try std.testing.expect(extended.session.?.run_input_constrained != null);
     try std.testing.expect(api.session.?.update_credential != null);
     try std.testing.expect(api.runtime != null);
     try std.testing.expect(api.session != null);

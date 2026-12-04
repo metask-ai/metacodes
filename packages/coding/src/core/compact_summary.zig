@@ -118,6 +118,18 @@ pub fn summarizeAbortable(
     abort: *const AbortSignal,
     usage_out: *UsageDelta,
 ) error{Aborted}!?[]u8 {
+    return summarizeAbortableWithGate(allocator, provider, drop_msgs, model_override, abort, usage_out, null) catch return error.Aborted;
+}
+
+pub fn summarizeAbortableWithGate(
+    allocator: std.mem.Allocator,
+    provider: provider_mod.Provider,
+    drop_msgs: []const msg.Message,
+    model_override: ?[]const u8,
+    abort: *const AbortSignal,
+    usage_out: *UsageDelta,
+    gate: ?@import("request_gate.zig").Gate,
+) error{ Aborted, RequestBudgetDenied }!?[]u8 {
     usage_out.* = .{};
     if (drop_msgs.len == 0) return null;
     if (abort.isAborted()) return error.Aborted;
@@ -171,6 +183,10 @@ pub fn summarizeAbortable(
         .role = .user,
         .content = &[_]types.ApiContent{.{ .text = user_text }},
     }};
+    if (gate) |request_gate| {
+        const reserve = @import("agent_loop.zig").serializedRequestInputTokenReserve(allocator, provider, &api_msgs, system_prompt, &.{}, model_override) catch std.math.maxInt(u64);
+        if (!request_gate.allowsRequest(.{ .max_input_tokens = reserve, .max_output_tokens = provider.maxTokensFor(model_override) })) return error.RequestBudgetDenied;
+    }
     var stream = provider.sendStream(
         &api_msgs,
         system_prompt,
