@@ -22,6 +22,12 @@ pub const SharedLibrary = struct {
     needed: []const []const u8,
 };
 
+pub const LinkInputs = struct {
+    requires_c_runtime: bool,
+    system_libraries: []const []const u8,
+    system_frameworks: []const []const u8,
+};
+
 pub const Manifest = struct {
     schema_version: u32,
     vendor: []const u8,
@@ -44,11 +50,7 @@ pub const Manifest = struct {
         optimize: []const u8,
         strip: bool,
     },
-    link: struct {
-        requires_c_runtime: bool,
-        system_libraries: []const []const u8,
-        system_frameworks: []const []const u8,
-    },
+    link: LinkInputs,
     contract: struct {
         binary_abi_status: []const u8,
         binary_abi_version: u32,
@@ -121,6 +123,14 @@ pub const fixed_artifact_files = [_][]const u8{
 pub const default_system_link_inputs = [_][]const u8{};
 pub const windows_system_link_inputs = [_][]const u8{ "advapi32", "crypt32", "ws2_32" };
 
+pub fn expectedLinkInputs(os: []const u8) LinkInputs {
+    return .{
+        .requires_c_runtime = true,
+        .system_libraries = if (std.mem.eql(u8, os, "windows")) &windows_system_link_inputs else &default_system_link_inputs,
+        .system_frameworks = &.{},
+    };
+}
+
 pub fn validateManifest(manifest: Manifest, expected: Expected) Error!void {
     if (manifest.schema_version != 1) return error.InvalidSchema;
     if (!std.mem.eql(u8, manifest.vendor, "metask")) return error.InvalidVendor;
@@ -141,12 +151,10 @@ pub fn validateManifest(manifest: Manifest, expected: Expected) Error!void {
         manifest.contract.binary_abi_table_size != 144)
         return error.AbiMismatch;
     if (!std.mem.eql(u8, manifest.contract.binary_abi_status, "experimental")) return error.AbiStatusMismatch;
-    const expected_link_inputs: []const []const u8 = if (std.mem.eql(u8, expected.os, "windows"))
-        &windows_system_link_inputs
-    else
-        &default_system_link_inputs;
-    if (!manifest.link.requires_c_runtime or !equalStrings(manifest.link.system_libraries, expected_link_inputs) or
-        manifest.link.system_frameworks.len != 0)
+    const expected_link_inputs = expectedLinkInputs(expected.os);
+    if (manifest.link.requires_c_runtime != expected_link_inputs.requires_c_runtime or
+        !equalStrings(manifest.link.system_libraries, expected_link_inputs.system_libraries) or
+        !equalStrings(manifest.link.system_frameworks, expected_link_inputs.system_frameworks))
         return error.LinkInputsMismatch;
 }
 
@@ -425,7 +433,7 @@ test "manifest requires target-specific system link inputs" {
     windows.target.architecture = "x86_64";
     windows.target.os = "windows";
     windows.target.abi = "gnu";
-    windows.link.system_libraries = &windows_system_link_inputs;
+    windows.link.system_libraries = &.{ "advapi32", "crypt32", "ws2_32" };
     var expected = valid_expected;
     expected.target_id = windows.target.id;
     expected.resolved_target = windows.target.zig_target;
@@ -435,6 +443,12 @@ test "manifest requires target-specific system link inputs" {
     expected.abi = windows.target.abi;
     try validateManifest(windows, expected);
 
+    windows.link.requires_c_runtime = false;
+    try std.testing.expectError(error.LinkInputsMismatch, validateManifest(windows, expected));
+    windows.link.requires_c_runtime = true;
+    windows.link.system_frameworks = &.{"Security"};
+    try std.testing.expectError(error.LinkInputsMismatch, validateManifest(windows, expected));
+    windows.link.system_frameworks = &.{};
     windows.link.system_libraries = &default_system_link_inputs;
     try std.testing.expectError(error.LinkInputsMismatch, validateManifest(windows, expected));
     const extra = [_][]const u8{ "advapi32", "crypt32", "ws2_32", "user32" };

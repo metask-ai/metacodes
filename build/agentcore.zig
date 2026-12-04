@@ -1,5 +1,7 @@
 const std = @import("std");
 const root = @import("../build.zig");
+const link_probes = @import("../tests/agentcore_artifact_consumer/link_probes.zig");
+const manifest_contract = @import("../tests/agentcore_artifact_consumer/manifest_contract.zig");
 
 const addNestedBuildCacheArgs = root.addNestedBuildCacheArgs;
 const addPlatform = root.addPlatform;
@@ -399,6 +401,12 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         null
     else
         b.addFail("AgentCore bundle requires explicit -Dtarget=<triple>");
+    const sdk_check_step = addSdkLinkChecks(b, target, optimize, agentcore_sdk_mod, agentcore_lib);
+    if (missing_agentcore_target) |failure| sdk_check_step.dependOn(&failure.step);
+    sdk_check_step.dependOn(&agentcore_symbol_gate_cmd.step);
+    sdk_check_step.dependOn(&agentcore_shared_gate_cmd.step);
+    sdk_check_step.dependOn(&agentcore_header_obj.step);
+    sdk_check_step.dependOn(&agentcore_cpp_header_obj.step);
     const manifest_cmd = b.addRunArtifact(agentcore_manifest_tool);
     const install_agentcore_quickjs_license = b.addInstallFileWithDir(
         b.path("vendor/quickjs/LICENSE"),
@@ -628,4 +636,38 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .host_agentcore_triple = host_agentcore_triple,
         .resolved_agentcore_target = resolved_agentcore_target,
     };
+}
+
+fn addSdkLinkChecks(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    sdk: *std.Build.Module,
+    library: *std.Build.Step.Compile,
+) *std.Build.Step {
+    const step = b.step("agentcore:sdk-check", "Compile AgentCore libraries and link Zig, C and C++ SDK consumers");
+    const probes = link_probes.addLinkProbes(b, .{
+        .target = target,
+        .optimize = optimize,
+        .name_prefix = "agentcore-sdk",
+        .probe_dir = b.path("tests/agentcore_artifact_consumer"),
+        .include_dir = b.path("sdk"),
+        .zig_sdk = sdk,
+        .static_library = library.getEmittedBin(),
+        .link = manifest_contract.expectedLinkInputs(@tagName(target.result.os.tag)),
+    });
+    step.dependOn(&probes.zig.step);
+    step.dependOn(&probes.c.step);
+    step.dependOn(&probes.cpp.step);
+    step.dependOn(&probes.dynamic.step);
+    const contract_test = addRecordedTest(b, .{
+        .name = "agentcore-sdk-manifest-contract",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/agentcore_artifact_consumer/manifest_contract.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    step.dependOn(&b.addRunArtifact(contract_test).step);
+    return step;
 }
