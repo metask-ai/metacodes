@@ -97,6 +97,16 @@ def check_models(models):
     return result
 
 
+def entry_protocols(entry):
+    return entry.get("protocols") or [entry["protocol"]]
+
+
+def protocol_base(entry, protocol):
+    parts = urllib.parse.urlsplit(entry["base_url"])
+    return parts.scheme + "://" + parts.netloc + upstream_prefix(entry["base_url"]) + (
+        "" if protocol == "anthropic_messages" else "/v1")
+
+
 def auth_headers(entry, key):
     if entry["auth"] == "x-api-key":
         return {"x-api-key": key}
@@ -245,7 +255,8 @@ class Providers:
     def public(entry):
         key = entry.get("api_key") or ""
         return {"id": entry["id"], "name": entry.get("name") or entry["id"], "base_url": entry["base_url"],
-                "protocol": entry["protocol"], "protocol_label": PROTOCOLS[entry["protocol"]],
+                "protocol": entry["protocol"], "protocols": entry_protocols(entry),
+                "protocol_label": " / ".join(PROTOCOLS[p] for p in entry_protocols(entry)),
                 "auth": entry["auth"], "key_hint": ("…" + key[-4:]) if len(key) >= 12 else "已保存",
                 "created_at": entry.get("created_at"), "updated_at": entry.get("updated_at"),
                 "models": [{"name": m, "id": entry["id"] + "/" + m, "probe": (entry.get("probes") or {}).get(m)}
@@ -282,7 +293,7 @@ class Providers:
 
         `reserved` are provider ids the workbench already lists models under
         (a `--provider-config` setup); an import may not shadow them."""
-        allowed = {"id", "name", "base_url", "api_key", "protocol", "auth", "models", "replace", "probe"}
+        allowed = {"id", "name", "base_url", "api_key", "protocol", "protocols", "auth", "models", "replace", "probe"}
         if not isinstance(request, dict) or set(request) - allowed:
             raise ValueError("只接受 " + "、".join(sorted(allowed - {"probe"})))
         provider_id = str(request.get("id") or "").strip().lower()
@@ -292,9 +303,17 @@ class Providers:
             raise ValueError("Provider 标识 " + provider_id + " 已被 Metask 账号模型占用")
         if provider_id in set(reserved):
             raise ValueError("Provider 标识 " + provider_id + " 已被 --provider-config 中的 Provider 使用，请换一个标识")
-        protocol = request.get("protocol") or "openai_chat"
+        protocols = request.get("protocols")
+        if protocols is not None and (not isinstance(protocols, list) or not protocols or
+                                      any(not isinstance(p, str) or p not in PROTOCOLS for p in protocols)):
+            raise ValueError("protocols 必须是非空的受支持协议列表")
+        protocol = request.get("protocol") or (protocols[0] if protocols else "openai_chat")
         if protocol not in PROTOCOLS:
             raise ValueError("协议只能是 " + "、".join(PROTOCOLS))
+        protocols = list(dict.fromkeys(protocols or [protocol]))
+        if protocol not in protocols:
+            raise ValueError("默认协议必须包含在 protocols 中")
+        protocols = [protocol] + [p for p in protocols if p != protocol]
         auth = request.get("auth") or ("x-api-key" if protocol == "anthropic_messages" else "bearer")
         if auth not in AUTHS:
             raise ValueError("认证方式只能是 bearer 或 x-api-key")
@@ -318,12 +337,13 @@ class Providers:
             raise ValueError("API Key 无效")
         key = key.strip()
         entry = {"id": provider_id, "name": name.strip() or provider_id, "base_url": base_url,
-                 "protocol": protocol, "auth": auth, "api_key": key}
+                 "protocol": protocol, "protocols": protocols, "auth": auth, "api_key": key}
         models = check_models(request.get("models") or [])
         if not models:
             models = self.discover(entry)
         entry["models"] = models
-        keep = bool(existing) and existing.get("revision") and all(existing.get(k) == entry[k] for k in ROUTE_FIELDS)
+        keep = (bool(existing) and existing.get("revision") and
+                all(existing.get(k) == entry[k] for k in ROUTE_FIELDS) and entry_protocols(existing) == protocols)
         # A probe describes this endpoint and key; changing either voids it,
         # and so does a run queued against the old route (`revision`).
         entry["probes"] = {m: p for m, p in ((existing or {}).get("probes") or {}).items() if m in models} if keep else {}
@@ -383,10 +403,24 @@ class Providers:
         model = model or (models[0] if models else None)
         if model not in models:
             raise ValueError("请选择该 Provider 已导入的模型")
+        results = [self.probe_one({**entry, "protocol": protocol, "base_url": protocol_base(entry, protocol)}, model)
+                   for protocol in entry_protocols(entry)]
+        result = results[0] if len(results) == 1 else {
+            "model": model, "at": now(), "ok": all(r["ok"] for r in results), "results": results,
+            "latency_ms": sum(r["latency_ms"] for r in results)}
+
+        def update(entries):
+            current = next((e for e in entries if e["id"] == provider_id), None)
+            if current and model in (current.get("models") or []) and current.get("revision") == entry.get("revision"):
+                current.setdefault("probes", {})[model] = result
+        self.change(update)
+        return {"provider": provider_id, **result}
+
+    def probe_one(self, entry, model):
         expected = "mc-echo-" + secrets.token_hex(6)
         path, body = probe_request(entry, model, expected)
         started = self.clock()
-        result = {"model": model, "at": now(), "expected": expected}
+        result = {"model": model, "protocol": entry["protocol"], "at": now(), "expected": expected}
         try:
             status, parsed, text = call(entry, entry["api_key"], path, body, opener=self.opener)
         except (OSError, ValueError) as exc:
@@ -404,13 +438,7 @@ class Providers:
                     result["error"] = "回复与发送的字符串不一致"
         result["latency_ms"] = round((self.clock() - started) * 1000)
 
-        def update(entries):
-            current = next((e for e in entries if e["id"] == provider_id), None)
-            # Kept only while the probed endpoint and key are still the saved ones.
-            if current and model in (current.get("models") or []) and current.get("revision") == entry.get("revision"):
-                current.setdefault("probes", {})[model] = result
-        self.change(update)
-        return {"provider": provider_id, **result}
+        return result
 
     # -------------------------------------------------------------- runs
     def upgrade(self):
@@ -447,7 +475,8 @@ class Providers:
         return {"schema_version": 1, "custom_providers": {native_id(entry["id"]): {
             "display_name": entry.get("name") or entry["id"], "auth": auth,
             "env_aliases": [{"name": KEY_ENV, "kind": "api_key", "canonical": True}],
-            "channels": [{"id": "default", "base_url": entry["base_url"], "protocol": entry["protocol"]}],
+            "channels": [{"id": "default" if p == entry["protocol"] else p,
+                          "base_url": protocol_base(entry, p), "protocol": p} for p in entry_protocols(entry)],
             "models": [{"request_model_id": m} for m in entry.get("models") or []]}}}
 
     def secret(self, provider_id, revision):
