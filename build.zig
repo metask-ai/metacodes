@@ -3199,8 +3199,13 @@ fn addLayerCheck(b: *std.Build, gate_static_step: *std.Build.Step, units_test_st
     layer_run.setCwd(b.path("."));
     layer_run.addArg(".");
     layer_run.addFileArg(wiring);
-    if (b.option([]const u8, "layer-base", "Git ref whose layer_baseline.zon and kernel_budget layer:check may not exceed")) |base| {
+    if (b.option([]const u8, "layer-base", "Git ref whose layer_baseline.zon and kernel_budget layer:check may not exceed (outside CI: where HEAD left origin/main)")) |base| {
         layer_run.addArgs(&.{ "--base", base });
+    } else if (b.graph.environ_map.get("CI") == null) {
+        // Locally, gate:static and gate:pr compare against origin/main so a
+        // growth CI's "Layer baseline only shrinks" would reject fails before
+        // the push. CI passes its own base, or none on push and nightly runs.
+        layer_run.addArgs(&.{ "--default-base", "origin/main" });
     }
     if (b.option(bool, "layer-allow-cli-internal-growth", "layer:check: let apps/cli/src use metacodes-internal or metacodes-runner more often than the base (the PR's cli-internal-growth label)") orelse false) {
         layer_run.addArg("--allow-cli-internal-growth");

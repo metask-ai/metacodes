@@ -941,6 +941,14 @@ fn readBase(arena: std.mem.Allocator, io: std.Io, ref: []const u8) !?Base {
     return base;
 }
 
+/// The commit where HEAD branched off `ref`, or null when there is no `ref`
+/// to ask about (offline, a shallow clone, a fork without the upstream).
+fn mergeBase(arena: std.mem.Allocator, io: std.Io, ref: []const u8) !?[]const u8 {
+    const output = (git(arena, io, &.{ "git", "merge-base", "HEAD", ref }) catch null) orelse return null;
+    const commit = std.mem.trim(u8, output, " \t\r\n");
+    return if (commit.len == 0) null else commit;
+}
+
 fn movesSince(arena: std.mem.Allocator, io: std.Io, ref: []const u8) ![]const [2][]const u8 {
     const listing = try git(arena, io, &.{ "git", "diff", "--name-status", "-M", "--diff-filter=R", ref, "--", "src", "apps", "packages", "tests" }) orelse return error.InvalidBase;
     var moves: std.ArrayList([2][]const u8) = .empty;
@@ -983,6 +991,7 @@ pub fn main(init: std.process.Init) !void {
     const wiring_path = args.next() orelse return error.InvalidArguments;
     var print_baseline = false;
     var base_ref: ?[]const u8 = null;
+    var default_base: ?[]const u8 = null;
     var summary_path: ?[]const u8 = null;
     var allowance: CliInternalGrowth = .refused;
     var widening: Widening = .refused;
@@ -991,6 +1000,8 @@ pub fn main(init: std.process.Init) !void {
             print_baseline = true;
         } else if (std.mem.eql(u8, flag, "--base")) {
             base_ref = args.next() orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, flag, "--default-base")) {
+            default_base = args.next() orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, flag, "--summary")) {
             summary_path = args.next() orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, flag, "--allow-cli-internal-growth")) {
@@ -998,6 +1009,19 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, flag, "--allow-widening")) {
             widening = .allowed;
         } else return error.InvalidArguments;
+    }
+
+    // A local run with no -Dlayer-base compares against where the branch left
+    // `ref`, as CI compares a PR against its base, so the shrinking checks
+    // fail before the push rather than in CI.
+    if (base_ref == null and default_base != null) {
+        const ref = default_base.?;
+        base_ref = try mergeBase(arena, init.io, ref);
+        if (base_ref) |commit| {
+            std.debug.print("layer:check: comparing against {s}, where HEAD left {s} (-Dlayer-base=<ref> picks another base)\n", .{ commit[0..@min(commit.len, 12)], ref });
+        } else {
+            std.debug.print("layer:check: no {s} to compare against, so the shrinking checks are skipped; fetch it or pass -Dlayer-base=<ref>\n", .{ref});
+        }
     }
 
     var root = try std.Io.Dir.cwd().openDir(init.io, root_path, .{});
